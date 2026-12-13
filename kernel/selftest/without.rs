@@ -1,7 +1,8 @@
 //! Parts of Windows NK runs without, the debug message filter and the
 //! stack probe, through the routines drivers import.
 
-use crate::executive::{absent, vsl};
+use crate::executive::exports as absent;
+use crate::executive::exports as vsl;
 use crate::rtl::print;
 use crate::test::{Group, Report};
 use core::sync::atomic::{AtomicU32, Ordering};
@@ -466,7 +467,6 @@ fn etw_nobody_listens() -> Result<(), &'static str> {
 }
 
 fn no_notification_states() -> Result<(), &'static str> {
-    use crate::executive::wnf;
     use nk_ntabi::status::STATUS_OBJECT_NAME_NOT_FOUND;
     // A well-known name NK's registry does not list, and a temporary
     // one, which no registry lists.
@@ -487,7 +487,7 @@ fn no_notification_states() -> Result<(), &'static str> {
                 data.as_mut_ptr().cast(),
                 &raw mut size,
             ) != STATUS_OBJECT_NAME_NOT_FOUND
-                || wnf::ExSubscribeWnfStateChange(
+                || crate::executive::exports::ExSubscribeWnfStateChange(
                     &raw mut subscription,
                     &raw const name,
                     1,
@@ -504,7 +504,7 @@ fn no_notification_states() -> Result<(), &'static str> {
         return Err("something was written for a state that does not exist");
     }
     // SAFETY: null subscription is a documented no-op.
-    unsafe { wnf::ExUnsubscribeWnfStateChange(core::ptr::null_mut()) };
+    unsafe { crate::executive::exports::ExUnsubscribeWnfStateChange(core::ptr::null_mut()) };
     Ok(())
 }
 

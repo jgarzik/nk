@@ -1944,7 +1944,7 @@ mod embedded_tests {
         fn body(ms: usize) {
             let interval = -(ms as i64) * 10_000;
             // SAFETY: the interval is a local.
-            unsafe { wait::KeDelayExecutionThread(0, 0, &raw const interval) };
+            unsafe { crate::kcore::exports::KeDelayExecutionThread(0, 0, &raw const interval) };
         }
         let join = |thread: *mut thread::Thread, ms: Option<i64>| {
             // SAFETY: the test holds a reference to the thread.

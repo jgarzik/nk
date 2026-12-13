@@ -594,8 +594,9 @@ fn active_idle() -> Result<u32, &'static str> {
                     break;
                 }
                 // SAFETY: `delay` is a valid relative 100 ns interval.
-                let _ =
-                    unsafe { crate::kcore::wait::KeDelayExecutionThread(0, 0, &raw const delay) };
+                let _ = unsafe {
+                    crate::kcore::exports::KeDelayExecutionThread(0, 0, &raw const delay)
+                };
             }
         }
         // Raising out of `ComponentActiveConditionCallback` must still drop

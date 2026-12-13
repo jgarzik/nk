@@ -10,11 +10,12 @@ use crate::io::interrupt::{
     self as device, IoConnectInterruptEx, IoDisconnectInterruptEx, IoReportInterruptActive,
     IoReportInterruptInactive, Resource,
 };
-use crate::kcore::irql::current as KeGetCurrentIrql;
-use crate::kcore::kinterrupt::{
-    self, IoGetAffinityInterrupt, KeAcquireInterruptSpinLock, KeReleaseInterruptSpinLock,
+use crate::kcore::exports::{
+    IoGetAffinityInterrupt, KeAcquireInterruptSpinLock, KeReleaseInterruptSpinLock,
     KeSynchronizeExecution,
 };
+use crate::kcore::irql::current as KeGetCurrentIrql;
+use crate::kcore::kinterrupt::{self};
 use crate::kcore::{self, irql};
 use crate::test::{Group, Report};
 use core::ffi::c_void;

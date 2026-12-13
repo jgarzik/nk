@@ -1,7 +1,7 @@
 //! The kernel core's smaller routines, through the exports: queued spin
 //! locks, guarded mutexes, the processor queries and the precise times.
 
-use crate::kcore::{dpc, irql, kspin, mutex, smp, time, timer, wait};
+use crate::kcore::{dpc, irql, kspin, smp, time, wait};
 use crate::test::{Group, Report};
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicU32, Ordering};
@@ -33,7 +33,9 @@ fn small_routines() -> Result<(), &'static str> {
     let level = irql::current();
     // A bugcheck callback sweeps the caches at HIGH_LEVEL (`fvevol.sys`
     // after wiping key material): the sweep is this processor's alone.
-    irql::at(irql::HIGH_LEVEL, || crate::kcore::KeSweepLocalCaches());
+    irql::at(irql::HIGH_LEVEL, || {
+        crate::kcore::exports::KeSweepLocalCaches()
+    });
     if irql::current() != level {
         return Err("KeSweepLocalCaches changed the IRQL");
     }
@@ -42,15 +44,15 @@ fn small_routines() -> Result<(), &'static str> {
     unsafe {
         let mut mutex = core::mem::zeroed::<FAST_MUTEX>();
         let guarded = &raw mut mutex;
-        mutex::KeInitializeGuardedMutex(guarded);
-        mutex::ExAcquireFastMutex(guarded);
+        crate::kcore::exports::KeInitializeGuardedMutex(guarded);
+        crate::kcore::exports::ExAcquireFastMutex(guarded);
         let held = (
             irql::current(),
             (*guarded).Count.load(core::sync::atomic::Ordering::Relaxed),
             (*guarded).Owner.is_null(),
         );
-        let again = mutex::ExTryToAcquireFastMutex(guarded);
-        mutex::ExReleaseFastMutex(guarded);
+        let again = crate::kcore::exports::ExTryToAcquireFastMutex(guarded);
+        crate::kcore::exports::ExReleaseFastMutex(guarded);
         if held.0 != 1
             || held.2
             || again != 0
@@ -72,10 +74,18 @@ fn small_routines() -> Result<(), &'static str> {
         RAN.store(0, Ordering::Release);
         let mut threaded = core::mem::zeroed::<KDPC>();
         let dpc = &raw mut threaded;
-        dpc::KeInitializeThreadedDpc(dpc, Some(count), core::ptr::without_provenance_mut(1));
-        dpc::KeSetImportanceDpc(dpc, 2);
+        crate::kcore::exports::KeInitializeThreadedDpc(
+            dpc,
+            Some(count),
+            core::ptr::without_provenance_mut(1),
+        );
+        crate::kcore::exports::KeSetImportanceDpc(dpc, 2);
         let (queued, before) = irql::at(irql::DISPATCH_LEVEL, || {
-            let queued = dpc::KeInsertQueueDpc(dpc, core::ptr::null_mut(), core::ptr::null_mut());
+            let queued = crate::kcore::exports::KeInsertQueueDpc(
+                dpc,
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+            );
             let before = RAN.load(Ordering::Acquire);
             (queued, before)
         });
@@ -88,18 +98,24 @@ fn small_routines() -> Result<(), &'static str> {
         }
         let mut timer = core::mem::zeroed::<KTIMER>();
         let mut timer_dpc = core::mem::zeroed::<KDPC>();
-        timer::KeInitializeTimer(&raw mut timer);
-        dpc::KeInitializeDpc(
+        crate::kcore::exports::KeInitializeTimer(&raw mut timer);
+        crate::kcore::exports::KeInitializeDpc(
             &raw mut timer_dpc,
             Some(count),
             core::ptr::without_provenance_mut(16),
         );
-        let was = timer::KeSetCoalescableTimer(&raw mut timer, -10_000, 0, 500, &raw mut timer_dpc);
+        let was = crate::kcore::exports::KeSetCoalescableTimer(
+            &raw mut timer,
+            -10_000,
+            0,
+            500,
+            &raw mut timer_dpc,
+        );
         let deadline = time::interrupt_time() + 100_000_000;
         while RAN.load(Ordering::Acquire) < 17 && time::interrupt_time() < deadline {
             wait::wait(None, Some(-10_000));
         }
-        timer::KeCancelTimer(&raw mut timer);
+        crate::kcore::exports::KeCancelTimer(&raw mut timer);
         dpc::flush();
         if was != 0 || RAN.load(Ordering::Acquire) != 17 {
             return Err("a coalescable timer did not expire and queue its DPC");
@@ -107,9 +123,9 @@ fn small_routines() -> Result<(), &'static str> {
 
         // The precise times are the counter's, and go forward.
         let (mut first, mut second) = (0u64, 0u64);
-        let unbiased = time::KeQueryUnbiasedInterruptTime();
-        let precise = time::KeQueryInterruptTimePrecise(&raw mut first);
-        let later = time::KeQueryInterruptTimePrecise(&raw mut second);
+        let unbiased = crate::kcore::exports::KeQueryUnbiasedInterruptTime();
+        let precise = crate::kcore::exports::KeQueryInterruptTimePrecise(&raw mut first);
+        let later = crate::kcore::exports::KeQueryInterruptTimePrecise(&raw mut second);
         if precise < unbiased || later < precise || second < first || first == 0 {
             return Err("the precise interrupt times do not go forward with the counter");
         }
@@ -123,7 +139,7 @@ fn small_routines() -> Result<(), &'static str> {
     // `KQUEUE` concurrency limit (`MaximumCount = 1`) and `KeRundownQueue`
     // waking blocked `KeRemoveQueue` waiters with `STATUS_ABANDONED`.
     {
-        use crate::kcore::{queue, thread};
+        use crate::kcore::thread;
         use core::sync::atomic::AtomicUsize;
         use nk_ntabi::ke::{KQUEUE, LIST_ENTRY};
         use nk_ntabi::status::STATUS_ABANDONED_WAIT_0;
@@ -140,7 +156,7 @@ fn small_routines() -> Result<(), &'static str> {
         let mut ctx = alloc::boxed::Box::new(unsafe { core::mem::zeroed::<QueueCtx>() });
         // SAFETY: freshly allocated `KQUEUE` and `KEVENT`s.
         unsafe {
-            queue::KeInitializeQueue(&raw mut ctx.q, 1); // concurrency limit = 1
+            crate::kcore::exports::KeInitializeQueue(&raw mut ctx.q, 1); // concurrency limit = 1
             wait::init_event_raw(
                 &raw mut ctx.w1_got,
                 crate::kcore::EventKind::Notification,
@@ -167,15 +183,15 @@ fn small_routines() -> Result<(), &'static str> {
         };
         // SAFETY: initialized queue and unlinked entries.
         unsafe {
-            queue::KeInsertQueue(&raw mut ctx.q, &raw mut e1);
-            queue::KeInsertQueue(&raw mut ctx.q, &raw mut e2);
+            crate::kcore::exports::KeInsertQueue(&raw mut ctx.q, &raw mut e1);
+            crate::kcore::exports::KeInsertQueue(&raw mut ctx.q, &raw mut e2);
         }
 
         fn worker1(arg: usize) {
             let c = core::ptr::with_exposed_provenance_mut::<QueueCtx>(arg);
             // SAFETY: `c` lives until `thread::settle` in parent.
             unsafe {
-                let _ = queue::KeRemoveQueue(&raw mut (*c).q, 0, core::ptr::null());
+                let _ = crate::kcore::exports::KeRemoveQueue(&raw mut (*c).q, 0, core::ptr::null());
                 wait::set_event_raw(&raw mut (*c).w1_got, 0);
                 let _ = wait::wait(Some((&raw mut (*c).w1_release).cast()), None);
             }
@@ -184,7 +200,8 @@ fn small_routines() -> Result<(), &'static str> {
             let c = core::ptr::with_exposed_provenance_mut::<QueueCtx>(arg);
             // SAFETY: `c` lives until `thread::settle` in parent.
             unsafe {
-                let got = queue::KeRemoveQueue(&raw mut (*c).q, 0, core::ptr::null());
+                let got =
+                    crate::kcore::exports::KeRemoveQueue(&raw mut (*c).q, 0, core::ptr::null());
                 if got.addr() != STATUS_ABANDONED_WAIT_0 as usize {
                     (*c).w2_got.store(1, Ordering::Release);
                 }
@@ -195,7 +212,8 @@ fn small_routines() -> Result<(), &'static str> {
             // SAFETY: `c` lives until `thread::settle` in parent.
             unsafe {
                 wait::set_event_raw(&raw mut (*c).w3_ready, 0);
-                let res = queue::KeRemoveQueue(&raw mut (*c).q, 0, core::ptr::null());
+                let res =
+                    crate::kcore::exports::KeRemoveQueue(&raw mut (*c).q, 0, core::ptr::null());
                 (*c).w3_result.store(res.addr(), Ordering::Release);
             }
         }
@@ -231,7 +249,7 @@ fn small_routines() -> Result<(), &'static str> {
         unsafe {
             wait::wait(Some((&raw mut ctx.w3_ready).cast()), None);
             wait::wait(None, Some(-150_000));
-            let _ = queue::KeRundownQueue(&raw mut ctx.q);
+            let _ = crate::kcore::exports::KeRundownQueue(&raw mut ctx.q);
         }
         thread::settle(before);
         if ctx.w3_result.load(Ordering::Acquire) != STATUS_ABANDONED_WAIT_0 as usize {

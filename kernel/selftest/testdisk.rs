@@ -21,7 +21,7 @@
 
 use super::stack;
 use crate::io::{device, irp, mdl};
-use crate::kcore::{dpc, irql, kspin};
+use crate::kcore::{dpc, irql};
 use crate::memory::pool;
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -202,7 +202,7 @@ unsafe fn pend(device: *mut DEVICE_OBJECT, request: *mut IRP) -> NTSTATUS {
         // `IoMarkIrpPending`.
         (*(*request).CurrentStackLocation).Control |= SL_PENDING_RETURNED;
         let lock = &raw mut (*own).lock;
-        let old = kspin::KeAcquireSpinLockRaiseToDpc(lock);
+        let old = crate::kcore::exports::KeAcquireSpinLockRaiseToDpc(lock);
         // `InsertTailList`.
         let head = &raw mut (*own).queue;
         let entry = &raw mut (*request).ListEntry;
@@ -211,8 +211,8 @@ unsafe fn pend(device: *mut DEVICE_OBJECT, request: *mut IRP) -> NTSTATUS {
         (*entry).Blink = last;
         (*last).Flink = entry;
         (*head).Blink = entry;
-        kspin::KeReleaseSpinLock(lock, old);
-        dpc::KeInsertQueueDpc(
+        crate::kcore::exports::KeReleaseSpinLock(lock, old);
+        crate::kcore::exports::KeInsertQueueDpc(
             &raw mut (*own).dpc,
             core::ptr::null_mut(),
             core::ptr::null_mut(),
@@ -299,10 +299,10 @@ unsafe extern "C" fn finished(_: *mut KDPC, context: *mut c_void, _: *mut c_void
         let lock = &raw mut (*own).lock;
         let head = &raw mut (*own).queue;
         loop {
-            kspin::KeAcquireSpinLockAtDpcLevel(lock);
+            crate::kcore::exports::KeAcquireSpinLockAtDpcLevel(lock);
             let entry = (*head).Flink;
             if entry == head {
-                kspin::KeReleaseSpinLockFromDpcLevel(lock);
+                crate::kcore::exports::KeReleaseSpinLockFromDpcLevel(lock);
                 return;
             }
             // `RemoveHeadList`.
@@ -324,7 +324,7 @@ unsafe extern "C" fn finished(_: *mut KDPC, context: *mut c_void, _: *mut c_void
                     information = move_bytes((*own).store, buffer, bytes, major == IRP_MJ_READ);
                 }
             }
-            kspin::KeReleaseSpinLockFromDpcLevel(lock);
+            crate::kcore::exports::KeReleaseSpinLockFromDpcLevel(lock);
             complete(request, (*request).IoStatus.Status, information);
         }
     }
@@ -503,11 +503,15 @@ impl TestDisk {
                 return Err("could not create the test disk's device");
             }
             let own = extension(made);
-            kspin::KeInitializeSpinLock(&raw mut (*own).lock);
+            crate::kcore::exports::KeInitializeSpinLock(&raw mut (*own).lock);
             let head = &raw mut (*own).queue;
             (*head).Flink = head;
             (*head).Blink = head;
-            dpc::KeInitializeDpc(&raw mut (*own).dpc, Some(finished), made.cast());
+            crate::kcore::exports::KeInitializeDpc(
+                &raw mut (*own).dpc,
+                Some(finished),
+                made.cast(),
+            );
             (*own).store = store;
             (*made).Flags.fetch_or(DO_DIRECT_IO, Ordering::AcqRel);
             (*made)
@@ -531,10 +535,10 @@ impl TestDisk {
         // while they are read here.
         unsafe {
             let lock = &raw mut (*extension(self.device)).lock;
-            let old = kspin::KeAcquireSpinLockRaiseToDpc(lock);
+            let old = crate::kcore::exports::KeAcquireSpinLockRaiseToDpc(lock);
             let bytes = core::slice::from_raw_parts(self.store, SIZE);
             let held = pattern::check_disk(bytes, 0, written);
-            kspin::KeReleaseSpinLock(lock, old);
+            crate::kcore::exports::KeReleaseSpinLock(lock, old);
             held.map(|()| (SIZE / SECTOR) as u64)
         }
     }

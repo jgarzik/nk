@@ -3,7 +3,6 @@
 //! Windows tells one when its engine is not running.
 
 #![allow(non_snake_case)]
-
 use core::ffi::c_void;
 use nk_ntabi::status::{NTSTATUS, STATUS_INVALID_PARAMETER, STATUS_SUCCESS, STATUS_UNSUCCESSFUL};
 

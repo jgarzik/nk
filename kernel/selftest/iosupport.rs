@@ -5,7 +5,6 @@
 //! The drivers are the test's own, made as `stack` makes them.
 
 use super::stack;
-use crate::executive::work;
 use crate::io::driver;
 use crate::kcore::wait;
 use crate::memory::pool;
@@ -178,7 +177,12 @@ unsafe fn run_ex(object: *mut c_void, context: usize) -> bool {
     // SAFETY: per the contract; static storage for the event.
     unsafe {
         wait::init_event_raw(RAN.ptr(), crate::kcore::EventKind::Notification, false);
-        work::IoQueueWorkItemEx(ITEM.ptr(), Some(work_ex), 1, context as *mut c_void);
+        crate::executive::exports::IoQueueWorkItemEx(
+            ITEM.ptr(),
+            Some(work_ex),
+            1,
+            context as *mut c_void,
+        );
         wait::wait(Some(RAN.ptr().cast()), None);
     }
     [object.addr(), context, ITEM.ptr().addr()]
@@ -206,8 +210,8 @@ unsafe fn settle(device: *mut DEVICE_OBJECT) {
 /// queued again; its routine is handed the item, and a device is
 /// counted while it runs. Returns the facts checked.
 fn caller_memory_work_item() -> Result<u32, &'static str> {
-    if work::IoSizeofWorkItem() as usize != size_of::<IO_WORKITEM>()
-        || work::IoSizeofWorkItem() != 0x58
+    if crate::executive::exports::IoSizeofWorkItem() as usize != size_of::<IO_WORKITEM>()
+        || crate::executive::exports::IoSizeofWorkItem() != 0x58
     {
         return Err("IoSizeofWorkItem is not the size of Windows' work item");
     }
@@ -221,7 +225,7 @@ fn caller_memory_work_item() -> Result<u32, &'static str> {
             ITEM.ptr()
                 .cast::<u8>()
                 .write_bytes(0xA5, size_of::<IO_WORKITEM>());
-            work::IoInitializeWorkItem(device.cast(), ITEM.ptr());
+            crate::executive::exports::IoInitializeWorkItem(device.cast(), ITEM.ptr());
             let item = ITEM.ptr();
             let result = (|| {
                 if !(*item).WorkItem.List.Flink.is_null()
@@ -243,7 +247,12 @@ fn caller_memory_work_item() -> Result<u32, &'static str> {
                 // The older call, on the same item: nothing is handed
                 // in the item's place.
                 wait::init_event_raw(RAN.ptr(), crate::kcore::EventKind::Notification, false);
-                work::IoQueueWorkItem(item, Some(work_plain), 1, 0x2000 as *mut c_void);
+                crate::executive::exports::IoQueueWorkItem(
+                    item,
+                    Some(work_plain),
+                    1,
+                    0x2000 as *mut c_void,
+                );
                 wait::wait(Some(RAN.ptr().cast()), None);
                 if HANDED[1].load(Ordering::Acquire) != 0x2000
                     || HANDED[2].load(Ordering::Acquire) != 0
@@ -252,13 +261,13 @@ fn caller_memory_work_item() -> Result<u32, &'static str> {
                     return Err("IoQueueWorkItem did not run the item as one of the older kind");
                 }
                 settle(device);
-                work::IoUninitializeWorkItem(item);
+                crate::executive::exports::IoUninitializeWorkItem(item);
                 // For a driver object, which is not counted.
-                work::IoInitializeWorkItem(object.cast(), item);
+                crate::executive::exports::IoInitializeWorkItem(object.cast(), item);
                 if !run_ex(object.cast(), 0x3000) {
                     return Err("the routine was not handed its driver object");
                 }
-                work::IoUninitializeWorkItem(item);
+                crate::executive::exports::IoUninitializeWorkItem(item);
                 Ok(9)
             })();
             crate::io::device::IoDeleteDevice(device);

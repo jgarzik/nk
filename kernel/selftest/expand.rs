@@ -67,7 +67,7 @@ unsafe extern "C" fn raise_from_second_segment(code: *mut c_void) {
 unsafe extern "C" fn raise_two_segments_up(code: usize) {
     // SAFETY: the callout takes any status.
     unsafe {
-        expand::KeExpandKernelStackAndCalloutEx(
+        crate::kcore::exports::KeExpandKernelStackAndCalloutEx(
             raise_from_second_segment,
             core::ptr::without_provenance_mut(code),
             0x6000,
@@ -107,7 +107,7 @@ fn raise_repeated() -> Result<(), &'static str> {
     CAUGHT.store(0, Ordering::Relaxed);
     // SAFETY: the callout takes any parameter.
     let status = unsafe {
-        expand::KeExpandKernelStackAndCalloutEx(
+        crate::kcore::exports::KeExpandKernelStackAndCalloutEx(
             raise_from_segment_repeatedly,
             core::ptr::null_mut(),
             0x6000,

@@ -25,25 +25,24 @@
 #![allow(non_snake_case)]
 
 use super::rundown::{Rundown, RundownRef};
-use core::ffi::c_void;
-use core::sync::atomic::{AtomicPtr, Ordering};
-use nk_ntabi::status::*;
+pub(super) use core::ffi::c_void;
+pub(super) use core::sync::atomic::{AtomicPtr, Ordering};
 
 /// One host.
 pub(crate) struct Host {
-    id: u16,
-    version: u16,
-    functions: u16,
+    pub(super) id: u16,
+    pub(super) version: u16,
+    pub(super) functions: u16,
     /// The table registered, or null.
     // ATOMIC(protocol(Lock-Free Publication and Claims)): registered extension table pointer paired with rundown
-    table: AtomicPtr<c_void>,
+    pub(super) table: AtomicPtr<c_void>,
     /// Whoever is using the table holds this.
-    rundown: Rundown,
+    pub(super) rundown: Rundown,
     /// Told of a registration before (0) and after (1) it is made, and
     /// of an unregistration before (2) and after (3).
-    notify: Option<fn(u32)>,
+    pub(super) notify: Option<fn(u32)>,
     /// The host's own routines, given to the registering driver.
-    interface: Option<&'static IoRateInterface>,
+    pub(super) interface: Option<&'static IoRateInterface>,
 }
 
 /// A host-interface slot NK does not implement.
@@ -110,7 +109,7 @@ host_traps!(
 /// The I/O rate control host's interface: the pinned kernel's
 /// `IopIoRateHostTable`, slot for slot.
 #[repr(C)]
-struct IoRateInterface {
+pub(super) struct IoRateInterface {
     get_io_rate_control: Trap,
     release_io_rate_control: Trap,
     is_process_anti_malware: unsafe extern "C" fn(*mut crate::process::process::Process) -> u8,
@@ -154,11 +153,11 @@ static IO_RATE: Host = Host::with_interface(6, 11, 3, None, Some(&IO_RATE_INTERF
 
 /// The hosts NK creates (`ExpInitSystemPhase1`,
 /// `SepInitializeAuthorizationCallbacks`, `IopInitializeIoRate`).
-static HOSTS: [&Host; 5] = [&PCW, &AUTHORIZATION, &CRYPTOGRAPHY, &TCPIP, &IO_RATE];
+pub(super) static HOSTS: [&Host; 5] = [&PCW, &AUTHORIZATION, &CRYPTOGRAPHY, &TCPIP, &IO_RATE];
 
 /// `(id, version)` of every host the pinned kernel creates
 /// (`ExRegisterHost`'s sixteen callers).
-const WINDOWS_HOSTS: [(u16, u16); 16] = [
+pub(super) const WINDOWS_HOSTS: [(u16, u16); 16] = [
     (1, 1),
     (2, 1),
     (3, 1),
@@ -179,16 +178,16 @@ const WINDOWS_HOSTS: [(u16, u16); 16] = [
 
 /// The version of `EX_EXTENSION_REGISTRATION` callers pass, in the high
 /// half of the version argument.
-const REGISTRATION_VERSION: u32 = 0x1_0000;
+pub(super) const REGISTRATION_VERSION: u32 = 0x1_0000;
 
 /// `EX_EXTENSION_REGISTRATION`, as the drivers build it.
 #[repr(C)]
-struct Registration {
-    id: u16,
-    version: u16,
-    functions: u16,
-    table: *const *const c_void,
-    host_interface: *mut *mut c_void,
+pub(super) struct Registration {
+    pub(super) id: u16,
+    pub(super) version: u16,
+    pub(super) functions: u16,
+    pub(super) table: *const *const c_void,
+    pub(super) host_interface: *mut *mut c_void,
     driver: *mut c_void,
 }
 
@@ -216,110 +215,4 @@ pub(crate) fn table(host: &Host) -> Option<ExtensionTable<'_>> {
         _rundown: rundown,
         ptr: host.table.load(Ordering::Acquire).cast_const().cast(),
     })
-}
-
-/// `ExRegisterExtension` (exported, not documented): plug the
-/// registration's table of routines into the host it names, and give
-/// the caller the host, as its handle, and the host's interface (none
-/// for NK's hosts). As the pinned kernel checks: a registration version
-/// other than 1, or a table missing where routines are counted, is
-/// `STATUS_INVALID_PARAMETER`; no such host, `STATUS_NOT_FOUND`; fewer
-/// routines than the host takes, `STATUS_INVALID_PARAMETER`; a null
-/// routine, `STATUS_ACCESS_DENIED`; a host with a table already,
-/// `STATUS_OBJECT_NAME_COLLISION`.
-///
-/// # Safety
-/// `extension` is writable; `registration` points to a registration
-/// whose table holds its count of routines.
-pub(crate) unsafe extern "C" fn ExRegisterExtension(
-    extension: *mut *const Host,
-    version: u32,
-    registration: *const c_void,
-) -> NTSTATUS {
-    let registration = registration.cast::<Registration>();
-    // SAFETY: caller guarantees `registration` points to a readable `Registration`.
-    let Registration {
-        id,
-        version: host_version,
-        functions,
-        table,
-        host_interface,
-        ..
-    } = unsafe { registration.read_unaligned() };
-    if version & 0xFFFF_0000 != REGISTRATION_VERSION || (table.is_null() && functions != 0) {
-        return STATUS_INVALID_PARAMETER;
-    }
-    let Some(host) = HOSTS
-        .iter()
-        .find(|h| h.id == id && h.version == host_version)
-    else {
-        if WINDOWS_HOSTS.contains(&(id, host_version)) {
-            crate::debug::bugcheck(format_args!(
-                "ExRegisterExtension: NK does not implement extension host {id} version {host_version}"
-            ));
-        }
-        return STATUS_NOT_FOUND;
-    };
-    if functions < host.functions {
-        return STATUS_INVALID_PARAMETER;
-    }
-    if (0..usize::from(functions)).any(|i| {
-        let slot = table.wrapping_add(i);
-        // SAFETY: caller guarantees `table` holds `functions` readable routine pointers.
-        unsafe { slot.read_unaligned() }.is_null()
-    }) {
-        return STATUS_ACCESS_DENIED;
-    }
-    if host
-        .table
-        .compare_exchange(
-            core::ptr::null_mut(),
-            table.cast_mut().cast(),
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        )
-        .is_err()
-    {
-        return STATUS_OBJECT_NAME_COLLISION;
-    }
-    if let Some(notify) = host.notify {
-        notify(0);
-    }
-    // The table may be used from now on.
-    host.rundown.reinit();
-    if let Some(notify) = host.notify {
-        notify(1);
-    }
-    if !host_interface.is_null() {
-        let interface = host.interface.map_or(core::ptr::null_mut(), |t| {
-            core::ptr::from_ref(t).cast_mut().cast::<c_void>()
-        });
-        // SAFETY: caller guarantees non-null `host_interface` is writable.
-        unsafe { host_interface.write_unaligned(interface) };
-    }
-    // SAFETY: caller guarantees `extension` is writable.
-    unsafe { extension.write_unaligned(*host) };
-    STATUS_SUCCESS
-}
-
-/// `ExUnregisterExtension` (exported, not documented): take the table
-/// back from the host `extension`, the handle `ExRegisterExtension`
-/// gave, once nobody is using it.
-///
-/// # Safety
-/// `extension` is a handle `ExRegisterExtension` gave.
-pub(crate) unsafe extern "C" fn ExUnregisterExtension(extension: *const Host) {
-    let Some(&host) = HOSTS.iter().find(|&&h| core::ptr::eq(h, extension)) else {
-        crate::debug::bugcheck(format_args!(
-            "ExUnregisterExtension: {extension:p} is not a registered extension host"
-        ));
-    };
-    if let Some(notify) = host.notify {
-        notify(2);
-    }
-    host.rundown.drain_exclusive();
-    host.table.store(core::ptr::null_mut(), Ordering::Release);
-    if let Some(notify) = host.notify {
-        notify(3);
-    }
 }

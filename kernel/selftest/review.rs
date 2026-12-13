@@ -498,7 +498,7 @@ fn queue_types() -> Result<(), &'static str> {
             (&raw mut (*item).WorkerRoutine).write(crate::kcore::seh::DriverFn::some(count_run));
             (&raw mut (*item).Parameter).write(core::ptr::null_mut());
             (&raw mut (*item).List.Flink).write(core::ptr::null_mut());
-            crate::executive::work::ExQueueWorkItem(item, queue_type);
+            crate::executive::exports::ExQueueWorkItem(item, queue_type);
         }
         if !ran(queue_type + 1) {
             return Err("a work item sent to one of Windows' queue types did not run");
@@ -529,11 +529,11 @@ fn driver_object() -> Result<(), &'static str> {
     // outlives the item's run.
     let result = unsafe {
         (*driver).Type = nk_ntabi::io::IO_TYPE_DRIVER;
-        let item = crate::executive::work::IoAllocateWorkItem(driver.cast());
+        let item = crate::executive::exports::IoAllocateWorkItem(driver.cast());
         if item.is_null() {
             Err("no memory for a work item")
         } else {
-            crate::executive::work::IoQueueWorkItem(
+            crate::executive::exports::IoQueueWorkItem(
                 item,
                 Some(io_routine),
                 1,
@@ -548,7 +548,7 @@ fn driver_object() -> Result<(), &'static str> {
             };
             // The worker is out of the routine a moment after it counts.
             time::stall(2_000);
-            crate::executive::work::IoFreeWorkItem(item);
+            crate::executive::exports::IoFreeWorkItem(item);
             result
         }
     };
@@ -3539,9 +3539,9 @@ fn wait_packet_targets() -> Result<(), &'static str> {
 /// - `KeRemoveQueue` with `i64::MIN` timeout must not overflow;
 /// - Rapid `KeSetTimerEx` + `KeCancelTimer` re-arming settles cleanly.
 fn ke_sync_audit() -> Result<(), &'static str> {
-    use crate::kcore::dpc::{KeGenericCallDpc, KeSignalCallDpcDone};
-    use crate::kcore::queue::{KeInitializeQueue, KeInsertQueue, KeRemoveQueue};
-    use crate::kcore::timer::{KeCancelTimer, KeInitializeTimer, KeSetTimerEx};
+    use crate::kcore::exports::{KeCancelTimer, KeInitializeTimer, KeSetTimerEx};
+    use crate::kcore::exports::{KeGenericCallDpc, KeSignalCallDpcDone};
+    use crate::kcore::exports::{KeInitializeQueue, KeInsertQueue, KeRemoveQueue};
     use crate::syscall::nt::{
         NtAssociateWaitCompletionPacket, NtCreateIoCompletion, NtCreateMutant,
         NtCreateWaitCompletionPacket,
@@ -3633,10 +3633,10 @@ fn ke_sync_audit() -> Result<(), &'static str> {
             false,
         )
     };
-    let old = crate::kcore::kspin::KfRaiseIrql(irql::DISPATCH_LEVEL);
+    let old = crate::kcore::exports::KfRaiseIrql(irql::DISPATCH_LEVEL);
     // SAFETY: valid DPC callback and pinned context.
     unsafe { KeGenericCallDpc(Some(check_generic_dpc), (&raw mut ctx).cast()) };
-    crate::kcore::kspin::KeLowerIrql(old);
+    crate::kcore::exports::KeLowerIrql(old);
     if ctx.bad_irql.load(Ordering::Acquire) {
         return Err("KeGenericCallDpc at DISPATCH_LEVEL did not run callback at DISPATCH_LEVEL");
     }
@@ -3680,7 +3680,7 @@ fn ke_sync_audit() -> Result<(), &'static str> {
     unsafe {
         wait::wait(Some(pusher.cast()), None);
         ObfDereferenceObject(pusher.cast());
-        let _ = crate::kcore::queue::KeRundownQueue(q.as_mut_ptr());
+        let _ = crate::kcore::exports::KeRundownQueue(q.as_mut_ptr());
     }
     if got != &raw mut item {
         return Err("KeRemoveQueue(i64::MIN) did not return queued item");
@@ -4520,14 +4520,14 @@ fn io_audit() -> Result<(), &'static str> {
         _dev: *mut DEVICE_OBJECT,
         req: *mut nk_ntabi::io::IRP,
     ) -> nk_ntabi::status::NTSTATUS {
-        let old_irql = crate::kcore::kspin::KfRaiseIrql(crate::kcore::irql::DISPATCH_LEVEL);
+        let old_irql = crate::kcore::exports::KfRaiseIrql(crate::kcore::irql::DISPATCH_LEVEL);
         // SAFETY: `req` is live and owned by this dispatch routine.
         unsafe {
             (*req).IoStatus.Status = STATUS_SUCCESS;
             (*req).IoStatus.Information = 0x42;
             irp::IofCompleteRequest(req, 0);
         }
-        crate::kcore::kspin::KeLowerIrql(old_irql);
+        crate::kcore::exports::KeLowerIrql(old_irql);
         STATUS_SUCCESS
     }
     // SAFETY: `drv` and `dev` are still live here.

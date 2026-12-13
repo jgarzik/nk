@@ -113,25 +113,6 @@ pub(crate) unsafe fn initialize(
     unsafe { context_slot.write(context) };
 }
 
-/// `KeInitializeTimer2`: make the driver's storage a timer that calls
-/// `callback(timer, context)` at `DISPATCH_LEVEL` when it expires. The
-/// attributes are `ExAllocateTimer`'s; all but the notification bit ask
-/// for what NK does not vary (see the top of the file).
-///
-/// # Safety
-/// `timer` is writable; `callback` is null or may be called so until
-/// the timer is cancelled for good.
-#[deprecated(note = "NT export shim; interior code must call `kcore::timer2::initialize`")]
-pub(crate) unsafe extern "C" fn KeInitializeTimer2(
-    timer: *mut KTIMER2,
-    callback: *mut c_void,
-    context: *mut c_void,
-    attributes: u32,
-) {
-    // SAFETY: per the contract.
-    unsafe { initialize(timer, callback, context, attributes) };
-}
-
 /// Arm `timer` (`KTIMER2`) for `due_time` and `period` (in 100 ns units).
 ///
 /// # Safety
@@ -164,26 +145,6 @@ pub(crate) unsafe fn set(timer: *mut KTIMER2, due_time: i64, period: i64) -> boo
     unsafe { timer::set(ktimer, due_time, period_ms, dpc) }
 }
 
-/// `KeSetTimer2`: set the timer to expire at `due_time` (negative: that
-/// long from now, in 100 ns units; otherwise a system time) and, with a
-/// `period` in 100 ns units, every so often after. Returns whether it
-/// was set already. A period that is negative or over `MAXLONG` stops
-/// the system, as `ExSetTimer` does.
-///
-/// # Safety
-/// `timer` was set up by `KeInitializeTimer2` and stays valid while it
-/// can fire.
-#[deprecated(note = "NT export shim; interior code must call `kcore::timer2::set`")]
-pub(crate) unsafe extern "C" fn KeSetTimer2(
-    timer: *mut KTIMER2,
-    due_time: i64,
-    period: i64,
-    _parameters: *mut c_void,
-) -> u8 {
-    // SAFETY: per the contract.
-    u8::from(unsafe { set(timer, due_time, period) })
-}
-
 /// Cancel `timer` (`KTIMER2`), returning whether it was set.
 ///
 /// # Safety
@@ -191,20 +152,6 @@ pub(crate) unsafe extern "C" fn KeSetTimer2(
 pub(crate) unsafe fn cancel(timer: *mut KTIMER2) -> bool {
     // SAFETY: caller guarantees `timer` was initialized by `initialize`.
     unsafe { timer::cancel(timer.cast()) }
-}
-
-/// `KeCancelTimer2`: returns whether the timer was set. A callback
-/// already on its way still runs.
-///
-/// # Safety
-/// `timer` was set up by `KeInitializeTimer2`.
-#[deprecated(note = "NT export shim; interior code must call `kcore::timer2::cancel`")]
-pub(crate) unsafe extern "C" fn KeCancelTimer2(
-    timer: *mut KTIMER2,
-    _parameters: *mut c_void,
-) -> u8 {
-    // SAFETY: per the contract.
-    u8::from(unsafe { cancel(timer) })
 }
 
 #[cfg(feature = "selftest")]
@@ -246,15 +193,15 @@ pub(crate) fn self_test() -> Result<u32, &'static str> {
     let context = core::ptr::without_provenance_mut::<c_void>(0x5A5A_0000);
     let none = core::ptr::null_mut();
     // SAFETY: `timer` points to this frame's `KTIMER2` storage, cancelled and flushed before return.
-    unsafe { KeInitializeTimer2(timer, callback as *mut c_void, context, 8) };
+    unsafe { super::exports::KeInitializeTimer2(timer, callback as *mut c_void, context, 8) };
     let result = (|| {
         // SAFETY: `timer` is initialized and stays live until cancelled and flushed below.
-        let cancelled = unsafe { KeCancelTimer2(timer, none) };
+        let cancelled = unsafe { super::exports::KeCancelTimer2(timer, none) };
         if cancelled != 0 {
             return Err("a timer never set was cancelled");
         }
         // SAFETY: `timer` is initialized and stays live until cancelled and flushed below.
-        let was_set = unsafe { KeSetTimer2(timer, -10_000, 0, none) };
+        let was_set = unsafe { super::exports::KeSetTimer2(timer, -10_000, 0, none) };
         if was_set != 0 || !until(1) {
             return Err("a timer set for a millisecond from now did not call its callback");
         }
@@ -263,31 +210,31 @@ pub(crate) fn self_test() -> Result<u32, &'static str> {
         }
         // Set far off, set again (which says it was set), cancelled.
         // SAFETY: `timer` is initialized and stays live until cancelled and flushed below.
-        let s1 = unsafe { KeSetTimer2(timer, -6_000_000_000, 0, none) };
+        let s1 = unsafe { super::exports::KeSetTimer2(timer, -6_000_000_000, 0, none) };
         // SAFETY: `timer` is initialized and stays live until cancelled and flushed below.
-        let s2 = unsafe { KeSetTimer2(timer, -6_000_000_000, 0, none) };
+        let s2 = unsafe { super::exports::KeSetTimer2(timer, -6_000_000_000, 0, none) };
         // SAFETY: `timer` is initialized and stays live until cancelled and flushed below.
-        let c1 = unsafe { KeCancelTimer2(timer, none) };
+        let c1 = unsafe { super::exports::KeCancelTimer2(timer, none) };
         // SAFETY: `timer` is initialized and stays live until cancelled and flushed below.
-        let c2 = unsafe { KeCancelTimer2(timer, none) };
+        let c2 = unsafe { super::exports::KeCancelTimer2(timer, none) };
         if s1 != 0 || s2 != 1 || c1 != 1 || c2 != 0 {
             return Err("setting and cancelling did not say whether the timer was set");
         }
         // Every two milliseconds until cancelled.
         // SAFETY: `timer` is initialized and stays live until cancelled and flushed below.
-        let was_set = unsafe { KeSetTimer2(timer, -10_000, 20_000, none) };
+        let was_set = unsafe { super::exports::KeSetTimer2(timer, -10_000, 20_000, none) };
         if was_set != 0 || !until(4) {
             return Err("a periodic timer did not keep calling its callback");
         }
         // SAFETY: `timer` is initialized and stays live until cancelled and flushed below.
-        let cancelled = unsafe { KeCancelTimer2(timer, none) };
+        let cancelled = unsafe { super::exports::KeCancelTimer2(timer, none) };
         if cancelled != 1 {
             return Err("a periodic timer was not set when cancelled");
         }
         Ok(())
     })();
     // SAFETY: as above.
-    unsafe { KeCancelTimer2(timer, none) };
+    unsafe { super::exports::KeCancelTimer2(timer, none) };
     dpc::flush();
     dpc::flush();
     let calls = CALLS.load(Ordering::Acquire);

@@ -7,10 +7,9 @@
 //! I/O manager's side. Conformance drivers built with the WDK cover the
 //! same ground from the outside once they are listed.
 
-use crate::executive::work;
 use crate::io::file::{self, IoResult, OpenRequest};
 use crate::io::{device, irp};
-use crate::kcore::{dpc, thread, time, timer, wait};
+use crate::kcore::{thread, time, wait};
 use crate::memory::pool;
 use crate::object;
 use crate::test::{Group, Report, Slot};
@@ -196,14 +195,18 @@ unsafe extern "C" fn control(_: *mut DEVICE_OBJECT, irp: *mut IRP) -> NTSTATUS {
         }
         HELD.store(irp, Ordering::Release);
         if how == code(BY_DPC) {
-            dpc::KeInsertQueueDpc(DPC.ptr(), core::ptr::null_mut(), core::ptr::null_mut());
+            crate::kcore::exports::KeInsertQueueDpc(
+                DPC.ptr(),
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+            );
         } else if how == code(BY_TIMER) || how == code(HOLD_OR_TIMER) {
-            timer::KeSetTimer(TIMER.ptr(), -delay * 10_000, DPC.ptr());
+            crate::kcore::exports::KeSetTimer(TIMER.ptr(), -delay * 10_000, DPC.ptr());
         } else if how == code(BY_WORKER) {
             (&raw mut (*WORK.ptr()).List.Flink).write(core::ptr::null_mut());
             (&raw mut (*WORK.ptr()).WorkerRoutine)
                 .write(crate::kcore::seh::DriverFn::some(work_routine));
-            work::ExQueueWorkItem(WORK.ptr(), 1);
+            crate::executive::exports::ExQueueWorkItem(WORK.ptr(), 1);
         } else if how != code(HOLD) {
             HELD.store(core::ptr::null_mut(), Ordering::Release);
             (*location).Control &= !SL_PENDING_RETURNED;
@@ -243,8 +246,8 @@ fn with_driver(test: impl FnOnce(u64) -> Result<u32, &'static str>) -> Result<u3
             crate::kcore::seh::DriverFn::some(create_close);
         (*driver).MajorFunction[usize::from(IRP_MJ_DEVICE_CONTROL)] =
             crate::kcore::seh::DriverFn::some(control);
-        dpc::KeInitializeDpc(DPC.ptr(), Some(dpc_routine), core::ptr::null_mut());
-        timer::KeInitializeTimer(TIMER.ptr());
+        crate::kcore::exports::KeInitializeDpc(DPC.ptr(), Some(dpc_routine), core::ptr::null_mut());
+        crate::kcore::exports::KeInitializeTimer(TIMER.ptr());
         if device::IoCreateDevice(
             driver,
             0,

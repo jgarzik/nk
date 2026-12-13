@@ -110,7 +110,7 @@ fn run(r: &mut Report, _: &BootInfo) {
 /// 2. Pin a priority-2 thread behind a priority-6 busy spinner on the same CPU
 ///    and verify the aging boost lets the priority-2 thread run within 2 s.
 fn starvation_test() -> Result<(), &'static str> {
-    use crate::executive::resource::{
+    use crate::executive::exports::{
         ExAcquireResourceExclusiveLite, ExDeleteResourceLite, ExInitializeResourceLite,
         ExReleaseResourceLite,
     };
@@ -214,9 +214,11 @@ fn starvation_test() -> Result<(), &'static str> {
 pub(super) static GROUPS: &[&Group] = &[&GROUP];
 
 use crate::arch;
+use crate::kcore::exports::{
+    KeRevertToUserGroupAffinityThread, KeSetPriorityThread, KeSetSystemGroupAffinityThread,
+};
 use crate::kcore::thread::{
-    ANYWHERE, CurrentThread, KeRevertToUserGroupAffinityThread, KeSetPriorityThread,
-    KeSetSystemGroupAffinityThread, NORMAL_PRIORITY, Thread, active_stack_bounds, count, create,
+    ANYWHERE, CurrentThread, NORMAL_PRIORITY, Thread, active_stack_bounds, count, create,
     create_referenced, create_unstarted, current_quantum, queued_on_processor,
     raise_ready_selftest, reconsider_selftest, settle, settle_within, switches_here, yield_now,
 };

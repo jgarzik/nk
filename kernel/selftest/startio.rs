@@ -10,7 +10,7 @@
 use super::stack;
 use crate::io::file::{self, Pending};
 use crate::io::{device, irp, startio};
-use crate::kcore::{dpc, irql, kspin};
+use crate::kcore::{dpc, irql};
 use crate::test::{Group, Report, Slot};
 use alloc::vec::Vec;
 use core::ffi::c_void;
@@ -171,14 +171,14 @@ unsafe extern "C" fn cancel(device: *mut DEVICE_OBJECT, request: *mut IRP) {
             let entry = request
                 .byte_add(IRP_DEVICE_QUEUE_ENTRY)
                 .cast::<KDEVICE_QUEUE_ENTRY>();
-            let old = kspin::KeAcquireSpinLockRaiseToDpc(&raw mut (*queue).Lock);
+            let old = crate::kcore::exports::KeAcquireSpinLockRaiseToDpc(&raw mut (*queue).Lock);
             if (*entry).Inserted != 0 {
                 let link = &raw mut (*entry).DeviceListEntry;
                 (*(*link).Blink).Flink = (*link).Flink;
                 (*(*link).Flink).Blink = (*link).Blink;
                 (*entry).Inserted = 0;
             }
-            kspin::KeReleaseSpinLock(&raw mut (*queue).Lock, old);
+            crate::kcore::exports::KeReleaseSpinLock(&raw mut (*queue).Lock, old);
             irp::IoReleaseCancelSpinLock((*request).CancelIrql);
         }
         CANCELLED.fetch_add(1, Ordering::AcqRel);
@@ -234,7 +234,11 @@ impl Driver {
         // SAFETY: the test's own driver object and DPC.
         unsafe {
             (*object).DriverStartIo = start_io as *mut c_void;
-            dpc::KeInitializeDpc(DPC.ptr(), Some(finished), core::ptr::null_mut());
+            crate::kcore::exports::KeInitializeDpc(
+                DPC.ptr(),
+                Some(finished),
+                core::ptr::null_mut(),
+            );
         }
         DEVICE.store(device, Ordering::Release);
         reset();
@@ -260,7 +264,13 @@ impl Driver {
     /// next, and wait until it has.
     fn finish_current(&self) {
         // SAFETY: the driver's DPC, initialised.
-        unsafe { dpc::KeInsertQueueDpc(DPC.ptr(), core::ptr::null_mut(), core::ptr::null_mut()) };
+        unsafe {
+            crate::kcore::exports::KeInsertQueueDpc(
+                DPC.ptr(),
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+            )
+        };
         // Until it has run: what it started is then there to be seen.
         dpc::flush();
     }

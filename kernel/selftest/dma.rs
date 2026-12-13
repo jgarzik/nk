@@ -8,8 +8,8 @@ use crate::io::mdl::{
     IoFreeMdl, MmAllocatePagesForMdlEx, MmFreePagesFromMdl, MmMapLockedPagesSpecifyCache,
     MmUnmapLockedPages,
 };
+use crate::kcore::exports::{KeLowerIrql, KfRaiseIrql};
 use crate::kcore::irql::current as KeGetCurrentIrql;
-use crate::kcore::kspin::{KeLowerIrql, KfRaiseIrql};
 use crate::memory::exports::{ExAllocatePoolWithTag, ExFreePool};
 use crate::memory::exports::{MmGetPhysicalAddress, MmGetVirtualForPhysical};
 use crate::memory::{self, PAGE_SIZE};

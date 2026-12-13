@@ -3069,7 +3069,7 @@ mod embedded_tests {
                     }
                     // SAFETY: `delay` is a local stack variable.
                     let _ = unsafe {
-                        crate::kcore::wait::KeDelayExecutionThread(0, 0, &raw const delay)
+                        crate::kcore::exports::KeDelayExecutionThread(0, 0, &raw const delay)
                     };
                 }
                 if leaked != 0 {

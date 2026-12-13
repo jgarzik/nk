@@ -18,7 +18,7 @@ use crate::arch::seh_test::{
     nk_seh_finally, nk_seh_local, nk_seh_no_unwind, nk_seh_read, nk_seh_resume, nk_seh_try,
     nk_seh_write,
 };
-use crate::kcore::dpc::{KeInitializeDpc, KeInsertQueueDpc};
+use crate::kcore::exports::{KeInitializeDpc, KeInsertQueueDpc};
 use crate::kcore::seh::{self, Guard, system_service};
 use crate::kcore::{irql, mutex};
 use crate::test::{Group, Report, Slot};
@@ -433,7 +433,7 @@ fn restored() -> Result<(), &'static str> {
     }
     if irql::current() != irql::PASSIVE_LEVEL {
         // Not left raised for the tests after this one.
-        crate::kcore::kspin::KeLowerIrql(irql::PASSIVE_LEVEL);
+        crate::kcore::exports::KeLowerIrql(irql::PASSIVE_LEVEL);
         return Err("the IRQL the kernel frame raised was not put back");
     }
     if REFERENCES.swap(0, Ordering::Relaxed) != 0 {
@@ -494,7 +494,7 @@ fn cross_test(kind: usize) -> Result<(), &'static str> {
                 crate::kcore::percpu::PerCpu::spin_guard_leave_masked(&irq);
             }
         }
-        let old = crate::kcore::kspin::KfRaiseIrql(irql::DISPATCH_LEVEL);
+        let old = crate::kcore::exports::KfRaiseIrql(irql::DISPATCH_LEVEL);
         {
             let irq = crate::arch::InterruptsOff::new();
             crate::kcore::percpu::PerCpu::spin_guard_enter_masked(&irq);
@@ -509,7 +509,7 @@ fn cross_test(kind: usize) -> Result<(), &'static str> {
             seh::drop_on_unwind(inner, |_| {});
             crate::kcore::percpu::PerCpu::spin_guard_covered()
         });
-        crate::kcore::kspin::KeLowerIrql(old);
+        crate::kcore::exports::KeLowerIrql(old);
         if covered_after > 1 {
             return Err(
                 "seh::drop_on_unwind restored unclamped nk_spin_covered > spin_guard_depth",
@@ -824,12 +824,12 @@ fn smap_context_switch_test() -> Result<(), &'static str> {
         let after_export_open = !has_smap_or_pan() || user_access_enabled();
 
         let saved_raise = crate::arch::smap_enter();
-        let prev_irql = crate::kcore::kspin::KfRaiseIrql(irql::DISPATCH_LEVEL);
+        let prev_irql = crate::kcore::exports::KfRaiseIrql(irql::DISPATCH_LEVEL);
         crate::arch::smap_exit(saved_raise);
         let at_dispatch_armed = !user_access_enabled();
 
         let saved_lower = crate::arch::smap_enter();
-        crate::kcore::kspin::KeLowerIrql(prev_irql);
+        crate::kcore::exports::KeLowerIrql(prev_irql);
         crate::arch::smap_exit(saved_lower);
         let after_lower_open = !has_smap_or_pan() || user_access_enabled();
 

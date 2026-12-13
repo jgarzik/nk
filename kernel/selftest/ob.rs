@@ -2391,7 +2391,8 @@ mod private_namespace {
             }
             // SAFETY: the interval is on this stack; the thread is at
             // PASSIVE_LEVEL and holds no lock.
-            let _ = unsafe { crate::kcore::wait::KeDelayExecutionThread(0, 0, &raw const pause) };
+            let _ =
+                unsafe { crate::kcore::exports::KeDelayExecutionThread(0, 0, &raw const pause) };
         }
         // Left as it is, it would fail every later run of this test.
         let (_, stuck) = open(&named);

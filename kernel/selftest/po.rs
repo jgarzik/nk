@@ -615,7 +615,7 @@ unsafe extern "C" fn setting_changed(
         if stay != 0 {
             wait::set_event_raw(ENTERED.ptr(), 0);
             let interval = -i64::from(stay) * 10_000;
-            wait::KeDelayExecutionThread(0, 0, &raw const interval);
+            crate::kcore::exports::KeDelayExecutionThread(0, 0, &raw const interval);
             STAYED.store(1, Ordering::Release);
         }
         CALLS[which].fetch_add(1, Ordering::AcqRel);
@@ -803,7 +803,7 @@ fn setting_unregister() -> Result<u32, &'static str> {
             break;
         }
         // SAFETY: a relative interval in a local.
-        unsafe { wait::KeDelayExecutionThread(0, 0, &raw const millisecond) };
+        unsafe { crate::kcore::exports::KeDelayExecutionThread(0, 0, &raw const millisecond) };
     }
     if setting::test_state(core::ptr::null_mut()).0 != before {
         return Err("a registration taken back from inside its callback is still there");

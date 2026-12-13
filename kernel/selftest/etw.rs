@@ -8,13 +8,12 @@
 //! Each test calls the exports as a driver does, through their
 //! `extern "C"` signatures, with records and buffers of its own.
 
-use crate::executive::sysinfo::{
+use crate::executive::exports::{
     DbgkWerCaptureLiveKernelDump, MmIsDriverVerifying, PsGetVersion, RtlQueryModuleInformation,
 };
 use crate::io::wmi::{IoWMIDeviceObjectToProviderId, IoWMIRegistrationControl, IoWMIWriteEvent};
-use crate::kcore::bugcheck::{
-    self, KeDeregisterBugCheckReasonCallback, KeRegisterBugCheckReasonCallback, KiBugCheckData,
-};
+use crate::kcore::bugcheck::{self, KiBugCheckData};
+use crate::kcore::exports::{KeDeregisterBugCheckReasonCallback, KeRegisterBugCheckReasonCallback};
 use crate::syscall::nt::NtQuerySystemInformation;
 use crate::test::{Group, Report, Slot};
 use crate::tracing::exports::{

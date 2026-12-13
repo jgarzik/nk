@@ -10,7 +10,7 @@
 //! judge accepts a bugcheck only after that line, so a crash on the way
 //! to the test is not mistaken for the one the test meant to cause.
 
-use crate::kcore::{Rank, SpinLock, dpc, irql};
+use crate::kcore::{Rank, SpinLock, irql};
 use crate::memory;
 use crate::test::{Group, Report, Slot};
 use core::ffi::c_void;
@@ -162,8 +162,12 @@ fn dpc_stack_overflow(r: &mut Report, _: &BootInfo) {
     kprintln!("NK-NEG-ARMED neg.dpc-stack-overflow");
     // SAFETY: static storage for a `KDPC`, not queued.
     unsafe {
-        dpc::KeInitializeDpc(DPC.ptr(), Some(routine), core::ptr::null_mut());
-        dpc::KeInsertQueueDpc(DPC.ptr(), core::ptr::null_mut(), core::ptr::null_mut());
+        crate::kcore::exports::KeInitializeDpc(DPC.ptr(), Some(routine), core::ptr::null_mut());
+        crate::kcore::exports::KeInsertQueueDpc(
+            DPC.ptr(),
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+        );
     }
     r.fail(
         "neg.dpc-stack-overflow",

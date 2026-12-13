@@ -3,7 +3,7 @@
 //! `ExUnblockOnAddressPushLockEx`, `FsRtlRegisterMupCalls`, and
 //! `RtlUnicodeStringToInt64`.
 
-use crate::executive::pushlock::{ExBlockOnAddressPushLock, ExUnblockOnAddressPushLockEx};
+use crate::executive::exports::{ExBlockOnAddressPushLock, ExUnblockOnAddressPushLockEx};
 use crate::io::file::{self, OpenRequest};
 use crate::kcore::thread;
 use crate::loader;

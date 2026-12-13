@@ -76,7 +76,7 @@ extern "C" fn peek(_: *mut IO_CSQ, irp: *mut IRP, wanted: *mut c_void) -> *mut I
 }
 
 extern "C" fn acquire(_: *mut IO_CSQ, irql: *mut u8) {
-    let old = crate::kcore::kspin::KfRaiseIrql(crate::kcore::irql::DISPATCH_LEVEL);
+    let old = crate::kcore::exports::KfRaiseIrql(crate::kcore::irql::DISPATCH_LEVEL);
     while LOCKED.swap(true, Ordering::AcqRel) {
         core::hint::spin_loop();
     }
@@ -86,7 +86,7 @@ extern "C" fn acquire(_: *mut IO_CSQ, irql: *mut u8) {
 
 extern "C" fn release(_: *mut IO_CSQ, irql: u8) {
     LOCKED.store(false, Ordering::Release);
-    crate::kcore::kspin::KeLowerIrql(irql);
+    crate::kcore::exports::KeLowerIrql(irql);
 }
 
 extern "C" fn complete(_: *mut IO_CSQ, irp: *mut IRP) {

@@ -65,13 +65,31 @@ fn providers() -> Result<(), &'static str> {
 
     // SAFETY: arrays of one, locals for the handles, a live object.
     unsafe {
-        if em::EmProviderRegister(core::ptr::null_mut(), no_entries, 0, no_callbacks, 0, out)
-            != STATUS_INVALID_PARAMETER
-            || em::EmProviderRegister(driver, no_entries, 1, no_callbacks, 0, out)
-                != STATUS_INVALID_PARAMETER
-            || em::EmProviderRegister(driver, no_entries, 0, no_callbacks, 1, out)
-                != STATUS_INVALID_PARAMETER
-            || em::EmProviderRegister(
+        if crate::executive::exports::EmProviderRegister(
+            core::ptr::null_mut(),
+            no_entries,
+            0,
+            no_callbacks,
+            0,
+            out,
+        ) != STATUS_INVALID_PARAMETER
+            || crate::executive::exports::EmProviderRegister(
+                driver,
+                no_entries,
+                1,
+                no_callbacks,
+                0,
+                out,
+            ) != STATUS_INVALID_PARAMETER
+            || crate::executive::exports::EmProviderRegister(
+                driver,
+                no_entries,
+                0,
+                no_callbacks,
+                1,
+                out,
+            ) != STATUS_INVALID_PARAMETER
+            || crate::executive::exports::EmProviderRegister(
                 driver,
                 no_entries,
                 0,
@@ -79,8 +97,14 @@ fn providers() -> Result<(), &'static str> {
                 0,
                 core::ptr::null_mut(),
             ) != STATUS_INVALID_PARAMETER
-            || em::EmProviderRegister(driver, nameless.as_ptr(), 1, no_callbacks, 0, out)
-                != STATUS_INVALID_PARAMETER
+            || crate::executive::exports::EmProviderRegister(
+                driver,
+                nameless.as_ptr(),
+                1,
+                no_callbacks,
+                0,
+                out,
+            ) != STATUS_INVALID_PARAMETER
             || !handle.is_null()
         {
             return Err("a registration without its arguments was not refused");
@@ -89,8 +113,14 @@ fn providers() -> Result<(), &'static str> {
         // A provider registers, as pci.sys and acpi.sys do, and holds
         // its driver object.
         let before = crate::object::exports::ObfReferenceObject(driver.cast());
-        if em::EmProviderRegister(driver, entries.as_ptr(), 1, callbacks.as_ptr(), 1, out)
-            != STATUS_SUCCESS
+        if crate::executive::exports::EmProviderRegister(
+            driver,
+            entries.as_ptr(),
+            1,
+            callbacks.as_ptr(),
+            1,
+            out,
+        ) != STATUS_SUCCESS
             || handle.is_null()
         {
             return Err("a provider did not register");
@@ -99,15 +129,21 @@ fn providers() -> Result<(), &'static str> {
             return Err("the database does not hold what the provider registered");
         }
         // Another routine for the same callback collides.
-        if em::EmProviderRegister(driver, no_entries, 0, others.as_ptr(), 1, &raw mut second)
-            != STATUS_OBJECT_NAME_COLLISION
+        if crate::executive::exports::EmProviderRegister(
+            driver,
+            no_entries,
+            0,
+            others.as_ptr(),
+            1,
+            &raw mut second,
+        ) != STATUS_OBJECT_NAME_COLLISION
             || !second.is_null()
         {
             return Err("a second routine for a callback was not refused");
         }
         let held = crate::object::exports::ObfReferenceObject(driver.cast());
-        em::EmProviderDeregister(handle);
-        em::EmProviderDeregister(core::ptr::null_mut());
+        crate::executive::exports::EmProviderDeregister(handle);
+        crate::executive::exports::EmProviderDeregister(core::ptr::null_mut());
         crate::object::exports::ObfDereferenceObject(driver.cast());
         let after = crate::object::exports::ObfDereferenceObject(driver.cast());
         if held != before + 2 || after != before - 1 {
@@ -127,24 +163,36 @@ fn no_rules() -> Result<(), &'static str> {
     unsafe {
         // pci.sys does not load unless each rule it asks about is
         // answered: defined, and not applying.
-        if em::EmClientQueryRuleState(&raw const ENTRY, &raw mut state) != STATUS_SUCCESS
+        if crate::executive::exports::EmClientQueryRuleState(&raw const ENTRY, &raw mut state)
+            != STATUS_SUCCESS
             || state != 0
         {
             return Err("a rule was not reported as defined and not applying");
         }
         state = 7;
-        if em::EmClientRuleEvaluate(&raw const ENTRY, input.as_ptr().cast(), 1, &raw mut state)
-            != STATUS_SUCCESS
+        if crate::executive::exports::EmClientRuleEvaluate(
+            &raw const ENTRY,
+            input.as_ptr().cast(),
+            1,
+            &raw mut state,
+        ) != STATUS_SUCCESS
             || state != 0
         {
             return Err("an evaluated rule was not reported as not applying");
         }
         state = 7;
-        if em::EmClientQueryRuleState(core::ptr::null(), &raw mut state) != STATUS_INVALID_PARAMETER
-            || em::EmClientRuleEvaluate(&raw const ENTRY, input.as_ptr().cast(), 0, &raw mut state)
-                != STATUS_INVALID_PARAMETER
-            || em::EmClientQueryRuleState(&raw const ENTRY, core::ptr::null_mut())
-                != STATUS_INVALID_PARAMETER
+        if crate::executive::exports::EmClientQueryRuleState(core::ptr::null(), &raw mut state)
+            != STATUS_INVALID_PARAMETER
+            || crate::executive::exports::EmClientRuleEvaluate(
+                &raw const ENTRY,
+                input.as_ptr().cast(),
+                0,
+                &raw mut state,
+            ) != STATUS_INVALID_PARAMETER
+            || crate::executive::exports::EmClientQueryRuleState(
+                &raw const ENTRY,
+                core::ptr::null_mut(),
+            ) != STATUS_INVALID_PARAMETER
             || state != 7
         {
             return Err("a question without its arguments was not refused");

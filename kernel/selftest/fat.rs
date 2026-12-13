@@ -833,7 +833,7 @@ fn run_fsrtl(r: &mut Report, _info: &BootInfo) {
 
 #[cfg(target_arch = "x86_64")]
 fn fsrtl_proof() -> Result<(), &'static str> {
-    use crate::kcore::{expand, thread, wait};
+    use crate::kcore::{thread, wait};
     use crate::syscall::zw;
     use core::ffi::c_void;
     use core::mem::MaybeUninit;
@@ -1593,7 +1593,8 @@ fn fsrtl_proof() -> Result<(), &'static str> {
     }
     let mut callout_ctx: *mut c_void = core::ptr::null_mut();
     // SAFETY: valid out pointer.
-    let st_cs = unsafe { expand::KeAllocateCalloutStackEx(1, 1, 0, &raw mut callout_ctx) };
+    let st_cs =
+        unsafe { crate::kcore::exports::KeAllocateCalloutStackEx(1, 1, 0, &raw mut callout_ctx) };
     if st_cs != STATUS_SUCCESS || callout_ctx.is_null() {
         return Err("KeAllocateCalloutStackEx(large, 1) failed");
     }
@@ -1602,7 +1603,7 @@ fn fsrtl_proof() -> Result<(), &'static str> {
     // segment is returned to `CalloutStackPool` after each callout instead of
     // being destroyed on first use.
     let st_ex1 = unsafe {
-        expand::KeExpandKernelStackAndCalloutEx(
+        crate::kcore::exports::KeExpandKernelStackAndCalloutEx(
             big_stack_cb,
             core::ptr::null_mut(),
             0x10000, // 64 KiB (> 32 KiB default kernel stack!)
@@ -1614,26 +1615,26 @@ fn fsrtl_proof() -> Result<(), &'static str> {
     // SAFETY: raise to DISPATCH_LEVEL briefly and invoke twice on the same
     // pre-allocated 1-segment pool (wait = 0).
     let (st_ex2, st_ex3) = unsafe {
-        let old = crate::kcore::kspin::KfRaiseIrql(crate::kcore::irql::DISPATCH_LEVEL);
-        let s2 = expand::KeExpandKernelStackAndCalloutEx(
+        let old = crate::kcore::exports::KfRaiseIrql(crate::kcore::irql::DISPATCH_LEVEL);
+        let s2 = crate::kcore::exports::KeExpandKernelStackAndCalloutEx(
             big_stack_cb,
             core::ptr::null_mut(),
             0x10000,
             0,
             callout_ctx,
         );
-        let s3 = expand::KeExpandKernelStackAndCalloutEx(
+        let s3 = crate::kcore::exports::KeExpandKernelStackAndCalloutEx(
             big_stack_cb,
             core::ptr::null_mut(),
             0x10000,
             0,
             callout_ctx,
         );
-        crate::kcore::kspin::KeLowerIrql(old);
+        crate::kcore::exports::KeLowerIrql(old);
         (s2, s3)
     };
     // SAFETY: free callout stack pool.
-    unsafe { expand::KeFreeCalloutStack(callout_ctx) };
+    unsafe { crate::kcore::exports::KeFreeCalloutStack(callout_ctx) };
     if st_ex1 != STATUS_SUCCESS
         || st_ex2 != STATUS_SUCCESS
         || st_ex3 != STATUS_SUCCESS

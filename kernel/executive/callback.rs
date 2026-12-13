@@ -34,21 +34,19 @@
 
 #![allow(non_snake_case)]
 
-use crate::kcore::seh::{self, Guard};
-use crate::kcore::{Rank, SpinLock, wait};
-use crate::memory::pool;
-use crate::object::object;
+pub(super) use crate::kcore::seh::{self, Guard};
+pub(super) use crate::kcore::{Rank, SpinLock, wait};
+pub(super) use crate::memory::pool;
+pub(super) use crate::object::object;
 use core::ffi::c_void;
 use core::mem::MaybeUninit;
-use nk_ntabi::ke::{KEVENT, LIST_ENTRY};
-use nk_ntabi::ob::OBJECT_ATTRIBUTES;
-use nk_ntabi::status::*;
+pub(super) use nk_ntabi::ke::{KEVENT, LIST_ENTRY};
+#[cfg(feature = "selftest")]
+pub(super) use nk_ntabi::ob::OBJECT_ATTRIBUTES;
+pub(super) use nk_ntabi::status::*;
 
 /// Pool tag of registrations.
 const TAG: u32 = u32::from_le_bytes(*b"CBRe");
-
-/// `OBJ_PERMANENT`.
-use nk_ntabi::ob::OBJ_PERMANENT;
 
 /// The body of a callback object.
 #[repr(C)]
@@ -107,7 +105,10 @@ fn wide(text: &str) -> alloc::vec::Vec<u16> {
 
 /// A new callback object, with one reference: unnamed, or to be given
 /// the name `leaf` in a directory.
-fn create(leaf: Option<&[u16]>, allow_multiple: bool) -> Option<object::ObRef<Callback>> {
+pub(super) fn create(
+    leaf: Option<&[u16]>,
+    allow_multiple: bool,
+) -> Option<object::ObRef<Callback>> {
     let init = object::InitPinned::infallible(
         Callback {
             registrations: object::Opaque::zeroed(),
@@ -126,7 +127,10 @@ fn create(leaf: Option<&[u16]>, allow_multiple: bool) -> Option<object::ObRef<Ca
 
 /// Make a callback object that has the name `path` for good. The
 /// namespace keeps the reference the object was made with.
-fn create_permanent(path: &[u16], allow_multiple: bool) -> Result<*mut Callback, NTSTATUS> {
+pub(super) fn create_permanent(
+    path: &[u16],
+    allow_multiple: bool,
+) -> Result<*mut Callback, NTSTATUS> {
     let obj = create(Some(crate::object::leaf(path)), allow_multiple)
         .ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
     let raw = obj.as_ptr();
@@ -179,76 +183,6 @@ pub(crate) fn check_range_unused(base: u64, end: u64) -> usize {
         }
     }
     hits
-}
-
-/// [`ExCreateCallback`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-excreatecallback):
-/// open the callback object the attributes name, or make one if there
-/// is none and `create` says to. The caller gets a reference, to drop
-/// with `ObDereferenceObject`.
-///
-/// Partial: see the top of the file.
-///
-/// # Safety
-/// `callback_object` is writable and `object_attributes` points to
-/// initialised `OBJECT_ATTRIBUTES`.
-pub(crate) unsafe extern "C" fn ExCreateCallback(
-    callback_object: *mut *mut Callback,
-    object_attributes: *const OBJECT_ATTRIBUTES,
-    create: u8,
-    allow_multiple_callbacks: u8,
-) -> NTSTATUS {
-    // SAFETY: caller guarantees `object_attributes` points to initialized `OBJECT_ATTRIBUTES`.
-    let oa = unsafe { object_attributes.read_unaligned() };
-    let (root, name, attributes) = (oa.RootDirectory, oa.ObjectName, oa.Attributes);
-    // SAFETY: per the contract, a counted string or null.
-    let path = (!name.is_null()).then(|| unsafe { crate::rtl::copy_unicode(name) });
-    // An object of that name, if there is one.
-    let mut status = STATUS_UNSUCCESSFUL;
-    if let Some(path) = &path {
-        // SAFETY: `ExCreateCallback` is a kernel-mode driver export.
-        let rq = unsafe { crate::syscall::capture::Requestor::kernel() };
-        match crate::object::open_by_name(
-            nk_ntabi::ob::Handle::from_raw(root),
-            path,
-            attributes,
-            Some(&object::CALLBACK_TYPE),
-            0,
-            &rq,
-            crate::object::ParseContext::None,
-        ) {
-            Ok((body, _)) => {
-                // SAFETY: per the contract; the reference is the driver's.
-                unsafe { callback_object.write_unaligned(body.into_raw().cast()) };
-                return STATUS_SUCCESS;
-            }
-            Err(why) => status = why,
-        }
-    }
-    if create == 0 {
-        return status;
-    }
-    let allow_multiple = allow_multiple_callbacks != 0;
-    let made = match &path {
-        Some(_) if !root.is_null() => Err(STATUS_NOT_IMPLEMENTED),
-        Some(path) if attributes & OBJ_PERMANENT != 0 => {
-            create_permanent(path, allow_multiple).map(|body| {
-                // SAFETY: the permanent namespace entry keeps `body` alive;
-                // take a second reference and transfer it to the caller.
-                unsafe { object::ObRef::new_typed(body) }.into_typed_raw()
-            })
-        }
-        _ => self::create(None, allow_multiple)
-            .map(object::ObRef::into_typed_raw)
-            .ok_or(STATUS_INSUFFICIENT_RESOURCES),
-    };
-    match made {
-        Ok(body) => {
-            // SAFETY: per the contract.
-            unsafe { callback_object.write_unaligned(body) };
-            STATUS_SUCCESS
-        }
-        Err(status) => status,
-    }
 }
 
 /// Open an existing named [`Callback`] object in the object namespace (kernel mode).
@@ -348,41 +282,6 @@ pub(crate) unsafe fn unregister(registration: *mut Registration) {
     drop(reg_box);
 }
 
-/// [`ExRegisterCallback`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exregistercallback):
-/// have `callback_function(context, argument1, argument2)` called at
-/// every notification of the object. Returns what to unregister with;
-/// null if there is no memory, or the object takes one routine and has
-/// one.
-///
-/// # Safety
-/// `callback_object` is a callback object the caller holds a reference
-/// to; the routine may be called so until it is unregistered.
-#[deprecated(note = "NT export shim; interior code must call `executive::callback::register`")]
-pub(crate) unsafe extern "C" fn ExRegisterCallback(
-    callback_object: *mut Callback,
-    callback_function: *const c_void,
-    callback_context: *mut c_void,
-) -> *mut Registration {
-    // SAFETY: caller guarantees `callback_object` is a live `Callback` (`SafeBody`).
-    let cb = unsafe { &*callback_object };
-    // SAFETY: caller guarantees `callback_function` is valid with `callback_context` until unregistered.
-    unsafe { register(cb, callback_function.addr(), callback_context.addr()) }
-}
-
-/// [`ExUnregisterCallback`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exunregistercallback):
-/// stop the routine being called, waiting for any call of it that is
-/// under way. For below `DISPATCH_LEVEL`, and not for the routine
-/// itself.
-///
-/// # Safety
-/// `callback_registration` came from `ExRegisterCallback` and is
-/// unregistered once.
-#[deprecated(note = "NT export shim; interior code must call `executive::callback::unregister`")]
-pub(crate) unsafe extern "C" fn ExUnregisterCallback(callback_registration: *mut Registration) {
-    // SAFETY: per the contract.
-    unsafe { unregister(callback_registration) };
-}
-
 /// One call of a registration's routine is over: under the lock, count
 /// it off, and answer the event to set if a thread unregistering waits
 /// for that.
@@ -390,7 +289,7 @@ pub(crate) unsafe extern "C" fn ExUnregisterCallback(callback_registration: *mut
 /// # Safety
 /// `registration` is live and counted busy by the caller, which holds
 /// the lock.
-unsafe fn called(registration: *mut Registration) -> *mut KEVENT {
+pub(super) unsafe fn called(registration: *mut Registration) -> *mut KEVENT {
     // SAFETY: caller holds `LOCK` and guarantees `registration` is live and busy.
     let busy = unsafe { (*registration).busy } - 1;
     // SAFETY: caller holds `LOCK` and guarantees `registration` is live.
@@ -477,29 +376,6 @@ pub(crate) fn notify(callback: &Callback, argument1: usize, argument2: usize) {
     }
 }
 
-/// [`ExNotifyCallback`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exnotifycallback):
-/// call every routine registered with the object, oldest first, each
-/// with its own context and these two arguments, at the caller's IRQL.
-///
-/// # Safety
-/// `callback_object` is null or a callback object the caller holds a
-/// reference to.
-pub(crate) unsafe extern "C" fn ExNotifyCallback(
-    callback_object: *mut Callback,
-    argument1: *mut c_void,
-    argument2: *mut c_void,
-) {
-    if callback_object.is_null() {
-        return;
-    }
-    // SAFETY: per the contract, `callback_object` is a live `Callback` (`SafeBody`).
-    notify(
-        unsafe { &*callback_object },
-        argument1.addr(),
-        argument2.addr(),
-    );
-}
-
 #[cfg(feature = "selftest")]
 /// A routine for the test: add its context and arguments up.
 extern "C" fn tally(context: *mut c_void, argument1: *mut c_void, argument2: *mut c_void) {
@@ -554,7 +430,7 @@ pub(crate) fn self_test() -> Result<u32, &'static str> {
         let attributes = attributes(name);
         // SAFETY: `out` is a local of the test's, and the attributes are
         // initialised.
-        unsafe { ExCreateCallback(out, &raw const attributes, create, many) }
+        unsafe { super::exports::ExCreateCallback(out, &raw const attributes, create, many) }
     };
     // The system's object, by name, without creating.
     let mut name = wide("\\Callback\\PowerState");
@@ -590,15 +466,15 @@ pub(crate) fn self_test() -> Result<u32, &'static str> {
     }
     let routine = tally as *const c_void;
     // SAFETY: `many` is a live `Callback` object and `tally` is a static `extern "C"` fn.
-    let first = unsafe { ExRegisterCallback(many, routine, number(1)) };
+    let first = unsafe { super::exports::ExRegisterCallback(many, routine, number(1)) };
     // SAFETY: `many` is a live `Callback` object and `tally` is a static `extern "C"` fn.
-    let second = unsafe { ExRegisterCallback(many, routine, number(2)) };
+    let second = unsafe { super::exports::ExRegisterCallback(many, routine, number(2)) };
     let result = (|| {
         if first.is_null() || second.is_null() {
             return Err("two routines could not be registered");
         }
         // SAFETY: `many` is a live `Callback` object owned by this test.
-        unsafe { ExNotifyCallback(many, number(3), number(4)) };
+        unsafe { super::exports::ExNotifyCallback(many, number(3), number(4)) };
         // Both contexts, and the arguments twice.
         if TALLY.swap(0, Ordering::AcqRel) != 3 + 2 * (3 * 16 + 4 * 256) {
             return Err("a notification did not call both routines with their arguments");
@@ -607,19 +483,19 @@ pub(crate) fn self_test() -> Result<u32, &'static str> {
     })();
     if !first.is_null() {
         // SAFETY: `first` came from `ExRegisterCallback` and is unregistered once.
-        unsafe { ExUnregisterCallback(first) };
+        unsafe { super::exports::ExUnregisterCallback(first) };
     }
     // SAFETY: `many` is a live `Callback` object owned by this test.
-    unsafe { ExNotifyCallback(many, number(1), none) };
+    unsafe { super::exports::ExNotifyCallback(many, number(1), none) };
     let one = TALLY.swap(0, Ordering::AcqRel);
     if !second.is_null() {
         // SAFETY: `second` came from `ExRegisterCallback` and is unregistered once.
-        unsafe { ExUnregisterCallback(second) };
+        unsafe { super::exports::ExUnregisterCallback(second) };
     }
     // SAFETY: `many` is a live `Callback` object owned by this test.
-    unsafe { ExNotifyCallback(many, number(1), none) };
+    unsafe { super::exports::ExNotifyCallback(many, number(1), none) };
     // SAFETY: null callback object is explicitly a no-op.
-    unsafe { ExNotifyCallback(core::ptr::null_mut(), none, none) };
+    unsafe { super::exports::ExNotifyCallback(core::ptr::null_mut(), none, none) };
     let nobody = TALLY.swap(0, Ordering::AcqRel);
     // SAFETY: releases the reference returned by `ExCreateCallback`.
     unsafe { object::dereference(many.cast()) };
@@ -634,16 +510,16 @@ pub(crate) fn self_test() -> Result<u32, &'static str> {
         return Err("ExCreateCallback did not make an object for one routine");
     }
     // SAFETY: `single` is a live `Callback` object and `tally` is a static `extern "C"` fn.
-    let only = unsafe { ExRegisterCallback(single, routine, number(1)) };
+    let only = unsafe { super::exports::ExRegisterCallback(single, routine, number(1)) };
     // SAFETY: `single` is a live `Callback` object and `tally` is a static `extern "C"` fn.
-    let refused = unsafe { ExRegisterCallback(single, routine, number(2)) };
+    let refused = unsafe { super::exports::ExRegisterCallback(single, routine, number(2)) };
     if !refused.is_null() {
         // SAFETY: `refused` came from `ExRegisterCallback` and is unregistered once.
-        unsafe { ExUnregisterCallback(refused) };
+        unsafe { super::exports::ExUnregisterCallback(refused) };
     }
     if !only.is_null() {
         // SAFETY: `only` came from `ExRegisterCallback` and is unregistered once.
-        unsafe { ExUnregisterCallback(only) };
+        unsafe { super::exports::ExUnregisterCallback(only) };
     }
     // SAFETY: releases the reference returned by `ExCreateCallback`.
     unsafe { object::dereference(single.cast()) };

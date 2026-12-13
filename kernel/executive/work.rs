@@ -16,17 +16,18 @@
 
 #![allow(non_snake_case)]
 
-use crate::io::device;
-use crate::kcore::seh::{self, DriverCall, DriverFn, Guard, Unhandled};
-use crate::kcore::{Rank, SpinLock, irql, mutex, thread, wait};
-use crate::memory::pool;
-use core::cell::UnsafeCell;
-use core::ffi::c_void;
-use core::mem::MaybeUninit;
+pub(super) use crate::io::device;
+pub(super) use crate::kcore::seh::{self, DriverCall, DriverFn, Guard, Unhandled};
+pub(super) use crate::kcore::{Rank, SpinLock, irql, mutex, thread, wait};
+#[cfg(feature = "selftest")]
+pub(super) use crate::memory::pool;
+pub(super) use core::cell::UnsafeCell;
+pub(super) use core::ffi::c_void;
+pub(super) use core::mem::MaybeUninit;
 use nk_executive::work::Pool;
-use nk_ntabi::ex::{IO_WORKITEM, WORK_QUEUE_ITEM, WORK_QUEUES, work_queue};
-use nk_ntabi::io::DEVICE_OBJECT;
-use nk_ntabi::ke::{KSEMAPHORE, LIST_ENTRY};
+pub(super) use nk_ntabi::ex::{IO_WORKITEM, WORK_QUEUE_ITEM, WORK_QUEUES, work_queue};
+pub(super) use nk_ntabi::io::DEVICE_OBJECT;
+pub(super) use nk_ntabi::ke::{KSEMAPHORE, LIST_ENTRY};
 
 /// The queues NK keeps.
 const QUEUES: usize = WORK_QUEUES;
@@ -49,7 +50,7 @@ const IDLE_TIMEOUT: i64 = -50_000_000;
 const SPAWN_GRACE: i64 = -150_000;
 
 /// Pool tag of I/O work items.
-const TAG: u32 = u32::from_le_bytes(*b"IoWI");
+pub(super) const TAG: u32 = u32::from_le_bytes(*b"IoWI");
 
 struct QueueState {
     /// The items waiting, oldest first: a circular list through the
@@ -166,7 +167,7 @@ fn spawner(_: usize) {
 
 /// A worker thread: run items of queue `index`, retiring on an idle
 /// timeout when extra dynamic workers are no longer needed.
-fn worker(index: usize) {
+pub(super) fn worker(index: usize) {
     let queue = &QUEUE[index];
     loop {
         // SAFETY: the queue's semaphore, initialised before any worker
@@ -276,38 +277,6 @@ pub(crate) unsafe fn queue_raw(item: *mut WORK_QUEUE_ITEM, queue_type: u32) {
     }
 }
 
-/// [`ExQueueWorkItem`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exqueueworkitem):
-/// hand `item` to a worker thread on `queue_type`.
-///
-/// # Safety
-/// `item` is a work item initialised by `ExInitializeWorkItem` that
-/// stays valid until its routine is called.
-#[deprecated(note = "NT export shim; interior code must call `executive::work::queue_raw`")]
-pub(crate) unsafe extern "C" fn ExQueueWorkItem(item: *mut WORK_QUEUE_ITEM, queue_type: u32) {
-    // SAFETY: per the contract.
-    unsafe { queue_raw(item, queue_type) };
-}
-
-/// `ExTryQueueWorkItem` (exported, not documented): `ExQueueWorkItem`
-/// that says whether the item was queued. `TRUE` always: an item NK is
-/// handed is on its queue when this returns.
-///
-/// INFERRED: that Windows returns `FALSE` only when it cannot hand the
-/// item to a worker at that moment. Read from the kernel NK follows, an
-/// item already queued or a queue that does not exist stops the system
-/// here as in `ExQueueWorkItem`.
-///
-/// # Safety
-/// As [`ExQueueWorkItem`].
-pub(crate) unsafe extern "C" fn ExTryQueueWorkItem(
-    item: *mut WORK_QUEUE_ITEM,
-    queue_type: u32,
-) -> u8 {
-    // SAFETY: per the contract.
-    unsafe { queue_raw(item, queue_type) };
-    1
-}
-
 /// What an I/O work item's routine looks like to a driver.
 pub(crate) type IoWorkRoutine = unsafe extern "C" fn(*mut DEVICE_OBJECT, *mut c_void);
 
@@ -327,123 +296,8 @@ unsafe fn is_device(object: *mut c_void) -> bool {
 /// (`IoInitializeWorkItem`) as one whose routine is handed the item
 /// itself, and `IoQueueWorkItem` turns it into one whose routine is
 /// not. `IoQueueWorkItemEx` leaves the type as it finds it.
-const ITEM_ROUTINE_EX: u32 = 1;
-const ITEM_ROUTINE: u32 = 0;
-
-/// [`IoSizeofWorkItem`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iosizeofworkitem):
-/// how much memory a driver sets aside for a work item it initialises
-/// itself: Windows' `IO_WORKITEM`, which NK's is.
-pub(crate) extern "C" fn IoSizeofWorkItem() -> u32 {
-    #[expect(clippy::cast_possible_truncation, reason = "IO_WORKITEM fits in u32")]
-    const SIZE: u32 = size_of::<IO_WORKITEM>() as u32;
-    SIZE
-}
-
-/// Initialize `item` as an I/O work item bound to `io_object` (device or driver).
-///
-/// # Safety
-/// `io_object` is a live device or driver object; `item` is writable and unqueued.
-/// [`IoInitializeWorkItem`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-ioinitializeworkitem):
-/// make `IoSizeofWorkItem()` bytes of the driver's a work item for
-/// `io_object`, a device or a driver object. The fields the pinned
-/// kernel writes are written; the rest is the driver's to have
-/// cleared or not.
-///
-/// # Safety
-/// `io_object` is a live device or driver object; `item` is writable
-/// for `IoSizeofWorkItem()` bytes and is not queued.
-pub(crate) unsafe extern "C" fn IoInitializeWorkItem(
-    io_object: *mut c_void,
-    item: *mut IO_WORKITEM,
-) {
-    // SAFETY: caller guarantees `io_object` is a live device or driver object, both starting with `i16` type.
-    let kind = unsafe { io_object.cast::<i16>().read() };
-    if kind != nk_ntabi::io::IO_TYPE_DEVICE && kind != nk_ntabi::io::IO_TYPE_DRIVER {
-        crate::debug::bugcheck(format_args!(
-            "IoInitializeWorkItem: {io_object:p} is neither a device nor a driver object"
-        ));
-    }
-    let thread_slot = item
-        .wrapping_byte_add(core::mem::offset_of!(IO_WORKITEM, WorkOnBehalfThread))
-        .cast::<*mut c_void>();
-    // SAFETY: caller guarantees `item` is writable `IO_WORKITEM` storage.
-    unsafe { thread_slot.write(core::ptr::null_mut()) };
-    let type_slot = item
-        .wrapping_byte_add(core::mem::offset_of!(IO_WORKITEM, Type))
-        .cast::<u32>();
-    // SAFETY: caller guarantees `item` is writable `IO_WORKITEM` storage.
-    unsafe { type_slot.write(ITEM_ROUTINE_EX) };
-    let obj_slot = item
-        .wrapping_byte_add(core::mem::offset_of!(IO_WORKITEM, IoObject))
-        .cast::<*mut c_void>();
-    // SAFETY: caller guarantees `item` is writable `IO_WORKITEM` storage.
-    unsafe { obj_slot.write(io_object) };
-    let work_slot = item
-        .wrapping_byte_add(core::mem::offset_of!(IO_WORKITEM, WorkItem))
-        .cast::<WORK_QUEUE_ITEM>();
-    // SAFETY: caller guarantees `item` is writable `IO_WORKITEM` storage and not queued.
-    unsafe {
-        work_slot.write(WORK_QUEUE_ITEM {
-            List: LIST_ENTRY {
-                Flink: core::ptr::null_mut(),
-                Blink: core::ptr::null_mut(),
-            },
-            WorkerRoutine: DriverFn::some(run_io_item),
-            Parameter: item.cast(),
-        });
-    }
-}
-
-/// [`IoUninitializeWorkItem`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iouninitializeworkitem):
-/// the driver is about to free the memory of a work item it
-/// initialised. An item still queued stops the system, as on Windows:
-/// a worker would run freed memory.
-///
-/// # Safety
-/// `item` was initialised by `IoInitializeWorkItem`.
-pub(crate) unsafe extern "C" fn IoUninitializeWorkItem(item: *mut IO_WORKITEM) {
-    // SAFETY: caller guarantees `item` was initialized by `IoInitializeWorkItem`.
-    if !unsafe { (*item).WorkItem.List.Flink }.is_null() {
-        crate::debug::bugcheck(format_args!(
-            "IoUninitializeWorkItem: work item {item:p} is still queued"
-        ));
-    }
-}
-
-/// [`IoAllocateWorkItem`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-ioallocateworkitem).
-/// Null if memory ran out.
-///
-/// # Safety
-/// `device` is a live device object, or a driver object.
-pub(crate) unsafe extern "C" fn IoAllocateWorkItem(device: *mut DEVICE_OBJECT) -> *mut IO_WORKITEM {
-    // SAFETY: per the contract; device/driver objects begin with their `i16` type tag.
-    let kind = unsafe { device.cast::<i16>().read() };
-    if kind != nk_ntabi::io::IO_TYPE_DEVICE && kind != nk_ntabi::io::IO_TYPE_DRIVER {
-        crate::debug::bugcheck(format_args!(
-            "IoInitializeWorkItem: {device:p} is neither a device nor a driver object"
-        ));
-    }
-    // SAFETY: all-zero `IO_WORKITEM` is a valid representation.
-    let mut initial = unsafe { core::mem::MaybeUninit::<IO_WORKITEM>::zeroed().assume_init() };
-    initial.Type = ITEM_ROUTINE_EX;
-    initial.IoObject = device.cast();
-    initial.WorkItem.WorkerRoutine = DriverFn::some(run_io_item);
-    let Ok(mut boxed) = pool::PoolBox::try_new(TAG, initial) else {
-        return core::ptr::null_mut();
-    };
-    let raw = core::ptr::from_mut(&mut *boxed);
-    boxed.WorkItem.Parameter = raw.cast();
-    boxed.into_raw()
-}
-
-/// [`IoFreeWorkItem`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iofreeworkitem).
-///
-/// # Safety
-/// `item` came from `IoAllocateWorkItem` and is not queued.
-pub(crate) unsafe extern "C" fn IoFreeWorkItem(item: *mut IO_WORKITEM) {
-    // SAFETY: pool block is uniquely owned and no longer referenced.
-    pool::PoolBlock::free_or_bugcheck(unsafe { pool::PoolBlock::adopt(item.cast()) });
-}
+pub(super) const ITEM_ROUTINE_EX: u32 = 1;
+pub(super) const ITEM_ROUTINE: u32 = 0;
 
 /// What a queued I/O work item owes its device if its routine is
 /// unwound: the reference taken when it was queued.
@@ -461,7 +315,7 @@ unsafe fn release_device(device: *mut c_void) {
 ///
 /// # Safety
 /// `parameter` is an I/O work item queued by [`queue_io_item`].
-unsafe extern "C" fn run_io_item(parameter: *mut c_void) {
+pub(super) unsafe extern "C" fn run_io_item(parameter: *mut c_void) {
     let item = parameter.cast::<IO_WORKITEM>();
     // Everything is read first: the routine may free the item.
     // SAFETY: `item` is a live `IO_WORKITEM` queued by `queue_io_item`.
@@ -510,7 +364,7 @@ unsafe extern "C" fn run_io_item(parameter: *mut c_void) {
 /// # Safety
 /// `item` is an initialised I/O work item that is not queued, and its
 /// object is live; `routine` may be called at any later time.
-unsafe fn queue_io_item(
+pub(super) unsafe fn queue_io_item(
     item: *mut IO_WORKITEM,
     routine: *mut c_void,
     queue_type: u32,
@@ -539,71 +393,9 @@ unsafe fn queue_io_item(
     unsafe { queue_raw(work_item, queue_type) };
 }
 
-/// [`IoQueueWorkItem`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-ioqueueworkitem).
-///
-/// # Safety
-/// `item` came from `IoAllocateWorkItem` or `IoInitializeWorkItem`, is
-/// not queued, and its device is live; `routine` may be called with
-/// `context` at any later time.
-pub(crate) unsafe extern "C" fn IoQueueWorkItem(
-    item: *mut IO_WORKITEM,
-    routine: Option<IoWorkRoutine>,
-    queue_type: u32,
-    context: *mut c_void,
-) {
-    // SAFETY: caller guarantees `item` is an initialized, unqueued `IO_WORKITEM`.
-    unsafe { (*item).Type = ITEM_ROUTINE };
-    // SAFETY: `Option<IoWorkRoutine>` has the same nullable pointer ABI as `*mut c_void`.
-    let routine = unsafe { core::mem::transmute::<Option<IoWorkRoutine>, *mut c_void>(routine) };
-    // SAFETY: `item` is initialized, unqueued, and its device is live.
-    unsafe { queue_io_item(item, routine, queue_type, context) };
-}
-
 /// What a routine queued by `IoQueueWorkItemEx` looks like to a driver:
 /// it is handed the work item too, which it may free or queue again.
 pub(crate) type IoWorkRoutineEx = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut IO_WORKITEM);
-
-/// [`IoQueueWorkItemEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-ioqueueworkitemex):
-/// as [`IoQueueWorkItem`], for a routine that is handed the work item.
-/// As in the pinned kernel, which kind of routine an item has is
-/// decided by `IoQueueWorkItem` alone: an item once queued by it stays
-/// one whose routine is not handed the item.
-///
-/// # Safety
-/// As [`IoQueueWorkItem`].
-pub(crate) unsafe extern "C" fn IoQueueWorkItemEx(
-    item: *mut IO_WORKITEM,
-    routine: Option<IoWorkRoutineEx>,
-    queue_type: u32,
-    context: *mut c_void,
-) {
-    // SAFETY: `Option<IoWorkRoutineEx>` has the same nullable pointer ABI as `*mut c_void`.
-    let routine = unsafe { core::mem::transmute::<Option<IoWorkRoutineEx>, *mut c_void>(routine) };
-    // SAFETY: caller guarantees `item` is initialized, unqueued, and its object is live.
-    unsafe { queue_io_item(item, routine, queue_type, context) };
-}
-
-/// [`IoTryQueueWorkItem`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iotryqueueworkitem):
-/// attempt to queue `item` with `routine` (`fvevol.sys`). Returns `1` (`TRUE`)
-/// when queued, `0` if `item` or `routine` is null.
-///
-/// # Safety
-/// Same as [`IoQueueWorkItemEx`].
-pub(crate) unsafe extern "C" fn IoTryQueueWorkItem(
-    item: *mut IO_WORKITEM,
-    routine: Option<IoWorkRoutineEx>,
-    queue_type: u32,
-    context: *mut c_void,
-) -> u8 {
-    if item.is_null() || routine.is_none() {
-        return 0;
-    }
-    // SAFETY: `Option<IoWorkRoutineEx>` has the same nullable pointer ABI as `*mut c_void`.
-    let routine = unsafe { core::mem::transmute::<Option<IoWorkRoutineEx>, *mut c_void>(routine) };
-    // SAFETY: caller guarantees `item` is initialized, unqueued, and its object is live.
-    unsafe { queue_io_item(item, routine, queue_type, context) };
-    1
-}
 
 // ---- tests --------------------------------------------------------------
 
@@ -612,7 +404,7 @@ pub(crate) unsafe extern "C" fn IoTryQueueWorkItem(
 mod embedded_tests {
     use super::*;
 
-    use crate::kcore::{dpc, time};
+    use crate::kcore::time;
     use crate::test::Slot;
     use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
     use nk_ntabi::ke::KDPC;
@@ -697,7 +489,7 @@ mod embedded_tests {
         }
         // Used once, an item is free to be queued again.
         // SAFETY: a prepared static item that is on no queue.
-        if unsafe { ExTryQueueWorkItem(WORK[1].ptr(), 1) } != 1 {
+        if unsafe { crate::executive::exports::ExTryQueueWorkItem(WORK[1].ptr(), 1) } != 1 {
             return Err("ExTryQueueWorkItem did not say it queued the item");
         }
         if !finished(4) {
@@ -753,11 +545,19 @@ mod embedded_tests {
         for (n, slot) in DPCS.iter().enumerate() {
             // SAFETY: `DPCS[n]` is static test storage for an unqueued DPC.
             unsafe {
-                dpc::KeInitializeDpc(slot.ptr(), Some(from_dpc), (192 + n * 16) as *mut c_void);
+                crate::kcore::exports::KeInitializeDpc(
+                    slot.ptr(),
+                    Some(from_dpc),
+                    (192 + n * 16) as *mut c_void,
+                );
             }
             // SAFETY: `DPCS[n]` was initialized immediately above and is not queued.
             unsafe {
-                dpc::KeInsertQueueDpc(slot.ptr(), core::ptr::null_mut(), core::ptr::null_mut());
+                crate::kcore::exports::KeInsertQueueDpc(
+                    slot.ptr(),
+                    core::ptr::null_mut(),
+                    core::ptr::null_mut(),
+                );
             }
         }
         if !finished(ITEMS as u64) {
@@ -795,7 +595,11 @@ mod embedded_tests {
             // The last use: a routine may free its own item.
             // SAFETY: the item came from `IoAllocateWorkItem`, and a worker
             // took it off the queue before calling this.
-            unsafe { IoFreeWorkItem(IO_ITEM.load(Ordering::Acquire) as *mut IO_WORKITEM) };
+            unsafe {
+                crate::executive::exports::IoFreeWorkItem(
+                    IO_ITEM.load(Ordering::Acquire) as *mut IO_WORKITEM
+                )
+            };
         }
         DONE.fetch_add(1, Ordering::AcqRel);
         // SAFETY: a static, initialised event.
@@ -825,7 +629,7 @@ mod embedded_tests {
         };
         let before = references();
         // SAFETY: `device_object` is a live `DEVICE_OBJECT` owned by the caller.
-        let item = unsafe { IoAllocateWorkItem(device_object) };
+        let item = unsafe { crate::executive::exports::IoAllocateWorkItem(device_object) };
         if item.is_null() {
             return Err("no memory for an I/O work item");
         }
@@ -833,7 +637,14 @@ mod embedded_tests {
         for context in 1..=2usize {
             IO_DEVICE.store(0, Ordering::Release);
             // SAFETY: `item` is initialized and unqueued; `io_routine` frees it on `context == 2`.
-            unsafe { IoQueueWorkItem(item, Some(io_routine), 1, context as *mut c_void) };
+            unsafe {
+                crate::executive::exports::IoQueueWorkItem(
+                    item,
+                    Some(io_routine),
+                    1,
+                    context as *mut c_void,
+                )
+            };
             // SAFETY: `FINISHED` is an initialized static synchronization `KEVENT`.
             let wait_st = unsafe { wait::wait(Some(FINISHED.ptr().cast()), Some(-50_000_000)) };
             if wait_st != wait::STATUS_SUCCESS {
@@ -871,7 +682,7 @@ mod embedded_tests {
         unsafe extern "C" fn routine(_: *mut DEVICE_OBJECT, item: *mut c_void) {
             // SAFETY: the item came from `IoAllocateWorkItem` and is off
             // the queue.
-            unsafe { IoFreeWorkItem(item.cast()) };
+            unsafe { crate::executive::exports::IoFreeWorkItem(item.cast()) };
             DONE.fetch_add(1, Ordering::AcqRel);
         }
         const ROUNDS: u64 = 400;
@@ -881,12 +692,19 @@ mod embedded_tests {
         for round in 0..ROUNDS {
             let device_object = make_device().ok_or("could not create a device object")?;
             // SAFETY: `device_object` is a freshly created live `DEVICE_OBJECT`.
-            let item = unsafe { IoAllocateWorkItem(device_object) };
+            let item = unsafe { crate::executive::exports::IoAllocateWorkItem(device_object) };
             if item.is_null() {
                 return Err("no memory for an I/O work item");
             }
             // SAFETY: `item` is freshly allocated and `routine` frees it on execution.
-            unsafe { IoQueueWorkItem(item, Some(routine), (round % 3) as u32, item.cast()) };
+            unsafe {
+                crate::executive::exports::IoQueueWorkItem(
+                    item,
+                    Some(routine),
+                    (round % 3) as u32,
+                    item.cast(),
+                )
+            };
             // Now and then let the routine get there first.
             if round % 3 == 0 {
                 thread::yield_now();
@@ -1031,7 +849,7 @@ mod embedded_tests {
         /// # Safety
         /// Called as a work routine.
         unsafe extern "C" fn raise(_: *mut c_void) {
-            let _ = crate::kcore::kspin::KfRaiseIrql(irql::DISPATCH_LEVEL);
+            let _ = crate::kcore::exports::KfRaiseIrql(irql::DISPATCH_LEVEL);
         }
         let item = WORK[0].ptr();
         // SAFETY: `WORK[0]` is static test storage off any queue.

@@ -3,7 +3,6 @@
 //! verifier, the headless terminal, a hypervisor's interface.
 
 #![allow(non_snake_case)]
-
 use core::ffi::c_void;
 use nk_executive::headless::{self, Verdict};
 use nk_ntabi::status::{NTSTATUS, STATUS_SUCCESS};

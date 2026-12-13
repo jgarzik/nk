@@ -35,16 +35,18 @@
 
 use super::object::{self, ObjectLock};
 use super::{dpc, irql, thread, time, timer};
-use crate::arch;
-use crate::syscall::capture::PreviousMode;
-use core::ffi::c_void;
-use core::sync::atomic::{AtomicI32, AtomicU8, Ordering};
-use nk_kcore::wait::MAXIMUM_WAIT_OBJECTS;
-use nk_ntabi::ke::{
+pub(super) use crate::arch;
+pub(super) use crate::syscall::capture::PreviousMode;
+pub(super) use core::ffi::c_void;
+pub(super) use core::sync::atomic::{AtomicI32, AtomicU8, Ordering};
+pub(super) use nk_kcore::wait::MAXIMUM_WAIT_OBJECTS;
+pub(super) use nk_ntabi::ke::{
     DISPATCHER_HEADER, EVENT_NOTIFICATION_OBJECT, EVENT_SYNCHRONIZATION_OBJECT, KEVENT, KSEMAPHORE,
     KWAIT_BLOCK, LIST_ENTRY, SEMAPHORE_OBJECT, WAIT_BLOCK_INACTIVE,
 };
-use nk_ntabi::thread::{ALERTED, MISC_FLAG_ALERTABLE, TIMER_WAIT_BLOCK, WAIT_IRQL, WAIT_MODE};
+pub(super) use nk_ntabi::thread::{
+    ALERTED, MISC_FLAG_ALERTABLE, TIMER_WAIT_BLOCK, WAIT_IRQL, WAIT_MODE,
+};
 
 pub(crate) const STATUS_SUCCESS: u32 = 0;
 /// The thread was alerted: an alertable wait returns this.
@@ -57,7 +59,7 @@ pub(crate) const STATUS_TIMEOUT: u32 = 0x102;
 pub(crate) const STATUS_KERNEL_APC: u32 = 0x100;
 
 /// `WAIT_TYPE`: `WaitAll` and `WaitAny`.
-const WAIT_ALL: u8 = 0;
+pub(super) const WAIT_ALL: u8 = 0;
 const WAIT_ANY: u8 = 1;
 /// What a waker claims a wait-for-all thread with: not a status the
 /// wait returns, but "something changed; look again".
@@ -121,7 +123,7 @@ unsafe fn withdraw(object: *mut DISPATCHER_HEADER, block: *mut KWAIT_BLOCK) {
 }
 
 /// Whether an alert in `mode` is waiting for `thread`.
-fn alerted(thread: &thread::Thread, mode: PreviousMode) -> &AtomicU8 {
+pub(super) fn alerted(thread: &thread::Thread, mode: PreviousMode) -> &AtomicU8 {
     // SAFETY: `thread` is a live `SafeBody` `Thread`; `ALERTED + mode` is a
     // valid byte field (`mode` is 0 or 1).
     unsafe {
@@ -1043,88 +1045,6 @@ pub(crate) unsafe fn read_state_event_raw(event: *mut KEVENT) -> i32 {
     unsafe { object::read_signal(header) }
 }
 
-/// [`KeInitializeEvent`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-keinitializeevent).
-/// `kind` is 0 for a notification event, 1 for a synchronization event.
-///
-/// # Safety
-/// `event` points to writable storage for a `KEVENT`.
-#[deprecated(
-    note = "use ke::Event / EventSlot / StaticEvent for NK events or ke::wait::init_event_raw for driver KEVENT pointers"
-)]
-pub(crate) unsafe extern "C" fn KeInitializeEvent(event: *mut KEVENT, kind: u32, state: u8) {
-    let kind = if kind == 0 {
-        EventKind::Notification
-    } else {
-        EventKind::Synchronization
-    };
-    // SAFETY: caller guarantees `event` points to writable `KEVENT` storage.
-    unsafe { init_event_raw(event, kind, state != 0) };
-}
-
-/// [`KeSetEvent`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kesetevent).
-/// Returns the previous signal state. Applies `increment` as a dynamic
-/// priority boost to woken threads; `wait` changes nothing.
-///
-/// # Safety
-/// `event` is a live, initialised `KEVENT`.
-#[deprecated(
-    note = "use ke::Event::set / set_with_boost for NK events or ke::wait::set_event_raw for driver KEVENT pointers"
-)]
-pub(crate) unsafe extern "C" fn KeSetEvent(event: *mut KEVENT, increment: i32, _wait: u8) -> i32 {
-    // SAFETY: caller guarantees `event` points to a live, initialized `KEVENT`.
-    unsafe { set_event_raw(event, increment) }
-}
-
-/// [`KePulseEvent`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kepulseevent):
-/// atomically signal `event`, release eligible waiters, and immediately
-/// reset the event to non-signalled. Returns the previous signal state.
-///
-/// # Safety
-/// `event` is a live, initialised `KEVENT`.
-#[deprecated(note = "use ke::wait::pulse_event_raw for driver/OB KEVENT pointers")]
-pub(crate) unsafe extern "C" fn KePulseEvent(event: *mut KEVENT, increment: i32, _wait: u8) -> i32 {
-    // SAFETY: caller guarantees `event` points to a live, initialized `KEVENT`.
-    unsafe { pulse_event_raw(event, increment) }
-}
-
-/// [`KeResetEvent`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-keresetevent).
-/// Returns the previous signal state.
-///
-/// # Safety
-/// `event` is a live, initialised `KEVENT`.
-#[deprecated(
-    note = "use ke::Event::reset for NK events or ke::wait::reset_event_raw for driver KEVENT pointers"
-)]
-pub(crate) unsafe extern "C" fn KeResetEvent(event: *mut KEVENT) -> i32 {
-    // SAFETY: caller guarantees `event` points to a live, initialized `KEVENT`.
-    unsafe { reset_event_raw(event) }
-}
-
-/// [`KeClearEvent`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-keclearevent):
-/// make the event not signalled.
-///
-/// # Safety
-/// `event` is a live, initialised `KEVENT`.
-#[deprecated(
-    note = "use ke::Event::clear for NK events or ke::wait::clear_event_raw for driver KEVENT pointers"
-)]
-pub(crate) unsafe extern "C" fn KeClearEvent(event: *mut KEVENT) {
-    // SAFETY: caller guarantees `event` points to a live, initialized `KEVENT`.
-    unsafe { clear_event_raw(event) };
-}
-
-/// [`KeReadStateEvent`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kereadstateevent).
-///
-/// # Safety
-/// `event` is a live, initialised `KEVENT`.
-#[deprecated(
-    note = "use ke::Event::is_signaled for NK events or ke::wait::read_state_event_raw for driver KEVENT pointers"
-)]
-pub(crate) unsafe extern "C" fn KeReadStateEvent(event: *mut KEVENT) -> i32 {
-    // SAFETY: caller guarantees `event` points to a live, initialized `KEVENT`.
-    unsafe { read_state_event_raw(event) }
-}
-
 /// Initialize a `KSEMAPHORE` with initial `count` and maximum `limit`.
 pub(crate) fn init_semaphore(
     semaphore: &mut core::mem::MaybeUninit<KSEMAPHORE>,
@@ -1148,65 +1068,6 @@ pub(crate) fn init_semaphore(
     let waiters = &raw mut dst.Header.WaitListHead;
     dst.Header.WaitListHead.Flink = waiters;
     dst.Header.WaitListHead.Blink = waiters;
-}
-
-/// [`KeInitializeSemaphore`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-keinitializesemaphore).
-///
-/// # Safety
-/// `semaphore` points to writable storage for a `KSEMAPHORE`.
-#[deprecated(note = "NT export shim; interior code must call `kcore::wait::init_semaphore`")]
-pub(crate) unsafe extern "C" fn KeInitializeSemaphore(
-    semaphore: *mut KSEMAPHORE,
-    count: i32,
-    limit: i32,
-) {
-    // SAFETY: per the contract.
-    init_semaphore(
-        unsafe { &mut *semaphore.cast::<core::mem::MaybeUninit<KSEMAPHORE>>() },
-        count,
-        limit,
-    );
-}
-
-/// [`KeReleaseSemaphore`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kereleasesemaphore).
-/// Returns the previous count. Going past the limit raises
-/// `STATUS_SEMAPHORE_LIMIT_EXCEEDED` on Windows; NK has no exceptions to
-/// raise yet, and an unhandled one stops Windows too.
-///
-/// # Safety
-/// `semaphore` is a live, initialised `KSEMAPHORE`.
-#[deprecated(note = "NT export shim; interior code must call `kcore::wait::try_release_semaphore`")]
-pub(crate) unsafe extern "C" fn KeReleaseSemaphore(
-    semaphore: *mut KSEMAPHORE,
-    _increment: i32,
-    adjustment: i32,
-    _wait: u8,
-) -> i32 {
-    let header = semaphore
-        .wrapping_byte_add(core::mem::offset_of!(KSEMAPHORE, Header))
-        .cast::<DISPATCHER_HEADER>();
-    let limit_slot = semaphore
-        .wrapping_byte_add(core::mem::offset_of!(KSEMAPHORE, Limit))
-        .cast::<i32>();
-    let (previous, woken) = {
-        // SAFETY: caller guarantees `semaphore` is a live, initialized `KSEMAPHORE`.
-        let lock = unsafe { ObjectLock::take(header) };
-        let previous = lock.signal_state();
-        // SAFETY: `lock` holds `semaphore`'s `ObjectLock`.
-        let limit = unsafe { limit_slot.read() };
-        match nk_kcore::wait::semaphore_release(previous, adjustment, limit) {
-            Some(count) => {
-                lock.set_signal_state(count);
-            }
-            None => crate::debug::bugcheck(format_args!(
-                "0x0000001E KMODE_EXCEPTION_NOT_HANDLED: STATUS_SEMAPHORE_LIMIT_EXCEEDED \
-                 (count {previous}, release {adjustment}, limit {limit})"
-            )),
-        }
-        (previous, lock.satisfy())
-    };
-    woken.ready();
-    previous
 }
 
 /// Release `semaphore` by `adjustment` without bugchecking on limit overflow
@@ -1243,111 +1104,6 @@ pub(crate) unsafe fn try_release_semaphore(
     Ok(previous)
 }
 
-/// [`KeReadStateSemaphore`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kereadstatesemaphore).
-///
-/// # Safety
-/// `semaphore` is a live, initialised `KSEMAPHORE`.
-pub(crate) unsafe extern "C" fn KeReadStateSemaphore(semaphore: *mut KSEMAPHORE) -> i32 {
-    let header = semaphore
-        .wrapping_byte_add(core::mem::offset_of!(KSEMAPHORE, Header))
-        .cast::<DISPATCHER_HEADER>();
-    // SAFETY: caller guarantees `semaphore` is a live, initialized `KSEMAPHORE`.
-    unsafe { object::read_signal(header) }
-}
-
-/// [`KeWaitForSingleObject`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kewaitforsingleobject).
-/// An alertable wait returns `STATUS_ALERTED` when the thread is
-/// alerted ([`alert`]). A wait entered at `PASSIVE_LEVEL` runs the
-/// kernel APCs queued to its thread and goes on waiting.
-///
-/// # Safety
-/// `object` is a live dispatcher object that stays valid until this
-/// returns; `timeout` is null or points to a due time.
-#[deprecated(
-    note = "NT export shim; interior code must call `ke::wait::wait` or `ke::wait::wait_as`"
-)]
-pub(crate) unsafe extern "C" fn KeWaitForSingleObject(
-    object: *mut c_void,
-    _wait_reason: u32,
-    wait_mode: i8,
-    alertable: u8,
-    timeout: *const i64,
-) -> i32 {
-    let timeout = (!timeout.is_null()).then(|| {
-        // SAFETY: caller guarantees non-null `timeout` points to a readable `i64`.
-        unsafe { timeout.read_unaligned() }
-    });
-    // SAFETY: caller guarantees `object` is a live dispatcher object until return.
-    let status = unsafe {
-        wait_as(
-            Some(object.cast()),
-            timeout,
-            crate::syscall::capture::PreviousMode::from_raw(wait_mode),
-            alertable != 0,
-        )
-    };
-    status as i32
-}
-
-/// [`KeWaitForMultipleObjects`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kewaitformultipleobjects).
-/// `wait_type` is 0 to wait for all, 1 for any. More than three objects
-/// need the caller's wait blocks; more than 64, or more than three
-/// without, stops the system as on Windows.
-///
-/// # Safety
-/// `object` points to `count` pointers to live dispatcher objects that
-/// stay valid until this returns; `timeout` is null or points to a due
-/// time; `wait_block_array` is null or has room for `count` wait blocks.
-#[deprecated(note = "NT export shim; interior code must call `kcore::wait::wait_objects_as`")]
-pub(crate) unsafe extern "C" fn KeWaitForMultipleObjects(
-    count: u32,
-    object: *const *mut c_void,
-    wait_type: u32,
-    _wait_reason: u32,
-    wait_mode: i8,
-    alertable: u8,
-    timeout: *const i64,
-    wait_block_array: *mut KWAIT_BLOCK,
-) -> i32 {
-    let count = count as usize;
-    if !nk_kcore::wait::count_allowed(count, !wait_block_array.is_null()) {
-        crate::debug::bugcheck(format_args!(
-            "0x0000000C MAXIMUM_WAIT_OBJECTS_EXCEEDED: a wait on {count} objects"
-        ));
-    }
-    let mut objects = [core::ptr::null_mut::<DISPATCHER_HEADER>(); MAXIMUM_WAIT_OBJECTS];
-    let all = wait_type == u32::from(WAIT_ALL);
-    for (index, slot) in objects.iter_mut().enumerate().take(count) {
-        let elem = object.wrapping_add(index);
-        // SAFETY: caller guarantees `object` points to `count` readable object pointers.
-        *slot = unsafe { elem.read_unaligned() }.cast();
-    }
-    if all && nk_kcore::wait::repeated(&objects[..count]) {
-        return nk_ntabi::status::STATUS_INVALID_PARAMETER;
-    }
-    let timeout = (!timeout.is_null()).then(|| {
-        // SAFETY: caller guarantees non-null `timeout` points to a readable `i64`.
-        unsafe { timeout.read_unaligned() }
-    });
-    let blocks = if wait_block_array.is_null() {
-        thread::CurrentThread::current().wait_block(0)
-    } else {
-        wait_block_array
-    };
-    // SAFETY: caller guarantees all `count` objects stay live and `blocks` has room for `count`.
-    let status = unsafe {
-        wait_objects_as(
-            &objects[..count],
-            all,
-            timeout,
-            blocks,
-            PreviousMode::from_raw(wait_mode),
-            alertable != 0,
-        )
-    };
-    status as i32
-}
-
 /// Delay the current thread in `wait_mode` (alertable when `alertable` is true)
 /// for `interval` (negative = relative 100 ns units from now, positive =
 /// absolute system time). Returns `STATUS_SUCCESS` when the interval elapses,
@@ -1377,26 +1133,6 @@ pub(crate) fn delay(interval_100ns: i64) {
     );
 }
 
-/// [`KeDelayExecutionThread`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kedelayexecutionthread).
-/// An alertable delay ends early, with `STATUS_ALERTED`, when the
-/// thread is alerted.
-///
-/// # Safety
-/// `interval` points to a due time.
-pub(crate) unsafe extern "C" fn KeDelayExecutionThread(
-    wait_mode: i8,
-    alertable: u8,
-    interval: *const i64,
-) -> i32 {
-    // SAFETY: caller guarantees `interval` points to a readable `i64`.
-    let due = unsafe { interval.read_unaligned() };
-    delay_as(
-        crate::syscall::capture::PreviousMode::from_raw(wait_mode),
-        alertable != 0,
-        due,
-    )
-}
-
 // ---- tests --------------------------------------------------------------
 
 #[cfg(feature = "selftest")]
@@ -1420,12 +1156,18 @@ mod embedded_tests {
 
     fn init_event(event: &Slot<KEVENT>, synchronization: bool, state: bool) {
         // SAFETY: static storage that nothing is waiting on.
-        unsafe { KeInitializeEvent(event.ptr(), u32::from(synchronization), u8::from(state)) };
+        unsafe {
+            crate::kcore::exports::KeInitializeEvent(
+                event.ptr(),
+                u32::from(synchronization),
+                u8::from(state),
+            )
+        };
     }
 
     fn set(event: &Slot<KEVENT>) -> i32 {
         // SAFETY: a static, initialised event.
-        unsafe { KeSetEvent(event.ptr(), 0, 0) }
+        unsafe { crate::kcore::exports::KeSetEvent(event.ptr(), 0, 0) }
     }
 
     /// Wait on a test event, the way a driver would call for it; `ms` is a
@@ -1483,10 +1225,10 @@ mod embedded_tests {
             return Err("setting a notification event did not wake all three waiters");
         }
         // SAFETY: `EVENT` is a static, initialized notification event.
-        let state = unsafe { KeReadStateEvent(EVENT.ptr()) };
+        let state = unsafe { crate::kcore::exports::KeReadStateEvent(EVENT.ptr()) };
         let again = wait_event(&EVENT, None);
         // SAFETY: `EVENT` is a static, initialized notification event.
-        let reset = unsafe { KeResetEvent(EVENT.ptr()) };
+        let reset = unsafe { crate::kcore::exports::KeResetEvent(EVENT.ptr()) };
         if state != 1 || again != STATUS_SUCCESS || reset != 1 {
             return Err("a notification event did not stay signalled until reset");
         }
@@ -1643,7 +1385,7 @@ mod embedded_tests {
         let before = thread::count();
         let sem = SEMAPHORE.ptr();
         // SAFETY: static storage, not waited on.
-        unsafe { KeInitializeSemaphore(sem, 2, 64) };
+        unsafe { crate::kcore::exports::KeInitializeSemaphore(sem, 2, 64) };
         // SAFETY: `sem` is a static, initialized semaphore.
         let s1 = unsafe { wait(Some(sem.cast()), Some(0)) };
         // SAFETY: `sem` is a static, initialized semaphore.
@@ -1663,12 +1405,12 @@ mod embedded_tests {
             let n = (released % 3 + 1).min(UNITS - released);
             // Stay well under the limit: the takers may lag.
             // SAFETY: a static, initialised semaphore.
-            while unsafe { KeReadStateSemaphore(sem) } > 32 {
+            while unsafe { crate::kcore::exports::KeReadStateSemaphore(sem) } > 32 {
                 thread::yield_now();
             }
             let n_i32 = i32::try_from(n).unwrap_or(i32::MAX);
             // SAFETY: as above.
-            unsafe { KeReleaseSemaphore(sem, 0, n_i32, 0) };
+            unsafe { crate::kcore::exports::KeReleaseSemaphore(sem, 0, n_i32, 0) };
             released += n;
         }
         let deadline = time::interrupt_time() + 50_000_000;
@@ -1677,11 +1419,11 @@ mod embedded_tests {
         }
         let taken = TAKEN.load(Ordering::Acquire);
         // SAFETY: as above.
-        let left = unsafe { KeReadStateSemaphore(sem) };
+        let left = unsafe { crate::kcore::exports::KeReadStateSemaphore(sem) };
         STOP.store(true, Ordering::Release);
         let takers_i32 = i32::try_from(TAKERS).unwrap_or(i32::MAX);
         // SAFETY: as above. One unit each to let the takers see the stop.
-        unsafe { KeReleaseSemaphore(sem, 0, takers_i32, 0) };
+        unsafe { crate::kcore::exports::KeReleaseSemaphore(sem, 0, takers_i32, 0) };
         settle(before);
         if taken != UNITS || left != 0 {
             return Err("units released to a semaphore were lost or taken twice");
@@ -1776,7 +1518,8 @@ mod embedded_tests {
         STOP.store(true, Ordering::Release);
         settle(before);
         // SAFETY: a static, initialised event.
-        let left = u64::try_from(unsafe { KeReadStateEvent(EVENT.ptr()) }).unwrap_or(0);
+        let left = u64::try_from(unsafe { crate::kcore::exports::KeReadStateEvent(EVENT.ptr()) })
+            .unwrap_or(0);
         if TAKEN.load(Ordering::Acquire) + left != effective {
             return Err("settings of an event were lost or taken twice");
         }
@@ -1899,13 +1642,17 @@ mod embedded_tests {
         let asked = time::interrupt_time();
         let a1 = alert_me().cast_unsigned();
         // SAFETY: `interval` is a live local `i64`.
-        let d1 = unsafe { KeDelayExecutionThread(0, 1, &raw const interval) }.cast_unsigned();
+        let d1 =
+            unsafe { crate::kcore::exports::KeDelayExecutionThread(0, 1, &raw const interval) }
+                .cast_unsigned();
         // SAFETY: `interval` is a live local `i64`.
-        let d2 = unsafe { KeDelayExecutionThread(0, 1, &raw const interval) }.cast_unsigned();
+        let d2 =
+            unsafe { crate::kcore::exports::KeDelayExecutionThread(0, 1, &raw const interval) }
+                .cast_unsigned();
         let a2 = alert_me().cast_unsigned();
         // SAFETY: `objects` holds two static, initialized events and `none` is a local `i64`.
         let m1 = unsafe {
-            KeWaitForMultipleObjects(
+            crate::kcore::exports::KeWaitForMultipleObjects(
                 2,
                 objects.as_ptr(),
                 1,
@@ -1920,7 +1667,7 @@ mod embedded_tests {
         let a3 = alert_me().cast_unsigned();
         // SAFETY: `objects` holds two static, initialized events and `none` is a local `i64`.
         let m2 = unsafe {
-            KeWaitForMultipleObjects(
+            crate::kcore::exports::KeWaitForMultipleObjects(
                 2,
                 objects.as_ptr(),
                 0,
@@ -1938,7 +1685,7 @@ mod embedded_tests {
         // must check ALERTABLE + USER_MODE atomically under the thread's ObjectLock.
         let body = object::create(&object::EVENT_TYPE, size_of::<KEVENT>()).ok_or("no memory")?;
         // SAFETY: `body` is a fresh `KEVENT` object owned by this test.
-        unsafe { KeInitializeEvent(body.cast(), 0, 0) };
+        unsafe { crate::kcore::exports::KeInitializeEvent(body.cast(), 0, 0) };
         // SAFETY: `body` is a referenced OB object.
         let opened = unsafe { handle::open(body, 0) };
         // SAFETY: releases our creation reference after `handle::open`.
@@ -1968,7 +1715,7 @@ mod embedded_tests {
         let mut apc: nk_ntabi::ke::KAPC = unsafe { core::mem::zeroed() };
         // SAFETY: `apc` is live stack storage and `me` is the live running thread.
         unsafe {
-            crate::kcore::apc::KeInitializeApc(
+            crate::kcore::exports::KeInitializeApc(
                 &raw mut apc,
                 me,
                 0, // OriginalApcEnvironment
@@ -1995,7 +1742,7 @@ mod embedded_tests {
         // alertable wait while the APC is queued, and stops claiming once removed.
         // SAFETY: `apc` was initialized above for `me` and is removed before frame exit.
         let inserted = unsafe {
-            crate::kcore::apc::KeInsertQueueApc(
+            crate::kcore::exports::KeInsertQueueApc(
                 &raw mut apc,
                 core::ptr::null_mut(),
                 core::ptr::null_mut(),
@@ -2037,7 +1784,7 @@ mod embedded_tests {
         // `interrupt_for_user_apc` (e.g. a late handoff after removal) must
         // NOT interrupt a new alertable UserMode wait.
         // SAFETY: `apc` was initialized and queued for `me` above.
-        let removed = unsafe { crate::kcore::apc::KeRemoveQueueApc(&raw mut apc) } != 0;
+        let removed = unsafe { crate::kcore::exports::KeRemoveQueueApc(&raw mut apc) } != 0;
         drop(old);
         let _ = crate::kcore::apc::pop_user_apc();
         let old2 = irql::raise_to(irql::DISPATCH_LEVEL);
@@ -2203,7 +1950,8 @@ mod embedded_tests {
             let asked = time::interrupt_time();
             let interval = -ms * 10_000i64;
             // SAFETY: the interval is a local.
-            let status = unsafe { KeDelayExecutionThread(0, 0, &raw const interval) };
+            let status =
+                unsafe { crate::kcore::exports::KeDelayExecutionThread(0, 0, &raw const interval) };
             let waited = time::interrupt_time() - asked;
             let ms_u64 = ms.cast_unsigned();
             if status != 0 || waited < ms_u64 * 10_000 {
@@ -2248,14 +1996,20 @@ mod embedded_tests {
         init_event(&EVENT, true, false);
         // SAFETY: static storage for a `KDPC`, not queued.
         unsafe {
-            dpc::KeInitializeDpc(
+            crate::kcore::exports::KeInitializeDpc(
                 DPC.ptr(),
                 Some(routine),
                 core::ptr::without_provenance_mut(usize::from(lowered)),
             );
         }
         // SAFETY: `DPC` was just initialized above.
-        unsafe { dpc::KeInsertQueueDpc(DPC.ptr(), core::ptr::null_mut(), core::ptr::null_mut()) };
+        unsafe {
+            crate::kcore::exports::KeInsertQueueDpc(
+                DPC.ptr(),
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+            )
+        };
     }
 
     static EVENTS: [Slot<KEVENT>; 4] = [const { Slot::new() }; 4];
@@ -2265,7 +2019,7 @@ mod embedded_tests {
         let mut bits = 0;
         for (index, event) in EVENTS.iter().enumerate() {
             // SAFETY: static, initialised events.
-            if unsafe { KeReadStateEvent(event.ptr()) } != 0 {
+            if unsafe { crate::kcore::exports::KeReadStateEvent(event.ptr()) } != 0 {
                 bits |= 1 << index;
             }
         }
@@ -2297,7 +2051,7 @@ mod embedded_tests {
         // SAFETY: static, initialised events; the due time and the blocks
         // are locals that outlive the call.
         unsafe {
-            KeWaitForMultipleObjects(
+            crate::kcore::exports::KeWaitForMultipleObjects(
                 count_u32,
                 objects.as_ptr(),
                 u32::from(!all),
@@ -2340,7 +2094,7 @@ mod embedded_tests {
         let none = 0i64;
         // SAFETY: static, initialised events; the due time is a local.
         let status = unsafe {
-            KeWaitForMultipleObjects(
+            crate::kcore::exports::KeWaitForMultipleObjects(
                 3,
                 objects.as_ptr(),
                 1,
@@ -2377,7 +2131,7 @@ mod embedded_tests {
         let none = 0i64;
         // SAFETY: a static, initialised event; the due time is a local.
         let status = unsafe {
-            KeWaitForMultipleObjects(
+            crate::kcore::exports::KeWaitForMultipleObjects(
                 2,
                 twice.as_ptr(),
                 0,

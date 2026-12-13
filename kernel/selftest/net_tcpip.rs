@@ -625,8 +625,9 @@ fn test_external(provider: &WskProviderNpi) -> Result<String, String> {
                     last_bind_err = s;
                     let mut delay = -(200 * 10_000i64);
                     // SAFETY: sleep 200ms at PASSIVE_LEVEL before retrying WskBind.
-                    let _ =
-                        unsafe { crate::kcore::wait::KeDelayExecutionThread(0, 0, &raw mut delay) };
+                    let _ = unsafe {
+                        crate::kcore::exports::KeDelayExecutionThread(0, 0, &raw mut delay)
+                    };
                 }
             }
         }

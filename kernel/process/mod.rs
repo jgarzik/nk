@@ -658,7 +658,8 @@ pub(crate) fn thread_information_test() -> Result<u32, &'static str> {
         }
     };
     // SAFETY: the referenced thread.
-    let priority = |new: i32| unsafe { thread::KeSetPriorityThread(other.cast(), new) };
+    let priority =
+        |new: i32| unsafe { crate::kcore::exports::KeSetPriorityThread(other.cast(), new) };
     let kept = || {
         let prio_slot = thread::object_field!(other, PRIORITY, u8);
         // SAFETY: `other` is kept alive by our reference; read its `PRIORITY` byte.

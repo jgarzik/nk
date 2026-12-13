@@ -27,13 +27,15 @@
 
 #![allow(non_snake_case)]
 
-use crate::arch;
-use core::sync::atomic::{AtomicU64, Ordering};
+pub(super) use crate::arch;
+#[cfg(feature = "selftest")]
+use core::sync::atomic::AtomicU64;
+pub(super) use core::sync::atomic::Ordering;
 use nk_executive::slist::{self, Header};
 use nk_ntabi::ex::{SLIST_ENTRY, SLIST_HEADER};
 
 /// The header as its two quadwords are now.
-fn load(header: &SLIST_HEADER) -> Header {
+pub(super) fn load(header: &SLIST_HEADER) -> Header {
     Header {
         alignment: header.Alignment.load(Ordering::Acquire),
         region: header.Region.load(Ordering::Acquire),
@@ -45,7 +47,7 @@ const fn pair(header: Header) -> u128 {
 }
 
 /// Make the header `new` if it is `old`.
-fn swap(header: &SLIST_HEADER, old: Header, new: Header) -> bool {
+pub(super) fn swap(header: &SLIST_HEADER, old: Header, new: Header) -> bool {
     // SAFETY: `SLIST_HEADER` is 16-byte aligned and consists solely of two
     // `AtomicU64` (`UnsafeCell<u64>`) fields, so 16-byte atomic CAS through
     // `&SLIST_HEADER` respects interior mutability and alignment.
@@ -55,109 +57,6 @@ fn swap(header: &SLIST_HEADER, old: Header, new: Header) -> bool {
             pair(old),
             pair(new),
         )
-    }
-}
-
-/// [`InitializeSListHead`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-initializeslisthead):
-/// an empty list is all zero.
-///
-/// # Safety
-/// `header` points to writable, 16-byte aligned storage for a header
-/// nothing else is using.
-pub(crate) unsafe extern "C" fn InitializeSListHead(header: *mut SLIST_HEADER) {
-    // SAFETY: per the contract.
-    unsafe {
-        header.write(SLIST_HEADER {
-            Alignment: AtomicU64::new(0),
-            Region: AtomicU64::new(0),
-        });
-    }
-}
-
-/// [`ExQueryDepthSList`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exquerydepthslist):
-/// how many entries the list has.
-///
-/// # Safety
-/// `header` points to a live `SLIST_HEADER`.
-pub(crate) unsafe extern "C" fn ExQueryDepthSList(header: *mut SLIST_HEADER) -> u16 {
-    // SAFETY: per the contract.
-    slist::depth(load(unsafe { &*header }))
-}
-
-/// `FirstEntrySList` (`wdm.h`): the entry the list would give next,
-/// without taking it; null if the list is empty.
-///
-/// # Safety
-/// `header` points to a live `SLIST_HEADER`.
-pub(crate) unsafe extern "C" fn FirstEntrySList(header: *mut SLIST_HEADER) -> *mut SLIST_ENTRY {
-    // SAFETY: per the contract.
-    match slist::first(load(unsafe { &*header })) {
-        #[expect(clippy::cast_possible_truncation, reason = "64-bit target")]
-        Some(first) => core::ptr::with_exposed_provenance_mut(first as usize),
-        None => core::ptr::null_mut(),
-    }
-}
-
-/// `ExpInterlockedPushEntrySList`, what
-/// [`ExInterlockedPushEntrySList`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exinterlockedpushentryslist)
-/// and `InterlockedPushEntrySList` compile to: put `entry` first.
-/// Returns the entry that was first, or null.
-///
-/// # Safety
-/// `header` points to a live `SLIST_HEADER`; `entry` to an entry on no
-/// list, which stays valid while it is on this one.
-pub(crate) unsafe extern "C" fn ExpInterlockedPushEntrySList(
-    header: *mut SLIST_HEADER,
-    entry: *mut SLIST_ENTRY,
-) -> *mut SLIST_ENTRY {
-    // SAFETY: per the contract.
-    let hdr = unsafe { &*header };
-    loop {
-        let old = load(hdr);
-        let Ok((new, next)) = slist::push(old, entry as u64) else {
-            crate::debug::bugcheck(format_args!(
-                "0x0000001E KMODE_EXCEPTION_NOT_HANDLED: STATUS_DATATYPE_MISALIGNMENT \
-                 (the list entry {entry:p} is not 16-byte aligned)"
-            ));
-        };
-        let next = next as *mut SLIST_ENTRY;
-        // SAFETY: per the contract. Until the swap the entry is the caller's alone.
-        // Atomic store pairs with the speculative relaxed load in
-        // `ExpInterlockedPopEntrySList`; the 16-byte CAS in `swap`
-        // publishes the link before another CPU can observe it.
-        unsafe { (*entry).Next.store(next, Ordering::Relaxed) };
-        if swap(hdr, old, new) {
-            return next;
-        }
-    }
-}
-
-/// `ExpInterlockedPopEntrySList`, what
-/// [`ExInterlockedPopEntrySList`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exinterlockedpopentryslist)
-/// and `InterlockedPopEntrySList` compile to: take the first entry off.
-/// Null if the list is empty.
-///
-/// # Safety
-/// `header` points to a live `SLIST_HEADER` whose entries, while
-/// listed, are valid, and whose popped entries stay mapped.
-pub(crate) unsafe extern "C" fn ExpInterlockedPopEntrySList(
-    header: *mut SLIST_HEADER,
-) -> *mut SLIST_ENTRY {
-    // SAFETY: per the contract.
-    let hdr = unsafe { &*header };
-    loop {
-        let old = load(hdr);
-        let Some(first) = slist::first(old) else {
-            return core::ptr::null_mut();
-        };
-        let first = first as *mut SLIST_ENTRY;
-        // SAFETY: per the contract. Entries are 16-byte aligned, so an atomic
-        // relaxed load avoids a Rust data race if another CPU pops and reuses
-        // `first` concurrently; the CAS below decides.
-        let next = unsafe { (*first).Next.load(Ordering::Relaxed) };
-        if swap(hdr, old, slist::pop(old, next as u64)) {
-            return first;
-        }
     }
 }
 
@@ -173,21 +72,6 @@ pub(crate) fn flush(header: &SLIST_HEADER) -> *mut SLIST_ENTRY {
             return first as *mut SLIST_ENTRY;
         }
     }
-}
-
-/// `ExpInterlockedFlushSList`, what
-/// [`ExInterlockedFlushSList`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exinterlockedflushslist)
-/// compiles to: take every entry off. Returns the first, which leads to
-/// the rest through `Next`; null if the list was empty.
-///
-/// # Safety
-/// `header` points to a live `SLIST_HEADER`.
-#[deprecated(note = "NT export shim; interior code must call `executive::slist::flush`")]
-pub(crate) unsafe extern "C" fn ExpInterlockedFlushSList(
-    header: *mut SLIST_HEADER,
-) -> *mut SLIST_ENTRY {
-    // SAFETY: per the contract.
-    flush(unsafe { &*header })
 }
 
 // ---- tests --------------------------------------------------------------
@@ -248,7 +132,7 @@ mod embedded_tests {
                 .write_bytes(0xEE, size_of::<SLIST_HEADER>());
         }
         // SAFETY: `LIST` is 16-byte aligned writable storage not accessed concurrently.
-        unsafe { InitializeSListHead(LIST.ptr()) };
+        unsafe { crate::executive::exports::InitializeSListHead(LIST.ptr()) };
         for (index, number) in (0..ITEMS).zip(1u32..) {
             let slot = item(index);
             // SAFETY: `STORE[index]` is exclusive static test storage during setup.
@@ -316,33 +200,34 @@ mod embedded_tests {
         fresh();
         let list = LIST.ptr();
         // SAFETY: `LIST` was initialized by `fresh()`.
-        let init_depth = unsafe { ExQueryDepthSList(list) };
+        let init_depth = unsafe { crate::executive::exports::ExQueryDepthSList(list) };
         // SAFETY: `LIST` is an initialized static `SLIST_HEADER`.
-        let init_pop = unsafe { ExpInterlockedPopEntrySList(list) };
+        let init_pop = unsafe { crate::executive::exports::ExpInterlockedPopEntrySList(list) };
         if init_depth != 0 || low_half() != 0 || !init_pop.is_null() {
             return Err("an initialised list is not empty and zero");
         }
         for index in 0u32..3 {
             let entry = item(index as usize).cast();
             // SAFETY: `LIST` is live and `STORE[index]` is initialized and unlinked.
-            let was_first = unsafe { ExpInterlockedPushEntrySList(list, entry) };
+            let was_first =
+                unsafe { crate::executive::exports::ExpInterlockedPushEntrySList(list, entry) };
             if number(was_first) != index {
                 return Err("a push did not return the entry that was first");
             }
             let count = index + 1;
             // SAFETY: `LIST` is an initialized static `SLIST_HEADER`.
-            let depth = unsafe { ExQueryDepthSList(list) };
+            let depth = unsafe { crate::executive::exports::ExQueryDepthSList(list) };
             if u32::from(depth) != count || low_half() != count << 16 | count {
                 return Err("a push did not add one to the depth and to the sequence number");
             }
         }
         // SAFETY: `LIST` is an initialized static `SLIST_HEADER`.
-        let popped = unsafe { ExpInterlockedPopEntrySList(list) };
+        let popped = unsafe { crate::executive::exports::ExpInterlockedPopEntrySList(list) };
         if number(popped) != 3 || low_half() != 0x0003_0002 {
             return Err("a pop did not take the last entry pushed and leave the sequence number");
         }
         // SAFETY: `LIST` is an initialized static `SLIST_HEADER`.
-        let chain = unsafe { ExpInterlockedFlushSList(list) };
+        let chain = unsafe { crate::executive::exports::ExpInterlockedFlushSList(list) };
         let second = if chain.is_null() {
             chain
         } else {
@@ -359,24 +244,26 @@ mod embedded_tests {
             return Err("a flush did not hand back the chain, newest first");
         }
         // SAFETY: `LIST` is an initialized static `SLIST_HEADER`.
-        let depth_after_flush = unsafe { ExQueryDepthSList(list) };
+        let depth_after_flush = unsafe { crate::executive::exports::ExQueryDepthSList(list) };
         if depth_after_flush != 0 || low_half() != 0x0003_0000 {
             return Err("a flushed list is not empty with its sequence number kept");
         }
         // SAFETY: `LIST` is an initialized static `SLIST_HEADER`.
-        let empty_flush = unsafe { ExpInterlockedFlushSList(list) };
+        let empty_flush = unsafe { crate::executive::exports::ExpInterlockedFlushSList(list) };
         // SAFETY: `LIST` is an initialized static `SLIST_HEADER`.
-        let empty_pop = unsafe { ExpInterlockedPopEntrySList(list) };
+        let empty_pop = unsafe { crate::executive::exports::ExpInterlockedPopEntrySList(list) };
         if !empty_flush.is_null() || !empty_pop.is_null() || low_half() != 0x0003_0000 {
             return Err("flushing or popping an empty list changed it");
         }
         // SAFETY: `LIST` is live and `STORE[0]` was flushed off the list above.
-        let repush = unsafe { ExpInterlockedPushEntrySList(list, item(0).cast()) };
+        let repush = unsafe {
+            crate::executive::exports::ExpInterlockedPushEntrySList(list, item(0).cast())
+        };
         if !repush.is_null() || low_half() != 0x0004_0001 {
             return Err("the sequence number did not go on from where it was");
         }
         // SAFETY: `LIST` is an initialized static `SLIST_HEADER`.
-        let _ = unsafe { ExpInterlockedPopEntrySList(list) };
+        let _ = unsafe { crate::executive::exports::ExpInterlockedPopEntrySList(list) };
         Ok(low_half())
     }
 
@@ -392,10 +279,10 @@ mod embedded_tests {
         for round in 0..ROUNDS {
             let mut taken = if (round % 97) as usize == index {
                 // SAFETY: `LIST` is an initialized static `SLIST_HEADER` with `STORE` entries.
-                unsafe { ExpInterlockedFlushSList(list) }
+                unsafe { crate::executive::exports::ExpInterlockedFlushSList(list) }
             } else {
                 // SAFETY: `LIST` is an initialized static `SLIST_HEADER` with `STORE` entries.
-                let one = unsafe { ExpInterlockedPopEntrySList(list) };
+                let one = unsafe { crate::executive::exports::ExpInterlockedPopEntrySList(list) };
                 if !one.is_null() {
                     // SAFETY: `one` was popped exclusively by this thread from `STORE`.
                     unsafe { (*one).Next.store(core::ptr::null_mut(), Ordering::Relaxed) };
@@ -413,7 +300,7 @@ mod embedded_tests {
                     crate::kcore::thread::yield_now();
                 }
                 // SAFETY: `LIST` is live and `taken` is an unlinked `STORE` entry.
-                unsafe { ExpInterlockedPushEntrySList(list, taken) };
+                unsafe { crate::executive::exports::ExpInterlockedPushEntrySList(list, taken) };
                 taken = next;
             }
         }
@@ -430,19 +317,19 @@ mod embedded_tests {
         // SAFETY: the static header and store.
         unsafe {
             for index in 0..ITEMS {
-                ExpInterlockedPushEntrySList(list, item(index).cast());
+                crate::executive::exports::ExpInterlockedPushEntrySList(list, item(index).cast());
             }
         }
         stress::run(THREADS, contender)?;
         let pops = POPS.load(Ordering::Acquire);
         // SAFETY: all contender threads have joined; `LIST` is live and uncontended.
-        let depth = unsafe { ExQueryDepthSList(list) };
+        let depth = unsafe { crate::executive::exports::ExQueryDepthSList(list) };
         if usize::from(depth) != ITEMS {
             return Err("the depth is not the number of entries put on the list");
         }
         let (mut seen, mut visits) = (0u32, 0u32);
         // SAFETY: `LIST` is live and uncontended after `stress::run` joined.
-        let mut at = unsafe { ExpInterlockedFlushSList(list) };
+        let mut at = unsafe { crate::executive::exports::ExpInterlockedFlushSList(list) };
         for _ in 0..ITEMS {
             if at.is_null() {
                 break;

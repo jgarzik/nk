@@ -2,5 +2,5 @@
 # record before it: the list leads into memory its driver has freed.
 scenario: x86_64
 fails: ke.bugcheck.order
-file: kernel/kcore/bugcheck.rs
+file: kernel/kcore/exports/bugcheck.rs
 remove:     unsafe { blink_flink.write(entry.Flink) };

@@ -569,7 +569,7 @@ pub(crate) fn self_test() -> Result<(), &'static str> {
         }
         // SAFETY: `save_rec` is a valid stack-allocated `XSTATE_SAVE` record.
         let status =
-            unsafe { crate::kcore::time::KeSaveExtendedProcessorState(mask, &raw mut save_rec) };
+            unsafe { crate::kcore::exports::KeSaveExtendedProcessorState(mask, &raw mut save_rec) };
         if status != nk_ntabi::status::STATUS_SUCCESS {
             // SAFETY: AVX is enabled in XCR0; clear upper YMM lanes on error exit.
             unsafe { core::arch::asm!("vzeroupper", options(nomem, nostack)) };
@@ -584,7 +584,7 @@ pub(crate) fn self_test() -> Result<(), &'static str> {
             );
         }
         // SAFETY: `save_rec` was populated by the matching `KeSaveExtendedProcessorState` call above.
-        unsafe { crate::kcore::time::KeRestoreExtendedProcessorState(&raw mut save_rec) };
+        unsafe { crate::kcore::exports::KeRestoreExtendedProcessorState(&raw mut save_rec) };
         // SAFETY: AVX is enabled in XCR0; read back `ymm6` into `after_restore`.
         unsafe {
             core::arch::asm!(
@@ -638,7 +638,7 @@ pub(crate) fn self_test() -> Result<(), &'static str> {
         }
         // SAFETY: `save_rec` is a valid stack-allocated `XSTATE_SAVE` record.
         let status =
-            unsafe { crate::kcore::time::KeSaveExtendedProcessorState(mask, &raw mut save_rec) };
+            unsafe { crate::kcore::exports::KeSaveExtendedProcessorState(mask, &raw mut save_rec) };
         if status != nk_ntabi::status::STATUS_SUCCESS {
             return Err("KeSaveExtendedProcessorState failed for legacy mask");
         }
@@ -651,7 +651,7 @@ pub(crate) fn self_test() -> Result<(), &'static str> {
             );
         }
         // SAFETY: `save_rec` was populated by the matching `KeSaveExtendedProcessorState` call above.
-        unsafe { crate::kcore::time::KeRestoreExtendedProcessorState(&raw mut save_rec) };
+        unsafe { crate::kcore::exports::KeRestoreExtendedProcessorState(&raw mut save_rec) };
         // SAFETY: SSE2 is baseline on x86-64; read back `xmm6` into `after`.
         unsafe {
             core::arch::asm!(

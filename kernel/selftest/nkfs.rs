@@ -272,8 +272,8 @@ impl Drop for ExtraFile {
             // SAFETY: `self.fcb` and its data buffer belong exclusively to
             // this `ExtraFile` once closed and uninitialized.
             unsafe {
-                crate::executive::resource::ExDeleteResourceLite(&raw mut (*self.fcb).fcb.resource);
-                crate::executive::resource::ExDeleteResourceLite(
+                crate::executive::exports::ExDeleteResourceLite(&raw mut (*self.fcb).fcb.resource);
+                crate::executive::exports::ExDeleteResourceLite(
                     &raw mut (*self.fcb).fcb.paging_io_resource,
                 );
                 let data = (*self.fcb).data;
@@ -386,11 +386,11 @@ unsafe fn transfer(irp: *mut IRP, location: *mut IO_STACK_LOCATION) -> (NTSTATUS
         if major == IRP_MJ_WRITE && flags & IRP_PAGING_IO != 0 {
             let fcb = FCB.load(Ordering::Acquire);
             let held = u32::from(
-                crate::executive::resource::ExIsResourceAcquiredExclusiveLite(
+                crate::executive::exports::ExIsResourceAcquiredExclusiveLite(
                     &raw mut (*fcb).resource,
                 ) != 0,
             ) | u32::from(
-                crate::executive::resource::ExIsResourceAcquiredSharedLite(
+                crate::executive::exports::ExIsResourceAcquiredSharedLite(
                     &raw mut (*fcb).paging_io_resource,
                 ) != 0,
             ) << 1;
@@ -551,10 +551,8 @@ impl Volume {
             (*header).AllocationSize = FILE_BYTES as i64;
             (*header).FileSize = FILE_BYTES as i64;
             (*header).ValidDataLength = FILE_BYTES as i64;
-            crate::executive::resource::ExInitializeResourceLite(&raw mut (*fcb).resource);
-            crate::executive::resource::ExInitializeResourceLite(
-                &raw mut (*fcb).paging_io_resource,
-            );
+            crate::executive::exports::ExInitializeResourceLite(&raw mut (*fcb).resource);
+            crate::executive::exports::ExInitializeResourceLite(&raw mut (*fcb).paging_io_resource);
             (*header).Resource = &raw mut (*fcb).resource;
             (*header).PagingIoResource = &raw mut (*fcb).paging_io_resource;
         }
@@ -686,8 +684,8 @@ impl Volume {
             (*header).AllocationSize = size as i64;
             (*header).FileSize = size as i64;
             (*header).ValidDataLength = size as i64;
-            crate::executive::resource::ExInitializeResourceLite(&raw mut (*extra).fcb.resource);
-            crate::executive::resource::ExInitializeResourceLite(
+            crate::executive::exports::ExInitializeResourceLite(&raw mut (*extra).fcb.resource);
+            crate::executive::exports::ExInitializeResourceLite(
                 &raw mut (*extra).fcb.paging_io_resource,
             );
             (*header).Resource = &raw mut (*extra).fcb.resource;
@@ -702,10 +700,8 @@ impl Volume {
             if !leftover.is_null() {
                 // SAFETY: never attached to any file object.
                 unsafe {
-                    crate::executive::resource::ExDeleteResourceLite(
-                        &raw mut (*extra).fcb.resource,
-                    );
-                    crate::executive::resource::ExDeleteResourceLite(
+                    crate::executive::exports::ExDeleteResourceLite(&raw mut (*extra).fcb.resource);
+                    crate::executive::exports::ExDeleteResourceLite(
                         &raw mut (*extra).fcb.paging_io_resource,
                     );
                 }
@@ -732,8 +728,8 @@ impl Volume {
             file::close(handle);
             // SAFETY: handle closed; nothing else references `extra`.
             unsafe {
-                crate::executive::resource::ExDeleteResourceLite(&raw mut (*extra).fcb.resource);
-                crate::executive::resource::ExDeleteResourceLite(
+                crate::executive::exports::ExDeleteResourceLite(&raw mut (*extra).fcb.resource);
+                crate::executive::exports::ExDeleteResourceLite(
                     &raw mut (*extra).fcb.paging_io_resource,
                 );
             }
@@ -797,8 +793,8 @@ impl Drop for Volume {
         // SAFETY: the FCB's resources, initialised by `new`, held by
         // nobody now.
         unsafe {
-            crate::executive::resource::ExDeleteResourceLite(&raw mut (*fcb).resource);
-            crate::executive::resource::ExDeleteResourceLite(&raw mut (*fcb).paging_io_resource);
+            crate::executive::exports::ExDeleteResourceLite(&raw mut (*fcb).resource);
+            crate::executive::exports::ExDeleteResourceLite(&raw mut (*fcb).paging_io_resource);
         }
         for block in [
             self.driver.cast(),
@@ -1004,8 +1000,8 @@ impl LargeVolume {
             (*header).AllocationSize = LARGE_BYTES as i64;
             (*header).FileSize = LARGE_BYTES as i64;
             (*header).ValidDataLength = LARGE_BYTES as i64;
-            crate::executive::resource::ExInitializeResourceLite(&raw mut state.fcb.resource);
-            crate::executive::resource::ExInitializeResourceLite(
+            crate::executive::exports::ExInitializeResourceLite(&raw mut state.fcb.resource);
+            crate::executive::exports::ExInitializeResourceLite(
                 &raw mut state.fcb.paging_io_resource,
             );
             (*header).Resource = &raw mut state.fcb.resource;
@@ -1028,10 +1024,8 @@ impl LargeVolume {
             LARGE_STATE.store(core::ptr::null_mut(), Ordering::Release);
             // SAFETY: reclaiming `state_ptr` on failure.
             unsafe {
-                crate::executive::resource::ExDeleteResourceLite(
-                    &raw mut (*state_ptr).fcb.resource,
-                );
-                crate::executive::resource::ExDeleteResourceLite(
+                crate::executive::exports::ExDeleteResourceLite(&raw mut (*state_ptr).fcb.resource);
+                crate::executive::exports::ExDeleteResourceLite(
                     &raw mut (*state_ptr).fcb.paging_io_resource,
                 );
                 drop(alloc::boxed::Box::from_raw(state_ptr));
@@ -1084,8 +1078,8 @@ impl Drop for LargeVolume {
         unsafe { device::IoDeleteDevice(self.device) };
         // SAFETY: `self.state` belongs exclusively to this `LargeVolume`.
         unsafe {
-            crate::executive::resource::ExDeleteResourceLite(&raw mut (*self.state).fcb.resource);
-            crate::executive::resource::ExDeleteResourceLite(
+            crate::executive::exports::ExDeleteResourceLite(&raw mut (*self.state).fcb.resource);
+            crate::executive::exports::ExDeleteResourceLite(
                 &raw mut (*self.state).fcb.paging_io_resource,
             );
             drop(alloc::boxed::Box::from_raw(self.state));

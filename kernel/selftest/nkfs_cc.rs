@@ -1282,7 +1282,7 @@ fn copies(volume: &Volume, verdicts: &mut Verdicts) -> Result<(), &'static str> 
         let ok = copy_write(file, 0xB0010, &[0x99; 0x20]);
         let interval: i64 = -45_000_000;
         // SAFETY: a due time on this stack.
-        unsafe { crate::kcore::wait::KeDelayExecutionThread(0, 0, &raw const interval) };
+        unsafe { crate::kcore::exports::KeDelayExecutionThread(0, 0, &raw const interval) };
         let log = nkfs::take_log();
         let written = log
             .iter()

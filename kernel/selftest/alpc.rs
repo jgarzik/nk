@@ -560,7 +560,7 @@ fn receive_empty() -> Result<(), &'static str> {
     };
     // SAFETY: `cb_obj` and `cb_oa` live on this stack.
     let st = unsafe {
-        crate::executive::callback::ExCreateCallback(&raw mut cb_obj, &raw const cb_oa, 1, 1)
+        crate::executive::exports::ExCreateCallback(&raw mut cb_obj, &raw const cb_oa, 1, 1)
     };
     expect("ExCreateCallback", st, STATUS_SUCCESS)?;
     let reg = ALPC_REGISTER_CALLBACK {

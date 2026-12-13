@@ -25,25 +25,28 @@
 
 #![allow(non_snake_case)]
 
-use super::seh::{self, DriverCall, DriverFn, Guard, Unhandled};
-use super::{Rank, SpinLock, interrupt, irql, time};
-use crate::arch;
-use crate::memory::stack::{self, StackBounds};
+pub(super) use super::seh::{DriverCall, DriverFn, Guard, Unhandled};
+pub(super) use super::{Rank, SpinLock, interrupt, irql, time};
+pub(super) use crate::arch;
+pub(super) use crate::memory::stack::{self, StackBounds};
 use alloc::boxed::Box;
-use core::ffi::c_void;
-use core::mem::{MaybeUninit, offset_of};
-use core::sync::atomic::{AtomicPtr, AtomicU16, AtomicU32, AtomicU64, Ordering};
+pub(super) use core::ffi::c_void;
+pub(super) use core::mem::{MaybeUninit, offset_of};
+pub(super) use core::sync::atomic::{AtomicPtr, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use nk_bootinfo::BootInfo;
 use nk_kcore::{DPC_TIME_LIMIT_TICKS, Fifo, Link, TIME_INCREMENT, topology};
-use nk_ntabi::ke::{
-    DPC_OBJECT, HIGH_IMPORTANCE, KDEFERRED_ROUTINE, KDPC, MEDIUM_IMPORTANCE, PROCESSOR_NUMBER,
+#[cfg(feature = "selftest")]
+use nk_ntabi::ke::PROCESSOR_NUMBER;
+pub(super) use nk_ntabi::ke::{
+    DPC_OBJECT, HIGH_IMPORTANCE, KDEFERRED_ROUTINE, KDPC, MEDIUM_IMPORTANCE,
 };
+#[cfg(feature = "selftest")]
 use nk_ntabi::status::{NTSTATUS, STATUS_INVALID_PARAMETER, STATUS_SUCCESS};
 
 /// One processor's queue of DPCs. Queued from any IRQL, so its lock is
 /// held at `HIGH_LEVEL`.
 pub(crate) struct Queue {
-    list: SpinLock<Fifo>,
+    pub(super) list: SpinLock<Fifo>,
     /// Lowest address of the stack the routines run on. Set once, before
     /// the processor can take the DPC interrupt, and kept for good.
     stack: nk_kcore::BootOnce<u64>,
@@ -82,7 +85,7 @@ pub(crate) fn prepare_cpu(number: usize) -> Result<(), &'static str> {
 
 /// How long one DPC may run, in 100 ns units.
 // ATOMIC(stat): configurable DPC watchdog time limit
-static TIME_LIMIT: AtomicU64 = AtomicU64::new(DPC_TIME_LIMIT_TICKS * TIME_INCREMENT);
+pub(super) static TIME_LIMIT: AtomicU64 = AtomicU64::new(DPC_TIME_LIMIT_TICKS * TIME_INCREMENT);
 
 /// The link inside a driver's DPC.
 macro_rules! link_of {
@@ -92,12 +95,13 @@ macro_rules! link_of {
             .cast::<Link>()
     }};
 }
+pub(super) use link_of;
 
 /// The word that says which queue a DPC is on.
 ///
 /// # Safety
 /// `dpc` points to a live `KDPC`.
-unsafe fn queue_word<'a>(dpc: *mut KDPC) -> &'a AtomicPtr<c_void> {
+pub(super) unsafe fn queue_word<'a>(dpc: *mut KDPC) -> &'a AtomicPtr<c_void> {
     let slot = dpc
         .wrapping_byte_add(offset_of!(KDPC, DpcData))
         .cast::<AtomicPtr<c_void>>();
@@ -210,21 +214,6 @@ pub(crate) fn running() -> bool {
     super::percpu::PerCpu::dpc_running_since() != 0
 }
 
-/// [`KeIsExecutingDpc`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-keisexecutingdpc):
-/// `TRUE` if the current processor is executing a DPC routine.
-pub(crate) extern "C" fn KeIsExecutingDpc() -> u32 {
-    u32::from(running())
-}
-
-/// [`KeShouldYieldProcessor`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-keshouldyieldprocessor):
-/// hint to a DPC whether it has consumed half its watchdog budget and
-/// should yield control back to the dispatcher.
-pub(crate) extern "C" fn KeShouldYieldProcessor() -> u32 {
-    let since = super::percpu::PerCpu::dpc_running_since();
-    let limit = TIME_LIMIT.load(Ordering::Relaxed);
-    u32::from(since != 0 && time::interrupt_time().saturating_sub(since) >= limit / 2)
-}
-
 /// Called from the clock tick: stop the system if the DPC running on
 /// this processor has run too long.
 pub(crate) fn watchdog() {
@@ -267,70 +256,15 @@ pub(crate) unsafe fn initialize(
     }
 }
 
-/// [`KeInitializeDpc`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-keinitializedpc).
-///
-/// # Safety
-/// `dpc` points to writable storage for a `KDPC`.
-#[deprecated(note = "NT export shim; interior code must call `kcore::dpc::initialize`")]
-pub(crate) unsafe extern "C" fn KeInitializeDpc(
-    dpc: *mut KDPC,
-    deferred_routine: Option<KDEFERRED_ROUTINE>,
-    deferred_context: *mut c_void,
-) {
-    // SAFETY: per the contract.
-    unsafe { initialize(dpc, deferred_routine, deferred_context) };
-}
-
-/// [`KeInitializeThreadedDpc`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-keinitializethreadeddpc):
-/// a DPC that Windows may run in a thread at `PASSIVE_LEVEL` and, with
-/// threaded DPCs turned off, runs as an ordinary one. NK always runs it
-/// as an ordinary DPC, at `DISPATCH_LEVEL`, which a threaded DPC's
-/// routine must be written for.
-///
-/// # Safety
-/// `dpc` points to writable storage for a `KDPC`.
-pub(crate) unsafe extern "C" fn KeInitializeThreadedDpc(
-    dpc: *mut KDPC,
-    deferred_routine: Option<KDEFERRED_ROUTINE>,
-    deferred_context: *mut c_void,
-) {
-    // SAFETY: caller guarantees `dpc` points to writable `KDPC` storage.
-    unsafe { initialize(dpc, deferred_routine, deferred_context) };
-    let type_slot = dpc.wrapping_byte_add(offset_of!(KDPC, Type)).cast::<u8>();
-    // SAFETY: `dpc` points to the caller's writable `KDPC` storage just initialized above.
-    unsafe { type_slot.write(nk_ntabi::ke::THREADED_DPC_OBJECT) };
-}
-
 /// Record `importance` in `dpc`.
 pub(crate) fn set_importance(dpc: &mut KDPC, importance: u8) {
     dpc.Importance = importance;
 }
 
-/// [`KeSetImportanceDpc`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kesetimportancedpc):
-/// record how soon the DPC is to run once queued, in the `KDPC`, where
-/// Windows keeps it. A DPC of high importance is queued in front of
-/// the others (`KeInsertQueueDpc`). The rest of what importance decides
-/// on Windows is when the processor is interrupted to run its queue;
-/// NK interrupts it at once for every DPC, which is as soon as Windows
-/// runs any.
-///
-/// # Safety
-/// `dpc` points to a `KDPC` set up by `KeInitializeDpc`.
-#[deprecated(note = "NT export shim; interior code must call `kcore::dpc::set_importance`")]
-pub(crate) unsafe extern "C" fn KeSetImportanceDpc(dpc: *mut KDPC, importance: u32) {
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "KDPC_IMPORTANCE is a 0..=2 C enum stored in u8 KDPC.Importance"
-    )]
-    let importance = importance as u8;
-    // SAFETY: per the contract.
-    set_importance(unsafe { &mut *dpc }, importance);
-}
-
 /// Serializes concurrent `PASSIVE_LEVEL`/`APC_LEVEL` `KeGenericCallDpc`
 /// broadcasts so two CPUs cannot both raise to `DISPATCH_LEVEL` and deadlock
 /// waiting for each other's high-importance DPCs to run.
-static GENERIC_CALL_LOCK: crate::executive::pushlock::PushLock<()> =
+pub(super) static GENERIC_CALL_LOCK: crate::executive::pushlock::PushLock<()> =
     crate::executive::pushlock::PushLock::ranked(
         crate::executive::pushlock::PassiveRank::GenericCallDpc,
         (),
@@ -341,10 +275,10 @@ static GENERIC_CALL_LOCK: crate::executive::pushlock::PushLock<()> =
 /// under `Rank::Ipi`. While waiting for this flag at `DISPATCH_LEVEL`,
 /// the CPU drains its own DPC queue so another CPU's broadcast completes.
 // ATOMIC(protocol(IPI and Cross-CPU Barriers)): active flag serializing KeGenericCallDpc across CPUs
-static GENERIC_CALL_ACTIVE: core::sync::atomic::AtomicBool =
+pub(super) static GENERIC_CALL_ACTIVE: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 
-fn drain_local_at_dispatch() {
+pub(super) fn drain_local_at_dispatch() {
     let queue = arch::percpu().dpcs();
     let prev = super::percpu::PerCpu::dpc_running_since();
     if prev == 0 {
@@ -357,39 +291,39 @@ fn drain_local_at_dispatch() {
 
 /// Shared synchronization barrier passed as `SystemArgument2` to
 /// [`KeGenericCallDpc`] routines.
-struct CallDpcSync {
-    total: usize,
+pub(super) struct CallDpcSync {
+    pub(super) total: usize,
     // ATOMIC(protocol(IPI and Cross-CPU Barriers)): KeGenericCallDpc barrier arrival counter
-    arrived: core::sync::atomic::AtomicUsize,
+    pub(super) arrived: core::sync::atomic::AtomicUsize,
     // ATOMIC(protocol(IPI and Cross-CPU Barriers)): KeGenericCallDpc barrier generation counter
-    generation: core::sync::atomic::AtomicUsize,
+    pub(super) generation: core::sync::atomic::AtomicUsize,
     // ATOMIC(protocol(IPI and Cross-CPU Barriers)): KeGenericCallDpc abort flag
-    aborted: core::sync::atomic::AtomicBool,
+    pub(super) aborted: core::sync::atomic::AtomicBool,
 }
 
 /// Shared state for a single [`KeGenericCallDpc`] broadcast across all active
 /// processors. Lives on the initiator's stack until every CPU has signaled
 /// done AND returned from the driver routine.
-struct GenericCallState {
-    routine: DriverFn<KDEFERRED_ROUTINE>,
-    context: *mut c_void,
+pub(super) struct GenericCallState {
+    pub(super) routine: DriverFn<KDEFERRED_ROUTINE>,
+    pub(super) context: *mut c_void,
     // ATOMIC(protocol(IPI and Cross-CPU Barriers)): KeGenericCallDpc completion countdown
-    done: core::sync::atomic::AtomicUsize,
+    pub(super) done: core::sync::atomic::AtomicUsize,
     // ATOMIC(protocol(IPI and Cross-CPU Barriers)): KeGenericCallDpc exit countdown
-    exited: core::sync::atomic::AtomicUsize,
-    sync: CallDpcSync,
+    pub(super) exited: core::sync::atomic::AtomicUsize,
+    pub(super) sync: CallDpcSync,
 }
 
 /// RAII owner for a [`KeGenericCallDpc`] broadcast: keeps `state` and `dpcs`
 /// pinned in `drop_on_unwind`'s slot until every remote CPU has exited, then
 /// releases `GENERIC_CALL_ACTIVE`, lowers IRQL, and finally drops `_serial`.
-struct GenericCallFrame<'a> {
-    state: GenericCallState,
-    dpcs: Box<[core::cell::UnsafeCell<MaybeUninit<KDPC>>]>,
-    old_irql: core::cell::Cell<Option<u8>>,
+pub(super) struct GenericCallFrame<'a> {
+    pub(super) state: GenericCallState,
+    pub(super) dpcs: Box<[core::cell::UnsafeCell<MaybeUninit<KDPC>>]>,
+    pub(super) old_irql: core::cell::Cell<Option<u8>>,
     /// Declared after `state`/`dpcs`/`old_irql` so `Drop` releases
     /// `GENERIC_CALL_LOCK` only after IRQL has been lowered below DISPATCH.
-    _serial: Option<crate::executive::pushlock::WriteGuard<'a, ()>>,
+    pub(super) _serial: Option<crate::executive::pushlock::WriteGuard<'a, ()>>,
 }
 
 impl Drop for GenericCallFrame<'_> {
@@ -413,7 +347,7 @@ impl Drop for GenericCallFrame<'_> {
 /// # Safety
 /// `context` points to a live [`GenericCallState`] pinned on the initiator's
 /// stack until `exited` reaches 0.
-unsafe extern "C" fn generic_call_trampoline(
+pub(super) unsafe extern "C" fn generic_call_trampoline(
     dpc: *mut KDPC,
     context: *mut c_void,
     _arg1: *mut c_void,
@@ -436,193 +370,11 @@ unsafe extern "C" fn generic_call_trampoline(
     state.exited.fetch_sub(1, Ordering::AcqRel);
 }
 
-/// [`KeGenericCallDpc`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kegenericcalldpc):
-/// run `routine` concurrently at `DISPATCH_LEVEL` on every active processor
-/// and wait until all processors call [`KeSignalCallDpcDone`].
-///
-/// # Safety
-/// `routine` is a valid DPC routine that calls `KeSignalCallDpcDone` on its
-/// `SystemArgument1`.
-pub(crate) unsafe extern "C" fn KeGenericCallDpc(
-    routine: Option<KDEFERRED_ROUTINE>,
-    context: *mut c_void,
-) {
-    let Some(routine) = routine else {
-        return;
-    };
-    let caller_irql = irql::current();
-    if caller_irql > irql::DISPATCH_LEVEL {
-        crate::debug::bugcheck(format_args!(
-            "0x0000000A IRQL_NOT_LESS_OR_EQUAL: KeGenericCallDpc called at IRQL {caller_irql}"
-        ));
-    }
-    let serial = (caller_irql < irql::DISPATCH_LEVEL).then(|| GENERIC_CALL_LOCK.lock());
-    let online = super::smp::online_set();
-    let active = online.count() as usize;
-    let total = (super::smp::topology().total_cpus() as usize).max(active);
-    let dpcs: Box<[core::cell::UnsafeCell<MaybeUninit<KDPC>>]> = (0..total)
-        .map(|_| core::cell::UnsafeCell::new(MaybeUninit::<KDPC>::uninit()))
-        .collect();
-    let frame = GenericCallFrame {
-        state: GenericCallState {
-            routine: DriverFn::some(routine),
-            context,
-            done: core::sync::atomic::AtomicUsize::new(active),
-            exited: core::sync::atomic::AtomicUsize::new(active),
-            sync: CallDpcSync {
-                total: active,
-                arrived: core::sync::atomic::AtomicUsize::new(0),
-                generation: core::sync::atomic::AtomicUsize::new(0),
-                aborted: core::sync::atomic::AtomicBool::new(false),
-            },
-        },
-        dpcs,
-        old_irql: core::cell::Cell::new(None),
-        _serial: serial,
-    };
-    seh::drop_on_unwind(frame, |frame| {
-        let old_irql = irql::raise(irql::DISPATCH_LEVEL);
-        while GENERIC_CALL_ACTIVE.swap(true, Ordering::Acquire) {
-            drain_local_at_dispatch();
-            core::hint::spin_loop();
-        }
-        frame.old_irql.set(Some(old_irql));
-        let me = super::pcr::current_processor() as usize;
-        for cpu in online.iter() {
-            let dpc = frame.dpcs[cpu].get().cast::<KDPC>();
-            if cpu == me {
-                // SAFETY: `cpu < total`; uninit `KDPC` pinned in `frame.dpcs`.
-                unsafe { initialize(dpc, Some(routine), context) };
-            } else {
-                // SAFETY: `cpu < total`; uninit `KDPC` pinned until `frame.state.exited == 0`.
-                unsafe {
-                    initialize(
-                        dpc,
-                        Some(generic_call_trampoline),
-                        (&raw const frame.state).cast_mut().cast(),
-                    );
-                }
-                // SAFETY: `dpc` was just initialized and is exclusively owned before queueing.
-                set_importance(unsafe { &mut *dpc }, HIGH_IMPORTANCE);
-                let cpu_index = u32::try_from(cpu).unwrap_or(u32::MAX);
-                // SAFETY: `dpc` was just initialized and is not yet queued.
-                let _ = unsafe { set_target_processor_index(dpc, cpu_index) };
-                // SAFETY: `dpc` stays live until `frame.state.exited == 0`.
-                let _ = unsafe { insert_queue(dpc, core::ptr::null_mut(), core::ptr::null_mut()) };
-            }
-        }
-        let my_dpc = frame.dpcs[me].get().cast::<KDPC>();
-        // SAFETY: local `KDPC` and `frame.state` stay pinned by `drop_on_unwind`
-        // until `GenericCallFrame::drop` drains all remote CPUs.
-        unsafe {
-            seh::call(
-                routine as *const () as usize,
-                [
-                    my_dpc.addr(),
-                    context.addr(),
-                    (&raw const frame.state.done).addr(),
-                    (&raw const frame.state.sync).addr(),
-                ],
-                &Guard::Nothing,
-            );
-        }
-        frame.state.exited.fetch_sub(1, Ordering::AcqRel);
-        while frame.state.done.load(Ordering::Acquire) != 0
-            || frame.state.exited.load(Ordering::Acquire) != 0
-        {
-            core::hint::spin_loop();
-        }
-        GENERIC_CALL_ACTIVE.store(false, Ordering::Release);
-        frame.old_irql.set(None);
-        irql::lower(old_irql);
-    });
-}
-
-/// [`KeSignalCallDpcDone`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kesignalcalldpcdone):
-/// signal that this processor's [`KeGenericCallDpc`] routine has finished.
-///
-/// # Safety
-/// `system_argument1` is the `SystemArgument1` passed to a `KeGenericCallDpc`
-/// routine.
-pub(crate) unsafe extern "C" fn KeSignalCallDpcDone(system_argument1: *mut c_void) {
-    if system_argument1.is_null() {
-        return;
-    }
-    // SAFETY: per the contract, points to `GenericCallState::done`.
-    unsafe { &*system_argument1.cast::<core::sync::atomic::AtomicUsize>() }
-        .fetch_sub(1, Ordering::AcqRel);
-}
-
-/// [`KeSignalCallDpcSynchronize`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kesignalcalldpcsynchronize):
-/// synchronize all processors participating in [`KeGenericCallDpc`]; returns
-/// nonzero on exactly one processor (the last to arrive).
-///
-/// # Safety
-/// `system_argument2` is the `SystemArgument2` passed to a `KeGenericCallDpc`
-/// routine.
-pub(crate) unsafe extern "C" fn KeSignalCallDpcSynchronize(system_argument2: *mut c_void) -> u32 {
-    if system_argument2.is_null() {
-        return 1;
-    }
-    // SAFETY: per the contract, points to `GenericCallState::sync`.
-    let sync = unsafe { &*system_argument2.cast::<CallDpcSync>() };
-    let epoch = sync.generation.load(Ordering::Acquire);
-    let arrived = sync.arrived.fetch_add(1, Ordering::AcqRel) + 1;
-    if arrived == sync.total {
-        sync.arrived.store(0, Ordering::Release);
-        sync.generation
-            .store(epoch.wrapping_add(1), Ordering::Release);
-        1
-    } else {
-        while sync.generation.load(Ordering::Acquire) == epoch
-            && !sync.aborted.load(Ordering::Acquire)
-        {
-            core::hint::spin_loop();
-        }
-        0
-    }
-}
-
-/// [`KeQueryDpcWatchdogInformation`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kequerydpcwatchdoginformation):
-/// report this processor's DPC watchdog limits and remaining ticks.
-///
-/// # Safety
-/// `info` is writable for a `KDPC_WATCHDOG_INFORMATION` structure.
-pub(crate) unsafe extern "C" fn KeQueryDpcWatchdogInformation(
-    info: *mut nk_ntabi::ke::KDPC_WATCHDOG_INFORMATION,
-) -> NTSTATUS {
-    if info.is_null() {
-        return STATUS_INVALID_PARAMETER;
-    }
-    let limit =
-        u32::try_from(TIME_LIMIT.load(Ordering::Relaxed) / TIME_INCREMENT).unwrap_or(u32::MAX);
-    let running = super::percpu::PerCpu::dpc_running_since();
-    let elapsed = if running != 0 {
-        u32::try_from(time::interrupt_time().saturating_sub(running) / TIME_INCREMENT)
-            .unwrap_or(limit)
-            .min(limit)
-    } else {
-        0
-    };
-    let remaining = limit.saturating_sub(elapsed);
-    // SAFETY: checked non-null; per the contract.
-    unsafe {
-        info.write_unaligned(nk_ntabi::ke::KDPC_WATCHDOG_INFORMATION {
-            DpcTimeLimit: limit,
-            DpcTimeCount: remaining,
-            DpcWatchdogLimit: limit,
-            DpcWatchdogCount: remaining,
-            Reserved: 0,
-        });
-    }
-    STATUS_SUCCESS
-}
-
 /// Target `dpc` at processor `index` if valid and `dpc` is not currently queued.
 ///
 /// # Safety
 /// `dpc` points to a live initialized `KDPC`.
-unsafe fn set_target_processor_index(dpc: *mut KDPC, index: u32) -> bool {
+pub(super) unsafe fn set_target_processor_index(dpc: *mut KDPC, index: u32) -> bool {
     let Some(target) = topology::dpc_number(index) else {
         return false;
     };
@@ -635,54 +387,6 @@ unsafe fn set_target_processor_index(dpc: *mut KDPC, index: u32) -> bool {
         unsafe { &*number_slot }.store(target, Ordering::Release);
     }
     true
-}
-
-/// [`KeSetTargetProcessorDpc`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kesettargetprocessordpc):
-/// have the DPC run on processor `number` in group 0.
-///
-/// # Safety
-/// `dpc` points to a `KDPC` set up by `KeInitializeDpc`.
-#[deprecated(
-    note = "NT export shim; interior code must call `kcore::dpc::set_target_processor_index`"
-)]
-pub(crate) unsafe extern "C" fn KeSetTargetProcessorDpc(dpc: *mut KDPC, number: i8) {
-    if number < 0 {
-        return;
-    }
-    let index = super::smp::processor_index_from_number(PROCESSOR_NUMBER {
-        Group: 0,
-        Number: number.cast_unsigned(),
-        Reserved: 0,
-    });
-    // SAFETY: `dpc` points to a live initialized `KDPC` per caller contract.
-    let _ = unsafe { set_target_processor_index(dpc, index) };
-}
-
-/// [`KeSetTargetProcessorDpcEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kesettargetprocessordpcex):
-/// have the DPC run on the processor `number` names, whichever
-/// processor queues it. `STATUS_INVALID_PARAMETER` if it names none.
-/// As on Windows, a DPC that is queued keeps the target it has, and the
-/// call still succeeds.
-///
-/// # Safety
-/// `dpc` points to a `KDPC` set up by `KeInitializeDpc`; `number` is
-/// readable.
-#[deprecated(
-    note = "NT export shim; interior code must call `kcore::dpc::set_target_processor_index`"
-)]
-pub(crate) unsafe extern "C" fn KeSetTargetProcessorDpcEx(
-    dpc: *mut KDPC,
-    number: *const PROCESSOR_NUMBER,
-) -> NTSTATUS {
-    // SAFETY: per the contract.
-    let proc_number = unsafe { number.read_unaligned() };
-    let index = super::smp::processor_index_from_number(proc_number);
-    // SAFETY: `dpc` points to a live initialized `KDPC` per caller contract.
-    if unsafe { set_target_processor_index(dpc, index) } {
-        STATUS_SUCCESS
-    } else {
-        STATUS_INVALID_PARAMETER
-    }
 }
 
 /// Queue `dpc` on its target processor (or the current processor if untargeted)
@@ -778,53 +482,6 @@ pub(crate) unsafe fn insert_queue(
     queued
 }
 
-/// [`KeInsertQueueDpc`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-keinsertqueuedpc):
-/// queue a DPC on its target processor, or on this one if it has none,
-/// and interrupt that processor to run it. `FALSE` if it is already
-/// queued. A DPC of high importance goes to the front of the queue.
-///
-/// # Safety
-/// `dpc` points to a `KDPC` set up by `KeInitializeDpc` that stays valid
-/// until it has run or been removed.
-#[deprecated(note = "NT export shim; interior code must call `kcore::dpc::insert_queue`")]
-pub(crate) unsafe extern "C" fn KeInsertQueueDpc(
-    dpc: *mut KDPC,
-    system_argument1: *mut c_void,
-    system_argument2: *mut c_void,
-) -> u8 {
-    // SAFETY: per the contract.
-    u8::from(unsafe { insert_queue(dpc, system_argument1, system_argument2) })
-}
-
-/// [`KeRemoveQueueDpc`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-keremovequeuedpc):
-/// take a DPC off whatever queue it is on. `FALSE` if it is on none.
-///
-/// # Safety
-/// `dpc` points to a live `KDPC` set up by `KeInitializeDpc`.
-pub(crate) unsafe extern "C" fn KeRemoveQueueDpc(dpc: *mut KDPC) -> u8 {
-    loop {
-        // SAFETY: per the contract.
-        let word = unsafe { queue_word(dpc) };
-        let on = word.load(Ordering::Acquire);
-        if on.is_null() {
-            return 0;
-        }
-        // SAFETY: the only non-null values stored are addresses of
-        // processors' queues, which live for ever.
-        let queue = unsafe { &*on.cast::<Queue>() };
-        let mut list = queue.list.lock();
-        // It may have run, or run and been queued elsewhere, meanwhile.
-        if word.load(Ordering::Acquire) != on {
-            continue;
-        }
-        // SAFETY: the DPC is on this queue, whose lock is held.
-        let removed = unsafe { list.remove(link_of!(dpc)) };
-        debug_assert!(removed);
-        word.store(core::ptr::null_mut(), Ordering::Release);
-        return 1;
-    }
-}
-
 /// What one [`flush`] waits for: a DPC for each processor and the count
 /// of those that have yet to run.
 struct Barrier {
@@ -853,7 +510,12 @@ fn plant(barrier: &Barrier) {
 ///
 /// # Safety
 /// Called as a DPC routine, with the address of its barrier's count.
-unsafe extern "C" fn passed(_: *mut KDPC, left: *mut c_void, _: *mut c_void, _: *mut c_void) {
+pub(super) unsafe extern "C" fn passed(
+    _: *mut KDPC,
+    left: *mut c_void,
+    _: *mut c_void,
+    _: *mut c_void,
+) {
     // SAFETY: per the contract; the count outlives the DPCs it counts.
     unsafe { &*left.cast::<AtomicU32>() }.fetch_sub(1, Ordering::AcqRel);
 }
@@ -926,9 +588,15 @@ mod embedded_tests {
             .cast::<KDPC>();
         // SAFETY: static storage, this processor's own; the DPC is not
         // queued, the last test's having run before its flush returned.
-        unsafe { KeInitializeDpc(dpc, Some(dawdle), core::ptr::null_mut()) };
+        unsafe { crate::kcore::exports::KeInitializeDpc(dpc, Some(dawdle), core::ptr::null_mut()) };
         // SAFETY: static `dpc` just initialized above.
-        unsafe { KeInsertQueueDpc(dpc, core::ptr::null_mut(), core::ptr::null_mut()) };
+        unsafe {
+            crate::kcore::exports::KeInsertQueueDpc(
+                dpc,
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+            )
+        };
     }
 
     /// A flush returns only when the DPCs queued before it, on every
@@ -1013,14 +681,24 @@ mod embedded_tests {
     fn insert(n: usize) -> bool {
         // SAFETY: the test DPCs are static and initialised by `prepare`.
         unsafe {
-            KeInsertQueueDpc(DPCS[n].ptr(), 0x1111 as *mut c_void, 0x2222 as *mut c_void) != 0
+            crate::kcore::exports::KeInsertQueueDpc(
+                DPCS[n].ptr(),
+                0x1111 as *mut c_void,
+                0x2222 as *mut c_void,
+            ) != 0
         }
     }
 
     fn prepare() {
         for (n, dpc) in DPCS.iter().enumerate() {
             // SAFETY: static storage for a `KDPC`, not queued.
-            unsafe { KeInitializeDpc(dpc.ptr(), Some(record), (n + 1) as *mut c_void) };
+            unsafe {
+                crate::kcore::exports::KeInitializeDpc(
+                    dpc.ptr(),
+                    Some(record),
+                    (n + 1) as *mut c_void,
+                )
+            };
         }
         RUNS.store(0, Ordering::Relaxed);
         TRACE.store(0, Ordering::Relaxed);
@@ -1090,9 +768,9 @@ mod embedded_tests {
             let old = irql::raise(irql::DISPATCH_LEVEL);
             let accepted = insert(0) && insert(1) && insert(2);
             // SAFETY: the test DPCs are static and initialised.
-            let first = unsafe { KeRemoveQueueDpc(DPCS[victim].ptr()) };
+            let first = unsafe { crate::kcore::exports::KeRemoveQueueDpc(DPCS[victim].ptr()) };
             // SAFETY: the test DPCs are static and initialised.
-            let second = unsafe { KeRemoveQueueDpc(DPCS[victim].ptr()) };
+            let second = unsafe { crate::kcore::exports::KeRemoveQueueDpc(DPCS[victim].ptr()) };
             irql::lower(old);
             if !accepted || first != 1 {
                 return Err("a queued DPC could not be removed");
@@ -1150,7 +828,9 @@ mod embedded_tests {
         };
         // SAFETY: the test DPCs are static and initialised; the number is a
         // local.
-        unsafe { KeSetTargetProcessorDpcEx(DPCS[n].ptr(), &raw const number) }
+        unsafe {
+            crate::kcore::exports::KeSetTargetProcessorDpcEx(DPCS[n].ptr(), &raw const number)
+        }
     }
 
     fn number_of(n: usize) -> u16 {
@@ -1218,13 +898,15 @@ mod embedded_tests {
 
         prepare();
         let bad_group = PROCESSOR_NUMBER {
-            Group: super::super::smp::KeQueryMaximumGroupCount(),
+            Group: crate::kcore::exports::KeQueryMaximumGroupCount(),
             Number: 0,
             Reserved: 0,
         };
         // SAFETY: the test DPCs are static and initialised; the number is a
         // local.
-        let refused = unsafe { KeSetTargetProcessorDpcEx(DPCS[0].ptr(), &raw const bad_group) };
+        let refused = unsafe {
+            crate::kcore::exports::KeSetTargetProcessorDpcEx(DPCS[0].ptr(), &raw const bad_group)
+        };
         if aim(0, processors) != STATUS_INVALID_PARAMETER
             || refused != STATUS_INVALID_PARAMETER
             || number_of(0) != 0
@@ -1262,7 +944,13 @@ mod embedded_tests {
             let old = irql::raise(irql::DISPATCH_LEVEL);
             let other = (super::super::pcr::current_processor() + 1) % processors;
             // SAFETY: static storage for a `KDPC`, not queued.
-            unsafe { KeInitializeDpc(DPCS[2].ptr(), Some(hold), core::ptr::null_mut()) };
+            unsafe {
+                crate::kcore::exports::KeInitializeDpc(
+                    DPCS[2].ptr(),
+                    Some(hold),
+                    core::ptr::null_mut(),
+                )
+            };
             let aimed = aim(2, other) == STATUS_SUCCESS && aim(0, other) == STATUS_SUCCESS;
             let holding = insert(2);
             irql::lower(old);
@@ -1271,9 +959,9 @@ mod embedded_tests {
             }
             let queued = insert(0);
             // SAFETY: the test DPCs are static and initialised.
-            let rem1 = unsafe { KeRemoveQueueDpc(DPCS[0].ptr()) };
+            let rem1 = unsafe { crate::kcore::exports::KeRemoveQueueDpc(DPCS[0].ptr()) };
             // SAFETY: the test DPCs are static and initialised.
-            let rem2 = unsafe { KeRemoveQueueDpc(DPCS[0].ptr()) };
+            let rem2 = unsafe { crate::kcore::exports::KeRemoveQueueDpc(DPCS[0].ptr()) };
             let removed = (rem1, rem2);
             HOLD.store(0, Ordering::Release);
             flush();
@@ -1292,7 +980,9 @@ mod embedded_tests {
     pub(crate) fn importance_test() -> Result<u32, &'static str> {
         prepare();
         // SAFETY: the test DPCs are static and initialised.
-        unsafe { KeSetImportanceDpc(DPCS[2].ptr(), u32::from(HIGH_IMPORTANCE)) };
+        unsafe {
+            crate::kcore::exports::KeSetImportanceDpc(DPCS[2].ptr(), u32::from(HIGH_IMPORTANCE))
+        };
         let old = irql::raise(irql::DISPATCH_LEVEL);
         let accepted = insert(0) && insert(1) && insert(2);
         irql::lower(old);
@@ -1361,7 +1051,13 @@ mod embedded_tests {
         let me = super::super::pcr::current_processor();
 
         // SAFETY: static storage for a `KDPC`, not queued.
-        unsafe { KeInitializeDpc(DPCS[0].ptr(), Some(locate), core::ptr::null_mut()) };
+        unsafe {
+            crate::kcore::exports::KeInitializeDpc(
+                DPCS[0].ptr(),
+                Some(locate),
+                core::ptr::null_mut(),
+            )
+        };
         RUNS.store(0, Ordering::Relaxed);
         if !insert(0) || RUNS.load(Ordering::Acquire) != 1 {
             return Err("a DPC queued at PASSIVE_LEVEL had not run when the insert returned");
@@ -1406,7 +1102,9 @@ mod embedded_tests {
             );
         }
         // SAFETY: static storage for a `KDPC`, not queued.
-        unsafe { KeInitializeDpc(DPCS[0].ptr(), Some(locate), WAKE.ptr().cast()) };
+        unsafe {
+            crate::kcore::exports::KeInitializeDpc(DPCS[0].ptr(), Some(locate), WAKE.ptr().cast())
+        };
         super::super::thread::create_on_cpu(
             waiter,
             0,
@@ -1434,7 +1132,9 @@ mod embedded_tests {
             }
         }
         // SAFETY: static storage for a `KDPC`, not queued.
-        unsafe { KeInitializeDpc(DPCS[0].ptr(), Some(spin), core::ptr::null_mut()) };
+        unsafe {
+            crate::kcore::exports::KeInitializeDpc(DPCS[0].ptr(), Some(spin), core::ptr::null_mut())
+        };
         insert(0);
     }
 }

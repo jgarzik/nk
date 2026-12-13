@@ -11,26 +11,26 @@
 
 #![allow(non_snake_case)]
 
-use crate::kcore::{irql, smp, time};
-use crate::memory::{LOWEST_USER_ADDRESS, USER_PROBE_ADDRESS};
-use crate::syscall::capture::Requestor;
-use crate::{debug, loader, memory, rtl};
+pub(super) use crate::kcore::{smp, time};
+pub(super) use crate::memory::{LOWEST_USER_ADDRESS, USER_PROBE_ADDRESS};
+pub(super) use crate::syscall::capture::Requestor;
+pub(super) use crate::{debug, loader, memory};
 use alloc::vec::Vec;
-use core::ffi::c_void;
-use core::mem::offset_of;
-use nk_executive::sysinfo::{self as rules, AuxAnswer, Fixed, Origin};
-use nk_ntabi::io::{DRIVER_OBJECT, UNICODE_STRING};
-use nk_ntabi::status::*;
-use nk_ntabi::sysinfo::*;
+pub(super) use core::ffi::c_void;
+pub(super) use core::mem::offset_of;
+use nk_executive::sysinfo::{self as rules, Fixed, Origin};
+pub(super) use nk_ntabi::io::UNICODE_STRING;
+pub(super) use nk_ntabi::status::*;
+pub(super) use nk_ntabi::sysinfo::*;
 
 /// One loaded image as the two module lists report it.
-struct Listed {
-    base: u64,
-    size: u32,
+pub(super) struct Listed {
+    pub(super) base: u64,
+    pub(super) size: u32,
     /// How many hold it loaded: its importers for a library, else one.
     load_count: u16,
-    path: [u8; MODULE_PATH_LENGTH],
-    file_name: u16,
+    pub(super) path: [u8; MODULE_PATH_LENGTH],
+    pub(super) file_name: u16,
 }
 
 /// The images in memory as Windows lists them: the kernel, then
@@ -43,7 +43,7 @@ struct Listed {
 ///
 /// `None` without memory for the list: the query fails
 /// (`STATUS_INSUFFICIENT_RESOURCES`), having written nothing.
-fn listed() -> Option<Vec<Listed>> {
+pub(super) fn listed() -> Option<Vec<Listed>> {
     let modules = loader::modules()?;
     let mut list = Vec::new();
     list.try_reserve_exact(modules.len() + 1).ok()?;
@@ -344,7 +344,7 @@ fn process_list(out: &mut [u8], buffer_orig_addr: usize, length: u32) -> (NTSTAT
 /// `Section` and `MappedBase` of an entry are not written, as on
 /// Windows. `Flags` is zero: NK keeps no loader flags. `None` without
 /// memory to list them.
-fn modules(out: &mut [u8]) -> Option<(NTSTATUS, u32, usize)> {
+pub(super) fn modules(out: &mut [u8]) -> Option<(NTSTATUS, u32, usize)> {
     let list = listed()?;
     let length = u32::try_from(out.len()).unwrap_or(u32::MAX);
     let count = u32::try_from(list.len()).unwrap_or(u32::MAX);
@@ -1076,248 +1076,38 @@ pub(super) fn query_system_information_core(
     Ok((status, Some(reported), write_len))
 }
 
-/// `RtlQueryModuleInformation`, which the WDK's auxiliary library
-/// (`AuxKlibQueryModuleInformation`) calls: the loaded modules, each as
-/// its base alone (`size_per_module` 8) or as `AUX_MODULE_EXTENDED_INFO`
-/// (0x110). With no buffer, the length needed. Without memory to list
-/// them, `STATUS_INSUFFICIENT_RESOURCES`, and nothing is written.
-///
-/// # Safety
-/// `information_length` is readable and writable; `buffer` is null or
-/// writable for the length stated there.
-pub(crate) unsafe extern "C" fn RtlQueryModuleInformation(
-    information_length: *mut u32,
-    size_per_module: u32,
-    buffer: *mut c_void,
-) -> NTSTATUS {
-    let Some(list) = listed() else {
-        return STATUS_INSUFFICIENT_RESOURCES;
-    };
-    // The length is read only once a buffer makes it matter, as on
-    // Windows.
-    let given = if buffer.is_null() {
-        0
-    } else {
-        // SAFETY: per the contract.
-        unsafe { information_length.read_unaligned() }
-    };
-    let answer = rules::aux_modules(
-        u32::try_from(list.len()).unwrap_or(u32::MAX),
-        size_per_module,
-        buffer.addr(),
-        given,
-    );
-    let (status, length) = match answer {
-        AuxAnswer::BadSize => return STATUS_INVALID_PARAMETER_2,
-        AuxAnswer::Misaligned => return STATUS_INVALID_PARAMETER_3,
-        AuxAnswer::Needed(length) => (STATUS_SUCCESS, length),
-        AuxAnswer::TooSmall(length) => (STATUS_BUFFER_TOO_SMALL, length),
-        AuxAnswer::Written(length) => {
-            for (index, module) in list.iter().enumerate() {
-                let entry = buffer
-                    .cast::<u8>()
-                    .wrapping_add(index * size_per_module as usize);
-                let base_slot = entry
-                    .wrapping_add(core::mem::offset_of!(AUX_MODULE_EXTENDED_INFO, ImageBase))
-                    .cast::<*mut c_void>();
-                // SAFETY: caller buffer is aligned and holds `list.len()` entries of `size_per_module`.
-                unsafe { base_slot.write(module.base as *mut c_void) };
-                if size_per_module == rules::AUX_EXTENDED {
-                    let size_slot = entry
-                        .wrapping_add(core::mem::offset_of!(AUX_MODULE_EXTENDED_INFO, ImageSize))
-                        .cast::<u32>();
-                    // SAFETY: `size_per_module == AUX_EXTENDED`, so `ImageSize` lies within the entry.
-                    unsafe { size_slot.write(module.size) };
-                    let offset_slot = entry
-                        .wrapping_add(core::mem::offset_of!(
-                            AUX_MODULE_EXTENDED_INFO,
-                            FileNameOffset
-                        ))
-                        .cast::<u16>();
-                    // SAFETY: `size_per_module == AUX_EXTENDED`, so `FileNameOffset` lies within the entry.
-                    unsafe { offset_slot.write(module.file_name) };
-                    let path_slot = entry
-                        .wrapping_add(core::mem::offset_of!(
-                            AUX_MODULE_EXTENDED_INFO,
-                            FullPathName
-                        ))
-                        .cast::<[u8; nk_ntabi::sysinfo::MODULE_PATH_LENGTH]>();
-                    // SAFETY: `size_per_module == AUX_EXTENDED`, so `FullPathName` lies within the entry.
-                    unsafe { path_slot.write(module.path) };
-                }
-            }
-            (STATUS_SUCCESS, length)
-        }
-    };
-    // SAFETY: per the contract.
-    unsafe { information_length.write_unaligned(length) };
-    status
-}
-
-/// [`PsGetVersion`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-psgetversion):
-/// the version `RtlGetVersion` reports, each part only if asked for,
-/// and an empty service-pack string. `FALSE`: not a checked build.
-///
-/// # Safety
-/// Each pointer is null or writable.
-pub(crate) unsafe extern "C" fn PsGetVersion(
-    major: *mut u32,
-    minor: *mut u32,
-    build: *mut u32,
-    csd_version: *mut UNICODE_STRING,
-) -> u8 {
-    let (major_version, minor_version, build_number) = rtl::VERSION;
-    if !major.is_null() {
-        // SAFETY: caller guarantees non-null `major` is writable.
-        unsafe { major.write_unaligned(major_version) };
-    }
-    if !minor.is_null() {
-        // SAFETY: caller guarantees non-null `minor` is writable.
-        unsafe { minor.write_unaligned(minor_version) };
-    }
-    if !build.is_null() {
-        // SAFETY: caller guarantees non-null `build` is writable.
-        unsafe { build.write_unaligned(build_number & 0xFFFF) };
-    }
-    if !csd_version.is_null() {
-        // SAFETY: caller guarantees non-null `csd_version` is writable.
-        unsafe {
-            csd_version.write_unaligned(UNICODE_STRING {
-                Length: 0,
-                MaximumLength: 0,
-                Buffer: core::ptr::null_mut(),
-            });
-        }
-    }
-    0
-}
-
-/// [`MmIsDriverVerifying`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-mmisdriververifying):
-/// zero. NK has no driver verifier, so no driver is being verified.
-pub(crate) extern "C" fn MmIsDriverVerifying(_driver: *mut DRIVER_OBJECT) -> u32 {
-    0
-}
-
-/// [`MmIsDriverVerifyingByAddress`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-mmisdriververifyingbyaddress):
-/// NK has no Driver Verifier, so no address is being verified.
-pub(crate) extern "C" fn MmIsDriverVerifyingByAddress(_address: *mut c_void) -> u32 {
-    0
-}
-
-/// `MmIsDriverSuspectForVerifier`: NK has no Driver Verifier.
-pub(crate) extern "C" fn MmIsDriverSuspectForVerifier(_driver: *mut DRIVER_OBJECT) -> u32 {
-    0
-}
-
-/// [`MmIsThisAnNtAsSystem`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-mmisthisanntassystem):
-/// `FALSE` (NK reports `VER_NT_WORKSTATION`, matching `KUSER_SHARED_DATA.NtProductType = 1`).
-pub(crate) extern "C" fn MmIsThisAnNtAsSystem() -> u8 {
-    0
-}
-
-/// [`MmIsVerifierEnabled`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-mmisverifierenabled):
-/// `STATUS_NOT_SUPPORTED`, with no flags: NK has no driver verifier.
-/// That is Windows' answer with its verifier off.
-///
-/// # Safety
-/// `verifier_flags` is null or writable.
-pub(crate) unsafe extern "C" fn MmIsVerifierEnabled(verifier_flags: *mut u32) -> NTSTATUS {
-    if !verifier_flags.is_null() {
-        // SAFETY: per the contract.
-        unsafe { verifier_flags.write_unaligned(0) };
-    }
-    STATUS_NOT_SUPPORTED
-}
-
-/// [`MmAddVerifierThunks`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-mmaddverifierthunks):
-/// `STATUS_NOT_SUPPORTED`, Windows' answer with its verifier off: the
-/// thunks are not looked at.
-pub(crate) extern "C" fn MmAddVerifierThunks(_thunk_buffer: *mut c_void, _size: u32) -> NTSTATUS {
-    STATUS_NOT_SUPPORTED
-}
-
-/// `ExIsSoftBoot` (exported, not documented): whether the system was
-/// started by a soft restart, with the firmware skipped. NK is always
-/// started by firmware.
-pub(crate) extern "C" fn ExIsSoftBoot() -> u8 {
-    0
-}
-
-/// [`MmIsAddressValid`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-mmisaddressvalid):
-/// whether reading the address would not fault: whether it is mapped,
-/// as the processor reads its page tables. Callable at any IRQL.
-pub(crate) extern "C" fn MmIsAddressValid(virtual_address: *const c_void) -> u8 {
-    let address = virtual_address.addr() as u64;
-    // An address is 48 bits, sign-extended, on both architectures: one
-    // that is not names nothing, whatever a walk of the tables with its
-    // low bits would find.
-    let canonical = ((address as i64) << 16) >> 16 == address as i64;
-    u8::from(canonical && crate::memory::map::physical(address).is_some())
-}
-
 #[cfg(feature = "selftest")]
 /// The answers of a system with no driver verifier, started by
 /// firmware; and which addresses are valid.
 pub(crate) fn answers_test() -> Result<(), &'static str> {
     let mut flags = 7u32;
     // SAFETY: a local.
-    let status = unsafe { MmIsVerifierEnabled(&raw mut flags) };
+    let status = unsafe { super::exports::MmIsVerifierEnabled(&raw mut flags) };
     // SAFETY: null is allowed.
-    let none = unsafe { MmIsVerifierEnabled(core::ptr::null_mut()) };
+    let none = unsafe { super::exports::MmIsVerifierEnabled(core::ptr::null_mut()) };
     if (status, flags, none) != (STATUS_NOT_SUPPORTED, 0, STATUS_NOT_SUPPORTED)
-        || MmAddVerifierThunks(core::ptr::null_mut(), 0) != STATUS_NOT_SUPPORTED
+        || super::exports::MmAddVerifierThunks(core::ptr::null_mut(), 0) != STATUS_NOT_SUPPORTED
     {
         return Err("the driver verifier is not reported as off");
     }
-    if ExIsSoftBoot() != 0 {
+    if super::exports::ExIsSoftBoot() != 0 {
         return Err("ExIsSoftBoot says the firmware was skipped");
     }
     let here = (&raw const flags).cast::<c_void>();
     let code = answers_test as *const c_void;
-    if MmIsAddressValid(here) != 1 || MmIsAddressValid(code) != 1 {
+    if super::exports::MmIsAddressValid(here) != 1 || super::exports::MmIsAddressValid(code) != 1 {
         return Err("MmIsAddressValid says the stack or the kernel's code is not mapped");
     }
     // Address zero, and the hole between the halves of the address
     // space, are never mapped.
     let hole = core::ptr::without_provenance::<c_void>(0x0000_8000_0000_0000);
-    if MmIsAddressValid(core::ptr::null()) != 0 || MmIsAddressValid(hole) != 0 {
+    if super::exports::MmIsAddressValid(core::ptr::null()) != 0
+        || super::exports::MmIsAddressValid(hole) != 0
+    {
         return Err("MmIsAddressValid says an address nothing maps is valid");
     }
     crate::syscall::self_test()?;
     Ok(())
-}
-
-/// `DbgkWerCaptureLiveKernelDump`: write a dump of the running system
-/// for error reporting. NK cannot: it answers as Windows does before
-/// its live-dump support has started, `STATUS_DEVICE_NOT_READY`, after
-/// the one check Windows makes before that, of the IRQL
-/// (`STATUS_INVALID_LEVEL` above `PASSIVE_LEVEL`). A caller logs the
-/// status and goes on without a dump.
-///
-/// The arguments are the component's name, a bugcheck code and its four
-/// parameters, two pointers and flags.
-#[allow(clippy::too_many_arguments)]
-pub(crate) extern "C" fn DbgkWerCaptureLiveKernelDump(
-    _component: *const u16,
-    _code: u32,
-    _p1: usize,
-    _p2: usize,
-    _p3: usize,
-    _p4: usize,
-    _first: *mut c_void,
-    _second: *mut c_void,
-    _flags: u32,
-) -> NTSTATUS {
-    if irql::current() != irql::PASSIVE_LEVEL {
-        return STATUS_INVALID_LEVEL;
-    }
-    STATUS_DEVICE_NOT_READY
-}
-
-/// `ExIsProcessorFeaturePresent`: returns `1` if `feature` is advertised in
-/// `KUSER_SHARED_DATA.ProcessorFeatures`, else `0` (imported by `cdd.dll`).
-pub(crate) extern "C" fn ExIsProcessorFeaturePresent(feature: u32) -> u8 {
-    crate::kcore::kuser::KuserShared::processor_feature(feature)
 }
 
 /// Require `privilege` when the caller is in `UserMode`.

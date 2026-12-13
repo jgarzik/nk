@@ -216,7 +216,7 @@ unsafe fn create(request: *mut IRP) -> NTSTATUS {
     CREATES.fetch_add(1, Ordering::Relaxed);
     // SAFETY: the callout takes any parameter.
     let expanded = unsafe {
-        expand::KeExpandKernelStackAndCalloutEx(
+        crate::kcore::exports::KeExpandKernelStackAndCalloutEx(
             create_callout,
             core::ptr::null_mut(),
             0x6000,

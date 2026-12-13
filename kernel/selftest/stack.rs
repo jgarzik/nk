@@ -8,10 +8,8 @@
 //! side: the bookkeeping of a stack, where a request opened by name
 //! goes, and how it travels down and completes back up.
 
-use crate::executive::work;
 use crate::io::file::{self, IoResult};
 use crate::io::{device, irp};
-use crate::kcore::dpc;
 use crate::object::object;
 use crate::test::{Group, Report, Slot};
 use alloc::vec::Vec;
@@ -377,7 +375,11 @@ unsafe extern "C" fn bus_dispatch(device: *mut DEVICE_OBJECT, irp: *mut IRP) -> 
                 irp::IofCompleteRequest(irp, 0);
             }
         } else {
-            dpc::KeInsertQueueDpc(DPC.ptr(), core::ptr::null_mut(), core::ptr::null_mut());
+            crate::kcore::exports::KeInsertQueueDpc(
+                DPC.ptr(),
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+            );
         }
         STATUS_PENDING
     }
@@ -433,7 +435,7 @@ unsafe extern "C" fn passed_back(
             (&raw mut (*WORK.ptr()).WorkerRoutine)
                 .write(crate::kcore::seh::DriverFn::some(recomplete));
             (&raw mut (*WORK.ptr()).Parameter).write(core::ptr::null_mut());
-            work::ExQueueWorkItem(WORK.ptr(), 1);
+            crate::executive::exports::ExQueueWorkItem(WORK.ptr(), 1);
             return STATUS_MORE_PROCESSING_REQUIRED;
         }
         if (*irp).PendingReturned != 0 {
@@ -595,7 +597,11 @@ impl Stack {
         // SAFETY: devices of the test's; each driver keeps what it was
         // attached to, as a driver's `AddDevice` does.
         unsafe {
-            dpc::KeInitializeDpc(DPC.ptr(), Some(complete_held), core::ptr::null_mut());
+            crate::kcore::exports::KeInitializeDpc(
+                DPC.ptr(),
+                Some(complete_held),
+                core::ptr::null_mut(),
+            );
             let [pdo, fdo, filter] = stack.devices;
             (*layer(fdo)).lower = device::IoAttachDeviceToDeviceStack(fdo, pdo);
             // A filter names the device at the bottom and lands on top.

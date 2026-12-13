@@ -1408,7 +1408,7 @@ nk_user_stub_cb_end:
                             break;
                         }
                         let mut delay = -10_000i64;
-                        let _ = wait::KeDelayExecutionThread(0, 0, &raw mut delay);
+                        let _ = crate::kcore::exports::KeDelayExecutionThread(0, 0, &raw mut delay);
                     }
                     t.request_terminate(nk_ntabi::status::STATUS_SUCCESS);
                     let timeout: i64 = -20_000_000; // 2 s
