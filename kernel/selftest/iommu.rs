@@ -32,7 +32,7 @@ use crate::hal::iommu::{self, DomainId};
 use crate::hal::pci;
 use crate::hal::platform::map_acpi_mmio;
 use crate::hal::sysinfo::HalQuerySystemInformation;
-use crate::io::mdl::{IoFreeMdl, MmAllocatePagesForMdlEx, MmFreePagesFromMdl};
+use crate::io::exports::{IoFreeMdl, MmAllocatePagesForMdlEx, MmFreePagesFromMdl};
 use crate::kcore::time::stall;
 #[cfg(target_arch = "x86_64")]
 use crate::kcore::{Rank, SpinLock, interrupt as kint};

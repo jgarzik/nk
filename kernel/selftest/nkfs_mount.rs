@@ -18,7 +18,7 @@
 
 use super::except;
 use crate::io::file::{self, OpenRequest};
-use crate::io::{device, fs, irp};
+use crate::io::{fs, irp};
 use crate::kcore::{self, expand};
 use crate::memory::pool;
 use crate::object::object;
@@ -88,7 +88,7 @@ unsafe fn complete(request: *mut IRP, status: NTSTATUS, information: usize) -> N
     unsafe {
         (*request).IoStatus.Status = status;
         (*request).IoStatus.Information = information;
-        irp::IofCompleteRequest(request, 0);
+        crate::io::exports::IofCompleteRequest(request, 0);
     }
     status
 }
@@ -172,7 +172,7 @@ unsafe fn mount(cdo: *mut DEVICE_OBJECT, request: *mut IRP) -> NTSTATUS {
             return complete(request, STATUS_UNRECOGNIZED_VOLUME, 0);
         }
         let mut volume = core::ptr::null_mut();
-        let status = device::IoCreateDevice(
+        let status = crate::io::exports::IoCreateDevice(
             (*cdo).DriverObject,
             0,
             core::ptr::null(),
@@ -190,7 +190,8 @@ unsafe fn mount(cdo: *mut DEVICE_OBJECT, request: *mut IRP) -> NTSTATUS {
         (*vpb).DeviceObject = volume;
         (*vpb).SerialNumber = 0x4E4B_0001;
         VOLUME.store(volume, Ordering::Release);
-        let stream = file::IoCreateStreamFileObject(core::ptr::null_mut(), (*vpb).RealDevice);
+        let stream =
+            crate::io::exports::IoCreateStreamFileObject(core::ptr::null_mut(), (*vpb).RealDevice);
         STREAM.store(stream, Ordering::Release);
         complete(request, STATUS_SUCCESS, 0)
     }
@@ -203,7 +204,7 @@ unsafe fn mount(cdo: *mut DEVICE_OBJECT, request: *mut IRP) -> NTSTATUS {
 unsafe extern "C" fn create_callout(_: *mut c_void) {
     let (mut low, mut high) = (0usize, 0usize);
     // SAFETY: two locals.
-    unsafe { crate::io::irpinfo::IoGetStackLimits(&raw mut low, &raw mut high) };
+    unsafe { crate::io::exports::IoGetStackLimits(&raw mut low, &raw mut high) };
     CREATE_STACK.store(low as u64, Ordering::Relaxed);
 }
 
@@ -246,7 +247,7 @@ unsafe fn read(request: *mut IRP) -> NTSTATUS {
         let parts = [(0, half), (half, length - half)];
         let mut associated = [core::ptr::null_mut(); 2];
         for (slot, _) in associated.iter_mut().zip(parts) {
-            *slot = irp::IoMakeAssociatedIrp(request, (*disk).StackSize);
+            *slot = crate::io::exports::IoMakeAssociatedIrp(request, (*disk).StackSize);
         }
         if associated.iter().any(|a| a.is_null()) {
             for a in associated.into_iter().filter(|a| !a.is_null()) {
@@ -268,7 +269,7 @@ unsafe fn read(request: *mut IRP) -> NTSTATUS {
                 .as_ptr();
             (*next).MajorFunction = IRP_MJ_READ;
             (*next).Parameters = [len as u64, 0, offset + start as u64, 0];
-            irp::IofCallDriver(disk, a);
+            crate::io::exports::IofCallDriver(disk, a);
         }
         STATUS_PENDING
     }
@@ -313,7 +314,7 @@ fn create_device(
         } else {
             core::ptr::null()
         };
-        if !nt_success(device::IoCreateDevice(
+        if !nt_success(crate::io::exports::IoCreateDevice(
             driver,
             0,
             name,
@@ -372,8 +373,8 @@ fn run(r: &mut Report, _: &BootInfo) {
         (*taker)
             .Flags
             .fetch_or(DO_LOW_PRIORITY_FILESYSTEM, Ordering::AcqRel);
-        fs::IoRegisterFileSystem(taker);
-        fs::IoRegisterFileSystem(refuser);
+        crate::io::exports::IoRegisterFileSystem(taker);
+        crate::io::exports::IoRegisterFileSystem(refuser);
     }
 
     // The first open of a name on the disk mounts it.
@@ -473,14 +474,14 @@ fn run(r: &mut Report, _: &BootInfo) {
     );
     // SAFETY: the test's devices and drivers, nothing open on them.
     unsafe {
-        fs::IoUnregisterFileSystem(refuser);
-        fs::IoUnregisterFileSystem(taker);
+        crate::io::exports::IoUnregisterFileSystem(refuser);
+        crate::io::exports::IoUnregisterFileSystem(taker);
         if !volume.is_null() {
-            device::IoDeleteDevice(volume);
+            crate::io::exports::IoDeleteDevice(volume);
         }
-        device::IoDeleteDevice(refuser);
-        device::IoDeleteDevice(taker);
-        device::IoDeleteDevice(disk);
+        crate::io::exports::IoDeleteDevice(refuser);
+        crate::io::exports::IoDeleteDevice(taker);
+        crate::io::exports::IoDeleteDevice(disk);
     }
     VOLUME.store(core::ptr::null_mut(), Ordering::Release);
     r.check("io.mount.unregister-race", || {
@@ -559,7 +560,7 @@ fn unregister_race_test(disk_driver: *mut DRIVER_OBJECT) -> Result<(), &'static 
         let mut cdo = core::ptr::null_mut();
         // SAFETY: live driver object and output local.
         let status = unsafe {
-            device::IoCreateDevice(
+            crate::io::exports::IoCreateDevice(
                 race_driver,
                 size_of::<u64>() as u32,
                 core::ptr::null(),
@@ -576,13 +577,13 @@ fn unregister_race_test(disk_driver: *mut DRIVER_OBJECT) -> Result<(), &'static 
         // SAFETY: fresh device with 8-byte extension.
         unsafe {
             (*cdo).DeviceExtension.cast::<u64>().write(RACE_MAGIC);
-            fs::IoRegisterFileSystem(cdo);
+            crate::io::exports::IoRegisterFileSystem(cdo);
         }
         kcore::thread::yield_now();
         // SAFETY: registered above, deleted once unregistered.
         unsafe {
-            fs::IoUnregisterFileSystem(cdo);
-            device::IoDeleteDevice(cdo);
+            crate::io::exports::IoUnregisterFileSystem(cdo);
+            crate::io::exports::IoDeleteDevice(cdo);
         }
     }
 
@@ -591,7 +592,7 @@ fn unregister_race_test(disk_driver: *mut DRIVER_OBJECT) -> Result<(), &'static 
     unsafe {
         kcore::wait::wait(Some(worker.cast()), None);
         object::dereference(worker.cast());
-        device::IoDeleteDevice(disk);
+        crate::io::exports::IoDeleteDevice(disk);
         pool::free(race_driver.cast()).ok();
     }
     kcore::thread::settle(before);
@@ -638,7 +639,7 @@ fn raw_dismount_test(disk_driver: *mut DRIVER_OBJECT) -> Result<(), &'static str
     // SAFETY: `disk` has no open handles after both cycles closed.
     let ref_count = unsafe { (*disk).ReferenceCount };
     // SAFETY: test-owned disk device.
-    unsafe { device::IoDeleteDevice(disk) };
+    unsafe { crate::io::exports::IoDeleteDevice(disk) };
     verdict?;
     if ref_count != 0 {
         return Err("detached RAW volume device kept a reference on the disk device");

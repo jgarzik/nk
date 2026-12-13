@@ -831,11 +831,11 @@ fn no_extension() -> Result<u32, &'static str> {
         ) != STATUS_INVALID_PARAMETER
             || crate::pnp::exports::IoRequestDeviceRemovalForReset(core::ptr::null_mut(), 0)
                 != STATUS_INVALID_PARAMETER
-            || crate::io::partition::IoReadPartitionTableEx(
+            || crate::io::exports::IoReadPartitionTableEx(
                 core::ptr::null_mut(),
                 core::ptr::null_mut(),
             ) != STATUS_INVALID_PARAMETER
-            || crate::io::wmi::IoWMIExecuteMethod(
+            || crate::io::exports::IoWMIExecuteMethod(
                 core::ptr::null_mut(),
                 core::ptr::null(),
                 0,
@@ -886,7 +886,7 @@ fn verify_eject_sequence() -> Result<(), &'static str> {
             };
             (*irp).IoStatus.Status = status;
             (*irp).IoStatus.Information = 0;
-            crate::io::irp::IofCompleteRequest(irp, 0);
+            crate::io::exports::IofCompleteRequest(irp, 0);
             status
         }
     }
@@ -973,6 +973,6 @@ fn verify_eject_sequence() -> Result<(), &'static str> {
 
     let res = run_case(true, 0x1111_2222).and_then(|()| run_case(false, 0x3333_4444));
     // SAFETY: `pdo` is our temporary test device; `_drv_ref` releases `drv`.
-    unsafe { crate::io::device::IoDeleteDevice(pdo) };
+    unsafe { crate::io::exports::IoDeleteDevice(pdo) };
     res
 }

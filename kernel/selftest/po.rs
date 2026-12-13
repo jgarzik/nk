@@ -6,7 +6,7 @@
 //! manager for power requests and are sent them.
 
 use super::stack::{self, FDO, PDO, layer};
-use crate::io::{device, irp};
+use crate::io::irp;
 use crate::kcore::wait;
 use crate::memory::pool;
 use crate::power::{exports as po_exp, request, setting};
@@ -105,11 +105,11 @@ unsafe extern "C" fn function_dispatch(device: *mut DEVICE_OBJECT, request: *mut
             return irp::invalid_device_request(device, request);
         }
         log(AT_FUNCTION, (*location).MinorFunction);
-        irp::PoStartNextPowerIrp(request);
+        crate::io::exports::PoStartNextPowerIrp(request);
         // `IoSkipCurrentIrpStackLocation`.
         (*request).CurrentLocation += 1;
         (*request).CurrentStackLocation = location.add(1);
-        irp::PoCallDriver((*layer(device)).lower, request)
+        crate::io::exports::PoCallDriver((*layer(device)).lower, request)
     }
 }
 
@@ -122,10 +122,10 @@ unsafe extern "C" fn wake_cancel(_: *mut DEVICE_OBJECT, request: *mut IRP) {
     // SAFETY: per the contract: whoever took the cancel routine out
     // completes the request, and that was `IoCancelIrp`.
     unsafe {
-        irp::IoReleaseCancelSpinLock((*request).CancelIrql);
+        crate::io::exports::IoReleaseCancelSpinLock((*request).CancelIrql);
         WAKE.store(core::ptr::null_mut(), Ordering::Release);
         (*request).IoStatus.Status = STATUS_CANCELLED;
-        irp::IofCompleteRequest(request, 0);
+        crate::io::exports::IofCompleteRequest(request, 0);
     }
 }
 
@@ -167,7 +167,7 @@ unsafe extern "C" fn bus_dispatch(device: *mut DEVICE_OBJECT, request: *mut IRP)
                 {
                     WAKE.store(core::ptr::null_mut(), Ordering::Release);
                     (*request).IoStatus.Status = STATUS_CANCELLED;
-                    irp::IofCompleteRequest(request, 0);
+                    crate::io::exports::IofCompleteRequest(request, 0);
                 }
                 STATUS_PENDING
             }
@@ -181,7 +181,7 @@ unsafe extern "C" fn bus_dispatch(device: *mut DEVICE_OBJECT, request: *mut IRP)
                     po_exp::PoSetPowerState(device, POWER_STATE_TYPE_DEVICE, state);
                 }
                 (*request).IoStatus.Status = STATUS_SUCCESS;
-                irp::IofCompleteRequest(request, 0);
+                crate::io::exports::IofCompleteRequest(request, 0);
                 STATUS_SUCCESS
             }
         }
@@ -242,7 +242,8 @@ impl Pair {
         // SAFETY: devices of the test's; the function driver keeps what
         // it was attached to, as its `AddDevice` does.
         unsafe {
-            (*layer(pair.fdo)).lower = device::IoAttachDeviceToDeviceStack(pair.fdo, pair.pdo);
+            (*layer(pair.fdo)).lower =
+                crate::io::exports::IoAttachDeviceToDeviceStack(pair.fdo, pair.pdo);
             if (*layer(pair.fdo)).lower != pair.pdo {
                 return Err("the function driver's device was not attached to the bus driver's");
             }
@@ -272,13 +273,13 @@ impl Drop for Pair {
         unsafe {
             if !self.fdo.is_null() {
                 if !(*layer(self.fdo)).lower.is_null() {
-                    device::IoDetachDevice(self.pdo);
+                    crate::io::exports::IoDetachDevice(self.pdo);
                 }
-                device::IoDeleteDevice(self.fdo);
+                crate::io::exports::IoDeleteDevice(self.fdo);
             }
             if !self.pdo.is_null() {
                 (*(*self.pdo).DeviceObjectExtension).DeviceNode = core::ptr::null_mut();
-                device::IoDeleteDevice(self.pdo);
+                crate::io::exports::IoDeleteDevice(self.pdo);
             }
             for driver in self.drivers {
                 if !driver.is_null() {
@@ -435,7 +436,7 @@ fn request_power_irp() -> Result<u32, &'static str> {
             // The bus driver completes the set: its completion function
             // runs, and then the query goes down.
             (*held).IoStatus.Status = STATUS_SUCCESS;
-            irp::IofCompleteRequest(held, 0);
+            crate::io::exports::IofCompleteRequest(held, 0);
             if logged()
                 != [
                     event(COMPLETED, set),
@@ -451,7 +452,9 @@ fn request_power_irp() -> Result<u32, &'static str> {
             }
 
             // The wait-wake is cancelled, as a driver cancels one.
-            if irp::IoCancelIrp(wake) != 1 || logged() != [event(COMPLETED, wake_event)] {
+            if crate::io::exports::IoCancelIrp(wake) != 1
+                || logged() != [event(COMPLETED, wake_event)]
+            {
                 return Err("cancelling a wait-wake did not complete it");
             }
             if told()

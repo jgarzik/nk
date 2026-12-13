@@ -20,7 +20,7 @@
 //! each.
 
 use super::stack;
-use crate::io::{device, irp, mdl};
+use crate::io::irp;
 use crate::kcore::{dpc, irql};
 use crate::memory::pool;
 use core::ffi::c_void;
@@ -174,7 +174,7 @@ unsafe fn complete(request: *mut IRP, status: NTSTATUS, information: usize) {
     unsafe {
         (*request).IoStatus.Status = status;
         (*request).IoStatus.Information = information;
-        irp::IofCompleteRequest(request, 0);
+        crate::io::exports::IofCompleteRequest(request, 0);
     }
 }
 
@@ -389,7 +389,7 @@ unsafe extern "C" fn dispatch(device: *mut DEVICE_OBJECT, request: *mut IRP) -> 
                         let mapped = if described.is_null() {
                             core::ptr::null_mut()
                         } else {
-                            mdl::MmMapLockedPagesSpecifyCache(
+                            crate::io::exports::MmMapLockedPagesSpecifyCache(
                                 described,
                                 KERNEL_MODE,
                                 0,
@@ -488,7 +488,7 @@ impl TestDisk {
         // the new device's extension is the driver's to set up before
         // the device takes requests.
         unsafe {
-            if device::IoCreateDevice(
+            if crate::io::exports::IoCreateDevice(
                 driver,
                 size_of::<Extension>() as u32,
                 &raw const name,
@@ -553,7 +553,7 @@ impl Drop for TestDisk {
         // SAFETY: the driver's device, which no request is in any more,
         // then the driver object and the disk's bytes.
         unsafe {
-            device::IoDeleteDevice(self.device);
+            crate::io::exports::IoDeleteDevice(self.device);
             stack::free_driver(self.driver);
         }
         // SAFETY: pool block is uniquely owned and no longer referenced.

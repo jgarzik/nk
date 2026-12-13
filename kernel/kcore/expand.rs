@@ -269,7 +269,7 @@ mod embedded_tests {
         SEEN_SP.store(stack_pointer(), Ordering::Relaxed);
         let (mut low, mut high) = (0, 0);
         // SAFETY: two locals.
-        unsafe { crate::io::irpinfo::IoGetStackLimits(&raw mut low, &raw mut high) };
+        unsafe { crate::io::exports::IoGetStackLimits(&raw mut low, &raw mut high) };
         SEEN_LIMITS[0].store(low, Ordering::Relaxed);
         SEEN_LIMITS[1].store(high, Ordering::Relaxed);
         let base = thread::object_field!(thread::current(), nk_ntabi::thread::STACK_BASE, u64);

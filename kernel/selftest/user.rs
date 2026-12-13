@@ -1435,7 +1435,8 @@ nk_user_stub_cb_end:
     }
 
     pub(super) fn run_vm() -> Result<(), &'static str> {
-        use crate::io::mdl::{IoAllocateMdl, IoFreeMdl, MmUnlockPages, probe_and_lock};
+        use crate::io::exports::{IoAllocateMdl, IoFreeMdl, MmUnlockPages};
+        use crate::io::mdl::probe_and_lock;
         use crate::syscall::zw;
         use core::ffi::c_void;
         use nk_memory::protect::*;
@@ -2037,7 +2038,7 @@ nk_user_stub_cb_end:
                 if zbuf.is_null() {
                     return Err("pool alloc for MmMdlPagesAreZero failed");
                 }
-                let zmdl = crate::io::mdl::IoAllocateMdl(
+                let zmdl = crate::io::exports::IoAllocateMdl(
                     zbuf.cast(),
                     memory::PAGE_SIZE as u32,
                     0,
@@ -2048,11 +2049,11 @@ nk_user_stub_cb_end:
                     memory::pool::free(zbuf).ok();
                     return Err("IoAllocateMdl for MmMdlPagesAreZero failed");
                 }
-                crate::io::mdl::MmBuildMdlForNonPagedPool(zmdl);
-                let all_zero = crate::io::mdl::MmMdlPagesAreZero(zmdl);
+                crate::io::exports::MmBuildMdlForNonPagedPool(zmdl);
+                let all_zero = crate::io::exports::MmMdlPagesAreZero(zmdl);
                 zbuf.add(123).write(0x5A);
-                let not_zero = crate::io::mdl::MmMdlPagesAreZero(zmdl);
-                crate::io::mdl::IoFreeMdl(zmdl);
+                let not_zero = crate::io::exports::MmMdlPagesAreZero(zmdl);
+                crate::io::exports::IoFreeMdl(zmdl);
                 memory::pool::free(zbuf).ok();
                 if all_zero != 1 || not_zero != 0 {
                     return Err("MmMdlPagesAreZero returned wrong result");

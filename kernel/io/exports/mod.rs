@@ -1,0 +1,65 @@
+//! WDK driver DDI export boundary for `io`.
+
+#![allow(non_snake_case)]
+
+mod build;
+mod completion;
+mod controller;
+mod csq;
+mod device;
+mod driver;
+mod errlog;
+mod file_info;
+mod file_mod;
+mod file_parse;
+mod fs;
+mod guid;
+mod interrupt;
+mod irp;
+mod irpext;
+mod irpinfo;
+mod mdl;
+mod mount;
+mod paging;
+mod partition;
+mod priority;
+mod remlock;
+mod secure;
+mod service;
+mod share;
+mod shutdown;
+mod startio;
+mod symlink;
+mod wmi;
+mod zwfile;
+
+pub(crate) use build::*;
+pub(crate) use completion::*;
+pub(crate) use controller::*;
+pub(crate) use csq::*;
+pub(crate) use device::*;
+pub(crate) use driver::*;
+pub(crate) use errlog::*;
+pub(crate) use file_info::*;
+pub(crate) use file_mod::*;
+pub(crate) use file_parse::*;
+pub(crate) use fs::*;
+pub(crate) use guid::*;
+pub(crate) use interrupt::*;
+pub(crate) use irp::*;
+pub(crate) use irpext::*;
+pub(crate) use irpinfo::*;
+pub(crate) use mdl::*;
+pub(crate) use mount::*;
+pub(crate) use paging::*;
+pub(crate) use partition::*;
+pub(crate) use priority::*;
+pub(crate) use remlock::*;
+pub(crate) use secure::*;
+pub(crate) use service::*;
+pub(crate) use share::*;
+pub(crate) use shutdown::*;
+pub(crate) use startio::*;
+pub(crate) use symlink::*;
+pub(crate) use wmi::*;
+pub(crate) use zwfile::*;

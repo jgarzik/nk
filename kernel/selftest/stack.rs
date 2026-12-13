@@ -217,7 +217,7 @@ pub(super) unsafe fn mapped(described: *mut MDL) -> *mut u8 {
         if (*described).MdlFlags & (MDL_MAPPED_TO_SYSTEM_VA | MDL_SOURCE_IS_NONPAGED_POOL) != 0 {
             (*described).MappedSystemVa.cast()
         } else {
-            crate::io::mdl::MmMapLockedPagesSpecifyCache(
+            crate::io::exports::MmMapLockedPagesSpecifyCache(
                 described,
                 KERNEL_MODE,
                 1,
@@ -295,7 +295,7 @@ unsafe fn finish(irp: *mut IRP) -> NTSTATUS {
                 IRP_MN_QUERY_DEVICE_RELATIONS => parameters[0] as usize + RELATIONS,
                 _ => {
                     let status = (*irp).IoStatus.Status;
-                    irp::IofCompleteRequest(irp, 0);
+                    crate::io::exports::IofCompleteRequest(irp, 0);
                     return status;
                 }
             },
@@ -303,7 +303,7 @@ unsafe fn finish(irp: *mut IRP) -> NTSTATUS {
         };
         (*irp).IoStatus.Status = STATUS_SUCCESS;
         (*irp).IoStatus.Information = returned;
-        irp::IofCompleteRequest(irp, 0);
+        crate::io::exports::IofCompleteRequest(irp, 0);
     }
     STATUS_SUCCESS
 }
@@ -317,11 +317,11 @@ unsafe extern "C" fn bus_cancel(_: *mut DEVICE_OBJECT, irp: *mut IRP) {
     // SAFETY: per the contract: whoever took the cancel routine out
     // completes the request, and that was `IoCancelIrp`.
     unsafe {
-        irp::IoReleaseCancelSpinLock((*irp).CancelIrql);
+        crate::io::exports::IoReleaseCancelSpinLock((*irp).CancelIrql);
         HELD.store(core::ptr::null_mut(), Ordering::Release);
         (*irp).IoStatus.Status = STATUS_CANCELLED;
         (*irp).IoStatus.Information = 0;
-        irp::IofCompleteRequest(irp, 0);
+        crate::io::exports::IofCompleteRequest(irp, 0);
     }
 }
 
@@ -372,7 +372,7 @@ unsafe extern "C" fn bus_dispatch(device: *mut DEVICE_OBJECT, irp: *mut IRP) -> 
                 HELD.store(core::ptr::null_mut(), Ordering::Release);
                 (*irp).IoStatus.Status = STATUS_CANCELLED;
                 (*irp).IoStatus.Information = 0;
-                irp::IofCompleteRequest(irp, 0);
+                crate::io::exports::IofCompleteRequest(irp, 0);
             }
         } else {
             crate::kcore::exports::KeInsertQueueDpc(
@@ -396,7 +396,7 @@ unsafe extern "C" fn recomplete(_: *mut c_void) {
         log(RECOMPLETED, FDO, IRP_MJ_DEVICE_CONTROL);
         // SAFETY: the function driver's completion routine took `irp`
         // back, so it is the function driver's to complete.
-        unsafe { irp::IofCompleteRequest(irp, 0) };
+        unsafe { crate::io::exports::IofCompleteRequest(irp, 0) };
     }
 }
 
@@ -483,10 +483,10 @@ unsafe extern "C" fn pass_down(device: *mut DEVICE_OBJECT, irp: *mut IRP) -> NTS
             // Its completion routine will take the request back: the
             // request is pending whatever the driver below returns.
             (*location).Control |= SL_PENDING_RETURNED;
-            irp::IofCallDriver((*own).lower, irp);
+            crate::io::exports::IofCallDriver((*own).lower, irp);
             return STATUS_PENDING;
         }
-        irp::IofCallDriver((*own).lower, irp)
+        crate::io::exports::IofCallDriver((*own).lower, irp)
     }
 }
 
@@ -541,7 +541,7 @@ pub(super) fn make_device(
     // SAFETY: a driver object of the test's; the name is a counted
     // string or null.
     unsafe {
-        if device::IoCreateDevice(
+        if crate::io::exports::IoCreateDevice(
             driver,
             size_of::<Layer>() as u32,
             name,
@@ -603,9 +603,9 @@ impl Stack {
                 core::ptr::null_mut(),
             );
             let [pdo, fdo, filter] = stack.devices;
-            (*layer(fdo)).lower = device::IoAttachDeviceToDeviceStack(fdo, pdo);
+            (*layer(fdo)).lower = crate::io::exports::IoAttachDeviceToDeviceStack(fdo, pdo);
             // A filter names the device at the bottom and lands on top.
-            (*layer(filter)).lower = device::IoAttachDeviceToDeviceStack(filter, pdo);
+            (*layer(filter)).lower = crate::io::exports::IoAttachDeviceToDeviceStack(filter, pdo);
             if (*layer(fdo)).lower != pdo || (*layer(filter)).lower != fdo {
                 return Err("attaching did not return the device attached to");
             }
@@ -634,9 +634,9 @@ impl Stack {
         unsafe {
             let lower = (*layer(device)).lower;
             if !lower.is_null() {
-                device::IoDetachDevice(lower);
+                crate::io::exports::IoDetachDevice(lower);
             }
-            device::IoDeleteDevice(device);
+            crate::io::exports::IoDeleteDevice(device);
         }
     }
 }
@@ -696,13 +696,13 @@ fn attach() -> Result<u32, &'static str> {
         // The top, and the bottom, each with a reference for the caller.
         for from in stack.devices {
             let count = object::reference(filter.cast());
-            let top = device::IoGetAttachedDeviceReference(from);
+            let top = crate::io::exports::IoGetAttachedDeviceReference(from);
             if top != filter || object::dereference(top.cast()) != count {
                 return Err("IoGetAttachedDeviceReference did not reference the top");
             }
             object::dereference(filter.cast());
             let count = object::reference(pdo.cast());
-            let base = device::IoGetDeviceAttachmentBaseRef(from);
+            let base = crate::io::exports::IoGetDeviceAttachmentBaseRef(from);
             if base != pdo || object::dereference(base.cast()) != count {
                 return Err("IoGetDeviceAttachmentBaseRef did not reference the bottom");
             }
@@ -724,16 +724,16 @@ fn attach() -> Result<u32, &'static str> {
                 (*lower)
                     .Flags
                     .fetch_or(DO_DEVICE_INITIALIZING, Ordering::AcqRel);
-                let refused = device::IoAttachDeviceToDeviceStack(upper, lower);
+                let refused = crate::io::exports::IoAttachDeviceToDeviceStack(upper, lower);
                 (*lower)
                     .Flags
                     .fetch_and(!DO_DEVICE_INITIALIZING, Ordering::AcqRel);
-                let attached = device::IoAttachDeviceToDeviceStack(upper, lower);
+                let attached = crate::io::exports::IoAttachDeviceToDeviceStack(upper, lower);
                 let passed_on = ((*upper).AlignmentRequirement, (*upper).SectorSize);
                 if attached == lower {
-                    device::IoDetachDevice(lower);
+                    crate::io::exports::IoDetachDevice(lower);
                 }
-                device::IoDeleteDevice(upper);
+                crate::io::exports::IoDeleteDevice(upper);
                 if !refused.is_null() {
                     Err("a device still initialising was attached to")
                 } else if attached != lower {
@@ -744,7 +744,7 @@ fn attach() -> Result<u32, &'static str> {
                     Ok(13)
                 }
             });
-            device::IoDeleteDevice(lower);
+            crate::io::exports::IoDeleteDevice(lower);
             result
         }
     })();
@@ -836,8 +836,12 @@ fn open_goes_to_the_top() -> Result<u32, &'static str> {
         let mut found = core::ptr::null_mut();
         // SAFETY: a counted string and room for the two pointers.
         unsafe {
-            if file::IoGetDeviceObjectPointer(&raw const name, 0, &raw mut file, &raw mut found)
-                != STATUS_SUCCESS
+            if crate::io::exports::IoGetDeviceObjectPointer(
+                &raw const name,
+                0,
+                &raw mut file,
+                &raw mut found,
+            ) != STATUS_SUCCESS
             {
                 return Err("IoGetDeviceObjectPointer could not open the stack");
             }
@@ -944,7 +948,7 @@ fn detach_then_delete() -> Result<u32, &'static str> {
             if !(*fdo).AttachedDevice.is_null() || (*fdo).StackSize != 2 {
                 return Err("detaching did not leave the device below as the top");
             }
-            if device::IoGetAttachedDeviceReference(pdo) != fdo {
+            if crate::io::exports::IoGetAttachedDeviceReference(pdo) != fdo {
                 return Err("the top of the stack is not the device left on top");
             }
             object::dereference(fdo.cast());
@@ -980,7 +984,7 @@ fn delete_then_detach() -> Result<u32, &'static str> {
             // The bus driver deletes its device under the function
             // driver's.
             stack.devices[PDO as usize] = core::ptr::null_mut();
-            device::IoDeleteDevice(pdo);
+            crate::io::exports::IoDeleteDevice(pdo);
             if !is_device(pdo) {
                 return Err("a device was freed with another still attached to it");
             }
@@ -997,7 +1001,7 @@ fn delete_then_detach() -> Result<u32, &'static str> {
             // counts on the device, so it stays, at the top of a stack of
             // its own, and nothing can be attached to it.
             device::reference(pdo);
-            device::IoDetachDevice(pdo);
+            crate::io::exports::IoDetachDevice(pdo);
             (*layer(fdo)).lower = core::ptr::null_mut();
             if !attached_to(fdo).is_null() {
                 return Err("detaching left the extension's AttachedTo set");
@@ -1006,11 +1010,11 @@ fn delete_then_detach() -> Result<u32, &'static str> {
                 return Err("a deleted device was freed while still referenced");
             }
             let other = make_device(stack.drivers[FILTER as usize], FILTER, None)?;
-            let attached = device::IoAttachDeviceToDeviceStack(other, pdo);
+            let attached = crate::io::exports::IoAttachDeviceToDeviceStack(other, pdo);
             if !attached.is_null() {
-                device::IoDetachDevice(attached);
+                crate::io::exports::IoDetachDevice(attached);
             }
-            device::IoDeleteDevice(other);
+            crate::io::exports::IoDeleteDevice(other);
             if !attached.is_null() {
                 return Err("a device was attached to one that is being deleted");
             }
@@ -1041,8 +1045,8 @@ unsafe extern "C" fn fast_io_detach(source: *mut DEVICE_OBJECT, target: *mut DEV
     FAST_DETACH_SOURCE.store(source, Ordering::Release);
     // SAFETY: `source` is the filter's device, attached to `target`.
     unsafe {
-        device::IoDetachDevice(target);
-        device::IoDeleteDevice(source);
+        crate::io::exports::IoDetachDevice(target);
+        crate::io::exports::IoDeleteDevice(source);
     }
 }
 
@@ -1065,7 +1069,7 @@ fn fast_io_detach_test() -> Result<u32, &'static str> {
         object::reference(pdo.cast());
         object::reference(fdo.cast());
         stack.devices = [core::ptr::null_mut(); 3];
-        device::IoDeleteDevice(pdo);
+        crate::io::exports::IoDeleteDevice(pdo);
         let gone = !is_device(pdo) && !is_device(fdo);
         object::dereference(pdo.cast());
         object::dereference(fdo.cast());
@@ -1186,7 +1190,7 @@ fn send_synchronous() -> Result<u32, &'static str> {
             }
             (*irp).IoStatus.Status = STATUS_SUCCESS;
             (*irp).IoStatus.Information = n;
-            irp::IofCompleteRequest(irp, 0);
+            crate::io::exports::IofCompleteRequest(irp, 0);
         }
         STATUS_SUCCESS
     }
@@ -1204,7 +1208,7 @@ fn send_synchronous() -> Result<u32, &'static str> {
                     &crate::pnp::node::Pdo::reference(dev),
                     *b"_PRT",
                 );
-                device::IoDeleteDevice(dev);
+                crate::io::exports::IoDeleteDevice(dev);
                 Ok(out)
             }
             Err(e) => Err(e),
@@ -1219,7 +1223,7 @@ fn send_synchronous() -> Result<u32, &'static str> {
                     query_id_parameters(BUS_QUERY_DEVICE_ID),
                     None,
                 );
-                device::IoDeleteDevice(alone);
+                crate::io::exports::IoDeleteDevice(alone);
                 Ok(came_back)
             }
             Err(e) => Err(e),

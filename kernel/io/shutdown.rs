@@ -12,9 +12,9 @@
 //! Each queue is sent newest registration first, to the top of the
 //! registered device's stack, one request at a time and waited for.
 
-use super::stack;
-use crate::kcore::spinlock::{Rank, SpinLock};
-use crate::object::object::ObRef;
+pub(super) use super::stack;
+pub(super) use crate::kcore::spinlock::{Rank, SpinLock};
+pub(super) use crate::object::object::ObRef;
 use alloc::vec::Vec;
 use nk_ntabi::io::{DEVICE_OBJECT, IRP_MJ_SHUTDOWN};
 use nk_ntabi::status::*;
@@ -32,7 +32,7 @@ static QUEUES: SpinLock<ShutdownQueues> = SpinLock::new(Rank::TableLeaf, (Vec::n
 ///
 /// # Safety
 /// `device` is a live device object.
-unsafe fn register(device: *mut DEVICE_OBJECT, last_chance: bool) -> NTSTATUS {
+pub(super) unsafe fn register(device: *mut DEVICE_OBJECT, last_chance: bool) -> NTSTATUS {
     // SAFETY: `device` is a live object; the queue holds this reference until unregister/shutdown.
     let dev_ref = unsafe { ObRef::<DEVICE_OBJECT>::new_typed(device) };
     let reserved = {
@@ -56,30 +56,6 @@ unsafe fn register(device: *mut DEVICE_OBJECT, last_chance: bool) -> NTSTATUS {
     } else {
         STATUS_INSUFFICIENT_RESOURCES
     }
-}
-
-/// [`IoRegisterShutdownNotification`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-ioregistershutdownnotification).
-///
-/// # Safety
-/// `device` is a live device object.
-#[allow(non_snake_case)]
-pub(crate) unsafe extern "C" fn IoRegisterShutdownNotification(
-    device: *mut DEVICE_OBJECT,
-) -> NTSTATUS {
-    // SAFETY: per the contract.
-    unsafe { register(device, false) }
-}
-
-/// [`IoRegisterLastChanceShutdownNotification`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-ioregisterlastchanceshutdownnotification).
-///
-/// # Safety
-/// `device` is a live device object.
-#[allow(non_snake_case)]
-pub(crate) unsafe extern "C" fn IoRegisterLastChanceShutdownNotification(
-    device: *mut DEVICE_OBJECT,
-) -> NTSTATUS {
-    // SAFETY: per the contract.
-    unsafe { register(device, true) }
 }
 
 /// Remove `dev` from both shutdown notification queues and clear
@@ -116,20 +92,6 @@ pub(crate) fn unregister(dev: &super::device::DevPtr<'_>) {
         };
         drop(entry);
     }
-}
-
-/// [`IoUnregisterShutdownNotification`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iounregistershutdownnotification):
-/// take `device` out of both queues. Also done when the device is
-/// deleted.
-///
-/// # Safety
-/// `device` is a live device object.
-#[allow(non_snake_case)]
-#[deprecated(note = "NT export shim; interior code must call `io::shutdown::unregister`")]
-pub(crate) unsafe extern "C" fn IoUnregisterShutdownNotification(device: *mut DEVICE_OBJECT) {
-    // SAFETY: per the contract.
-    let dev = unsafe { super::device::DevPtr::from_raw(device) };
-    unregister(&dev);
 }
 
 /// Send each base file system's control device, at the top of its

@@ -972,7 +972,7 @@ extern "C" fn mdl_nonpaged_user_map(_: usize) {
     };
     // SAFETY: `mdl` is a live stack MDL; `UserMode` must raise `STATUS_NOT_SUPPORTED`.
     let _ = unsafe {
-        crate::io::mdl::MmMapLockedPagesSpecifyCache(
+        crate::io::exports::MmMapLockedPagesSpecifyCache(
             &raw mut mdl,
             nk_ntabi::io::USER_MODE,
             1,
@@ -1075,7 +1075,8 @@ fn driver_fn_and_edge_test() -> Result<(), &'static str> {
         let mdl_ptr = &raw mut mdl;
         let null_ctx = core::ptr::null_mut();
         // SAFETY: `mdl` is a live stack MDL; `raising_mdl_cb` raises `CODE`.
-        let _ = unsafe { crate::io::mdl::MmMapMdl(mdl_ptr, 0x04, Some(raising_mdl_cb), null_ctx) };
+        let _ =
+            unsafe { crate::io::exports::MmMapMdl(mdl_ptr, 0x04, Some(raising_mdl_cb), null_ctx) };
     }
     raises(run_mm_map_mdl, 0, CODE)
         .map_err(|_| "MmMapMdl callback exception did not unwind through SEH")?;
@@ -1153,7 +1154,7 @@ fn driver_fn_and_edge_test() -> Result<(), &'static str> {
     extern "C" fn run_io_create_driver(_: usize) {
         // SAFETY: null name + valid test init function.
         let _ = unsafe {
-            crate::io::driver::IoCreateDriver(core::ptr::null(), Some(raising_driver_init))
+            crate::io::exports::IoCreateDriver(core::ptr::null(), Some(raising_driver_init))
         };
     }
     raises(run_io_create_driver, 0, CODE)
@@ -1189,7 +1190,7 @@ fn driver_fn_and_edge_test() -> Result<(), &'static str> {
         // SAFETY: completing our test IRP synchronously.
         unsafe {
             (*irp).IoStatus.Status = status;
-            crate::io::irp::IofCompleteRequest(irp, 0);
+            crate::io::exports::IofCompleteRequest(irp, 0);
         }
         status
     }
@@ -1216,7 +1217,7 @@ fn driver_fn_and_edge_test() -> Result<(), &'static str> {
         Err("PoCreateThermalRequest failed")
     };
     // SAFETY: tear down the temporary test device (`_tdrv_ref` releases `tdrv`).
-    unsafe { crate::io::device::IoDeleteDevice(tdev) };
+    unsafe { crate::io::exports::IoDeleteDevice(tdev) };
     unwind_res.map_err(|_| "PoDeleteThermalRequest did not unwind cleanly to caller __try")?;
 
     // Dropping one of multiple covered thread RAII guards inside `drop_on_unwind`

@@ -1588,7 +1588,7 @@ fn fsrtl_proof() -> Result<(), &'static str> {
     unsafe extern "C" fn big_stack_cb(_param: *mut c_void) {
         let (mut lo, mut hi) = (0usize, 0usize);
         // SAFETY: valid locals.
-        unsafe { crate::io::irpinfo::IoGetStackLimits(&raw mut lo, &raw mut hi) };
+        unsafe { crate::io::exports::IoGetStackLimits(&raw mut lo, &raw mut hi) };
         CALLOUT_SPAN.store(hi.saturating_sub(lo), Ordering::Release);
     }
     let mut callout_ctx: *mut c_void = core::ptr::null_mut();

@@ -13,7 +13,7 @@
 
 #![allow(non_snake_case)]
 
-use crate::io::mdl::MmMapLockedPagesSpecifyCache;
+use crate::io::exports::MmMapLockedPagesSpecifyCache;
 use crate::io::service;
 use crate::kcore::wait::{init_event_raw, reset_event_raw, set_event_raw, wait};
 use crate::loader;

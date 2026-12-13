@@ -3,7 +3,7 @@
 
 use crate::hal::exports::{HalGetBusDataByOffset, HalSetBusDataByOffset};
 use crate::hal::platform;
-use crate::io::mdl::{
+use crate::io::exports::{
     IoAllocateMdl, IoFreeMdl, MmAllocatePagesForMdlEx, MmBuildMdlForNonPagedPool,
     MmFreePagesFromMdl, MmMapLockedPagesSpecifyCache, MmProtectMdlSystemAddress,
     MmUnmapLockedPages,

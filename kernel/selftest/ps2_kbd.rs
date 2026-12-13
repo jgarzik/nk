@@ -4,7 +4,7 @@
 //! and `KdChangeOption`.
 
 use crate::debug::exports::KdChangeOption;
-use crate::io::controller::{
+use crate::io::exports::{
     IoAllocateController, IoCreateController, IoDeleteController, IoFreeController,
 };
 use crate::io::file::{self, OpenRequest};

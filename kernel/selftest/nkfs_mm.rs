@@ -331,8 +331,13 @@ fn run(verdicts: &mut Vec<(&'static str, Result<(), &'static str>)>) -> Result<(
         // SAFETY: an MDL over two resident pages of the view, locked
         // and unlocked here.
         unsafe {
-            let mdl =
-                crate::io::mdl::IoAllocateMdl(at as *mut _, 0x2000, 0, 0, core::ptr::null_mut());
+            let mdl = crate::io::exports::IoAllocateMdl(
+                at as *mut _,
+                0x2000,
+                0,
+                0,
+                core::ptr::null_mut(),
+            );
             if mdl.is_null() {
                 return Err("no MDL");
             }
@@ -344,9 +349,9 @@ fn run(verdicts: &mut Vec<(&'static str, Result<(), &'static str>)>) -> Result<(
             let held = flush::page_of_file(sop, (VIEW + 0x5000) as u64);
             let purge = flush::purge_section(sop, None, false);
             if locked.is_ok() {
-                crate::io::mdl::MmUnlockPages(mdl);
+                crate::io::exports::MmUnlockPages(mdl);
             }
-            crate::io::mdl::IoFreeMdl(mdl);
+            crate::io::exports::IoFreeMdl(mdl);
             let after = flush::page_of_file(sop, (VIEW + 0x5000) as u64);
             if locked.is_err() {
                 return Err("pages of a view could not be locked");

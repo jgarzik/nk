@@ -2267,13 +2267,13 @@ unsafe extern "C" fn acl_dev_ok(
     unsafe {
         (*irp).IoStatus.Status = 0;
         (*irp).IoStatus.Information = 0;
-        crate::io::irp::IofCompleteRequest(irp, 0);
+        crate::io::exports::IofCompleteRequest(irp, 0);
     }
     0
 }
 
 fn acl_enforcement_on_thread() -> Result<(), &'static str> {
-    use crate::io::{device, irp};
+    use crate::io::irp;
     use crate::kcore::thread;
     use crate::security::exports::ObSetSecurityObjectByPointer;
     use crate::syscall::nt::{NtCreateSection, NtOpenSection};
@@ -2997,7 +2997,7 @@ fn acl_enforcement_on_thread() -> Result<(), &'static str> {
                 crate::kcore::seh::DriverFn::some(acl_dev_ok);
             (*drv).MajorFunction[usize::from(IRP_MJ_CLOSE)] =
                 crate::kcore::seh::DriverFn::some(acl_dev_ok);
-            let st_dev = device::IoCreateDevice(
+            let st_dev = crate::io::exports::IoCreateDevice(
                 drv,
                 0,
                 &raw const dev_us,
@@ -3021,7 +3021,7 @@ fn acl_enforcement_on_thread() -> Result<(), &'static str> {
                     dev_sd.pointer(),
                 );
                 if st_sd != STATUS_SUCCESS {
-                    device::IoDeleteDevice(dev_obj);
+                    crate::io::exports::IoDeleteDevice(dev_obj);
                     Err("se.acl: ObSetSecurityObjectByPointer on device failed")
                 } else {
                     let sub_w: Vec<u16> = "\\Device\\NkSeAclDev\\sub".encode_utf16().collect();
@@ -3098,7 +3098,7 @@ fn acl_enforcement_on_thread() -> Result<(), &'static str> {
                     if st_dsys == STATUS_SUCCESS {
                         ZwClose(fh_sys);
                     }
-                    device::IoDeleteDevice(dev_obj);
+                    crate::io::exports::IoDeleteDevice(dev_obj);
 
                     if st_dr != STATUS_SUCCESS {
                         Err(

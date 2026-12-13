@@ -8,7 +8,7 @@
 //! same ground from the outside once they are listed.
 
 use crate::io::file::{self, IoResult, OpenRequest};
-use crate::io::{device, irp};
+use crate::io::irp;
 use crate::kcore::{thread, time, wait};
 use crate::memory::pool;
 use crate::object;
@@ -92,7 +92,7 @@ unsafe fn complete(irp: *mut IRP, status: NTSTATUS) {
         if status == STATUS_CANCELLED {
             CANCELLED.fetch_add(1, Ordering::AcqRel);
         }
-        irp::IofCompleteRequest(irp, 0);
+        crate::io::exports::IofCompleteRequest(irp, 0);
     }
 }
 
@@ -136,7 +136,7 @@ unsafe extern "C" fn cancel_routine(_: *mut DEVICE_OBJECT, irp: *mut IRP) {
     // SAFETY: per the contract. The lock goes first, at the level the
     // canceller came from; then the request is this routine's.
     unsafe {
-        irp::IoReleaseCancelSpinLock((*irp).CancelIrql);
+        crate::io::exports::IoReleaseCancelSpinLock((*irp).CancelIrql);
         // If the timer's DPC has not taken the request yet, it is not
         // to: this routine owns it now.
         HELD.compare_exchange(
@@ -157,7 +157,7 @@ unsafe extern "C" fn create_close(_: *mut DEVICE_OBJECT, irp: *mut IRP) -> NTSTA
     unsafe {
         (*irp).IoStatus.Status = STATUS_SUCCESS;
         (*irp).IoStatus.Information = 0;
-        irp::IofCompleteRequest(irp, 0);
+        crate::io::exports::IofCompleteRequest(irp, 0);
     }
     STATUS_SUCCESS
 }
@@ -183,7 +183,7 @@ unsafe extern "C" fn control(_: *mut DEVICE_OBJECT, irp: *mut IRP) -> NTSTATUS {
         if how == code(OVERSTATE) {
             (*irp).IoStatus.Status = STATUS_SUCCESS;
             (*irp).IoStatus.Information = (*location).Parameters[1] as usize;
-            irp::IofCompleteRequest(irp, 0);
+            crate::io::exports::IofCompleteRequest(irp, 0);
             return STATUS_PENDING;
         }
         if how == code(HOLD) || how == code(HOLD_OR_TIMER) {
@@ -211,7 +211,7 @@ unsafe extern "C" fn control(_: *mut DEVICE_OBJECT, irp: *mut IRP) -> NTSTATUS {
             HELD.store(core::ptr::null_mut(), Ordering::Release);
             (*location).Control &= !SL_PENDING_RETURNED;
             (*irp).IoStatus.Status = STATUS_INVALID_DEVICE_REQUEST;
-            irp::IofCompleteRequest(irp, 0);
+            crate::io::exports::IofCompleteRequest(irp, 0);
             return STATUS_INVALID_DEVICE_REQUEST;
         }
         STATUS_PENDING
@@ -248,7 +248,7 @@ fn with_driver(test: impl FnOnce(u64) -> Result<u32, &'static str>) -> Result<u3
             crate::kcore::seh::DriverFn::some(control);
         crate::kcore::exports::KeInitializeDpc(DPC.ptr(), Some(dpc_routine), core::ptr::null_mut());
         crate::kcore::exports::KeInitializeTimer(TIMER.ptr());
-        if device::IoCreateDevice(
+        if crate::io::exports::IoCreateDevice(
             driver,
             0,
             &raw const name,
@@ -274,7 +274,7 @@ fn with_driver(test: impl FnOnce(u64) -> Result<u32, &'static str>) -> Result<u3
             }
             Err(_) => Err("could not open the test device"),
         };
-        device::IoDeleteDevice(device_object);
+        crate::io::exports::IoDeleteDevice(device_object);
         result
     };
     // SAFETY: pool block is uniquely owned and no longer referenced.

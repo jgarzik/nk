@@ -1,7 +1,7 @@
 //! Tests of cancel-safe queues, with a queue and lock of the test's own
 //! as the driver's callbacks.
 
-use crate::io::csq::{
+use crate::io::exports::{
     IoCsqInitialize, IoCsqInsertIrp, IoCsqRemoveNextIrp, IoIsWdmVersionAvailable,
 };
 use crate::io::irp;
@@ -219,7 +219,7 @@ fn cancel() -> Result<(), &'static str> {
             let mut context = core::mem::zeroed::<IO_CSQ_IRP_CONTEXT>();
             IoCsqInsertIrp(csq, requests[0], &raw mut context);
             IoCsqInsertIrp(csq, requests[1], core::ptr::null_mut());
-            if irp::IoCancelIrp(requests[0]) != 1 {
+            if crate::io::exports::IoCancelIrp(requests[0]) != 1 {
                 return Err("a queued request had no cancel routine to call");
             }
             if CANCELLED.load(Ordering::Acquire) != 1
@@ -239,7 +239,9 @@ fn cancel() -> Result<(), &'static str> {
             if crate::kcore::irql::current() != 0 {
                 return Err("cancelling left the IRQL raised");
             }
-            if irp::IoCancelIrp(requests[0]) != 0 || CANCELLED.load(Ordering::Acquire) != 1 {
+            if crate::io::exports::IoCancelIrp(requests[0]) != 0
+                || CANCELLED.load(Ordering::Acquire) != 1
+            {
                 return Err("a request was cancelled twice");
             }
             // Its cancel routine taken, as a canceller on its way would
@@ -306,7 +308,7 @@ fn canceller(_: usize) {
         }
         // SAFETY: the round's request, alive until this round is
         // reported done.
-        unsafe { irp::IoCancelIrp(RACED.load(Ordering::Acquire)) };
+        unsafe { crate::io::exports::IoCancelIrp(RACED.load(Ordering::Acquire)) };
         CANCELLER_DONE.store(round, Ordering::Release);
     }
 }

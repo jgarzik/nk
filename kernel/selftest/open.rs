@@ -9,7 +9,7 @@
 //! these requests are shaped for; nothing here loads them.
 
 use crate::io::file::{self, IoError, IoResult, Kind, OpenRequest};
-use crate::io::{device, irp};
+use crate::io::irp;
 use crate::kcore::{irql, thread, time, wait};
 use crate::memory::pool;
 use crate::object::{handle, object};
@@ -183,7 +183,7 @@ unsafe extern "C" fn create(device: *mut DEVICE_OBJECT, irp: *mut IRP) -> NTSTAT
             STATUS_SUCCESS => CREATED,
             _ => 0,
         };
-        irp::IofCompleteRequest(irp, 0);
+        crate::io::exports::IofCompleteRequest(irp, 0);
         status
     }
 }
@@ -209,7 +209,7 @@ unsafe extern "C" fn cleanup_or_close(_: *mut DEVICE_OBJECT, irp: *mut IRP) -> N
         }
         (*irp).IoStatus.Status = STATUS_SUCCESS;
         (*irp).IoStatus.Information = 0;
-        irp::IofCompleteRequest(irp, 0);
+        crate::io::exports::IofCompleteRequest(irp, 0);
     }
     STATUS_SUCCESS
 }
@@ -478,7 +478,7 @@ unsafe extern "C" fn control(_: *mut DEVICE_OBJECT, irp: *mut IRP) -> NTSTATUS {
         }
         (*irp).IoStatus.Status = STATUS_SUCCESS;
         (*irp).IoStatus.Information = n;
-        irp::IofCompleteRequest(irp, 0);
+        crate::io::exports::IofCompleteRequest(irp, 0);
     }
     STATUS_SUCCESS
 }
@@ -521,7 +521,7 @@ fn with_driver(
             (*driver).MajorFunction[usize::from(major)] =
                 crate::kcore::seh::DriverFn::some(control);
         }
-        if device::IoCreateDevice(
+        if crate::io::exports::IoCreateDevice(
             driver,
             0,
             &raw const name,
@@ -545,7 +545,7 @@ fn with_driver(
             Err("could not make a symbolic link to the test device")
         };
         let open = (*device_object).ReferenceCount;
-        device::IoDeleteDevice(device_object);
+        crate::io::exports::IoDeleteDevice(device_object);
         result.and_then(|n| match open {
             0 => Ok(n),
             _ => Err("a file closed for good still holds its device"),
@@ -878,7 +878,7 @@ fn create_request(_: *mut DEVICE_OBJECT) -> Result<u32, &'static str> {
         let mut info = [0u8; 40];
         // SAFETY: local kernel buffers for `IoQueryInformationByName` probe.
         let _ = unsafe {
-            crate::io::zwfile::IoQueryInformationByName(
+            crate::io::exports::IoQueryInformationByName(
                 &raw const oa,
                 &raw mut iosb,
                 info.as_mut_ptr().cast(),

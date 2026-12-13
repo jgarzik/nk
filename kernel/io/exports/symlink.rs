@@ -1,9 +1,6 @@
-//! Symbolic links to devices: `IoCreateSymbolicLink`, `IoDeleteSymbolicLink`.
-//! A link is a symbolic-link object in the directory its name puts it
-//! in (`ob`).
+//! WDK driver DDI exports for device symbolic links.
 
 #![allow(non_snake_case)]
-
 use crate::{object, rtl};
 use nk_ntabi::io::UNICODE_STRING;
 use nk_ntabi::status::*;

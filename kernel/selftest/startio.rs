@@ -9,7 +9,6 @@
 
 use super::stack;
 use crate::io::file::{self, Pending};
-use crate::io::{device, irp, startio};
 use crate::kcore::{dpc, irql};
 use crate::test::{Group, Report, Slot};
 use alloc::vec::Vec;
@@ -88,7 +87,7 @@ unsafe fn complete(request: *mut IRP, status: NTSTATUS) {
     unsafe {
         (*request).IoStatus.Status = status;
         (*request).IoStatus.Information = 0;
-        irp::IofCompleteRequest(request, 0);
+        crate::io::exports::IofCompleteRequest(request, 0);
     }
 }
 
@@ -106,10 +105,10 @@ unsafe extern "C" fn start_io(device: *mut DEVICE_OBJECT, request: *mut IRP) {
     // one unless it was cancelled on the way here.
     unsafe {
         let mut old = 0;
-        irp::IoAcquireCancelSpinLock(&raw mut old);
+        crate::io::exports::IoAcquireCancelSpinLock(&raw mut old);
         if request != (*device).CurrentIrp {
             // Cancelled meanwhile: its cancel routine has it.
-            irp::IoReleaseCancelSpinLock(old);
+            crate::io::exports::IoReleaseCancelSpinLock(old);
             DEPTH.fetch_sub(1, Ordering::AcqRel);
             return;
         }
@@ -117,7 +116,7 @@ unsafe extern "C" fn start_io(device: *mut DEVICE_OBJECT, request: *mut IRP) {
         let routine = (*request)
             .CancelRoutine
             .swap(core::ptr::null_mut(), Ordering::SeqCst);
-        irp::IoReleaseCancelSpinLock(old);
+        crate::io::exports::IoReleaseCancelSpinLock(old);
         let at = STARTS.fetch_add(1, Ordering::AcqRel);
         if let Some(slot) = STARTED.get(at) {
             slot.store(
@@ -131,7 +130,7 @@ unsafe extern "C" fn start_io(device: *mut DEVICE_OBJECT, request: *mut IRP) {
         let parameters = (*(*request).CurrentStackLocation).Parameters;
         if parameters[2] as u32 == code(INLINE) {
             complete(request, STATUS_SUCCESS);
-            startio::IoStartNextPacket(device, 1);
+            crate::io::exports::IoStartNextPacket(device, 1);
         }
     }
     DEPTH.fetch_sub(1, Ordering::AcqRel);
@@ -150,7 +149,7 @@ unsafe extern "C" fn finished(_: *mut KDPC, _: *mut c_void, _: *mut c_void, _: *
         if !request.is_null() {
             complete(request, STATUS_SUCCESS);
         }
-        startio::IoStartNextPacket(device, 1);
+        crate::io::exports::IoStartNextPacket(device, 1);
     }
 }
 
@@ -163,8 +162,8 @@ unsafe extern "C" fn cancel(device: *mut DEVICE_OBJECT, request: *mut IRP) {
     // waits in the device queue, under the queue's own lock.
     unsafe {
         if request == (*device).CurrentIrp {
-            irp::IoReleaseCancelSpinLock((*request).CancelIrql);
-            startio::IoStartNextPacket(device, 1);
+            crate::io::exports::IoReleaseCancelSpinLock((*request).CancelIrql);
+            crate::io::exports::IoStartNextPacket(device, 1);
         } else {
             // `KeRemoveEntryDeviceQueue`.
             let queue = &raw mut (*device).DeviceQueue;
@@ -179,7 +178,7 @@ unsafe extern "C" fn cancel(device: *mut DEVICE_OBJECT, request: *mut IRP) {
                 (*entry).Inserted = 0;
             }
             crate::kcore::exports::KeReleaseSpinLock(&raw mut (*queue).Lock, old);
-            irp::IoReleaseCancelSpinLock((*request).CancelIrql);
+            crate::io::exports::IoReleaseCancelSpinLock((*request).CancelIrql);
         }
         CANCELLED.fetch_add(1, Ordering::AcqRel);
         complete(request, STATUS_CANCELLED);
@@ -207,7 +206,7 @@ unsafe extern "C" fn dispatch(device: *mut DEVICE_OBJECT, request: *mut IRP) -> 
         } else {
             core::ptr::null()
         };
-        startio::IoStartPacket(device, request, key, Some(cancel));
+        crate::io::exports::IoStartPacket(device, request, key, Some(cancel));
     }
     STATUS_PENDING
 }
@@ -298,7 +297,7 @@ impl Drop for Driver {
         // SAFETY: the driver's device, with no request left, and then
         // the driver object.
         unsafe {
-            device::IoDeleteDevice(self.device);
+            crate::io::exports::IoDeleteDevice(self.device);
             stack::free_driver(self.object);
         }
     }
@@ -419,7 +418,7 @@ fn cancel_test() -> Result<u32, &'static str> {
             crate::kcore::EventKind::Notification,
             false,
         );
-        let request = crate::io::build::IoBuildDeviceIoControlRequest(
+        let request = crate::io::exports::IoBuildDeviceIoControlRequest(
             code(HELD),
             driver.device,
             input.as_mut_ptr().cast(),
@@ -434,7 +433,7 @@ fn cancel_test() -> Result<u32, &'static str> {
             return Err("a control request could not be built");
         }
         (*request).Cancel.store(1, Ordering::Release);
-        let returned = irp::IofCallDriver(driver.device, request);
+        let returned = crate::io::exports::IofCallDriver(driver.device, request);
         crate::kcore::wait::wait(Some((&raw mut event).cast()), None);
         (returned, (&raw const block).read_volatile().Status)
     };
@@ -504,7 +503,7 @@ fn deferred() -> Result<u32, &'static str> {
     let driver = Driver::new()?;
     // SAFETY: the driver's live device.
     unsafe {
-        startio::IoSetStartIoAttributes(driver.device, 1, 1);
+        crate::io::exports::IoSetStartIoAttributes(driver.device, 1, 1);
         let flags = (*(*driver.device).DeviceObjectExtension)
             .StartIoFlags
             .load(Ordering::Acquire);

@@ -2,7 +2,7 @@
 //! remove locks, the version report, looking a routine up by name, and
 //! pool with quota.
 
-use crate::io::remlock::*;
+use crate::io::exports::*;
 use crate::kcore::{thread, time, wait};
 use crate::memory::pool;
 use crate::test::{Group, Report, Slot};
@@ -136,7 +136,7 @@ fn version() -> Result<(), &'static str> {
 /// is smaller than the driver's device count, Windows copies and references as
 /// many entries as fit before returning `STATUS_BUFFER_TOO_SMALL`.
 fn enumerate_device_object_list_partial() -> Result<(), &'static str> {
-    use crate::io::{device, driver};
+    use crate::io::driver;
     use nk_ntabi::io::DEVICE_OBJECT;
     use nk_ntabi::status::STATUS_BUFFER_TOO_SMALL;
 
@@ -147,14 +147,16 @@ fn enumerate_device_object_list_partial() -> Result<(), &'static str> {
     let mut d2: *mut DEVICE_OBJECT = core::ptr::null_mut();
     // SAFETY: live builtin driver object, output pointers writable.
     let res = unsafe {
-        let s1 = device::IoCreateDevice(drv, 0, core::ptr::null(), 0x22, 0, 0, &raw mut d1);
-        let s2 = device::IoCreateDevice(drv, 0, core::ptr::null(), 0x22, 0, 0, &raw mut d2);
+        let s1 =
+            crate::io::exports::IoCreateDevice(drv, 0, core::ptr::null(), 0x22, 0, 0, &raw mut d1);
+        let s2 =
+            crate::io::exports::IoCreateDevice(drv, 0, core::ptr::null(), 0x22, 0, 0, &raw mut d2);
         let check = if s1 != STATUS_SUCCESS || s2 != STATUS_SUCCESS {
             Err("could not create devices for IoEnumerateDeviceObjectList test")
         } else {
             let mut slot = [core::ptr::null_mut::<DEVICE_OBJECT>(); 1];
             let mut actual = 0u32;
-            let st = device::IoEnumerateDeviceObjectList(
+            let st = crate::io::exports::IoEnumerateDeviceObjectList(
                 drv,
                 slot.as_mut_ptr(),
                 size_of::<*mut DEVICE_OBJECT>() as u32,
@@ -173,10 +175,10 @@ fn enumerate_device_object_list_partial() -> Result<(), &'static str> {
             }
         };
         if !d1.is_null() {
-            device::IoDeleteDevice(d1);
+            crate::io::exports::IoDeleteDevice(d1);
         }
         if !d2.is_null() {
-            device::IoDeleteDevice(d2);
+            crate::io::exports::IoDeleteDevice(d2);
         }
         check
     };

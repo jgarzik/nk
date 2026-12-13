@@ -6,10 +6,11 @@
 
 use crate::arch::{self, InterruptTestSource};
 use crate::hal::interrupt::{self as routing, Line, Polarity, Raw, Translated, Trigger};
-use crate::io::interrupt::{
-    self as device, IoConnectInterruptEx, IoDisconnectInterruptEx, IoReportInterruptActive,
-    IoReportInterruptInactive, Resource,
+use crate::io::exports::{
+    IoConnectInterruptEx, IoDisconnectInterruptEx, IoReportInterruptActive,
+    IoReportInterruptInactive,
 };
+use crate::io::interrupt::{self as device, Resource};
 use crate::kcore::exports::{
     IoGetAffinityInterrupt, KeAcquireInterruptSpinLock, KeReleaseInterruptSpinLock,
     KeSynchronizeExecution,
@@ -827,7 +828,7 @@ fn refused_levels(source: &InterruptTestSource) -> Result<(), &'static str> {
     let mut legacy: *mut KINTERRUPT = core::ptr::null_mut();
     // SAFETY: local pointers and valid translated vector.
     let bad_mask = unsafe {
-        device::IoConnectInterrupt(
+        crate::io::exports::IoConnectInterrupt(
             &raw mut legacy,
             Some(serve),
             served.context(),
@@ -843,7 +844,7 @@ fn refused_levels(source: &InterruptTestSource) -> Result<(), &'static str> {
     };
     // SAFETY: local pointers and valid translated vector.
     let ok_legacy = unsafe {
-        device::IoConnectInterrupt(
+        crate::io::exports::IoConnectInterrupt(
             &raw mut legacy,
             Some(serve),
             served.context(),
@@ -859,7 +860,7 @@ fn refused_levels(source: &InterruptTestSource) -> Result<(), &'static str> {
     };
     if ok_legacy == STATUS_SUCCESS && !legacy.is_null() {
         // SAFETY: just connected by IoConnectInterrupt.
-        unsafe { device::IoDisconnectInterrupt(legacy) };
+        unsafe { crate::io::exports::IoDisconnectInterrupt(legacy) };
     }
     routing::release(translated.vector);
     if results != [Err(STATUS_INVALID_PARAMETER); 2] {

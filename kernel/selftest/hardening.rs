@@ -94,7 +94,7 @@ fn run(r: &mut Report, _info: &BootInfo) {
 mod x64 {
     use super::super::nkfs;
     use crate::arch;
-    use crate::io::{device, irp, mdl};
+    use crate::io::{irp, mdl};
     use crate::kcore::{thread, wait};
     use crate::memory;
     use crate::object::{handle, object};
@@ -384,7 +384,7 @@ mod x64 {
         unsafe {
             (*irp_ptr).IoStatus.Status = STATUS_SUCCESS;
             (*irp_ptr).IoStatus.Information = 0;
-            irp::IofCompleteRequest(irp_ptr, 0);
+            crate::io::exports::IofCompleteRequest(irp_ptr, 0);
         }
         STATUS_SUCCESS
     }
@@ -405,7 +405,7 @@ mod x64 {
             }
             (*irp_ptr).IoStatus.Status = STATUS_SUCCESS;
             (*irp_ptr).IoStatus.Information = len as usize;
-            irp::IofCompleteRequest(irp_ptr, 0);
+            crate::io::exports::IofCompleteRequest(irp_ptr, 0);
         }
         STATUS_SUCCESS
     }
@@ -426,13 +426,13 @@ mod x64 {
             // SAFETY: freeing whichever IRPs succeeded.
             unsafe {
                 if !i1.is_null() {
-                    irp::IoFreeIrp(i1);
+                    crate::io::exports::IoFreeIrp(i1);
                 }
                 if !i2.is_null() {
-                    irp::IoFreeIrp(i2);
+                    crate::io::exports::IoFreeIrp(i2);
                 }
                 if !i3.is_null() {
-                    irp::IoFreeIrp(i3);
+                    crate::io::exports::IoFreeIrp(i3);
                 }
             }
             return Err("irp::alloc failed");
@@ -465,9 +465,9 @@ mod x64 {
             if !b3.is_null() {
                 memory::pool::free(b3).ok();
             }
-            irp::IoFreeIrp(i1);
-            irp::IoFreeIrp(i2);
-            irp::IoFreeIrp(i3);
+            crate::io::exports::IoFreeIrp(i1);
+            crate::io::exports::IoFreeIrp(i2);
+            crate::io::exports::IoFreeIrp(i3);
         }
         if !ok_budget || irp::system_buffer_bytes_in_flight() != 0 {
             return Err("aggregate system buffer budget cap or release accounting failed");
@@ -502,8 +502,15 @@ mod x64 {
             }
             (*drv).MajorFunction[IRP_MJ_READ as usize] = crate::kcore::seh::DriverFn::some(msg_rw);
             (*drv).MajorFunction[IRP_MJ_WRITE as usize] = crate::kcore::seh::DriverFn::some(msg_rw);
-            if device::IoCreateDevice(drv, 0, &raw const dev_name_us, 0x22, 0, 0, &raw mut dev)
-                != STATUS_SUCCESS
+            if crate::io::exports::IoCreateDevice(
+                drv,
+                0,
+                &raw const dev_name_us,
+                0x22,
+                0,
+                0,
+                &raw mut dev,
+            ) != STATUS_SUCCESS
             {
                 memory::pool::free(drv.cast()).ok();
                 return Err("failed to create test device");
@@ -1061,7 +1068,7 @@ mod x64 {
                     let prev2 = crate::kcore::thread::set_previous_mode(
                         crate::syscall::capture::PreviousMode::User,
                     );
-                    let st_ioc_u = crate::io::zwfile::IoCreateFile(
+                    let st_ioc_u = crate::io::exports::IoCreateFile(
                         &raw mut h_u,
                         0x0010_0000, // SYNCHRONIZE
                         &raw const null_oa,
@@ -1085,7 +1092,7 @@ mod x64 {
                         Status: 0,
                         Information: 0,
                     };
-                    let st_ioc_nc = crate::io::zwfile::IoCreateFile(
+                    let st_ioc_nc = crate::io::exports::IoCreateFile(
                         &raw mut h_nc,
                         0x0010_0000, // SYNCHRONIZE
                         &raw const null_oa,
@@ -1112,7 +1119,7 @@ mod x64 {
                         Status: 0,
                         Information: 0,
                     };
-                    let st_ioc_ex = crate::io::zwfile::IoCreateFileEx(
+                    let st_ioc_ex = crate::io::exports::IoCreateFileEx(
                         &raw mut h_ex,
                         0x0010_0000, // SYNCHRONIZE
                         &raw const null_oa,
@@ -1187,7 +1194,7 @@ mod x64 {
                         crate::kcore::EventKind::Notification,
                         false,
                     );
-                    crate::io::build::IoBuildDeviceIoControlRequest(
+                    crate::io::exports::IoBuildDeviceIoControlRequest(
                         0x0022_2000, // METHOD_BUFFERED
                         dev,
                         core::ptr::null_mut(),
@@ -1247,20 +1254,20 @@ mod x64 {
                                 u16::from(b'l'),
                                 u16::from(b'l'),
                             ];
-                            let _ = crate::io::file::IoReplaceFileObjectName(
+                            let _ = crate::io::exports::IoReplaceFileObjectName(
                                 (*loc).FileObject,
                                 target.as_ptr(),
                                 (target.len() * 2) as u16,
                             );
                             (*req).IoStatus.Status = STATUS_REPARSE;
                             (*req).IoStatus.Information = 0;
-                            irp::IofCompleteRequest(req, 0);
+                            crate::io::exports::IofCompleteRequest(req, 0);
                             return STATUS_REPARSE;
                         }
                         REPARSE_CLEANUP_OR_CLOSE.fetch_add(1, Ordering::AcqRel);
                         (*req).IoStatus.Status = STATUS_SUCCESS;
                         (*req).IoStatus.Information = 0;
-                        irp::IofCompleteRequest(req, 0);
+                        crate::io::exports::IofCompleteRequest(req, 0);
                         STATUS_SUCCESS
                     }
                 }
@@ -1288,7 +1295,15 @@ mod x64 {
                 let mut rdev = core::ptr::null_mut();
                 // SAFETY: live driver object and name.
                 let st_rdev = unsafe {
-                    device::IoCreateDevice(rdrv, 0, &raw const rus, 0x22, 0, 0, &raw mut rdev)
+                    crate::io::exports::IoCreateDevice(
+                        rdrv,
+                        0,
+                        &raw const rus,
+                        0x22,
+                        0,
+                        0,
+                        &raw mut rdev,
+                    )
                 };
                 if st_rdev != STATUS_SUCCESS || rdev.is_null() {
                     // SAFETY: pool block is uniquely owned and no longer referenced.
@@ -1312,7 +1327,7 @@ mod x64 {
                     Err(_) => false,
                 };
                 // SAFETY: no handles remain on `rdev`.
-                unsafe { device::IoDeleteDevice(rdev) };
+                unsafe { crate::io::exports::IoDeleteDevice(rdev) };
                 // SAFETY: pool block is uniquely owned and no longer referenced.
                 unsafe { memory::pool::free(rdrv.cast()) }.ok();
                 if !reparse_ok {
@@ -1549,7 +1564,7 @@ mod x64 {
 
         // SAFETY: all handles on `dev` are closed; tear down device & driver.
         unsafe {
-            device::IoDeleteDevice(dev);
+            crate::io::exports::IoDeleteDevice(dev);
         }
         // SAFETY: pool block is uniquely owned and no longer referenced.
         unsafe { memory::pool::free(drv.cast()) }.ok();
@@ -2243,7 +2258,7 @@ nk_harden_ss_end:
 
             // SAFETY: valid user VA and length.
             let m = unsafe {
-                mdl::IoAllocateMdl(
+                crate::io::exports::IoAllocateMdl(
                     va.cast(),
                     memory::PAGE_SIZE as u32,
                     0,
@@ -2265,7 +2280,7 @@ nk_harden_ss_end:
             .is_err()
             {
                 // SAFETY: `m` is unlocked.
-                unsafe { mdl::IoFreeMdl(m) };
+                unsafe { crate::io::exports::IoFreeMdl(m) };
                 return Err("probe_and_lock(user page) failed");
             }
             // SAFETY: `m` is locked; first PFN follows the MDL header.
@@ -2287,8 +2302,8 @@ nk_harden_ss_end:
             if st_free != STATUS_SUCCESS {
                 // SAFETY: unlocking & freeing MDL on error.
                 unsafe {
-                    mdl::MmUnlockPages(m);
-                    mdl::IoFreeMdl(m);
+                    crate::io::exports::MmUnlockPages(m);
+                    crate::io::exports::IoFreeMdl(m);
                 }
                 return Err("ZwFreeVirtualMemory(MEM_RELEASE) failed");
             }
@@ -2301,8 +2316,8 @@ nk_harden_ss_end:
 
             // SAFETY: unlocking & freeing MDL drops final ref and frees frame.
             unsafe {
-                mdl::MmUnlockPages(m);
-                mdl::IoFreeMdl(m);
+                crate::io::exports::MmUnlockPages(m);
+                crate::io::exports::IoFreeMdl(m);
             }
             let (loc_after_unlock, _, _) = memory::pfn::state(pa);
 
@@ -6804,7 +6819,7 @@ nk_harden_ss_end:
         let mdl_ok = {
             // SAFETY: valid mapped kernel address for one 4 KiB page.
             let mdl = unsafe {
-                crate::io::mdl::IoAllocateMdl(
+                crate::io::exports::IoAllocateMdl(
                     view_base,
                     memory::PAGE_SIZE as u32,
                     0,
@@ -6826,10 +6841,10 @@ nk_harden_ss_end:
                 };
                 if ok {
                     // SAFETY: `mdl` was just locked above.
-                    unsafe { crate::io::mdl::MmUnlockPages(mdl) };
+                    unsafe { crate::io::exports::MmUnlockPages(mdl) };
                 }
                 // SAFETY: `mdl` is unlocked and owned by us.
-                unsafe { crate::io::mdl::IoFreeMdl(mdl) };
+                unsafe { crate::io::exports::IoFreeMdl(mdl) };
                 ok
             }
         };

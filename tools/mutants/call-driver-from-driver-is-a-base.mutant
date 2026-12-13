@@ -3,6 +3,6 @@
 # the system instead of reaching the sender's handlers.
 scenario: x86_64
 fails: scenario
-file: kernel/io/irp.rs
+file: kernel/io/exports/irp.rs
 replace:     unsafe { call_driver(device, irp, &Guard::Nothing) }
 with:     unsafe { call_driver(device, irp, &Guard::Base(seh::Unhandled::KernelMode)) }

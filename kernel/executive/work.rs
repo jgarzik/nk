@@ -710,7 +710,7 @@ mod embedded_tests {
                 thread::yield_now();
             }
             // SAFETY: `device_object` was created for this round and is deleted once.
-            unsafe { device::IoDeleteDevice(device_object) };
+            unsafe { crate::io::exports::IoDeleteDevice(device_object) };
         }
         if !finished(ROUNDS) {
             return Err("not every work item ran");

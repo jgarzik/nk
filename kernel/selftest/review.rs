@@ -1,8 +1,8 @@
 //! Tests for faults found by reading the code rather than by running
 //! it: each failed before its fix.
 
-use crate::io::device::{IoCreateDevice, IoDeleteDevice};
-use crate::io::mdl::{IoAllocateMdl, IoFreeMdl, MmUnlockPages};
+use crate::io::exports::{IoAllocateMdl, IoFreeMdl, MmUnlockPages};
+use crate::io::exports::{IoCreateDevice, IoDeleteDevice};
 use crate::kcore::seh::STATUS_ACCESS_VIOLATION;
 use crate::kcore::{irql, smp, thread, time, wait};
 use crate::memory::pool;
@@ -215,7 +215,7 @@ fn device_vpb() -> Result<(), &'static str> {
 /// a shorter one (`MmInitializeMdl` again, then
 /// `MmBuildMdlForNonPagedPool`). Returns the pages described.
 fn mdl_fixed_size() -> Result<usize, &'static str> {
-    use crate::io::mdl::MmBuildMdlForNonPagedPool;
+    use crate::io::exports::MmBuildMdlForNonPagedPool;
     use nk_ntabi::io::MDL_ALLOCATED_FIXED_SIZE;
     const PAGE: usize = crate::memory::PAGE_SIZE;
     const PAGES: usize = 17;
@@ -1097,7 +1097,7 @@ fn hashtable_sig_zero() -> Result<(), &'static str> {
 /// page must succeed, re-map the remaining page cleanly, and preserve
 /// `MDL.Process` until the final `MmUnlockPages`.
 fn mdl_advance_mapped() -> Result<(), &'static str> {
-    use crate::io::mdl::{MmAdvanceMdl, MmMapLockedPagesSpecifyCache};
+    use crate::io::exports::{MmAdvanceMdl, MmMapLockedPagesSpecifyCache};
     use crate::memory::{self, map};
     use nk_memory::pt::Prot;
     use nk_ntabi::io::{MDL_MAPPED_TO_SYSTEM_VA, MDL_PAGES_LOCKED};
@@ -1135,7 +1135,7 @@ fn mdl_advance_mapped() -> Result<(), &'static str> {
             return Err("IoAllocateMdl failed");
         }
         // Lock pages via kernel-mode probe and map into system VA.
-        crate::io::mdl::MmProbeAndLockProcessPages(
+        crate::io::exports::MmProbeAndLockProcessPages(
             mdl,
             crate::process::process::CurrentProcess::get()
                 .ok_or("no current process")?
@@ -1224,7 +1224,7 @@ fn mdl_advance_mapped() -> Result<(), &'static str> {
 /// and `IoUnregisterFileSystem` must notify registered callbacks with
 /// `FsActive == 0`.
 fn fs_filter_notify() -> Result<(), &'static str> {
-    use crate::io::fs::{
+    use crate::io::exports::{
         IoEnumerateRegisteredFiltersList, IoRegisterFileSystem,
         IoRegisterFsRegistrationChangeMountAware, IoUnregisterFileSystem,
         IoUnregisterFsRegistrationChange,
@@ -1378,9 +1378,9 @@ fn ecp_quota_flag() -> Result<(), &'static str> {
 /// (never re-entering an attached upper filter) and set
 /// `FO_FILE_OPEN_CANCELLED` rather than `FO_HANDLE_CREATED`.
 fn cancel_file_open() -> Result<(), &'static str> {
-    use crate::io::device::{IoAttachDeviceToDeviceStack, IoDetachDevice};
-    use crate::io::file::IoCancelFileOpen;
-    use crate::io::irp::IofCompleteRequest;
+    use crate::io::exports::IoCancelFileOpen;
+    use crate::io::exports::IofCompleteRequest;
+    use crate::io::exports::{IoAttachDeviceToDeviceStack, IoDetachDevice};
     use nk_ntabi::io::{
         FILE_OBJECT, FO_FILE_OPEN_CANCELLED, FO_HANDLE_CREATED, IRP, IRP_MJ_CLEANUP, IRP_MJ_CLOSE,
     };
@@ -2267,7 +2267,7 @@ unsafe extern "C" fn review_query_info_mode(
     unsafe {
         (*irp).IoStatus.Status = nk_ntabi::status::STATUS_ACCESS_DENIED;
         (*irp).IoStatus.Information = 0;
-        crate::io::irp::IofCompleteRequest(irp, 0);
+        crate::io::exports::IofCompleteRequest(irp, 0);
     }
     nk_ntabi::status::STATUS_ACCESS_DENIED
 }
@@ -2306,7 +2306,7 @@ unsafe extern "C" fn review_create_close(
     unsafe {
         (*irp).IoStatus.Status = nk_ntabi::status::STATUS_SUCCESS;
         (*irp).IoStatus.Information = 0;
-        crate::io::irp::IofCompleteRequest(irp, 0);
+        crate::io::exports::IofCompleteRequest(irp, 0);
     }
     nk_ntabi::status::STATUS_SUCCESS
 }
@@ -2492,9 +2492,9 @@ unsafe extern "C" fn review_thread_irp_cancel(
     // SAFETY: `irp` is pinned by `cancel_thread_irps`'s `live_refs` pin; freeing
     // it inside the cancel routine exercises the UAF window fixed by `live_refs`.
     unsafe {
-        crate::io::irp::IoReleaseCancelSpinLock((*irp).CancelIrql);
+        crate::io::exports::IoReleaseCancelSpinLock((*irp).CancelIrql);
         THREAD_IRP_CANCELLED.store(true, Ordering::Release);
-        crate::io::irp::IoFreeIrp(irp);
+        crate::io::exports::IoFreeIrp(irp);
     }
 }
 
@@ -2506,7 +2506,7 @@ fn io_thread_irp_cancel_pin() -> Result<(), &'static str> {
     THREAD_IRP_CANCELLED.store(false, Ordering::Release);
     // SAFETY: allocate a single-stack IRP, enroll it on the current thread, and cancel it.
     unsafe {
-        let irp = crate::io::irp::IoAllocateIrp(1, 0);
+        let irp = crate::io::exports::IoAllocateIrp(1, 0);
         if irp.is_null() {
             return Err("IoAllocateIrp failed");
         }
@@ -2514,7 +2514,7 @@ fn io_thread_irp_cancel_pin() -> Result<(), &'static str> {
         (*irp)
             .CancelRoutine
             .store(review_thread_irp_cancel as *mut c_void, Ordering::Release);
-        crate::io::irp::IoQueueThreadIrp(irp);
+        crate::io::exports::IoQueueThreadIrp(irp);
         crate::io::irp::cancel_thread_irps(thread::CurrentThread::current().ptr().cast());
     }
     if !THREAD_IRP_CANCELLED.load(Ordering::Acquire) {
@@ -2610,7 +2610,7 @@ unsafe extern "C" fn review_wmi_sysctrl(
         };
         (*irp).IoStatus.Status = st;
         (*irp).IoStatus.Information = info;
-        crate::io::irp::IofCompleteRequest(irp, 0);
+        crate::io::exports::IofCompleteRequest(irp, 0);
         st
     }
 }
@@ -2619,7 +2619,7 @@ unsafe extern "C" fn review_wmi_sysctrl(
 /// dispatch `IRP_MN_QUERY_ALL_DATA` / `IRP_MN_QUERY_SINGLE_INSTANCE` to the
 /// registered WMI provider and return its payload without leaking pool blocks.
 fn io_wmi_query_block() -> Result<(), &'static str> {
-    use crate::io::wmi::{
+    use crate::io::exports::{
         IoWMIOpenBlock, IoWMIQueryAllData, IoWMIQuerySingleInstance, IoWMIRegistrationControl,
     };
     use nk_ntabi::io::{DO_DEVICE_INITIALIZING, IRP_MJ_SYSTEM_CONTROL, UNICODE_STRING};
@@ -4263,23 +4263,24 @@ fn ob_audit() -> Result<(), &'static str> {
 ///   `query_information_as(FileBasicInformation)`, and `lock_control_as`;
 /// - `set_volume_information_as` probes/fault-protects user buffers.
 fn io_audit() -> Result<(), &'static str> {
-    use crate::io::{file, irp, mdl};
+    use crate::io::{file, mdl};
     use crate::object::object;
     use nk_ntabi::io::{FILE_OBJECT, FILE_WRITE_DATA, MDL_MAPPED_TO_SYSTEM_VA};
     use nk_ntabi::status::{STATUS_ACCESS_DENIED, STATUS_SUCCESS};
 
     // 1. IoAllocateIrp(i8::MAX, 0) must return null rather than overflowing CurrentLocation.
-    if !irp::IoAllocateIrp(i8::MAX, 0).is_null() {
+    if !crate::io::exports::IoAllocateIrp(i8::MAX, 0).is_null() {
         return Err("IoAllocateIrp(127) did not return null");
     }
     // 1b. IoAllocateIrpEx accepts the Windows 10 `(PDEVICE_OBJECT)-1` extension sentinel.
     // SAFETY: `(PDEVICE_OBJECT)-1` is the documented sentinel requesting an IRP extension.
-    let ext_irp = unsafe { irp::IoAllocateIrpEx(usize::MAX as *mut DEVICE_OBJECT, 2, 0) };
+    let ext_irp =
+        unsafe { crate::io::exports::IoAllocateIrpEx(usize::MAX as *mut DEVICE_OBJECT, 2, 0) };
     if ext_irp.is_null() {
         return Err("IoAllocateIrpEx(-1 sentinel) returned null");
     }
     // SAFETY: `ext_irp` was just allocated by `IoAllocateIrpEx`.
-    unsafe { irp::IoFreeIrp(ext_irp) };
+    unsafe { crate::io::exports::IoFreeIrp(ext_irp) };
 
     // 2. MmMapMdl private mapping + MmAdvanceMdl full-range tail unlock/unmap.
     let buf = pool::alloc_zeroed(6000, u32::from_le_bytes(*b"IoAu"));
@@ -4313,7 +4314,7 @@ fn io_audit() -> Result<(), &'static str> {
                 }
             }
         }
-        let st_map = mdl::MmMapMdl(
+        let st_map = crate::io::exports::MmMapMdl(
             m,
             0x04, /* PAGE_READWRITE */
             Some(map_cb),
@@ -4328,12 +4329,19 @@ fn io_audit() -> Result<(), &'static str> {
             return Err("MmMapMdl mutated shared MDL_MAPPED_TO_SYSTEM_VA flag");
         }
         // Map `m` dynamically, then advance the entire 6000 bytes (`old_pages == 2`, `skip_pages == 1`).
-        let va = mdl::MmMapLockedPagesSpecifyCache(m, KERNEL_MODE, 1, core::ptr::null_mut(), 0, 0);
+        let va = crate::io::exports::MmMapLockedPagesSpecifyCache(
+            m,
+            KERNEL_MODE,
+            1,
+            core::ptr::null_mut(),
+            0,
+            0,
+        );
         if va.is_null() {
             MmUnlockPages(m);
             return Err("MmMapLockedPagesSpecifyCache failed in io.audit");
         }
-        let st_adv = mdl::MmAdvanceMdl(m, 6000);
+        let st_adv = crate::io::exports::MmAdvanceMdl(m, 6000);
         if st_adv != STATUS_SUCCESS {
             return Err("MmAdvanceMdl(6000) failed");
         }
@@ -4363,7 +4371,7 @@ fn io_audit() -> Result<(), &'static str> {
         unsafe {
             (*req).IoStatus.Status = STATUS_SUCCESS;
             (*req).IoStatus.Information = 0;
-            irp::IofCompleteRequest(req, 0);
+            crate::io::exports::IofCompleteRequest(req, 0);
         }
         STATUS_SUCCESS
     }
@@ -4525,7 +4533,7 @@ fn io_audit() -> Result<(), &'static str> {
         unsafe {
             (*req).IoStatus.Status = STATUS_SUCCESS;
             (*req).IoStatus.Information = 0x42;
-            irp::IofCompleteRequest(req, 0);
+            crate::io::exports::IofCompleteRequest(req, 0);
         }
         crate::kcore::exports::KeLowerIrql(old_irql);
         STATUS_SUCCESS
@@ -4548,7 +4556,7 @@ fn io_audit() -> Result<(), &'static str> {
             false,
         );
         crate::kcore::apc::enter_guarded_region();
-        let req = crate::io::build::IoBuildDeviceIoControlRequest(
+        let req = crate::io::exports::IoBuildDeviceIoControlRequest(
             0x0022_0000,
             dev,
             core::ptr::null_mut(),
@@ -4562,7 +4570,7 @@ fn io_audit() -> Result<(), &'static str> {
         let res = if req.is_null() {
             (nk_ntabi::status::STATUS_INSUFFICIENT_RESOURCES, 0)
         } else {
-            let st = irp::IofCallDriver(dev, req);
+            let st = crate::io::exports::IofCallDriver(dev, req);
             let ev_st = crate::kcore::wait::read_state_event_raw(sync_ev.as_mut_ptr());
             (st, ev_st)
         };
@@ -4597,7 +4605,7 @@ fn mm_audit() -> Result<(), &'static str> {
     use crate::fsrtl::exports::{
         FsRtlCheckOplock, FsRtlInitializeOplock, FsRtlOplockFsctrl, FsRtlUninitializeOplock,
     };
-    use crate::io::irp;
+
     use crate::syscall::nt::NtCreateSection;
     use nk_ntabi::io::{FILE_OBJECT, IRP_MJ_FILE_SYSTEM_CONTROL};
     use nk_ntabi::status::{STATUS_CANCELLED, STATUS_INVALID_PAGE_PROTECTION, STATUS_PENDING};
@@ -4633,16 +4641,16 @@ fn mm_audit() -> Result<(), &'static str> {
     unsafe { FsRtlInitializeOplock(&raw mut oplock) };
     let mut fo_holder = core::mem::MaybeUninit::<FILE_OBJECT>::zeroed();
     let mut fo_waiter = core::mem::MaybeUninit::<FILE_OBJECT>::zeroed();
-    let req_irp = irp::IoAllocateIrp(1, 0);
-    let wait_irp = irp::IoAllocateIrp(1, 0);
+    let req_irp = crate::io::exports::IoAllocateIrp(1, 0);
+    let wait_irp = crate::io::exports::IoAllocateIrp(1, 0);
     if req_irp.is_null() || wait_irp.is_null() {
         if !req_irp.is_null() {
             // SAFETY: allocated above.
-            unsafe { irp::IoFreeIrp(req_irp) };
+            unsafe { crate::io::exports::IoFreeIrp(req_irp) };
         }
         if !wait_irp.is_null() {
             // SAFETY: allocated above.
-            unsafe { irp::IoFreeIrp(wait_irp) };
+            unsafe { crate::io::exports::IoFreeIrp(wait_irp) };
         }
         // SAFETY: initialized above.
         unsafe { FsRtlUninitializeOplock(&raw mut oplock) };
@@ -4700,7 +4708,7 @@ fn mm_audit() -> Result<(), &'static str> {
             return Err("FsRtlCheckOplock did not pend async waiter");
         }
         // Cancel `wait_irp`: must invoke `test_comp` with STATUS_CANCELLED!
-        let _ = irp::IoCancelIrp(wait_irp);
+        let _ = crate::io::exports::IoCancelIrp(wait_irp);
         if !WAIT_COMP_CALLED.load(Ordering::SeqCst)
             || WAIT_COMP_STATUS.load(Ordering::SeqCst) != STATUS_CANCELLED as u32
         {
@@ -4712,9 +4720,9 @@ fn mm_audit() -> Result<(), &'static str> {
     unsafe {
         FsRtlUninitializeOplock(&raw mut oplock);
         if !req_completed {
-            irp::IoFreeIrp(req_irp);
+            crate::io::exports::IoFreeIrp(req_irp);
         }
-        irp::IoFreeIrp(wait_irp);
+        crate::io::exports::IoFreeIrp(wait_irp);
     }
     fsrtl_res
 }

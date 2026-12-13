@@ -1042,13 +1042,20 @@ fn copies(volume: &Volume, verdicts: &mut Verdicts) -> Result<(), &'static str> 
         }
         // SAFETY: the locked MDL CcMdlRead gave.
         let va = unsafe {
-            crate::io::mdl::MmMapLockedPagesSpecifyCache(chain, 0, 1, core::ptr::null_mut(), 0, 16)
+            crate::io::exports::MmMapLockedPagesSpecifyCache(
+                chain,
+                0,
+                1,
+                core::ptr::null_mut(),
+                0,
+                16,
+            )
         };
         let good = !va.is_null() && holds_pattern(va.addr(), 0x10000, 0x2000);
         // SAFETY: as above.
         unsafe {
             if !va.is_null() {
-                crate::io::mdl::MmUnmapLockedPages(va, chain);
+                crate::io::exports::MmUnmapLockedPages(va, chain);
             }
             cache::exports::CcMdlReadComplete(file, chain);
         }
@@ -1076,7 +1083,7 @@ fn copies(volume: &Volume, verdicts: &mut Verdicts) -> Result<(), &'static str> 
         };
         // SAFETY: the locked MDL; written through a system mapping.
         unsafe {
-            let va = crate::io::mdl::MmMapLockedPagesSpecifyCache(
+            let va = crate::io::exports::MmMapLockedPagesSpecifyCache(
                 chain,
                 0,
                 1,
@@ -1086,7 +1093,7 @@ fn copies(volume: &Volume, verdicts: &mut Verdicts) -> Result<(), &'static str> 
             );
             if !va.is_null() {
                 core::ptr::write_bytes(va.cast::<u8>(), 0x6E, 0x1000);
-                crate::io::mdl::MmUnmapLockedPages(va, chain);
+                crate::io::exports::MmUnmapLockedPages(va, chain);
             }
             entry::nk_entry_CcMdlWriteComplete(file.cast(), &raw const offset, chain.cast());
         }

@@ -273,7 +273,7 @@ fn run(r: &mut Report, _: &BootInfo) {
 ///    not on the target stack with `STATUS_INVALID_DEVICE_OBJECT_PARAMETER`.
 fn file_ext_test() -> Result<(), &'static str> {
     use crate::fsrtl::exports::{FsRtlInsertPerFileObjectContext, FsRtlRemovePerFileObjectContext};
-    use crate::io::{device, file, irp};
+    use crate::io::file;
     use core::ffi::c_void;
     use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use nk_ntabi::fsrtl::FSRTL_PER_FILEOBJECT_CONTEXT;
@@ -321,7 +321,7 @@ fn file_ext_test() -> Result<(), &'static str> {
             }
             (*req).IoStatus.Status = STATUS_SUCCESS;
             (*req).IoStatus.Information = 0;
-            irp::IofCompleteRequest(req, 0);
+            crate::io::exports::IofCompleteRequest(req, 0);
         }
         STATUS_SUCCESS
     }
@@ -338,7 +338,7 @@ fn file_ext_test() -> Result<(), &'static str> {
             let lower = (*dev).DeviceExtension.cast::<*mut DEVICE_OBJECT>().read();
             (*req).CurrentStackLocation = (*req).CurrentStackLocation.add(1);
             (*req).CurrentLocation += 1;
-            irp::IofCallDriver(lower, req)
+            crate::io::exports::IofCallDriver(lower, req)
         }
     }
 
@@ -382,7 +382,7 @@ fn file_ext_test() -> Result<(), &'static str> {
                 crate::kcore::seh::DriverFn::some(upper_dispatch);
         }
 
-        if device::IoCreateDevice(
+        if crate::io::exports::IoCreateDevice(
             lower_drv,
             0,
             &raw mut name_us,
@@ -398,7 +398,7 @@ fn file_ext_test() -> Result<(), &'static str> {
             .Flags
             .fetch_and(!DO_DEVICE_INITIALIZING, Ordering::AcqRel);
 
-        if device::IoCreateDevice(
+        if crate::io::exports::IoCreateDevice(
             upper_drv,
             size_of::<*mut DEVICE_OBJECT>() as u32,
             core::ptr::null_mut(),
@@ -408,10 +408,10 @@ fn file_ext_test() -> Result<(), &'static str> {
             &raw mut upper_dev,
         ) != STATUS_SUCCESS
         {
-            device::IoDeleteDevice(lower_dev);
+            crate::io::exports::IoDeleteDevice(lower_dev);
             return Err("IoCreateDevice(upper) failed");
         }
-        let attached = device::IoAttachDeviceToDeviceStack(upper_dev, lower_dev);
+        let attached = crate::io::exports::IoAttachDeviceToDeviceStack(upper_dev, lower_dev);
         (*upper_dev)
             .DeviceExtension
             .cast::<*mut DEVICE_OBJECT>()
@@ -420,7 +420,7 @@ fn file_ext_test() -> Result<(), &'static str> {
             .Flags
             .fetch_and(!DO_DEVICE_INITIALIZING, Ordering::AcqRel);
 
-        if device::IoCreateDevice(
+        if crate::io::exports::IoCreateDevice(
             lower_drv,
             0,
             core::ptr::null_mut(),
@@ -430,9 +430,9 @@ fn file_ext_test() -> Result<(), &'static str> {
             &raw mut stray_dev,
         ) != STATUS_SUCCESS
         {
-            device::IoDetachDevice(lower_dev);
-            device::IoDeleteDevice(upper_dev);
-            device::IoDeleteDevice(lower_dev);
+            crate::io::exports::IoDetachDevice(lower_dev);
+            crate::io::exports::IoDeleteDevice(upper_dev);
+            crate::io::exports::IoDeleteDevice(lower_dev);
             return Err("IoCreateDevice(stray) failed");
         }
         (*stray_dev)
@@ -472,10 +472,10 @@ fn file_ext_test() -> Result<(), &'static str> {
 
         // SAFETY: devices created above have no open files remaining.
         unsafe {
-            device::IoDetachDevice(lower_dev);
-            device::IoDeleteDevice(upper_dev);
-            device::IoDeleteDevice(stray_dev);
-            device::IoDeleteDevice(lower_dev);
+            crate::io::exports::IoDetachDevice(lower_dev);
+            crate::io::exports::IoDeleteDevice(upper_dev);
+            crate::io::exports::IoDeleteDevice(stray_dev);
+            crate::io::exports::IoDeleteDevice(lower_dev);
         }
 
         if bad != Err(STATUS_INVALID_DEVICE_OBJECT_PARAMETER) {

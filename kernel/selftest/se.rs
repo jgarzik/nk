@@ -589,7 +589,7 @@ fn capture() -> Result<(), &'static str> {
 /// security through the handle gives it a descriptor of its own, which
 /// lives as long as the device's memory does.
 fn device() -> Result<(), &'static str> {
-    use crate::io::device::{IoCreateDevice, IoDeleteDevice};
+    use crate::io::exports::{IoCreateDevice, IoDeleteDevice};
     use crate::object::exports::ObfDereferenceObject;
     use crate::object::exports::{ObOpenObjectByPointer, ObReferenceObjectByHandle};
     use crate::object::object::{ExEventObjectType, IoDeviceObjectType};

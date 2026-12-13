@@ -11,7 +11,7 @@
 
 use crate::arch::InterruptTestSource;
 use crate::hal::interrupt as routing;
-use crate::io::{device, driver, file, irp};
+use crate::io::{driver, file};
 use crate::kcore::{thread, time};
 use crate::pnp::node::{self, State};
 use crate::pnp::root::{complete, complete_unchanged, pool_string, relations_of_raw};
@@ -139,7 +139,7 @@ fn make(
     let characteristics = if role == Role::Child { 0x80 } else { 0 };
     // SAFETY: a driver object of the test's; no name; `made` writable.
     let status = unsafe {
-        device::IoCreateDevice(
+        crate::io::exports::IoCreateDevice(
             driver,
             size_of::<Extension>() as u32,
             core::ptr::null(),
@@ -172,7 +172,7 @@ unsafe fn pass_down(lower: *mut DEVICE_OBJECT, request: *mut IRP) -> NTSTATUS {
     unsafe {
         (*request).CurrentLocation += 1;
         (*request).CurrentStackLocation = (*request).CurrentStackLocation.add(1);
-        irp::IofCallDriver(lower, request)
+        crate::io::exports::IofCallDriver(lower, request)
     }
 }
 
@@ -319,7 +319,7 @@ unsafe fn child_pnp(device: *mut DEVICE_OBJECT, request: *mut IRP) -> NTSTATUS {
             if gone {
                 CHILDREN[number as usize - 1].store(core::ptr::null_mut(), Ordering::Release);
                 // SAFETY: `device` is no longer present on the bus.
-                unsafe { device::IoDeleteDevice(device) };
+                unsafe { crate::io::exports::IoDeleteDevice(device) };
             }
             status
         }
@@ -379,7 +379,7 @@ unsafe extern "C" fn dispatch_file(device: *mut DEVICE_OBJECT, request: *mut IRP
         let lower = (*own).lower;
         (*request).CurrentLocation += 1;
         (*request).CurrentStackLocation = (*request).CurrentStackLocation.add(1);
-        irp::IofCallDriver(lower, request)
+        crate::io::exports::IofCallDriver(lower, request)
     }
 }
 
@@ -434,7 +434,7 @@ unsafe extern "C" fn dispatch(device: *mut DEVICE_OBJECT, request: *mut IRP) -> 
                     // SAFETY: live attached device stack.
                     unsafe {
                         let child = crate::object::object::ObRef::adopt(
-                            device::IoGetDeviceAttachmentBaseRef(device).cast(),
+                            crate::io::exports::IoGetDeviceAttachmentBaseRef(device).cast(),
                         );
                         (*extension(child.cast())).number
                     }
@@ -463,8 +463,8 @@ unsafe extern "C" fn dispatch(device: *mut DEVICE_OBJECT, request: *mut IRP) -> 
                 return unsafe {
                     (*request).IoStatus.Status = STATUS_SUCCESS;
                     let status = pass_down(lower, request);
-                    device::IoDetachDevice(lower);
-                    device::IoDeleteDevice(device);
+                    crate::io::exports::IoDetachDevice(lower);
+                    crate::io::exports::IoDeleteDevice(device);
                     status
                 };
             }
@@ -494,9 +494,9 @@ unsafe extern "C" fn add_device(driver: *mut DRIVER_OBJECT, pdo: *mut DEVICE_OBJ
     // SAFETY: the device just made, and the physical device object the
     // manager passed.
     unsafe {
-        let lower = device::IoAttachDeviceToDeviceStack(made, pdo);
+        let lower = crate::io::exports::IoAttachDeviceToDeviceStack(made, pdo);
         if lower.is_null() {
-            device::IoDeleteDevice(made);
+            crate::io::exports::IoDeleteDevice(made);
             return STATUS_NO_SUCH_DEVICE;
         }
         (*extension(made)).lower = lower;
@@ -657,7 +657,8 @@ impl Bench {
         // SAFETY: devices just made: the bus driver attaches to the
         // device it reported, as a driver's `AddDevice` would.
         unsafe {
-            let lower = device::IoAttachDeviceToDeviceStack(bench.function, bench.reported);
+            let lower =
+                crate::io::exports::IoAttachDeviceToDeviceStack(bench.function, bench.reported);
             if lower.is_null() {
                 return Err("the bus's device could not be attached");
             }
@@ -695,9 +696,9 @@ impl Drop for Bench {
             if !self.function.is_null() {
                 let lower = (*extension(self.function)).lower;
                 if !lower.is_null() {
-                    device::IoDetachDevice(lower);
+                    crate::io::exports::IoDetachDevice(lower);
                 }
-                device::IoDeleteDevice(self.function);
+                crate::io::exports::IoDeleteDevice(self.function);
             }
             if !self.reported.is_null() {
                 pnp::remove_reported_device(self.reported);
@@ -705,7 +706,7 @@ impl Drop for Bench {
             for slot in &CHILDREN {
                 let child = slot.swap(core::ptr::null_mut(), Ordering::AcqRel);
                 if !child.is_null() {
-                    device::IoDeleteDevice(child);
+                    crate::io::exports::IoDeleteDevice(child);
                 }
             }
         }

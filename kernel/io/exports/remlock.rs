@@ -1,21 +1,14 @@
-//! Remove locks: a count of the requests in progress on a device, and a
-//! way to wait for them to drain before the device goes away.
-//!
-//! The lock is the driver's memory, laid out as Windows lays out the
-//! free-build `IO_REMOVE_LOCK`: a removed flag, a count that starts at
-//! one, and an event set when the count reaches zero. The `Ex` routines
-//! are what the documented macros expand to.
+//! WDK driver DDI exports for remove locks (`IO_REMOVE_LOCK`).
 
 #![allow(non_snake_case)]
 
+/// The device is being removed.
+pub(crate) const STATUS_DELETE_PENDING: NTSTATUS = 0xC000_0056u32 as NTSTATUS;
 use crate::kcore::wait;
 use core::ffi::c_void;
 use core::sync::atomic::Ordering;
 use nk_ntabi::io::IO_REMOVE_LOCK;
 use nk_ntabi::status::*;
-
-/// The device is being removed.
-pub(crate) const STATUS_DELETE_PENDING: NTSTATUS = 0xC000_0056u32 as NTSTATUS;
 
 /// [`IoInitializeRemoveLockEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-ioinitializeremovelock).
 /// The tag and limits are for checked builds; only the common part of

@@ -21,15 +21,15 @@
 
 #![allow(non_snake_case)]
 
-use crate::kcore::seh::{self, Guard};
-use crate::kcore::{Rank, SpinLock};
-use crate::memory::pool;
-use crate::{debug, kcore, object, rtl};
-use core::marker::PhantomData;
-use core::ptr::NonNull;
-use core::sync::atomic::Ordering;
-use nk_ntabi::io::*;
-use nk_ntabi::status::*;
+pub(super) use crate::kcore::seh::{self, Guard};
+pub(super) use crate::kcore::{Rank, SpinLock};
+pub(super) use crate::memory::pool;
+pub(super) use crate::{debug, kcore, object};
+pub(super) use core::marker::PhantomData;
+pub(super) use core::ptr::NonNull;
+pub(super) use core::sync::atomic::Ordering;
+pub(super) use nk_ntabi::io::*;
+pub(super) use nk_ntabi::status::*;
 
 /// Buffering policy selected by `DEVICE_OBJECT.Flags`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,6 +73,36 @@ impl<'a> DevExtPtr<'a> {
         let slot = self.field::<PVOID>(core::mem::offset_of!(DEVOBJ_EXTENSION, Vpb));
         // SAFETY: `self.raw` is live; caller holds the VPB lock.
         unsafe { slot.write(vpb.cast()) }
+    }
+
+    pub(crate) fn vpb(&self) -> *mut VPB {
+        let slot = self.field::<PVOID>(core::mem::offset_of!(DEVOBJ_EXTENSION, Vpb));
+        // SAFETY: `self.raw` is live for `'a`.
+        unsafe { slot.read() }.cast()
+    }
+
+    pub(crate) fn attached_to(&self) -> *mut DEVICE_OBJECT {
+        let slot =
+            self.field::<*mut DEVICE_OBJECT>(core::mem::offset_of!(DEVOBJ_EXTENSION, AttachedTo));
+        // SAFETY: `self.raw` is live for `'a`.
+        unsafe { slot.read() }
+    }
+
+    /// Assign `DEVOBJ_EXTENSION.AttachedTo`.
+    ///
+    /// # Safety
+    /// Caller holds the I/O database lock and `lower` is null or a live `DEVICE_OBJECT`.
+    pub(crate) unsafe fn set_attached_to(&self, lower: *mut DEVICE_OBJECT) {
+        let slot =
+            self.field::<*mut DEVICE_OBJECT>(core::mem::offset_of!(DEVOBJ_EXTENSION, AttachedTo));
+        // SAFETY: `self.raw` is live; caller holds the I/O database lock.
+        unsafe { slot.write(lower) }
+    }
+
+    pub(crate) fn extension_flags(&self) -> u32 {
+        let slot = self.field::<u32>(core::mem::offset_of!(DEVOBJ_EXTENSION, ExtensionFlags));
+        // SAFETY: `self.raw` is live for `'a`.
+        unsafe { slot.read() }
     }
 }
 
@@ -320,6 +350,53 @@ impl<'a> DevPtr<'a> {
             _scope: PhantomData,
         })
     }
+
+    pub(crate) fn attached_device(&self) -> *mut DEVICE_OBJECT {
+        let slot =
+            self.field::<*mut DEVICE_OBJECT>(core::mem::offset_of!(DEVICE_OBJECT, AttachedDevice));
+        // SAFETY: `self.raw` is a live `DEVICE_OBJECT` for `'a`.
+        unsafe { slot.read() }
+    }
+
+    /// Assign `DEVICE_OBJECT.AttachedDevice`.
+    ///
+    /// # Safety
+    /// Caller holds the I/O database lock and `attached` is null or a live `DEVICE_OBJECT`.
+    pub(crate) unsafe fn set_attached_device(&self, attached: *mut DEVICE_OBJECT) {
+        let slot =
+            self.field::<*mut DEVICE_OBJECT>(core::mem::offset_of!(DEVICE_OBJECT, AttachedDevice));
+        // SAFETY: `self.raw` is live; caller holds the I/O database lock.
+        unsafe { slot.write(attached) }
+    }
+
+    pub(crate) fn next_device(&self) -> *mut DEVICE_OBJECT {
+        let slot =
+            self.field::<*mut DEVICE_OBJECT>(core::mem::offset_of!(DEVICE_OBJECT, NextDevice));
+        // SAFETY: `self.raw` is a live `DEVICE_OBJECT` for `'a`.
+        unsafe { slot.read() }
+    }
+
+    pub(crate) fn reference_count(&self) -> i32 {
+        let slot = self.field::<i32>(core::mem::offset_of!(DEVICE_OBJECT, ReferenceCount));
+        // SAFETY: `self.raw` is a live `DEVICE_OBJECT` for `'a`.
+        unsafe { slot.read() }
+    }
+
+    pub(crate) fn timer(&self) -> *mut core::ffi::c_void {
+        let slot = self.field::<PVOID>(core::mem::offset_of!(DEVICE_OBJECT, Timer));
+        // SAFETY: `self.raw` is a live `DEVICE_OBJECT` for `'a`.
+        unsafe { slot.read() }
+    }
+
+    /// Assign `DEVICE_OBJECT.Timer`.
+    ///
+    /// # Safety
+    /// `timer` is null or a live `IoTimerBlock` pointer attached to this device.
+    pub(crate) unsafe fn set_timer(&self, timer: *mut core::ffi::c_void) {
+        let slot = self.field::<PVOID>(core::mem::offset_of!(DEVICE_OBJECT, Timer));
+        // SAFETY: `self.raw` is live; caller guarantees `timer` validity.
+        unsafe { slot.write(timer) }
+    }
 }
 
 /// `KDEVICE_QUEUE.Type` (`DeviceQueueObject`).
@@ -558,42 +635,6 @@ pub(crate) unsafe fn create_device(
         unsafe { (*driver).DeviceObject = device };
     }
     Ok(device)
-}
-
-/// `IoCreateDevice`.
-///
-/// # Safety
-/// `driver` must be a driver object from this kernel, `name` null or a
-/// valid counted string, and `device_out` writable.
-pub(crate) unsafe extern "C" fn IoCreateDevice(
-    driver: *mut DRIVER_OBJECT,
-    extension_size: u32,
-    name: *const UNICODE_STRING,
-    device_type: u32,
-    characteristics: u32,
-    exclusive: u8,
-    device_out: *mut *mut DEVICE_OBJECT,
-) -> NTSTATUS {
-    // SAFETY: `name` is valid per the contract.
-    let wide = unsafe { rtl::copy_unicode(name) };
-    // SAFETY: per the contract.
-    match unsafe {
-        create_device(
-            driver,
-            extension_size,
-            &wide,
-            device_type,
-            characteristics,
-            exclusive != 0,
-        )
-    } {
-        Ok(device) => {
-            // SAFETY: per the contract.
-            unsafe { device_out.write_unaligned(device) };
-            STATUS_SUCCESS
-        }
-        Err(st) => st,
-    }
 }
 
 /// The I/O manager's extension of `device`.
@@ -886,7 +927,7 @@ pub(crate) unsafe fn replace_security(
 /// [`top_locked`] accept only a real I/O database lock guard.
 pub(super) struct IoDatabase;
 
-static DATABASE: SpinLock<IoDatabase> = SpinLock::new(Rank::IoDatabase, IoDatabase);
+pub(super) static DATABASE: SpinLock<IoDatabase> = SpinLock::new(Rank::IoDatabase, IoDatabase);
 
 /// Take the database lock, for what else of the I/O manager's Windows
 /// keeps under it: a driver object's list of extensions.
@@ -972,16 +1013,6 @@ pub(crate) fn delete_device(dev: &DevPtr<'_>) {
     }
 }
 
-/// [`IoDeleteDevice`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iodeletedevice).
-///
-/// # Safety
-/// `device` must be a device object created by `IoCreateDevice`.
-pub(crate) unsafe extern "C" fn IoDeleteDevice(device: *mut DEVICE_OBJECT) {
-    // SAFETY: per the contract.
-    let dev = unsafe { DevPtr::from_raw(device) };
-    delete_device(&dev);
-}
-
 /// The `FastIoDetachDevice` routine of the driver of `device`, if it
 /// has one.
 ///
@@ -1017,7 +1048,7 @@ unsafe fn detach_routine(device: *mut DEVICE_OBJECT) -> Option<usize> {
 ///
 /// # Safety
 /// `device` is a live device object in that state.
-unsafe fn complete_delete(
+pub(super) unsafe fn complete_delete(
     device: *mut DEVICE_OBJECT,
     database: crate::kcore::spinlock::Guard<'_, IoDatabase>,
 ) {
@@ -1072,7 +1103,7 @@ unsafe fn complete_delete(
 ///
 /// # Safety
 /// `device` is a live device object.
-unsafe fn top_locked(
+pub(super) unsafe fn top_locked(
     mut device: *mut DEVICE_OBJECT,
     _database: &crate::kcore::spinlock::Guard<'_, IoDatabase>,
 ) -> *mut DEVICE_OBJECT {
@@ -1211,133 +1242,6 @@ pub(crate) fn attach_to_stack(source: &DevPtr<'_>, target: &DevPtr<'_>) -> *mut 
     top
 }
 
-/// # Safety
-/// Both are live device objects, and `source` is attached to nothing.
-pub(crate) unsafe extern "C" fn IoAttachDeviceToDeviceStack(
-    source: *mut DEVICE_OBJECT,
-    target: *mut DEVICE_OBJECT,
-) -> *mut DEVICE_OBJECT {
-    // SAFETY: per the contract.
-    let src = unsafe { DevPtr::from_raw(source) };
-    // SAFETY: per the contract.
-    let tgt = unsafe { DevPtr::from_raw(target) };
-    attach_to_stack(&src, &tgt)
-}
-
-/// [`IoDetachDevice`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iodetachdevice):
-/// take the device attached to `target` off it. If `target` was deleted
-/// meanwhile and has no references, it is freed now.
-///
-/// # Safety
-/// `target` is a live device object with a device attached to it.
-pub(crate) unsafe extern "C" fn IoDetachDevice(target: *mut DEVICE_OBJECT) {
-    // SAFETY: `target` is a live `DEVICE_OBJECT` per caller contract.
-    unsafe { check(target, "IoDetachDevice") };
-    let unused = {
-        let database = DATABASE.lock();
-        // SAFETY: `target` is live and `AttachedDevice` is guarded by `database`.
-        let attached = unsafe { (*target).AttachedDevice };
-        if attached.is_null() {
-            debug::bugcheck(format_args!(
-                "IoDetachDevice: nothing is attached to {target:p}"
-            ));
-        }
-        // SAFETY: `attached` is a live `DEVICE_OBJECT` attached above `target`.
-        let attached_ext = unsafe { extra(attached) };
-        // SAFETY: `attached_ext` is `attached`'s live `DEVOBJ_EXTENSION` guarded by `database`.
-        unsafe { (*attached_ext).AttachedTo = core::ptr::null_mut() };
-        // SAFETY: `target` is live and `AttachedDevice` is guarded by `database`.
-        unsafe { (*target).AttachedDevice = core::ptr::null_mut() };
-        // SAFETY: `target` is live under `database`.
-        let target_ext = unsafe { extra(target) };
-        // SAFETY: `target_ext` is `target`'s live `DEVOBJ_EXTENSION` guarded by `database`.
-        let delete_pending = unsafe { (*target_ext).ExtensionFlags } & DOE_DELETE_PENDING != 0;
-        // SAFETY: `target` is live and `ReferenceCount` belongs to `database`.
-        let unreferenced = unsafe { (*target).ReferenceCount } == 0;
-        (delete_pending && unreferenced).then_some(database)
-    };
-    if let Some(database) = unused {
-        // SAFETY: `target` is delete-pending, unreferenced, and just detached under `database`.
-        unsafe { complete_delete(target, database) };
-    }
-}
-
-/// [`IoGetLowerDeviceObject`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-iogetlowerdeviceobject):
-/// the next-lower device object beneath `device` in its stack, with a pointer
-/// reference the caller gives up with `ObDereferenceObject`, or null if none.
-///
-/// # Safety
-/// `device` is a live device object.
-pub(crate) unsafe extern "C" fn IoGetLowerDeviceObject(
-    device: *mut DEVICE_OBJECT,
-) -> *mut DEVICE_OBJECT {
-    // SAFETY: `device` is a live `DEVICE_OBJECT` per caller contract.
-    unsafe { check(device, "IoGetLowerDeviceObject") };
-    let _database = DATABASE.lock();
-    // SAFETY: `device` is live under `DATABASE`.
-    let ext = unsafe { extra(device) };
-    // SAFETY: `ext` is `device`'s live `DEVOBJ_EXTENSION` guarded by `DATABASE`.
-    let lower = unsafe { (*ext).AttachedTo };
-    if !lower.is_null() {
-        // SAFETY: `lower` is a live `DEVICE_OBJECT` pinned by the stack under `DATABASE`.
-        return unsafe { object::object::ObRef::<DEVICE_OBJECT>::new_typed(lower) }
-            .into_typed_raw();
-    }
-    lower
-}
-
-/// [`IoEnumerateDeviceObjectList`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ioenumeratedeviceobjectlist):
-/// list every device object owned by `driver`, taking a pointer reference on
-/// each entry written. When `list` is smaller than the driver's device count,
-/// fills and references as many entries as fit, writes the total count to
-/// `actual`, and returns `STATUS_BUFFER_TOO_SMALL`, matching Windows.
-///
-/// # Safety
-/// `driver` is a live driver object; `actual` is writable; `list` is null or
-/// writable for `list_size` bytes.
-pub(crate) unsafe extern "C" fn IoEnumerateDeviceObjectList(
-    driver: *mut DRIVER_OBJECT,
-    list: *mut *mut DEVICE_OBJECT,
-    list_size: u32,
-    actual: *mut u32,
-) -> NTSTATUS {
-    if driver.is_null() || actual.is_null() {
-        return STATUS_INVALID_PARAMETER;
-    }
-    let capacity = if list.is_null() {
-        0
-    } else {
-        list_size as usize / size_of::<*mut DEVICE_OBJECT>()
-    };
-    let _database = DATABASE.lock();
-    let mut count = 0u32;
-    // SAFETY: `driver` is live and `DRIVER_OBJECT.DeviceObject` belongs to `DATABASE`.
-    let mut cur = unsafe { (*driver).DeviceObject };
-    while !cur.is_null() {
-        count += 1;
-        // SAFETY: `cur` is a live `DEVICE_OBJECT` on `driver`'s list under `DATABASE`.
-        cur = unsafe { (*cur).NextDevice };
-    }
-    // SAFETY: non-null `actual` is writable per caller contract.
-    unsafe { actual.write_unaligned(count) };
-    let to_copy = capacity.min(count as usize);
-    // SAFETY: `driver` is live and `DRIVER_OBJECT.DeviceObject` belongs to `DATABASE`.
-    let mut cur = unsafe { (*driver).DeviceObject };
-    for idx in 0..to_copy {
-        // SAFETY: `cur` is a live OB `DEVICE_TYPE` object on `driver`'s list under `DATABASE`.
-        let owned = unsafe { object::object::ObRef::<DEVICE_OBJECT>::new_typed(cur) };
-        let dst = list.wrapping_add(idx);
-        // SAFETY: `idx < to_copy <= capacity` lies within caller's writable `list` buffer.
-        unsafe { dst.write_unaligned(owned.into_typed_raw()) };
-        // SAFETY: `cur` is a live `DEVICE_OBJECT` on `driver`'s list under `DATABASE`.
-        cur = unsafe { (*cur).NextDevice };
-    }
-    if capacity < count as usize {
-        return STATUS_BUFFER_TOO_SMALL;
-    }
-    STATUS_SUCCESS
-}
-
 /// Return an owned reference to the highest-level device attached to `device`.
 pub(crate) fn attached_device_ref(device: &DevPtr<'_>) -> object::object::ObRef<DEVICE_OBJECT> {
     let raw = device.as_ptr();
@@ -1346,205 +1250,6 @@ pub(crate) fn attached_device_ref(device: &DevPtr<'_>) -> object::object::ObRef<
     let top = unsafe { top_locked(raw, &database) };
     // SAFETY: `top` is a live `DEVICE_OBJECT` on `raw`'s stack under `database`.
     unsafe { object::object::ObRef::<DEVICE_OBJECT>::new_typed(top) }
-}
-
-/// [`IoGetAttachedDeviceReference`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iogetattacheddevicereference):
-/// the top of the stack `device` is in, with a pointer reference the
-/// caller gives up with `ObDereferenceObject`.
-///
-/// # Safety
-/// `device` is a live device object.
-pub(crate) unsafe extern "C" fn IoGetAttachedDeviceReference(
-    device: *mut DEVICE_OBJECT,
-) -> *mut DEVICE_OBJECT {
-    // SAFETY: per the contract.
-    unsafe { check(device, "IoGetAttachedDeviceReference") };
-    // SAFETY: `device` was validated above as a live `DEVICE_OBJECT`.
-    let dev = unsafe { DevPtr::from_raw(device) };
-    attached_device_ref(&dev).into_typed_raw()
-}
-
-/// [`IoGetAttachedDevice`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-iogetattacheddevice):
-/// the highest-level device object attached to `device` (without taking an
-/// extra reference).
-///
-/// # Safety
-/// `device` is a live device object.
-pub(crate) unsafe extern "C" fn IoGetAttachedDevice(
-    device: *mut DEVICE_OBJECT,
-) -> *mut DEVICE_OBJECT {
-    // SAFETY: `device` is a live `DEVICE_OBJECT` per caller contract.
-    unsafe { check(device, "IoGetAttachedDevice") };
-    let database = DATABASE.lock();
-    // SAFETY: `device` is a live `DEVICE_OBJECT` under `database`.
-    unsafe { top_locked(device, &database) }
-}
-
-/// [`IoAttachDeviceToDeviceStackSafe`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ioattachdevicetodevicestacksafe):
-/// attach `source` to the top of `target`'s stack and write the previously
-/// highest device into `*attached_to` before returning.
-///
-/// # Safety
-/// `source` and `target` are live device objects; `attached_to` is writable.
-pub(crate) unsafe extern "C" fn IoAttachDeviceToDeviceStackSafe(
-    source: *mut DEVICE_OBJECT,
-    target: *mut DEVICE_OBJECT,
-    attached_to: *mut *mut DEVICE_OBJECT,
-) -> NTSTATUS {
-    if source.is_null() || target.is_null() || attached_to.is_null() {
-        return STATUS_INVALID_PARAMETER;
-    }
-    // SAFETY: per the contract.
-    let src = unsafe { DevPtr::from_raw(source) };
-    // SAFETY: per the contract.
-    let tgt = unsafe { DevPtr::from_raw(target) };
-    let lower = attach_to_stack(&src, &tgt);
-    if lower.is_null() {
-        return STATUS_NO_SUCH_DEVICE;
-    }
-    // SAFETY: per the contract.
-    unsafe { attached_to.write_unaligned(lower) };
-    STATUS_SUCCESS
-}
-
-/// [`IoGetBaseFileSystemDeviceObject`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-iogetbasefilesystemdeviceobject):
-/// return the base file system device object associated with `file_object`.
-///
-/// # Safety
-/// `file_object` is a live `FILE_OBJECT`.
-pub(crate) unsafe extern "C" fn IoGetBaseFileSystemDeviceObject(
-    file_object: *mut FILE_OBJECT,
-) -> *mut DEVICE_OBJECT {
-    if file_object.is_null() {
-        return core::ptr::null_mut();
-    }
-    // SAFETY: `file_object` is a live `FILE_OBJECT` per caller contract.
-    let vpb = unsafe { (*file_object).Vpb }.cast::<VPB>();
-    if !vpb.is_null() {
-        // SAFETY: `vpb` is a live VPB referenced by `file_object`.
-        let fs_dev = unsafe { (*vpb).DeviceObject };
-        if !fs_dev.is_null() {
-            return fs_dev;
-        }
-    }
-    // SAFETY: `file_object` is a live `FILE_OBJECT` per caller contract.
-    let dev = unsafe { (*file_object).DeviceObject };
-    if !dev.is_null() {
-        // Read `(*dev).Vpb` under `VPB_LOCK` so a concurrent `dismount_raw`
-        // cannot swap and free `dev_vpb` mid-read.
-        let _lock = super::mount::lock_vpb();
-        // SAFETY: `dev` is a live `DEVICE_OBJECT` and `VPB_LOCK` guards `Vpb`.
-        let dev_vpb = unsafe { (*dev).Vpb }.cast::<VPB>();
-        if !dev_vpb.is_null() {
-            // SAFETY: `dev_vpb` stays live while `VPB_LOCK` is held.
-            let fs_dev = unsafe { (*dev_vpb).DeviceObject };
-            if !fs_dev.is_null() {
-                return fs_dev;
-            }
-        }
-    }
-    dev
-}
-
-/// [`IoGetDiskDeviceObject`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-iogetdiskdeviceobject):
-/// return a referenced pointer to the underlying disk/volume real device for a
-/// mounted file system volume device object.
-///
-/// # Safety
-/// `file_system_device` is a live `DEVICE_OBJECT`; `disk_device` is writable.
-pub(crate) unsafe extern "C" fn IoGetDiskDeviceObject(
-    file_system_device: *mut DEVICE_OBJECT,
-    disk_device: *mut *mut DEVICE_OBJECT,
-) -> NTSTATUS {
-    if file_system_device.is_null() || disk_device.is_null() {
-        return STATUS_INVALID_PARAMETER;
-    }
-    // Synchronize `VPB` lookup under `VPB_LOCK` and check
-    // `DeviceObjectExtension->Vpb` (mounted FS volume device) before falling
-    // back to `DeviceObject->Vpb`.
-    let real = {
-        let _lock = super::mount::lock_vpb();
-        // SAFETY: `file_system_device` is a live `DEVICE_OBJECT` per caller contract.
-        let ext = unsafe { (*file_system_device).DeviceObjectExtension };
-        let ext_vpb = if !ext.is_null() {
-            // SAFETY: `ext` is `file_system_device`'s live `DEVOBJ_EXTENSION` under `VPB_LOCK`.
-            unsafe { (*ext).Vpb }.cast::<VPB>()
-        } else {
-            core::ptr::null_mut()
-        };
-        let vpb = if !ext_vpb.is_null() {
-            ext_vpb
-        } else {
-            // SAFETY: `file_system_device` is live and `Vpb` is guarded by `VPB_LOCK`.
-            unsafe { (*file_system_device).Vpb }.cast::<VPB>()
-        };
-        if vpb.is_null() {
-            None
-        } else {
-            // SAFETY: `vpb` stays live while `VPB_LOCK` is held.
-            let real = unsafe { (*vpb).RealDevice };
-            (!real.is_null()).then(|| {
-                // SAFETY: `real` is a live OB `DEVICE_TYPE` object pinned by `vpb` under `VPB_LOCK`.
-                unsafe { object::object::ObRef::<DEVICE_OBJECT>::new_typed(real) }
-            })
-        }
-    };
-    let Some(real) = real else {
-        // SAFETY: non-null `disk_device` is writable per caller contract.
-        unsafe { disk_device.write_unaligned(core::ptr::null_mut()) };
-        return STATUS_INVALID_PARAMETER;
-    };
-    // SAFETY: non-null `disk_device` is writable per caller contract.
-    unsafe { disk_device.write_unaligned(real.into_typed_raw()) };
-    STATUS_SUCCESS
-}
-
-/// [`IoAdjustStackSizeForRedirection`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ioadjuststacksizeforredirection):
-/// ensure `source`'s stack size is at least `target`'s so an IRP can be
-/// redirected without overflowing stack locations.
-///
-/// # Safety
-/// `source` and `target` are live device objects; `adjusted` is null or
-/// writable.
-pub(crate) unsafe extern "C" fn IoAdjustStackSizeForRedirection(
-    source: *mut DEVICE_OBJECT,
-    target: *mut DEVICE_OBJECT,
-    adjusted: *mut u8,
-) -> NTSTATUS {
-    if source.is_null() || target.is_null() {
-        return STATUS_INVALID_PARAMETER;
-    }
-    let did = {
-        let _database = DATABASE.lock();
-        // SAFETY: `target` is a live `DEVICE_OBJECT` under `DATABASE`.
-        let need = unsafe { (*target).StackSize };
-        // SAFETY: `source` is a live `DEVICE_OBJECT` under `DATABASE`.
-        if unsafe { (*source).StackSize } < need {
-            // SAFETY: `source` is a live `DEVICE_OBJECT` under `DATABASE`.
-            unsafe { (*source).StackSize = need };
-            // SAFETY: `source` is live and `AttachedDevice` belongs to `DATABASE`.
-            let mut cur = unsafe { (*source).AttachedDevice };
-            let mut size = need;
-            while !cur.is_null() {
-                size = size.saturating_add(1);
-                // SAFETY: `cur` is a live `DEVICE_OBJECT` on `source`'s stack under `DATABASE`.
-                if unsafe { (*cur).StackSize } < size {
-                    // SAFETY: `cur` is a live `DEVICE_OBJECT` under `DATABASE`.
-                    unsafe { (*cur).StackSize = size };
-                }
-                // SAFETY: `cur` is live and `AttachedDevice` belongs to `DATABASE`.
-                cur = unsafe { (*cur).AttachedDevice };
-            }
-            1u8
-        } else {
-            0u8
-        }
-    };
-    if !adjusted.is_null() {
-        // SAFETY: non-null `adjusted` is writable per caller contract.
-        unsafe { adjusted.write(did) };
-    }
-    STATUS_SUCCESS
 }
 
 /// Return a referenced handle to the bottom (lowest) device in `dev`'s stack.
@@ -1566,20 +1271,6 @@ pub(crate) fn attachment_base_ref(dev: &DevPtr<'_>) -> object::object::ObRef<DEV
     }
     // SAFETY: `base` is a live `DEVICE_OBJECT` on `dev`'s stack under `DATABASE`.
     unsafe { object::object::ObRef::new_typed(base) }
-}
-
-/// [`IoGetDeviceAttachmentBaseRef`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-iogetdeviceattachmentbaseref):
-/// the bottom of the stack `device` is in, with a pointer reference the
-/// caller gives up with `ObDereferenceObject`.
-///
-/// # Safety
-/// `device` is a live device object.
-pub(crate) unsafe extern "C" fn IoGetDeviceAttachmentBaseRef(
-    device: *mut DEVICE_OBJECT,
-) -> *mut DEVICE_OBJECT {
-    // SAFETY: per the contract.
-    let dev = unsafe { DevPtr::from_raw(device) };
-    attachment_base_ref(&dev).into_typed_raw()
 }
 
 /// Take a reference on a device found by name, for a file about to be
@@ -1667,7 +1358,7 @@ pub(crate) unsafe fn dereference(device: *mut DEVICE_OBJECT) {
 }
 
 /// Pool tag for `IoInitializeTimer` per-device timer blocks.
-const TAG_IO_TIMER: u32 = u32::from_le_bytes(*b"IoTm");
+pub(super) const TAG_IO_TIMER: u32 = u32::from_le_bytes(*b"IoTm");
 
 /// Driver callback registered with [`IoInitializeTimer`].
 pub(crate) type IoTimerRoutine = unsafe extern "C" fn(*mut DEVICE_OBJECT, *mut core::ffi::c_void);
@@ -1676,28 +1367,28 @@ pub(crate) type IoTimerRoutine = unsafe extern "C" fn(*mut DEVICE_OBJECT, *mut c
 /// `routine`, `context`, and `active` are synchronized by `lock` (`TableLeaf`)
 /// so concurrent `IoInitializeTimer`/`IoStartTimer`/`IoStopTimer`/`io_timer_dpc`
 /// calls never race.
-struct IoTimerState {
-    routine: crate::kcore::seh::DriverFn<IoTimerRoutine>,
-    context: *mut core::ffi::c_void,
-    active: bool,
+pub(super) struct IoTimerState {
+    pub(super) routine: crate::kcore::seh::DriverFn<IoTimerRoutine>,
+    pub(super) context: *mut core::ffi::c_void,
+    pub(super) active: bool,
 }
 
 // SAFETY: accessed exclusively under `IoTimerBlock::state` (`SpinLock`).
 unsafe impl Send for IoTimerState {}
 
 #[repr(C)]
-struct IoTimerBlock {
-    ktimer: nk_ntabi::ke::KTIMER,
-    dpc: nk_ntabi::ke::KDPC,
-    device: *mut DEVICE_OBJECT,
-    state: SpinLock<IoTimerState>,
+pub(super) struct IoTimerBlock {
+    pub(super) ktimer: nk_ntabi::ke::KTIMER,
+    pub(super) dpc: nk_ntabi::ke::KDPC,
+    pub(super) device: *mut DEVICE_OBJECT,
+    pub(super) state: SpinLock<IoTimerState>,
 }
 
 /// DPC firing once per second for an active [`IoTimerBlock`].
 ///
 /// # Safety
 /// `deferred_context` is a live [`IoTimerBlock`] pointer.
-unsafe extern "C" fn io_timer_dpc(
+pub(super) unsafe extern "C" fn io_timer_dpc(
     _dpc: *mut nk_ntabi::ke::KDPC,
     deferred_context: *mut core::ffi::c_void,
     _sys1: *mut core::ffi::c_void,
@@ -1749,151 +1440,4 @@ unsafe fn destroy_timer(device: *mut DEVICE_OBJECT) {
         // SAFETY: timer is cancelled and DPCs flushed; `block` is uniquely owned here.
         drop(unsafe { pool::PoolBlock::adopt(block.cast()) });
     }
-}
-
-/// [`IoInitializeTimer`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-ioinitializetimer):
-/// attach a 1-second periodic timer routine to `device`.
-///
-/// # Safety
-/// `device` is a live `DEVICE_OBJECT`; `timer_routine` is a valid callback.
-#[allow(non_snake_case)]
-pub(crate) unsafe extern "C" fn IoInitializeTimer(
-    device: *mut DEVICE_OBJECT,
-    timer_routine: Option<IoTimerRoutine>,
-    context: *mut core::ffi::c_void,
-) -> NTSTATUS {
-    let Some(routine) = timer_routine else {
-        return STATUS_INVALID_PARAMETER;
-    };
-    if device.is_null() {
-        return STATUS_INVALID_PARAMETER;
-    }
-    // SAFETY: `device` is a live `DEVICE_OBJECT` per caller contract.
-    unsafe { check(device, "IoInitializeTimer") };
-    // SAFETY: `device` is a live `DEVICE_OBJECT` per caller contract.
-    let existing = unsafe { (*device).Timer }.cast::<IoTimerBlock>();
-    if !existing.is_null() {
-        let state_ptr = existing
-            .wrapping_byte_add(core::mem::offset_of!(IoTimerBlock, state))
-            .cast::<SpinLock<IoTimerState>>();
-        // SAFETY: `existing` is a live `IoTimerBlock` attached to `device`.
-        let mut st = unsafe { &*state_ptr }.lock();
-        st.routine = crate::kcore::seh::DriverFn::some(routine);
-        st.context = context;
-        return STATUS_SUCCESS;
-    }
-    let Ok(mut block) = pool::PoolBlock::try_alloc_zeroed(size_of::<IoTimerBlock>(), TAG_IO_TIMER)
-    else {
-        return STATUS_INSUFFICIENT_RESOURCES;
-    };
-    let raw = block.as_mut_ptr().cast::<IoTimerBlock>();
-    let ktimer_uninit = raw
-        .wrapping_byte_add(core::mem::offset_of!(IoTimerBlock, ktimer))
-        .cast::<core::mem::MaybeUninit<nk_ntabi::ke::KTIMER>>();
-    // SAFETY: `raw` is a freshly allocated exclusive `IoTimerBlock`.
-    let ktimer_ref = unsafe { &mut *ktimer_uninit };
-    crate::kcore::timer::initialize(ktimer_ref, 0);
-    let dpc_ptr = raw
-        .wrapping_byte_add(core::mem::offset_of!(IoTimerBlock, dpc))
-        .cast::<nk_ntabi::ke::KDPC>();
-    // SAFETY: `dpc_ptr` points to the unexposed `dpc` slot in the fresh `IoTimerBlock`.
-    unsafe { crate::kcore::dpc::initialize(dpc_ptr, Some(io_timer_dpc), raw.cast()) };
-    // SAFETY: `raw` is a freshly allocated exclusive `IoTimerBlock`.
-    unsafe { (*raw).device = device };
-    let state_slot = raw
-        .wrapping_byte_add(core::mem::offset_of!(IoTimerBlock, state))
-        .cast::<SpinLock<IoTimerState>>();
-    // SAFETY: `state_slot` is writable inside the freshly allocated `IoTimerBlock`.
-    unsafe {
-        state_slot.write(SpinLock::new(
-            Rank::TableLeaf,
-            IoTimerState {
-                routine: crate::kcore::seh::DriverFn::some(routine),
-                context,
-                active: false,
-            },
-        ));
-    }
-    // SAFETY: `device` is a live `DEVICE_OBJECT` per caller contract.
-    unsafe { (*device).Timer = block.into_raw().cast() };
-    STATUS_SUCCESS
-}
-
-/// [`IoStartTimer`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iostarttimer):
-/// arm the 1-second periodic timer initialized on `device`.
-///
-/// # Safety
-/// `device` is a live `DEVICE_OBJECT` initialized by [`IoInitializeTimer`].
-#[allow(non_snake_case)]
-pub(crate) unsafe extern "C" fn IoStartTimer(device: *mut DEVICE_OBJECT) {
-    if device.is_null() {
-        return;
-    }
-    // SAFETY: `device` is a live `DEVICE_OBJECT` per caller contract.
-    let block = unsafe { (*device).Timer }.cast::<IoTimerBlock>();
-    if block.is_null() {
-        return;
-    }
-    let state_ptr = block
-        .wrapping_byte_add(core::mem::offset_of!(IoTimerBlock, state))
-        .cast::<SpinLock<IoTimerState>>();
-    let should_arm = {
-        // SAFETY: `block` is a live `IoTimerBlock` attached to `device`.
-        let mut st = unsafe { &*state_ptr }.lock();
-        let was = st.active;
-        st.active = true;
-        !was
-    };
-    if should_arm {
-        let ktimer = block
-            .wrapping_byte_add(core::mem::offset_of!(IoTimerBlock, ktimer))
-            .cast::<nk_ntabi::ke::KTIMER>();
-        let dpc = block
-            .wrapping_byte_add(core::mem::offset_of!(IoTimerBlock, dpc))
-            .cast::<nk_ntabi::ke::KDPC>();
-        // SAFETY: `ktimer` and `dpc` were initialized in `IoInitializeTimer` and `block` is live.
-        let _ = unsafe {
-            crate::kcore::timer::set(
-                ktimer,
-                -10_000_000, // 1 second relative
-                1000,        // 1000 ms period
-                dpc,
-            )
-        };
-        // Re-check `active` under lock: if `IoStopTimer` raced after we
-        // dropped `state.lock()` and before `timer::set` armed the timer,
-        // cancel the newly armed timer now so it does not tick forever.
-        // SAFETY: `block` is a live `IoTimerBlock` attached to `device`.
-        if !unsafe { &*state_ptr }.lock().active {
-            // SAFETY: `ktimer` is an initialized timer in live `block`.
-            let _ = unsafe { crate::kcore::timer::cancel(ktimer) };
-        }
-    }
-}
-
-/// [`IoStopTimer`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iostoptimer):
-/// disarm the periodic timer on `device`.
-///
-/// # Safety
-/// `device` is a live `DEVICE_OBJECT`.
-#[allow(non_snake_case)]
-pub(crate) unsafe extern "C" fn IoStopTimer(device: *mut DEVICE_OBJECT) {
-    if device.is_null() {
-        return;
-    }
-    // SAFETY: `device` is a live `DEVICE_OBJECT` per caller contract.
-    let block = unsafe { (*device).Timer }.cast::<IoTimerBlock>();
-    if block.is_null() {
-        return;
-    }
-    let state_ptr = block
-        .wrapping_byte_add(core::mem::offset_of!(IoTimerBlock, state))
-        .cast::<SpinLock<IoTimerState>>();
-    // SAFETY: `block` is a live `IoTimerBlock` attached to `device`.
-    unsafe { &*state_ptr }.lock().active = false;
-    let ktimer = block
-        .wrapping_byte_add(core::mem::offset_of!(IoTimerBlock, ktimer))
-        .cast::<nk_ntabi::ke::KTIMER>();
-    // SAFETY: `ktimer` is an initialized timer in live `block`.
-    let _ = unsafe { crate::kcore::timer::cancel(ktimer) };
 }

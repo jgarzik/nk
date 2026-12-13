@@ -4,7 +4,7 @@
 //! addresses it is given.
 
 use crate::hal::exports::{HalTranslateBusAddress, IoGetDmaAdapter};
-use crate::io::mdl::{
+use crate::io::exports::{
     IoFreeMdl, MmAllocatePagesForMdlEx, MmFreePagesFromMdl, MmMapLockedPagesSpecifyCache,
     MmUnmapLockedPages,
 };

@@ -6,7 +6,7 @@
 
 use crate::fsrtl;
 use crate::io::file::{self, OpenRequest};
-use crate::io::{device, irp};
+use crate::io::irp;
 use crate::memory::pool;
 use crate::process::process;
 use crate::test::{Group, Report};
@@ -56,13 +56,16 @@ unsafe extern "C" fn dispatch(_: *mut DEVICE_OBJECT, irp: *mut IRP) -> NTSTATUS 
     unsafe {
         let location = (*irp).CurrentStackLocation;
         if (*location).MajorFunction == IRP_MJ_CREATE {
-            CREATE_REQUESTOR.store(irp::IoGetRequestorProcess(irp).addr(), Ordering::Release);
+            CREATE_REQUESTOR.store(
+                crate::io::exports::IoGetRequestorProcess(irp).addr(),
+                Ordering::Release,
+            );
             let context = (*location).Parameters[0] as *const IO_SECURITY_CONTEXT;
             CREATE_ACCESS.store((*context).DesiredAccess, Ordering::Release);
         }
         (*irp).IoStatus.Status = STATUS_SUCCESS;
         (*irp).IoStatus.Information = 0;
-        irp::IofCompleteRequest(irp, 0);
+        crate::io::exports::IofCompleteRequest(irp, 0);
     }
     STATUS_SUCCESS
 }
@@ -90,7 +93,7 @@ fn with_driver<T>(test: impl FnOnce() -> Result<T, &'static str>) -> Result<T, &
             (*driver).MajorFunction[usize::from(major)] =
                 crate::kcore::seh::DriverFn::some(dispatch);
         }
-        if device::IoCreateDevice(
+        if crate::io::exports::IoCreateDevice(
             driver,
             0,
             &raw const name,
@@ -107,7 +110,7 @@ fn with_driver<T>(test: impl FnOnce() -> Result<T, &'static str>) -> Result<T, &
             .Flags
             .fetch_and(!DO_DEVICE_INITIALIZING, Ordering::AcqRel);
         let result = test();
-        device::IoDeleteDevice(device_object);
+        crate::io::exports::IoDeleteDevice(device_object);
         result
     };
     // SAFETY: pool block is uniquely owned and no longer referenced.
@@ -143,7 +146,7 @@ fn requestor_process() -> Result<u32, &'static str> {
     const OWN: usize = 0x4E4B_1000;
     const ATTACHED: usize = 0x4E4B_2000;
     let thread = pool::alloc_zeroed(thread_layout::ETHREAD_SIZE, TAG);
-    let request = irp::IoAllocateIrp(1, 0);
+    let request = crate::io::exports::IoAllocateIrp(1, 0);
     if thread.is_null() || request.is_null() {
         if !thread.is_null() {
             // SAFETY: pool block is uniquely owned and no longer referenced.
@@ -151,7 +154,7 @@ fn requestor_process() -> Result<u32, &'static str> {
         }
         if !request.is_null() {
             // SAFETY: the IRP just allocated.
-            unsafe { irp::IoFreeIrp(request) };
+            unsafe { crate::io::exports::IoFreeIrp(request) };
         }
         return Err("no memory for an IRP and a thread block");
     }
@@ -166,7 +169,7 @@ fn requestor_process() -> Result<u32, &'static str> {
             .add(thread_layout::APC_STATE_PROCESS)
             .cast::<usize>()
             .write(ATTACHED);
-        let ask = move || irp::IoGetRequestorProcess(request).addr();
+        let ask = move || crate::io::exports::IoGetRequestorProcess(request).addr();
         // As allocated: no thread made the request.
         let no_thread = ask();
         (*request).Thread = thread.cast();
@@ -188,7 +191,7 @@ fn requestor_process() -> Result<u32, &'static str> {
         (*request).ApcEnvironment = ORIGINAL_APC_ENVIRONMENT;
         (*request).Thread = crate::kcore::thread::CurrentThread::current().ptr().cast();
         let mine = ask();
-        irp::IoFreeIrp(request);
+        crate::io::exports::IoFreeIrp(request);
         [
             no_thread,
             original,
@@ -794,7 +797,7 @@ fn break_to_none() -> Result<(), &'static str> {
     use crate::fsrtl::exports::{
         FsRtlInitializeOplock, FsRtlOplockBreakToNone, FsRtlUninitializeOplock,
     };
-    let request = irp::IoAllocateIrp(1, 0);
+    let request = crate::io::exports::IoAllocateIrp(1, 0);
     if request.is_null() {
         return Err("no IRP for the test");
     }
@@ -822,7 +825,7 @@ fn break_to_none() -> Result<(), &'static str> {
             core::ptr::null_mut(),
         );
         FsRtlUninitializeOplock(&raw mut oplock);
-        irp::IoFreeIrp(request);
+        crate::io::exports::IoFreeIrp(request);
         status
     };
     if status != STATUS_SUCCESS {

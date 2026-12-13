@@ -2,5 +2,5 @@
 # the memory the driver handed over.
 scenario: x86_64
 fails: wmi.event
-file: kernel/io/wmi.rs
+file: kernel/io/exports/wmi.rs
 remove:     drop(unsafe { pool::PoolBlock::adopt(event.cast()) });

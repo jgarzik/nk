@@ -1,20 +1,15 @@
-//! `IoCreateDeviceSecure`: a device made with the security an SDDL
-//! string describes, which Microsoft's device-security library
-//! (`wdmsec.lib`) asks the kernel for by name before falling back on a
-//! copy of its own.
+//! WDK driver DDI export `IoCreateDeviceSecure`.
 
 #![allow(non_snake_case)]
 
+/// The parts of a descriptor `ObSetSecurityObjectByPointer` is told to set.
+const OWNER_SECURITY_INFORMATION: u32 = 0x1;
+const GROUP_SECURITY_INFORMATION: u32 = 0x2;
+const DACL_SECURITY_INFORMATION: u32 = 0x4;
 use core::ffi::c_void;
 use nk_ntabi::io::*;
 use nk_ntabi::status::*;
 use nk_security::sddl::{self, SddlError};
-
-/// The parts of a descriptor `ObSetSecurityObjectByPointer` is told to
-/// set.
-const OWNER_SECURITY_INFORMATION: u32 = 0x1;
-const GROUP_SECURITY_INFORMATION: u32 = 0x2;
-const DACL_SECURITY_INFORMATION: u32 = 0x4;
 
 /// [`IoCreateDeviceSecure`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdmsec/nf-wdmsec-wdmlibiocreatedevicesecure):
 /// `IoCreateDevice`, then the descriptor `sddl` describes set on the new
@@ -126,7 +121,7 @@ pub(crate) unsafe extern "C" fn IoCreateDeviceSecure(
     let wide = unsafe { crate::rtl::copy_unicode(name) };
     // SAFETY: per the contract.
     let device = match unsafe {
-        super::device::create_device(
+        super::super::device::create_device(
             driver,
             extension_size,
             &wide,
@@ -165,8 +160,8 @@ pub(crate) unsafe extern "C" fn IoCreateDeviceSecure(
     };
     if status < 0 {
         // SAFETY: the device made above, which nothing else knows of.
-        let dev = unsafe { super::device::DevPtr::from_raw(device) };
-        super::device::delete_device(&dev);
+        let dev = unsafe { super::super::device::DevPtr::from_raw(device) };
+        super::super::device::delete_device(&dev);
         return status;
     }
     // SAFETY: per the contract.
