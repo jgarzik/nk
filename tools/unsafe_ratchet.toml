@@ -54,3 +54,13 @@ requestor_fabrication_allowlist = [
     "kernel/registry/mod.rs",
     "kernel/registry/table.rs",
 ]
+
+volatile_allowlist = [
+    "kernel/arch/aarch64/smp.rs",
+    "kernel/debug/mod.rs",
+    "kernel/executive/entropy.rs",
+    "kernel/kcore/bugcheck.rs",
+    "kernel/kcore/thread.rs",
+    "kernel/kcore/unwind.rs",
+    "kernel/memory/mod.rs",
+]

@@ -1042,6 +1042,30 @@ class UnsafeAuditGateTests(unittest.TestCase):
             base_errs = gate.check_ratchet_vs_base(head_ratchet, base_ratchet)
             self.assertEqual(len(base_errs), 4, base_errs)
 
+    def test_volatile_and_asm_confinement(self) -> None:
+        with scratch_dir() as tmp:
+            repo = make_repo(
+                pathlib.Path(tmp),
+                {
+                    "kernel/memory/io.rs": "fn ok(p: *const u32) -> u32 { unsafe { p.read_volatile() } }\n",
+                    "kernel/arch/x86_64/cpu.rs": 'fn ok() { unsafe { core::arch::asm!("nop"); } }\n',
+                    "kernel/selftest/t.rs": 'fn st(p: *mut u8) { unsafe { p.write_volatile(1); core::arch::asm!("nop"); } }\n',
+                    "kernel/kcore/ok_st.rs": '#[cfg(feature = "selftest")]\nfn st(p: *mut u8) { unsafe { p.write_volatile(1); } }\n',
+                    "kernel/kcore/bad_vol.rs": "fn bad(p: *const u8) -> u8 { unsafe { p.read_volatile() } }\n",
+                    "kernel/kcore/bad_asm.rs": 'fn bad() { unsafe { core::arch::asm!("nop"); } }\n',
+                },
+            )
+            vol_errs = gate.check_volatile_confinement(
+                repo, {"volatile_allowlist": ["kernel/kcore/stale.rs"]}
+            )
+            self.assertEqual(len(vol_errs), 2, vol_errs)
+            self.assertTrue(any("bad_vol.rs" in e for e in vol_errs))
+            self.assertTrue(any("stale.rs" in e for e in vol_errs))
+
+            asm_errs = gate.check_asm_confinement(repo)
+            self.assertEqual(len(asm_errs), 1, asm_errs)
+            self.assertTrue(any("bad_asm.rs:1" in e for e in asm_errs))
+
 
 if __name__ == "__main__":
     unittest.main()

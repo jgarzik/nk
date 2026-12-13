@@ -65,6 +65,11 @@ Enforces mechanical invariants in `make gate-fast`:
      `tools/unsafe_ratchet.toml` (zero stale entries, monotonic vs `--base`),
      and no `pub`/`pub(crate)`/`pub(super)` safe function may wrap or return
      a `Requestor` (`Fn*(&Requestor)` / `-> Requestor`).
+ 17. Hardware volatile & inline-asm confinement: raw `read_volatile` /
+     `write_volatile` in production `kernel/` and `lib/` is confined to
+     `kernel/memory/io.rs` and the monotonic zero-stale `volatile_allowlist`
+     in `tools/unsafe_ratchet.toml`; `asm!` / `global_asm!` is forbidden
+     everywhere outside `kernel/arch/` (excluding selftest/testhooks).
 """
 
 from __future__ import annotations
@@ -104,6 +109,7 @@ ALLOWLIST_KEYS = (
     "memory_user_allowlist",
     "user_half_allowlist",
     "requestor_fabrication_allowlist",
+    "volatile_allowlist",
 )
 
 TCB_CATEGORIES = frozenset(
@@ -154,6 +160,10 @@ CFG_TARGET_ARCH_RE = re.compile(
     r"#\[cfg(?:_attr)?\([^]]*\btarget_arch\b|\bcfg!\s*\([^)]*\btarget_arch\b",
     re.DOTALL,
 )
+VOLATILE_OP_RE = re.compile(
+    r"\.(?:read|write)_volatile\s*\(|\b(?:read|write)_volatile\s*\("
+)
+ASM_MACRO_RE = re.compile(r"\b(?:global_asm|asm)!")
 ARCH_SET_IRQL_RE = re.compile(r"\bset_irql\s*\(")
 ARCH_SET_IRQL_ALLOWED_FILES = frozenset({"kernel/debug/mod.rs"})
 
@@ -1533,6 +1543,69 @@ def check_no_mode_escape_hatches(repo: pathlib.Path) -> list[str]:
     return errors
 
 
+def find_volatile_files(repo: pathlib.Path) -> set[str]:
+    """Return production `kernel/` and `lib/` files outside `kernel/memory/io.rs`
+    using raw `read_volatile` or `write_volatile`."""
+    found: set[str] = set()
+    for root_name in ("kernel", "lib"):
+        root = repo / root_name
+        if not root.exists():
+            continue
+        for path in sorted(root.rglob("*.rs")):
+            rel_str = path.relative_to(repo).as_posix()
+            if is_selftest_file(rel_str) or rel_str == "kernel/memory/io.rs":
+                continue
+            raw = path.read_text(encoding="utf-8")
+            code = mask_cfg_test_items(raw, strip_comments_and_strings(raw))
+            if VOLATILE_OP_RE.search(code):
+                found.add(rel_str)
+    return found
+
+
+def check_volatile_confinement(repo: pathlib.Path, ratchet: dict) -> list[str]:
+    """Confine raw `read_volatile`/`write_volatile` to `kernel/memory/io.rs`
+    and the monotonic zero-stale `volatile_allowlist`."""
+    errors: list[str] = []
+    allowed = set(ratchet.get("volatile_allowlist", []))
+    actual = find_volatile_files(repo)
+    for rel_str in sorted(actual - allowed):
+        errors.append(
+            f"volatile-confinement: `{rel_str}` uses raw `read_volatile`/`write_volatile` "
+            "(use `Mmio`/`MmioRegion`/`KuserShared` instead)"
+        )
+    for stale in sorted(allowed - actual):
+        errors.append(
+            f"volatile-confinement: stale entry `{stale}` in tools/unsafe_ratchet.toml "
+            "`volatile_allowlist` (remove it to lock in the improvement)"
+        )
+    return errors
+
+
+def check_asm_confinement(repo: pathlib.Path) -> list[str]:
+    """Forbid `asm!` / `global_asm!` in production `kernel/` and `lib/` outside `kernel/arch/`."""
+    errors: list[str] = []
+    for root_name in ("kernel", "lib"):
+        root = repo / root_name
+        if not root.exists():
+            continue
+        for path in sorted(root.rglob("*.rs")):
+            rel = path.relative_to(repo)
+            rel_str = rel.as_posix()
+            if is_selftest_file(rel_str):
+                continue
+            if len(rel.parts) >= 2 and rel.parts[0] == "kernel" and rel.parts[1] == "arch":
+                continue
+            raw = path.read_text(encoding="utf-8")
+            code = mask_cfg_test_items(raw, strip_comments_and_strings(raw))
+            for m in ASM_MACRO_RE.finditer(code):
+                lineno = code[: m.start()].count("\n") + 1
+                errors.append(
+                    f"asm-confinement: `{rel_str}:{lineno}` uses `{m.group(0)}` "
+                    "outside `kernel/arch/`"
+                )
+    return errors
+
+
 def check_cfg_target_arch(repo: pathlib.Path) -> list[str]:
     """Forbid `cfg(target_arch)` / `cfg_attr` / `cfg!` in `kernel/` outside `arch/` and `selftest/`."""
     errors: list[str] = []
@@ -2250,6 +2323,7 @@ def format_ratchet_toml(
     memory_user_items: set[str] | None = None,
     user_half_items: set[str] | None = None,
     requestor_fabrication_items: set[str] | None = None,
+    volatile_items: set[str] | None = None,
 ) -> str:
     """Render boundary allowlists in `tools/unsafe_ratchet.toml` (monotonic, zero-stale)."""
     lines = [
@@ -2266,6 +2340,7 @@ def format_ratchet_toml(
         ("memory_user_allowlist", memory_user_items),
         ("user_half_allowlist", user_half_items),
         ("requestor_fabrication_allowlist", requestor_fabrication_items),
+        ("volatile_allowlist", volatile_items),
     ):
         lines.append(f"{key} = [")
         for item in sorted(items or ()):
@@ -2317,6 +2392,8 @@ def run_all_checks(
             )
     errors.extend(check_zero_unsafe_deny(repo))
     errors.extend(check_cfg_target_arch(repo))
+    errors.extend(check_volatile_confinement(repo, ratchet))
+    errors.extend(check_asm_confinement(repo))
     errors.extend(check_arch_set_irql_confinement(repo))
     errors.extend(check_region_guard_confinement(repo))
     errors.extend(check_pool_free_confinement(repo))
@@ -2416,6 +2493,7 @@ def main(argv: list[str] | None = None) -> int:
         memory_user_items = find_memory_user_files(repo)
         user_half_items = find_user_half_files(repo)
         requestor_fabrication_items = find_requestor_fabrication_files(repo)
+        volatile_items = find_volatile_files(repo)
         rendered = format_ratchet_toml(
             s1_items,
             transmute_items,
@@ -2424,6 +2502,7 @@ def main(argv: list[str] | None = None) -> int:
             memory_user_items,
             user_half_items,
             requestor_fabrication_items,
+            volatile_items,
         )
         if args.write_ratchet:
             ratchet_path.write_text(rendered, encoding="utf-8")

@@ -10,6 +10,7 @@ pub(crate) mod ipi;
 pub(crate) mod irql;
 pub(crate) mod kinterrupt;
 pub(crate) mod kspin;
+pub(crate) mod kuser;
 pub(crate) mod mutex;
 pub(crate) mod object;
 pub(crate) mod pcr;

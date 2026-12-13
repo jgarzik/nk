@@ -3,9 +3,7 @@
 
 use core::sync::atomic::{AtomicU8, Ordering};
 use nk_kcore::BootOnce;
-use nk_ntabi::ke::{
-    SHARED_PROCESSOR_FEATURES, SHARED_XSTATE, XSTATE_MASK_AVX, XSTATE_MASK_LEGACY, pf,
-};
+use nk_ntabi::ke::{SHARED_XSTATE, XSTATE_MASK_AVX, XSTATE_MASK_LEGACY, pf};
 use nk_ntabi::seh::x64::{XSTATE_CONFIGURATION, XSTATE_FEATURE};
 
 /// Maximum XSAVE area size NK supports (legacy 512 + header 64 + AVX YMMH 256 = 832;
@@ -462,25 +460,15 @@ unsafe fn restore_mask_raw(area: *mut u8, mask: u64) {
 }
 
 /// Populate `KUSER_SHARED_DATA.ProcessorFeatures` from detected CPUID features.
-///
-/// # Safety
-/// `page` points to the mapped `KUSER_SHARED_DATA` page.
-pub(crate) unsafe fn write_kusd_features(page: *mut u8) {
+pub(crate) fn write_kusd_features(kusd: crate::kcore::kuser::KuserShared) {
     let mask = caps().pf_mask;
-    let base = page.wrapping_add(SHARED_PROCESSOR_FEATURES);
     for idx in 0..64 {
-        let slot = base.wrapping_add(idx);
-        // SAFETY: caller guarantees `page` is the mapped 4 KiB `KUSER_SHARED_DATA` page
-        // and `SHARED_PROCESSOR_FEATURES + 64 <= 4096`.
-        unsafe { slot.write_volatile(u8::from((mask >> idx) & 1 != 0)) };
+        kusd.write_processor_feature(idx, (mask >> idx) & 1 != 0);
     }
 }
 
 /// Populate `KUSER_SHARED_DATA.XState` (`XSTATE_CONFIGURATION`).
-///
-/// # Safety
-/// `page` points to the mapped `KUSER_SHARED_DATA` page.
-pub(crate) unsafe fn write_kusd_xstate(page: *mut u8) {
+pub(crate) fn write_kusd_xstate(kusd: crate::kcore::kuser::KuserShared) {
     let enabled = enabled_mask();
     let size = u32::try_from(area_size()).unwrap_or(u32::MAX);
     let mut cfg = XSTATE_CONFIGURATION {
@@ -514,12 +502,7 @@ pub(crate) unsafe fn write_kusd_xstate(page: *mut u8) {
         };
         cfg.AllFeatures[2] = sz;
     }
-    let slot = page
-        .wrapping_add(SHARED_XSTATE)
-        .cast::<XSTATE_CONFIGURATION>();
-    // SAFETY: caller guarantees `page` is the mapped 4 KiB `KUSER_SHARED_DATA` page;
-    // `SHARED_XSTATE` is 8-byte aligned and fits within the page.
-    unsafe { slot.write(cfg) };
+    kusd.write_val::<SHARED_XSTATE, XSTATE_CONFIGURATION>(cfg);
 }
 
 #[cfg(feature = "selftest")]

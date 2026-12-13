@@ -274,32 +274,17 @@ pub(crate) fn init(info: &BootInfo) -> Result<(), &'static str> {
         period,
     });
     let page = SHARED_DATA as *mut u8;
+    // SAFETY: `SHARED_DATA` was just permanently mapped to the 4 KiB
+    // `KUSER_SHARED_DATA` page above.
+    let region = unsafe { memory::io::MmioRegion::<{ memory::PAGE_SIZE }>::new(page) }
+        .ok_or("invalid shared data page address")?;
+    let kusd = super::kuser::KuserShared::init(region);
     // All offsets below are checked against `ntkrnlmp.x64.pdb` in `nk_ntabi::pdb`
-    // and lie within the freshly mapped 4 KiB `KUSER_SHARED_DATA` page.
-    let write_u8 = |offset: usize, val: u8| {
-        let slot = page.wrapping_add(offset);
-        // SAFETY: `page` is the freshly mapped `KUSER_SHARED_DATA` page; `offset` is in bounds.
-        unsafe { slot.write_volatile(val) };
-    };
-    let write_u16 = |offset: usize, val: u16| {
-        let slot = page.wrapping_add(offset).cast::<u16>();
-        // SAFETY: `page` is the freshly mapped `KUSER_SHARED_DATA` page; `offset` is aligned and in bounds.
-        unsafe { slot.write_volatile(val) };
-    };
-    let write_u32 = |offset: usize, val: u32| {
-        let slot = page.wrapping_add(offset).cast::<u32>();
-        // SAFETY: `page` is the freshly mapped `KUSER_SHARED_DATA` page; `offset` is aligned and in bounds.
-        unsafe { slot.write_volatile(val) };
-    };
-    let write_u64 = |offset: usize, val: u64| {
-        let slot = page.wrapping_add(offset).cast::<u64>();
-        // SAFETY: `page` is the freshly mapped `KUSER_SHARED_DATA` page; `offset` is aligned and in bounds.
-        unsafe { slot.write_volatile(val) };
-    };
-    write_u32(SHARED_TICK_MULTIPLIER, TICK_MULTIPLIER);
+    // and verified at compile time against the 4 KiB `KUSER_SHARED_DATA` region.
+    kusd.write_u32::<SHARED_TICK_MULTIPLIER>(TICK_MULTIPLIER);
     let (image_machine, native_arch, test_ret): (u16, u16, u64) = arch::KUSD_MACHINE_TUPLE;
-    write_u16(SHARED_IMAGE_NUMBER_LOW, image_machine);
-    write_u16(SHARED_IMAGE_NUMBER_HIGH, image_machine);
+    kusd.write_u16::<SHARED_IMAGE_NUMBER_LOW>(image_machine);
+    kusd.write_u16::<SHARED_IMAGE_NUMBER_HIGH>(image_machine);
     let drive = if info.is_winpe() { b'X' } else { b'C' };
     let root_utf16: [u16; 11] = [
         u16::from(drive),
@@ -314,54 +299,48 @@ pub(crate) fn init(info: &BootInfo) -> Result<(), &'static str> {
         u16::from(b's'),
         0,
     ];
-    for (i, ch) in root_utf16.iter().enumerate() {
-        write_u16(SHARED_NT_SYSTEM_ROOT + i * 2, *ch);
-    }
-    write_u32(SHARED_LARGE_PAGE_MINIMUM, 0x0020_0000);
-    write_u32(SHARED_NT_BUILD_NUMBER, 19045);
-    write_u32(SHARED_NT_PRODUCT_TYPE, 1);
-    write_u8(SHARED_PRODUCT_TYPE_IS_VALID, 1);
-    write_u16(SHARED_NATIVE_PROCESSOR_ARCHITECTURE, native_arch);
-    write_u32(SHARED_NT_MAJOR_VERSION, 10);
-    write_u32(SHARED_NT_MINOR_VERSION, 0);
+    kusd.write_utf16::<SHARED_NT_SYSTEM_ROOT>(&root_utf16);
+    kusd.write_u32::<SHARED_LARGE_PAGE_MINIMUM>(0x0020_0000);
+    kusd.write_u32::<SHARED_NT_BUILD_NUMBER>(19045);
+    kusd.write_u32::<SHARED_NT_PRODUCT_TYPE>(1);
+    kusd.write_u8::<SHARED_PRODUCT_TYPE_IS_VALID>(1);
+    kusd.write_u16::<SHARED_NATIVE_PROCESSOR_ARCHITECTURE>(native_arch);
+    kusd.write_u32::<SHARED_NT_MAJOR_VERSION>(10);
+    kusd.write_u32::<SHARED_NT_MINOR_VERSION>(0);
     // `VER_SUITE_TERMINAL (0x10) | VER_SUITE_SINGLEUSERTS (0x100)`:
     // standard Windows 10 Workstation / WinPE suite mask read by
     // `ntdll!RtlGetSuiteMask` and `winsta.dll`.
-    write_u32(SHARED_SUITE_MASK, 0x0110);
+    kusd.write_u32::<SHARED_SUITE_MASK>(0x0110);
     // NXSupportPolicy = AlwaysOn (2 in bits 0..2).
-    write_u8(SHARED_MITIGATION_POLICIES, 2);
+    kusd.write_u8::<SHARED_MITIGATION_POLICIES>(2);
     // Non-zero `CyclesPerYield` (Windows `KiComputeCyclesPerYield`); ntdll
     // divides spin counts by this on SMP when contending on SRW/CV locks.
-    write_u16(SHARED_CYCLES_PER_YIELD, 10);
+    kusd.write_u16::<SHARED_CYCLES_PER_YIELD>(10);
     let (phys_pages, _, _) = memory::physical_memory();
-    write_u32(
-        SHARED_NUMBER_OF_PHYSICAL_PAGES,
+    kusd.write_u32::<SHARED_NUMBER_OF_PHYSICAL_PAGES>(
         u32::try_from(phys_pages).unwrap_or(u32::MAX),
     );
     // Match Windows 10 19045 Desktop (`0x0000_010E`, verified on the Windows 10
     // oracle): `DbgMultiSessionSku` (bit 8) tells user-mode `ntdll!RtlIsMultiSessionSku`
     // that interactive sessions use `\Sessions\<n>\Windows` (e.g. `DispBrokerPort`)
     // rather than single-session `\Sessions\<n>\BaseNamedObjects`.
-    write_u32(
-        SHARED_DATA_FLAGS,
+    kusd.write_u32::<SHARED_DATA_FLAGS>(
         SHARED_DATA_FLAG_ELEVATION_ENABLED
             | SHARED_DATA_FLAG_VIRT_ENABLED
             | SHARED_DATA_FLAG_INSTALLER_DETECT_ENABLED
             | SHARED_DATA_FLAG_MULTI_SESSION_SKU,
     );
-    write_u64(SHARED_TEST_RET_INSTRUCTION, test_ret);
-    write_u64(SHARED_QPC_FREQUENCY, frequency);
-    write_u32(SHARED_SYSTEM_CALL, 0);
+    kusd.write_u64::<SHARED_TEST_RET_INSTRUCTION>(test_ret);
+    kusd.write_u64::<SHARED_QPC_FREQUENCY>(frequency);
+    kusd.write_u32::<SHARED_SYSTEM_CALL>(0);
     let cookie = crate::executive::entropy::random_u32() | 1;
-    write_u32(SHARED_COOKIE, cookie);
-    write_u16(SHARED_UNPARKED_PROCESSOR_COUNT, 1);
-    write_u32(SHARED_ACTIVE_PROCESSOR_COUNT, 1);
-    write_u8(SHARED_ACTIVE_GROUP_COUNT, 1);
-    write_u16(SHARED_QPC_DATA, 0);
-    // SAFETY: `page` is the freshly mapped `KUSER_SHARED_DATA` page.
-    unsafe { arch::write_kusd_features(page) };
-    // SAFETY: `page` is the freshly mapped `KUSER_SHARED_DATA` page.
-    unsafe { arch::write_kusd_xstate(page) };
+    kusd.write_u32::<SHARED_COOKIE>(cookie);
+    kusd.write_u16::<SHARED_UNPARKED_PROCESSOR_COUNT>(1);
+    kusd.write_u32::<SHARED_ACTIVE_PROCESSOR_COUNT>(1);
+    kusd.write_u8::<SHARED_ACTIVE_GROUP_COUNT>(1);
+    kusd.write_u16::<SHARED_QPC_DATA>(0);
+    arch::write_kusd_features(kusd);
+    arch::write_kusd_xstate(kusd);
     update();
 
     let (vector, level) = arch::CLOCK;
@@ -377,23 +356,10 @@ pub(crate) fn init(info: &BootInfo) -> Result<(), &'static str> {
 
 /// Update `KUSER_SHARED_DATA` processor and group counts once APs have come online.
 pub(crate) fn update_processor_count(count: usize) {
-    let page = SHARED_DATA as *mut u8;
-    let active_slot = page
-        .wrapping_add(SHARED_ACTIVE_PROCESSOR_COUNT)
-        .cast::<u32>();
     let active_u32 = u32::try_from(count).unwrap_or(u32::MAX);
-    // SAFETY: the shared data page is mapped from `time::init` onward; aligned `u32` field.
-    unsafe { active_slot.write_volatile(active_u32) };
-    let unparked_slot = page
-        .wrapping_add(SHARED_UNPARKED_PROCESSOR_COUNT)
-        .cast::<u16>();
     let unparked_u16 = u16::try_from(count).unwrap_or(u16::MAX);
-    // SAFETY: the shared data page is mapped from `time::init` onward; aligned `u16` field.
-    unsafe { unparked_slot.write_volatile(unparked_u16) };
-    let groups_slot = page.wrapping_add(SHARED_ACTIVE_GROUP_COUNT);
     let active_groups = u8::try_from(super::smp::active_group_count()).unwrap_or(u8::MAX);
-    // SAFETY: the shared data page is mapped from `time::init` onward.
-    unsafe { groups_slot.write_volatile(active_groups) };
+    super::kuser::KuserShared::update_processor_counts(active_u32, unparked_u16, active_groups);
 }
 
 /// The clock tick increment in 100 ns units.
@@ -566,18 +532,7 @@ pub(crate) extern "C" fn KeStallExecutionProcessor(micro_seconds: u32) {
 /// and supervisor, as Windows' routine reads them there.
 #[allow(non_snake_case)]
 pub(crate) extern "C" fn RtlGetEnabledExtendedFeatures(mask: u64) -> u64 {
-    let page = SHARED_DATA as *const u8;
-    let user_slot = page
-        .wrapping_add(nk_ntabi::ke::SHARED_XSTATE_ENABLED)
-        .cast::<u64>();
-    let supervisor_slot = page
-        .wrapping_add(nk_ntabi::ke::SHARED_XSTATE_SUPERVISOR)
-        .cast::<u64>();
-    // SAFETY: the shared data page is mapped from boot on; aligned `u64` field.
-    let user = unsafe { user_slot.read_volatile() };
-    // SAFETY: the shared data page is mapped from boot on; aligned `u64` field.
-    let supervisor = unsafe { supervisor_slot.read_volatile() };
-    (user | supervisor) & mask
+    super::kuser::KuserShared::enabled_extended_features(mask)
 }
 
 /// [`KeSaveExtendedProcessorState`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kesaveextendedprocessorstate):
@@ -760,23 +715,14 @@ mod embedded_tests {
                 return Err("the wall clock is earlier than 2020: firmware gave no time");
             }
             // Check static KUSER_SHARED_DATA fields and XState save/restore.
-            let page = SHARED_DATA as *const u8;
-            let read_u32 = |offset: usize| {
-                let slot = page.wrapping_add(offset).cast::<u32>();
-                // SAFETY: the shared data page is mapped for the life of the kernel.
-                unsafe { slot.read_volatile() }
-            };
-            let major = read_u32(SHARED_NT_MAJOR_VERSION);
-            let build = read_u32(SHARED_NT_BUILD_NUMBER);
-            let qpc_slot = page.wrapping_add(SHARED_QPC_FREQUENCY).cast::<u64>();
-            // SAFETY: the shared data page is mapped for the life of the kernel.
-            let qpc = unsafe { qpc_slot.read_volatile() };
-            let cpus = read_u32(SHARED_ACTIVE_PROCESSOR_COUNT);
-            let cookie = read_u32(SHARED_COOKIE);
-            let shared_flags = read_u32(SHARED_DATA_FLAGS);
-            let yield_slot = page.wrapping_add(SHARED_CYCLES_PER_YIELD).cast::<u16>();
-            // SAFETY: the shared data page is mapped for the life of the kernel.
-            let cycles_per_yield = unsafe { yield_slot.read_volatile() };
+            let kusd = crate::kcore::kuser::KuserShared::get();
+            let major = kusd.read_u32::<SHARED_NT_MAJOR_VERSION>();
+            let build = kusd.read_u32::<SHARED_NT_BUILD_NUMBER>();
+            let qpc = kusd.read_u64::<SHARED_QPC_FREQUENCY>();
+            let cpus = kusd.read_u32::<SHARED_ACTIVE_PROCESSOR_COUNT>();
+            let cookie = kusd.read_u32::<SHARED_COOKIE>();
+            let shared_flags = kusd.read_u32::<SHARED_DATA_FLAGS>();
+            let cycles_per_yield = kusd.read_u16::<SHARED_CYCLES_PER_YIELD>();
             if major != 10 || build != 19045 {
                 return Err("shared page OS version mismatch");
             }

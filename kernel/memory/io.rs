@@ -434,6 +434,180 @@ impl<'a> Mmio<'a> {
     pub(crate) fn write64(self, offset: usize, value: u64) {
         self.write::<u64>(offset, value)
     }
+
+    /// Narrow this dynamic capability into a compile-time-bounded
+    /// [`MmioRegion<SIZE>`] if `SIZE > 0`, `SIZE <= self.len`, and `base` is
+    /// 8-byte aligned.
+    #[inline]
+    #[allow(dead_code)]
+    pub(crate) const fn into_region<const SIZE: usize>(self) -> Option<MmioRegion<'a, SIZE>> {
+        if SIZE == 0 || SIZE > self.len || !self.base.is_multiple_of(8) {
+            return None;
+        }
+        Some(MmioRegion {
+            base: self.base,
+            _lifetime: core::marker::PhantomData,
+        })
+    }
+}
+
+/// Fixed-size, compile-time-bounded capability for volatile MMIO or shared-page
+/// register accesses over `[base, base + SIZE)` valid for lifetime `'a`.
+///
+/// Modeled on Linux's `kernel::io::Mmio<const SIZE: usize>`: `read_u*<OFFSET>`
+/// and `write_u*<OFFSET>` assert bounds and alignment at compile time via
+/// `const { assert!(...) }`, emitting zero runtime bounds checks on hot paths.
+///
+/// # Invariants
+/// - `base != 0`, `SIZE > 0`, `base.is_multiple_of(8)`, and
+///   `base.checked_add(SIZE).is_some()`.
+/// - `[base, base + SIZE)` remains mapped for the entire lifetime `'a`, and
+///   aligned volatile accesses within `[0, SIZE)` do not violate Rust memory
+///   safety.
+#[derive(Clone, Copy)]
+pub(crate) struct MmioRegion<'a, const SIZE: usize> {
+    base: usize,
+    _lifetime: core::marker::PhantomData<&'a ()>,
+}
+
+impl<'a, const SIZE: usize> MmioRegion<'a, SIZE> {
+    /// Mint an [`MmioRegion<SIZE>`] capability over `[base, base + SIZE)` valid
+    /// for `'a`.
+    ///
+    /// Returns `None` if `SIZE == 0`, `base` is null, `base` is not 8-byte
+    /// aligned, or `base + SIZE` overflows.
+    ///
+    /// # Safety
+    /// `[base, base + SIZE)` must remain mapped for the entire lifetime `'a`,
+    /// and aligned volatile accesses within `[0, SIZE)` must not alias Rust
+    /// memory or cause memory corruption.
+    pub(crate) unsafe fn new(base: *mut u8) -> Option<Self> {
+        if SIZE == 0 || base.is_null() {
+            return None;
+        }
+        let addr = base.addr();
+        if !addr.is_multiple_of(8) || addr.checked_add(SIZE).is_none() {
+            return None;
+        }
+        Some(Self {
+            base: addr,
+            _lifetime: core::marker::PhantomData,
+        })
+    }
+
+    /// Widen this fixed-size region to a dynamically checked [`Mmio<'a>`].
+    #[inline(always)]
+    pub(crate) const fn as_mmio(self) -> Mmio<'a> {
+        Mmio {
+            base: self.base,
+            len: SIZE,
+            _lifetime: core::marker::PhantomData,
+        }
+    }
+
+    #[inline(always)]
+    fn read_const<const OFFSET: usize, T: Copy>(self) -> T {
+        const {
+            assert!(
+                size_of::<T>() <= SIZE && OFFSET <= SIZE - size_of::<T>(),
+                "mmio_region: compile-time offset out of bounds",
+            );
+            assert!(
+                align_of::<T>() <= 8 && OFFSET.is_multiple_of(align_of::<T>()),
+                "mmio_region: compile-time offset misaligned",
+            );
+        }
+        let ptr = (self.base + OFFSET) as *const T;
+        // SAFETY: per `MmioRegion` invariants (`base` 8-byte aligned, `[base, base + SIZE)`
+        // mapped for `'a`) and compile-time bounds/alignment assertions above.
+        unsafe { ptr.read_volatile() }
+    }
+
+    #[inline(always)]
+    fn write_const<const OFFSET: usize, T: Copy>(self, value: T) {
+        const {
+            assert!(
+                size_of::<T>() <= SIZE && OFFSET <= SIZE - size_of::<T>(),
+                "mmio_region: compile-time offset out of bounds",
+            );
+            assert!(
+                align_of::<T>() <= 8 && OFFSET.is_multiple_of(align_of::<T>()),
+                "mmio_region: compile-time offset misaligned",
+            );
+        }
+        let ptr = (self.base + OFFSET) as *mut T;
+        // SAFETY: per `MmioRegion` invariants (`base` 8-byte aligned, `[base, base + SIZE)`
+        // mapped for `'a`) and compile-time bounds/alignment assertions above.
+        unsafe { ptr.write_volatile(value) }
+    }
+
+    #[inline(always)]
+    #[allow(dead_code)]
+    pub(crate) fn read_u8<const OFFSET: usize>(self) -> u8 {
+        self.read_const::<OFFSET, u8>()
+    }
+
+    #[inline(always)]
+    pub(crate) fn write_u8<const OFFSET: usize>(self, value: u8) {
+        self.write_const::<OFFSET, u8>(value)
+    }
+
+    #[inline(always)]
+    #[allow(dead_code)]
+    pub(crate) fn read_u16<const OFFSET: usize>(self) -> u16 {
+        self.read_const::<OFFSET, u16>()
+    }
+
+    #[inline(always)]
+    pub(crate) fn write_u16<const OFFSET: usize>(self, value: u16) {
+        self.write_const::<OFFSET, u16>(value)
+    }
+
+    #[inline(always)]
+    #[allow(dead_code)]
+    pub(crate) fn read_u32<const OFFSET: usize>(self) -> u32 {
+        self.read_const::<OFFSET, u32>()
+    }
+
+    #[inline(always)]
+    pub(crate) fn write_u32<const OFFSET: usize>(self, value: u32) {
+        self.write_const::<OFFSET, u32>(value)
+    }
+
+    #[inline(always)]
+    pub(crate) fn read_u64<const OFFSET: usize>(self) -> u64 {
+        self.read_const::<OFFSET, u64>()
+    }
+
+    #[inline(always)]
+    pub(crate) fn write_u64<const OFFSET: usize>(self, value: u64) {
+        self.write_const::<OFFSET, u64>(value)
+    }
+
+    /// Write a `Copy` ABI record at compile-time-verified `OFFSET`.
+    #[inline]
+    #[allow(dead_code)]
+    pub(crate) fn write_val<const OFFSET: usize, T: Copy>(self, value: T) {
+        self.write_const::<OFFSET, T>(value)
+    }
+
+    /// Dynamic-offset bounds-checked 8-bit read (for register arrays).
+    #[inline]
+    pub(crate) fn read8(self, offset: usize) -> u8 {
+        self.as_mmio().read8(offset)
+    }
+
+    /// Dynamic-offset bounds-checked 8-bit write (for register arrays).
+    #[inline]
+    pub(crate) fn write8(self, offset: usize, value: u8) {
+        self.as_mmio().write8(offset, value)
+    }
+
+    /// Dynamic-offset bounds-checked 16-bit write (for UTF-16 buffers / arrays).
+    #[inline]
+    pub(crate) fn write16(self, offset: usize, value: u16) {
+        self.as_mmio().write16(offset, value)
+    }
 }
 
 /// Owned device-memory mapping created via [`map_physical`] and unmapped
@@ -484,6 +658,14 @@ impl IoMapping {
             len: self.len,
             _lifetime: core::marker::PhantomData,
         }
+    }
+
+    /// Borrow a compile-time-bounded [`MmioRegion<SIZE>`] if `SIZE > 0`,
+    /// `SIZE <= self.len`, and `self.base` is 8-byte aligned.
+    #[inline]
+    #[allow(dead_code)]
+    pub(crate) const fn mmio_region<const SIZE: usize>(&self) -> Option<MmioRegion<'_, SIZE>> {
+        self.mmio().into_region::<SIZE>()
     }
 }
 

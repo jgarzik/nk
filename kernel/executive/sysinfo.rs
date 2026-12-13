@@ -1317,16 +1317,7 @@ pub(crate) extern "C" fn DbgkWerCaptureLiveKernelDump(
 /// `ExIsProcessorFeaturePresent`: returns `1` if `feature` is advertised in
 /// `KUSER_SHARED_DATA.ProcessorFeatures`, else `0` (imported by `cdd.dll`).
 pub(crate) extern "C" fn ExIsProcessorFeaturePresent(feature: u32) -> u8 {
-    if feature >= 64 {
-        return 0;
-    }
-    const KUSD_BASE: usize = 0xFFFF_F780_0000_0000;
-    const SHARED_PROCESSOR_FEATURES: usize = 0x274;
-    let ptr = core::ptr::with_exposed_provenance::<u8>(
-        KUSD_BASE + SHARED_PROCESSOR_FEATURES + feature as usize,
-    );
-    // SAFETY: `KUSER_SHARED_DATA` is mapped at `KUSD_BASE` on all targets.
-    unsafe { ptr.read_volatile() }
+    crate::kcore::kuser::KuserShared::processor_feature(feature)
 }
 
 /// Require `privilege` when the caller is in `UserMode`.

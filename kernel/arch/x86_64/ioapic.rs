@@ -19,7 +19,7 @@ use super::smp;
 use crate::hal::platform;
 #[cfg(feature = "selftest")]
 use crate::memory::io::IoMapping;
-use crate::memory::{self, io::Mmio};
+use crate::memory::{self, io::MmioRegion};
 use nk_hal::interrupt::{Line, LineRemapping};
 #[cfg(feature = "selftest")]
 use nk_hal::interrupt::{Polarity, Trigger};
@@ -41,7 +41,8 @@ const REG_REDIRECTION: u32 = 0x10;
 
 /// The EOI register of each I/O APIC that has one, in [`LineController`]
 /// order.
-static EOI_REGISTERS: BootOnce<[Option<Mmio<'static>>; MAX_IO_APICS]> = BootOnce::new();
+static EOI_REGISTERS: BootOnce<[Option<MmioRegion<'static, IOAPIC_MMIO_LEN>>; MAX_IO_APICS]> =
+    BootOnce::new();
 
 /// The interrupt a level-triggered line raised on `vector` has been served,
 /// and the local APIC will pass nothing on, having received it
@@ -49,14 +50,14 @@ static EOI_REGISTERS: BootOnce<[Option<Mmio<'static>>; MAX_IO_APICS]> = BootOnce
 /// of which the one that raised it lets the line's next interrupt through.
 pub(super) fn line_interrupt_ended(vector: u32) {
     for mmio in EOI_REGISTERS.try_get().into_iter().flatten().flatten() {
-        mmio.write32(EOI, vector);
+        mmio.write_u32::<EOI>(vector);
     }
 }
 
 #[derive(Clone, Copy)]
 struct IoApicEntry {
     id: u8,
-    mmio: Mmio<'static>,
+    mmio: MmioRegion<'static, IOAPIC_MMIO_LEN>,
     gsi_base: u32,
     inputs: u32,
     /// It has an EOI register.
@@ -65,13 +66,13 @@ struct IoApicEntry {
 
 impl IoApicEntry {
     fn read(&self, register: u32) -> u32 {
-        self.mmio.write32(INDEX, register);
-        self.mmio.read32(DATA)
+        self.mmio.write_u32::<INDEX>(register);
+        self.mmio.read_u32::<DATA>()
     }
 
     fn write(&self, register: u32, value: u32) {
-        self.mmio.write32(INDEX, register);
-        self.mmio.write32(DATA, value);
+        self.mmio.write_u32::<INDEX>(register);
+        self.mmio.write_u32::<DATA>(value);
     }
 }
 
@@ -104,10 +105,9 @@ impl LineController {
             // direct map, owned exclusively by `LineController` under
             // `hal::interrupt::STATE`.
             let Some(mmio) = (unsafe {
-                Mmio::new(
-                    memory::phys_to_virt(memory::Pa::new(io.address)),
-                    IOAPIC_MMIO_LEN,
-                )
+                MmioRegion::<IOAPIC_MMIO_LEN>::new(memory::phys_to_virt(memory::Pa::new(
+                    io.address,
+                )))
             }) else {
                 continue;
             };
