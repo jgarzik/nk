@@ -6,7 +6,7 @@ Part of NK's design ([DESIGN.md](../DESIGN.md)): the principles there apply.
 
 Covers CPU topology discovery, secondary processor (AP) bring-up, per-CPU state (`PCR`/`PerCpu`), interrupt controllers, interprocessor interrupts (IPIs), clock ticks, interrupt-timing entropy folding, and extended FPU/SIMD/XSTATE context management. Device-specific interrupt routing (I/O APIC, MSI, `KINTERRUPT`) lives in [devices.md](devices.md); IRQL rules live in [LOCKING.md](../LOCKING.md).
 
-- **Kernel implementation:** `kernel/hal/platform.rs`, `kernel/kcore/{percpu,ipi,entropy,time}.rs`, `kernel/arch/{x86_64,aarch64}/{cpu,smp,apic,clock,xstate}.rs`.
+- **Kernel implementation:** `kernel/hal/platform.rs`, `kernel/kcore/{percpu,ipi,entropy,time}.rs`, `kernel/arch/{x86_64,aarch64}/{cpu,smp,clock}.rs`, `kernel/arch/x86_64/{apic,xstate}.rs`, `kernel/arch/aarch64/gic.rs`.
 
 ---
 
@@ -55,4 +55,4 @@ Every AP must report back or the boot fails loudly (NK never silently degrades t
 ## Pointers
 
 - Platform & IPI/time/entropy: `kernel/hal/platform.rs`, `kernel/kcore/{percpu,ipi,time,entropy}.rs`
-- Architecture specifics: `kernel/arch/{x86_64,aarch64}/{cpu,smp,apic,clock}.rs`, `kernel/arch/x86_64/xstate.rs`
+- Architecture specifics: `kernel/arch/{x86_64,aarch64}/{cpu,smp,clock}.rs`, `kernel/arch/x86_64/{apic,xstate}.rs`, `kernel/arch/aarch64/gic.rs`
