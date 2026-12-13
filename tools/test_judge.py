@@ -293,10 +293,10 @@ class ExpectFail(unittest.TestCase):
 
 class OsBoot(unittest.TestCase):
     def test_clean_os_boot_passes_and_selftest_output_is_rejected(self):
-        ok = "NK 0.10.0 (x86-64)\nNK-OS-BOOT started \\SystemRoot\\System32\\smss.exe\nNK-OS-BOOT shutdown=2\n"
+        ok = "NK 0.11.0 (x86-64)\nNK-OS-BOOT started \\SystemRoot\\System32\\smss.exe\nNK-OS-BOOT shutdown=2\n"
         self.assertEqual(judge(ok, expect="os-boot"), [])
         self.assertNotEqual(judge(ok + "NK-TEST-PLAN 1\n", expect="os-boot"), [])
-        self.assertNotEqual(judge("NK 0.10.0\n", expect="os-boot"), [])
+        self.assertNotEqual(judge("NK 0.11.0\n", expect="os-boot"), [])
         self.assertNotEqual(judge(ok + "BUGCHECK 0x1\n", expect="os-boot"), [])
 
 
@@ -305,7 +305,7 @@ class WinpeFlat(unittest.TestCase):
         from judge import judge_winpe_flat
 
         serial = (
-            "NK 0.10.0 (x86-64)\n"
+            "NK 0.11.0 (x86-64)\n"
             "NK-OS-BOOT started \\SystemRoot\\System32\\smss.exe\n"
             "pnp: PCI\\VEN_8086&DEV_100E\\3&11583659&0&20 started (E1G60)\n"
         )
