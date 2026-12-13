@@ -1189,7 +1189,7 @@ pub(super) unsafe fn move_apc_state(src: *mut KAPC_STATE, dst: *mut KAPC_STATE) 
     dst_in_prog.store(src_in_prog.load(Ordering::Relaxed), Ordering::Relaxed);
     // Leave `src.Process` non-null until the caller overwrites it (when
     // `src` is `active`) or clears it explicitly (when `src` is detached),
-    // so an ISR/KD reading `crate::process::exports::PsGetCurrentProcess()` never observes null
+    // so an ISR/KD reading `PsGetCurrentProcess()` never observes null
     // during an attach transition.
     src_in_prog.store(0, Ordering::Relaxed);
 
@@ -1990,13 +1990,13 @@ mod embedded_tests {
         let in_fw = arch::firmware_call(|| arch::current_address_space().pa() == sys_root);
         let fw_ok = in_fw && arch::current_address_space().pa() == s2.root();
 
-        // SAFETY: balances nested `crate::process::exports::KeStackAttachProcess(p2)` above.
+        // SAFETY: balances nested `KeStackAttachProcess(p2)` above.
         unsafe { crate::process::exports::KeUnstackDetachProcess(st2.as_mut_ptr()) };
         let back_p1 =
             current_ptr() == p1.as_ptr() && arch::current_address_space().pa() == s1.root();
         let read_p1 = crate::memory::user::read_pod_user(test_ptr).unwrap_or(0);
 
-        // SAFETY: balances outer `crate::process::exports::KeStackAttachProcess(p1)` above.
+        // SAFETY: balances outer `KeStackAttachProcess(p1)` above.
         unsafe { crate::process::exports::KeUnstackDetachProcess(st1.as_mut_ptr()) };
         let back_sys = current_ptr() == process && arch::current_address_space().pa() == sys_root;
         if !nested_ok || !back_p1 || !back_sys || initial_p2 != 0 {

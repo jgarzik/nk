@@ -21,7 +21,7 @@ pub(super) unsafe fn at(string: *const u8) -> impl Fn(usize) -> u8 {
 /// runtime has no thread to keep one for. Must remain lock-free because
 /// Windows' `rand` has no IRQL limit (e.g. `storport.sys` runs at DIRQL) and
 /// a racy LCG seed advance is harmless.
-// ATOMIC(stat): kernel CRT super::exports::rand() PRNG seed (any-IRQL, racy advance is harmless)
+// ATOMIC(stat): kernel CRT rand() PRNG seed (any-IRQL, racy advance is harmless)
 pub(super) static SEED: AtomicU32 = AtomicU32::new(1);
 
 /// Swap `width` bytes between non-overlapping pointers `a` and `b`.

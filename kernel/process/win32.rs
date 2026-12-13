@@ -2,7 +2,7 @@
 //! conversion (`PsConvertToGuiThread`), and process/thread Win32 exit callouts.
 //!
 //! On Windows 10 19045 x86-64, `win32k!DriverEntry` calls
-//! `super::exports::PsEstablishWin32Callouts(W32CalloutDispatchThunk)` once with a single
+//! `PsEstablishWin32Callouts(W32CalloutDispatchThunk)` once with a single
 //! unified dispatch function:
 //! `NTSTATUS fn(PVOID Context, ULONG CalloutType, PVOID Params)`.
 //!

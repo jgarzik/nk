@@ -360,7 +360,7 @@ pub(super) unsafe fn unpin_obcb(address: usize, release_resources: bool) {
         let ob = unsafe { &*obcb_ptr };
         // Release child resources on every `CcUnpinData` call (not on
         // `CcUnpinRepinnedBcb`, which passes `release_resources = false`) so
-        // repinned `Obcb`s do not deadlock when `super::exports::CcUnpinRepinnedBcb(...,
+        // repinned `Obcb`s do not deadlock when `CcUnpinRepinnedBcb(...,
         // write_through=1)` acquires exclusive resources.
         if release_resources && core::mem::replace(&mut *ob.holds_resource.lock(), false) {
             if !ob.bcbs.is_empty() {
@@ -1269,7 +1269,7 @@ pub(super) unsafe fn set_dirty_pinned_data(handle: usize, lsn: Option<i64>) {
     }
 }
 
-/// Flush one BCB synchronously during `super::exports::CcUnpinRepinnedBcb(..., write_through=1)`.
+/// Flush one BCB synchronously during `CcUnpinRepinnedBcb(..., write_through=1)`.
 /// Returns `Some(result)` when the BCB was dirty and flushed, or `None` if clean.
 pub(super) fn flush_repinned_one(b: &Bcb) -> Option<IO_STATUS_BLOCK> {
     struct DirtyGuard<'a> {

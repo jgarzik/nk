@@ -134,7 +134,7 @@ pub(super) fn thread_exit() {
         if !q.is_null() {
             // SAFETY: clearing active queue association under `QUEUE_ATTACH_LOCK`.
             unsafe { thread::set_active_queue(&mut attach, core::ptr::null_mut()) };
-            // SAFETY: `QUEUE_ATTACH_LOCK` prevents `super::exports::KeRundownQueue(q)` from
+            // SAFETY: `QUEUE_ATTACH_LOCK` prevents `KeRundownQueue(q)` from
             // completing while we hold it, so `q` is guaranteed live.
             unsafe { release_active_slot_locked(q) }
         } else {

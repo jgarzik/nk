@@ -503,7 +503,7 @@ pub(super) fn is_kernel_handle_open_raw(is_kernel: bool, attributes: u32) -> boo
 /// - `KernelMode` without `OBJ_KERNEL_HANDLE`: kernel handle when executing in
 ///   the `System` process; process handle when executing in a user process
 ///   (e.g. `win32k*.sys` calling `ZwCreateEvent` inside `csrss.exe` without
-///   `OBJ_KERNEL_HANDLE` and then passing the handle to `crate::object::exports::ObReferenceObjectByHandle(..., UserMode)`).
+///   `OBJ_KERNEL_HANDLE` and then passing the handle to `ObReferenceObjectByHandle(..., UserMode)`).
 pub(crate) fn is_kernel_handle_open(rq: &Requestor<'_>, attributes: u32) -> bool {
     is_kernel_handle_open_raw(rq.is_kernel(), attributes)
 }

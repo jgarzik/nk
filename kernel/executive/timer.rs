@@ -116,7 +116,7 @@ pub(super) unsafe extern "C" fn expired(
     // SAFETY: `callback` is the driver's `EXT_CALLBACK` invoked at `DISPATCH_LEVEL`
     // with `(timer, context)`; an unhandled exception in a DPC is kernel-mode fatal.
     let _ = unsafe { callback.call((timer, context), &Guard::Base(Unhandled::KernelMode)) };
-    // SeqCst: pairs with `crate::executive::exports::ExDeleteTimer(cancel=0)` fence between publishing
+    // SeqCst: pairs with `ExDeleteTimer(cancel=0)` fence between publishing
     // `LAST_EXPIRY` and checking `timer::pending`.
     core::sync::atomic::fence(Ordering::SeqCst);
     // SAFETY: `timer` remains alive for the duration of its DPC (`retire` flushes DPCs).

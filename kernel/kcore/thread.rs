@@ -2,7 +2,7 @@
 //!
 //! A thread is an `ETHREAD`-sized block laid out as Windows lays it out
 //! where NK keeps the same facts (`nk_ntabi::thread`), followed by NK's
-//! own state, with a kernel stack of its own. `super::exports::KeGetCurrentThread()`,
+//! own state, with a kernel stack of its own. `KeGetCurrentThread()`,
 //! which drivers compile to a load from the processor control region,
 //! yields the block's address.
 //!
