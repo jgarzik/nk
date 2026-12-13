@@ -225,7 +225,6 @@ kernel/process/sysdll.rs
 kernel/process/user.rs
 kernel/process/win32.rs
 kernel/registry/helper.rs
-kernel/registry/hive.rs
 kernel/registry/mod.rs
 kernel/registry/notify.rs
 kernel/registry/table.rs

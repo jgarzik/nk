@@ -272,45 +272,46 @@ pub(super) fn wait_for_inbox_message(
 /// Kernel-internal send/reply + receive on a kernel-owned ALPC/LPC server port
 /// (used by `\PowerPort` and `\SeRmCommandPort`).
 pub(crate) fn send_wait_receive_kernel(
-    rq: &Requestor<'_>,
     port_handle: Handle,
     flags: u32,
     send: Option<(PORT_MESSAGE, Vec<u8>)>,
     max_recv_total: usize,
 ) -> Result<(PORT_MESSAGE, Vec<u8>), NTSTATUS> {
-    let (port_obj, port_id) = ref_port(rq, port_handle)?;
-    let mut recv_out = (
-        PORT_MESSAGE {
-            DataLength: 0,
-            TotalLength: 0,
-            Type: 0,
-            DataInfoOffset: 0,
-            ClientId: CLIENT_ID {
-                UniqueProcess: Handle::NULL,
-                UniqueThread: Handle::NULL,
+    super::with_kernel_rq(|rq| {
+        let (port_obj, port_id) = ref_port(rq, port_handle)?;
+        let mut recv_out = (
+            PORT_MESSAGE {
+                DataLength: 0,
+                TotalLength: 0,
+                Type: 0,
+                DataInfoOffset: 0,
+                ClientId: CLIENT_ID {
+                    UniqueProcess: Handle::NULL,
+                    UniqueThread: Handle::NULL,
+                },
+                MessageId: 0,
+                _pad: 0,
+                ClientViewSizeOrCallbackId: 0,
             },
-            MessageId: 0,
-            _pad: 0,
-            ClientViewSizeOrCallbackId: 0,
-        },
-        Vec::new(),
-    );
-    let _ = send_wait_receive_core(
-        rq,
-        &port_obj,
-        port_id,
-        flags,
-        SendMsg::Owned(send),
-        UserInOut::null(rq),
-        RecvTarget::Kernel {
-            out: &mut recv_out,
-            max_total: max_recv_total,
-        },
-        UserInOut::null(rq),
-        None,
-        UserOut::null(rq),
-    )?;
-    Ok(recv_out)
+            Vec::new(),
+        );
+        let _ = send_wait_receive_core(
+            rq,
+            &port_obj,
+            port_id,
+            flags,
+            SendMsg::Owned(send),
+            UserInOut::null(rq),
+            RecvTarget::Kernel {
+                out: &mut recv_out,
+                max_total: max_recv_total,
+            },
+            UserInOut::null(rq),
+            None,
+            UserOut::null(rq),
+        )?;
+        Ok(recv_out)
+    })
 }
 
 /// Shared send/wait/receive core operating directly on a live referenced port

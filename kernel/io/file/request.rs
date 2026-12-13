@@ -624,11 +624,12 @@ pub(super) fn read_at_kernel(
     buffer: &mut [u8],
 ) -> Result<IoResult, IoError> {
     let buffer = Buffer::of_mut(buffer);
-    // SAFETY: kernel-owned file helper uses kernel requestor mode.
-    let rq = unsafe { Requestor::kernel() };
-    // SAFETY: a valid writable slice, borrowed until the request has
-    // been waited for, here.
-    unsafe { transfer(handle, IRP_MJ_READ, buffer, Some(offset), &rq) }?.wait()
+    super::with_kernel_rq(|rq| {
+        // SAFETY: a valid writable slice, borrowed until the request has
+        // been waited for, here.
+        unsafe { transfer(handle, IRP_MJ_READ, buffer, Some(offset), rq) }
+    })?
+    .wait()
 }
 
 /// Write `buffer` at byte `offset` of a kernel-owned file.
@@ -638,18 +639,17 @@ pub(super) fn write_at_kernel(
     buffer: &[u8],
 ) -> Result<IoResult, IoError> {
     let buffer = Buffer::of(buffer);
-    // SAFETY: kernel-owned file helper uses kernel requestor mode.
-    let rq = unsafe { Requestor::kernel() };
-    // SAFETY: a write only reads the buffer, which is borrowed until
-    // the request has been waited for, here.
-    unsafe { transfer(handle, IRP_MJ_WRITE, buffer, Some(offset), &rq) }?.wait()
+    super::with_kernel_rq(|rq| {
+        // SAFETY: a write only reads the buffer, which is borrowed until
+        // the request has been waited for, here.
+        unsafe { transfer(handle, IRP_MJ_WRITE, buffer, Some(offset), rq) }
+    })?
+    .wait()
 }
 
 /// Flush buffered writes on a kernel-owned file (`IRP_MJ_FLUSH_BUFFERS`).
 pub(super) fn flush_kernel(handle: u64) -> Result<IoResult, IoError> {
-    // SAFETY: kernel-internal flush on a kernel handle.
-    let rq = unsafe { Requestor::kernel() };
-    flush_as(handle, &rq)
+    super::with_kernel_rq(|rq| flush_as(handle, rq))
 }
 
 /// Mode-aware `IRP_MJ_FLUSH_BUFFERS` on behalf of `rq`.
@@ -1433,20 +1433,21 @@ pub(super) unsafe fn setup_device_buffer(
 /// `buffer` must stay valid and unused until the returned request has
 /// been waited for.
 pub(crate) unsafe fn read_start(handle: u64, buffer: &mut [u8]) -> Result<Pending, IoError> {
-    // SAFETY: selftest kernel-mode read helper.
-    let rq = unsafe { Requestor::kernel() };
-    // SAFETY: `buffer` is a valid writable slice that stays valid until waited.
-    unsafe { transfer(handle, IRP_MJ_READ, Buffer::of_mut(buffer), None, &rq) }
+    super::with_kernel_rq(|rq| {
+        // SAFETY: `buffer` is a valid writable slice that stays valid until waited.
+        unsafe { transfer(handle, IRP_MJ_READ, Buffer::of_mut(buffer), None, rq) }
+    })
 }
 
 #[cfg(feature = "selftest")]
 /// Write `buffer`.
 pub(crate) fn write(handle: u64, buffer: &[u8]) -> Result<IoResult, IoError> {
-    // SAFETY: selftest kernel-mode write helper.
-    let rq = unsafe { Requestor::kernel() };
-    // SAFETY: a write only reads the buffer, which is borrowed until
-    // the request has been waited for, here.
-    unsafe { transfer(handle, IRP_MJ_WRITE, Buffer::of(buffer), None, &rq) }?.wait()
+    super::with_kernel_rq(|rq| {
+        // SAFETY: a write only reads the buffer, which is borrowed until
+        // the request has been waited for, here.
+        unsafe { transfer(handle, IRP_MJ_WRITE, Buffer::of(buffer), None, rq) }
+    })?
+    .wait()
 }
 
 #[cfg(feature = "selftest")]
@@ -1485,10 +1486,10 @@ unsafe fn device_control_start_kernel(
     output: &mut [u8],
 ) -> Result<Pending, IoError> {
     let (input, output) = (Buffer::of(input), Buffer::of_mut(output));
-    // SAFETY: kernel-owned file helper uses kernel requestor mode.
-    let rq = unsafe { Requestor::kernel() };
-    // SAFETY: the slices are valid for their lengths until the returned request is waited.
-    unsafe { control(handle, IRP_MJ_DEVICE_CONTROL, code, input, output, &rq) }
+    super::with_kernel_rq(|rq| {
+        // SAFETY: the slices are valid for their lengths until the returned request is waited.
+        unsafe { control(handle, IRP_MJ_DEVICE_CONTROL, code, input, output, rq) }
+    })
 }
 
 /// Attempt `DRIVER_OBJECT.FastIoDispatch->FastIoDeviceControl` for an
@@ -1699,9 +1700,7 @@ mod selftest_ops {
 
     /// Open `request` under `KernelMode` for selftests.
     pub(crate) fn open(request: &super::super::OpenRequest<'_>) -> Result<(u64, usize), NTSTATUS> {
-        // SAFETY: selftest kernel-mode open helper.
-        let rq = unsafe { Requestor::kernel() };
-        open_for(request, &rq)
+        super::super::with_kernel_rq(|rq| open_for(request, rq))
     }
 
     /// Open `request` under explicit `rq` for selftests.
@@ -1770,13 +1769,13 @@ mod selftest_ops {
         class: u32,
         output: &mut [u8],
     ) -> Result<IoResult, IoError> {
-        // SAFETY: selftest kernel-mode query into a live mutable kernel slice.
-        let rq = unsafe { Requestor::kernel() };
-        super::super::query_volume_information_as(
-            handle,
-            class,
-            UserOutBuf::from_mut_slice(output, &rq),
-        )
+        super::super::with_kernel_rq(|rq| {
+            super::super::query_volume_information_as(
+                handle,
+                class,
+                UserOutBuf::from_mut_slice(output, rq),
+            )
+        })
     }
 
     /// Query directory entries into `output` (selftest helper).
@@ -1788,20 +1787,20 @@ mod selftest_ops {
         file_index: u32,
         output: &mut [u8],
     ) -> Result<IoResult, IoError> {
-        // SAFETY: selftest kernel-mode query-directory helper.
-        let rq = unsafe { Requestor::kernel() };
-        // SAFETY: `output` is a valid kernel slice borrowed until return.
-        unsafe {
-            super::super::query_directory_as(
-                handle,
-                class,
-                file_name,
-                flags,
-                file_index,
-                Buffer::of_mut(output),
-                &rq,
-            )
-        }
+        super::super::with_kernel_rq(|rq| {
+            // SAFETY: `output` is a valid kernel slice borrowed until return.
+            unsafe {
+                super::super::query_directory_as(
+                    handle,
+                    class,
+                    file_name,
+                    flags,
+                    file_index,
+                    Buffer::of_mut(output),
+                    rq,
+                )
+            }
+        })
     }
 
     /// Send a device control request and wait for it (selftest helper).
@@ -1837,10 +1836,11 @@ mod selftest_ops {
         output: &mut [u8],
     ) -> Result<IoResult, IoError> {
         let (input, output) = (Buffer::of(input), Buffer::of_mut(output));
-        // SAFETY: selftest kernel-mode FSCTL helper.
-        let rq = unsafe { Requestor::kernel() };
-        // SAFETY: the slices are borrowed until the request has been waited for, here.
-        unsafe { control(handle, IRP_MJ_FILE_SYSTEM_CONTROL, code, input, output, &rq) }?.wait()
+        super::super::with_kernel_rq(|rq| {
+            // SAFETY: the slices are borrowed until the request has been waited for, here.
+            unsafe { control(handle, IRP_MJ_FILE_SYSTEM_CONTROL, code, input, output, rq) }
+        })?
+        .wait()
     }
 
     /// Send a control request on behalf of user mode and wait for it (selftest helper).

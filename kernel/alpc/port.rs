@@ -95,65 +95,62 @@ pub(super) fn create_port_with_params(
 
 /// Kernel-internal named port creation (used by `\PowerPort` and `\SeRmCommandPort`).
 pub(crate) fn create_kernel_port(
-    rq: &Requestor<'_>,
     name: &[u16],
     oa_attrs: u32,
     flags: u32,
     max_len: usize,
 ) -> Result<Handle, NTSTATUS> {
     let oa = CapturedObjectAttributes::for_kernel_name(name.to_vec(), oa_attrs);
-    let (pending, pending_name, _) = create_port_core(rq, Some(oa), flags, max_len)?;
+    let (pending, pending_name, _) =
+        super::with_kernel_rq(|rq| create_port_core(rq, Some(oa), flags, max_len))?;
     let h = pending.publish()?;
     pending_name.commit();
     Ok(h)
 }
 
 /// Kernel-internal synchronous connection to a named ALPC/LPC port.
-pub(crate) fn connect_kernel_port(
-    rq: &Requestor<'_>,
-    name: &[u16],
-    qos_imp: u32,
-) -> Result<Handle, NTSTATUS> {
-    let connected = connect_core(
-        rq,
-        ConnectRequest {
-            root: Handle::NULL,
-            name,
-            oa_attrs: 0,
-            port_flags: 0,
-            max_len: super::MAX_INLINE_MSG,
-            qos_imp,
-            is_async: false,
-            alertable: false,
-            timeout: None,
-            payload: Vec::new(),
-            msg_ctx: 0,
-            conn_cb_id: 0,
-            view_tx: None,
-            client_section: None,
-            server_check: ServerIdentityCheck::None,
-            from_driver: false,
-        },
-    )?;
-    if let Some(outcome) = connected.outcome
-        && let KernelReplyOutcome::Disconnected | KernelReplyOutcome::Canceled = outcome
-    {
-        return Err(STATUS_PORT_CONNECTION_REFUSED);
-    }
-    reserve_port_handle(rq, &connected.client_obj, PORT_ALL_ACCESS, 0)?.publish()
+pub(crate) fn connect_kernel_port(name: &[u16], qos_imp: u32) -> Result<Handle, NTSTATUS> {
+    super::with_kernel_rq(|rq| {
+        let connected = connect_core(
+            rq,
+            ConnectRequest {
+                root: Handle::NULL,
+                name,
+                oa_attrs: 0,
+                port_flags: 0,
+                max_len: super::MAX_INLINE_MSG,
+                qos_imp,
+                is_async: false,
+                alertable: false,
+                timeout: None,
+                payload: Vec::new(),
+                msg_ctx: 0,
+                conn_cb_id: 0,
+                view_tx: None,
+                client_section: None,
+                server_check: ServerIdentityCheck::None,
+                from_driver: false,
+            },
+        )?;
+        if let Some(outcome) = connected.outcome
+            && let KernelReplyOutcome::Disconnected | KernelReplyOutcome::Canceled = outcome
+        {
+            return Err(STATUS_PORT_CONNECTION_REFUSED);
+        }
+        reserve_port_handle(rq, &connected.client_obj, PORT_ALL_ACCESS, 0)?.publish()
+    })
 }
 
 /// Kernel-internal server connection acceptance for `\PowerPort` (explicit
 /// `connection_port`) and `\SeRmCommandPort` (legacy `connection_port == None`).
 pub(crate) fn accept_kernel_connect(
-    rq: &Requestor<'_>,
     connection_port: Option<Handle>,
     hdr: &PORT_MESSAGE,
     reply_payload: Vec<u8>,
     accept: bool,
 ) -> Result<Option<Handle>, NTSTATUS> {
     let conn_id = match connection_port {
-        Some(h) => ref_port(rq, h)?.1,
+        Some(h) => super::with_kernel_rq(|rq| ref_port(rq, h))?.1,
         None => {
             let (caller_pid, _) = current_ids();
             super::lookup_delivered_connect_port(hdr.MessageId, caller_pid)
@@ -186,7 +183,7 @@ pub(crate) fn accept_kernel_connect(
             return Err(alpc_err(e));
         }
     };
-    finish_accept_server_port_handle(rq, srv_id_opt, 0, ready_wake)?
+    super::with_kernel_rq(|rq| finish_accept_server_port_handle(rq, srv_id_opt, 0, ready_wake))?
         .map(handle::PendingHandle::publish)
         .transpose()
 }

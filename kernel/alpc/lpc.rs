@@ -391,6 +391,11 @@ pub(crate) fn complete_connect_port(rq: &Requestor<'_>, port_handle: Handle) -> 
     Ok(NtSuccess::SUCCESS)
 }
 
+/// Kernel-internal counterpart of [`complete_connect_port`].
+pub(crate) fn complete_kernel_connect_port(port_handle: Handle) -> NtResult {
+    super::with_kernel_rq(|rq| complete_connect_port(rq, port_handle))
+}
+
 /// `NtSecureConnectPort` (9 args): legacy LPC connect with optional server SID
 /// check. Delegates to [`connect_port`].
 #[allow(clippy::too_many_arguments)]
@@ -435,51 +440,51 @@ fn lpc_send_wait_receive_owned(
     timeout_val: Option<i64>,
 ) -> Result<Option<(PORT_MESSAGE, alloc::vec::Vec<u8>)>, NTSTATUS> {
     let port_id = port_obj.id;
-    // SAFETY: kernel-mode export executing in kernel context.
-    let rq = unsafe { Requestor::kernel() };
-    let mut recv_out = (
-        PORT_MESSAGE {
-            DataLength: 0,
-            TotalLength: 0,
-            Type: 0,
-            DataInfoOffset: 0,
-            ClientId: nk_ntabi::user::CLIENT_ID {
-                UniqueProcess: Handle::NULL,
-                UniqueThread: Handle::NULL,
+    super::with_kernel_rq(|rq| {
+        let mut recv_out = (
+            PORT_MESSAGE {
+                DataLength: 0,
+                TotalLength: 0,
+                Type: 0,
+                DataInfoOffset: 0,
+                ClientId: nk_ntabi::user::CLIENT_ID {
+                    UniqueProcess: Handle::NULL,
+                    UniqueThread: Handle::NULL,
+                },
+                MessageId: 0,
+                _pad: 0,
+                ClientViewSizeOrCallbackId: 0,
             },
-            MessageId: 0,
-            _pad: 0,
-            ClientViewSizeOrCallbackId: 0,
-        },
-        alloc::vec::Vec::new(),
-    );
-    let target = match recv_max_total {
-        Some(max_total) => RecvTarget::Kernel {
-            out: &mut recv_out,
-            max_total,
-        },
-        None => RecvTarget::User(UserMsgOut::null(&rq), UserInOut::null(&rq)),
-    };
-    let st = send_wait_receive_core(
-        &rq,
-        port_obj,
-        port_id,
-        flags | ALPC_MSGFLG_LPC_MODE,
-        SendMsg::Owned(send_owned),
-        UserInOut::null(&rq),
-        target,
-        UserInOut::null(&rq),
-        timeout_val,
-        UserOut::null(&rq),
-    )
-    .map_err(|e| e.as_raw())?;
-    if recv_max_total.is_some() && st.as_raw() == STATUS_SUCCESS {
-        Ok(Some(recv_out))
-    } else if st.as_raw() == STATUS_SUCCESS {
-        Ok(None)
-    } else {
-        Err(st.as_raw())
-    }
+            alloc::vec::Vec::new(),
+        );
+        let target = match recv_max_total {
+            Some(max_total) => RecvTarget::Kernel {
+                out: &mut recv_out,
+                max_total,
+            },
+            None => RecvTarget::User(UserMsgOut::null(rq), UserInOut::null(rq)),
+        };
+        let st = send_wait_receive_core(
+            rq,
+            port_obj,
+            port_id,
+            flags | ALPC_MSGFLG_LPC_MODE,
+            SendMsg::Owned(send_owned),
+            UserInOut::null(rq),
+            target,
+            UserInOut::null(rq),
+            timeout_val,
+            UserOut::null(rq),
+        )
+        .map_err(|e| e.as_raw())?;
+        if recv_max_total.is_some() && st.as_raw() == STATUS_SUCCESS {
+            Ok(Some(recv_out))
+        } else if st.as_raw() == STATUS_SUCCESS {
+            Ok(None)
+        } else {
+            Err(st.as_raw())
+        }
+    })
 }
 
 /// `LpcRequestPort`: send an asynchronous LPC datagram directly on a live port

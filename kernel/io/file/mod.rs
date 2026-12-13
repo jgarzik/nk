@@ -811,6 +811,22 @@ pub(crate) unsafe extern "C" fn IoCreateStreamFileObjectLite(
     unsafe { create_stream_file_object(file, device, true, core::ptr::null_mut()) }
 }
 
+/// Run `f` with a kernel-mode [`Requestor`] for internal `KernelFile` /
+/// kernel-object file operations.
+#[inline]
+pub(super) fn with_kernel_rq<R>(f: impl FnOnce(&Requestor<'_>) -> R) -> R {
+    // SAFETY: kernel-internal file operations run under `KernelMode` on
+    // kernel-owned handles / system paths.
+    let rq = unsafe { Requestor::kernel() };
+    f(&rq)
+}
+
+/// Read an entire file from the NT namespace under `KernelMode` (for kernel
+/// image/driver loading and system file reads).
+pub(crate) fn read_kernel_file_bytes(path: &str) -> Result<Vec<u8>, NTSTATUS> {
+    with_kernel_rq(|rq| read_file_bytes_as(path, rq))
+}
+
 /// Read an entire file from the NT namespace using `rq` for object
 /// namespace and file-system/device DACL enforcement, keeping the
 /// internal handle strictly kernel-only so user mode cannot close or hijack it.

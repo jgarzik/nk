@@ -342,9 +342,7 @@ fn start_boot_ramdisk(info: &nk_bootinfo::BootInfo) {
     ];
 
     let rd = info.ramdisk;
-    // SAFETY: boot-time kernel open of `\Device\Ramdisk`.
-    let rq = unsafe { crate::syscall::capture::Requestor::kernel() };
-    let Ok((ram, _)) = KernelFile::open(&OpenRequest::new("\\Device\\Ramdisk"), &rq) else {
+    let Ok((ram, _)) = KernelFile::open_kernel(&OpenRequest::new("\\Device\\Ramdisk")) else {
         kprintln!("io: start_boot_ramdisk: cannot open \\Device\\Ramdisk");
         return;
     };

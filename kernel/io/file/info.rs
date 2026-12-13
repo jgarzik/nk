@@ -31,8 +31,6 @@ pub(crate) unsafe fn query_information_object(
     let out_len = u32::try_from(out.len).map_err(|_| IoError::Refused(STATUS_INVALID_PARAMETER))?;
     // SAFETY: take a reference on live `file` to be consumed by `send_referenced`.
     let file = unsafe { object::ObRef::<FILE_OBJECT>::new_typed(file) }.into_typed_raw();
-    // SAFETY: kernel-mode internal query on a referenced `FILE_OBJECT`.
-    let rq = unsafe { Requestor::kernel() };
     let build = |_, irp: &super::super::irp::FreshIrp, _| {
         // SAFETY: `Buffer::NONE` requires no source copy; allocates `out.len` system buffer.
         unsafe { system_buffer_as(irp, Buffer::NONE, out.len, PreviousMode::Kernel) }.map(|()| {
@@ -45,17 +43,19 @@ pub(crate) unsafe fn query_information_object(
             }
         })
     };
-    // SAFETY: `send_referenced` consumes the reference taken above; `output` lives until `.wait()`.
-    unsafe {
-        send_referenced(
-            file,
-            0,
-            IRP_MJ_QUERY_INFORMATION,
-            |_| [u64::from(out_len), u64::from(class), 0, 0],
-            &rq,
-            build,
-        )
-    }?
+    super::with_kernel_rq(|rq| {
+        // SAFETY: `send_referenced` consumes the reference taken above; `output` lives until `.wait()`.
+        unsafe {
+            send_referenced(
+                file,
+                0,
+                IRP_MJ_QUERY_INFORMATION,
+                |_| [u64::from(out_len), u64::from(class), 0, 0],
+                rq,
+                build,
+            )
+        }
+    })?
     .wait()
 }
 
@@ -73,23 +73,23 @@ pub(crate) unsafe fn set_information_object(
     let buf_len = u32::try_from(buf.len).map_err(|_| IoError::Refused(STATUS_INVALID_PARAMETER))?;
     // SAFETY: take a reference on live `file` to be consumed by `send_referenced`.
     let file = unsafe { object::ObRef::<FILE_OBJECT>::new_typed(file) }.into_typed_raw();
-    // SAFETY: kernel-mode internal set-information on a referenced `FILE_OBJECT`.
-    let rq = unsafe { Requestor::kernel() };
     let build = |_, irp: &super::super::irp::FreshIrp, _| {
         // SAFETY: `input` is a valid kernel slice copied into the system buffer.
         unsafe { system_buffer_as(irp, buf, 0, PreviousMode::Kernel) }
     };
-    // SAFETY: `send_referenced` consumes the reference taken above; `input` lives until `.wait()`.
-    unsafe {
-        send_referenced(
-            file,
-            0,
-            IRP_MJ_SET_INFORMATION,
-            |_| [u64::from(buf_len), u64::from(class), 0, 0],
-            &rq,
-            build,
-        )
-    }?
+    super::with_kernel_rq(|rq| {
+        // SAFETY: `send_referenced` consumes the reference taken above; `input` lives until `.wait()`.
+        unsafe {
+            send_referenced(
+                file,
+                0,
+                IRP_MJ_SET_INFORMATION,
+                |_| [u64::from(buf_len), u64::from(class), 0, 0],
+                rq,
+                build,
+            )
+        }
+    })?
     .wait()
 }
 
@@ -100,10 +100,10 @@ pub(super) fn set_information_kernel(
     class: u32,
     input: &[u8],
 ) -> Result<IoResult, IoError> {
-    // SAFETY: kernel-owned file helper uses kernel requestor mode.
-    let rq = unsafe { Requestor::kernel() };
-    // SAFETY: `input` is a valid kernel slice borrowed until return.
-    unsafe { set_information_as(handle, class, Buffer::of(input), &rq) }
+    super::with_kernel_rq(|rq| {
+        // SAFETY: `input` is a valid kernel slice borrowed until return.
+        unsafe { set_information_as(handle, class, Buffer::of(input), rq) }
+    })
 }
 
 /// Mode-aware `IRP_MJ_SET_INFORMATION` on behalf of `rq`.
@@ -837,10 +837,10 @@ pub(super) fn query_information_kernel(
     class: u32,
     output: &mut [u8],
 ) -> Result<IoResult, IoError> {
-    // SAFETY: kernel-owned file helper uses kernel requestor mode.
-    let rq = unsafe { Requestor::kernel() };
-    // SAFETY: `output` is a valid kernel slice borrowed until return.
-    unsafe { query_information_as(handle, class, Buffer::of_mut(output), &rq) }
+    super::with_kernel_rq(|rq| {
+        // SAFETY: `output` is a valid kernel slice borrowed until return.
+        unsafe { query_information_as(handle, class, Buffer::of_mut(output), rq) }
+    })
 }
 
 /// Mode-aware `IRP_MJ_QUERY_INFORMATION` on behalf of `rq`.

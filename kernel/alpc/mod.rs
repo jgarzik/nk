@@ -28,9 +28,9 @@ pub(crate) use attr::{
 };
 pub(crate) use lpc::{LpcRequestPort, LpcSendWaitReceivePort};
 pub(crate) use lpc::{
-    accept_connect_port, complete_connect_port, connect_port, create_port, create_waitable_port,
-    listen_port, reply_port, reply_wait_receive_port, reply_wait_receive_port_ex,
-    request_wait_reply_port, secure_connect_port,
+    accept_connect_port, complete_connect_port, complete_kernel_connect_port, connect_port,
+    create_port, create_waitable_port, listen_port, reply_port, reply_wait_receive_port,
+    reply_wait_receive_port_ex, request_wait_reply_port, secure_connect_port,
 };
 pub(crate) use msg::{
     alpc_cancel_message, alpc_impersonate_client_container_of_port,
@@ -52,6 +52,17 @@ use crate::object::object::ObRef;
 use crate::object::{handle, object};
 use crate::process;
 use crate::syscall::capture::Requestor;
+
+/// Run `f` with a kernel-mode [`Requestor`] for kernel-internal ALPC/LPC port
+/// operations (`\PowerPort`, `\SeRmCommandPort`, `LpcRequestPort`,
+/// `LpcSendWaitReceivePort`).
+#[inline]
+pub(super) fn with_kernel_rq<R>(f: impl FnOnce(&Requestor<'_>) -> R) -> R {
+    // SAFETY: kernel-internal ALPC/LPC operations run under `KernelMode` on
+    // kernel-owned ports and objects.
+    let rq = unsafe { Requestor::kernel() };
+    f(&rq)
+}
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::sync::Arc;
 use alloc::vec::Vec;

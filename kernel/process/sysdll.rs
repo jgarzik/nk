@@ -80,21 +80,14 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().collect()
 }
 
-/// Run a boot/sysdll file operation under a kernel [`Requestor`].
-fn with_kernel_rq<R>(f: impl FnOnce(&crate::syscall::capture::Requestor<'_>) -> R) -> R {
-    // SAFETY: `sysdll` accesses fixed boot/system volumes and `\SystemRoot\System32` files.
-    let rq = unsafe { crate::syscall::capture::Requestor::kernel() };
-    f(&rq)
-}
-
 /// Open a kernel-owned system file during boot / sysdll initialization.
 fn open_system_file(req: &OpenRequest<'_>) -> Result<KernelFile, NTSTATUS> {
-    with_kernel_rq(|rq| KernelFile::open(req, rq).map(|(kf, _)| kf))
+    KernelFile::open_kernel(req).map(|(kf, _)| kf)
 }
 
 /// Read an entire fixed system file (`ntdll.dll`, NLS tables) under `KernelMode`.
 fn read_system_file(path: &str) -> Result<Vec<u8>, NTSTATUS> {
-    with_kernel_rq(|rq| file::read_file_bytes_as(path, rq))
+    file::read_kernel_file_bytes(path)
 }
 
 /// Check whether `vol_name` (e.g. `\Device\HarddiskVolume1`) matches `part`.

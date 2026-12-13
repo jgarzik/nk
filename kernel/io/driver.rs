@@ -1272,9 +1272,7 @@ pub(crate) unsafe extern "C" fn IoOpenDriverRegistryKey(
         path.pop();
     }
     path.extend(suffix.encode_utf16());
-    // SAFETY: `IoOpenDriverRegistryKey` is a kernel-mode driver export.
-    let rq = unsafe { crate::syscall::capture::Requestor::kernel() };
-    match crate::registry::open_or_create_key_for(true, &path, desired_access, &rq) {
+    match crate::registry::open_or_create_kernel_key(true, &path, desired_access) {
         Ok(h) => {
             // SAFETY: `driver_reg_key` is writable per contract.
             unsafe { driver_reg_key.write(h) };

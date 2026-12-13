@@ -1791,20 +1791,21 @@ fn open_key_inner(
     open_key_captured(rq, key_handle, desired_access, oa, open_options)
 }
 
-/// Open or create a registry key by UTF-16 path on behalf of `rq`, returning a
+/// Open or create a registry key by UTF-16 path under `KernelMode`, returning a
 /// kernel handle (`OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE`).
-pub(crate) fn open_or_create_key_for(
+pub(crate) fn open_or_create_kernel_key(
     create: bool,
     path: &[u16],
     desired_access: u32,
-    rq: &Requestor<'_>,
 ) -> Result<Handle, NTSTATUS> {
     const ATTRS: u32 = nk_ntabi::ob::OBJ_CASE_INSENSITIVE | nk_ntabi::ob::OBJ_KERNEL_HANDLE;
     let oa = CapturedObjectAttributes::for_kernel_name(crate::rt::try_clone_slice(path)?, ATTRS);
+    // SAFETY: kernel-mode driver/device registry key open helper.
+    let rq = unsafe { Requestor::kernel() };
     if create {
-        create_key_core(rq, oa, desired_access, &[], 0).and_then(|(p, _)| p.publish())
+        create_key_core(&rq, oa, desired_access, &[], 0).and_then(|(p, _)| p.publish())
     } else {
-        open_key_core(rq, oa, desired_access, 0).and_then(handle::PendingHandle::publish)
+        open_key_core(&rq, oa, desired_access, 0).and_then(handle::PendingHandle::publish)
     }
 }
 

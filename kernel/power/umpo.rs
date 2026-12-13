@@ -7,7 +7,6 @@
 //! kernel power manager.
 
 use crate::object::handle;
-use crate::syscall::capture::Requestor;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::ffi::c_void;
@@ -41,10 +40,7 @@ static POWER_PORT_HANDLE: BootOnce<usize> = BootOnce::new();
 /// Create permanent `\PowerPort` and spawn its kernel ALPC listener thread.
 pub(crate) fn init() -> Result<(), &'static str> {
     let name_buf: Vec<u16> = "\\PowerPort".encode_utf16().collect();
-    // SAFETY: kernel-mode initialization of `\PowerPort`.
-    let rq = unsafe { Requestor::kernel() };
     let Ok(port_h) = crate::alpc::create_kernel_port(
-        &rq,
         &name_buf,
         OBJ_CASE_INSENSITIVE | OBJ_PERMANENT | OBJ_KERNEL_HANDLE,
         0,
@@ -83,8 +79,6 @@ pub(crate) fn init() -> Result<(), &'static str> {
 /// Must be spawned by [`init`] after `POWER_PORT_HANDLE` is initialized.
 unsafe extern "C" fn umpo_server(_ctx: *mut c_void) {
     let port_h = nk_ntabi::ob::Handle::from_usize(*POWER_PORT_HANDLE.get());
-    // SAFETY: dedicated kernel-mode system thread servicing `\PowerPort`.
-    let rq = unsafe { Requestor::kernel() };
     let mut pending_reply: Option<(PORT_MESSAGE, Vec<u8>)> = None;
     let mut clients: Vec<(usize, handle::KernelHandle)> = Vec::new();
     const MAX_UMPO_CLIENTS: usize = 256;
@@ -93,7 +87,7 @@ unsafe extern "C" fn umpo_server(_ctx: *mut c_void) {
     loop {
         let send = pending_reply.take();
         let Ok((recv_hdr, recv_payload)) =
-            crate::alpc::send_wait_receive_kernel(&rq, port_h, 0, send, UMPO_MAX_MESSAGE_LENGTH)
+            crate::alpc::send_wait_receive_kernel(port_h, 0, send, UMPO_MAX_MESSAGE_LENGTH)
         else {
             consecutive_errs = consecutive_errs.saturating_add(1);
             if consecutive_errs >= 16 {
@@ -115,7 +109,6 @@ unsafe extern "C" fn umpo_server(_ctx: *mut c_void) {
                 }
                 let accept = clients.len() < MAX_UMPO_CLIENTS;
                 if let Ok(Some(comm_h)) = crate::alpc::accept_kernel_connect(
-                    &rq,
                     Some(port_h),
                     &recv_hdr,
                     recv_payload[..data_len].to_vec(),

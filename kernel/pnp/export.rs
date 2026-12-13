@@ -263,13 +263,10 @@ pub(crate) unsafe extern "C" fn IoOpenDeviceRegistryKey(
         _ => return STATUS_INVALID_PARAMETER,
     };
     let name: Vec<u16> = path.encode_utf16().collect();
-    // SAFETY: `IoOpenDeviceRegistryKey` is a kernel-mode driver export.
-    let rq = unsafe { crate::syscall::capture::Requestor::kernel() };
-    match crate::registry::open_or_create_key_for(
+    match crate::registry::open_or_create_kernel_key(
         key_type == REGKEY_DEVICE,
         &name,
         desired_access,
-        &rq,
     ) {
         Ok(h) => {
             // SAFETY: `handle` is the caller's writable output pointer.

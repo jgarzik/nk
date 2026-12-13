@@ -8,7 +8,6 @@ use super::{PAGE_SIZE, Pa, Pfn};
 use crate::executive::pushlock::PushLock;
 use crate::io::{file, paging};
 use crate::object::object::ObRef;
-use crate::syscall::capture::Requestor;
 use core::mem::MaybeUninit;
 use core::sync::atomic::{AtomicU64, Ordering};
 use nk_memory::pagefile::{MAX_PAGEFILES, PagefileError, PagefilePool, PagefileStats};
@@ -190,10 +189,7 @@ pub(crate) fn create_paging_file(
         ..file::Extra::default()
     };
 
-    // SAFETY: `create_paging_file` opens the kernel-owned system pagefile after
-    // `SeCreatePagefilePrivilege` has been verified.
-    let rq = unsafe { Requestor::kernel() };
-    let (kf, _res) = match file::KernelFile::open_wide(&req, name, &extra, &rq) {
+    let (kf, _res) = match file::KernelFile::open_kernel_wide(&req, name, &extra) {
         Ok(pair) => pair,
         Err(st) => return st,
     };
