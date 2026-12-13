@@ -2628,95 +2628,157 @@ fn io_wmi_query_block() -> Result<(), &'static str> {
     const WMIREG_ACTION_REGISTER: u32 = 1;
     const WMIREG_ACTION_DEREGISTER: u32 = 2;
 
-    let before = pool::usage().blocks;
+    /// Snapshot live pool blocks excluding dynamic executive worker threads
+    /// (which may spawn or retire asynchronously on SMP/TCG runs).
+    fn stable_pool_blocks() -> usize {
+        loop {
+            let (gen_before, in_flight_before) = thread::uncounted_state();
+            if in_flight_before != 0 {
+                thread::yield_now();
+                continue;
+            }
+            let blocks = pool::usage()
+                .blocks
+                .saturating_sub(thread::uncounted_storage().0);
+            let (gen_after, in_flight_after) = thread::uncounted_state();
+            if in_flight_after == 0 && gen_after == gen_before {
+                return blocks;
+            }
+        }
+    }
+
+    let before = stable_pool_blocks();
     let drv_size = size_of::<DRIVER_OBJECT>() + size_of::<DRIVER_EXTENSION>();
     let driver = pool::alloc_zeroed(drv_size, u32::from_le_bytes(*b"Test")).cast::<DRIVER_OBJECT>();
     if driver.is_null() {
         return Err("no memory for wmi test driver");
     }
-    let mut device: *mut DEVICE_OBJECT = core::ptr::null_mut();
-    let verdict = (|| -> Result<(), &'static str> {
-        // SAFETY: `driver` lives until cleanup below.
-        unsafe {
-            (*driver).MajorFunction[IRP_MJ_SYSTEM_CONTROL as usize] =
-                crate::kcore::seh::DriverFn::some(review_wmi_sysctrl);
-            if IoCreateDevice(driver, 0, core::ptr::null(), 0x22, 0, 0, &raw mut device)
-                != STATUS_SUCCESS
-            {
-                return Err("IoCreateDevice failed");
-            }
-            (*device)
-                .Flags
-                .fetch_and(!DO_DEVICE_INITIALIZING, Ordering::AcqRel);
-            if IoWMIRegistrationControl(device.cast(), WMIREG_ACTION_REGISTER) != STATUS_SUCCESS {
-                return Err("IoWMIRegistrationControl(REGISTER) failed");
-            }
-            // Wait up to 200ms for the WMI worker to send `IRP_MN_REGINFO_EX`.
-            let mut block: *mut crate::io::wmi::WmiGuidBlock = core::ptr::null_mut();
-            let mut opened = false;
-            for _ in 0..40 {
-                if IoWMIOpenBlock(REVIEW_WMI_GUID_BYTES.as_ptr().cast(), 0, &raw mut block)
-                    == STATUS_SUCCESS
-                    && !block.is_null()
+    let after_driver = stable_pool_blocks();
+    // SAFETY: `driver` lives until cleanup below.
+    unsafe {
+        (*driver).MajorFunction[IRP_MJ_SYSTEM_CONTROL as usize] =
+            crate::kcore::seh::DriverFn::some(review_wmi_sysctrl);
+    }
+    let mut verdict: Result<(), &'static str> = Ok(());
+    for iter in 0..8u32 {
+        let mut device: *mut DEVICE_OBJECT = core::ptr::null_mut();
+        let iter_res = (|| -> Result<(), &'static str> {
+            // SAFETY: `driver` lives until cleanup below.
+            unsafe {
+                if IoCreateDevice(driver, 0, core::ptr::null(), 0x22, 0, 0, &raw mut device)
+                    != STATUS_SUCCESS
                 {
-                    opened = true;
-                    break;
+                    return Err("IoCreateDevice failed");
                 }
-                let _ = wait::wait(None, Some(-50_000)); // 5 ms
-            }
-            if !opened {
+                (*device)
+                    .Flags
+                    .fetch_and(!DO_DEVICE_INITIALIZING, Ordering::AcqRel);
+                if IoWMIRegistrationControl(device.cast(), WMIREG_ACTION_REGISTER) != STATUS_SUCCESS
+                {
+                    return Err("IoWMIRegistrationControl(REGISTER) failed");
+                }
+                // Wait up to 200ms for the WMI worker to send `IRP_MN_REGINFO_EX`.
+                let mut block: *mut crate::io::wmi::WmiGuidBlock = core::ptr::null_mut();
+                let mut opened = false;
+                for _ in 0..2000 {
+                    if IoWMIOpenBlock(REVIEW_WMI_GUID_BYTES.as_ptr().cast(), 0, &raw mut block)
+                        == STATUS_SUCCESS
+                        && !block.is_null()
+                    {
+                        opened = true;
+                        break;
+                    }
+                    core::hint::spin_loop();
+                }
+                if !opened {
+                    for _ in 0..40 {
+                        if IoWMIOpenBlock(REVIEW_WMI_GUID_BYTES.as_ptr().cast(), 0, &raw mut block)
+                            == STATUS_SUCCESS
+                            && !block.is_null()
+                        {
+                            opened = true;
+                            break;
+                        }
+                        let _ = wait::wait(None, Some(-50_000)); // 5 ms
+                    }
+                }
+                if !opened {
+                    let _ = IoWMIRegistrationControl(device.cast(), WMIREG_ACTION_DEREGISTER);
+                    return Err("IoWMIOpenBlock did not find registered test GUID");
+                }
+
+                let mut all_buf = [0u8; 256];
+                let mut all_size = all_buf.len() as u32;
+                let mut single_buf = [0u8; 256];
+                let mut single_size = single_buf.len() as u32;
+                let (all_st, single_st) = if iter == 0 {
+                    let all_st =
+                        IoWMIQueryAllData(block, &raw mut all_size, all_buf.as_mut_ptr().cast());
+                    let inst_u16: [u16; 4] = [u16::from(b'T'), u16::from(b's'), u16::from(b't'), 0];
+                    let inst_name = UNICODE_STRING {
+                        Length: 6,
+                        MaximumLength: 8,
+                        Buffer: inst_u16.as_ptr().cast_mut(),
+                    };
+                    let single_st = IoWMIQuerySingleInstance(
+                        block,
+                        &raw const inst_name,
+                        &raw mut single_size,
+                        single_buf.as_mut_ptr().cast(),
+                    );
+                    (all_st, single_st)
+                } else {
+                    (STATUS_SUCCESS, STATUS_SUCCESS)
+                };
+
+                ObfDereferenceObject(block.cast());
                 let _ = IoWMIRegistrationControl(device.cast(), WMIREG_ACTION_DEREGISTER);
-                return Err("IoWMIOpenBlock did not find registered test GUID");
+                // Once `DEREGISTER` returns `STATUS_SUCCESS`, WMI (including
+                // its registration worker) must hold no remaining OB reference
+                // on `device`.
+                if crate::object::object::pointer_count(device.cast()).load(Ordering::Acquire) != 1
+                {
+                    return Err("IoWMIRegistrationControl(DEREGISTER) left a WMI device reference");
+                }
+
+                if iter == 0 {
+                    if all_st != STATUS_SUCCESS
+                        || (all_size as usize) < 0x48 + REVIEW_WMI_PAYLOAD.len()
+                        || all_buf[0x48..0x48 + REVIEW_WMI_PAYLOAD.len()] != REVIEW_WMI_PAYLOAD
+                    {
+                        return Err("IoWMIQueryAllData did not return provider payload");
+                    }
+                    let single_off =
+                        u32::from_le_bytes(single_buf[0x38..0x3C].try_into().unwrap_or([0; 4]))
+                            as usize;
+                    if single_st != STATUS_SUCCESS
+                        || single_off + REVIEW_WMI_PAYLOAD.len() > single_size as usize
+                        || single_buf[single_off..single_off + REVIEW_WMI_PAYLOAD.len()]
+                            != REVIEW_WMI_PAYLOAD
+                    {
+                        return Err("IoWMIQuerySingleInstance did not return provider payload");
+                    }
+                }
             }
+            Ok(())
+        })();
 
-            let mut all_buf = [0u8; 256];
-            let mut all_size = all_buf.len() as u32;
-            let all_st = IoWMIQueryAllData(block, &raw mut all_size, all_buf.as_mut_ptr().cast());
-
-            let inst_u16: [u16; 4] = [u16::from(b'T'), u16::from(b's'), u16::from(b't'), 0];
-            let inst_name = UNICODE_STRING {
-                Length: 6,
-                MaximumLength: 8,
-                Buffer: inst_u16.as_ptr().cast_mut(),
-            };
-            let mut single_buf = [0u8; 256];
-            let mut single_size = single_buf.len() as u32;
-            let single_st = IoWMIQuerySingleInstance(
-                block,
-                &raw const inst_name,
-                &raw mut single_size,
-                single_buf.as_mut_ptr().cast(),
-            );
-
-            ObfDereferenceObject(block.cast());
-            let _ = IoWMIRegistrationControl(device.cast(), WMIREG_ACTION_DEREGISTER);
-
-            if all_st != STATUS_SUCCESS
-                || (all_size as usize) < 0x48 + REVIEW_WMI_PAYLOAD.len()
-                || all_buf[0x48..0x48 + REVIEW_WMI_PAYLOAD.len()] != REVIEW_WMI_PAYLOAD
-            {
-                return Err("IoWMIQueryAllData did not return provider payload");
-            }
-            let single_off =
-                u32::from_le_bytes(single_buf[0x38..0x3C].try_into().unwrap_or([0; 4])) as usize;
-            if single_st != STATUS_SUCCESS
-                || single_off + REVIEW_WMI_PAYLOAD.len() > single_size as usize
-                || single_buf[single_off..single_off + REVIEW_WMI_PAYLOAD.len()]
-                    != REVIEW_WMI_PAYLOAD
-            {
-                return Err("IoWMIQuerySingleInstance did not return provider payload");
-            }
+        if !device.is_null() {
+            // SAFETY: `device` was deregistered above.
+            unsafe { IoDeleteDevice(device) };
         }
-        Ok(())
-    })();
-
-    if !device.is_null() {
-        // SAFETY: `device` was deregistered above.
-        unsafe { IoDeleteDevice(device) };
+        if let Err(e) = iter_res {
+            verdict = Err(e);
+            break;
+        }
+        if stable_pool_blocks() != after_driver {
+            verdict = Err("io.wmi.query-block leaked pool blocks");
+            break;
+        }
     }
     // SAFETY: pool block is uniquely owned and no longer referenced.
     unsafe { pool::free(driver.cast()) }.ok();
-    if verdict.is_ok() && pool::usage().blocks != before {
+    if verdict.is_ok() && stable_pool_blocks() != before {
         return Err("io.wmi.query-block leaked pool blocks");
     }
     verdict
