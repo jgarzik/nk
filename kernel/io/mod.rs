@@ -33,6 +33,7 @@ pub(crate) mod shutdown;
 pub(crate) mod stack;
 pub(crate) mod startio;
 pub(crate) mod symlink;
+pub(crate) mod syscalls;
 pub(crate) mod wmi;
 pub(crate) mod zwfile;
 

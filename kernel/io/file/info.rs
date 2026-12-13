@@ -11,7 +11,7 @@ use super::{
     submit, system_buffer_as,
 };
 use crate::object::object::{self, ObRef};
-use crate::syscall::capture::{PreviousMode, Requestor, UserInBuf, UserOutBuf};
+use crate::syscall::capture::{IoBuffer, PreviousMode, Requestor};
 use alloc::vec::Vec;
 use core::ffi::c_void;
 use nk_ntabi::io::*;
@@ -239,13 +239,13 @@ pub(crate) unsafe fn set_information_as(
 #[allow(dead_code)]
 /// Query volume information `class` of the file into `output`
 /// (`IRP_MJ_QUERY_VOLUME_INFORMATION`, what `NtQueryVolumeInformationFile`
-/// sends), using the caller's scoped [`UserOutBuf`].
+/// sends), using the caller's [`IoBuffer`].
 pub(crate) fn query_volume_information_as(
+    rq: &Requestor<'_>,
     handle: u64,
     class: u32,
-    mut output: UserOutBuf<'_>,
+    output: IoBuffer,
 ) -> Result<IoResult, IoError> {
-    let rq = output.requestor();
     let mode = rq.mode();
     // `FileFsDeviceInformation` (class 4) is answered directly by the I/O
     // Manager from `FileObject->DeviceObject` without sending an IRP (e.g.
@@ -253,8 +253,7 @@ pub(crate) fn query_volume_information_as(
     // `\Device\ConDrv\Server` handle to verify `FILE_DEVICE_CONSOLE = 0x50`).
     const FILE_FS_DEVICE_INFORMATION: u32 = 4;
     if class == FILE_FS_DEVICE_INFORMATION {
-        let len = output.len_checked().map_err(IoError::Refused)?;
-        if len < 8 {
+        if output.len() < 8 {
             return Ok(IoResult {
                 status: STATUS_INFO_LENGTH_MISMATCH,
                 information: 0,
@@ -269,8 +268,10 @@ pub(crate) fn query_volume_information_as(
         let (dev_type, chars) = unsafe { super::super::device::DevPtr::try_from_raw(dev_raw) }
             .map_or((0u32, 0u32), |d| (d.device_type(), d.characteristics()));
         drop(file);
-        let payload = [dev_type, chars];
-        if let Err(st) = output.write(payload) {
+        let mut payload = [0u8; 8];
+        payload[0..4].copy_from_slice(&dev_type.to_le_bytes());
+        payload[4..8].copy_from_slice(&chars.to_le_bytes());
+        if let Err(st) = output.write_bytes(rq, &payload) {
             return Err(IoError::Refused(st));
         }
         return Ok(IoResult {
@@ -278,7 +279,7 @@ pub(crate) fn query_volume_information_as(
             information: 8,
         });
     }
-    let out_buf = Buffer::from_user_out(output).map_err(IoError::Refused)?;
+    let out_buf = Buffer::from_io_buffer(output);
     let out_len =
         u32::try_from(out_buf.len).map_err(|_| IoError::Refused(STATUS_INVALID_PARAMETER))?;
     let build = |_, irp: &super::super::irp::FreshIrp, _| {
@@ -296,7 +297,7 @@ pub(crate) fn query_volume_information_as(
             }
         })
     };
-    // SAFETY: `output` is a valid scoped `UserOutBuf` bound to `rq` and stays live until waited below.
+    // SAFETY: `output` is a valid scoped `IoBuffer` bound to `rq` and stays live until waited below.
     let pending = unsafe {
         send(
             handle,
@@ -531,13 +532,13 @@ pub(crate) unsafe extern "C" fn IoCheckQuotaBufferValidity(
 
 /// Set volume information (`IRP_MJ_SET_VOLUME_INFORMATION`).
 pub(crate) fn set_volume_information_as(
+    rq: &Requestor<'_>,
     handle: u64,
     class: u32,
-    input: UserInBuf<'_>,
+    input: IoBuffer,
 ) -> Result<IoResult, IoError> {
-    let rq = input.requestor();
     let mode = rq.mode();
-    let in_buf = Buffer::from_user_in(input).map_err(IoError::Refused)?;
+    let in_buf = Buffer::from_io_buffer(input);
     let in_len =
         u32::try_from(in_buf.len).map_err(|_| IoError::Refused(STATUS_INVALID_PARAMETER))?;
     let build = |_, irp: &super::super::irp::FreshIrp, _| {
@@ -547,7 +548,7 @@ pub(crate) fn set_volume_information_as(
         // SAFETY: `in_buf` is probed (if user) or kernel-live and copied into the system buffer.
         unsafe { system_buffer_as(irp, in_buf, in_buf.len, mode) }
     };
-    // SAFETY: `input` is a valid scoped `UserInBuf` bound to `rq` and stays live until waited below.
+    // SAFETY: `input` is a valid scoped `IoBuffer` bound to `rq` and stays live until waited below.
     let pending = unsafe {
         send(
             handle,
@@ -564,17 +565,17 @@ pub(crate) fn set_volume_information_as(
 /// Query extended attributes (`IRP_MJ_QUERY_EA`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn query_ea_as(
+    rq: &Requestor<'_>,
     handle: u64,
-    output: UserOutBuf<'_>,
+    output: IoBuffer,
     return_single_entry: bool,
     ea_list: Option<&[u8]>,
     ea_index: Option<u32>,
     restart_scan: bool,
 ) -> Result<IoResult, IoError> {
     const FILE_READ_EA: u32 = 0x0008;
-    let rq = output.requestor();
     let mode = rq.mode();
-    let out_buf = Buffer::from_user_out(output).map_err(IoError::Refused)?;
+    let out_buf = Buffer::from_io_buffer(output);
     let out_len =
         u32::try_from(out_buf.len).map_err(|_| IoError::Refused(STATUS_INVALID_PARAMETER))?;
     let mut sl_flags = 0u8;
@@ -664,16 +665,16 @@ pub(crate) fn set_ea_captured(
 /// Query quota information (`IRP_MJ_QUERY_QUOTA`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn query_quota_as(
+    rq: &Requestor<'_>,
     handle: u64,
-    output: UserOutBuf<'_>,
+    output: IoBuffer,
     return_single_entry: bool,
     sid_list: Option<&[u8]>,
     start_sid: Option<&[u8]>,
     restart_scan: bool,
 ) -> Result<IoResult, IoError> {
-    let rq = output.requestor();
     let mode = rq.mode();
-    let out_buf = Buffer::from_user_out(output).map_err(IoError::Refused)?;
+    let out_buf = Buffer::from_io_buffer(output);
     let out_len =
         u32::try_from(out_buf.len).map_err(|_| IoError::Refused(STATUS_INVALID_PARAMETER))?;
     let mut sl_flags = 0u8;

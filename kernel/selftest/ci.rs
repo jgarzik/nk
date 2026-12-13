@@ -15,7 +15,6 @@
 
 #![deny(unsafe_code)]
 
-use crate::executive::sysinfo;
 use crate::loader::{self, LoadError};
 use crate::security::ci::{self, CODEINTEGRITY_OPTION_ENABLED};
 use crate::syscall::capture::{UserInOutBuf, UserOut};
@@ -111,7 +110,7 @@ fn verify_ci_core() -> Result<(), &'static str> {
     let mut ci_buf = [0u8; 8];
     let mut ci_ret = 0u32;
     let st_ci = super::with_kernel_rq(|rq| {
-        sysinfo::query_system_information(
+        crate::executive::syscalls::query_system_information(
             rq,
             103,
             UserInOutBuf::from_mut_slice(&mut ci_buf, rq),
@@ -135,7 +134,7 @@ fn verify_ci_core() -> Result<(), &'static str> {
     let mut sb_buf = [0xffu8; 2];
     let mut sb_ret = 0u32;
     let st_sb = super::with_kernel_rq(|rq| {
-        sysinfo::query_system_information(
+        crate::executive::syscalls::query_system_information(
             rq,
             145,
             UserInOutBuf::from_mut_slice(&mut sb_buf, rq),

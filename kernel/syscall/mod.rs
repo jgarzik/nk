@@ -966,7 +966,7 @@ register_services! {
     );
 
     // Executive (`kernel/ex`)
-    typed Partial, NtQueryWnfStateData => crate::executive::wnf::query_wnf_state_data, ZwQueryWnfStateData(
+    typed Partial, NtQueryWnfStateData => crate::executive::syscalls::query_wnf_state_data, ZwQueryWnfStateData(
         state_name: UserIn<'_, u64>,
         type_id: UserInBuf<'_>[16],
         explicit_scope: UserVa,
@@ -974,32 +974,32 @@ register_services! {
         buffer: UserOutBuf<'_>[DynLen::U32(buffer_size)],
         buffer_size: UserOut<'_, u32>,
     );
-    typed Partial, NtQueryWnfStateNameInformation => crate::executive::wnf::query_wnf_state_name_information, ZwQueryWnfStateNameInformation(
+    typed Partial, NtQueryWnfStateNameInformation => crate::executive::syscalls::query_wnf_state_name_information, ZwQueryWnfStateNameInformation(
         state_name: UserIn<'_, u64>,
         name_info_class: u32,
         explicit_scope: UserVa,
         info_buffer: UserOutBuf<'_>[info_buffer_size as usize],
         info_buffer_size: u32,
     );
-    typed Implemented, NtQueryLicenseValue => crate::executive::license::query_license_value, ZwQueryLicenseValue(
+    typed Implemented, NtQueryLicenseValue => crate::executive::syscalls::query_license_value, ZwQueryLicenseValue(
         name: UserIn<'_, UNICODE_STRING>,
         kind: UserOut<'_, u32>,
         data: UserOutBuf<'_>[data_size as usize],
         data_size: u32,
         result_size: UserOut<'_, u32>,
     );
-    typed Partial, NtSetSystemInformation => crate::executive::sysinfo::set_system_information, ZwSetSystemInformation(
+    typed Partial, NtSetSystemInformation => crate::executive::syscalls::set_system_information, ZwSetSystemInformation(
         class: u32,
         information: UserInOutBuf<'_>[length as usize],
         length: u32,
     );
-    typed Partial, NtQuerySystemInformation => crate::executive::sysinfo::query_system_information, ZwQuerySystemInformation(
+    typed Partial, NtQuerySystemInformation => crate::executive::syscalls::query_system_information, ZwQuerySystemInformation(
         class: u32,
         buffer: UserInOutBuf<'_>[length as usize],
         length: u32,
         return_length: UserOut<'_, u32>,
     );
-    typed Partial, NtQuerySystemInformationEx => crate::executive::sysinfo_ex::query_system_information_ex, ZwQuerySystemInformationEx(
+    typed Partial, NtQuerySystemInformationEx => crate::executive::syscalls::query_system_information_ex, ZwQuerySystemInformationEx(
         class: u32,
         input: UserInBuf<'_>[input_length as usize],
         input_length: u32,
@@ -1009,7 +1009,7 @@ register_services! {
     );
 
     // I/O (`kernel/io`)
-    typed Partial, NtCreateFile => crate::io::zwfile::create_file, ZwCreateFile(
+    typed Partial, NtCreateFile => crate::io::syscalls::create_file, ZwCreateFile(
         file_handle: UserOut<'_, Handle>,
         desired_access: u32,
         object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
@@ -1022,7 +1022,7 @@ register_services! {
         ea_buffer: UserInBuf<'_>[ea_length as usize],
         ea_length: u32,
     );
-    typed Partial, NtOpenFile => crate::io::zwfile::open_file, ZwOpenFile(
+    typed Partial, NtOpenFile => crate::io::syscalls::open_file, ZwOpenFile(
         file_handle: UserOut<'_, Handle>,
         desired_access: u32,
         object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
@@ -1030,11 +1030,11 @@ register_services! {
         share_access: u32,
         open_options: u32,
     );
-    typed Partial, NtQueryAttributesFile => crate::io::zwfile::query_attributes_file, ZwQueryAttributesFile(
+    typed Partial, NtQueryAttributesFile => crate::io::syscalls::query_attributes_file, ZwQueryAttributesFile(
         object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
         file_information: UserOutBuf<'_>[40],
     );
-    typed Partial, NtReadFile => crate::io::zwfile::read_file, ZwReadFile(
+    typed Partial, NtReadFile => crate::io::syscalls::read_file, ZwReadFile(
         file_handle: Handle,
         event: Handle,
         apc_routine: UserVa,
@@ -1045,7 +1045,7 @@ register_services! {
         byte_offset: UserIn<'_, i64>,
         key: UserIn<'_, u32>,
     );
-    typed Partial, NtWriteFile => crate::io::zwfile::write_file, ZwWriteFile(
+    typed Partial, NtWriteFile => crate::io::syscalls::write_file, ZwWriteFile(
         file_handle: Handle,
         event: Handle,
         apc_routine: UserVa,
@@ -1056,14 +1056,14 @@ register_services! {
         byte_offset: UserIn<'_, i64>,
         key: UserIn<'_, u32>,
     );
-    typed Implemented, NtQueryVolumeInformationFile => crate::io::zwfile::query_volume_information_file, ZwQueryVolumeInformationFile(
+    typed Implemented, NtQueryVolumeInformationFile => crate::io::syscalls::query_volume_information_file, ZwQueryVolumeInformationFile(
         file_handle: Handle,
         io_status_block: UserOut<'_, IO_STATUS_BLOCK>,
         fs_information: UserOutBuf<'_>[length as usize],
         length: u32,
         fs_information_class: u32,
     );
-    typed Implemented, NtDeviceIoControlFile => crate::io::zwfile::device_io_control_file, ZwDeviceIoControlFile(
+    typed Implemented, NtDeviceIoControlFile => crate::io::syscalls::device_io_control_file, ZwDeviceIoControlFile(
         file_handle: Handle,
         event: Handle,
         apc_routine: UserVa,
@@ -1075,7 +1075,7 @@ register_services! {
         output_buffer: UserOutBuf<'_>[output_buffer_length as usize],
         output_buffer_length: u32,
     );
-    typed Implemented, NtFsControlFile => crate::io::zwfile::fs_control_file, ZwFsControlFile(
+    typed Implemented, NtFsControlFile => crate::io::syscalls::fs_control_file, ZwFsControlFile(
         file_handle: Handle,
         event: Handle,
         apc_routine: UserVa,
@@ -1087,21 +1087,21 @@ register_services! {
         output_buffer: UserOutBuf<'_>[output_buffer_length as usize],
         output_buffer_length: u32,
     );
-    typed Implemented, NtQueryInformationFile => crate::io::zwfile::query_information_file, ZwQueryInformationFile(
+    typed Implemented, NtQueryInformationFile => crate::io::syscalls::query_information_file, ZwQueryInformationFile(
         file_handle: Handle,
         io_status_block: UserOut<'_, IO_STATUS_BLOCK>,
         file_information: UserOutBuf<'_>[length as usize],
         length: u32,
         file_information_class: u32,
     );
-    typed Implemented, NtSetInformationFile => crate::io::zwfile::set_information_file, ZwSetInformationFile(
+    typed Implemented, NtSetInformationFile => crate::io::syscalls::set_information_file, ZwSetInformationFile(
         file_handle: Handle,
         io_status_block: UserOut<'_, IO_STATUS_BLOCK>,
         file_information: UserInBuf<'_>[length as usize],
         length: u32,
         file_information_class: u32,
     );
-    typed Implemented, NtQueryDirectoryFile => crate::io::zwfile::query_directory_file, ZwQueryDirectoryFile(
+    typed Implemented, NtQueryDirectoryFile => crate::io::syscalls::query_directory_file, ZwQueryDirectoryFile(
         file_handle: Handle,
         event: Handle,
         apc_routine: UserVa,
@@ -1114,7 +1114,7 @@ register_services! {
         file_name: UserIn<'_, UNICODE_STRING>,
         restart_scan: u8,
     );
-    typed Implemented, NtQueryDirectoryFileEx => crate::io::zwfile::query_directory_file_ex, ZwQueryDirectoryFileEx(
+    typed Implemented, NtQueryDirectoryFileEx => crate::io::syscalls::query_directory_file_ex, ZwQueryDirectoryFileEx(
         file_handle: Handle,
         event: Handle,
         apc_routine: UserVa,
@@ -1126,7 +1126,7 @@ register_services! {
         query_flags: u32,
         file_name: UserIn<'_, UNICODE_STRING>,
     );
-    typed Implemented, NtNotifyChangeDirectoryFile => crate::io::zwfile::notify_change_directory_file, ZwNotifyChangeDirectoryFile(
+    typed Implemented, NtNotifyChangeDirectoryFile => crate::io::syscalls::notify_change_directory_file, ZwNotifyChangeDirectoryFile(
         file_handle: Handle,
         event: Handle,
         apc_routine: UserVa,
@@ -1137,7 +1137,7 @@ register_services! {
         completion_filter: u32,
         watch_tree: u8,
     );
-    typed Implemented, NtNotifyChangeDirectoryFileEx => crate::io::zwfile::notify_change_directory_file_ex, ZwNotifyChangeDirectoryFileEx(
+    typed Implemented, NtNotifyChangeDirectoryFileEx => crate::io::syscalls::notify_change_directory_file_ex, ZwNotifyChangeDirectoryFileEx(
         file_handle: Handle,
         event: Handle,
         apc_routine: UserVa,
@@ -1149,14 +1149,14 @@ register_services! {
         watch_tree: u8,
         directory_notify_information_class: u32,
     );
-    typed Implemented, NtSetVolumeInformationFile => crate::io::zwfile::set_volume_information_file, ZwSetVolumeInformationFile(
+    typed Implemented, NtSetVolumeInformationFile => crate::io::syscalls::set_volume_information_file, ZwSetVolumeInformationFile(
         file_handle: Handle,
         io_status_block: UserOut<'_, IO_STATUS_BLOCK>,
         fs_information: UserInBuf<'_>[length as usize],
         length: u32,
         fs_information_class: u32,
     );
-    typed Implemented, NtQueryEaFile => crate::io::zwfile::query_ea_file, ZwQueryEaFile(
+    typed Implemented, NtQueryEaFile => crate::io::syscalls::query_ea_file, ZwQueryEaFile(
         file_handle: Handle,
         io_status_block: UserOut<'_, IO_STATUS_BLOCK>,
         buffer: UserOutBuf<'_>[length as usize],
@@ -1167,13 +1167,13 @@ register_services! {
         ea_index: UserIn<'_, u32>,
         restart_scan: u8,
     );
-    typed Implemented, NtSetEaFile => crate::io::zwfile::set_ea_file, ZwSetEaFile(
+    typed Implemented, NtSetEaFile => crate::io::syscalls::set_ea_file, ZwSetEaFile(
         file_handle: Handle,
         io_status_block: UserOut<'_, IO_STATUS_BLOCK>,
         buffer: UserInBuf<'_>[length as usize],
         length: u32,
     );
-    typed Implemented, NtQueryQuotaInformationFile => crate::io::zwfile::query_quota_information_file, ZwQueryQuotaInformationFile(
+    typed Implemented, NtQueryQuotaInformationFile => crate::io::syscalls::query_quota_information_file, ZwQueryQuotaInformationFile(
         file_handle: Handle,
         io_status_block: UserOut<'_, IO_STATUS_BLOCK>,
         buffer: UserOutBuf<'_>[length as usize],
@@ -1184,13 +1184,13 @@ register_services! {
         start_sid: UserSelfDelimited<'_>,
         restart_scan: u8,
     );
-    typed Implemented, NtSetQuotaInformationFile => crate::io::zwfile::set_quota_information_file, ZwSetQuotaInformationFile(
+    typed Implemented, NtSetQuotaInformationFile => crate::io::syscalls::set_quota_information_file, ZwSetQuotaInformationFile(
         file_handle: Handle,
         io_status_block: UserOut<'_, IO_STATUS_BLOCK>,
         buffer: UserInBuf<'_>[length as usize],
         length: u32,
     );
-    typed Implemented, NtReadFileScatter => crate::io::zwfile::read_file_scatter, ZwReadFileScatter(
+    typed Implemented, NtReadFileScatter => crate::io::syscalls::read_file_scatter, ZwReadFileScatter(
         file_handle: Handle,
         event: Handle,
         apc_routine: UserVa,
@@ -1201,7 +1201,7 @@ register_services! {
         byte_offset: UserIn<'_, i64>,
         key: UserIn<'_, u32>,
     );
-    typed Implemented, NtWriteFileGather => crate::io::zwfile::write_file_gather, ZwWriteFileGather(
+    typed Implemented, NtWriteFileGather => crate::io::syscalls::write_file_gather, ZwWriteFileGather(
         file_handle: Handle,
         event: Handle,
         apc_routine: UserVa,
@@ -1212,39 +1212,39 @@ register_services! {
         byte_offset: UserIn<'_, i64>,
         key: UserIn<'_, u32>,
     );
-    typed Implemented, NtFlushBuffersFile => crate::io::zwfile::flush_buffers_file, ZwFlushBuffersFile(
+    typed Implemented, NtFlushBuffersFile => crate::io::syscalls::flush_buffers_file, ZwFlushBuffersFile(
         file_handle: Handle,
         io_status_block: UserOut<'_, IO_STATUS_BLOCK>,
     );
-    typed Partial, NtFlushBuffersFileEx => crate::io::zwfile::flush_buffers_file_ex, ZwFlushBuffersFileEx(
+    typed Partial, NtFlushBuffersFileEx => crate::io::syscalls::flush_buffers_file_ex, ZwFlushBuffersFileEx(
         file_handle: Handle,
         flags: u32,
         parameters: UserInBuf<'_>[parameters_size as usize],
         parameters_size: u32,
         io_status_block: UserOut<'_, IO_STATUS_BLOCK>,
     );
-    typed Implemented, NtQueryFullAttributesFile => crate::io::zwfile::query_full_attributes_file, ZwQueryFullAttributesFile(
+    typed Implemented, NtQueryFullAttributesFile => crate::io::syscalls::query_full_attributes_file, ZwQueryFullAttributesFile(
         object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
         file_information: UserOutBuf<'_>[56],
     );
-    typed Implemented, NtDeleteFile => crate::io::zwfile::delete_file, ZwDeleteFile(
+    typed Implemented, NtDeleteFile => crate::io::syscalls::delete_file, ZwDeleteFile(
         object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
     );
-    typed Implemented, NtCancelIoFile => crate::io::zwfile::cancel_io_file, ZwCancelIoFile(
+    typed Implemented, NtCancelIoFile => crate::io::syscalls::cancel_io_file, ZwCancelIoFile(
         file_handle: Handle,
         io_status_block: UserOut<'_, IO_STATUS_BLOCK>,
     );
-    typed Implemented, NtCancelIoFileEx => crate::io::zwfile::cancel_io_file_ex, ZwCancelIoFileEx(
+    typed Implemented, NtCancelIoFileEx => crate::io::syscalls::cancel_io_file_ex, ZwCancelIoFileEx(
         file_handle: Handle,
         io_request_to_cancel: UserVa,
         io_status_block: UserOut<'_, IO_STATUS_BLOCK>,
     );
-    typed Implemented, NtCancelSynchronousIoFile => crate::io::zwfile::cancel_synchronous_io_file, ZwCancelSynchronousIoFile(
+    typed Implemented, NtCancelSynchronousIoFile => crate::io::syscalls::cancel_synchronous_io_file, ZwCancelSynchronousIoFile(
         thread_handle: Handle,
         io_request_to_cancel: UserVa,
         io_status_block: UserOut<'_, IO_STATUS_BLOCK>,
     );
-    typed Implemented, NtCreateNamedPipeFile => crate::io::zwfile::create_named_pipe_file, ZwCreateNamedPipeFile(
+    typed Implemented, NtCreateNamedPipeFile => crate::io::syscalls::create_named_pipe_file, ZwCreateNamedPipeFile(
         file_handle: UserOut<'_, Handle>,
         desired_access: u32,
         object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
@@ -1260,7 +1260,7 @@ register_services! {
         outbound_quota: u32,
         default_timeout: UserIn<'_, i64>,
     );
-    typed Implemented, NtLockFile => crate::io::zwfile::lock_file, ZwLockFile(
+    typed Implemented, NtLockFile => crate::io::syscalls::lock_file, ZwLockFile(
         file_handle: Handle,
         event: Handle,
         apc_routine: UserVa,
@@ -1272,32 +1272,32 @@ register_services! {
         fail_immediately: u8,
         exclusive_lock: u8,
     );
-    typed Implemented, NtUnlockFile => crate::io::zwfile::unlock_file, ZwUnlockFile(
+    typed Implemented, NtUnlockFile => crate::io::syscalls::unlock_file, ZwUnlockFile(
         file_handle: Handle,
         io_status_block: UserOut<'_, IO_STATUS_BLOCK>,
         byte_offset: UserIn<'_, i64>,
         length: UserIn<'_, i64>,
         key: u32,
     );
-    typed Implemented, NtCreateIoCompletion => crate::io::completion::create_io_completion, ZwCreateIoCompletion(
+    typed Implemented, NtCreateIoCompletion => crate::io::syscalls::create_io_completion, ZwCreateIoCompletion(
         io_completion_handle: UserOut<'_, Handle>,
         desired_access: u32,
         object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
         number_of_concurrent_threads: u32,
     );
-    typed Implemented, NtOpenIoCompletion => crate::io::completion::open_io_completion, ZwOpenIoCompletion(
+    typed Implemented, NtOpenIoCompletion => crate::io::syscalls::open_io_completion, ZwOpenIoCompletion(
         io_completion_handle: UserOut<'_, Handle>,
         desired_access: u32,
         object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
     );
-    typed Implemented, NtSetIoCompletion => crate::io::completion::set_io_completion, ZwSetIoCompletion(
+    typed Implemented, NtSetIoCompletion => crate::io::syscalls::set_io_completion, ZwSetIoCompletion(
         io_completion_handle: Handle,
         key_context: UserVa,
         apc_context: UserVa,
         io_status: NTSTATUS,
         io_status_information: usize,
     );
-    typed Partial, NtSetIoCompletionEx => crate::io::completion::set_io_completion_ex, ZwSetIoCompletionEx(
+    typed Partial, NtSetIoCompletionEx => crate::io::syscalls::set_io_completion_ex, ZwSetIoCompletionEx(
         io_completion_handle: Handle,
         io_completion_packet_handle: Handle,
         key_context: UserVa,
@@ -1305,21 +1305,21 @@ register_services! {
         io_status: NTSTATUS,
         io_status_information: usize,
     );
-    typed Implemented, NtQueryIoCompletion => crate::io::completion::query_io_completion, ZwQueryIoCompletion(
+    typed Implemented, NtQueryIoCompletion => crate::io::syscalls::query_io_completion, ZwQueryIoCompletion(
         io_completion_handle: Handle,
         class: u32,
         information: UserOutBuf<'_>[length as usize],
         length: u32,
         return_length: UserOut<'_, u32>,
     );
-    typed Implemented, NtRemoveIoCompletion => crate::io::completion::remove_io_completion, ZwRemoveIoCompletion(
+    typed Implemented, NtRemoveIoCompletion => crate::io::syscalls::remove_io_completion, ZwRemoveIoCompletion(
         io_completion_handle: Handle,
         key_context: UserOut<'_, UserVa>,
         apc_context: UserOut<'_, UserVa>,
         io_status_block: UserOut<'_, IO_STATUS_BLOCK>,
         timeout: UserIn<'_, i64>,
     );
-    typed Implemented, NtRemoveIoCompletionEx => crate::io::completion::remove_io_completion_ex, ZwRemoveIoCompletionEx(
+    typed Implemented, NtRemoveIoCompletionEx => crate::io::syscalls::remove_io_completion_ex, ZwRemoveIoCompletionEx(
         io_completion_handle: Handle,
         io_completion_information: UserOutBuf<'_>[(count as usize).saturating_mul(core::mem::size_of::<crate::io::completion::FileIoCompletionInformation>())],
         count: u32,
@@ -1327,12 +1327,12 @@ register_services! {
         timeout: UserIn<'_, i64>,
         alertable: u8,
     );
-    typed Implemented, NtCreateWaitCompletionPacket => crate::executive::tp::create_wait_completion_packet, ZwCreateWaitCompletionPacket(
+    typed Implemented, NtCreateWaitCompletionPacket => crate::executive::syscalls::create_wait_completion_packet, ZwCreateWaitCompletionPacket(
         wcp_handle: UserOut<'_, Handle>,
         desired_access: u32,
         object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
     );
-    typed Implemented, NtAssociateWaitCompletionPacket => crate::executive::tp::associate_wait_completion_packet, ZwAssociateWaitCompletionPacket(
+    typed Implemented, NtAssociateWaitCompletionPacket => crate::executive::syscalls::associate_wait_completion_packet, ZwAssociateWaitCompletionPacket(
         wcp_handle: Handle,
         iocp_handle: Handle,
         target_handle: Handle,
@@ -1342,28 +1342,28 @@ register_services! {
         io_status_information: usize,
         already_signaled: UserOut<'_, u8>,
     );
-    safe Implemented, NtCancelWaitCompletionPacket => crate::executive::tp::cancel_wait_completion_packet, ZwCancelWaitCompletionPacket(
+    safe Implemented, NtCancelWaitCompletionPacket => crate::executive::syscalls::cancel_wait_completion_packet, ZwCancelWaitCompletionPacket(
         wcp_handle: Handle,
         remove_signaled_packet: u8,
     );
-    typed Implemented, NtCreateTimer2 => crate::executive::tp::create_timer2, ZwCreateTimer2(
+    typed Implemented, NtCreateTimer2 => crate::executive::syscalls::create_timer2, ZwCreateTimer2(
         timer_handle: UserOut<'_, Handle>,
         reserved1: UserVa,
         object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
         attributes: u32,
         desired_access: u32,
     );
-    typed Implemented, NtSetTimer2 => crate::executive::tp::set_timer2, ZwSetTimer2(
+    typed Implemented, NtSetTimer2 => crate::executive::syscalls::set_timer2, ZwSetTimer2(
         timer_handle: Handle,
         due_time: UserIn<'_, i64>,
         period: UserIn<'_, i64>,
         parameters: UserVa,
     );
-    typed Implemented, NtCancelTimer2 => crate::executive::tp::cancel_timer2, ZwCancelTimer2(
+    typed Implemented, NtCancelTimer2 => crate::executive::syscalls::cancel_timer2, ZwCancelTimer2(
         timer_handle: Handle,
         parameters: UserVa,
     );
-    typed Partial, NtCreateWorkerFactory => crate::executive::tp::create_worker_factory, ZwCreateWorkerFactory(
+    typed Partial, NtCreateWorkerFactory => crate::executive::syscalls::create_worker_factory, ZwCreateWorkerFactory(
         wf_handle: UserOut<'_, Handle>,
         desired_access: u32,
         object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
@@ -1375,40 +1375,40 @@ register_services! {
         stack_reserve: usize,
         stack_commit: usize,
     );
-    typed Partial, NtQueryInformationWorkerFactory => crate::executive::tp::query_information_worker_factory, ZwQueryInformationWorkerFactory(
+    typed Partial, NtQueryInformationWorkerFactory => crate::executive::syscalls::query_information_worker_factory, ZwQueryInformationWorkerFactory(
         wf_handle: Handle,
         class: u32,
         information: UserOutBuf<'_>[length as usize],
         length: u32,
         return_length: UserOut<'_, u32>,
     );
-    typed Partial, NtSetInformationWorkerFactory => crate::executive::tp::set_information_worker_factory, ZwSetInformationWorkerFactory(
+    typed Partial, NtSetInformationWorkerFactory => crate::executive::syscalls::set_information_worker_factory, ZwSetInformationWorkerFactory(
         wf_handle: Handle,
         class: u32,
         information: UserInBuf<'_>[length as usize],
         length: u32,
     );
-    safe Partial, NtReleaseWorkerFactoryWorker => crate::executive::tp::release_worker_factory_worker, ZwReleaseWorkerFactoryWorker(
+    safe Partial, NtReleaseWorkerFactoryWorker => crate::executive::syscalls::release_worker_factory_worker, ZwReleaseWorkerFactoryWorker(
         wf_handle: Handle,
     );
-    safe Partial, NtWorkerFactoryWorkerReady => crate::executive::tp::worker_factory_worker_ready, ZwWorkerFactoryWorkerReady(
+    safe Partial, NtWorkerFactoryWorkerReady => crate::executive::syscalls::worker_factory_worker_ready, ZwWorkerFactoryWorkerReady(
         wf_handle: Handle,
     );
-    typed Partial, NtWaitForWorkViaWorkerFactory => crate::executive::tp::wait_for_work_via_worker_factory, ZwWaitForWorkViaWorkerFactory(
+    typed Partial, NtWaitForWorkViaWorkerFactory => crate::executive::syscalls::wait_for_work_via_worker_factory, ZwWaitForWorkViaWorkerFactory(
         wf_handle: Handle,
         mini_packets: UserOutBuf<'_>[(count as usize).saturating_mul(core::mem::size_of::<crate::io::completion::FileIoCompletionInformation>())],
         count: u32,
         packets_returned: UserOut<'_, u32>,
         deferred_work: UserInBuf<'_>[24],
     );
-    typed Partial, NtShutdownWorkerFactory => crate::executive::tp::shutdown_worker_factory, ZwShutdownWorkerFactory(
+    typed Partial, NtShutdownWorkerFactory => crate::executive::syscalls::shutdown_worker_factory, ZwShutdownWorkerFactory(
         wf_handle: Handle,
         pending_worker_count: UserOut<'_, u32>,
     );
-    typed Partial, NtLoadDriver => crate::io::service::load_driver, ZwLoadDriver(
+    typed Partial, NtLoadDriver => crate::io::syscalls::load_driver, ZwLoadDriver(
         driver_service_name: UserIn<'_, UNICODE_STRING>,
     );
-    typed Partial, NtUnloadDriver => crate::io::service::unload_driver, ZwUnloadDriver(
+    typed Partial, NtUnloadDriver => crate::io::syscalls::unload_driver, ZwUnloadDriver(
         driver_service_name: UserIn<'_, UNICODE_STRING>,
     );
 
@@ -1742,7 +1742,7 @@ register_services! {
         new_flags: u32,
         previous_flags: UserOut<'_, u32>,
     );
-    safe Partial, NtShutdownSystem => crate::executive::misc::shutdown_system, ZwShutdownSystem(
+    safe Partial, NtShutdownSystem => crate::executive::syscalls::shutdown_system, ZwShutdownSystem(
         action: u32,
     );
     typed Implemented, NtOpenProcess => crate::process::syscalls::open_process, ZwOpenProcess(
@@ -1837,21 +1837,21 @@ register_services! {
         system_time: UserIn<'_, i64>,
         previous_time: UserOut<'_, i64>,
     );
-    typed Implemented, NtQueryDefaultLocale => crate::executive::misc::query_default_locale, ZwQueryDefaultLocale(
+    typed Implemented, NtQueryDefaultLocale => crate::executive::syscalls::query_default_locale, ZwQueryDefaultLocale(
         user_profile: u8,
         default_locale_id: UserOut<'_, u32>,
     );
-    typed Implemented, NtQueryDefaultUILanguage => crate::executive::misc::query_default_ui_language, ZwQueryDefaultUILanguage(
+    typed Implemented, NtQueryDefaultUILanguage => crate::executive::syscalls::query_default_ui_language, ZwQueryDefaultUILanguage(
         language_id: UserOut<'_, u16>,
     );
-    safe Implemented, NtSetDefaultLocale => crate::executive::misc::set_default_locale, ZwSetDefaultLocale(
+    safe Implemented, NtSetDefaultLocale => crate::executive::syscalls::set_default_locale, ZwSetDefaultLocale(
         user_profile: u8,
         default_locale_id: u32,
     );
-    safe Implemented, NtSetDefaultUILanguage => crate::executive::misc::set_default_ui_language, ZwSetDefaultUILanguage(
+    safe Implemented, NtSetDefaultUILanguage => crate::executive::syscalls::set_default_ui_language, ZwSetDefaultUILanguage(
         language_id: u16,
     );
-    safe Implemented, NtFlushInstallUILanguage => crate::executive::misc::flush_install_ui_language, ZwFlushInstallUILanguage(
+    safe Implemented, NtFlushInstallUILanguage => crate::executive::syscalls::flush_install_ui_language, ZwFlushInstallUILanguage(
         install_ui_language: u16,
         set_comitted_flag: u32,
     );
@@ -1871,21 +1871,21 @@ register_services! {
         connection_information: UserInOutBuf<'_>[DynLen::U32(connection_information_length)],
         connection_information_length: UserOut<'_, u32>,
     );
-    typed Implemented, NtQueryInstallUILanguage => crate::executive::misc::query_install_ui_language, ZwQueryInstallUILanguage(
+    typed Implemented, NtQueryInstallUILanguage => crate::executive::syscalls::query_install_ui_language, ZwQueryInstallUILanguage(
         language_id: UserOut<'_, u16>,
     );
-    typed Partial, NtGetMUIRegistryInfo => crate::executive::misc::get_mui_registry_info, ZwGetMUIRegistryInfo(
+    typed Partial, NtGetMUIRegistryInfo => crate::executive::syscalls::get_mui_registry_info, ZwGetMUIRegistryInfo(
         flags: u32,
         data_size: UserOut<'_, u32>,
         data: UserOutBuf<'_>[DynLen::U32(data_size)],
     );
-    safe Implemented, NtIsUILanguageComitted => crate::executive::misc::is_ui_language_comitted, ZwIsUILanguageComitted();
-    typed Implemented, NtInitializeNlsFiles => crate::executive::misc::initialize_nls_files, ZwInitializeNlsFiles(
+    safe Implemented, NtIsUILanguageComitted => crate::executive::syscalls::is_ui_language_comitted, ZwIsUILanguageComitted();
+    typed Implemented, NtInitializeNlsFiles => crate::executive::syscalls::initialize_nls_files, ZwInitializeNlsFiles(
         base_address: UserOut<'_, UserVa>,
         default_locale_id: UserOut<'_, u32>,
         default_casing_table_size: UserOut<'_, i64>,
     );
-    typed Implemented, NtGetNlsSectionPtr => crate::executive::misc::get_nls_section_ptr, ZwGetNlsSectionPtr(
+    typed Implemented, NtGetNlsSectionPtr => crate::executive::syscalls::get_nls_section_ptr, ZwGetNlsSectionPtr(
         nls_type: u32,
         code_page: u32,
         context_data: UserVa,
@@ -1905,7 +1905,7 @@ register_services! {
         out_len: u32,
         return_length: UserOut<'_, u32>,
     );
-    typed Partial, NtApphelpCacheControl => crate::executive::misc::apphelp_cache_control, ZwApphelpCacheControl(
+    typed Partial, NtApphelpCacheControl => crate::executive::syscalls::apphelp_cache_control, ZwApphelpCacheControl(
         command: u32,
         data: Unsupported,
     );
@@ -1915,7 +1915,7 @@ register_services! {
         field_size: u32,
         fields: UserInBuf<'_>[field_size as usize],
     );
-    safe Implemented, NtSerializeBoot => crate::executive::misc::serialize_boot, ZwSerializeBoot();
+    safe Implemented, NtSerializeBoot => crate::executive::syscalls::serialize_boot, ZwSerializeBoot();
 
     // ALPC and legacy LPC (`kernel/alpc`)
     typed Implemented, NtAlpcCreatePort => crate::alpc::syscalls::alpc_create_port, ZwAlpcCreatePort(
@@ -2189,10 +2189,10 @@ register_services! {
         output_buffer_length: u32,
         return_length: Unsupported,
     );
-    typed Implemented, NtAllocateLocallyUniqueId => crate::executive::misc::allocate_locally_unique_id, ZwAllocateLocallyUniqueId(
+    typed Implemented, NtAllocateLocallyUniqueId => crate::executive::syscalls::allocate_locally_unique_id, ZwAllocateLocallyUniqueId(
         luid: UserOut<'_, u64>,
     );
-    typed Partial, NtRaiseHardError => crate::executive::misc::raise_hard_error, ZwRaiseHardError(
+    typed Partial, NtRaiseHardError => crate::executive::syscalls::raise_hard_error, ZwRaiseHardError(
         error_status: NTSTATUS,
         number_of_parameters: u32,
         unicode_string_parameter_mask: u32,
@@ -2200,7 +2200,7 @@ register_services! {
         valid_response_options: u32,
         response: UserOut<'_, u32>,
     );
-    typed Implemented, NtUpdateWnfStateData => crate::executive::wnf::update_wnf_state_data, ZwUpdateWnfStateData(
+    typed Implemented, NtUpdateWnfStateData => crate::executive::syscalls::update_wnf_state_data, ZwUpdateWnfStateData(
         state_name: UserIn<'_, u64>,
         buffer: UserInBuf<'_>[length as usize],
         length: u32,
@@ -2209,7 +2209,7 @@ register_services! {
         matching_change_stamp: u32,
         check_stamp: u32,
     );
-    typed Implemented, NtCreateWnfStateName => crate::executive::wnf::create_wnf_state_name, ZwCreateWnfStateName(
+    typed Implemented, NtCreateWnfStateName => crate::executive::syscalls::create_wnf_state_name, ZwCreateWnfStateName(
         state_name: UserOut<'_, u64>,
         name_lifetime: u32,
         data_scope: u32,
@@ -2218,23 +2218,23 @@ register_services! {
         maximum_state_size: u32,
         security_descriptor: UserSelfDelimited<'_>,
     );
-    typed Implemented, NtDeleteWnfStateData => crate::executive::wnf::delete_wnf_state_data, ZwDeleteWnfStateData(
+    typed Implemented, NtDeleteWnfStateData => crate::executive::syscalls::delete_wnf_state_data, ZwDeleteWnfStateData(
         state_name: UserIn<'_, u64>,
         explicit_scope: UserVa,
     );
-    typed Implemented, NtDeleteWnfStateName => crate::executive::wnf::delete_wnf_state_name, ZwDeleteWnfStateName(
+    typed Implemented, NtDeleteWnfStateName => crate::executive::syscalls::delete_wnf_state_name, ZwDeleteWnfStateName(
         state_name: UserIn<'_, u64>,
     );
-    typed Partial, NtSubscribeWnfStateChange => crate::executive::wnf::subscribe_wnf_state_change, ZwSubscribeWnfStateChange(
+    typed Partial, NtSubscribeWnfStateChange => crate::executive::syscalls::subscribe_wnf_state_change, ZwSubscribeWnfStateChange(
         state_name: UserIn<'_, u64>,
         change_stamp: u32,
         event_mask: u32,
         subscription_id: UserOut<'_, u64>,
     );
-    typed Partial, NtUnsubscribeWnfStateChange => crate::executive::wnf::unsubscribe_wnf_state_change, ZwUnsubscribeWnfStateChange(
+    typed Partial, NtUnsubscribeWnfStateChange => crate::executive::syscalls::unsubscribe_wnf_state_change, ZwUnsubscribeWnfStateChange(
         state_name: UserIn<'_, u64>,
     );
-    typed Partial, NtGetCompleteWnfStateSubscription => crate::executive::wnf::get_complete_wnf_state_subscription, ZwGetCompleteWnfStateSubscription(
+    typed Partial, NtGetCompleteWnfStateSubscription => crate::executive::syscalls::get_complete_wnf_state_subscription, ZwGetCompleteWnfStateSubscription(
         old_descriptor_state_name: UserIn<'_, u64>,
         old_subscription_id: UserIn<'_, u64>,
         old_descriptor_event_mask: u32,
@@ -2242,7 +2242,7 @@ register_services! {
         new_delivery_descriptor: UserOutBuf<'_>[descriptor_size as usize],
         descriptor_size: u32,
     );
-    safe Partial, NtSetWnfProcessNotificationEvent => crate::executive::wnf::set_wnf_process_notification_event, ZwSetWnfProcessNotificationEvent(
+    safe Partial, NtSetWnfProcessNotificationEvent => crate::executive::syscalls::set_wnf_process_notification_event, ZwSetWnfProcessNotificationEvent(
         notification_event: Handle,
     );
 
@@ -2273,22 +2273,22 @@ register_services! {
     safe Partial, NtSetDefaultHardErrorPort => crate::alpc::syscalls::set_default_hard_error_port, ZwSetDefaultHardErrorPort(
         default_hard_error_port: Handle,
     );
-    typed Implemented, NtCreateTimer => crate::executive::tp::create_timer, ZwCreateTimer(
+    typed Implemented, NtCreateTimer => crate::executive::syscalls::create_timer, ZwCreateTimer(
         timer_handle: UserOut<'_, Handle>,
         desired_access: u32,
         object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
         timer_type: u32,
     );
-    typed Implemented, NtOpenTimer => crate::executive::tp::open_timer, ZwOpenTimer(
+    typed Implemented, NtOpenTimer => crate::executive::syscalls::open_timer, ZwOpenTimer(
         timer_handle: UserOut<'_, Handle>,
         desired_access: u32,
         object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
     );
-    typed Implemented, NtCancelTimer => crate::executive::tp::cancel_timer, ZwCancelTimer(
+    typed Implemented, NtCancelTimer => crate::executive::syscalls::cancel_timer, ZwCancelTimer(
         timer_handle: Handle,
         current_state: UserOut<'_, u8>,
     );
-    typed Partial, NtSetTimer => crate::executive::tp::set_timer, ZwSetTimer(
+    typed Partial, NtSetTimer => crate::executive::syscalls::set_timer, ZwSetTimer(
         timer_handle: Handle,
         due_time: UserIn<'_, i64>,
         timer_apc_routine: UserVa,
@@ -2297,7 +2297,7 @@ register_services! {
         period: i32,
         previous_state: UserOut<'_, u8>,
     );
-    typed Partial, NtSetTimerEx => crate::executive::tp::set_timer_ex, ZwSetTimerEx(
+    typed Partial, NtSetTimerEx => crate::executive::syscalls::set_timer_ex, ZwSetTimerEx(
         timer_handle: Handle,
         timer_set_information_class: u32,
         timer_set_information: UserInBuf<'_>[timer_set_information_length as usize],
@@ -2368,7 +2368,7 @@ register_services! {
         pnp_control_data: UserInOutBuf<'_>[pnp_control_data_length as usize],
         pnp_control_data_length: u32,
     );
-    typed Implemented, NtVdmControl => crate::executive::misc::vdm_control, ZwVdmControl(
+    typed Implemented, NtVdmControl => crate::executive::syscalls::vdm_control, ZwVdmControl(
         service: u32,
         service_data: Unsupported,
     );
@@ -2544,21 +2544,21 @@ register_services! {
         set_resolution: u8,
         current_time: UserOut<'_, u32>,
     );
-    typed Implemented, NtAllocateUuids => crate::executive::uuid::allocate_uuids, ZwAllocateUuids(
+    typed Implemented, NtAllocateUuids => crate::executive::syscalls::allocate_uuids, ZwAllocateUuids(
         time_out: UserOut<'_, i64>,
         range_out: UserOut<'_, u32>,
         sequence_out: UserOut<'_, u32>,
         seed_out: UserOutBuf<'_>[6],
     );
-    typed Implemented, NtSetUuidSeed => crate::executive::uuid::set_uuid_seed, ZwSetUuidSeed(
+    typed Implemented, NtSetUuidSeed => crate::executive::syscalls::set_uuid_seed, ZwSetUuidSeed(
         seed: UserInBuf<'_>[6],
     );
-    typed Implemented, NtCreateIRTimer => crate::executive::tp::create_ir_timer, ZwCreateIRTimer(
+    typed Implemented, NtCreateIRTimer => crate::executive::syscalls::create_ir_timer, ZwCreateIRTimer(
         timer_handle: UserOut<'_, Handle>,
         reserved: UserIn<'_, u32>,
         desired_access: u32,
     );
-    typed Implemented, NtSetIRTimer => crate::executive::tp::set_ir_timer, ZwSetIRTimer(
+    typed Implemented, NtSetIRTimer => crate::executive::syscalls::set_ir_timer, ZwSetIRTimer(
         timer_handle: Handle,
         due_time: UserIn<'_, i64>,
     );

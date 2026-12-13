@@ -10,7 +10,7 @@
 //! ([`start_boot_services`]).
 
 use super::driver::{self, DriverError};
-use crate::syscall::capture::{Requestor, UserIn};
+use crate::syscall::capture::Requestor;
 use crate::{loader, registry};
 use alloc::format;
 use alloc::string::String;
@@ -403,16 +403,12 @@ pub(crate) fn stop(name: &str) -> Result<(), &'static str> {
 }
 
 /// Extract `<name>` from `\Registry\Machine\System\CurrentControlSet\Services\<name>`.
-fn parse_service_key(
+fn parse_service_key_path(
     rq: &Requestor<'_>,
     routine: &str,
-    driver_service_name: UserIn<'_, nk_ntabi::io::UNICODE_STRING>,
+    path: &[u16],
 ) -> Result<String, NTSTATUS> {
-    if driver_service_name.is_null() {
-        return Err(STATUS_INVALID_PARAMETER);
-    }
-    let path = driver_service_name.capture_unicode_string()?;
-    let (root, rest) = crate::object::lookup(None, &path)?;
+    let (root, rest) = crate::object::lookup(None, path)?;
     let is_key = root.is(&crate::object::object::KEY_TYPE);
     drop(root);
     if !is_key {
@@ -445,7 +441,7 @@ fn parse_service_key(
 }
 
 /// Check `SeLoadDriverPrivilege` for user-mode driver load/unload calls.
-fn require_load_driver_privilege(rq: &Requestor<'_>) -> Result<(), NTSTATUS> {
+pub(super) fn require_load_driver_privilege(rq: &Requestor<'_>) -> Result<(), NTSTATUS> {
     if !rq.is_user() {
         return Ok(());
     }
@@ -456,21 +452,9 @@ fn require_load_driver_privilege(rq: &Requestor<'_>) -> Result<(), NTSTATUS> {
     Ok(())
 }
 
-/// [`ZwLoadDriver`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-zwloaddriver):
-/// start the driver whose service key `driver_service_name` names, by
-/// its full path from the namespace's root
-/// (`\Registry\Machine\System\CurrentControlSet\Services\<name>`), and
-/// return what its entry point returned, or why it never ran
-/// ([`ServiceError::status`]). A name that leads to no key fails with
-/// what the namespace or the registry says of it, as Windows' routine
-/// fails with the status of opening the key. A kernel-mode caller
-/// needs no privilege; a user-mode caller must hold `SeLoadDriverPrivilege`.
-pub(crate) fn load_driver(
-    rq: &Requestor<'_>,
-    driver_service_name: UserIn<'_, nk_ntabi::io::UNICODE_STRING>,
-) -> NtResult {
-    require_load_driver_privilege(rq)?;
-    let name = parse_service_key(rq, "ZwLoadDriver", driver_service_name)?;
+/// Core implementation of `NtLoadDriver` after privilege check and path capture.
+pub(super) fn load_driver_core(rq: &Requestor<'_>, path: &[u16]) -> NtResult {
+    let name = parse_service_key_path(rq, "ZwLoadDriver", path)?;
     match start(&name) {
         Ok(_) => {
             driver::reinitialize_drivers();
@@ -480,15 +464,9 @@ pub(crate) fn load_driver(
     }
 }
 
-/// [`ZwUnloadDriver`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-zwunloaddriver):
-/// unload the driver whose service key `driver_service_name` names.
-/// A user-mode caller must hold `SeLoadDriverPrivilege`.
-pub(crate) fn unload_driver(
-    rq: &Requestor<'_>,
-    driver_service_name: UserIn<'_, nk_ntabi::io::UNICODE_STRING>,
-) -> NtResult {
-    require_load_driver_privilege(rq)?;
-    let name = parse_service_key(rq, "ZwUnloadDriver", driver_service_name)?;
+/// Core implementation of `NtUnloadDriver` after privilege check and path capture.
+pub(super) fn unload_driver_core(rq: &Requestor<'_>, path: &[u16]) -> NtResult {
+    let name = parse_service_key_path(rq, "ZwUnloadDriver", path)?;
     match stop(&name) {
         Ok(()) => Ok(NtSuccess::SUCCESS),
         Err("the service is not running") => Err(nk_ntabi::nt_err!(STATUS_OBJECT_NAME_NOT_FOUND)),

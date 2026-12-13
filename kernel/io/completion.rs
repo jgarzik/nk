@@ -8,13 +8,12 @@ use crate::kcore::seh::{self, DriverCall, DriverFn, Guard};
 use crate::kcore::spinlock::{Rank, SpinLock};
 use crate::kcore::wait;
 use crate::object::{handle, object};
-use crate::syscall::capture::{Requestor, UserIn, UserOut, UserOutBuf, UserVa};
+use crate::syscall::capture::{CapturedObjectAttributes, Requestor, UserVa};
 use alloc::collections::VecDeque;
 use core::ffi::c_void;
 use core::mem::size_of;
-use nk_ntabi::io::IO_STATUS_BLOCK;
 use nk_ntabi::ke::KEVENT;
-use nk_ntabi::ob::{Handle, OBJ_INHERIT, OBJ_OPENIF, OBJ_PERMANENT, OBJECT_ATTRIBUTES};
+use nk_ntabi::ob::{Handle, OBJ_INHERIT, OBJ_OPENIF, OBJ_PERMANENT};
 use nk_ntabi::status::*;
 use nk_object::handles::Attributes;
 
@@ -403,15 +402,20 @@ pub(crate) enum Removed {
     Unsatisfied(NtSuccess),
 }
 
-/// [`NtCreateIoCompletion`](https://learn.microsoft.com/en-us/windows/win32/devnotes/ntcreateiocompletion).
-pub(crate) fn create_io_completion(
+/// Core implementation of `NtCreateIoCompletion`.
+pub(super) fn create_io_completion_core(
     rq: &Requestor<'_>,
-    io_completion_handle: UserOut<'_, Handle>,
     desired_access: u32,
-    object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
+    oa: Option<CapturedObjectAttributes>,
     number_of_concurrent_threads: u32,
-) -> NtResult {
-    let oa = object_attributes.capture_oa()?;
+) -> Result<
+    (
+        handle::PendingHandle,
+        crate::object::PendingName<IoCompletion>,
+        bool,
+    ),
+    NTSTATUS,
+> {
     let (root, name, attrs) = match oa.as_ref() {
         Some(a) => (
             a.root(),
@@ -431,7 +435,7 @@ pub(crate) fn create_io_completion(
     if let Some(ref sd_bytes) = sd
         && !crate::object::security::set_typed(&held, sd_bytes)
     {
-        return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
+        return Err(STATUS_INSUFFICIENT_RESOURCES);
     }
 
     let inserted = if !name.is_empty() {
@@ -459,30 +463,20 @@ pub(crate) fn create_io_completion(
         },
         kernel_handle,
     )?;
-    pending.publish_to(io_completion_handle)?;
-    target_ref.commit();
-    Ok(if existed {
-        NtSuccess::OBJECT_NAME_EXISTS
-    } else {
-        NtSuccess::SUCCESS
-    })
+    Ok((pending, target_ref, existed))
 }
 
-/// `NtOpenIoCompletion`: open an existing named I/O completion port.
-pub(crate) fn open_io_completion(
+/// Core implementation of `NtOpenIoCompletion`.
+pub(super) fn open_io_completion_core(
     rq: &Requestor<'_>,
-    io_completion_handle: UserOut<'_, Handle>,
     desired_access: u32,
-    object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
-) -> NtResult {
-    let oa = object_attributes
-        .capture_oa()?
-        .ok_or(STATUS_INVALID_PARAMETER)?;
+    oa: CapturedObjectAttributes,
+) -> Result<handle::PendingHandle, NTSTATUS> {
     let root = oa.root();
     let oa_attrs = oa.attributes();
     let name = oa.into_name().unwrap_or_default();
     if name.is_empty() {
-        return Err(nk_ntabi::nt_err!(STATUS_OBJECT_NAME_INVALID));
+        return Err(STATUS_OBJECT_NAME_INVALID);
     }
     let (found, granted) = crate::object::open_by_name_typed::<IoCompletion>(
         nk_ntabi::ob::Handle::from_raw(root),
@@ -492,7 +486,7 @@ pub(crate) fn open_io_completion(
         rq,
     )?;
     let kernel_handle = handle::is_kernel_handle_open(rq, oa_attrs);
-    let pending = handle::PendingHandle::reserve_typed(
+    handle::PendingHandle::reserve_typed(
         &found,
         granted,
         Attributes {
@@ -500,9 +494,7 @@ pub(crate) fn open_io_completion(
             protect_from_close: false,
         },
         kernel_handle,
-    )?;
-    pending.publish_to(io_completion_handle)?;
-    Ok(NtSuccess::SUCCESS)
+    )
 }
 
 /// `NtSetIoCompletion`: post a completion packet to `io_completion_handle`.
@@ -523,114 +515,43 @@ pub(crate) fn set_io_completion(
     ))
 }
 
-/// `NtSetIoCompletionEx`: post a completion packet (accepting an optional
-/// reserve packet handle).
-pub(crate) fn set_io_completion_ex(
+/// Core implementation of `NtQueryIoCompletion`.
+pub(super) fn query_io_completion_core(
     rq: &Requestor<'_>,
     io_completion_handle: Handle,
-    _io_completion_packet_handle: Handle,
-    key_context: UserVa,
-    apc_context: UserVa,
-    io_status: NTSTATUS,
-    io_status_information: usize,
-) -> NtResult {
-    set_io_completion(
-        rq,
-        io_completion_handle,
-        key_context,
-        apc_context,
-        io_status,
-        io_status_information,
-    )
-}
-
-/// `NtQueryIoCompletion`: query queue depth (`IoCompletionBasicInformation` = class 0, 4 bytes).
-pub(crate) fn query_io_completion(
-    rq: &Requestor<'_>,
-    io_completion_handle: Handle,
-    class: u32,
-    mut information: UserOutBuf<'_>,
-    length: u32,
-    return_length: UserOut<'_, u32>,
-) -> NtResult {
-    if class != 0 {
-        return Err(nk_ntabi::nt_err!(STATUS_INVALID_INFO_CLASS));
-    }
-    return_length.write_opt(4u32)?;
-    if length < 4 {
-        return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
-    }
+) -> Result<u32, NTSTATUS> {
     let held = handle::lookup::<IoCompletion, IoCompletionQueryState>(io_completion_handle, rq)?;
-    let d = held.depth();
-    information.write(d)?;
-    Ok(NtSuccess::SUCCESS)
+    Ok(held.depth())
 }
 
-/// `NtRemoveIoCompletion`: dequeue one packet from `io_completion_handle`.
-pub(crate) fn remove_io_completion(
+/// Core implementation of `NtRemoveIoCompletion`.
+pub(super) fn remove_io_completion_core(
     rq: &Requestor<'_>,
     io_completion_handle: Handle,
-    key_context: UserOut<'_, UserVa>,
-    apc_context: UserOut<'_, UserVa>,
-    io_status_block: UserOut<'_, IO_STATUS_BLOCK>,
-    timeout: UserIn<'_, i64>,
-) -> NtResult {
-    let timeout_val = timeout.read_opt()?;
+    timeout_val: Option<i64>,
+) -> Result<Result<FileIoCompletionInformation, NtSuccess>, NTSTATUS> {
     let held = handle::lookup::<IoCompletion, IoCompletionModifyState>(io_completion_handle, rq)?;
     let mut entry = [FileIoCompletionInformation::ZERO];
-    if let Removed::Unsatisfied(ended) =
-        held.remove_ex(&mut entry, timeout_val, false, rq.mode())?
-    {
-        return Ok(ended);
+    match held.remove_ex(&mut entry, timeout_val, false, rq.mode())? {
+        Removed::Packets(_) => Ok(Ok(entry[0])),
+        Removed::Unsatisfied(ended) => Ok(Err(ended)),
     }
-    key_context.write(entry[0].key_context)?;
-    apc_context.write(entry[0].apc_context)?;
-    io_status_block.write_iosb(IO_STATUS_BLOCK {
-        Status: entry[0].status,
-        Information: entry[0].information,
-    })?;
-    Ok(NtSuccess::SUCCESS)
 }
 
-/// `NtRemoveIoCompletionEx`: batch-dequeue up to `count` packets from `io_completion_handle`.
-pub(crate) fn remove_io_completion_ex(
+/// Core implementation of `NtRemoveIoCompletionEx`.
+pub(super) fn remove_io_completion_ex_core(
     rq: &Requestor<'_>,
     io_completion_handle: Handle,
-    mut io_completion_information: UserOutBuf<'_>,
-    count: u32,
-    num_entries_removed: UserOut<'_, u32>,
-    timeout: UserIn<'_, i64>,
-    alertable: u8,
-) -> NtResult {
-    if count == 0 {
-        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
-    }
-    let capped = (count as usize).min(64);
-    let timeout_val = timeout.read_opt()?;
+    capped: usize,
+    timeout_val: Option<i64>,
+    alertable: bool,
+) -> Result<Result<([FileIoCompletionInformation; 64], usize), NtSuccess>, NTSTATUS> {
     let held = handle::lookup::<IoCompletion, IoCompletionModifyState>(io_completion_handle, rq)?;
     let mut entries = [FileIoCompletionInformation::ZERO; 64];
-    let n = match held.remove_ex(
-        &mut entries[..capped],
-        timeout_val,
-        alertable != 0,
-        rq.mode(),
-    )? {
-        Removed::Packets(n) => n,
-        Removed::Unsatisfied(ended) => {
-            // Windows 10 counts one entry when the wait ends without one.
-            num_entries_removed.write(1)?;
-            return Ok(ended);
-        }
-    };
-    let src = FileIoCompletionInformation::as_bytes_slice(&entries[..n]);
-    io_completion_information.copy_from_slice(src)?;
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "n <= entries.len() (64), fits in u32"
-    )]
-    let removed = n as u32;
-    num_entries_removed.write(removed)?;
-    Ok(NtSuccess::SUCCESS)
+    match held.remove_ex(&mut entries[..capped], timeout_val, alertable, rq.mode())? {
+        Removed::Packets(n) => Ok(Ok((entries, n))),
+        Removed::Unsatisfied(ended) => Ok(Err(ended)),
+    }
 }
 
 /// [`IoSetIoCompletion`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/):

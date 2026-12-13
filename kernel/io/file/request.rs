@@ -1696,7 +1696,7 @@ unsafe fn control(
 #[cfg(feature = "selftest")]
 mod selftest_ops {
     use super::*;
-    use crate::syscall::capture::UserOutBuf;
+    use crate::syscall::capture::IoBuffer;
 
     /// Open `request` under `KernelMode` for selftests.
     pub(crate) fn open(request: &super::super::OpenRequest<'_>) -> Result<(u64, usize), NTSTATUS> {
@@ -1770,11 +1770,7 @@ mod selftest_ops {
         output: &mut [u8],
     ) -> Result<IoResult, IoError> {
         super::super::with_kernel_rq(|rq| {
-            super::super::query_volume_information_as(
-                handle,
-                class,
-                UserOutBuf::from_mut_slice(output, rq),
-            )
+            super::super::query_volume_information_as(rq, handle, class, IoBuffer::of_mut(output))
         })
     }
 

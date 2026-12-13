@@ -16,17 +16,14 @@ use crate::object::{
     handle,
     object::{self, ObRef},
 };
-use crate::syscall::capture::{Requestor, UserIn, UserInBuf, UserOut, UserOutBuf, UserVa};
+use crate::syscall::capture::{CapturedObjectAttributes, Requestor, UserVa};
 use alloc::vec::Vec;
 use core::ffi::c_void;
-use core::mem::size_of;
 use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 use nk_ntabi::ke::{
     DISPATCHER_HEADER, KTIMER2, KWAIT_BLOCK, WAIT_BLOCK_ACTIVE, WAIT_BLOCK_INACTIVE,
 };
-use nk_ntabi::ob::{
-    Handle, OBJ_EXCLUSIVE, OBJ_INHERIT, OBJ_OPENIF, OBJ_OPENLINK, OBJ_PERMANENT, OBJECT_ATTRIBUTES,
-};
+use nk_ntabi::ob::{Handle, OBJ_EXCLUSIVE, OBJ_INHERIT, OBJ_OPENIF, OBJ_OPENLINK, OBJ_PERMANENT};
 use nk_ntabi::status::*;
 use nk_object::handles::Attributes;
 
@@ -203,14 +200,12 @@ fn waited_header(target: &object::ObRef) -> Option<*mut DISPATCHER_HEADER> {
     target.waitable_dispatcher().map(|header| header.cast())
 }
 
-/// `NtCreateWaitCompletionPacket`: create a `WAIT_COMPLETION_PACKET_TYPE` object.
-pub(crate) fn create_wait_completion_packet(
+/// Core implementation of `NtCreateWaitCompletionPacket`.
+pub(super) fn create_wait_completion_packet_core(
     rq: &Requestor<'_>,
-    wcp_handle: UserOut<'_, Handle>,
     desired_access: u32,
-    object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
-) -> NtResult {
-    let oa = object_attributes.capture_oa()?;
+    oa: Option<CapturedObjectAttributes>,
+) -> Result<handle::PendingHandle, NTSTATUS> {
     let attrs = oa.map_or(0, |a| a.attributes());
     let Some(held) = object::create_in_place(object::InitPinned::infallible(
         WaitCompletionPacket {
@@ -244,10 +239,10 @@ pub(crate) fn create_wait_completion_packet(
             Ok(())
         },
     )) else {
-        return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
+        return Err(STATUS_INSUFFICIENT_RESOURCES);
     };
     let kernel_handle = handle::is_kernel_handle_open(rq, attrs);
-    let pending = handle::PendingHandle::reserve_typed(
+    handle::PendingHandle::reserve_typed(
         &held,
         desired_access,
         Attributes {
@@ -255,15 +250,13 @@ pub(crate) fn create_wait_completion_packet(
             protect_from_close: false,
         },
         kernel_handle,
-    )?;
-    pending.publish_to(wcp_handle)?;
-    Ok(NtSuccess::SUCCESS)
+    )
 }
 
-/// `NtAssociateWaitCompletionPacket`: associate a `WaitCompletionPacket` with
-/// a target dispatcher object and an I/O completion port.
+/// Core implementation of `NtAssociateWaitCompletionPacket`: returns `true`
+/// if the target object was already signaled.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn associate_wait_completion_packet(
+pub(super) fn associate_wait_completion_packet_core(
     rq: &Requestor<'_>,
     wcp_handle: Handle,
     iocp_handle: Handle,
@@ -272,8 +265,7 @@ pub(crate) fn associate_wait_completion_packet(
     apc_context: UserVa,
     io_status: NTSTATUS,
     io_status_information: usize,
-    already_signaled: UserOut<'_, u8>,
-) -> NtResult {
+) -> Result<bool, NTSTATUS> {
     let wcp_ref = handle::lookup::<WaitCompletionPacket, WcpModifyState>(wcp_handle, rq)?;
     let iocp_ref = handle::lookup::<completion::IoCompletion, completion::IoCompletionModifyState>(
         iocp_handle,
@@ -290,7 +282,7 @@ pub(crate) fn associate_wait_completion_packet(
                  0xc00000f1"
             );
         }
-        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER_3));
+        return Err(STATUS_INVALID_PARAMETER_3);
     };
 
     // Serialize associate/cancel on `op_lock` (released before dropping any
@@ -304,7 +296,7 @@ pub(crate) fn associate_wait_completion_packet(
         let assoc_gen = {
             let mut guard = wcp_ref.state.lock();
             if guard.associated {
-                return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
+                return Err(STATUS_INVALID_PARAMETER);
             }
             guard.generation = guard.generation.wrapping_add(1);
             guard.associated = true;
@@ -367,15 +359,13 @@ pub(crate) fn associate_wait_completion_packet(
                 io_status_information,
             );
             if post_st != STATUS_SUCCESS {
-                return Err(post_st.into());
+                return Err(post_st);
             }
         }
-        already_signaled.write_opt(1u8)?;
-        return Ok(NtSuccess::SUCCESS);
+        return Ok(true);
     }
 
-    already_signaled.write_opt(0u8)?;
-    Ok(NtSuccess::SUCCESS)
+    Ok(false)
 }
 
 /// `NtCancelWaitCompletionPacket`: cancel an active association.
@@ -500,30 +490,26 @@ pub(crate) unsafe extern "C" fn timer2_deleted(body: *mut c_void) {
     }
 }
 
-/// `NtCreateTimer2`: create a user-mode `TIMER_TYPE` object backed by `KTIMER2`.
-pub(crate) fn create_timer2(
+/// Core implementation of `NtCreateTimer2`.
+pub(super) fn create_timer2_core(
     rq: &Requestor<'_>,
-    timer_handle: UserOut<'_, Handle>,
-    reserved1: UserVa,
-    object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
+    oa: Option<CapturedObjectAttributes>,
     attributes: u32,
     desired_access: u32,
-) -> NtResult {
-    reserved1.ignore("NtCreateTimer2 Reserved1 is unused per NT contract");
-    let oa = object_attributes.capture_oa()?;
+) -> Result<handle::PendingHandle, NTSTATUS> {
     let oa_attrs = oa.as_ref().map_or(0, |a| a.attributes());
     let sd =
         crate::security::assign_created_sd_for_type(oa.as_ref(), &object::TIMER_TYPE, false, rq)?;
     let Some(held) = UserTimer2::create(None, attributes) else {
-        return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
+        return Err(STATUS_INSUFFICIENT_RESOURCES);
     };
     if let Some(ref sd_bytes) = sd
         && !crate::object::security::set_typed(&held, sd_bytes)
     {
-        return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
+        return Err(STATUS_INSUFFICIENT_RESOURCES);
     }
     let kernel_handle = handle::is_kernel_handle_open(rq, oa_attrs);
-    let pending = handle::PendingHandle::reserve_typed(
+    handle::PendingHandle::reserve_typed(
         &held,
         desired_access,
         Attributes {
@@ -531,22 +517,16 @@ pub(crate) fn create_timer2(
             protect_from_close: false,
         },
         kernel_handle,
-    )?;
-    pending.publish_to(timer_handle)?;
-    Ok(NtSuccess::SUCCESS)
+    )
 }
 
-/// `NtSetTimer2`: arm a `TIMER_TYPE` object with `due_time` and `period`.
-pub(crate) fn set_timer2(
+/// Core implementation of `NtSetTimer2`.
+pub(super) fn set_timer2_core(
     rq: &Requestor<'_>,
     timer_handle: Handle,
-    due_time: UserIn<'_, i64>,
-    period: UserIn<'_, i64>,
-    parameters: UserVa,
+    due: i64,
+    per: i64,
 ) -> NtResult {
-    parameters.ignore("NtSetTimer2 optional T2_SET_PARAMETERS is not used");
-    let due = due_time.read()?;
-    let per = period.read_opt()?.unwrap_or(0);
     // Validate `period` before calling `KeSetTimer2`, which bugchecks on
     // negative or out-of-range periods from trusted kernel callers.
     if nk_executive::timer::period_ms(per).is_err() {
@@ -561,12 +541,7 @@ pub(crate) fn set_timer2(
 }
 
 /// `NtCancelTimer2`: cancel a `TIMER_TYPE` object.
-pub(crate) fn cancel_timer2(
-    rq: &Requestor<'_>,
-    timer_handle: Handle,
-    parameters: UserVa,
-) -> NtResult {
-    parameters.ignore("NtCancelTimer2 optional T2_CANCEL_PARAMETERS is not used");
+pub(super) fn cancel_timer2_core(rq: &Requestor<'_>, timer_handle: Handle) -> NtResult {
     let held = handle::lookup::<UserTimer2, TimerModifyState>(timer_handle, rq)?;
     // SAFETY: `held` keeps the `KTIMER2` alive.
     unsafe {
@@ -575,20 +550,21 @@ pub(crate) fn cancel_timer2(
     Ok(NtSuccess::SUCCESS)
 }
 
-/// `NtCreateIRTimer(TimerHandle, Reserved, DesiredAccess)`: create an
-/// interrupt-relative notification timer (imported by `winlogon.exe` and
-/// the thread pool). As in Windows, which forwards it to `NtCreateTimer2`,
-/// `Reserved` points to the timer's identifier (a null one is identifier 0,
-/// which names no kind), and the caller must be allowed that kind.
-pub(crate) fn create_ir_timer<'s>(
-    rq: &'s Requestor<'s>,
-    timer_handle: UserOut<'s, Handle>,
-    reserved: UserIn<'s, u32>,
+/// Core implementation of `NtCreateIRTimer`.
+pub(super) fn create_ir_timer_core(
+    rq: &Requestor<'_>,
+    id: u32,
     desired_access: u32,
-) -> NtResult {
-    let id = reserved.read_opt()?.unwrap_or(0);
-    check_ir_timer_access(id, rq.is_kernel())?;
-    create_timer(rq, timer_handle, desired_access, UserIn::null(rq), 0)
+) -> Result<
+    (
+        handle::PendingHandle,
+        crate::object::PendingName<UserTimer2>,
+        bool,
+    ),
+    NTSTATUS,
+> {
+    check_ir_timer_access(id, rq.is_kernel()).map_err(|e| e.as_raw())?;
+    create_timer_core(rq, desired_access, None, 0)
 }
 
 /// Windows' `ExpCheckIRTimerAccess`: whether the caller may make an IR
@@ -652,48 +628,30 @@ fn may_set_wake_timers(token: &nk_security::token::Token) -> bool {
     outcome.status == nk_security::access::Status::Success
 }
 
-/// `NtSetIRTimer`: arm or cancel an interrupt-relative timer (imported by
-/// `winlogon.exe`).
-pub(crate) fn set_ir_timer<'s>(
-    rq: &'s Requestor<'s>,
-    timer_handle: Handle,
-    due_time: UserIn<'s, i64>,
-) -> NtResult {
-    if due_time.is_null() {
-        return cancel_timer(rq, timer_handle, UserOut::null(rq));
-    }
-    set_timer(
-        rq,
-        timer_handle,
-        due_time,
-        UserVa::NULL,
-        UserVa::NULL,
-        0,
-        0,
-        UserOut::null(rq),
-    )
-}
-
-/// `NtCreateTimer`: create or open a `TIMER_TYPE` object (`NotificationTimer=0`
-/// or `SynchronizationTimer=1`), optionally named in the object namespace.
-pub(crate) fn create_timer(
+/// Core implementation of `NtCreateTimer`.
+pub(super) fn create_timer_core(
     rq: &Requestor<'_>,
-    timer_handle: UserOut<'_, Handle>,
     desired_access: u32,
-    object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
+    oa: Option<CapturedObjectAttributes>,
     timer_type: u32,
-) -> NtResult {
+) -> Result<
+    (
+        handle::PendingHandle,
+        crate::object::PendingName<UserTimer2>,
+        bool,
+    ),
+    NTSTATUS,
+> {
     if timer_type > 1 {
-        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
+        return Err(STATUS_INVALID_PARAMETER);
     }
-    let oa = object_attributes.capture_oa()?;
     let (root, name, attributes) = match oa.as_ref() {
         Some(oa) => {
             if oa.attributes() & OBJ_OPENLINK != 0 {
-                return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
+                return Err(STATUS_INVALID_PARAMETER);
             }
             if oa.attributes() & OBJ_EXCLUSIVE != 0 {
-                return Err(nk_ntabi::nt_err!(STATUS_NOT_IMPLEMENTED));
+                return Err(STATUS_NOT_IMPLEMENTED);
             }
             let cloned_name = match oa.name() {
                 Some(n) => crate::rt::try_clone_slice(n)?,
@@ -717,12 +675,12 @@ pub(crate) fn create_timer(
     };
     let leaf = (!name.is_empty()).then(|| crate::object::leaf(&name));
     let Some(obj) = UserTimer2::create(leaf, t2_attrs) else {
-        return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
+        return Err(STATUS_INSUFFICIENT_RESOURCES);
     };
     if let Some(ref sd_bytes) = sd
         && !crate::object::security::set_typed(&obj, sd_bytes)
     {
-        return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
+        return Err(STATUS_INSUFFICIENT_RESOURCES);
     }
     let inserted = if name.is_empty() {
         crate::object::Inserted::unnamed(obj)
@@ -752,29 +710,19 @@ pub(crate) fn create_timer(
         },
         kernel_handle,
     )?;
-    pending.publish_to(timer_handle)?;
-    final_obj.commit();
-    Ok(if existed {
-        NtSuccess::OBJECT_NAME_EXISTS
-    } else {
-        NtSuccess::SUCCESS
-    })
+    Ok((pending, final_obj, existed))
 }
 
-/// `NtOpenTimer`: open an existing named `TIMER_TYPE` object.
-pub(crate) fn open_timer(
+/// Core implementation of `NtOpenTimer`.
+pub(super) fn open_timer_core(
     rq: &Requestor<'_>,
-    timer_handle: UserOut<'_, Handle>,
     desired_access: u32,
-    object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
-) -> NtResult {
-    let Some(oa) = object_attributes.capture_oa()? else {
-        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
-    };
+    oa: CapturedObjectAttributes,
+) -> Result<handle::PendingHandle, NTSTATUS> {
     let root = oa.root();
     let oa_attrs = oa.attributes();
     let Some(wide) = oa.into_name() else {
-        return Err(nk_ntabi::nt_err!(STATUS_OBJECT_NAME_INVALID));
+        return Err(STATUS_OBJECT_NAME_INVALID);
     };
     let (held, granted) = crate::object::open_by_name_typed::<UserTimer2>(
         nk_ntabi::ob::Handle::from_raw(root),
@@ -784,7 +732,7 @@ pub(crate) fn open_timer(
         rq,
     )?;
     let kernel_handle = handle::is_kernel_handle_open(rq, oa_attrs);
-    let pending = handle::PendingHandle::reserve_typed(
+    handle::PendingHandle::reserve_typed(
         &held,
         granted,
         Attributes {
@@ -792,31 +740,16 @@ pub(crate) fn open_timer(
             protect_from_close: false,
         },
         kernel_handle,
-    )?;
-    pending.publish_to(timer_handle)?;
-    Ok(NtSuccess::SUCCESS)
+    )
 }
 
-/// `NtSetTimer`: arm a `TIMER_TYPE` object (`period` in milliseconds).
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn set_timer(
+/// Core implementation of `NtSetTimer` / `NtSetTimerEx` / `NtSetIRTimer`.
+pub(super) fn set_timer_core(
     rq: &Requestor<'_>,
     timer_handle: Handle,
-    due_time: UserIn<'_, i64>,
-    timer_apc_routine: UserVa,
-    timer_context: UserVa,
-    _resume_timer: u8,
+    due: i64,
     period: i32,
-    previous_state: UserOut<'_, u8>,
-) -> NtResult {
-    timer_context.ignore("NtSetTimer rejects non-null TimerApcRoutine; context is unused");
-    if period < 0 {
-        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
-    }
-    if !timer_apc_routine.is_null() {
-        return Err(nk_ntabi::nt_err!(STATUS_NOT_IMPLEMENTED));
-    }
-    let due = due_time.read()?;
+) -> Result<bool, NTSTATUS> {
     let held = handle::lookup::<UserTimer2, TimerModifyState>(timer_handle, rq)?;
     // SAFETY: `held` keeps the `UserTimer2` alive (`KTIMER` at offset 0, no DPC).
     // Call `KeSetTimerEx` directly with the millisecond `period` so the full
@@ -829,60 +762,18 @@ pub(crate) fn set_timer(
             core::ptr::null_mut(),
         )
     };
-    previous_state.write_opt(u8::from(prev))?;
-    Ok(NtSuccess::SUCCESS)
+    Ok(prev)
 }
 
-/// `NtSetTimerEx`: arm a `TIMER_TYPE` object via `TIMER_SET_COALESCABLE_TIMER_INFO`.
-pub(crate) fn set_timer_ex<'s>(
-    rq: &'s Requestor<'s>,
-    timer_handle: Handle,
-    timer_set_information_class: u32,
-    timer_set_information: UserInBuf<'s>,
-    timer_set_information_length: u32,
-) -> NtResult {
-    if timer_set_information_class != 0 {
-        return Err(nk_ntabi::nt_err!(STATUS_INVALID_INFO_CLASS));
-    }
-    if (timer_set_information_length as usize) < 48 {
-        return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
-    }
-    let (due, has_apc, period_u32, prev_out) =
-        timer_set_information.capture_timer_set_coalescable()?;
-    if has_apc {
-        return Err(nk_ntabi::nt_err!(STATUS_NOT_IMPLEMENTED));
-    }
-    if period_u32 > i32::MAX as u32 {
-        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
-    }
-    let period = period_u32 as i32;
-    let held = handle::lookup::<UserTimer2, TimerModifyState>(timer_handle, rq)?;
-    // SAFETY: `held` keeps the `UserTimer2` alive (`KTIMER` at offset 0, no DPC).
-    // Call `KeSetTimerEx` directly with the millisecond `period` so the full
-    // `0..=i32::MAX` ms legacy range is preserved without 100ns overflow.
-    let prev = unsafe {
-        crate::kcore::timer::set(
-            held.timer.as_ptr().cast::<nk_ntabi::ke::KTIMER>(),
-            due,
-            period,
-            core::ptr::null_mut(),
-        )
-    };
-    prev_out.write_opt(u8::from(prev))?;
-    Ok(NtSuccess::SUCCESS)
-}
-
-/// `NtCancelTimer`: cancel a `TIMER_TYPE` object and optionally report its prior state.
-pub(crate) fn cancel_timer(
+/// Core implementation of `NtCancelTimer`.
+pub(super) fn cancel_timer_core(
     rq: &Requestor<'_>,
     timer_handle: Handle,
-    current_state: UserOut<'_, u8>,
-) -> NtResult {
+) -> Result<bool, NTSTATUS> {
     let held = handle::lookup::<UserTimer2, TimerModifyState>(timer_handle, rq)?;
     // SAFETY: `held` keeps the `KTIMER2` alive.
     let was_set = unsafe { timer2::cancel(held.timer.as_ptr()) };
-    current_state.write_opt(u8::from(was_set))?;
-    Ok(NtSuccess::SUCCESS)
+    Ok(was_set)
 }
 
 // ---- WorkerFactory (`WORKER_FACTORY_TYPE`) --------------------------------
@@ -1248,14 +1139,14 @@ pub(crate) fn on_iocp_packet(wf_ref: ObRef<WorkerFactory>) {
     }
 }
 
-/// `NtCreateWorkerFactory`: create a `WORKER_FACTORY_TYPE` object bound to an
-/// I/O completion port and target user process.
+/// Core implementation of `NtCreateWorkerFactory`: creates the object,
+/// reserves the handle, invokes `publish_handle`, and only binds to IOCP +
+/// spawns an initial worker after handle publication succeeds.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn create_worker_factory(
+pub(super) fn create_worker_factory_core(
     rq: &Requestor<'_>,
-    wf_handle: UserOut<'_, Handle>,
     desired_access: u32,
-    object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
+    oa: Option<CapturedObjectAttributes>,
     iocp_handle: Handle,
     process_handle: Handle,
     start_routine: UserVa,
@@ -1263,8 +1154,8 @@ pub(crate) fn create_worker_factory(
     max_thread_count: u32,
     stack_reserve: usize,
     stack_commit: usize,
+    publish_handle: impl FnOnce(handle::PendingHandle) -> Result<(), NTSTATUS>,
 ) -> NtResult {
-    let oa = object_attributes.capture_oa()?;
     let iocp = handle::lookup::<completion::IoCompletion, completion::IoCompletionModifyState>(
         iocp_handle,
         rq,
@@ -1326,7 +1217,7 @@ pub(crate) fn create_worker_factory(
         },
         kernel_handle,
     )?;
-    pending.publish_to(wf_handle)?;
+    publish_handle(pending)?;
     // Bind to IOCP and spawn an initial worker only after handle write-back succeeds
     // so a faulting `wf_handle` never leaves a bound factory or orphan threads.
     held.iocp.bind_worker_factory(&held);
@@ -1339,7 +1230,7 @@ pub(crate) fn create_worker_factory(
 /// `WORKER_FACTORY_BASIC_INFORMATION` (120 bytes on x64 Windows 10).
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct WorkerFactoryBasicInformation {
+pub(super) struct WorkerFactoryBasicInformation {
     timeout: i64,
     retry_timeout: i64,
     idle_timeout: i64,
@@ -1399,149 +1290,102 @@ crate::impl_pod_struct!(WorkerFactoryBasicInformation {
     _pad1: u32,
 });
 
-/// `NtQueryInformationWorkerFactory`: supports `WorkerFactoryBasicInformation` (7).
-pub(crate) fn query_information_worker_factory(
+/// Core implementation of `NtQueryInformationWorkerFactory`.
+pub(super) fn query_information_worker_factory_core(
     rq: &Requestor<'_>,
     wf_handle: Handle,
     class: u32,
-    mut information: UserOutBuf<'_>,
-    length: u32,
-    return_length: UserOut<'_, u32>,
-) -> NtResult {
+) -> Result<WorkerFactoryBasicInformation, NTSTATUS> {
     const WORKER_FACTORY_BASIC_INFORMATION: u32 = 7;
     let held = handle::lookup::<WorkerFactory, WfQueryInfo>(wf_handle, rq)?;
     if class != WORKER_FACTORY_BASIC_INFORMATION {
-        return Err(nk_ntabi::nt_err!(STATUS_INVALID_INFO_CLASS));
-    }
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "WorkerFactoryBasicInformation fits in u32"
-    )]
-    let needed = size_of::<WorkerFactoryBasicInformation>() as u32;
-    return_length.write_opt(needed)?;
-    if length < needed {
-        return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
+        return Err(STATUS_INVALID_INFO_CLASS);
     }
     let wf: &WorkerFactory = &held;
     let pid = wf.process.pid();
-    let info = {
-        let st = wf.state.lock();
-        #[expect(clippy::cast_possible_truncation, reason = "64-bit target")]
-        let (stack_reserve, stack_commit) = (wf.stack_reserve as usize, wf.stack_commit as usize);
-        WorkerFactoryBasicInformation {
-            timeout: st.timeout,
-            retry_timeout: 0,
-            idle_timeout: st.timeout,
-            paused: u8::from(st.paused),
-            timer_set: 0,
-            queued_to_ex_worker: u8::from(st.create_queued),
-            may_create: u8::from(!st.shutdown && !st.paused),
-            create_in_progress: u8::from(st.spawning > 0),
-            inserted_into_queue: 0,
-            shutdown: u8::from(st.shutdown),
-            _pad0: 0,
-            binding_count: st.binding_count,
-            thread_minimum: st.min_threads,
-            thread_maximum: st.max_threads,
-            pending_worker_count: st.pending_workers,
-            waiting_worker_count: st.waiting_workers(),
-            total_worker_count: st.total_workers(),
-            release_count: st.release_count,
-            _pad_align: 0,
-            infinite_wait_goal: 0,
-            start_routine: UserVa::from_u64(wf.start_routine),
-            start_parameter: UserVa::from_u64(wf.start_param),
-            process_id: Handle::from_u64(pid),
-            stack_reserve,
-            stack_commit,
-            last_thread_creation_status: st.last_thread_creation_status,
-            _pad1: 0,
-        }
-    };
-    information.write(info)?;
-    Ok(NtSuccess::SUCCESS)
+    let st = wf.state.lock();
+    #[expect(clippy::cast_possible_truncation, reason = "64-bit target")]
+    let (stack_reserve, stack_commit) = (wf.stack_reserve as usize, wf.stack_commit as usize);
+    Ok(WorkerFactoryBasicInformation {
+        timeout: st.timeout,
+        retry_timeout: 0,
+        idle_timeout: st.timeout,
+        paused: u8::from(st.paused),
+        timer_set: 0,
+        queued_to_ex_worker: u8::from(st.create_queued),
+        may_create: u8::from(!st.shutdown && !st.paused),
+        create_in_progress: u8::from(st.spawning > 0),
+        inserted_into_queue: 0,
+        shutdown: u8::from(st.shutdown),
+        _pad0: 0,
+        binding_count: st.binding_count,
+        thread_minimum: st.min_threads,
+        thread_maximum: st.max_threads,
+        pending_worker_count: st.pending_workers,
+        waiting_worker_count: st.waiting_workers(),
+        total_worker_count: st.total_workers(),
+        release_count: st.release_count,
+        _pad_align: 0,
+        infinite_wait_goal: 0,
+        start_routine: UserVa::from_u64(wf.start_routine),
+        start_parameter: UserVa::from_u64(wf.start_param),
+        process_id: Handle::from_u64(pid),
+        stack_reserve,
+        stack_commit,
+        last_thread_creation_status: st.last_thread_creation_status,
+        _pad1: 0,
+    })
 }
 
-/// `NtSetInformationWorkerFactory`: configure worker factory parameters.
-pub(crate) fn set_information_worker_factory(
+/// Captured command for `NtSetInformationWorkerFactory`.
+pub(super) enum WorkerFactorySetCommand {
+    Timeout(i64),
+    ThreadMinimum(u32),
+    ThreadMaximum(u32),
+    Paused(u8),
+    BindingCount(u32),
+    AdjustThreadGoal(u32),
+    NoOp,
+}
+
+/// Core implementation of `NtSetInformationWorkerFactory`.
+pub(super) fn set_information_worker_factory_core(
     rq: &Requestor<'_>,
     wf_handle: Handle,
-    class: u32,
-    information: UserInBuf<'_>,
-    length: u32,
+    read_cmd: impl FnOnce() -> Result<WorkerFactorySetCommand, NTSTATUS>,
 ) -> NtResult {
-    const WF_TIMEOUT: u32 = 0;
-    const WF_IDLE_TIMEOUT: u32 = 2;
-    const WF_BINDING_COUNT: u32 = 3;
-    const WF_THREAD_MINIMUM: u32 = 4;
-    const WF_THREAD_MAXIMUM: u32 = 5;
-    const WF_PAUSED: u32 = 6;
-    const WF_ADJUST_THREAD_GOAL: u32 = 8;
     let held = handle::lookup::<WorkerFactory, WfSetInfo>(wf_handle, rq)?;
-    match class {
-        WF_TIMEOUT | WF_IDLE_TIMEOUT => {
-            if length < 8 {
-                return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
-            }
-            let v = information.read::<i64>()?;
+    match read_cmd()? {
+        WorkerFactorySetCommand::Timeout(v) => {
             held.state.lock().timeout = v;
-            Ok(NtSuccess::SUCCESS)
         }
-        WF_THREAD_MINIMUM => {
-            if length < 4 {
-                return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
-            }
-            let v = information.read::<u32>()?;
+        WorkerFactorySetCommand::ThreadMinimum(v) => {
             held.state.lock().min_threads = v.min(MAX_WORKER_FACTORY_THREADS);
             ensure_workers(&held, v);
-            Ok(NtSuccess::SUCCESS)
         }
-        WF_THREAD_MAXIMUM => {
-            if length < 4 {
-                return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
-            }
-            let v = information.read::<u32>()?;
+        WorkerFactorySetCommand::ThreadMaximum(v) => {
             held.state.lock().max_threads = v.clamp(1, MAX_WORKER_FACTORY_THREADS);
-            Ok(NtSuccess::SUCCESS)
         }
-        WF_PAUSED => {
-            if length < 1 {
-                return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
-            }
-            let v = information.read::<u8>()?;
+        WorkerFactorySetCommand::Paused(v) => {
             held.state.lock().paused = v != 0;
             if v == 0 {
                 maybe_spawn_worker_for_backlog(&held);
             }
-            Ok(NtSuccess::SUCCESS)
         }
-        WF_BINDING_COUNT => {
-            if length < 4 {
-                return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
-            }
-            let v = information.read::<u32>()?;
+        WorkerFactorySetCommand::BindingCount(v) => {
             held.state.lock().binding_count = v;
             if v > 0 {
                 ensure_workers(&held, 1);
             }
-            Ok(NtSuccess::SUCCESS)
         }
-        WF_ADJUST_THREAD_GOAL => {
-            if length < 4 {
-                return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
-            }
-            let v = information.read::<u32>()?;
+        WorkerFactorySetCommand::AdjustThreadGoal(v) => {
             if v > 0 {
                 ensure_workers(&held, v);
             }
-            Ok(NtSuccess::SUCCESS)
         }
-        // Known Windows 10 classes that are informational/soft hints (`RetryTimeout = 1`,
-        // `ThreadSoftMaximum = 9`, `ThreadCpuSets = 10`, `LongRunning = 11`,
-        // `SendFirstMessage = 12`, `Node = 13`, `AllowShutdown = 14`).
-        1 | 9..=14 => Ok(NtSuccess::SUCCESS),
-        _ => Err(nk_ntabi::nt_err!(STATUS_INVALID_INFO_CLASS)),
+        WorkerFactorySetCommand::NoOp => {}
     }
+    Ok(NtSuccess::SUCCESS)
 }
 
 /// `NtReleaseWorkerFactoryWorker`: release a waiting worker thread (or spawn
@@ -1586,47 +1430,29 @@ pub(crate) fn worker_factory_worker_ready(rq: &Requestor<'_>, wf_handle: Handle)
     Ok(NtSuccess::SUCCESS)
 }
 
-/// `NtWaitForWorkViaWorkerFactory`: block a worker thread until packets arrive
-/// on the worker factory's I/O completion port, a release token is posted via
-/// `NtReleaseWorkerFactoryWorker`, or shutdown/timeout occurs.
-pub(crate) fn wait_for_work_via_worker_factory(
+/// Result of [`wait_for_work_via_worker_factory_core`].
+pub(super) enum WorkerFactoryWaitOutcome {
+    /// Dequeued `count` IOCP packets into the caller-provided `entries` buffer.
+    Packets(usize),
+    /// Woke via a worker-release token (caller writes 1 zero mini-packet).
+    Release,
+    /// Terminal or interrupt status (`STATUS_ABANDONED_WAIT_0`, `STATUS_TIMEOUT`,
+    /// `STATUS_ALERTED`, `STATUS_USER_APC`).
+    Status(NTSTATUS),
+}
+
+/// Core implementation of `NtWaitForWorkViaWorkerFactory` after handling any
+/// deferred ALPC send.
+pub(super) fn wait_for_work_via_worker_factory_core(
     rq: &Requestor<'_>,
     wf_handle: Handle,
-    mut mini_packets: UserOutBuf<'_>,
-    count: u32,
-    packets_returned: UserOut<'_, u32>,
-    deferred_work: UserInBuf<'_>,
-) -> NtResult {
-    if count == 0 {
-        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
-    }
-    if !deferred_work.is_null() {
-        let cap = deferred_work.capture_buf()?;
-        if let Some((port_handle, send_flags, send_msg)) = cap.capture_worker_deferred_alpc() {
-            crate::alpc::syscalls::alpc_send_wait_receive_port(
-                rq,
-                port_handle,
-                send_flags,
-                send_msg,
-                crate::syscall::capture::UserInOut::null(rq),
-                crate::syscall::capture::UserMsgOut::null(rq),
-                crate::syscall::capture::UserInOut::null(rq),
-                crate::syscall::capture::UserInOut::null(rq),
-                crate::syscall::capture::UserIn::null(rq),
-            )
-            .ok();
-        }
-    }
+    entries: &mut [FileIoCompletionInformation],
+) -> Result<WorkerFactoryWaitOutcome, NTSTATUS> {
     let held = handle::lookup::<WorkerFactory, WfWait>(wf_handle, rq)?;
     let wf: &WorkerFactory = &held;
     let me = crate::kcore::thread::current_id();
-    let capped = (count as usize).min(64);
-    let mut entries = [FileIoCompletionInformation::ZERO; 64];
     let timeout = {
         let mut st = wf.state.lock();
-        // A newly spawned worker reaching `NtWaitForWorkViaWorkerFactory` is
-        // now running (even if it did not call `NtWorkerFactoryWorkerReady`
-        // first or immediately dequeues a packet without sleeping).
         if let Some(member) = st.member_mut(me)
             && member.phase == WorkerPhase::Starting
         {
@@ -1642,17 +1468,10 @@ pub(crate) fn wait_for_work_via_worker_factory(
     ];
     let mut blocks = core::mem::MaybeUninit::<[nk_ntabi::ke::KWAIT_BLOCK; 2]>::zeroed();
     loop {
-        let popped = wf.iocp.try_pop(&mut entries[..capped]);
+        let popped = wf.iocp.try_pop(entries);
         if popped > 0 {
             maybe_spawn_worker_for_backlog(&held);
-            let src = FileIoCompletionInformation::as_bytes_slice(&entries[..popped]);
-            mini_packets.copy_from_slice(src)?;
-            #[expect(
-                clippy::cast_possible_truncation,
-                reason = "popped is bounded by capped <= 64"
-            )]
-            packets_returned.write(popped as u32)?;
-            return Ok(NtSuccess::SUCCESS);
+            return Ok(WorkerFactoryWaitOutcome::Packets(popped));
         }
 
         enum Step {
@@ -1683,22 +1502,14 @@ pub(crate) fn wait_for_work_via_worker_factory(
         let is_member = match step {
             Step::Shutdown => {
                 wf.signal_wake();
-                // `ntdll!TppWorkerThread` exits cleanly on `STATUS_ABANDONED_WAIT_0`
-                // (0x80) and `STATUS_TIMEOUT` (0x102), whereas any unrecognized error
-                // status causes it to loop and call `NtWaitForWorkViaWorkerFactory` again.
-                return Ok(NtSuccess::ABANDONED_WAIT_0);
+                return Ok(WorkerFactoryWaitOutcome::Status(STATUS_ABANDONED_WAIT_0));
             }
             Step::Release { wake_more } => {
                 if wake_more {
                     wf.signal_wake();
                 }
                 maybe_spawn_worker_for_backlog(&held);
-                // `ntdll!TppWorkerThread` indexes `mini_packets[packets_returned - 1]`
-                // unconditionally on `STATUS_SUCCESS` and treats `KeyContext == NULL`
-                // as a worker-release wake to drain the user-mode pool queue.
-                mini_packets.write(FileIoCompletionInformation::ZERO)?;
-                packets_returned.write(1u32)?;
-                return Ok(NtSuccess::SUCCESS);
+                return Ok(WorkerFactoryWaitOutcome::Release);
             }
             Step::RetryPop => continue,
             Step::Wait { is_member } => is_member,
@@ -1715,9 +1526,6 @@ pub(crate) fn wait_for_work_via_worker_factory(
             )
         };
 
-        // Transition out of `Waiting` and re-check for work atomically under
-        // `wf.state` so a packet or release arriving while `waiting_workers > 0`
-        // can never be stranded when the last worker times out.
         let return_early = {
             let mut st = wf.state.lock();
             if is_member {
@@ -1728,8 +1536,6 @@ pub(crate) fn wait_for_work_via_worker_factory(
                 st.external_waiters = st.external_waiters.saturating_sub(1);
             }
             if st_wait == STATUS_TIMEOUT as u32 {
-                // Re-check shutdown, release tokens, and IOCP depth under
-                // `wf.state` before deciding to exit on timeout.
                 !(st.shutdown || st.release_count > 0 || wf.iocp.depth() > 0)
             } else {
                 st_wait == STATUS_ALERTED as u32 || st_wait == STATUS_USER_APC as u32
@@ -1739,20 +1545,18 @@ pub(crate) fn wait_for_work_via_worker_factory(
             if st_wait == STATUS_ALERTED as u32 || st_wait == STATUS_USER_APC as u32 {
                 maybe_spawn_worker_for_backlog(&held);
             }
-            return NtSuccess::from_status(st_wait as NTSTATUS);
+            return Ok(WorkerFactoryWaitOutcome::Status(st_wait as NTSTATUS));
         }
     }
 }
 
-/// `NtShutdownWorkerFactory`: mark the worker factory shut down and wake any waiting workers.
-pub(crate) fn shutdown_worker_factory(
+/// Core implementation of `NtShutdownWorkerFactory`.
+pub(super) fn shutdown_worker_factory_core(
     rq: &Requestor<'_>,
     wf_handle: Handle,
-    pending_worker_count: UserOut<'_, u32>,
-) -> NtResult {
+) -> Result<(), NTSTATUS> {
     let held = handle::lookup::<WorkerFactory, WfShutdown>(wf_handle, rq)?;
     held.state.lock().shutdown = true;
     held.signal_wake();
-    pending_worker_count.write_opt(0u32)?;
-    Ok(NtSuccess::SUCCESS)
+    Ok(())
 }

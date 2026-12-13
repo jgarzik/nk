@@ -1338,15 +1338,6 @@ impl<'s, T> UserOut<'s, T> {
     #[inline(always)]
     pub(crate) const fn ignore(self, _reason: &'static str) {}
 
-    /// Construct a null `UserOut<'s, T>` bound to `rq`.
-    #[inline(always)]
-    pub(crate) const fn null(rq: &'s Requestor<'s>) -> Self {
-        Self {
-            ptr: core::ptr::null_mut(),
-            rq,
-        }
-    }
-
     #[inline(always)]
     pub(crate) fn is_null(&self) -> bool {
         self.ptr.is_null()
@@ -1912,12 +1903,6 @@ impl<'s> UserInBuf<'s> {
         self.ptr.addr()
     }
 
-    /// The [`Requestor`] bound to this input buffer.
-    #[inline(always)]
-    pub(crate) fn requestor(&self) -> &'s Requestor<'s> {
-        self.rq
-    }
-
     /// Verify that `[self, self + len)` lies strictly in user address space when
     /// called from `UserMode`.
     #[inline]
@@ -2282,6 +2267,17 @@ impl IoBuffer {
         .capture_all()
     }
 
+    /// Fault-protected write of `src` into the caller's I/O buffer.
+    #[inline]
+    pub(crate) fn write_bytes(self, rq: &Requestor<'_>, src: &[u8]) -> Result<(), NTSTATUS> {
+        UserOutBuf {
+            ptr: self.ptr,
+            len: Ok(self.len),
+            rq,
+        }
+        .copy_from_slice(src)
+    }
+
     /// Copy the buffer into kernel `system` memory under `mode`, routing any
     /// user-range address through fault-safe user copy even for `KernelMode`.
     ///
@@ -2297,25 +2293,6 @@ impl IoBuffer {
         // SAFETY: `system` is valid for `self.len` bytes per caller contract;
         // `copy_from_caller_raw` routes user-range addresses through fault-safe copy.
         unsafe { copy_from_caller_raw(system, self.ptr.cast_const(), self.len, mode) }
-    }
-}
-
-/// Opaque kernel-mode-only mutable buffer extracted from [`UserInOutBuf::into_kernel_only`].
-///
-/// Only constructed when `rq.is_kernel()`, allowing `#![deny(unsafe_code)]`
-/// syscall adapters to forward kernel-only ABI structs (e.g.,
-/// `SystemLoadGdiDriverInformation`, `SystemFirmwareTableHandler`) to
-/// kernel-only interior handlers without touching raw pointers.
-pub(crate) struct KernelBuf<'s> {
-    ptr: *mut u8,
-    _rq: &'s Requestor<'s>,
-}
-
-impl KernelBuf<'_> {
-    /// Raw mutable kernel pointer guaranteed to come from a `KernelMode` caller.
-    #[inline(always)]
-    pub(crate) const fn as_raw_mut(&self) -> *mut u8 {
-        self.ptr
     }
 }
 
@@ -2653,12 +2630,6 @@ impl<'s> UserOutBuf<'s> {
         self.ptr.addr()
     }
 
-    /// The [`Requestor`] bound to this output buffer.
-    #[inline(always)]
-    pub(crate) fn requestor(&self) -> &'s Requestor<'s> {
-        self.rq
-    }
-
     #[inline(always)]
     pub(crate) fn len_checked(&self) -> Result<usize, NTSTATUS> {
         self.len
@@ -2861,23 +2832,6 @@ impl<'s> UserInOutBuf<'s> {
         self.len
     }
 
-    /// Extract an opaque [`KernelBuf<'s>`] ONLY for `KernelMode` callers
-    /// (`None` in `UserMode`), allowing `#![deny(unsafe_code)]` syscall
-    /// adapters to forward kernel-only buffers (e.g., `SystemLoadGdiDriverInformation`,
-    /// `SystemFirmwareTableHandler`) to kernel-only interior handlers without
-    /// touching raw pointers.
-    #[inline(always)]
-    pub(crate) fn into_kernel_only(self) -> Option<KernelBuf<'s>> {
-        if self.rq.is_user() {
-            None
-        } else {
-            Some(KernelBuf {
-                ptr: self.ptr,
-                _rq: self.rq,
-            })
-        }
-    }
-
     /// Consuming single-shot copy of `len` bytes into a [`CapturedBuf<'s>`]
     /// bound to the original [`Requestor<'s>`] and caller base address,
     /// returning `(captured, write_only_out)`.
@@ -3001,13 +2955,25 @@ impl<'s> UserInOutBuf<'s> {
     /// Consuming capture of a `UNICODE_STRING` stored at offset 0.
     #[inline]
     pub(crate) fn capture_unicode_string(self) -> Result<Vec<u16>, NTSTATUS> {
+        self.capture_unicode_string_for_write()
+            .map(|(units, _)| units)
+    }
+
+    /// Capture a `UNICODE_STRING` at offset 0 and convert the remaining handle
+    /// into a write-only [`UserOutBuf<'s>`] for in/out structs whose first
+    /// field is a `UNICODE_STRING` (e.g., `SYSTEM_GDI_DRIVER_INFORMATION`).
+    #[inline]
+    pub(crate) fn capture_unicode_string_for_write(
+        self,
+    ) -> Result<(Vec<u16>, UserOutBuf<'s>), NTSTATUS> {
         let mode = self.rq.access_mode()?;
         let avail = self.len?;
         if self.ptr.is_null() || avail < size_of::<UNICODE_STRING>() {
             return Err(STATUS_ACCESS_VIOLATION);
         }
         // SAFETY: `avail >= size_of::<UNICODE_STRING>()` verified above.
-        unsafe { capture_unicode_string(self.ptr.cast(), mode) }
+        let units = unsafe { capture_unicode_string(self.ptr.cast(), mode) }?;
+        Ok((units, self.into_out()))
     }
 }
 
@@ -4180,9 +4146,7 @@ pub(crate) mod ddi {
 
 #[cfg(feature = "selftest")]
 mod selftest_buf_ctors {
-    use super::{
-        FromBytes, IntoBytes, IoBuffer, Requestor, UserHalf, UserInOutBuf, UserOut, UserOutBuf,
-    };
+    use super::{FromBytes, IntoBytes, IoBuffer, Requestor, UserHalf, UserInOutBuf, UserOut};
 
     impl IoBuffer {
         /// Construct from a raw pointer and byte length for selftests exercising
@@ -4217,19 +4181,12 @@ mod selftest_buf_ctors {
                 rq,
             }
         }
-    }
 
-    impl<'s> UserOutBuf<'s> {
-        /// Safely wrap a uniquely borrowed writable kernel slice bound to `rq`.
+        /// Construct a null `UserOut<'s, T>` bound to `rq`.
         #[inline(always)]
-        pub(crate) fn from_mut_slice(dst: &'s mut [u8], rq: &'s Requestor<'s>) -> Self {
+        pub(crate) const fn null(rq: &'s Requestor<'s>) -> Self {
             Self {
-                ptr: if dst.is_empty() {
-                    core::ptr::null_mut()
-                } else {
-                    dst.as_mut_ptr()
-                },
-                len: Ok(dst.len()),
+                ptr: core::ptr::null_mut(),
                 rq,
             }
         }

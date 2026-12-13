@@ -4438,21 +4438,32 @@ fn io_audit() -> Result<(), &'static str> {
     };
     let user_rq = crate::syscall::capture::Requestor::user();
     let uh = crate::syscall::capture::UserHalf::new();
+    let in_1000 = uh
+        .user_in_buf(0x1000, 16)
+        .into_io_buffer()
+        .map_err(|_| "user_in_buf into_io_buffer failed")?;
+    let out_1000 = uh
+        .user_out_buf(0x1000, 16)
+        .into_io_buffer()
+        .map_err(|_| "user_out_buf into_io_buffer failed")?;
     let ok_sec5 = check_denied(file::set_volume_information_as(
+        &user_rq,
         h_sync_only,
         2, // FileFsLabelInformation
-        uh.user_in_buf(0x1000, 16),
+        in_1000,
     )) && check_denied(file::query_ea_as(
+        &user_rq,
         h_sync_only,
-        uh.user_out_buf(0x1000, 16),
+        out_1000,
         false,
         None,
         None,
         false,
     )) && check_denied(file::set_ea_captured(h_sync_only, &dummy, &user_rq))
         && check_denied(file::query_quota_as(
+            &user_rq,
             h_sync_only,
-            uh.user_out_buf(0x1000, 16),
+            out_1000,
             false,
             None,
             None,
@@ -4482,7 +4493,7 @@ fn io_audit() -> Result<(), &'static str> {
 
     // set_volume_information_as with FILE_WRITE_DATA + unmapped user address 0x1000
     // must fault-protect via `system_buffer_as` and return STATUS_ACCESS_VIOLATION (not crash!).
-    let res_probe = file::set_volume_information_as(h_write, 2, uh.user_in_buf(0x1000, 16));
+    let res_probe = file::set_volume_information_as(&user_rq, h_write, 2, in_1000);
     let ok_probe = matches!(
         res_probe,
         Ok(file::IoResult {

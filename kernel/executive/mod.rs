@@ -20,6 +20,7 @@ pub(crate) mod slist;
 pub(crate) mod spinlock;
 #[cfg(feature = "selftest")]
 mod stress;
+pub(crate) mod syscalls;
 pub(crate) mod sysinfo;
 pub(crate) mod sysinfo_ex;
 pub(crate) mod timer;

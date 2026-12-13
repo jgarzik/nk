@@ -20,12 +20,10 @@
 
 use crate::arch;
 use crate::kcore::{Rank, SpinLock, time};
-use crate::syscall::capture::{Requestor, UserInBuf, UserOut, UserOutBuf};
+use crate::syscall::capture::Requestor;
 use nk_executive::uuid::{self, RPC_NT_UUID_LOCAL_ONLY, Sequencer};
 use nk_ntabi::ex::GUID;
-use nk_ntabi::status::{
-    NTSTATUS, NtResult, NtSuccess, STATUS_ACCESS_DENIED, STATUS_ACCESS_VIOLATION,
-};
+use nk_ntabi::status::{NTSTATUS, NtResult, NtSuccess, STATUS_ACCESS_DENIED};
 
 /// What this boot's UUIDs share.
 struct Identity {
@@ -78,57 +76,38 @@ pub(crate) unsafe extern "C" fn ExUuidCreate(uuid: *mut GUID) -> NTSTATUS {
     RPC_NT_UUID_LOCAL_ONLY as NTSTATUS
 }
 
-/// `NtAllocateUuids`: allocate a monotonic batch of UUID timestamps, range,
-/// clock sequence, and 6-byte node seed (imported by `rpcrt4.dll`).
-pub(crate) fn allocate_uuids(
-    _rq: &Requestor<'_>,
-    time_out: UserOut<'_, i64>,
-    range_out: UserOut<'_, u32>,
-    sequence_out: UserOut<'_, u32>,
-    mut seed_out: UserOutBuf<'_>,
-) -> NtResult {
+/// Allocate a monotonic `(timestamp, sequence, node)` tuple for `NtAllocateUuids`.
+pub(super) fn allocate_uuids_core() -> (u64, u16, [u8; 6]) {
     let now = uuid::timestamp(time::system_time());
-    let (timestamp, sequence, node) = {
-        let mut identity = IDENTITY.lock();
-        let identity = identity.get_or_insert_with(|| {
-            let (sequence, node) =
-                uuid::identity([time::system_time(), arch::counter(), time::interrupt_time()]);
-            Identity {
-                sequencer: Sequencer::new(sequence),
-                node,
-            }
-        });
-        let (timestamp, sequence) = identity.sequencer.next(now);
-        (timestamp, sequence, identity.node)
-    };
-    time_out.write_opt(timestamp as i64)?;
-    range_out.write_opt(1u32)?;
-    sequence_out.write_opt(u32::from(sequence))?;
-    if !seed_out.is_null() {
-        seed_out.copy_from_slice(&node)?;
-    }
-    Ok(NtSuccess::SUCCESS)
+    let mut identity = IDENTITY.lock();
+    let identity = identity.get_or_insert_with(|| {
+        let (sequence, node) =
+            uuid::identity([time::system_time(), arch::counter(), time::interrupt_time()]);
+        Identity {
+            sequencer: Sequencer::new(sequence),
+            node,
+        }
+    });
+    let (timestamp, sequence) = identity.sequencer.next(now);
+    (timestamp, sequence, identity.node)
 }
 
-/// `NtSetUuidSeed`: set the 6-byte node identifier used for subsequent
-/// version-1 UUID allocations (`ExUuidCreate` / `NtAllocateUuids`).
-/// Restricted to kernel mode, `LocalSystem`, and `NetworkService`
-/// (`RpcEptMapper`).
-pub(crate) fn set_uuid_seed(rq: &Requestor<'_>, seed: UserInBuf<'_>) -> NtResult {
+/// Authorize caller for `NtSetUuidSeed` (`KernelMode`, `LocalSystem`, or `NetworkService`).
+pub(super) fn check_uuid_seed_access(rq: &Requestor<'_>) -> Result<(), NTSTATUS> {
     if rq.is_user() {
         let auth_id = crate::kcore::thread::CurrentThread::get()
             .and_then(|t| t.effective_token())
             .map_or(0, |(tok, _)| tok.authentication_id());
         const NETWORK_SERVICE_LUID: u64 = 0x3E4;
         if auth_id != nk_security::token::SYSTEM_LUID && auth_id != NETWORK_SERVICE_LUID {
-            return Err(nk_ntabi::nt_err!(STATUS_ACCESS_DENIED));
+            return Err(STATUS_ACCESS_DENIED);
         }
     }
-    if seed.is_null() {
-        return Err(nk_ntabi::nt_err!(STATUS_ACCESS_VIOLATION));
-    }
-    let mut node = [0u8; 6];
-    seed.copy_to_slice(&mut node)?;
+    Ok(())
+}
+
+/// Set the 6-byte node identifier used for subsequent version-1 UUID allocations.
+pub(super) fn set_uuid_seed_core(node: [u8; 6]) -> NtResult {
     let mut identity = IDENTITY.lock();
     let entry = identity.get_or_insert_with(|| {
         let (sequence, default_node) =

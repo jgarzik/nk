@@ -461,28 +461,13 @@ impl Buffer {
         }
     }
 
-    /// Construct from a length-bounded [`UserInBuf`](crate::syscall::capture::UserInBuf),
+    /// Construct from a length-bounded [`IoBuffer`](crate::syscall::capture::IoBuffer),
     /// deriving both pointer and length from the wrapper.
-    pub(in crate::io) fn from_user_in(
-        buf: crate::syscall::capture::UserInBuf<'_>,
-    ) -> Result<Self, NTSTATUS> {
-        let inner = buf.into_io_buffer()?;
-        Ok(Self {
+    pub(in crate::io) const fn from_io_buffer(inner: crate::syscall::capture::IoBuffer) -> Self {
+        Self {
             len: inner.len(),
             inner,
-        })
-    }
-
-    /// Construct from a length-bounded [`UserOutBuf`](crate::syscall::capture::UserOutBuf),
-    /// deriving both pointer and length from the wrapper.
-    pub(in crate::io) fn from_user_out(
-        buf: crate::syscall::capture::UserOutBuf<'_>,
-    ) -> Result<Self, NTSTATUS> {
-        let inner = buf.into_io_buffer()?;
-        Ok(Self {
-            len: inner.len(),
-            inner,
-        })
+        }
     }
 
     /// Numeric address of the buffer (`0` when absent).
