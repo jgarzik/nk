@@ -1935,6 +1935,57 @@ mod valid_access {
                 return Err("a duplicate carries access Windows' would not");
             }
         }
+        // `ObDuplicateObject` with `PreviousMode = UserMode` still receives a
+        // kernel-mode `TargetHandle` out-pointer (e.g. `win32kbase` duplicating
+        // a client DComp shared-section handle into `dwm.exe`).
+        duplicate_user_mode_kernel_target()?;
+        Ok(())
+    }
+
+    fn duplicate_user_mode_kernel_target() -> Result<(), &'static str> {
+        use crate::object::object::ObDuplicateObject;
+        use crate::process::process;
+        use nk_ntabi::io::USER_MODE;
+
+        const DUPLICATE_SAME_ACCESS: u32 = 0x2;
+        let src_proc = process::create_minimal(b"obdupsrc", process::system_ref(), false)
+            .map_err(|_| "ob.valid-access: create src process failed")?;
+        let dst_proc = process::create_minimal(b"obdupdst", process::system_ref(), false)
+            .map_err(|_| "ob.valid-access: create dst process failed")?;
+        let mut src_h = Handle::NULL;
+        let create_st = process::with_attached_process(&src_proc, |_| {
+            // SAFETY: kernel stack pointer for `src_h`; non-system attached process
+            // receives a non-kernel user handle in `src_proc`'s handle table.
+            unsafe { NtCreateEvent(&raw mut src_h, 0x001F_0003, null(), 0, 0) }
+        });
+        if create_st != STATUS_SUCCESS || src_h.is_null() {
+            return Err("ob.valid-access: create source event in user process failed");
+        }
+        // Use a higher-half kernel pool slot (`Box`) so the test does not
+        // depend on the boot thread's stack address: every real driver thread
+        // stack and pool buffer lives above `USER_PROBE_ADDRESS`.
+        let mut dst_h = alloc::boxed::Box::new(Handle::NULL);
+        // SAFETY: `src_proc` and `dst_proc` are live `PROCESS_TYPE` objects and
+        // `dst_h` is a writable kernel pointer.
+        let dup_st = unsafe {
+            ObDuplicateObject(
+                src_proc.as_ptr(),
+                src_h,
+                dst_proc.as_ptr(),
+                &raw mut *dst_h,
+                0,
+                0,
+                DUPLICATE_SAME_ACCESS,
+                USER_MODE,
+            )
+        };
+        let _ = process::with_attached_process(&src_proc, |_| NtClose(src_h));
+        if !dst_h.is_null() {
+            let _ = process::with_attached_process(&dst_proc, |_| NtClose(*dst_h));
+        }
+        if dup_st != STATUS_SUCCESS || dst_h.is_null() {
+            return Err("ObDuplicateObject(UserMode) rejected kernel TargetHandle pointer");
+        }
         Ok(())
     }
 }

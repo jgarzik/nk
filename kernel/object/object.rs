@@ -2162,10 +2162,12 @@ pub(crate) unsafe extern "C" fn ObDuplicateObject(
         return STATUS_INVALID_PARAMETER;
     }
     let prev = crate::syscall::capture::PreviousMode::from_raw(previous_mode);
+    // `ObDuplicateObject` is a kernel-mode API: `previous_mode` governs source
+    // handle and access validation, while `target_handle` is always a kernel
+    // out-pointer (even when `previous_mode == UserMode`, e.g. `win32kbase`
+    // duplicating a client DComp shared-section handle into `dwm.exe`).
     // SAFETY: `previous_mode` is the caller-supplied trustworthiness mode of `ObDuplicateObject`.
     let rq = unsafe { crate::syscall::capture::Requestor::from_mode(prev) };
-    // SAFETY: `target_handle` is null or satisfies `previous_mode` per the contract.
-    let target = unsafe { crate::syscall::capture::UserOut::new(target_handle, &rq) };
     // SAFETY: `source_process` and `target_process` are live `EPROCESS` pointers
     // (or `target_process` is null).
     match unsafe {
@@ -2173,14 +2175,22 @@ pub(crate) unsafe extern "C" fn ObDuplicateObject(
             source_process,
             source_handle,
             target_process,
-            target,
+            None,
             desired_access,
             handle_attributes,
             options,
             &rq,
         )
     } {
-        Ok(st) => st.as_raw(),
+        Ok((st, duplicated)) => {
+            if let Some(h) = duplicated
+                && !target_handle.is_null()
+            {
+                // SAFETY: `target_handle` is a writable kernel pointer per the contract.
+                unsafe { target_handle.write_unaligned(h) };
+            }
+            st.as_raw()
+        }
         Err(e) => e.as_raw(),
     }
 }
