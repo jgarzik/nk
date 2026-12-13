@@ -708,6 +708,18 @@ impl CapturedObjectAttributes {
         }
     }
 
+    /// Take the eagerly captured `SecurityDescriptor`, if present.
+    #[inline]
+    pub(crate) fn take_security_descriptor(
+        &mut self,
+    ) -> Result<Option<crate::security::Copies>, NTSTATUS> {
+        match self.security_descriptor.take() {
+            None => Ok(None),
+            Some(Ok(sd)) => Ok(Some(sd)),
+            Some(Err(st)) => Err(st),
+        }
+    }
+
     /// Whether the caller provided an explicit `SecurityDescriptor`.
     #[inline]
     pub(crate) fn has_security_descriptor(&self) -> bool {

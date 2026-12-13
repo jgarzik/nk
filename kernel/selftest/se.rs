@@ -784,7 +784,87 @@ fn device() -> Result<(), &'static str> {
     };
     // SAFETY: pool block is uniquely owned and no longer referenced.
     unsafe { pool::free(driver.cast()) }.ok();
-    result
+    result?;
+    ob_insert_maps_generic_explicit_sd()
+}
+
+/// `ObCreateObject` + `ObInsertObject` with an explicit SD granting
+/// `GENERIC_ALL` must run `SeAssignSecurity` so generic ACE masks map against
+/// the object type's `GenericMapping` (matching `win32kbase!CompositionObject`
+/// opened by `LogonUI.exe`).
+fn ob_insert_maps_generic_explicit_sd() -> Result<(), &'static str> {
+    use crate::object::handle::ObOpenObjectByPointer;
+    use crate::object::object::{
+        ExCompositionObjectType, ObCreateObject, ObInsertObject, ObfDereferenceObject,
+    };
+    use crate::syscall::zw::ZwClose;
+
+    let ga_sd = nk_security::sddl::parse("D:(A;;GA;;;SY)")
+        .map_err(|_| "failed to build GENERIC_ALL SDDL")?;
+    let oa = nk_ntabi::ob::OBJECT_ATTRIBUTES {
+        Length: size_of::<nk_ntabi::ob::OBJECT_ATTRIBUTES>() as u32,
+        RootDirectory: core::ptr::null_mut(),
+        ObjectName: core::ptr::null_mut(),
+        Attributes: 0,
+        SecurityDescriptor: ga_sd.as_ptr().cast_mut().cast(),
+        SecurityQualityOfService: core::ptr::null_mut(),
+    };
+    let mut comp: *mut c_void = core::ptr::null_mut();
+    // SAFETY: kernel-mode `ObCreateObject` with valid stack `oa` and `comp` out-pointer.
+    let st_create = unsafe {
+        ObCreateObject(
+            0,
+            ExCompositionObjectType.value(),
+            &raw const oa,
+            0,
+            core::ptr::null_mut(),
+            16,
+            0,
+            0,
+            &raw mut comp,
+        )
+    };
+    if st_create != 0 || comp.is_null() {
+        return Err("ObCreateObject failed for explicit GENERIC_ALL SD");
+    }
+    let mut comp_h = nk_ntabi::ob::Handle::NULL;
+    // SAFETY: `comp` is a fresh object from `ObCreateObject`; bias=1 keeps one ref.
+    let st_ins = unsafe {
+        ObInsertObject(
+            comp,
+            core::ptr::null_mut(),
+            0x1,
+            1,
+            core::ptr::null_mut(),
+            &raw mut comp_h,
+        )
+    };
+    if st_ins != 0 || comp_h.is_null() {
+        return Err("ObInsertObject failed for explicit GENERIC_ALL SD");
+    }
+    let mut user_h = nk_ntabi::ob::Handle::NULL;
+    // SAFETY: `comp` is kept alive by our bias reference; `user_h` is writable.
+    let st_open = unsafe {
+        ObOpenObjectByPointer(
+            comp,
+            0,
+            core::ptr::null_mut(),
+            0x1,
+            ExCompositionObjectType.value(),
+            1, /* UserMode */
+            &raw mut user_h,
+        )
+    };
+    // SAFETY: releases the bias reference acquired in `ObInsertObject`.
+    unsafe { ObfDereferenceObject(comp) };
+    if !user_h.is_null() {
+        ZwClose(user_h);
+    }
+    ZwClose(comp_h);
+    if st_open != 0 {
+        return Err("ObInsertObject did not map GENERIC_ALL in explicit SD for UserMode open");
+    }
+    Ok(())
 }
 
 fn run(r: &mut Report, _: &BootInfo) {
