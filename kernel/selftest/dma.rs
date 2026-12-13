@@ -3,7 +3,7 @@
 //! device played by the test reading and writing memory at the bus
 //! addresses it is given.
 
-use crate::hal::dma::{HalTranslateBusAddress, IoGetDmaAdapter};
+use crate::hal::exports::{HalTranslateBusAddress, IoGetDmaAdapter};
 use crate::io::mdl::{
     IoFreeMdl, MmAllocatePagesForMdlEx, MmFreePagesFromMdl, MmMapLockedPagesSpecifyCache,
     MmUnmapLockedPages,

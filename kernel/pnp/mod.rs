@@ -16,6 +16,7 @@ pub(crate) mod devapi;
 pub(crate) mod devquery;
 pub(crate) mod engine;
 pub(crate) mod export;
+pub(crate) mod exports;
 pub(crate) mod interface;
 pub(crate) mod node;
 pub(crate) mod notify;

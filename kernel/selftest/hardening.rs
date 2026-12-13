@@ -5728,7 +5728,7 @@ nk_harden_ss_end:
                     // SAFETY: kernel pointers would fault if probed as user; must fail with
                     // `STATUS_PRIVILEGE_NOT_HELD` before touching pointers.
                     unsafe {
-                        crate::hal::variables::NtQueryEnvironmentVariableInfoEx(
+                        crate::hal::exports::NtQueryEnvironmentVariableInfoEx(
                             1,
                             &raw mut total,
                             &raw mut left,
@@ -5739,7 +5739,7 @@ nk_harden_ss_end:
                 let st_genv = as_user_mode(|| {
                     // SAFETY: same as above.
                     unsafe {
-                        crate::hal::variables::NtGetEnvironmentVariableEx(
+                        crate::hal::exports::NtGetEnvironmentVariableEx(
                             name_u16.as_ptr(),
                             &raw const guid,
                             core::ptr::null_mut(),

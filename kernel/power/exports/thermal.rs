@@ -1,10 +1,4 @@
-//! Thermal cooling requests (`PoCreateThermalRequest`,
-//! `PoDeleteThermalRequest`, `PoGetThermalRequestSupport`,
-//! `PoSetThermalActiveCooling`, `PoSetThermalPassiveCooling`; `acpi.sys`).
-//!
-//! Queries the target device stack for `GUID_THERMAL_COOLING_INTERFACE` via
-//! `IRP_MN_QUERY_INTERFACE` and dispatches active/passive cooling state changes
-//! through the device's own interface routines when present.
+//! WDK driver DDI exports for thermal cooling requests (`Po*Thermal*`).
 
 #![allow(non_snake_case)]
 

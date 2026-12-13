@@ -13,7 +13,7 @@ impl unsafe IoConnectInterrupt(*mut *mut nk_ntabi::interrupt::KINTERRUPT, Option
 impl unsafe IoConnectInterruptEx(*mut nk_ntabi::interrupt::IO_CONNECT_INTERRUPT_PARAMETERS) -> nk_ntabi::status::NTSTATUS => io::interrupt::IoConnectInterruptEx
 impl unsafe IoDisconnectInterrupt(*mut nk_ntabi::interrupt::KINTERRUPT) => io::interrupt::IoDisconnectInterrupt
 impl unsafe IoDisconnectInterruptEx(*mut nk_ntabi::interrupt::IO_DISCONNECT_INTERRUPT_PARAMETERS) => io::interrupt::IoDisconnectInterruptEx
-partial unsafe IoQueryDeviceDescription(*const u32, *const u32, *const u32, *const u32, *const u32, *const u32, *const core::ffi::c_void, *mut core::ffi::c_void) -> nk_ntabi::status::NTSTATUS => hal::description::IoQueryDeviceDescription
+partial unsafe IoQueryDeviceDescription(*const u32, *const u32, *const u32, *const u32, *const u32, *const u32, *const core::ffi::c_void, *mut core::ffi::c_void) -> nk_ntabi::status::NTSTATUS => hal::exports::IoQueryDeviceDescription
 impl unsafe IoReportInterruptActive(*mut nk_ntabi::interrupt::IO_REPORT_INTERRUPT_ACTIVE_STATE_PARAMETERS) => io::interrupt::IoReportInterruptActive
 impl unsafe IoReportInterruptInactive(*mut nk_ntabi::interrupt::IO_REPORT_INTERRUPT_ACTIVE_STATE_PARAMETERS) => io::interrupt::IoReportInterruptInactive
 impl <=PASSIVE unsafe IoCreateDevice(*mut nk_ntabi::io::DRIVER_OBJECT, u32, *const nk_ntabi::io::UNICODE_STRING, u32, u32, u8, *mut *mut nk_ntabi::io::DEVICE_OBJECT) -> nk_ntabi::status::NTSTATUS => io::device::IoCreateDevice

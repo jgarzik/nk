@@ -25,7 +25,7 @@
 //! where it was. On AMD-Vi the refusal alone is checked.
 
 use super::dma::Adapter;
-use crate::hal::dma::IoGetIommuInterface;
+use crate::hal::exports::IoGetIommuInterface;
 #[cfg(target_arch = "x86_64")]
 use crate::hal::interrupt::{self as hal_int, Raw};
 use crate::hal::iommu::{self, DomainId};

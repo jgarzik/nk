@@ -6,6 +6,7 @@ pub(crate) mod bus;
 pub(crate) mod description;
 pub(crate) mod dispatch;
 pub(crate) mod dma;
+pub(crate) mod exports;
 pub(crate) mod fatal;
 pub(crate) mod interrupt;
 pub(crate) mod iommu;
@@ -17,7 +18,6 @@ pub(crate) mod syscalls;
 pub(crate) mod sysinfo;
 pub(crate) mod target;
 pub(crate) mod variables;
-pub(crate) mod x86bios;
 
 use crate::arch;
 use core::ffi::c_void;

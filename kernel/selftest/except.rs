@@ -1196,7 +1196,7 @@ fn driver_fn_and_edge_test() -> Result<(), &'static str> {
     extern "C" fn run_delete_thermal(_: usize) {
         let treq = THERMAL_REQ.swap(core::ptr::null_mut(), Ordering::AcqRel);
         // SAFETY: `treq` came from `PoCreateThermalRequest` above.
-        unsafe { crate::power::thermal::PoDeleteThermalRequest(treq) };
+        unsafe { crate::power::exports::PoDeleteThermalRequest(treq) };
     }
     let tdrv = super::stack::make_driver(thermal_pnp_dispatch)?;
     // SAFETY: balances `make_driver` via `ObRef` RAII.
@@ -1207,7 +1207,7 @@ fn driver_fn_and_edge_test() -> Result<(), &'static str> {
         (core::ptr::null_mut(), core::ptr::null_mut(), &raw mut treq);
     // SAFETY: `tdev` is live; `treq` is writable.
     let tr_st = unsafe {
-        crate::power::thermal::PoCreateThermalRequest(req_out, tdev, null_dev, null_ctx, 0)
+        crate::power::exports::PoCreateThermalRequest(req_out, tdev, null_dev, null_ctx, 0)
     };
     let unwind_res = if nk_ntabi::status::nt_success(tr_st) && !treq.is_null() {
         THERMAL_REQ.store(treq, Ordering::Release);

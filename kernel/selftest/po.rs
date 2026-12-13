@@ -9,7 +9,7 @@ use super::stack::{self, FDO, PDO, layer};
 use crate::io::{device, irp};
 use crate::kcore::wait;
 use crate::memory::pool;
-use crate::power::{request, setting};
+use crate::power::{exports as po_exp, request, setting};
 use crate::test::{Group, Report, Slot};
 use alloc::vec::Vec;
 use core::ffi::c_void;
@@ -178,7 +178,7 @@ unsafe extern "C" fn bus_dispatch(device: *mut DEVICE_OBJECT, request: *mut IRP)
             }
             _ => {
                 if minor == IRP_MN_SET_POWER {
-                    request::PoSetPowerState(device, POWER_STATE_TYPE_DEVICE, state);
+                    po_exp::PoSetPowerState(device, POWER_STATE_TYPE_DEVICE, state);
                 }
                 (*request).IoStatus.Status = STATUS_SUCCESS;
                 irp::IofCompleteRequest(request, 0);
@@ -296,7 +296,7 @@ impl Drop for Pair {
 unsafe fn ask(pair: &Pair, minor: u8, state: u32, context: usize, out: *mut *mut IRP) -> NTSTATUS {
     // SAFETY: per the contract; the completion function is one.
     unsafe {
-        request::PoRequestPowerIrp(
+        po_exp::PoRequestPowerIrp(
             pair.fdo,
             minor,
             state,
@@ -423,12 +423,12 @@ fn request_power_irp() -> Result<u32, &'static str> {
                 return Err("the power manager does not have three requests out");
             }
             // The mark is a wait-wake's alone.
-            request::PoSetSystemWake(held);
-            if request::PoGetSystemWake(held) != 0 || request::PoGetSystemWake(wake) != 0 {
+            po_exp::PoSetSystemWake(held);
+            if po_exp::PoGetSystemWake(held) != 0 || po_exp::PoGetSystemWake(wake) != 0 {
                 return Err("a request was marked as having woken the system before it was");
             }
-            request::PoSetSystemWake(wake);
-            if request::PoGetSystemWake(wake) != 1 {
+            po_exp::PoSetSystemWake(wake);
+            if po_exp::PoGetSystemWake(wake) != 1 {
                 return Err("a wait-wake marked as having woken the system does not say so");
             }
 
@@ -466,7 +466,7 @@ fn request_power_irp() -> Result<u32, &'static str> {
             }
 
             // No completion function.
-            if request::PoRequestPowerIrp(
+            if po_exp::PoRequestPowerIrp(
                 pair.fdo,
                 query,
                 POWER_DEVICE_D0,
@@ -502,7 +502,7 @@ fn power_state() -> Result<u32, &'static str> {
     // SAFETY: devices of the test's.
     unsafe {
         let flags = || (*(*pair.fdo).DeviceObjectExtension).PowerFlags;
-        let set = |kind, state| request::PoSetPowerState(pair.fdo, kind, state);
+        let set = |kind, state| po_exp::PoSetPowerState(pair.fdo, kind, state);
         if flags() != 0 {
             return Err("a new device has a power state recorded");
         }
@@ -522,11 +522,11 @@ fn power_state() -> Result<u32, &'static str> {
         }
 
         let mut seconds = 0xAAAA_AAAAu32;
-        if request::PoQueryWatchdogTime(pair.pdo, &raw mut seconds) != 0 || seconds != 0xAAAA_AAAA {
+        if po_exp::PoQueryWatchdogTime(pair.pdo, &raw mut seconds) != 0 || seconds != 0xAAAA_AAAA {
             return Err("a watchdog was reported for a device's power request");
         }
 
-        let drips = |device, flags| request::PoDirectedDripsSetDeviceFlags(device, flags);
+        let drips = |device, flags| po_exp::PoDirectedDripsSetDeviceFlags(device, flags);
         if drips(core::ptr::null_mut(), 1) != STATUS_INVALID_PARAMETER
             || drips(pair.pdo, 1) != STATUS_INVALID_PARAMETER
         {
@@ -608,7 +608,7 @@ unsafe extern "C" fn setting_changed(
         if TAKES_ITSELF_BACK.swap(0, Ordering::AcqRel) != 0 {
             wait::wait(Some(HANDLE_KNOWN.ptr().cast()), None);
             let own = OWN.swap(core::ptr::null_mut(), Ordering::AcqRel);
-            let status = setting::PoUnregisterPowerSettingCallback(own);
+            let status = po_exp::PoUnregisterPowerSettingCallback(own);
             OWN_STATUS.store(status as u32, Ordering::Release);
         }
         let stay = STAY.swap(0, Ordering::AcqRel);
@@ -629,7 +629,7 @@ fn register(setting: &GUID, which: usize) -> (NTSTATUS, *mut c_void) {
     let mut handle = core::ptr::null_mut();
     // SAFETY: a GUID, the callback above, a local for the handle.
     let status = unsafe {
-        setting::PoRegisterPowerSettingCallback(
+        po_exp::PoRegisterPowerSettingCallback(
             core::ptr::null_mut(),
             setting,
             setting_changed as *mut c_void,
@@ -725,12 +725,12 @@ fn setting_callback() -> Result<u32, &'static str> {
         return Err("the power manager does not have the three registrations");
     }
     for handle in [scheme, source, display] {
-        if setting::PoUnregisterPowerSettingCallback(handle) != STATUS_SUCCESS {
+        if po_exp::PoUnregisterPowerSettingCallback(handle) != STATUS_SUCCESS {
             return Err("a registration could not be taken back");
         }
     }
-    if setting::PoUnregisterPowerSettingCallback(source) != STATUS_INVALID_PARAMETER
-        || setting::PoUnregisterPowerSettingCallback(core::ptr::null_mut())
+    if po_exp::PoUnregisterPowerSettingCallback(source) != STATUS_INVALID_PARAMETER
+        || po_exp::PoUnregisterPowerSettingCallback(core::ptr::null_mut())
             != STATUS_INVALID_PARAMETER
     {
         return Err("a handle that names no registration was not refused");
@@ -761,13 +761,13 @@ fn setting_unregister() -> Result<u32, &'static str> {
     }
     // SAFETY: the event the callback sets as it is entered.
     unsafe { wait::wait(Some(ENTERED.ptr().cast()), None) };
-    if setting::PoUnregisterPowerSettingCallback(slow) != STATUS_SUCCESS {
+    if po_exp::PoUnregisterPowerSettingCallback(slow) != STATUS_SUCCESS {
         return Err("a registration whose callback was running could not be taken back");
     }
     if STAYED.swap(0, Ordering::AcqRel) != 1 {
         return Err("a registration was taken back while its callback was still running");
     }
-    if setting::PoUnregisterPowerSettingCallback(slow) != STATUS_INVALID_PARAMETER
+    if po_exp::PoUnregisterPowerSettingCallback(slow) != STATUS_INVALID_PARAMETER
         || setting::test_state(core::ptr::null_mut()).0 != before
     {
         return Err("a registration taken back after its callback is still there");
@@ -808,7 +808,7 @@ fn setting_unregister() -> Result<u32, &'static str> {
     if setting::test_state(core::ptr::null_mut()).0 != before {
         return Err("a registration taken back from inside its callback is still there");
     }
-    if setting::PoUnregisterPowerSettingCallback(own) != STATUS_INVALID_PARAMETER {
+    if po_exp::PoUnregisterPowerSettingCallback(own) != STATUS_INVALID_PARAMETER {
         return Err("a registration that took itself back could be taken back again");
     }
     Ok(7)
@@ -822,7 +822,7 @@ fn coalescing() -> Result<u32, &'static str> {
     for (which, handle) in handles.iter_mut().enumerate() {
         // SAFETY: a local for the handle; the routine is never called.
         let status = unsafe {
-            setting::PoRegisterCoalescingCallback(
+            po_exp::PoRegisterCoalescingCallback(
                 core::ptr::without_provenance_mut(0x1000 + which),
                 which as u8,
                 handle,
@@ -840,7 +840,7 @@ fn coalescing() -> Result<u32, &'static str> {
         if setting::test_state(handle).1 != Some((0x1000 + which, which == 1, 0x2000 + which)) {
             return Err("a coalescing registration was not recorded");
         }
-        setting::PoUnregisterCoalescingCallback(handle);
+        po_exp::PoUnregisterCoalescingCallback(handle);
         if setting::test_state(handle).1.is_some() {
             return Err("a coalescing registration taken back is still there");
         }

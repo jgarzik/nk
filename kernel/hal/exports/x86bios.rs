@@ -1,10 +1,4 @@
-//! Legacy 16-bit x86 BIOS emulation (`x86Bios*`).
-//!
-//! NK boots exclusively via UEFI (with linear GOP framebuffers handed off via
-//! `SystemBootGraphicsInformation`). There is no legacy 16-bit VGA BIOS ROM or
-//! real-mode emulator, so these routines honestly report unavailability
-//! (`STATUS_NOT_SUPPORTED` / `FALSE`), causing `BasicDisplay.sys` and
-//! `dxgkrnl.sys` to take the UEFI GOP path.
+//! WDK driver DDI exports for legacy x86 BIOS emulation (`x86Bios*`).
 
 #![allow(non_snake_case)]
 #![deny(unsafe_code)]

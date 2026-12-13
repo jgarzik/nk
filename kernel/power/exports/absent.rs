@@ -1,11 +1,29 @@
-//! What a machine that never hibernates and has nothing to shut down
-//! in order answers.
+//! WDK driver DDI exports for absent power features (`Po*`, `Ttm*`).
+
+#![allow(non_snake_case)]
 
 use crate::kcore::bugcheck;
 use core::ffi::c_void;
 
 /// `INTERNAL_POWER_ERROR`.
 const INTERNAL_POWER_ERROR: u32 = 0xA0;
+
+const TAG_PO_SLEEP: u32 = u32::from_le_bytes(*b"PoSd");
+const TAG_PO_REQ: u32 = u32::from_le_bytes(*b"PoRq");
+const MAX_POWER_REQUEST_TYPES: usize = 6;
+
+/// Pool-allocated power request object tracking active reference counts per
+/// `POWER_REQUEST_TYPE`. NK stays in S0/D0, so requests never block sleep.
+#[repr(C)]
+struct PowerRequestObj {
+    // ATOMIC(stat): per-type active power-request counters
+    counts: [core::sync::atomic::AtomicU32; MAX_POWER_REQUEST_TYPES],
+}
+
+/// Shared idle counter returned by [`PoRegisterDeviceForIdleDetection`].
+/// NK keeps devices in D0 without idle power-down (`doc/design/absent.md`).
+// ATOMIC(stat): shared idle counter returned by PoRegisterDeviceForIdleDetection
+static IDLE_COUNTER: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
 /// `PoSetHiberRange` (declared in the WDK's headers, not documented):
 /// say which memory a hibernation file must hold, or need not. A
@@ -67,8 +85,6 @@ pub(crate) extern "C" fn PoSetSystemState(_flags: u32) {}
 pub(crate) extern "C" fn PoEnergyEstimationEnabled() -> u8 {
     0
 }
-
-const TAG_PO_SLEEP: u32 = u32::from_le_bytes(*b"PoSd");
 
 /// `PoDisableSleepStates`: disable system sleep states and return a handle to
 /// release via [`PoReenableSleepStates`]. NK never enters S1–S4.
@@ -167,17 +183,6 @@ pub(crate) unsafe extern "C" fn PoRequestShutdownEvent(
 #[allow(non_snake_case)]
 pub(crate) extern "C" fn PoSetUserPresent(_session_id: u32) {}
 
-const TAG_PO_REQ: u32 = u32::from_le_bytes(*b"PoRq");
-const MAX_POWER_REQUEST_TYPES: usize = 6;
-
-/// Pool-allocated power request object tracking active reference counts per
-/// `POWER_REQUEST_TYPE`. NK stays in S0/D0, so requests never block sleep.
-#[repr(C)]
-struct PowerRequestObj {
-    // ATOMIC(stat): per-type active power-request counters
-    counts: [core::sync::atomic::AtomicU32; MAX_POWER_REQUEST_TYPES],
-}
-
 /// [`PoCreatePowerRequest`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-pocreatepowerrequest):
 /// create a power request object. NK remains in S0/D0, so `_device_object` and
 /// `_context` are unused after validating `power_request`.
@@ -257,11 +262,6 @@ pub(crate) unsafe extern "C" fn PoDeletePowerRequest(power_request: *mut c_void)
     // SAFETY: pool block is uniquely owned and no longer referenced.
     drop(unsafe { crate::memory::pool::PoolBlock::adopt(power_request.cast()) });
 }
-
-/// Shared idle counter returned by [`PoRegisterDeviceForIdleDetection`].
-/// NK keeps devices in D0 without idle power-down (`doc/design/absent.md`).
-// ATOMIC(stat): shared idle counter returned by PoRegisterDeviceForIdleDetection
-static IDLE_COUNTER: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
 /// [`PoRegisterDeviceForIdleDetection`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-poregisterdeviceforidledetection):
 /// register `device_object` for idle detection; returns a writable idle counter

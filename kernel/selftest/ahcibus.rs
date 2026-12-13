@@ -531,7 +531,7 @@ unsafe extern "C" fn translate_bus_address(
 ) -> u8 {
     // SAFETY: the caller's pointers, per the routine's contract.
     unsafe {
-        crate::hal::dma::HalTranslateBusAddress(
+        crate::hal::exports::HalTranslateBusAddress(
             PCI_BUS,
             u32::from(place().bus),
             bus_address,
@@ -557,7 +557,7 @@ unsafe extern "C" fn get_dma_adapter(
         if (&raw const (*description).InterfaceType).read() == PCI_BUS {
             (&raw mut (*description).BusNumber).write(u32::from(place().bus));
         }
-        crate::hal::dma::IoGetDmaAdapter(
+        crate::hal::exports::IoGetDmaAdapter(
             REPORTED.load(Ordering::Acquire),
             description,
             number_of_map_registers,
@@ -1060,7 +1060,7 @@ impl Bus {
     fn changed(&self) {
         // SAFETY: the device the bus reported.
         unsafe {
-            pnp::export::IoInvalidateDeviceRelations(
+            pnp::exports::IoInvalidateDeviceRelations(
                 REPORTED.load(Ordering::Acquire),
                 BUS_RELATIONS,
             );

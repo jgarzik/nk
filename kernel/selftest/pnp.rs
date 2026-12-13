@@ -673,7 +673,7 @@ impl Bench {
     fn report(&self, count: u32) {
         PRESENT.store(count, Ordering::Release);
         // SAFETY: the device the bus reported.
-        unsafe { pnp::export::IoInvalidateDeviceRelations(self.reported, BUS_RELATIONS) };
+        unsafe { pnp::exports::IoInvalidateDeviceRelations(self.reported, BUS_RELATIONS) };
     }
 }
 
@@ -878,7 +878,7 @@ fn property_of(device: *mut DEVICE_OBJECT, which: u32, room: usize) -> (NTSTATUS
     // SAFETY: a live device object, a buffer of `room` bytes and a
     // length to write.
     let status = unsafe {
-        pnp::export::IoGetDeviceProperty(
+        pnp::exports::IoGetDeviceProperty(
             device,
             which,
             room as u32,
@@ -965,7 +965,7 @@ fn properties(bench: &Bench) -> Result<(), &'static str> {
         // SAFETY: a live device object, a key, a buffer of `room`
         // bytes, and two numbers to write.
         let status = unsafe {
-            pnp::export::IoGetDevicePropertyData(
+            pnp::exports::IoGetDevicePropertyData(
                 pdo,
                 &raw const name,
                 0,
@@ -981,7 +981,7 @@ fn properties(bench: &Bench) -> Result<(), &'static str> {
     let set = |kind: u32, value: &[u8]| {
         // SAFETY: as above; the value is readable.
         unsafe {
-            pnp::export::IoSetDevicePropertyData(
+            pnp::exports::IoSetDevicePropertyData(
                 pdo,
                 &raw const name,
                 0,
@@ -1019,18 +1019,18 @@ fn properties(bench: &Bench) -> Result<(), &'static str> {
     }
     // The system's configuration information is one structure, of the
     // version Windows' has, for drivers to count in.
-    let configuration = pnp::export::IoGetConfigurationInformation();
+    let configuration = pnp::exports::IoGetConfigurationInformation();
     // SAFETY: the structure the routine hands out, the test's to read
     // and write as a driver's is.
     unsafe {
-        if configuration != pnp::export::IoGetConfigurationInformation()
+        if configuration != pnp::exports::IoGetConfigurationInformation()
             || (*configuration).Version != 0x28
         {
             return Err("the configuration information is not one structure of version 0x28");
         }
         let disks = (*configuration).DiskCount;
         (*configuration).DiskCount = disks + 1;
-        if (*pnp::export::IoGetConfigurationInformation()).DiskCount != disks + 1 {
+        if (*pnp::exports::IoGetConfigurationInformation()).DiskCount != disks + 1 {
             return Err("a count written through the pointer did not stay");
         }
         (*configuration).DiskCount = disks;
@@ -1045,7 +1045,7 @@ fn properties(bench: &Bench) -> Result<(), &'static str> {
         let mut handle = nk_ntabi::ob::Handle::NULL;
         // SAFETY: a live device object and a handle to write.
         let status =
-            unsafe { pnp::export::IoOpenDeviceRegistryKey(pdo, kind, 0x2_0019, &raw mut handle) };
+            unsafe { pnp::exports::IoOpenDeviceRegistryKey(pdo, kind, 0x2_0019, &raw mut handle) };
         if status != STATUS_SUCCESS || handle.is_null() {
             return Err("a key of the device did not open");
         }
@@ -1061,7 +1061,7 @@ fn properties(bench: &Bench) -> Result<(), &'static str> {
     let mut handle = nk_ntabi::ob::Handle::NULL;
     // SAFETY: as above.
     let status = unsafe {
-        pnp::export::IoOpenDeviceRegistryKey(bench.function, 1, 0x2_0019, &raw mut handle)
+        pnp::exports::IoOpenDeviceRegistryKey(bench.function, 1, 0x2_0019, &raw mut handle)
     };
     if status != STATUS_INVALID_DEVICE_REQUEST || !handle.is_null() {
         return Err("a key was opened for a device that is not a physical device object");
@@ -1131,8 +1131,10 @@ unsafe extern "C" fn notified(
 /// name and key, enabled and disabled, with a registered callback told
 /// of each.
 fn interface(bench: &Bench) -> Result<(), &'static str> {
-    use pnp::interface::{IoRegisterDeviceInterface, IoSetDeviceInterfaceState};
-    use pnp::notify::{IoRegisterPlugPlayNotification, IoUnregisterPlugPlayNotificationEx};
+    use pnp::exports::{
+        IoRegisterDeviceInterface, IoRegisterPlugPlayNotification, IoSetDeviceInterfaceState,
+        IoUnregisterPlugPlayNotificationEx,
+    };
     let found = child(1).ok_or("the bus's child has no node")?;
     let pdo = found.pdo() as *mut DEVICE_OBJECT;
     let class = ids::guid_from_text(CLASS).ok_or("the class is not a GUID")?;
@@ -1189,7 +1191,7 @@ fn interface(bench: &Bench) -> Result<(), &'static str> {
         let set = |name: *const UNICODE_STRING| {
             // SAFETY: a counted string, a key and four bytes to read.
             unsafe {
-                pnp::interface::IoSetDeviceInterfacePropertyData(
+                pnp::exports::IoSetDeviceInterfacePropertyData(
                     name,
                     &raw const property,
                     0,
@@ -1752,12 +1754,12 @@ fn run(r: &mut Report, _: &BootInfo) {
     };
     let second = CHILDREN[1].load(Ordering::Acquire);
     // SAFETY: a live device object of the test's and a counted string.
-    let reserved = unsafe { pnp::depend::IoReserveDependency(second, &raw const provider, 1) };
+    let reserved = unsafe { pnp::exports::IoReserveDependency(second, &raw const provider, 1) };
     bench.report(2);
     // The worker thread does the rest: wait for it by doing the same.
     pnp::settle();
     r.check("pnp.dependency", || {
-        use pnp::depend::{
+        use pnp::exports::{
             IoReserveDependency, IoResolveDependency, IoSetDependency, IoTestDependency,
         };
         if reserved != STATUS_SUCCESS {
@@ -1835,7 +1837,7 @@ fn run(r: &mut Report, _: &BootInfo) {
         let first = CHILDREN[0].load(Ordering::Acquire);
         let mut numa = 0xEEEE;
         // SAFETY: live device object of the test's, and a number to write.
-        let numa_st = unsafe { pnp::export::IoGetDeviceNumaNode(first, &raw mut numa) };
+        let numa_st = unsafe { pnp::exports::IoGetDeviceNumaNode(first, &raw mut numa) };
         if crate::kcore::smp::highest_node_number() == 0 {
             if numa_st != STATUS_SUCCESS || numa != 0 {
                 return Err("the device is not on node 0");
@@ -1844,20 +1846,20 @@ fn run(r: &mut Report, _: &BootInfo) {
             return Err("multi-node device with no recorded node did not return STATUS_NOT_FOUND");
         }
         // SAFETY: live device objects of the test's, and a number to write.
-        let bad_fn = unsafe { pnp::export::IoGetDeviceNumaNode(bench.function, &raw mut numa) };
+        let bad_fn = unsafe { pnp::exports::IoGetDeviceNumaNode(bench.function, &raw mut numa) };
         if bad_fn != STATUS_INVALID_PARAMETER {
             return Err("a function device object was given a node");
         }
         // Nothing changed: the device stays.
         // SAFETY: `first` is a live test child PDO.
-        unsafe { pnp::export::IoInvalidateDeviceState(first) };
+        unsafe { pnp::exports::IoInvalidateDeviceState(first) };
         pnp::settle();
         if child(1).is_none_or(|node| node.state() != State::Started) {
             return Err("a device whose state is unchanged did not stay started");
         }
         DEVICE_STATE.store(query::PNP_DEVICE_FAILED, Ordering::Release);
         // SAFETY: `first` is a live test child PDO.
-        unsafe { pnp::export::IoInvalidateDeviceState(first) };
+        unsafe { pnp::exports::IoInvalidateDeviceState(first) };
         pnp::settle();
         let found = child(1).ok_or("the first child has no node")?;
         if found.state() != State::Failed || found.problem != node::CM_PROB_FAILED_POST_START {
@@ -1954,7 +1956,7 @@ fn run(r: &mut Report, _: &BootInfo) {
                 let nh = TD_NOTIFY_HANDLE.swap(core::ptr::null_mut(), Ordering::AcqRel);
                 if !nh.is_null() {
                     // SAFETY: self-unregister this callback's registration.
-                    let _ = unsafe { pnp::notify::IoUnregisterPlugPlayNotificationEx(nh) };
+                    let _ = unsafe { pnp::exports::IoUnregisterPlugPlayNotificationEx(nh) };
                 }
                 let fh = TD_FILE_HANDLE.swap(0, Ordering::AcqRel);
                 if fh != 0 {
@@ -1972,7 +1974,7 @@ fn run(r: &mut Report, _: &BootInfo) {
             };
             // SAFETY: live PDO and class GUID.
             let reg_if = unsafe {
-                pnp::interface::IoRegisterDeviceInterface(
+                pnp::exports::IoRegisterDeviceInterface(
                     again,
                     &raw const class,
                     core::ptr::null(),
@@ -1981,8 +1983,7 @@ fn run(r: &mut Report, _: &BootInfo) {
             };
             if reg_if == STATUS_SUCCESS {
                 // SAFETY: registered interface string.
-                let _ =
-                    unsafe { pnp::interface::IoSetDeviceInterfaceState(&raw const link_name, 1) };
+                let _ = unsafe { pnp::exports::IoSetDeviceInterfaceState(&raw const link_name, 1) };
                 // SAFETY: `link_name` was initialised by `IoRegisterDeviceInterface`.
                 let wide = unsafe { crate::rtl::copy_unicode(&raw const link_name) };
                 let link_str = String::from_utf16_lossy(&wide);
@@ -2008,7 +2009,7 @@ fn run(r: &mut Report, _: &BootInfo) {
                             let mut nh = core::ptr::null_mut();
                             // SAFETY: open FILE_OBJECT and live driver object.
                             let nr = unsafe {
-                                pnp::notify::IoRegisterPlugPlayNotification(
+                                pnp::exports::IoRegisterPlugPlayNotification(
                                     EVENT_CATEGORY_TARGET_DEVICE_CHANGE,
                                     0,
                                     fobj,
@@ -2054,7 +2055,7 @@ fn run(r: &mut Report, _: &BootInfo) {
         let leftover_nh = TD_NOTIFY_HANDLE.swap(core::ptr::null_mut(), Ordering::AcqRel);
         if !leftover_nh.is_null() {
             // SAFETY: valid handle.
-            let _ = unsafe { pnp::notify::IoUnregisterPlugPlayNotificationEx(leftover_nh) };
+            let _ = unsafe { pnp::exports::IoUnregisterPlugPlayNotificationEx(leftover_nh) };
         }
         let leftover_fh = TD_FILE_HANDLE.swap(0, Ordering::AcqRel);
         if leftover_fh != 0 {
@@ -2090,7 +2091,7 @@ fn run(r: &mut Report, _: &BootInfo) {
             };
             // SAFETY: live PDO and class GUID.
             let reg_if = unsafe {
-                pnp::interface::IoRegisterDeviceInterface(
+                pnp::exports::IoRegisterDeviceInterface(
                     again2,
                     &raw const class,
                     core::ptr::null(),
@@ -2101,7 +2102,7 @@ fn run(r: &mut Report, _: &BootInfo) {
                 return Err("could not register interface for deferred orderly removal test");
             }
             // SAFETY: registered interface string.
-            let _ = unsafe { pnp::interface::IoSetDeviceInterfaceState(&raw const link_name, 1) };
+            let _ = unsafe { pnp::exports::IoSetDeviceInterfaceState(&raw const link_name, 1) };
             // SAFETY: initialised counted string.
             let link_str = String::from_utf16_lossy(&unsafe {
                 crate::rtl::copy_unicode(&raw const link_name)

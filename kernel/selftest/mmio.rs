@@ -1,7 +1,7 @@
 //! Tests of device memory, contiguous memory and the MDL routines over
 //! system memory, made as a driver makes them: through the exports.
 
-use crate::hal::pci::{HalGetBusDataByOffset, HalSetBusDataByOffset};
+use crate::hal::exports::{HalGetBusDataByOffset, HalSetBusDataByOffset};
 use crate::hal::platform;
 use crate::io::mdl::{
     IoAllocateMdl, IoFreeMdl, MmAllocatePagesForMdlEx, MmBuildMdlForNonPagedPool,

@@ -19,9 +19,9 @@
 #![allow(non_snake_case)]
 
 use super::platform::{self, MAX_ECAM};
-use crate::arch;
-use crate::kcore::{Rank, SpinLock};
-use crate::memory::{self, io::Mmio};
+pub(super) use crate::arch;
+pub(super) use crate::kcore::{Rank, SpinLock};
+pub(super) use crate::memory::{self, io::Mmio};
 use core::ffi::c_void;
 pub(crate) use nk_hal::pci::Function;
 use nk_hal::pci::{self, Piece};
@@ -29,7 +29,7 @@ use nk_hal::pci::{self, Piece};
 /// Lock-owned PCI configuration state: the singleton legacy configuration port
 /// capability, permanently mapped ECAM [`Mmio`] windows, and the last `0xCF8`
 /// address latched by firmware AML.
-struct ConfigState {
+pub(super) struct ConfigState {
     ports: Option<arch::PciPorts>,
     ecam: [Option<Mmio<'static>>; MAX_ECAM],
     aml_address: Option<u32>,
@@ -62,7 +62,7 @@ impl ConfigState {
             && function.function < 8
     }
 
-    fn space(&self, function: Function) -> u32 {
+    pub(super) fn space(&self, function: Function) -> u32 {
         if self.memory(function).is_some() {
             pci::ECAM_SPACE
         } else if self.has_ports(function) {
@@ -102,7 +102,13 @@ impl ConfigState {
     ///
     /// # Safety
     /// `to` is valid for `len` bytes of writes and `offset + len` lies in space.
-    unsafe fn copy_out(&mut self, function: Function, offset: u32, len: u32, to: *mut u8) {
+    pub(super) unsafe fn copy_out(
+        &mut self,
+        function: Function,
+        offset: u32,
+        len: u32,
+        to: *mut u8,
+    ) {
         for piece in pci::pieces(offset, len) {
             let value = self.get(function, piece).unwrap_or(u32::MAX).to_le_bytes();
             let dst = to.wrapping_add((piece.offset - offset) as usize);
@@ -115,7 +121,13 @@ impl ConfigState {
     ///
     /// # Safety
     /// `from` is valid for `len` bytes of reads and `offset + len` lies in space.
-    unsafe fn copy_in(&mut self, function: Function, offset: u32, len: u32, from: *const u8) {
+    pub(super) unsafe fn copy_in(
+        &mut self,
+        function: Function,
+        offset: u32,
+        len: u32,
+        from: *const u8,
+    ) {
         for piece in pci::pieces(offset, len) {
             let mut value = [0u8; 4];
             let src = from.wrapping_add((piece.offset - offset) as usize);
@@ -150,7 +162,7 @@ impl ConfigState {
         }
     }
 
-    fn present(&mut self, function: Function) -> bool {
+    pub(super) fn present(&mut self, function: Function) -> bool {
         let mut vendor = [0xFFu8; 2];
         let mut header_type = [0u8; 1];
         self.copy_out_slice(function, 0, &mut vendor);
@@ -213,7 +225,8 @@ fn write_ports(ports: &mut arch::PciPorts, function: Function, piece: Piece, val
 }
 
 /// Serialises every configuration access and owns the hardware capabilities.
-static CONFIG: SpinLock<ConfigState> = SpinLock::new(Rank::PciConfig, ConfigState::new());
+pub(super) static CONFIG: SpinLock<ConfigState> =
+    SpinLock::new(Rank::PciConfig, ConfigState::new());
 
 /// Map the configuration space the MCFG describes. A stretch that cannot
 /// be mapped is reported and left out: its buses are then reached
@@ -492,7 +505,11 @@ pub(crate) fn write(function: Function, offset: u32, data: &[u8]) -> usize {
 
 /// The function a bus-data routine's arguments name, or `None` for another
 /// kind of bus data.
-fn named_function(bus_data_type: u32, bus_number: u32, slot_number: u32) -> Option<Function> {
+pub(super) fn named_function(
+    bus_data_type: u32,
+    bus_number: u32,
+    slot_number: u32,
+) -> Option<Function> {
     if bus_data_type != pci::PCI_CONFIGURATION {
         return None;
     }
@@ -504,73 +521,6 @@ fn named_function(bus_data_type: u32, bus_number: u32, slot_number: u32) -> Opti
         device,
         function,
     })
-}
-
-/// [`HalGetBusDataByOffset`](https://learn.microsoft.com/en-us/previous-versions/windows/hardware/drivers/ff546599(v=vs.85)):
-/// read a function's PCI configuration space. Returns the bytes read; 0
-/// for a bus that does not exist or bus data that is not
-/// `PCIConfiguration`; for a slot with no function, the bytes of the
-/// vendor register the request covers, set to `PCI_INVALID_VENDORID`
-/// (2 for a read of the header).
-///
-/// # Safety
-/// `buffer` is valid for `length` bytes of writes.
-pub(crate) unsafe extern "C" fn HalGetBusDataByOffset(
-    bus_data_type: u32,
-    bus_number: u32,
-    slot_number: u32,
-    buffer: *mut c_void,
-    offset: u32,
-    length: u32,
-) -> u32 {
-    let Some(function) = named_function(bus_data_type, bus_number, slot_number) else {
-        return 0;
-    };
-    let mut state = CONFIG.lock();
-    let space = state.space(function);
-    if space == 0 {
-        return 0;
-    }
-    if !state.present(function) {
-        drop(state);
-        let len = pci::absent_read(offset, length);
-        // SAFETY: `len` is at most `length`.
-        unsafe { buffer.cast::<u8>().write_bytes(0xFF, len as usize) };
-        return len;
-    }
-    let len = pci::within(offset, length, space);
-    // SAFETY: per the contract; `len` is at most `length`.
-    unsafe { state.copy_out(function, offset, len, buffer.cast()) };
-    len
-}
-
-/// [`HalSetBusDataByOffset`](https://learn.microsoft.com/en-us/previous-versions/windows/hardware/drivers/ff546628(v=vs.85)):
-/// write a function's PCI configuration space. Returns the bytes
-/// written: 0 for a bus that does not exist, bus data that is not
-/// `PCIConfiguration`, or a slot with no function.
-///
-/// # Safety
-/// `buffer` is valid for `length` bytes of reads.
-pub(crate) unsafe extern "C" fn HalSetBusDataByOffset(
-    bus_data_type: u32,
-    bus_number: u32,
-    slot_number: u32,
-    buffer: *mut c_void,
-    offset: u32,
-    length: u32,
-) -> u32 {
-    let Some(function) = named_function(bus_data_type, bus_number, slot_number) else {
-        return 0;
-    };
-    let mut state = CONFIG.lock();
-    let space = state.space(function);
-    if space == 0 || !state.present(function) {
-        return 0;
-    }
-    let len = pci::within(offset, length, space);
-    // SAFETY: per the contract; `len` is at most `length`.
-    unsafe { state.copy_in(function, offset, len, buffer.cast_const().cast()) };
-    len
 }
 
 #[cfg(feature = "selftest")]
