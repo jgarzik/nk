@@ -69,10 +69,12 @@ points to the design document that holds the mechanism.
      `kernel/syscall/services.tsv`, `tools/unsafe_audit_gate.py`
      (`syscall-adapter-boundary`, `syscall-adapter-lints`,
      `user-wrapper-confinement`, `ddi-capture-confinement`,
-     `memory-user-confinement`, `mode_lowering`, `ignored_user_params`, and
-     `interior_export_calls` all enforced mechanically), linear `#[must_use]`
-     `User*` / `Unsupported` handles, `doc/design/image.md`, and
-     `doc/design/syscalls.md`.
+     `memory-user-confinement`, `user-half-confinement`,
+     `requestor-fabrication-confinement`, `requestor-forge-gadget`,
+     `mode_lowering`, `ignored_user_params`, and `interior_export_calls`,
+     with monotonic zero-stale allowlists in `tools/unsafe_ratchet.toml`),
+     linear `#[must_use]` `User*` / `Unsupported` handles, `doc/design/image.md`,
+     and `doc/design/syscalls.md`.
 
 4. **Crossing values are plain data.** Values read from Ring 3 implement
    `FromBytes`; values written to Ring 3 implement `IntoBytes` (all bit patterns

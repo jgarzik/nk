@@ -13,6 +13,47 @@ transmute_allowlist = [
 io_raw_deref_allowlist = [
 ]
 
+ddi_capture_allowlist = [
+    "kernel/alpc/lpc.rs",
+    "kernel/io/mdl.rs",
+    "kernel/io/zwfile.rs",
+    "kernel/memory/view.rs",
+    "kernel/object/event.rs",
+    "kernel/object/mod.rs",
+    "kernel/object/object.rs",
+    "kernel/pnp/devapi.rs",
+    "kernel/pnp/devquery.rs",
+    "kernel/process/create.rs",
+    "kernel/security/mod.rs",
+]
+
+memory_user_allowlist = [
+    "kernel/arch/aarch64/trap.rs",
+    "kernel/arch/aarch64/user.rs",
+    "kernel/arch/x86_64/trap.rs",
+    "kernel/arch/x86_64/user.rs",
+    "kernel/cache/copy.rs",
+    "kernel/io/irp.rs",
+    "kernel/io/mdl.rs",
+    "kernel/kcore/seh.rs",
+    "kernel/memory/cache.rs",
+]
+
+user_half_allowlist = [
+    "kernel/debug/calltrace.rs",
+    "kernel/fsrtl/mod.rs",
+    "kernel/process/info.rs",
+    "kernel/process/mod.rs",
+    "kernel/process/sysdll.rs",
+    "kernel/process/user.rs",
+]
+
+requestor_fabrication_allowlist = [
+    "kernel/io/file/mod.rs",
+    "kernel/registry/mod.rs",
+    "kernel/registry/table.rs",
+]
+
 [production]
 interior_unsafe_fn = 919
 unsafe_stmts = 9506
