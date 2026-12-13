@@ -1183,29 +1183,24 @@ pub(crate) fn query_event(
 /// Shared safe implementation of [`IoCreateNotificationEvent`] (`event_type == 0`)
 /// and [`IoCreateSynchronizationEvent`] (`event_type == 1`).
 fn create_io_event(
-    rq: &Requestor<'_>,
-    oa_in: UserIn<'_, OBJECT_ATTRIBUTES>,
-    h_out: UserOut<'_, Handle>,
+    oa: Option<crate::syscall::capture::CapturedObjectAttributes>,
     event_type: u32,
-) -> *mut nk_ntabi::ke::KEVENT {
-    let Ok(oa) = oa_in.capture_oa() else {
-        return core::ptr::null_mut();
-    };
-    let Ok((pending, obj_ref, existed, named)) =
-        create_event_core(rq, oa, 0x001F_0003, event_type, 1)
-    else {
-        return core::ptr::null_mut();
-    };
+) -> Option<(Handle, *mut nk_ntabi::ke::KEVENT)> {
+    // SAFETY: kernel-mode export creating a kernel-handle event.
+    let rq = unsafe { Requestor::kernel() };
+    let (pending, obj_ref, existed, named) =
+        create_event_core(&rq, oa, 0x001F_0003, event_type, 1).ok()?;
     let ptr = obj_ref.as_ptr();
-    if pending.publish_to(h_out).is_err() {
+    let h = pending.handle();
+    if pending.publish().is_err() {
         if !existed && named {
             super::make_temporary_ref(&obj_ref);
         }
-        return core::ptr::null_mut();
+        return None;
     }
     // The returned pointer is kept alive by `*event_handle` until `ZwClose`.
     drop(obj_ref);
-    ptr
+    Some((h, ptr))
 }
 
 /// [`IoCreateNotificationEvent`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iocreatenotificationevent):
@@ -1223,21 +1218,31 @@ pub(crate) unsafe extern "C" fn IoCreateNotificationEvent(
     if event_handle.is_null() {
         return core::ptr::null_mut();
     }
-    let oa = OBJECT_ATTRIBUTES {
-        Length: u32::try_from(size_of::<OBJECT_ATTRIBUTES>()).unwrap_or(u32::MAX),
-        RootDirectory: core::ptr::null_mut(),
-        ObjectName: event_name.cast_mut(),
-        Attributes: 0x40 | 0x80 | handle::OBJ_KERNEL_HANDLE, // OBJ_CASE_INSENSITIVE | OBJ_OPENIF | OBJ_KERNEL_HANDLE
-        SecurityDescriptor: core::ptr::null_mut(),
-        SecurityQualityOfService: core::ptr::null_mut(),
+    let oa = if event_name.is_null() {
+        None
+    } else {
+        // SAFETY: per caller contract, `event_name` is a readable kernel `UNICODE_STRING`.
+        let Ok(name) = (unsafe {
+            crate::syscall::capture::ddi::capture_unicode_string(
+                event_name,
+                crate::syscall::capture::PreviousMode::Kernel,
+            )
+        }) else {
+            return core::ptr::null_mut();
+        };
+        Some(
+            crate::syscall::capture::CapturedObjectAttributes::for_kernel_name(
+                name,
+                0x40 | 0x80 | handle::OBJ_KERNEL_HANDLE,
+            ),
+        )
     };
-    // SAFETY: kernel-mode export with valid local `oa` and caller pointers per contract.
-    let rq = unsafe { Requestor::kernel() };
-    // SAFETY: local `oa` is valid for the duration of `create_io_event`.
-    let oa_in = unsafe { UserIn::new(&raw const oa, &rq) };
-    // SAFETY: caller guarantees `event_handle` is a writable kernel pointer.
-    let h_out = unsafe { UserOut::new(event_handle, &rq) };
-    create_io_event(&rq, oa_in, h_out, 0)
+    let Some((h, ptr)) = create_io_event(oa, 0) else {
+        return core::ptr::null_mut();
+    };
+    // SAFETY: per caller contract, `event_handle` is a writable kernel pointer.
+    unsafe { event_handle.write_unaligned(h) };
+    ptr
 }
 
 /// [`IoCreateSynchronizationEvent`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iocreatesynchronizationevent):
@@ -1254,21 +1259,31 @@ pub(crate) unsafe extern "C" fn IoCreateSynchronizationEvent(
     if event_handle.is_null() {
         return core::ptr::null_mut();
     }
-    let oa = OBJECT_ATTRIBUTES {
-        Length: u32::try_from(size_of::<OBJECT_ATTRIBUTES>()).unwrap_or(u32::MAX),
-        RootDirectory: core::ptr::null_mut(),
-        ObjectName: event_name.cast_mut(),
-        Attributes: 0x40 | 0x80 | handle::OBJ_KERNEL_HANDLE,
-        SecurityDescriptor: core::ptr::null_mut(),
-        SecurityQualityOfService: core::ptr::null_mut(),
+    let oa = if event_name.is_null() {
+        None
+    } else {
+        // SAFETY: per caller contract, `event_name` is a readable kernel `UNICODE_STRING`.
+        let Ok(name) = (unsafe {
+            crate::syscall::capture::ddi::capture_unicode_string(
+                event_name,
+                crate::syscall::capture::PreviousMode::Kernel,
+            )
+        }) else {
+            return core::ptr::null_mut();
+        };
+        Some(
+            crate::syscall::capture::CapturedObjectAttributes::for_kernel_name(
+                name,
+                0x40 | 0x80 | handle::OBJ_KERNEL_HANDLE,
+            ),
+        )
     };
-    // SAFETY: kernel-mode export with valid local `oa` and caller pointers per contract.
-    let rq = unsafe { Requestor::kernel() };
-    // SAFETY: local `oa` is valid for the duration of `create_io_event`.
-    let oa_in = unsafe { UserIn::new(&raw const oa, &rq) };
-    // SAFETY: caller guarantees `event_handle` is a writable kernel pointer.
-    let h_out = unsafe { UserOut::new(event_handle, &rq) };
-    create_io_event(&rq, oa_in, h_out, 1)
+    let Some((h, ptr)) = create_io_event(oa, 1) else {
+        return core::ptr::null_mut();
+    };
+    // SAFETY: per caller contract, `event_handle` is a writable kernel pointer.
+    unsafe { event_handle.write_unaligned(h) };
+    ptr
 }
 
 // ---- tests --------------------------------------------------------------

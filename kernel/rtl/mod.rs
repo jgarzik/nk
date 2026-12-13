@@ -1114,9 +1114,7 @@ pub(crate) unsafe extern "C" fn RtlUnicodeStringToInt64(
 pub(crate) unsafe extern "C" fn RtlCreateSystemVolumeInformationFolder(
     volume_root_path: *const UNICODE_STRING,
 ) -> NTSTATUS {
-    use nk_ntabi::io::{FILE_SYNCHRONOUS_IO_NONALERT, IO_STATUS_BLOCK};
-    use nk_ntabi::ob::OBJECT_ATTRIBUTES;
-    use nk_ntabi::se::SECURITY_DESCRIPTOR;
+    use nk_ntabi::io::FILE_SYNCHRONOUS_IO_NONALERT;
 
     const FILE_ATTRIBUTE_HIDDEN: u32 = 0x0000_0002;
     const FILE_ATTRIBUTE_SYSTEM: u32 = 0x0000_0004;
@@ -1138,18 +1136,14 @@ pub(crate) unsafe extern "C" fn RtlCreateSystemVolumeInformationFolder(
         path.push(u16::from(b'\\'));
     }
     path.extend("System Volume Information".encode_utf16());
-    let Some(byte_len) = path
+    if path
         .len()
         .checked_mul(2)
         .and_then(|n| u16::try_from(n).ok())
-    else {
+        .is_none()
+    {
         return STATUS_INVALID_PARAMETER;
-    };
-    let mut name = UNICODE_STRING {
-        Length: byte_len,
-        MaximumLength: byte_len,
-        Buffer: path.as_mut_ptr(),
-    };
+    }
 
     // Build a SECURITY_DESCRIPTOR granting FILE_ALL_ACCESS (0x001F_01FF) to
     // NT AUTHORITY\SYSTEM with OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE (0x03).
@@ -1172,75 +1166,46 @@ pub(crate) unsafe extern "C" fn RtlCreateSystemVolumeInformationFolder(
     {
         return nk_ntabi::status::STATUS_INVALID_ACL;
     }
-    let mut sd = SECURITY_DESCRIPTOR {
-        Revision: nk_security::SECURITY_DESCRIPTOR_REVISION,
-        Sbz1: 0,
-        Control: nk_security::SE_DACL_PRESENT,
-        Owner: core::ptr::null_mut(),
-        Group: core::ptr::null_mut(),
-        Sacl: core::ptr::null_mut(),
-        Dacl: dacl.as_mut_ptr().cast(),
+    let Some(acl) = nk_security::Acl::from_vec(dacl.to_vec()) else {
+        return nk_ntabi::status::STATUS_INVALID_ACL;
     };
-
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "OBJECT_ATTRIBUTES size fits in u32"
-    )]
-    let oa_len = core::mem::size_of::<OBJECT_ATTRIBUTES>() as u32;
-    let oa = OBJECT_ATTRIBUTES {
-        Length: oa_len,
-        RootDirectory: core::ptr::null_mut(),
-        ObjectName: &raw mut name,
-        Attributes: OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE,
-        SecurityDescriptor: (&raw mut sd).cast(),
-        SecurityQualityOfService: core::ptr::null_mut(),
+    let sd_copies = crate::security::Copies {
+        control: nk_security::SE_DACL_PRESENT,
+        owner: None,
+        group: None,
+        sacl: None,
+        dacl: Some(acl),
     };
-    let mut iosb = IO_STATUS_BLOCK {
-        Status: 0,
-        Information: 0,
-    };
-    let mut handle = nk_ntabi::ob::Handle::NULL;
-    fn create_svi_inner(
-        rq: &crate::syscall::capture::Requestor<'_>,
-        handle_ptr: &mut nk_ntabi::ob::Handle,
-        oa_ref: &OBJECT_ATTRIBUTES,
-        iosb_ref: &mut IO_STATUS_BLOCK,
-    ) -> NTSTATUS {
-        // SAFETY: `handle_ptr` points to a local stack `Handle` valid across `create_file`.
-        let h_out =
-            unsafe { crate::syscall::capture::UserOut::new(core::ptr::from_mut(handle_ptr), rq) };
-        // SAFETY: `oa_ref` points to a local stack `OBJECT_ATTRIBUTES` valid across `create_file`.
-        let oa_in =
-            unsafe { crate::syscall::capture::UserIn::new(core::ptr::from_ref(oa_ref), rq) };
-        // SAFETY: `iosb_ref` points to a local stack `IO_STATUS_BLOCK` valid across `create_file`.
-        let iosb_out =
-            unsafe { crate::syscall::capture::UserOut::new(core::ptr::from_mut(iosb_ref), rq) };
-        let status = match crate::io::zwfile::create_file(
-            rq,
-            h_out,
+    let oa = crate::syscall::capture::CapturedObjectAttributes::for_kernel_name(
+        path,
+        OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE,
+    )
+    .with_security_descriptor(sd_copies);
+    let body = || {
+        // SAFETY: invoked inside `with_kernel_previous_mode`, so `PreviousMode` is `KernelMode`.
+        let rq = unsafe { crate::syscall::capture::Requestor::kernel() };
+        match crate::io::zwfile::create_file_captured(
+            &rq,
             0x0010_0001, // SYNCHRONIZE | FILE_LIST_DIRECTORY
-            oa_in,
-            iosb_out,
-            crate::syscall::capture::UserIn::null(rq),
+            oa,
+            0,
             FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM,
             0x0000_0007, // FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE
             FILE_OPEN_IF,
             FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT,
-            crate::syscall::capture::UserInBuf::null(rq),
+            None,
+            crate::io::file::Kind::File,
             0,
+            crate::io::file::DriverCreateContext::EMPTY,
         ) {
-            Ok(s) => s.as_raw(),
+            Ok((pending, _iosb, s)) => {
+                // Drop `pending` without publishing so the newly created directory
+                // handle is released cleanly.
+                drop(pending);
+                s.as_raw()
+            }
             Err(e) => e.as_raw(),
-        };
-        if status == STATUS_SUCCESS && !handle_ptr.is_null() {
-            crate::object::handle::close_for(handle_ptr.as_u64(), rq);
         }
-        status
-    }
-    let body = || {
-        // SAFETY: invoked inside `with_kernel_previous_mode`, so `PreviousMode` is `KernelMode`.
-        let rq = unsafe { crate::syscall::capture::Requestor::kernel() };
-        create_svi_inner(&rq, &mut handle, &oa, &mut iosb)
     };
     // SAFETY: kernel-mode export creating System Volume Information directory;
     // switch `PreviousMode` to `KernelMode` across IRP dispatch so external

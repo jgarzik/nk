@@ -22,43 +22,31 @@ use nk_ntabi::ob::{
 };
 use nk_ntabi::status::*;
 
-/// Shared create path used by `create_file`, `IoCreateFileEx`, and
-/// `IoCreateFileSpecifyDeviceObjectHint`.
+/// Core file creation operating on already-captured [`CapturedObjectAttributes`],
+/// allocation size, and validated EA bytes. Returns `(pending_handle, iosb, success)`
+/// so syscall adapters write back through `UserOut` and kernel DDI exports
+/// (`IoCreateFileEx`, `IoFastQueryNetworkAttributes`, `RtlCreateSystemVolumeInformationFolder`)
+/// never construct `User*` wrappers.
 #[allow(clippy::too_many_arguments)]
-fn create_file_inner(
+pub(crate) fn create_file_captured(
     rq: &Requestor<'_>,
-    file_handle: UserOut<'_, Handle>,
     desired_access: u32,
-    object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
-    io_status_block: UserOut<'_, IO_STATUS_BLOCK>,
-    allocation_size: UserIn<'_, i64>,
+    oa: crate::syscall::capture::CapturedObjectAttributes,
+    allocation_size: i64,
     file_attributes: u32,
     share_access: u32,
     create_disposition: u32,
     create_options: u32,
-    ea_buffer: UserInBuf<'_>,
-    ea_length: u32,
+    ea_data: Option<alloc::vec::Vec<u8>>,
     kind: Kind,
     extra_location_flags: u8,
     driver_ctx: super::file::DriverCreateContext,
-) -> NtResult {
-    let oa = object_attributes
-        .capture_oa()?
-        .ok_or(STATUS_INVALID_PARAMETER)?;
-    let allocation_size = allocation_size.read_opt()?.unwrap_or(0);
-    const MAX_EA_LENGTH: u32 = 64 * 1024;
-    let ea_data = if !ea_buffer.is_null() && ea_length != 0 {
-        if ea_length > MAX_EA_LENGTH {
-            return Err(nk_ntabi::nt_err!(STATUS_EA_TOO_LARGE));
-        }
-        let raw = ea_buffer.capture_bytes(ea_length as usize)?;
-        if let Err((status, _)) = file::validate_ea_buffer(raw.as_slice()) {
-            return Err(status.into());
-        }
-        Some(raw)
-    } else {
-        None
-    };
+) -> Result<(file::PendingFileHandle, IO_STATUS_BLOCK, NtSuccess), NtError> {
+    if let Some(ref raw) = ea_data
+        && let Err((status, _)) = file::validate_ea_buffer(raw.as_slice())
+    {
+        return Err(status.into());
+    }
     let root = oa.root();
     let attributes = oa.attributes();
     let qos = oa.qos();
@@ -101,11 +89,8 @@ fn create_file_inner(
                 Status: result.status,
                 Information: result.information,
             };
-            file_handle
-                .write(pending.handle())
-                .and_then(|()| io_status_block.write_iosb(iosb))?;
-            pending.publish()?;
-            NtSuccess::from_status(result.status)
+            let ok = NtSuccess::from_status(result.status)?;
+            Ok((pending, iosb, ok))
         }
         Err(status) => {
             if crate::debug::trace_miss() {
@@ -118,6 +103,59 @@ fn create_file_inner(
             Err(status.into())
         }
     }
+}
+
+/// Shared create path used by `create_file` and `open_file`.
+#[allow(clippy::too_many_arguments)]
+fn create_file_inner(
+    rq: &Requestor<'_>,
+    file_handle: UserOut<'_, Handle>,
+    desired_access: u32,
+    object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
+    io_status_block: UserOut<'_, IO_STATUS_BLOCK>,
+    allocation_size: UserIn<'_, i64>,
+    file_attributes: u32,
+    share_access: u32,
+    create_disposition: u32,
+    create_options: u32,
+    ea_buffer: UserInBuf<'_>,
+    ea_length: u32,
+    kind: Kind,
+    extra_location_flags: u8,
+    driver_ctx: super::file::DriverCreateContext,
+) -> NtResult {
+    let oa = object_attributes
+        .capture_oa()?
+        .ok_or(STATUS_INVALID_PARAMETER)?;
+    let allocation_size = allocation_size.read_opt()?.unwrap_or(0);
+    const MAX_EA_LENGTH: u32 = 64 * 1024;
+    let ea_data = if !ea_buffer.is_null() && ea_length != 0 {
+        if ea_length > MAX_EA_LENGTH {
+            return Err(nk_ntabi::nt_err!(STATUS_EA_TOO_LARGE));
+        }
+        Some(ea_buffer.capture_bytes(ea_length as usize)?)
+    } else {
+        None
+    };
+    let (pending, iosb, ok) = create_file_captured(
+        rq,
+        desired_access,
+        oa,
+        allocation_size,
+        file_attributes,
+        share_access,
+        create_disposition,
+        create_options,
+        ea_data,
+        kind,
+        extra_location_flags,
+        driver_ctx,
+    )?;
+    file_handle
+        .write(pending.handle())
+        .and_then(|()| io_status_block.write_iosb(iosb))?;
+    pending.publish()?;
+    Ok(ok)
 }
 
 /// [`NtCreateFile`](https://learn.microsoft.com/en-us/windows/win32/api/winternl/nf-winternl-ntcreatefile)
@@ -743,36 +781,77 @@ unsafe fn io_create_file_impl(
     // `IO_NO_PARAMETER_CHECKING` is set, otherwise the thread's real
     // `PreviousMode`).
     let rq = unsafe { Requestor::from_mode(mode) };
-    // SAFETY: `UserOut::new` validates/probes `file_handle` according to `rq`.
-    let fh = unsafe { UserOut::new(file_handle, &rq) };
-    // SAFETY: `UserIn::new` validates/probes `object_attributes` according to `rq`.
-    let oa = unsafe { UserIn::new(object_attributes, &rq) };
-    // SAFETY: `UserOut::new` validates/probes `io_status_block` according to `rq`.
-    let iosb = unsafe { UserOut::new(io_status_block, &rq) };
-    // SAFETY: `UserIn::new` validates/probes `allocation_size` according to `rq`.
-    let alloc_sz = unsafe { UserIn::new(allocation_size, &rq) };
-    // SAFETY: `UserInBuf::new_result` validates/probes `ea_buffer` according to `rq`.
-    let ea = unsafe { UserInBuf::new_result(ea_buffer, Ok(ea_length as usize), &rq) };
-    match create_file_inner(
+    // SAFETY: `object_attributes` satisfies `mode` (`KernelMode` valid pointer or `UserMode` probed).
+    let oa = match unsafe {
+        crate::syscall::capture::ddi::capture_object_attributes(object_attributes, &rq)
+    } {
+        Ok(Some(oa)) => oa,
+        Ok(None) => return STATUS_INVALID_PARAMETER,
+        Err(st) => return st,
+    };
+    let alloc_sz = if allocation_size.is_null() {
+        0
+    } else {
+        // SAFETY: `allocation_size` satisfies `mode`.
+        match unsafe { crate::syscall::capture::ddi::read(allocation_size, mode) } {
+            Ok(v) => v,
+            Err(st) => return st,
+        }
+    };
+    const MAX_EA_LENGTH: u32 = 64 * 1024;
+    let ea_data = if !ea_buffer.is_null() && ea_length != 0 {
+        if ea_length > MAX_EA_LENGTH {
+            return STATUS_EA_TOO_LARGE;
+        }
+        // SAFETY: `ea_buffer` / `ea_length` satisfy `mode`.
+        match unsafe {
+            crate::syscall::capture::ddi::capture_bytes(ea_buffer, ea_length as usize, mode)
+        } {
+            Ok(raw) => Some(raw),
+            Err(st) => return st,
+        }
+    } else {
+        None
+    };
+    let (pending, iosb, ok) = match create_file_captured(
         &rq,
-        fh,
         desired_access,
         oa,
-        iosb,
         alloc_sz,
         file_attributes,
         share_access,
         disposition,
         create_options,
-        ea,
-        ea_length,
+        ea_data,
         kind,
         extra_sl,
         driver_ctx,
     ) {
-        Ok(st) => st.as_raw(),
-        Err(e) => e.as_raw(),
+        Ok(r) => r,
+        Err(e) => return e.as_raw(),
+    };
+    // SAFETY: `file_handle` satisfies `mode`.
+    let fh_write =
+        unsafe { crate::syscall::capture::ddi::write(file_handle, pending.handle(), mode) };
+    if let Err(st) = fh_write {
+        return st;
     }
+    let iosb_bytes = crate::syscall::capture::ddi::encode_iosb(iosb);
+    // SAFETY: `io_status_block` satisfies `mode`.
+    let iosb_write = unsafe {
+        crate::syscall::capture::ddi::copy_to_caller(
+            io_status_block.cast::<u8>(),
+            &iosb_bytes,
+            mode,
+        )
+    };
+    if let Err(st) = iosb_write {
+        return st;
+    }
+    if let Err(st) = pending.publish() {
+        return st;
+    }
+    ok.as_raw()
 }
 
 /// [`IoCreateFileSpecifyDeviceObjectHint`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-iocreatefilespecifydeviceobjecthint):
@@ -855,63 +934,90 @@ pub(crate) unsafe extern "C" fn IoQueryInformationByName(
 ) -> NTSTATUS {
     const FILE_READ_ATTRIBUTES: u32 = 0x0080;
     const FILE_SHARE_VALID_FLAGS: u32 = 0x7;
-    fn query_by_name_inner<'s>(
-        rq: &'s Requestor<'s>,
-        oa_in: UserIn<'s, OBJECT_ATTRIBUTES>,
-        caller_iosb: UserOut<'s, IO_STATUS_BLOCK>,
-        info_out: UserOutBuf<'s>,
-        length: u32,
-        file_information_class: u32,
-    ) -> NTSTATUS {
-        let mut handle = Handle::NULL;
-        let mut iosb = IO_STATUS_BLOCK {
-            Status: 0,
-            Information: 0,
-        };
-        let open_st = match open_file(
-            rq,
-            UserOut::from_local(&mut handle, rq),
-            FILE_READ_ATTRIBUTES,
-            oa_in,
-            UserOut::from_local_iosb(&mut iosb, rq),
-            FILE_SHARE_VALID_FLAGS,
-            0,
-        ) {
-            Ok(s) => s.as_raw(),
-            Err(e) => e.as_raw(),
-        };
-        if !nt_success(open_st) {
-            if !caller_iosb.is_null() {
-                caller_iosb.write_iosb(iosb).ok();
-            }
-            return open_st;
-        }
-        let query_st = match query_information_file(
-            rq,
-            handle,
-            caller_iosb,
-            info_out,
-            length,
-            file_information_class,
-        ) {
-            Ok(s) => s.as_raw(),
-            Err(e) => e.as_raw(),
-        };
-        let _ = crate::object::handle::close_for(handle.as_u64(), rq);
-        query_st
+    if file_information.is_null() && length != 0 {
+        return STATUS_ACCESS_VIOLATION;
     }
     // Switch `PreviousMode` to `KernelMode` across IRP dispatch so external
     // filesystem/filter drivers calling `ExGetPreviousMode()` observe `KernelMode`.
     let run = || {
+        // SAFETY: caller guarantees `file_information` / `io_status_block` are writable kernel memory.
+        let copy_out = |dst: *mut u8, src: &[u8]| unsafe {
+            crate::syscall::capture::ddi::copy_to_caller(dst, src, PreviousMode::Kernel)
+        };
         // SAFETY: executing inside `with_kernel_previous_mode`.
         let rq = unsafe { Requestor::kernel() };
         // SAFETY: caller guarantees `object_attributes` is valid kernel memory.
-        let oa = unsafe { UserIn::new(object_attributes, &rq) };
-        // SAFETY: caller guarantees `io_status_block` is writable kernel memory.
-        let iosb = unsafe { UserOut::new(io_status_block, &rq) };
-        // SAFETY: caller guarantees `file_information` is writable kernel memory for `length` bytes.
-        let info = unsafe { UserOutBuf::new_result(file_information, Ok(length as usize), &rq) };
-        query_by_name_inner(&rq, oa, iosb, info, length, file_information_class)
+        let oa = match unsafe {
+            crate::syscall::capture::ddi::capture_object_attributes(object_attributes, &rq)
+        } {
+            Ok(Some(oa)) => oa,
+            Ok(None) => return STATUS_INVALID_PARAMETER,
+            Err(st) => return st,
+        };
+        let (pending, open_iosb, _ok) = match create_file_captured(
+            &rq,
+            FILE_READ_ATTRIBUTES,
+            oa,
+            0,
+            0,
+            FILE_SHARE_VALID_FLAGS,
+            FILE_OPEN,
+            0,
+            None,
+            Kind::File,
+            0,
+            super::file::DriverCreateContext::EMPTY,
+        ) {
+            Ok(r) => r,
+            Err(e) => {
+                if !io_status_block.is_null() {
+                    let bytes = crate::syscall::capture::ddi::encode_iosb(IO_STATUS_BLOCK {
+                        Status: e.as_raw(),
+                        Information: 0,
+                    });
+                    copy_out(io_status_block.cast(), &bytes).ok();
+                }
+                return e.as_raw();
+            }
+        };
+        let handle = pending.handle();
+        if let Err(st) = pending.publish() {
+            return st;
+        }
+        let _ = open_iosb;
+        let len = length as usize;
+        let mut kbuf = match crate::rt::try_zeroed_bytes(len) {
+            Ok(b) => b,
+            Err(st) => {
+                let _ = crate::object::handle::close_for(handle.as_u64(), &rq);
+                return st;
+            }
+        };
+        let out = file::Buffer::of_mut(&mut kbuf);
+        // SAFETY: `out` wraps kernel-owned `kbuf`; `query_information_as` validates handle and bounds.
+        let query_res = unsafe {
+            file::query_information_as(handle.as_u64(), file_information_class, out, &rq)
+        };
+        let _ = crate::object::handle::close_for(handle.as_u64(), &rq);
+        match query_res {
+            Ok(r) => {
+                let copy_len = r.information.min(len);
+                if copy_len != 0
+                    && let Err(st) = copy_out(file_information, &kbuf[..copy_len])
+                {
+                    return st;
+                }
+                if !io_status_block.is_null() {
+                    let bytes = crate::syscall::capture::ddi::encode_iosb(IO_STATUS_BLOCK {
+                        Status: r.status,
+                        Information: r.information,
+                    });
+                    copy_out(io_status_block.cast(), &bytes).ok();
+                }
+                r.status
+            }
+            Err(e) => e.status(),
+        }
     };
     // SAFETY: kernel-mode export with valid caller pointers; restores `PreviousMode` on return/unwind.
     unsafe { crate::kcore::thread::with_kernel_previous_mode(run) }

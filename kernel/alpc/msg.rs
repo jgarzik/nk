@@ -307,7 +307,7 @@ pub(crate) fn send_wait_receive_kernel(
             max_total: max_recv_total,
         },
         UserInOut::null(rq),
-        UserIn::null(rq),
+        None,
         UserOut::null(rq),
     )?;
     Ok(recv_out)
@@ -327,10 +327,9 @@ pub(super) fn send_wait_receive_core<'s>(
     send_message_attributes: UserInOut<'s, ALPC_MESSAGE_ATTRIBUTES>,
     receive_message: RecvTarget<'s>,
     receive_message_attributes: UserInOut<'s, ALPC_MESSAGE_ATTRIBUTES>,
-    timeout: UserIn<'s, i64>,
+    timeout_val: Option<i64>,
     port_context_out: UserOut<'s, UserVa>,
 ) -> NtResult {
-    let timeout_val = timeout.read_opt()?;
     let alertable = (flags & ALPC_MSGFLG_WAIT_ALERTABLE) != 0;
     let (pid, tid) = current_ids();
 
@@ -639,6 +638,7 @@ pub(crate) fn alpc_send_wait_receive_port<'s>(
     receive_message_attributes: UserInOut<'s, ALPC_MESSAGE_ATTRIBUTES>,
     timeout: UserIn<'s, i64>,
 ) -> NtResult {
+    let timeout_val = timeout.read_opt()?;
     let (port_obj, port_id) = ref_port(rq, port_handle)?;
     send_wait_receive_core(
         rq,
@@ -649,7 +649,7 @@ pub(crate) fn alpc_send_wait_receive_port<'s>(
         send_message_attributes,
         RecvTarget::User(receive_message, buffer_length),
         receive_message_attributes,
-        timeout,
+        timeout_val,
         UserOut::null(rq),
     )
 }

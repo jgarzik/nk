@@ -841,41 +841,21 @@ pub(crate) fn set_timer_ex<'s>(
     timer_set_information: UserInBuf<'s>,
     timer_set_information_length: u32,
 ) -> NtResult {
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct TimerSetCoalescableInfo {
-        due_time: i64,
-        apc_routine: *mut c_void,
-        apc_context: *mut c_void,
-        wake_context: *mut c_void,
-        period: u32,
-        tolerable_delay: u32,
-        previous_state: *mut u8,
-    }
-    crate::impl_from_bytes_struct!(TimerSetCoalescableInfo {
-        due_time: i64,
-        apc_routine: *mut c_void,
-        apc_context: *mut c_void,
-        wake_context: *mut c_void,
-        period: u32,
-        tolerable_delay: u32,
-        previous_state: *mut u8,
-    });
     if timer_set_information_class != 0 {
         return Err(nk_ntabi::nt_err!(STATUS_INVALID_INFO_CLASS));
     }
-    if (timer_set_information_length as usize) < size_of::<TimerSetCoalescableInfo>() {
+    if (timer_set_information_length as usize) < 48 {
         return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
     }
-    let info = timer_set_information.capture::<TimerSetCoalescableInfo>()?;
-    let due = info.due_time;
-    if !info.apc_routine.is_null() {
+    let (due, has_apc, period_u32, prev_out) =
+        timer_set_information.capture_timer_set_coalescable()?;
+    if has_apc {
         return Err(nk_ntabi::nt_err!(STATUS_NOT_IMPLEMENTED));
     }
-    if info.period > i32::MAX as u32 {
+    if period_u32 > i32::MAX as u32 {
         return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     }
-    let period = info.period as i32;
+    let period = period_u32 as i32;
     let held = handle::lookup::<UserTimer2, TimerModifyState>(timer_handle, rq)?;
     // SAFETY: `held` keeps the `UserTimer2` alive (`KTIMER` at offset 0, no DPC).
     // Call `KeSetTimerEx` directly with the millisecond `period` so the full
@@ -888,8 +868,7 @@ pub(crate) fn set_timer_ex<'s>(
             core::ptr::null_mut(),
         )
     };
-    let prev_field = crate::nested_out!(TimerSetCoalescableInfo, previous_state: *mut u8);
-    info.nested_user_out(prev_field).write_opt(u8::from(prev))?;
+    prev_out.write_opt(u8::from(prev))?;
     Ok(NtSuccess::SUCCESS)
 }
 

@@ -238,7 +238,7 @@ pub(crate) fn request_wait_reply_port<'s>(
         UserInOut::null(rq),
         RecvTarget::User(reply_message, UserInOut::null(rq)),
         UserInOut::null(rq),
-        UserIn::null(rq),
+        None,
         UserOut::null(rq),
     )
 }
@@ -271,6 +271,7 @@ pub(crate) fn reply_wait_receive_port_ex<'s>(
     receive_message: UserMsgOut<'s>,
     timeout: UserIn<'s, i64>,
 ) -> NtResult {
+    let timeout_val = timeout.read_opt()?;
     let (port_obj, port_id) = ref_port(rq, port_handle)?;
     let flags = if reply_message.is_null() {
         ALPC_MSGFLG_LPC_MODE
@@ -286,7 +287,7 @@ pub(crate) fn reply_wait_receive_port_ex<'s>(
         UserInOut::null(rq),
         RecvTarget::User(receive_message, UserInOut::null(rq)),
         UserInOut::null(rq),
-        timeout,
+        timeout_val,
         port_context,
     )
 }
@@ -424,6 +425,63 @@ pub(crate) fn secure_connect_port(
     )
 }
 
+/// Safe kernel-owned LPC send/receive helper shared by [`LpcRequestPort`] and
+/// [`LpcSendWaitReceivePort`].
+fn lpc_send_wait_receive_owned(
+    port_obj: &ObRef<AlpcPort>,
+    flags: u32,
+    send_owned: Option<(PORT_MESSAGE, alloc::vec::Vec<u8>)>,
+    recv_max_total: Option<usize>,
+    timeout_val: Option<i64>,
+) -> Result<Option<(PORT_MESSAGE, alloc::vec::Vec<u8>)>, NTSTATUS> {
+    let port_id = port_obj.id;
+    // SAFETY: kernel-mode export executing in kernel context.
+    let rq = unsafe { Requestor::kernel() };
+    let mut recv_out = (
+        PORT_MESSAGE {
+            DataLength: 0,
+            TotalLength: 0,
+            Type: 0,
+            DataInfoOffset: 0,
+            ClientId: nk_ntabi::user::CLIENT_ID {
+                UniqueProcess: Handle::NULL,
+                UniqueThread: Handle::NULL,
+            },
+            MessageId: 0,
+            _pad: 0,
+            ClientViewSizeOrCallbackId: 0,
+        },
+        alloc::vec::Vec::new(),
+    );
+    let target = match recv_max_total {
+        Some(max_total) => RecvTarget::Kernel {
+            out: &mut recv_out,
+            max_total,
+        },
+        None => RecvTarget::User(UserMsgOut::null(&rq), UserInOut::null(&rq)),
+    };
+    let st = send_wait_receive_core(
+        &rq,
+        port_obj,
+        port_id,
+        flags | ALPC_MSGFLG_LPC_MODE,
+        SendMsg::Owned(send_owned),
+        UserInOut::null(&rq),
+        target,
+        UserInOut::null(&rq),
+        timeout_val,
+        UserOut::null(&rq),
+    )
+    .map_err(|e| e.as_raw())?;
+    if recv_max_total.is_some() && st.as_raw() == STATUS_SUCCESS {
+        Ok(Some(recv_out))
+    } else if st.as_raw() == STATUS_SUCCESS {
+        Ok(None)
+    } else {
+        Err(st.as_raw())
+    }
+}
+
 /// `LpcRequestPort`: send an asynchronous LPC datagram directly on a live port
 /// object pointer (no temporary kernel handle round-trip).
 ///
@@ -441,25 +499,20 @@ pub(crate) unsafe extern "C" fn LpcRequestPort(
     let Ok(port_obj) = (unsafe { ObRef::new(port_object.cast()) }).downcast::<AlpcPort>() else {
         return STATUS_OBJECT_TYPE_MISMATCH;
     };
-    let port_id = port_obj.id;
-    // SAFETY: kernel-mode export with trusted kernel-mode pointers per contract.
-    let rq = unsafe { Requestor::kernel() };
-    // SAFETY: kernel-mode pointer per contract.
-    let req = unsafe { UserIn::new(request_message, &rq) };
-    match send_wait_receive_core(
-        &rq,
-        &port_obj,
-        port_id,
-        ALPC_MSGFLG_LPC_MODE,
-        SendMsg::In(req),
-        UserInOut::null(&rq),
-        RecvTarget::User(UserMsgOut::null(&rq), UserInOut::null(&rq)),
-        UserInOut::null(&rq),
-        UserIn::null(&rq),
-        UserOut::null(&rq),
-    ) {
-        Ok(st) => st.as_raw(),
-        Err(e) => e.as_raw(),
+    // SAFETY: kernel-mode `request_message` pointer per contract.
+    let msg = match unsafe {
+        crate::syscall::capture::ddi::capture_port_message(
+            request_message,
+            super::MAX_INLINE_MSG,
+            crate::syscall::capture::PreviousMode::Kernel,
+        )
+    } {
+        Ok(m) => m,
+        Err(st) => return st,
+    };
+    match lpc_send_wait_receive_owned(&port_obj, 0, Some(msg), None, None) {
+        Ok(_) => STATUS_SUCCESS,
+        Err(st) => st,
     }
 }
 
@@ -484,32 +537,65 @@ pub(crate) unsafe extern "C" fn LpcSendWaitReceivePort(
     let Ok(port_obj) = (unsafe { ObRef::new(port_object.cast()) }).downcast::<AlpcPort>() else {
         return STATUS_OBJECT_TYPE_MISMATCH;
     };
-    let port_id = port_obj.id;
-    // SAFETY: kernel-mode export with trusted kernel-mode pointers per contract.
-    let rq = unsafe { Requestor::kernel() };
-    // SAFETY: kernel-mode `send_message` pointer per contract.
-    let send = unsafe { UserIn::new(send_message, &rq) };
-    // SAFETY: kernel-mode `receive_message` pointer per contract.
-    let recv = unsafe { UserMsgOut::new(receive_message, &rq) };
-    // SAFETY: kernel-mode `buffer_length` pointer per contract.
-    let blen = unsafe { UserInOut::new(buffer_length, &rq) };
-    // SAFETY: kernel-mode `timeout` pointer per contract.
-    let to = unsafe { UserIn::new(timeout, &rq) };
-    match send_wait_receive_core(
-        &rq,
-        &port_obj,
-        port_id,
-        flags | ALPC_MSGFLG_LPC_MODE,
-        SendMsg::In(send),
-        UserInOut::null(&rq),
-        RecvTarget::User(recv, blen),
-        UserInOut::null(&rq),
-        to,
-        UserOut::null(&rq),
-    ) {
-        Ok(st) => st.as_raw(),
-        Err(e) => e.as_raw(),
+    let send_owned = if send_message.is_null() {
+        None
+    } else {
+        // SAFETY: kernel-mode `send_message` pointer per contract.
+        match unsafe {
+            crate::syscall::capture::ddi::capture_port_message(
+                send_message,
+                super::MAX_INLINE_MSG,
+                crate::syscall::capture::PreviousMode::Kernel,
+            )
+        } {
+            Ok(m) => Some(m),
+            Err(st) => return st,
+        }
+    };
+    let timeout_val = if timeout.is_null() {
+        None
+    } else {
+        // SAFETY: kernel-mode `timeout` pointer per contract.
+        Some(unsafe { timeout.read_unaligned() })
+    };
+    let recv_max = if receive_message.is_null() {
+        None
+    } else if !buffer_length.is_null() {
+        // SAFETY: kernel-mode `buffer_length` pointer per contract.
+        Some(unsafe { buffer_length.read_unaligned() })
+    } else {
+        Some(super::port_max_message_total(port_obj.id))
+    };
+    let recv_out =
+        match lpc_send_wait_receive_owned(&port_obj, flags, send_owned, recv_max, timeout_val) {
+            Ok(r) => r,
+            Err(st) => return st,
+        };
+    if let Some((hdr, payload)) = recv_out {
+        let total = size_of::<PORT_MESSAGE>() + payload.len();
+        let mut wire = match crate::rt::try_vec_with_capacity::<u8>(total) {
+            Ok(v) => v,
+            Err(st) => return st,
+        };
+        wire.extend_from_slice(crate::syscall::pod::IntoBytes::as_bytes(&hdr));
+        wire.extend_from_slice(&payload);
+        // SAFETY: kernel-mode `receive_message` has room for `total <= recv_max` bytes.
+        let cp = unsafe {
+            crate::syscall::capture::ddi::copy_to_caller(
+                receive_message.cast(),
+                &wire,
+                crate::syscall::capture::PreviousMode::Kernel,
+            )
+        };
+        if let Err(st) = cp {
+            return st;
+        }
+        if !buffer_length.is_null() {
+            // SAFETY: kernel-mode `buffer_length` is writable per contract.
+            unsafe { buffer_length.write_unaligned(total) };
+        }
     }
+    STATUS_SUCCESS
 }
 
 /// `NtCreateWaitablePort`: a port made the older way whose handle can be
@@ -550,7 +636,7 @@ pub(crate) fn reply_port<'s>(
         UserInOut::null(rq),
         RecvTarget::User(UserMsgOut::null(rq), UserInOut::null(rq)),
         UserInOut::null(rq),
-        UserIn::null(rq),
+        None,
         UserOut::null(rq),
     )
 }
