@@ -46,6 +46,7 @@ impl safe TtmNotifyDeviceInput(u32) => power::absent::TtmNotifyDeviceInput
 impl safe PoLatencySensitivityHint(u32) => power::absent::PoLatencySensitivityHint
 impl unsafe PoRequestShutdownEvent(*mut *mut core::ffi::c_void) -> nk_ntabi::status::NTSTATUS => power::absent::PoRequestShutdownEvent
 impl safe PoSetUserPresent(u32) => power::absent::PoSetUserPresent
+impl safe PoSetSystemState(u32) => power::absent::PoSetSystemState
 impl unsafe PoCreateThermalRequest(*mut *mut core::ffi::c_void, *mut nk_ntabi::io::DEVICE_OBJECT, *mut nk_ntabi::io::DEVICE_OBJECT, *mut core::ffi::c_void, u32) -> nk_ntabi::status::NTSTATUS => power::thermal::PoCreateThermalRequest
 impl unsafe PoDeleteThermalRequest(*mut core::ffi::c_void) => power::thermal::PoDeleteThermalRequest
 impl unsafe PoGetThermalRequestSupport(*mut core::ffi::c_void, u32) -> u8 => power::thermal::PoGetThermalRequestSupport

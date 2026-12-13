@@ -651,6 +651,10 @@ pub(crate) fn test() -> Result<(), &'static str> {
     if simple(QUERY_POTENTIAL_DRIPS_CONSTRAINT, 8) != STATUS_NOT_SUPPORTED {
         return Err("a low-power idle constraint was answered for a platform without the state");
     }
+    if crate::export::resolve(b"ntoskrnl.exe", b"PoSetSystemState").is_none() {
+        return Err("PoSetSystemState is not exported by ntoskrnl.exe");
+    }
+    absent::PoSetSystemState(0x3);
     Ok(())
 }
 
