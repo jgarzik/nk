@@ -70,6 +70,11 @@ Enforces mechanical invariants in `make gate-fast`:
      `kernel/memory/io.rs` and the monotonic zero-stale `volatile_allowlist`
      in `tools/unsafe_ratchet.toml`; `asm!` / `global_asm!` is forbidden
      everywhere outside `kernel/arch/` (excluding selftest/testhooks).
+ 18. WDK export adapter boundary: every non-`var`, non-`svc` function target in
+     `kernel/export/defs/*.exp` must route to `<subsys>::exports::<Fn>` (or
+     `arch::`, `export::`, `syscall::`), zero `.exp`-exported `extern` function
+     definitions may live in production interior files, and the
+     `export-boundary` TCB category is confined to `exports` / `kernel/export/`.
 """
 
 from __future__ import annotations

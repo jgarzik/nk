@@ -584,10 +584,11 @@ impl<'a, const SIZE: usize> MmioRegion<'a, SIZE> {
         self.write_const::<OFFSET, u64>(value)
     }
 
-    /// Write a `Copy` ABI record at compile-time-verified `OFFSET`.
+    /// Write a padding-free [`nk_pod::IntoBytes`] ABI record at
+    /// compile-time-verified `OFFSET`.
     #[inline]
     #[allow(dead_code)]
-    pub(crate) fn write_val<const OFFSET: usize, T: Copy>(self, value: T) {
+    pub(crate) fn write_val<const OFFSET: usize, T: nk_pod::IntoBytes>(self, value: T) {
         self.write_const::<OFFSET, T>(value)
     }
 

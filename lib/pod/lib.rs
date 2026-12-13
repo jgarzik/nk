@@ -880,6 +880,25 @@ impl_pod_struct!(nk_ntabi::seh::x64::CONTEXT {
     LastExceptionFromRip: u64,
 });
 
+impl_pod_struct!(nk_ntabi::seh::x64::XSTATE_FEATURE {
+    Offset: u32,
+    Size: u32,
+});
+
+impl_pod_struct!(nk_ntabi::seh::x64::XSTATE_CONFIGURATION {
+    EnabledFeatures: u64,
+    EnabledVolatileFeatures: u64,
+    Size: u32,
+    ControlFlags: u32,
+    Features: [nk_ntabi::seh::x64::XSTATE_FEATURE; 64],
+    EnabledSupervisorFeatures: u64,
+    AlignedFeatures: u64,
+    AllFeatureSize: u32,
+    AllFeatures: [u32; 64],
+    _pad_user_visible: u32,
+    EnabledUserVisibleSupervisorFeatures: u64,
+});
+
 impl_pod_struct!(nk_ntabi::seh::arm64::NEON128 {
     Low: u64,
     High: i64,

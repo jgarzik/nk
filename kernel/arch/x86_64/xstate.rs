@@ -481,6 +481,7 @@ pub(crate) fn write_kusd_xstate(kusd: crate::kcore::kuser::KuserShared) {
         AlignedFeatures: 0,
         AllFeatureSize: size,
         AllFeatures: [0; 64],
+        _pad_user_visible: 0,
         EnabledUserVisibleSupervisorFeatures: 0,
     };
     cfg.Features[0] = XSTATE_FEATURE {

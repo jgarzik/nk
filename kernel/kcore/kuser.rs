@@ -85,13 +85,23 @@ impl KuserShared {
 
     #[inline]
     #[allow(dead_code)]
-    pub(crate) fn write_val<const OFFSET: usize, T: Copy>(self, val: T) {
+    pub(crate) fn write_val<const OFFSET: usize, T: nk_pod::IntoBytes>(self, val: T) {
         self.region.write_val::<OFFSET, T>(val);
     }
 
     /// Write a UTF-16 code-unit slice starting at `OFFSET`.
     #[inline]
     pub(crate) fn write_utf16<const OFFSET: usize>(self, units: &[u16]) {
+        let bytes = units
+            .len()
+            .checked_mul(2)
+            .expect("KuserShared::write_utf16 length overflow");
+        assert!(
+            OFFSET
+                .checked_add(bytes)
+                .is_some_and(|end| end <= PAGE_SIZE),
+            "KuserShared::write_utf16 out of bounds",
+        );
         for (i, ch) in units.iter().enumerate() {
             self.region.write16(OFFSET + i * 2, *ch);
         }
