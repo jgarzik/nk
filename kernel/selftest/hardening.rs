@@ -910,7 +910,7 @@ mod x64 {
                 let mut obj_out = core::ptr::null_mut();
                 // SAFETY: valid kernel pointers.
                 let st = unsafe {
-                    crate::object::ObReferenceObjectByName(
+                    crate::object::exports::ObReferenceObjectByName(
                         &raw const dev_us,
                         0x40,
                         core::ptr::null_mut(),
@@ -947,7 +947,7 @@ mod x64 {
                 let mut h_out = core::ptr::null_mut();
                 // SAFETY: valid kernel pointers.
                 let st = unsafe {
-                    crate::object::ObOpenObjectByName(
+                    crate::object::exports::ObOpenObjectByName(
                         &raw const oa_k,
                         &raw const crate::object::object::FILE_TYPE,
                         KERNEL_MODE,
@@ -989,7 +989,7 @@ mod x64 {
                     st_ioc_user,
                     st_ioc_nocheck,
                 ) = unsafe {
-                    let st_sd = crate::object::object::ObCreateObject(
+                    let st_sd = crate::object::exports::ObCreateObject(
                         USER_MODE,
                         &raw const crate::object::object::EVENT_TYPE,
                         bad_sd_oa,
@@ -1015,7 +1015,7 @@ mod x64 {
                     );
                     crate::kcore::thread::set_previous_mode(prev);
                     if !out_u.is_null() {
-                        crate::memory::pool::ExFreePoolWithTag(out_u, 0);
+                        crate::memory::exports::ExFreePoolWithTag(out_u, 0);
                     }
                     let mut out_k: *mut c_void = core::ptr::null_mut();
                     let st_k = crate::process::create::PsCaptureUserProcessParameters(
@@ -1023,7 +1023,7 @@ mod x64 {
                         (&raw const kparams).cast(),
                     );
                     if !out_k.is_null() {
-                        crate::memory::pool::ExFreePoolWithTag(out_k, 0);
+                        crate::memory::exports::ExFreePoolWithTag(out_k, 0);
                     }
                     let null_utf16: [u16; 12] = [
                         u16::from(b'\\'),
@@ -1523,7 +1523,7 @@ mod x64 {
                 let mut vsz = 0usize;
                 // SAFETY: System process is a live `PROCESS_TYPE` object, not a `SECTION_TYPE`.
                 let st_bad_sec = unsafe {
-                    crate::memory::view::MmMapViewOfSection(
+                    crate::memory::exports::MmMapViewOfSection(
                         crate::process::process::system().cast(),
                         crate::process::process::system().cast(),
                         &raw mut base,
@@ -6775,7 +6775,7 @@ nk_harden_ss_end:
         let mut view_sz: usize = 0;
         // SAFETY: `sec_obj` pins the section object; kernel out-pointers.
         let st = unsafe {
-            memory::session::MmMapViewInSystemSpace(
+            memory::exports::MmMapViewInSystemSpace(
                 sec_obj.as_ptr().cast(),
                 &raw mut view_base,
                 &raw mut view_sz,
@@ -6831,7 +6831,7 @@ nk_harden_ss_end:
                 ok
             }
         };
-        let unmap_st = memory::session::MmUnmapViewInSystemSpace(view_base);
+        let unmap_st = memory::exports::MmUnmapViewInSystemSpace(view_base);
         drop(sec_obj);
         let _ = crate::syscall::nt::NtClose(sec_h);
         if !matches!(f1, Some(Ok(()))) || !matches!(f2, Some(Ok(()))) {

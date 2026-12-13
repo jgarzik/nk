@@ -999,7 +999,7 @@ mod embedded_tests {
             // SAFETY: `context` is a live OB-managed silo context object.
             let its_type = core::ptr::eq(unsafe { object::type_of(context.cast()) }, ty);
             // SAFETY: `context` is a live OB-managed object; take a second reference.
-            unsafe { object::ObfReferenceObject(context) };
+            unsafe { crate::object::exports::ObfReferenceObject(context) };
             // SAFETY: release one of the two references held by this test.
             unsafe { PsDereferenceSiloContext(context) };
             let kept = CLEANED.load(Ordering::Acquire) == cleaned;

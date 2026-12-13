@@ -9,7 +9,6 @@ use crate::fsrtl;
 use crate::io::file::{self, OpenRequest};
 use crate::io::{device, irp};
 use crate::memory::pool;
-use crate::object::object;
 use crate::process::process;
 use crate::test::{Group, Report};
 use alloc::vec::Vec;
@@ -241,8 +240,8 @@ fn requestor_process() -> Result<u32, &'static str> {
 /// the same every time, and it is the mapping an open's desired access
 /// is mapped with before the driver sees it.
 fn file_generic_mapping() -> Result<(), &'static str> {
-    let mapping = object::IoGetFileObjectGenericMapping();
-    if mapping.is_null() || mapping != object::IoGetFileObjectGenericMapping() {
+    let mapping = crate::object::exports::IoGetFileObjectGenericMapping();
+    if mapping.is_null() || mapping != crate::object::exports::IoGetFileObjectGenericMapping() {
         return Err("the mapping is not one place");
     }
     // SAFETY: the file type's mapping, which is never written.

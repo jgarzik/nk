@@ -1994,7 +1994,7 @@ fn run(r: &mut Report, _: &BootInfo) {
                         let mut fobj: *mut core::ffi::c_void = core::ptr::null_mut();
                         // SAFETY: open file handle.
                         let ref_st = unsafe {
-                            crate::object::handle::ObReferenceObjectByHandle(
+                            crate::object::exports::ObReferenceObjectByHandle(
                                 nk_ntabi::ob::Handle::from_u64(fh),
                                 0,
                                 crate::object::object::IoFileObjectType.value(),

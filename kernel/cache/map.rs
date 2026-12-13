@@ -15,10 +15,10 @@ use super::{
     MASTER, MasterGuard, Pcm, Scm, TAG_PCM, TAG_SCM, cache_manager_bugcheck, flag, free_in_pool,
     or_raise, trace, wait_lifecycle, wake_lifecycle_waiters,
 };
-use crate::arch::seh::{Context, fourth_argument, stack_argument};
-use crate::memory::pool::PoolBox;
-use crate::memory::{flush, section};
-use crate::object::object;
+pub(super) use crate::arch::seh::{Context, fourth_argument, stack_argument};
+pub(super) use crate::memory::pool::PoolBox;
+pub(super) use crate::memory::{flush, section};
+pub(super) use crate::object::object;
 use core::cell::UnsafeCell;
 use core::ffi::c_void;
 use nk_cache::mbcb::Mbcb;
@@ -219,30 +219,6 @@ fn unlink(m: &mut MasterGuard, scm: &Scm) {
     scm.prev.set(m, core::ptr::null_mut());
 }
 
-/// [`CcInitializeCacheMapEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ccinitializecachemapex):
-/// initialize caching for `file`, returning `1` on success or `0` on failure
-/// instead of raising an exception.
-///
-/// # Safety
-/// As `CcInitializeCacheMap`.
-pub(crate) unsafe extern "C" fn CcInitializeCacheMapEx(
-    file: *mut FILE_OBJECT,
-    sizes: *const CC_FILE_SIZES,
-    pin_access: u8,
-    callbacks: *const CACHE_MANAGER_CALLBACKS,
-    context: *mut c_void,
-    _flags: u32,
-) -> u8 {
-    if file.is_null() || sizes.is_null() {
-        return 0;
-    }
-    // SAFETY: per caller contract.
-    let sz = unsafe { sizes.read_unaligned() };
-    // SAFETY: per caller contract.
-    let r = unsafe { initialize(file, &sz, pin_access != 0, callbacks, context) };
-    u8::from(r.is_ok())
-}
-
 /// What `CcInitializeCacheMap` is entered as (`nk_with_caller_context`):
 /// the fourth argument is the callbacks, the fifth the lazy-write
 /// context.
@@ -275,7 +251,7 @@ unsafe extern "C" fn nk_cc_initialize_cache_map(
 /// # Safety
 /// `file` is a live file object whose section object pointers and FCB
 /// header the file system set up.
-unsafe fn initialize(
+pub(super) unsafe fn initialize(
     file: *mut FILE_OBJECT,
     sizes: &CC_FILE_SIZES,
     pin_access: bool,
@@ -520,7 +496,7 @@ pub(crate) fn uninitialize_cache_map_ref(
 /// # Safety
 /// `file` is a live file object; `event` is null or a live
 /// `CACHE_UNINITIALIZE_EVENT` valid until signalled. At `PASSIVE_LEVEL`.
-unsafe fn uninitialize_cache_map(
+pub(super) unsafe fn uninitialize_cache_map(
     file: *mut FILE_OBJECT,
     truncate: Option<i64>,
     event: *mut CACHE_UNINITIALIZE_EVENT,
@@ -644,21 +620,6 @@ unsafe fn uninitialize_cache_map(
         if deleted { "deleted" } else { "kept" }
     ));
     deleted
-}
-
-/// # Safety
-/// `file` is a live file object; `truncate` null or readable; `event`
-/// null or an initialised `CACHE_UNINITIALIZE_EVENT` that stays valid
-/// until signalled. At `PASSIVE_LEVEL`.
-pub(crate) unsafe extern "C" fn CcUninitializeCacheMap(
-    file: *mut FILE_OBJECT,
-    truncate: *const i64,
-    event: *mut CACHE_UNINITIALIZE_EVENT,
-) -> u8 {
-    // SAFETY: per the contract.
-    let truncate = (!truncate.is_null()).then(|| unsafe { truncate.read_unaligned() });
-    // SAFETY: per the contract.
-    u8::from(unsafe { uninitialize_cache_map(file, truncate, event) })
 }
 
 /// Signal an uninitialize event.

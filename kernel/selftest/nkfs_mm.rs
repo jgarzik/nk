@@ -429,7 +429,8 @@ fn run(verdicts: &mut Vec<(&'static str, Result<(), &'static str>)>) -> Result<(
     cache::unmap_cache_view(&s, slot, false);
     let size = 0x1000i64;
     // SAFETY: the file's section object pointers and a size on this stack.
-    let truncatable = unsafe { flush::MmCanFileBeTruncated(sop.as_ptr(), &raw const size) } != 0;
+    let truncatable =
+        unsafe { crate::memory::exports::MmCanFileBeTruncated(sop.as_ptr(), &raw const size) } != 0;
     verdicts.push((
         "mm.section-truncate",
         if !truncatable || !flush::can_file_be_truncated(sop, None) {

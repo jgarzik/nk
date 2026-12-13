@@ -8,14 +8,14 @@ use crate::io::mdl::{
     MmFreePagesFromMdl, MmMapLockedPagesSpecifyCache, MmProtectMdlSystemAddress,
     MmUnmapLockedPages,
 };
-use crate::memory::contig::{
+use crate::memory::exports::{ExAllocatePoolWithTag, ExFreePool};
+use crate::memory::exports::{
     MmAllocateContiguousMemorySpecifyCache, MmAllocateContiguousNodeMemory, MmFreeContiguousMemory,
     MmFreeContiguousMemorySpecifyCache,
 };
-use crate::memory::io::{
+use crate::memory::exports::{
     MmGetPhysicalAddress, MmGetVirtualForPhysical, MmMapIoSpaceEx, MmUnmapIoSpace,
 };
-use crate::memory::pool::{ExAllocatePoolWithTag, ExFreePool};
 use crate::memory::{PAGE_SIZE, map};
 use crate::test::{Group, Report};
 use core::ffi::c_void;

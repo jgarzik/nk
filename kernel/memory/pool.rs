@@ -12,12 +12,12 @@
 //! check compares, and a bad or overrunning free is reported, not obeyed.
 
 use super::{PAGE_SIZE, alloc_frames, direct_to_phys, free_frames, phys_to_virt};
-use crate::kcore::{Rank, SpinLock};
-use core::marker::PhantomData;
-use core::mem::ManuallyDrop;
-use core::ops::{Deref, DerefMut};
-use core::ptr::NonNull;
-use core::sync::atomic::{AtomicUsize, Ordering};
+pub(super) use crate::kcore::{Rank, SpinLock};
+pub(super) use core::marker::PhantomData;
+pub(super) use core::mem::ManuallyDrop;
+pub(super) use core::ops::{Deref, DerefMut};
+pub(super) use core::ptr::NonNull;
+pub(super) use core::sync::atomic::{AtomicUsize, Ordering};
 use nk_memory::frames::Within;
 #[cfg(feature = "selftest")]
 use nk_memory::heap::Usage;
@@ -325,26 +325,6 @@ pub(crate) fn info(addr: usize) -> Option<(usize, u32)> {
     arena.info(addr - *base).ok()
 }
 
-/// [`ExQueryPoolBlockSize`](https://learn.microsoft.com/en-us/windows-hardware/drivers/):
-/// return the allocated byte size of `pool_block` and clear `*quota_charged`.
-///
-/// # Safety
-/// `pool_block` is a live pool allocation; `quota_charged` is null or writable.
-#[allow(non_snake_case)]
-pub(crate) unsafe extern "C" fn ExQueryPoolBlockSize(
-    pool_block: *const core::ffi::c_void,
-    quota_charged: *mut u8,
-) -> usize {
-    if !quota_charged.is_null() {
-        // SAFETY: per the contract.
-        unsafe { quota_charged.write(0) };
-    }
-    if pool_block.is_null() {
-        return 0;
-    }
-    info(pool_block.addr()).map_or(0, |(size, _)| size)
-}
-
 /// Allocate `size` zeroed bytes. Null if memory is exhausted.
 pub(crate) fn alloc_zeroed(size: usize, tag: u32) -> *mut u8 {
     let ptr = alloc(size, tag);
@@ -506,14 +486,14 @@ pub(crate) fn self_test() -> Result<(), &'static str> {
 }
 
 /// `POOL_QUOTA_FAIL_INSTEAD_OF_RAISE`, or'ed into the pool type.
-const QUOTA_FAIL_INSTEAD_OF_RAISE: u32 = 8;
+pub(super) const QUOTA_FAIL_INSTEAD_OF_RAISE: u32 = 8;
 /// `POOL_RAISE_IF_ALLOCATION_FAILURE`, or'ed into the pool type.
 const RAISE_IF_ALLOCATION_FAILURE: u32 = 16;
 
 /// Raise `STATUS_INSUFFICIENT_RESOURCES` in the routine that calls
 /// this, as `ExRaiseStatus` would there. The caller holds nothing an
 /// unwind would have to give back.
-fn raise_no_memory() -> ! {
+pub(super) fn raise_no_memory() -> ! {
     // SAFETY: raising is what the entry is for; it does not return.
     unsafe {
         crate::arch::seh::nk_entry_ExRaiseStatus(nk_ntabi::status::STATUS_INSUFFICIENT_RESOURCES);
@@ -537,96 +517,9 @@ pub(crate) fn alloc_with_tag(
     block.cast()
 }
 
-/// [`ExAllocatePoolWithTag`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddm/nf-wdm-exallocatepoolwithtag).
-/// Every pool type gets non-paged memory, which is always a legal answer.
-/// When memory is exhausted: null, or with
-/// `POOL_RAISE_IF_ALLOCATION_FAILURE` in the pool type the exception
-/// `STATUS_INSUFFICIENT_RESOURCES`. The contents are unspecified.
-#[allow(non_snake_case)]
-#[deprecated(note = "NT export shim; interior code must call `memory::pool::alloc` or `PoolBox`")]
-pub(crate) extern "C" fn ExAllocatePoolWithTag(
-    pool_type: u32,
-    number_of_bytes: usize,
-    tag: u32,
-) -> *mut core::ffi::c_void {
-    alloc_with_tag(pool_type, number_of_bytes, tag)
-}
-
-/// [`ExAllocatePool2`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exallocatepool2):
-/// a block of `number_of_bytes`, zeroed unless `POOL_FLAG_UNINITIALIZED`
-/// is given. Each of the three pool types is given non-paged memory, as
-/// `ExAllocatePoolWithTag` gives it. When memory is exhausted: null, or
-/// with `POOL_FLAG_RAISE_ON_FAILURE` the exception
-/// `STATUS_INSUFFICIENT_RESOURCES`.
-///
-/// Partial: quota charging, session pool and cache alignment, which no
-/// binary NK runs asks for, stop the system by name.
-#[allow(non_snake_case)]
-pub(crate) extern "C" fn ExAllocatePool2(
-    flags: u64,
-    number_of_bytes: usize,
-    tag: u32,
-) -> *mut core::ffi::c_void {
-    const USE_QUOTA: u64 = 0x1;
-    const UNINITIALIZED: u64 = 0x2;
-    const SESSION: u64 = 0x4;
-    const CACHE_ALIGNED: u64 = 0x8;
-    const RAISE_ON_FAILURE: u64 = 0x20;
-    const NON_PAGED: u64 = 0x40;
-    const NON_PAGED_EXECUTE: u64 = 0x80;
-    const PAGED: u64 = 0x100;
-    let unsupported = flags & (USE_QUOTA | SESSION | CACHE_ALIGNED);
-    let types = flags & (NON_PAGED | NON_PAGED_EXECUTE | PAGED);
-    if unsupported != 0 || types.count_ones() != 1 {
-        crate::debug::bugcheck(format_args!(
-            "ExAllocatePool2: NK does not implement the pool flags {flags:#x}"
-        ));
-    }
-    let block = alloc(number_of_bytes.max(1), tag);
-    if block.is_null() {
-        if flags & RAISE_ON_FAILURE != 0 {
-            raise_no_memory();
-        }
-        return core::ptr::null_mut();
-    }
-    if flags & UNINITIALIZED == 0 {
-        // SAFETY: a fresh block of at least that many bytes.
-        unsafe { block.write_bytes(0, number_of_bytes) };
-    }
-    block.cast()
-}
-
-/// [`ExAllocatePool`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exallocatepool):
-/// `ExAllocatePoolWithTag` under the tag Windows gives a caller that
-/// names none, `None`.
-#[allow(non_snake_case)]
-pub(crate) extern "C" fn ExAllocatePool(
-    pool_type: u32,
-    number_of_bytes: usize,
-) -> *mut core::ffi::c_void {
-    alloc_with_tag(pool_type, number_of_bytes, u32::from_le_bytes(*b"None"))
-}
-
-/// [`ExAllocatePoolWithQuotaTag`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exallocatepoolwithquotatag).
-/// NK charges no quotas: there is one process. When memory is exhausted
-/// it raises `STATUS_INSUFFICIENT_RESOURCES`, unless the caller asked
-/// for null instead (`POOL_QUOTA_FAIL_INSTEAD_OF_RAISE`).
-#[allow(non_snake_case)]
-pub(crate) extern "C" fn ExAllocatePoolWithQuotaTag(
-    pool_type: u32,
-    number_of_bytes: usize,
-    tag: u32,
-) -> *mut core::ffi::c_void {
-    let block = alloc(number_of_bytes.max(1), tag);
-    if block.is_null() && pool_type & QUOTA_FAIL_INSTEAD_OF_RAISE == 0 {
-        raise_no_memory();
-    }
-    block.cast()
-}
-
 /// Handle a [`free`] error by bugchecking with the Windows pool stop code.
 #[inline]
-fn check_free_result(addr: usize, res: Result<(usize, u32), PoolError>) {
+pub(super) fn check_free_result(addr: usize, res: Result<(usize, u32), PoolError>) {
     match res {
         Ok(_) => {}
         Err(PoolError::NotAllocated) => crate::debug::bugcheck(format_args!(
@@ -1135,44 +1028,6 @@ impl<T> IntoIterator for PoolVec<T> {
     }
 }
 
-/// [`ExFreePoolWithTag`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exfreepoolwithtag).
-/// Freeing what was not allocated, or a block written past its end, stops
-/// the system, as on Windows.
-///
-/// # Safety
-/// `p` came from a pool allocation routine and is not used afterwards.
-#[allow(non_snake_case)]
-#[deprecated(note = "NT export shim; interior code must use `PoolBox` or `PoolBlock`")]
-pub(crate) unsafe extern "C" fn ExFreePoolWithTag(p: *mut core::ffi::c_void, _tag: u32) {
-    // SAFETY: pool block is uniquely owned and no longer referenced.
-    check_free_result(p.addr(), unsafe { free(p.cast()) });
-}
-
-/// [`ExFreePool`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-exfreepool):
-/// `ExFreePoolWithTag` for a caller that names no tag.
-///
-/// # Safety
-/// As `ExFreePoolWithTag`.
-#[allow(non_snake_case)]
-#[deprecated(note = "NT export shim; interior code must use `PoolBox` or `PoolBlock`")]
-pub(crate) unsafe extern "C" fn ExFreePool(p: *mut core::ffi::c_void) {
-    // SAFETY: pool block is uniquely owned and no longer referenced.
-    check_free_result(p.addr(), unsafe { free(p.cast()) });
-}
-
-/// [`ExAllocatePoolWithTagPriority`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exallocatepoolwithtagpriority).
-/// The priority says how readily Windows may refuse when memory runs
-/// low. NK refuses only when it has none, which every priority allows.
-#[allow(non_snake_case)]
-pub(crate) extern "C" fn ExAllocatePoolWithTagPriority(
-    pool_type: u32,
-    number_of_bytes: usize,
-    tag: u32,
-    _priority: u32,
-) -> *mut core::ffi::c_void {
-    alloc_with_tag(pool_type, number_of_bytes, tag)
-}
-
 #[cfg(feature = "selftest")]
 /// The variants give what the plain routines give: blocks aligned by
 /// size, a block for no bytes, null (and nothing worse) for more than
@@ -1186,7 +1041,7 @@ pub(crate) fn variants_test() -> Result<u32, &'static str> {
     let mut blocks = 0;
     for (size, align) in [(64, 16), (PAGE_SIZE + 64, PAGE_SIZE), (0, 16)] {
         for priority in PRIORITIES {
-            let block = ExAllocatePoolWithTagPriority(1, size, TAG, priority);
+            let block = super::exports::ExAllocatePoolWithTagPriority(1, size, TAG, priority);
             if block.is_null() {
                 return Err("an allocation with a priority failed");
             }
@@ -1198,12 +1053,12 @@ pub(crate) fn variants_test() -> Result<u32, &'static str> {
             // SAFETY: `block` was allocated above and is freed once.
             #[allow(deprecated)]
             unsafe {
-                ExFreePool(block);
+                super::exports::ExFreePool(block);
             }
             blocks += 1;
         }
     }
-    if !ExAllocatePoolWithTagPriority(0, 1 << 46, TAG, 16).is_null() {
+    if !super::exports::ExAllocatePoolWithTagPriority(0, 1 << 46, TAG, 16).is_null() {
         return Err("more memory than there is was allocated");
     }
     if usage() != before {

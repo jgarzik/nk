@@ -1803,7 +1803,7 @@ fn run_clfs_ktm(r: &mut Report, _info: &BootInfo) {
 
 #[cfg(target_arch = "x86_64")]
 fn clfs_ktm_proof() -> Result<(), &'static str> {
-    use crate::object::{handle, object};
+    use crate::object::object;
     use crate::syscall::zw;
     use crate::transaction;
     use core::ffi::c_void;
@@ -1910,7 +1910,7 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
     let mut rm_obj = core::ptr::null_mut();
     // SAFETY: valid RM handle.
     let st = unsafe {
-        handle::ObReferenceObjectByHandle(
+        crate::object::exports::ObReferenceObjectByHandle(
             rm_h,
             0,
             &raw const object::RM_TYPE,
@@ -1973,7 +1973,7 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
     let mut tx_obj = core::ptr::null_mut();
     // SAFETY: valid TX handle.
     let _ = unsafe {
-        handle::ObReferenceObjectByHandle(
+        crate::object::exports::ObReferenceObjectByHandle(
             tx_h,
             0,
             &raw const object::TX_TYPE,
@@ -2080,7 +2080,7 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
     let mut tx2_obj = core::ptr::null_mut();
     // SAFETY: valid handle.
     let _ = unsafe {
-        handle::ObReferenceObjectByHandle(
+        crate::object::exports::ObReferenceObjectByHandle(
             tx2_h,
             0,
             &raw const object::TX_TYPE,
@@ -2318,7 +2318,7 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
         let mut prm_obj = core::ptr::null_mut();
         // SAFETY: valid handle.
         let _ = unsafe {
-            handle::ObReferenceObjectByHandle(
+            crate::object::exports::ObReferenceObjectByHandle(
                 prm_h,
                 0,
                 &raw const object::RM_TYPE,
@@ -2364,7 +2364,7 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
             let mut tx_obj = core::ptr::null_mut();
             // SAFETY: valid handle.
             let _ = unsafe {
-                handle::ObReferenceObjectByHandle(
+                crate::object::exports::ObReferenceObjectByHandle(
                     txh,
                     0,
                     &raw const object::TX_TYPE,
@@ -2556,7 +2556,7 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
         let mut prm2_obj = core::ptr::null_mut();
         // SAFETY: valid handle.
         let _ = unsafe {
-            handle::ObReferenceObjectByHandle(
+            crate::object::exports::ObReferenceObjectByHandle(
                 prm2_h,
                 0,
                 &raw const object::RM_TYPE,
@@ -2660,7 +2660,7 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
         let mut tx_e_obj = core::ptr::null_mut();
         // SAFETY: valid handle.
         let _ = unsafe {
-            handle::ObReferenceObjectByHandle(
+            crate::object::exports::ObReferenceObjectByHandle(
                 tx_e,
                 0,
                 &raw const object::TX_TYPE,
@@ -2897,7 +2897,7 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
         let mut prm4_obj = core::ptr::null_mut();
         // SAFETY: valid handle.
         let _ = unsafe {
-            handle::ObReferenceObjectByHandle(
+            crate::object::exports::ObReferenceObjectByHandle(
                 prm4_h,
                 0,
                 &raw const object::RM_TYPE,
@@ -3167,7 +3167,7 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
                     return Err("partial-fail test: TM_B/RM_B setup failed");
                 }
                 let mut tmb_obj = core::ptr::null_mut();
-                let _ = handle::ObReferenceObjectByHandle(
+                let _ = crate::object::exports::ObReferenceObjectByHandle(
                     tmb_h,
                     0,
                     &raw const object::TM_TYPE,
@@ -3176,7 +3176,7 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
                     core::ptr::null_mut(),
                 );
                 let mut rmb_obj = core::ptr::null_mut();
-                let _ = handle::ObReferenceObjectByHandle(
+                let _ = crate::object::exports::ObReferenceObjectByHandle(
                     rmb_h,
                     0,
                     &raw const object::RM_TYPE,
@@ -3401,7 +3401,7 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
                             0,
                             core::ptr::null(),
                         ))
-                        && nt_success(handle::ObReferenceObjectByHandle(
+                        && nt_success(crate::object::exports::ObReferenceObjectByHandle(
                             *rm_out,
                             0,
                             &raw const object::RM_TYPE,
@@ -3434,40 +3434,41 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
                     let mut enh = core::ptr::null_mut();
                     // SAFETY: valid kernel handles and pointers for KTM enlist + recovery info.
                     let ok = unsafe {
-                        let got = nt_success(zw::ZwCreateTransaction(
-                            &raw mut txh,
-                            ALL_ACCESS,
-                            &raw const oa,
-                            core::ptr::null(),
-                            mtm_h,
-                            0,
-                            0,
-                            0,
-                            core::ptr::null(),
-                            core::ptr::null(),
-                        )) && nt_success(handle::ObReferenceObjectByHandle(
-                            txh,
-                            0,
-                            &raw const object::TX_TYPE,
-                            0,
-                            &raw mut tx_obj,
-                            core::ptr::null_mut(),
-                        )) && nt_success(transaction::exports::TmCreateEnlistment(
-                            &raw mut enh,
-                            0,
-                            ALL_ACCESS,
-                            &raw const oa,
-                            mrm_obj.cast(),
-                            tx_obj.cast(),
-                            0,
-                            FULL_MASK,
-                            core::ptr::null_mut(),
-                        )) && nt_success(zw::ZwSetInformationEnlistment(
-                            nk_ntabi::ob::Handle::from_raw(enh),
-                            1,
-                            payload.as_ptr().cast(),
-                            payload.len() as u32,
-                        ));
+                        let got =
+                            nt_success(zw::ZwCreateTransaction(
+                                &raw mut txh,
+                                ALL_ACCESS,
+                                &raw const oa,
+                                core::ptr::null(),
+                                mtm_h,
+                                0,
+                                0,
+                                0,
+                                core::ptr::null(),
+                                core::ptr::null(),
+                            )) && nt_success(crate::object::exports::ObReferenceObjectByHandle(
+                                txh,
+                                0,
+                                &raw const object::TX_TYPE,
+                                0,
+                                &raw mut tx_obj,
+                                core::ptr::null_mut(),
+                            )) && nt_success(transaction::exports::TmCreateEnlistment(
+                                &raw mut enh,
+                                0,
+                                ALL_ACCESS,
+                                &raw const oa,
+                                mrm_obj.cast(),
+                                tx_obj.cast(),
+                                0,
+                                FULL_MASK,
+                                core::ptr::null_mut(),
+                            )) && nt_success(zw::ZwSetInformationEnlistment(
+                                nk_ntabi::ob::Handle::from_raw(enh),
+                                1,
+                                payload.as_ptr().cast(),
+                                payload.len() as u32,
+                            ));
                         if !tx_obj.is_null() {
                             object::dereference(tx_obj.cast());
                         }

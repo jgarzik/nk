@@ -20,6 +20,7 @@
 
 use super::slist;
 use crate::kcore::seh::{self, DriverCall, DriverFn, Guard};
+#[cfg(feature = "selftest")]
 use crate::memory::pool;
 use core::ffi::c_void;
 use nk_executive::lookaside::{self, Fields};
@@ -76,14 +77,15 @@ unsafe fn initialize_pool(
         .wrapping_byte_add(core::mem::offset_of!(GENERAL_LOOKASIDE_POOL, Allocate))
         .cast::<DriverFn<ALLOCATE_FUNCTION>>();
     #[allow(deprecated)]
-    let alloc_fn = DriverFn::some(allocate.unwrap_or(pool::ExAllocatePoolWithTag));
+    let alloc_fn =
+        DriverFn::some(allocate.unwrap_or(crate::memory::exports::ExAllocatePoolWithTag));
     // SAFETY: `list` is exclusively owned writable `GENERAL_LOOKASIDE_POOL` storage.
     unsafe { alloc_slot.write(alloc_fn) };
     let free_slot = list
         .wrapping_byte_add(core::mem::offset_of!(GENERAL_LOOKASIDE_POOL, Free))
         .cast::<DriverFn<FREE_FUNCTION>>();
     #[allow(deprecated)]
-    let free_fn = DriverFn::some(free.unwrap_or(pool::ExFreePool));
+    let free_fn = DriverFn::some(free.unwrap_or(crate::memory::exports::ExFreePool));
     // SAFETY: `list` is exclusively owned writable `GENERAL_LOOKASIDE_POOL` storage.
     unsafe { free_slot.write(free_fn) };
     let entry = list

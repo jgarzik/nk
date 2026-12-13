@@ -13,19 +13,19 @@ use super::handle;
 #[cfg(feature = "selftest")]
 use super::handle::OBJ_KERNEL_HANDLE;
 use super::object::{self, ObRef, ObjectType};
-use crate::kcore::wait;
-use crate::syscall::capture::{CapturedObjectAttributes, Requestor};
+pub(super) use crate::kcore::wait;
+pub(super) use crate::syscall::capture::{CapturedObjectAttributes, Requestor};
 use alloc::vec::Vec;
-use core::ffi::c_void;
+pub(super) use core::ffi::c_void;
 #[cfg(feature = "selftest")]
-use nk_ntabi::io::KERNEL_MODE;
-use nk_ntabi::ob::Handle;
-use nk_ntabi::status::*;
+pub(super) use nk_ntabi::io::KERNEL_MODE;
+pub(super) use nk_ntabi::ob::Handle;
+pub(super) use nk_ntabi::status::*;
 use nk_object::handles::Attributes;
 
 /// `SYNCHRONIZE`: the right to wait on an object.
 const SYNCHRONIZE: u32 = 0x0010_0000;
-use nk_ntabi::ob::{
+pub(super) use nk_ntabi::ob::{
     OBJ_EXCLUSIVE, OBJ_FORCE_ACCESS_CHECK, OBJ_INHERIT, OBJ_OPENIF, OBJ_OPENLINK, OBJ_PERMANENT,
 };
 
@@ -1008,7 +1008,10 @@ pub(super) fn query_event_core(
 
 /// Shared safe implementation of [`IoCreateNotificationEvent`] (`event_type == 0`)
 /// and [`IoCreateSynchronizationEvent`] (`event_type == 1`).
-fn create_io_event(name: &[u16], event_type: u32) -> Option<(Handle, *mut nk_ntabi::ke::KEVENT)> {
+pub(super) fn create_io_event(
+    name: &[u16],
+    event_type: u32,
+) -> Option<(Handle, *mut nk_ntabi::ke::KEVENT)> {
     let parent_dir = super::resolve_parent_dir_ref(None, name);
     let sd_bytes = crate::security::assign_created_sd_kernel(
         parent_dir.as_ref(),
@@ -1052,79 +1055,6 @@ fn create_io_event(name: &[u16], event_type: u32) -> Option<(Handle, *mut nk_nta
     // The returned pointer is kept alive by `*event_handle` until `ZwClose`.
     drop(obj_ref);
     Some((h, ptr))
-}
-
-/// [`IoCreateNotificationEvent`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iocreatenotificationevent):
-/// open or create a named notification `KEVENT` in the object namespace, writing
-/// its kernel handle to `*event_handle` and returning the `KEVENT` body pointer.
-///
-/// # Safety
-/// `event_name` is null (unnamed event) or points to a readable `UNICODE_STRING`;
-/// `event_handle` is writable.
-#[allow(non_snake_case)]
-pub(crate) unsafe extern "C" fn IoCreateNotificationEvent(
-    event_name: *const nk_ntabi::io::UNICODE_STRING,
-    event_handle: *mut Handle,
-) -> *mut nk_ntabi::ke::KEVENT {
-    if event_handle.is_null() {
-        return core::ptr::null_mut();
-    }
-    let name = if event_name.is_null() {
-        Vec::new()
-    } else {
-        // SAFETY: per caller contract, `event_name` is a readable kernel `UNICODE_STRING`.
-        let Ok(name) = (unsafe {
-            crate::syscall::capture::ddi::capture_unicode_string(
-                event_name,
-                crate::syscall::capture::PreviousMode::Kernel,
-            )
-        }) else {
-            return core::ptr::null_mut();
-        };
-        name
-    };
-    let Some((h, ptr)) = create_io_event(&name, 0) else {
-        return core::ptr::null_mut();
-    };
-    // SAFETY: per caller contract, `event_handle` is a writable kernel pointer.
-    unsafe { event_handle.write_unaligned(h) };
-    ptr
-}
-
-/// [`IoCreateSynchronizationEvent`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iocreatesynchronizationevent):
-/// open or create a named synchronization `KEVENT` (initially signaled),
-/// writing its kernel handle to `*event_handle` and returning the `KEVENT`.
-///
-/// # Safety
-/// `event_name` is null or a readable `UNICODE_STRING`; `event_handle` is writable.
-#[allow(non_snake_case)]
-pub(crate) unsafe extern "C" fn IoCreateSynchronizationEvent(
-    event_name: *const nk_ntabi::io::UNICODE_STRING,
-    event_handle: *mut Handle,
-) -> *mut nk_ntabi::ke::KEVENT {
-    if event_handle.is_null() {
-        return core::ptr::null_mut();
-    }
-    let name = if event_name.is_null() {
-        Vec::new()
-    } else {
-        // SAFETY: per caller contract, `event_name` is a readable kernel `UNICODE_STRING`.
-        let Ok(name) = (unsafe {
-            crate::syscall::capture::ddi::capture_unicode_string(
-                event_name,
-                crate::syscall::capture::PreviousMode::Kernel,
-            )
-        }) else {
-            return core::ptr::null_mut();
-        };
-        name
-    };
-    let Some((h, ptr)) = create_io_event(&name, 1) else {
-        return core::ptr::null_mut();
-    };
-    // SAFETY: per caller contract, `event_handle` is a writable kernel pointer.
-    unsafe { event_handle.write_unaligned(h) };
-    ptr
 }
 
 // ---- tests --------------------------------------------------------------
@@ -1174,7 +1104,7 @@ mod embedded_tests {
         let mut body = core::ptr::null_mut();
         // SAFETY: the output is a local; the reference is dropped below.
         let found = unsafe {
-            handle::ObReferenceObjectByHandle(
+            crate::object::exports::ObReferenceObjectByHandle(
                 event,
                 EVENT_ALL_ACCESS,
                 object::ExEventObjectType.value(),

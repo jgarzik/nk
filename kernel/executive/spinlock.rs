@@ -660,7 +660,7 @@ pub(crate) fn self_test() -> Result<(), &'static str> {
     }
 
     // `ExAllocatePool` is the pool under the tag `None`.
-    let block = crate::memory::pool::ExAllocatePool(0, 40);
+    let block = crate::memory::exports::ExAllocatePool(0, 40);
     let labelled = crate::memory::pool::info(block.addr());
     // SAFETY: `block` was just allocated by `ExAllocatePool` above.
     drop(unsafe { crate::memory::pool::PoolBlock::adopt(block.cast()) });

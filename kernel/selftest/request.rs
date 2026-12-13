@@ -876,7 +876,8 @@ fn reference_by_pointer() -> Result<u32, &'static str> {
         // given back.
         unsafe {
             let before = object::reference(object.cast());
-            let status = object::ObReferenceObjectByPointer(object, 0, wanted, mode);
+            let status =
+                crate::object::exports::ObReferenceObjectByPointer(object, 0, wanted, mode);
             let after = object::dereference(object.cast());
             let taken = after - (before - 1);
             if status == STATUS_SUCCESS {

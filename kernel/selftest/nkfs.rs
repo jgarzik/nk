@@ -14,7 +14,7 @@
 use crate::io::file::{self, OpenRequest};
 use crate::io::{device, irp, mdl};
 use crate::memory::pool;
-use crate::object::{handle, object};
+use crate::object::object;
 use core::cell::UnsafeCell;
 use core::ffi::c_void;
 use core::mem::MaybeUninit;
@@ -617,7 +617,7 @@ impl Volume {
         // SAFETY: a kernel handle just opened; the reference taken is
         // adopted into `volume.file_ref` until `Volume` is dropped.
         let status = unsafe {
-            handle::ObReferenceObjectByHandle(
+            crate::object::exports::ObReferenceObjectByHandle(
                 nk_ntabi::ob::Handle::from_u64(volume.handle),
                 0,
                 core::ptr::null(),
@@ -647,7 +647,7 @@ impl Volume {
         let mut object: *mut c_void = core::ptr::null_mut();
         // SAFETY: a kernel handle just opened.
         let status = unsafe {
-            handle::ObReferenceObjectByHandle(
+            crate::object::exports::ObReferenceObjectByHandle(
                 nk_ntabi::ob::Handle::from_u64(handle),
                 0,
                 core::ptr::null(),
@@ -719,7 +719,7 @@ impl Volume {
         let mut object: *mut c_void = core::ptr::null_mut();
         // SAFETY: kernel handle just opened.
         let status = unsafe {
-            handle::ObReferenceObjectByHandle(
+            crate::object::exports::ObReferenceObjectByHandle(
                 nk_ntabi::ob::Handle::from_u64(handle),
                 0,
                 core::ptr::null(),

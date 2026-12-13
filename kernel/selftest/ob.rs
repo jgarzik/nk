@@ -574,7 +574,7 @@ fn token_pseudo_handle_type_gating() -> Result<(), &'static str> {
             let mut obj: *mut c_void = core::ptr::null_mut();
             // SAFETY: kernel-mode lookup with valid output pointer; release any returned ref.
             unsafe {
-                let st = handle::ObReferenceObjectByHandle(
+                let st = crate::object::exports::ObReferenceObjectByHandle(
                     h,
                     access,
                     ty,
@@ -898,7 +898,7 @@ mod wait_handles {
         const USER_MODE: i8 = 1;
         // SAFETY: the handles are the caller's; the time limit is a constant.
         unsafe {
-            crate::object::object::ObWaitForMultipleObjects(
+            crate::object::exports::ObWaitForMultipleObjects(
                 handles.len() as u32,
                 handles.as_ptr(),
                 USER_MODE,
@@ -1943,7 +1943,7 @@ mod valid_access {
     }
 
     fn duplicate_user_mode_kernel_target() -> Result<(), &'static str> {
-        use crate::object::object::ObDuplicateObject;
+        use crate::object::exports::ObDuplicateObject;
         use crate::process::process;
         use nk_ntabi::io::USER_MODE;
 
@@ -2403,7 +2403,7 @@ mod private_namespace {
 /// `NtClose` of a pseudo-handle and `NtSetInformationObject`, against
 /// Windows 10 19045 (measured from user mode on the test oracle).
 mod handle_services {
-    use crate::object::handle::ObCloseHandle;
+    use crate::object::exports::ObCloseHandle;
     use crate::syscall::nt::{
         NtClose, NtCreateDirectoryObject, NtCreateEvent, NtQueryObject, NtSetInformationObject,
     };

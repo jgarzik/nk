@@ -851,7 +851,6 @@ fn sid_text() -> Result<(), &'static str> {
 
 /// `RtlGetAppContainerSidType` and `RtlGetAppContainerParent`.
 fn app_container() -> Result<(), &'static str> {
-    use crate::memory::pool;
     use crate::security::sid::{RtlEqualSid, RtlGetAppContainerParent, RtlGetAppContainerSidType};
     const PACKAGE: [u32; 12] = [2, 11, 22, 33, 44, 55, 66, 77, 1001, 1002, 1003, 1004];
     /// The first routine's status and the type it stored; the second's
@@ -867,7 +866,7 @@ fn app_container() -> Result<(), &'static str> {
             let mut right = false;
             if !parent.is_null() {
                 right = RtlEqualSid(parent, SidRoom::new(15, &PACKAGE[..8]).at()) == 1;
-                pool::ExFreePoolWithTag(parent.cast_mut().cast(), 0);
+                crate::memory::exports::ExFreePoolWithTag(parent.cast_mut().cast(), 0);
             }
             (first, kind, second, right)
         }
@@ -1161,7 +1160,7 @@ fn prefix_table() -> Result<(), &'static str> {
         }
     };
     // SAFETY: the block came from the pool and nothing points to it.
-    unsafe { pool::ExFreePoolWithTag(block.cast(), 0) };
+    unsafe { crate::memory::exports::ExFreePoolWithTag(block.cast(), 0) };
     result
 }
 
@@ -1253,7 +1252,7 @@ fn wildcards() -> Result<(), &'static str> {
     fill(&|_| 0x58);
     let all_x = matches("X?X", "abc", 1, table);
     // SAFETY: the block came from the pool and nothing points to it.
-    unsafe { pool::ExFreePoolWithTag(table.cast(), 0) };
+    unsafe { crate::memory::exports::ExFreePoolWithTag(table.cast(), 0) };
     if same != [0, 1] || system != [1, 1, 0] || all_x != 1 {
         return Err("the caller's table of capitals was not used for the name");
     }

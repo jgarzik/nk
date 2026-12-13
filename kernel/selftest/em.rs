@@ -1,7 +1,6 @@
 //! The errata manager, through the routines drivers import.
 
 use crate::executive::em;
-use crate::object::object;
 use crate::test::{Group, Report};
 use core::ffi::c_void;
 use nk_bootinfo::BootInfo;
@@ -89,7 +88,7 @@ fn providers() -> Result<(), &'static str> {
 
         // A provider registers, as pci.sys and acpi.sys do, and holds
         // its driver object.
-        let before = object::ObfReferenceObject(driver.cast());
+        let before = crate::object::exports::ObfReferenceObject(driver.cast());
         if em::EmProviderRegister(driver, entries.as_ptr(), 1, callbacks.as_ptr(), 1, out)
             != STATUS_SUCCESS
             || handle.is_null()
@@ -106,11 +105,11 @@ fn providers() -> Result<(), &'static str> {
         {
             return Err("a second routine for a callback was not refused");
         }
-        let held = object::ObfReferenceObject(driver.cast());
+        let held = crate::object::exports::ObfReferenceObject(driver.cast());
         em::EmProviderDeregister(handle);
         em::EmProviderDeregister(core::ptr::null_mut());
-        object::ObfDereferenceObject(driver.cast());
-        let after = object::ObfDereferenceObject(driver.cast());
+        crate::object::exports::ObfDereferenceObject(driver.cast());
+        let after = crate::object::exports::ObfDereferenceObject(driver.cast());
         if held != before + 2 || after != before - 1 {
             return Err("the provider's driver object was not referenced and released");
         }

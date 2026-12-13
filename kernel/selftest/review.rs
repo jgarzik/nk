@@ -6,8 +6,10 @@ use crate::io::mdl::{IoAllocateMdl, IoFreeMdl, MmUnlockPages};
 use crate::kcore::seh::STATUS_ACCESS_VIOLATION;
 use crate::kcore::{irql, smp, thread, time, wait};
 use crate::memory::pool;
-use crate::object::handle::{self, ObReferenceObjectByHandle};
-use crate::object::object::{ExEventObjectType, ObfDereferenceObject, PsThreadType};
+use crate::object::exports::ObReferenceObjectByHandle;
+use crate::object::exports::ObfDereferenceObject;
+use crate::object::handle::{self};
+use crate::object::object::{ExEventObjectType, PsThreadType};
 use crate::test::{Group, Report, Slot};
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
@@ -1672,9 +1674,10 @@ fn signal_wait_full_sem() -> Result<(), &'static str> {
 /// must enforce real security descriptors (including parent inheritance)
 /// instead of unconditionally succeeding.
 fn ob_auth_access_and_assign() -> Result<(), &'static str> {
-    use crate::object::object::{
-        EVENT_TYPE, ObAssignSecurity, ObCheckCreateObjectAccess, ObCheckObjectAccess,
+    use crate::object::exports::{
+        ObAssignSecurity, ObCheckCreateObjectAccess, ObCheckObjectAccess,
     };
+    use crate::object::object::EVENT_TYPE;
     use crate::security::sid::RtlCreateAcl;
     use crate::security::{
         RtlAddAccessAllowedAce, RtlCreateSecurityDescriptor, RtlSetDaclSecurityDescriptor,
@@ -2025,7 +2028,7 @@ fn mm_session_arch_capability() -> Result<(), &'static str> {
         let mut size: usize = 0x1000;
         // SAFETY: probing arch-capability rejection before any dereference.
         let st = unsafe {
-            crate::memory::session::MmMapViewInSessionSpace(
+            crate::memory::exports::MmMapViewInSessionSpace(
                 core::ptr::null_mut(),
                 &raw mut base,
                 &raw mut size,
@@ -2422,7 +2425,7 @@ fn io_fast_ioctl_user_probe() -> Result<(), &'static str> {
                     let prev = crate::kcore::thread::set_previous_mode(
                         crate::syscall::capture::PreviousMode::User,
                     );
-                    let _ = crate::memory::view::MmCreateSection(
+                    let _ = crate::memory::exports::MmCreateSection(
                         &raw mut sec_obj,
                         0x000F_001F,
                         core::ptr::null(),
@@ -3966,7 +3969,7 @@ fn se_hardening_audit() -> Result<(), &'static str> {
 ///   `SecurityProcedure` on `KEY_TYPE` and `DEVICE_TYPE`;
 /// - `NtDuplicateObject` denies `UserMode` access expansion on null-SD objects.
 fn ob_audit() -> Result<(), &'static str> {
-    use crate::object::{object, security};
+    use crate::object::object;
     use crate::security::impersonate::{PsImpersonateClient, PsRevertToSelf};
     use crate::testhooks::with_user_previous_mode;
     use nk_ntabi::io::{FILE_OBJECT, USER_MODE};
@@ -4119,7 +4122,7 @@ fn ob_audit() -> Result<(), &'static str> {
         let mut obj: *mut c_void = core::ptr::null_mut();
         // SAFETY: creating a new event via ObCreateObject with kernel-stack `oa`.
         let st_cr = unsafe {
-            object::ObCreateObject(
+            crate::object::exports::ObCreateObject(
                 KERNEL_MODE,
                 object::ExEventObjectType.value(),
                 &raw const oa,
@@ -4138,7 +4141,7 @@ fn ob_audit() -> Result<(), &'static str> {
         let st_ins = with_user_previous_mode(|| {
             // SAFETY: `obj` is a freshly created event from `ObCreateObject`; `ObInsertObject` consumes its reference.
             unsafe {
-                object::ObInsertObject(
+                crate::object::exports::ObInsertObject(
                     obj,
                     core::ptr::null_mut(),
                     0x001F_0003,
@@ -4188,11 +4191,12 @@ fn ob_audit() -> Result<(), &'static str> {
     let mut got_sd: *mut c_void = core::ptr::null_mut();
     let mut got_alloc = 0u8;
     // SAFETY: `dev` is a live DEVICE_OBJECT.
-    let st_dev_get =
-        unsafe { security::ObGetObjectSecurity(dev.cast(), &raw mut got_sd, &raw mut got_alloc) };
+    let st_dev_get = unsafe {
+        crate::object::exports::ObGetObjectSecurity(dev.cast(), &raw mut got_sd, &raw mut got_alloc)
+    };
     if st_dev_get == STATUS_SUCCESS && !got_sd.is_null() {
         // SAFETY: matches `ObGetObjectSecurity`.
-        unsafe { security::ObReleaseObjectSecurity(got_sd, got_alloc) };
+        unsafe { crate::object::exports::ObReleaseObjectSecurity(got_sd, got_alloc) };
     }
     // SAFETY: deleting temporary device created above.
     unsafe { IoDeleteDevice(dev) };

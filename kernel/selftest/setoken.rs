@@ -1224,7 +1224,7 @@ fn descriptor_info() -> Result<(), &'static str> {
         if changed {
             // The one the object had is the caller's to free.
             // SAFETY: a pool block from this module.
-            unsafe { crate::memory::pool::ExFreePoolWithTag(old, 0) };
+            unsafe { crate::memory::exports::ExFreePoolWithTag(old, 0) };
         }
         (status, changed)
     };
@@ -1362,7 +1362,7 @@ unsafe fn sid_at(address: u64) -> Vec<u8> {
 
 fn free(block: usize) {
     // SAFETY: a pool block a query handed out, freed once.
-    unsafe { pool::ExFreePoolWithTag(block as *mut c_void, 0) };
+    unsafe { crate::memory::exports::ExFreePoolWithTag(block as *mut c_void, 0) };
 }
 
 /// The System process's token, class by class, as
@@ -3130,7 +3130,7 @@ fn acl_enforcement_on_thread() -> Result<(), &'static str> {
             impersonate_user();
             // SAFETY: `sys_proc` is live forever; `OBJ_FORCE_ACCESS_CHECK` forces `SeAccessCheck`.
             let st_proc = unsafe {
-                crate::object::handle::ObOpenObjectByPointer(
+                crate::object::exports::ObOpenObjectByPointer(
                     sys_proc.cast(),
                     OBJ_KERNEL_HANDLE | OBJ_FORCE_ACCESS_CHECK,
                     core::ptr::null_mut(),
@@ -3148,7 +3148,7 @@ fn acl_enforcement_on_thread() -> Result<(), &'static str> {
                 unsafe { crate::process::process::PsReferencePrimaryToken(sys_proc.cast()) };
             // SAFETY: `sys_tok` is referenced above.
             let st_tok = unsafe {
-                crate::object::handle::ObOpenObjectByPointer(
+                crate::object::exports::ObOpenObjectByPointer(
                     sys_tok.cast(),
                     OBJ_KERNEL_HANDLE | OBJ_FORCE_ACCESS_CHECK,
                     core::ptr::null_mut(),

@@ -366,14 +366,16 @@ fn routine_address() -> Result<(), &'static str> {
 /// Pool with quota is pool: allocated, usable, freed.
 fn pool_quota() -> Result<(), &'static str> {
     let before = pool::usage().blocks;
-    let block = pool::ExAllocatePoolWithQuotaTag(8, 100, u32::from_le_bytes(*b"Test")).cast::<u8>();
+    let block =
+        crate::memory::exports::ExAllocatePoolWithQuotaTag(8, 100, u32::from_le_bytes(*b"Test"))
+            .cast::<u8>();
     if block.is_null() || pool::usage().blocks != before + 1 {
         return Err("a quota allocation did not allocate one block");
     }
     // SAFETY: a fresh block of 100 bytes, freed once.
     unsafe {
         block.write_bytes(0xA5, 100);
-        pool::ExFreePoolWithTag(block.cast(), 0);
+        crate::memory::exports::ExFreePoolWithTag(block.cast(), 0);
     }
     if pool::usage().blocks != before {
         return Err("a quota allocation was not freed");
@@ -489,7 +491,8 @@ fn strings() -> Result<(), &'static str> {
             return Err("_wcsnicmp compared wrongly");
         }
         let before = pool::usage().blocks;
-        let buffer = pool::ExAllocatePoolWithTag(0, 32, u32::from_le_bytes(*b"Test"));
+        let buffer =
+            crate::memory::exports::ExAllocatePoolWithTag(0, 32, u32::from_le_bytes(*b"Test"));
         let mut counted = UNICODE_STRING {
             Length: 8,
             MaximumLength: 32,

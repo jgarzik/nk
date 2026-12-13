@@ -577,7 +577,7 @@ fn receive_empty() -> Result<(), &'static str> {
         )
     };
     // SAFETY: `cb_obj` holds the creation reference from `ExCreateCallback`.
-    let _ = unsafe { crate::object::object::ObfDereferenceObject(cb_obj.cast()) };
+    let _ = unsafe { crate::object::exports::ObfDereferenceObject(cb_obj.cast()) };
     expect("AlpcRegisterCallbackInformation", st, STATUS_SUCCESS)?;
 
     let t0 = crate::kcore::time::interrupt_time();

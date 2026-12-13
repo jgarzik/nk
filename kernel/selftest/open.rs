@@ -1131,7 +1131,7 @@ fn cleanup_then_close(device: *mut DEVICE_OBJECT) -> Result<u32, &'static str> {
     // SAFETY: the file is open, so its object is live; the outputs are
     // locals.
     let status = unsafe {
-        handle::ObOpenObjectByPointer(
+        crate::object::exports::ObOpenObjectByPointer(
             file.cast(),
             0x200,
             core::ptr::null_mut(),

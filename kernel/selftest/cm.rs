@@ -288,7 +288,7 @@ fn values() -> Result<(), &'static str> {
         // SAFETY: the running thread is an object; the handle is closed
         // below.
         unsafe {
-            crate::object::handle::ObOpenObjectByPointer(
+            crate::object::exports::ObOpenObjectByPointer(
                 crate::kcore::thread::CurrentThread::current().ptr().cast(),
                 0x200,
                 core::ptr::null_mut(),
@@ -1335,7 +1335,7 @@ fn stored(string: &mut UNICODE_STRING, allocated: bool) -> Option<(u16, u16, Vec
         .collect();
     if allocated {
         // SAFETY: the query's own block, which nothing else names.
-        unsafe { crate::memory::pool::ExFreePoolWithTag(string.Buffer.cast(), 0) };
+        unsafe { crate::memory::exports::ExFreePoolWithTag(string.Buffer.cast(), 0) };
     }
     let found = (string.Length, string.MaximumLength, text);
     *string = NO_STRING;

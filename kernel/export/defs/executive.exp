@@ -178,7 +178,7 @@ impl safe_key EtwTelemetryCoverageReport(*const core::ffi::c_void) -> nk_ntabi::
 partial safe_key DbgkLkmdRegisterCallback(*const core::ffi::c_void, *mut core::ffi::c_void, u32) -> nk_ntabi::status::NTSTATUS => executive::absent::DbgkLkmdRegisterCallback
 partial unsafe ExRaiseHardError(nk_ntabi::status::NTSTATUS, u32, u32, *const usize, u32, *mut u32) -> nk_ntabi::status::NTSTATUS => executive::absent::ExRaiseHardError
 impl unsafe ExEnterPriorityRegionAndAcquireResourceShared(*mut nk_ntabi::ex::ERESOURCE) -> *mut core::ffi::c_void => executive::resource::ExEnterPriorityRegionAndAcquireResourceShared
-impl unsafe ExQueryPoolBlockSize(*const core::ffi::c_void, *mut u8) -> usize => memory::pool::ExQueryPoolBlockSize
+impl unsafe ExQueryPoolBlockSize(*const core::ffi::c_void, *mut u8) -> usize => memory::exports::ExQueryPoolBlockSize
 impl svc ZwAllocateReserveObject => syscall::zw_export::ZwAllocateReserveObject
 impl svc ZwAssociateWaitCompletionPacket => syscall::zw_export::ZwAssociateWaitCompletionPacket
 impl svc ZwCancelWaitCompletionPacket => syscall::zw_export::ZwCancelWaitCompletionPacket

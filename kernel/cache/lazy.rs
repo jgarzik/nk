@@ -24,15 +24,15 @@
 
 use super::flush::flush_scm;
 use super::{DIRTY, MASTER, Scm, ScmRef, flag, map, trace};
-use crate::kcore::seh::{DriverCall, DriverFn, Guard, Unhandled};
-use crate::kcore::wait;
-use crate::memory::pool;
-use crate::object::object::{ObRef, Opaque};
-use core::cell::Cell;
-use core::ffi::c_void;
-use core::mem::{ManuallyDrop, MaybeUninit};
-use core::ptr::NonNull;
-use core::sync::atomic::Ordering;
+pub(super) use crate::kcore::seh::{DriverCall, DriverFn, Guard, Unhandled};
+pub(super) use crate::kcore::wait;
+pub(super) use crate::memory::pool;
+pub(super) use crate::object::object::{ObRef, Opaque};
+pub(super) use core::cell::Cell;
+pub(super) use core::ffi::c_void;
+pub(super) use core::mem::{ManuallyDrop, MaybeUninit};
+pub(super) use core::ptr::NonNull;
+pub(super) use core::sync::atomic::Ordering;
 use nk_cache::drain::{Attempt, DrainSummary, Outcome};
 use nk_cache::pages::{self, Scan};
 use nk_kcore::BootOnce;
@@ -172,9 +172,9 @@ impl DrainWaiterList {
 
 /// A waiter in [`CcWaitForCurrentLazyWriterActivity`], living on the
 /// caller's stack until its event is signalled.
-struct Barrier {
-    next: *mut Barrier,
-    event: *mut KEVENT,
+pub(super) struct Barrier {
+    pub(super) next: *mut Barrier,
+    pub(super) event: *mut KEVENT,
 }
 
 /// A waiter in [`drain_dirty_for_shutdown`], living on the caller's
@@ -191,7 +191,7 @@ pub(crate) struct Queue {
     tail: *mut Entry,
     /// Waiters waiting for the next scan to finish before joining
     /// `barriers`.
-    post_tick: *mut Barrier,
+    pub(super) post_tick: *mut Barrier,
     /// Waiters waiting for all queued and running work to finish.
     barriers: *mut Barrier,
     /// Waiters waiting for the active multi-batch shutdown drain to
@@ -207,7 +207,7 @@ pub(crate) struct Queue {
     /// Accumulated statistics for the active shutdown drain.
     drain_summary: DrainSummary,
     /// The timer is armed or a scan is under way.
-    scan_active: bool,
+    pub(super) scan_active: bool,
     /// Desired scan-timer state (`Some(delay)` = armed, `None` = cancelled),
     /// applied to `STATICS.timer` outside [`DIRTY`] by [`sync_timer`].
     timer_desired: Option<i64>,
@@ -218,9 +218,9 @@ pub(crate) struct Queue {
     /// [`DIRTY`].
     timer_sync_busy: bool,
     /// A scan is to run.
-    scan_pending: bool,
+    pub(super) scan_pending: bool,
     /// The next scan writes every dirty page.
-    everything: bool,
+    pub(super) everything: bool,
     /// Scans and work items currently executing.
     running: u32,
     /// Bitmask of `STATICS.items` currently queued or running on
@@ -346,7 +346,7 @@ pub(crate) fn init() -> Result<(), &'static str> {
 
 /// Queue an executive critical work item if work is waiting and a slot
 /// is free.
-fn wake() {
+pub(super) fn wake() {
     let slot = {
         let mut d = DIRTY.lock();
         let q = &mut d.queue;
@@ -524,7 +524,7 @@ unsafe extern "C" fn worker_item(parameter: *mut c_void) {
     }
 }
 
-fn run(work: Work) {
+pub(super) fn run(work: Work) {
     match work {
         Work::WriteBehind(scm) => write_behind(scm),
         Work::ReadAhead {
@@ -1069,41 +1069,6 @@ pub(crate) unsafe fn schedule_read_ahead(
         length: u32::try_from(len).unwrap_or(u32::MAX),
     })
     .ok();
-}
-
-/// [`CcWaitForCurrentLazyWriterActivity`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ccwaitforcurrentlazywriteractivity):
-/// run a scan now and wait until its work and everything queued before
-/// is done. NK's scan here writes every dirty page.
-pub(crate) extern "C" fn CcWaitForCurrentLazyWriterActivity() -> NTSTATUS {
-    crate::kcore::irql::expect_passive("CcWaitForCurrentLazyWriterActivity");
-    let mut event = MaybeUninit::<KEVENT>::uninit();
-    // SAFETY: an event on this stack, signalled before it ends.
-    unsafe {
-        wait::init_event_raw(
-            event.as_mut_ptr(),
-            crate::kcore::EventKind::Notification,
-            false,
-        )
-    };
-    let mut barrier = Barrier {
-        next: core::ptr::null_mut(),
-        event: event.as_mut_ptr(),
-    };
-    let b = &raw mut barrier;
-    {
-        let mut d = DIRTY.lock();
-        let q = &mut d.queue;
-        // SAFETY: the fresh barrier, the list's until signalled.
-        unsafe { (*b).next = q.post_tick };
-        q.post_tick = b;
-        q.everything = true;
-        q.scan_active = true;
-        q.scan_pending = true;
-    }
-    wake();
-    // SAFETY: as above.
-    unsafe { wait::wait(Some(event.as_mut_ptr().cast()), None) };
-    STATUS_SUCCESS
 }
 
 /// Drain every eligible dirty or closing cache map across as many

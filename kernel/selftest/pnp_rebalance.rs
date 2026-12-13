@@ -1116,7 +1116,7 @@ fn test_eject_closure() -> Result<(), &'static str> {
         let mut fobj = core::ptr::null_mut();
         // SAFETY: live kernel file handle.
         let r = unsafe {
-            crate::object::handle::ObReferenceObjectByHandle(
+            crate::object::exports::ObReferenceObjectByHandle(
                 nk_ntabi::ob::Handle(fh as usize),
                 0,
                 core::ptr::null_mut(),

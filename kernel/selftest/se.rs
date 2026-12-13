@@ -525,7 +525,7 @@ fn capture() -> Result<(), &'static str> {
         {
             return Err("the captured copy does not hold the original's parts");
         }
-        pool::ExFreePoolWithTag(captured, 0);
+        crate::memory::exports::ExFreePoolWithTag(captured, 0);
         if pool::usage().blocks != before {
             return Err("freeing the captured copy left memory behind");
         }
@@ -568,8 +568,9 @@ fn capture() -> Result<(), &'static str> {
 /// lives as long as the device's memory does.
 fn device() -> Result<(), &'static str> {
     use crate::io::device::{IoCreateDevice, IoDeleteDevice};
-    use crate::object::handle::{ObOpenObjectByPointer, ObReferenceObjectByHandle};
-    use crate::object::object::{ExEventObjectType, IoDeviceObjectType, ObfDereferenceObject};
+    use crate::object::exports::ObfDereferenceObject;
+    use crate::object::exports::{ObOpenObjectByPointer, ObReferenceObjectByHandle};
+    use crate::object::object::{ExEventObjectType, IoDeviceObjectType};
     use crate::syscall::zw::{ZwClose, ZwSetSecurityObject};
     use nk_ntabi::io::{DEVICE_OBJECT, DRIVER_EXTENSION, DRIVER_OBJECT};
 
@@ -748,7 +749,7 @@ fn device() -> Result<(), &'static str> {
             let mut ev_sd = core::ptr::null_mut();
             let mut ev_alloc = 0u8;
             let got_sd = if got_ev == 0 {
-                let st = crate::object::security::ObGetObjectSecurity(
+                let st = crate::object::exports::ObGetObjectSecurity(
                     ev_obj,
                     &raw mut ev_sd,
                     &raw mut ev_alloc,
@@ -760,7 +761,7 @@ fn device() -> Result<(), &'static str> {
             };
             let ev_len = if got_sd == 0 && !ev_sd.is_null() {
                 let n = RtlLengthSecurityDescriptor(ev_sd);
-                crate::object::security::ObReleaseObjectSecurity(ev_sd, ev_alloc);
+                crate::object::exports::ObReleaseObjectSecurity(ev_sd, ev_alloc);
                 n
             } else {
                 0
@@ -794,10 +795,9 @@ fn device() -> Result<(), &'static str> {
 /// the object type's `GenericMapping` (matching `win32kbase!CompositionObject`
 /// opened by `LogonUI.exe`).
 fn ob_insert_maps_generic_explicit_sd() -> Result<(), &'static str> {
-    use crate::object::handle::ObOpenObjectByPointer;
-    use crate::object::object::{
-        ExCompositionObjectType, ObCreateObject, ObInsertObject, ObfDereferenceObject,
-    };
+    use crate::object::exports::ObOpenObjectByPointer;
+    use crate::object::exports::{ObCreateObject, ObInsertObject, ObfDereferenceObject};
+    use crate::object::object::ExCompositionObjectType;
     use crate::syscall::zw::ZwClose;
 
     let ga_sd = nk_security::sddl::parse("D:(A;;GA;;;SY)")
@@ -876,8 +876,9 @@ fn ob_insert_maps_generic_explicit_sd() -> Result<(), &'static str> {
 /// for `dwm.exe` via `ObOpenObjectByPointer(..., UserMode, ...)` while attached
 /// to `dwm.exe`.
 fn unnamed_section_has_null_sd() -> Result<(), &'static str> {
-    use crate::object::handle::{ObOpenObjectByPointer, ObReferenceObjectByHandle};
-    use crate::object::object::{MmSectionObjectType, ObfDereferenceObject};
+    use crate::object::exports::ObfDereferenceObject;
+    use crate::object::exports::{ObOpenObjectByPointer, ObReferenceObjectByHandle};
+    use crate::object::object::MmSectionObjectType;
     use crate::syscall::nt::NtQuerySecurityObject;
     use crate::syscall::zw::{ZwClose, ZwCreateSection};
 

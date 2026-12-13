@@ -17,10 +17,6 @@ io_raw_deref_allowlist = [
 ddi_capture_allowlist = [
     "kernel/io/mdl.rs",
     "kernel/io/zwfile.rs",
-    "kernel/memory/view.rs",
-    "kernel/object/event.rs",
-    "kernel/object/mod.rs",
-    "kernel/object/object.rs",
     "kernel/pnp/devapi.rs",
     "kernel/pnp/devquery.rs",
     "kernel/process/create.rs",

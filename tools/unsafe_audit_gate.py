@@ -232,6 +232,7 @@ RAW_POOL_ALLOC_RE = re.compile(
 )
 RAW_POOL_FREE_ALLOWED_FILES = frozenset(
     {
+        "kernel/memory/exports/pool_ddi.rs",
         "kernel/memory/pool.rs",
         "kernel/rt.rs",
     }

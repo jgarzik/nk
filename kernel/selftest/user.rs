@@ -1713,7 +1713,7 @@ nk_user_stub_cb_end:
 
                 // 8b. MmCopyVirtualMemory round-trip across user pages.
                 let mut copied = 0usize;
-                let st_cpy = memory::vm::MmCopyVirtualMemory(
+                let st_cpy = memory::exports::MmCopyVirtualMemory(
                     proc.cast(),
                     ebase.cast_const(),
                     proc.cast(),
@@ -1736,8 +1736,11 @@ nk_user_stub_cb_end:
                 }
 
                 // 8c. MmSecureVirtualMemory blocks free and incompatible protect until released.
-                let sec_h =
-                    memory::vm::MmSecureVirtualMemory(ebase, memory::PAGE_SIZE, PAGE_READWRITE);
+                let sec_h = memory::exports::MmSecureVirtualMemory(
+                    ebase,
+                    memory::PAGE_SIZE,
+                    PAGE_READWRITE,
+                );
                 if sec_h.is_null() {
                     return Err("MmSecureVirtualMemory returned null");
                 }
@@ -1759,7 +1762,7 @@ nk_user_stub_cb_end:
                     PAGE_READONLY,
                     &raw mut old_p,
                 );
-                memory::vm::MmUnsecureVirtualMemory(sec_h);
+                memory::exports::MmUnsecureVirtualMemory(sec_h);
                 if free_blocked != nk_ntabi::status::STATUS_UNABLE_TO_FREE_VM
                     || prot_blocked != nk_ntabi::status::STATUS_CONFLICTING_ADDRESSES
                 {
@@ -2523,11 +2526,11 @@ nk_user_stub_cb_end:
 
     #[cfg(target_arch = "x86_64")]
     pub(super) fn run_session() -> Result<(), &'static str> {
-        use crate::memory::session::{
+        use crate::memory::exports::MmCreateSection;
+        use crate::memory::exports::{
             MmCommitSessionMappedView, MmMapViewInSessionSpace, MmUnmapViewInSessionSpace,
-            SESSION_VIEW_BASE,
         };
-        use crate::memory::view::MmCreateSection;
+        use crate::memory::session::SESSION_VIEW_BASE;
         use crate::object::object;
         use crate::process::session as ps_session;
         use crate::rtl::{RtlGetActiveConsoleId, RtlSetActiveConsoleId};
@@ -3215,7 +3218,7 @@ nk_user_stub_cb_end:
     ///   and `NtProtectVirtualMemory` enforces section max protection;
     /// - `MmIsIoSpaceActive` tracks real `MmMapIoSpaceEx`/`MmUnmapIoSpace` state.
     pub(super) fn run_mm_hardening() -> Result<(), &'static str> {
-        use crate::memory::view::MmCreateSection;
+        use crate::memory::exports::MmCreateSection;
         use crate::syscall::zw;
         use core::ffi::c_void;
         use core::mem::MaybeUninit;
@@ -3232,25 +3235,31 @@ nk_user_stub_cb_end:
         };
 
         // 1. M-16: `MmIsIoSpaceActive` tracks real active I/O space mappings.
-        if memory::MmIsIoSpaceActive(-1, 4096) != 0 || memory::MmIsIoSpaceActive(0x1000, 0) != 0 {
+        if memory::exports::MmIsIoSpaceActive(-1, 4096) != 0
+            || memory::exports::MmIsIoSpaceActive(0x1000, 0) != 0
+        {
             return Err("MmIsIoSpaceActive accepted invalid range");
         }
         let test_frame =
             memory::OwnedFrame::alloc().ok_or("no frame for MmIsIoSpaceActive test")?;
         let test_pa = test_frame.pa();
-        if memory::MmIsIoSpaceActive(test_pa.raw() as i64, memory::PAGE_SIZE) != 0 {
+        if memory::exports::MmIsIoSpaceActive(test_pa.raw() as i64, memory::PAGE_SIZE) != 0 {
             return Err("MmIsIoSpaceActive reported unmapped PA as active");
         }
-        let mapped_io =
-            memory::io::MmMapIoSpaceEx(test_pa.raw() as i64, memory::PAGE_SIZE, PAGE_READWRITE);
+        let mapped_io = memory::exports::MmMapIoSpaceEx(
+            test_pa.raw() as i64,
+            memory::PAGE_SIZE,
+            PAGE_READWRITE,
+        );
         if mapped_io.is_null() {
             return Err("MmMapIoSpaceEx failed");
         }
         let active_while_mapped =
-            memory::MmIsIoSpaceActive(test_pa.raw() as i64, memory::PAGE_SIZE);
+            memory::exports::MmIsIoSpaceActive(test_pa.raw() as i64, memory::PAGE_SIZE);
         // SAFETY: `mapped_io` came from `MmMapIoSpaceEx` for `PAGE_SIZE` bytes.
-        unsafe { memory::io::MmUnmapIoSpace(mapped_io, memory::PAGE_SIZE) };
-        let active_after_unmap = memory::MmIsIoSpaceActive(test_pa.raw() as i64, memory::PAGE_SIZE);
+        unsafe { memory::exports::MmUnmapIoSpace(mapped_io, memory::PAGE_SIZE) };
+        let active_after_unmap =
+            memory::exports::MmIsIoSpaceActive(test_pa.raw() as i64, memory::PAGE_SIZE);
         drop(test_frame);
         if active_while_mapped != 1 || active_after_unmap != 0 {
             return Err("MmIsIoSpaceActive did not reflect MmMapIoSpaceEx/MmUnmapIoSpace state");
@@ -3625,7 +3634,7 @@ nk_user_stub_cb_end:
                 let mut df_vsz: usize = memory::PAGE_SIZE;
                 // SAFETY: mapping data-file view via `MmMapViewOfSection`.
                 if unsafe {
-                    memory::view::MmMapViewOfSection(
+                    memory::exports::MmMapViewOfSection(
                         df_sec,
                         proc.cast(),
                         &raw mut df_view,
