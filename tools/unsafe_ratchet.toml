@@ -15,7 +15,7 @@ io_raw_deref_allowlist = [
 
 [production]
 interior_unsafe_fn = 924
-unsafe_stmts = 9585
+unsafe_stmts = 9579
 safe_fn_raw_ptr = 129
 unsafe_impl_send_sync = 58
 missing_invariants = 0
@@ -261,7 +261,7 @@ raw_resource_pushlock = 0
 
 [subsystems.io]
 interior_unsafe_fn = 191
-unsafe_stmts = 2205
+unsafe_stmts = 2202
 safe_fn_raw_ptr = 16
 unsafe_impl_send_sync = 4
 missing_invariants = 0
@@ -381,7 +381,7 @@ raw_resource_pushlock = 0
 
 [subsystems.pnp]
 interior_unsafe_fn = 23
-unsafe_stmts = 220
+unsafe_stmts = 219
 safe_fn_raw_ptr = 0
 unsafe_impl_send_sync = 3
 missing_invariants = 0
@@ -453,7 +453,7 @@ raw_resource_pushlock = 0
 
 [subsystems.registry]
 interior_unsafe_fn = 4
-unsafe_stmts = 59
+unsafe_stmts = 58
 safe_fn_raw_ptr = 0
 unsafe_impl_send_sync = 0
 missing_invariants = 0
@@ -549,7 +549,7 @@ raw_resource_pushlock = 0
 
 [subsystems.syscall]
 interior_unsafe_fn = 49
-unsafe_stmts = 87
+unsafe_stmts = 86
 safe_fn_raw_ptr = 0
 unsafe_impl_send_sync = 0
 missing_invariants = 0

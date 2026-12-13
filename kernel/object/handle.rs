@@ -2529,13 +2529,10 @@ mod embedded_tests {
                 drop(pending);
                 return Err("reserved PendingHandle was visible before publish");
             }
-            // SAFETY: intentionally unmapped user VA to force copy-out failure.
-            let bad_out = unsafe {
-                crate::syscall::capture::UserOut::<nk_ntabi::ob::Handle>::new(
-                    core::ptr::with_exposed_provenance_mut(0x1000),
-                    &user_rq,
-                )
-            };
+            let bad_out =
+                crate::syscall::capture::UserOut::<nk_ntabi::ob::Handle>::selftest_unmapped(
+                    0x1000, &user_rq,
+                );
             if pending.publish_to(bad_out) != Err(STATUS_ACCESS_VIOLATION) {
                 return Err("PendingHandle::publish_to did not fail on unmapped UserOut");
             }

@@ -37,7 +37,6 @@ pub(crate) use request::*;
 
 use super::device;
 use crate::kcore;
-use crate::memory::user;
 use crate::object::object::ObRef;
 use crate::object::{handle, object};
 use crate::syscall::capture::{PreviousMode, Requestor};
@@ -433,38 +432,32 @@ pub(super) fn file_for(
 /// `mm::user::copy`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Buffer {
-    pub(super) ptr: *mut u8,
+    inner: crate::syscall::capture::IoBuffer,
     pub(super) len: usize,
 }
 
 impl Buffer {
     /// No buffer: a null pointer and no length.
     pub(crate) const NONE: Self = Self {
-        ptr: core::ptr::null_mut(),
+        inner: crate::syscall::capture::IoBuffer::NONE,
         len: 0,
     };
 
     /// Construct from a read-only kernel slice. An empty slice is no buffer.
     pub(in crate::io) fn of(bytes: &[u8]) -> Self {
-        if bytes.is_empty() {
-            Self::NONE
-        } else {
-            Self {
-                ptr: bytes.as_ptr().cast_mut(),
-                len: bytes.len(),
-            }
+        let inner = crate::syscall::capture::IoBuffer::of(bytes);
+        Self {
+            len: inner.len(),
+            inner,
         }
     }
 
     /// Construct from a writable kernel slice, preserving mutable provenance.
     pub(in crate::io) fn of_mut(bytes: &mut [u8]) -> Self {
-        if bytes.is_empty() {
-            Self::NONE
-        } else {
-            Self {
-                ptr: bytes.as_mut_ptr(),
-                len: bytes.len(),
-            }
+        let inner = crate::syscall::capture::IoBuffer::of_mut(bytes);
+        Self {
+            len: inner.len(),
+            inner,
         }
     }
 
@@ -473,10 +466,10 @@ impl Buffer {
     pub(in crate::io) fn from_user_in(
         buf: crate::syscall::capture::UserInBuf<'_>,
     ) -> Result<Self, NTSTATUS> {
-        let (ptr, len) = buf.into_raw_parts()?;
+        let inner = buf.into_io_buffer()?;
         Ok(Self {
-            ptr: ptr.cast_mut(),
-            len,
+            len: inner.len(),
+            inner,
         })
     }
 
@@ -485,26 +478,42 @@ impl Buffer {
     pub(in crate::io) fn from_user_out(
         buf: crate::syscall::capture::UserOutBuf<'_>,
     ) -> Result<Self, NTSTATUS> {
-        let (ptr, len) = buf.into_raw_parts()?;
-        Ok(Self { ptr, len })
+        let inner = buf.into_io_buffer()?;
+        Ok(Self {
+            len: inner.len(),
+            inner,
+        })
     }
 
     /// Numeric address of the buffer (`0` when absent).
     #[inline(always)]
     pub(crate) fn addr(self) -> usize {
-        self.ptr.addr()
+        self.inner.addr()
     }
 
     #[inline(always)]
     pub(super) fn ptr(self) -> *mut u8 {
-        self.ptr
+        self.inner.ptr()
+    }
+
+    /// Fault-protected single-shot capture of the buffer into owned kernel memory.
+    #[inline]
+    pub(super) fn capture_bytes(
+        self,
+        rq: &crate::syscall::capture::Requestor<'_>,
+    ) -> Result<Vec<u8>, NTSTATUS> {
+        self.inner.capture_bytes(rq)
     }
 
     /// What Windows makes of a user-mode requestor's buffer that the
     /// I/O manager copies: a null pointer is no buffer, whatever length
     /// came with it.
     fn if_present(self) -> Self {
-        if self.ptr.is_null() { Self::NONE } else { self }
+        let inner = self.inner.if_present();
+        Self {
+            len: inner.len(),
+            inner,
+        }
     }
 }
 
@@ -515,16 +524,13 @@ pub(super) const REFUSED: IoError = IoError::Refused(STATUS_ACCESS_VIOLATION);
 /// Probe a user-mode requestor's buffer for reading: it lies in the
 /// user range. Nothing is touched (`ProbeForRead`).
 pub(super) fn probe_read(buffer: Buffer) -> Result<(), IoError> {
-    user::UserRange::new(buffer.addr(), buffer.len)
-        .map(|_| ())
-        .ok_or(REFUSED)
+    buffer.inner.probe_read().map_err(|_| REFUSED)
 }
 
 /// Probe a user-mode requestor's buffer for writing: it lies in the
 /// user range and every page of it can be written (`ProbeForWrite`).
 pub(super) fn probe_write(buffer: Buffer) -> Result<(), IoError> {
-    let range = user::UserRange::new(buffer.addr(), buffer.len).ok_or(REFUSED)?;
-    user::probe_range(range).map_err(|_| REFUSED)
+    buffer.inner.probe_write().map_err(|_| REFUSED)
 }
 
 /// Copy a requestor's bytes into a system buffer: plainly from kernel
@@ -537,18 +543,9 @@ pub(super) unsafe fn copy_in(
     buffer: Buffer,
     mode: PreviousMode,
 ) -> Result<(), IoError> {
-    if buffer.len == 0 {
-        return Ok(());
-    }
-    if mode.is_kernel() && (buffer.addr() as u64) >= user::USER_PROBE_ADDRESS {
-        // SAFETY: `system` and kernel `buffer` are valid for `buffer.len` bytes.
-        unsafe { core::ptr::copy_nonoverlapping(buffer.ptr(), system, buffer.len) };
-        Ok(())
-    } else {
-        let range = user::UserRange::new(buffer.addr(), buffer.len).ok_or(REFUSED)?;
-        // SAFETY: `system` has room for `buffer.len` bytes and `range` is validated.
-        unsafe { user::copy_from_user_raw(system, range) }.map_err(|_| REFUSED)
-    }
+    // SAFETY: `system` has room for `buffer.len` bytes; `IoBuffer::copy_in`
+    // routes user-range addresses through fault-safe copy even for `KernelMode`.
+    unsafe { buffer.inner.copy_in(system, mode) }.map_err(|_| REFUSED)
 }
 
 /// Scoped RAII guard for a synchronous file object's per-file serialization

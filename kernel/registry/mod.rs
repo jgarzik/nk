@@ -2599,25 +2599,7 @@ pub(crate) fn query_multiple_value_key<'s>(
     if count > MAX_MULTI_VALUES {
         return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     }
-    let Ok(mut entries) = crate::rt::try_vec_with_capacity(count) else {
-        return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
-    };
-    let Ok(mut names) = crate::rt::try_vec_with_capacity(count) else {
-        return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
-    };
-    const STRIDE: usize = size_of::<nk_ntabi::cm::KEY_VALUE_ENTRY>();
-    let (raw_entries, mut entries_out) = value_entries.capture_for_write(count * STRIDE)?;
-    for chunk in raw_entries.as_chunks::<STRIDE>().0 {
-        let Some(e) = <nk_ntabi::cm::KEY_VALUE_ENTRY as nk_pod::FromBytes>::read_from(chunk) else {
-            return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
-        };
-        // SAFETY: `e.ValueName` came from the single captured `KEY_VALUE_ENTRY` snapshot;
-        // `UserIn::capture_unicode_string` probes and fault-copies for `UserMode`.
-        let n = unsafe { UserIn::<UNICODE_STRING>::new(e.ValueName.as_ptr(), rq) }
-            .capture_unicode_string()?;
-        entries.push(e);
-        names.push(n);
-    }
+    let (mut entries, names, mut entries_out) = value_entries.capture_key_value_entries(count)?;
 
     let key = held.key();
     let (needed, packed) = {
@@ -2660,7 +2642,7 @@ pub(crate) fn query_multiple_value_key<'s>(
         value_buffer.copy_from_slice(&packed)?;
     }
     for (i, e) in entries.iter().enumerate() {
-        entries_out.write_at(i * STRIDE, *e)?;
+        entries_out.write_at(i * size_of::<nk_ntabi::cm::KEY_VALUE_ENTRY>(), *e)?;
     }
     buffer_length.write(u32::try_from(needed).unwrap_or(u32::MAX))?;
     Ok(NtSuccess::SUCCESS)

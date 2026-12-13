@@ -1532,22 +1532,12 @@ pub(crate) unsafe extern "C" fn MmProbeAndLockSelectedPages(
     let count = unsafe { pages(mdl) };
     let seg_bytes = match count.checked_mul(core::mem::size_of::<u64>()) {
         Some(n) => {
-            // SAFETY: `access_mode` is the caller's ABI `KPROCESSOR_MODE` for this entry point.
-            let req = unsafe {
-                crate::syscall::capture::Requestor::from_mode(
-                    crate::syscall::capture::PreviousMode::from_raw(access_mode),
-                )
-            };
-            // SAFETY: `segment_array` has at least `count` entries; `UserInBuf`
+            let mode = crate::syscall::capture::PreviousMode::from_raw(access_mode);
+            // SAFETY: `segment_array` has at least `count` entries; `ddi::capture_bytes`
             // probes and fault-copies when `access_mode != KERNEL_MODE`.
-            let in_buf = unsafe {
-                crate::syscall::capture::UserInBuf::new_result(
-                    segment_array.cast::<u8>(),
-                    Ok(n),
-                    &req,
-                )
-            };
-            match in_buf.capture_all() {
+            match unsafe {
+                crate::syscall::capture::ddi::capture_bytes(segment_array.cast::<u8>(), n, mode)
+            } {
                 Ok(b) => b,
                 Err(st) => raise_status(st),
             }

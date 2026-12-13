@@ -144,12 +144,7 @@ pub(crate) unsafe fn set_information_as(
         if input.len < 20 || input.len > 65536 {
             return Err(IoError::Refused(STATUS_INFO_LENGTH_MISMATCH));
         }
-        // SAFETY: fault-protected capture of `FILE_RENAME_INFORMATION`.
-        let cap = unsafe {
-            crate::syscall::capture::UserInBuf::new_result(input.ptr(), Ok(input.len), rq)
-                .capture_all()
-        }
-        .map_err(IoError::Refused)?;
+        let cap = input.capture_bytes(rq).map_err(IoError::Refused)?;
         let replace = if matches!(class, 10 | 11) {
             cap[0] != 0
         } else {

@@ -32,7 +32,9 @@ impl Buffer {
     /// # Safety
     /// For `KernelMode`, `ptr` must be null or valid for `len` bytes.
     pub(crate) unsafe fn from_raw(ptr: *mut u8, len: usize) -> Self {
-        Self { ptr, len }
+        // SAFETY: per caller contract; selftest negative-probe helper.
+        let inner = unsafe { crate::syscall::capture::IoBuffer::from_raw(ptr, len) };
+        Self { inner, len }
     }
 }
 
