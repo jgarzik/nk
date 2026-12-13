@@ -105,13 +105,14 @@ pub(crate) struct ClfsLog {
     _module_pin: crate::loader::ModuleView,
 }
 
-/// Helper guard holding partially initialized CLFS handles during [`ClfsLog::open`].
+/// Helper guard holding partially initialized CLFS handles during [`ClfsLog::open_once`].
+///
+/// The caller keeps `clfs.sys` pinned via `ModuleView` across the entire
+/// lifetime of `OpenGuard` (including on SEH unwind).
 struct OpenGuard {
     api: ClfsApi,
     log_file: Cell<usize>,
     marshal: Cell<usize>,
-    // Dropped *after* `OpenGuard::drop` finishes calling into `clfs.sys`.
-    module_pin: RefCell<Option<crate::loader::ModuleView>>,
 }
 
 impl Drop for OpenGuard {
@@ -262,6 +263,137 @@ fn check_user_log_access(
 }
 
 impl ClfsLog {
+    /// Perform one open + container-provisioning + marshalling-area setup pass
+    /// while the caller keeps `clfs.sys` pinned.
+    fn open_once(
+        api: ClfsApi,
+        stream_name: &[u16],
+        default_container_bytes: u64,
+    ) -> Result<(usize, usize, u64, u64, u64), NTSTATUS> {
+        let guard = OpenGuard {
+            api,
+            log_file: Cell::new(0),
+            marshal: Cell::new(0),
+        };
+        let cont_path_cell: RefCell<Vec<u16>> = RefCell::new(Vec::new());
+
+        kcore::seh::drop_on_unwind((guard, cont_path_cell), |(guard, cont_path_cell)| {
+            let us = unicode_view(stream_name)?;
+            let mut log_file: usize = 0;
+            // GENERIC_READ | GENERIC_WRITE | SYNCHRONIZE
+            const DESIRED_ACCESS: usize = 0x8000_0000 | 0x4000_0000 | 0x0010_0000;
+            // FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE
+            const SHARE_ALL: usize = 0x7;
+            const FILE_ATTRIBUTE_NORMAL: usize = 0x80;
+            let st = super::call_clfs_status(
+                api.create_log_file,
+                [
+                    core::ptr::from_mut(&mut log_file).to_reg(),
+                    core::ptr::from_ref(&us).to_reg(),
+                    DESIRED_ACCESS,
+                    SHARE_ALL,
+                    0,
+                    CLFS_FILE_OPEN_IF as usize,
+                    0,
+                    FILE_ATTRIBUTE_NORMAL,
+                    CLFS_FLAG_NO_FLAGS as usize,
+                    0,
+                    0,
+                ],
+            );
+            if !nt_success(st) || log_file == 0 {
+                return Err(if nt_success(st) {
+                    STATUS_UNSUCCESSFUL
+                } else {
+                    st
+                });
+            }
+            guard.log_file.set(log_file);
+
+            let mut info = query_info_raw(&api, log_file)?;
+            let mut cont_size = if info.ContainerSize > 0 {
+                info.ContainerSize
+            } else {
+                default_container_bytes
+            };
+            if info.TotalContainers < MIN_CONTAINERS {
+                let needed = MIN_CONTAINERS - info.TotalContainers;
+                let mut added = 0u32;
+                let mut next_idx = info.TotalContainers;
+                let mut retries = 0u32;
+                while added < needed {
+                    let path = clfs_container_path(stream_name, next_idx);
+                    *cont_path_cell.borrow_mut() = path;
+                    let cont_us = {
+                        let borrow = cont_path_cell.borrow();
+                        unicode_view(&borrow)?
+                    };
+                    let st_add = super::call_clfs_status(
+                        api.add_log_container,
+                        [
+                            log_file,
+                            core::ptr::from_mut(&mut cont_size).to_reg(),
+                            core::ptr::from_ref(&cont_us).to_reg(),
+                        ],
+                    );
+                    if nt_success(st_add) {
+                        added += 1;
+                        next_idx = next_idx.saturating_add(1);
+                    } else if st_add == STATUS_OBJECT_NAME_COLLISION && retries < 16 {
+                        retries += 1;
+                        next_idx = next_idx.saturating_add(1);
+                    } else {
+                        return Err(st_add);
+                    }
+                }
+                info = query_info_raw(&api, log_file)?;
+            }
+
+            let mut marshal: usize = 0;
+            let st_m = super::call_clfs_status(
+                api.create_marshalling_area,
+                [
+                    log_file,
+                    POOL_TYPE_NON_PAGED as usize,
+                    0,
+                    0,
+                    MARSHALLING_BUFFER_BYTES as usize,
+                    2,
+                    2,
+                    core::ptr::from_mut(&mut marshal).to_reg(),
+                ],
+            );
+            if !nt_success(st_m) || marshal == 0 {
+                return Err(if nt_success(st_m) {
+                    STATUS_UNSUCCESSFUL
+                } else {
+                    st_m
+                });
+            }
+            guard.marshal.set(marshal);
+
+            let base_lsn = if info.BaseLsn.is_valid() {
+                info.BaseLsn.Internal
+            } else {
+                0
+            };
+            let last_lsn = if info.LastLsn.is_valid() {
+                info.LastLsn.Internal
+            } else {
+                0
+            };
+            let container_size = if info.ContainerSize > 0 {
+                info.ContainerSize
+            } else {
+                cont_size
+            };
+
+            let owned_log = guard.log_file.replace(0);
+            let owned_marshal = guard.marshal.replace(0);
+            Ok((owned_log, owned_marshal, container_size, base_lsn, last_lsn))
+        })
+    }
+
     /// Open or create a CLFS log stream, provisioning at least 2 physical
     /// containers if the log has none yet, and attach a marshalling area.
     ///
@@ -284,149 +416,44 @@ impl ClfsLog {
             DEDICATED_CONTAINER_BYTES
         };
 
-        let guard = OpenGuard {
-            api,
-            log_file: Cell::new(0),
-            marshal: Cell::new(0),
-            module_pin: RefCell::new(Some(module_pin)),
-        };
-        let cont_path_cell: RefCell<Vec<u16>> = RefCell::new(Vec::new());
-
-        kcore::seh::drop_on_unwind(
-            (guard, stream_name, cont_path_cell),
-            |(guard, stream_name, cont_path_cell)| {
-                let us = unicode_view(stream_name)?;
-                let mut log_file: usize = 0;
-                // GENERIC_READ | GENERIC_WRITE | SYNCHRONIZE
-                const DESIRED_ACCESS: usize = 0x8000_0000 | 0x4000_0000 | 0x0010_0000;
-                // FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE
-                const SHARE_ALL: usize = 0x7;
-                const FILE_ATTRIBUTE_NORMAL: usize = 0x80;
-                let st = super::call_clfs_status(
-                    api.create_log_file,
-                    [
-                        core::ptr::from_mut(&mut log_file).to_reg(),
-                        core::ptr::from_ref(&us).to_reg(),
-                        DESIRED_ACCESS,
-                        SHARE_ALL,
-                        0,
-                        CLFS_FILE_OPEN_IF as usize,
-                        0,
-                        FILE_ATTRIBUTE_NORMAL,
-                        CLFS_FLAG_NO_FLAGS as usize,
-                        0,
-                        0,
-                    ],
-                );
-                if !nt_success(st) || log_file == 0 {
-                    return Err(if nt_success(st) {
-                        STATUS_UNSUCCESSFUL
-                    } else {
-                        st
-                    });
-                }
-                guard.log_file.set(log_file);
-
-                let mut info = query_info_raw(&api, log_file)?;
-                let mut cont_size = if info.ContainerSize > 0 {
-                    info.ContainerSize
-                } else {
-                    default_container_bytes
-                };
-                if info.TotalContainers < MIN_CONTAINERS {
-                    let needed = MIN_CONTAINERS - info.TotalContainers;
-                    let mut added = 0u32;
-                    let mut next_idx = info.TotalContainers;
-                    let mut retries = 0u32;
-                    while added < needed {
-                        let path = clfs_container_path(stream_name, next_idx);
-                        *cont_path_cell.borrow_mut() = path;
-                        let cont_us = {
-                            let borrow = cont_path_cell.borrow();
-                            unicode_view(&borrow)?
-                        };
-                        let st_add = super::call_clfs_status(
-                            api.add_log_container,
-                            [
-                                log_file,
-                                core::ptr::from_mut(&mut cont_size).to_reg(),
-                                core::ptr::from_ref(&cont_us).to_reg(),
-                            ],
-                        );
-                        if nt_success(st_add) {
-                            added += 1;
-                            next_idx = next_idx.saturating_add(1);
-                        } else if st_add == STATUS_OBJECT_NAME_COLLISION && retries < 16 {
-                            retries += 1;
-                            next_idx = next_idx.saturating_add(1);
-                        } else {
-                            return Err(st_add);
-                        }
+        let pin_cell = RefCell::new(Some(module_pin));
+        kcore::seh::drop_on_unwind((pin_cell, stream_name), |(pin_cell, stream_name)| {
+            // `clfs.sys` queues a `DelayedWorkQueue` `IO_WORKITEM` holding an
+            // `AddRef` on `CClfsLogFcbPhysical` during `ClfsDeleteMarshallingArea`.
+            // If a caller immediately reopens a log whose prior TM closed after
+            // a media/dismount write failure, `ClfsCreateLogFile` attaches to
+            // the dying FCB and `ClfsCreateMarshallingArea` (or `ClfsCreateLogFile`)
+            // transiently returns `STATUS_LOG_STATE_INVALID` until that worker
+            // finishes calling `Release()`. Dropping `OpenGuard` inside
+            // `open_once` closes the handle before sleeping so the dying FCB
+            // can tear down cleanly; genuinely invalid logs still fail with
+            // `STATUS_LOG_STATE_INVALID`.
+            const REOPEN_RETRIES: u32 = 40;
+            const REOPEN_DELAY_100NS: i64 = -50_000; // 5 ms
+            for attempt in 0..=REOPEN_RETRIES {
+                match Self::open_once(api, stream_name, default_container_bytes) {
+                    Ok((owned_log, owned_marshal, container_size, base_lsn, last_lsn)) => {
+                        let owned_pin = pin_cell.borrow_mut().take().ok_or(STATUS_UNSUCCESSFUL)?;
+                        return Ok((
+                            Self {
+                                api,
+                                log_file: owned_log,
+                                marshal: owned_marshal,
+                                container_size,
+                                _module_pin: owned_pin,
+                            },
+                            base_lsn,
+                            last_lsn,
+                        ));
                     }
-                    info = query_info_raw(&api, log_file)?;
+                    Err(STATUS_LOG_STATE_INVALID) if attempt < REOPEN_RETRIES => {
+                        kcore::wait::delay(REOPEN_DELAY_100NS);
+                    }
+                    Err(st) => return Err(st),
                 }
-
-                let mut marshal: usize = 0;
-                let st_m = super::call_clfs_status(
-                    api.create_marshalling_area,
-                    [
-                        log_file,
-                        POOL_TYPE_NON_PAGED as usize,
-                        0,
-                        0,
-                        MARSHALLING_BUFFER_BYTES as usize,
-                        2,
-                        2,
-                        core::ptr::from_mut(&mut marshal).to_reg(),
-                    ],
-                );
-                if !nt_success(st_m) || marshal == 0 {
-                    return Err(if nt_success(st_m) {
-                        STATUS_UNSUCCESSFUL
-                    } else {
-                        st_m
-                    });
-                }
-                guard.marshal.set(marshal);
-
-                let base_lsn = if info.BaseLsn.is_valid() {
-                    info.BaseLsn.Internal
-                } else {
-                    0
-                };
-                let last_lsn = if info.LastLsn.is_valid() {
-                    info.LastLsn.Internal
-                } else {
-                    0
-                };
-                let container_size = if info.ContainerSize > 0 {
-                    info.ContainerSize
-                } else {
-                    cont_size
-                };
-
-                // Disarm `OpenGuard` and transfer ownership (including the
-                // `clfs.sys` module pin) into `ClfsLog`.
-                let owned_log = guard.log_file.replace(0);
-                let owned_marshal = guard.marshal.replace(0);
-                let owned_pin = guard
-                    .module_pin
-                    .borrow_mut()
-                    .take()
-                    .ok_or(STATUS_UNSUCCESSFUL)?;
-                Ok((
-                    Self {
-                        api,
-                        log_file: owned_log,
-                        marshal: owned_marshal,
-                        container_size,
-                        _module_pin: owned_pin,
-                    },
-                    base_lsn,
-                    last_lsn,
-                ))
-            },
-        )
+            }
+            Err(STATUS_LOG_STATE_INVALID)
+        })
     }
 
     /// Return the configured container size in bytes for this CLFS log.
