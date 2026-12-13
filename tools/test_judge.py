@@ -450,12 +450,14 @@ class Win10NtfsJudge(unittest.TestCase):
     ] + [
         rf'ps-new: pid={800 + 4 * n} caller=420 image="\??\C:\Windows\system32\svchost.exe"'
         for n in range(judge_module.LOGONUI_OUTLIVES)
+    ] + [
+        r"se-token-create: pid=452 user=S-1-5-21-1908688756-3943739093-3430853524-500 type=primary",
     ]) + "\n"
 
     def test_valid_checkpoint_passes(self):
         self.assertEqual(judge_module.judge_win10_ntfs(self.GOOD_LOG), [])
 
-    def test_logonui_must_come_from_winlogon_and_stay_up(self):
+    def test_logonui_and_dwm_must_come_from_winlogon_and_stay_up(self):
         logonui = 'caller=400 image="\\??\\C:\\Windows\\system32\\LogonUI.exe"'
         self.assertIn(logonui, self.GOOD_LOG)
         wrong_parent = self.GOOD_LOG.replace(logonui, logonui.replace("caller=400", "caller=420"))
@@ -463,24 +465,25 @@ class Win10NtfsJudge(unittest.TestCase):
         self.assertTrue(any("LogonUI.exe did not launch from winlogon.exe" in p for p in problems), problems)
 
         lines = self.GOOD_LOG.splitlines()
-        too_soon = "\n".join(lines[:-1]) + "\n"
+        # Drop the last svchost process start (keeping the admin token line).
+        too_soon = "\n".join(lines[:-2] + [lines[-1]]) + "\n"
         problems = judge_module.judge_win10_ntfs(too_soon)
         self.assertTrue(any("LogonUI.exe was not seen to stay up" in p for p in problems), problems)
 
-        exit_line = 'ps-exit: pid=772 image="LogonUI.exe" status=0xc0000028'
-        for where in (len(lines) - 2, len(lines)):
-            with self.subTest(exit_at=where):
-                ended = "\n".join(lines[:where] + [exit_line] + lines[where:]) + "\n"
-                problems = judge_module.judge_win10_ntfs(ended)
-                self.assertTrue(
-                    any("LogonUI.exe (pid 772) exited with status 0xc0000028" in p for p in problems),
-                    problems,
-                )
+        for exit_line, expected_msg in (
+            ('ps-exit: pid=772 image="LogonUI.exe" status=0xc0000028', "LogonUI.exe (pid 772) exited with status 0xc0000028"),
+            ('ps-exit: pid=760 image="dwm.exe" status=0xc00001ad', "dwm.exe (pid 760) exited with status 0xc00001ad"),
+        ):
+            for where in (len(lines) - 3, len(lines)):
+                with self.subTest(exit_line=exit_line, exit_at=where):
+                    ended = "\n".join(lines[:where] + [exit_line] + lines[where:]) + "\n"
+                    problems = judge_module.judge_win10_ntfs(ended)
+                    self.assertTrue(any(expected_msg in p for p in problems), problems)
 
         other_exit = self.GOOD_LOG + 'ps-exit: pid=800 image="svchost.exe" status=0xc0000005\n'
         self.assertEqual(judge_module.judge_win10_ntfs(other_exit), [])
 
-    def test_checkpoint_is_ready_only_when_logonui_has_stayed_or_gone(self):
+    def test_checkpoint_is_ready_only_when_all_milestones_or_exit(self):
         checkpoint = judge_module.Win10NtfsCheckpoint()
         lines = self.GOOD_LOG.splitlines()
         for line in lines[:-1]:
@@ -489,13 +492,35 @@ class Win10NtfsJudge(unittest.TestCase):
         checkpoint.observe(lines[-1])
         self.assertTrue(checkpoint.ready())
 
-        gone = judge_module.Win10NtfsCheckpoint()
-        for line in lines[:-3]:
-            gone.observe(line)
-        self.assertFalse(gone.ready())
-        gone.observe('ps-exit: pid=772 image="LogonUI.exe" status=0xc0000005')
-        self.assertTrue(gone.ready())
-        self.assertTrue(any("exited with status" in p for p in gone.problems()))
+        for exit_line in (
+            'ps-exit: pid=772 image="LogonUI.exe" status=0xc0000005',
+            'ps-exit: pid=760 image="dwm.exe" status=0xc00001ad',
+        ):
+            with self.subTest(exit_line=exit_line):
+                gone = judge_module.Win10NtfsCheckpoint()
+                for line in lines[:-4]:
+                    gone.observe(line)
+                self.assertFalse(gone.ready())
+                gone.observe(exit_line)
+                self.assertTrue(gone.ready())
+                self.assertTrue(any("exited with status" in p for p in gone.problems()))
+
+    def test_admin_logon_token_validation(self):
+        good_tok = "se-token-create: pid=452 user=S-1-5-21-1908688756-3943739093-3430853524-500 type=primary"
+        for bad_tok in (
+            "se-token-create: pid=400 user=S-1-5-21-1908688756-3943739093-3430853524-500 type=primary",
+            "se-token-create: pid=452 user=S-1-5-18 type=primary",
+            "se-token-create: pid=452 user=S-1-5-21-1908688756-3943739093-3430853524-501 type=primary",
+            "se-token-create: pid=452 user=S-1-5-21-1908688756-3943739093-3430853524-500 type=impersonation",
+            "",
+        ):
+            with self.subTest(bad_tok=bad_tok):
+                altered = self.GOOD_LOG.replace(good_tok, bad_tok)
+                problems = judge_module.judge_win10_ntfs(altered)
+                self.assertTrue(
+                    any("primary logon token for Administrator" in p for p in problems),
+                    problems,
+                )
 
     def test_wrong_pid_dwm_services_and_token_open_fail(self):
         wrong_dwm = self.GOOD_LOG.replace(

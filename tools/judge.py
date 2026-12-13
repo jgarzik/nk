@@ -31,6 +31,10 @@ LOGONUI_OUTLIVES = 6
 SE_TOKEN_OPEN = re.compile(
     r"^se-token-open: pid=(\d+) target=(\d+) mode=user desired=(0x[0-9a-fA-F]+) granted=(0x[0-9a-fA-F]+)$"
 )
+SE_TOKEN_CREATE = re.compile(
+    r"^se-token-create: pid=(\d+) user=(\S+) type=(primary|impersonation)$"
+)
+ADMIN_SID = re.compile(r"^S-1-5-21-\d+-\d+-\d+-500$")
 TOKEN_QUERY = 0x8
 
 
@@ -353,15 +357,18 @@ class Win10NtfsCheckpoint:
         self.smss_started = False
         self.wininit_pids = set()
         self.services_started = False
-        self.lsass_started = False
+        self.lsass_pids = set()
         self.winlogon_pids = set()
         self.dwm_pids = set()
         self.dwm_wrong_parent = []
+        self.dwm_exits = []
+        self.started_after_dwm = 0
         self.dwm_token_opened = False
         self.logonui_pids = set()
         self.logonui_wrong_parent = []
         self.logonui_exits = []
         self.started_after_logonui = 0
+        self.admin_logon_token_created = False
 
     def observe(self, line):
         if line.startswith("NK-OS-BOOT started ") and line.lower().endswith("smss.exe"):
@@ -376,14 +383,16 @@ class Win10NtfsCheckpoint:
             elif leaf == "services.exe" and caller in self.wininit_pids:
                 self.services_started = True
             elif leaf == "lsass.exe" and caller in self.wininit_pids:
-                self.lsass_started = True
+                self.lsass_pids.add(pid)
             elif leaf == "winlogon.exe":
                 self.winlogon_pids.add(pid)
-            elif leaf == "dwm.exe":
+            if leaf == "dwm.exe":
                 if caller in self.winlogon_pids:
                     self.dwm_pids.add(pid)
                 else:
                     self.dwm_wrong_parent.append((pid, caller))
+            elif self.dwm_pids and not self.dwm_exits:
+                self.started_after_dwm += 1
             if leaf == "logonui.exe":
                 if caller in self.winlogon_pids:
                     self.logonui_pids.add(pid)
@@ -396,6 +405,8 @@ class Win10NtfsCheckpoint:
         match = PS_EXIT.match(line)
         if match:
             pid, status = match.groups()
+            if pid in self.dwm_pids:
+                self.dwm_exits.append((pid, status))
             if pid in self.logonui_pids:
                 self.logonui_exits.append((pid, status))
             return
@@ -405,6 +416,26 @@ class Win10NtfsCheckpoint:
             pid, target, _desired, granted = match.groups()
             if pid in self.dwm_pids and target == pid and int(granted, 16) & TOKEN_QUERY:
                 self.dwm_token_opened = True
+            return
+
+        match = SE_TOKEN_CREATE.match(line)
+        if match:
+            pid, user_sid, tok_type = match.groups()
+            if (
+                pid in self.lsass_pids
+                and tok_type == "primary"
+                and ADMIN_SID.match(user_sid)
+            ):
+                self.admin_logon_token_created = True
+
+    def dwm_stayed(self):
+        """dwm.exe opened its own token and outlived later process starts."""
+        return (
+            bool(self.dwm_pids)
+            and self.dwm_token_opened
+            and not self.dwm_exits
+            and self.started_after_dwm >= LOGONUI_OUTLIVES
+        )
 
     def logonui_stayed(self):
         """LogonUI.exe outlived the processes started after it."""
@@ -415,14 +446,17 @@ class Win10NtfsCheckpoint:
         )
 
     def ready(self):
-        """Nothing more to wait for: every milestone is there, or LogonUI.exe
-        has gone, which no later line can mend."""
+        """Nothing more to wait for: every milestone is there, or dwm.exe /
+        LogonUI.exe has gone, which no later line can mend."""
+        if self.dwm_exits or self.logonui_exits:
+            return True
         return (
             self.smss_started
             and self.services_started
-            and self.lsass_started
-            and self.dwm_token_opened
-            and (self.logonui_stayed() or bool(self.logonui_exits))
+            and bool(self.lsass_pids)
+            and self.dwm_stayed()
+            and self.logonui_stayed()
+            and self.admin_logon_token_created
         )
 
     def problems(self):
@@ -433,7 +467,7 @@ class Win10NtfsCheckpoint:
             problems.append("wininit.exe did not launch")
         if not self.services_started:
             problems.append("services.exe did not launch from wininit.exe")
-        if not self.lsass_started:
+        if not self.lsass_pids:
             problems.append("lsass.exe did not launch from wininit.exe")
         if not self.winlogon_pids:
             problems.append("winlogon.exe did not launch")
@@ -443,8 +477,21 @@ class Win10NtfsCheckpoint:
                 problems.append(f"dwm.exe did not launch from winlogon.exe (observed {detail})")
             else:
                 problems.append("winlogon.exe did not launch dwm.exe")
-        elif not self.dwm_token_opened:
-            problems.append("Winlogon-launched dwm.exe did not open its own primary token with TOKEN_QUERY")
+        else:
+            if not self.dwm_token_opened:
+                problems.append(
+                    "Winlogon-launched dwm.exe did not open its own primary token with TOKEN_QUERY"
+                )
+            if self.dwm_exits:
+                problems += [
+                    f"dwm.exe (pid {pid}) exited with status {status}"
+                    for pid, status in self.dwm_exits
+                ]
+            elif self.started_after_dwm < LOGONUI_OUTLIVES:
+                problems.append(
+                    "dwm.exe was not seen to stay up: "
+                    f"{self.started_after_dwm} of {LOGONUI_OUTLIVES} later process starts seen"
+                )
         if not self.logonui_pids:
             if self.logonui_wrong_parent:
                 detail = ", ".join(f"pid={p} caller={c}" for p, c in self.logonui_wrong_parent)
@@ -460,6 +507,10 @@ class Win10NtfsCheckpoint:
             problems.append(
                 "LogonUI.exe was not seen to stay up: "
                 f"{self.started_after_logonui} of {LOGONUI_OUTLIVES} later process starts seen"
+            )
+        if not self.admin_logon_token_created:
+            problems.append(
+                "lsass.exe did not create a primary logon token for Administrator (S-1-5-21-*-500)"
             )
         return problems
 

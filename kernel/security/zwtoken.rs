@@ -806,7 +806,19 @@ pub(crate) fn create_token_ex<'s>(
     } else {
         desired_access
     };
-    open_created(rq, &new_body, grant, oa_attrs, token_handle)
+    let res = open_created(rq, &new_body, grant, oa_attrs, token_handle);
+    if res.is_ok() && crate::debug::trace_token() {
+        let caller_pid = crate::process::process::current_pid();
+        let kind = if ttype == nk_security::token::TokenType::Primary {
+            "primary"
+        } else {
+            "impersonation"
+        };
+        if let Some(sid) = nk_security::sddl::sid_string(new_body.token().user.sid.as_slice()) {
+            kprintln!("se-token-create: pid={caller_pid} user={sid} type={kind}");
+        }
+    }
+    res
 }
 
 /// Validate that `sid` is a Windows AppContainer capability SID (`S-1-15-3-*`).
