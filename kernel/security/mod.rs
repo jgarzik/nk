@@ -308,10 +308,13 @@ impl Copies {
     /// where the header says.
     pub(crate) unsafe fn try_of_selected(sd: *const u8, info_mask: u32) -> Result<Self, NTSTATUS> {
         if (sd.addr() as u64) < crate::memory::user::USER_PROBE_ADDRESS {
-            // SAFETY: `Requestor::kernel` names the kernel-mode caller this is.
-            let rq = unsafe { crate::syscall::capture::Requestor::kernel() };
             // SAFETY: `ddi::capture_sd` copies a user-range descriptor fault-safely.
-            let all = unsafe { crate::syscall::capture::ddi::capture_sd(sd.cast(), &rq) }?;
+            let all = unsafe {
+                crate::syscall::capture::ddi::capture_sd(
+                    sd.cast(),
+                    crate::syscall::capture::PreviousMode::Kernel,
+                )
+            }?;
             return Ok(all.selected(info_mask));
         }
         const PART_BITS: [u32; 4] = [
@@ -2080,10 +2083,13 @@ pub(crate) unsafe fn prepare_security_update(
     information: u32,
     generic_mapping: *const nk_ntabi::ob::GENERIC_MAPPING,
 ) -> Result<Copies, NTSTATUS> {
-    // SAFETY: per the contract, `prepare_security_update` operates on a kernel SD.
-    let rq = unsafe { crate::syscall::capture::Requestor::kernel() };
     // SAFETY: caller guarantees `descriptor` points to a valid kernel security descriptor.
-    let mut new = unsafe { crate::syscall::capture::ddi::capture_sd(descriptor, &rq)? };
+    let mut new = unsafe {
+        crate::syscall::capture::ddi::capture_sd(
+            descriptor,
+            crate::syscall::capture::PreviousMode::Kernel,
+        )?
+    };
     if !generic_mapping.is_null() {
         // SAFETY: caller guarantees non-null `generic_mapping` points to a readable `GENERIC_MAPPING`.
         let mapping = access::mapping_of_ref(&unsafe { generic_mapping.read_unaligned() });
@@ -2174,10 +2180,13 @@ pub(crate) unsafe fn set_default_object_security(
 pub(crate) unsafe fn capture_self_relative_bytes(
     descriptor: *const c_void,
 ) -> Result<Vec<u8>, NTSTATUS> {
-    // SAFETY: per the contract, `capture_self_relative_bytes` captures a kernel SD.
-    let rq = unsafe { crate::syscall::capture::Requestor::kernel() };
     // SAFETY: caller guarantees `descriptor` points to a valid kernel security descriptor.
-    let copies = unsafe { crate::syscall::capture::ddi::capture_sd(descriptor, &rq)? };
+    let copies = unsafe {
+        crate::syscall::capture::ddi::capture_sd(
+            descriptor,
+            crate::syscall::capture::PreviousMode::Kernel,
+        )?
+    };
     let parts = copies.parts();
     let needed = parts.relative_length();
     let Ok(mut buf) = crate::rt::try_vec_with_capacity::<u8>(needed) else {
@@ -2301,10 +2310,8 @@ pub(crate) unsafe fn assign_created_sd_with_parent(
     let captured = if explicit.is_null() {
         None
     } else {
-        // SAFETY: per the contract; `mode` reflects the caller's access mode.
-        let rq = unsafe { crate::syscall::capture::Requestor::from_mode(mode) };
         // SAFETY: `explicit` satisfies `mode` (`KernelMode` valid pointer or `UserMode` probed).
-        Some(unsafe { crate::syscall::capture::ddi::capture_sd(explicit, &rq) }?)
+        Some(unsafe { crate::syscall::capture::ddi::capture_sd(explicit, mode) }?)
     };
     // SAFETY: per the contract, `mapping` points to a valid `GENERIC_MAPPING`.
     let mapping_ref = unsafe { &*mapping };
@@ -2559,19 +2566,16 @@ pub(crate) unsafe extern "C" fn SeCaptureSecurityDescriptor(
     force: u8,
     captured: *mut *mut c_void,
 ) -> NTSTATUS {
-    use crate::syscall::capture::{PreviousMode, Requestor};
+    use crate::syscall::capture::PreviousMode;
     let mode = PreviousMode::from_raw(requestor_mode);
     if sd.is_null() || (matches!(mode, PreviousMode::Kernel) && force == 0) {
         // SAFETY: caller guarantees `captured` is writable.
         unsafe { captured.write_unaligned(sd) };
         return STATUS_SUCCESS;
     }
-    // SAFETY: the mode is the caller's own statement of whose pointer `sd`
-    // is, which is what decides how far it is trusted.
-    let rq = unsafe { Requestor::from_mode(mode) };
     // SAFETY: per the contract for a kernel-mode requestor; a user-mode
     // requestor's pointer is probed and copied fault-safely.
-    let copies = match unsafe { crate::syscall::capture::ddi::capture_sd(sd, &rq) } {
+    let copies = match unsafe { crate::syscall::capture::ddi::capture_sd(sd, mode) } {
         Ok(copies) => copies,
         Err(status) => return status,
     };

@@ -1135,20 +1135,6 @@ impl<'a> UserHalf<'a> {
     }
 }
 
-/// Convert a captured address ([`UserVa`]) into a `*const u8` with exposed
-/// provenance for passing to [`ddi`] capture helpers.
-#[inline(always)]
-pub(crate) fn nested_va_ptr(va: UserVa) -> *const u8 {
-    UserHalf::va_mut::<u8>(va.addr()).cast_const()
-}
-
-/// Convert a captured address ([`UserVa`]) into a `*mut T` with exposed
-/// provenance for passing to nested user output wrappers.
-#[inline(always)]
-pub(crate) fn nested_va_ptr_mut<T>(va: UserVa) -> *mut T {
-    UserHalf::va_mut::<T>(va.addr())
-}
-
 impl DeferredUserOut<IO_STATUS_BLOCK> {
     /// Fault-copy `iosb` with zeroed inter-field padding while already running
     /// in `self.process()`'s address space (directly when unattached, or under
@@ -1276,8 +1262,9 @@ impl<'s> UserIn<'s, OBJECT_ATTRIBUTES> {
     /// Consuming capture of an optional `OBJECT_ATTRIBUTES` into owned kernel storage.
     #[inline]
     pub(crate) fn capture_oa(self) -> Result<Option<CapturedObjectAttributes>, NTSTATUS> {
+        let mode = self.rq.access_mode()?;
         // SAFETY: `UserIn` invariant for kernel; probes/fault-copies for user.
-        unsafe { capture_object_attributes(self.ptr, self.rq) }
+        unsafe { capture_object_attributes(self.ptr, mode) }
     }
 }
 
@@ -1851,9 +1838,9 @@ impl<'s> UserSelfDelimited<'s> {
     /// Consuming capture of a caller-supplied security descriptor, validating
     /// revision, SIDs, and ACLs.
     pub(crate) fn capture_sd(self) -> Result<crate::security::Copies, NTSTATUS> {
-        let _ = self.rq.access_mode()?;
+        let mode = self.rq.access_mode()?;
         // SAFETY: `UserSelfDelimited` invariant for kernel; probes/validates for user.
-        unsafe { capture_sd_raw(self.ptr.cast(), self.rq) }
+        unsafe { capture_sd_raw(self.ptr.cast(), mode) }
     }
 }
 
@@ -2750,6 +2737,22 @@ impl<'s> UserOutBuf<'s> {
         let buf = encode_unicode_string(value);
         // SAFETY: `avail >= size_of::<UNICODE_STRING>()` verified above.
         unsafe { copy_to_caller(self.ptr, &buf, mode) }
+    }
+
+    /// Write a `UNICODE_STRING` at offset 0 with inter-field padding deterministically zeroed
+    /// and a [`UserVa`] buffer address (no raw pointer needed at the call site).
+    #[inline]
+    pub(crate) fn write_unicode_string_va(
+        &mut self,
+        len: u16,
+        max_len: u16,
+        buffer: UserVa,
+    ) -> Result<(), NTSTATUS> {
+        self.write_unicode_string(UNICODE_STRING {
+            Length: len,
+            MaximumLength: max_len,
+            Buffer: UserHalf::va_mut(buffer.addr()),
+        })
     }
 
     /// Convert into an [`IoBuffer`] for IRP-backed I/O operations.
@@ -3849,7 +3852,7 @@ pub(crate) mod ddi {
         unsafe { copy_to_caller_raw(dst, src.as_ptr(), src.len(), mode) }
     }
 
-    /// Capture an optional `OBJECT_ATTRIBUTES` into kernel memory.
+    /// Capture an optional `OBJECT_ATTRIBUTES` into kernel memory under `mode`.
     ///
     /// Validates `Length == size_of::<OBJECT_ATTRIBUTES>()`, `OBJ_VALID_ATTRIBUTES`,
     /// and eagerly captures any non-null `ObjectName`, `SecurityDescriptor`, and
@@ -3860,19 +3863,18 @@ pub(crate) mod ddi {
     /// For `KernelMode`, `ptr` is null or points to a valid `OBJECT_ATTRIBUTES`.
     pub(crate) unsafe fn capture_object_attributes(
         ptr: *const OBJECT_ATTRIBUTES,
-        rq: &Requestor<'_>,
+        mode: PreviousMode,
     ) -> Result<Option<CapturedObjectAttributes>, NTSTATUS> {
         if ptr.is_null() {
             return Ok(None);
         }
-        let mode = rq.access_mode()?;
         // SAFETY: kernel-mode contract or fault-protected user read.
         let raw = unsafe { read(ptr, mode) }?;
         if raw.Length as usize != size_of::<OBJECT_ATTRIBUTES>() {
             return Err(STATUS_INVALID_PARAMETER);
         }
         let mut attributes = raw.Attributes;
-        if rq.is_user() {
+        if mode.is_user() {
             attributes &= !OBJ_KERNEL_HANDLE;
         }
         if attributes & !OBJ_VALID_ATTRIBUTES != 0 {
@@ -3891,7 +3893,7 @@ pub(crate) mod ddi {
             // Errors are stored rather than returned eagerly so operations that
             // ignore creation SDs (e.g. `NtCreateKey` opening an existing key)
             // match Windows error precedence without retaining any raw pointer.
-            Some(unsafe { capture_sd_raw(raw.SecurityDescriptor, rq) })
+            Some(unsafe { capture_sd_raw(raw.SecurityDescriptor, mode) })
         };
         let qos = if raw.SecurityQualityOfService.is_null() {
             None
@@ -3911,7 +3913,7 @@ pub(crate) mod ddi {
             attributes,
             security_descriptor,
             qos,
-            mode: rq.mode(),
+            mode,
         }))
     }
 
@@ -3945,7 +3947,7 @@ pub(crate) mod ddi {
         Ok(out)
     }
 
-    /// Capture a caller-supplied security descriptor under `rq`, routing any
+    /// Capture a caller-supplied security descriptor under `mode`, routing any
     /// user-range address through fault-safe user copy regardless of `PreviousMode`.
     ///
     /// # Safety
@@ -3953,13 +3955,19 @@ pub(crate) mod ddi {
     /// (user-range addresses are still copied fault-safely without probing).
     pub(crate) unsafe fn capture_sd(
         descriptor: *const c_void,
-        rq: &Requestor<'_>,
+        mode: PreviousMode,
     ) -> Result<crate::security::Copies, NTSTATUS> {
         if descriptor.is_null() {
             return Err(STATUS_INVALID_PARAMETER);
         }
+        let rq = &Requestor {
+            mode,
+            entry_process: crate::process::process::active_address_space_id(),
+            _scope: PhantomData,
+            _not_send_sync: PhantomData,
+        };
         let in_user_range = (descriptor.addr() as u64) < USER_PROBE_ADDRESS;
-        if !rq.is_user() && !in_user_range {
+        if !mode.is_user() && !in_user_range {
             let rev = UserIn::<u8> {
                 ptr: descriptor.cast(),
                 rq,
@@ -4341,10 +4349,8 @@ pub(crate) fn self_test() -> Result<(), &'static str> {
         // SAFETY: mapped user page.
         unsafe { copy_to_caller(oa_ptr.cast::<u8>(), &oa_bytes, PreviousMode::User) }
             .map_err(|_| "write OBJECT_ATTRIBUTES failed")?;
-        // SAFETY: selftest passes mapped user page under UserMode.
-        let rq = unsafe { Requestor::from_mode(PreviousMode::User) };
-        // SAFETY: mapped user page.
-        let oa = unsafe { capture_object_attributes(oa_ptr, &rq) }
+        // SAFETY: mapped user page under UserMode.
+        let oa = unsafe { ddi::capture_object_attributes(oa_ptr, PreviousMode::User) }
             .map_err(|_| "capture_object_attributes failed")?
             .ok_or("capture_object_attributes returned None")?;
         if oa.attributes() != 0x40 || oa.name() != Some(&chars[..]) {

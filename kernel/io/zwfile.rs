@@ -561,7 +561,7 @@ unsafe fn io_create_file_impl(
     let rq = unsafe { Requestor::from_mode(mode) };
     // SAFETY: `object_attributes` satisfies `mode` (`KernelMode` valid pointer or `UserMode` probed).
     let oa = match unsafe {
-        crate::syscall::capture::ddi::capture_object_attributes(object_attributes, &rq)
+        crate::syscall::capture::ddi::capture_object_attributes(object_attributes, mode)
     } {
         Ok(Some(oa)) => oa,
         Ok(None) => return STATUS_INVALID_PARAMETER,
@@ -726,7 +726,10 @@ pub(crate) unsafe extern "C" fn IoQueryInformationByName(
         let rq = unsafe { Requestor::kernel() };
         // SAFETY: caller guarantees `object_attributes` is valid kernel memory.
         let oa = match unsafe {
-            crate::syscall::capture::ddi::capture_object_attributes(object_attributes, &rq)
+            crate::syscall::capture::ddi::capture_object_attributes(
+                object_attributes,
+                PreviousMode::Kernel,
+            )
         } {
             Ok(Some(oa)) => oa,
             Ok(None) => return STATUS_INVALID_PARAMETER,

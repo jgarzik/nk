@@ -2280,7 +2280,7 @@ pub(crate) unsafe extern "C" fn ObOpenObjectByName(
     };
     // SAFETY: `object_attributes` is a caller-supplied pointer validated by `capture_object_attributes`.
     let oa = match unsafe {
-        crate::syscall::capture::ddi::capture_object_attributes(object_attributes, &rq)
+        crate::syscall::capture::ddi::capture_object_attributes(object_attributes, rq.mode())
     } {
         Ok(Some(oa)) => oa,
         Ok(None) => return STATUS_INVALID_PARAMETER,
