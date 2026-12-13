@@ -170,10 +170,15 @@ impl<'s> Caller<'s> {
         if !(2..=4096).contains(&len) || (len & 1) != 0 {
             return Err(STATUS_INVALID_PARAMETER);
         }
-        let src = capture::nested_va_ptr(capture::UserVa::from_u64(ptr));
         // SAFETY: `ptr` and `byte_len` come exclusively from `self.in_buf`,
         // single-fetched from the IOCTL input block under `self.rq`.
-        let raw = unsafe { capture::ddi::capture_bytes(src, len, self.rq.mode()) }?;
+        let raw = unsafe {
+            capture::ddi::capture_bytes(
+                crate::rt::usize_from_u64(ptr) as *const u8,
+                len,
+                self.rq.mode(),
+            )
+        }?;
         let mut units: Vec<u16> = raw
             .as_chunks::<2>()
             .0
@@ -1065,7 +1070,7 @@ fn handle_set_object_property(caller: Caller<'_>) -> (NTSTATUS, usize) {
         // IOCTL input block; probed/fault-copied for `UserMode`.
         match unsafe {
             capture::ddi::capture_bytes(
-                capture::nested_va_ptr(capture::UserVa::from_u64(data_ptr)),
+                crate::rt::usize_from_u64(data_ptr) as *const u8,
                 data_len as usize,
                 caller.rq.mode(),
             )
@@ -1365,11 +1370,11 @@ unsafe extern "C" fn ioctl(_dev: *mut DEVICE_OBJECT, req: *mut IRP) -> NTSTATUS 
                 code,
                 in_len,
                 out_len,
-                capture::nested_va_ptr(capture::UserVa::from_u64(params[3])),
+                capture::UserVa::from_u64(params[3]),
                 loc.file_object() as usize,
             )
         }
-        None => (0, 0, 0, core::ptr::null(), 0),
+        None => (0, 0, 0, capture::UserVa::NULL, 0),
     };
     let sys_buf = irp.system_buffer();
     let user_out = irp.user_buffer().cast::<u8>();
@@ -1440,7 +1445,9 @@ unsafe extern "C" fn ioctl(_dev: *mut DEVICE_OBJECT, req: *mut IRP) -> NTSTATUS 
                 Err(STATUS_INVALID_PARAMETER)
             } else {
                 // SAFETY: `type3_in` / `in_len` satisfy the IOCTL contract for `mode`.
-                unsafe { capture::ddi::capture_bytes(type3_in, in_len as usize, mode) }
+                unsafe {
+                    capture::ddi::capture_bytes(type3_in.addr() as *const u8, in_len as usize, mode)
+                }
             };
             match in_res {
                 Err(st) => (st, 0),

@@ -274,6 +274,8 @@ impl<T> UserPtr<T> {
     }
 
     /// Validate a `u64` virtual address for `T` in the user address range.
+    /// Used on aarch64 trap handling (`arch/aarch64/trap.rs`) and selftests.
+    #[allow(dead_code)]
     pub(crate) fn from_u64(va: u64) -> Option<Self> {
         usize::try_from(va).ok().and_then(Self::new)
     }

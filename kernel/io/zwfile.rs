@@ -355,9 +355,18 @@ pub(crate) unsafe extern "C" fn IoCreateFile(
     internal_parameters: *mut c_void,
     options: u32,
 ) -> NTSTATUS {
+    let mode = if options & IO_NO_PARAMETER_CHECKING != 0 {
+        PreviousMode::Kernel
+    } else {
+        PreviousMode::current()
+    };
+    // SAFETY: pointers satisfy `mode` (`KernelMode` when `IO_NO_PARAMETER_CHECKING`
+    // is set, otherwise the thread's real `PreviousMode`).
+    let rq = unsafe { Requestor::from_mode(mode) };
     // SAFETY: parameters satisfy the mode determined by `options` and `PreviousMode`.
     unsafe {
         io_create_file_impl(
+            &rq,
             file_handle,
             desired_access,
             object_attributes,
@@ -407,8 +416,12 @@ pub(crate) unsafe extern "C" fn IoCreateFileEx(
 ) -> NTSTATUS {
     // SAFETY: `IoCreateFileEx` is a kernel-mode DDI and implicitly treats
     // pointer parameters as `KernelMode` (`IO_NO_PARAMETER_CHECKING`).
+    let rq = unsafe { Requestor::kernel() };
+    // SAFETY: `IoCreateFileEx` is a kernel-mode DDI and implicitly treats
+    // pointer parameters as `KernelMode` (`IO_NO_PARAMETER_CHECKING`).
     unsafe {
         io_create_file_impl(
+            &rq,
             file_handle,
             desired_access,
             object_attributes,
@@ -437,6 +450,7 @@ pub(crate) unsafe extern "C" fn IoCreateFileEx(
 /// readable kernel structures.
 #[allow(clippy::too_many_arguments)]
 unsafe fn io_create_file_impl(
+    rq: &Requestor<'_>,
     file_handle: *mut Handle,
     desired_access: u32,
     object_attributes: *const OBJECT_ATTRIBUTES,
@@ -520,48 +534,19 @@ unsafe fn io_create_file_impl(
         if ctx_size < size_of::<IO_DRIVER_CREATE_CONTEXT>() {
             return STATUS_INVALID_PARAMETER;
         }
-        let ecp_slot = ctx_ptr
-            .wrapping_byte_add(core::mem::offset_of!(
-                IO_DRIVER_CREATE_CONTEXT,
-                ExtraCreateParameter
-            ))
-            .cast::<*mut c_void>();
-        // SAFETY: `ctx_size` validated above; unaligned field read avoids creating a reference.
-        let ecp_list = unsafe { ecp_slot.read_unaligned() };
-        let hint_slot = ctx_ptr
-            .wrapping_byte_add(core::mem::offset_of!(
-                IO_DRIVER_CREATE_CONTEXT,
-                DeviceObjectHint
-            ))
-            .cast::<*mut nk_ntabi::io::DEVICE_OBJECT>();
-        // SAFETY: `ctx_size` validated above; unaligned field read avoids creating a reference.
-        let device_object_hint = unsafe { hint_slot.read_unaligned() };
-        let txn_slot = ctx_ptr
-            .wrapping_byte_add(core::mem::offset_of!(
-                IO_DRIVER_CREATE_CONTEXT,
-                TxnParameters
-            ))
-            .cast::<*mut c_void>();
-        // SAFETY: `ctx_size` validated above; unaligned field read avoids creating a reference.
-        let txn_parameters = unsafe { txn_slot.read_unaligned() };
+        // SAFETY: `ctx_size` validated above; single unaligned read avoids
+        // creating a reference or re-reading driver-writable fields.
+        let raw_ctx = unsafe { ctx_ptr.read_unaligned() };
         super::file::DriverCreateContext {
-            ecp_list,
-            device_object_hint,
-            txn_parameters,
+            ecp_list: raw_ctx.ExtraCreateParameter,
+            device_object_hint: raw_ctx.DeviceObjectHint.cast(),
+            txn_parameters: raw_ctx.TxnParameters,
         }
     };
-    let mode = if options & IO_NO_PARAMETER_CHECKING != 0 {
-        PreviousMode::Kernel
-    } else {
-        PreviousMode::current()
-    };
-    // SAFETY: pointers are validated against `mode` (`KernelMode` when
-    // `IO_NO_PARAMETER_CHECKING` is set, otherwise the thread's real
-    // `PreviousMode`).
-    let rq = unsafe { Requestor::from_mode(mode) };
+    let mode = rq.mode();
     // SAFETY: `object_attributes` satisfies `mode` (`KernelMode` valid pointer or `UserMode` probed).
     let oa = match unsafe {
-        crate::syscall::capture::ddi::capture_object_attributes(object_attributes, &rq)
+        crate::syscall::capture::ddi::capture_object_attributes(object_attributes, mode)
     } {
         Ok(Some(oa)) => oa,
         Ok(None) => return STATUS_INVALID_PARAMETER,
@@ -592,7 +577,7 @@ unsafe fn io_create_file_impl(
         None
     };
     let (pending, iosb, ok) = match create_file_captured(
-        &rq,
+        rq,
         desired_access,
         oa,
         alloc_sz,
@@ -673,9 +658,18 @@ pub(crate) unsafe extern "C" fn IoCreateFileSpecifyDeviceObjectHint(
         TxnParameters: core::ptr::null_mut(),
         SiloContext: core::ptr::null_mut(),
     };
+    let mode = if options & IO_NO_PARAMETER_CHECKING != 0 {
+        PreviousMode::Kernel
+    } else {
+        PreviousMode::current()
+    };
+    // SAFETY: pointers satisfy `mode` (`KernelMode` when `IO_NO_PARAMETER_CHECKING`
+    // is set, otherwise the thread's real `PreviousMode`).
+    let rq = unsafe { Requestor::from_mode(mode) };
     // SAFETY: per caller contract.
     unsafe {
         io_create_file_impl(
+            &rq,
             file_handle,
             desired_access,
             object_attributes,
@@ -726,7 +720,10 @@ pub(crate) unsafe extern "C" fn IoQueryInformationByName(
         let rq = unsafe { Requestor::kernel() };
         // SAFETY: caller guarantees `object_attributes` is valid kernel memory.
         let oa = match unsafe {
-            crate::syscall::capture::ddi::capture_object_attributes(object_attributes, &rq)
+            crate::syscall::capture::ddi::capture_object_attributes(
+                object_attributes,
+                PreviousMode::Kernel,
+            )
         } {
             Ok(Some(oa)) => oa,
             Ok(None) => return STATUS_INVALID_PARAMETER,

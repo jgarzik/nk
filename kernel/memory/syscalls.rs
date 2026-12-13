@@ -17,7 +17,6 @@ use super::{PAGE_SIZE, pagefile, view, vm};
 use crate::process::process;
 use crate::syscall::capture::{
     Requestor, UserIn, UserInBuf, UserInOut, UserInOutBuf, UserOut, UserOutBuf, UserVa,
-    nested_va_ptr_mut,
 };
 use core::mem::size_of;
 use nk_memory::vad::{ALLOC_GRANULARITY, MIN_USER_VA, USER_PROBE_VA};
@@ -262,13 +261,8 @@ pub(crate) fn query_virtual_memory(
                 .checked_add(2)
                 .and_then(|v| u16::try_from(v).ok())
                 .ok_or(nk_ntabi::nt_err!(STATUS_BUFFER_OVERFLOW))?;
-            let hdr = UNICODE_STRING {
-                Length: us_len,
-                MaximumLength: us_max_len,
-                Buffer: nested_va_ptr_mut(UserVa::from_usize(buf_va)),
-            };
             let mut out = memory_information.into_out();
-            out.write_unicode_string(hdr)?;
+            out.write_unicode_string_va(us_len, us_max_len, UserVa::from_usize(buf_va))?;
             if wide.try_reserve(1).is_err() {
                 return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
             }

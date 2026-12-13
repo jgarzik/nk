@@ -784,13 +784,13 @@ pub(crate) fn loader_list_from_peb(peb: usize) -> *mut nk_ntabi::ke::LIST_ENTRY 
         return core::ptr::null_mut();
     }
     // `PEB.Ldr` is at offset +0x18; `PEB_LDR_DATA.InLoadOrderModuleList` is at +0x10.
-    let Some(ldr_ptr) = peb
-        .checked_add(0x18)
-        .and_then(crate::memory::user::UserPtr::<usize>::new)
-    else {
+    let Some(ldr_va) = peb.checked_add(0x18) else {
         return core::ptr::null_mut();
     };
-    let Ok(ldr) = crate::memory::user::read_pod_user(ldr_ptr) else {
+    let Ok(ldr) = crate::syscall::capture::UserHalf::new()
+        .user_in::<usize>(ldr_va)
+        .read()
+    else {
         return core::ptr::null_mut();
     };
     if ldr == 0 {
@@ -799,12 +799,7 @@ pub(crate) fn loader_list_from_peb(peb: usize) -> *mut nk_ntabi::ke::LIST_ENTRY 
     let Some(list_va) = ldr.checked_add(0x10) else {
         return core::ptr::null_mut();
     };
-    if crate::memory::user::UserRange::new(
-        list_va,
-        core::mem::size_of::<nk_ntabi::ke::LIST_ENTRY>(),
-    )
-    .is_none()
-    {
+    if !crate::memory::is_user_range(list_va, core::mem::size_of::<nk_ntabi::ke::LIST_ENTRY>()) {
         return core::ptr::null_mut();
     }
     core::ptr::with_exposed_provenance_mut::<nk_ntabi::ke::LIST_ENTRY>(list_va)

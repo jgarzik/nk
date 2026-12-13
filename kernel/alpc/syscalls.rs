@@ -930,7 +930,7 @@ pub(crate) fn alpc_send_wait_receive_port<'s>(
     };
     let want_receive = !receive_message.is_null();
     msg::send_wait_receive_core(
-        rq,
+        rq.mode(),
         &port_obj,
         port_id,
         flags,
@@ -1373,7 +1373,7 @@ pub(crate) fn request_wait_reply_port<'s>(
     };
     let want_receive = !reply_message.is_null();
     msg::send_wait_receive_core(
-        rq,
+        rq.mode(),
         &port_obj,
         port_id,
         ALPC_MSGFLG_SYNC_REQUEST | ALPC_MSGFLG_LPC_MODE,
@@ -1437,7 +1437,7 @@ pub(crate) fn reply_wait_receive_port_ex<'s>(
     };
     let want_receive = !receive_message.is_null();
     msg::send_wait_receive_core(
-        rq,
+        rq.mode(),
         &port_obj,
         port_id,
         flags,
@@ -1547,7 +1547,7 @@ pub(crate) fn reply_port<'s>(
         })
     };
     msg::send_wait_receive_core(
-        rq,
+        rq.mode(),
         &port_obj,
         port_id,
         ALPC_MSGFLG_LPC_MODE,

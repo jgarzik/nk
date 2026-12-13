@@ -3278,12 +3278,8 @@ fn complete_request(completing: CompletingIrp) {
                 (
                     crate::syscall::capture::PreviousMode::User,
                     0,
-                    crate::syscall::capture::nested_va_ptr_mut(nk_ntabi::UserVa::from_usize(
-                        apc_routine,
-                    )),
-                    crate::syscall::capture::nested_va_ptr_mut(nk_ntabi::UserVa::from_usize(
-                        apc_context,
-                    )),
+                    apc_routine as *mut core::ffi::c_void,
+                    apc_context as *mut core::ffi::c_void,
                 )
             } else {
                 (

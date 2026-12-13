@@ -1203,6 +1203,7 @@ pub(crate) fn open_object_as(
                     Some(&object::FILE_TYPE),
                     request.desired_access,
                     rq.mode(),
+                    Some(rq),
                     core::ptr::null_mut(),
                     crate::object::ParseContext::Io(&pkt),
                 )

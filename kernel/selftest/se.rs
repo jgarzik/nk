@@ -78,11 +78,11 @@ impl UserDescriptor {
 fn capture_user_address() -> Result<(), &'static str> {
     let user = UserDescriptor::new()?;
     let (want, ptr) = (user.want.clone(), user.ptr);
-    // SAFETY: `Requestor::kernel` names a kernel-mode caller.
-    let rq = unsafe { crate::syscall::capture::Requestor::kernel() };
     let ptr = ptr.cast_const();
     // SAFETY: `ptr` is a mapped, readable user page holding a descriptor.
-    let captured = unsafe { crate::syscall::capture::ddi::capture_sd(ptr, &rq) };
+    let captured = unsafe {
+        crate::syscall::capture::ddi::capture_sd(ptr, crate::syscall::capture::PreviousMode::Kernel)
+    };
     // The exports that take a driver's descriptor copy it the same way;
     // asking for the owner alone gives the owner alone.
     // SAFETY: as above.

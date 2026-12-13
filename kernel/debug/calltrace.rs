@@ -36,8 +36,8 @@
 #![deny(unsafe_code)]
 
 use crate::kcore::spinlock::{Rank, SpinLock};
-use crate::memory::user::{self, UserRange};
 use crate::process::process::{self, CurrentProcess};
+use crate::syscall::capture::UserHalf;
 use nk_bootinfo::BootInfo;
 use nk_kcore::calltrace::{Call, Calls, DEPTH, FOLLOW, LONG, same_image};
 use nk_memory::vad::VadKind;
@@ -108,10 +108,12 @@ fn traced(image: &[u8; 32]) -> bool {
 fn stack(sp: u64, bytes: &mut [u8; WORDS * 8]) -> usize {
     let mut length = bytes.len();
     loop {
-        let read = usize::try_from(sp)
-            .ok()
-            .and_then(|at| UserRange::new(at, length))
-            .is_some_and(|range| user::copy_from_user(&mut bytes[..length], range).is_ok());
+        let read = usize::try_from(sp).ok().is_some_and(|at| {
+            UserHalf::new()
+                .user_in_buf(at, length)
+                .copy_to_slice(&mut bytes[..length])
+                .is_ok()
+        });
         if read {
             return length;
         }
@@ -353,10 +355,12 @@ fn text_at(at: u64, to: &mut [u8; TEXT]) -> usize {
     let in_page = (0x1000 - (at & 0xFFF)).min(TEXT as u64 * 2) & !1;
     let mut have = 0;
     for length in [units.len(), usize::try_from(in_page).unwrap_or(0)] {
-        let read = usize::try_from(at)
-            .ok()
-            .and_then(|at| UserRange::new(at, length))
-            .is_some_and(|range| user::copy_from_user(&mut units[..length], range).is_ok());
+        let read = usize::try_from(at).ok().is_some_and(|at| {
+            UserHalf::new()
+                .user_in_buf(at, length)
+                .copy_to_slice(&mut units[..length])
+                .is_ok()
+        });
         if read {
             have = length;
             break;

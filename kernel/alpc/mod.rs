@@ -22,7 +22,7 @@ mod port;
 pub(crate) mod syscalls;
 
 pub(crate) use attr::{AlpcGetMessageAttribute, AlpcInitializeMessageAttribute};
-pub(crate) use lpc::{LpcRequestPort, LpcSendWaitReceivePort, complete_kernel_connect_port};
+pub(crate) use lpc::{LpcRequestPort, LpcSendWaitReceivePort};
 pub(crate) use msg::send_wait_receive_kernel;
 pub(crate) use port::{
     accept_kernel_connect, connect_kernel_port, create_kernel_port, notify_thread_terminated,
@@ -36,15 +36,34 @@ use crate::object::{handle, object};
 use crate::process;
 use crate::syscall::capture::Requestor;
 
-/// Run `f` with a kernel-mode [`Requestor`] for kernel-internal ALPC/LPC port
-/// operations (`\PowerPort`, `\SeRmCommandPort`, `LpcRequestPort`,
-/// `LpcSendWaitReceivePort`).
-#[inline]
-pub(super) fn with_kernel_rq<R>(f: impl FnOnce(&Requestor<'_>) -> R) -> R {
-    // SAFETY: kernel-internal ALPC/LPC operations run under `KernelMode` on
-    // kernel-owned ports and objects.
-    let rq = unsafe { Requestor::kernel() };
-    f(&rq)
+/// RAII kernel-owned ALPC/LPC port reference for kernel-internal servers and
+/// clients (`\PowerPort`, `\SeRmCommandPort`, `\SeLsaCommandPort`).
+///
+/// Only constructible by [`create_kernel_port`], [`connect_kernel_port`], and
+/// [`accept_kernel_connect`], so untrusted Ring 3 handles can never be passed
+/// to kernel-mode ALPC helpers.
+pub(crate) struct KernelPort {
+    obj: ObRef<AlpcPort>,
+}
+
+impl KernelPort {
+    pub(super) const fn new(obj: ObRef<AlpcPort>) -> Self {
+        Self { obj }
+    }
+
+    pub(super) fn object(&self) -> &ObRef<AlpcPort> {
+        &self.obj
+    }
+
+    pub(super) fn id(&self) -> PortId {
+        self.obj.id
+    }
+}
+
+impl Drop for KernelPort {
+    fn drop(&mut self) {
+        disconnect_port(self.obj.id);
+    }
 }
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::sync::Arc;

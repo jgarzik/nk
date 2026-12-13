@@ -12,7 +12,7 @@
 #![allow(non_snake_case)]
 
 use crate::kcore::{irql, smp, time};
-use crate::memory::user::{LOWEST_USER_ADDRESS, USER_PROBE_ADDRESS};
+use crate::memory::{LOWEST_USER_ADDRESS, USER_PROBE_ADDRESS};
 use crate::syscall::capture::Requestor;
 use crate::{debug, loader, memory, rtl};
 use alloc::vec::Vec;

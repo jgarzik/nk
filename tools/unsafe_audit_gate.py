@@ -44,12 +44,21 @@ Enforces mechanical invariants in `make gate-fast`:
      `UserIn*`/`UserOut*`/`UserMsgOut`/`UserSelfDelimited`/`UserCounted*`/
      `UserContinueArg`/`KernelOnlyPtr`/`capture::Unsupported` wrapper type.
  12. `capture::ddi` confinement: raw DDI / `METHOD_NEITHER` capture helpers in
-     `syscall::capture::ddi` are confined to the explicit allowlist of
-     irreducible non-SSDT DDI / IRP boundary files.
+     `syscall::capture::ddi` are confined to `ddi_capture_allowlist` in
+     `tools/unsafe_ratchet.toml` (zero stale entries, monotonic vs `--base`).
  13. `memory::user` confinement: direct `memory::user::*` usage in production
      `kernel/` is confined to `kernel/memory/user.rs`, `kernel/syscall/`, and
-     the explicit allowlist of irreducible arch/trap/cache/fsrtl/irp/seh/
-     process-bootstrap/debugger/DDI files.
+     `memory_user_allowlist` in `tools/unsafe_ratchet.toml` (zero stale
+     entries, monotonic vs `--base`).
+ 14. `UserHalf` confinement: `syscall::capture::UserHalf` usage in production
+     `kernel/` is confined to `kernel/syscall/` and `user_half_allowlist` in
+     `tools/unsafe_ratchet.toml` (zero stale entries, monotonic vs `--base`).
+ 15. `Requestor` fabrication confinement: `Requestor::kernel()` and
+     `Requestor::from_mode()` outside `kernel/syscall/` and `extern "C"` WDK
+     export bodies are confined to `requestor_fabrication_allowlist` in
+     `tools/unsafe_ratchet.toml` (zero stale entries, monotonic vs `--base`),
+     and no `pub`/`pub(crate)`/`pub(super)` safe function may wrap or return
+     a `Requestor` (`Fn*(&Requestor)` / `-> Requestor`).
 """
 
 from __future__ import annotations
@@ -158,47 +167,22 @@ DDI_CAPTURE_RE = re.compile(
     r"(?:\bcapture::ddi\b"
     r"|\bcapture::\{(?:\{[^{}]*\}|[^{}])*\bddi\b)"
 )
-DDI_CAPTURE_ALLOWED_FILES = frozenset(
-    {
-        "kernel/alpc/lpc.rs",
-        "kernel/io/mdl.rs",
-        "kernel/io/zwfile.rs",
-        "kernel/memory/view.rs",
-        "kernel/object/event.rs",
-        "kernel/object/mod.rs",
-        "kernel/object/object.rs",
-        "kernel/pnp/devapi.rs",
-        "kernel/pnp/devquery.rs",
-        "kernel/process/create.rs",
-        "kernel/security/mod.rs",
-    }
-)
 MEMORY_USER_RE = re.compile(
     r"(?:\bmemory::user(?:::|\b)"
     r"|\bmemory::\{(?:\{[^{}]*\}|[^{}])*\buser\b)"
 )
 MEMORY_USER_LOCAL_RE = re.compile(r"\b(?:super|self)::user(?:::|\b)")
-MEMORY_USER_ALLOWED_FILES = frozenset(
-    {
-        "kernel/arch/aarch64/trap.rs",
-        "kernel/arch/aarch64/user.rs",
-        "kernel/arch/x86_64/trap.rs",
-        "kernel/arch/x86_64/user.rs",
-        "kernel/cache/copy.rs",
-        "kernel/debug/calltrace.rs",
-        "kernel/executive/sysinfo.rs",
-        "kernel/fsrtl/mod.rs",
-        "kernel/io/irp.rs",
-        "kernel/io/mdl.rs",
-        "kernel/kcore/seh.rs",
-        "kernel/memory/cache.rs",
-        "kernel/memory/fault.rs",
-        "kernel/memory/user.rs",
-        "kernel/memory/vm.rs",
-        "kernel/process/sysdll.rs",
-        "kernel/process/user.rs",
-        "kernel/security/mod.rs",
-    }
+USER_HALF_RE = re.compile(r"\bUserHalf\b")
+REQUESTOR_FABRICATION_RE = re.compile(r"\bRequestor::(?:kernel|from_mode)\s*\(")
+REQUESTOR_FORGE_FN_RE = re.compile(
+    r"\bpub(?:\s*\(\s*(?:crate|super)\s*\))?\s+fn\s+(?P<name>[A-Za-z_][A-Za-z0-9_]*)[^{;]*?"
+    r"(?:Fn(?:Once|Mut)?\s*\([^)]*&\s*(?:(?:[A-Za-z0-9_]+::)*)?Requestor\b|->[^{;]*\bRequestor\b)",
+    re.DOTALL,
+)
+REQUESTOR_FORGE_ANY_PUB_RE = re.compile(
+    r"\bpub(?:\s*\([^)]*\))?\s+fn\s+(?P<name>[A-Za-z_][A-Za-z0-9_]*)[^{;]*?"
+    r"(?:Fn(?:Once|Mut)?\s*\([^)]*&\s*(?:(?:[A-Za-z0-9_]+::)*)?Requestor\b|->[^{;]*\bRequestor\b)",
+    re.DOTALL,
 )
 RAW_REGION_CALL_RE = re.compile(r"\b(?:enter|leave)_(?:critical|guarded)_region\s*\(")
 RAW_REGION_ALLOWED_FILES = frozenset(
@@ -1075,7 +1059,15 @@ def check_ratchet_vs_base(
                 errors.append(
                     f"ratchet-base: new subsystem `subsystems.{sub}.{k}` has non-zero ceiling {v}"
                 )
-    for list_key in ("s1_allowlist", "transmute_allowlist", "io_raw_deref_allowlist"):
+    for list_key in (
+        "s1_allowlist",
+        "transmute_allowlist",
+        "io_raw_deref_allowlist",
+        "ddi_capture_allowlist",
+        "memory_user_allowlist",
+        "user_half_allowlist",
+        "requestor_fabrication_allowlist",
+    ):
         if list_key in head_ratchet and list_key in base_ratchet:
             added = set(head_ratchet[list_key]) - set(base_ratchet[list_key])
             for item in sorted(added):
@@ -1339,13 +1331,12 @@ def check_user_wrapper_confinement(repo: pathlib.Path) -> list[str]:
     return errors
 
 
-def check_ddi_capture_confinement(repo: pathlib.Path) -> list[str]:
-    """Confine `syscall::capture::ddi` usage in production `kernel/` to the
-    explicit allowlist of irreducible DDI / `METHOD_NEITHER` files."""
-    errors: list[str] = []
+def find_ddi_capture_files(repo: pathlib.Path) -> set[str]:
+    """Return production `kernel/` files outside `kernel/syscall/` referencing `capture::ddi`."""
+    found: set[str] = set()
     kernel_dir = repo / "kernel"
     if not kernel_dir.exists():
-        return errors
+        return found
     for path in sorted(kernel_dir.rglob("*.rs")):
         rel = path.relative_to(repo)
         rel_str = rel.as_posix()
@@ -1353,23 +1344,163 @@ def check_ddi_capture_confinement(repo: pathlib.Path) -> list[str]:
             continue
         if len(rel.parts) >= 2 and rel.parts[1] == "syscall":
             continue
-        if rel_str in DDI_CAPTURE_ALLOWED_FILES:
-            continue
         raw = path.read_text(encoding="utf-8")
         code = mask_cfg_test_items(raw, strip_comments_and_strings(raw))
-        for m in DDI_CAPTURE_RE.finditer(code):
-            lineno = code[: m.start()].count("\n") + 1
-            errors.append(
-                f"ddi-capture-confinement: `{rel_str}:{lineno}` references `capture::ddi` "
-                "outside the irreducible DDI allowlist"
-            )
+        if DDI_CAPTURE_RE.search(code):
+            found.add(rel_str)
+    return found
+
+
+def check_ddi_capture_confinement(repo: pathlib.Path, ratchet: dict) -> list[str]:
+    """Confine `syscall::capture::ddi` usage in production `kernel/` to
+    `ddi_capture_allowlist` in `tools/unsafe_ratchet.toml` (zero stale entries)."""
+    errors: list[str] = []
+    allow = set(ratchet.get("ddi_capture_allowlist", []))
+    found = find_ddi_capture_files(repo)
+    for item in sorted(found - allow):
+        errors.append(
+            f"ddi-capture-confinement: `{item}` references `capture::ddi` "
+            "outside `ddi_capture_allowlist`"
+        )
+    for stale in sorted(allow - found):
+        errors.append(
+            f"ddi-capture-confinement: stale entry `{stale}` in tools/unsafe_ratchet.toml "
+            "`ddi_capture_allowlist` (remove it to lock in the improvement)"
+        )
     return errors
 
 
-def check_memory_user_confinement(repo: pathlib.Path) -> list[str]:
+def find_memory_user_files(repo: pathlib.Path) -> set[str]:
+    """Return production `kernel/` files outside `kernel/syscall/` and
+    `kernel/memory/user.rs` referencing `memory::user` (or `super::user`/`self::user`
+    inside `kernel/memory/`)."""
+    found: set[str] = set()
+    kernel_dir = repo / "kernel"
+    if not kernel_dir.exists():
+        return found
+    for path in sorted(kernel_dir.rglob("*.rs")):
+        rel = path.relative_to(repo)
+        rel_str = rel.as_posix()
+        if is_selftest_file(rel_str):
+            continue
+        if len(rel.parts) >= 2 and rel.parts[1] == "syscall":
+            continue
+        if rel_str == "kernel/memory/user.rs":
+            continue
+        raw = path.read_text(encoding="utf-8")
+        code = mask_cfg_test_items(raw, strip_comments_and_strings(raw))
+        if MEMORY_USER_RE.search(code):
+            found.add(rel_str)
+            continue
+        if len(rel.parts) >= 2 and rel.parts[1] == "memory" and MEMORY_USER_LOCAL_RE.search(code):
+            found.add(rel_str)
+    return found
+
+
+def check_memory_user_confinement(repo: pathlib.Path, ratchet: dict) -> list[str]:
     """Confine direct `memory::user` usage in production `kernel/` to
-    `kernel/syscall/` and the explicit allowlist of low-level user-memory files."""
+    `kernel/memory/user.rs`, `kernel/syscall/`, and `memory_user_allowlist`
+    in `tools/unsafe_ratchet.toml` (zero stale entries)."""
     errors: list[str] = []
+    allow = set(ratchet.get("memory_user_allowlist", []))
+    found = find_memory_user_files(repo)
+    for item in sorted(found - allow):
+        errors.append(
+            f"memory-user-confinement: `{item}` references `memory::user` "
+            "outside `kernel/syscall/`, `kernel/memory/user.rs`, and `memory_user_allowlist`"
+        )
+    for stale in sorted(allow - found):
+        errors.append(
+            f"memory-user-confinement: stale entry `{stale}` in tools/unsafe_ratchet.toml "
+            "`memory_user_allowlist` (remove it to lock in the improvement)"
+        )
+    return errors
+
+
+def find_user_half_files(repo: pathlib.Path) -> set[str]:
+    """Return production `kernel/` files outside `kernel/syscall/` referencing `UserHalf`."""
+    found: set[str] = set()
+    kernel_dir = repo / "kernel"
+    if not kernel_dir.exists():
+        return found
+    for path in sorted(kernel_dir.rglob("*.rs")):
+        rel = path.relative_to(repo)
+        rel_str = rel.as_posix()
+        if is_selftest_file(rel_str):
+            continue
+        if len(rel.parts) >= 2 and rel.parts[1] == "syscall":
+            continue
+        raw = path.read_text(encoding="utf-8")
+        code = mask_cfg_test_items(raw, strip_comments_and_strings(raw))
+        if USER_HALF_RE.search(code):
+            found.add(rel_str)
+    return found
+
+
+def check_user_half_confinement(repo: pathlib.Path, ratchet: dict) -> list[str]:
+    """Confine `syscall::capture::UserHalf` usage in production `kernel/` to
+    `kernel/syscall/` and `user_half_allowlist` in `tools/unsafe_ratchet.toml`."""
+    errors: list[str] = []
+    allow = set(ratchet.get("user_half_allowlist", []))
+    found = find_user_half_files(repo)
+    for item in sorted(found - allow):
+        errors.append(
+            f"user-half-confinement: `{item}` references `UserHalf` "
+            "outside `kernel/syscall/` and `user_half_allowlist`"
+        )
+    for stale in sorted(allow - found):
+        errors.append(
+            f"user-half-confinement: stale entry `{stale}` in tools/unsafe_ratchet.toml "
+            "`user_half_allowlist` (remove it to lock in the improvement)"
+        )
+    return errors
+
+
+def find_requestor_fabrication_files(repo: pathlib.Path) -> set[str]:
+    """Return production `kernel/` files outside `kernel/syscall/` that call
+    `Requestor::kernel()` or `Requestor::from_mode()` outside `extern \"C\"` bodies."""
+    found: set[str] = set()
+    kernel_dir = repo / "kernel"
+    if not kernel_dir.exists():
+        return found
+    for path in sorted(kernel_dir.rglob("*.rs")):
+        rel = path.relative_to(repo)
+        rel_str = rel.as_posix()
+        if is_selftest_file(rel_str):
+            continue
+        if len(rel.parts) >= 2 and rel.parts[1] == "syscall":
+            continue
+        raw = path.read_text(encoding="utf-8")
+        code = mask_cfg_test_items(raw, strip_comments_and_strings(raw))
+        extern_spans = [
+            (body_start, body_end + 1)
+            for m, _args, body_start, body_end in iter_fn_defs(code)
+            if m.group("extern") is not None
+        ]
+        interior = mask_spans(code, extern_spans)
+        if REQUESTOR_FABRICATION_RE.search(interior):
+            found.add(rel_str)
+    return found
+
+
+def check_requestor_fabrication_confinement(repo: pathlib.Path, ratchet: dict) -> list[str]:
+    """Confine non-`extern` `Requestor::kernel()` / `Requestor::from_mode()`
+    to `requestor_fabrication_allowlist` (zero stale entries), and forbid safe
+    `pub`/`pub(crate)`/`pub(super)` `Requestor` forge wrappers (`Fn*(&Requestor)`
+    or `-> Requestor`) outside `kernel/syscall/`."""
+    errors: list[str] = []
+    allow = set(ratchet.get("requestor_fabrication_allowlist", []))
+    found = find_requestor_fabrication_files(repo)
+    for item in sorted(found - allow):
+        errors.append(
+            f"requestor-fabrication-confinement: `{item}` calls `Requestor::kernel()` or "
+            "`Requestor::from_mode()` outside an `extern` export and `requestor_fabrication_allowlist`"
+        )
+    for stale in sorted(allow - found):
+        errors.append(
+            f"requestor-fabrication-confinement: stale entry `{stale}` in tools/unsafe_ratchet.toml "
+            "`requestor_fabrication_allowlist` (remove it to lock in the improvement)"
+        )
     kernel_dir = repo / "kernel"
     if not kernel_dir.exists():
         return errors
@@ -1380,23 +1511,15 @@ def check_memory_user_confinement(repo: pathlib.Path) -> list[str]:
             continue
         if len(rel.parts) >= 2 and rel.parts[1] == "syscall":
             continue
-        if rel_str in MEMORY_USER_ALLOWED_FILES:
-            continue
         raw = path.read_text(encoding="utf-8")
         code = mask_cfg_test_items(raw, strip_comments_and_strings(raw))
-        for m in MEMORY_USER_RE.finditer(code):
+        rx = REQUESTOR_FORGE_FN_RE if rel_str in allow else REQUESTOR_FORGE_ANY_PUB_RE
+        for m in rx.finditer(code):
             lineno = code[: m.start()].count("\n") + 1
             errors.append(
-                f"memory-user-confinement: `{rel_str}:{lineno}` references `memory::user` "
-                "outside `kernel/syscall/` and the low-level user-memory allowlist"
+                f"requestor-forge-gadget: `{rel_str}:{lineno}` exposes safe `pub` function "
+                f"`{m.group('name')}` that wraps or returns `Requestor` outside `kernel/syscall/`"
             )
-        if len(rel.parts) >= 2 and rel.parts[1] == "memory":
-            for m in MEMORY_USER_LOCAL_RE.finditer(code):
-                lineno = code[: m.start()].count("\n") + 1
-                errors.append(
-                    f"memory-user-confinement: `{rel_str}:{lineno}` references `{m.group(0)}` "
-                    "outside `kernel/syscall/` and the low-level user-memory allowlist"
-                )
     return errors
 
 
@@ -2107,6 +2230,10 @@ def format_ratchet_toml(
     s1_items: set[str],
     transmute_items: set[str],
     io_raw_deref_items: set[str] | None = None,
+    ddi_capture_items: set[str] | None = None,
+    memory_user_items: set[str] | None = None,
+    user_half_items: set[str] | None = None,
+    requestor_fabrication_items: set[str] | None = None,
 ) -> str:
     """Render `tools/unsafe_ratchet.toml` from current measurements."""
     lines = [
@@ -2129,6 +2256,17 @@ def format_ratchet_toml(
         lines.append(f'    "{item}",')
     lines.append("]")
     lines.append("")
+    for key, items in (
+        ("ddi_capture_allowlist", ddi_capture_items),
+        ("memory_user_allowlist", memory_user_items),
+        ("user_half_allowlist", user_half_items),
+        ("requestor_fabrication_allowlist", requestor_fabrication_items),
+    ):
+        lines.append(f"{key} = [")
+        for item in sorted(items or ()):
+            lines.append(f'    "{item}",')
+        lines.append("]")
+        lines.append("")
     lines.append("[production]")
     for k in PROD_METRICS:
         lines.append(f"{k} = {sum(m[k] for m in prod_measured.values())}")
@@ -2199,8 +2337,10 @@ def run_all_checks(
     errors.extend(check_ob_ref_confinement(repo))
     errors.extend(check_syscall_adapter_boundary(repo))
     errors.extend(check_user_wrapper_confinement(repo))
-    errors.extend(check_ddi_capture_confinement(repo))
-    errors.extend(check_memory_user_confinement(repo))
+    errors.extend(check_ddi_capture_confinement(repo, ratchet))
+    errors.extend(check_memory_user_confinement(repo, ratchet))
+    errors.extend(check_user_half_confinement(repo, ratchet))
+    errors.extend(check_requestor_fabrication_confinement(repo, ratchet))
     errors.extend(check_no_interior_svc_thunks(repo))
     errors.extend(check_no_mode_escape_hatches(repo))
     errors.extend(check_review_id_tags(repo))
@@ -2275,12 +2415,20 @@ def main(argv: list[str] | None = None) -> int:
         s1_items = find_s1_candidates(repo)
         transmute_items = find_transmute_fn_sites(repo)
         io_raw_deref_items = find_io_raw_deref_files(repo)
+        ddi_capture_items = find_ddi_capture_files(repo)
+        memory_user_items = find_memory_user_files(repo)
+        user_half_items = find_user_half_files(repo)
+        requestor_fabrication_items = find_requestor_fabrication_files(repo)
         rendered = format_ratchet_toml(
             prod_measured,
             selftest_measured,
             s1_items,
             transmute_items,
             io_raw_deref_items,
+            ddi_capture_items,
+            memory_user_items,
+            user_half_items,
+            requestor_fabrication_items,
         )
         if args.write_ratchet:
             ratchet_path.write_text(rendered, encoding="utf-8")

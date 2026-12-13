@@ -3348,7 +3348,10 @@ pub(crate) unsafe extern "C" fn MmCreateSection(
         let rq = unsafe { Requestor::kernel() };
         // SAFETY: `object_attributes` is null or valid kernel storage per caller contract.
         let oa = match unsafe {
-            crate::syscall::capture::ddi::capture_object_attributes(object_attributes, &rq)
+            crate::syscall::capture::ddi::capture_object_attributes(
+                object_attributes,
+                crate::syscall::capture::PreviousMode::Kernel,
+            )
         } {
             Ok(oa) => oa,
             Err(st) => return st,

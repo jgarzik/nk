@@ -458,10 +458,11 @@ pub(crate) fn map_into_process(
         MitigationAuditOptionsMap: [0; 3],
     };
     let init_block_va = ntdll_base + u64::from(exports.ldr_system_dll_init_block);
-    let patch_res = super::process::with_attached_process(process, |_| {
-        memory::user::UserPtr::<PS_SYSTEM_DLL_INIT_BLOCK>::from_u64(init_block_va)
-            .ok_or(())
-            .and_then(|dst| memory::user::write_pod_user(dst, &init_block).map_err(|_| ()))
+    let patch_res = super::process::with_attached_process(process, |att| {
+        crate::syscall::capture::UserHalf::attached(att)
+            .user_out::<PS_SYSTEM_DLL_INIT_BLOCK>(crate::rt::usize_from_u64(init_block_va))
+            .write(init_block)
+            .map_err(|_| ())
     });
     if patch_res.is_err() {
         return Err(STATUS_ACCESS_VIOLATION);

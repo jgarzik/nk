@@ -34,13 +34,13 @@ const fn zero_port_message() -> PORT_MESSAGE {
     }
 }
 
-/// Kernel handle to the permanent `\PowerPort` ALPC connection port.
-static POWER_PORT_HANDLE: BootOnce<usize> = BootOnce::new();
+/// Kernel-owned permanent `\PowerPort` ALPC connection port.
+static POWER_PORT: BootOnce<crate::alpc::KernelPort> = BootOnce::new();
 
 /// Create permanent `\PowerPort` and spawn its kernel ALPC listener thread.
 pub(crate) fn init() -> Result<(), &'static str> {
     let name_buf: Vec<u16> = "\\PowerPort".encode_utf16().collect();
-    let Ok(port_h) = crate::alpc::create_kernel_port(
+    let Ok(port) = crate::alpc::create_kernel_port(
         &name_buf,
         OBJ_CASE_INSENSITIVE | OBJ_PERMANENT | OBJ_KERNEL_HANDLE,
         0,
@@ -48,12 +48,13 @@ pub(crate) fn init() -> Result<(), &'static str> {
     ) else {
         return Err("cannot create \\PowerPort");
     };
-    POWER_PORT_HANDLE.init(port_h.as_usize());
+    POWER_PORT.init(port);
 
     let mut th_handle: *mut c_void = core::ptr::null_mut();
     // SAFETY: kernel-mode thread creation with valid start routine.
     let st = unsafe {
         crate::process::create_system_thread_raw(
+            None,
             &raw mut th_handle,
             0x001F_FFFF,
             core::ptr::null_mut(),
@@ -76,18 +77,18 @@ pub(crate) fn init() -> Result<(), &'static str> {
 /// from `umpo.dll`.
 ///
 /// # Safety
-/// Must be spawned by [`init`] after `POWER_PORT_HANDLE` is initialized.
+/// Must be spawned by [`init`] after `POWER_PORT` is initialized.
 unsafe extern "C" fn umpo_server(_ctx: *mut c_void) {
-    let port_h = nk_ntabi::ob::Handle::from_usize(*POWER_PORT_HANDLE.get());
+    let port = POWER_PORT.get();
     let mut pending_reply: Option<(PORT_MESSAGE, Vec<u8>)> = None;
-    let mut clients: Vec<(usize, handle::KernelHandle)> = Vec::new();
+    let mut clients: Vec<(usize, crate::alpc::KernelPort)> = Vec::new();
     const MAX_UMPO_CLIENTS: usize = 256;
     let mut consecutive_errs = 0u32;
 
     loop {
         let send = pending_reply.take();
         let Ok((recv_hdr, recv_payload)) =
-            crate::alpc::send_wait_receive_kernel(port_h, 0, send, UMPO_MAX_MESSAGE_LENGTH)
+            crate::alpc::send_wait_receive_kernel(port, 0, send, UMPO_MAX_MESSAGE_LENGTH)
         else {
             consecutive_errs = consecutive_errs.saturating_add(1);
             if consecutive_errs >= 16 {
@@ -108,15 +109,14 @@ unsafe extern "C" fn umpo_server(_ctx: *mut c_void) {
                     kprintln!("po-umpo: connect pid={client_pid} len={data_len}");
                 }
                 let accept = clients.len() < MAX_UMPO_CLIENTS;
-                if let Ok(Some(comm_h)) = crate::alpc::accept_kernel_connect(
-                    Some(port_h),
+                if let Ok(Some(comm_port)) = crate::alpc::accept_kernel_connect(
+                    Some(port),
                     &recv_hdr,
                     recv_payload[..data_len].to_vec(),
                     accept,
                 ) && accept
-                    && !comm_h.is_null()
                 {
-                    clients.push((client_pid, handle::KernelHandle::adopt(comm_h)));
+                    clients.push((client_pid, comm_port));
                 }
             }
             LPC_REQUEST => {

@@ -4,4 +4,4 @@ scenario: x86_64
 fails: wmi.deregister-waits
 file: lib/tracing/wmi.rs
 replace:         if busy {
-with:         if busy && self.made == 0 {
+with:         if false {

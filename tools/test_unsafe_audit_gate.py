@@ -1015,13 +1015,80 @@ class UnsafeAuditGateTests(unittest.TestCase):
                     ),
                 },
             )
-            ddi_errs = gate.check_ddi_capture_confinement(repo)
+            ratchet = {
+                "ddi_capture_allowlist": ["kernel/object/mod.rs", "kernel/stale/ddi.rs"],
+                "memory_user_allowlist": ["kernel/kcore/seh.rs", "kernel/stale/mu.rs"],
+            }
+            ddi_errs = gate.check_ddi_capture_confinement(repo, ratchet)
             self.assertEqual(len(ddi_errs), 2, ddi_errs)
-            self.assertTrue(all("kernel/foo/bad_ddi.rs" in e for e in ddi_errs), ddi_errs)
-            mu_errs = gate.check_memory_user_confinement(repo)
-            self.assertEqual(len(mu_errs), 2, mu_errs)
+            self.assertTrue(any("kernel/foo/bad_ddi.rs" in e for e in ddi_errs), ddi_errs)
+            self.assertTrue(any("stale entry `kernel/stale/ddi.rs`" in e for e in ddi_errs), ddi_errs)
+            mu_errs = gate.check_memory_user_confinement(repo, ratchet)
+            self.assertEqual(len(mu_errs), 3, mu_errs)
             self.assertTrue(any("kernel/foo/bad_mu.rs" in e for e in mu_errs), mu_errs)
             self.assertTrue(any("kernel/memory/bad_local.rs" in e for e in mu_errs), mu_errs)
+            self.assertTrue(any("stale entry `kernel/stale/mu.rs`" in e for e in mu_errs), mu_errs)
+
+    def test_user_half_requestor_fabrication_and_base_growth(self) -> None:
+        with scratch_dir() as tmp:
+            repo = make_repo(
+                pathlib.Path(tmp),
+                {
+                    "kernel/process/user.rs": "fn ok() { let _ = crate::syscall::capture::UserHalf::new(); }\n",
+                    "kernel/foo/bad_uh.rs": "fn bad() { let _ = crate::syscall::capture::UserHalf::new(); }\n",
+                    "kernel/object/ext.rs": (
+                        "pub(crate) unsafe extern \"C\" fn ObFoo() {\n"
+                        "    let _ = unsafe { Requestor::kernel() };\n"
+                        "}\n"
+                    ),
+                    "kernel/io/file/mod.rs": (
+                        "pub(in crate::io::file) fn with_kernel_rq<R>(f: impl FnOnce(&Requestor<'_>) -> R) -> R {\n"
+                        "    let rq = unsafe { Requestor::kernel() };\n"
+                        "    f(&rq)\n"
+                        "}\n"
+                    ),
+                    "kernel/alpc/bad_gadget.rs": (
+                        "pub(super) fn with_kernel_rq<R>(f: impl FnOnce(&Requestor<'_>) -> R) -> R {\n"
+                        "    let rq = unsafe { Requestor::kernel() };\n"
+                        "    f(&rq)\n"
+                        "}\n"
+                    ),
+                    "kernel/foo/bad_scoped_gadget.rs": (
+                        "pub(in crate::foo) fn leak_rq() -> Requestor<'static> { loop {} }\n"
+                    ),
+                },
+            )
+            ratchet = {
+                "user_half_allowlist": ["kernel/process/user.rs", "kernel/stale/uh.rs"],
+                "requestor_fabrication_allowlist": ["kernel/io/file/mod.rs", "kernel/stale/rq.rs"],
+            }
+            uh_errs = gate.check_user_half_confinement(repo, ratchet)
+            self.assertEqual(len(uh_errs), 2, uh_errs)
+            self.assertTrue(any("kernel/foo/bad_uh.rs" in e for e in uh_errs), uh_errs)
+            self.assertTrue(any("stale entry `kernel/stale/uh.rs`" in e for e in uh_errs), uh_errs)
+
+            rq_errs = gate.check_requestor_fabrication_confinement(repo, ratchet)
+            self.assertTrue(any("kernel/alpc/bad_gadget.rs" in e and "requestor-fabrication-confinement" in e for e in rq_errs), rq_errs)
+            self.assertTrue(any("stale entry `kernel/stale/rq.rs`" in e for e in rq_errs), rq_errs)
+            self.assertTrue(any("kernel/alpc/bad_gadget.rs" in e and "requestor-forge-gadget" in e for e in rq_errs), rq_errs)
+            self.assertTrue(any("kernel/foo/bad_scoped_gadget.rs" in e and "requestor-forge-gadget" in e for e in rq_errs), rq_errs)
+            self.assertFalse(any("kernel/object/ext.rs" in e for e in rq_errs), rq_errs)
+            self.assertFalse(any("kernel/io/file/mod.rs" in e for e in rq_errs), rq_errs)
+
+            base_ratchet = {
+                "ddi_capture_allowlist": ["kernel/object/mod.rs"],
+                "memory_user_allowlist": ["kernel/kcore/seh.rs"],
+                "user_half_allowlist": ["kernel/process/user.rs"],
+                "requestor_fabrication_allowlist": ["kernel/io/file/mod.rs"],
+            }
+            head_ratchet = {
+                "ddi_capture_allowlist": ["kernel/object/mod.rs", "kernel/new/ddi.rs"],
+                "memory_user_allowlist": ["kernel/kcore/seh.rs", "kernel/new/mu.rs"],
+                "user_half_allowlist": ["kernel/process/user.rs", "kernel/new/uh.rs"],
+                "requestor_fabrication_allowlist": ["kernel/io/file/mod.rs", "kernel/new/rq.rs"],
+            }
+            base_errs = gate.check_ratchet_vs_base(head_ratchet, base_ratchet)
+            self.assertEqual(len(base_errs), 4, base_errs)
 
 
 if __name__ == "__main__":

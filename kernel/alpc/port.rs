@@ -74,58 +74,99 @@ pub(crate) fn create_kernel_port(
     oa_attrs: u32,
     flags: u32,
     max_len: usize,
-) -> Result<Handle, NTSTATUS> {
-    let oa = CapturedObjectAttributes::for_kernel_name(name.to_vec(), oa_attrs);
-    let (pending, pending_name, _) =
-        super::with_kernel_rq(|rq| create_port_core(rq, Some(oa), flags, max_len))?;
-    let h = pending.publish()?;
-    pending_name.commit();
-    Ok(h)
+) -> Result<super::KernelPort, NTSTATUS> {
+    let parent_dir = crate::object::resolve_parent_dir_ref(None, name);
+    let sd = crate::security::assign_created_sd_kernel(
+        parent_dir.as_ref(),
+        false,
+        &object::ALPC_PORT_TYPE.generic_mapping_copy(),
+    )?;
+    let port_id = {
+        let mut st = STATE.lock();
+        st.engine
+            .create_connection_port(flags, max_len)
+            .map_err(alpc_err)?
+    };
+    let leaf = (!name.is_empty()).then(|| crate::object::leaf(name));
+    let waitable = flags & ALPC_PORFLG_WAITABLE_PORT != 0;
+    let obj = match alloc_port_object(port_id, leaf, waitable) {
+        Ok(o) => o,
+        Err(st) => {
+            rollback_port(port_id, None);
+            return Err(st);
+        }
+    };
+    if let Some(ref sd_bytes) = sd
+        && !crate::object::security::set_typed(&obj, sd_bytes)
+    {
+        return Err(STATUS_INSUFFICIENT_RESOURCES);
+    }
+    bind_port_body(port_id, &obj);
+    let inserted = if !name.is_empty() {
+        crate::object::insert_kernel_named_typed(
+            None,
+            name,
+            obj,
+            (oa_attrs & OBJ_PERMANENT) != 0,
+            (oa_attrs & OBJ_OPENIF) != 0,
+        )?
+    } else {
+        crate::object::Inserted::unnamed(obj)
+    };
+    match inserted {
+        crate::object::Inserted::Created(pending_name) => {
+            let obj = ObRef::clone(&pending_name);
+            pending_name.commit();
+            Ok(super::KernelPort::new(obj))
+        }
+        crate::object::Inserted::Existing(_) => Err(STATUS_OBJECT_NAME_COLLISION),
+    }
 }
 
 /// Kernel-internal synchronous connection to a named ALPC/LPC port.
-pub(crate) fn connect_kernel_port(name: &[u16], qos_imp: u32) -> Result<Handle, NTSTATUS> {
-    super::with_kernel_rq(|rq| {
-        let connected = connect_core(
-            rq,
-            ConnectRequest {
-                root: Handle::NULL,
-                name,
-                oa_attrs: 0,
-                port_flags: 0,
-                max_len: super::MAX_INLINE_MSG,
-                qos_imp,
-                is_async: false,
-                alertable: false,
-                timeout: None,
-                payload: Vec::new(),
-                msg_ctx: 0,
-                conn_cb_id: 0,
-                view_tx: None,
-                client_section: None,
-                server_check: ServerIdentityCheck::None,
-                from_driver: false,
-            },
-        )?;
-        if let Some(outcome) = connected.outcome
-            && let KernelReplyOutcome::Disconnected | KernelReplyOutcome::Canceled = outcome
-        {
-            return Err(STATUS_PORT_CONNECTION_REFUSED);
-        }
-        reserve_port_handle(rq, &connected.client_obj, PORT_ALL_ACCESS, 0)?.publish()
-    })
+pub(crate) fn connect_kernel_port(
+    name: &[u16],
+    qos_imp: u32,
+) -> Result<super::KernelPort, NTSTATUS> {
+    let connected = connect_core_inner(
+        None,
+        ConnectRequest {
+            root: Handle::NULL,
+            name,
+            oa_attrs: 0,
+            port_flags: 0,
+            max_len: super::MAX_INLINE_MSG,
+            qos_imp,
+            is_async: false,
+            alertable: false,
+            timeout: None,
+            payload: Vec::new(),
+            msg_ctx: 0,
+            conn_cb_id: 0,
+            view_tx: None,
+            client_section: None,
+            server_check: ServerIdentityCheck::None,
+            from_driver: false,
+        },
+    )?;
+    if let Some(outcome) = connected.outcome
+        && let KernelReplyOutcome::Disconnected | KernelReplyOutcome::Canceled = outcome
+    {
+        return Err(STATUS_PORT_CONNECTION_REFUSED);
+    }
+    Ok(super::KernelPort::new(connected.client_obj))
 }
 
 /// Kernel-internal server connection acceptance for `\PowerPort` (explicit
 /// `connection_port`) and `\SeRmCommandPort` (legacy `connection_port == None`).
 pub(crate) fn accept_kernel_connect(
-    connection_port: Option<Handle>,
+    connection_port: Option<&super::KernelPort>,
     hdr: &PORT_MESSAGE,
     reply_payload: Vec<u8>,
     accept: bool,
-) -> Result<Option<Handle>, NTSTATUS> {
+) -> Result<Option<super::KernelPort>, NTSTATUS> {
     let conn_id = match connection_port {
-        Some(h) => super::with_kernel_rq(|rq| ref_port(rq, h))?.1,
+        Some(port) => port.id(),
         None => {
             let (caller_pid, _) = current_ids();
             super::lookup_delivered_connect_port(hdr.MessageId, caller_pid)
@@ -158,9 +199,21 @@ pub(crate) fn accept_kernel_connect(
             return Err(alpc_err(e));
         }
     };
-    super::with_kernel_rq(|rq| finish_accept_server_port_handle(rq, srv_id_opt, 0, ready_wake))?
-        .map(handle::PendingHandle::publish)
-        .transpose()
+    let mut out = None;
+    if let Some(srv_id) = srv_id_opt {
+        let srv_obj = match alloc_port_object(srv_id, None, false) {
+            Ok(o) => o,
+            Err(st) => {
+                ready_wake.fire();
+                rollback_port(srv_id, None);
+                return Err(st);
+            }
+        };
+        bind_port_body(srv_id, &srv_obj);
+        out = Some(super::KernelPort::new(srv_obj));
+    }
+    ready_wake.fire();
+    Ok(out)
 }
 
 pub(super) fn create_port_core(
@@ -325,6 +378,13 @@ pub(super) fn connect_core(
     rq: &Requestor<'_>,
     req: ConnectRequest<'_>,
 ) -> Result<ConnectedPort, NTSTATUS> {
+    connect_core_inner(Some(rq), req)
+}
+
+fn connect_core_inner(
+    rq: Option<&Requestor<'_>>,
+    req: ConnectRequest<'_>,
+) -> Result<ConnectedPort, NTSTATUS> {
     let ConnectRequest {
         root,
         name,
@@ -346,23 +406,31 @@ pub(super) fn connect_core(
     if name.is_empty() {
         return Err(STATUS_OBJECT_NAME_INVALID);
     }
+    let wait_mode = rq.map_or(
+        crate::syscall::capture::PreviousMode::Kernel,
+        Requestor::mode,
+    );
     // Connecting requires `PORT_CONNECT`.
-    let (conn_obj, _) =
-        match crate::object::open_by_name_typed::<AlpcPort>(root, name, oa_attrs, PORT_CONNECT, rq)
-        {
-            Ok(found) => found,
-            Err(st) => {
-                if crate::debug::trace_miss() {
-                    kprintln!(
-                        "alpc-miss: pid={} connect(\"{}\") -> {:#x}",
-                        crate::process::process::current_pid(),
-                        alloc::string::String::from_utf16_lossy(name),
-                        st.cast_unsigned()
-                    );
-                }
-                return Err(st);
+    let conn_obj = match match rq {
+        Some(rq) => {
+            crate::object::open_by_name_typed::<AlpcPort>(root, name, oa_attrs, PORT_CONNECT, rq)
+                .map(|(o, _)| o)
+        }
+        None => crate::object::open_kernel_by_name_typed::<AlpcPort>(name, oa_attrs),
+    } {
+        Ok(found) => found,
+        Err(st) => {
+            if crate::debug::trace_miss() {
+                kprintln!(
+                    "alpc-miss: pid={} connect(\"{}\") -> {:#x}",
+                    crate::process::process::current_pid(),
+                    alloc::string::String::from_utf16_lossy(name),
+                    st.cast_unsigned()
+                );
             }
-        };
+            return Err(st);
+        }
+    };
     match &server_check {
         ServerIdentityCheck::None => {}
         ServerIdentityCheck::Sid(req_sid) => {
@@ -484,7 +552,7 @@ pub(super) fn connect_core(
     let wst = waiter
         .as_ref()
         .expect("sync connect has waiter")
-        .wait_until(timeout, alertable, rq.mode());
+        .wait_until(timeout, alertable, wait_mode);
     let (outcome, abandoned, abandoned_waiter) = {
         let mut st = STATE.lock();
         if wst == STATUS_SUCCESS {

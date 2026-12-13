@@ -2837,11 +2837,9 @@ pub(crate) unsafe extern "C" fn ObCreateObject(
         return STATUS_OBJECT_TYPE_MISMATCH;
     }
     let probe_mode = crate::syscall::capture::PreviousMode::from_raw(probe_mode);
-    // SAFETY: `probe_mode` is the caller-supplied `KPROCESSOR_MODE`.
-    let rq = unsafe { crate::syscall::capture::Requestor::from_mode(probe_mode) };
     // SAFETY: `object_attributes` is null or validated by `capture_object_attributes`.
     let oa = match unsafe {
-        crate::syscall::capture::ddi::capture_object_attributes(object_attributes, &rq)
+        crate::syscall::capture::ddi::capture_object_attributes(object_attributes, probe_mode)
     } {
         Ok(oa) => oa,
         Err(st) => return st,

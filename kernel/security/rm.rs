@@ -116,11 +116,11 @@ static LOGON_SESSIONS: SpinLock<LogonTable> = SpinLock::new(
 /// Maximum concurrent `\SeRmCommandPort` client communication handles.
 const MAX_RM_CLIENTS: usize = 64;
 
-/// Kernel handle to the permanent `\SeRmCommandPort` connection port.
-static RM_PORT_HANDLE: BootOnce<usize> = BootOnce::new();
+/// Kernel-owned permanent `\SeRmCommandPort` connection port.
+static RM_PORT: BootOnce<alpc::KernelPort> = BootOnce::new();
 
-/// Kernel handle to our client connection to `\SeLsaCommandPort` once open.
-static LSA_CLIENT_PORT: BootOnce<usize> = BootOnce::new();
+/// Kernel-owned client connection to `\SeLsaCommandPort` once open.
+static LSA_CLIENT_PORT: BootOnce<alpc::KernelPort> = BootOnce::new();
 
 /// Convert a [`LUID`] to its packed 64-bit key.
 #[inline]
@@ -292,15 +292,12 @@ pub(crate) fn init() -> Result<(), &'static str> {
     let sec_dir_name: Vec<u16> = "\\SECURITY".encode_utf16().collect();
     let dir_sd =
         nk_security::sddl::parse("O:SYG:SYD:(A;;0x000F000F;;;SY)(A;;0x00020003;;;WD)").ok();
-    // SAFETY: boot-time kernel creation of permanent `\SECURITY` directory.
-    let krq = unsafe { crate::syscall::capture::Requestor::kernel() };
-    let _ = crate::object::create_directory_with_sd_ref(
+    let _ = crate::object::create_kernel_directory_with_sd_ref(
         None,
         &sec_dir_name,
         true,
         true,
         dir_sd.as_deref(),
-        &krq,
     )
     .map_err(|_| "cannot create \\SECURITY directory")?;
 
@@ -339,7 +336,7 @@ pub(crate) fn init() -> Result<(), &'static str> {
 
     // 3. Create permanent `\SeRmCommandPort` LPC server port.
     let port_name_buf: Vec<u16> = "\\SeRmCommandPort".encode_utf16().collect();
-    let Ok(port_h) = alpc::create_kernel_port(
+    let Ok(port) = alpc::create_kernel_port(
         &port_name_buf,
         OBJ_CASE_INSENSITIVE | OBJ_PERMANENT | OBJ_KERNEL_HANDLE,
         0,
@@ -347,13 +344,14 @@ pub(crate) fn init() -> Result<(), &'static str> {
     ) else {
         return Err("cannot create \\SeRmCommandPort");
     };
-    RM_PORT_HANDLE.init(port_h.as_usize());
+    RM_PORT.init(port);
 
     // 4. Spawn the kernel RM command server thread.
     let mut th_handle: *mut c_void = core::ptr::null_mut();
     // SAFETY: kernel-mode thread creation with valid start routine.
     let st = unsafe {
         crate::process::create_system_thread_raw(
+            None,
             &raw mut th_handle,
             0x001F_FFFF,
             core::ptr::null_mut(),
@@ -380,11 +378,11 @@ fn try_connect_lsa_port() {
     }
     let lsa_name_buf: Vec<u16> = "\\SeLsaCommandPort".encode_utf16().collect();
     match alpc::connect_kernel_port(&lsa_name_buf, nk_alpc::SECURITY_IMPERSONATION) {
-        Ok(client_h) => {
+        Ok(client_port) => {
             if crate::debug::trace_miss() {
-                kprintln!("se-rm: connect \\SeLsaCommandPort -> 0x0 h={client_h:?}");
+                kprintln!("se-rm: connect \\SeLsaCommandPort -> 0x0");
             }
-            LSA_CLIENT_PORT.try_init(client_h.as_usize()).ok();
+            LSA_CLIENT_PORT.try_init(client_port).ok();
         }
         Err(st) => {
             if crate::debug::trace_miss() {
@@ -398,11 +396,11 @@ fn try_connect_lsa_port() {
 /// RM command requests from `lsass.exe`.
 ///
 /// # Safety
-/// Must be spawned by `se::rm::init` after `RM_PORT_HANDLE` is initialized.
+/// Must be spawned by `se::rm::init` after `RM_PORT` is initialized.
 unsafe extern "C" fn rm_command_server(_ctx: *mut c_void) {
-    let port_h = nk_ntabi::ob::Handle::from_usize(*RM_PORT_HANDLE.get());
+    let port = RM_PORT.get();
     let mut pending_reply: Option<(PORT_MESSAGE, Vec<u8>)> = None;
-    let mut active_clients: Vec<(usize, handle::KernelHandle)> = Vec::new();
+    let mut active_clients: Vec<(usize, alpc::KernelPort)> = Vec::new();
     let mut consecutive_errs: u32 = 0;
 
     loop {
@@ -413,7 +411,7 @@ unsafe extern "C" fn rm_command_server(_ctx: *mut c_void) {
             nk_ntabi::alpc::ALPC_MSGFLG_LPC_MODE
         };
         let (recv_hdr, recv_payload) =
-            match alpc::send_wait_receive_kernel(port_h, flags, send, RM_MAX_MESSAGE_LENGTH) {
+            match alpc::send_wait_receive_kernel(port, flags, send, RM_MAX_MESSAGE_LENGTH) {
                 Ok(msg) => msg,
                 Err(st) => {
                     if crate::debug::trace_miss() {
@@ -448,19 +446,12 @@ unsafe extern "C" fn rm_command_server(_ctx: *mut c_void) {
                 }
                 let accept = active_clients.len() < MAX_RM_CLIENTS;
                 match alpc::accept_kernel_connect(None, &recv_hdr, recv_payload, accept) {
-                    Ok(Some(comm_h)) if accept => {
-                        let owned = handle::KernelHandle::adopt(comm_h);
-                        let comp = match alpc::complete_kernel_connect_port(comm_h) {
-                            Ok(s) => s.as_raw(),
-                            Err(e) => e.as_raw(),
-                        };
+                    Ok(Some(comm_port)) if accept => {
                         if crate::debug::trace_miss() {
-                            kprintln!("se-rm: accepted h={comm_h:?} complete={comp:#x}");
+                            kprintln!("se-rm: accepted kernel comm port");
                         }
-                        if comp == STATUS_SUCCESS {
-                            active_clients.push((client_pid, owned));
-                            try_connect_lsa_port();
-                        }
+                        active_clients.push((client_pid, comm_port));
+                        try_connect_lsa_port();
                     }
                     Ok(_) => {}
                     Err(acc) => {
