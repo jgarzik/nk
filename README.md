@@ -137,7 +137,7 @@ The first run fetches pinned test fixtures from Microsoft's symbol server and ve
 | [doc/TESTING.md](doc/TESTING.md) | Test philosophy, 3-tier gates, harness mechanics, oracle, and mutation/unwind checks |
 | [doc/BUGS.md](doc/BUGS.md) | Known defects and proof gaps not yet fixed |
 | [doc/ROADMAP.md](doc/ROADMAP.md) | Remaining phases to bare-metal bring-up, full Windows boot, and production hardening |
-| [doc/UNSAFE.md](doc/UNSAFE.md) | Rules for `unsafe` code and foreign driver memory |
+| [doc/BOUNDARIES.md](doc/BOUNDARIES.md) | Standards for syscall, driver, hardware, and `unsafe` boundaries |
 | [ledger/README.md](ledger/README.md) | Compatibility ledger format and high-priority driver corpus tracking |
 | [DEVELOPMENT.md](DEVELOPMENT.md) · [CONTRIBUTING.md](CONTRIBUTING.md) · [SECURITY.md](SECURITY.md) | Setup, provenance/contribution rules, and threat model |
 

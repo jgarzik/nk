@@ -48,7 +48,7 @@ If unsure whether something qualifies, ask before writing it.
   and leave exhaustive inventories to code, `tools/scenarios.toml`, and
   `ledger/`. Docs state the present, not history.
 
-Conventions: `doc/UNSAFE.md`, `doc/LOCKING.md`, `doc/DESIGN.md` (and the part documents in `doc/design/`).
+Conventions: `doc/BOUNDARIES.md`, `doc/LOCKING.md`, `doc/DESIGN.md` (and the part documents in `doc/design/`).
 Driver-visible structures and routines keep their Windows names.
 
 ## Commits

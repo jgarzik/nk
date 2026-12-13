@@ -132,7 +132,7 @@ pub fn as_bytes_slice_mut<T: Pod>(slice: &mut [T]) -> &mut [u8] {
 /// Pure parsers and validators in `lib/` accept `&impl ByteSource` so host
 /// unit tests pass plain `&[u8]` while kernel shims pass `ForeignSlice<'_, u8>`
 /// over driver-, user-, or firmware-visible memory without ever forming `&[u8]`
-/// references into foreign buffers (`doc/UNSAFE.md`, Rule 5). Under fat LTO
+/// references into foreign buffers (`doc/BOUNDARIES.md`, Rule 4). Under fat LTO
 /// this monomorphizes with zero allocation and zero virtual dispatch overhead.
 pub trait ByteSource {
     /// Total length in bytes.

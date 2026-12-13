@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unsafe-code audit ratchet and structural gate for NK (`doc/UNSAFE.md`).
+"""Unsafe-code audit ratchet and structural gate for NK (`doc/BOUNDARIES.md`).
 
 Enforces mechanical invariants in `make gate-fast`:
   1. Exact-equality per-subsystem ratchet ceilings (`tools/unsafe_ratchet.toml`),
@@ -2214,7 +2214,7 @@ def check_atomics(repo: pathlib.Path) -> list[str]:
 def format_tcb_manifest(tcb_files: set[str]) -> str:
     """Render `tools/unsafe_tcb.txt` from current measurements."""
     lines = [
-        "# Trusted-base manifest for `tools/unsafe_audit_gate.py` (doc/UNSAFE.md Rule 12).",
+        "# Trusted-base manifest for `tools/unsafe_audit_gate.py` (doc/BOUNDARIES.md Rule 10).",
         "# Every production `.rs` file in `kernel/` (non-selftest) and `lib/` containing",
         "# `unsafe` or inline assembly must appear here. This list may only shrink.",
         "",
@@ -2237,7 +2237,7 @@ def format_ratchet_toml(
 ) -> str:
     """Render `tools/unsafe_ratchet.toml` from current measurements."""
     lines = [
-        "# Exact-equality ratchet ceilings for `tools/unsafe_audit_gate.py` (doc/UNSAFE.md).",
+        "# Exact-equality ratchet ceilings for `tools/unsafe_audit_gate.py` (doc/BOUNDARIES.md).",
         "# Production and selftest are tracked separately; regenerate only to tighten ceilings.",
         "",
         "s1_allowlist = [",

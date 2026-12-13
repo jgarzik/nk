@@ -3,7 +3,7 @@
 //! Driver-owned, user-mapped, firmware-described, and concurrently-shared
 //! buffers must never be accessed through Rust references (`&T`, `&mut T`,
 //! `&[T]`, `&mut [T]`) because Rust's aliasing model forbids concurrent
-//! external mutation behind any reference (`doc/UNSAFE.md`, Rule 5).
+//! external mutation behind any reference (`doc/BOUNDARIES.md`, Rule 4).
 //!
 //! `ForeignSlice<'a, T>` and `ForeignSliceMut<'a, T>` carry the caller's
 //! lifetime and validated element count while performing every bulk operation

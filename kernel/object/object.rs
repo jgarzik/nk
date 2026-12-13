@@ -3513,7 +3513,7 @@ unsafe impl<const N: usize> ForeignAbi for [u8; N] {}
 /// Wrapping the driver-visible storage in `UnsafeCell` ensures that holding a
 /// shared Rust reference (`&Body`) to the outer object does not claim
 /// immutability over bytes that Windows drivers may write concurrently
-/// (`doc/UNSAFE.md` Rule 3). The storage itself is accessed exclusively through
+/// (`doc/BOUNDARIES.md`). The storage itself is accessed exclusively through
 /// raw pointers via [`Opaque::as_ptr`], and [`core::marker::PhantomPinned`] makes
 /// `Opaque<T>` `!Unpin` so pinned values whose addresses escape to drivers
 /// cannot be silently moved.
@@ -3604,7 +3604,7 @@ unsafe impl<T: ob_ref_sealed::ObRefBody> Sync for ObRef<T> {}
 /// `&Self` via `Deref`. Both NK-private bodies (`TokenBody`, `Section`, ...)
 /// and driver-visible bodies (`FILE_OBJECT`, `DEVICE_OBJECT`, `KEVENT`,
 /// `Process`, `Thread`) implement `TypedBody` so `ObRef<T>` and typed handle
-/// lookup can preserve their types without violating `doc/UNSAFE.md` Rule 3.
+/// lookup can preserve their types without violating `doc/BOUNDARIES.md`.
 ///
 /// # Safety
 /// Every live OB object whose header names `Self::TYPE` has a body whose

@@ -1,4 +1,4 @@
-# Exact-equality ratchet ceilings for `tools/unsafe_audit_gate.py` (doc/UNSAFE.md).
+# Exact-equality ratchet ceilings for `tools/unsafe_audit_gate.py` (doc/BOUNDARIES.md).
 # Production and selftest are tracked separately; regenerate only to tighten ceilings.
 
 s1_allowlist = [

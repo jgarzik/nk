@@ -56,7 +56,7 @@ where the host can unit-test it.
   no scattered `#[cfg(target_arch)]`.
 - SMP-safe from the start: per-CPU state behind the PCR, real locks, no
   single-CPU assumptions, even while only the boot CPU runs.
-- `unsafe`: `doc/UNSAFE.md`. `// SAFETY:` on every block, `# Safety` on
+- Boundaries & `unsafe`: `doc/BOUNDARIES.md`. `// SAFETY:` on every block, `# Safety` on
   every unsafe fn, no `static mut`.
 - Document as you go, in the same commit. Record NK's decisions; link to
   Microsoft's documentation instead of restating it.

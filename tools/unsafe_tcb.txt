@@ -1,4 +1,4 @@
-# Trusted-base manifest for `tools/unsafe_audit_gate.py` (doc/UNSAFE.md Rule 12).
+# Trusted-base manifest for `tools/unsafe_audit_gate.py` (doc/BOUNDARIES.md Rule 10).
 # Every production `.rs` file in `kernel/` (non-selftest) and `lib/` containing
 # `unsafe` or inline assembly must appear here. This list may only shrink.
 

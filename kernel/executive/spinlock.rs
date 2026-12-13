@@ -26,7 +26,7 @@ use nk_ntabi::ke::{KIRQL, KSPIN_LOCK, LIST_ENTRY, SINGLE_LIST_ENTRY};
 ///
 /// All reads and writes go through raw pointers (`&raw const` / `&raw mut`)
 /// without forming Rust references over intrusive foreign nodes
-/// (`doc/UNSAFE.md` Rule 3b).
+/// (`doc/BOUNDARIES.md` Rule 4).
 pub(crate) mod list {
     use nk_ntabi::ke::LIST_ENTRY;
 
