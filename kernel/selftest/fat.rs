@@ -425,9 +425,9 @@ pub(crate) fn verify_pagefile_fsrtl_recognized() -> bool {
     };
     let file_ptr = file_ref.as_ptr();
     // SAFETY: `file_ref` keeps the `FILE_OBJECT` live.
-    let a = unsafe { crate::fsrtl::FsRtlIsPagingFile(file_ptr.cast()) };
+    let a = unsafe { crate::fsrtl::exports::FsRtlIsPagingFile(file_ptr.cast()) };
     // SAFETY: `file_ref` keeps the `FILE_OBJECT` live.
-    let b = unsafe { crate::fsrtl::FsRtlIsSystemPagingFile(file_ptr.cast()) };
+    let b = unsafe { crate::fsrtl::exports::FsRtlIsSystemPagingFile(file_ptr.cast()) };
     a != 0 && b != 0
 }
 
@@ -1561,12 +1561,12 @@ fn fsrtl_proof() -> Result<(), &'static str> {
             crate::kcore::EventKind::Notification,
             false,
         );
-        crate::fsrtl::overflow::FsRtlPostStackOverflow(
+        crate::fsrtl::exports::FsRtlPostStackOverflow(
             core::ptr::without_provenance_mut(1),
             ev1.as_mut_ptr(),
             overflow_cb,
         );
-        crate::fsrtl::overflow::FsRtlPostPagingFileStackOverflow(
+        crate::fsrtl::exports::FsRtlPostPagingFileStackOverflow(
             core::ptr::without_provenance_mut(2),
             ev2.as_mut_ptr(),
             overflow_cb,

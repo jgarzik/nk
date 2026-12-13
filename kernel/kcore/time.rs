@@ -499,7 +499,7 @@ mod embedded_tests {
                 return Err("shared page OS version mismatch");
             }
             if (shared_flags & SHARED_DATA_FLAG_MULTI_SESSION_SKU) == 0
-                || crate::rtl::RtlIsMultiSessionSku() == 0
+                || crate::rtl::exports::RtlIsMultiSessionSku() == 0
             {
                 return Err(
                     "shared page SharedDataFlags/RtlIsMultiSessionSku missing MultiSessionSku",

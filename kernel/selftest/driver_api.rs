@@ -104,7 +104,7 @@ fn version() -> Result<(), &'static str> {
         // SAFETY: a local buffer of the larger structure's size.
         let (status, version) = unsafe {
             (&raw mut (*info).dwOSVersionInfoSize).write_unaligned(size as u32);
-            let status = crate::rtl::RtlGetVersion(info);
+            let status = crate::rtl::exports::RtlGetVersion(info);
             (
                 status,
                 [
@@ -192,7 +192,7 @@ fn enumerate_device_object_list_partial() -> Result<(), &'static str> {
 /// bypassed when `VER_MAJORVERSION` is strictly greater, while hierarchical
 /// short-circuiting still applies to minor and service-pack numbers.
 fn verify_version_info() -> Result<(), &'static str> {
-    use crate::rtl::{RtlVerifyVersionInfo, VerSetConditionMask};
+    use crate::rtl::exports::{RtlVerifyVersionInfo, VerSetConditionMask};
     use nk_ntabi::status::STATUS_REVISION_MISMATCH;
     const VER_MINORVERSION: u32 = 0x01;
     const VER_MAJORVERSION: u32 = 0x02;
@@ -391,7 +391,7 @@ fn wide(text: &str) -> alloc::vec::Vec<u16> {
 /// Formatted output through the entry points drivers call, with enough
 /// arguments that some travel in registers and some on the stack.
 fn printf() -> Result<(), &'static str> {
-    use crate::rtl::print::{nk_variadic__snwprintf, nk_variadic_DbgPrint};
+    use crate::rtl::exports::{nk_variadic__snwprintf, nk_variadic_DbgPrint};
     let guid = wide("{%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}");
     let expected = wide("{4D36E96C-E325-11CE-BFC1-08002BE10318}");
     let mut buffer = [0xEEEEu16; 48];
@@ -470,7 +470,7 @@ fn printf() -> Result<(), &'static str> {
 
 /// The C-runtime string routines, and freeing a counted string.
 fn strings() -> Result<(), &'static str> {
-    use crate::rtl::print::{_wcsnicmp, RtlFreeUnicodeString, wcschr};
+    use crate::rtl::exports::{_wcsnicmp, RtlFreeUnicodeString, wcschr};
     let text = wide("Class\\{GUID}");
     // SAFETY: NUL-terminated locals throughout.
     unsafe {

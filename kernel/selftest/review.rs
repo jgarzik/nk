@@ -878,7 +878,7 @@ fn run(r: &mut Report, _: &BootInfo) {
 /// honor `Buffer` on an initial `NextFlag == 0` call, and re-examine
 /// `RestartKey` when `NextFlag == 0` on a valid key.
 fn avl_directory_enum() -> Result<(), &'static str> {
-    use crate::rtl::avl::{
+    use crate::rtl::exports::{
         RtlEnumerateGenericTableLikeADirectory, RtlInitializeGenericTableAvl,
         RtlInsertElementGenericTableAvl,
     };
@@ -1018,7 +1018,7 @@ fn avl_directory_enum() -> Result<(), &'static str> {
     unsafe {
         let t = table.as_mut_ptr();
         for mut v in 1u32..=8 {
-            crate::rtl::avl::RtlDeleteElementGenericTableAvl(t, (&raw mut v).cast());
+            crate::rtl::exports::RtlDeleteElementGenericTableAvl(t, (&raw mut v).cast());
         }
     }
     res
@@ -1029,7 +1029,7 @@ fn avl_directory_enum() -> Result<(), &'static str> {
 /// that ignore the return value can still safely `RtlRemoveEntryHashTable`,
 /// while `RtlLookupEntryHashTable(..., 0, &ctx)` still initializes `ctx`.
 fn hashtable_sig_zero() -> Result<(), &'static str> {
-    use crate::rtl::hashtable::{
+    use crate::rtl::exports::{
         RtlCreateHashTable, RtlDeleteHashTable, RtlEndWeakEnumerationHashTable,
         RtlInitWeakEnumerationHashTable, RtlInsertEntryHashTable, RtlLookupEntryHashTable,
         RtlRemoveEntryHashTable, RtlWeaklyEnumerateEntryHashTable,
@@ -1338,7 +1338,7 @@ fn fs_filter_notify() -> Result<(), &'static str> {
 /// `FsRtlAllocateExtraCreateParameter` bit `0x1` is `CHARGE_QUOTA`, not
 /// user-mode origin.
 fn ecp_quota_flag() -> Result<(), &'static str> {
-    use crate::fsrtl::ecp::{
+    use crate::fsrtl::exports::{
         FsRtlAllocateExtraCreateParameter, FsRtlFreeExtraCreateParameter, FsRtlIsEcpFromUserMode,
     };
     use nk_ntabi::ex::GUID;
@@ -2067,7 +2067,7 @@ unsafe extern "C" fn test_atom_callout(
 /// (`CALLOUT_GLOBAL_ATOM_TABLE`) when registered, isolating atoms from the
 /// fallback global table.
 fn rtl_atom_win32_callout() -> Result<(), &'static str> {
-    use crate::rtl::atom::{RtlCreateAtomTable, RtlDestroyAtomTable, RtlLookupAtomInAtomTable};
+    use crate::rtl::exports::{RtlCreateAtomTable, RtlDestroyAtomTable, RtlLookupAtomInAtomTable};
     use crate::syscall::nt::{NtAddAtomEx, NtDeleteAtom, NtFindAtom};
     use nk_ntabi::status::{STATUS_OBJECT_NAME_NOT_FOUND, STATUS_SUCCESS};
 
@@ -2105,7 +2105,7 @@ fn rtl_atom_win32_callout() -> Result<(), &'static str> {
         let fb_st = NtFindAtom(name.as_ptr().cast(), byte_len, &raw mut fallback_atom);
 
         // Clean up atom inside `table` and destroy `table`.
-        let _ = crate::rtl::atom::RtlDeleteAtomFromAtomTable(table, atom);
+        let _ = crate::rtl::exports::RtlDeleteAtomFromAtomTable(table, atom);
         let _ = NtDeleteAtom(0);
         let _ = RtlDestroyAtomTable(table);
 
@@ -4594,7 +4594,7 @@ fn io_audit() -> Result<(), &'static str> {
 /// - Cancelling an async oplock waiter after `PostIrpRoutine` invokes
 ///   `OplockWaitCompleteRoutine(context, irp)` with `STATUS_CANCELLED`.
 fn mm_audit() -> Result<(), &'static str> {
-    use crate::fsrtl::oplock::{
+    use crate::fsrtl::exports::{
         FsRtlCheckOplock, FsRtlInitializeOplock, FsRtlOplockFsctrl, FsRtlUninitializeOplock,
     };
     use crate::io::irp;

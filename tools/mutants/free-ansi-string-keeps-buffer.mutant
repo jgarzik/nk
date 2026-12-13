@@ -2,6 +2,6 @@
 # every conversion a driver frees this way leaks a pool block.
 scenario: x86_64
 fails: rtl.ansi-string
-file: kernel/rtl/string.rs
+file: kernel/rtl/exports/string.rs
 replace:     drop(unsafe { pool::PoolBlock::adopt(buffer) });
 with:     let _ = buffer;

@@ -1,21 +1,12 @@
-//! A file system's own filter callbacks
-//! ([`FsRtlRegisterFileSystemFilterCallbacks`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtlregisterfilesystemfiltercallbacks)):
-//! the routines the kernel calls around the operations it starts on a
-//! file system's behalf (taking the file for section creation, for the
-//! modified-page writer, for a cache flush).
-//!
-//! As the pinned kernel does it: the driver's `FS_FILTER_CALLBACKS`,
-//! `SizeOfFsFilterCallbacks` bytes of it, is copied into a block of
-//! non-paged pool hung on `DriverExtension->FsFilterCallbacks`,
-//! replacing any earlier one without freeing it; the block goes when
-//! the driver object does (`io::driver::deleted`).
+//! WDK driver DDI exports for file system filter callbacks.
 
-use crate::memory::pool;
-use nk_ntabi::io::DRIVER_OBJECT;
-use nk_ntabi::status::*;
+#![allow(non_snake_case)]
 
 /// The pool tag of the copy.
 const TAG: u32 = u32::from_le_bytes(*b"FSmg");
+use crate::memory::pool;
+use nk_ntabi::io::DRIVER_OBJECT;
+use nk_ntabi::status::*;
 
 /// `FsRtlRegisterFileSystemFilterCallbacks`: keep a copy of the
 /// driver's callbacks.

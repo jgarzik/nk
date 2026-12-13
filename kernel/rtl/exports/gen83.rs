@@ -1,9 +1,7 @@
-//! [`RtlGenerate8dot3Name`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-rtlgenerate8dot3name):
-//! the next short name for a long one, by the rules of `nk_rtl::gen83`.
+//! WDK driver DDI exports for `RtlGenerate8dot3Name`.
 
 #![allow(non_snake_case)]
-
-use super::string::Wide;
+use super::super::string::Wide;
 use alloc::vec::Vec;
 use nk_ntabi::io::UNICODE_STRING;
 use nk_ntabi::rtl::GENERATE_NAME_CONTEXT;

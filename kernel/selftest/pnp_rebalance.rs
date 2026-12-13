@@ -1103,7 +1103,7 @@ fn test_eject_closure() -> Result<(), &'static str> {
     // SAFETY: initialized counted string.
     let link_str = String::from_utf16_lossy(&unsafe { crate::rtl::copy_unicode(&raw const link) });
     // SAFETY: allocated by IoRegisterDeviceInterface.
-    unsafe { crate::rtl::print::RtlFreeUnicodeString(&raw mut link) };
+    unsafe { crate::rtl::exports::RtlFreeUnicodeString(&raw mut link) };
 
     let open_and_register = |fh_out: &AtomicUsize,
                              nh1: &AtomicPtr<c_void>,

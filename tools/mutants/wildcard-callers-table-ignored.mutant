@@ -3,6 +3,6 @@
 # differs matches names it should not.
 scenario: x86_64
 fails: rtl.wildcards
-file: kernel/rtl/name.rs
+file: kernel/rtl/exports/name.rs
 replace:         } else if upcase_table.is_null() {
 with:         } else if true {

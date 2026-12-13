@@ -1,8 +1,6 @@
-//! File names, taken apart and judged as the pinned kernel does: the
-//! exports over `nk_rtl::fatname` and `nk_rtl::wildcard`.
+//! WDK driver DDI exports for file name helpers over `nk_rtl::fatname` and `nk_rtl::wildcard`.
 
 #![allow(non_snake_case)]
-
 use crate::rtl::counted::Narrow;
 use crate::rtl::string::Wide;
 use alloc::vec::Vec;

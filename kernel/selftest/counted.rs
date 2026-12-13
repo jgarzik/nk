@@ -2,11 +2,7 @@
 //! through the routines drivers call. The rules themselves are tested
 //! on the host (`nk_rtl::counted`, `nk_rtl::convert`, `nk_rtl::crt`).
 
-use crate::rtl::counted::*;
-use crate::rtl::crt::{
-    _strnicmp, _strtoui64, _strupr, isspace, rand, strchr, strncpy_s, strnlen, strstr, strtok_s,
-};
-use crate::rtl::print::{_vsnprintf, RtlFreeUnicodeString};
+use crate::rtl::exports::*;
 use crate::test::{Group, Report};
 use alloc::vec::Vec;
 use core::ffi::CStr;
@@ -216,7 +212,7 @@ fn counted() -> Result<(), &'static str> {
             Data3: 0,
             Data4: [0; 8],
         };
-        if crate::rtl::string::RtlStringFromGUID(&raw const guid, &raw mut printed)
+        if crate::rtl::exports::RtlStringFromGUID(&raw const guid, &raw mut printed)
             != STATUS_SUCCESS
         {
             return Err("RtlStringFromGUID failed");

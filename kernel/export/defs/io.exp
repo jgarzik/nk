@@ -260,4 +260,4 @@ impl unsafe IoAllocateSfioStreamIdentifier(*mut nk_ntabi::io::FILE_OBJECT, u32, 
 impl unsafe IoGetSfioStreamIdentifier(*mut nk_ntabi::io::FILE_OBJECT, *mut core::ffi::c_void) -> *mut core::ffi::c_void => io::priority::IoGetSfioStreamIdentifier
 impl unsafe IoFreeSfioStreamIdentifier(*mut nk_ntabi::io::FILE_OBJECT, *mut core::ffi::c_void) -> nk_ntabi::status::NTSTATUS => io::priority::IoFreeSfioStreamIdentifier
 impl unsafe IoDeleteDriver(*mut nk_ntabi::io::DRIVER_OBJECT) => io::driver::IoDeleteDriver
-impl unsafe IoSetIrpExtraCreateParameter(*mut nk_ntabi::io::IRP, *mut nk_ntabi::fsrtl::ECP_LIST) -> nk_ntabi::status::NTSTATUS => fsrtl::ecp::FsRtlSetEcpListIntoIrp
+impl unsafe IoSetIrpExtraCreateParameter(*mut nk_ntabi::io::IRP, *mut nk_ntabi::fsrtl::ECP_LIST) -> nk_ntabi::status::NTSTATUS => fsrtl::exports::FsRtlSetEcpListIntoIrp

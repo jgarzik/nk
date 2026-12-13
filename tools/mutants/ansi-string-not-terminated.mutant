@@ -3,5 +3,5 @@
 # string routine runs on into whatever follows.
 scenario: aarch64
 fails: rtl.ansi-string
-file: kernel/rtl/string.rs
+file: kernel/rtl/exports/string.rs
 remove:     unsafe { to.wrapping_add(usize::from(length)).write(0) };

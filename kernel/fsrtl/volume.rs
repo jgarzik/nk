@@ -9,10 +9,10 @@
 
 #![allow(non_snake_case)]
 
-use crate::pnp::notify;
-use nk_ntabi::io::{DEVICE_OBJECT, FILE_OBJECT};
-use nk_ntabi::pnp::{TARGET_DEVICE_CUSTOM_HEADER, TARGET_DEVICE_CUSTOM_NOTIFICATION};
-use nk_ntabi::status::{NTSTATUS, STATUS_INVALID_PARAMETER, STATUS_SUCCESS};
+pub(super) use crate::pnp::notify;
+pub(super) use nk_ntabi::io::FILE_OBJECT;
+pub(super) use nk_ntabi::pnp::{TARGET_DEVICE_CUSTOM_HEADER, TARGET_DEVICE_CUSTOM_NOTIFICATION};
+pub(super) use nk_ntabi::status::{NTSTATUS, STATUS_INVALID_PARAMETER, STATUS_SUCCESS};
 
 /// `FSRTL_VOLUME_*`, the events a file system reports.
 const DISMOUNT: u32 = 1;
@@ -112,7 +112,7 @@ fn event_guid_and_sync(event: u32) -> Option<([u8; 16], bool)> {
 /// `file` is a live open `FILE_OBJECT` on the volume; `event_notification` is
 /// null or points to a writable `TARGET_DEVICE_CUSTOM_NOTIFICATION` header
 /// (at least `TARGET_DEVICE_CUSTOM_HEADER` bytes). Called at `PASSIVE_LEVEL`.
-unsafe fn notify_volume_event(
+pub(super) unsafe fn notify_volume_event(
     file: *mut FILE_OBJECT,
     event: u32,
     event_notification: *mut TARGET_DEVICE_CUSTOM_NOTIFICATION,
@@ -156,41 +156,4 @@ unsafe fn notify_volume_event(
         unsafe { notify::report_target_change(device.as_ptr(), notif_ptr, now, 0, 0) };
     });
     STATUS_SUCCESS
-}
-
-/// [`FsRtlNotifyVolumeEventEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtlnotifyvolumeeventex):
-/// report a volume event with a caller-provided custom notification payload.
-///
-/// # Safety
-/// `file` is an open file object on the volume; `event_notification` is null or
-/// points to a valid `TARGET_DEVICE_CUSTOM_NOTIFICATION`. Called at `PASSIVE_LEVEL`.
-pub(crate) unsafe extern "C" fn FsRtlNotifyVolumeEventEx(
-    file: *mut FILE_OBJECT,
-    event: u32,
-    event_notification: *mut TARGET_DEVICE_CUSTOM_NOTIFICATION,
-) -> NTSTATUS {
-    // SAFETY: `file` is an open volume `FILE_OBJECT` and `event_notification` is
-    // null or a writable notification header at `PASSIVE_LEVEL`.
-    unsafe { notify_volume_event(file, event, event_notification) }
-}
-
-/// [`FsRtlNotifyVolumeEvent`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtlnotifyvolumeevent).
-///
-/// # Safety
-/// `file` is an open file object on the volume; called at `PASSIVE_LEVEL`.
-pub(crate) unsafe extern "C" fn FsRtlNotifyVolumeEvent(
-    file: *mut FILE_OBJECT,
-    event: u32,
-) -> NTSTATUS {
-    // SAFETY: `file` is an open volume `FILE_OBJECT` at `PASSIVE_LEVEL`.
-    unsafe { notify_volume_event(file, event, core::ptr::null_mut()) }
-}
-
-/// [`FsRtlDismountComplete`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtldismountcomplete):
-/// notify filter manager that a volume dismount completed (no `FltMgr` on NK).
-pub(crate) extern "C" fn FsRtlDismountComplete(
-    _device_object: *mut DEVICE_OBJECT,
-    _status: NTSTATUS,
-) -> NTSTATUS {
-    nk_ntabi::status::STATUS_SUCCESS
 }

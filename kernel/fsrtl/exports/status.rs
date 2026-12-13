@@ -1,9 +1,7 @@
-//! The status filters file systems apply to exceptions and failures,
-//! over `nk_fsrtl::status`.
+//! WDK driver DDI exports for status filters over `nk_fsrtl::status`.
 
 #![allow(non_snake_case)]
 #![deny(unsafe_code)]
-
 use nk_fsrtl::status;
 
 /// [`FsRtlIsNtstatusExpected`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtlisntstatusexpected).

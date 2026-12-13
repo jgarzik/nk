@@ -1,7 +1,7 @@
 //! Resource descriptors through the routines drivers call. The rules
 //! themselves are tested on the host (`nk_rtl::resource`).
 
-use crate::rtl::resource::*;
+use crate::rtl::exports::*;
 use crate::test::{Group, Report};
 use nk_bootinfo::BootInfo;
 use nk_ntabi::resource::{CM_PARTIAL_RESOURCE_DESCRIPTOR, IO_RESOURCE_DESCRIPTOR};

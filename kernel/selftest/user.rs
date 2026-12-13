@@ -2536,7 +2536,7 @@ nk_user_stub_cb_end:
         use crate::memory::session::SESSION_VIEW_BASE;
         use crate::object::object;
         use crate::process::session as ps_session;
-        use crate::rtl::{RtlGetActiveConsoleId, RtlSetActiveConsoleId};
+        use crate::rtl::exports::{RtlGetActiveConsoleId, RtlSetActiveConsoleId};
         use core::ffi::c_void;
         use nk_memory::protect::PAGE_READWRITE;
         use nk_ntabi::ke::KAPC_STATE;
@@ -2717,7 +2717,7 @@ nk_user_stub_cb_end:
             let step5 = (|| -> Result<(), &'static str> {
                 // SAFETY: `base2` is a committed 2-page Session 2 mapping.
                 let heap = unsafe {
-                    crate::rtl::heap::RtlCreateHeap(
+                    crate::rtl::exports::RtlCreateHeap(
                         0,
                         base2,
                         2 * memory::PAGE_SIZE,
@@ -2731,7 +2731,7 @@ nk_user_stub_cb_end:
                 }
                 let alloc = |sz: usize| {
                     // SAFETY: `heap` is live for the duration of this scope.
-                    unsafe { crate::rtl::heap::RtlAllocateHeap(heap, 0, sz) }
+                    unsafe { crate::rtl::exports::RtlAllocateHeap(heap, 0, sz) }
                 };
                 let a = alloc(64);
                 let b = alloc(64);
@@ -2739,9 +2739,9 @@ nk_user_stub_cb_end:
                     return Err("Session 2 RtlAllocateHeap failed");
                 }
                 // SAFETY: `a` and `b` came from `heap`.
-                let freed_a = unsafe { crate::rtl::heap::RtlFreeHeap(heap, 0, a) };
+                let freed_a = unsafe { crate::rtl::exports::RtlFreeHeap(heap, 0, a) };
                 // SAFETY: as above.
-                let freed_b = unsafe { crate::rtl::heap::RtlFreeHeap(heap, 0, b) };
+                let freed_b = unsafe { crate::rtl::exports::RtlFreeHeap(heap, 0, b) };
                 if freed_a == 0 || freed_b == 0 {
                     return Err("Session 2 RtlFreeHeap failed");
                 }

@@ -1950,7 +1950,7 @@ fn wait_twice() -> Result<(), &'static str> {
 /// The fast-I/O paths of FsRtl over the cache, the file's fast I/O
 /// possible.
 fn fast_paths(volume: &Volume, verdicts: &mut Verdicts) {
-    use crate::fsrtl::fastio;
+    use crate::fsrtl::exports as fastio;
     use nk_ntabi::cc::{FO_FILE_FAST_IO_READ, FO_FILE_MODIFIED};
     let file = volume.file;
     let sop = volume.sop().as_ptr();

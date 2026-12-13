@@ -1,9 +1,6 @@
-//! The length encodings of memory and port resource descriptors. The
-//! rules are `nk_rtl::resource`; here a driver's descriptor is read and
-//! written field by field.
+//! WDK driver DDI exports for resource descriptor length encodings.
 
 #![allow(non_snake_case)]
-
 use core::mem::offset_of;
 use nk_ntabi::resource::{CM_PARTIAL_RESOURCE_DESCRIPTOR, IO_RESOURCE_DESCRIPTOR};
 use nk_ntabi::status::*;

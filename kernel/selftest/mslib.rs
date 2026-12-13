@@ -65,9 +65,9 @@ fn kdcom_load() -> Result<(), &'static str> {
     // Verify `atol` directly (the CRT export required by `kdcom.dll`).
     // SAFETY: static NUL-terminated ASCII strings.
     unsafe {
-        if crate::rtl::crt::atol(c"  -42x".as_ptr().cast()) != -42
-            || crate::rtl::crt::atol(c"115200".as_ptr().cast()) != 115200
-            || crate::rtl::crt::atol(core::ptr::null()) != 0
+        if crate::rtl::exports::atol(c"  -42x".as_ptr().cast()) != -42
+            || crate::rtl::exports::atol(c"115200".as_ptr().cast()) != 115200
+            || crate::rtl::exports::atol(core::ptr::null()) != 0
         {
             return Err("atol returned wrong result");
         }

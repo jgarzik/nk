@@ -272,7 +272,7 @@ fn run(r: &mut Report, _: &BootInfo) {
 ///    device, bypassing an attached upper filter, and rejects a device
 ///    not on the target stack with `STATUS_INVALID_DEVICE_OBJECT_PARAMETER`.
 fn file_ext_test() -> Result<(), &'static str> {
-    use crate::fsrtl::context::{FsRtlInsertPerFileObjectContext, FsRtlRemovePerFileObjectContext};
+    use crate::fsrtl::exports::{FsRtlInsertPerFileObjectContext, FsRtlRemovePerFileObjectContext};
     use crate::io::{device, file, irp};
     use core::ffi::c_void;
     use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};

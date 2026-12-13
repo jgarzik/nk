@@ -1,0 +1,340 @@
+//! WDK driver DDI exports extracted from `kernel/rtl/heap.rs`.
+
+#![allow(non_snake_case)]
+
+use super::super::heap::*;
+use crate::executive::pushlock::PushLock;
+use crate::kcore::seh::{DriverCall, DriverFn, Guard};
+use crate::memory::pool::{self, PoolBox};
+use alloc::vec::Vec;
+use core::cell::UnsafeCell;
+use core::ffi::c_void;
+use nk_ntabi::status::nt_success;
+use nk_rtl::heap::{ALIGN, AllocAction, RegionSpans, align_up};
+
+/// [`RtlCreateHeap`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-rtlcreateheap):
+/// create a kernel heap (pool-backed or in-place region-backed).
+///
+/// # Safety
+/// `heap_base` is null or a valid mapped virtual address range of at least
+/// `reserve_size.max(commit_size)` bytes; `parameters` is null or readable.
+pub(crate) unsafe extern "C" fn RtlCreateHeap(
+    flags: u32,
+    heap_base: *mut c_void,
+    reserve_size: usize,
+    commit_size: usize,
+    _lock: *mut c_void,
+    parameters: *const c_void,
+) -> *mut c_void {
+    let commit_routine = if !parameters.is_null() {
+        // SAFETY: caller provides `RTL_HEAP_PARAMETERS` whose `Length` field is at +0.
+        let len = unsafe { parameters.cast::<u32>().read_unaligned() } as usize;
+        if len >= size_of::<RtlHeapParametersPrefix>() {
+            // SAFETY: buffer is at least `RtlHeapParametersPrefix` bytes.
+            unsafe { (*parameters.cast::<RtlHeapParametersPrefix>()).commit_routine }
+        } else {
+            DriverFn::new(None)
+        }
+    } else {
+        DriverFn::new(None)
+    };
+
+    let backing = if heap_base.is_null() {
+        HeapBacking::Pool(Vec::new())
+    } else {
+        let reserved = reserve_size.max(commit_size).max(0x1000);
+        let mut committed = commit_size.min(reserved);
+        if commit_routine.addr().is_some() {
+            // Match Windows `RtlCreateHeap`: when the caller supplies a
+            // `CommitRoutine` (e.g. Win32k desktop/session heaps over a
+            // `SEC_RESERVE` section), invoke it for the initial commit range
+            // before any heap memory is touched.
+            let initial =
+                align_up(commit_size.max(0x1000), 0x1000).map_or(reserved, |n| n.min(reserved));
+            let mut commit_addr = heap_base;
+            let mut commit_sz = initial;
+            // SAFETY: invoking caller-supplied `CommitRoutine` through SEH trampoline
+            // at caller IRQL; no NK RAII guards are held.
+            let st = unsafe {
+                commit_routine
+                    .call(
+                        (heap_base, &raw mut commit_addr, &raw mut commit_sz),
+                        &Guard::Nothing,
+                    )
+                    .unwrap_or(nk_ntabi::status::STATUS_SUCCESS)
+            };
+            if !nt_success(st) {
+                return core::ptr::null_mut();
+            }
+            committed =
+                align_up(commit_sz.max(initial), 0x1000).map_or(reserved, |n| n.min(reserved));
+        }
+        // Reserve a small header area at offset 0 (like NT's HEAP header) so
+        // allocations never return `heap_base` directly.
+        let cursor = 0x100usize.min(reserved);
+        HeapBacking::Region(RegionHeap {
+            base: heap_base.addr(),
+            commit_routine,
+            spans: RegionSpans::new(reserved, committed, cursor, commit_routine.addr().is_some()),
+        })
+    };
+
+    let Ok(heap) = PoolBox::try_new(
+        HEAP_TAG,
+        KernelHeap {
+            magic: HEAP_MAGIC,
+            flags,
+            backing: PushLock::ranked(
+                crate::executive::pushlock::PassiveRank::HeapBacking,
+                backing,
+            ),
+        },
+    ) else {
+        return core::ptr::null_mut();
+    };
+    if !heap_base.is_null() {
+        let base_addr = heap_base.addr();
+        let registered = if crate::memory::session::is_session_address(base_addr as u64)
+            && let Some(sess) = crate::process::session::current_session_ref()
+        {
+            let mut table = sess.region_heaps.lock();
+            if table.try_reserve(1).is_ok() {
+                table.push((base_addr, heap));
+                true
+            } else {
+                false
+            }
+        } else {
+            let mut table = GLOBAL_REGION_HEAPS.lock();
+            if table.try_reserve(1).is_ok() {
+                table.push((base_addr, heap));
+                true
+            } else {
+                false
+            }
+        };
+        if !registered {
+            return core::ptr::null_mut();
+        }
+        return heap_base;
+    }
+    heap.into_raw().cast::<c_void>()
+}
+
+/// [`RtlAllocateHeap`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-rtlallocateheap):
+/// allocate `size` bytes from `heap_handle`.
+///
+/// # Safety
+/// `heap_handle` was returned by [`RtlCreateHeap`].
+pub(crate) unsafe extern "C" fn RtlAllocateHeap(
+    heap_handle: *mut c_void,
+    flags: u32,
+    size: usize,
+) -> *mut c_void {
+    if heap_handle.is_null() {
+        return core::ptr::null_mut();
+    }
+    let sess = crate::memory::session::is_session_address(heap_handle.addr() as u64)
+        .then(crate::process::session::current_session_ref)
+        .flatten();
+    crate::kcore::seh::drop_on_unwind(sess, |sess| {
+        // SAFETY: `lookup_heap` validates pool/region membership and magic; `sess`
+        // pins session-space heaps across the call.
+        let Some(heap_ptr) = (unsafe { lookup_heap(heap_handle, sess.as_ref()) }) else {
+            return core::ptr::null_mut();
+        };
+        // SAFETY: `heap_ptr` is a validated live `KernelHeap`.
+        let heap = unsafe { &*heap_ptr };
+        let zero = ((heap.flags | flags) & HEAP_ZERO_MEMORY) != 0;
+        let Some(alloc_size) = align_up(size.max(1), ALIGN) else {
+            return core::ptr::null_mut();
+        };
+        enum Step {
+            Done(*mut c_void),
+            Commit {
+                commit_fn: DriverFn<CommitRoutine>,
+                old_committed: usize,
+                new_committed: usize,
+            },
+        }
+        loop {
+            let step = {
+                let mut guard = heap.backing.lock();
+                match &mut *guard {
+                    HeapBacking::Pool(blocks) => {
+                        if blocks.try_reserve(1).is_err() {
+                            return core::ptr::null_mut();
+                        }
+                        let words = alloc_size / ALIGN;
+                        let mut buf = Vec::new();
+                        let ptr = if buf.try_reserve_exact(words).is_ok() {
+                            buf.resize_with(words, || UnsafeCell::new(0));
+                            let raw = buf.as_mut_ptr().cast::<u8>();
+                            blocks.push(buf);
+                            raw
+                        } else {
+                            core::ptr::null_mut()
+                        };
+                        Step::Done(ptr.cast())
+                    }
+                    HeapBacking::Region(reg) => match reg.spans.try_alloc(alloc_size) {
+                        AllocAction::Allocated(offset) => {
+                            let ptr = heap_handle.cast::<u8>().wrapping_add(offset);
+                            if zero {
+                                // SAFETY: `[heap_handle+offset, heap_handle+offset+alloc_size)` is committed.
+                                unsafe { ptr.write_bytes(0, alloc_size) };
+                            }
+                            Step::Done(ptr.cast())
+                        }
+                        AllocAction::NeedCommit {
+                            old_committed,
+                            new_committed,
+                        } => Step::Commit {
+                            commit_fn: reg.commit_routine,
+                            old_committed,
+                            new_committed,
+                        },
+                        AllocAction::OutOfMemory => return core::ptr::null_mut(),
+                    },
+                }
+            };
+            match step {
+                Step::Done(ptr) => return ptr,
+                Step::Commit {
+                    commit_fn,
+                    old_committed,
+                    new_committed,
+                } => {
+                    let mut commit_addr = heap_handle.wrapping_byte_add(old_committed);
+                    let mut commit_sz = new_committed - old_committed;
+                    // SAFETY: invoking caller-supplied `CommitRoutine` through SEH
+                    // trampoline at caller IRQL; `heap.backing` lock was dropped
+                    // before leaving the inner scope and `sess` is covered by
+                    // the enclosing `drop_on_unwind`.
+                    let st = unsafe {
+                        commit_fn
+                            .call(
+                                (heap_handle, &raw mut commit_addr, &raw mut commit_sz),
+                                &Guard::Nothing,
+                            )
+                            .unwrap_or(nk_ntabi::status::STATUS_SUCCESS)
+                    };
+                    if !nt_success(st) {
+                        return core::ptr::null_mut();
+                    }
+                    let mut guard = heap.backing.lock();
+                    if let HeapBacking::Region(reg) = &mut *guard {
+                        reg.spans.note_committed(new_committed);
+                    }
+                }
+            }
+        }
+    })
+}
+
+/// [`RtlFreeHeap`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-rtlfreeheap):
+/// free a block previously allocated from `heap_handle`. Returns `1` (`TRUE`) on success.
+///
+/// # Safety
+/// `heap_handle` was returned by [`RtlCreateHeap`]; `base_address` is null or
+/// a live allocation from `heap_handle`.
+pub(crate) unsafe extern "C" fn RtlFreeHeap(
+    heap_handle: *mut c_void,
+    _flags: u32,
+    base_address: *mut c_void,
+) -> u8 {
+    if heap_handle.is_null() {
+        return 0;
+    }
+    if base_address.is_null() {
+        return 1;
+    }
+    let _sess = crate::memory::session::is_session_address(heap_handle.addr() as u64)
+        .then(crate::process::session::current_session_ref)
+        .flatten();
+    // SAFETY: `lookup_heap` validates pool/region membership and magic; `_sess`
+    // pins session-space heaps across the call.
+    let Some(heap_ptr) = (unsafe { lookup_heap(heap_handle, _sess.as_ref()) }) else {
+        return 0;
+    };
+    // SAFETY: `heap_ptr` is a validated live `KernelHeap`.
+    let heap = unsafe { &*heap_ptr };
+    let mut guard = heap.backing.lock();
+    match &mut *guard {
+        HeapBacking::Pool(blocks) => {
+            let addr = base_address.addr();
+            if let Some(pos) = blocks.iter().position(|b| b.as_ptr().addr() == addr) {
+                let removed = blocks.swap_remove(pos);
+                drop(guard);
+                drop(removed);
+                1
+            } else {
+                0
+            }
+        }
+        HeapBacking::Region(reg) => {
+            let addr = base_address.addr();
+            let Some(offset) = addr.checked_sub(reg.base) else {
+                return 0;
+            };
+            u8::from(reg.spans.free_offset(offset))
+        }
+    }
+}
+
+/// [`RtlDestroyHeap`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-rtldestroyheap):
+/// destroy `heap_handle` and return null on success.
+///
+/// # Safety
+/// `heap_handle` was returned by [`RtlCreateHeap`] and is not used afterwards.
+pub(crate) unsafe extern "C" fn RtlDestroyHeap(heap_handle: *mut c_void) -> *mut c_void {
+    if heap_handle.is_null() {
+        return core::ptr::null_mut();
+    }
+    let addr = heap_handle.addr();
+    let heap = {
+        let mut found: Option<PoolBox<KernelHeap>> = None;
+        if crate::memory::session::is_session_address(addr as u64)
+            && let Some(sess) = crate::process::session::current_session_ref()
+        {
+            let mut table = sess.region_heaps.lock();
+            if let Some(pos) = table.iter().position(|(base, _)| *base == addr) {
+                let (_, owned) = table.swap_remove(pos);
+                if table.is_empty() {
+                    table.shrink_to_fit();
+                }
+                found = Some(owned);
+            }
+        }
+        found.or_else(|| {
+            let mut table = GLOBAL_REGION_HEAPS.lock();
+            if let Some(pos) = table.iter().position(|(base, _)| *base == addr) {
+                let (_, owned) = table.swap_remove(pos);
+                if table.is_empty() {
+                    table.shrink_to_fit();
+                }
+                Some(owned)
+            } else if pool::info(heap_handle.addr()) == Some((size_of::<KernelHeap>(), HEAP_TAG)) {
+                let candidate = heap_handle.cast::<KernelHeap>();
+                let magic_slot = candidate
+                    .wrapping_byte_add(core::mem::offset_of!(KernelHeap, magic))
+                    .cast::<u64>();
+                // SAFETY: `pool::info` confirmed live `HEAP_TAG` allocation of `KernelHeap`.
+                let magic = unsafe { magic_slot.read() };
+                (magic == HEAP_MAGIC).then(|| {
+                    // SAFETY: validated `PoolBox<KernelHeap>` allocated via `PoolBox::into_raw` in `RtlCreateHeap`.
+                    unsafe { PoolBox::from_raw(candidate) }
+                })
+            } else {
+                None
+            }
+        })
+    };
+    let Some(mut heap) = heap else {
+        return heap_handle;
+    };
+    heap.magic = 0;
+    // Dropping `heap` automatically frees every block inside `HeapBacking::Pool`.
+    drop(heap);
+    core::ptr::null_mut()
+}

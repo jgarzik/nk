@@ -1171,7 +1171,7 @@ fn interface(bench: &Bench) -> Result<(), &'static str> {
             return Err("registering again did not say the interface exists");
         }
         // SAFETY: the string the second registration handed out.
-        unsafe { crate::rtl::print::RtlFreeUnicodeString(&raw mut again) };
+        unsafe { crate::rtl::exports::RtlFreeUnicodeString(&raw mut again) };
         let key = format!(
             "Machine\\System\\CurrentControlSet\\Control\\DeviceClasses\\{CLASS}\\##?#{}#{CLASS}",
             found.instance.replace('\\', "#")
@@ -1588,7 +1588,7 @@ fn interface(bench: &Bench) -> Result<(), &'static str> {
         Ok(())
     })();
     // SAFETY: the string the registration handed out.
-    unsafe { crate::rtl::print::RtlFreeUnicodeString(&raw mut name) };
+    unsafe { crate::rtl::exports::RtlFreeUnicodeString(&raw mut name) };
     EXPECTED_LINK.store(core::ptr::null_mut(), Ordering::Release);
     result
 }
@@ -1988,7 +1988,7 @@ fn run(r: &mut Report, _: &BootInfo) {
                 let wide = unsafe { crate::rtl::copy_unicode(&raw const link_name) };
                 let link_str = String::from_utf16_lossy(&wide);
                 // SAFETY: string allocated by IoRegisterDeviceInterface.
-                unsafe { crate::rtl::print::RtlFreeUnicodeString(&raw mut link_name) };
+                unsafe { crate::rtl::exports::RtlFreeUnicodeString(&raw mut link_name) };
                 match file::open(&file::OpenRequest::new(&link_str)) {
                     Ok((fh, _)) => {
                         let mut fobj: *mut core::ffi::c_void = core::ptr::null_mut();
@@ -2108,7 +2108,7 @@ fn run(r: &mut Report, _: &BootInfo) {
                 crate::rtl::copy_unicode(&raw const link_name)
             });
             // SAFETY: allocated by IoRegisterDeviceInterface.
-            unsafe { crate::rtl::print::RtlFreeUnicodeString(&raw mut link_name) };
+            unsafe { crate::rtl::exports::RtlFreeUnicodeString(&raw mut link_name) };
             let (fh2, _) = file::open(&file::OpenRequest::new(&link_str))
                 .map_err(|_| "could not open child for deferred orderly removal test")?;
             // Cache child_prefix before removing `bench.reported` so Bench::drop cleans registry.

@@ -333,11 +333,12 @@ fn well_known() -> Result<(), &'static str> {
         {
             return Err("RtlAddProcessTrustLabelAce took a SID or type that is not a trust label");
         }
-        if crate::rtl::RtlMapSecurityErrorToNtStatus(0x8009_030Cu32 as i32) != 0xC000_006Du32 as i32
+        if crate::rtl::exports::RtlMapSecurityErrorToNtStatus(0x8009_030Cu32 as i32)
+            != 0xC000_006Du32 as i32
         {
             return Err("RtlMapSecurityErrorToNtStatus did not map SEC_E_LOGON_DENIED");
         }
-        if crate::rtl::RtlCreateSystemVolumeInformationFolder(core::ptr::null())
+        if crate::rtl::exports::RtlCreateSystemVolumeInformationFolder(core::ptr::null())
             != nk_ntabi::status::STATUS_INVALID_PARAMETER
         {
             return Err("RtlCreateSystemVolumeInformationFolder accepted null path");

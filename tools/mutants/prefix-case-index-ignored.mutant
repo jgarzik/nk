@@ -3,6 +3,6 @@
 # that asked for its spelling to be respected.
 scenario: aarch64
 fails: rtl.prefix-table
-file: kernel/rtl/prefix.rs
+file: kernel/rtl/exports/prefix.rs
 replace:     prefix::find(&mut table, &full_name, case_insensitive_index as usize)
 with:     prefix::find(&mut table, &full_name, 0)

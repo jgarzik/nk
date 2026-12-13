@@ -493,7 +493,7 @@ impl Stream {
         FREED.store(0, Ordering::Release);
         ORDER.store(0, Ordering::Release);
         // SAFETY: the stream's header, which nothing else uses.
-        unsafe { fsrtl::FsRtlTeardownPerStreamContexts(self.header) };
+        unsafe { fsrtl::exports::FsRtlTeardownPerStreamContexts(self.header) };
         (FREED.load(Ordering::Acquire), ORDER.load(Ordering::Acquire))
     }
 
@@ -775,7 +775,8 @@ fn volumes_safe_event() -> Result<(), &'static str> {
     // SAFETY: a handle just opened; the timeout is a local.
     let waited = unsafe { ZwWaitForSingleObject(event, 0, &raw const now) };
     let _ = crate::object::handle::close(event.as_u64());
-    if waited != STATUS_TIMEOUT || fsrtl::device::FsRtlAreVolumeStartupApplicationsComplete() != 0 {
+    if waited != STATUS_TIMEOUT || fsrtl::exports::FsRtlAreVolumeStartupApplicationsComplete() != 0
+    {
         return Err("volume start-up programs were reported complete before smss ran them");
     }
     Ok(())
@@ -790,7 +791,7 @@ pub(super) static BREAK_TO_NONE: Group = Group {
 };
 
 fn break_to_none() -> Result<(), &'static str> {
-    use crate::fsrtl::oplock::{
+    use crate::fsrtl::exports::{
         FsRtlInitializeOplock, FsRtlOplockBreakToNone, FsRtlUninitializeOplock,
     };
     let request = irp::IoAllocateIrp(1, 0);

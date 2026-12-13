@@ -3,7 +3,7 @@
 
 use crate::executive::exports as absent;
 use crate::executive::exports as vsl;
-use crate::rtl::print;
+use crate::rtl::{exports as rtl_exports, print};
 use crate::test::{Group, Report};
 use core::sync::atomic::{AtomicU32, Ordering};
 use nk_bootinfo::BootInfo;
@@ -110,7 +110,7 @@ fn no_paging_file() -> Result<(), &'static str> {
     // SAFETY: `FILE_OBJECT` is a plain C ABI struct valid when zero-initialized.
     let file: nk_ntabi::io::FILE_OBJECT = unsafe { core::mem::zeroed() };
     // SAFETY: `file` is a valid `FILE_OBJECT`.
-    if unsafe { crate::fsrtl::FsRtlIsSystemPagingFile(&raw const file) } != 0 {
+    if unsafe { crate::fsrtl::exports::FsRtlIsSystemPagingFile(&raw const file) } != 0 {
         return Err("a file was taken for a paging file");
     }
     Ok(())
@@ -126,7 +126,7 @@ fn debug_filter() -> Result<(), &'static str> {
     {
         return Err("at boot the filter does not pass errors alone");
     }
-    if print::DbgSetDebugFilterState(COMPONENT, INFO, 1) != STATUS_SUCCESS
+    if rtl_exports::DbgSetDebugFilterState(COMPONENT, INFO, 1) != STATUS_SUCCESS
         || !print::debug_filter_passes(COMPONENT, INFO)
         || print::debug_filter_passes(COMPONENT + 1, INFO)
     {
@@ -135,13 +135,13 @@ fn debug_filter() -> Result<(), &'static str> {
     let arguments = [7u64];
     // SAFETY: formats that name one integer, which is passed.
     unsafe {
-        print::nk_variadic_DbgPrintEx(
+        rtl_exports::nk_variadic_DbgPrintEx(
             COMPONENT,
             INFO,
             c"filtered message %d\n".as_ptr().cast(),
             7u32,
         );
-        print::vDbgPrintExWithPrefix(
+        rtl_exports::vDbgPrintExWithPrefix(
             c"prefix: ".as_ptr().cast(),
             COMPONENT,
             INFO,
@@ -149,20 +149,20 @@ fn debug_filter() -> Result<(), &'static str> {
             arguments.as_ptr(),
         );
     }
-    if print::DbgSetDebugFilterState(COMPONENT, INFO, 0) != STATUS_SUCCESS
+    if rtl_exports::DbgSetDebugFilterState(COMPONENT, INFO, 0) != STATUS_SUCCESS
         || print::debug_filter_passes(COMPONENT, INFO)
     {
         return Err("a level turned off still passes");
     }
     // The mask of every component.
-    print::DbgSetDebugFilterState(u32::MAX, INFO, 1);
+    rtl_exports::DbgSetDebugFilterState(u32::MAX, INFO, 1);
     let all = print::debug_filter_passes(COMPONENT + 1, INFO);
-    print::DbgSetDebugFilterState(u32::MAX, INFO, 0);
+    rtl_exports::DbgSetDebugFilterState(u32::MAX, INFO, 0);
     if !all || print::debug_filter_passes(COMPONENT + 1, INFO) {
         return Err("the mask of every component was not turned on and off");
     }
     // No debugger takes a command: nothing happens.
-    print::DbgCommandString(c"name".as_ptr().cast(), c"command".as_ptr().cast());
+    rtl_exports::DbgCommandString(c"name".as_ptr().cast(), c"command".as_ptr().cast());
     Ok(())
 }
 
