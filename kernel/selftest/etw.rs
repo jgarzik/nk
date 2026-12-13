@@ -17,7 +17,7 @@ use crate::kcore::bugcheck::{
 };
 use crate::syscall::nt::NtQuerySystemInformation;
 use crate::test::{Group, Report, Slot};
-use crate::tracing::{
+use crate::tracing::exports::{
     EtwRegister, EtwRegisterClassicProvider, EtwSetInformation, EtwUnregister, EtwWriteTransfer,
     WmiQueryTraceInformation, WmiTraceMessage,
 };
@@ -1087,7 +1087,7 @@ fn registration_refused() -> Result<(), &'static str> {
                 core::ptr::null_mut(),
                 core::ptr::null_mut(),
             ),
-            crate::tracing::EtwActivityIdControl(3, core::ptr::null_mut()),
+            crate::tracing::exports::EtwActivityIdControl(3, core::ptr::null_mut()),
         )
     };
     if st_null_prov != STATUS_INVALID_PARAMETER

@@ -662,12 +662,12 @@ fn driver_paging() -> Result<(), &'static str> {
     let before = at_dispatch();
     for _ in 0..3 {
         // SAFETY: both take any address.
-        let base = unsafe { loader::MmPageEntireDriver(routine) };
+        let base = unsafe { loader::exports::MmPageEntireDriver(routine) };
         if base as u64 != image.base {
             return Err("MmPageEntireDriver did not answer the image's base");
         }
         // SAFETY: as above.
-        unsafe { loader::MmResetDriverPaging(routine) };
+        unsafe { loader::exports::MmResetDriverPaging(routine) };
         if at_dispatch() != before {
             return Err("after MmResetDriverPaging the image's code is not what it was");
         }
@@ -680,11 +680,11 @@ fn driver_paging() -> Result<(), &'static str> {
     for nowhere in [block.cast::<c_void>(), core::ptr::null_mut()] {
         // SAFETY: both take any address.
         unsafe {
-            if !loader::MmPageEntireDriver(nowhere).is_null() {
+            if !loader::exports::MmPageEntireDriver(nowhere).is_null() {
                 pool::free(block).ok();
                 return Err("an address in no image has an image's base");
             }
-            loader::MmResetDriverPaging(nowhere);
+            loader::exports::MmResetDriverPaging(nowhere);
         }
     }
     // SAFETY: pool block is uniquely owned and no longer referenced.

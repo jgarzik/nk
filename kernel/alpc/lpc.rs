@@ -1,6 +1,8 @@
-//! Legacy LPC system services and kernel `Lpc*` exports, unified onto the
-//! shared ALPC cores (`connect_core`, `send_wait_receive_core`,
-//! `create_port_with_params`, `finish_accept_server_port`).
+//! Legacy LPC system services, unified onto the shared ALPC cores
+//! (`connect_core`, `send_wait_receive_core`, `create_port_with_params`,
+//! `finish_accept_server_port`).
+
+#![deny(unsafe_code)]
 
 use super::attr::CapturedSendAttrs;
 use super::msg::{
@@ -17,7 +19,6 @@ use crate::object::handle;
 use crate::object::object::ObRef;
 use crate::syscall::capture::{Requestor, UserVa};
 use alloc::vec::Vec;
-use core::mem::size_of;
 use nk_alpc::{MessageId, PortId};
 use nk_ntabi::alpc::*;
 use nk_ntabi::ob::Handle;
@@ -127,9 +128,9 @@ pub(super) fn complete_connect_port(rq: &Requestor<'_>, port_handle: Handle) -> 
     Ok(NtSuccess::SUCCESS)
 }
 
-/// Safe kernel-owned LPC send/receive helper shared by [`LpcRequestPort`] and
-/// [`LpcSendWaitReceivePort`].
-fn lpc_send_wait_receive_owned(
+/// Safe kernel-owned LPC send/receive helper shared by `exports::LpcRequestPort`
+/// and `exports::LpcSendWaitReceivePort`.
+pub(super) fn lpc_send_wait_receive_owned(
     port_obj: &ObRef<AlpcPort>,
     flags: u32,
     send_owned: Option<(PORT_MESSAGE, alloc::vec::Vec<u8>)>,
@@ -189,120 +190,4 @@ fn lpc_send_wait_receive_owned(
     } else {
         Err(st.as_raw())
     }
-}
-
-/// `LpcRequestPort`: send an asynchronous LPC datagram directly on a live port
-/// object pointer (no temporary kernel handle round-trip).
-///
-/// # Safety
-/// `port_object` is a live `AlpcPort` object body; `request_message` is a valid
-/// kernel-mode `PORT_MESSAGE`.
-pub(crate) unsafe extern "C" fn LpcRequestPort(
-    port_object: *mut AlpcPort,
-    request_message: *const PORT_MESSAGE,
-) -> NTSTATUS {
-    if port_object.is_null() || request_message.is_null() {
-        return STATUS_INVALID_PARAMETER;
-    }
-    // SAFETY: `port_object` is a live OB-managed object per contract; verify type via downcast.
-    let Ok(port_obj) = (unsafe { ObRef::new(port_object.cast()) }).downcast::<AlpcPort>() else {
-        return STATUS_OBJECT_TYPE_MISMATCH;
-    };
-    // SAFETY: kernel-mode `request_message` pointer per contract.
-    let msg = match unsafe {
-        crate::syscall::capture::ddi::capture_port_message(
-            request_message,
-            super::MAX_INLINE_MSG,
-            crate::syscall::capture::PreviousMode::Kernel,
-        )
-    } {
-        Ok(m) => m,
-        Err(st) => return st,
-    };
-    match lpc_send_wait_receive_owned(&port_obj, 0, Some(msg), None, None) {
-        Ok(_) => STATUS_SUCCESS,
-        Err(st) => st,
-    }
-}
-
-/// `LpcSendWaitReceivePort`: kernel-mode LPC/ALPC send/receive directly on a
-/// live port object pointer (no temporary kernel handle round-trip).
-///
-/// # Safety
-/// `port_object` is a live `AlpcPort` object body; message/length/timeout
-/// pointers are valid kernel-mode pointers when non-null.
-pub(crate) unsafe extern "C" fn LpcSendWaitReceivePort(
-    port_object: *mut AlpcPort,
-    flags: u32,
-    send_message: *const PORT_MESSAGE,
-    receive_message: *mut PORT_MESSAGE,
-    buffer_length: *mut usize,
-    timeout: *const i64,
-) -> NTSTATUS {
-    if port_object.is_null() {
-        return STATUS_INVALID_PARAMETER;
-    }
-    // SAFETY: `port_object` is a live OB-managed object per contract; verify type via downcast.
-    let Ok(port_obj) = (unsafe { ObRef::new(port_object.cast()) }).downcast::<AlpcPort>() else {
-        return STATUS_OBJECT_TYPE_MISMATCH;
-    };
-    let send_owned = if send_message.is_null() {
-        None
-    } else {
-        // SAFETY: kernel-mode `send_message` pointer per contract.
-        match unsafe {
-            crate::syscall::capture::ddi::capture_port_message(
-                send_message,
-                super::MAX_INLINE_MSG,
-                crate::syscall::capture::PreviousMode::Kernel,
-            )
-        } {
-            Ok(m) => Some(m),
-            Err(st) => return st,
-        }
-    };
-    let timeout_val = if timeout.is_null() {
-        None
-    } else {
-        // SAFETY: kernel-mode `timeout` pointer per contract.
-        Some(unsafe { timeout.read_unaligned() })
-    };
-    let recv_max = if receive_message.is_null() {
-        None
-    } else if !buffer_length.is_null() {
-        // SAFETY: kernel-mode `buffer_length` pointer per contract.
-        Some(unsafe { buffer_length.read_unaligned() })
-    } else {
-        Some(super::port_max_message_total(port_obj.id))
-    };
-    let recv_out =
-        match lpc_send_wait_receive_owned(&port_obj, flags, send_owned, recv_max, timeout_val) {
-            Ok(r) => r,
-            Err(st) => return st,
-        };
-    if let Some((hdr, payload)) = recv_out {
-        let total = size_of::<PORT_MESSAGE>() + payload.len();
-        let mut wire = match crate::rt::try_vec_with_capacity::<u8>(total) {
-            Ok(v) => v,
-            Err(st) => return st,
-        };
-        wire.extend_from_slice(crate::syscall::pod::IntoBytes::as_bytes(&hdr));
-        wire.extend_from_slice(&payload);
-        // SAFETY: kernel-mode `receive_message` has room for `total <= recv_max` bytes.
-        let cp = unsafe {
-            crate::syscall::capture::ddi::copy_to_caller(
-                receive_message.cast(),
-                &wire,
-                crate::syscall::capture::PreviousMode::Kernel,
-            )
-        };
-        if let Err(st) = cp {
-            return st;
-        }
-        if !buffer_length.is_null() {
-            // SAFETY: kernel-mode `buffer_length` is writable per contract.
-            unsafe { buffer_length.write_unaligned(total) };
-        }
-    }
-    STATUS_SUCCESS
 }

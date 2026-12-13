@@ -1314,6 +1314,8 @@ def find_ddi_capture_files(repo: pathlib.Path) -> set[str]:
             continue
         if len(rel.parts) >= 2 and rel.parts[1] == "syscall":
             continue
+        if is_export_boundary_file(rel_str):
+            continue
         raw = path.read_text(encoding="utf-8")
         code = mask_cfg_test_items(raw, strip_comments_and_strings(raw))
         if DDI_CAPTURE_RE.search(code):

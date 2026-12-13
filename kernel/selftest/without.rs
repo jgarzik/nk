@@ -172,7 +172,7 @@ extern "C" fn power_handler() {
 static POWER_HANDLER_CALLS: AtomicU32 = AtomicU32::new(0);
 
 fn no_debugger() -> Result<(), &'static str> {
-    use crate::debug::debugger;
+    use crate::debug::exports as debugger;
     use crate::kcore::irql;
     // The debugger's lock is a real one.
     let before = irql::current();
@@ -386,7 +386,7 @@ fn sysinfo_with_input() -> Result<(), &'static str> {
 }
 
 fn etw_nobody_listens() -> Result<(), &'static str> {
-    use crate::tracing;
+    use crate::tracing::exports as tracing;
     use nk_ntabi::etw::{EVENT_DESCRIPTOR, GUID};
     use nk_ntabi::status::{STATUS_INVALID_HANDLE, STATUS_NOT_SUPPORTED};
     let provider = GUID {

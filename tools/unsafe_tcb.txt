@@ -3,8 +3,7 @@
 # `unsafe` or inline assembly must appear here with its category:
 #   arch-hw | export-boundary | syscall-boundary | mm-alloc | sync-seh | abi-view | foreign-abi
 
-kernel/alpc/attr.rs  # foreign-abi
-kernel/alpc/lpc.rs  # foreign-abi
+kernel/alpc/exports.rs  # export-boundary
 kernel/alpc/mod.rs  # foreign-abi
 kernel/alpc/port.rs  # foreign-abi
 kernel/arch/aarch64/atomic.rs  # arch-hw
@@ -51,7 +50,7 @@ kernel/cache/pin.rs  # foreign-abi
 kernel/cache/size.rs  # foreign-abi
 kernel/cache/throttle.rs  # foreign-abi
 kernel/cache/vacb.rs  # foreign-abi
-kernel/debug/debugger.rs  # foreign-abi
+kernel/debug/exports.rs  # export-boundary
 kernel/debug/mod.rs  # foreign-abi
 kernel/executive/absent.rs  # foreign-abi
 kernel/executive/bootgfx.rs  # foreign-abi
@@ -109,6 +108,7 @@ kernel/hal/query.rs  # foreign-abi
 kernel/hal/sysinfo.rs  # foreign-abi
 kernel/hal/target.rs  # arch-hw
 kernel/hal/variables.rs  # foreign-abi
+kernel/hwerror/exports.rs  # export-boundary
 kernel/hwerror/mod.rs  # foreign-abi
 kernel/io/build.rs  # foreign-abi
 kernel/io/completion.rs  # foreign-abi
@@ -169,6 +169,7 @@ kernel/kcore/timer.rs  # sync-seh
 kernel/kcore/timer2.rs  # sync-seh
 kernel/kcore/unwind.rs  # sync-seh
 kernel/kcore/wait.rs  # sync-seh
+kernel/loader/exports.rs  # export-boundary
 kernel/loader/mod.rs  # foreign-abi
 kernel/main.rs  # arch-hw
 kernel/memory/cache.rs  # mm-alloc
@@ -225,7 +226,7 @@ kernel/process/silo.rs  # foreign-abi
 kernel/process/sysdll.rs  # foreign-abi
 kernel/process/user.rs  # foreign-abi
 kernel/process/win32.rs  # foreign-abi
-kernel/registry/helper.rs  # foreign-abi
+kernel/registry/exports.rs  # export-boundary
 kernel/registry/mod.rs  # foreign-abi
 kernel/registry/notify.rs  # foreign-abi
 kernel/registry/table.rs  # foreign-abi
@@ -266,8 +267,9 @@ kernel/security/token.rs  # foreign-abi
 kernel/syscall/capture.rs  # syscall-boundary
 kernel/syscall/mod.rs  # syscall-boundary
 kernel/syscall/shadow.rs  # syscall-boundary
-kernel/tracing/mod.rs  # foreign-abi
+kernel/tracing/exports.rs  # export-boundary
 kernel/tracing/trace.rs  # foreign-abi
+kernel/transaction/exports.rs  # export-boundary
 kernel/transaction/mod.rs  # foreign-abi
 lib/kcore/lib.rs  # sync-seh
 lib/memory/heap.rs  # mm-alloc

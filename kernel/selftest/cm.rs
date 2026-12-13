@@ -2,7 +2,7 @@
 
 use super::{except, resources};
 use crate::kcore::thread;
-use crate::registry::{RtlQueryRegistryValues, RtlQueryRegistryValuesEx};
+use crate::registry::exports::{RtlQueryRegistryValues, RtlQueryRegistryValuesEx};
 use crate::syscall::zw::ZwClose;
 use crate::syscall::zw::{
     ZwCreateKey, ZwDeleteKey, ZwDeleteValueKey, ZwEnumerateKey, ZwEnumerateValueKey, ZwOpenKey,

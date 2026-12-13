@@ -190,7 +190,7 @@ pub(super) unsafe fn capture_value_bytes(
 ///   - For `DIRECT` rows with no routine, `row.context` points to the
 ///     caller-owned output target documented by Microsoft for the value type
 ///     (`UNICODE_STRING` array, small scalar buffer, or length-prefixed buffer).
-struct CapturedQuery {
+pub(super) struct CapturedQuery {
     rows: Rows,
     context: *mut c_void,
 }
@@ -204,7 +204,7 @@ impl CapturedQuery {
     /// entries terminated by a row with null `QueryRoutine` and null `Name`;
     /// each row's `Name`, `DefaultData`, `QueryRoutine`, and `EntryContext`
     /// must uphold the `RtlQueryRegistryValues` contract.
-    unsafe fn capture(
+    pub(super) unsafe fn capture(
         table: *const RTL_QUERY_REGISTRY_TABLE,
         context: *mut c_void,
     ) -> Result<Self, NTSTATUS> {
@@ -667,7 +667,7 @@ impl RelativeTarget {
 }
 
 /// Resolve `target` and open its top key, pinned via [`PinnedKey`].
-fn top_key(target: RelativeTarget) -> Result<PinnedKey, NTSTATUS> {
+pub(super) fn top_key(target: RelativeTarget) -> Result<PinnedKey, NTSTATUS> {
     let (start, rest) = target.resolve()?;
     // `start` stays held until `PinnedKey::open` pins the resolved key, then
     // drops after `HIVE` is unlocked.
@@ -675,7 +675,7 @@ fn top_key(target: RelativeTarget) -> Result<PinnedKey, NTSTATUS> {
 }
 
 /// Run a captured query against `key` inside `seh::drop_on_unwind`.
-fn run_query(key: PinnedKey, captured: CapturedQuery) -> NTSTATUS {
+pub(super) fn run_query(key: PinnedKey, captured: CapturedQuery) -> NTSTATUS {
     let run = Run(core::cell::RefCell::new(RunState {
         key,
         captured,
@@ -683,95 +683,4 @@ fn run_query(key: PinnedKey, captured: CapturedQuery) -> NTSTATUS {
         lent: None,
     }));
     crate::kcore::seh::drop_on_unwind(run, work)
-}
-
-/// [`RtlQueryRegistryValues`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-rtlqueryregistryvalues):
-/// read values of a key as a table of entries asks, handing each to
-/// the entry's routine or storing it where the entry points.
-///
-/// - `RelativeTo` names the key the path starts at: the path itself,
-///   the current control set's `Services` or `Control`, Windows NT's
-///   `CurrentVersion`, the device map, the system's own user key; or
-///   says the path is a key handle. `RTL_REGISTRY_OPTIONAL` changes
-///   nothing: a key that is not there fails the call.
-/// - A routine is called at the caller's IRQL with copies of the
-///   value's name and data, which are the kernel's until it returns.
-///   Nothing of the registry is locked meanwhile: the routine may read
-///   and change the registry, this key included. An exception it
-///   raises passes through to the caller's handlers, and the query
-///   leaves nothing behind.
-/// - A value stored directly need not be type-checked
-///   (`RTL_QUERY_REGISTRY_TYPECHECK`): Windows demands the check for a
-///   key in a hive it does not trust, and NK has no such hive.
-/// - The environment is not read. The kernel of Windows 10 expands no
-///   `REG_EXPAND_SZ`: one asked for without
-///   `RTL_QUERY_REGISTRY_NOEXPAND` ends the call with
-///   `STATUS_INVALID_PARAMETER`, even given an environment that has
-///   the variable it names.
-///
-/// # Safety
-/// `path` is a terminated string, or a key handle if `relative_to`
-/// says so; `table` points to entries, the last with neither routine
-/// nor name, whose members are what Microsoft documents for their
-/// flags.
-pub(crate) unsafe extern "C" fn RtlQueryRegistryValues(
-    relative_to: u32,
-    path: *const u16,
-    table: *const RTL_QUERY_REGISTRY_TABLE,
-    context: *mut c_void,
-    _environment: *const u16,
-) -> NTSTATUS {
-    if table.is_null() {
-        return STATUS_INVALID_PARAMETER;
-    }
-    // SAFETY: caller upholds `RtlQueryRegistryValues` contract on `path`.
-    let target = match unsafe { RelativeTarget::capture(relative_to, path) } {
-        Ok(target) => target,
-        Err(st) => return st,
-    };
-    let key = match top_key(target) {
-        Ok(key) => key,
-        Err(st) => return st,
-    };
-    // SAFETY: caller upholds `RtlQueryRegistryValues` contract on `table` and `context`.
-    let captured = match unsafe { CapturedQuery::capture(table, context) } {
-        Ok(captured) => captured,
-        Err(st) => return st,
-    };
-    run_query(key, captured)
-}
-
-/// [`RtlQueryRegistryValuesEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-rtlqueryregistryvalues):
-/// [`RtlQueryRegistryValues`] under the name drivers built for Windows
-/// 8 and later import. Windows tells the two apart only by how it
-/// refuses an entry that stores directly, unchecked, from a hive it
-/// does not trust; on NK no hive is such a hive.
-///
-/// # Safety
-/// As [`RtlQueryRegistryValues`].
-pub(crate) unsafe extern "C" fn RtlQueryRegistryValuesEx(
-    relative_to: u32,
-    path: *const u16,
-    table: *const RTL_QUERY_REGISTRY_TABLE,
-    context: *mut c_void,
-    _environment: *const u16,
-) -> NTSTATUS {
-    if table.is_null() {
-        return STATUS_INVALID_PARAMETER;
-    }
-    // SAFETY: caller upholds `RtlQueryRegistryValuesEx` contract on `path`.
-    let target = match unsafe { RelativeTarget::capture(relative_to, path) } {
-        Ok(target) => target,
-        Err(st) => return st,
-    };
-    let key = match top_key(target) {
-        Ok(key) => key,
-        Err(st) => return st,
-    };
-    // SAFETY: caller upholds `RtlQueryRegistryValuesEx` contract on `table` and `context`.
-    let captured = match unsafe { CapturedQuery::capture(table, context) } {
-        Ok(captured) => captured,
-        Err(st) => return st,
-    };
-    run_query(key, captured)
 }

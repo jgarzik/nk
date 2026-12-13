@@ -1842,16 +1842,20 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
         // SAFETY: `en_obj` is a live `EN_TYPE` object for non-recovery callbacks.
         unsafe {
             match notif {
-                TRANSACTION_NOTIFY_PREPREPARE => transaction::TmPrePrepareComplete(en_obj, vclock),
+                TRANSACTION_NOTIFY_PREPREPARE => {
+                    transaction::exports::TmPrePrepareComplete(en_obj, vclock)
+                }
                 TRANSACTION_NOTIFY_PREPARE => {
                     if ABORT_ON_PREPARE.load(Ordering::Acquire) != 0 {
-                        transaction::TmRollbackEnlistment(en_obj, vclock)
+                        transaction::exports::TmRollbackEnlistment(en_obj, vclock)
                     } else {
-                        transaction::TmPrepareComplete(en_obj, vclock)
+                        transaction::exports::TmPrepareComplete(en_obj, vclock)
                     }
                 }
-                TRANSACTION_NOTIFY_COMMIT => transaction::TmCommitComplete(en_obj, vclock),
-                TRANSACTION_NOTIFY_ROLLBACK => transaction::TmRollbackComplete(en_obj, vclock),
+                TRANSACTION_NOTIFY_COMMIT => transaction::exports::TmCommitComplete(en_obj, vclock),
+                TRANSACTION_NOTIFY_ROLLBACK => {
+                    transaction::exports::TmRollbackComplete(en_obj, vclock)
+                }
                 _ => STATUS_SUCCESS,
             }
         }
@@ -1922,14 +1926,14 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
     }
     // SAFETY: `rm_obj` is live.
     let en_cb_st = unsafe {
-        transaction::TmEnableCallbacks(
+        transaction::exports::TmEnableCallbacks(
             rm_obj.cast(),
             Some(rm_callback),
             core::ptr::without_provenance_mut(0xBEEF),
         )
     };
     // SAFETY: `rm_obj` is live.
-    let rec_st = unsafe { transaction::TmRecoverResourceManager(rm_obj.cast()) };
+    let rec_st = unsafe { transaction::exports::TmRecoverResourceManager(rm_obj.cast()) };
     if !nt_success(en_cb_st)
         || !nt_success(rec_st)
         || (SEEN_MASK.load(Ordering::Acquire) & TRANSACTION_NOTIFY_LAST_RECOVER) == 0
@@ -1985,13 +1989,13 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
         Data4: [0; 8],
     };
     // SAFETY: `tx_obj` is live.
-    unsafe { transaction::TmGetTransactionId(tx_obj.cast(), &raw mut tx_guid) };
+    unsafe { transaction::exports::TmGetTransactionId(tx_obj.cast(), &raw mut tx_guid) };
     // SAFETY: `tx_obj` is live.
-    let active_before = unsafe { transaction::TmIsTransactionActive(tx_obj.cast()) };
+    let active_before = unsafe { transaction::exports::TmIsTransactionActive(tx_obj.cast()) };
     let mut en_h = core::ptr::null_mut();
     // SAFETY: `rm_obj` and `tx_obj` are live.
     let st = unsafe {
-        transaction::TmCreateEnlistment(
+        transaction::exports::TmCreateEnlistment(
             &raw mut en_h,
             0,
             ALL_ACCESS,
@@ -2088,7 +2092,7 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
     let mut en2_h = core::ptr::null_mut();
     // SAFETY: live objects.
     let _ = unsafe {
-        transaction::TmCreateEnlistment(
+        transaction::exports::TmCreateEnlistment(
             &raw mut en2_h,
             0,
             ALL_ACCESS,
@@ -2176,7 +2180,7 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
                 if notification == TRANSACTION_NOTIFY_COMMIT && payload == b"ktm-txA-commit" {
                     // SAFETY: materialized recovery enlistment object from KTM.
                     if nt_success(unsafe {
-                        transaction::TmCommitComplete(enlistment, tm_virtual_clock)
+                        transaction::exports::TmCommitComplete(enlistment, tm_virtual_clock)
                     }) {
                         RECOVER_COMMIT_MATCH.fetch_add(1, Ordering::AcqRel);
                     }
@@ -2185,7 +2189,7 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
                 {
                     // SAFETY: materialized recovery enlistment object from KTM.
                     if nt_success(unsafe {
-                        transaction::TmRollbackComplete(enlistment, tm_virtual_clock)
+                        transaction::exports::TmRollbackComplete(enlistment, tm_virtual_clock)
                     }) {
                         RECOVER_ROLLBACK_MATCH.fetch_add(1, Ordering::AcqRel);
                     }
@@ -2200,23 +2204,36 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
             unsafe {
                 match notification {
                     TRANSACTION_NOTIFY_PREPREPARE => {
-                        let _ = transaction::TmPrePrepareComplete(enlistment, tm_virtual_clock);
+                        let _ = transaction::exports::TmPrePrepareComplete(
+                            enlistment,
+                            tm_virtual_clock,
+                        );
                     }
                     TRANSACTION_NOTIFY_PREPARE => {
                         if READONLY_ON_PREPARE.load(Ordering::Acquire) != 0 {
-                            let _ = transaction::TmReadOnlyEnlistment(enlistment, tm_virtual_clock);
+                            let _ = transaction::exports::TmReadOnlyEnlistment(
+                                enlistment,
+                                tm_virtual_clock,
+                            );
                         } else {
-                            let _ = transaction::TmPrepareComplete(enlistment, tm_virtual_clock);
+                            let _ = transaction::exports::TmPrepareComplete(
+                                enlistment,
+                                tm_virtual_clock,
+                            );
                         }
                     }
                     TRANSACTION_NOTIFY_COMMIT => {
                         COMMIT_DELIVERED.fetch_add(1, Ordering::AcqRel);
                         if SKIP_COMMIT_COMPLETE.load(Ordering::Acquire) == 0 {
-                            let _ = transaction::TmCommitComplete(enlistment, tm_virtual_clock);
+                            let _ = transaction::exports::TmCommitComplete(
+                                enlistment,
+                                tm_virtual_clock,
+                            );
                         }
                     }
                     TRANSACTION_NOTIFY_ROLLBACK => {
-                        let _ = transaction::TmRollbackComplete(enlistment, tm_virtual_clock);
+                        let _ =
+                            transaction::exports::TmRollbackComplete(enlistment, tm_virtual_clock);
                     }
                     _ => {}
                 }
@@ -2312,14 +2329,14 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
         };
         // SAFETY: live RM object.
         let _ = unsafe {
-            transaction::TmEnableCallbacks(
+            transaction::exports::TmEnableCallbacks(
                 prm_obj.cast(),
                 Some(persist_rm_cb),
                 core::ptr::null_mut(),
             )
         };
         // SAFETY: live RM object.
-        let _ = unsafe { transaction::TmRecoverResourceManager(prm_obj.cast()) };
+        let _ = unsafe { transaction::exports::TmRecoverResourceManager(prm_obj.cast()) };
 
         // Helper to create a transaction, enlist `prm_obj`, and persist recovery_info.
         let make_tx_en = |payload: &[u8]| -> Result<
@@ -2359,7 +2376,7 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
             let mut enh = core::ptr::null_mut();
             // SAFETY: live RM and TX objects.
             let st_en = unsafe {
-                transaction::TmCreateEnlistment(
+                transaction::exports::TmCreateEnlistment(
                     &raw mut enh,
                     0,
                     ALL_ACCESS,
@@ -2556,14 +2573,14 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
         };
         // SAFETY: live RM object.
         let _ = unsafe {
-            transaction::TmEnableCallbacks(
+            transaction::exports::TmEnableCallbacks(
                 prm2_obj.cast(),
                 Some(persist_rm_cb),
                 core::ptr::null_mut(),
             )
         };
         // SAFETY: deliver recovered notifications + LAST_RECOVER.
-        let st_rm_rec = unsafe { transaction::TmRecoverResourceManager(prm2_obj.cast()) };
+        let st_rm_rec = unsafe { transaction::exports::TmRecoverResourceManager(prm2_obj.cast()) };
         if !nt_success(st_rm_rec)
             || RECOVER_COMMIT_MATCH.load(Ordering::Acquire) != 1
             || RECOVER_ROLLBACK_MATCH.load(Ordering::Acquire) != 1
@@ -2600,7 +2617,7 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
         let got_clk = i64::from_le_bytes(basic_tm[16..24].try_into().unwrap_or([0; 8]));
         let (_, lsn_after_rf) = query_tm_lsn(ptm2_h);
         // SAFETY: second RM recovery must NOT redeliver already-recovered enlistments.
-        let st_rm_rec2 = unsafe { transaction::TmRecoverResourceManager(prm2_obj.cast()) };
+        let st_rm_rec2 = unsafe { transaction::exports::TmRecoverResourceManager(prm2_obj.cast()) };
         if !nt_success(st_rf)
             || !nt_success(st_qbasic)
             || got_clk < target_clk
@@ -2655,7 +2672,7 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
         let mut en_e = core::ptr::null_mut();
         // SAFETY: live RM and TX objects.
         let st_en_e = unsafe {
-            transaction::TmCreateEnlistment(
+            transaction::exports::TmCreateEnlistment(
                 &raw mut en_e,
                 0,
                 ALL_ACCESS,
@@ -2891,21 +2908,23 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
         };
         // SAFETY: register async recovery callback.
         let _ = unsafe {
-            transaction::TmEnableCallbacks(
+            transaction::exports::TmEnableCallbacks(
                 prm4_obj.cast(),
                 Some(async_recover_cb),
                 core::ptr::null_mut(),
             )
         };
         // SAFETY: deliver recovered TX_E to async callback.
-        let st_async_rec = unsafe { transaction::TmRecoverResourceManager(prm4_obj.cast()) };
+        let st_async_rec =
+            unsafe { transaction::exports::TmRecoverResourceManager(prm4_obj.cast()) };
         let (_, lsn4_mid) = query_tm_lsn(ptm4_h);
         let saved_en = core::ptr::with_exposed_provenance_mut::<transaction::Enlistment>(
             ASYNC_EN_PTR.load(Ordering::Acquire),
         );
         let st_async_done = if !saved_en.is_null() {
             // SAFETY: `saved_en` is pinned by the OB reference taken in `async_recover_cb`.
-            let st = unsafe { transaction::TmRollbackComplete(saved_en, core::ptr::null()) };
+            let st =
+                unsafe { transaction::exports::TmRollbackComplete(saved_en, core::ptr::null()) };
             // SAFETY: drop temporary reference taken in `async_recover_cb`.
             unsafe { object::dereference(saved_en.cast()) };
             st
@@ -3074,7 +3093,7 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
                             DEFERRED_EN.store(enlistment, Ordering::Release);
                             return nk_ntabi::status::STATUS_PENDING;
                         }
-                        let _ = transaction::TmCommitComplete(enlistment, vclock);
+                        let _ = transaction::exports::TmCommitComplete(enlistment, vclock);
                     }
                 }
                 STATUS_SUCCESS
@@ -3082,7 +3101,7 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
             extern "C" fn recover_rm_trampoline(_: usize) {
                 let rm = UNWIND_RM.load(Ordering::Acquire);
                 // SAFETY: `rm` is a live `ResourceManager` pointer from the test.
-                let _ = unsafe { transaction::TmRecoverResourceManager(rm) };
+                let _ = unsafe { transaction::exports::TmRecoverResourceManager(rm) };
             }
 
             // SAFETY: valid kernel handles and pointers throughout this test scope.
@@ -3165,12 +3184,12 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
                     &raw mut rmb_obj,
                     core::ptr::null_mut(),
                 );
-                let _ = transaction::TmEnableCallbacks(
+                let _ = transaction::exports::TmEnableCallbacks(
                     rmb_obj.cast(),
                     Some(partial_fail_cb),
                     core::ptr::null_mut(),
                 );
-                let st_first = transaction::TmRecoverResourceManager(rmb_obj.cast());
+                let st_first = transaction::exports::TmRecoverResourceManager(rmb_obj.cast());
                 let good_1 = CB_GOOD.load(Ordering::Acquire);
                 let null_1 = CB_NULL.load(Ordering::Acquire);
                 let last_1 = CB_LAST.load(Ordering::Acquire);
@@ -3180,7 +3199,7 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
                 // Release RM_A so `en_shared` leaves `TM_REGISTRY.ens`, then retry RM_B.
                 let _ = zw::ZwClose(rma_h);
                 let _ = zw::ZwClose(tma_h);
-                let st_retry = transaction::TmRecoverResourceManager(rmb_obj.cast());
+                let st_retry = transaction::exports::TmRecoverResourceManager(rmb_obj.cast());
                 let good_2 = CB_GOOD.load(Ordering::Acquire);
                 let null_2 = CB_NULL.load(Ordering::Acquire);
                 let last_2 = CB_LAST.load(Ordering::Acquire);
@@ -3193,7 +3212,7 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
                 let en_ptr = DEFERRED_EN.swap(core::ptr::null_mut(), Ordering::AcqRel);
                 if !en_ptr.is_null() {
                     let mut clk = 2i64;
-                    let _ = transaction::TmCommitComplete(en_ptr, &raw mut clk);
+                    let _ = transaction::exports::TmCommitComplete(en_ptr, &raw mut clk);
                     object::dereference(en_ptr.cast());
                 }
                 let pins_after_complete = (*tmb_obj.cast::<transaction::TransactionManager>())
@@ -3290,7 +3309,7 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
                     if notification == TRANSACTION_NOTIFY_COMMIT && payload == b"mux-tx1-commit" {
                         // SAFETY: live materialized recovery enlistment.
                         if nt_success(unsafe {
-                            transaction::TmCommitComplete(enlistment, tm_virtual_clock)
+                            transaction::exports::TmCommitComplete(enlistment, tm_virtual_clock)
                         }) {
                             MUX_REC_COMMIT.fetch_add(1, Ordering::AcqRel);
                         }
@@ -3299,7 +3318,7 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
                     {
                         // SAFETY: live materialized recovery enlistment.
                         if nt_success(unsafe {
-                            transaction::TmRollbackComplete(enlistment, tm_virtual_clock)
+                            transaction::exports::TmRollbackComplete(enlistment, tm_virtual_clock)
                         }) {
                             MUX_REC_ROLLBACK.fetch_add(1, Ordering::AcqRel);
                         }
@@ -3312,18 +3331,30 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
                 unsafe {
                     match notification {
                         TRANSACTION_NOTIFY_PREPREPARE => {
-                            let _ = transaction::TmPrePrepareComplete(enlistment, tm_virtual_clock);
+                            let _ = transaction::exports::TmPrePrepareComplete(
+                                enlistment,
+                                tm_virtual_clock,
+                            );
                         }
                         TRANSACTION_NOTIFY_PREPARE => {
-                            let _ = transaction::TmPrepareComplete(enlistment, tm_virtual_clock);
+                            let _ = transaction::exports::TmPrepareComplete(
+                                enlistment,
+                                tm_virtual_clock,
+                            );
                         }
                         TRANSACTION_NOTIFY_COMMIT => {
                             if MUX_SKIP_COMMIT.load(Ordering::Acquire) == 0 {
-                                let _ = transaction::TmCommitComplete(enlistment, tm_virtual_clock);
+                                let _ = transaction::exports::TmCommitComplete(
+                                    enlistment,
+                                    tm_virtual_clock,
+                                );
                             }
                         }
                         TRANSACTION_NOTIFY_ROLLBACK => {
-                            let _ = transaction::TmRollbackComplete(enlistment, tm_virtual_clock);
+                            let _ = transaction::exports::TmRollbackComplete(
+                                enlistment,
+                                tm_virtual_clock,
+                            );
                         }
                         _ => {}
                     }
@@ -3378,12 +3409,14 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
                             rm_obj_out,
                             core::ptr::null_mut(),
                         ))
-                        && nt_success(transaction::TmEnableCallbacks(
+                        && nt_success(transaction::exports::TmEnableCallbacks(
                             (*rm_obj_out).cast(),
                             Some(mux_rm_cb),
                             core::ptr::null_mut(),
                         ))
-                        && nt_success(transaction::TmRecoverResourceManager((*rm_obj_out).cast()))
+                        && nt_success(transaction::exports::TmRecoverResourceManager(
+                            (*rm_obj_out).cast(),
+                        ))
                 }
             };
 
@@ -3419,7 +3452,7 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
                             0,
                             &raw mut tx_obj,
                             core::ptr::null_mut(),
-                        )) && nt_success(transaction::TmCreateEnlistment(
+                        )) && nt_success(transaction::exports::TmCreateEnlistment(
                             &raw mut enh,
                             0,
                             ALL_ACCESS,

@@ -3,7 +3,7 @@
 //! `IoCreateController`/`IoAllocateController`/`IoFreeController`/`IoDeleteController`
 //! and `KdChangeOption`.
 
-use crate::debug::debugger::KdChangeOption;
+use crate::debug::exports::KdChangeOption;
 use crate::io::controller::{
     IoAllocateController, IoCreateController, IoDeleteController, IoFreeController,
 };

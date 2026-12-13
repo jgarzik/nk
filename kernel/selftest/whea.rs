@@ -1,7 +1,7 @@
 //! Hardware error sources, through the routines drivers import.
 
 use super::except;
-use crate::hwerror;
+use crate::hwerror::exports as hwerror;
 use crate::memory::pool;
 use crate::test::{Group, Report};
 use core::ffi::c_void;

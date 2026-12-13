@@ -354,17 +354,17 @@ fn rtl_keys() -> Result<(), &'static str> {
     // the call, or a handle where `relative_to` says so.
     let check = |relative_to: u32, path: *const u16| {
         // SAFETY: as said above.
-        unsafe { registry::RtlCheckRegistryKey(relative_to, path) }
+        unsafe { registry::exports::RtlCheckRegistryKey(relative_to, path) }
     };
     let create = |relative_to: u32, path: &[u16]| {
         // SAFETY: as said above.
-        unsafe { registry::RtlCreateRegistryKey(relative_to, path.as_ptr()) }
+        unsafe { registry::exports::RtlCreateRegistryKey(relative_to, path.as_ptr()) }
     };
     let write = |relative_to: u32, path: *const u16, name: &str, kind: u32, data: u32| {
         let name = z(name);
         // SAFETY: as said above; the name and the value are locals.
         unsafe {
-            registry::RtlWriteRegistryValue(
+            registry::exports::RtlWriteRegistryValue(
                 relative_to,
                 path,
                 name.as_ptr(),
@@ -377,7 +377,7 @@ fn rtl_keys() -> Result<(), &'static str> {
     let delete = |relative_to: u32, path: *const u16, name: &str| {
         let name = z(name);
         // SAFETY: as said above; the name is a local.
-        unsafe { registry::RtlDeleteRegistryValue(relative_to, path, name.as_ptr()) }
+        unsafe { registry::exports::RtlDeleteRegistryValue(relative_to, path, name.as_ptr()) }
     };
     let value = |key: &str, name: &str| registry::read(key, name).ok();
     let dword = |data: u32| Some((4, data.to_le_bytes().to_vec()));
