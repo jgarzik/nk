@@ -1136,7 +1136,7 @@ impl<'a> UserHalf<'a> {
 }
 
 /// Convert a captured address ([`UserVa`]) into a `*const u8` with exposed
-/// provenance for passing to [`Requestor::nested_in_buf`].
+/// provenance for passing to [`ddi`] capture helpers.
 #[inline(always)]
 pub(crate) fn nested_va_ptr(va: UserVa) -> *const u8 {
     UserHalf::va_mut::<u8>(va.addr()).cast_const()

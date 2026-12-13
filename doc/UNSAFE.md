@@ -53,7 +53,7 @@ points to the design document that holds the mechanism.
      `KernelMode` request a pointer into user space that it has already probed,
      as Windows allows, so captures copy any user-range address with the
      fault-safe user copy whatever the mode (`copy_from_caller_raw`,
-     `copy_to_caller_raw`, `security::capture_sd`,
+     `copy_to_caller_raw`, `capture::ddi::capture_sd`,
      `security::Copies::try_of_selected`); the mode decides only whether to
      probe.
    - **Interior (`CONSTRUCTED`):** invariants hold by type construction;

@@ -3,10 +3,10 @@
 //!
 //! Pure byte-layout, validation, and access-evaluation rules live in `nk_security`
 //! (host-tested). This module owns the kernel's `TOKEN_TYPE` objects,
-//! thread impersonation and `SeTokenCanImpersonate` enforcement, canonical
-//! user/kernel capture helpers (`capture_sd`, `capture_sid`, `capture_acl`),
+//! thread impersonation and `SeTokenCanImpersonate` enforcement,
 //! well-known SIDs and privileges (`SeExports`), and the `Nt*Token` /
-//! `NtAccessCheck*` system services.
+//! `NtAccessCheck*` system service interiors (with boundary capture in
+//! `syscall::capture` and `security::syscalls`).
 
 #![allow(non_snake_case, non_upper_case_globals)]
 
@@ -300,7 +300,8 @@ impl Copies {
     /// (`OWNER | GROUP | DACL | SACL` `SECURITY_INFORMATION` bits).
     ///
     /// A descriptor at a user-range address (a driver may pass one it has
-    /// probed) is copied fault-safely, as [`capture_sd`] copies it.
+    /// probed) is copied fault-safely, as [`crate::syscall::capture::ddi::capture_sd`]
+    /// copies it.
     ///
     /// # Safety
     /// `sd` points to a security descriptor whose selected parts are readable
