@@ -159,7 +159,7 @@ impl<'s> Caller<'s> {
         let src = capture::nested_va_ptr(capture::UserVa::from_u64(ptr));
         // SAFETY: `ptr` and `byte_len` come exclusively from `self.in_buf`,
         // single-fetched from the IOCTL input block under `self.rq`.
-        let raw = unsafe { self.rq.nested_in_buf(src, len) }.capture_all()?;
+        let raw = unsafe { capture::ddi::capture_bytes(src, len, self.rq.mode()) }?;
         let mut units: Vec<u16> = raw
             .as_chunks::<2>()
             .0
@@ -1050,13 +1050,12 @@ fn handle_set_object_property(caller: Caller<'_>) -> (NTSTATUS, usize) {
         // SAFETY: nested property value buffer extracted from the single-fetched
         // IOCTL input block; probed/fault-copied for `UserMode`.
         match unsafe {
-            caller.rq.nested_in_buf(
+            capture::ddi::capture_bytes(
                 capture::nested_va_ptr(capture::UserVa::from_u64(data_ptr)),
                 data_len as usize,
+                caller.rq.mode(),
             )
-        }
-        .capture_all()
-        {
+        } {
             Ok(b) => b,
             Err(st) => return (st, 0),
         }

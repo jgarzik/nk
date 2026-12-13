@@ -1607,25 +1607,6 @@ pub(crate) fn worker_factory_worker_ready(rq: &Requestor<'_>, wf_handle: Handle)
     Ok(NtSuccess::SUCCESS)
 }
 
-/// `WORKER_FACTORY_DEFERRED_WORK`: optional ALPC message queued by
-/// `ntdll!TpCallbackSendAlpcMessageOnCompletion` to be sent atomically as the
-/// worker thread returns to [`NtWaitForWorkViaWorkerFactory`].
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct WorkerFactoryDeferredWork {
-    alpc_send_message: *const nk_ntabi::alpc::PORT_MESSAGE,
-    alpc_send_message_port: *mut c_void,
-    alpc_send_message_flags: u32,
-    flags: u32,
-}
-
-crate::impl_from_bytes_struct!(WorkerFactoryDeferredWork {
-    alpc_send_message: *const nk_ntabi::alpc::PORT_MESSAGE,
-    alpc_send_message_port: *mut c_void,
-    alpc_send_message_flags: u32,
-    flags: u32,
-});
-
 /// `NtWaitForWorkViaWorkerFactory`: block a worker thread until packets arrive
 /// on the worker factory's I/O completion port, a release token is posted via
 /// `NtReleaseWorkerFactoryWorker`, or shutdown/timeout occurs.
@@ -1641,23 +1622,12 @@ pub(crate) fn wait_for_work_via_worker_factory(
         return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     }
     if !deferred_work.is_null() {
-        let dw = deferred_work.read::<WorkerFactoryDeferredWork>()?;
-        // `WORKER_FACTORY_DEFERRED_WORK.Flags` bit 0 (`0x1`) indicates an
-        // active deferred ALPC send; `ntdll!TppWorkerThread` reuses the struct
-        // across iterations with stale pointers when `Flags == 0`.
-        if (dw.flags & 1) != 0
-            && !dw.alpc_send_message.is_null()
-            && !dw.alpc_send_message_port.is_null()
-        {
-            // SAFETY: `dw.alpc_send_message` comes from the single captured
-            // `WorkerFactoryDeferredWork` snapshot `dw` with `Flags & 1 != 0`.
-            let send_msg = unsafe {
-                crate::syscall::capture::UserInOut::new(dw.alpc_send_message.cast_mut(), rq)
-            };
+        let cap = deferred_work.capture_buf()?;
+        if let Some((port_handle, send_flags, send_msg)) = cap.capture_worker_deferred_alpc() {
             crate::alpc::alpc_send_wait_receive_port(
                 rq,
-                Handle::from_raw(dw.alpc_send_message_port),
-                dw.alpc_send_message_flags,
+                port_handle,
+                send_flags,
                 send_msg,
                 crate::syscall::capture::UserInOut::null(rq),
                 crate::syscall::capture::UserMsgOut::null(rq),

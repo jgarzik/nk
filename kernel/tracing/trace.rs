@@ -8,7 +8,7 @@ use crate::memory::pool::PoolArc;
 use crate::object::event::signal_event_ref;
 use crate::object::handle;
 use crate::object::object::{self, ObRef, TypeProcedures};
-use crate::syscall::capture::{Requestor, UserInBuf, UserOut, UserOutBuf, UserVa, nested_va_ptr};
+use crate::syscall::capture::{Requestor, UserInBuf, UserOut, UserOutBuf, UserVa};
 use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -16,8 +16,8 @@ use core::mem::{offset_of, size_of};
 use nk_ntabi::etw::{
     ETW_ENABLE_NOTIFICATION_PACKET, ETW_EVENT_HEADER, ETW_LAST_ENABLE_INFO,
     ETW_NOTIFICATION_HEADER, ETW_REALTIME_CONNECT_CONTEXT, ETW_REGISTER_GUID,
-    ETW_REGISTER_GUID_INPUT, ETW_TRACE_ENABLE_INFO, ETW_TRACE_EVENT_INPUT, EVENT_DATA_DESCRIPTOR,
-    GUID, WMI_BUFFER_HEADER, WMI_LOGGER_INFORMATION,
+    ETW_REGISTER_GUID_INPUT, ETW_TRACE_ENABLE_INFO, ETW_TRACE_EVENT_INPUT, GUID, WMI_BUFFER_HEADER,
+    WMI_LOGGER_INFORMATION,
 };
 use nk_ntabi::io::UNICODE_STRING64;
 use nk_ntabi::ke::KEVENT;
@@ -89,8 +89,6 @@ const ETW_GET_MAX_LOGGERS: u32 = 42;
 const ETW_NOTIFICATION_TYPE_ENABLE: u32 = 3;
 /// `NtTraceEvent` flag mask for full `ETW_TRACE_EVENT_INPUT` descriptors.
 const ETW_NT_FLAGS_TRACE_EVENT: u32 = 0x300;
-/// `EVENT_DATA_DESCRIPTOR_TYPE_NONE`: ordinary user payload descriptor.
-const EVENT_DATA_DESCRIPTOR_TYPE_NONE: u32 = 0;
 /// `ETW_EVENT_HEADER.HeaderType` for full 64-bit ETW event headers.
 const ETW_EVENT_HEADER_TYPE_FULL: u8 = 0x13;
 /// `ETW_EVENT_HEADER.MarkerFlags` for full ETW events (`EVENT_HEADER_MARKER_64`).
@@ -431,50 +429,6 @@ fn build_enable_packet(
     Some(bytes)
 }
 
-/// Extract a `UNICODE_STRING64` referenced inside `WMI_LOGGER_INFORMATION`.
-fn read_logger_string<'s>(
-    rq: &'s Requestor<'s>,
-    in_bytes: &[u8],
-    in_base_addr: usize,
-    us: UNICODE_STRING64,
-) -> Result<Vec<u16>, NTSTATUS> {
-    let byte_len = usize::from(us.Length) & !1;
-    if byte_len == 0 || us.Buffer == 0 {
-        return Ok(Vec::new());
-    }
-    if byte_len > MAX_LOGGER_STRING_BYTES {
-        return Err(STATUS_INVALID_PARAMETER);
-    }
-    let buf_ptr = usize::try_from(us.Buffer).map_err(|_| STATUS_INVALID_PARAMETER)?;
-    let owned;
-    let raw: &[u8] = if buf_ptr < in_bytes.len()
-        && buf_ptr.saturating_add(byte_len) <= in_bytes.len()
-    {
-        &in_bytes[buf_ptr..buf_ptr + byte_len]
-    } else if in_base_addr != 0
-        && buf_ptr >= in_base_addr
-        && (buf_ptr - in_base_addr).saturating_add(byte_len) <= in_bytes.len()
-    {
-        let rel = buf_ptr - in_base_addr;
-        &in_bytes[rel..rel + byte_len]
-    } else {
-        // SAFETY: `byte_len` and `buf_ptr` come from the single captured
-        // `in_bytes` snapshot; `UserMode` reads are probed.
-        owned = unsafe { rq.nested_in_buf(nested_va_ptr(UserVa::from_usize(buf_ptr)), byte_len) }
-            .capture_bytes(byte_len)?;
-        &owned
-    };
-    let mut out = crate::rt::try_vec_with_capacity::<u16>(raw.len() / 2)?;
-    for &ch in raw.as_chunks::<2>().0 {
-        let u = u16::from_le_bytes(ch);
-        if u == 0 {
-            break;
-        }
-        out.push(u);
-    }
-    Ok(out)
-}
-
 /// Populate `out_bytes` (`>= WMI_LOGGER_INFO_SIZE`) from `session`.
 fn fill_logger_info(session: &TraceSession, out_bytes: &mut [u8], out_base_addr: usize) -> usize {
     let mut info =
@@ -588,18 +542,19 @@ fn handle_logger_control<'s>(
     if in_buf.is_null() || (in_len as usize) < WMI_LOGGER_INFO_SIZE {
         return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     }
-    let in_base_addr = in_buf.addr();
     let cap_in = (in_len as usize).min(16 * 1024);
-    let in_bytes = in_buf.capture_bytes(cap_in)?;
-    let in_info = WMI_LOGGER_INFORMATION::read_from_prefix(&in_bytes)
+    let in_cap = in_buf.capture_buf_bytes(cap_in)?;
+    let in_bytes = in_cap.as_slice();
+    let in_info = WMI_LOGGER_INFORMATION::read_from_prefix(in_bytes)
         .ok_or(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER))?;
     let req_logger_id = u16::try_from(in_info.Wnode.HistoricalContext & 0xFFFF).unwrap_or(0);
     let mut guid = [0u8; 16];
     guid.copy_from_slice(in_info.Wnode.Guid.as_bytes());
-    let name_u16 = read_logger_string(rq, &in_bytes, in_base_addr, in_info.LoggerName)?;
+    let name_u16 = in_cap.capture_logger_unicode(in_info.LoggerName, MAX_LOGGER_STRING_BYTES)?;
     let mut name_lower = crate::rt::try_utf16_lossy(&name_u16)?;
     name_lower.make_ascii_lowercase();
-    let log_file_u16 = read_logger_string(rq, &in_bytes, in_base_addr, in_info.LogFileName)?;
+    let log_file_u16 =
+        in_cap.capture_logger_unicode(in_info.LogFileName, MAX_LOGGER_STRING_BYTES)?;
 
     let mut out_bytes = if !out_buf.is_null() && (out_len as usize) >= WMI_LOGGER_INFO_SIZE {
         let cap_out = (out_len as usize).min(16 * 1024);
@@ -1772,7 +1727,8 @@ pub(crate) fn trace_event<'s>(
     if fields.is_null() || field_size == 0 || field_size > 65536 {
         return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     }
-    let raw = fields.capture_all()?;
+    let raw_cap = fields.capture_buf()?;
+    let raw = raw_cap.as_slice();
 
     // Resolve provider GUID from `ETW_REG_TYPE` handle.
     let mut guid_from_reg = None;
@@ -1793,53 +1749,16 @@ pub(crate) fn trace_event<'s>(
     // concatenated user payload.
     let (provider_guid, event_record, qpc) = if (flags & ETW_NT_FLAGS_TRACE_EVENT)
         == ETW_NT_FLAGS_TRACE_EVENT
-        && let Some(ev_in) = ETW_TRACE_EVENT_INPUT::read_from_prefix(&raw)
+        && let Some(ev_in) = ETW_TRACE_EVENT_INPUT::read_from_prefix(raw)
     {
         let Some(guid) = guid_from_reg else {
             return Ok(NtSuccess::SUCCESS);
         };
-        let ud_count = ev_in.UserDataCount as usize;
-        let ud_ptr = usize::try_from(ev_in.UserData).unwrap_or(0);
-        let mut payload = Vec::new();
-        let desc_stride = size_of::<EVENT_DATA_DESCRIPTOR>();
-        if ud_count > 0
-            && ud_count <= MAX_EVENT_USER_DATA_COUNT
-            && ud_ptr != 0
-            // SAFETY: `ud_count` and `ud_ptr` come from the single captured
-            // `raw` ETW descriptor snapshot.
-            && let Ok(descs) = unsafe {
-                rq.nested_in_buf(
-                    nested_va_ptr(UserVa::from_usize(ud_ptr)),
-                    ud_count * desc_stride,
-                )
-            }
-            .capture_bytes(ud_count * desc_stride)
-        {
-            for chunk in descs.chunks_exact(desc_stride) {
-                let Some(desc) = EVENT_DATA_DESCRIPTOR::read_from(chunk) else {
-                    continue;
-                };
-                let d_ptr = usize::try_from(desc.Ptr).unwrap_or(0);
-                let d_sz = desc.Size as usize;
-                let d_type = desc.Reserved & 0xFF;
-                if d_type == EVENT_DATA_DESCRIPTOR_TYPE_NONE
-                    && d_ptr != 0
-                    && d_sz > 0
-                    && payload.len().saturating_add(d_sz) <= MAX_EVENT_PAYLOAD
-                    // SAFETY: `d_ptr` and `d_sz` come from the single captured
-                    // `descs` snapshot; `UserMode` reads are probed.
-                    && let Ok(chunk) = unsafe {
-                        rq.nested_in_buf(nested_va_ptr(UserVa::from_usize(d_ptr)), d_sz)
-                    }
-                    .capture_bytes(d_sz)
-                {
-                    if payload.try_reserve(chunk.len()).is_err() {
-                        return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
-                    }
-                    payload.extend_from_slice(&chunk);
-                }
-            }
-        }
+        let payload = raw_cap.capture_etw_event_payload(
+            &ev_in,
+            MAX_EVENT_USER_DATA_COUNT,
+            MAX_EVENT_PAYLOAD,
+        )?;
         let unaligned = EVENT_HEADER_SIZE + payload.len();
         let aligned = (unaligned + 7) & !7;
         let mut rec = crate::rt::try_zeroed_bytes(aligned)?;

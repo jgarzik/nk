@@ -33,16 +33,6 @@ const STATUS_BAD_TOKEN_TYPE: NTSTATUS = 0xC000_00A8u32 as i32;
 // `PS_CREATE_STATE`.
 const PS_CREATE_SUCCESS: u32 = 6;
 
-// `PS_ATTRIBUTE` numbers (low 16 bits of `Attribute`).
-const PS_ATTR_PARENT_PROCESS: usize = 0;
-const PS_ATTR_TOKEN: usize = 2;
-const PS_ATTR_CLIENT_ID: usize = 3;
-const PS_ATTR_TEB_ADDRESS: usize = 4;
-const PS_ATTR_IMAGE_NAME: usize = 5;
-const PS_ATTR_IMAGE_INFO: usize = 6;
-const PS_ATTR_HANDLE_LIST: usize = 11;
-const PS_ATTR_JOB_LIST: usize = 19;
-
 /// `PS_CREATE_INFO` (88 bytes on 64-bit).
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -65,19 +55,8 @@ pub(crate) struct PsCreateInfo {
     pub _pad2: u32,
 }
 
-/// `PS_ATTRIBUTE` (32 bytes on 64-bit).
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct PsAttribute {
-    attribute: usize,
-    size: usize,
-    value: usize,
-    return_length: *mut usize,
-}
-
 const _: () = {
     assert!(size_of::<PsCreateInfo>() == 88);
-    assert!(size_of::<PsAttribute>() == 32);
 };
 
 crate::impl_pod_struct!(PsCreateInfo {
@@ -99,180 +78,7 @@ crate::impl_pod_struct!(PsCreateInfo {
     _pad2: u32,
 });
 
-crate::impl_from_bytes_struct!(PsAttribute {
-    attribute: usize,
-    size: usize,
-    value: usize,
-    return_length: *mut usize,
-});
-
-/// Captured `RTL_USER_PROCESS_PARAMETERS` strings and environment from caller.
-pub(crate) struct CapturedParams {
-    pub image_path: Vec<u16>,
-    pub command_line: Vec<u16>,
-    pub current_dir: Vec<u16>,
-    pub dll_path: Vec<u16>,
-    pub window_title: Vec<u16>,
-    pub desktop_info: Vec<u16>,
-    pub shell_info: Vec<u16>,
-    pub runtime_data: Vec<u16>,
-    pub environment: Vec<u16>,
-    pub std_input: *mut c_void,
-    pub std_output: *mut c_void,
-    pub std_error: *mut c_void,
-    pub console_handle: *mut c_void,
-    pub console_flags: u32,
-    pub window_flags: u32,
-    pub show_window_flags: u32,
-}
-
-/// Read a UTF-16 `UNICODE_STRING` embedded inside `raw_block` (handling both
-/// normalized absolute pointers and denormalized offsets relative to the
-/// single-fetched `RTL_USER_PROCESS_PARAMETERS` block).
-fn map_params_err(e: nk_process::params::ParamsError) -> NTSTATUS {
-    match e {
-        nk_process::params::ParamsError::InvalidParameter => STATUS_INVALID_PARAMETER,
-        nk_process::params::ParamsError::OutOfBounds => STATUS_ACCESS_VIOLATION,
-        nk_process::params::ParamsError::NoMemory => STATUS_INSUFFICIENT_RESOURCES,
-    }
-}
-
-fn read_param_string(
-    raw_block: &[u8],
-    rq: &capture::Requestor<'_>,
-    normalized: bool,
-    us: UNICODE_STRING,
-) -> Result<Vec<u16>, NTSTATUS> {
-    if us.Length == 0 || us.Buffer.is_null() {
-        return Ok(Vec::new());
-    }
-    if normalized {
-        let (_units, byte_len) =
-            nk_process::params::validated_string_len(us.Length).map_err(map_params_err)?;
-        // SAFETY: `us.Buffer` and `us.Length` came from the single-fetched
-        // `RTL_USER_PROCESS_PARAMETERS` snapshot; probed/fault-copied for `UserMode`.
-        let raw = unsafe { rq.nested_in_buf(us.Buffer.cast(), byte_len) }.capture_all()?;
-        nk_process::params::decode_utf16_nul(&raw).map_err(map_params_err)
-    } else {
-        nk_process::params::extract_inline_string(raw_block, us.Buffer.addr(), us.Length)
-            .map_err(map_params_err)
-    }
-}
-
-/// Parse a single-fetched `RTL_USER_PROCESS_PARAMETERS` byte block into its
-/// header copy and captured strings/environment.
-fn capture_process_params_bytes(
-    raw_block: &[u8],
-    rq: &capture::Requestor<'_>,
-) -> Result<(RTL_USER_PROCESS_PARAMETERS, CapturedParams), NTSTATUS> {
-    if raw_block.len() < size_of::<RTL_USER_PROCESS_PARAMETERS>() {
-        return Err(STATUS_INFO_LENGTH_MISMATCH);
-    }
-    // SAFETY: `RTL_USER_PROCESS_PARAMETERS: FromBytes` and `raw_block.len() >= size_of`.
-    let pp = unsafe {
-        core::ptr::read_unaligned(raw_block.as_ptr().cast::<RTL_USER_PROCESS_PARAMETERS>())
-    };
-    let normalized = (pp.Flags & RTL_USER_PROC_PARAMS_NORMALIZED) != 0;
-
-    let image_path = read_param_string(raw_block, rq, normalized, pp.ImagePathName)?;
-    let command_line = read_param_string(raw_block, rq, normalized, pp.CommandLine)?;
-    let current_dir = read_param_string(raw_block, rq, normalized, pp.CurrentDirectory.DosPath)?;
-    let dll_path = read_param_string(raw_block, rq, normalized, pp.DllPath)?;
-    let window_title = read_param_string(raw_block, rq, normalized, pp.WindowTitle)?;
-    let desktop_info = read_param_string(raw_block, rq, normalized, pp.DesktopInfo)?;
-    let shell_info = read_param_string(raw_block, rq, normalized, pp.ShellInfo)?;
-    let runtime_data = read_param_string(raw_block, rq, normalized, pp.RuntimeData)?;
-
-    // Capture environment block (double-NUL-terminated UTF-16).
-    let environment = if pp.Environment.is_null() {
-        Vec::new()
-    } else {
-        let env_raw = pp.Environment.addr();
-        let env_abs = normalized || env_raw > 0x10000;
-        if !env_abs {
-            nk_process::params::extract_inline_environment(raw_block, env_raw, pp.EnvironmentSize)
-                .map_err(map_params_err)?
-        } else if pp.EnvironmentSize > 0
-            && pp.EnvironmentSize <= nk_process::params::MAX_EXPLICIT_ENV_BYTES
-        {
-            let bytes_len = pp.EnvironmentSize & !1;
-            // SAFETY: `pp.Environment` and `pp.EnvironmentSize` come from the
-            // single-fetched `RTL_USER_PROCESS_PARAMETERS` snapshot.
-            let raw = unsafe {
-                rq.nested_in_buf(
-                    capture::nested_va_ptr(nk_ntabi::UserVa::from_usize(env_raw)),
-                    bytes_len,
-                )
-            }
-            .capture_all()?;
-            nk_process::params::decode_environment_bytes(&raw).map_err(map_params_err)?
-        } else {
-            // Scan until double-NUL (up to 64 KiB) from caller memory.
-            let max_units = nk_process::params::MAX_SCAN_ENV_BYTES / size_of::<u16>();
-            let mut env = Vec::new();
-            let mut prev_nul = false;
-            for i in 0..max_units {
-                let addr = env_raw
-                    .checked_add(i * size_of::<u16>())
-                    .ok_or(STATUS_ACCESS_VIOLATION)?;
-                // SAFETY: `UserMode` reads are probed/fault-protected per `u16`;
-                // `KernelMode` contract requires double-NUL termination.
-                let ch = unsafe {
-                    rq.nested_in_buf(
-                        capture::nested_va_ptr(nk_ntabi::UserVa::from_usize(addr)),
-                        size_of::<u16>(),
-                    )
-                }
-                .read::<u16>()?;
-                crate::rt::try_push(&mut env, ch)?;
-                if ch == 0 {
-                    if prev_nul || i == 0 {
-                        break;
-                    }
-                    prev_nul = true;
-                } else {
-                    prev_nul = false;
-                }
-            }
-            nk_process::params::ensure_double_nul(&mut env).map_err(map_params_err)?;
-            env
-        }
-    };
-
-    Ok((
-        pp,
-        CapturedParams {
-            image_path,
-            command_line,
-            current_dir,
-            dll_path,
-            window_title,
-            desktop_info,
-            shell_info,
-            runtime_data,
-            environment,
-            std_input: pp.StandardInput,
-            std_output: pp.StandardOutput,
-            std_error: pp.StandardError,
-            console_handle: pp.ConsoleHandle,
-            console_flags: pp.ConsoleFlags,
-            window_flags: pp.WindowFlags,
-            show_window_flags: pp.ShowWindowFlags,
-        },
-    ))
-}
-
-/// Capture caller's `RTL_USER_PROCESS_PARAMETERS` in a single fetch.
-fn capture_process_params(
-    params: capture::UserCounted<'_, capture::ProcessParamsSpec>,
-    rq: &capture::Requestor<'_>,
-) -> Result<Option<CapturedParams>, NTSTATUS> {
-    let Some(raw) = params.capture_full(1024 * 1024)? else {
-        return Ok(None);
-    };
-    let (_, cap) = capture_process_params_bytes(&raw, rq)?;
-    Ok(Some(cap))
-}
+pub(crate) use capture::CapturedProcessParams as CapturedParams;
 
 /// `PsCaptureUserProcessParameters` (exported by `ntoskrnl.exe` as ordinal `#1`;
 /// imported by `condrv.sys`): capture and normalize a caller-supplied
@@ -299,21 +105,11 @@ pub(crate) unsafe extern "C" fn PsCaptureUserProcessParameters(
     // memory by passing a kernel address.
     let mode = capture::PreviousMode::current();
     // SAFETY: `in_params` is validated against the thread's real `PreviousMode`.
-    let rq = unsafe { capture::Requestor::from_mode(mode) };
-    // SAFETY: `in_params` is validated against `rq`.
-    let counted = unsafe {
-        capture::UserCounted::<capture::ProcessParamsSpec>::from_raw(in_params.cast(), &rq)
-    };
-    let Some(raw) = (match counted.capture_full(1024 * 1024) {
-        Ok(r) => r,
-        Err(st) => return st,
-    }) else {
-        return STATUS_INVALID_PARAMETER;
-    };
-    let (orig, cap) = match capture_process_params_bytes(&raw, &rq) {
-        Ok(pair) => pair,
-        Err(st) => return st,
-    };
+    let (orig, cap) =
+        match unsafe { capture::ddi::capture_process_params(in_params, mode, 1024 * 1024) } {
+            Ok(pair) => pair,
+            Err(st) => return st,
+        };
 
     let header_size = size_of::<RTL_USER_PROCESS_PARAMETERS>().next_multiple_of(8);
     let str_bytes = |s: &[u16]| -> usize {
@@ -461,7 +257,9 @@ pub(crate) fn create_user_process<'s>(
         _ => None,
     };
 
-    let captured_params = capture_process_params(process_parameters, rq)?;
+    let captured_params = process_parameters
+        .capture_process_params(1024 * 1024)?
+        .map(|(_, cap)| cap);
 
     let mut image_name_nt: Option<String> = None;
     let mut parent_handle: Option<u64> = None;
@@ -485,116 +283,32 @@ pub(crate) fn create_user_process<'s>(
         capture::UserOut<'s, usize>,
     )> = None;
 
-    if let Some(attrs) = attribute_list.capture_attributes::<PsAttribute>(64 * 1024)? {
-        let ret_field = crate::nested_out!(PsAttribute, return_length: *mut usize);
+    if let Some(attrs) = attribute_list.capture_ps_attributes(64 * 1024)? {
         for attr in attrs {
-            let num = attr.attribute & 0xFFFF;
-            match num {
-                PS_ATTR_IMAGE_NAME => {
-                    if attr.size > 0 && attr.size <= 65536 {
-                        // SAFETY: `attr.value` and `attr.size` come from the single
-                        // captured `PsAttribute` snapshot `attr` with tag `PS_ATTR_IMAGE_NAME`.
-                        let bytes = unsafe {
-                            attr.nested_user_in_buf(
-                                capture::nested_va_ptr(nk_ntabi::UserVa::from_usize(attr.value)),
-                                attr.size,
-                            )
-                        }
-                        .capture_bytes(attr.size)?;
-                        let units: Vec<u16> = bytes
-                            .as_chunks::<2>()
-                            .0
-                            .iter()
-                            .map(|c| u16::from_le_bytes(*c))
-                            .take_while(|&c| c != 0)
-                            .collect();
-                        image_name_nt = Some(String::from_utf16_lossy(&units));
-                    }
-                }
-                PS_ATTR_PARENT_PROCESS => {
-                    if attr.value != 0 {
-                        parent_handle = Some(attr.value as u64);
-                    }
-                }
-                PS_ATTR_TOKEN => {
-                    if attr.value != 0 {
-                        token_handle = Some(attr.value as u64);
-                    }
-                }
-                PS_ATTR_HANDLE_LIST => {
+            match attr {
+                capture::CapturedPsAttr::ImageName(s) => image_name_nt = Some(s),
+                capture::CapturedPsAttr::ParentProcess(h) => parent_handle = Some(h),
+                capture::CapturedPsAttr::Token(h) => token_handle = Some(h),
+                capture::CapturedPsAttr::HandleList(hs) => {
                     has_handle_list = true;
-                    let n_handles = attr.size / size_of::<usize>();
-                    if n_handles > 0 && n_handles <= 256 && attr.value != 0 {
-                        let byte_len = n_handles * size_of::<usize>();
-                        // SAFETY: `attr.value` and `attr.size` come from the single
-                        // captured `PsAttribute` snapshot `attr` with tag `PS_ATTR_HANDLE_LIST`.
-                        let raw = unsafe {
-                            attr.nested_user_in_buf(
-                                capture::nested_va_ptr(nk_ntabi::UserVa::from_usize(attr.value)),
-                                byte_len,
-                            )
-                        }
-                        .capture_bytes(byte_len)?;
-                        for c in raw.as_chunks::<{ size_of::<usize>() }>().0 {
-                            let h = usize::from_le_bytes(*c);
-                            if h != 0 {
-                                explicit_handles.push(h as u64);
-                            }
-                        }
-                    }
+                    explicit_handles.extend(hs);
                 }
-                PS_ATTR_JOB_LIST => {
-                    let n_jobs = attr.size / size_of::<usize>();
-                    if n_jobs > 0 && n_jobs <= 64 && attr.value != 0 {
-                        let byte_len = n_jobs * size_of::<usize>();
-                        // SAFETY: `attr.value` and `attr.size` come from the single
-                        // captured `PsAttribute` snapshot `attr` with tag `PS_ATTR_JOB_LIST`.
-                        let raw = unsafe {
-                            attr.nested_user_in_buf(
-                                capture::nested_va_ptr(nk_ntabi::UserVa::from_usize(attr.value)),
-                                byte_len,
-                            )
-                        }
-                        .capture_bytes(byte_len)?;
-                        for c in raw.as_chunks::<{ size_of::<usize>() }>().0 {
-                            let h = usize::from_le_bytes(*c);
-                            if h != 0 {
-                                job_handles.push(h as u64);
-                            }
-                        }
-                    }
-                }
-                PS_ATTR_CLIENT_ID => {
-                    // SAFETY: tag `PS_ATTR_CLIENT_ID` selects `attr.value` as `*mut CLIENT_ID`.
-                    let dst = unsafe {
-                        attr.nested_user_out_union::<CLIENT_ID>(capture::nested_va_ptr_mut(
-                            nk_ntabi::UserVa::from_usize(attr.value),
-                        ))
-                    };
-                    let ret = attr.nested_user_out(ret_field);
-                    out_client_id = Some((dst, attr.size, ret));
-                }
-                PS_ATTR_TEB_ADDRESS => {
-                    // SAFETY: tag `PS_ATTR_TEB_ADDRESS` selects `attr.value` as `*mut UserVa`.
-                    let dst = unsafe {
-                        attr.nested_user_out_union::<nk_ntabi::UserVa>(capture::nested_va_ptr_mut(
-                            nk_ntabi::UserVa::from_usize(attr.value),
-                        ))
-                    };
-                    let ret = attr.nested_user_out(ret_field);
-                    out_teb_addr = Some((dst, attr.size, ret));
-                }
-                PS_ATTR_IMAGE_INFO => {
-                    // SAFETY: tag `PS_ATTR_IMAGE_INFO` selects `attr.value` as `*mut SECTION_IMAGE_INFORMATION`.
-                    let dst = unsafe {
-                        attr.nested_user_out_union::<nk_ntabi::mm::SECTION_IMAGE_INFORMATION>(
-                            capture::nested_va_ptr_mut(nk_ntabi::UserVa::from_usize(attr.value)),
-                        )
-                    };
-                    let ret = attr.nested_user_out(ret_field);
-                    out_image_info = Some((dst, attr.size, ret));
-                }
-                _ => {}
+                capture::CapturedPsAttr::JobList(js) => job_handles.extend(js),
+                capture::CapturedPsAttr::ClientId {
+                    dst,
+                    size,
+                    return_length,
+                } => out_client_id = Some((dst, size, return_length)),
+                capture::CapturedPsAttr::TebAddress {
+                    dst,
+                    size,
+                    return_length,
+                } => out_teb_addr = Some((dst, size, return_length)),
+                capture::CapturedPsAttr::ImageInfo {
+                    dst,
+                    size,
+                    return_length,
+                } => out_image_info = Some((dst, size, return_length)),
             }
         }
     }

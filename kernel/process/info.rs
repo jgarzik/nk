@@ -950,23 +950,6 @@ pub(crate) fn create_thread_ex<'s>(
     maximum_stack_size: usize,
     attribute_list: capture::UserCounted<'s, capture::PsAttrListSpec>,
 ) -> NtResult {
-    const PS_ATTR_CLIENT_ID: usize = 3;
-    const PS_ATTR_TEB_ADDRESS: usize = 4;
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct PsAttribute {
-        attribute: usize,
-        size: usize,
-        value: usize,
-        return_length: *mut usize,
-    }
-    crate::impl_from_bytes_struct!(PsAttribute {
-        attribute: usize,
-        size: usize,
-        value: usize,
-        return_length: *mut usize,
-    });
-
     let oa = object_attributes.capture_oa()?;
     let mut out_client_id: Option<(
         capture::UserOut<'s, CLIENT_ID>,
@@ -978,30 +961,19 @@ pub(crate) fn create_thread_ex<'s>(
         usize,
         capture::UserOut<'s, usize>,
     )> = None;
-    if let Some(attrs) = attribute_list.capture_attributes::<PsAttribute>(64 * 1024)? {
-        let ret_field = crate::nested_out!(PsAttribute, return_length: *mut usize);
+    if let Some(attrs) = attribute_list.capture_ps_attributes(64 * 1024)? {
         for attr in attrs {
-            match attr.attribute & 0xFFFF {
-                PS_ATTR_CLIENT_ID => {
-                    // SAFETY: tag `PS_ATTR_CLIENT_ID` selects `attr.value` as `*mut CLIENT_ID`.
-                    let dst = unsafe {
-                        attr.nested_user_out_union::<CLIENT_ID>(capture::nested_va_ptr_mut(
-                            nk_ntabi::UserVa::from_usize(attr.value),
-                        ))
-                    };
-                    let ret = attr.nested_user_out(ret_field);
-                    out_client_id = Some((dst, attr.size, ret));
-                }
-                PS_ATTR_TEB_ADDRESS => {
-                    // SAFETY: tag `PS_ATTR_TEB_ADDRESS` selects `attr.value` as `*mut UserVa`.
-                    let dst = unsafe {
-                        attr.nested_user_out_union::<nk_ntabi::UserVa>(capture::nested_va_ptr_mut(
-                            nk_ntabi::UserVa::from_usize(attr.value),
-                        ))
-                    };
-                    let ret = attr.nested_user_out(ret_field);
-                    out_teb_addr = Some((dst, attr.size, ret));
-                }
+            match attr {
+                capture::CapturedPsAttr::ClientId {
+                    dst,
+                    size,
+                    return_length,
+                } => out_client_id = Some((dst, size, return_length)),
+                capture::CapturedPsAttr::TebAddress {
+                    dst,
+                    size,
+                    return_length,
+                } => out_teb_addr = Some((dst, size, return_length)),
                 _ => {}
             }
         }

@@ -29,7 +29,6 @@ use nk_memory::vad::{
     ALLOC_GRANULARITY, KUSD_WINDOW_END, KUSD_WINDOW_START, MIN_USER_VA, USER_PROBE_VA, Vad, VadKind,
 };
 use nk_ntabi::mm::{
-    MEM_ADDRESS_REQUIREMENTS, MEM_EXTENDED_PARAMETER, MEM_EXTENDED_PARAMETER_ADDRESS_REQUIREMENTS,
     MEMORY_BASIC_INFORMATION, MEMORY_BASIC_INFORMATION_CLASS, MEMORY_IMAGE_INFORMATION_CLASS,
     MEMORY_MAPPED_FILENAME_INFORMATION_CLASS, MEMORY_RANGE_ENTRY, MEMORY_REGION_INFORMATION,
     MEMORY_REGION_INFORMATION_CLASS, VM_CFG_CALL_TARGET_INFORMATION, VM_PREFETCH_INFORMATION,
@@ -917,47 +916,21 @@ pub(crate) fn allocate_virtual_memory_ex<'s>(
     let mut max_va = USER_PROBE_VA;
     let mut align = ALLOC_GRANULARITY;
 
-    if extended_parameter_count > 0 {
-        if extended_parameters.is_null() || extended_parameter_count > 16 {
-            return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER_6));
+    if let Some(req) =
+        extended_parameters.capture_mem_address_requirements(extended_parameter_count)?
+    {
+        if req.LowestStartingAddress != 0 {
+            min_va = req.LowestStartingAddress.max(MIN_USER_VA);
         }
-        const PARAM_SZ: usize = size_of::<MEM_EXTENDED_PARAMETER>();
-        let raw =
-            extended_parameters.capture_bytes(extended_parameter_count as usize * PARAM_SZ)?;
-        for chunk in raw.as_chunks::<PARAM_SZ>().0 {
-            // SAFETY: `MEM_EXTENDED_PARAMETER: FromBytes`; `chunk` has exact size `PARAM_SZ`.
-            let param = unsafe {
-                core::ptr::read_unaligned(chunk.as_ptr().cast::<MEM_EXTENDED_PARAMETER>())
-            };
-            let kind = param.Type & 0xFF;
-            if kind == MEM_EXTENDED_PARAMETER_ADDRESS_REQUIREMENTS {
-                // SAFETY: `param.Type & 0xFF == MEM_EXTENDED_PARAMETER_ADDRESS_REQUIREMENTS`
-                // selects `param.Value` as `*const MEM_ADDRESS_REQUIREMENTS` from the
-                // single captured `param` snapshot.
-                let req = unsafe {
-                    UserIn::<MEM_ADDRESS_REQUIREMENTS>::new(
-                        crate::syscall::capture::nested_va_ptr(
-                            crate::syscall::capture::UserVa::from_u64(param.Value),
-                        )
-                        .cast(),
-                        rq,
-                    )
-                }
-                .read()?;
-                if req.LowestStartingAddress != 0 {
-                    min_va = req.LowestStartingAddress.max(MIN_USER_VA);
-                }
-                if req.HighestEndingAddress != 0 {
-                    let hi = req
-                        .HighestEndingAddress
-                        .saturating_add(1)
-                        .min(USER_PROBE_VA);
-                    max_va = hi;
-                }
-                if req.Alignment != 0 {
-                    align = req.Alignment;
-                }
-            }
+        if req.HighestEndingAddress != 0 {
+            let hi = req
+                .HighestEndingAddress
+                .saturating_add(1)
+                .min(USER_PROBE_VA);
+            max_va = hi;
+        }
+        if req.Alignment != 0 {
+            align = req.Alignment;
         }
     }
 

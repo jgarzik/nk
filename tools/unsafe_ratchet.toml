@@ -14,8 +14,8 @@ io_raw_deref_allowlist = [
 ]
 
 [production]
-interior_unsafe_fn = 928
-unsafe_stmts = 9622
+interior_unsafe_fn = 924
+unsafe_stmts = 9585
 safe_fn_raw_ptr = 129
 unsafe_impl_send_sync = 58
 missing_invariants = 0
@@ -45,7 +45,7 @@ dot_body = 0
 
 [subsystems.alpc]
 interior_unsafe_fn = 0
-unsafe_stmts = 22
+unsafe_stmts = 20
 safe_fn_raw_ptr = 0
 unsafe_impl_send_sync = 0
 missing_invariants = 0
@@ -141,7 +141,7 @@ raw_resource_pushlock = 0
 
 [subsystems.executive]
 interior_unsafe_fn = 42
-unsafe_stmts = 551
+unsafe_stmts = 546
 safe_fn_raw_ptr = 18
 unsafe_impl_send_sync = 9
 missing_invariants = 0
@@ -333,7 +333,7 @@ raw_resource_pushlock = 0
 
 [subsystems.memory]
 interior_unsafe_fn = 40
-unsafe_stmts = 428
+unsafe_stmts = 426
 safe_fn_raw_ptr = 8
 unsafe_impl_send_sync = 7
 missing_invariants = 0
@@ -429,7 +429,7 @@ raw_resource_pushlock = 0
 
 [subsystems.process]
 interior_unsafe_fn = 23
-unsafe_stmts = 372
+unsafe_stmts = 359
 safe_fn_raw_ptr = 31
 unsafe_impl_send_sync = 2
 missing_invariants = 0
@@ -524,8 +524,8 @@ raw_handle_open = 0
 raw_resource_pushlock = 0
 
 [subsystems.security]
-interior_unsafe_fn = 41
-unsafe_stmts = 517
+interior_unsafe_fn = 38
+unsafe_stmts = 505
 safe_fn_raw_ptr = 11
 unsafe_impl_send_sync = 1
 missing_invariants = 0
@@ -548,7 +548,7 @@ raw_handle_open = 0
 raw_resource_pushlock = 0
 
 [subsystems.syscall]
-interior_unsafe_fn = 50
+interior_unsafe_fn = 49
 unsafe_stmts = 87
 safe_fn_raw_ptr = 0
 unsafe_impl_send_sync = 0
@@ -573,7 +573,7 @@ raw_resource_pushlock = 0
 
 [subsystems.tracing]
 interior_unsafe_fn = 0
-unsafe_stmts = 18
+unsafe_stmts = 15
 safe_fn_raw_ptr = 6
 unsafe_impl_send_sync = 0
 missing_invariants = 0

@@ -9,7 +9,7 @@ use super::{
 use crate::memory::view;
 use crate::object::handle;
 use crate::object::object::ObRef;
-use crate::syscall::capture::{self, Requestor, UserIn, UserInOut, UserOut, UserVa};
+use crate::syscall::capture::{self, Requestor, UserInOut, UserOut, UserVa};
 use crate::syscall::pod::FromBytes;
 use alloc::vec::Vec;
 use core::ffi::c_void;
@@ -57,7 +57,9 @@ pub(super) fn capture_send_attrs<'s>(
         });
     }
     let (hdr, base) = attr.open_attr_buf()?;
-    let (bytes, _out) = base.capture_all_for_write()?;
+    let avail = base.len_checked()?;
+    let (cap_buf, _out) = base.capture_buf_for_write(avail)?;
+    let bytes = cap_buf.as_slice();
     let valid = hdr.ValidAttributes & hdr.AllocatedAttributes;
 
     let mut sec_override = None;
@@ -65,7 +67,7 @@ pub(super) fn capture_send_attrs<'s>(
         && let Some(off) =
             alpc_attr_offset(hdr.AllocatedAttributes, ALPC_MESSAGE_SECURITY_ATTRIBUTE)
     {
-        let s = read_pod_at::<ALPC_SECURITY_ATTR>(&bytes, off)?;
+        let s = read_pod_at::<ALPC_SECURITY_ATTR>(bytes, off)?;
         let found_ctx = if s.ContextHandle != 0 {
             let st = STATE.read();
             st.engine.ports_meta().find_map(|(owner_pid, meta)| {
@@ -85,16 +87,8 @@ pub(super) fn capture_send_attrs<'s>(
         };
         if let Some(found) = found_ctx {
             sec_override = Some(found);
-        } else if !s.QoS.is_null() {
-            // SAFETY: `s.QoS` came from the single-fetched `ALPC_SECURITY_ATTR`
-            // snapshot; `UserIn::read` probes and fault-copies for `UserMode`.
-            if let Ok(qos) = unsafe {
-                UserIn::<nk_ntabi::se::SECURITY_QUALITY_OF_SERVICE>::new(s.QoS.as_ptr(), rq)
-            }
-            .read()
-            {
-                sec_override = Some((None, qos.ImpersonationLevel.min(3), false));
-            }
+        } else if let Ok(Some(qos)) = cap_buf.read_alpc_security_qos(&s) {
+            sec_override = Some((None, qos.ImpersonationLevel.min(3), false));
         }
     }
 
@@ -102,7 +96,7 @@ pub(super) fn capture_send_attrs<'s>(
     if (valid & ALPC_MESSAGE_VIEW_ATTRIBUTE) != 0
         && let Some(off) = alpc_attr_offset(hdr.AllocatedAttributes, ALPC_MESSAGE_VIEW_ATTRIBUTE)
     {
-        let v = read_pod_at::<ALPC_DATA_VIEW_ATTR>(&bytes, off)?;
+        let v = read_pod_at::<ALPC_DATA_VIEW_ATTR>(bytes, off)?;
         let sec_id = v.SectionHandle.as_u64();
         let authorized = {
             let st = STATE.read();
@@ -148,36 +142,25 @@ pub(super) fn capture_send_attrs<'s>(
     if (valid & ALPC_MESSAGE_HANDLE_ATTRIBUTE) != 0
         && let Some(off) = alpc_attr_offset(hdr.AllocatedAttributes, ALPC_MESSAGE_HANDLE_ATTRIBUTE)
     {
-        let h = read_pod_at::<ALPC_HANDLE_ATTR>(&bytes, off)?;
+        let h = read_pod_at::<ALPC_HANDLE_ATTR>(bytes, off)?;
         if (h.Flags & ALPC_HANDLEFLG_DUPLICATE_INDIRECT) != 0 {
-            let count = (h.ObjectType as usize).min(16);
-            if count > 0 && !h.Handle.is_null() {
-                const STRIDE: usize = core::mem::size_of::<ALPC_HANDLE_ATTR32>();
-                // SAFETY: `h.Handle` and `h.ObjectType` (count) come from the
-                // single-fetched `ALPC_HANDLE_ATTR` snapshot `h`.
-                let arr_bytes =
-                    unsafe { rq.nested_in_buf(h.Handle.as_raw().cast(), count * STRIDE) }
-                        .capture_all()?;
-                for chunk in arr_bytes.as_chunks::<STRIDE>().0 {
-                    let Some(entry) = ALPC_HANDLE_ATTR32::read_from(chunk) else {
-                        continue;
-                    };
-                    if entry.Handle == 0 {
-                        continue;
-                    }
-                    let ht = capture_one_handle(
-                        u64::from(entry.Handle),
-                        entry.Flags | (h.Flags & !ALPC_HANDLEFLG_DUPLICATE_INDIRECT),
-                        entry.DesiredAccess,
-                    )?;
-                    if handle_tx.is_none() {
-                        handle_tx = Some(ht);
-                    } else {
-                        extra_handles_tx
-                            .try_reserve(1)
-                            .map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
-                        extra_handles_tx.push(ht);
-                    }
+            let entries = cap_buf.capture_alpc_indirect_handles(&h, 16)?;
+            for entry in entries {
+                if entry.Handle == 0 {
+                    continue;
+                }
+                let ht = capture_one_handle(
+                    u64::from(entry.Handle),
+                    entry.Flags | (h.Flags & !ALPC_HANDLEFLG_DUPLICATE_INDIRECT),
+                    entry.DesiredAccess,
+                )?;
+                if handle_tx.is_none() {
+                    handle_tx = Some(ht);
+                } else {
+                    extra_handles_tx
+                        .try_reserve(1)
+                        .map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
+                    extra_handles_tx.push(ht);
                 }
             }
         } else if !h.Handle.is_null() {
@@ -193,7 +176,7 @@ pub(super) fn capture_send_attrs<'s>(
     if (valid & ALPC_MESSAGE_CONTEXT_ATTRIBUTE) != 0
         && let Some(off) = alpc_attr_offset(hdr.AllocatedAttributes, ALPC_MESSAGE_CONTEXT_ATTRIBUTE)
     {
-        let c = read_pod_at::<ALPC_CONTEXT_ATTR>(&bytes, off)?;
+        let c = read_pod_at::<ALPC_CONTEXT_ATTR>(bytes, off)?;
         msg_ctx = c.MessageContext.addr();
     }
 

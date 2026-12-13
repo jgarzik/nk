@@ -60,7 +60,6 @@ kernel/executive/entropy.rs
 kernel/executive/extension.rs
 kernel/executive/firmware.rs
 kernel/executive/lookaside.rs
-kernel/executive/misc.rs
 kernel/executive/pcw.rs
 kernel/executive/pushlock.rs
 kernel/executive/resource.rs

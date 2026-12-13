@@ -576,14 +576,23 @@ pub(crate) fn query_system_information(
     // user-mode staging length so Ring 3 cannot request a multi-gigabyte pool block.
     const MAX_SYSINFO_LEN: u32 = 16 * 1024 * 1024;
     let buffer_orig_addr = caller_buffer.addr();
-    let (mut staged, mut caller_out) = if length > 0 {
+    let (mut staged_buf, mut caller_out) = if length > 0 {
         if rq.is_user() && length > MAX_SYSINFO_LEN {
             return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
         }
-        caller_buffer.capture_for_write(length as usize)?
+        let (cap, out) = caller_buffer.capture_buf_for_write(length as usize)?;
+        (Some(cap), out)
     } else {
-        (Vec::new(), caller_buffer.into_out())
+        (None, caller_buffer.into_out())
     };
+    let pid_info = if class == 88 {
+        staged_buf
+            .as_ref()
+            .and_then(|c| c.open_process_id_image_name())
+    } else {
+        None
+    };
+    let mut staged = staged_buf.take().map_or_else(Vec::new, |c| c.into_bytes());
     let fixed = |out: &mut [u8], rule: Fixed, write: &dyn Fn(&mut [u8])| {
         let answer = rule.answer(length);
         if answer.fits {
@@ -981,12 +990,7 @@ pub(crate) fn query_system_information(
         }),
         // `SystemProcessIdInformation` (88): look up a process's NT image path by PID.
         88 => {
-            if length != 24 {
-                (STATUS_INFO_LENGTH_MISMATCH, 24)
-            } else {
-                let pid = usize::from_le_bytes(staged[0..8].try_into().unwrap_or([0; 8]));
-                let max_len = u16::from_le_bytes([staged[10], staged[11]]);
-                let dst_addr = usize::from_le_bytes(staged[16..24].try_into().unwrap_or([0; 8]));
+            if let Some((pid, max_len, mut dst_out)) = pid_info {
                 match crate::process::cid::lookup_process(pid as u64) {
                     Err(st) => (st, 0),
                     Ok(proc_ref) => {
@@ -1007,26 +1011,13 @@ pub(crate) fn query_system_information(
                                 put_u16(&mut staged, 10, byte_len_u16);
                                 (STATUS_INFO_LENGTH_MISMATCH, 24)
                             }
-                            Ok(byte_len_u16) if byte_len_u16 > 0 && dst_addr == 0 => {
+                            Ok(byte_len_u16) if byte_len_u16 > 0 && dst_out.is_null() => {
                                 (STATUS_INVALID_PARAMETER, 0)
                             }
                             Ok(byte_len_u16) => {
-                                let byte_len = usize::from(byte_len_u16);
-                                let copy_res = if byte_len > 0 {
+                                let copy_res = if byte_len_u16 > 0 {
                                     let bytes = nk_pod::as_bytes_slice(&units);
-                                    let dst_buf = crate::syscall::capture::nested_va_ptr_mut(
-                                        crate::syscall::capture::UserVa::from_usize(dst_addr),
-                                    );
-                                    // SAFETY: fault-protected copy to caller's `ImageName.Buffer`
-                                    // (validated against `max_len >= byte_len` above).
-                                    unsafe {
-                                        crate::syscall::capture::UserOutBuf::new_result(
-                                            dst_buf,
-                                            Ok(byte_len),
-                                            rq,
-                                        )
-                                    }
-                                    .copy_from_slice(bytes)
+                                    dst_out.copy_from_slice(bytes)
                                 } else {
                                     Ok(())
                                 };
@@ -1041,6 +1032,8 @@ pub(crate) fn query_system_information(
                         }
                     }
                 }
+            } else {
+                (STATUS_INFO_LENGTH_MISMATCH, 24)
             }
         }
         // `SystemBasicPerformanceInformation` (123): 24 bytes (`AvailablePages`,
@@ -1412,13 +1405,14 @@ pub(crate) fn set_system_information(
     };
 
     if class == SYSTEM_ENTROPY_INTERRUPT_TIMING_INFORMATION_CLASS {
-        let Some(ptr) = information.as_kernel_raw_mut() else {
+        let Some(kbuf) = information.into_kernel_only() else {
             return Err(nk_ntabi::nt_err!(STATUS_ACCESS_DENIED));
         };
+        let ptr = kbuf.as_raw_mut();
         if ptr.is_null() || length as usize != size_of::<SYSTEM_ENTROPY_TIMING_INFORMATION>() {
             return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
         }
-        // SAFETY: `as_kernel_raw_mut` guarantees `KernelMode`; exact structure length checked.
+        // SAFETY: `into_kernel_only` guarantees `KernelMode`; exact structure length checked.
         let request = unsafe {
             ptr.cast::<SYSTEM_ENTROPY_TIMING_INFORMATION>()
                 .read_unaligned()
@@ -1456,9 +1450,10 @@ pub(crate) fn set_system_information(
     // helper image loader (`hidparse.sys`, `cdd.dll`, etc.); writes raw kernel
     // image pointers back into `SYSTEM_GDI_DRIVER_INFORMATION`.
     if class == 26 || class == 54 {
-        let Some(ptr) = information.as_kernel_raw_mut() else {
+        let Some(kbuf) = information.into_kernel_only() else {
             return Err(nk_ntabi::nt_err!(STATUS_ACCESS_DENIED));
         };
+        let ptr = kbuf.as_raw_mut();
         if ptr.is_null() || length as usize != size_of::<SYSTEM_GDI_DRIVER_INFORMATION>() {
             return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
         }
@@ -1701,12 +1696,12 @@ pub(crate) fn set_system_information(
         return Err(nk_ntabi::nt_err!(STATUS_NOT_SUPPORTED));
     }
     if class == SYSTEM_REGISTER_FIRMWARE_TABLE_INFORMATION_HANDLER_CLASS {
-        let Some(ptr) = information.as_kernel_raw_mut() else {
+        let Some(kbuf) = information.into_kernel_only() else {
             return Err(nk_ntabi::nt_err!(STATUS_ACCESS_DENIED));
         };
-        // SAFETY: `as_kernel_raw_mut` guarantees `KernelMode`.
+        // SAFETY: `into_kernel_only` guarantees `KernelMode`.
         return NtSuccess::from_status(unsafe {
-            super::firmware::register_provider(ptr.cast(), length)
+            super::firmware::register_provider(kbuf.as_raw_mut().cast(), length)
         });
     }
     if rq.is_user() {

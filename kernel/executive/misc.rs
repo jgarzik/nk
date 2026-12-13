@@ -2,14 +2,11 @@
 //! NLS/MUI section mapping, LUID allocation, boot serialization, hard errors,
 //! and system shutdown (`ARCH-C4`, relocated from `ps::info`).
 
+#![deny(unsafe_code)]
 #![allow(non_snake_case)]
 
-use crate::syscall::capture::{
-    Requestor, Unsupported, UserIn, UserInBuf, UserOut, UserOutBuf, UserVa,
-};
-use alloc::string::String;
+use crate::syscall::capture::{Requestor, Unsupported, UserInBuf, UserOut, UserOutBuf, UserVa};
 use core::mem::size_of;
-use nk_ntabi::io::UNICODE_STRING;
 use nk_ntabi::status::*;
 
 /// `NtQueryDefaultLocale`: return en-US (`0x0409`).
@@ -200,7 +197,7 @@ pub(crate) fn shutdown_system(rq: &Requestor<'_>, action: u32) -> NtResult {
 /// hard-error port exists, so returns `ResponseNotHandled = 6`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn raise_hard_error<'s>(
-    rq: &'s Requestor<'s>,
+    _rq: &'s Requestor<'s>,
     error_status: NTSTATUS,
     number_of_parameters: u32,
     unicode_string_parameter_mask: u32,
@@ -209,80 +206,19 @@ pub(crate) fn raise_hard_error<'s>(
     response: UserOut<'s, u32>,
 ) -> NtResult {
     const RESPONSE_NOT_HANDLED: u32 = 6;
-    let mut ps = [0usize; 4];
     let count = (number_of_parameters as usize).min(4);
-    if count > 0 && !parameters.is_null() {
-        let mut raw = [0u8; 4 * size_of::<usize>()];
+    let (ps, msg_str) = if count > 0 && !parameters.is_null() {
         let byte_len = count * size_of::<usize>();
-        if parameters.copy_to_slice(&mut raw[..byte_len]).is_ok() {
-            for (i, slot) in ps.iter_mut().enumerate().take(count) {
-                let off = i * size_of::<usize>();
-                *slot = usize::from_ne_bytes(
-                    raw[off..off + size_of::<usize>()]
-                        .try_into()
-                        .unwrap_or([0; size_of::<usize>()]),
-                );
-            }
+        match parameters.capture_buf_bytes(byte_len) {
+            Ok(cap) => cap.capture_hard_error_params(
+                number_of_parameters,
+                unicode_string_parameter_mask,
+                error_status,
+            ),
+            Err(_) => ([0usize; 4], None),
         }
-    }
-    let msg_str = if (unicode_string_parameter_mask & 1) != 0 && ps[0] != 0 {
-        // SAFETY: `unicode_string_parameter_mask` bit 0 designates `ps[0]` as a
-        // caller `*const UNICODE_STRING`; `capture_unicode_string` probes/fault-copies.
-        unsafe {
-            UserIn::<UNICODE_STRING>::new(
-                crate::syscall::capture::nested_va_ptr(
-                    crate::syscall::capture::UserVa::from_usize(ps[0]),
-                )
-                .cast(),
-                rq,
-            )
-        }
-        .capture_unicode_string()
-        .ok()
-        .and_then(|u| {
-            let capped = &u[..u.len().min(256)];
-            crate::rt::try_utf16_lossy(capped).ok()
-        })
-    } else if ps[0] != 0 && error_status.cast_unsigned() == 0xC000_021A {
-        // `STATUS_SYSTEM_PROCESS_TERMINATED` passes an `ANSI_STRING*` in `p0`.
-        #[repr(C)]
-        #[derive(Clone, Copy)]
-        struct AnsiStr {
-            length: u16,
-            max_length: u16,
-            _pad: u32,
-            buffer: *const u8,
-        }
-        crate::impl_from_bytes_struct!(AnsiStr {
-            length: u16,
-            max_length: u16,
-            _pad: u32,
-            buffer: *const u8,
-        });
-        // SAFETY: `STATUS_SYSTEM_PROCESS_TERMINATED` passes `*const ANSI_STRING`
-        // in `ps[0]`; `capture` probes and fault-copies for `UserMode`.
-        unsafe {
-            UserIn::<AnsiStr>::new(
-                crate::syscall::capture::nested_va_ptr(
-                    crate::syscall::capture::UserVa::from_usize(ps[0]),
-                )
-                .cast(),
-                rq,
-            )
-        }
-        .capture()
-        .ok()
-        .and_then(|s| {
-            let n = usize::from(s.length).min(256);
-            // SAFETY: `s.length` (`n`) and `s.buffer` come from the single
-            // captured `AnsiStr` snapshot `s`.
-            unsafe { s.nested_user_in_buf(s.buffer, n) }
-                .capture_all()
-                .ok()
-                .map(|b| String::from_utf8_lossy(&b).into_owned())
-        })
     } else {
-        None
+        ([0usize; 4], None)
     };
     kprintln!(
         "ex: NtRaiseHardError status={:#010x} nparams={} p0={:#x} p1={:#x} p2={:#x} p3={:#x} msg={:?}",
