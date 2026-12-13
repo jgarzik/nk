@@ -118,6 +118,23 @@ pub(crate) unsafe extern "C" fn EmProviderDeregister(handle: *mut c_void) {
     drop(provider);
 }
 
+/// Read `rule` and write `state` at the DDI boundary around [`answer`].
+///
+/// # Safety
+/// `rule` is null or points to a GUID; `state` is null or points to room for a `u32`.
+unsafe fn answer_ddi(rule: *const GUID, state: *mut u32, complete: bool) -> NTSTATUS {
+    let guid = (complete && !rule.is_null()).then(|| {
+        // SAFETY: caller guarantees `rule` points to a readable `GUID` when `complete`.
+        unsafe { rule.read_unaligned() }
+    });
+    let (status, new_state) = answer(guid, complete);
+    if let Some(new_state) = new_state {
+        // SAFETY: caller guarantees `state` points to writable `u32` storage when `complete`.
+        unsafe { state.write_unaligned(new_state) };
+    }
+    status
+}
+
 /// `EmClientQueryRuleState` (undocumented): the state of the rule
 /// `rule`. Every rule is defined and does not apply: `STATUS_SUCCESS`,
 /// the state false. Without a rule or a place for the state,
@@ -131,7 +148,7 @@ pub(crate) unsafe extern "C" fn EmClientQueryRuleState(
     state: *mut u32,
 ) -> NTSTATUS {
     // SAFETY: per the contract.
-    unsafe { answer(rule, state, !rule.is_null() && !state.is_null()) }
+    unsafe { answer_ddi(rule, state, !rule.is_null() && !state.is_null()) }
 }
 
 /// `EmClientRuleEvaluate` (undocumented): decide the rule `rule` from
@@ -152,5 +169,5 @@ pub(crate) unsafe extern "C" fn EmClientRuleEvaluate(
 ) -> NTSTATUS {
     let complete = !rule.is_null() && !entries.is_null() && !state.is_null() && count != 0;
     // SAFETY: per the contract.
-    unsafe { answer(rule, state, complete) }
+    unsafe { answer_ddi(rule, state, complete) }
 }

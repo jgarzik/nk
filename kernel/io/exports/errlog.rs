@@ -9,6 +9,25 @@ use alloc::string::String;
 use core::ffi::c_void;
 use core::sync::atomic::Ordering;
 
+/// A counted string, as text for the log.
+///
+/// # Safety
+/// `name` is a valid counted string, or one with no buffer.
+unsafe fn text(name: UNICODE_STRING) -> String {
+    if name.Buffer.is_null() {
+        return String::new();
+    }
+    let count = usize::from(name.Length) / 2;
+    let iter = (0..count).map(|i| {
+        let elem = name.Buffer.wrapping_add(i);
+        // SAFETY: `i < count` keeps `elem` within `name.Buffer`'s `Length` bytes; unaligned read avoids aliasing driver memory.
+        unsafe { elem.read_unaligned() }
+    });
+    char::decode_utf16(iter)
+        .map(|c| c.ok().filter(|c| c.is_ascii_graphic()).unwrap_or('?'))
+        .collect()
+}
+
 /// [`IoAllocateErrorLogEntry`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-ioallocateerrorlogentry):
 /// a zeroed packet of `entry_size` bytes for `io_object`, a device or a
 /// driver object. Null, as on Windows, for a size outside the limits

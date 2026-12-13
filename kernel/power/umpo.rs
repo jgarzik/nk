@@ -92,8 +92,7 @@ unsafe extern "C" fn umpo_server(_ctx: *mut c_void) {
         else {
             consecutive_errs = consecutive_errs.saturating_add(1);
             if consecutive_errs >= 16 {
-                // SAFETY: kernel passive-level delay to avoid spinning on repeated ALPC errors.
-                let _ = unsafe { crate::kcore::wait::wait(None, Some(-100_000)) }; // 10 ms backoff
+                crate::kcore::wait::delay(-100_000); // 10 ms backoff
             } else {
                 crate::kcore::thread::yield_now();
             }

@@ -8,6 +8,7 @@
 //! and so do they, with the output untouched, as on Windows.
 
 #![allow(non_snake_case)]
+#![deny(unsafe_code)]
 
 use super::device::DevPtr;
 use super::stack;
@@ -43,9 +44,8 @@ fn mount_point_of(
     name: &[u16],
     mut predicate: impl FnMut(&[u16]) -> Option<Vec<u16>>,
 ) -> Result<Vec<u16>, NTSTATUS> {
-    let (file_ref, device) =
+    let (file_ref, _device) =
         super::file::get_device_object_pointer("\\Device\\MountPointManager", 0x80)?;
-    let _hold_file = file_ref;
     let Ok(name_bytes) = u16::try_from(name.len().saturating_mul(2)) else {
         return Err(STATUS_NAME_TOO_LONG);
     };
@@ -56,15 +56,14 @@ fn mount_point_of(
         input[MOUNT_POINT + 2 * i..MOUNT_POINT + 2 * i + 2].copy_from_slice(&c.to_le_bytes());
     }
     let mut output = alloc::vec![0u8; 8 + MOUNT_POINT];
-    // SAFETY: the manager's device, held by the file object.
-    let dev = unsafe { DevPtr::from_raw(device) };
+    let dev = super::file::related_device_view(&file_ref);
     let mut answer = control(&dev, IOCTL_MOUNTMGR_QUERY_POINTS, &input, &mut output);
     if answer.0 == STATUS_BUFFER_OVERFLOW {
         let size = u32::from_le_bytes(output[..4].try_into().unwrap_or_default()) as usize;
         output = alloc::vec![0u8; size.max(8)];
         answer = control(&dev, IOCTL_MOUNTMGR_QUERY_POINTS, &input, &mut output);
     }
-    drop(_hold_file);
+    drop(file_ref);
     if !nt_success(answer.0) {
         return Err(answer.0);
     }

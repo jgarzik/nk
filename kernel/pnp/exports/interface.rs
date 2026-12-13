@@ -132,7 +132,8 @@ pub(crate) unsafe extern "C" fn IoSetDeviceInterfaceState(
     enable: u8,
 ) -> NTSTATUS {
     // SAFETY: per the contract.
-    let status = unsafe { set_state(link_name, enable != 0) };
+    let link = String::from_utf16_lossy(&unsafe { crate::rtl::copy_unicode(link_name) });
+    let status = set_state(&link, enable != 0);
     if enable == 0 { STATUS_SUCCESS } else { status }
 }
 

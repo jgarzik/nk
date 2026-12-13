@@ -14,7 +14,6 @@ pub(crate) mod generic_table;
 pub(crate) mod hashtable;
 pub(crate) mod heap;
 pub(crate) mod image;
-pub(crate) mod ip;
 pub(crate) mod name;
 pub(crate) mod nls;
 pub(crate) mod oem;

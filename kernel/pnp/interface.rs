@@ -9,6 +9,7 @@
 //! are built in `nk_pnp::interface`.
 
 #![allow(non_snake_case)]
+#![deny(unsafe_code)]
 
 pub(super) use super::node::{self, Pdo, State};
 pub(super) use super::notify;
@@ -17,7 +18,6 @@ pub(super) use crate::registry;
 pub(super) use alloc::format;
 pub(super) use alloc::string::String;
 pub(super) use alloc::vec::Vec;
-pub(super) use nk_ntabi::io::UNICODE_STRING;
 pub(super) use nk_ntabi::status::*;
 use nk_pnp::{ids, interface as names};
 
@@ -88,18 +88,13 @@ fn switch_link(link: &str, class: &[u8; 16], pdo: &Pdo, on: bool) -> NTSTATUS {
 }
 
 /// What [`IoSetDeviceInterfaceState`] does, with the status of it.
-///
-/// # Safety
-/// `link_name` points to a counted string.
-pub(super) unsafe fn set_state(link_name: *const UNICODE_STRING, on: bool) -> NTSTATUS {
+pub(super) fn set_state(link: &str, on: bool) -> NTSTATUS {
     crate::kcore::irql::expect_passive("IoSetDeviceInterfaceState");
-    // SAFETY: per the contract.
-    let link = String::from_utf16_lossy(&unsafe { crate::rtl::copy_unicode(link_name) });
     let notify_item = {
         let mut interfaces = INTERFACES.lock();
         let Some(known) = interfaces
             .iter_mut()
-            .find(|known| known.link.eq_ignore_ascii_case(&link))
+            .find(|known| known.link.eq_ignore_ascii_case(link))
         else {
             return STATUS_OBJECT_NAME_NOT_FOUND;
         };

@@ -5,7 +5,6 @@
 
 kernel/alpc/exports.rs  # export-boundary
 kernel/alpc/mod.rs  # foreign-abi
-kernel/alpc/port.rs  # foreign-abi
 kernel/arch/aarch64/atomic.rs  # arch-hw
 kernel/arch/aarch64/bytes.rs  # arch-hw
 kernel/arch/aarch64/chkstk.rs  # arch-hw
@@ -62,7 +61,6 @@ kernel/cache/vacb.rs  # foreign-abi
 kernel/debug/exports.rs  # export-boundary
 kernel/debug/mod.rs  # foreign-abi
 kernel/executive/callback.rs  # foreign-abi
-kernel/executive/em.rs  # foreign-abi
 kernel/executive/entropy.rs  # foreign-abi
 kernel/executive/exports/absent.rs  # export-boundary
 kernel/executive/exports/bootgfx.rs  # export-boundary
@@ -94,7 +92,6 @@ kernel/executive/resource.rs  # sync-seh
 kernel/executive/rundown.rs  # sync-seh
 kernel/executive/slist.rs  # sync-seh
 kernel/executive/spinlock.rs  # sync-seh
-kernel/executive/stress.rs  # foreign-abi
 kernel/executive/sysinfo.rs  # foreign-abi
 kernel/executive/timer.rs  # foreign-abi
 kernel/executive/tp.rs  # foreign-abi
@@ -156,7 +153,6 @@ kernel/io/controller.rs  # foreign-abi
 kernel/io/csq.rs  # foreign-abi
 kernel/io/device.rs  # abi-view
 kernel/io/driver.rs  # foreign-abi
-kernel/io/errlog.rs  # foreign-abi
 kernel/io/exports/build.rs  # export-boundary
 kernel/io/exports/completion.rs  # export-boundary
 kernel/io/exports/controller.rs  # export-boundary
@@ -192,7 +188,6 @@ kernel/io/file/mod.rs  # foreign-abi
 kernel/io/file/parse.rs  # foreign-abi
 kernel/io/file/request.rs  # foreign-abi
 kernel/io/fs.rs  # foreign-abi
-kernel/io/guid.rs  # foreign-abi
 kernel/io/interrupt.rs  # foreign-abi
 kernel/io/irp.rs  # abi-view
 kernel/io/irpext.rs  # foreign-abi
@@ -294,7 +289,6 @@ kernel/object/handle.rs  # foreign-abi
 kernel/object/mod.rs  # foreign-abi
 kernel/object/object.rs  # abi-view
 kernel/object/security.rs  # foreign-abi
-kernel/pnp/depend.rs  # foreign-abi
 kernel/pnp/devapi.rs  # foreign-abi
 kernel/pnp/devquery.rs  # foreign-abi
 kernel/pnp/engine.rs  # foreign-abi
@@ -304,7 +298,6 @@ kernel/pnp/exports/export.rs  # export-boundary
 kernel/pnp/exports/interface.rs  # export-boundary
 kernel/pnp/exports/notify.rs  # export-boundary
 kernel/pnp/exports/root.rs  # export-boundary
-kernel/pnp/interface.rs  # foreign-abi
 kernel/pnp/node.rs  # foreign-abi
 kernel/pnp/notify.rs  # foreign-abi
 kernel/pnp/query.rs  # foreign-abi
@@ -376,7 +369,6 @@ kernel/rtl/exports/string.rs  # export-boundary
 kernel/rtl/generic_table.rs  # foreign-abi
 kernel/rtl/hashtable.rs  # foreign-abi
 kernel/rtl/heap.rs  # mm-alloc
-kernel/rtl/ip.rs  # foreign-abi
 kernel/rtl/mod.rs  # foreign-abi
 kernel/rtl/oem.rs  # foreign-abi
 kernel/rtl/once.rs  # sync-seh

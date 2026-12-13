@@ -1,12 +1,34 @@
-//! WDK driver DDI exports extracted from `kernel/rtl/ip.rs`.
+//! WDK driver DDI exports for IPv4/IPv6 text conversion, `RtlHashUnicodeString`,
+//! and `RtlCompareAltitudes`. Pure logic lives in `nk_rtl::ip`.
 
 #![allow(non_snake_case)]
 
-use super::super::ip::*;
 use core::ptr::null;
 use nk_ntabi::io::UNICODE_STRING;
 use nk_ntabi::status::{NTSTATUS, STATUS_INVALID_PARAMETER, STATUS_SUCCESS};
 use nk_rtl::ip;
+
+/// Maximum UTF-16 input scanned for an IP address literal.
+const MAX_IP_SCAN: usize = 128;
+
+/// Copy up to `MAX_IP_SCAN` UTF-16 units up to NUL from a caller string.
+///
+/// # Safety
+/// `s` points to a NUL-terminated UTF-16 string.
+unsafe fn scan_wstr(s: *const u16) -> ([u16; MAX_IP_SCAN], usize) {
+    let mut buf = [0u16; MAX_IP_SCAN];
+    let mut len = 0;
+    while len < MAX_IP_SCAN {
+        // SAFETY: caller guarantees `s` is a readable NUL-terminated UTF-16 string.
+        let ch = unsafe { s.wrapping_add(len).read_unaligned() };
+        if ch == 0 {
+            break;
+        }
+        buf[len] = ch;
+        len += 1;
+    }
+    (buf, len)
+}
 
 /// [`RtlIpv4AddressToStringW`](https://learn.microsoft.com/en-us/windows/win32/api/ip2string/nf-ip2string-rtlipv4addresstostringw):
 /// format `addr` into `s` and return a pointer to the NUL terminator.

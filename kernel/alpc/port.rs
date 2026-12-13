@@ -2,6 +2,8 @@
 //! and legacy `NtConnectPort`), acceptance, disconnect, query/set information,
 //! thread-terminate ports, and hard-error port registration.
 
+#![deny(unsafe_code)]
+
 use super::{
     AlpcPort, AlpcSection, KernelReplyOutcome, MAX_PORT_SECTIONS, PORT_ALL_ACCESS, PORT_CONNECT,
     ReadyWake, STATE, WaiterEvent, alloc_port_object, alpc_err, capture_current_sender,
@@ -754,10 +756,7 @@ pub(super) fn register_callback(port_id: PortId, info: ALPC_REGISTER_CALLBACK) -
     let mut new_cb = if info.CallbackObject.is_null() {
         None
     } else {
-        let cb_body = info.CallbackObject.cast::<u8>();
-        // SAFETY: kernel caller passes a live OB object pointer from `ExCreateCallback`.
-        let Ok(cb_ref) =
-            (unsafe { ObRef::new(cb_body) }).downcast::<crate::executive::callback::Callback>()
+        let Some(cb_ref) = crate::executive::callback::lookup_by_addr(info.CallbackObject.addr())
         else {
             return Err(nk_ntabi::nt_err!(STATUS_OBJECT_TYPE_MISMATCH));
         };

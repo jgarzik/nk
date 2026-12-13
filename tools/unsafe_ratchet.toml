@@ -15,7 +15,6 @@ io_raw_deref_allowlist = [
 ]
 
 ddi_capture_allowlist = [
-    "kernel/io/zwfile.rs",
     "kernel/pnp/devapi.rs",
     "kernel/pnp/devquery.rs",
     "kernel/security/mod.rs",

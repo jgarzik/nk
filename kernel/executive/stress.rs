@@ -3,12 +3,13 @@
 //! for with a limit; the end of the threads themselves is waited for
 //! without one, as [`thread::settle`] says.
 
+#![deny(unsafe_code)]
+
 use crate::kcore::{thread, time, wait};
 
 /// Sleep for about a millisecond.
 pub(super) fn nap() {
-    // SAFETY: no object is involved.
-    unsafe { wait::wait(None, Some(-10_000)) };
+    wait::delay(-10_000);
 }
 
 /// Wait until `ready` says so, looking every millisecond, for at most

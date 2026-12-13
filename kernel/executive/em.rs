@@ -10,6 +10,7 @@
 //! evaluate, nothing calls a provider's callbacks.
 
 #![allow(non_snake_case)]
+#![deny(unsafe_code)]
 
 pub(super) use crate::kcore::{Rank, SpinLock};
 pub(super) use crate::object::object::ObRef;
@@ -37,36 +38,29 @@ pub(super) fn room<T>(count: u32) -> Option<Vec<T>> {
     Some(items)
 }
 
-/// Answer a client's question about `rule`, into `state`.
-///
-/// # Safety
-/// `rule` is null or points to a GUID; `state` is null or points to
-/// room for a `u32`.
-pub(super) unsafe fn answer(rule: *const GUID, state: *mut u32, complete: bool) -> NTSTATUS {
+/// Answer a client's question about `rule`, returning `(status, new_state)`.
+pub(super) fn answer(rule: Option<GUID>, complete: bool) -> (NTSTATUS, Option<u32>) {
     let (status, new_state) = em::rule(complete);
-    if let Some(new_state) = new_state {
-        // SAFETY: a complete question has both.
-        let rule = unsafe { rule.read_unaligned() };
-        if DATABASE.lock().first_asked(&rule) {
-            kprintln!(
-                "em: rule {{{:08x}-{:04x}-{:04x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}}} asked for: NK has no errata database, so it does not apply",
-                rule.Data1,
-                rule.Data2,
-                rule.Data3,
-                rule.Data4[0],
-                rule.Data4[1],
-                rule.Data4[2],
-                rule.Data4[3],
-                rule.Data4[4],
-                rule.Data4[5],
-                rule.Data4[6],
-                rule.Data4[7]
-            );
-        }
-        // SAFETY: as above.
-        unsafe { state.write_unaligned(new_state) };
+    if new_state.is_some()
+        && let Some(rule) = rule
+        && DATABASE.lock().first_asked(&rule)
+    {
+        kprintln!(
+            "em: rule {{{:08x}-{:04x}-{:04x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}}} asked for: NK has no errata database, so it does not apply",
+            rule.Data1,
+            rule.Data2,
+            rule.Data3,
+            rule.Data4[0],
+            rule.Data4[1],
+            rule.Data4[2],
+            rule.Data4[3],
+            rule.Data4[4],
+            rule.Data4[5],
+            rule.Data4[6],
+            rule.Data4[7]
+        );
     }
-    status
+    (status, new_state)
 }
 
 #[cfg(feature = "selftest")]

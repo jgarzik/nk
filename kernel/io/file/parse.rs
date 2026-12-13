@@ -1592,7 +1592,7 @@ pub(crate) fn get_device_object_pointer(
         Err(status) => {
             if crate::debug::trace_miss() {
                 crate::debug::print(format_args!(
-                    "dev-miss: super::super::exports::IoGetDeviceObjectPointer(\"{name}\") -> {status:#x}\n"
+                    "dev-miss: IoGetDeviceObjectPointer(\"{name}\") -> {status:#x}\n"
                 ));
             }
             return Err(status);
@@ -1607,4 +1607,16 @@ pub(crate) fn get_device_object_pointer(
     // SAFETY: `ob` holds a live reference to the opened `FILE_OBJECT`.
     let dev = unsafe { related_device(ob.as_ptr()) };
     Ok((ob, dev))
+}
+
+/// Borrow the top device in the stack of a live referenced [`FILE_OBJECT`],
+/// tying the returned [`device::DevPtr`] lifetime to `file`.
+pub(crate) fn related_device_view<'a>(
+    file: &'a crate::object::object::ObRef<FILE_OBJECT>,
+) -> device::DevPtr<'a> {
+    // SAFETY: `file` holds a live reference to the `FILE_OBJECT` for `'a`,
+    // keeping its related device object pinned for `'a`.
+    let raw = unsafe { related_device(file.as_ptr()) };
+    // SAFETY: `raw` is the live related `DEVICE_OBJECT` kept alive by `file`.
+    unsafe { device::DevPtr::from_raw(raw) }
 }

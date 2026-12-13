@@ -14,8 +14,8 @@
 //! object until it is written.
 
 #![allow(non_snake_case)]
+#![deny(unsafe_code)]
 
-pub(super) use alloc::string::String;
 pub(super) use core::sync::atomic::AtomicU32;
 pub(super) use nk_ntabi::io::*;
 
@@ -25,22 +25,3 @@ pub(super) const TAG: u32 = u32::from_le_bytes(*b"IoEr");
 /// The bytes of the packets allocated and not yet written.
 // ATOMIC(stat): outstanding error-log packet byte count
 pub(super) static OUTSTANDING: AtomicU32 = AtomicU32::new(0);
-
-/// A counted string, as text for the log.
-///
-/// # Safety
-/// `name` is a valid counted string, or one with no buffer.
-pub(super) unsafe fn text(name: UNICODE_STRING) -> String {
-    if name.Buffer.is_null() {
-        return String::new();
-    }
-    let count = usize::from(name.Length) / 2;
-    let iter = (0..count).map(|i| {
-        let elem = name.Buffer.wrapping_add(i);
-        // SAFETY: `i < count` keeps `elem` within `name.Buffer`'s `Length` bytes; unaligned read avoids aliasing driver memory.
-        unsafe { elem.read_unaligned() }
-    });
-    char::decode_utf16(iter)
-        .map(|c| c.ok().filter(|c| c.is_ascii_graphic()).unwrap_or('?'))
-        .collect()
-}

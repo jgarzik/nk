@@ -3,9 +3,19 @@
 #![allow(non_snake_case)]
 
 use super::super::depend::*;
+use alloc::string::String;
 use nk_ntabi::io::{DEVICE_OBJECT, UNICODE_STRING};
 use nk_ntabi::status::*;
 use nk_pnp::depend::flags_valid;
+
+/// The text of a counted string.
+///
+/// # Safety
+/// `string` is null or points to a counted string.
+unsafe fn text(string: *const UNICODE_STRING) -> String {
+    // SAFETY: per the contract.
+    String::from_utf16_lossy(&unsafe { crate::rtl::copy_unicode(string) })
+}
 
 /// `IoResolveDependency` (exported, not documented): bind the string
 /// `id` to `device`, so that dependencies reserved by that string name

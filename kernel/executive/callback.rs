@@ -66,6 +66,42 @@ unsafe impl object::TypedBody for Callback {
 // by `LOCK`) and immutable `allow_multiple`, so `&Callback` is sound for all live refs.
 unsafe impl object::SafeBody for Callback {}
 
+/// Registry of live [`Callback`] bodies for safe opaque-pointer validation
+/// (`AlpcRegisterCallbackInformation`).
+struct LiveCallbacks(alloc::vec::Vec<object::Weak<Callback, LiveCallbacks>>);
+
+// SAFETY: `callback_deleted` acquires `LIVE_CALLBACKS` and removes this
+// `Callback` entry before the object body is freed.
+unsafe impl object::WeakGuarded<LiveCallbacks> for Callback {}
+
+/// Leaf registry of live `Callback` objects.
+static LIVE_CALLBACKS: SpinLock<LiveCallbacks> =
+    SpinLock::new(Rank::TableLeaf, LiveCallbacks(alloc::vec::Vec::new()));
+
+/// `CALLBACK_TYPE` delete procedure: unlink the dying `Callback` from
+/// [`LIVE_CALLBACKS`] before its body is freed.
+///
+/// # Safety
+/// Called by the object manager with the body pointer of a dying `CALLBACK_TYPE`
+/// object before its allocation is freed.
+unsafe extern "C" fn callback_deleted(body: *mut c_void) {
+    let mut live = LIVE_CALLBACKS.lock();
+    live.0.retain(|w| !w.matches_addr(body.addr()));
+}
+
+/// Safely validate an opaque `Callback` body address and return a counted
+/// [`object::ObRef<Callback>`] if it names a live `Callback` object.
+pub(crate) fn lookup_by_addr(addr: usize) -> Option<object::ObRef<Callback>> {
+    if addr == 0 {
+        return None;
+    }
+    let live = LIVE_CALLBACKS.lock();
+    let weak = live.0.iter().find(|w| w.matches_addr(addr)).copied()?;
+    // SAFETY: `weak` resides in `LIVE_CALLBACKS`, which `callback_deleted`
+    // acquires to unlink every `Callback` before freeing it.
+    unsafe { weak.upgrade(live.witness()) }
+}
+
 /// One registered routine.
 #[repr(C)]
 pub(crate) struct Registration {
@@ -119,10 +155,20 @@ pub(super) fn create(
             Ok(())
         },
     );
-    match leaf {
+    let obj = match leaf {
         Some(leaf) => object::create_named_in_place(leaf, init),
         None => object::create_in_place(init),
+    }?;
+    {
+        let mut live = LIVE_CALLBACKS.lock();
+        let weak = object::Weak::new(&obj, live.witness());
+        if live.0.try_reserve(1).is_err() {
+            drop(live);
+            return None;
+        }
+        live.0.push(weak);
     }
+    Some(obj)
 }
 
 /// Make a callback object that has the name `path` for good. The
@@ -143,9 +189,18 @@ pub(super) fn create_permanent(
     }
 }
 
-/// Register `CALLBACK_TYPE`'s `Kind<Callback>` metadata during early boot.
+/// Register `CALLBACK_TYPE`'s `Kind<Callback>` metadata and delete procedure
+/// during early boot.
 pub(crate) fn register_object_types() {
     object::Kind::<Callback>::new().register_plain();
+    // SAFETY: called once during single-threaded early boot before concurrent callback creation.
+    unsafe {
+        object::CALLBACK_TYPE.register_procedures(object::TypeProcedures {
+            delete: Some(callback_deleted),
+            delete_at_dispatch: true,
+            ..Default::default()
+        });
+    }
 }
 
 /// Make the callback objects Windows has from the start.
