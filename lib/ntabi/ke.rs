@@ -575,6 +575,21 @@ pub const SHARED_MITIGATION_POLICIES: usize = 0x2D5;
 pub const SHARED_CYCLES_PER_YIELD: usize = 0x2D6;
 /// `NumberOfPhysicalPages`, 32 bits.
 pub const SHARED_NUMBER_OF_PHYSICAL_PAGES: usize = 0x2E8;
+/// `SharedDataFlags`, 32 bits (bitfield union: `DbgErrorPortPresent` bit 0,
+/// `DbgElevationEnabled` bit 1, `DbgVirtEnabled` bit 2,
+/// `DbgInstallerDetectEnabled` bit 3, `DbgMultiSessionSku` bit 8, etc.).
+pub const SHARED_DATA_FLAGS: usize = 0x2F0;
+/// `SharedDataFlags` bit 1 (`DbgElevationEnabled`).
+pub const SHARED_DATA_FLAG_ELEVATION_ENABLED: u32 = 1 << 1;
+/// `SharedDataFlags` bit 2 (`DbgVirtEnabled`).
+pub const SHARED_DATA_FLAG_VIRT_ENABLED: u32 = 1 << 2;
+/// `SharedDataFlags` bit 3 (`DbgInstallerDetectEnabled`).
+pub const SHARED_DATA_FLAG_INSTALLER_DETECT_ENABLED: u32 = 1 << 3;
+/// `SharedDataFlags` bit 8 (`DbgMultiSessionSku`): read by user-mode
+/// `ntdll!RtlIsMultiSessionSku` to distinguish multi-session Windows Desktop
+/// (`\Sessions\<n>\Windows\DispBrokerPort`, etc.) from single-session OneCore
+/// SKUs (`\Sessions\<n>\BaseNamedObjects\DispBrokerPort`).
+pub const SHARED_DATA_FLAG_MULTI_SESSION_SKU: u32 = 1 << 8;
 /// `TestRetInstruction`, 64 bits (`0xC3` on x64).
 pub const SHARED_TEST_RET_INSTRUCTION: usize = 0x2F8;
 /// `QpcFrequency`, 64 bits.

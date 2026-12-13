@@ -406,6 +406,7 @@ fn shared_data_page_matches_the_kernel() {
         SHARED_NUMBER_OF_PHYSICAL_PAGES,
         field("NumberOfPhysicalPages")
     );
+    assert_eq!(SHARED_DATA_FLAGS, field("SharedDataFlags"));
     assert_eq!(SHARED_TEST_RET_INSTRUCTION, field("TestRetInstruction"));
     assert_eq!(SHARED_QPC_FREQUENCY, field("QpcFrequency"));
     assert_eq!(SHARED_SYSTEM_CALL, field("SystemCall"));

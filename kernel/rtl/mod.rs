@@ -374,9 +374,12 @@ pub(crate) unsafe extern "C" fn RtlGetProductInfo(
     1
 }
 
-/// `RtlIsMultiSessionSku`: workstation SKU is single-session (`FALSE`).
+/// `RtlIsMultiSessionSku`: Windows 10 Desktop is a multi-session SKU
+/// (Session 0 services + interactive Session 1+, matching
+/// `KUSER_SHARED_DATA.SharedDataFlags.DbgMultiSessionSku` and the Windows 10
+/// oracle where `ntdll!RtlIsMultiSessionSku()` returns `1`).
 pub(crate) extern "C" fn RtlIsMultiSessionSku() -> u8 {
-    0
+    1
 }
 
 /// [`RtlCopyLuid`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-rtlcopyluid):
