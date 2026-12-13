@@ -491,9 +491,17 @@ fn long_wait(resource: usize, exclusive: bool, owner: usize) {
     match crate::process::cid::try_reference_thread_by_body(owner) {
         Some(thread) => {
             let [owner_pid, owner_tid] = thread.cid();
+            let state = thread.state();
+            let (_, _, _, wait_obj) = thread.wait_snapshot();
             kprintln!(
-                "ex-wait: pid={pid} tid={tid} resource={resource:#x} {access} owner pid={owner_pid} tid={owner_tid}"
+                "ex-wait: pid={pid} tid={tid} resource={resource:#x} {access} owner pid={owner_pid} tid={owner_tid} state={state} wait_obj={wait_obj:#x}"
             );
+            if matches!(
+                state,
+                nk_ntabi::thread::state::WAITING | nk_ntabi::thread::state::READY
+            ) {
+                crate::debug::dump_thread_stack("ex-owner-stack", &thread, 32);
+            }
         }
         // No thread: an owner pointer a driver set, or none in that entry.
         None => kprintln!(

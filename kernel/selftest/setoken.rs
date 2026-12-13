@@ -2895,6 +2895,66 @@ fn acl_enforcement_on_thread() -> Result<(), &'static str> {
             );
         }
 
+        // Volatile subkeys created by kernel drivers under `\Registry\Machine\HARDWARE`
+        // with a null creation SD (e.g. `mssmbios.sys` creating `DESCRIPTION\System\BIOS`)
+        // must inherit `HARDWARE`'s read-for-Everyone DACL rather than falling back to
+        // `Token::system()`'s `SY`+`BA`-only default DACL (which locked `dwm.exe` out of
+        // `HARDWARE\DESCRIPTION\System\BIOS`).
+        let (st_hw_r, st_hw_w) = {
+            let hw_w: Vec<u16> =
+                "\\Registry\\Machine\\HARDWARE\\DESCRIPTION\\System\\NkBiosAclTest"
+                    .encode_utf16()
+                    .collect();
+            let hw_us = UNICODE_STRING {
+                Length: (hw_w.len() * 2) as u16,
+                MaximumLength: (hw_w.len() * 2) as u16,
+                Buffer: hw_w.as_ptr().cast_mut(),
+            };
+            let hw_create_oa = OBJECT_ATTRIBUTES {
+                Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+                RootDirectory: core::ptr::null_mut(),
+                ObjectName: &raw const hw_us,
+                Attributes: OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE,
+                SecurityDescriptor: core::ptr::null_mut(),
+                SecurityQualityOfService: core::ptr::null_mut(),
+            };
+            let mut hw_h = nk_ntabi::ob::Handle::NULL;
+            // SAFETY: valid kernel pointers.
+            let st_create = unsafe {
+                ZwCreateKey(
+                    &raw mut hw_h,
+                    KEY_ALL_ACCESS,
+                    &raw const hw_create_oa,
+                    0,
+                    core::ptr::null(),
+                    0,
+                    core::ptr::null_mut(),
+                )
+            };
+            if st_create != STATUS_SUCCESS {
+                return Err(
+                    "se.acl: failed to create test subkey under HARDWARE\\DESCRIPTION\\System",
+                );
+            }
+            let hw_open_oa = OBJECT_ATTRIBUTES {
+                Attributes: OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE | OBJ_FORCE_ACCESS_CHECK,
+                ..hw_create_oa
+            };
+            impersonate_user();
+            let st_r = open_key_status(&hw_open_oa, KEY_QUERY_VALUE);
+            let st_w = open_key_status(&hw_open_oa, KEY_SET_VALUE);
+            revert_system();
+            let _ = ZwDeleteKey(hw_h);
+            ZwClose(hw_h);
+            (st_r, st_w)
+        };
+        if st_hw_r != STATUS_SUCCESS {
+            return Err("se.acl: non-admin user denied KEY_QUERY_VALUE on HARDWARE subkey");
+        }
+        if st_hw_w != STATUS_ACCESS_DENIED {
+            return Err("se.acl: non-admin user allowed KEY_SET_VALUE on HARDWARE subkey");
+        }
+
         if crate::syscall::nt::NtShutdownSystem(99) != STATUS_INVALID_PARAMETER {
             return Err("se.acl: NtShutdownSystem accepted invalid action");
         }

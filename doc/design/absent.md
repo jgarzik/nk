@@ -13,7 +13,6 @@ NK's core rule is **no fake success**: anything NK does not implement either ret
 | Capability | Current Status | Where Tracked |
 | --- | --- | --- |
 | Physical bare-metal bring-up | QEMU only so far (Dell OptiPlex 3020 SFF is Track `H1`) | [ROADMAP.md](../ROADMAP.md) |
-| Desktop Window Manager (`dwm.exe`) | Deferred; `win32kfull.sys` + `BasicDisplay.sys` paint directly to the GOP framebuffer | [win32.md](win32.md) |
 | Sleep states & device power-down | Always S0/D0; no S3/S4/Modern Standby or idle power-down | [power.md](power.md) |
 | 32-bit / WoW64 & arm64 MS binaries | 64-bit only; Microsoft publishes no arm64 Windows 10 binaries NK may use | [processes.md](processes.md) |
 | Secondary filesystems | FAT32, NTFS 3.1, RAW, `npfs`, `msfs`, `ramdisk`, `wimmount`, `wimfsf`, `fbwf` run; `exfat`/`udfs`/`cdfs`/network redirectors unexercised | [io.md](io.md) |

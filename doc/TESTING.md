@@ -91,7 +91,7 @@ A user-mode process that stops making progress fails nothing, so no miss names i
 
 A driver that stops the system over a service that failed names neither the service nor its status. `trace=zw` (`kernel/syscall/mod.rs`) writes a `zw-miss:` line for each `Zw*` service that a driver called and that returned a status `NT_SUCCESS` refuses (an error or a warning): the process it was called in, the service, the status.
 
-A thread stuck in a driver behind a lock names nobody. `trace=lock` (`kernel/executive/resource.rs`) writes an `ex-wait:` line for every five seconds a thread has waited for an executive resource: the waiter, the resource, the access it wants, and the process and thread that own the resource then.
+A thread stuck in a driver behind a lock names nobody. `trace=lock` (`kernel/executive/resource.rs`) writes an `ex-wait:` line for every five seconds a thread has waited for an executive resource: the waiter, the resource, the access it wants, and the process, thread, state, and first wait object of the owner then, followed by `ex-owner-stack:` with the owner's kernel stack when it is not running. With `trace=miss`, any process entering `NtRaiseHardError` or `NtTerminateProcess` with an error status also writes a `sys-call:` stack line so fail-fast and stowed-exception exits name their caller without a separate `trace-image=` boot.
 
 With `trace=miss`, an `NtAccessCheck` that does not succeed writes an `se-access:` line (`kernel/security/access.rs`), then who was refused and by what: `se-access-token:` with the client token's user and its groups with their attributes, and an `se-access-ace:` line for each entry of the DACL it was checked against.
 

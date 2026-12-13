@@ -135,7 +135,7 @@ fn connect_port_inner(
                 Some(sid) => super::port::ServerIdentityCheck::Sid(sid),
                 None => super::port::ServerIdentityCheck::None,
             },
-            from_driver: false,
+            from_driver: !rq.is_user(),
         },
     )?;
 

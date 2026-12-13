@@ -82,6 +82,7 @@ struct DynWnfState {
     type_id: [u8; 16],
     data: Vec<u8>,
     key: Option<[u8; 16]>,
+    sd: Option<crate::security::Copies>,
 }
 
 struct UserWnfSub {
@@ -179,6 +180,7 @@ pub(crate) fn get_or_create_power_setting_state(
             type_id: [0; 16],
             data: Vec::new(),
             key: Some(key),
+            sd: None,
         },
     )?;
     Ok(encoded)
@@ -220,10 +222,37 @@ fn read_listed_sd(state_name: u64) -> Option<Vec<u8>> {
     registry::read(LISTED, digits).ok().map(|(_, data)| data)
 }
 
-/// Evaluate whether the current caller may modify a registry-listed
-/// (`owner_pid == 0`) system WNF state using its real `Control\Notifications`
-/// security descriptor when present, falling back to `privileged` otherwise.
-fn can_modify_listed(sd_bytes: Option<&[u8]>, privileged: bool) -> bool {
+const WNF_DELETE_ACCESS: u32 = 0x0001_0000;
+
+fn parts_grants_access(
+    parts: &nk_security::Parts<'_>,
+    caller_tok: Option<&nk_security::token::Token>,
+    desired: u32,
+) -> bool {
+    let Some(tok) = caller_tok else {
+        return false;
+    };
+    let outcome = nk_security::access::access_check_mapped(&nk_security::access::Request {
+        token: tok,
+        impersonation_level: None,
+        descriptor: parts,
+        desired,
+        previously_granted: 0,
+        mapping: WNF_GENERIC_MAPPING,
+        kernel_mode: false,
+    });
+    outcome.status == nk_security::access::Status::Success
+}
+
+/// Evaluate whether `caller_tok` may modify a WNF state governed by a
+/// self-relative security descriptor (as stored in `Control\Notifications`),
+/// mapping unmapped generic rights (`GENERIC_WRITE`, `GENERIC_ALL`) through
+/// `WNF_GENERIC_MAPPING`.
+fn sd_grants_write(
+    sd_bytes: Option<&[u8]>,
+    privileged: bool,
+    caller_tok: Option<&nk_security::token::Token>,
+) -> bool {
     if privileged {
         return true;
     }
@@ -235,30 +264,45 @@ fn can_modify_listed(sd_bytes: Option<&[u8]>, privileged: bool) -> bool {
     else {
         return false;
     };
-    let Some(tok) = crate::security::token::snapshot_current_effective() else {
-        return false;
-    };
-    let outcome = nk_security::access::access_check(&nk_security::access::Request {
-        token: &tok,
-        impersonation_level: None,
-        descriptor: &parts,
-        desired: WNF_WRITE_ACCESS,
-        previously_granted: 0,
-        mapping: WNF_GENERIC_MAPPING,
-        kernel_mode: false,
-    });
-    outcome.status == nk_security::access::Status::Success
+    parts_grants_access(&parts, caller_tok, WNF_WRITE_ACCESS)
 }
 
 fn can_read_state(s: &DynWnfState, pid: u64, kernel: bool) -> bool {
     kernel || s.owner_pid == 0 || s.owner_pid == pid || s.data_scope != WNF_DATA_SCOPE_PROCESS
 }
 
-fn can_modify_state(s: &DynWnfState, pid: u64, privileged: bool, listed_write_ok: bool) -> bool {
+fn can_modify_state(
+    s: &DynWnfState,
+    pid: u64,
+    privileged: bool,
+    listed_write_ok: bool,
+    caller_tok: Option<&nk_security::token::Token>,
+) -> bool {
     if s.owner_pid == 0 {
         privileged || listed_write_ok
     } else {
-        privileged || s.owner_pid == pid
+        privileged
+            || s.owner_pid == pid
+            || s.sd
+                .as_ref()
+                .is_some_and(|sd| parts_grants_access(&sd.parts(), caller_tok, WNF_WRITE_ACCESS))
+    }
+}
+
+fn can_delete_state(
+    s: &DynWnfState,
+    pid: u64,
+    privileged: bool,
+    caller_tok: Option<&nk_security::token::Token>,
+) -> bool {
+    if s.owner_pid == 0 {
+        privileged
+    } else {
+        privileged
+            || s.owner_pid == pid
+            || s.sd
+                .as_ref()
+                .is_some_and(|sd| parts_grants_access(&sd.parts(), caller_tok, WNF_DELETE_ACCESS))
     }
 }
 
@@ -579,7 +623,11 @@ pub(crate) fn create_wnf_state_name(
     maximum_state_size: u32,
     security_descriptor: UserSelfDelimited<'_>,
 ) -> NtResult {
-    security_descriptor.ignore("dynamic WNF states are scoped by creator PID/privilege");
+    let sd = if security_descriptor.is_null() {
+        None
+    } else {
+        Some(security_descriptor.capture_sd()?)
+    };
     if state_name.is_null() || name_lifetime > WNF_LIFETIME_TEMPORARY || data_scope > 6 {
         return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     }
@@ -619,6 +667,7 @@ pub(crate) fn create_wnf_state_name(
                 type_id: tid,
                 data: Vec::new(),
                 key: None,
+                sd,
             },
         )?;
     }
@@ -640,12 +689,15 @@ pub(crate) fn delete_wnf_state_name(rq: &Requestor<'_>, state_name: UserIn<'_, u
     let name = state_name.read()?;
     let pid = caller_pid();
     let privileged = caller_is_privileged(rq.is_kernel());
+    let caller_tok = (!privileged)
+        .then(crate::security::token::snapshot_current_effective)
+        .flatten();
     let wakes = {
         let mut g = WNF_TABLE.lock();
         let Some(pos) = g.states.iter().position(|s| s.name == name) else {
             return Err(nk_ntabi::nt_err!(STATUS_OBJECT_NAME_NOT_FOUND));
         };
-        if !can_modify_state(&g.states[pos], pid, privileged, false) {
+        if !can_delete_state(&g.states[pos], pid, privileged, caller_tok.as_ref()) {
             return Err(nk_ntabi::nt_err!(STATUS_ACCESS_DENIED));
         }
         g.states.swap_remove(pos);
@@ -705,12 +757,21 @@ pub(crate) fn update_wnf_state_data(
     };
     let pid = caller_pid();
     let privileged = caller_is_privileged(rq.is_kernel());
+    let caller_tok = (!privileged)
+        .then(crate::security::token::snapshot_current_effective)
+        .flatten();
     let listed_sd = read_listed_sd(name);
-    let listed_write_ok = can_modify_listed(listed_sd.as_deref(), privileged);
+    let listed_write_ok = sd_grants_write(listed_sd.as_deref(), privileged, caller_tok.as_ref());
     let wakes = {
         let mut g = WNF_TABLE.lock();
         let entry_idx = if let Some(idx) = g.states.iter().position(|s| s.name == name) {
-            if !can_modify_state(&g.states[idx], pid, privileged, listed_write_ok) {
+            if !can_modify_state(
+                &g.states[idx],
+                pid,
+                privileged,
+                listed_write_ok,
+                caller_tok.as_ref(),
+            ) {
                 return Err(nk_ntabi::nt_err!(STATUS_ACCESS_DENIED));
             }
             Some(idx)
@@ -733,6 +794,7 @@ pub(crate) fn update_wnf_state_data(
                     type_id: tid.unwrap_or([0; 16]),
                     data: Vec::new(),
                     key: None,
+                    sd: None,
                 },
             )?;
             Some(g.states.len() - 1)
@@ -790,14 +852,17 @@ pub(crate) fn delete_wnf_state_data(
     let name = state_name.read()?;
     let pid = caller_pid();
     let privileged = caller_is_privileged(rq.is_kernel());
+    let caller_tok = (!privileged)
+        .then(crate::security::token::snapshot_current_effective)
+        .flatten();
     // Probe the registry outside `WNF_TABLE` so `HIVE` is never acquired while
     // holding `WNF_TABLE`.
     let listed_sd = read_listed_sd(name);
-    let listed_write_ok = can_modify_listed(listed_sd.as_deref(), privileged);
+    let listed_write_ok = sd_grants_write(listed_sd.as_deref(), privileged, caller_tok.as_ref());
     let wakes = {
         let mut g = WNF_TABLE.lock();
         if let Some(entry) = g.states.iter_mut().find(|s| s.name == name) {
-            if !can_modify_state(entry, pid, privileged, listed_write_ok) {
+            if !can_modify_state(entry, pid, privileged, listed_write_ok, caller_tok.as_ref()) {
                 return Err(nk_ntabi::nt_err!(STATUS_ACCESS_DENIED));
             }
             entry.change_stamp = entry.change_stamp.wrapping_add(1);

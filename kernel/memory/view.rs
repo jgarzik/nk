@@ -2476,12 +2476,8 @@ pub(crate) fn create_section(
         }
         None => (core::ptr::null_mut(), Vec::new(), 0),
     };
-    let assigned_sd = crate::security::assign_created_sd_from_oa(
-        oa.as_ref(),
-        false,
-        &object::SECTION_TYPE.generic_mapping_copy(),
-        rq,
-    );
+    let assigned_sd =
+        crate::security::assign_created_sd_for_type(oa.as_ref(), &object::SECTION_TYPE, false, rq);
     let assigned_sd = match assigned_sd {
         Ok(sd) => sd,
         Err(sd_err) if attrs & OBJ_OPENIF != 0 && !name.is_empty() => {

@@ -24,14 +24,16 @@ use nk_kcore::{
 use nk_memory::pt::Prot;
 use nk_ntabi::ke::{
     SHARED_ACTIVE_GROUP_COUNT, SHARED_ACTIVE_PROCESSOR_COUNT, SHARED_COOKIE,
-    SHARED_CYCLES_PER_YIELD, SHARED_DATA, SHARED_IMAGE_NUMBER_HIGH, SHARED_IMAGE_NUMBER_LOW,
-    SHARED_INTERRUPT_TIME, SHARED_LARGE_PAGE_MINIMUM, SHARED_MITIGATION_POLICIES,
-    SHARED_NATIVE_PROCESSOR_ARCHITECTURE, SHARED_NT_BUILD_NUMBER, SHARED_NT_MAJOR_VERSION,
-    SHARED_NT_MINOR_VERSION, SHARED_NT_PRODUCT_TYPE, SHARED_NT_SYSTEM_ROOT,
-    SHARED_NUMBER_OF_PHYSICAL_PAGES, SHARED_PRODUCT_TYPE_IS_VALID, SHARED_QPC_DATA,
-    SHARED_QPC_FREQUENCY, SHARED_SUITE_MASK, SHARED_SYSTEM_CALL, SHARED_SYSTEM_TIME,
-    SHARED_TEST_RET_INSTRUCTION, SHARED_TICK_COUNT, SHARED_TICK_MULTIPLIER, SHARED_TIME_ZONE_BIAS,
-    SHARED_UNPARKED_PROCESSOR_COUNT,
+    SHARED_CYCLES_PER_YIELD, SHARED_DATA, SHARED_DATA_FLAG_ELEVATION_ENABLED,
+    SHARED_DATA_FLAG_INSTALLER_DETECT_ENABLED, SHARED_DATA_FLAG_MULTI_SESSION_SKU,
+    SHARED_DATA_FLAG_VIRT_ENABLED, SHARED_DATA_FLAGS, SHARED_IMAGE_NUMBER_HIGH,
+    SHARED_IMAGE_NUMBER_LOW, SHARED_INTERRUPT_TIME, SHARED_LARGE_PAGE_MINIMUM,
+    SHARED_MITIGATION_POLICIES, SHARED_NATIVE_PROCESSOR_ARCHITECTURE, SHARED_NT_BUILD_NUMBER,
+    SHARED_NT_MAJOR_VERSION, SHARED_NT_MINOR_VERSION, SHARED_NT_PRODUCT_TYPE,
+    SHARED_NT_SYSTEM_ROOT, SHARED_NUMBER_OF_PHYSICAL_PAGES, SHARED_PRODUCT_TYPE_IS_VALID,
+    SHARED_QPC_DATA, SHARED_QPC_FREQUENCY, SHARED_SUITE_MASK, SHARED_SYSTEM_CALL,
+    SHARED_SYSTEM_TIME, SHARED_TEST_RET_INSTRUCTION, SHARED_TICK_COUNT, SHARED_TICK_MULTIPLIER,
+    SHARED_TIME_ZONE_BIAS, SHARED_UNPARKED_PROCESSOR_COUNT,
 };
 use nk_ntabi::seh::x64::{XSTATE_CONTEXT, XSTATE_SAVE};
 use nk_ntabi::status::{
@@ -335,6 +337,17 @@ pub(crate) fn init(info: &BootInfo) -> Result<(), &'static str> {
     write_u32(
         SHARED_NUMBER_OF_PHYSICAL_PAGES,
         u32::try_from(phys_pages).unwrap_or(u32::MAX),
+    );
+    // Match Windows 10 19045 Desktop (`0x0000_010E`, verified on the Windows 10
+    // oracle): `DbgMultiSessionSku` (bit 8) tells user-mode `ntdll!RtlIsMultiSessionSku`
+    // that interactive sessions use `\Sessions\<n>\Windows` (e.g. `DispBrokerPort`)
+    // rather than single-session `\Sessions\<n>\BaseNamedObjects`.
+    write_u32(
+        SHARED_DATA_FLAGS,
+        SHARED_DATA_FLAG_ELEVATION_ENABLED
+            | SHARED_DATA_FLAG_VIRT_ENABLED
+            | SHARED_DATA_FLAG_INSTALLER_DETECT_ENABLED
+            | SHARED_DATA_FLAG_MULTI_SESSION_SKU,
     );
     write_u64(SHARED_TEST_RET_INSTRUCTION, test_ret);
     write_u64(SHARED_QPC_FREQUENCY, frequency);
@@ -824,11 +837,19 @@ mod embedded_tests {
             let qpc = unsafe { qpc_slot.read_volatile() };
             let cpus = read_u32(SHARED_ACTIVE_PROCESSOR_COUNT);
             let cookie = read_u32(SHARED_COOKIE);
+            let shared_flags = read_u32(SHARED_DATA_FLAGS);
             let yield_slot = page.wrapping_add(SHARED_CYCLES_PER_YIELD).cast::<u16>();
             // SAFETY: the shared data page is mapped for the life of the kernel.
             let cycles_per_yield = unsafe { yield_slot.read_volatile() };
             if major != 10 || build != 19045 {
                 return Err("shared page OS version mismatch");
+            }
+            if (shared_flags & SHARED_DATA_FLAG_MULTI_SESSION_SKU) == 0
+                || crate::rtl::RtlIsMultiSessionSku() == 0
+            {
+                return Err(
+                    "shared page SharedDataFlags/RtlIsMultiSessionSku missing MultiSessionSku",
+                );
             }
             if cycles_per_yield == 0 {
                 return Err(

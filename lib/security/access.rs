@@ -225,6 +225,44 @@ fn mandatory_allowed_mask(token: &Token, descriptor: &Parts<'_>, mapping: &Gener
     }
 }
 
+/// Run [`access_check`] against a security descriptor whose DACL entries may
+/// still carry unmapped generic rights (`GENERIC_READ`, `GENERIC_WRITE`,
+/// `GENERIC_EXECUTE`, `GENERIC_ALL`), such as `Control\Notifications` WNF
+/// registry blobs or caller-supplied descriptors.
+pub fn access_check_mapped(request: &Request<'_>) -> Outcome {
+    let descriptor = request.descriptor.present();
+    let mapped_dacl = match descriptor.dacl {
+        Some(dacl) => match crate::acl::applied(dacl, &request.mapping) {
+            Some(acl) => Some(acl),
+            None => {
+                return Outcome {
+                    granted: 0,
+                    status: Status::AccessDenied,
+                    privileges: Vec::new(),
+                };
+            }
+        },
+        None => None,
+    };
+    let Ok(mapped_parts) = Parts::try_from_slices(
+        descriptor.control,
+        descriptor.owner,
+        descriptor.group,
+        descriptor.sacl,
+        mapped_dacl.as_deref(),
+    ) else {
+        return Outcome {
+            granted: 0,
+            status: Status::AccessDenied,
+            privileges: Vec::new(),
+        };
+    };
+    access_check(&Request {
+        descriptor: &mapped_parts,
+        ..*request
+    })
+}
+
 /// `SeAccessCheck`: see the module's description for the rules.
 pub fn access_check(request: &Request<'_>) -> Outcome {
     let refused = |status| Outcome {
@@ -1876,5 +1914,80 @@ mod tests {
             kernel_mode: false,
         });
         assert_eq!((out_write.granted, out_write.status), (0, NO));
+    }
+
+    #[test]
+    fn access_check_mapped_maps_generic_rights_in_wnf_dacls() {
+        const WNF_WRITE: u32 = 0x0002;
+        const WNF_MAP: GenericMapping = GenericMapping {
+            read: 0x0002_0001,
+            write: 0x0002_0002,
+            execute: 0x0002_0000,
+            all: 0x001F_0003,
+        };
+        let mut tok = token(PLAIN);
+        tok.set_integrity_level(crate::token::SECURITY_MANDATORY_SYSTEM_RID);
+
+        let check_mask = |ace_mask: u32, mapped: bool| {
+            let acl = dacl(&[(0, 0, ace_mask, ALICE)]);
+            let parts = Parts {
+                control: SE_DACL_PRESENT,
+                dacl: Some(&acl),
+                ..Parts::default()
+            };
+            let req = Request {
+                token: &tok,
+                impersonation_level: None,
+                descriptor: &parts,
+                desired: WNF_WRITE,
+                previously_granted: 0,
+                mapping: WNF_MAP,
+                kernel_mode: false,
+            };
+            let out = if mapped {
+                access_check_mapped(&req)
+            } else {
+                access_check(&req)
+            };
+            out.status
+        };
+
+        // Raw `access_check` denies unmapped GENERIC_WRITE (reproducing the dwm.exe WNF bug).
+        assert_eq!(check_mask(GENERIC_WRITE, false), NO);
+        assert_eq!(check_mask(GENERIC_READ | GENERIC_WRITE, false), NO);
+        assert_eq!(check_mask(GENERIC_ALL, false), NO);
+
+        // `access_check_mapped` maps generic rights through WNF_MAP.
+        assert_eq!(check_mask(GENERIC_WRITE, true), OK);
+        assert_eq!(check_mask(GENERIC_READ | GENERIC_WRITE, true), OK);
+        assert_eq!(check_mask(GENERIC_ALL, true), OK);
+        assert_eq!(check_mask(WNF_WRITE, true), OK);
+        // GENERIC_READ alone still does not grant WNF_WRITE.
+        assert_eq!(check_mask(GENERIC_READ, true), NO);
+
+        // `DELETE` (0x0001_0000) is granted by GENERIC_ALL / explicit DELETE,
+        // never by GENERIC_WRITE alone (so writers cannot delete a WNF state name).
+        let check_delete = |ace_mask: u32| {
+            let acl = dacl(&[(0, 0, ace_mask, ALICE)]);
+            let parts = Parts {
+                control: SE_DACL_PRESENT,
+                dacl: Some(&acl),
+                ..Parts::default()
+            };
+            access_check_mapped(&Request {
+                token: &tok,
+                impersonation_level: None,
+                descriptor: &parts,
+                desired: 0x0001_0000,
+                previously_granted: 0,
+                mapping: WNF_MAP,
+                kernel_mode: false,
+            })
+            .status
+        };
+        assert_eq!(check_delete(GENERIC_WRITE), NO);
+        assert_eq!(check_delete(GENERIC_READ | GENERIC_WRITE), NO);
+        assert_eq!(check_delete(GENERIC_ALL), OK);
+        assert_eq!(check_delete(0x0001_0000), OK);
     }
 }

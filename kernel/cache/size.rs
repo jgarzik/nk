@@ -86,11 +86,11 @@ fn resize(scm: &Scm, sizes: &CC_FILE_SIZES) -> NTSTATUS {
     let mut m = MASTER.lock();
     scm.file_size.set_release(&mut m, sizes.FileSize);
     let valid = sizes.ValidDataLength;
-    if valid < scm.valid_data_length.read(&m) {
-        scm.valid_data_length.set(&mut m, valid);
+    if valid < scm.valid_data_length.get(&m) {
+        scm.valid_data_length.set_release(&mut m, valid);
     }
-    if valid < scm.valid_data_goal.read(&m) {
-        scm.valid_data_goal.set(&mut m, valid);
+    if valid < scm.valid_data_goal.get(&m) {
+        scm.valid_data_goal.set_release(&mut m, valid);
     }
     STATUS_SUCCESS
 }

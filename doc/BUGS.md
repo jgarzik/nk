@@ -94,36 +94,16 @@ fault injection for device registers.
 Seen while booting the installed image towards logon (ROADMAP phase 13).
 The scenario's judge does not reach these yet.
 
-### `CACHE_MANAGER` bugcheck 0x34: a private cache map that is not its file's
-
-Raised during the boot's service start-up. Not yet reduced to a cause.
-
-### Access violation in `dxgkrnl.sys` after `dwm.exe` exits
-
-After the Desktop Window Manager leaves and `Default_Monitor` is removed,
-`dxgkrnl.sys` faults. `IoInvalidateDeviceState` is reported missing on the
-same path. When `dwm.exe` exits again and again the fault is a bugcheck
-0x7E at `dxgkrnl.sys+0x2fea39`, reached from `cdd.dll`'s
-`PresentWorkerThread`.
-
-### `dwm.exe` exits with `0xc0000602`
-
-The first Desktop Window Manager process fails fast; winlogon starts
-another.
-
 ### `userinit.exe` never starts
 
-`LogonUI.exe` starts and stays up, and the logon sequence goes no further:
-no logon is made, so `userinit.exe` is never created. `winlogon.exe` is in
-`WLGeneric_DwmControl_Enter`, behind a lock held by its thread that waits
-in `WaitForInputIdle` for `dwm.exe`. `dwm.exe` never goes idle: its main
-thread and threads of `csrss.exe` and `winlogon.exe` wait for win32k's
-user lock, which a thread of `dwm.exe` owns and does not give up
-(`trace=lock`). That thread is in `ISM.dll`'s
-`OneCoreUAPInputHost::Initialize`; the last it did in user mode was
-return from a user-mode callback (`NtCallbackReturn`), so it is inside
-the win32k call that made the callback. What it waits for there is not
-known: start with the kernel side of that call.
+`dwm.exe` and `LogonUI.exe` stay up and `lsass.exe` authenticates
+`Administrator`, advancing `winlogon.exe` through
+`WLGeneric_Logon_ReportSuccessResult_State` into
+`WLGeneric_FindDestinationSession_State`. There `lsm.dll` (in
+`svchost.exe -k DcomLaunch`) calls `NtQuerySystemInformation(134)`
+(`SystemPolicyInformation`), receives `STATUS_NOT_IMPLEMENTED`, and
+returns `ERROR_INVALID_FUNCTION` to `winlogon.exe`, so `userinit.exe` is
+never started.
 
 ### `PDC_WATCHDOG_TIMEOUT` (0x14F) some seven minutes into the boot
 
@@ -345,16 +325,6 @@ drivers succeed: a boot with `trace=miss` names the port, the server and
 the entries required of any that fails with
 `STATUS_SERVER_SID_MISMATCH`. The self-test `alpc.connect.requirements`
 judges descriptors against a token; no test makes the connection.
-
-### Only a driver's connection request is marked as the kernel's
-
-`LPC_KERNELMODE_MESSAGE` is set in the type of a connection request made
-from kernel mode through `ZwAlpcConnectPort{,Ex}`. The messages a driver
-sends afterwards are not marked, and neither are the connections NK
-itself makes (`alpc::port::connect_kernel_port`) or a kernel-mode
-`ZwConnectPort`. Marking every kernel-mode connection request stops the
-installed Windows 10 boot just after `lsass.exe` starts; which server
-takes the mark badly is not known.
 
 ## Executive and object manager
 

@@ -424,6 +424,26 @@ impl Thread {
         self.atomic_u8(layout::field::STATE).load(Ordering::Acquire)
     }
 
+    /// Snapshot `(kernel_sp, stack_limit, stack_base, wait_obj)` for diagnostic
+    /// tracing (`trace=lock`). Meaningfully points into the saved context frame
+    /// only while the thread is inactive (`WAITING` or `READY`).
+    pub(crate) fn wait_snapshot(&self) -> (u64, u64, u64, usize) {
+        // SAFETY: `self` is a live `Thread`; `KERNEL_STACK` is mapped inside the `ETHREAD`.
+        let sp = unsafe { self.field_ptr(layout::field::KERNEL_STACK).read_volatile() };
+        // SAFETY: `self` is a live `Thread`; `STACK_LIMIT` is mapped inside the `ETHREAD`.
+        let limit = unsafe { self.field_ptr(layout::field::STACK_LIMIT).read_volatile() };
+        // SAFETY: `self` is a live `Thread`; `STACK_BASE` is mapped inside the `ETHREAD`.
+        let base = unsafe { self.field_ptr(layout::field::STACK_BASE).read_volatile() };
+        let obj_ptr = self
+            .wait_block(0)
+            .cast::<u8>()
+            .wrapping_add(core::mem::offset_of!(KWAIT_BLOCK, Object))
+            .cast::<*mut core::ffi::c_void>();
+        // SAFETY: `self` is a live `Thread`; `WAIT_BLOCK[0].Object` is mapped inside the `ETHREAD`.
+        let obj = unsafe { obj_ptr.read_volatile() }.addr();
+        (sp, limit, base, obj)
+    }
+
     /// Read `KTHREAD.Priority` atomically.
     #[inline]
     pub(crate) fn priority(&self) -> u8 {

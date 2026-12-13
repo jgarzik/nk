@@ -502,6 +502,8 @@ const REG_DWORD: u32 = 4;
 const SKELETON: &[&str] = &[
     "MACHINE",
     "MACHINE\\HARDWARE",
+    "MACHINE\\HARDWARE\\DESCRIPTION",
+    "MACHINE\\HARDWARE\\DESCRIPTION\\System",
     "MACHINE\\HARDWARE\\DEVICEMAP",
     "MACHINE\\HARDWARE\\RESOURCEMAP",
     "MACHINE\\SOFTWARE",
@@ -584,6 +586,16 @@ fn refusal(error: ImportError) -> &'static str {
     }
 }
 
+/// Security descriptor Windows 10 19045 puts on `\Registry\Machine\HARDWARE`
+/// and its volatile subkeys (`CmpHiveRootSecurityDescriptor`, verified on the
+/// reference Windows 10 oracle): `SYSTEM` and `Administrators` get full key
+/// access (`KA`), while `Everyone` (`WD`), `RESTRICTED` (`RC`), `ALL
+/// APPLICATION PACKAGES` (`AC`), and the `lpacRegistryRead` capability SID
+/// inherit `KEY_READ` (`KR`).
+const HARDWARE_ROOT_SDDL: &str = "O:SYG:SYD:(A;CI;KA;;;SY)(A;CI;KA;;;BA)(A;CI;KR;;;WD)\
+    (A;CI;KR;;;RC)(A;CI;KR;;;AC)\
+    (A;CI;KR;;;S-1-15-3-1024-1065365936-1281604716-3511738428-1654721687-432734479-3232135806-4053264122-3456934681)";
+
 /// Build the registry in `hive`: the keys every system has, the SYSTEM
 /// hive `file` laid over `Machine\System` if there is one, the
 /// operations `overlay` carried out there, and `CurrentControlSet`, a
@@ -598,6 +610,8 @@ fn build(
 ) -> Result<KeyId, &'static str> {
     const NO_MEMORY: &str = "no memory for the registry";
     let now = now();
+    let hardware_sd = nk_security::sddl::parse(HARDWARE_ROOT_SDDL)
+        .map_err(|_| "invalid HARDWARE registry security descriptor")?;
     // Make a key if it is not there, stamped as made now.
     let make = |hive: &mut Hive, from: KeyId, path: &str| {
         let (key, new) = hive.create(from, &wide(path))?;
@@ -608,7 +622,11 @@ fn build(
     };
     let root = hive.root().map_err(|_| NO_MEMORY)?;
     for path in SKELETON {
-        make(hive, root, path).map_err(|_| NO_MEMORY)?;
+        let key = make(hive, root, path).map_err(|_| NO_MEMORY)?;
+        if path.starts_with("MACHINE\\HARDWARE") {
+            hive.set_security(key, &hardware_sd)
+                .map_err(|_| NO_MEMORY)?;
+        }
     }
     let cur_ver = hive
         .open(

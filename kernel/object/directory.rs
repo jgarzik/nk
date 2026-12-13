@@ -640,12 +640,12 @@ pub(super) unsafe fn duplicate_object_in(
     src_proc: *mut crate::process::process::Process,
     source_handle: Handle,
     dst_proc: *mut crate::process::process::Process,
-    target_handle: UserOut<'_, Handle>,
+    target_handle: Option<UserOut<'_, Handle>>,
     desired_access: u32,
     handle_attributes: u32,
     options: u32,
     rq: &Requestor<'_>,
-) -> NtResult {
+) -> Result<(NtSuccess, Option<Handle>), nk_ntabi::status::NtError> {
     const DUPLICATE_CLOSE_SOURCE: u32 = 0x1;
     const DUPLICATE_SAME_ACCESS: u32 = 0x2;
     const DUPLICATE_SAME_ATTRIBUTES: u32 = 0x4;
@@ -659,9 +659,9 @@ pub(super) unsafe fn duplicate_object_in(
         if close_source {
             // SAFETY: `src_proc` is a live `EPROCESS`.
             let st = unsafe { handle::close_in(src_proc, source_handle.as_u64(), rq) };
-            return NtSuccess::from_status(st);
+            return NtSuccess::from_status(st).map(|s| (s, None));
         }
-        return Ok(NtSuccess::SUCCESS);
+        return Ok((NtSuccess::SUCCESS, None));
     }
 
     let ty = obj.object_type();
@@ -733,12 +733,18 @@ pub(super) unsafe fn duplicate_object_in(
         kernel_handle,
         2, /* ObDuplicateHandle */
     )?;
-    pending.publish_to_opt(target_handle)?;
+    let published = match target_handle {
+        Some(out) => {
+            pending.publish_to_opt(out)?;
+            None
+        }
+        None => Some(pending.publish()?),
+    };
     if close_source {
         // SAFETY: `src_proc` is a live `EPROCESS`.
         let _ = unsafe { handle::close_in(src_proc, source_handle.as_u64(), rq) };
     }
-    Ok(NtSuccess::SUCCESS)
+    Ok((NtSuccess::SUCCESS, published))
 }
 
 /// `NtDuplicateObject`.
@@ -776,13 +782,14 @@ pub(crate) fn duplicate_object(
             dst_proc
                 .as_ref()
                 .map_or(core::ptr::null_mut(), object::ObRef::as_ptr),
-            target_handle,
+            Some(target_handle),
             desired_access,
             handle_attributes,
             options,
             rq,
         )
     }
+    .map(|(st, _)| st)
 }
 
 /// What `NtQueryObject` says of the type `ty`. NK keeps no count of a

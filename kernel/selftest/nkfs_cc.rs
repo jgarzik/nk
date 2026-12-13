@@ -270,6 +270,30 @@ fn run(verdicts: &mut Verdicts) -> Result<(), &'static str> {
         if scm.is_null() || pcm.is_null() || data.is_null() {
             return Err("caching the file did not set its shared and private maps and section");
         }
+        // WDK `CcGetFileSizePointer(FO)` reads `FileSize` at `SharedCacheMap + 0x08`;
+        // Windows `_SHARED_CACHE_MAP.ValidDataLength` is at `+0x28`, and
+        // `_PRIVATE_CACHE_MAP.FileObject` is at `+0x08` (separate from `scm`).
+        // SAFETY: `scm` and `pcm` are live maps initialized by `CcInitializeCacheMap`.
+        let abi_file_size = unsafe { scm.wrapping_byte_add(0x08).cast::<i64>().read() };
+        // SAFETY: `scm` is a live `SharedCacheMap` initialized by `CcInitializeCacheMap`.
+        let abi_vdl = unsafe { scm.wrapping_byte_add(0x28).cast::<i64>().read() };
+        // SAFETY: `pcm` is a live `PrivateCacheMap` initialized by `CcInitializeCacheMap`.
+        let abi_pcm_fo = unsafe {
+            pcm.wrapping_byte_add(0x08)
+                .cast::<*mut FILE_OBJECT>()
+                .read()
+        };
+        if abi_file_size != SIZES.FileSize {
+            return Err("SharedCacheMap + 0x08 (CcGetFileSizePointer) does not hold FileSize");
+        }
+        if abi_vdl != SIZES.ValidDataLength {
+            return Err("SharedCacheMap + 0x28 does not hold ValidDataLength");
+        }
+        if core::ptr::eq(pcm, scm) || abi_pcm_fo != file {
+            return Err(
+                "PrivateCacheMap collides with SharedCacheMap or lacks FileObject at +0x08",
+            );
+        }
         let (ok, handle, buffer) = map(file, 0x1000, 0x200, MAP_WAIT);
         if ok != 1 || handle & 1 == 0 {
             return Err("CcMapData did not return TRUE with a view's handle (bit 0 set)");

@@ -55,7 +55,7 @@ Processes in the same `process::session::Session` share one dedicated `PML4[498]
 
 | Area | NK Behavior vs. Windows 10 |
 | --- | --- |
-| DWM composition | `dwm.exe` / DirectComposition is not run; rendering goes through `win32kfull.sys` + `cdd.dll` + `BasicDisplay.sys` directly to the GOP framebuffer. |
+| DWM composition | `dwm.exe` starts and stays up on `x86_64-win10-ntfs` over `dxgkrnl.sys` + `BasicDisplay.sys` + `BasicRender.sys` + `monitor.sys`; WinPE rescue-disk console boot renders directly without DWM. |
 | arm64 session space | `arch::session_space_supported()` returns `false`; session-view mapping fails closed with `STATUS_NOT_SUPPORTED`. |
 | Hardware GPU drivers | Basic Display / Basic Render only; vendor WDDM GPU miniports are out of scope. |
 

@@ -512,12 +512,8 @@ pub(crate) fn create_timer2(
     reserved1.ignore("NtCreateTimer2 Reserved1 is unused per NT contract");
     let oa = object_attributes.capture_oa()?;
     let oa_attrs = oa.as_ref().map_or(0, |a| a.attributes());
-    let sd = crate::security::assign_created_sd_from_oa(
-        oa.as_ref(),
-        false,
-        &object::TIMER_TYPE.generic_mapping_copy(),
-        rq,
-    )?;
+    let sd =
+        crate::security::assign_created_sd_for_type(oa.as_ref(), &object::TIMER_TYPE, false, rq)?;
     let Some(held) = UserTimer2::create(None, attributes) else {
         return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
     };
@@ -707,12 +703,8 @@ pub(crate) fn create_timer(
         }
         None => (core::ptr::null_mut(), alloc::vec::Vec::new(), 0),
     };
-    let sd = crate::security::assign_created_sd_from_oa(
-        oa.as_ref(),
-        false,
-        &object::TIMER_TYPE.generic_mapping_copy(),
-        rq,
-    )?;
+    let sd =
+        crate::security::assign_created_sd_for_type(oa.as_ref(), &object::TIMER_TYPE, false, rq)?;
     let start = crate::object::resolve_namespace_root(
         nk_ntabi::ob::Handle::from_raw(root),
         name.is_empty(),

@@ -406,6 +406,7 @@ fn shared_data_page_matches_the_kernel() {
         SHARED_NUMBER_OF_PHYSICAL_PAGES,
         field("NumberOfPhysicalPages")
     );
+    assert_eq!(SHARED_DATA_FLAGS, field("SharedDataFlags"));
     assert_eq!(SHARED_TEST_RET_INSTRUCTION, field("TestRetInstruction"));
     assert_eq!(SHARED_QPC_FREQUENCY, field("QpcFrequency"));
     assert_eq!(SHARED_SYSTEM_CALL, field("SystemCall"));
@@ -1780,6 +1781,41 @@ fn cache_manager_structures_match_the_kernel() {
     assert_eq!(
         offset_of!(CACHE_UNINITIALIZE_EVENT, Event),
         offset(&event, "_CACHE_UNINITIALIZE_EVENT", "Event")
+    );
+    let scm = types
+        .layout("_SHARED_CACHE_MAP")
+        .expect("_SHARED_CACHE_MAP");
+    assert_eq!(
+        crate::cc::SHARED_CACHE_MAP_OPEN_COUNT_OFFSET,
+        offset(&scm, "_SHARED_CACHE_MAP", "OpenCount")
+    );
+    assert_eq!(
+        crate::cc::SHARED_CACHE_MAP_FILE_SIZE_OFFSET,
+        offset(&scm, "_SHARED_CACHE_MAP", "FileSize")
+    );
+    assert_eq!(
+        crate::cc::SHARED_CACHE_MAP_SECTION_SIZE_OFFSET,
+        offset(&scm, "_SHARED_CACHE_MAP", "SectionSize")
+    );
+    assert_eq!(
+        crate::cc::SHARED_CACHE_MAP_VALID_DATA_LENGTH_OFFSET,
+        offset(&scm, "_SHARED_CACHE_MAP", "ValidDataLength")
+    );
+    assert_eq!(
+        crate::cc::SHARED_CACHE_MAP_VALID_DATA_GOAL_OFFSET,
+        offset(&scm, "_SHARED_CACHE_MAP", "ValidDataGoal")
+    );
+    let pcm = types
+        .layout("_PRIVATE_CACHE_MAP")
+        .expect("_PRIVATE_CACHE_MAP");
+    assert_eq!(crate::cc::PRIVATE_CACHE_MAP_ABI_SIZE, pcm.size as usize);
+    assert_eq!(
+        crate::cc::PRIVATE_CACHE_MAP_READ_AHEAD_MASK_OFFSET,
+        offset(&pcm, "_PRIVATE_CACHE_MAP", "ReadAheadMask")
+    );
+    assert_eq!(
+        crate::cc::PRIVATE_CACHE_MAP_FILE_OBJECT_OFFSET,
+        offset(&pcm, "_PRIVATE_CACHE_MAP", "FileObject")
     );
 }
 

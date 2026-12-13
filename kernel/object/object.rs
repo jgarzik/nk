@@ -2162,10 +2162,12 @@ pub(crate) unsafe extern "C" fn ObDuplicateObject(
         return STATUS_INVALID_PARAMETER;
     }
     let prev = crate::syscall::capture::PreviousMode::from_raw(previous_mode);
+    // `ObDuplicateObject` is a kernel-mode API: `previous_mode` governs source
+    // handle and access validation, while `target_handle` is always a kernel
+    // out-pointer (even when `previous_mode == UserMode`, e.g. `win32kbase`
+    // duplicating a client DComp shared-section handle into `dwm.exe`).
     // SAFETY: `previous_mode` is the caller-supplied trustworthiness mode of `ObDuplicateObject`.
     let rq = unsafe { crate::syscall::capture::Requestor::from_mode(prev) };
-    // SAFETY: `target_handle` is null or satisfies `previous_mode` per the contract.
-    let target = unsafe { crate::syscall::capture::UserOut::new(target_handle, &rq) };
     // SAFETY: `source_process` and `target_process` are live `EPROCESS` pointers
     // (or `target_process` is null).
     match unsafe {
@@ -2173,14 +2175,22 @@ pub(crate) unsafe extern "C" fn ObDuplicateObject(
             source_process,
             source_handle,
             target_process,
-            target,
+            None,
             desired_access,
             handle_attributes,
             options,
             &rq,
         )
     } {
-        Ok(st) => st.as_raw(),
+        Ok((st, duplicated)) => {
+            if let Some(h) = duplicated
+                && !target_handle.is_null()
+            {
+                // SAFETY: `target_handle` is a writable kernel pointer per the contract.
+                unsafe { target_handle.write_unaligned(h) };
+            }
+            st.as_raw()
+        }
         Err(e) => e.as_raw(),
     }
 }
@@ -2791,7 +2801,7 @@ struct PendingCreate {
     root: *mut c_void,
     path: alloc::vec::Vec<u16>,
     attributes: u32,
-    sd: Option<alloc::vec::Vec<u8>>,
+    sd: Option<crate::security::Copies>,
     probe_mode: crate::syscall::capture::PreviousMode,
 }
 
@@ -2838,20 +2848,8 @@ pub(crate) unsafe extern "C" fn ObCreateObject(
     };
     let (root, path, attributes, sd) = match oa {
         Some(mut oa) => {
-            let sd = match oa.security_descriptor() {
-                Ok(None) => None,
-                Ok(Some(copies)) => {
-                    let parts = copies.parts();
-                    let len = parts.relative_length();
-                    let Ok(mut rel) = crate::rt::try_vec_with_capacity::<u8>(len) else {
-                        return STATUS_INSUFFICIENT_RESOURCES;
-                    };
-                    rel.resize(len, 0);
-                    if parts.write_relative(&mut rel).is_err() {
-                        return STATUS_INVALID_SECURITY_DESCR;
-                    }
-                    Some(rel)
-                }
+            let sd = match oa.take_security_descriptor() {
+                Ok(sd) => sd,
                 Err(st) => return st,
             };
             (
@@ -2963,40 +2961,51 @@ pub(crate) unsafe extern "C" fn ObInsertObject(
         unsafe { set_exclusive(body, crate::process::process::current_process_seq()) };
     }
     let ty = creator_ref.object_type();
-    if let Some(ref sd_bytes) = sd {
-        if !creator_ref.set_security(sd_bytes) {
-            return STATUS_INSUFFICIENT_RESOURCES;
-        }
+    let is_dir = core::ptr::eq(ty, &raw const DIRECTORY_TYPE);
+    let parent = if path.is_empty() {
+        None
     } else {
-        let is_dir = core::ptr::eq(ty, &raw const DIRECTORY_TYPE);
-        let parent = if path.is_empty() {
-            None
-        } else {
-            super::resolve_parent_dir_ref(start.as_ref(), &path)
-        };
-        let assigned = if parent.is_some() {
-            // SAFETY: `parent` is a live referenced directory; `explicit` is null.
-            match unsafe {
-                crate::security::assign_created_sd_with_parent(
-                    parent.as_ref().map(ObRef::cast),
-                    core::ptr::null(),
-                    is_dir,
-                    ty.generic_mapping(),
-                    probe_mode,
-                )
-            } {
-                Ok(Some(bytes)) => creator_ref.set_security(&bytes),
-                Ok(None) => true,
-                Err(st) => return st,
+        super::resolve_parent_dir_ref(start.as_ref(), &path)
+    };
+    let mapping = ty.generic_mapping_copy();
+    let sec_required = (ty.initializer().ObjectTypeFlags & SECURITY_REQUIRED) != 0;
+    // SAFETY: `probe_mode` was validated when `ObCreateObject` captured `OBJECT_ATTRIBUTES`.
+    let rq = unsafe { crate::syscall::capture::Requestor::from_mode(probe_mode) };
+    let assigned_bytes = if path.is_empty() && sd.is_none() && !sec_required {
+        None
+    } else {
+        match crate::security::assign_created_sd_from_copies(
+            parent.as_ref(),
+            sd.as_ref(),
+            is_dir,
+            &mapping,
+            &rq,
+        ) {
+            Ok(Some(bytes)) => Some(bytes),
+            Ok(None) => {
+                if let Some(ref copies) = sd {
+                    let parts = copies.parts();
+                    let len = parts.relative_length();
+                    let Ok(mut rel) = crate::rt::try_vec_with_capacity::<u8>(len) else {
+                        return STATUS_INSUFFICIENT_RESOURCES;
+                    };
+                    rel.resize(len, 0);
+                    if parts.write_relative(&mut rel).is_err() {
+                        return STATUS_INVALID_SECURITY_DESCR;
+                    }
+                    Some(rel)
+                } else {
+                    None
+                }
             }
-        } else {
-            // SAFETY: `creator_ref` keeps `body` alive; assign default SD from creator token.
-            unsafe { crate::security::assign_default_sd(body, is_dir) }
-        };
-        drop(parent);
-        if !assigned {
-            return STATUS_INSUFFICIENT_RESOURCES;
+            Err(st) => return st,
         }
+    };
+    drop(parent);
+    if let Some(ref bytes) = assigned_bytes
+        && !creator_ref.set_security(bytes)
+    {
+        return STATUS_INSUFFICIENT_RESOURCES;
     }
 
     let existing_ref: Option<ObRef> = if path.is_empty() {

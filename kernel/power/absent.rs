@@ -54,6 +54,13 @@ pub(crate) extern "C" fn PoShutdownBugCheck(
     bugcheck::stop(code, [p1, p2, p3, p4])
 }
 
+/// [`PoSetSystemState`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-posetsystemstate):
+/// notify the power manager that system/display activity is occurring
+/// (`ES_SYSTEM_REQUIRED` / `ES_DISPLAY_REQUIRED` / `ES_USER_PRESENT`).
+/// NK stays in S0 with the display active (`monitor.sys`).
+#[allow(non_snake_case)]
+pub(crate) extern "C" fn PoSetSystemState(_flags: u32) {}
+
 /// `PoEnergyEstimationEnabled` (undocumented): whether the kernel
 /// estimates each component's energy use, for which drivers then count
 /// their work (`partmgr.sys` counts its writes). NK estimates nothing.

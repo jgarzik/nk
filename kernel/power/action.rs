@@ -16,10 +16,12 @@ use nk_power::action::{Outcome, outcome};
 ///
 /// A request the pinned kernel refuses outright is refused the same
 /// way (`nk_power::action`). A shutdown that ends with the power off
-/// powers the machine off now, through the path the kernel itself ends
-/// a run by: the devices registered for it are sent their shutdown
-/// requests, and the power goes off. NK has no user mode to ask and no
-/// file system to flush. It does not return.
+/// flushes dirty cache pages (matching `NtShutdownSystem`) and powers
+/// the machine off through the path the kernel itself ends a run by:
+/// the devices and file systems registered for it are sent their
+/// shutdown requests, and the power goes off. In selftest mode a
+/// privileged user-mode request flushes dirty cache pages and returns
+/// `STATUS_SUCCESS` without powering off the test machine.
 ///
 /// Partial: any other action (sleep, hibernation, a restart, none)
 /// goes to Windows' policy manager, which NK lacks, and stops the
@@ -40,6 +42,7 @@ pub(crate) fn initiate_power_action(
             ) {
                 return Err(nk_ntabi::nt_err!(STATUS_PRIVILEGE_NOT_HELD));
             }
+            crate::cache::lazy::shutdown_flush();
             if !crate::os_boot_active() && rq.is_user() {
                 return Ok(NtSuccess::SUCCESS);
             }
@@ -110,5 +113,43 @@ pub(crate) fn test() -> Result<(), &'static str> {
         }
         Ok(())
     })?;
+    // With `SeShutdownPrivilege` enabled, a user-mode `PowerOff` request must
+    // flush dirty cache pages before returning (in selftest mode) or shutting
+    // down (in OS-boot mode), matching `NtShutdownSystem`.
+    let proc = crate::process::cid::lookup_process(crate::process::process::current_pid() as u64)
+        .map_err(|_| "po.power-action: current process not in CID table")?;
+    let tok = proc
+        .primary_token()
+        .ok_or("po.power-action: current process has no primary token")?;
+    let was_enabled = tok.privilege_enabled(nk_security::token::SE_SHUTDOWN_PRIVILEGE);
+    tok.adjust_privileges(
+        false,
+        &[(
+            nk_security::token::SE_SHUTDOWN_PRIVILEGE,
+            nk_security::token::SE_PRIVILEGE_ENABLED,
+        )],
+        None,
+    );
+    let before = crate::cache::lazy::shutdown_drain_gen();
+    let res = crate::testhooks::with_user_previous_mode(|| {
+        let st = crate::syscall::nt::NtInitiatePowerAction(6, 4, 0x4100_0004, 0);
+        if st != nk_ntabi::status::STATUS_SUCCESS {
+            return Err(
+                "privileged user-mode NtInitiatePowerAction(PowerOff) did not return STATUS_SUCCESS",
+            );
+        }
+        if crate::cache::lazy::shutdown_drain_gen() <= before {
+            return Err("NtInitiatePowerAction(PowerOff) did not flush dirty cache pages");
+        }
+        Ok(())
+    });
+    if !was_enabled {
+        tok.adjust_privileges(
+            false,
+            &[(nk_security::token::SE_SHUTDOWN_PRIVILEGE, 0)],
+            None,
+        );
+    }
+    res?;
     Ok(())
 }

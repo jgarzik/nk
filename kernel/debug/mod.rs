@@ -570,6 +570,85 @@ pub(crate) fn dump_stack_trace(prefix: &str) {
     }
 }
 
+/// Print resolved return addresses (`image+0xRVA`) scanned from a waiting
+/// thread's kernel stack, emitted as a single line so concurrent CPUs do not
+/// interleave it. Includes up to 6 `ntoskrnl.exe` frames plus up to
+/// `max_frames` driver frames so deep kernel frames never hide the calling
+/// driver (`win32k*.sys`, `dxgkrnl.sys`, etc.).
+pub(crate) fn dump_thread_stack(
+    prefix: &str,
+    thread: &crate::kcore::thread::Thread,
+    max_frames: usize,
+) {
+    struct LineBuf {
+        buf: [u8; 1024],
+        len: usize,
+    }
+    impl core::fmt::Write for LineBuf {
+        fn write_str(&mut self, s: &str) -> core::fmt::Result {
+            let bytes = s.as_bytes();
+            let avail = self.buf.len().saturating_sub(self.len);
+            let n = bytes.len().min(avail);
+            self.buf[self.len..self.len + n].copy_from_slice(&bytes[..n]);
+            self.len += n;
+            Ok(())
+        }
+    }
+
+    if !matches!(
+        thread.state(),
+        nk_ntabi::thread::state::WAITING | nk_ntabi::thread::state::READY
+    ) {
+        return;
+    }
+    let (sp, limit, base, _) = thread.wait_snapshot();
+    if limit == 0 || base <= limit || sp < limit || sp >= base {
+        return;
+    }
+    let start = crate::rt::usize_from_u64((sp + 7) & !7);
+    let end = crate::rt::usize_from_u64(base).min(start.saturating_add(32768));
+    let mut line = LineBuf {
+        buf: [0; 1024],
+        len: 0,
+    };
+    let mut ntos_printed = 0usize;
+    let mut drv_printed = 0usize;
+    let mut p = start;
+    while p + 8 <= end && drv_printed < max_frames {
+        let mut raw = [0u8; 8];
+        // SAFETY: `fault_copy` handles unmapped pages cleanly if another CPU
+        // concurrently exits and frees `thread`'s kernel stack between the
+        // state check above and this read; `raw` is a valid 8-byte local buffer.
+        if unsafe { crate::arch::seh::fault_copy(raw.as_mut_ptr(), p as *const u8, raw.len()) }
+            .is_err()
+        {
+            break;
+        }
+        let word = u64::from_le_bytes(raw);
+        if word >= 0xFFFF_8000_0000_0000
+            && let Some(m) = crate::loader::module_containing(word)
+        {
+            let name = core::str::from_utf8(m.name()).unwrap_or("?");
+            if name == "ntoskrnl.exe" {
+                if ntos_printed >= 6 {
+                    p += 8;
+                    continue;
+                }
+                ntos_printed += 1;
+            } else {
+                drv_printed += 1;
+            }
+            let rva = word - m.base;
+            let _ = core::fmt::write(&mut line, format_args!(" {name}+{rva:#x}")).ok();
+        }
+        p += 8;
+    }
+    if ntos_printed + drv_printed > 0 {
+        let text = core::str::from_utf8(&line.buf[..line.len]).unwrap_or("");
+        print(format_args!("{prefix}:{text}\n"));
+    }
+}
+
 /// Print the words on the stopping processor's stack that point into a
 /// loaded image (`image+0xRVA`), from where it is now to the top of the
 /// stack it is on: the return addresses of the stop, of the fault that

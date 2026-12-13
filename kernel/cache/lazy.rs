@@ -1179,3 +1179,9 @@ pub(crate) fn shutdown_flush() {
     crate::memory::writer::flush_all();
     let _ = drain_dirty_for_shutdown();
 }
+
+/// Generation counter incremented on every [`drain_dirty_for_shutdown`] pass.
+#[allow(dead_code)]
+pub(crate) fn shutdown_drain_gen() -> u32 {
+    DIRTY.lock().queue.drain_gen
+}

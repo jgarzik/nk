@@ -229,11 +229,20 @@ pub(super) fn wait_for_inbox_message(
                     // packet or by its own handle, is received from when
                     // the announcement comes: Windows 10 was measured to
                     // fail a receive that finds such a port empty, whatever
-                    // its time limit, where any other port waits.
+                    // its time limit, where any other port waits. A kernel
+                    // port with a registered callback object
+                    // (`AlpcRegisterCallbackInformation`, used by
+                    // `CoreMessagingK::ServerPorts::DrainPort`) returns
+                    // `STATUS_TIMEOUT` immediately when empty instead of
+                    // waiting.
                     let announced = port_obj.waitable || st.engine.port_iocp(port_id).is_some();
+                    let has_callback = st.engine.port_callback(port_id).is_some();
                     drop(st);
                     if announced {
                         return Err(nk_ntabi::nt_err!(STATUS_UNSUCCESSFUL));
+                    }
+                    if has_callback {
+                        return Ok(Err(NtSuccess::TIMEOUT));
                     }
                     if timeout == Some(0) {
                         return Ok(Err(NtSuccess::TIMEOUT));
@@ -442,7 +451,10 @@ pub(super) fn send_wait_receive_core<'s>(
                     ..hdr
                 }
             } else {
-                hdr
+                PORT_MESSAGE {
+                    Type: hdr.Type | LPC_KERNELMODE_MESSAGE,
+                    ..hdr
+                }
             };
             let waiter = is_sync.then(WaiterEvent::new);
             let mut waiter_slot = waiter.clone();

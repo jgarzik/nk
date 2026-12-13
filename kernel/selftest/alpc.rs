@@ -17,7 +17,8 @@ use nk_bootinfo::BootInfo;
 use nk_ntabi::alpc::{
     ALPC_ASSOCIATE_COMPLETION_PORT_INFORMATION, ALPC_MSGFLG_RELEASE_MESSAGE,
     ALPC_MSGFLG_SYNC_REQUEST, ALPC_PORFLG_WAITABLE_PORT, ALPC_PORT_ASSOCIATE_COMPLETION_PORT,
-    ALPC_PORT_ATTRIBUTES, LPC_CONNECTION_REQUEST, LPC_REQUEST, PORT_MESSAGE,
+    ALPC_PORT_ATTRIBUTES, ALPC_REGISTER_CALLBACK, ALPC_REGISTER_CALLBACK_INFORMATION,
+    LPC_CONNECTION_REQUEST, LPC_DATAGRAM, LPC_KERNELMODE_MESSAGE, LPC_REQUEST, PORT_MESSAGE,
 };
 use nk_ntabi::io::UNICODE_STRING;
 use nk_ntabi::ob::{Handle, OBJ_CASE_INSENSITIVE, OBJ_KERNEL_HANDLE, OBJECT_ATTRIBUTES};
@@ -465,8 +466,11 @@ fn wait_waitable() -> Result<(), &'static str> {
         let sent = send(port, ALPC_MSGFLG_RELEASE_MESSAGE, &mut Packet::new(DATA));
         expect("no message to the port itself", sent, STATUS_SUCCESS)?;
     }
-    let (status, _) = receive(port, &NOW);
+    let (status, first_msg) = receive(port, &NOW);
     expect("the first message is not received", status, STATUS_SUCCESS)?;
+    if first_msg.head.Type != (LPC_DATAGRAM | LPC_KERNELMODE_MESSAGE) {
+        return Err("kernel-mode datagram did not carry LPC_KERNELMODE_MESSAGE");
+    }
     expect("the first message's count", wait(port), STATUS_SUCCESS)?;
     expect(
         "the receive took the second message's count",
@@ -539,7 +543,70 @@ fn receive_empty() -> Result<(), &'static str> {
     );
     expect("no message to the port itself", sent, STATUS_SUCCESS)?;
     let (status, _) = receive(completed, &BRIEFLY);
-    expect("a message with a completion port", status, STATUS_SUCCESS)
+    expect("a message with a completion port", status, STATUS_SUCCESS)?;
+
+    // A kernel port with a registered callback object (`AlpcRegisterCallbackInformation`)
+    // is drained non-blockingly (`CoreMessagingK::ServerPorts::DrainPort`): an empty
+    // receive returns `STATUS_TIMEOUT` immediately even with a long or absent timeout.
+    let cb_port = create_unnamed(&mut made, 0)?;
+    let mut cb_obj: *mut crate::executive::callback::Callback = null_mut();
+    let cb_oa = OBJECT_ATTRIBUTES {
+        Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+        RootDirectory: null_mut(),
+        ObjectName: null(),
+        Attributes: OBJ_CASE_INSENSITIVE,
+        SecurityDescriptor: null_mut(),
+        SecurityQualityOfService: null_mut(),
+    };
+    // SAFETY: `cb_obj` and `cb_oa` live on this stack.
+    let st = unsafe {
+        crate::executive::callback::ExCreateCallback(&raw mut cb_obj, &raw const cb_oa, 1, 1)
+    };
+    expect("ExCreateCallback", st, STATUS_SUCCESS)?;
+    let reg = ALPC_REGISTER_CALLBACK {
+        CallbackObject: cb_obj.cast(),
+        CallbackContext: null_mut(),
+    };
+    // SAFETY: `reg` is a live `ALPC_REGISTER_CALLBACK` on this stack.
+    let st = unsafe {
+        NtAlpcSetInformation(
+            cb_port,
+            ALPC_REGISTER_CALLBACK_INFORMATION,
+            (&raw const reg).cast(),
+            size_of::<ALPC_REGISTER_CALLBACK>() as u32,
+        )
+    };
+    // SAFETY: `cb_obj` holds the creation reference from `ExCreateCallback`.
+    let _ = unsafe { crate::object::object::ObfDereferenceObject(cb_obj.cast()) };
+    expect("AlpcRegisterCallbackInformation", st, STATUS_SUCCESS)?;
+
+    let t0 = crate::kcore::time::interrupt_time();
+    let (status, _) = receive(cb_port, &PATIENCE);
+    let elapsed = crate::kcore::time::interrupt_time().saturating_sub(t0);
+    expect("an empty callback port", status, STATUS_TIMEOUT)?;
+    if elapsed >= 5_000_000 {
+        return Err("empty callback port waited instead of returning STATUS_TIMEOUT immediately");
+    }
+    let sent = send(cb_port, ALPC_MSGFLG_RELEASE_MESSAGE, &mut Packet::new(DATA));
+    expect("no message to callback port", sent, STATUS_SUCCESS)?;
+    let (status, _) = receive(cb_port, &BRIEFLY);
+    expect("a message on a callback port", status, STATUS_SUCCESS)?;
+    let mut packet = Packet::new(0);
+    let mut length = size_of::<Packet>();
+    // SAFETY: `packet` and `length` live on this stack; null timeout tests untimed drain.
+    let status = unsafe {
+        NtAlpcSendWaitReceivePort(
+            cb_port,
+            0,
+            null_mut(),
+            null_mut(),
+            &raw mut packet.head,
+            &raw mut length,
+            null_mut(),
+            null(),
+        )
+    };
+    expect("an emptied callback port (untimed)", status, STATUS_TIMEOUT)
 }
 
 /// The length of a completion port's association with a port.
@@ -663,6 +730,9 @@ fn pending_request() -> Result<(), &'static str> {
     expect("no request arrived", status, STATUS_SUCCESS)?;
     if request.kind() != LPC_REQUEST {
         return Err("what arrived is not a request");
+    }
+    if (request.head.Type & LPC_KERNELMODE_MESSAGE) == 0 {
+        return Err("kernel-mode request did not carry LPC_KERNELMODE_MESSAGE");
     }
     expect(
         "the server's end did not close",
