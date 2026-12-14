@@ -188,6 +188,7 @@ pub const STATUS_RM_NOT_ACTIVE: NTSTATUS = err(0xC019_003E);
 pub const STATUS_TRANSACTION_INVALID_TYPE: NTSTATUS = err(0xC019_0002);
 pub const STATUS_TRANSACTIONMANAGER_NOT_ONLINE: NTSTATUS = err(0xC019_0010);
 pub const STATUS_LOG_FULL: NTSTATUS = err(0xC01A_001D);
+pub const STATUS_LOG_STATE_INVALID: NTSTATUS = err(0xC01A_002B);
 
 /// `NT_SUCCESS`: success and informational codes are non-negative.
 pub const fn nt_success(status: NTSTATUS) -> bool {

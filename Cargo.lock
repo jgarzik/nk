@@ -4,29 +4,29 @@ version = 4
 
 [[package]]
 name = "bootset"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "nk-registry",
 ]
 
 [[package]]
 name = "nk-acpi"
-version = "0.10.0"
+version = "0.11.0"
 
 [[package]]
 name = "nk-alpc"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "nk-ntabi",
 ]
 
 [[package]]
 name = "nk-apiset"
-version = "0.10.0"
+version = "0.11.0"
 
 [[package]]
 name = "nk-bootinfo"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "nk-ntabi",
  "nk-pod",
@@ -34,29 +34,29 @@ dependencies = [
 
 [[package]]
 name = "nk-cache"
-version = "0.10.0"
+version = "0.11.0"
 
 [[package]]
 name = "nk-disk"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "nk-ntabi",
 ]
 
 [[package]]
 name = "nk-executive"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "nk-ntabi",
 ]
 
 [[package]]
 name = "nk-export"
-version = "0.10.0"
+version = "0.11.0"
 
 [[package]]
 name = "nk-fsrtl"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "nk-pod",
  "nk-rtl",
@@ -64,7 +64,7 @@ dependencies = [
 
 [[package]]
 name = "nk-hal"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "nk-acpi",
  "nk-ntabi",
@@ -72,7 +72,7 @@ dependencies = [
 
 [[package]]
 name = "nk-hwerror"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "nk-ntabi",
  "nk-pod",
@@ -80,7 +80,7 @@ dependencies = [
 
 [[package]]
 name = "nk-io"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "nk-fsrtl",
  "nk-pod",
@@ -88,22 +88,22 @@ dependencies = [
 
 [[package]]
 name = "nk-kcore"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "nk-ntabi",
 ]
 
 [[package]]
 name = "nk-memory"
-version = "0.10.0"
+version = "0.11.0"
 
 [[package]]
 name = "nk-nls"
-version = "0.10.0"
+version = "0.11.0"
 
 [[package]]
 name = "nk-ntabi"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "nk-executive",
  "nk-pdb",
@@ -112,51 +112,51 @@ dependencies = [
 
 [[package]]
 name = "nk-object"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "nk-rtl",
 ]
 
 [[package]]
 name = "nk-oracle"
-version = "0.10.0"
+version = "0.11.0"
 
 [[package]]
 name = "nk-pdb"
-version = "0.10.0"
+version = "0.11.0"
 
 [[package]]
 name = "nk-pe"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "nk-pod",
 ]
 
 [[package]]
 name = "nk-pnp"
-version = "0.10.0"
+version = "0.11.0"
 
 [[package]]
 name = "nk-pod"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "nk-ntabi",
 ]
 
 [[package]]
 name = "nk-power"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "nk-ntabi",
 ]
 
 [[package]]
 name = "nk-process"
-version = "0.10.0"
+version = "0.11.0"
 
 [[package]]
 name = "nk-registry"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "nk-rtl",
  "nk-security",
@@ -164,7 +164,7 @@ dependencies = [
 
 [[package]]
 name = "nk-rtl"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "nk-ntabi",
  "nk-pod",
@@ -172,54 +172,54 @@ dependencies = [
 
 [[package]]
 name = "nk-security"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "nk-pod",
 ]
 
 [[package]]
 name = "nk-selftest"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "nk-rtl",
 ]
 
 [[package]]
 name = "nk-tracing"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "nk-ntabi",
 ]
 
 [[package]]
 name = "nk-transaction"
-version = "0.10.0"
+version = "0.11.0"
 
 [[package]]
 name = "nk-unwind"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "nk-pe",
 ]
 
 [[package]]
 name = "nk-wim"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "nk-rtl",
 ]
 
 [[package]]
 name = "nkcon"
-version = "0.10.0"
+version = "0.11.0"
 
 [[package]]
 name = "nkgui"
-version = "0.10.0"
+version = "0.11.0"
 
 [[package]]
 name = "nkkrnl"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "nk-acpi",
  "nk-alpc",
@@ -255,7 +255,7 @@ dependencies = [
 
 [[package]]
 name = "nkload"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "nk-acpi",
  "nk-bootinfo",
@@ -269,26 +269,26 @@ dependencies = [
 
 [[package]]
 name = "nkt"
-version = "0.10.0"
+version = "0.11.0"
 
 [[package]]
 name = "nkwin"
-version = "0.10.0"
+version = "0.11.0"
 
 [[package]]
 name = "nkws"
-version = "0.10.0"
+version = "0.11.0"
 
 [[package]]
 name = "pdbinfo"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "nk-pdb",
 ]
 
 [[package]]
 name = "peinfo"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "nk-pe",
 ]

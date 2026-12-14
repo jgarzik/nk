@@ -85,8 +85,13 @@ unsafe extern "C" fn send_registrations(_: *mut c_void) {
         let Some((dev, update)) = next else {
             return;
         };
+        let addr = dev.as_ptr().addr();
         ask(&dev, update);
-        WMI.lock().registry.work_done(dev.as_ptr().addr());
+        // Release the worker's `ObRef<DEVICE_OBJECT>` before clearing `busy`,
+        // so `deregister()` cannot return `STATUS_SUCCESS` while this worker
+        // still holds a live device reference.
+        drop(dev);
+        WMI.lock().registry.work_done(addr);
     }
 }
 

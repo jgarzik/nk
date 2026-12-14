@@ -6,7 +6,7 @@ Part of NK's design ([DESIGN.md](../DESIGN.md)): the principles there apply.
 
 Documents the kernel infrastructure that lets unmodified Windows 10 22H2 display, window-system, and console binaries (`watchdog.sys`, `dxgkrnl.sys`, `BasicDisplay.sys`, `BasicRender.sys`, `win32k*.sys`, `cdd.dll`, `condrv.sys`, `csrss.exe`, `winlogon.exe`, `fontdrvhost.exe`, `conhost.exe`, `cmd.exe`) boot and run interactively over UEFI GOP and USB HID.
 
-- **Kernel implementation:** `kernel/memory/session.rs`, `kernel/process/{session,win32}.rs`, `kernel/syscall/shadow.rs`, `kernel/kcore/callback.rs`, `kernel/loader/mod.rs` (session images), `kernel/rtl/heap.rs` (session heaps), `kernel/io/file/` (`try_fast_device_control`, `\Device\ConDrv\Server` sub-paths).
+- **Kernel implementation:** `kernel/memory/session.rs`, `kernel/process/{session,win32}.rs`, `kernel/syscall/shadow.rs`, `kernel/arch/{x86_64,aarch64}/user.rs`, `kernel/loader/mod.rs` (session images), `kernel/rtl/heap.rs` (session heaps), `kernel/io/file/` (`try_fast_device_control`, `\Device\ConDrv\Server` sub-paths).
 
 ---
 
@@ -42,7 +42,7 @@ Processes in the same `process::session::Session` share one dedicated `PML4[498]
 
 - **Session-space driver images (`loader::SESSION_IMAGES`, `memory::session::SESSION_IMAGE_VA`):** `win32k*.sys` and `cdd.dll` are loaded via `NtSetSystemInformation(SystemExtendServiceTableInformation / SystemLoadGdiDriverInSystemSpace)` into session-scoped VA mappings so each session gets isolated writable data sections while sharing read-only code templates.
 - **Shadow SSDT & GUI-thread promotion (`kernel/syscall/shadow.rs`, `kernel/process/win32.rs`):** `win32k.sys` registers per-session 1,316-entry shadow service tables (`0x1000..=0x1523`) and filter companions via `KeAddSystemServiceTable{,Ex}` (`Arc<ShadowTable>` keyed by session ID behind passive `PushLock`s). Active shadow-call pins live in `ACTIVE_SHADOW_CALLS` and are drained in `kcore::thread::exit()`, so a Win32k handler terminating its own thread never deadlocks `KeRemoveSystemServiceTable`. On a thread's first shadow syscall (`nr >= 0x1000`), `ensure_gui_thread` runs the calling session's Win32k process/thread callouts registered via `PsEstablishWin32Callouts{,Ex}`, populating `EPROCESS.Win32Process` and `ETHREAD.Win32Thread`.
-- **Nested user-mode callbacks (`kernel/kcore/callback.rs`):** `KeUserModeCallback` saves the current kernel trap/callout frame (`KTRAP_FRAME`/`KCALLOUT_FRAME`), copies the argument payload onto the Ring 3 stack, and returns to `ntdll!KiUserCallbackDispatcher`. When user mode invokes `NtCallbackReturn`, NK unwinds cleanly back to the exact kernel caller (supporting arbitrary nesting, as `user32` window creation and painting require).
+- **Nested user-mode callbacks (`kernel/arch/{x86_64,aarch64}/user.rs`):** `KeUserModeCallback` saves the current kernel trap/callout frame (`KTRAP_FRAME`/`KCALLOUT_FRAME`), copies the argument payload onto the Ring 3 stack, and returns to `ntdll!KiUserCallbackDispatcher`. When user mode invokes `NtCallbackReturn`, NK unwinds cleanly back to the exact kernel caller (supporting arbitrary nesting, as `user32` window creation and painting require).
 - **Display handoff (`BootInfo::framebuffer` -> `dxgkrnl.sys`):** `nkload` passes UEFI GOP framebuffer geometry, pixel format, and physical base in `BootInfo`; NK exposes it via `SystemBootGraphicsInformation` and `Bgk*`/`Inbv*` routines mapped Write-Combined (`MmWriteCombined`, [devices.md](devices.md)) so unmodified `watchdog.sys`, `dxgkrnl.sys`, `BasicDisplay.sys`, and `BasicRender.sys` bind directly. Once `dxgkrnl.sys` claims display ownership via `InbvNotifyDisplayOwnershipChange(1)`, NK's early GOP framebuffer text console (`debug::fbcon`) automatically pauses normal output until a fatal bugcheck reclaims it ([system.md](system.md)).
 - **Console & Raw Input Thread (`condrv.sys`, `kbdclass.sys`):**
   - Relative opens against `\Device\ConDrv\Server` accept leading-backslash sub-paths (`\Reference`, `\Connect`, `\Input`, `\Output`).
@@ -64,4 +64,4 @@ Processes in the same `process::session::Session` share one dedicated `PML4[498]
 ## Pointers
 
 - Session memory & heaps: `kernel/memory/session.rs`, `kernel/rtl/heap.rs`, `kernel/loader/mod.rs`
-- Win32 callouts, callbacks & shadow SSDT: `kernel/process/{session,win32}.rs`, `kernel/syscall/shadow.rs`, `kernel/kcore/callback.rs`
+- Win32 callouts, callbacks & shadow SSDT: `kernel/process/{session,win32}.rs`, `kernel/syscall/shadow.rs`, `kernel/arch/{x86_64,aarch64}/user.rs`
