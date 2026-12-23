@@ -1,52 +1,66 @@
-# Power Management (`power`)
+# Power management (`power`)
 
 Part of NK's design ([DESIGN.md](../DESIGN.md)): the principles there apply.
 
-## Purpose & Boundary
+## Purpose and boundary
 
-NK runs an **always-on (S0/D0)** policy: the machine never sleeps, hibernates, or powers devices down for idle. `power` implements the exact NT power contracts drivers expect while in S0/D0 — serialized `PoRequestPowerIrp` dispatch, power-setting callbacks, runtime Power Framework (PoFx) active/idle state transitions, `ZwPowerInformation` levels, and graceful shutdown ordering.
+NK runs an always-on (`S0`/`D0`) policy: the machine never sleeps, hibernates,
+or powers devices down for idle. `power` implements the NT power contracts
+drivers expect in `S0`/`D0` — serialized `PoRequestPowerIrp` dispatch,
+power-setting callbacks, runtime Power Framework (`PoFx`) active/idle
+transitions, `ZwPowerInformation` levels, and graceful shutdown sequencing.
+Pure PoFx/request/setting/action state machines live in `lib/power/`; kernel
+glue lives in `kernel/power/` and `kernel/io/shutdown.rs`.
 
-- **Pure logic (`lib/power/`):** PoFx component activation/idle state machine (`fx.rs`), power-request serialization (`request.rs`), power-setting registrations (`setting.rs`), power-state encoding (`state.rs`), power-action checks (`action.rs`), and power-logging rules (`logging.rs`).
-- **Kernel glue (`kernel/power/`, `kernel/io/shutdown.rs`):** `mod.rs`, `request.rs`, `fx.rs`, `setting.rs`, `action.rs`, `thermal.rs`, `umpo.rs`, `absent.rs`.
+## Architecture and flows
 
----
+### Graceful shutdown sequence
 
-## Architecture & Flows
-
-### Graceful Shutdown Sequence (`ZwInitiatePowerAction` -> Power Off)
-
-```mermaid
-flowchart LR
-    REQ["Shutdown / Power-Off Request"] --> Q1["1. IoRegisterShutdownNotification Queue<br/>(newest first, top of stack)"]
-    Q1 --> FS["2. Base File Systems (Disk/CD/Tape)<br/>IRP_MJ_SHUTDOWN -> stop new mounts"]
-    FS --> CC["3. Cache Manager Drain<br/>cache::lazy::shutdown_flush()"]
-    CC --> Q2["4. Last-Chance Shutdown Queue"]
-    Q2 --> OFF["5. hal::firmware_call -> UEFI ResetSystem"]
+```text
+Shutdown / power-off request (ZwInitiatePowerAction)
+  --> 1. IoRegisterShutdownNotification queue (newest first, top of stack)
+  --> 2. Base filesystems (Disk/CD/Tape): IRP_MJ_SHUTDOWN, stop new mounts
+  --> 3. Cache manager drain (cache::lazy::shutdown_flush)
+  --> 4. Last-chance shutdown queue
+  --> 5. hal::firmware_call -> UEFI ResetSystem
 ```
 
----
+## Design decisions and invariants
 
-## Key Design Decisions & Invariants
+- **Serialized power IRPs (`PoRequestPowerIrp`):** Allocates an IRP one stack
+  location deeper than the target stack (top location owned by `power`,
+  initialized to `STATUS_NOT_SUPPORTED`). Device query/set power IRPs
+  serialize strictly one-at-a-time per device stack (advancing the queue from
+  the completion thread under `seh::drop_on_unwind` so driver exceptions never
+  wedge the queue); wait-wake IRPs dispatch immediately and stay pended until
+  cancelled. Stacks without a PnP `DeviceNode` are refused; per-device power
+  state hangs from `DEVOBJ_EXTENSION.Dope`.
+- **Power settings (`PoRegisterPowerSettingCallback`):** Delivers NK's two
+  boot-initialized values (AC power source, console display on) from a worker
+  on registration; other GUIDs remain registered silently. Unregistration
+  waits for any in-flight callback.
+- **Runtime Power Framework (`PoFx`):** Tracks component activations across
+  all three `PO_FX_DEVICE` versions. Dropping the last activation invokes
+  `ComponentIdleConditionCallback` at `DISPATCH_LEVEL` until
+  `PoFxCompleteIdleCondition`; reactivating invokes
+  `ComponentActiveConditionCallback` inline (or on a worker if
+  `PO_FX_FLAG_ASYNC_ONLY` or an idle transition is in flight). Components stay
+  in `F0`/`D0` — deeper F/D-state callbacks never fire, and completing an
+  unrequested transition bugchecks. Self-managed perf states
+  (`PO_FX_FLAG_PERF_PEP_OPTIONAL`, used by `stornvme.sys`) succeed;
+  PEP-dependent calls fail as on Windows without a PEP.
+- **Power information (`NtPowerInformation`):** Serves the levels required by
+  `acpi.sys`, `win32kbase.sys`, `sleepstudyhelper.sys`, and WinPE (platform
+  info, AC power/battery state, WNF setting names, user presence, UMPO
+  helpers). Kernel-pointer levels reject `UserMode` with
+  `STATUS_ACCESS_DENIED`; unhandled levels return `STATUS_NOT_IMPLEMENTED` to
+  `UserMode` and bugcheck by name in `KernelMode`.
 
-- **Serialized power IRPs (`PoRequestPowerIrp`):** Allocates an IRP via `irp::FreshIrp` one stack location deeper than the target stack (top location owned by `power`, initialized to `STATUS_NOT_SUPPORTED`) and tracks it with `PoolBox<Request>` disarmed only after `POWER` registration. Device power query/set IRPs serialize strictly one-at-a-time per device stack (the next dispatches from the thread completing the prior IRP via `FinishPowerRequest` under `seh::drop_on_unwind` so an SEH unwind in a driver's completion routine still advances `turns` and frees resources); wait-wake IRPs dispatch immediately and remain pended until cancelled. Stacks lacking a PnP `DeviceNode` are refused. Per-device power metadata hangs from `DEVOBJ_EXTENSION.Dope` (`PoolBox<Dope>`) and frees with the device.
-- **Power settings (`PoRegisterPowerSettingCallback`):** Delivers NK's two boot-initialized values (AC power source, console display on) from a worker thread on registration; all other GUIDs (which depend on absent user-mode power schemes or idle drivers) remain registered silently, matching Windows when a setting has no value. Unregistration waits for any in-flight callback.
-- **Runtime Power Framework (`PoFx`, `lib/power/fx.rs`, `kernel/power/fx.rs`):** Tracks component activations across all three `PO_FX_DEVICE` versions with `PoolBox<Fx>`, typed `FxPtr` handles, `ObRef<DEVICE_OBJECT>` ownership, and `Opaque<WORK_QUEUE_ITEM>` for async activation workers. Dropping the last activation invokes `ComponentIdleConditionCallback` at `DISPATCH_LEVEL` until `PoFxCompleteIdleCondition`; reactivating invokes `ComponentActiveConditionCallback` inline (or on a worker if `PO_FX_FLAG_ASYNC_ONLY` or waiting on an in-progress idle transition). Components stay in **F0/D0** — deeper F-state/D-state/directed-power callbacks are recorded and never invoked; completing an unrequested transition triggers Windows' bugcheck. Self-managed perf states (`PO_FX_FLAG_PERF_PEP_OPTIONAL`, used by `stornvme.sys`) succeed; PEP-dependent calls fail as on Windows without a PEP.
-- **Power information (`ZwPowerInformation` / `NtPowerInformation`):** Reports non-AOAC `PlatformInformation`, refuses `QueryPotentialDripsConstraint`, accepts `FirmwareTableInformationRegistered` and `SystemPowerLoggingEntry` (`acpi.sys`), serves `SystemPowerCapabilities` (level 4), `SystemBatteryState` (level 5, AC online / no battery), `PowerSettingNotificationName` (level 58, WNF state name lookup), user-presence level 68 (`win32kbase.sys`), and sleep-study helper queries, plus user-mode power-manager (`umpo.rs`) ALPC/notification helpers. All buffers are probed/copied via `syscall::capture`; kernel-pointer levels (`41`, `INTERNAL_DRIPS_*`) reject `UserMode` with `STATUS_ACCESS_DENIED`; unhandled levels return `STATUS_NOT_IMPLEMENTED` to `UserMode` and bugcheck naming themselves in `KernelMode`.
+## Departures from Windows
 
----
-
-## Departures from Windows & Limits
-
-| Area | NK Behavior vs. Windows 10 |
+| Area | NK behavior vs. Windows 10 |
 | --- | --- |
-| Sleep states & device D-states | S0 and D0 only; no S3/S4/Modern Standby, no idle power-down, no wake events. |
-| Platform Extension Plugin (PEP) | Absent; PEP-dependent perf states, power controls, and crash-dump registration report unsupported/not implemented. |
+| Sleep and device D-states | `S0` and `D0` only; no S3/S4/Modern Standby, idle power-down, or wake events. |
+| Platform Extension Plugin (PEP) | Absent; PEP-dependent perf states, power controls, and crash-dump registration report unsupported. |
 | PoFx provider dependencies | Component-to-component provider dependencies stop the system by name. |
 | Power IRP watchdog | Not run (`PoQueryWatchdogTime` reports none). |
-
----
-
-## Pointers
-
-- Pure logic: `lib/power/` (`fx.rs`, `request.rs`, `setting.rs`, `state.rs`, `action.rs`, `logging.rs`)
-- Kernel implementation: `kernel/power/`, `kernel/io/shutdown.rs`
