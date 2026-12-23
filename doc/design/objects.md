@@ -55,7 +55,7 @@ flowchart TD
 
 | Area | NK Behavior vs. Windows 10 |
 | --- | --- |
-| Case sensitivity | Attribute-bearing OB namespace operations honor `OBJ_CASE_INSENSITIVE` (case-sensitive when omitted, case-insensitive when set); kernel-internal helpers without caller attributes compare case-insensitively. |
+| Case sensitivity | Attribute-bearing OB namespace operations honor `OBJ_CASE_INSENSITIVE` and per-type `OB_TYPE_CASE_INSENSITIVE` (`Device`, `Key`, `Directory`, `SymbolicLink`, `Driver`, `File`) gated on the registry's `ObCaseInsensitive` policy (matching Windows 10); kernel-internal helpers without caller attributes compare case-insensitively. |
 | Type statistics & object lists | `OBJECT_TYPE` counts and global object lists are zeroed, so `NtQueryObject` reports no objects and no handles for a type; `OBJECT_TYPE` instances live forever once created. |
 | Type indices | A type's index is its place in NK's own table, not the index Windows gives the type of that name. |
 | Charges | `NtQueryObject` reports an object's charges as its type's default ones; Windows reports what the creator was charged, which is nothing for an object the kernel made. |
