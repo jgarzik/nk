@@ -241,9 +241,13 @@ pub(super) fn set_handle_flag_information(
     NtSuccess::from_status(st)
 }
 
-/// Core of `NtSetInformationObject` for `ObjectSessionInformation` /
-/// `ObjectSessionObjectInformation`.
-pub(super) fn set_session_information(rq: &Requestor<'_>, handle: Handle) -> NtResult {
+/// Core of `NtSetInformationObject` for `ObjectSessionInformation` (5) /
+/// `ObjectSessionObjectInformation` (6).
+pub(super) fn set_session_information(
+    rq: &Requestor<'_>,
+    handle: Handle,
+    is_session_object: bool,
+) -> NtResult {
     let tcb = nk_ntabi::se::LUID {
         LowPart: u32::try_from(nk_security::token::SE_TCB_PRIVILEGE).unwrap_or(u32::MAX),
         HighPart: 0,
@@ -251,7 +255,9 @@ pub(super) fn set_session_information(rq: &Requestor<'_>, handle: Handle) -> NtR
     if !crate::security::access::single_privilege_check(tcb, rq.mode()) {
         return Err(nk_ntabi::nt_err!(STATUS_PRIVILEGE_NOT_HELD));
     }
-    handle::lookup::<object::DirectoryBody, handle::NoAccess>(handle, rq)?;
+    let dir = handle::lookup::<object::DirectoryBody, handle::NoAccess>(handle, rq)?;
+    let sid = crate::process::process::current_session_id();
+    dir.set_session(sid, is_session_object)?;
     Ok(NtSuccess::SUCCESS)
 }
 
@@ -958,8 +964,13 @@ pub(super) fn allocate_reserve_object_core(
     oa: Option<CapturedObjectAttributes>,
     reserve_type: u32,
 ) -> Result<handle::PendingHandle, NtError> {
+    let ty = match reserve_type {
+        0 => &object::RESERVE_OBJECT_TYPE,
+        1 => &object::IO_COMPLETION_RESERVE_TYPE,
+        _ => return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER)),
+    };
     let attrs_bits = oa.as_ref().map_or(0, |o| o.attributes());
-    let Some(body) = object::create(&object::RESERVE_OBJECT_TYPE, 16) else {
+    let Some(body) = object::create(ty, 16) else {
         return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
     };
     // SAFETY: newly created 16-byte reserve object body.

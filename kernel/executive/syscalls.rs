@@ -907,14 +907,9 @@ pub(crate) fn create_ir_timer<'s>(
     desired_access: u32,
 ) -> NtResult {
     let id = reserved.read_opt()?.unwrap_or(0);
-    let (pending, final_obj, existed) = tp::create_ir_timer_core(rq, id, desired_access)?;
+    let pending = tp::create_ir_timer_core(rq, id, desired_access)?;
     pending.publish_to(timer_handle)?;
-    final_obj.commit();
-    Ok(if existed {
-        NtSuccess::OBJECT_NAME_EXISTS
-    } else {
-        NtSuccess::SUCCESS
-    })
+    Ok(NtSuccess::SUCCESS)
 }
 
 /// `NtSetIRTimer`.
@@ -924,11 +919,11 @@ pub(crate) fn set_ir_timer<'s>(
     due_time: UserIn<'s, i64>,
 ) -> NtResult {
     if due_time.is_null() {
-        let _ = tp::cancel_timer_core(rq, timer_handle)?;
+        let _ = tp::cancel_ir_timer_core(rq, timer_handle)?;
         return Ok(NtSuccess::SUCCESS);
     }
     let due = due_time.read()?;
-    let _ = tp::set_timer_core(rq, timer_handle, due, 0)?;
+    let _ = tp::set_ir_timer_core(rq, timer_handle, due)?;
     Ok(NtSuccess::SUCCESS)
 }
 

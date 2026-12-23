@@ -303,10 +303,7 @@ caller is granted it), so what a wait on one would do cannot be seen
 from user mode; NK answers a kernel-mode wait on one with
 `STATUS_INVALID_HANDLE`. The other types whose valid access includes
 `SYNCHRONIZE` (WmiGuid, the Etw and Tm types, FilterConnectionPort and
-more) were not measured and are refused the same way. No test calls
-`NtWaitForMultipleObjects` from user mode with pointers it cannot read,
-or with an alert or a user APC pending; the dispatcher's own tests hold
-the latter.
+more) were not measured and are refused the same way.
 
 ### `NtDuplicateObject` answers differently from Windows
 
@@ -392,34 +389,11 @@ its owner's process without `OBJ_EXCLUSIVE`
 Start at `syscall::capture` (`capture_oa`) for the attributes and
 `object::directory` for the directory services.
 
-### Two object types answer for four
-
-NK has one timer type, named `IRTimer`, and one reserve type, named
-`UserApcReserve`. Windows makes a `Timer` for `NtCreateTimer` and an
-`IoCompletionReserve` for `NtAllocateReserveObject(1)`, each with its
-own index and pool charge; on NK `NtQueryObject` names the other type
-for those handles. Start at `object::object::TIMER_TYPE`,
-`RESERVE_OBJECT_TYPE` and `executive::tp::create_timer`.
-
 ### Object-manager exports that do less than their contract
 
 `ObQueryObjectAuditingByHandle` reports no auditing for every handle,
-NK keeping no audit-on-close flag in a handle. `ObFindHandleForObject`
-does not read its `HandleInformation`, by which Windows finds only a
-handle of that access and those attributes. No Microsoft binary in a
-boot scenario is known to depend on either. Start at
-`kernel/object/handle.rs`.
-
-### `NtSetInformationObject`'s session classes change nothing
-
-`ObjectSessionInformation` (5) and `ObjectSessionObjectInformation` (6)
-check the caller's `SeTcbPrivilege` and that the handle names a
-directory, and then do nothing: NK keeps nothing per session in a
-directory. Windows refuses class 6 a second time on the same directory
-with `STATUS_ACCESS_DENIED`; NK succeeds again. No test makes the call
-from user mode, so the privilege check and `STATUS_ACCESS_VIOLATION`
-for a flags buffer that is not there are untested. Start at
-`object::directory::set_information_object`.
+NK keeping no audit-on-close flag in a handle. No Microsoft binary in a
+boot scenario is known to depend on it. Start at `kernel/object/handle.rs`.
 
 ### Private namespaces: what is not Windows' or not tested
 

@@ -549,9 +549,8 @@ pub(crate) fn set_information_object(
             let [inherit, protect] = flags;
             directory::set_handle_flag_information(rq, handle, inherit != 0, protect != 0)
         }
-        OBJECT_SESSION_INFORMATION | OBJECT_SESSION_OBJECT_INFORMATION => {
-            directory::set_session_information(rq, handle)
-        }
+        OBJECT_SESSION_INFORMATION => directory::set_session_information(rq, handle, false),
+        OBJECT_SESSION_OBJECT_INFORMATION => directory::set_session_information(rq, handle, true),
         _ => Err(nk_ntabi::nt_err!(STATUS_INVALID_INFO_CLASS)),
     }
 }

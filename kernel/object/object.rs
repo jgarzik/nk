@@ -566,7 +566,8 @@ static CALLBACK_NAME: [u16; 8] = wide(b"Callback");
 static SECTION_NAME: [u16; 7] = wide(b"Section");
 static IO_COMPLETION_NAME: [u16; 12] = wide(b"IoCompletion");
 static WAIT_COMPLETION_PACKET_NAME: [u16; 20] = wide(b"WaitCompletionPacket");
-static TIMER_NAME: [u16; 7] = wide(b"IRTimer");
+static TIMER_NAME: [u16; 5] = wide(b"Timer");
+static IR_TIMER_NAME: [u16; 7] = wide(b"IRTimer");
 static WORKER_FACTORY_NAME: [u16; 15] = wide(b"TpWorkerFactory");
 static MUTANT_NAME: [u16; 6] = wide(b"Mutant");
 static SEMAPHORE_NAME: [u16; 9] = wide(b"Semaphore");
@@ -581,6 +582,7 @@ static RAW_INPUT_MANAGER_NAME: [u16; 15] = wide(b"RawInputManager");
 static CORE_MESSAGING_NAME: [u16; 13] = wide(b"CoreMessaging");
 static ACTIVATION_NAME: [u16; 16] = wide(b"ActivationObject");
 static RESERVE_OBJECT_NAME: [u16; 14] = wide(b"UserApcReserve");
+static IO_COMPLETION_RESERVE_NAME: [u16; 19] = wide(b"IoCompletionReserve");
 static PARTITION_NAME: [u16; 9] = wide(b"Partition");
 static WMI_GUID_NAME: [u16; 7] = wide(b"WmiGuid");
 static TM_NAME: [u16; 4] = wide(b"TmTm");
@@ -710,14 +712,57 @@ pub(crate) static FILE_TYPE: ObjectType = ObjectType::new(FIRST_TYPE_INDEX + 9, 
     .rights(nk_ntabi::io::FILE_GENERIC_MAPPING, 0x001F_01FF)
     .built(0x130, MAINTAIN_HANDLE_COUNT, 512, [1024, 384]);
 
+/// Per-directory session tagging recorded by `NtSetInformationObject`
+/// (`ObjectSessionInformation` = 5, `ObjectSessionObjectInformation` = 6).
+#[derive(Clone, Copy)]
+struct DirectorySession {
+    session_id: Option<u32>,
+    session_object: bool,
+}
+
 /// Body of a `DIRECTORY_TYPE` object (`OBJECT_DIRECTORY_SIZE` bytes).
 #[repr(C)]
-pub(crate) struct DirectoryBody([u8; nk_ntabi::ob::OBJECT_DIRECTORY_SIZE]);
+pub(crate) struct DirectoryBody {
+    session: crate::kcore::spinlock::SpinLock<DirectorySession>,
+    _pad: [u8; nk_ntabi::ob::OBJECT_DIRECTORY_SIZE
+        - core::mem::size_of::<crate::kcore::spinlock::SpinLock<DirectorySession>>()],
+}
+
+const _: () = assert!(core::mem::size_of::<DirectoryBody>() == nk_ntabi::ob::OBJECT_DIRECTORY_SIZE);
 
 impl DirectoryBody {
     /// Construct a zeroed directory body.
     pub(crate) const fn zeroed() -> Self {
-        Self([0; nk_ntabi::ob::OBJECT_DIRECTORY_SIZE])
+        Self {
+            session: crate::kcore::spinlock::SpinLock::new(
+                crate::kcore::spinlock::Rank::TableLeaf,
+                DirectorySession {
+                    session_id: None,
+                    session_object: false,
+                },
+            ),
+            _pad: [0; nk_ntabi::ob::OBJECT_DIRECTORY_SIZE
+                - core::mem::size_of::<crate::kcore::spinlock::SpinLock<DirectorySession>>()],
+        }
+    }
+
+    /// Record session ownership (`ObjectSessionInformation` = 5) or mark as a
+    /// session object (`ObjectSessionObjectInformation` = 6, failing with
+    /// `STATUS_ACCESS_DENIED` on a repeat call).
+    pub(crate) fn set_session(
+        &self,
+        session_id: u32,
+        is_session_object: bool,
+    ) -> Result<(), nk_ntabi::status::NtError> {
+        let mut s = self.session.lock();
+        if is_session_object {
+            if s.session_object {
+                return Err(nk_ntabi::nt_err!(nk_ntabi::status::STATUS_ACCESS_DENIED));
+            }
+            s.session_object = true;
+        }
+        s.session_id = Some(session_id);
+        Ok(())
     }
 }
 
@@ -886,9 +931,23 @@ pub(crate) static WAIT_COMPLETION_PACKET_TYPE: ObjectType =
         )
         .built(0x110, 0, 512, [0, 200]);
 
-/// User-mode Timer2 objects (`ex::tp` over `KTIMER2`).
+/// User-mode Timer objects (`NtCreateTimer` / `ExTimerObjectType`).
 pub(crate) static TIMER_TYPE: ObjectType =
     ObjectType::new(FIRST_TYPE_INDEX + 17, &TIMER_NAME, None)
+        .rights(
+            GENERIC_MAPPING {
+                GenericRead: 0x0002_0001,
+                GenericWrite: 0x0002_0002,
+                GenericExecute: 0x0012_0000,
+                GenericAll: 0x001F_0003,
+            },
+            0x001F_0003,
+        )
+        .built(0x100, 0, 512, [0, 416]);
+
+/// User-mode IR/Timer2 objects (`NtCreateIRTimer` / `NtCreateTimer2`).
+pub(crate) static IR_TIMER_TYPE: ObjectType =
+    ObjectType::new(FIRST_TYPE_INDEX + 38, &IR_TIMER_NAME, None)
         .rights(
             GENERIC_MAPPING {
                 GenericRead: 0x0002_0001,
@@ -1115,7 +1174,7 @@ pub(crate) static ACTIVATION_TYPE: ObjectType =
             [96, 0],
         );
 
-/// Reserve objects (`NtAllocateReserveObject`: UserApcReserve / IoCompletionReserve).
+/// Reserve objects (`NtAllocateReserveObject(0)`: `UserApcReserve`).
 pub(crate) static RESERVE_OBJECT_TYPE: ObjectType =
     ObjectType::new(FIRST_TYPE_INDEX + 29, &RESERVE_OBJECT_NAME, None)
         .rights(
@@ -1128,6 +1187,20 @@ pub(crate) static RESERVE_OBJECT_TYPE: ObjectType =
             0x000F_0003,
         )
         .built(0x0B0, 0, 512, [0, 184]);
+
+/// Reserve objects (`NtAllocateReserveObject(1)`: `IoCompletionReserve`).
+pub(crate) static IO_COMPLETION_RESERVE_TYPE: ObjectType =
+    ObjectType::new(FIRST_TYPE_INDEX + 39, &IO_COMPLETION_RESERVE_NAME, None)
+        .rights(
+            GENERIC_MAPPING {
+                GenericRead: 0x0002_0001,
+                GenericWrite: 0x0002_0002,
+                GenericExecute: 0x0002_0000,
+                GenericAll: 0x000F_0003,
+            },
+            0x000F_0003,
+        )
+        .built(0x0B0, 0, 512, [0, 176]);
 
 /// Memory partition objects (`PsPartitionType`, imported by `dxgmms2.sys`).
 pub(crate) static PARTITION_TYPE: ObjectType =
@@ -1250,7 +1323,7 @@ pub(crate) static ETW_CONSUMER_TYPE: ObjectType =
         );
 
 /// Every type, by index from `FIRST_TYPE_INDEX`.
-pub(super) static TYPES: [&ObjectType; 38] = [
+pub(super) static TYPES: [&ObjectType; 40] = [
     &EVENT_TYPE,
     &THREAD_TYPE,
     &DEVICE_TYPE,
@@ -1289,6 +1362,8 @@ pub(super) static TYPES: [&ObjectType; 38] = [
     &TX_TYPE,
     &ETW_REG_TYPE,
     &ETW_CONSUMER_TYPE,
+    &IR_TIMER_TYPE,
+    &IO_COMPLETION_RESERVE_TYPE,
 ];
 
 /// How many types drivers may make: Windows' table of types holds 256

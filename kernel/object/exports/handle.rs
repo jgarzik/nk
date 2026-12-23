@@ -224,16 +224,19 @@ pub(crate) unsafe extern "C" fn ObOpenObjectByPointer(
 
 /// [`ObFindHandleForObject`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-obfindhandleforobject):
 /// search `process`'s handle table (or the kernel handle table for the System
-/// process) for a handle referring to `object` (and optional `object_type`).
+/// process) for a handle referring to `object` (and optional `object_type` and
+/// `handle_info: *const OBJECT_HANDLE_INFORMATION`).
 ///
 /// # Safety
-/// `process` is null or a live `EPROCESS`; `handle_out` is null or writable.
+/// `process` is null or a live `EPROCESS`; `handle_info` is null or points to
+/// two readable `u32` words (`HandleAttributes`, `GrantedAccess`); `handle_out`
+/// is null or writable.
 #[allow(non_snake_case)]
 pub(crate) unsafe extern "C" fn ObFindHandleForObject(
     process: *mut crate::process::process::Process,
     object: *mut c_void,
     object_type: *const object::ObjectType,
-    _handle_info: *const c_void,
+    handle_info: *const c_void,
     handle_out: *mut nk_ntabi::ob::Handle,
 ) -> u8 {
     if object.is_null() {
@@ -246,6 +249,13 @@ pub(crate) unsafe extern "C" fn ObFindHandleForObject(
             return 0;
         }
     }
+    let wanted_info: Option<[u32; 2]> = if handle_info.is_null() {
+        None
+    } else {
+        // SAFETY: per caller contract, non-null `handle_info` points to
+        // `OBJECT_HANDLE_INFORMATION` (`[HandleAttributes: u32, GrantedAccess: u32]`).
+        Some(unsafe { handle_info.cast::<[u32; 2]>().read_unaligned() })
+    };
     let is_system = process.is_null() || process == crate::process::process::system();
     let table: &HandleTable = if is_system {
         &TABLE
@@ -258,18 +268,31 @@ pub(crate) unsafe extern "C" fn ObFindHandleForObject(
     };
     let guard = table.0.read();
     for (idx, h) in guard.handles.iter() {
-        if h.object.0 == body {
-            if !handle_out.is_null() {
-                let val = if is_system {
-                    kernel_handle(idx)
-                } else {
-                    process_handle(idx)
-                };
-                // SAFETY: per the contract.
-                unsafe { handle_out.write_unaligned(nk_ntabi::ob::Handle::from_u64(val)) };
-            }
-            return 1;
+        if h.object.0 != body {
+            continue;
         }
+        if let Some([req_attrs, req_access]) = wanted_info {
+            let mut attrs = 0u32;
+            if h.attributes.inherit {
+                attrs |= OBJ_INHERIT;
+            }
+            if h.attributes.protect_from_close {
+                attrs |= OBJ_PROTECT_CLOSE;
+            }
+            if attrs != req_attrs || h.granted != req_access {
+                continue;
+            }
+        }
+        if !handle_out.is_null() {
+            let val = if is_system {
+                kernel_handle(idx)
+            } else {
+                process_handle(idx)
+            };
+            // SAFETY: per the contract.
+            unsafe { handle_out.write_unaligned(nk_ntabi::ob::Handle::from_u64(val)) };
+        }
+        return 1;
     }
     0
 }

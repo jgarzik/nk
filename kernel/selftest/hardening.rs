@@ -4517,11 +4517,200 @@ nk_harden_ss_end:
                 // SAFETY: null timeout.
                 unsafe { crate::syscall::nt::NtWaitForSingleObject(dir_h, 0, core::ptr::null()) }
             });
+            // User-mode NtSetInformationObject: bad flags buffer -> ACCESS_VIOLATION;
+            // session classes 5 & 6 without SeTcbPrivilege -> PRIVILEGE_NOT_HELD.
+            let st_set_bad = as_user_mode(|| {
+                // SAFETY: intentionally unmapped user pointer to test fault probing.
+                unsafe {
+                    crate::syscall::nt::NtSetInformationObject(
+                        dir_h,
+                        4,
+                        core::ptr::without_provenance_mut(0x1000),
+                        2,
+                    )
+                }
+            });
+            let Some(anon_tok_sess) =
+                crate::security::token::create(nk_security::token::Token::anonymous())
+            else {
+                let _ = as_user_mode(|| crate::syscall::nt::NtClose(dir_h));
+                return Err("create_anonymous for NtSetInformationObject failed");
+            };
+            crate::security::impersonate::set(
+                &cur_thr,
+                Some(crate::security::impersonate::Worn {
+                    token: anon_tok_sess.clone(),
+                    level: nk_security::token::SECURITY_IMPERSONATION,
+                    effective_only: false,
+                    copy_on_open: false,
+                }),
+            );
+            let st_sess5 = as_user_mode(|| {
+                // SAFETY: zero-length session info call from unprivileged UserMode.
+                unsafe {
+                    crate::syscall::nt::NtSetInformationObject(dir_h, 5, core::ptr::null_mut(), 0)
+                }
+            });
+            let st_sess6 = as_user_mode(|| {
+                // SAFETY: zero-length session object info call from unprivileged UserMode.
+                unsafe {
+                    crate::syscall::nt::NtSetInformationObject(dir_h, 6, core::ptr::null_mut(), 0)
+                }
+            });
+            crate::security::impersonate::set(&cur_thr, None);
+            drop(anon_tok_sess);
+            // User-mode NtWaitForMultipleObjects: unreadable handles / timeout ->
+            // STATUS_ACCESS_VIOLATION; alertable wait with pending alert -> STATUS_ALERTED;
+            // alertable wait with pending user APC -> STATUS_USER_APC.
+            let st_wm_bad_h = as_user_mode(|| {
+                // SAFETY: intentionally unmapped handles array pointer.
+                unsafe {
+                    crate::syscall::nt::NtWaitForMultipleObjects(
+                        1,
+                        core::ptr::without_provenance(0x1000),
+                        1, // WaitAny
+                        0,
+                        core::ptr::null(),
+                    )
+                }
+            });
+            let ev_wm_slot = ubuf.wrapping_add(24).cast::<nk_ntabi::ob::Handle>();
+            let st_ev_wm = as_user_mode(|| {
+                // SAFETY: `ev_wm_slot` is writable user memory.
+                unsafe {
+                    crate::syscall::nt::NtCreateEvent(
+                        ev_wm_slot,
+                        0x001F_0003,
+                        core::ptr::null(),
+                        0,
+                        0,
+                    )
+                }
+            });
+            let (st_wm_bad_t, st_wm_alert, st_wm_apc) = if st_ev_wm == STATUS_SUCCESS {
+                // SAFETY: readable user memory.
+                let ev_wm_h = unsafe { ev_wm_slot.read() };
+                let timeout_slot = ubuf.wrapping_add(40).cast::<i64>();
+                // SAFETY: writable mapped user memory inside `ubuf`.
+                unsafe { timeout_slot.write(-500_000) }; // 50 ms bounded wait
+                let bad_t = as_user_mode(|| {
+                    // SAFETY: `ev_wm_slot` is readable user memory; timeout is unmapped.
+                    unsafe {
+                        crate::syscall::nt::NtWaitForMultipleObjects(
+                            1,
+                            ev_wm_slot.cast(),
+                            1,
+                            0,
+                            core::ptr::without_provenance(0x1000),
+                        )
+                    }
+                });
+                // Alert current thread in UserMode, then wait alertably.
+                // SAFETY: current thread is live.
+                unsafe {
+                    crate::kcore::wait::alert(
+                        cur_thr.ptr(),
+                        crate::syscall::capture::PreviousMode::User,
+                    )
+                };
+                let alert_st = as_user_mode(|| {
+                    // SAFETY: `ev_wm_slot` and `timeout_slot` are readable user memory.
+                    unsafe {
+                        crate::syscall::nt::NtWaitForMultipleObjects(
+                            1,
+                            ev_wm_slot.cast(),
+                            1,
+                            1, // Alertable
+                            timeout_slot,
+                        )
+                    }
+                });
+                // Queue a user APC into the thread's active (attached) APC
+                // environment, then wait alertably -> STATUS_USER_APC.
+                /// # Safety
+                /// No-op kernel APC callback used by this selftest.
+                unsafe extern "C" fn noop_k(
+                    _: *mut nk_ntabi::ke::KAPC,
+                    _: *mut nk_ntabi::DriverFn<nk_ntabi::ke::PKNORMAL_ROUTINE>,
+                    _: *mut *mut core::ffi::c_void,
+                    _: *mut *mut core::ffi::c_void,
+                    _: *mut *mut core::ffi::c_void,
+                ) {
+                }
+                /// # Safety
+                /// No-op user APC normal routine used by this selftest.
+                unsafe extern "C" fn noop_u(
+                    _: *mut core::ffi::c_void,
+                    _: *mut core::ffi::c_void,
+                    _: *mut core::ffi::c_void,
+                ) {
+                }
+                // SAFETY: zeroed `KAPC` initialized before insertion and popped before drop.
+                let mut kapc: nk_ntabi::ke::KAPC = unsafe { core::mem::zeroed() };
+                // SAFETY: `kapc` lives on this stack and is popped before returning.
+                unsafe {
+                    crate::kcore::apc::initialize_apc(
+                        &raw mut kapc,
+                        cur_thr.ptr(),
+                        2, // CurrentApcEnvironment
+                        Some(noop_k),
+                        None,
+                        Some(noop_u),
+                        crate::syscall::capture::PreviousMode::User,
+                        core::ptr::null_mut(),
+                    );
+                }
+                // SAFETY: `kapc` was initialized above.
+                let queued = unsafe {
+                    crate::kcore::apc::insert_queue_apc(
+                        &raw mut kapc,
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                        0,
+                    )
+                };
+                let apc_st = if queued {
+                    let s = as_user_mode(|| {
+                        // SAFETY: `ev_wm_slot` and `timeout_slot` are readable user memory.
+                        unsafe {
+                            crate::syscall::nt::NtWaitForMultipleObjects(
+                                1,
+                                ev_wm_slot.cast(),
+                                1,
+                                1, // Alertable
+                                timeout_slot,
+                            )
+                        }
+                    });
+                    // Drain the pending user APC so `kapc` is unlinked before leaving scope.
+                    let _ = crate::kcore::apc::pop_user_apc();
+                    s
+                } else {
+                    STATUS_UNSUCCESSFUL
+                };
+                let _ = as_user_mode(|| crate::syscall::nt::NtClose(ev_wm_h));
+                (bad_t, alert_st, apc_st)
+            } else {
+                (st_ev_wm, st_ev_wm, st_ev_wm)
+            };
             let _ = as_user_mode(|| crate::syscall::nt::NtClose(dir_h));
             if st_wait != STATUS_ACCESS_DENIED {
                 return Err(
                     "NtWaitForSingleObject on directory did not return STATUS_ACCESS_DENIED",
                 );
+            }
+            if st_set_bad != STATUS_ACCESS_VIOLATION
+                || st_sess5 != nk_ntabi::status::STATUS_PRIVILEGE_NOT_HELD
+                || st_sess6 != nk_ntabi::status::STATUS_PRIVILEGE_NOT_HELD
+            {
+                return Err("user-mode NtSetInformationObject checks failed");
+            }
+            if st_wm_bad_h != STATUS_ACCESS_VIOLATION
+                || st_wm_bad_t != STATUS_ACCESS_VIOLATION
+                || st_wm_alert != nk_ntabi::status::STATUS_ALERTED
+                || st_wm_apc != nk_ntabi::status::STATUS_USER_APC
+            {
+                return Err("user-mode NtWaitForMultipleObjects fault/alert/APC checks failed");
             }
 
             // 3. `NtPowerInformation`: level 41 & DRIPS denied in UserMode;

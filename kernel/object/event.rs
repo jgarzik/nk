@@ -255,6 +255,7 @@ pub(super) unsafe fn waitable_dispatcher(body: *mut u8, ty: &ObjectType) -> Opti
         &raw const object::THREAD_TYPE,
         &raw const object::PROCESS_TYPE,
         &raw const object::TIMER_TYPE,
+        &raw const object::IR_TIMER_TYPE,
         &raw const object::MUTANT_TYPE,
         &raw const object::SEMAPHORE_TYPE,
         &raw const object::ALPC_PORT_TYPE,

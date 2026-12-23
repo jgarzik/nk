@@ -1802,6 +1802,113 @@ mod query {
                     (STATUS_INVALID_HANDLE, UNTOUCHED),
                 )?;
             }
+            // Timer vs IRTimer and UserApcReserve vs IoCompletionReserve
+            // report distinct type names, indices, and nonpaged pool charges.
+            let mut h_timer = Handle::NULL;
+            let mut h_ir = Handle::NULL;
+            let mut h_apc_res = Handle::NULL;
+            let mut h_iocp_res = Handle::NULL;
+            // SAFETY: handles written to this stack; null OA and reserved args.
+            let made_four = unsafe {
+                crate::syscall::nt::NtCreateTimer(
+                    &raw mut h_timer,
+                    0x001F_0003,
+                    core::ptr::null(),
+                    0,
+                ) == STATUS_SUCCESS
+                    && crate::syscall::nt::NtCreateTimer2(
+                        &raw mut h_ir,
+                        core::ptr::null_mut(),
+                        core::ptr::null(),
+                        0,
+                        0x001F_0003,
+                    ) == STATUS_SUCCESS
+                    && crate::syscall::nt::NtAllocateReserveObject(
+                        &raw mut h_apc_res,
+                        core::ptr::null(),
+                        0,
+                    ) == STATUS_SUCCESS
+                    && crate::syscall::nt::NtAllocateReserveObject(
+                        &raw mut h_iocp_res,
+                        core::ptr::null(),
+                        1,
+                    ) == STATUS_SUCCESS
+            };
+            let four_ok = (|| {
+                if !made_four {
+                    return Err("could not create Timer/IRTimer/Reserve handles");
+                }
+                let cases: [(Handle, &[u8], u32); 4] = [
+                    (h_timer, b"T\0i\0m\0e\0r\0\0\0", 416),
+                    (h_ir, b"I\0R\0T\0i\0m\0e\0r\0\0\0", 256),
+                    (
+                        h_apc_res,
+                        b"U\0s\0e\0r\0A\0p\0c\0R\0e\0s\0e\0r\0v\0e\0\0\0",
+                        184,
+                    ),
+                    (
+                        h_iocp_res,
+                        b"I\0o\0C\0o\0m\0p\0l\0e\0t\0i\0o\0n\0R\0e\0s\0e\0r\0v\0e\0\0\0",
+                        176,
+                    ),
+                ];
+                for (h, name_utf16, np_charge) in cases {
+                    let (st, _) = query(h, TYPE, buffer, 4096);
+                    let end = 104 + name_utf16.len();
+                    if st != STATUS_SUCCESS
+                        || buffer.0[104..end] != *name_utf16
+                        || word(buffer, 100) != np_charge
+                    {
+                        return Err("split Timer/Reserve type reported wrong name or pool charge");
+                    }
+                }
+                // ObFindHandleForObject honors HandleInformation ([attrs, access]).
+                // SAFETY: kernel-mode selftest referencing `h_timer`.
+                let rq = unsafe { crate::syscall::capture::Requestor::kernel() };
+                let (obj, _) = crate::object::handle::reference_for(h_timer.as_u64(), None, 0, &rq)
+                    .map_err(|_| "reference timer failed")?;
+                let obj_ptr: *mut core::ffi::c_void = core::ptr::without_provenance_mut(obj.addr());
+                let mut found_h = Handle::NULL;
+                let wrong_access = [0u32, 0x0001_0000u32];
+                let wrong_attrs = [nk_ntabi::ob::OBJ_INHERIT, 0x001F_0003u32];
+                let right_info = [0u32, 0x001F_0003u32];
+                // SAFETY: `obj` keeps the timer referenced; stack buffers are valid.
+                let (m_wrong_acc, m_wrong_attr, m_right) = unsafe {
+                    (
+                        crate::object::exports::ObFindHandleForObject(
+                            core::ptr::null_mut(),
+                            obj_ptr,
+                            core::ptr::null(),
+                            wrong_access.as_ptr().cast(),
+                            &raw mut found_h,
+                        ),
+                        crate::object::exports::ObFindHandleForObject(
+                            core::ptr::null_mut(),
+                            obj_ptr,
+                            core::ptr::null(),
+                            wrong_attrs.as_ptr().cast(),
+                            &raw mut found_h,
+                        ),
+                        crate::object::exports::ObFindHandleForObject(
+                            core::ptr::null_mut(),
+                            obj_ptr,
+                            core::ptr::null(),
+                            right_info.as_ptr().cast(),
+                            &raw mut found_h,
+                        ),
+                    )
+                };
+                if m_wrong_acc != 0 || m_wrong_attr != 0 || m_right == 0 || found_h != h_timer {
+                    return Err("ObFindHandleForObject did not filter by HandleInformation");
+                }
+                Ok(())
+            })();
+            for h in [h_timer, h_ir, h_apc_res, h_iocp_res] {
+                if !h.is_null() {
+                    let _ = NtClose(h);
+                }
+            }
+            four_ok?;
             Ok(())
         })();
         let _ = NtClose(unnamed);
@@ -2529,6 +2636,12 @@ mod handle_services {
                     STATUS_SUCCESS,
                 )?;
             }
+            // Class 6 (ObjectSessionObjectInformation) fails on repeat.
+            expect(
+                "session object class a second time",
+                set(directory, 6, &[], 0),
+                STATUS_ACCESS_DENIED,
+            )?;
             Ok(())
         })();
         let _ = set(event, FLAGS, &[0, 0], 2);

@@ -41,6 +41,13 @@ pub(crate) fn register_object_types() {
     }
     // SAFETY: called once during single-threaded early boot before concurrent object creation.
     unsafe {
+        object::Kind::<UserTimer>::new().register(TypeProcedures {
+            delete: Some(timer2_deleted),
+            ..Default::default()
+        });
+    }
+    // SAFETY: called once during single-threaded early boot before concurrent object creation.
+    unsafe {
         object::Kind::<UserTimer2>::new().register(TypeProcedures {
             delete: Some(timer2_deleted),
             ..Default::default()
@@ -434,17 +441,56 @@ pub(crate) fn cancel_wait_completion_packet(
     }
 }
 
-// ---- Timer2 (`TIMER_TYPE`) ------------------------------------------------
+// ---- Timer (`TIMER_TYPE`) and IR/Timer2 (`IR_TIMER_TYPE`) -----------------
 
-/// Body of a `TIMER_TYPE` object: starts with `KTIMER2` -> `KTIMER` -> `DISPATCHER_HEADER`.
+/// Body of a `TIMER_TYPE` object (`NtCreateTimer`): starts with `KTIMER2` -> `KTIMER` -> `DISPATCHER_HEADER`.
+#[repr(C)]
+pub(crate) struct UserTimer {
+    timer: object::Opaque<KTIMER2>,
+}
+
+// SAFETY: `TIMER_TYPE` bodies are `UserTimer` initialized before publication.
+unsafe impl object::TypedBody for UserTimer {
+    const TYPE: &'static object::ObjectType = &object::TIMER_TYPE;
+}
+
+crate::define_right!(UserTimer =>
+    struct ClassicTimerModifyState = 0x0002;
+);
+
+// SAFETY: `UserTimer`'s only field is `Opaque<KTIMER2>`, synchronized by
+// `ke::timer` / `ke::timer2`, so `&UserTimer` is sound across all live refs.
+unsafe impl object::SafeBody for UserTimer {}
+
+impl UserTimer {
+    /// Allocate and initialize a `TIMER_TYPE` object, unnamed or named `leaf`.
+    fn create(leaf: Option<&[u16]>, t2_attrs: u32) -> Option<ObRef<Self>> {
+        let init = object::InitPinned::infallible(
+            Self {
+                timer: object::Opaque::zeroed(),
+            },
+            |placed| {
+                placed.init_timer2(|t| &t.timer, t2_attrs);
+                Ok(())
+            },
+        );
+        match leaf {
+            Some(l) => object::create_named_in_place(l, init),
+            None => object::create_in_place(init),
+        }
+    }
+}
+
+/// Body of an `IR_TIMER_TYPE` object (`NtCreateTimer2` / `NtCreateIRTimer`):
+/// starts with `KTIMER2` -> `KTIMER` -> `DISPATCHER_HEADER`.
 #[repr(C)]
 pub(crate) struct UserTimer2 {
     timer: object::Opaque<KTIMER2>,
 }
 
-// SAFETY: `TIMER_TYPE` bodies are `UserTimer2` initialized before publication.
+// SAFETY: `IR_TIMER_TYPE` bodies are `UserTimer2` initialized before publication.
 unsafe impl object::TypedBody for UserTimer2 {
-    const TYPE: &'static object::ObjectType = &object::TIMER_TYPE;
+    const TYPE: &'static object::ObjectType = &object::IR_TIMER_TYPE;
 }
 
 crate::define_right!(UserTimer2 =>
@@ -456,7 +502,7 @@ crate::define_right!(UserTimer2 =>
 unsafe impl object::SafeBody for UserTimer2 {}
 
 impl UserTimer2 {
-    /// Allocate and initialize a `TIMER_TYPE` object, unnamed or named `leaf`.
+    /// Allocate and initialize an `IR_TIMER_TYPE` object, unnamed or named `leaf`.
     fn create(leaf: Option<&[u16]>, t2_attrs: u32) -> Option<ObRef<Self>> {
         let init = object::InitPinned::infallible(
             Self {
@@ -496,8 +542,12 @@ pub(super) fn create_timer2_core(
     desired_access: u32,
 ) -> Result<handle::PendingHandle, NtError> {
     let oa_attrs = oa.as_ref().map_or(0, |a| a.attributes());
-    let sd =
-        crate::security::assign_created_sd_for_type(oa.as_ref(), &object::TIMER_TYPE, false, rq)?;
+    let sd = crate::security::assign_created_sd_for_type(
+        oa.as_ref(),
+        &object::IR_TIMER_TYPE,
+        false,
+        rq,
+    )?;
     let Some(held) = UserTimer2::create(None, attributes) else {
         return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
     };
@@ -553,16 +603,39 @@ pub(super) fn create_ir_timer_core(
     rq: &Requestor<'_>,
     id: u32,
     desired_access: u32,
-) -> Result<
-    (
-        handle::PendingHandle,
-        crate::object::PendingName<UserTimer2>,
-        bool,
-    ),
-    NtError,
-> {
+) -> Result<handle::PendingHandle, NtError> {
     check_ir_timer_access(id, rq.is_kernel())?;
-    create_timer_core(rq, desired_access, None, 0)
+    create_timer2_core(rq, None, nk_executive::timer::NOTIFICATION, desired_access)
+}
+
+/// Core implementation of `NtSetIRTimer` (set).
+pub(super) fn set_ir_timer_core(
+    rq: &Requestor<'_>,
+    timer_handle: Handle,
+    due: i64,
+) -> Result<bool, NtError> {
+    let held = handle::lookup::<UserTimer2, TimerModifyState>(timer_handle, rq)?;
+    // SAFETY: `held` keeps the `UserTimer2` alive (`KTIMER` at offset 0, no DPC).
+    let prev = unsafe {
+        crate::kcore::timer::set(
+            held.timer.as_ptr().cast::<nk_ntabi::ke::KTIMER>(),
+            due,
+            0,
+            core::ptr::null_mut(),
+        )
+    };
+    Ok(prev)
+}
+
+/// Core implementation of `NtSetIRTimer` (cancel).
+pub(super) fn cancel_ir_timer_core(
+    rq: &Requestor<'_>,
+    timer_handle: Handle,
+) -> Result<bool, NtError> {
+    let held = handle::lookup::<UserTimer2, TimerModifyState>(timer_handle, rq)?;
+    // SAFETY: `held` keeps the `KTIMER2` alive.
+    let was_set = unsafe { timer2::cancel(held.timer.as_ptr()) };
+    Ok(was_set)
 }
 
 /// Windows' `ExpCheckIRTimerAccess`: whether the caller may make an IR
@@ -635,7 +708,7 @@ pub(super) fn create_timer_core(
 ) -> Result<
     (
         handle::PendingHandle,
-        crate::object::PendingName<UserTimer2>,
+        crate::object::PendingName<UserTimer>,
         bool,
     ),
     NtError,
@@ -672,7 +745,7 @@ pub(super) fn create_timer_core(
         0
     };
     let leaf = (!name.is_empty()).then(|| crate::object::leaf(&name));
-    let Some(obj) = UserTimer2::create(leaf, t2_attrs) else {
+    let Some(obj) = UserTimer::create(leaf, t2_attrs) else {
         return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
     };
     if let Some(ref sd_bytes) = sd
@@ -722,7 +795,7 @@ pub(super) fn open_timer_core(
     let Some(wide) = oa.into_name() else {
         return Err(nk_ntabi::nt_err!(STATUS_OBJECT_NAME_INVALID));
     };
-    let (held, granted) = crate::object::open_by_name_typed::<UserTimer2>(
+    let (held, granted) = crate::object::open_by_name_typed::<UserTimer>(
         nk_ntabi::ob::Handle::from_raw(root),
         &wide,
         oa_attrs,
@@ -741,15 +814,15 @@ pub(super) fn open_timer_core(
     )
 }
 
-/// Core implementation of `NtSetTimer` / `NtSetTimerEx` / `NtSetIRTimer`.
+/// Core implementation of `NtSetTimer` / `NtSetTimerEx`.
 pub(super) fn set_timer_core(
     rq: &Requestor<'_>,
     timer_handle: Handle,
     due: i64,
     period: i32,
 ) -> Result<bool, NtError> {
-    let held = handle::lookup::<UserTimer2, TimerModifyState>(timer_handle, rq)?;
-    // SAFETY: `held` keeps the `UserTimer2` alive (`KTIMER` at offset 0, no DPC).
+    let held = handle::lookup::<UserTimer, ClassicTimerModifyState>(timer_handle, rq)?;
+    // SAFETY: `held` keeps the `UserTimer` alive (`KTIMER` at offset 0, no DPC).
     // Call `KeSetTimerEx` directly with the millisecond `period` so the full
     // `0..=i32::MAX` ms legacy range is preserved without 100ns overflow.
     let prev = unsafe {
@@ -765,7 +838,7 @@ pub(super) fn set_timer_core(
 
 /// Core implementation of `NtCancelTimer`.
 pub(super) fn cancel_timer_core(rq: &Requestor<'_>, timer_handle: Handle) -> Result<bool, NtError> {
-    let held = handle::lookup::<UserTimer2, TimerModifyState>(timer_handle, rq)?;
+    let held = handle::lookup::<UserTimer, ClassicTimerModifyState>(timer_handle, rq)?;
     // SAFETY: `held` keeps the `KTIMER2` alive.
     let was_set = unsafe { timer2::cancel(held.timer.as_ptr()) };
     Ok(was_set)
