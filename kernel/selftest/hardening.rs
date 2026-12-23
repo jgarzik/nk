@@ -6467,8 +6467,13 @@ nk_harden_ss_end:
                         &[0u8; size_of::<PORT_MESSAGE>()],
                     )
                     .ok_or("zero PORT_MESSAGE")?;
+                // Client sends a sync request with a 1ms timeout while unreceived
+                // (also carrying non-zero stale `MessageId` as `CsrClientCallServer`
+                // does on stack buffers — `ALPC_MSGFLG_SYNC_REQUEST` ignores it):
+                // Windows turns the queued message in place into `LPC_CANCELED` (0x000c).
                 let mut reply_buf = req;
                 req.TotalLength = size_of::<PORT_MESSAGE>() as u16;
+                req.MessageId = 0x7FFF_9EAB;
                 let mut reply_len = size_of::<PORT_MESSAGE>();
                 let short_to: i64 = -10_000; // 1 ms
                 // SAFETY: kernel pointers.
@@ -6484,7 +6489,6 @@ nk_harden_ss_end:
                         &raw const short_to,
                     )
                 };
-                // Server receives the now-abandoned request and tries to reply.
                 let mut srv_msg: PORT_MESSAGE =
                     <PORT_MESSAGE as crate::syscall::pod::FromBytes>::read_from(
                         &[0u8; size_of::<PORT_MESSAGE>()],
@@ -6504,27 +6508,268 @@ nk_harden_ss_end:
                         &raw const short_to,
                     )
                 };
-                let mut st_reply = STATUS_SUCCESS;
-                if st_recv == STATUS_SUCCESS {
-                    // Server replies to the abandoned message as RPC does
-                    // (a release of it on the connection port). The client's
-                    // port is still connected, so the reply succeeds and is
-                    // dropped, and the `DELIVERED_SENDERS` entry goes.
-                    // SAFETY: kernel pointers.
-                    st_reply = unsafe {
-                        crate::syscall::nt::NtAlpcSendWaitReceivePort(
-                            srv_port,
-                            ALPC_MSGFLG_RELEASE_MESSAGE,
-                            &raw mut srv_msg,
-                            core::ptr::null_mut(),
-                            core::ptr::null_mut(),
-                            core::ptr::null_mut(),
-                            core::ptr::null_mut(),
-                            core::ptr::null(),
-                        )
-                    };
+                let unrecv_canceled_ok = st_req == STATUS_TIMEOUT
+                    && st_recv == STATUS_SUCCESS
+                    && srv_msg.Type == nk_ntabi::alpc::LPC_CANCELED
+                    && srv_msg.DataLength == 0
+                    && srv_msg.MessageId != 0
+                    && srv_msg.ClientViewSizeOrCallbackId != 0;
+
+                // Async send with `ALPC_MESSAGE_CONTEXT_ATTRIBUTE`: header stays
+                // untouched while `ALPC_CONTEXT_ATTR` receives kernel-assigned
+                // `MessageId` + `CallbackId` and preserves `MessageContext`.
+                #[repr(C)]
+                struct SendCtxAttrBuf {
+                    hdr: nk_ntabi::alpc::ALPC_MESSAGE_ATTRIBUTES,
+                    ctx: nk_ntabi::alpc::ALPC_CONTEXT_ATTR,
                 }
-                let after_senders = crate::alpc::delivered_sender_count();
+                let mut ctx_buf = SendCtxAttrBuf {
+                    hdr: nk_ntabi::alpc::ALPC_MESSAGE_ATTRIBUTES {
+                        AllocatedAttributes: nk_ntabi::alpc::ALPC_MESSAGE_CONTEXT_ATTRIBUTE,
+                        ValidAttributes: nk_ntabi::alpc::ALPC_MESSAGE_CONTEXT_ATTRIBUTE,
+                    },
+                    ctx: nk_ntabi::alpc::ALPC_CONTEXT_ATTR {
+                        PortContext: nk_ntabi::user::UserVa::NULL,
+                        MessageContext: nk_ntabi::user::UserVa::from_usize(0xCAFE_1234),
+                        Sequence: 0,
+                        MessageId: 0,
+                        CallbackId: 0,
+                        _pad: 0,
+                    },
+                };
+                let mut async_req = req;
+                async_req.MessageId = 0;
+                async_req.ClientViewSizeOrCallbackId = 0x7777;
+                // SAFETY: kernel stack buffers.
+                let st_async_send = unsafe {
+                    crate::syscall::nt::NtAlpcSendWaitReceivePort(
+                        cli_port,
+                        0,
+                        &raw mut async_req,
+                        &raw mut ctx_buf.hdr,
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                        core::ptr::null(),
+                    )
+                };
+                let async_ctx_ok = st_async_send == STATUS_SUCCESS
+                    && async_req.MessageId == 0
+                    && async_req.ClientViewSizeOrCallbackId == 0x7777
+                    && ctx_buf.ctx.MessageId != 0
+                    && ctx_buf.ctx.CallbackId != 0
+                    && ctx_buf.ctx.CallbackId != 0x7777
+                    && ctx_buf.ctx.MessageContext.addr() == 0xCAFE_1234;
+                // Server retrieves the async request so it is held; test cancel
+                // semantics (`STATUS_MESSAGE_RETRIEVED`, `STATUS_PENDING`,
+                // `STATUS_REQUEST_CANCELED`, `STATUS_INVALID_MESSAGE`).
+                srv_len = size_of::<PORT_MESSAGE>();
+                // SAFETY: kernel stack pointers.
+                let st_recv_a = unsafe {
+                    crate::syscall::nt::NtAlpcSendWaitReceivePort(
+                        srv_port,
+                        0,
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                        &raw mut srv_msg,
+                        &raw mut srv_len,
+                        core::ptr::null_mut(),
+                        &raw const short_to,
+                    )
+                };
+                let mut cancel_ctx = ctx_buf.ctx;
+                // SAFETY: kernel stack pointer.
+                let st_canc_bad_flags = unsafe {
+                    crate::syscall::nt::NtAlpcCancelMessage(srv_port, 0x10, &raw mut cancel_ctx)
+                };
+                let mut zero_ctx = cancel_ctx;
+                zero_ctx.MessageId = 0;
+                // SAFETY: kernel stack pointer.
+                let st_canc_zero = unsafe {
+                    crate::syscall::nt::NtAlpcCancelMessage(srv_port, 0, &raw mut zero_ctx)
+                };
+                // Client cancels held request -> `STATUS_MESSAGE_RETRIEVED`.
+                // SAFETY: kernel stack pointer.
+                let st_canc_cli = unsafe {
+                    crate::syscall::nt::NtAlpcCancelMessage(cli_port, 0, &raw mut cancel_ctx)
+                };
+                // Server cancels held request -> `STATUS_PENDING` + client gets `LPC_CANCELED`.
+                // SAFETY: kernel stack pointer.
+                let st_canc_srv1 = unsafe {
+                    crate::syscall::nt::NtAlpcCancelMessage(srv_port, 0, &raw mut cancel_ctx)
+                };
+                // Second server cancel -> `STATUS_REQUEST_CANCELED`.
+                // SAFETY: kernel stack pointer.
+                let st_canc_srv2 = unsafe {
+                    crate::syscall::nt::NtAlpcCancelMessage(srv_port, 0, &raw mut cancel_ctx)
+                };
+                // Server's 1st reply consumes tombstone -> `STATUS_REQUEST_CANCELED`;
+                // 2nd reply -> `STATUS_INVALID_MESSAGE`.
+                // SAFETY: kernel stack pointer.
+                let st_rep_after_canc1 = unsafe {
+                    crate::syscall::nt::NtAlpcSendWaitReceivePort(
+                        srv_port,
+                        ALPC_MSGFLG_RELEASE_MESSAGE,
+                        &raw mut srv_msg,
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                        core::ptr::null(),
+                    )
+                };
+                // SAFETY: kernel stack pointer.
+                let st_rep_after_canc2 = unsafe {
+                    crate::syscall::nt::NtAlpcSendWaitReceivePort(
+                        srv_port,
+                        ALPC_MSGFLG_RELEASE_MESSAGE,
+                        &raw mut srv_msg,
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                        core::ptr::null(),
+                    )
+                };
+                let mut cli_canc_msg = req;
+                let mut cli_canc_len = size_of::<PORT_MESSAGE>();
+                // SAFETY: kernel stack pointers.
+                let st_cli_got_canc = unsafe {
+                    crate::syscall::nt::NtAlpcSendWaitReceivePort(
+                        cli_port,
+                        0,
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                        &raw mut cli_canc_msg,
+                        &raw mut cli_canc_len,
+                        core::ptr::null_mut(),
+                        &raw const short_to,
+                    )
+                };
+                let cancel_ok = st_recv_a == STATUS_SUCCESS
+                    && st_canc_bad_flags == STATUS_INVALID_PARAMETER
+                    && st_canc_zero == nk_ntabi::status::STATUS_MESSAGE_NOT_FOUND
+                    && st_canc_cli == nk_ntabi::status::STATUS_MESSAGE_RETRIEVED
+                    && st_canc_srv1 == STATUS_PENDING
+                    && st_canc_srv2 == nk_ntabi::status::STATUS_REQUEST_CANCELED
+                    && st_rep_after_canc1 == nk_ntabi::status::STATUS_REQUEST_CANCELED
+                    && st_rep_after_canc2 == nk_ntabi::status::STATUS_INVALID_MESSAGE
+                    && st_cli_got_canc == STATUS_SUCCESS
+                    && cli_canc_msg.Type == nk_ntabi::alpc::LPC_CANCELED
+                    && cli_canc_msg.MessageId == ctx_buf.ctx.MessageId;
+
+                // Continuation without `RELEASE_MESSAGE` transfers ownership to
+                // client; server's later release fails with `STATUS_ACCESS_DENIED`.
+                let mut cont_req = req;
+                cont_req.MessageId = 0;
+                // SAFETY: kernel stack pointers.
+                let _ = unsafe {
+                    crate::syscall::nt::NtAlpcSendWaitReceivePort(
+                        cli_port,
+                        0,
+                        &raw mut cont_req,
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                        core::ptr::null(),
+                    )
+                };
+                srv_len = size_of::<PORT_MESSAGE>();
+                // SAFETY: kernel stack pointers.
+                let _ = unsafe {
+                    crate::syscall::nt::NtAlpcSendWaitReceivePort(
+                        srv_port,
+                        0,
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                        &raw mut srv_msg,
+                        &raw mut srv_len,
+                        core::ptr::null_mut(),
+                        &raw const short_to,
+                    )
+                };
+                // Continue without `ALPC_MSGFLG_RELEASE_MESSAGE`.
+                // SAFETY: kernel stack pointer.
+                let st_cont = unsafe {
+                    crate::syscall::nt::NtAlpcSendWaitReceivePort(
+                        srv_port,
+                        0,
+                        &raw mut srv_msg,
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                        core::ptr::null(),
+                    )
+                };
+                // Server no longer owns the message -> `STATUS_ACCESS_DENIED`.
+                // SAFETY: kernel stack pointer.
+                let st_cont_denied = unsafe {
+                    crate::syscall::nt::NtAlpcSendWaitReceivePort(
+                        srv_port,
+                        ALPC_MSGFLG_RELEASE_MESSAGE,
+                        &raw mut srv_msg,
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                        core::ptr::null(),
+                    )
+                };
+                // Client receives continuation and releases it back to server.
+                let mut cli_cont = req;
+                let mut cli_cont_len = size_of::<PORT_MESSAGE>();
+                // SAFETY: kernel stack pointers.
+                let st_cli_cont = unsafe {
+                    crate::syscall::nt::NtAlpcSendWaitReceivePort(
+                        cli_port,
+                        0,
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                        &raw mut cli_cont,
+                        &raw mut cli_cont_len,
+                        core::ptr::null_mut(),
+                        &raw const short_to,
+                    )
+                };
+                // SAFETY: kernel stack pointer.
+                let st_cli_rel = unsafe {
+                    crate::syscall::nt::NtAlpcSendWaitReceivePort(
+                        cli_port,
+                        ALPC_MSGFLG_RELEASE_MESSAGE,
+                        &raw mut cli_cont,
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                        core::ptr::null(),
+                    )
+                };
+                srv_len = size_of::<PORT_MESSAGE>();
+                // SAFETY: kernel stack pointers.
+                let st_srv_fin = unsafe {
+                    crate::syscall::nt::NtAlpcSendWaitReceivePort(
+                        srv_port,
+                        0,
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                        &raw mut srv_msg,
+                        &raw mut srv_len,
+                        core::ptr::null_mut(),
+                        &raw const short_to,
+                    )
+                };
+                let cont_ok = st_cont == STATUS_SUCCESS
+                    && st_cont_denied == STATUS_ACCESS_DENIED
+                    && st_cli_cont == STATUS_SUCCESS
+                    && (cli_cont.Type & 0x20FF)
+                        == (nk_ntabi::alpc::LPC_REQUEST
+                            | nk_ntabi::alpc::LPC_CONTINUATION_REQUIRED)
+                    && st_cli_rel == STATUS_SUCCESS
+                    && st_srv_fin == STATUS_SUCCESS
+                    && srv_msg.Type == nk_ntabi::alpc::LPC_REPLY;
+
                 // Verify `MaxMessageLength` (256 total bytes) is not double-counted:
                 // a 240-byte payload has TotalLength = 280 > 256 and must be rejected.
                 #[repr(C)]
@@ -6554,23 +6799,27 @@ nk_harden_ss_end:
                         core::ptr::null(),
                     )
                 };
-                // A request whose client port then closes: the reply fails
-                // with `STATUS_PORT_DISCONNECTED`, as in Windows.
-                // SAFETY: kernel pointers.
+                // Held async request whose client port closes: server's 1st reply
+                // returns `STATUS_REQUEST_CANCELED`, 2nd returns
+                // `STATUS_INVALID_MESSAGE`, and server receives `LPC_PORT_CLOSED`
+                // with 8-byte creation time payload.
+                let mut held_req = req;
+                held_req.MessageId = 0;
+                // SAFETY: kernel stack pointers.
                 let st_req2 = unsafe {
                     crate::syscall::nt::NtAlpcSendWaitReceivePort(
                         cli_port,
-                        ALPC_MSGFLG_SYNC_REQUEST,
-                        &raw mut req,
+                        0,
+                        &raw mut held_req,
                         core::ptr::null_mut(),
-                        &raw mut reply_buf,
-                        &raw mut reply_len,
                         core::ptr::null_mut(),
-                        &raw const short_to,
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                        core::ptr::null(),
                     )
                 };
                 srv_len = size_of::<PORT_MESSAGE>();
-                // SAFETY: kernel pointers.
+                // SAFETY: kernel stack pointers.
                 let st_recv2 = unsafe {
                     crate::syscall::nt::NtAlpcSendWaitReceivePort(
                         srv_port,
@@ -6584,7 +6833,7 @@ nk_harden_ss_end:
                     )
                 };
                 let _ = crate::syscall::nt::NtClose(cli_port);
-                // SAFETY: kernel pointers.
+                // SAFETY: kernel stack pointer.
                 let st_reply2 = unsafe {
                     crate::syscall::nt::NtAlpcSendWaitReceivePort(
                         srv_port,
@@ -6597,21 +6846,83 @@ nk_harden_ss_end:
                         core::ptr::null(),
                     )
                 };
+                // SAFETY: kernel stack pointer.
+                let st_reply2_again = unsafe {
+                    crate::syscall::nt::NtAlpcSendWaitReceivePort(
+                        srv_port,
+                        ALPC_MSGFLG_RELEASE_MESSAGE,
+                        &raw mut srv_msg,
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                        core::ptr::null(),
+                    )
+                };
+                #[repr(C)]
+                struct PortClosedMsg {
+                    hdr: PORT_MESSAGE,
+                    create_time: i64,
+                }
+                let mut closed_msg = PortClosedMsg {
+                    hdr: req,
+                    create_time: 0,
+                };
+                let mut closed_len = size_of::<PortClosedMsg>();
+                // SAFETY: kernel stack pointers.
+                let st_closed_notice = unsafe {
+                    crate::syscall::nt::NtAlpcSendWaitReceivePort(
+                        srv_port,
+                        0,
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                        &raw mut closed_msg.hdr,
+                        &raw mut closed_len,
+                        core::ptr::null_mut(),
+                        &raw const short_to,
+                    )
+                };
                 let _ = crate::syscall::nt::NtClose(comm_port);
                 let _ = crate::syscall::nt::NtClose(srv_port);
-                if st_reply != STATUS_SUCCESS {
-                    kprintln!("selftest: ALPC reply to a timed-out request: {st_reply:#x}");
-                    return Err("ALPC release-reply to a timed-out request did not succeed");
+                let after_senders = crate::alpc::delivered_sender_count();
+                if !unrecv_canceled_ok {
+                    return Err(
+                        "unreceived sync timeout did not convert queued msg to LPC_CANCELED",
+                    );
                 }
-                if st_req2 != STATUS_TIMEOUT
+                if !async_ctx_ok {
+                    return Err(
+                        "async send did not leave header untouched and fill ALPC_CONTEXT_ATTR",
+                    );
+                }
+                if !cancel_ok {
+                    return Err(
+                        "NtAlpcCancelMessage did not match Windows 10 status/delivery semantics",
+                    );
+                }
+                if !cont_ok {
+                    return Err("ALPC continuation did not transfer ownership cleanly");
+                }
+                if st_req2 != STATUS_SUCCESS
                     || st_recv2 != STATUS_SUCCESS
-                    || st_reply2 != nk_ntabi::status::STATUS_PORT_DISCONNECTED
+                    || st_reply2 != nk_ntabi::status::STATUS_REQUEST_CANCELED
+                    || st_reply2_again != nk_ntabi::status::STATUS_INVALID_MESSAGE
                 {
                     kprintln!(
-                        "selftest: ALPC reply after client close: {st_req2:#x} {st_recv2:#x} {st_reply2:#x}"
+                        "selftest: ALPC reply after client close: {st_req2:#x} {st_recv2:#x} {st_reply2:#x} {st_reply2_again:#x}"
                     );
                     return Err(
-                        "ALPC reply to a closed client did not fail with STATUS_PORT_DISCONNECTED",
+                        "ALPC reply after client close did not return REQUEST_CANCELED then INVALID_MESSAGE",
+                    );
+                }
+                if st_closed_notice != STATUS_SUCCESS
+                    || closed_msg.hdr.Type != nk_ntabi::alpc::LPC_PORT_CLOSED
+                    || closed_msg.hdr.DataLength != 8
+                    || !closed_msg.hdr.ClientId.UniqueProcess.is_null()
+                    || !closed_msg.hdr.ClientId.UniqueThread.is_null()
+                {
+                    return Err(
+                        "LPC_PORT_CLOSED notice did not carry 8-byte creation time and zero ClientId",
                     );
                 }
                 if st_big != nk_ntabi::status::STATUS_PORT_MESSAGE_TOO_LONG {
@@ -6619,11 +6930,8 @@ nk_harden_ss_end:
                         "ALPC accepted TotalLength > MaxMessageLength (double-counted header)",
                     );
                 }
-                if st_req != STATUS_TIMEOUT
-                    || st_recv != STATUS_SUCCESS
-                    || after_senders > before_senders
-                {
-                    return Err("ALPC abandoned sync request leaked DELIVERED_SENDERS record");
+                if after_senders > before_senders {
+                    return Err("ALPC abandoned/canceled requests leaked DELIVERED_SENDERS record");
                 }
                 // Verify `NtAlpcConnectPort` with `BufferLength == NULL` bounds the
                 // connect reply to `connection_message.TotalLength` rather than the
@@ -6913,6 +7221,7 @@ nk_harden_ss_end:
                             {
                                 return Err("ALPC handle-type test: NtCreateEvent failed");
                             }
+                            (*sc).smsg.Type = 0xFFFF; // forged LPC_KERNELMODE_MESSAGE + bogus kind
                             (*sc).smsg.TotalLength = size_of::<PORT_MESSAGE>() as u16;
                             (*sc).s_hdr = nk_ntabi::alpc::ALPC_MESSAGE_ATTRIBUTES {
                                 AllocatedAttributes: nk_ntabi::alpc::ALPC_MESSAGE_HANDLE_ATTRIBUTE,
@@ -6965,6 +7274,13 @@ nk_harden_ss_end:
                             }) != STATUS_SUCCESS
                             {
                                 return Err("ALPC handle-type test: recv failed");
+                            }
+                            // User-mode sender's `Type` must be sanitized to 0x6F01
+                            // (`LPC_REQUEST | LPC_CONTINUATION_REQUIRED | 0x4F00`, no 0x8000).
+                            if (*sc).rmsg.Type != 0x6F01 {
+                                return Err(
+                                    "ALPC user-mode message Type was not sanitized to 0x6F01",
+                                );
                             }
                             let (hi_p, hi_ret_p) =
                                 ((&raw mut (*sc).hi).cast(), &raw mut (*sc).hi_ret);

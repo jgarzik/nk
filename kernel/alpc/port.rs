@@ -146,7 +146,6 @@ pub(crate) fn connect_kernel_port(
             timeout: None,
             payload: Vec::new(),
             msg_ctx: 0,
-            conn_cb_id: 0,
             view_tx: None,
             client_section: None,
             server_check: ServerIdentityCheck::None,
@@ -228,6 +227,7 @@ pub(super) fn create_port_core(
     oa: Option<CapturedObjectAttributes>,
     flags: u32,
     max_len: usize,
+    kind: nk_alpc::PortKind,
 ) -> Result<
     (
         handle::PendingHandle,
@@ -271,7 +271,7 @@ pub(super) fn create_port_core(
     let port_id = {
         let mut st = STATE.lock();
         st.engine
-            .create_connection_port(flags, max_len)
+            .create_connection_port_with_kind(flags, max_len, kind)
             .map_err(alpc_err)?
     };
 
@@ -341,7 +341,6 @@ pub(super) struct ConnectRequest<'a> {
     pub(super) timeout: Option<i64>,
     pub(super) payload: Vec<u8>,
     pub(super) msg_ctx: usize,
-    pub(super) conn_cb_id: usize,
     pub(super) view_tx: Option<ViewTransfer>,
     /// Optional legacy `PORT_VIEW` backing section to register directly on the
     /// newly created client port (so it is owned and reclaimed with the client
@@ -361,6 +360,8 @@ pub(super) struct ConnectedPort {
     pub(super) client_id: PortId,
     pub(super) client_obj: ObRef<AlpcPort>,
     pub(super) msg_id: MessageId,
+    pub(super) callback_id: u32,
+    pub(super) sequence: u32,
     pub(super) client_sec_id: Option<u64>,
     /// `None` for asynchronous connections (already fired after handle install
     /// via `async_wake`), `Some(outcome)` for synchronous connections.
@@ -407,7 +408,6 @@ fn connect_core_inner(
         timeout,
         payload,
         msg_ctx,
-        conn_cb_id,
         mut view_tx,
         client_section,
         server_check,
@@ -471,6 +471,8 @@ fn connect_core_inner(
     let conn_id = conn_obj.id;
 
     let (pid, tid) = current_ids();
+    let owner_create_time = crate::process::process::CurrentProcess::get()
+        .map_or(0, |p| p.with(crate::process::process::Process::create_time));
     let waiter = (!is_async).then(WaiterEvent::new);
     let mut waiter_slot = waiter.clone();
     let sender_snap = capture_current_sender();
@@ -479,7 +481,7 @@ fn connect_core_inner(
     let mut sender_slot = Some(sender_snap);
     let mut pending_client_sec = client_section;
 
-    let begin_res: Result<(PortId, MessageId, Option<u64>, ReadyWake), NtError> = {
+    let begin_res = {
         let mut st = STATE.lock();
         let pre_sec_id = if let Some((_, _, sz)) = pending_client_sec {
             let id = st.next_section_id;
@@ -505,6 +507,7 @@ fn connect_core_inner(
             &mut sender_slot,
         ) {
             Ok((cid, mid, wake)) => {
+                st.engine.set_owner_create_time(cid, owner_create_time);
                 if from_driver {
                     st.engine.mark_kernel_mode(conn_id, mid);
                 }
@@ -524,16 +527,13 @@ fn connect_core_inner(
                         remote_view_base: 0,
                     });
                 }
-                if is_async {
-                    if msg_ctx != 0 {
-                        st.engine.set_pending_message_context(mid, msg_ctx);
-                    }
-                    if conn_cb_id != 0 {
-                        st.engine.set_pending_callback_id(mid, conn_cb_id);
-                    }
+                if is_async && msg_ctx != 0 {
+                    st.engine.set_pending_message_context(mid, msg_ctx);
                 }
+                let cb_id = st.engine.pending_callback_id(mid);
+                let seq = st.engine.arrivals(conn_id);
                 let rw = ReadyWake::prepare(&st, wake);
-                Ok((cid, mid, pre_sec_id, rw))
+                Ok((cid, mid, cb_id, seq, pre_sec_id, rw))
             }
             Err(e) => Err(alpc_err(e)),
         }
@@ -541,7 +541,7 @@ fn connect_core_inner(
     drop(sender_slot);
     drop(waiter_slot);
     drop(pending_client_sec);
-    let (client_id, msg_id, client_sec_id, ready_wake) = begin_res?;
+    let (client_id, msg_id, callback_id, sequence, client_sec_id, ready_wake) = begin_res?;
 
     // Create the client-side `AlpcPort` object now so it is registered before
     // the server accepts and sends messages back.
@@ -561,6 +561,8 @@ fn connect_core_inner(
             client_id,
             client_obj,
             msg_id,
+            callback_id,
+            sequence,
             client_sec_id,
             outcome: None,
             async_wake: Some(ready_wake),
@@ -575,16 +577,17 @@ fn connect_core_inner(
         .as_ref()
         .expect("sync connect has waiter")
         .wait_until(timeout, alertable, wait_mode);
-    let (outcome, abandoned, abandoned_waiter) = {
+    let (outcome, abandoned, abandoned_res) = {
         let mut st = STATE.lock();
         if wst == STATUS_SUCCESS {
             (st.engine.take_reply(msg_id), false, None)
         } else {
-            let (ao, aw) = st.engine.abandon_pending(msg_id);
-            (ao, true, aw)
+            let mut ab = st.engine.abandon_pending(msg_id);
+            let out = ab.outcome.take();
+            (out, true, Some(ab))
         }
     };
-    drop(abandoned_waiter);
+    drop(abandoned_res);
     if abandoned {
         remove_delivered_sender(msg_id.0);
     }
@@ -605,6 +608,8 @@ fn connect_core_inner(
         client_id,
         client_obj,
         msg_id,
+        callback_id,
+        sequence,
         client_sec_id,
         outcome: Some(outcome),
         async_wake: None,
@@ -845,12 +850,44 @@ pub(super) fn register_thread_terminate_port(rq: &Requestor<'_>, port_handle: Ha
     Ok(NtSuccess::SUCCESS)
 }
 
-/// Clean up any terminate ports registered by `thread_addr` on thread exit.
-pub(crate) fn notify_thread_terminated(thread_addr: usize) {
-    let mut st = STATE.lock();
-    st.terminate_ports.retain(|&(t, _)| t != thread_addr);
-    if st.terminate_ports.is_empty() {
-        st.terminate_ports.shrink_to_fit();
+/// Deliver `LPC_CLIENT_DIED` (carrying the exiting thread's 8-byte creation
+/// time) to every port registered by `thread_addr` via
+/// `NtRegisterThreadTerminatePort`, and wake those servers outside `STATE`.
+pub(crate) fn notify_thread_terminated(
+    thread_addr: usize,
+    pid: usize,
+    tid: usize,
+    create_time: i64,
+) {
+    let wakes = {
+        let mut st = STATE.lock();
+        let mut matched = Vec::new();
+        let mut i = 0;
+        while i < st.terminate_ports.len() {
+            if st.terminate_ports[i].0 == thread_addr {
+                let (_, port_id) = st.terminate_ports.swap_remove(i);
+                if matched.try_reserve(1).is_ok() {
+                    matched.push(port_id);
+                }
+            } else {
+                i += 1;
+            }
+        }
+        if st.terminate_ports.is_empty() {
+            st.terminate_ports.shrink_to_fit();
+        }
+        let mut ready = Vec::new();
+        for port_id in matched {
+            if let Some(wake) = st.engine.notify_client_died(port_id, pid, tid, create_time)
+                && ready.try_reserve(1).is_ok()
+            {
+                ready.push(ReadyWake::prepare(&st, wake));
+            }
+        }
+        ready
+    };
+    for rw in wakes {
+        rw.fire();
     }
 }
 

@@ -81,73 +81,7 @@ its not-implemented status and is named in the boot's `trace=miss` output.
 ## ALPC and LPC
 
 What Windows does below was measured on Windows 10 19045 from user mode
-with `tools/oracle.py`. NK's ALPC self-tests (`kernel/selftest/alpc.rs`)
-call the services with kernel previous mode, so no test here checks an
-access right or a user-mode buffer.
-
-### What a send is, and who owns the message, is decided by guesses
-
-`send_wait_receive_core` (`kernel/alpc/msg.rs`) decides what a send is
-from `is_sync`, `is_async_req`, `is_release_delivered` and
-`explicit_reply`, which read the flags, the receive buffer, the context
-attribute and the `Type` and `CallbackId` the sender wrote. Windows
-decides by two things only. A send with a `MessageId` continues a message
-its caller received: with `ALPC_MSGFLG_RELEASE_MESSAGE` it is the reply
-(`LPC_REPLY`, 0x0002, to a waiting thread or to the requester's queue)
-and the message is done; without it the other side receives it typed
-0x2001 and owns it, and the first side's later release fails with
-`STATUS_ACCESS_DENIED`. An id that names nothing its caller holds fails
-with `STATUS_INVALID_MESSAGE` (0xC0000702), a datagram's id included; an
-id of a connection request already accepted, or of a message held by
-another port, with `STATUS_ACCESS_DENIED`; one that was cancelled, or
-whose requester stopped waiting or closed, with
-`STATUS_REQUEST_CANCELED` (0xC0000703). A send without an id is a
-datagram (0x0003) with the release flag and a request otherwise: every
-send without the flag is a request its receiver has to release, where NK
-makes a datagram of one that neither waits nor looks like it wants an
-answer. The `CallbackId` a sender writes is ignored: the kernel assigns
-it, and a reply carries the request's.
-
-A request is typed 0x2001 and a connection request 0x200a on a port made
-by `NtAlpcCreatePort`, and 0x0001 and 0x000a on one made by
-`NtCreatePort`. NK does not record how a port was made: it delivers
-0x000a, and sets `LPC_CONTINUATION_REQUIRED` (0x2000) on a request only
-when the sender wrote it (`nk_alpc::user_message_type`). A reply carries
-the bits 0x4F00 its sender wrote on Windows and none in NK.
-
-That a user-mode sender's `Type` is replaced is tested on the host only:
-the self-tests send with kernel previous mode, whose `Type` is kept, and
-their handles cannot be used by a user-mode requestor.
-
-A send through a server's communication port needs
-`ALPC_PORFLG_ALLOW_LPC_REQUESTS` (0x20000) in the attributes the client
-connected with, else `STATUS_LPC_REQUESTS_NOT_ALLOWED` (0xC0000707); the
-client's release of such a request arrives at the server's connection
-port. Windows writes nothing back to the header of an asynchronous send;
-it fills the send's context attribute, when there is one, with the port
-context, message id and callback id. NK writes the message id into the
-header and nothing into the attribute.
-
-### The notices a port receives are not Windows'
-
-`LPC_PORT_CLOSED` on Windows carries eight data bytes, the creation time
-of the client's process, a zero `ClientId` and the communication port's
-context; NK sends it with no data. When a client closes, or a
-synchronous requester's time runs out, with a request the server has not
-received, Windows turns the queued request into `LPC_CANCELED` (0x000c);
-NK removes it. `NtRegisterThreadTerminatePort` succeeds and nothing is
-sent when the thread ends (`notify_thread_terminated`); Windows queues
-`LPC_CLIENT_DIED` (0x0006), with the thread's creation time as its eight
-data bytes, to the server of the registered port.
-
-### `NtAlpcCancelMessage` reports and delivers less than Windows
-
-Windows returns `STATUS_PENDING` when a receiver cancels a request it
-holds, queues `LPC_CANCELED` to the requester, and fails a second cancel
-and a reply with `STATUS_REQUEST_CANCELED`; a zero id fails with
-`STATUS_MESSAGE_NOT_FOUND` and an unknown one with
-`STATUS_INVALID_MESSAGE`. NK removes the message and returns success or
-`STATUS_NOT_FOUND`.
+with `tools/oracle.py`.
 
 ### Set-information classes succeed without doing anything
 

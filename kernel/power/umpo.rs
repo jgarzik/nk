@@ -87,8 +87,13 @@ unsafe extern "C" fn umpo_server(_ctx: *mut c_void) {
 
     loop {
         let send = pending_reply.take();
+        let flags = if send.is_some() {
+            nk_ntabi::alpc::ALPC_MSGFLG_RELEASE_MESSAGE
+        } else {
+            0
+        };
         let Ok((recv_hdr, recv_payload)) =
-            crate::alpc::send_wait_receive_kernel(port, 0, send, UMPO_MAX_MESSAGE_LENGTH)
+            crate::alpc::send_wait_receive_kernel(port, flags, send, UMPO_MAX_MESSAGE_LENGTH)
         else {
             consecutive_errs = consecutive_errs.saturating_add(1);
             if consecutive_errs >= 16 {

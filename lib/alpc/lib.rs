@@ -28,9 +28,54 @@ extern crate alloc;
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 use nk_ntabi::alpc::{
-    LPC_CANCELED, LPC_CONNECTION_REPLY, LPC_CONNECTION_REQUEST, LPC_CONTINUATION_REQUIRED,
-    LPC_DATAGRAM, LPC_KERNELMODE_MESSAGE, LPC_PORT_CLOSED, LPC_REPLY, LPC_REQUEST,
+    ALPC_PORFLG_ALLOW_LPC_REQUESTS, LPC_CANCELED, LPC_CLIENT_DIED, LPC_CONNECTION_REPLY,
+    LPC_CONNECTION_REQUEST, LPC_CONTINUATION_REQUIRED, LPC_DATAGRAM, LPC_KERNELMODE_MESSAGE,
+    LPC_PORT_CLOSED, LPC_REPLY, LPC_REQUEST,
 };
+
+/// How a listening connection port was created (`NtAlpcCreatePort` vs
+/// `NtCreatePort` / `NtCreateWaitablePort`).
+///
+/// Determines whether requests and connection requests carry
+/// `LPC_CONTINUATION_REQUIRED` (`0x2001` / `0x200a` on ALPC, `0x0001` /
+/// `0x000a` on legacy LPC) and whether `ServerComm` sends require
+/// `ALPC_PORFLG_ALLOW_LPC_REQUESTS` on the client port.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PortKind {
+    Alpc,
+    Lpc,
+}
+
+/// Outcome of [`Engine::cancel_message`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CancelOutcome {
+    /// Queued message was canceled in place (`STATUS_SUCCESS`).
+    Canceled,
+    /// Receiver canceled a message it currently holds; `LPC_CANCELED` was
+    /// queued to the requester (`STATUS_PENDING`).
+    Pending,
+    /// Sender attempted to cancel a message already retrieved by the receiver
+    /// (`STATUS_MESSAGE_RETRIEVED`).
+    Retrieved,
+}
+
+/// Kernel-assigned metadata returned by [`Engine::send_message`] for optional
+/// `ALPC_CONTEXT_ATTR` writeback on asynchronous sends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SendInfo {
+    pub msg_id: MessageId,
+    pub callback_id: u32,
+    pub sequence: u32,
+    pub port_context: usize,
+}
+
+/// Bounded count of accepted connection-request IDs kept as tombstones so
+/// reusing an accepted connect `MessageId` fails with `STATUS_ACCESS_DENIED`.
+const MAX_ACCEPTED_CONNECTS: usize = 512;
+/// Bounded count of `Canceled` request tombstones retained per engine so
+/// servers that never release abandoned messages cannot grow memory without
+/// bound.
+const MAX_CANCELED_SLOTS: usize = 2048;
 
 /// Unique non-zero identifier for an ALPC port inside the [`Engine`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -150,6 +195,14 @@ pub enum AlpcError {
     ConnectionRefused,
     /// Send disallowed on port in its current state (`STATUS_LPC_REQUESTS_NOT_ALLOWED`).
     LpcRequestsNotAllowed,
+    /// `MessageId` does not name an active message held by caller (`STATUS_INVALID_MESSAGE`).
+    InvalidMessage,
+    /// Held message was canceled, or requester timed out/closed (`STATUS_REQUEST_CANCELED`).
+    RequestCanceled,
+    /// `MessageId` is held by another port or is an already-accepted connect (`STATUS_ACCESS_DENIED`).
+    AccessDenied,
+    /// Zero `MessageId` passed to `NtAlpcCancelMessage` (`STATUS_MESSAGE_NOT_FOUND`).
+    MessageNotFound,
     MessageTooLong,
     ReplyMismatch,
     NotFound,
@@ -163,6 +216,7 @@ pub enum AlpcError {
 struct PortState<P, S, H, I, C> {
     id: PortId,
     role: PortRole,
+    kind: PortKind,
     flags: u32,
     max_message_len: usize,
     max_inbox_messages: usize,
@@ -170,6 +224,9 @@ struct PortState<P, S, H, I, C> {
     queued_bytes: usize,
     impersonation_level: u32,
     sequence_no: u32,
+    /// Creation time (100 ns FILETIME) of the owning process, carried as the
+    /// 8-byte payload of `LPC_PORT_CLOSED`.
+    owner_create_time: i64,
     disconnected: bool,
     /// True once the port's last handle has closed (`close_port` / `remove_port`).
     closed: bool,
@@ -179,33 +236,70 @@ struct PortState<P, S, H, I, C> {
     iocp: Option<I>,
     /// Associated kernel callback target (e.g. `(ObRef<Callback>, context)`).
     callback: Option<C>,
+    /// Bounded tombstone queue of accepted connection-request IDs on this
+    /// `Connection` port so reusing an accepted connect `MessageId` returns
+    /// `AlpcError::AccessDenied` and frees automatically when the port deletes.
+    accepted_connects: VecDeque<MessageId>,
     /// Caller-owned per-port metadata (e.g. port body, sections, security contexts).
     meta: P,
 }
 
-/// A pending synchronous request or connection awaiting a reply.
+/// Lifecycle phase of a tracked reply/continuation/connect slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SlotPhase {
+    /// Queued in `holder_port`'s inbox (not yet dequeued by `try_receive`).
+    Queued,
+    /// Dequeued by `holder_port`; `holder_port` (or its server group) owns the
+    /// message until it continues, replies/releases, or cancels.
+    Held,
+    /// Requester timed out/closed or receiver canceled the held message. The
+    /// holder's first reply/release consumes the slot and returns
+    /// `AlpcError::RequestCanceled`; a second cancel returns `RequestCanceled`.
+    Canceled,
+    /// Synchronous wait resolved with `outcome: Some(...)`; waiting for
+    /// [`Engine::take_reply`].
+    Resolved,
+}
+
+/// A pending request, continuation, or connection tracked for ownership and reply.
 struct PendingSlot<S, W, H> {
     id: MessageId,
-    /// Port waiting for this reply (`ClientComm` for connect/client requests,
-    /// `ServerComm` or `Connection` for server-to-client requests).
-    waiter_port: PortId,
-    /// Target port expected to answer (`Connection` or `ClientComm`).
-    responder_port: PortId,
+    /// Peer port that sent this hop and receives the reply or continuation.
+    other_port: PortId,
+    /// Port that currently holds (or has queued in its inbox) this message.
+    holder_port: PortId,
     /// Whether this is a connection request (`NtAlpcConnectPort`).
     is_connect: bool,
-    /// Whether this slot has a synchronous waiter (even after `waiter` is taken
-    /// on resolution, `is_sync` stays true so `take_reply` owns cleanup).
+    /// Whether `other_port` has a synchronous thread waiting on `waiter`.
     is_sync: bool,
+    phase: SlotPhase,
     /// Synchronous waiter handle moved into [`Wake::waiter`] upon resolution,
-    /// or `None` for an asynchronous ALPC request whose reply is delivered to
-    /// `waiter_port`'s inbox / associated IOCP.
+    /// or `None` for an asynchronous request.
     waiter: Option<W>,
-    /// Client's `ALPC_CONTEXT_ATTR.MessageContext` to echo on async replies.
+    /// Sender's `ALPC_CONTEXT_ATTR.MessageContext` to echo on async replies.
     message_context: usize,
-    /// Client's `PORT_MESSAGE.ClientViewSizeOrCallbackId` to echo on async replies.
+    /// Kernel-assigned `CallbackId` echoed on replies and cancellations.
     callback_id: usize,
     /// Completed outcome once resolved (`None` while still pending).
     outcome: Option<ReplyOutcome<S, H>>,
+}
+
+/// Resources drained by [`Engine::close_port`] so the caller drops kernel
+/// references and fires wakes strictly outside the engine lock.
+pub struct ClosedPort<W = (), H = HandleTransfer, S = (), I = (usize, usize), C = (usize, usize)> {
+    pub wakes: Vec<Wake<W, I, C>>,
+    pub dropped_handles: Vec<H>,
+    pub dropped_senders: Vec<S>,
+    pub dropped_waiters: Vec<W>,
+}
+
+/// Resources returned by [`Engine::abandon_pending`] so the caller drops
+/// kernel references outside the engine lock.
+pub struct AbandonedPending<S = (), W = (), H = HandleTransfer> {
+    pub outcome: Option<ReplyOutcome<S, H>>,
+    pub waiter: Option<W>,
+    pub dropped_handles: Vec<H>,
+    pub dropped_senders: Vec<S>,
 }
 
 /// A notification the kernel should deliver after dropping the engine lock.
@@ -271,6 +365,7 @@ pub struct Engine<
 > {
     next_port: u64,
     next_msg: u32,
+    next_callback: u32,
     ports: Vec<PortState<P, S, H, I, C>>,
     pending: Vec<PendingSlot<S, W, H>>,
 }
@@ -286,6 +381,7 @@ impl<P: Default, S: Default, W, H, I: Clone, C: Clone> Engine<P, S, W, H, I, C> 
         Self {
             next_port: 1,
             next_msg: 1,
+            next_callback: 1,
             ports: Vec::new(),
             pending: Vec::new(),
         }
@@ -301,6 +397,96 @@ impl<P: Default, S: Default, W, H, I: Clone, C: Clone> Engine<P, S, W, H, I, C> 
         let id = MessageId(self.next_msg);
         self.next_msg = self.next_msg.wrapping_add(1).max(1);
         id
+    }
+
+    fn alloc_callback_id(&mut self) -> u32 {
+        let id = self.next_callback;
+        self.next_callback = self.next_callback.wrapping_add(1).max(1);
+        id
+    }
+
+    fn record_accepted_connect(&mut self, conn_port: PortId, msg_id: MessageId) {
+        if let Some(c) = self.port_mut(conn_port) {
+            if c.accepted_connects.len() >= MAX_ACCEPTED_CONNECTS {
+                c.accepted_connects.pop_front();
+            }
+            if c.accepted_connects.try_reserve(1).is_ok() {
+                c.accepted_connects.push_back(msg_id);
+            }
+        }
+    }
+
+    fn is_accepted_connect(&self, msg_id: MessageId) -> bool {
+        self.ports
+            .iter()
+            .any(|p| p.accepted_connects.contains(&msg_id))
+    }
+
+    fn enforce_canceled_slot_cap(&mut self) {
+        let canceled_count = self
+            .pending
+            .iter()
+            .filter(|s| s.phase == SlotPhase::Canceled)
+            .count();
+        if canceled_count > MAX_CANCELED_SLOTS
+            && let Some(idx) = self
+                .pending
+                .iter()
+                .position(|s| s.phase == SlotPhase::Canceled)
+        {
+            self.pending.swap_remove(idx);
+        }
+    }
+
+    /// Convert a queued message in `holder_port`'s inbox into `LPC_CANCELED`
+    /// in place, clearing its payload/view/handles/sender while preserving
+    /// `id`, `callback_id`, `client_pid`, `client_tid`, `port_context`, and
+    /// `message_context`.
+    fn convert_inbox_to_canceled(
+        &mut self,
+        holder_port: PortId,
+        msg_id: MessageId,
+        dropped_handles: &mut Vec<H>,
+        dropped_senders: &mut Vec<S>,
+    ) {
+        let Some(p) = self.port_mut(holder_port) else {
+            return;
+        };
+        let Some(m) = p.inbox.iter_mut().find(|m| m.id == msg_id) else {
+            return;
+        };
+        p.queued_bytes = p.queued_bytes.saturating_sub(m.payload.len());
+        m.msg_type = LPC_CANCELED;
+        m.payload.clear();
+        m.expects_reply = false;
+        m.view = None;
+        if let Some(h) = m.handle.take()
+            && dropped_handles.try_reserve(1).is_ok()
+        {
+            dropped_handles.push(h);
+        }
+        let extra = core::mem::take(&mut m.extra_handles);
+        if dropped_handles.try_reserve(extra.len()).is_ok() {
+            dropped_handles.extend(extra);
+        }
+        let sender = core::mem::take(&mut m.sender);
+        if dropped_senders.try_reserve(1).is_ok() {
+            dropped_senders.push(sender);
+        }
+    }
+
+    /// Resolve the inbox destination `(port_id, port_context)` for delivering
+    /// a reply, continuation, or notice to `target_port`. Messages targeting a
+    /// `ServerComm` arrive at its listening `Connection` port carrying
+    /// `ServerComm`'s `port_context`.
+    fn resolve_delivery_target(&self, target_port: PortId) -> Option<(PortId, usize)> {
+        let p = self.port(target_port)?;
+        match p.role {
+            PortRole::ServerComm {
+                conn, port_context, ..
+            } => Some((conn, port_context)),
+            _ => Some((target_port, 0)),
+        }
     }
 
     fn port(&self, id: PortId) -> Option<&PortState<P, S, H, I, C>> {
@@ -331,27 +517,57 @@ impl<P: Default, S: Default, W, H, I: Clone, C: Clone> Engine<P, S, W, H, I, C> 
         self.ports.iter_mut().map(|p| (p.id, &mut p.meta))
     }
 
-    /// Create a listening connection port (`NtAlpcCreatePort`).
+    /// Create a listening ALPC connection port (`NtAlpcCreatePort`).
     pub fn create_connection_port(
         &mut self,
         flags: u32,
         max_message_len: usize,
     ) -> Result<PortId, AlpcError> {
-        self.create_connection_port_with_limits(
+        self.create_connection_port_with_kind(flags, max_message_len, PortKind::Alpc)
+    }
+
+    /// Create a listening connection port with explicit [`PortKind`]
+    /// (`PortKind::Alpc` for `NtAlpcCreatePort`, `PortKind::Lpc` for
+    /// `NtCreatePort` / `NtCreateWaitablePort`).
+    pub fn create_connection_port_with_kind(
+        &mut self,
+        flags: u32,
+        max_message_len: usize,
+        kind: PortKind,
+    ) -> Result<PortId, AlpcError> {
+        self.create_connection_port_full(
             flags,
             max_message_len,
             DEFAULT_MAX_INBOX_MESSAGES,
             DEFAULT_MAX_INBOX_BYTES,
+            kind,
         )
     }
 
-    /// Create a listening connection port with explicit inbox limits.
+    /// Create a listening ALPC connection port with explicit inbox limits.
     pub fn create_connection_port_with_limits(
         &mut self,
         flags: u32,
         max_message_len: usize,
         max_inbox_messages: usize,
         max_inbox_bytes: usize,
+    ) -> Result<PortId, AlpcError> {
+        self.create_connection_port_full(
+            flags,
+            max_message_len,
+            max_inbox_messages,
+            max_inbox_bytes,
+            PortKind::Alpc,
+        )
+    }
+
+    fn create_connection_port_full(
+        &mut self,
+        flags: u32,
+        max_message_len: usize,
+        max_inbox_messages: usize,
+        max_inbox_bytes: usize,
+        kind: PortKind,
     ) -> Result<PortId, AlpcError> {
         let id = self.alloc_port_id();
         self.ports.try_reserve(1).map_err(|_| AlpcError::NoMemory)?;
@@ -363,6 +579,7 @@ impl<P: Default, S: Default, W, H, I: Clone, C: Clone> Engine<P, S, W, H, I, C> 
         self.ports.push(PortState {
             id,
             role: PortRole::Connection,
+            kind,
             flags,
             max_message_len: eff_max,
             max_inbox_messages: max_inbox_messages.max(1),
@@ -370,14 +587,37 @@ impl<P: Default, S: Default, W, H, I: Clone, C: Clone> Engine<P, S, W, H, I, C> 
             queued_bytes: 0,
             impersonation_level: SECURITY_IMPERSONATION,
             sequence_no: 0,
+            owner_create_time: 0,
             disconnected: false,
             closed: false,
             inbox: VecDeque::new(),
             iocp: None,
             callback: None,
+            accepted_connects: VecDeque::new(),
             meta: P::default(),
         });
         Ok(id)
+    }
+
+    /// Return whether `port_id` belongs to an ALPC or legacy LPC port group.
+    pub fn port_kind(&self, port_id: PortId) -> PortKind {
+        self.port(port_id).map_or(PortKind::Alpc, |p| p.kind)
+    }
+
+    /// Record the owning process's creation time (100 ns FILETIME) on
+    /// `port_id` for `LPC_PORT_CLOSED` payloads.
+    pub fn set_owner_create_time(&mut self, port_id: PortId, create_time: i64) {
+        if let Some(p) = self.port_mut(port_id) {
+            p.owner_create_time = create_time;
+        }
+    }
+
+    /// Return the kernel-assigned `CallbackId` of a pending request or connect.
+    pub fn pending_callback_id(&self, msg_id: MessageId) -> u32 {
+        self.pending
+            .iter()
+            .find(|s| s.id == msg_id)
+            .map_or(0, |s| u32::try_from(s.callback_id).unwrap_or(u32::MAX))
     }
 
     /// Set the permitted client impersonation level for `port_id` (clamped to `0..=3`).
@@ -584,7 +824,7 @@ impl<P: Default, S: Default, W, H, I: Clone, C: Clone> Engine<P, S, W, H, I, C> 
         impersonation_level: u32,
         sender: &mut S,
     ) -> ConnectResult<W, I, C> {
-        let conn_max = {
+        let (conn_max, conn_kind) = {
             let c = self.port(conn_port).ok_or(AlpcError::InvalidPort)?;
             if c.disconnected || !matches!(c.role, PortRole::Connection) {
                 return Err(AlpcError::Disconnected);
@@ -594,7 +834,7 @@ impl<P: Default, S: Default, W, H, I: Clone, C: Clone> Engine<P, S, W, H, I, C> 
             {
                 return Err(AlpcError::QuotaExceeded);
             }
-            c.max_message_len
+            (c.max_message_len, c.kind)
         };
         let eff_max = if max_message_len == 0 {
             conn_max
@@ -616,6 +856,7 @@ impl<P: Default, S: Default, W, H, I: Clone, C: Clone> Engine<P, S, W, H, I, C> 
 
         let client_id = self.alloc_port_id();
         let msg_id = self.alloc_msg_id();
+        let cb_id = self.alloc_callback_id() as usize;
         let clamped_imp = impersonation_level.min(3);
         let taken_waiter = waiter.take();
         let taken_sender = core::mem::take(sender);
@@ -626,6 +867,7 @@ impl<P: Default, S: Default, W, H, I: Clone, C: Clone> Engine<P, S, W, H, I, C> 
                 conn: conn_port,
                 state: ClientState::Connecting,
             },
+            kind: conn_kind,
             flags,
             max_message_len: eff_max,
             max_inbox_messages: DEFAULT_MAX_INBOX_MESSAGES,
@@ -633,27 +875,34 @@ impl<P: Default, S: Default, W, H, I: Clone, C: Clone> Engine<P, S, W, H, I, C> 
             queued_bytes: 0,
             impersonation_level: clamped_imp,
             sequence_no: 0,
+            owner_create_time: 0,
             disconnected: false,
             closed: false,
             inbox: VecDeque::new(),
             iocp: None,
             callback: None,
+            accepted_connects: VecDeque::new(),
             meta: P::default(),
         });
 
         let is_sync = taken_waiter.is_some();
         self.pending.push(PendingSlot {
             id: msg_id,
-            waiter_port: client_id,
-            responder_port: conn_port,
+            other_port: client_id,
+            holder_port: conn_port,
             is_connect: true,
             is_sync,
+            phase: SlotPhase::Queued,
             waiter: taken_waiter,
             message_context: 0,
-            callback_id: 0,
+            callback_id: cb_id,
             outcome: None,
         });
 
+        let conn_req_type = match conn_kind {
+            PortKind::Alpc => LPC_CONNECTION_REQUEST | LPC_CONTINUATION_REQUIRED,
+            PortKind::Lpc => LPC_CONNECTION_REQUEST,
+        };
         let c = self.port_mut(conn_port).ok_or(AlpcError::InvalidPort)?;
         let conn_iocp = c.iocp.clone();
         let conn_cb = c.callback.clone();
@@ -662,7 +911,7 @@ impl<P: Default, S: Default, W, H, I: Clone, C: Clone> Engine<P, S, W, H, I, C> 
         c.queued_bytes = c.queued_bytes.saturating_add(payload.len());
         c.inbox.push_back(Message {
             id: msg_id,
-            msg_type: LPC_CONNECTION_REQUEST,
+            msg_type: conn_req_type,
             data_info_offset: 0,
             client_pid,
             client_tid,
@@ -710,10 +959,7 @@ impl<P: Default, S: Default, W, H, I: Clone, C: Clone> Engine<P, S, W, H, I, C> 
             .pending
             .iter()
             .position(|s| {
-                s.id == msg_id
-                    && s.is_connect
-                    && s.responder_port == conn_port
-                    && s.outcome.is_none()
+                s.id == msg_id && s.is_connect && s.holder_port == conn_port && s.outcome.is_none()
             })
             .ok_or(AlpcError::ReplyMismatch)?;
         self.accept_connect_slot(
@@ -767,9 +1013,9 @@ impl<P: Default, S: Default, W, H, I: Clone, C: Clone> Engine<P, S, W, H, I, C> 
         flags: u32,
         max_message_len: usize,
     ) -> AcceptResult<W, I, C> {
-        let conn_port = self.pending[slot_idx].responder_port;
+        let conn_port = self.pending[slot_idx].holder_port;
         let msg_id = self.pending[slot_idx].id;
-        let client_port = self.pending[slot_idx].waiter_port;
+        let client_port = self.pending[slot_idx].other_port;
         let is_sync = self.pending[slot_idx].is_sync;
         let msg_ctx = self.pending[slot_idx].message_context;
         let cb_id = self.pending[slot_idx].callback_id;
@@ -805,6 +1051,7 @@ impl<P: Default, S: Default, W, H, I: Clone, C: Clone> Engine<P, S, W, H, I, C> 
                 cp.disconnected = true;
             }
             let w = self.pending[slot_idx].waiter.take();
+            self.pending[slot_idx].phase = SlotPhase::Resolved;
             self.pending[slot_idx].outcome = Some(ReplyOutcome::Refused {
                 payload: reply_payload,
             });
@@ -819,10 +1066,10 @@ impl<P: Default, S: Default, W, H, I: Clone, C: Clone> Engine<P, S, W, H, I, C> 
             ));
         }
 
-        let conn_max = self
+        let (conn_max, conn_kind) = self
             .port(conn_port)
-            .map(|c| c.max_message_len)
-            .unwrap_or(65536);
+            .map(|c| (c.max_message_len, c.kind))
+            .unwrap_or((65536, PortKind::Alpc));
         let eff_max = if max_message_len == 0 {
             conn_max
         } else {
@@ -832,7 +1079,7 @@ impl<P: Default, S: Default, W, H, I: Clone, C: Clone> Engine<P, S, W, H, I, C> 
         self.ports.try_reserve(1).map_err(|_| AlpcError::NoMemory)?;
         if !is_sync
             && let Some(cp) = self.port_mut(client_port)
-            && !cp.disconnected
+            && !cp.closed
         {
             cp.inbox.try_reserve(1).map_err(|_| AlpcError::NoMemory)?;
         }
@@ -843,6 +1090,7 @@ impl<P: Default, S: Default, W, H, I: Clone, C: Clone> Engine<P, S, W, H, I, C> 
                 peer: client_port,
                 port_context,
             },
+            kind: conn_kind,
             flags,
             max_message_len: eff_max,
             max_inbox_messages: DEFAULT_MAX_INBOX_MESSAGES,
@@ -850,11 +1098,13 @@ impl<P: Default, S: Default, W, H, I: Clone, C: Clone> Engine<P, S, W, H, I, C> 
             queued_bytes: 0,
             impersonation_level: SECURITY_IMPERSONATION,
             sequence_no: 0,
+            owner_create_time: 0,
             disconnected: false,
             closed: false,
             inbox: VecDeque::new(),
             iocp: None,
             callback: None,
+            accepted_connects: VecDeque::new(),
             meta: P::default(),
         });
 
@@ -864,6 +1114,7 @@ impl<P: Default, S: Default, W, H, I: Clone, C: Clone> Engine<P, S, W, H, I, C> 
                 state: ClientState::Connected(server_comm),
             };
         }
+        self.record_accepted_connect(conn_port, msg_id);
 
         if !is_sync {
             // Asynchronous connection acceptance: deliver `LPC_CONNECTION_REPLY`
@@ -871,7 +1122,7 @@ impl<P: Default, S: Default, W, H, I: Clone, C: Clone> Engine<P, S, W, H, I, C> 
             self.pending.swap_remove(slot_idx);
             let mut wake = Wake::none();
             if let Some(cp) = self.port_mut(client_port)
-                && !cp.disconnected
+                && !cp.closed
             {
                 cp.sequence_no = cp.sequence_no.wrapping_add(1);
                 let seq = cp.sequence_no;
@@ -906,6 +1157,7 @@ impl<P: Default, S: Default, W, H, I: Clone, C: Clone> Engine<P, S, W, H, I, C> 
         }
 
         let w = self.pending[slot_idx].waiter.take();
+        self.pending[slot_idx].phase = SlotPhase::Resolved;
         self.pending[slot_idx].outcome = Some(ReplyOutcome::Accepted {
             server_comm,
             payload: reply_payload,
@@ -925,41 +1177,92 @@ impl<P: Default, S: Default, W, H, I: Clone, C: Clone> Engine<P, S, W, H, I, C> 
 
     /// Pop the next queued message from `port_id`'s inbox (if any).
     ///
-    /// On Windows:
-    /// - A refused async connection fails with `STATUS_PORT_CONNECTION_REFUSED`.
-    /// - A port whose last handle has closed fails with `STATUS_PORT_CLOSED`
-    ///   once its inbox drains.
-    /// - A port merely marked disconnected by `NtAlpcDisconnectPort` waits
-    ///   like any other plain port (`Ok(None)`).
+    /// Transitions any matching queued `PendingSlot` into [`SlotPhase::Held`]
+    /// so `port_id` (or its server group) now owns `msg.id`.
     pub fn try_receive(&mut self, port_id: PortId) -> Result<Option<Message<S, H>>, AlpcError> {
-        let p = self.port_mut(port_id).ok_or(AlpcError::InvalidPort)?;
-        if let Some(msg) = p.inbox.pop_front() {
-            p.queued_bytes = p.queued_bytes.saturating_sub(msg.payload.len());
-            return Ok(Some(msg));
-        }
-        if matches!(
-            p.role,
-            PortRole::ClientComm {
-                state: ClientState::Refused,
-                ..
+        let popped = {
+            let p = self.port_mut(port_id).ok_or(AlpcError::InvalidPort)?;
+            if let Some(msg) = p.inbox.pop_front() {
+                p.queued_bytes = p.queued_bytes.saturating_sub(msg.payload.len());
+                Some(msg)
+            } else {
+                if matches!(
+                    p.role,
+                    PortRole::ClientComm {
+                        state: ClientState::Refused,
+                        ..
+                    }
+                ) {
+                    return Err(AlpcError::ConnectionRefused);
+                }
+                if p.closed {
+                    return Err(AlpcError::PortClosed);
+                }
+                None
             }
-        ) {
-            return Err(AlpcError::ConnectionRefused);
+        };
+        if let Some(ref msg) = popped
+            && msg.expects_reply
+            && let Some(slot) = self
+                .pending
+                .iter_mut()
+                .find(|s| s.id == msg.id && s.phase == SlotPhase::Queued)
+        {
+            slot.phase = SlotPhase::Held;
         }
-        if p.closed {
-            return Err(AlpcError::PortClosed);
-        }
-        Ok(None)
+        Ok(popped)
     }
 
-    /// Send a reply to an existing pending request (`msg_id`).
+    /// Validate that `sender_port` currently owns a live non-connect message
+    /// `msg_id` and return its index in `self.pending`.
+    fn lookup_owned_slot(
+        &mut self,
+        sender_port: PortId,
+        msg_id: MessageId,
+        consume_if_canceled: bool,
+    ) -> Result<usize, AlpcError> {
+        if self.port(sender_port).is_none() {
+            return Err(AlpcError::InvalidPort);
+        }
+        if self.is_accepted_connect(msg_id) {
+            return Err(AlpcError::AccessDenied);
+        }
+        let Some(idx) = self.pending.iter().position(|s| s.id == msg_id) else {
+            return Err(AlpcError::InvalidMessage);
+        };
+        if self.pending[idx].is_connect {
+            return Err(AlpcError::InvalidMessage);
+        }
+        let holder = self.pending[idx].holder_port;
+        if !self.same_server_group(sender_port, holder) {
+            return Err(AlpcError::AccessDenied);
+        }
+        match self.pending[idx].phase {
+            SlotPhase::Held => Ok(idx),
+            SlotPhase::Canceled => {
+                if consume_if_canceled {
+                    self.pending.swap_remove(idx);
+                }
+                Err(AlpcError::RequestCanceled)
+            }
+            SlotPhase::Queued | SlotPhase::Resolved => Err(AlpcError::InvalidMessage),
+        }
+    }
+
+    /// Send a final reply (`ALPC_MSGFLG_RELEASE_MESSAGE` / `LPC_REPLY`) for a
+    /// message currently held by `sender_port` (or its server group), consuming
+    /// ownership.
     ///
+    /// Carries `msg_type_flags & 0x4F00` onto `LPC_REPLY` (`0x0002`), preserves
+    /// the request's kernel-assigned `CallbackId`, and routes replies to a
+    /// `ServerComm` requester onto its listening `Connection` port.
     /// `handle` and `sender` are only consumed on `Ok`.
     #[allow(clippy::too_many_arguments)]
     pub fn send_reply(
         &mut self,
         sender_port: PortId,
         msg_id: MessageId,
+        msg_type_flags: u16,
         client_pid: usize,
         client_tid: usize,
         payload: Vec<u8>,
@@ -968,53 +1271,37 @@ impl<P: Default, S: Default, W, H, I: Clone, C: Clone> Engine<P, S, W, H, I, C> 
         max_impersonation: u32,
         sender: &mut S,
     ) -> Result<Wake<W, I, C>, AlpcError> {
-        let port = self.port(sender_port).ok_or(AlpcError::InvalidPort)?;
-        let eff_imp = port.impersonation_level.min(max_impersonation.min(3));
-        let conn_of_sender = match port.role {
-            PortRole::ServerComm { conn, .. } => Some(conn),
-            _ => None,
+        let eff_imp = {
+            let port = self.port(sender_port).ok_or(AlpcError::InvalidPort)?;
+            port.impersonation_level.min(max_impersonation.min(3))
         };
-        let slot_idx = self
-            .pending
-            .iter()
-            .position(|s| {
-                s.id == msg_id
-                    && !s.is_connect
-                    && s.outcome.is_none()
-                    && (s.responder_port == sender_port
-                        || conn_of_sender.is_some_and(|c| c == s.responder_port))
-            })
-            .ok_or(AlpcError::ReplyMismatch)?;
+        let slot_idx = self.lookup_owned_slot(sender_port, msg_id, true)?;
+        let reply_type = reply_message_type(msg_type_flags);
 
         if !self.pending[slot_idx].is_sync {
-            // Asynchronous ALPC request: deliver `LPC_REPLY` directly into
-            // `waiter_port`'s inbox (or its parent `Connection` port's inbox
-            // when `waiter_port` is a `ServerComm` port) and wake its event /
-            // associated IOCP.
-            let waiter_port = self.pending[slot_idx].waiter_port;
-            let (deliver_port, deliver_port_ctx) = {
-                let w = self.port(waiter_port).ok_or(AlpcError::Disconnected)?;
-                if w.disconnected {
-                    return Err(AlpcError::Disconnected);
-                }
-                match w.role {
-                    PortRole::ServerComm {
-                        conn, port_context, ..
-                    } if w.iocp.is_none() && w.callback.is_none() => (conn, port_context),
-                    _ => (waiter_port, 0),
-                }
+            let other_port = self.pending[slot_idx].other_port;
+            let Some((deliver_port, deliver_port_ctx)) = self.resolve_delivery_target(other_port)
+            else {
+                self.pending.swap_remove(slot_idx);
+                return Err(AlpcError::RequestCanceled);
             };
             {
-                let d = self.port_mut(deliver_port).ok_or(AlpcError::Disconnected)?;
-                if d.disconnected {
-                    return Err(AlpcError::Disconnected);
+                let Some(d) = self.port_mut(deliver_port) else {
+                    self.pending.swap_remove(slot_idx);
+                    return Err(AlpcError::RequestCanceled);
+                };
+                if d.closed {
+                    self.pending.swap_remove(slot_idx);
+                    return Err(AlpcError::RequestCanceled);
                 }
                 d.inbox.try_reserve(1).map_err(|_| AlpcError::NoMemory)?;
             }
             let slot = self.pending.swap_remove(slot_idx);
             let taken_handle = handle.take();
             let taken_sender = core::mem::take(sender);
-            let d = self.port_mut(deliver_port).ok_or(AlpcError::Disconnected)?;
+            let d = self
+                .port_mut(deliver_port)
+                .ok_or(AlpcError::RequestCanceled)?;
             let dest_iocp = d.iocp.clone();
             let dest_cb = d.callback.clone();
             d.sequence_no = d.sequence_no.wrapping_add(1);
@@ -1022,7 +1309,7 @@ impl<P: Default, S: Default, W, H, I: Clone, C: Clone> Engine<P, S, W, H, I, C> 
             d.queued_bytes = d.queued_bytes.saturating_add(payload.len());
             d.inbox.push_back(Message {
                 id: msg_id,
-                msg_type: LPC_REPLY,
+                msg_type: reply_type,
                 data_info_offset: 0,
                 client_pid,
                 client_tid,
@@ -1049,14 +1336,16 @@ impl<P: Default, S: Default, W, H, I: Clone, C: Clone> Engine<P, S, W, H, I, C> 
 
         let taken_handle = handle.take();
         let taken_sender = core::mem::take(sender);
+        let cb_id = self.pending[slot_idx].callback_id;
         let w = self.pending[slot_idx].waiter.take();
+        self.pending[slot_idx].phase = SlotPhase::Resolved;
         self.pending[slot_idx].outcome = Some(ReplyOutcome::Replied(Message {
             id: msg_id,
-            msg_type: LPC_REPLY,
+            msg_type: reply_type,
             data_info_offset: 0,
             client_pid,
             client_tid,
-            callback_id: 0,
+            callback_id: cb_id,
             port_context: 0,
             message_context: 0,
             sequence: 0,
@@ -1078,22 +1367,144 @@ impl<P: Default, S: Default, W, H, I: Clone, C: Clone> Engine<P, S, W, H, I, C> 
         })
     }
 
+    /// Continue an existing held message (`MessageId != 0` without
+    /// `ALPC_MSGFLG_RELEASE_MESSAGE`), transferring ownership to the other
+    /// side as a continuation request (`0x2001` on ALPC, `0x0001` on LPC).
+    ///
+    /// After transferring ownership, the original side's later release fails
+    /// with [`AlpcError::AccessDenied`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn continue_message(
+        &mut self,
+        sender_port: PortId,
+        msg_id: MessageId,
+        msg_type: u16,
+        data_info_offset: u16,
+        client_pid: usize,
+        client_tid: usize,
+        payload: Vec<u8>,
+        view: Option<ViewTransfer>,
+        handle: &mut Option<H>,
+        waiter: &mut Option<W>,
+        max_impersonation: u32,
+        sender: &mut S,
+    ) -> Result<Wake<W, I, C>, AlpcError> {
+        let eff_imp = {
+            let port = self.port(sender_port).ok_or(AlpcError::InvalidPort)?;
+            port.impersonation_level.min(max_impersonation.min(3))
+        };
+        let slot_idx = self.lookup_owned_slot(sender_port, msg_id, false)?;
+
+        if self.pending[slot_idx].is_sync {
+            let taken_handle = handle.take();
+            let taken_sender = core::mem::take(sender);
+            let cb_id = self.pending[slot_idx].callback_id;
+            let other_port = self.pending[slot_idx].other_port;
+            let w = self.pending[slot_idx].waiter.take();
+            self.pending[slot_idx].holder_port = other_port;
+            self.pending[slot_idx].other_port = sender_port;
+            self.pending[slot_idx].is_sync = false;
+            self.pending[slot_idx].phase = SlotPhase::Resolved;
+            self.pending[slot_idx].outcome = Some(ReplyOutcome::Replied(Message {
+                id: msg_id,
+                msg_type,
+                data_info_offset,
+                client_pid,
+                client_tid,
+                callback_id: cb_id,
+                port_context: 0,
+                message_context: 0,
+                sequence: 0,
+                impersonation_level: eff_imp,
+                source_port: sender_port,
+                expects_reply: true,
+                payload,
+                view,
+                handle: taken_handle,
+                extra_handles: Vec::new(),
+                sender: taken_sender,
+            }));
+            return Ok(Wake {
+                port: None,
+                iocp: None,
+                callback: None,
+                waiter: w,
+            });
+        }
+
+        let other_port = self.pending[slot_idx].other_port;
+        let Some((deliver_port, deliver_port_ctx)) = self.resolve_delivery_target(other_port)
+        else {
+            return Err(AlpcError::RequestCanceled);
+        };
+        {
+            let d = self
+                .port_mut(deliver_port)
+                .ok_or(AlpcError::RequestCanceled)?;
+            if d.closed {
+                return Err(AlpcError::RequestCanceled);
+            }
+            d.inbox.try_reserve(1).map_err(|_| AlpcError::NoMemory)?;
+        }
+        let taken_handle = handle.take();
+        let taken_sender = core::mem::take(sender);
+        let taken_waiter = waiter.take();
+        let cb_id = self.pending[slot_idx].callback_id;
+        let msg_ctx = self.pending[slot_idx].message_context;
+        self.pending[slot_idx].holder_port = deliver_port;
+        self.pending[slot_idx].other_port = sender_port;
+        self.pending[slot_idx].phase = SlotPhase::Queued;
+        if let Some(w) = taken_waiter {
+            self.pending[slot_idx].waiter = Some(w);
+            self.pending[slot_idx].is_sync = true;
+        }
+
+        let d = self
+            .port_mut(deliver_port)
+            .ok_or(AlpcError::RequestCanceled)?;
+        let dest_iocp = d.iocp.clone();
+        let dest_cb = d.callback.clone();
+        d.sequence_no = d.sequence_no.wrapping_add(1);
+        let seq = d.sequence_no;
+        d.queued_bytes = d.queued_bytes.saturating_add(payload.len());
+        d.inbox.push_back(Message {
+            id: msg_id,
+            msg_type,
+            data_info_offset,
+            client_pid,
+            client_tid,
+            callback_id: cb_id,
+            port_context: deliver_port_ctx,
+            message_context: msg_ctx,
+            sequence: seq,
+            impersonation_level: eff_imp,
+            source_port: sender_port,
+            expects_reply: true,
+            payload,
+            view,
+            handle: taken_handle,
+            extra_handles: Vec::new(),
+            sender: taken_sender,
+        });
+        Ok(Wake {
+            port: Some(deliver_port),
+            iocp: dest_iocp,
+            callback: dest_cb,
+            waiter: None,
+        })
+    }
+
     /// Check whether `msg_id` currently matches an unanswered non-connect
     /// pending request answerable by `sender_port`.
     pub fn is_pending_reply(&self, sender_port: PortId, msg_id: MessageId) -> bool {
-        let Some(sender) = self.port(sender_port) else {
+        if self.port(sender_port).is_none() {
             return false;
-        };
-        let conn_of_sender = match sender.role {
-            PortRole::ServerComm { conn, .. } => Some(conn),
-            _ => None,
-        };
+        }
         self.pending.iter().any(|s| {
             s.id == msg_id
                 && !s.is_connect
-                && s.outcome.is_none()
-                && (s.responder_port == sender_port
-                    || conn_of_sender.is_some_and(|c| c == s.responder_port))
+                && matches!(s.phase, SlotPhase::Queued | SlotPhase::Held)
+                && self.same_server_group(sender_port, s.holder_port)
         })
     }
 
@@ -1119,25 +1530,15 @@ impl<P: Default, S: Default, W, H, I: Clone, C: Clone> Engine<P, S, W, H, I, C> 
         }
     }
 
-    /// Update the `callback_id` recorded on a pending request slot.
-    pub fn set_pending_callback_id(&mut self, msg_id: MessageId, callback_id: usize) {
-        if let Some(slot) = self.pending.iter_mut().find(|s| s.id == msg_id) {
-            slot.callback_id = callback_id;
-        }
-    }
-
-    /// Send a new request or datagram from `sender_port`: a client's port
-    /// sends to the connection port it is connected to, a server's
-    /// communication port to its client, and a connection port to itself.
-    /// The last is what Windows 10 does for a port made by
-    /// `NtAlpcCreatePort`, with clients or without, from user mode and
-    /// from kernel mode: the owner finds the message in its own queue
-    /// (CoreMessaging wakes its receive loop so, and `win32kfull` asks
-    /// `csrss.exe` for threads through `CsrApiPort`).
+    /// Send a new request or datagram (`MessageId == 0`) from `sender_port`:
+    /// - `ClientComm` sends to its `Connection` port.
+    /// - `ServerComm` sends to its `ClientComm` peer, requiring
+    ///   `ALPC_PORFLG_ALLOW_LPC_REQUESTS` on an ALPC client port.
+    /// - `Connection` sends to itself.
     ///
-    /// When `expects_reply` is true, registers a pending reply slot with
-    /// `waiter` and returns its assigned [`MessageId`]. `handle`, `waiter`, and
-    /// `sender` are only consumed on `Ok`.
+    /// When `expects_reply` is true, registers a pending slot with a
+    /// kernel-assigned monotonic `CallbackId` and returns [`SendInfo`].
+    /// `handle`, `waiter`, and `sender` are only consumed on `Ok`.
     #[allow(clippy::too_many_arguments)]
     pub fn send_message(
         &mut self,
@@ -1154,8 +1555,8 @@ impl<P: Default, S: Default, W, H, I: Clone, C: Clone> Engine<P, S, W, H, I, C> 
         waiter: &mut Option<W>,
         max_impersonation: u32,
         sender: &mut S,
-    ) -> Result<(MessageId, Wake<W, I, C>), AlpcError> {
-        let (dest_port, port_context, max_len, sender_imp) = {
+    ) -> Result<(SendInfo, Wake<W, I, C>), AlpcError> {
+        let (dest_port, port_context, sender_port_ctx, max_len, sender_imp, sender_kind) = {
             let p = self.port(sender_port).ok_or(AlpcError::InvalidPort)?;
             match p.role {
                 PortRole::ClientComm {
@@ -1183,13 +1584,42 @@ impl<P: Default, S: Default, W, H, I: Clone, C: Clone> Engine<P, S, W, H, I, C> 
                             _ => None,
                         })
                         .unwrap_or(0);
-                    (conn, ctx, p.max_message_len, p.impersonation_level)
+                    (
+                        conn,
+                        ctx,
+                        0,
+                        p.max_message_len,
+                        p.impersonation_level,
+                        p.kind,
+                    )
                 }
                 PortRole::ClientComm { .. } => unreachable!(),
-                PortRole::ServerComm { peer, .. } => {
-                    (peer, 0, p.max_message_len, p.impersonation_level)
+                PortRole::ServerComm {
+                    peer, port_context, ..
+                } => {
+                    let peer_p = self.port(peer).ok_or(AlpcError::Disconnected)?;
+                    if peer_p.kind == PortKind::Alpc
+                        && (peer_p.flags & ALPC_PORFLG_ALLOW_LPC_REQUESTS) == 0
+                    {
+                        return Err(AlpcError::LpcRequestsNotAllowed);
+                    }
+                    (
+                        peer,
+                        0,
+                        port_context,
+                        p.max_message_len,
+                        p.impersonation_level,
+                        p.kind,
+                    )
                 }
-                PortRole::Connection => (sender_port, 0, p.max_message_len, p.impersonation_level),
+                PortRole::Connection => (
+                    sender_port,
+                    0,
+                    0,
+                    p.max_message_len,
+                    p.impersonation_level,
+                    p.kind,
+                ),
             }
         };
 
@@ -1199,7 +1629,7 @@ impl<P: Default, S: Default, W, H, I: Clone, C: Clone> Engine<P, S, W, H, I, C> 
 
         {
             let d = self.port(dest_port).ok_or(AlpcError::Disconnected)?;
-            if d.disconnected {
+            if d.disconnected || d.closed {
                 return Err(AlpcError::Disconnected);
             }
             if d.inbox.len() >= d.max_inbox_messages
@@ -1214,22 +1644,25 @@ impl<P: Default, S: Default, W, H, I: Clone, C: Clone> Engine<P, S, W, H, I, C> 
                 .try_reserve(1)
                 .map_err(|_| AlpcError::NoMemory)?;
         }
-
-        if expects_reply {
-            self.pending
-                .try_reserve(1)
-                .map_err(|_| AlpcError::NoMemory)?;
-        }
         {
             let d = self.port_mut(dest_port).ok_or(AlpcError::InvalidPort)?;
             d.inbox.try_reserve(1).map_err(|_| AlpcError::NoMemory)?;
         }
 
         let msg_id = self.alloc_msg_id();
+        let cb_id = if expects_reply {
+            self.alloc_callback_id()
+        } else {
+            0
+        };
         let eff_type = if (msg_type & 0xFF) != 0 {
             msg_type
         } else if expects_reply {
-            LPC_REQUEST | (msg_type & 0xFF00)
+            let cont = match sender_kind {
+                PortKind::Alpc => LPC_CONTINUATION_REQUIRED,
+                PortKind::Lpc => 0,
+            };
+            LPC_REQUEST | cont | (msg_type & 0xFF00)
         } else {
             LPC_DATAGRAM | (msg_type & 0xFF00)
         };
@@ -1242,13 +1675,14 @@ impl<P: Default, S: Default, W, H, I: Clone, C: Clone> Engine<P, S, W, H, I, C> 
             let is_sync = taken_waiter.is_some();
             self.pending.push(PendingSlot {
                 id: msg_id,
-                waiter_port: sender_port,
-                responder_port: dest_port,
+                other_port: sender_port,
+                holder_port: dest_port,
                 is_connect: false,
                 is_sync,
+                phase: SlotPhase::Queued,
                 waiter: taken_waiter,
                 message_context,
-                callback_id: 0,
+                callback_id: cb_id as usize,
                 outcome: None,
             });
         }
@@ -1265,7 +1699,7 @@ impl<P: Default, S: Default, W, H, I: Clone, C: Clone> Engine<P, S, W, H, I, C> 
             data_info_offset,
             client_pid,
             client_tid,
-            callback_id: 0,
+            callback_id: cb_id as usize,
             port_context,
             message_context,
             sequence: seq,
@@ -1280,7 +1714,12 @@ impl<P: Default, S: Default, W, H, I: Clone, C: Clone> Engine<P, S, W, H, I, C> 
         });
 
         Ok((
-            msg_id,
+            SendInfo {
+                msg_id,
+                callback_id: cb_id,
+                sequence: seq,
+                port_context: sender_port_ctx,
+            },
             Wake {
                 port: Some(dest_port),
                 iocp: dest_iocp,
@@ -1290,11 +1729,24 @@ impl<P: Default, S: Default, W, H, I: Clone, C: Clone> Engine<P, S, W, H, I, C> 
         ))
     }
 
-    /// Take the resolved outcome of a pending wait (`msg_id`), removing the
-    /// slot if resolved. Returns `None` if still pending.
+    /// Take the resolved outcome of a pending wait (`msg_id`).
+    ///
+    /// Removes the slot for terminal outcomes (`LPC_REPLY`, `Accepted`,
+    /// `Refused`, `Disconnected`, `Canceled`), or transitions the slot back to
+    /// [`SlotPhase::Held`] when the waiter received a continuation
+    /// (`expects_reply == true`) so the waiter now owns `msg_id`.
     pub fn take_reply(&mut self, msg_id: MessageId) -> Option<ReplyOutcome<S, H>> {
         let idx = self.pending.iter().position(|s| s.id == msg_id)?;
-        self.pending[idx].outcome.as_ref()?;
+        let outcome_ref = self.pending[idx].outcome.as_ref()?;
+        let is_continuation = matches!(
+            outcome_ref,
+            ReplyOutcome::Replied(m) if m.expects_reply
+        );
+        if is_continuation {
+            let outcome = self.pending[idx].outcome.take();
+            self.pending[idx].phase = SlotPhase::Held;
+            return outcome;
+        }
         let slot = self.pending.swap_remove(idx);
         slot.outcome
     }
@@ -1325,108 +1777,335 @@ impl<P: Default, S: Default, W, H, I: Clone, C: Clone> Engine<P, S, W, H, I, C> 
         }
     }
 
-    /// Remove a pending slot on caller timeout (so late replies don't leak),
-    /// returning both any resolved outcome and any unconsumed waiter handle so
-    /// the caller can drop them outside the engine lock.
-    pub fn abandon_pending(
-        &mut self,
-        msg_id: MessageId,
-    ) -> (Option<ReplyOutcome<S, H>>, Option<W>) {
+    /// Handle a synchronous requester timing out or being alerted/interrupted:
+    /// - If the request is still queued (unreceived), converts it in place to
+    ///   `LPC_CANCELED` (`0x000c`, 0 bytes, preserving `id`/`callback_id`/
+    ///   `ClientId`) and removes the slot.
+    /// - If the receiver already dequeued the request (`SlotPhase::Held`),
+    ///   transitions the slot to [`SlotPhase::Canceled`] so the receiver's
+    ///   first release returns `STATUS_REQUEST_CANCELED` and consumes it.
+    pub fn abandon_pending(&mut self, msg_id: MessageId) -> AbandonedPending<S, W, H> {
         let Some(idx) = self.pending.iter().position(|s| s.id == msg_id) else {
-            return (None, None);
+            return AbandonedPending {
+                outcome: None,
+                waiter: None,
+                dropped_handles: Vec::new(),
+                dropped_senders: Vec::new(),
+            };
         };
-        let slot = self.pending.swap_remove(idx);
-        (slot.outcome, slot.waiter)
+        if self.pending[idx].outcome.is_some() {
+            let slot = self.pending.swap_remove(idx);
+            return AbandonedPending {
+                outcome: slot.outcome,
+                waiter: slot.waiter,
+                dropped_handles: Vec::new(),
+                dropped_senders: Vec::new(),
+            };
+        }
+        let mut dropped_handles = Vec::new();
+        let mut dropped_senders = Vec::new();
+        if self.pending[idx].is_connect {
+            let slot = self.pending.swap_remove(idx);
+            if slot.phase == SlotPhase::Queued
+                && let Some(p) = self.port_mut(slot.holder_port)
+                && let Some(pos) = p.inbox.iter().position(|m| m.id == msg_id)
+                && let Some(removed) = p.inbox.remove(pos)
+            {
+                p.queued_bytes = p.queued_bytes.saturating_sub(removed.payload.len());
+                if let Some(h) = removed.handle
+                    && dropped_handles.try_reserve(1).is_ok()
+                {
+                    dropped_handles.push(h);
+                }
+                if dropped_handles
+                    .try_reserve(removed.extra_handles.len())
+                    .is_ok()
+                {
+                    dropped_handles.extend(removed.extra_handles);
+                }
+                if dropped_senders.try_reserve(1).is_ok() {
+                    dropped_senders.push(removed.sender);
+                }
+            }
+            return AbandonedPending {
+                outcome: None,
+                waiter: slot.waiter,
+                dropped_handles,
+                dropped_senders,
+            };
+        }
+        match self.pending[idx].phase {
+            SlotPhase::Queued => {
+                let slot = self.pending.swap_remove(idx);
+                self.convert_inbox_to_canceled(
+                    slot.holder_port,
+                    msg_id,
+                    &mut dropped_handles,
+                    &mut dropped_senders,
+                );
+                AbandonedPending {
+                    outcome: None,
+                    waiter: slot.waiter,
+                    dropped_handles,
+                    dropped_senders,
+                }
+            }
+            SlotPhase::Held => {
+                let w = self.pending[idx].waiter.take();
+                self.pending[idx].is_sync = false;
+                self.pending[idx].phase = SlotPhase::Canceled;
+                self.enforce_canceled_slot_cap();
+                AbandonedPending {
+                    outcome: None,
+                    waiter: w,
+                    dropped_handles,
+                    dropped_senders,
+                }
+            }
+            SlotPhase::Canceled | SlotPhase::Resolved => {
+                let w = self.pending[idx].waiter.take();
+                AbandonedPending {
+                    outcome: None,
+                    waiter: w,
+                    dropped_handles,
+                    dropped_senders,
+                }
+            }
+        }
     }
 
-    /// Cancel an in-flight message (`NtAlpcCancelMessage`). Enforces that
-    /// `caller_port` is authorized to cancel `msg_id` (the sender, receiver,
-    /// or a port in the same server group as the receiver). Removes it from
-    /// its inbox if not yet dequeued, wakes any waiting sender with `Canceled`,
-    /// and returns any unconsumed transferred handles and sender payloads so
-    /// the caller can release them outside the engine lock.
+    /// Cancel an in-flight message (`NtAlpcCancelMessage`), matching Windows
+    /// 10 19045.2006 semantics:
+    /// - `msg_id == 0` -> [`AlpcError::MessageNotFound`]
+    /// - unknown / non-tracked id -> [`AlpcError::InvalidMessage`]
+    /// - unrelated port / accepted connect -> [`AlpcError::AccessDenied`]
+    /// - already canceled -> [`AlpcError::RequestCanceled`]
+    /// - queued request -> converts inbox message to `LPC_CANCELED`, wakes
+    ///   sync waiter if any, returns [`CancelOutcome::Canceled`] (`STATUS_SUCCESS`)
+    /// - held request canceled by sender -> returns [`CancelOutcome::Retrieved`]
+    ///   (`STATUS_MESSAGE_RETRIEVED`) without modifying the slot
+    /// - held request canceled by receiver -> transitions to `Canceled`, queues
+    ///   `LPC_CANCELED` to async requester (or wakes sync waiter), returns
+    ///   [`CancelOutcome::Pending`] (`STATUS_PENDING`).
     #[allow(clippy::type_complexity)]
     pub fn cancel_message(
         &mut self,
         caller_port: PortId,
         msg_id: MessageId,
-    ) -> Result<(Wake<W, I, C>, Vec<H>, Vec<S>), AlpcError> {
+    ) -> Result<(CancelOutcome, Wake<W, I, C>, Vec<H>, Vec<S>), AlpcError> {
         if self.port(caller_port).is_none() {
             return Err(AlpcError::InvalidPort);
         }
-        let mut inbox_loc: Option<(usize, usize)> = None;
-        for (p_idx, p) in self.ports.iter().enumerate() {
-            if let Some(m_pos) = p.inbox.iter().position(|m| m.id == msg_id) {
-                let m = &p.inbox[m_pos];
-                let allowed = m.source_port == caller_port
-                    || p.id == caller_port
-                    || self.same_server_group(caller_port, p.id);
-                if !allowed {
-                    return Err(AlpcError::NotFound);
-                }
-                inbox_loc = Some((p_idx, m_pos));
-                break;
-            }
+        if msg_id.0 == 0 {
+            return Err(AlpcError::MessageNotFound);
         }
-        let pending_idx = self
-            .pending
-            .iter()
-            .position(|s| s.id == msg_id && s.outcome.is_none());
-        if let Some(s_idx) = pending_idx {
-            let s = &self.pending[s_idx];
-            let allowed = s.waiter_port == caller_port
-                || s.responder_port == caller_port
-                || self.same_server_group(caller_port, s.responder_port);
-            if !allowed {
-                return Err(AlpcError::NotFound);
-            }
+        if self.is_accepted_connect(msg_id) {
+            return Err(AlpcError::AccessDenied);
         }
+        let Some(s_idx) = self.pending.iter().position(|s| s.id == msg_id) else {
+            return Err(AlpcError::InvalidMessage);
+        };
+        let other_port = self.pending[s_idx].other_port;
+        let holder_port = self.pending[s_idx].holder_port;
+        let is_sender =
+            caller_port == other_port || self.same_server_group(caller_port, other_port);
+        let is_receiver =
+            caller_port == holder_port || self.same_server_group(caller_port, holder_port);
+        if !is_sender && !is_receiver {
+            return Err(AlpcError::AccessDenied);
+        }
+
         let mut dropped_handles = Vec::new();
         let mut dropped_senders = Vec::new();
-        if let Some((p_idx, m_pos)) = inbox_loc {
-            let extra_len = self.ports[p_idx].inbox[m_pos].extra_handles.len();
-            dropped_handles
-                .try_reserve(1 + extra_len)
-                .map_err(|_| AlpcError::NoMemory)?;
-            dropped_senders
-                .try_reserve(1)
-                .map_err(|_| AlpcError::NoMemory)?;
-            if let Some(removed) = self.ports[p_idx].inbox.remove(m_pos) {
-                self.ports[p_idx].queued_bytes = self.ports[p_idx]
-                    .queued_bytes
-                    .saturating_sub(removed.payload.len());
-                if let Some(ht) = removed.handle {
-                    dropped_handles.push(ht);
+        match self.pending[s_idx].phase {
+            SlotPhase::Canceled => Err(AlpcError::RequestCanceled),
+            SlotPhase::Resolved => Err(AlpcError::InvalidMessage),
+            SlotPhase::Queued => {
+                self.convert_inbox_to_canceled(
+                    holder_port,
+                    msg_id,
+                    &mut dropped_handles,
+                    &mut dropped_senders,
+                );
+                if self.pending[s_idx].is_sync {
+                    self.pending[s_idx].phase = SlotPhase::Resolved;
+                    self.pending[s_idx].outcome = Some(ReplyOutcome::Canceled);
+                    let w = self.pending[s_idx].waiter.take();
+                    return Ok((
+                        CancelOutcome::Canceled,
+                        Wake {
+                            port: None,
+                            iocp: None,
+                            callback: None,
+                            waiter: w,
+                        },
+                        dropped_handles,
+                        dropped_senders,
+                    ));
                 }
-                dropped_handles.extend(removed.extra_handles);
-                dropped_senders.push(removed.sender);
-            }
-        }
-        if let Some(s_idx) = pending_idx {
-            if !self.pending[s_idx].is_sync {
-                // Async pending request/connect: no synchronous waiter will
-                // call `take_reply`, so remove the slot now to prevent leaking.
                 self.pending.swap_remove(s_idx);
-                return Ok((Wake::none(), dropped_handles, dropped_senders));
+                Ok((
+                    CancelOutcome::Canceled,
+                    Wake::none(),
+                    dropped_handles,
+                    dropped_senders,
+                ))
             }
-            let slot = &mut self.pending[s_idx];
-            slot.outcome = Some(ReplyOutcome::Canceled);
-            let w = slot.waiter.take();
-            return Ok((
-                Wake {
-                    port: None,
-                    iocp: None,
-                    callback: None,
-                    waiter: w,
-                },
-                dropped_handles,
-                dropped_senders,
-            ));
+            SlotPhase::Held => {
+                if !is_receiver {
+                    // Sender tried to cancel a message already retrieved by receiver.
+                    return Ok((
+                        CancelOutcome::Retrieved,
+                        Wake::none(),
+                        dropped_handles,
+                        dropped_senders,
+                    ));
+                }
+                if self.pending[s_idx].is_sync {
+                    self.pending[s_idx].phase = SlotPhase::Resolved;
+                    self.pending[s_idx].outcome = Some(ReplyOutcome::Canceled);
+                    let w = self.pending[s_idx].waiter.take();
+                    return Ok((
+                        CancelOutcome::Pending,
+                        Wake {
+                            port: None,
+                            iocp: None,
+                            callback: None,
+                            waiter: w,
+                        },
+                        dropped_handles,
+                        dropped_senders,
+                    ));
+                }
+                // Receiver cancels a held async request: mark Canceled and
+                // deliver `LPC_CANCELED` (preserving `MessageId`/`CallbackId`)
+                // to the requester.
+                let cb_id = self.pending[s_idx].callback_id;
+                let msg_ctx = self.pending[s_idx].message_context;
+                self.pending[s_idx].phase = SlotPhase::Canceled;
+                self.enforce_canceled_slot_cap();
+                let mut wake = Wake::none();
+                if let Some((deliver_port, deliver_port_ctx)) =
+                    self.resolve_delivery_target(other_port)
+                    && let Some(d) = self.port_mut(deliver_port)
+                    && !d.closed
+                    && d.inbox.try_reserve(1).is_ok()
+                {
+                    d.sequence_no = d.sequence_no.wrapping_add(1);
+                    let seq = d.sequence_no;
+                    let iocp = d.iocp.clone();
+                    let cb = d.callback.clone();
+                    d.inbox.push_back(Message {
+                        id: msg_id,
+                        msg_type: LPC_CANCELED,
+                        data_info_offset: 0,
+                        client_pid: 0,
+                        client_tid: 0,
+                        callback_id: cb_id,
+                        port_context: deliver_port_ctx,
+                        message_context: msg_ctx,
+                        sequence: seq,
+                        impersonation_level: 0,
+                        source_port: caller_port,
+                        expects_reply: false,
+                        payload: Vec::new(),
+                        view: None,
+                        handle: None,
+                        extra_handles: Vec::new(),
+                        sender: S::default(),
+                    });
+                    wake = Wake {
+                        port: Some(deliver_port),
+                        iocp,
+                        callback: cb,
+                        waiter: None,
+                    };
+                }
+                Ok((
+                    CancelOutcome::Pending,
+                    wake,
+                    dropped_handles,
+                    dropped_senders,
+                ))
+            }
         }
-        Ok((Wake::none(), dropped_handles, dropped_senders))
     }
 
-    /// Disconnect a port (`NtAlpcDisconnectPort` or handle teardown).
+    /// Queue an `LPC_CLIENT_DIED` (`0x0006`) notice with the exiting thread's
+    /// 8-byte creation time onto the server of `registered_port`
+    /// (`NtRegisterThreadTerminatePort`).
+    pub fn notify_client_died(
+        &mut self,
+        registered_port: PortId,
+        pid: usize,
+        tid: usize,
+        thread_create_time: i64,
+    ) -> Option<Wake<W, I, C>> {
+        let (dest_port, port_context) = {
+            let p = self.port(registered_port)?;
+            match p.role {
+                PortRole::ClientComm {
+                    conn,
+                    state: ClientState::Connected(sp),
+                } => {
+                    let ctx = self
+                        .port(sp)
+                        .and_then(|s| match s.role {
+                            PortRole::ServerComm { port_context, .. } => Some(port_context),
+                            _ => None,
+                        })
+                        .unwrap_or(0);
+                    (conn, ctx)
+                }
+                PortRole::ClientComm { .. } => return None,
+                PortRole::ServerComm {
+                    conn, port_context, ..
+                } => (conn, port_context),
+                PortRole::Connection => (registered_port, 0),
+            }
+        };
+        let msg_id = self.alloc_msg_id();
+        let d = self.port_mut(dest_port)?;
+        if d.closed || d.inbox.try_reserve(1).is_err() {
+            return None;
+        }
+        let mut payload = Vec::new();
+        if payload.try_reserve_exact(8).is_err() {
+            return None;
+        }
+        payload.extend_from_slice(&thread_create_time.to_le_bytes());
+        d.sequence_no = d.sequence_no.wrapping_add(1);
+        let seq = d.sequence_no;
+        d.queued_bytes = d.queued_bytes.saturating_add(payload.len());
+        let iocp = d.iocp.clone();
+        let cb = d.callback.clone();
+        d.inbox.push_back(Message {
+            id: msg_id,
+            msg_type: LPC_CLIENT_DIED,
+            data_info_offset: 0,
+            client_pid: pid,
+            client_tid: tid,
+            callback_id: 0,
+            port_context,
+            message_context: 0,
+            sequence: seq,
+            impersonation_level: 0,
+            source_port: registered_port,
+            expects_reply: false,
+            payload,
+            view: None,
+            handle: None,
+            extra_handles: Vec::new(),
+            sender: S::default(),
+        });
+        Some(Wake {
+            port: Some(dest_port),
+            iocp,
+            callback: cb,
+            waiter: None,
+        })
+    }
+
     /// Mark `port_id` disconnected (`NtAlpcDisconnectPort`).
     ///
     /// On Windows 10, `NtAlpcDisconnectPort` only marks the port so future
@@ -1447,28 +2126,41 @@ impl<P: Default, S: Default, W, H, I: Clone, C: Clone> Engine<P, S, W, H, I, C> 
     /// Tear down `port_id` when its last handle closes (or on `remove_port`).
     ///
     /// Marks the port closed and disconnected, wakes blocked receivers so they
-    /// return `STATUS_PORT_CLOSED`, fails pending synchronous waiters whose
+    /// return `STATUS_PORT_CLOSED`, converts unreceived requests from this
+    /// closing requester to `LPC_CANCELED` in place, marks held requests from
+    /// this requester `Canceled` so the responder's next release returns
+    /// `STATUS_REQUEST_CANCELED`, fails pending synchronous waiters whose
     /// responder is this port, converts unanswered async connects to
     /// `LPC_CANCELED`, and notifies the server's connection port with
-    /// `LPC_PORT_CLOSED` when a `ClientComm` closes while its `ServerComm` is
-    /// still open. Never posts a bare IOCP completion packet without queuing a
-    /// message.
-    pub fn close_port(&mut self, port_id: PortId) -> Vec<Wake<W, I, C>> {
+    /// `LPC_PORT_CLOSED` (carrying the 8-byte client process creation time)
+    /// when a `ClientComm` closes while its `ServerComm` is still open.
+    pub fn close_port(&mut self, port_id: PortId) -> ClosedPort<W, H, S, I, C> {
         let mut wakes = Vec::new();
-        let role = {
+        let mut dropped_handles = Vec::new();
+        let mut dropped_senders = Vec::new();
+        let mut dropped_waiters = Vec::new();
+        let (role, owner_create_time) = {
             let Some(p) = self.port_mut(port_id) else {
-                return wakes;
+                return ClosedPort {
+                    wakes,
+                    dropped_handles,
+                    dropped_senders,
+                    dropped_waiters,
+                };
             };
             if p.closed {
-                return wakes;
+                return ClosedPort {
+                    wakes,
+                    dropped_handles,
+                    dropped_senders,
+                    dropped_waiters,
+                };
             }
             p.closed = true;
             p.disconnected = true;
-            p.role
+            (p.role, p.owner_create_time)
         };
 
-        // Pre-reserve teardown wakes best-effort so port teardown never aborts
-        // on pool exhaustion.
         wakes.try_reserve(self.pending.len().saturating_add(2)).ok();
         // Wake any receive-only waiter blocked on `port_id` itself so it
         // observes `STATUS_PORT_CLOSED`.
@@ -1481,31 +2173,95 @@ impl<P: Default, S: Default, W, H, I: Clone, C: Clone> Engine<P, S, W, H, I, C> 
             });
         }
 
-        // Fail sync waiters whose responder or waiter is `port_id`; remove
-        // async slots (recording unanswered async connects on a closing
-        // `Connection` port so their clients receive `LPC_CANCELED`).
+        // Process pending slots involving `port_id`:
+        // - If `port_id` was the requester (`other_port`):
+        //   - Queued non-connect request -> convert in place to `LPC_CANCELED`
+        //     and remove slot.
+        //   - Held non-connect request -> mark `Canceled` (keep tombstone so
+        //     holder's reply returns `STATUS_REQUEST_CANCELED`).
+        // - If `port_id` was the holder (`holder_port`):
+        //   - Canceled tombstone -> remove slot.
+        //   - Sync request/connect -> resolve `Disconnected` and wake waiter.
+        //   - Async unanswered connect -> remove slot and queue `LPC_CANCELED`.
+        //   - Async request -> remove slot.
         let mut unanswered_async_connects: Vec<(PortId, MessageId, usize, usize)> = Vec::new();
+        let mut queued_to_cancel: Vec<(PortId, MessageId)> = Vec::new();
         let mut i = 0;
         while i < self.pending.len() {
-            if self.pending[i].outcome.is_none()
-                && (self.pending[i].responder_port == port_id
-                    || self.pending[i].waiter_port == port_id)
-            {
-                if !self.pending[i].is_sync {
+            let is_holder = self.pending[i].holder_port == port_id;
+            let is_other = self.pending[i].other_port == port_id;
+            if !is_holder && !is_other {
+                i += 1;
+                continue;
+            }
+            if is_holder {
+                if self.pending[i].phase == SlotPhase::Canceled {
                     let slot = self.pending.swap_remove(i);
-                    if slot.is_connect
-                        && slot.responder_port == port_id
-                        && unanswered_async_connects.try_reserve(1).is_ok()
+                    if let Some(w) = slot.waiter
+                        && dropped_waiters.try_reserve(1).is_ok()
                     {
-                        unanswered_async_connects.push((
-                            slot.waiter_port,
-                            slot.id,
-                            slot.message_context,
-                            slot.callback_id,
-                        ));
+                        dropped_waiters.push(w);
                     }
                     continue;
                 }
+                if self.pending[i].outcome.is_none() {
+                    if !self.pending[i].is_sync {
+                        let slot = self.pending.swap_remove(i);
+                        if slot.is_connect && unanswered_async_connects.try_reserve(1).is_ok() {
+                            unanswered_async_connects.push((
+                                slot.other_port,
+                                slot.id,
+                                slot.message_context,
+                                slot.callback_id,
+                            ));
+                        }
+                        continue;
+                    }
+                    self.pending[i].phase = SlotPhase::Resolved;
+                    self.pending[i].outcome = Some(ReplyOutcome::Disconnected);
+                    let w = self.pending[i].waiter.take();
+                    if wakes.try_reserve(1).is_ok() {
+                        wakes.push(Wake {
+                            port: None,
+                            iocp: None,
+                            callback: None,
+                            waiter: w,
+                        });
+                    }
+                }
+                i += 1;
+                continue;
+            }
+            // `is_other` (and `!is_holder`): requester is closing.
+            if self.pending[i].outcome.is_none() {
+                if !self.pending[i].is_connect && self.pending[i].phase == SlotPhase::Queued {
+                    let slot = self.pending.swap_remove(i);
+                    if let Some(w) = slot.waiter
+                        && dropped_waiters.try_reserve(1).is_ok()
+                    {
+                        dropped_waiters.push(w);
+                    }
+                    if queued_to_cancel.try_reserve(1).is_ok() {
+                        queued_to_cancel.push((slot.holder_port, slot.id));
+                    }
+                    continue;
+                }
+                if !self.pending[i].is_connect && self.pending[i].phase == SlotPhase::Held {
+                    self.pending[i].phase = SlotPhase::Canceled;
+                    self.pending[i].is_sync = false;
+                    if let Some(w) = self.pending[i].waiter.take()
+                        && dropped_waiters.try_reserve(1).is_ok()
+                    {
+                        dropped_waiters.push(w);
+                    }
+                    i += 1;
+                    continue;
+                }
+                if !self.pending[i].is_sync {
+                    self.pending.swap_remove(i);
+                    continue;
+                }
+                self.pending[i].phase = SlotPhase::Resolved;
                 self.pending[i].outcome = Some(ReplyOutcome::Disconnected);
                 let w = self.pending[i].waiter.take();
                 if wakes.try_reserve(1).is_ok() {
@@ -1519,6 +2275,10 @@ impl<P: Default, S: Default, W, H, I: Clone, C: Clone> Engine<P, S, W, H, I, C> 
             }
             i += 1;
         }
+        for (hp, mid) in queued_to_cancel {
+            self.convert_inbox_to_canceled(hp, mid, &mut dropped_handles, &mut dropped_senders);
+        }
+        self.enforce_canceled_slot_cap();
 
         // Notify peer on close.
         match role {
@@ -1550,8 +2310,13 @@ impl<P: Default, S: Default, W, H, I: Clone, C: Clone> Engine<P, S, W, H, I, C> 
                         && !c.closed
                         && c.inbox.try_reserve(1).is_ok()
                     {
+                        let mut payload = Vec::new();
+                        if payload.try_reserve_exact(8).is_ok() {
+                            payload.extend_from_slice(&owner_create_time.to_le_bytes());
+                        }
                         c.sequence_no = c.sequence_no.wrapping_add(1);
                         let seq = c.sequence_no;
+                        c.queued_bytes = c.queued_bytes.saturating_add(payload.len());
                         let iocp = c.iocp.clone();
                         let cb = c.callback.clone();
                         c.inbox.push_back(Message {
@@ -1567,7 +2332,7 @@ impl<P: Default, S: Default, W, H, I: Clone, C: Clone> Engine<P, S, W, H, I, C> 
                             impersonation_level: 0,
                             source_port: port_id,
                             expects_reply: false,
-                            payload: Vec::new(),
+                            payload,
                             view: None,
                             handle: None,
                             extra_handles: Vec::new(),
@@ -1594,13 +2359,14 @@ impl<P: Default, S: Default, W, H, I: Clone, C: Clone> Engine<P, S, W, H, I, C> 
                 let mut i = 0;
                 while i < self.pending.len() {
                     if self.pending[i].outcome.is_none()
-                        && (self.pending[i].waiter_port == peer
-                            || self.pending[i].responder_port == port_id)
+                        && (self.pending[i].other_port == peer
+                            || self.pending[i].holder_port == port_id)
                     {
                         if !self.pending[i].is_sync {
                             self.pending.swap_remove(i);
                             continue;
                         }
+                        self.pending[i].phase = SlotPhase::Resolved;
                         self.pending[i].outcome = Some(ReplyOutcome::Disconnected);
                         let w = self.pending[i].waiter.take();
                         if wakes.try_reserve(1).is_ok() {
@@ -1675,12 +2441,13 @@ impl<P: Default, S: Default, W, H, I: Clone, C: Clone> Engine<P, S, W, H, I, C> 
                 let mut i = 0;
                 while i < self.pending.len() {
                     if self.pending[i].outcome.is_none()
-                        && child_peers.contains(&self.pending[i].waiter_port)
+                        && child_peers.contains(&self.pending[i].other_port)
                     {
                         if !self.pending[i].is_sync {
                             self.pending.swap_remove(i);
                             continue;
                         }
+                        self.pending[i].phase = SlotPhase::Resolved;
                         self.pending[i].outcome = Some(ReplyOutcome::Disconnected);
                         let w = self.pending[i].waiter.take();
                         if wakes.try_reserve(1).is_ok() {
@@ -1696,15 +2463,21 @@ impl<P: Default, S: Default, W, H, I: Clone, C: Clone> Engine<P, S, W, H, I, C> 
                 }
             }
         }
-        wakes
+        ClosedPort {
+            wakes,
+            dropped_handles,
+            dropped_senders,
+            dropped_waiters,
+        }
     }
 
     /// Push a previously dequeued message back onto the front of `port_id`'s
     /// inbox (e.g. when `write_port_message` returned `STATUS_BUFFER_TOO_SMALL`
     /// so the caller can retry with a larger buffer without losing the message).
-    /// Returns `None` on success, or `Some(msg)` if `port_id` no
-    /// longer exists or queue reservation fails.
+    /// Restores any matching `Held` slot back to `Queued`.
     pub fn requeue_front(&mut self, port_id: PortId, msg: Message<S, H>) -> Option<Message<S, H>> {
+        let mid = msg.id;
+        let expects = msg.expects_reply;
         let Some(p) = self.port_mut(port_id) else {
             return Some(msg);
         };
@@ -1713,6 +2486,14 @@ impl<P: Default, S: Default, W, H, I: Clone, C: Clone> Engine<P, S, W, H, I, C> 
         }
         p.queued_bytes = p.queued_bytes.saturating_add(msg.payload.len());
         p.inbox.push_front(msg);
+        if expects
+            && let Some(slot) = self
+                .pending
+                .iter_mut()
+                .find(|s| s.id == mid && s.phase == SlotPhase::Held)
+        {
+            slot.phase = SlotPhase::Queued;
+        }
         None
     }
 
@@ -1721,10 +2502,12 @@ impl<P: Default, S: Default, W, H, I: Clone, C: Clone> Engine<P, S, W, H, I, C> 
     /// targets, and any unconsumed handles, senders, or waiters so the kernel
     /// can release all object references outside the engine lock.
     pub fn remove_port(&mut self, port_id: PortId) -> RemovedPort<P, S, W, H, I, C> {
-        let wakes = self.close_port(port_id);
-        let mut dropped_handles = Vec::new();
-        let mut dropped_senders = Vec::new();
-        let mut dropped_waiters = Vec::new();
+        let ClosedPort {
+            wakes,
+            mut dropped_handles,
+            mut dropped_senders,
+            mut dropped_waiters,
+        } = self.close_port(port_id);
         let mut dropped_iocp = None;
         let mut dropped_callback = None;
         let meta = if let Some(pos) = self.ports.iter().position(|p| p.id == port_id) {
@@ -1749,12 +2532,18 @@ impl<P: Default, S: Default, W, H, I: Clone, C: Clone> Engine<P, S, W, H, I, C> 
         } else {
             None
         };
-        // Drain any orphaned resolved pending replies targeting `port_id`.
+        // Drain any orphaned resolved/canceled pending slots targeting `port_id`.
+        // Note: a `SlotPhase::Canceled` tombstone belongs to `holder_port` (the
+        // server holding the message) so `remove_port(other_port)` must leave it
+        // intact for the holder's next release to observe `RequestCanceled`.
         let mut i = 0;
         while i < self.pending.len() {
-            if self.pending[i].waiter_port == port_id
-                && (self.pending[i].outcome.is_some() || !self.pending[i].is_sync)
-            {
+            let drop_slot = (self.pending[i].other_port == port_id
+                && self.pending[i].phase != SlotPhase::Canceled
+                && (self.pending[i].outcome.is_some() || !self.pending[i].is_sync))
+                || (self.pending[i].holder_port == port_id
+                    && self.pending[i].phase == SlotPhase::Canceled);
+            if drop_slot {
                 let slot = self.pending.swap_remove(i);
                 if let Some(w) = slot.waiter
                     && dropped_waiters.try_reserve(1).is_ok()
@@ -1805,22 +2594,28 @@ impl<P: Default, S: Default, W, H, I: Clone, C: Clone> Engine<P, S, W, H, I, C> 
 const SENDER_TYPE_BITS: u16 = 0x4F00;
 
 /// The `Type` a receiver is handed for a message a user-mode caller sent,
-/// which wrote `written` there: a request when the send `expects_reply`,
-/// a datagram otherwise, with the bits that are the sender's to set.
+/// which wrote `written` there: a request when `expects_reply`, a datagram
+/// otherwise, with the bits that are the sender's to set (`0x4F00`).
 ///
-/// The kinds other than these two are the kernel's to send (a port
-/// closed, a client died, a connection request), and
-/// `LPC_KERNELMODE_MESSAGE` says a driver sent the message; servers act
-/// on both without looking further, so neither is taken from the sender.
-/// Windows sets `LPC_CONTINUATION_REQUIRED` on a request itself; here a
-/// request has it when its sender wrote it.
-pub const fn user_message_type(written: u16, expects_reply: bool) -> u16 {
+/// Requests on `PortKind::Alpc` always carry `LPC_CONTINUATION_REQUIRED`
+/// (`0x2001`), while requests on `PortKind::Lpc` do not (`0x0001`).
+pub const fn user_message_type(written: u16, expects_reply: bool, kind: PortKind) -> u16 {
     let senders = written & SENDER_TYPE_BITS;
     if expects_reply {
-        LPC_REQUEST | senders | (written & LPC_CONTINUATION_REQUIRED)
+        let cont = match kind {
+            PortKind::Alpc => LPC_CONTINUATION_REQUIRED,
+            PortKind::Lpc => 0,
+        };
+        LPC_REQUEST | cont | senders
     } else {
         LPC_DATAGRAM | senders
     }
+}
+
+/// The `Type` a receiver is handed for an `LPC_REPLY` (`0x0002`), preserving
+/// the sender's `0x4F00` bits as measured on Windows 10.
+pub const fn reply_message_type(written: u16) -> u16 {
+    LPC_REPLY | (written & SENDER_TYPE_BITS)
 }
 
 /// Keep `LPC_CANCELED` and `LPC_CONNECTION_REPLY` referenced for completeness.
@@ -1860,12 +2655,15 @@ mod tests {
 
         let first = eng.try_receive(conn).unwrap().unwrap();
         assert_eq!(first.id, from_process);
-        assert_eq!(first.msg_type, LPC_CONNECTION_REQUEST);
+        assert_eq!(
+            first.msg_type,
+            LPC_CONNECTION_REQUEST | LPC_CONTINUATION_REQUIRED
+        );
         let second = eng.try_receive(conn).unwrap().unwrap();
         assert_eq!(second.id, from_driver);
         assert_eq!(
             second.msg_type,
-            LPC_CONNECTION_REQUEST | LPC_KERNELMODE_MESSAGE
+            LPC_CONNECTION_REQUEST | LPC_CONTINUATION_REQUIRED | LPC_KERNELMODE_MESSAGE
         );
         // The mark does not hide the request from the accept that names it.
         let (server, _) = eng
@@ -1881,7 +2679,7 @@ mod tests {
         let mut no_handle = None;
         let mut no_waiter = None;
         let mut no_sender = ();
-        let (mid, _) = eng
+        let (info, _) = eng
             .send_message(
                 conn,
                 LPC_KERNELMODE_MESSAGE,
@@ -1899,7 +2697,7 @@ mod tests {
             )
             .unwrap();
         let rx = eng.try_receive(conn).unwrap().unwrap();
-        assert_eq!(rx.id, mid);
+        assert_eq!(rx.id, info.msg_id);
         assert_eq!(rx.msg_type, LPC_DATAGRAM | LPC_KERNELMODE_MESSAGE);
     }
 
@@ -1907,7 +2705,8 @@ mod tests {
     fn a_user_mode_sender_does_not_type_its_message() {
         use nk_ntabi::alpc::{LPC_CLIENT_DIED, LPC_KERNELMODE_MESSAGE, LPC_NO_IMPERSONATE};
         // Whatever kind the sender wrote, the receiver is handed a
-        // request or a datagram, as the send was.
+        // request or a datagram, as the send was. ALPC requests always carry
+        // `LPC_CONTINUATION_REQUIRED` (0x2001); legacy LPC requests do not (0x0001).
         for written in [
             0,
             LPC_REQUEST,
@@ -1920,8 +2719,15 @@ mod tests {
             LPC_CANCELED,
             0x00FF,
         ] {
-            assert_eq!(user_message_type(written, true), LPC_REQUEST);
-            assert_eq!(user_message_type(written, false), LPC_DATAGRAM);
+            assert_eq!(
+                user_message_type(written, true, PortKind::Alpc),
+                LPC_REQUEST | LPC_CONTINUATION_REQUIRED
+            );
+            assert_eq!(user_message_type(written, true, PortKind::Lpc), LPC_REQUEST);
+            assert_eq!(
+                user_message_type(written, false, PortKind::Alpc),
+                LPC_DATAGRAM
+            );
         }
         // A message is not marked a driver's by its sender.
         for written in [
@@ -1930,25 +2736,44 @@ mod tests {
             LPC_KERNELMODE_MESSAGE | LPC_PORT_CLOSED,
             0x1000,
         ] {
-            assert_eq!(user_message_type(written, true), LPC_REQUEST);
-            assert_eq!(user_message_type(written, false), LPC_DATAGRAM);
+            assert_eq!(
+                user_message_type(written, true, PortKind::Alpc),
+                LPC_REQUEST | LPC_CONTINUATION_REQUIRED
+            );
+            assert_eq!(user_message_type(written, true, PortKind::Lpc), LPC_REQUEST);
+            assert_eq!(
+                user_message_type(written, false, PortKind::Alpc),
+                LPC_DATAGRAM
+            );
         }
         // The bits Windows hands on from the sender are handed on.
         assert_eq!(
-            user_message_type(LPC_NO_IMPERSONATE, false),
+            user_message_type(LPC_NO_IMPERSONATE, false, PortKind::Alpc),
             LPC_NO_IMPERSONATE | LPC_DATAGRAM
         );
-        assert_eq!(user_message_type(0x0100, true), 0x0100 | LPC_REQUEST);
-        assert_eq!(user_message_type(0xFFFF, false), 0x4F00 | LPC_DATAGRAM);
-        // "Continuation required" stays on a request and comes off a
-        // datagram.
         assert_eq!(
-            user_message_type(0xFFFF, true),
-            0x4F00 | LPC_CONTINUATION_REQUIRED | LPC_REQUEST
+            user_message_type(0x0100, true, PortKind::Alpc),
+            0x0100 | LPC_CONTINUATION_REQUIRED | LPC_REQUEST
         );
         assert_eq!(
-            user_message_type(LPC_CONTINUATION_REQUIRED | LPC_DATAGRAM, false),
+            user_message_type(0xFFFF, false, PortKind::Alpc),
+            0x4F00 | LPC_DATAGRAM
+        );
+        // Replies preserve sender's 0x4F00 bits only.
+        assert_eq!(reply_message_type(0xFFFF), 0x4F00 | LPC_REPLY);
+        assert_eq!(reply_message_type(0), LPC_REPLY);
+        // "Continuation required" comes off a datagram and legacy LPC request.
+        assert_eq!(
+            user_message_type(
+                LPC_CONTINUATION_REQUIRED | LPC_DATAGRAM,
+                false,
+                PortKind::Alpc
+            ),
             LPC_DATAGRAM
+        );
+        assert_eq!(
+            user_message_type(LPC_CONTINUATION_REQUIRED | LPC_REQUEST, true, PortKind::Lpc),
+            LPC_REQUEST
         );
     }
 
@@ -1979,10 +2804,13 @@ mod tests {
         assert_eq!(wake.port, Some(conn));
         assert_eq!(wake.iocp, Some((0x1111, 0x2222)));
 
-        // Server receives LPC_CONNECTION_REQUEST on conn port.
+        // Server receives LPC_CONNECTION_REQUEST (0x200a on ALPC) on conn port.
         let req = eng.try_receive(conn).unwrap().unwrap();
         assert_eq!(req.id, conn_mid);
-        assert_eq!(req.msg_type, LPC_CONNECTION_REQUEST);
+        assert_eq!(
+            req.msg_type,
+            LPC_CONNECTION_REQUEST | LPC_CONTINUATION_REQUIRED
+        );
         assert_eq!(req.payload, b"hello-sm");
         assert_eq!((req.client_pid, req.client_tid), (100, 104));
 
@@ -2012,7 +2840,7 @@ mod tests {
 
         // Client sends synchronous request.
         let mut w_req = Some(0xB000);
-        let (req_mid, wake_req) = eng
+        let (req_info, wake_req) = eng
             .send_message(
                 client,
                 LPC_REQUEST,
@@ -2029,6 +2857,8 @@ mod tests {
                 &mut (),
             )
             .unwrap();
+        let req_mid = req_info.msg_id;
+        assert_ne!(req_info.callback_id, 0);
         assert_eq!(wake_req.port, Some(conn));
         assert_eq!(wake_req.iocp, Some((0x1111, 0x2222)));
 
@@ -2045,6 +2875,7 @@ mod tests {
             .send_reply(
                 conn,
                 req_mid,
+                0,
                 4,
                 8,
                 b"pong".to_vec(),
@@ -2059,17 +2890,24 @@ mod tests {
             panic!("expected reply");
         };
         assert_eq!(rep.msg_type, LPC_REPLY);
+        assert_eq!(rep.callback_id, req_info.callback_id as usize);
         assert_eq!(rep.payload, b"pong");
 
-        // Client closes -> wakes client, sends LPC_PORT_CLOSED to conn, and
-        // marks peer server disconnected (receiving on closed client returns PortClosed;
-        // receiving on merely disconnected server waits -> Ok(None)).
-        let wakes = eng.close_port(client);
-        assert!(wakes.iter().any(|w| w.port == Some(conn)));
-        assert!(wakes.iter().any(|w| w.port == Some(client)));
+        // Client closes -> wakes client, sends LPC_PORT_CLOSED (with 8-byte
+        // creation time) to conn, and marks peer server disconnected.
+        eng.set_owner_create_time(client, 0x01DB_1234_5678_9ABCu64 as i64);
+        let closed_res = eng.close_port(client);
+        assert!(closed_res.wakes.iter().any(|w| w.port == Some(conn)));
+        assert!(closed_res.wakes.iter().any(|w| w.port == Some(client)));
         let closed = eng.try_receive(conn).unwrap().unwrap();
         assert_eq!(closed.msg_type, LPC_PORT_CLOSED);
         assert_eq!(closed.port_context, 0xCAFE);
+        assert_eq!(closed.client_pid, 0);
+        assert_eq!(closed.client_tid, 0);
+        assert_eq!(
+            closed.payload,
+            (0x01DB_1234_5678_9ABCu64 as i64).to_le_bytes()
+        );
         assert_eq!(eng.try_receive(client), Err(AlpcError::PortClosed));
         assert_eq!(eng.try_receive(srv), Ok(None));
         assert!(eng.is_disconnected(srv));
@@ -2100,8 +2938,8 @@ mod tests {
             .unwrap();
         let _ = eng.take_reply(cmid);
 
-        // Cancel a pending request.
-        let (m1, _) = eng
+        // Cancel a pending queued request: server's inbox entry turns into LPC_CANCELED.
+        let (m1_info, _) = eng
             .send_message(
                 client,
                 LPC_REQUEST,
@@ -2118,14 +2956,20 @@ mod tests {
                 &mut (),
             )
             .unwrap();
-        let (w, dropped, _) = eng.cancel_message(client, m1).unwrap();
+        let m1 = m1_info.msg_id;
+        let (outcome, w, dropped, _) = eng.cancel_message(client, m1).unwrap();
+        assert_eq!(outcome, CancelOutcome::Canceled);
         assert_eq!(w.waiter, Some(0x20));
         assert!(dropped.is_empty());
         assert_eq!(eng.take_reply(m1), Some(ReplyOutcome::Canceled));
-        assert!(eng.try_receive(conn).unwrap().is_none());
+        let canceled_notice = eng.try_receive(conn).unwrap().unwrap();
+        assert_eq!(canceled_notice.msg_type, LPC_CANCELED);
+        assert_eq!(canceled_notice.id, m1);
+        assert_eq!(canceled_notice.callback_id, m1_info.callback_id as usize);
+        assert!(canceled_notice.payload.is_empty());
 
         // Disconnect while a second request is pending.
-        let (m2, _) = eng
+        let (m2_info, _) = eng
             .send_message(
                 client,
                 LPC_REQUEST,
@@ -2142,8 +2986,9 @@ mod tests {
                 &mut (),
             )
             .unwrap();
-        let wakes = eng.close_port(conn);
-        assert!(wakes.iter().any(|w| w.waiter == Some(0x30)));
+        let m2 = m2_info.msg_id;
+        let closed = eng.close_port(conn);
+        assert!(closed.wakes.iter().any(|w| w.waiter == Some(0x30)));
         assert_eq!(eng.take_reply(m2), Some(ReplyOutcome::Disconnected));
     }
 
@@ -2321,10 +3166,10 @@ mod tests {
             object_type: 1,
             granted_access: 0x1,
         };
-        let (m1, _) = eng
+        let (m1_info, _) = eng
             .send_message(
                 client,
-                LPC_DATAGRAM,
+                LPC_REQUEST,
                 0,
                 1,
                 2,
@@ -2332,13 +3177,13 @@ mod tests {
                 b"h1".to_vec(),
                 None,
                 &mut Some(h1),
-                false,
+                true,
                 &mut None,
                 SECURITY_IMPERSONATION,
                 &mut (),
             )
             .unwrap();
-        let (_, dropped1, _) = eng.cancel_message(client, m1).unwrap();
+        let (_, _, dropped1, _) = eng.cancel_message(client, m1_info.msg_id).unwrap();
         assert_eq!(dropped1, vec![h1]);
 
         let h2 = HandleTransfer {
@@ -2415,7 +3260,7 @@ mod tests {
     fn send_on_a_connection_port_reaches_its_own_queue() {
         let mut eng = TestEngine::new();
         let conn = eng.create_connection_port(0, 1024).unwrap();
-        let (msg_id, wake) = eng
+        let (info, wake) = eng
             .send_message(
                 conn,
                 0,
@@ -2434,7 +3279,7 @@ mod tests {
             .unwrap();
         assert_eq!(wake.port, Some(conn));
         let received = eng.try_receive(conn).unwrap().unwrap();
-        assert_eq!(received.id, msg_id);
+        assert_eq!(received.id, info.msg_id);
         assert_eq!(received.msg_type, LPC_DATAGRAM);
         assert_eq!(received.payload, b"alone");
         assert!(eng.try_receive(conn).unwrap().is_none());
@@ -2456,7 +3301,7 @@ mod tests {
         assert_eq!(eng.try_receive(conn).unwrap().unwrap().id, request);
         eng.accept_connect(conn, request, true, 0, Vec::new(), None, 0, 1024)
             .unwrap();
-        let (msg_id, wake) = eng
+        let (info, wake) = eng
             .send_message(
                 conn,
                 LPC_REQUEST,
@@ -2476,7 +3321,7 @@ mod tests {
         assert_eq!(wake.port, Some(conn));
         assert!(eng.try_receive(client).unwrap().is_none());
         let received = eng.try_receive(conn).unwrap().unwrap();
-        assert_eq!(received.id, msg_id);
+        assert_eq!(received.id, info.msg_id);
         assert_eq!(received.payload, b"with a client");
     }
 
@@ -2612,7 +3457,7 @@ mod tests {
                 vec![],
                 None,
                 &mut Some(1),
-                0,
+                ALPC_PORFLG_ALLOW_LPC_REQUESTS,
                 64,
                 SECURITY_IMPERSONATION,
                 &mut (),
@@ -2625,8 +3470,8 @@ mod tests {
         let srv = srv.unwrap();
         let _ = eng.take_reply(cmid);
 
-        // msg_type == 0 defaults to LPC_REQUEST when expects_reply, LPC_DATAGRAM otherwise.
-        let (req_id, _) = eng
+        // msg_type == 0 defaults to 0x2001 on ALPC when expects_reply, LPC_DATAGRAM otherwise.
+        let (req_info, _) = eng
             .send_message(
                 client,
                 0,
@@ -2643,8 +3488,9 @@ mod tests {
                 &mut (),
             )
             .unwrap();
+        let req_id = req_info.msg_id;
         let m = eng.try_receive(conn).unwrap().unwrap();
-        assert_eq!(m.msg_type, LPC_REQUEST);
+        assert_eq!(m.msg_type, LPC_REQUEST | LPC_CONTINUATION_REQUIRED);
         // Server replies using its ServerComm port (not conn).
         let h_reply = HandleTransfer {
             object_body: 0xFACE_0001,
@@ -2655,6 +3501,7 @@ mod tests {
             .send_reply(
                 srv,
                 req_id,
+                0,
                 4,
                 8,
                 b"ok".to_vec(),
@@ -2667,7 +3514,7 @@ mod tests {
         assert_eq!(wake_r.waiter, Some(0x50));
 
         // Client sends datagram with msg_type == 0 -> LPC_DATAGRAM.
-        let (dg_id, _) = eng
+        let (dg_info, _) = eng
             .send_message(
                 client,
                 0,
@@ -2684,12 +3531,14 @@ mod tests {
                 &mut (),
             )
             .unwrap();
+        let dg_id = dg_info.msg_id;
         let dg = eng.try_receive(conn).unwrap().unwrap();
         assert_eq!(dg.msg_type, LPC_DATAGRAM);
-        // Canceling an already-dequeued non-pending message returns Wake::none().
-        let (cw, ch, _) = eng.cancel_message(client, dg_id).unwrap();
-        assert_eq!(cw.waiter, None);
-        assert!(ch.is_empty());
+        // Canceling a datagram id fails with InvalidMessage.
+        assert_eq!(
+            eng.cancel_message(client, dg_id),
+            Err(AlpcError::InvalidMessage)
+        );
 
         // MessageTooLong check.
         assert_eq!(
@@ -2712,7 +3561,7 @@ mod tests {
         );
 
         // ServerComm sends a synchronous request to ClientComm; test abandon_pending.
-        let (sreq1, _) = eng
+        let (sreq1_info, _) = eng
             .send_message(
                 srv,
                 0,
@@ -2729,14 +3578,19 @@ mod tests {
                 &mut (),
             )
             .unwrap();
+        let sreq1 = sreq1_info.msg_id;
         let cmsg = eng.try_receive(client).unwrap().unwrap();
         assert_eq!(cmsg.id, sreq1);
-        assert_eq!(cmsg.msg_type, LPC_REQUEST);
-        assert_eq!(eng.abandon_pending(sreq1), (None, Some(0x60)));
-        assert_eq!(eng.abandon_pending(MessageId(9999)), (None, None));
+        assert_eq!(cmsg.msg_type, LPC_REQUEST | LPC_CONTINUATION_REQUIRED);
+        let ab1 = eng.abandon_pending(sreq1);
+        assert_eq!(ab1.outcome, None);
+        assert_eq!(ab1.waiter, Some(0x60));
+        let ab_none = eng.abandon_pending(MessageId(9999));
+        assert_eq!(ab_none.outcome, None);
+        assert_eq!(ab_none.waiter, None);
 
         // Second ServerComm -> ClientComm request remains pending across remove_port(client).
-        let (sreq2, _) = eng
+        let (sreq2_info, _) = eng
             .send_message(
                 srv,
                 0,
@@ -2753,6 +3607,7 @@ mod tests {
                 &mut (),
             )
             .unwrap();
+        let sreq2 = sreq2_info.msg_id;
         let removed_client = eng.remove_port(client);
         assert_eq!(removed_client.dropped_handles, vec![h_reply]);
         assert_eq!(
@@ -2773,7 +3628,7 @@ mod tests {
             ),
             Err(AlpcError::Disconnected)
         );
-        assert!(eng.close_port(PortId(999)).is_empty());
+        assert!(eng.close_port(PortId(999)).wakes.is_empty());
         assert_eq!(eng.disconnect_port(srv), Err(AlpcError::Disconnected));
         let _ = eng.abandon_pending(sreq2);
         let _ = eng.remove_port(srv);
@@ -2803,7 +3658,7 @@ mod tests {
             .unwrap();
         let s1 = s1.unwrap();
         let _ = eng.take_reply(m1);
-        let w_srv = eng.close_port(s1);
+        let w_srv = eng.close_port(s1).wakes;
         assert!(w_srv.iter().any(|w| w.port == Some(s1)));
         assert!(eng.is_disconnected(c1));
         assert_eq!(
@@ -2836,7 +3691,7 @@ mod tests {
                 vec![],
                 None,
                 &mut Some(2),
-                0,
+                ALPC_PORFLG_ALLOW_LPC_REQUESTS,
                 64,
                 SECURITY_IMPERSONATION,
                 &mut (),
@@ -2848,7 +3703,7 @@ mod tests {
             .unwrap();
         let s2 = s2.unwrap();
         let _ = eng.take_reply(m2);
-        let (child_req, _) = eng
+        let (child_req_info, _) = eng
             .send_message(
                 s2,
                 0,
@@ -2865,9 +3720,12 @@ mod tests {
                 &mut (),
             )
             .unwrap();
-        let w_conn = eng.close_port(conn2);
+        let w_conn = eng.close_port(conn2).wakes;
         assert!(w_conn.iter().any(|w| w.waiter == Some(0x88)));
-        assert_eq!(eng.take_reply(child_req), Some(ReplyOutcome::Disconnected));
+        assert_eq!(
+            eng.take_reply(child_req_info.msg_id),
+            Some(ReplyOutcome::Disconnected)
+        );
         let _ = eng.remove_port(c1);
         let _ = eng.remove_port(s1);
         let _ = eng.remove_port(c2);
@@ -2922,7 +3780,7 @@ mod tests {
         let _ = srv_b.unwrap();
         let _ = eng.take_reply(m_cb);
 
-        let (msg_a, _) = eng
+        let (msg_a_info, _) = eng
             .send_message(
                 client_a,
                 LPC_REQUEST,
@@ -2939,22 +3797,29 @@ mod tests {
                 &mut (),
             )
             .unwrap();
+        let msg_a = msg_a_info.msg_id;
 
-        // Unrelated ports (client_b, conn_b) must NOT be able to cancel msg_a.
+        // Unrelated ports (client_b, conn_b) must fail with AccessDenied.
         assert_eq!(
             eng.cancel_message(client_b, msg_a),
-            Err(AlpcError::NotFound)
+            Err(AlpcError::AccessDenied)
         );
-        assert_eq!(eng.cancel_message(conn_b, msg_a), Err(AlpcError::NotFound));
+        assert_eq!(
+            eng.cancel_message(conn_b, msg_a),
+            Err(AlpcError::AccessDenied)
+        );
         // Message must still be intact in conn_a's inbox and pending.
         assert!(eng.has_messages(conn_a));
         assert!(eng.is_pending_reply(srv_a, msg_a));
 
-        // The server group (srv_a) or sender (client_a) CAN cancel msg_a.
-        let (w, _, _) = eng.cancel_message(srv_a, msg_a).unwrap();
+        // The server group (srv_a) CAN cancel queued msg_a.
+        let (outcome, w, _, _) = eng.cancel_message(srv_a, msg_a).unwrap();
+        assert_eq!(outcome, CancelOutcome::Canceled);
         assert_eq!(w.waiter, Some(0xA1));
         assert_eq!(eng.take_reply(msg_a), Some(ReplyOutcome::Canceled));
-        assert!(!eng.has_messages(conn_a));
+        let notice = eng.try_receive(conn_a).unwrap().unwrap();
+        assert_eq!(notice.msg_type, LPC_CANCELED);
+        assert_eq!(notice.id, msg_a);
     }
 
     #[test]
@@ -2986,7 +3851,7 @@ mod tests {
 
         // Client sends an async request (`expects_reply = true, waiter = None`)
         // with a per-message `MessageContext` and SecurityIdentification clamp.
-        let (mid, wake_req) = eng
+        let (info, wake_req) = eng
             .send_message(
                 client,
                 LPC_REQUEST,
@@ -3003,18 +3868,21 @@ mod tests {
                 &mut (),
             )
             .unwrap();
+        let mid = info.msg_id;
         assert_eq!(wake_req.port, Some(conn));
 
         let req = eng.try_receive(conn).unwrap().unwrap();
         assert_eq!(req.id, mid);
         assert_eq!(req.impersonation_level, 1);
         assert_eq!(req.message_context, 0xABCD);
+        assert_eq!(req.callback_id, info.callback_id as usize);
 
-        // Server replies; client wakes via inbox + IOCP with preserved `MessageContext`.
+        // Server replies; client wakes via inbox + IOCP with preserved `MessageContext` & `CallbackId`.
         let wake_rep = eng
             .send_reply(
                 srv,
                 mid,
+                0x4300,
                 1,
                 2,
                 b"async-rep".to_vec(),
@@ -3030,8 +3898,9 @@ mod tests {
 
         let rep = eng.try_receive(client).unwrap().unwrap();
         assert_eq!(rep.id, mid);
-        assert_eq!(rep.msg_type, LPC_REPLY);
+        assert_eq!(rep.msg_type, LPC_REPLY | 0x4300);
         assert_eq!(rep.message_context, 0xABCD);
+        assert_eq!(rep.callback_id, info.callback_id as usize);
         assert_eq!(rep.payload, b"async-rep");
     }
 
@@ -3076,7 +3945,7 @@ mod tests {
             object_type: 2,
             granted_access: 0x5,
         };
-        let (mid, wake_m) = eng
+        let (info, wake_m) = eng
             .send_message(
                 client,
                 LPC_REQUEST,
@@ -3093,8 +3962,9 @@ mod tests {
                 &mut (),
             )
             .unwrap();
+        let mid = info.msg_id;
         eng.set_message_extra_handles(wake_m.port, mid, &mut vec![h2]);
-        let (cw, drained, _) = eng.cancel_message(client, mid).unwrap();
+        let (_, cw, drained, _) = eng.cancel_message(client, mid).unwrap();
         assert_eq!(cw.waiter, Some(0x99));
         assert_eq!(drained, vec![h1, h2]);
     }
@@ -3127,7 +3997,7 @@ mod tests {
             .unwrap();
 
         // Async request canceled before reply: pending slot must be reclaimed.
-        let (m1, _) = eng
+        let (m1_info, _) = eng
             .send_message(
                 client,
                 LPC_REQUEST,
@@ -3145,14 +4015,14 @@ mod tests {
             )
             .unwrap();
         assert_eq!(eng.pending.len(), 1);
-        let (w_cancel, _, _) = eng.cancel_message(client, m1).unwrap();
+        let (outcome, w_cancel, _, _) = eng.cancel_message(client, m1_info.msg_id).unwrap();
+        assert_eq!(outcome, CancelOutcome::Canceled);
         assert_eq!(w_cancel, Wake::none());
         assert!(eng.pending.is_empty());
 
         // Async request active when server connection closes: pending slot
-        // must be reclaimed WITHOUT posting a bare IOCP packet (Windows never
-        // posts an IOCP packet without queueing a message).
-        let (_m2, _) = eng
+        // must be reclaimed WITHOUT posting a bare IOCP packet.
+        let _ = eng
             .send_message(
                 client,
                 LPC_REQUEST,
@@ -3170,7 +4040,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(eng.pending.len(), 1);
-        let wakes = eng.close_port(conn);
+        let wakes = eng.close_port(conn).wakes;
         assert!(eng.pending.is_empty());
         assert!(
             !wakes
@@ -3267,7 +4137,7 @@ mod tests {
 
         // Client sends a synchronous request waiting on `srv`.
         let mut req_waiter = Some(202u64);
-        let (mid, _) = eng
+        let (info, _) = eng
             .send_message(
                 client,
                 LPC_REQUEST,
@@ -3284,6 +4154,7 @@ mod tests {
                 &mut (),
             )
             .unwrap();
+        let mid = info.msg_id;
         assert!(req_waiter.is_none());
 
         // Requeue test: dequeue and push back to front preserves order.
@@ -3295,7 +4166,7 @@ mod tests {
         assert_eq!(m2.payload, b"hello");
 
         // Closing `ServerComm` wakes the pending client waiter with Disconnected.
-        let wakes = eng.close_port(srv);
+        let wakes = eng.close_port(srv).wakes;
         assert!(wakes.iter().any(|w| w.waiter == Some(202)));
         assert!(matches!(
             eng.take_reply(mid),
@@ -3479,7 +4350,7 @@ mod tests {
                     let expects = (next() & 1) != 0;
                     let mut w = expects.then_some(step as u64);
                     let mut sender = step as u64;
-                    if let Ok((mid, _)) = eng.send_message(
+                    if let Ok((info, _)) = eng.send_message(
                         p,
                         LPC_REQUEST,
                         0,
@@ -3494,7 +4365,7 @@ mod tests {
                         (next() as u32) % 4,
                         &mut sender,
                     ) {
-                        msg_ids.push(mid);
+                        msg_ids.push(info.msg_id);
                     }
                 }
                 4 => {
@@ -3505,6 +4376,7 @@ mod tests {
                     eng.send_reply(
                         p,
                         mid,
+                        0,
                         1,
                         2,
                         vec![0x55; plen],
@@ -3693,7 +4565,7 @@ mod tests {
         let mut h1 = Some(OwnedHandle {
             drops: Rc::clone(&handle_drops),
         });
-        let (mid, wake) = eng
+        let (info, wake) = eng
             .send_message(
                 client,
                 0,
@@ -3714,7 +4586,7 @@ mod tests {
         let mut extra = vec![OwnedHandle {
             drops: Rc::clone(&handle_drops),
         }];
-        eng.set_message_extra_handles(wake.port, mid, &mut extra);
+        eng.set_message_extra_handles(wake.port, info.msg_id, &mut extra);
         assert!(extra.is_empty());
         drop(wake);
         assert_eq!(handle_drops.get(), 1);
@@ -3808,13 +4680,455 @@ mod tests {
 
         // Closing `conn` delivers LPC_CANCELED to the unanswered async connect
         // and transitions `conn` to PortClosed.
-        let wakes = eng.close_port(conn);
+        let wakes = eng.close_port(conn).wakes;
         assert!(wakes.iter().any(|w| w.port == Some(cli_unans)));
         assert_eq!(eng.try_receive(conn), Err(AlpcError::PortClosed));
         let canceled = eng.try_receive(cli_unans).unwrap().unwrap();
         assert_eq!(canceled.msg_type, LPC_CANCELED);
         assert_eq!(canceled.id, cm2);
         let _ = eng.remove_port(cli_unans);
+        let _ = eng.remove_port(conn);
+    }
+
+    #[test]
+    fn ownership_continuation_cancel_and_lpc_kind_semantics() {
+        let mut eng = TestEngine::new();
+        // Legacy LPC port uses 0x000a / 0x0001 (no LPC_CONTINUATION_REQUIRED).
+        let lpc_conn = eng
+            .create_connection_port_with_kind(0, 256, PortKind::Lpc)
+            .unwrap();
+        let (lpc_cli, lpc_cmid, _) = eng
+            .begin_connect(
+                lpc_conn,
+                1,
+                2,
+                vec![],
+                None,
+                &mut Some(1),
+                0,
+                256,
+                2,
+                &mut (),
+            )
+            .unwrap();
+        let creq = eng.try_receive(lpc_conn).unwrap().unwrap();
+        assert_eq!(creq.msg_type, LPC_CONNECTION_REQUEST);
+        let (lpc_srv, _) = eng
+            .accept_connect(lpc_conn, lpc_cmid, true, 0, vec![], None, 0, 256)
+            .unwrap();
+        let lpc_srv = lpc_srv.unwrap();
+        let _ = eng.take_reply(lpc_cmid);
+        let (lreq_info, _) = eng
+            .send_message(
+                lpc_cli,
+                0,
+                0,
+                1,
+                2,
+                0,
+                b"lpc".to_vec(),
+                None,
+                &mut None,
+                true,
+                &mut None,
+                2,
+                &mut (),
+            )
+            .unwrap();
+        let lreq = eng.try_receive(lpc_conn).unwrap().unwrap();
+        assert_eq!(lreq.msg_type, LPC_REQUEST);
+        // Reusing accepted connect id fails with AccessDenied.
+        assert_eq!(
+            eng.send_reply(
+                lpc_conn,
+                lpc_cmid,
+                0,
+                4,
+                8,
+                vec![],
+                None,
+                &mut None,
+                2,
+                &mut ()
+            ),
+            Err(AlpcError::AccessDenied)
+        );
+        eng.send_reply(
+            lpc_srv,
+            lreq_info.msg_id,
+            0,
+            4,
+            8,
+            vec![],
+            None,
+            &mut None,
+            2,
+            &mut (),
+        )
+        .unwrap();
+        let _ = eng.remove_port(lpc_cli);
+        let _ = eng.remove_port(lpc_srv);
+        let _ = eng.remove_port(lpc_conn);
+
+        // ALPC port: ServerComm send without ALLOW_LPC_REQUESTS fails; with it,
+        // client's release arrives at server's Connection port with port_context.
+        let conn = eng.create_connection_port(0, 256).unwrap();
+        let (cli_no, cm_no, _) = eng
+            .begin_connect(conn, 10, 11, vec![], None, &mut Some(1), 0, 256, 2, &mut ())
+            .unwrap();
+        let _ = eng.try_receive(conn).unwrap();
+        let (srv_no, _) = eng
+            .accept_connect(conn, cm_no, true, 0x11, vec![], None, 0, 256)
+            .unwrap();
+        let srv_no = srv_no.unwrap();
+        let _ = eng.take_reply(cm_no);
+        assert_eq!(
+            eng.send_message(
+                srv_no,
+                0,
+                0,
+                4,
+                8,
+                0,
+                b"nope".to_vec(),
+                None,
+                &mut None,
+                false,
+                &mut None,
+                2,
+                &mut (),
+            ),
+            Err(AlpcError::LpcRequestsNotAllowed)
+        );
+
+        let (cli, cm, _) = eng
+            .begin_connect(
+                conn,
+                20,
+                21,
+                vec![],
+                None,
+                &mut Some(2),
+                ALPC_PORFLG_ALLOW_LPC_REQUESTS,
+                256,
+                2,
+                &mut (),
+            )
+            .unwrap();
+        let _ = eng.try_receive(conn).unwrap();
+        let (srv, _) = eng
+            .accept_connect(conn, cm, true, 0x7777, vec![], None, 0, 256)
+            .unwrap();
+        let srv = srv.unwrap();
+        let _ = eng.take_reply(cm);
+
+        // ServerComm async request -> ClientComm receives -> ClientComm releases -> arrives at conn.
+        let (s2c_info, _) = eng
+            .send_message(
+                srv,
+                0,
+                0,
+                4,
+                8,
+                0x555,
+                b"ask-cli".to_vec(),
+                None,
+                &mut None,
+                true,
+                &mut None,
+                2,
+                &mut (),
+            )
+            .unwrap();
+        assert_eq!(s2c_info.port_context, 0x7777);
+        let c_got = eng.try_receive(cli).unwrap().unwrap();
+        assert_eq!(c_got.id, s2c_info.msg_id);
+        let wake_conn = eng
+            .send_reply(
+                cli,
+                s2c_info.msg_id,
+                0,
+                20,
+                21,
+                b"ans-cli".to_vec(),
+                None,
+                &mut None,
+                2,
+                &mut (),
+            )
+            .unwrap();
+        assert_eq!(wake_conn.port, Some(conn));
+        let conn_got = eng.try_receive(conn).unwrap().unwrap();
+        assert_eq!(conn_got.msg_type, LPC_REPLY);
+        assert_eq!(conn_got.port_context, 0x7777);
+        assert_eq!(conn_got.message_context, 0x555);
+        assert_eq!(conn_got.payload, b"ans-cli");
+
+        // Continuation (MessageId != 0 without RELEASE_MESSAGE) transfers ownership.
+        let (cont_info, _) = eng
+            .send_message(
+                cli,
+                0,
+                0,
+                20,
+                21,
+                0,
+                b"c0".to_vec(),
+                None,
+                &mut None,
+                true,
+                &mut None,
+                2,
+                &mut (),
+            )
+            .unwrap();
+        let mid = cont_info.msg_id;
+        let _ = eng.try_receive(conn).unwrap().unwrap();
+        let w_cont = eng
+            .continue_message(
+                conn,
+                mid,
+                LPC_REQUEST | LPC_CONTINUATION_REQUIRED,
+                0,
+                4,
+                8,
+                b"c1".to_vec(),
+                None,
+                &mut None,
+                &mut None,
+                2,
+                &mut (),
+            )
+            .unwrap();
+        assert_eq!(w_cont.port, Some(cli));
+        // Server no longer owns `mid`: releasing fails with AccessDenied.
+        assert_eq!(
+            eng.send_reply(conn, mid, 0, 4, 8, vec![], None, &mut None, 2, &mut ()),
+            Err(AlpcError::AccessDenied)
+        );
+        // Client receives continuation (0x2001) and releases it back to conn.
+        let cli_cont = eng.try_receive(cli).unwrap().unwrap();
+        assert_eq!(cli_cont.id, mid);
+        assert_eq!(cli_cont.msg_type, LPC_REQUEST | LPC_CONTINUATION_REQUIRED);
+        eng.send_reply(
+            cli,
+            mid,
+            0,
+            20,
+            21,
+            b"done".to_vec(),
+            None,
+            &mut None,
+            2,
+            &mut (),
+        )
+        .unwrap();
+        let final_rep = eng.try_receive(conn).unwrap().unwrap();
+        assert_eq!(final_rep.msg_type, LPC_REPLY);
+        assert_eq!(final_rep.payload, b"done");
+        // Second reply fails with InvalidMessage.
+        assert_eq!(
+            eng.send_reply(cli, mid, 0, 20, 21, vec![], None, &mut None, 2, &mut ()),
+            Err(AlpcError::InvalidMessage)
+        );
+
+        // Held cancel semantics: client gets Retrieved, server gets Pending + queues LPC_CANCELED,
+        // 2nd server cancel & reply get RequestCanceled, 2nd reply gets InvalidMessage.
+        assert_eq!(
+            eng.cancel_message(cli, MessageId(0)),
+            Err(AlpcError::MessageNotFound)
+        );
+        assert_eq!(
+            eng.cancel_message(cli, MessageId(99999)),
+            Err(AlpcError::InvalidMessage)
+        );
+        let (h_info, _) = eng
+            .send_message(
+                cli,
+                0,
+                0,
+                20,
+                21,
+                0x88,
+                b"hold".to_vec(),
+                None,
+                &mut None,
+                true,
+                &mut None,
+                2,
+                &mut (),
+            )
+            .unwrap();
+        let hmid = h_info.msg_id;
+        let _ = eng.try_receive(conn).unwrap().unwrap();
+        let (c_res, _, _, _) = eng.cancel_message(cli, hmid).unwrap();
+        assert_eq!(c_res, CancelOutcome::Retrieved);
+        let (s_res, s_wake, _, _) = eng.cancel_message(conn, hmid).unwrap();
+        assert_eq!(s_res, CancelOutcome::Pending);
+        assert_eq!(s_wake.port, Some(cli));
+        let cli_canc = eng.try_receive(cli).unwrap().unwrap();
+        assert_eq!(cli_canc.msg_type, LPC_CANCELED);
+        assert_eq!(cli_canc.id, hmid);
+        assert_eq!(cli_canc.callback_id, h_info.callback_id as usize);
+        assert!(cli_canc.payload.is_empty());
+        assert_eq!(
+            eng.cancel_message(conn, hmid),
+            Err(AlpcError::RequestCanceled)
+        );
+        // 1st reply consumes Canceled slot and returns RequestCanceled; 2nd -> InvalidMessage.
+        assert_eq!(
+            eng.send_reply(conn, hmid, 0, 4, 8, vec![], None, &mut None, 2, &mut ()),
+            Err(AlpcError::RequestCanceled)
+        );
+        assert_eq!(
+            eng.send_reply(conn, hmid, 0, 4, 8, vec![], None, &mut None, 2, &mut ()),
+            Err(AlpcError::InvalidMessage)
+        );
+
+        // Held sync request after client timeout: 1st reply RequestCanceled, 2nd InvalidMessage.
+        let (t_info, _) = eng
+            .send_message(
+                cli,
+                0,
+                0,
+                20,
+                21,
+                0,
+                b"held-to".to_vec(),
+                None,
+                &mut None,
+                true,
+                &mut Some(0x999),
+                2,
+                &mut (),
+            )
+            .unwrap();
+        let _ = eng.try_receive(conn).unwrap().unwrap();
+        let ab = eng.abandon_pending(t_info.msg_id);
+        assert_eq!(ab.waiter, Some(0x999));
+        assert_eq!(
+            eng.send_reply(
+                conn,
+                t_info.msg_id,
+                0,
+                4,
+                8,
+                vec![],
+                None,
+                &mut None,
+                2,
+                &mut ()
+            ),
+            Err(AlpcError::RequestCanceled)
+        );
+        assert_eq!(
+            eng.send_reply(
+                conn,
+                t_info.msg_id,
+                0,
+                4,
+                8,
+                vec![],
+                None,
+                &mut None,
+                2,
+                &mut ()
+            ),
+            Err(AlpcError::InvalidMessage)
+        );
+
+        // Unreceived sync timeout -> converts queued request in place to LPC_CANCELED.
+        let (u_info, _) = eng
+            .send_message(
+                cli,
+                0,
+                0,
+                20,
+                21,
+                0,
+                b"queued-to".to_vec(),
+                None,
+                &mut None,
+                true,
+                &mut Some(0xAAA),
+                2,
+                &mut (),
+            )
+            .unwrap();
+        let ab2 = eng.abandon_pending(u_info.msg_id);
+        assert_eq!(ab2.waiter, Some(0xAAA));
+        let q_canc = eng.try_receive(conn).unwrap().unwrap();
+        assert_eq!(q_canc.msg_type, LPC_CANCELED);
+        assert_eq!(q_canc.id, u_info.msg_id);
+        assert_eq!(q_canc.callback_id, u_info.callback_id as usize);
+        assert_eq!((q_canc.client_pid, q_canc.client_tid), (20, 21));
+        assert!(q_canc.payload.is_empty());
+
+        // `notify_client_died` queues `LPC_CLIENT_DIED` with 8-byte thread creation time.
+        let died_time = 0x01DB_AABB_CCDD_EEFFu64 as i64;
+        let w_died = eng.notify_client_died(cli, 20, 21, died_time).unwrap();
+        assert_eq!(w_died.port, Some(conn));
+        let died_msg = eng.try_receive(conn).unwrap().unwrap();
+        assert_eq!(died_msg.msg_type, LPC_CLIENT_DIED);
+        assert_eq!((died_msg.client_pid, died_msg.client_tid), (20, 21));
+        assert_eq!(died_msg.port_context, 0x7777);
+        assert_eq!(died_msg.payload, died_time.to_le_bytes());
+
+        // Held request where client closes AND is removed before server replies:
+        // tombstone survives `remove_port(cli)` until server's 1st reply consumes it.
+        let (hc_info, _) = eng
+            .send_message(
+                cli,
+                0,
+                0,
+                20,
+                21,
+                0,
+                b"held-close".to_vec(),
+                None,
+                &mut None,
+                true,
+                &mut None,
+                2,
+                &mut (),
+            )
+            .unwrap();
+        let _ = eng.try_receive(conn).unwrap().unwrap();
+        let _ = eng.remove_port(cli);
+        assert_eq!(
+            eng.send_reply(
+                conn,
+                hc_info.msg_id,
+                0,
+                4,
+                8,
+                vec![],
+                None,
+                &mut None,
+                2,
+                &mut (),
+            ),
+            Err(AlpcError::RequestCanceled)
+        );
+        assert_eq!(
+            eng.send_reply(
+                conn,
+                hc_info.msg_id,
+                0,
+                4,
+                8,
+                vec![],
+                None,
+                &mut None,
+                2,
+                &mut (),
+            ),
+            Err(AlpcError::InvalidMessage)
+        );
+
+        let _ = eng.remove_port(cli_no);
+        let _ = eng.remove_port(srv_no);
+        let _ = eng.remove_port(srv);
         let _ = eng.remove_port(conn);
     }
 }

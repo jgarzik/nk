@@ -427,9 +427,6 @@ pub(super) struct DeliveredHandle {
 /// `receiving_port` (never trusted from caller-supplied `ClientId`).
 struct DeliveredSender {
     receiving_port: PortId,
-    /// The port the message came from: a reply to a request whose sender
-    /// stopped waiting fails only if this port is disconnected.
-    source_port: PortId,
     /// Owning process PID that received this message (used to bind legacy
     /// `NtAcceptConnectPort` to the server process that received the
     /// `LPC_CONNECTION_REQUEST`).
@@ -513,7 +510,6 @@ static DELIVERED_SENDERS: PushLock<DeliveredSenderTable> = PushLock::ranked(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn record_delivered_sender(
     receiving_port: PortId,
-    source_port: PortId,
     msg_id: u32,
     pid: usize,
     tid: usize,
@@ -581,7 +577,6 @@ pub(super) fn record_delivered_sender(
             msg_id,
             DeliveredSender {
                 receiving_port,
-                source_port,
                 receiving_pid,
                 pid,
                 tid,
@@ -624,86 +619,41 @@ pub(super) fn remove_delivered_sender(msg_id: u32) {
     drop(removed);
 }
 
-/// Release a delivered non-reply-expecting message (such as a received
-/// `LPC_REPLY` carrying handle or view attributes) when the receiver passes it
-/// back to `NtAlpcSendWaitReceivePort` to dispose of its kernel context. Never
-/// holds `DELIVERED_SENDERS` and `STATE` simultaneously.
-pub(super) fn release_delivered_reply(caller_port: PortId, msg_id: u32) -> bool {
+/// Remove a sender record on a failed reply only if `msg_id` belongs to
+/// `caller_port`'s server group (never holding `DELIVERED_SENDERS` and `STATE`
+/// simultaneously).
+pub(super) fn remove_delivered_sender_if_owned(caller_port: PortId, msg_id: u32) {
     if msg_id == 0 {
-        return false;
+        return;
     }
-    let recv_port = DELIVERED_SENDERS
+    let Some(recv_port) = DELIVERED_SENDERS
         .read()
         .entries
         .get(&msg_id)
-        .and_then(|d| (!d.expects_reply).then_some(d.receiving_port));
-    let Some(recv_port) = recv_port else {
-        return false;
+        .map(|d| d.receiving_port)
+    else {
+        return;
     };
-    let same_group = recv_port == caller_port
-        || STATE
-            .read()
-            .engine
-            .same_server_group(caller_port, recv_port);
-    if !same_group {
-        return false;
+    if !STATE
+        .read()
+        .engine
+        .same_server_group(caller_port, recv_port)
+    {
+        return;
     }
     let removed = {
         let mut tbl = DELIVERED_SENDERS.lock();
         if tbl
             .entries
             .get(&msg_id)
-            .is_some_and(|d| !d.expects_reply && d.receiving_port == recv_port)
+            .is_some_and(|d| d.receiving_port == recv_port)
         {
             tbl.remove_entry(msg_id)
         } else {
             None
         }
     };
-    let ok = removed.is_some();
     drop(removed);
-    ok
-}
-
-/// Remove a sender record on a failed reply only if `msg_id` belongs to
-/// `caller_port`'s server group (never holding `DELIVERED_SENDERS` and `STATE`
-/// simultaneously). Returns the port a removed request came from.
-pub(super) fn remove_delivered_sender_if_owned(caller_port: PortId, msg_id: u32) -> Option<PortId> {
-    if msg_id == 0 {
-        return None;
-    }
-    let recv_port = DELIVERED_SENDERS
-        .read()
-        .entries
-        .get(&msg_id)
-        .map(|d| d.receiving_port);
-    let recv_port = recv_port?;
-    if !STATE
-        .read()
-        .engine
-        .same_server_group(caller_port, recv_port)
-    {
-        return None;
-    }
-    {
-        let removed = {
-            let mut tbl = DELIVERED_SENDERS.lock();
-            if tbl
-                .entries
-                .get(&msg_id)
-                .is_some_and(|d| d.receiving_port == recv_port)
-            {
-                tbl.remove_entry(msg_id)
-            } else {
-                None
-            }
-        };
-        let request_from = removed
-            .as_ref()
-            .and_then(|d| d.expects_reply.then_some(d.source_port));
-        drop(removed);
-        request_from
-    }
 }
 
 /// Remove all sender records bound to `port_id` on port deletion without
@@ -893,6 +843,10 @@ pub(super) fn alpc_err(e: AlpcError) -> NtError {
         AlpcError::PortClosed => nk_ntabi::nt_err!(STATUS_PORT_CLOSED),
         AlpcError::ConnectionRefused => nk_ntabi::nt_err!(STATUS_PORT_CONNECTION_REFUSED),
         AlpcError::LpcRequestsNotAllowed => nk_ntabi::nt_err!(STATUS_LPC_REQUESTS_NOT_ALLOWED),
+        AlpcError::InvalidMessage => nk_ntabi::nt_err!(STATUS_INVALID_MESSAGE),
+        AlpcError::RequestCanceled => nk_ntabi::nt_err!(STATUS_REQUEST_CANCELED),
+        AlpcError::AccessDenied => nk_ntabi::nt_err!(STATUS_ACCESS_DENIED),
+        AlpcError::MessageNotFound => nk_ntabi::nt_err!(STATUS_MESSAGE_NOT_FOUND),
         AlpcError::MessageTooLong => nk_ntabi::nt_err!(STATUS_PORT_MESSAGE_TOO_LONG),
         AlpcError::ReplyMismatch => nk_ntabi::nt_err!(STATUS_REPLY_MESSAGE_MISMATCH),
         AlpcError::NotFound => nk_ntabi::nt_err!(STATUS_NOT_FOUND),
@@ -977,22 +931,18 @@ pub(super) fn finish_removed_port(removed: KernelRemovedPort, ready_wakes: Vec<R
 /// Remove `port_id` from `STATE` and drain all owned references and wakes
 /// cleanly outside `STATE.lock()`.
 pub(super) fn rollback_port(port_id: PortId, pending_msg_id: Option<nk_alpc::MessageId>) {
-    let (removed, ready_wakes, abandoned_outcome, abandoned_waiter) = {
+    let (removed, ready_wakes, abandoned) = {
         let mut st = STATE.lock();
-        let (ao, aw) = match pending_msg_id {
-            Some(mid) => st.engine.abandon_pending(mid),
-            None => (None, None),
-        };
+        let ab = pending_msg_id.map(|mid| st.engine.abandon_pending(mid));
         let mut rem = st.engine.remove_port(port_id);
         let wakes = core::mem::take(&mut rem.wakes);
         let ready = wakes
             .into_iter()
             .map(|w| ReadyWake::prepare(&st, w))
             .collect::<Vec<_>>();
-        (rem, ready, ao, aw)
+        (rem, ready, ab)
     };
-    drop(abandoned_waiter);
-    drop(abandoned_outcome);
+    drop(abandoned);
     if let Some(mid) = pending_msg_id {
         remove_delivered_sender(mid.0);
     }
@@ -1074,15 +1024,26 @@ pub(crate) fn register_object_types() {
 }
 
 /// Close port `port_id` (last-handle close / kernel-port drop) and wake what
-/// that lets go, outside `STATE`.
+/// that lets go, dropping drained handles/senders/waiters outside `STATE`.
 pub(super) fn close_port(port_id: PortId) {
-    let wakes = {
+    let (wakes, dropped_handles, dropped_senders, dropped_waiters) = {
         let mut st = STATE.lock();
-        let ws = st.engine.close_port(port_id);
-        ws.into_iter()
+        let closed = st.engine.close_port(port_id);
+        let ready = closed
+            .wakes
+            .into_iter()
             .map(|w| ReadyWake::prepare(&st, w))
-            .collect::<Vec<_>>()
+            .collect::<Vec<_>>();
+        (
+            ready,
+            closed.dropped_handles,
+            closed.dropped_senders,
+            closed.dropped_waiters,
+        )
     };
+    drop(dropped_senders);
+    drop(dropped_handles);
+    drop(dropped_waiters);
     for rw in wakes {
         rw.fire();
     }

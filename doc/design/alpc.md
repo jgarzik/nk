@@ -39,13 +39,40 @@ Server (smss / csrss)                      Client (kernel32 / wininit)
      `ClientComm` port and carrying the server's `port_context`.
   3. `ClientComm` — created by connect; closing either end enqueues
      `LPC_PORT_CLOSED` and wakes synchronous waiters.
-- **Reply and message typing:** Outside LPC mode, a send with a `MessageId`
-  and `ALPC_MSGFLG_RELEASE_MESSAGE` is a reply (known semantic gaps vs.
-  Windows 10 are tracked in [BUGS.md](../BUGS.md)). Kernel-mode sends and
-  connects set `LPC_KERNELMODE_MESSAGE` (`0x8000`); user-mode senders never
-  choose `LPC_KERNELMODE_MESSAGE` or kernel-only message types — the kernel
-  assigns `LPC_REQUEST`/`LPC_DATAGRAM`/`LPC_REPLY` while preserving only the
-  flags Windows 10 passes through.
+- **Message classification, ownership, and typing:** Every send is classified
+  by two rules matching Windows 10:
+  1. `MessageId != 0` operates on a message the caller currently holds: with
+     `ALPC_MSGFLG_RELEASE_MESSAGE` (or `ALPC_MSGFLG_REPLY_MESSAGE`) it sends
+     the final `LPC_REPLY` (`0x0002`, preserving sender's `0x4F00` bits and
+     the request's kernel-assigned `CallbackId`) and consumes ownership;
+     without it, the message continues to the peer (`0x2001` on ALPC,
+     `0x0001` on legacy LPC) and transfers ownership so the original holder's
+     later release fails with `STATUS_ACCESS_DENIED`. Unknown or datagram IDs
+     fail with `STATUS_INVALID_MESSAGE`; accepted-connect or foreign-port IDs
+     with `STATUS_ACCESS_DENIED`; canceled/abandoned IDs with
+     `STATUS_REQUEST_CANCELED` (first release consumes the tombstone so a
+     second fails with `STATUS_INVALID_MESSAGE`).
+  2. `MessageId == 0` sends a datagram (`0x0003`) when
+     `ALPC_MSGFLG_RELEASE_MESSAGE` is set, and a request otherwise
+     (`0x2001`/`0x200a` on `NtAlpcCreatePort` ports, `0x0001`/`0x000a` on
+     `NtCreatePort` ports). A new send on an ALPC `ServerComm` requires
+     `ALPC_PORFLG_ALLOW_LPC_REQUESTS` on the client port, and the client's
+     release arrives at the server's `Connection` port. Asynchronous sends
+     leave `PORT_MESSAGE` untouched and populate `ALPC_CONTEXT_ATTR` (with
+     `PortContext`, caller `MessageContext`, `Sequence`, `MessageId`, and
+     kernel-assigned `CallbackId`) only when `ALPC_MESSAGE_CONTEXT_ATTRIBUTE`
+     is valid.
+- **Port notices and cancellation:** `LPC_PORT_CLOSED` carries the client
+  process's 8-byte creation time, zero `ClientId`, and `ServerComm` context.
+  An unreceived request whose requester times out, closes, or cancels turns
+  into `LPC_CANCELED` (`0x000c`) in place with 0 data bytes and preserved
+  `MessageId`/`CallbackId`/`ClientId`. `NtRegisterThreadTerminatePort` queues
+  `LPC_CLIENT_DIED` (`0x0006`) carrying the exiting thread's 8-byte creation
+  time on thread exit. `NtAlpcCancelMessage` validates flags (`0xF`), returns
+  `STATUS_MESSAGE_NOT_FOUND` for id 0, `STATUS_INVALID_MESSAGE` for unknown
+  ids, `STATUS_ACCESS_DENIED` for unrelated ports, `STATUS_MESSAGE_RETRIEVED`
+  when a sender cancels a held request, and `STATUS_PENDING` + `LPC_CANCELED`
+  when a receiver cancels a held request.
 - **Server identity checks:** `NtAlpcConnectPort`'s `RequiredServerSid`
   matches the server process token's user SID; `NtAlpcConnectPortEx`'s
   `ServerSecurityRequirements` evaluates its DACL for `PORT_CONNECT` against

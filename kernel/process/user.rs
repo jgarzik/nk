@@ -1207,7 +1207,12 @@ pub(crate) fn notify_thread_exit(exit_status: NTSTATUS) {
     // SAFETY: `me` is the exiting running thread (`SafeBody`).
     let me_ref = unsafe { &*me };
     super::win32::on_thread_exit(me_ref);
-    crate::alpc::notify_thread_terminated(me.addr());
+    crate::alpc::notify_thread_terminated(
+        me.addr(),
+        usize::try_from(pid).unwrap_or(0),
+        usize::try_from(tid).unwrap_or(0),
+        me_ref.create_time(),
+    );
     super::notify::dispatch_thread(pid, tid, false);
     // SAFETY: `proc_ptr` is kept alive by `me`'s process reference (`SafeBody`).
     let proc = unsafe { &*proc_ptr };

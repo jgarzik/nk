@@ -97,19 +97,41 @@ fn write_port_message(
     Ok(())
 }
 
+/// Writeback target for `ALPC_CONTEXT_ATTR` on asynchronous sends when the
+/// caller marked `ALPC_MESSAGE_CONTEXT_ATTRIBUTE` valid in `SendMessageAttributes`.
+struct SendContextOut<'s> {
+    out: UserOutBuf<'s>,
+    offset: usize,
+    msg_ctx: usize,
+}
+
+impl SendContextOut<'_> {
+    fn write_info(mut self, info: nk_alpc::SendInfo) {
+        let ca = ALPC_CONTEXT_ATTR {
+            PortContext: UserVa::from_usize(info.port_context),
+            MessageContext: UserVa::from_usize(self.msg_ctx),
+            Sequence: info.sequence,
+            MessageId: info.msg_id.0,
+            CallbackId: info.callback_id,
+            _pad: 0,
+        };
+        self.out.write_at(self.offset, ca).ok();
+    }
+}
+
 /// Capture optional send-side `ALPC_MESSAGE_ATTRIBUTES` (view, handle, context,
 /// security) via a single fetch of the attribute buffer.
 fn capture_send_attrs<'s>(
     rq: &'s Requestor<'s>,
     port_id: PortId,
     attr: UserInOut<'s, ALPC_MESSAGE_ATTRIBUTES>,
-) -> Result<CapturedSendAttrs, NtError> {
+) -> Result<(CapturedSendAttrs, Option<SendContextOut<'s>>), NtError> {
     if attr.is_null() {
-        return Ok(CapturedSendAttrs::empty());
+        return Ok((CapturedSendAttrs::empty(), None));
     }
     let (hdr, base) = attr.open_attr_buf()?;
     let avail = base.len_checked()?;
-    let (cap_buf, _out) = base.capture_buf_for_write(avail)?;
+    let (cap_buf, out) = base.capture_buf_for_write(avail)?;
     let bytes = cap_buf.as_slice();
     let valid = hdr.ValidAttributes & hdr.AllocatedAttributes;
 
@@ -184,20 +206,29 @@ fn capture_send_attrs<'s>(
     }
 
     let mut msg_ctx = 0usize;
+    let mut ctx_out = None;
     if (valid & ALPC_MESSAGE_CONTEXT_ATTRIBUTE) != 0
         && let Some(off) = alpc_attr_offset(hdr.AllocatedAttributes, ALPC_MESSAGE_CONTEXT_ATTRIBUTE)
     {
         let c = read_pod_at::<ALPC_CONTEXT_ATTR>(bytes, off)?;
         msg_ctx = c.MessageContext.addr();
+        ctx_out = Some(SendContextOut {
+            out,
+            offset: off,
+            msg_ctx,
+        });
     }
 
-    Ok(CapturedSendAttrs {
-        view: view_tx,
-        handle: handle_tx,
-        extra_handles: extra_handles_tx,
-        msg_ctx,
-        sec_override,
-    })
+    Ok((
+        CapturedSendAttrs {
+            view: view_tx,
+            handle: handle_tx,
+            extra_handles: extra_handles_tx,
+            msg_ctx,
+            sec_override,
+        },
+        ctx_out,
+    ))
 }
 
 /// Populate `ReceiveMessageAttributes` in caller memory for a delivered message.
@@ -323,8 +354,9 @@ fn create_port_with_params(
     oa: Option<CapturedObjectAttributes>,
     flags: u32,
     max_len: usize,
+    kind: nk_alpc::PortKind,
 ) -> NtResult {
-    let (pending, pending_name, existed) = port::create_port_core(rq, oa, flags, max_len)?;
+    let (pending, pending_name, existed) = port::create_port_core(rq, oa, flags, max_len, kind)?;
     pending.publish_to(port_handle)?;
     pending_name.commit();
     Ok(if existed {
@@ -365,25 +397,20 @@ fn connect_port_common<'s>(
         None => (0u32, 0usize, nk_alpc::SECURITY_IMPERSONATION),
     };
     let timeout_val = timeout.read_opt()?;
-    let (conn_cb_id, conn_payload, conn_out_buf, conn_total_len) = if connection_message.is_null() {
-        (0usize, Vec::new(), None, 0usize)
+    let (conn_payload, conn_out_buf, conn_total_len) = if connection_message.is_null() {
+        (Vec::new(), None, 0usize)
     } else {
         let (h, p, out_buf) = capture_port_message_for_write(connection_message)?;
-        (
-            h.ClientViewSizeOrCallbackId,
-            p,
-            Some(out_buf),
-            usize::from(h.TotalLength),
-        )
+        (p, Some(out_buf), usize::from(h.TotalLength))
     };
 
-    let (view_tx, msg_ctx) = if out_message_attributes.is_null() {
-        (None, 0usize)
+    let (view_tx, msg_ctx, send_ctx_out) = if out_message_attributes.is_null() {
+        (None, 0usize, None)
     } else {
         let conn_id = port::open_connection_port_id(rq, root, name, oa_attrs)?;
-        let CapturedSendAttrs { view, msg_ctx, .. } =
+        let (CapturedSendAttrs { view, msg_ctx, .. }, ctx_out) =
             capture_send_attrs(rq, conn_id, out_message_attributes)?;
-        (view, msg_ctx)
+        (view, msg_ctx, ctx_out)
     };
 
     let is_async = (flags & ALPC_MSGFLG_SYNC_REQUEST) == 0;
@@ -402,7 +429,6 @@ fn connect_port_common<'s>(
             timeout: timeout_val,
             payload: conn_payload,
             msg_ctx,
-            conn_cb_id,
             view_tx,
             client_section: None,
             server_check,
@@ -426,8 +452,13 @@ fn connect_port_common<'s>(
             rollback_port(connected.client_id, Some(connected.msg_id));
             return Err(st);
         }
-        if let Some(mut out_buf) = conn_out_buf {
-            out_buf.write_message_id(connected.msg_id.0).ok();
+        if let Some(ctx_out) = send_ctx_out {
+            ctx_out.write_info(nk_alpc::SendInfo {
+                msg_id: connected.msg_id,
+                callback_id: connected.callback_id,
+                sequence: connected.sequence,
+                port_context: 0,
+            });
         }
         if let Some(rw) = connected.async_wake {
             rw.fire();
@@ -558,7 +589,6 @@ fn connect_port_inner(
             timeout: None,
             payload: conn_payload,
             msg_ctx: 0,
-            conn_cb_id: 0,
             view_tx: None,
             client_section,
             server_check: match required_server_sid {
@@ -626,7 +656,7 @@ fn create_lpc_port(
         .max(conn_total)
         .clamp(size_of::<PORT_MESSAGE>(), MAX_INLINE_MSG);
     let oa = object_attributes.capture_oa()?;
-    create_port_with_params(rq, port_handle, oa, flags, max_len)
+    create_port_with_params(rq, port_handle, oa, flags, max_len, nk_alpc::PortKind::Lpc)
 }
 
 // ---- ALPC port lifecycle services ---------------------------------------
@@ -643,7 +673,7 @@ pub(crate) fn alpc_create_port(
         Some(pa) => (pa.Flags, pa.MaxMessageLength),
         None => (0u32, 65536usize),
     };
-    create_port_with_params(rq, port_handle, oa, flags, max_len)
+    create_port_with_params(rq, port_handle, oa, flags, max_len, nk_alpc::PortKind::Alpc)
 }
 
 /// `NtAlpcConnectPort`.
@@ -763,9 +793,12 @@ pub(crate) fn alpc_accept_connect_port<'s>(
         Some(o) => o.attributes(),
         None => 0,
     };
-    let CapturedSendAttrs {
-        view: reply_view, ..
-    } = capture_send_attrs(rq, conn_id, connection_message_attributes)?;
+    let (
+        CapturedSendAttrs {
+            view: reply_view, ..
+        },
+        _,
+    ) = capture_send_attrs(rq, conn_id, connection_message_attributes)?;
     if let Some(pending) = port::accept_connect_core(
         rq,
         conn_id,
@@ -920,18 +953,18 @@ pub(crate) fn alpc_send_wait_receive_port<'s>(
 ) -> NtResult {
     let timeout_val = timeout.read_opt()?;
     let (port_obj, port_id) = ref_port(rq, port_handle)?;
-    let (send_in, mut send_out) = if send_message.is_null() {
+    let (send_in, send_ctx_out) = if send_message.is_null() {
         (None, None)
     } else {
-        let (hdr, payload, out) = capture_port_message_for_write(send_message)?;
-        let attrs = capture_send_attrs(rq, port_id, send_message_attributes)?;
+        let (hdr, payload, _out) = capture_port_message_for_write(send_message)?;
+        let (attrs, ctx_out) = capture_send_attrs(rq, port_id, send_message_attributes)?;
         (
             Some(SendInput {
                 hdr,
                 payload,
                 attrs,
             }),
-            Some(out),
+            ctx_out,
         )
     };
     let want_receive = !receive_message.is_null();
@@ -941,9 +974,9 @@ pub(crate) fn alpc_send_wait_receive_port<'s>(
         port_id,
         flags,
         send_in,
-        |msg_id| {
-            if let Some(ref mut out_buf) = send_out {
-                out_buf.write_message_id(msg_id).ok();
+        |info| {
+            if let Some(ctx_out) = send_ctx_out {
+                ctx_out.write_info(info);
             }
         },
         want_receive,
@@ -959,9 +992,12 @@ pub(crate) fn alpc_send_wait_receive_port<'s>(
 pub(crate) fn alpc_cancel_message(
     rq: &Requestor<'_>,
     port_handle: Handle,
-    _flags: u32,
+    flags: u32,
     message_context: UserInOut<'_, ALPC_CONTEXT_ATTR>,
 ) -> NtResult {
+    if (flags & !ALPC_CANCELFLG_VALID_MASK) != 0 {
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
+    }
     let Ok((_port_obj, port_id)) = ref_port(rq, port_handle) else {
         return Err(nk_ntabi::nt_err!(STATUS_INVALID_PORT_HANDLE));
     };
@@ -1371,7 +1407,10 @@ pub(crate) fn request_wait_reply_port<'s>(
     let send_in = if request_message.is_null() {
         None
     } else {
-        let (hdr, payload) = capture_port_message(request_message)?;
+        let (mut hdr, payload) = capture_port_message(request_message)?;
+        // `NtRequestWaitReplyPort` always sends a new request and ignores any
+        // uninitialized or reused `MessageId` in the caller's stack buffer.
+        hdr.MessageId = 0;
         Some(SendInput {
             hdr,
             payload,
@@ -1492,7 +1531,6 @@ pub(crate) fn listen_port<'s>(
     )?;
     record_delivered_sender(
         port_id,
-        msg.source_port,
         msg.id.0,
         msg.client_pid,
         msg.client_tid,
@@ -1557,7 +1595,7 @@ pub(crate) fn reply_port<'s>(
         rq.mode(),
         &port_obj,
         port_id,
-        ALPC_MSGFLG_LPC_MODE,
+        ALPC_MSGFLG_LPC_MODE | ALPC_MSGFLG_REPLY_MESSAGE,
         send_in,
         |_| {},
         false,
