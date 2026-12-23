@@ -480,15 +480,62 @@ pub(crate) unsafe fn resolve_async_read_buffer(
     if !mdl.is_null() {
         // SAFETY: `mdl` is a live `MDL` per caller contract.
         let flags = unsafe { (*mdl).MdlFlags };
-        if flags & (MDL_SOURCE_IS_NONPAGED_POOL | MDL_PAGES_LOCKED | MDL_PARTIAL) != 0 {
-            // SAFETY: `mdl` is locked/nonpaged/partial so `map_locked_pages` is valid.
-            let mapped = unsafe { map_locked_pages(mdl, PreviousMode::Kernel, 1, false) };
-            return (!mapped.is_null()).then_some((mapped.cast::<u8>(), None));
-        }
-        if flags & MDL_MAPPED_TO_SYSTEM_VA != 0 {
-            // SAFETY: `MDL_MAPPED_TO_SYSTEM_VA` is set on `mdl`.
-            let mapped = unsafe { (*mdl).MappedSystemVa };
-            return (!mapped.is_null()).then_some((mapped.cast::<u8>(), None));
+        // SAFETY: `mdl` is a live `MDL` per caller contract.
+        let byte_count = unsafe { (*mdl).ByteCount } as usize;
+        // SAFETY: `mdl` is a live `MDL` per caller contract.
+        let mdl_va_base = unsafe { (*mdl).StartVa }
+            .addr()
+            .checked_add(unsafe { (*mdl).ByteOffset } as usize)?;
+        let locked_or_nonpaged =
+            flags & (MDL_SOURCE_IS_NONPAGED_POOL | MDL_PAGES_LOCKED | MDL_PARTIAL) != 0;
+        let mapped_to_sys = flags & MDL_MAPPED_TO_SYSTEM_VA != 0;
+        if locked_or_nonpaged || mapped_to_sys {
+            let len_usize = length as usize;
+            if !buffer.is_null() && (buffer.addr() as u64) >= user::USER_PROBE_ADDRESS {
+                // Kernel caller supplied a kernel VA: validate bounds if it
+                // lies inside this MDL's system mapping or base VA range, then
+                // use `buffer` directly.
+                if mapped_to_sys {
+                    // SAFETY: `MDL_MAPPED_TO_SYSTEM_VA` is set on `mdl`.
+                    let sys_base = unsafe { (*mdl).MappedSystemVa }.addr();
+                    if let Some(off) = buffer.addr().checked_sub(sys_base)
+                        && off < byte_count
+                    {
+                        if off.checked_add(len_usize)? > byte_count {
+                            return None;
+                        }
+                        return Some((buffer, None));
+                    }
+                }
+                if let Some(off) = buffer.addr().checked_sub(mdl_va_base)
+                    && off < byte_count
+                {
+                    if off.checked_add(len_usize)? > byte_count {
+                        return None;
+                    }
+                    return Some((buffer, None));
+                }
+                return Some((buffer, None));
+            }
+            let sub_offset = if buffer.is_null() {
+                0
+            } else {
+                buffer.addr().checked_sub(mdl_va_base)?
+            };
+            if sub_offset.checked_add(len_usize)? > byte_count {
+                return None;
+            }
+            let mapped = if locked_or_nonpaged {
+                // SAFETY: `mdl` is locked/nonpaged/partial so `map_locked_pages` is valid.
+                unsafe { map_locked_pages(mdl, PreviousMode::Kernel, 1, false) }
+            } else {
+                // SAFETY: `MDL_MAPPED_TO_SYSTEM_VA` is set on `mdl`.
+                unsafe { (*mdl).MappedSystemVa }
+            };
+            if mapped.is_null() {
+                return None;
+            }
+            return Some((mapped.cast::<u8>().wrapping_add(sub_offset), None));
         }
         let va = if !buffer.is_null() {
             buffer

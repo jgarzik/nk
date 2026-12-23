@@ -508,7 +508,6 @@ pub(crate) fn set_information_symbolic_link(
             if link_information_length != 4 {
                 return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
             }
-            rq.require_privilege(nk_security::token::SE_TCB_PRIVILEGE)?;
             let mut raw = [0u8; 4];
             link_information.copy_to_slice(&mut raw)?;
             let value = u32::from_le_bytes(raw);

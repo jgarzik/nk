@@ -1660,7 +1660,7 @@ register_services! {
         link_target: UserInOut<'_, UNICODE_STRING>,
         returned_length: UserOut<'_, u32>,
     );
-    typed Implemented, NtSetInformationSymbolicLink => crate::object::syscalls::set_information_symbolic_link, ZwSetInformationSymbolicLink(
+    typed Partial, NtSetInformationSymbolicLink => crate::object::syscalls::set_information_symbolic_link, ZwSetInformationSymbolicLink(
         link_handle: Handle,
         link_information_class: u32,
         link_information: UserInBuf<'_>[link_information_length as usize],

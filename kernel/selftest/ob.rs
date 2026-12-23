@@ -2846,10 +2846,11 @@ mod symlinks_and_attributes {
         OBJ_PERMANENT, OBJECT_ATTRIBUTES,
     };
     use nk_ntabi::status::{
-        NTSTATUS, STATUS_ACCESS_VIOLATION, STATUS_BUFFER_TOO_SMALL, STATUS_INFO_LENGTH_MISMATCH,
-        STATUS_INVALID_HANDLE, STATUS_INVALID_INFO_CLASS, STATUS_INVALID_PARAMETER,
-        STATUS_MORE_ENTRIES, STATUS_OBJECT_NAME_INVALID, STATUS_OBJECT_NAME_NOT_FOUND,
-        STATUS_OBJECT_TYPE_MISMATCH, STATUS_SUCCESS,
+        NTSTATUS, STATUS_ACCESS_DENIED, STATUS_ACCESS_VIOLATION, STATUS_BUFFER_TOO_SMALL,
+        STATUS_INFO_LENGTH_MISMATCH, STATUS_INVALID_HANDLE, STATUS_INVALID_INFO_CLASS,
+        STATUS_INVALID_PARAMETER, STATUS_MORE_ENTRIES, STATUS_NOT_SUPPORTED,
+        STATUS_OBJECT_NAME_INVALID, STATUS_OBJECT_NAME_NOT_FOUND, STATUS_OBJECT_TYPE_MISMATCH,
+        STATUS_SUCCESS,
     };
 
     const SYMLINK_ALL_ACCESS: u32 = 0x000F_0001;
@@ -3091,21 +3092,42 @@ mod symlinks_and_attributes {
                 STATUS_SUCCESS,
             )?;
 
-            // NtSetInformationSymbolicLink: classes 1 & 2, length, unknown class, type check.
-            let val: u32 = 0x1234_5678;
+            // NtSetInformationSymbolicLink: class 1 (STATUS_NOT_SUPPORTED
+            // without per-LUID device maps), class 2 (SymbolicLinkAccessMask
+            // enforced on traversal), length, unknown class, and type check.
+            // (UserMode SYMBOLIC_LINK_SET handle-right enforcement is covered
+            // in `user.hardening`.)
+            let val: u32 = 0x1; // EVENT_QUERY_STATE
+            let mut sym_set_h = Handle::NULL;
+            // SAFETY: stack locals outlive the call.
+            let st_open_set = unsafe {
+                NtOpenSymbolicLinkObject(&raw mut sym_set_h, 0x000F_FFFF, &raw const openif_oa)
+            };
+            expect(
+                "open symlink with SYMBOLIC_LINK_SET",
+                st_open_set,
+                STATUS_SUCCESS,
+            )?;
+            // Class 1 (SymbolicLinkGlobalInformation) -> STATUS_NOT_SUPPORTED.
             // SAFETY: stack value outlives the call.
             let st_c1 =
-                unsafe { NtSetInformationSymbolicLink(sym_h, 1, (&raw const val).cast(), 4) };
-            expect("set symlink class 1", st_c1, STATUS_SUCCESS)?;
+                unsafe { NtSetInformationSymbolicLink(sym_set_h, 1, (&raw const val).cast(), 4) };
+            expect(
+                "set symlink class 1 -> NOT_SUPPORTED",
+                st_c1,
+                STATUS_NOT_SUPPORTED,
+            )?;
+            // Class 2 (SymbolicLinkAccessMask) -> STATUS_SUCCESS.
             // SAFETY: stack value outlives the call.
             let st_c2 =
-                unsafe { NtSetInformationSymbolicLink(sym_h, 2, (&raw const val).cast(), 4) };
+                unsafe { NtSetInformationSymbolicLink(sym_set_h, 2, (&raw const val).cast(), 4) };
             expect("set symlink class 2", st_c2, STATUS_SUCCESS)?;
             for bad_len in [0u32, 2, 8] {
                 let buf = [0u8; 8];
                 // SAFETY: stack buffer covers `bad_len`.
-                let st_bl =
-                    unsafe { NtSetInformationSymbolicLink(sym_h, 1, buf.as_ptr().cast(), bad_len) };
+                let st_bl = unsafe {
+                    NtSetInformationSymbolicLink(sym_set_h, 2, buf.as_ptr().cast(), bad_len)
+                };
                 expect(
                     "set symlink wrong length",
                     st_bl,
@@ -3115,7 +3137,7 @@ mod symlinks_and_attributes {
             for bad_class in [0u32, 3, 99] {
                 // SAFETY: stack value outlives the call.
                 let st_bc = unsafe {
-                    NtSetInformationSymbolicLink(sym_h, bad_class, (&raw const val).cast(), 4)
+                    NtSetInformationSymbolicLink(sym_set_h, bad_class, (&raw const val).cast(), 4)
                 };
                 expect(
                     "set symlink unknown class",
@@ -3123,12 +3145,97 @@ mod symlinks_and_attributes {
                     STATUS_INVALID_INFO_CLASS,
                 )?;
             }
+            let _ = NtClose(sym_set_h);
+            // Enforce SymbolicLinkAccessMask on traversal: create event + symlink
+            // pointing to it, set AccessMask = 0x1 (EVENT_QUERY_STATE), and verify
+            // OBJ_FORCE_ACCESS_CHECK allows 0x1 and denies 0x2 / 0x3.
+            {
+                let cap_ev_w: Vec<u16> = "\\BaseNamedObjects\\NkP7CapEv".encode_utf16().collect();
+                let cap_ev_us = us_of(&cap_ev_w, (cap_ev_w.len() * 2) as u16);
+                let cap_ev_oa = oa(Some(&cap_ev_us), OBJ_CASE_INSENSITIVE);
+                let mut cap_ev_h = Handle::NULL;
+                // SAFETY: stack locals outlive the call.
+                let st_cev = unsafe {
+                    NtCreateEvent(
+                        &raw mut cap_ev_h,
+                        EVENT_ALL_ACCESS,
+                        &raw const cap_ev_oa,
+                        0,
+                        0,
+                    )
+                };
+                expect("create symlink-cap target event", st_cev, STATUS_SUCCESS)?;
+                let cap_ln_w: Vec<u16> = "\\BaseNamedObjects\\NkP7CapLn".encode_utf16().collect();
+                let cap_ln_us = us_of(&cap_ln_w, (cap_ln_w.len() * 2) as u16);
+                let cap_ln_oa = oa(Some(&cap_ln_us), OBJ_CASE_INSENSITIVE);
+                let mut cap_ln_h = Handle::NULL;
+                // SAFETY: stack locals outlive the call.
+                let st_cln = unsafe {
+                    NtCreateSymbolicLinkObject(
+                        &raw mut cap_ln_h,
+                        0x000F_FFFF,
+                        &raw const cap_ln_oa,
+                        &raw const cap_ev_us,
+                    )
+                };
+                let cap_res = (|| {
+                    expect("create symlink-cap link", st_cln, STATUS_SUCCESS)?;
+                    let mask: u32 = 0x1;
+                    // SAFETY: stack value outlives the call.
+                    let st_set = unsafe {
+                        NtSetInformationSymbolicLink(cap_ln_h, 2, (&raw const mask).cast(), 4)
+                    };
+                    expect("set symlink access mask", st_set, STATUS_SUCCESS)?;
+                    let force_oa = oa(
+                        Some(&cap_ln_us),
+                        OBJ_CASE_INSENSITIVE | nk_ntabi::ob::OBJ_FORCE_ACCESS_CHECK,
+                    );
+                    let mut h_ok = Handle::NULL;
+                    // SAFETY: stack locals outlive the call.
+                    let st_ok = unsafe { NtOpenEvent(&raw mut h_ok, 0x1, &raw const force_oa) };
+                    if st_ok == STATUS_SUCCESS {
+                        let _ = NtClose(h_ok);
+                    }
+                    expect(
+                        "open via capped symlink with allowed 0x1",
+                        st_ok,
+                        STATUS_SUCCESS,
+                    )?;
+                    let mut h_deny = Handle::NULL;
+                    // SAFETY: stack locals outlive the call.
+                    let st_deny = unsafe { NtOpenEvent(&raw mut h_deny, 0x2, &raw const force_oa) };
+                    if st_deny == STATUS_SUCCESS {
+                        let _ = NtClose(h_deny);
+                    }
+                    expect(
+                        "open via capped symlink with disallowed 0x2",
+                        st_deny,
+                        STATUS_ACCESS_DENIED,
+                    )?;
+                    // SAFETY: stack locals outlive the call.
+                    let st_both = unsafe { NtOpenEvent(&raw mut h_deny, 0x3, &raw const force_oa) };
+                    if st_both == STATUS_SUCCESS {
+                        let _ = NtClose(h_deny);
+                    }
+                    expect(
+                        "open via capped symlink with disallowed 0x3",
+                        st_both,
+                        STATUS_ACCESS_DENIED,
+                    )?;
+                    Ok(())
+                })();
+                if st_cln == STATUS_SUCCESS {
+                    let _ = NtClose(cap_ln_h);
+                }
+                let _ = NtClose(cap_ev_h);
+                cap_res?;
+            }
             // Invalid handle -> STATUS_INVALID_HANDLE.
             // SAFETY: stack value outlives the call.
             let st_bad_h = unsafe {
                 NtSetInformationSymbolicLink(
                     Handle::from_u64(0x7_7774),
-                    1,
+                    2,
                     (&raw const val).cast(),
                     4,
                 )
@@ -3394,6 +3501,41 @@ mod symlinks_and_attributes {
             expect(
                 "exact-case differently-cased sibling coexists",
                 st_coexist,
+                STATUS_SUCCESS,
+            )?;
+
+            // OB_TYPE_CASE_INSENSITIVE types (Key, Directory, SymbolicLink)
+            // match case-insensitively even when OBJ_CASE_INSENSITIVE is omitted
+            // (verified on Windows 10 19045.2006).
+            let reg_upper_w: Vec<u16> = "\\REGISTRY\\MACHINE".encode_utf16().collect();
+            let reg_upper_us = us_of(&reg_upper_w, (reg_upper_w.len() * 2) as u16);
+            let reg_oa = oa(Some(&reg_upper_us), 0);
+            let mut h_key = Handle::NULL;
+            // SAFETY: stack locals outlive the call.
+            let st_key = unsafe {
+                crate::syscall::zw::ZwOpenKey(&raw mut h_key, 0x20019, &raw const reg_oa)
+            };
+            if st_key == STATUS_SUCCESS {
+                let _ = NtClose(h_key);
+            }
+            expect(
+                "ZwOpenKey(\\REGISTRY\\MACHINE, attrs=0) succeeds",
+                st_key,
+                STATUS_SUCCESS,
+            )?;
+
+            let dev_lower_w: Vec<u16> = "\\device".encode_utf16().collect();
+            let dev_lower_us = us_of(&dev_lower_w, (dev_lower_w.len() * 2) as u16);
+            let dev_oa = oa(Some(&dev_lower_us), 0);
+            let mut h_dev = Handle::NULL;
+            // SAFETY: stack locals outlive the call.
+            let st_dev = unsafe { NtOpenDirectoryObject(&raw mut h_dev, 0x1, &raw const dev_oa) };
+            if st_dev == STATUS_SUCCESS {
+                let _ = NtClose(h_dev);
+            }
+            expect(
+                "NtOpenDirectoryObject(\\device, attrs=0) succeeds",
+                st_dev,
                 STATUS_SUCCESS,
             )?;
             Ok(())

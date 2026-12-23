@@ -232,7 +232,11 @@ enum Stop {
 enum Step {
     Stop(Stop),
     /// A symbolic link: walk this path instead.
-    Link(Vec<u16>),
+    Link {
+        to: Vec<u16>,
+        dir: DirId,
+        index: usize,
+    },
 }
 
 fn copy(text: &[u16]) -> Result<Vec<u16>, Error> {
@@ -391,7 +395,7 @@ impl<T> Tree<T> {
                     to.try_reserve_exact(path.len() - end)
                         .map_err(|_| Error::NoMemory)?;
                     to.extend_from_slice(&path[end..]);
-                    return Ok(Step::Link(to));
+                    return Ok(Step::Link { to, dir, index });
                 }
                 _ => {
                     let rest = end;
@@ -411,16 +415,17 @@ impl<T> Tree<T> {
         options: Options,
         follow_last: bool,
     ) -> Result<(Option<Vec<u16>>, Stop), Error> {
-        self.walk_recording(start, path, options, follow_last, None)
+        self.walk_recording(start, path, options, follow_last, None, None)
     }
 
-    fn walk_recording(
-        &self,
+    fn walk_recording<'a>(
+        &'a self,
         start: Option<DirId>,
         path: &[u16],
         options: Options,
         follow_last: bool,
         mut visited: Option<&mut Vec<DirId>>,
+        mut links: Option<&mut Vec<&'a T>>,
     ) -> Result<(Option<Vec<u16>>, Stop), Error> {
         let mut start = start;
         let mut replaced: Option<Vec<u16>> = None;
@@ -436,7 +441,14 @@ impl<T> Tree<T> {
                 visited.as_deref_mut(),
             )? {
                 Step::Stop(stop) => return Ok((replaced, stop)),
-                Step::Link(to) => {
+                Step::Link { to, dir, index } => {
+                    if let Some(ref mut link_list) = links
+                        && let Some(entries) = self.entries_of(dir)
+                        && let Node::SymbolicLink(_, entry) = &entries[index].node
+                    {
+                        link_list.try_reserve(1).map_err(|_| Error::NoMemory)?;
+                        link_list.push(entry);
+                    }
                     replaced = Some(to);
                     start = None;
                 }
@@ -454,7 +466,7 @@ impl<T> Tree<T> {
         path: &[u16],
         options: Options,
     ) -> Result<Outcome<'_, T>, Error> {
-        self.lookup_recording(start, path, options, None)
+        self.lookup_recording(start, path, options, None, None)
     }
 
     /// Like [`lookup`], recording every intermediate directory searched along
@@ -467,18 +479,33 @@ impl<T> Tree<T> {
         options: Options,
         visited: &mut Vec<DirId>,
     ) -> Result<Outcome<'_, T>, Error> {
-        self.lookup_recording(start, path, options, Some(visited))
+        self.lookup_recording(start, path, options, Some(visited), None)
     }
 
-    fn lookup_recording(
-        &self,
+    /// Like [`lookup_with_visited`], also recording every symbolic link
+    /// traversed along the way in `links` so the kernel can enforce
+    /// `SymbolicLinkAccessMask`.
+    pub fn lookup_with_trace<'a>(
+        &'a self,
         start: Option<DirId>,
         path: &[u16],
         options: Options,
         visited: Option<&mut Vec<DirId>>,
-    ) -> Result<Outcome<'_, T>, Error> {
+        links: &mut Vec<&'a T>,
+    ) -> Result<Outcome<'a, T>, Error> {
+        self.lookup_recording(start, path, options, visited, Some(links))
+    }
+
+    fn lookup_recording<'a>(
+        &'a self,
+        start: Option<DirId>,
+        path: &[u16],
+        options: Options,
+        visited: Option<&mut Vec<DirId>>,
+        links: Option<&mut Vec<&'a T>>,
+    ) -> Result<Outcome<'a, T>, Error> {
         let (replaced, stop) =
-            self.walk_recording(start, path, options, !options.open_link, visited)?;
+            self.walk_recording(start, path, options, !options.open_link, visited, links)?;
         let path = replaced.as_deref().unwrap_or(path);
         match stop {
             Stop::Directory(dir) => Ok(Outcome {

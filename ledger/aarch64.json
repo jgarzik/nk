@@ -3351,8 +3351,8 @@
  "services": {
   "note": "NT system service dispatch table (SSDT) entries registered in kernel/syscall/mod.rs",
   "total": 471,
-  "implemented": 260,
-  "partial": 90,
+  "implemented": 259,
+  "partial": 91,
   "traps": 0,
   "missing": 121,
   "registered": [
@@ -4889,7 +4889,7 @@
    {
     "number": 410,
     "name": "NtSetInformationSymbolicLink",
-    "state": "implemented"
+    "state": "partial"
    },
    {
     "number": 411,

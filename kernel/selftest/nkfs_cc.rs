@@ -1003,6 +1003,96 @@ fn copies(volume: &Volume, verdicts: &mut Verdicts) -> Result<(), &'static str> 
         {
             return Err("CcAsyncCopyRead with no routine to call did not refuse the read");
         }
+
+        // Locked MDL sub-offset and bounds-check regression:
+        // 1) A caller-supplied locked MDL with `buffer = mdl_base + 0x80` and
+        //    `length = 0x80` must write ONLY into bytes `[0x80..0x100)`.
+        // 2) A `length` exceeding the remaining `ByteCount` must be refused (`0`).
+        let mut mdl_buf = [0xCCu8; 0x200];
+        // SAFETY: `mdl_buf` is a live kernel nonpaged buffer outliving `mdl`.
+        let mdl = unsafe {
+            crate::io::exports::IoAllocateMdl(
+                mdl_buf.as_mut_ptr().cast(),
+                mdl_buf.len() as u32,
+                0,
+                0,
+                core::ptr::null_mut(),
+            )
+        };
+        if mdl.is_null() {
+            return Err("IoAllocateMdl failed for CcAsyncCopyRead locked-MDL test");
+        }
+        // SAFETY: `mdl` covers nonpaged kernel memory `mdl_buf`.
+        unsafe { crate::io::exports::MmBuildMdlForNonPagedPool(mdl) };
+        let sub_res = (|| {
+            done_ctx.done.as_ref().clear();
+            let sub_ctx = CC_ASYNC_READ_CONTEXT {
+                CompletionRoutine: Some(done),
+                Context: (&raw mut done_ctx).cast(),
+                Mdl: mdl,
+                RequestorMode: 0,
+                NestingLevel: 0,
+            };
+            let mut sub_iosb = IO_STATUS_BLOCK {
+                Status: STATUS_PENDING,
+                Information: 0,
+            };
+            // SAFETY: `mdl_buf` and `mdl` stay alive until `done_ctx.done` fires.
+            let taken_sub = unsafe {
+                cache::exports::CcAsyncCopyRead(
+                    file,
+                    &raw const offset,
+                    0x80,
+                    0,
+                    mdl_buf.as_mut_ptr().wrapping_add(0x80),
+                    &raw mut sub_iosb,
+                    core::ptr::null_mut(),
+                    &raw const sub_ctx,
+                )
+            };
+            if taken_sub != 1 {
+                return Err("CcAsyncCopyRead rejected valid sub-offset into locked MDL");
+            }
+            if done_ctx.done.as_ref().wait(Some(-20_000_000)) != 0 {
+                return Err("CcAsyncCopyRead locked-MDL sub-offset completion timed out");
+            }
+            if sub_iosb.Status != STATUS_SUCCESS || sub_iosb.Information != 0x80 {
+                return Err("CcAsyncCopyRead locked-MDL sub-offset bad IOSB");
+            }
+            if mdl_buf[..0x80].iter().any(|&b| b != 0xCC)
+                || mdl_buf[0x100..].iter().any(|&b| b != 0xCC)
+            {
+                return Err("CcAsyncCopyRead locked-MDL wrote outside sub-offset slice");
+            }
+            if (0..0x80).any(|i| mdl_buf[0x80 + i] != nkfs::pattern(0x2A0080 + i)) {
+                return Err("CcAsyncCopyRead locked-MDL copied wrong bytes at sub-offset");
+            }
+            // Oversized length (0x180 + 0x100 > 0x200) must be rejected synchronously.
+            let mut over_iosb = IO_STATUS_BLOCK {
+                Status: STATUS_PENDING,
+                Information: 0,
+            };
+            // SAFETY: refuses synchronously before touching memory past `ByteCount`.
+            let taken_over = unsafe {
+                cache::exports::CcAsyncCopyRead(
+                    file,
+                    &raw const offset,
+                    0x100,
+                    0,
+                    mdl_buf.as_mut_ptr().wrapping_add(0x180),
+                    &raw mut over_iosb,
+                    core::ptr::null_mut(),
+                    &raw const sub_ctx,
+                )
+            };
+            if taken_over != 0 || over_iosb.Status != STATUS_PENDING {
+                return Err("CcAsyncCopyRead accepted length exceeding locked MDL ByteCount");
+            }
+            Ok(())
+        })();
+        // SAFETY: frees the MDL allocated above after the worker completed.
+        unsafe { crate::io::exports::IoFreeMdl(mdl) };
+        sub_res?;
         Ok(())
     })();
     nkfs::take_log();

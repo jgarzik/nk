@@ -1390,6 +1390,7 @@ fn object_types_match_the_kernel() {
         WaitObjectPointerOffset
     );
     for (name, flag) in [
+        ("CaseInsensitive", OB_TYPE_CASE_INSENSITIVE),
         ("SecurityRequired", OB_TYPE_SECURITY_REQUIRED),
         ("MaintainHandleCount", OB_TYPE_MAINTAIN_HANDLE_COUNT),
     ] {

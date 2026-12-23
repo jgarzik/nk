@@ -7367,7 +7367,10 @@ nk_harden_ss_end:
                 return Err("phase7: NtQueryDirectoryObject did not probe buffer before handle");
             }
 
-            // 1g. NtSetInformationSymbolicLink enforces SeTcbPrivilege in UserMode.
+            // 1g. NtSetInformationSymbolicLink enforces SYMBOLIC_LINK_SET (0x2)
+            //     and SeTcbPrivilege in UserMode, supports class 2
+            //     (SymbolicLinkAccessMask), and refuses class 1 with
+            //     STATUS_NOT_SUPPORTED.
             let oa_sym = write_user_oa(ubuf, "", 0);
             let target_us = ubuf.wrapping_add(640).cast::<UNICODE_STRING>();
             let target_str = ubuf.wrapping_add(664).cast::<u16>();
@@ -7383,12 +7386,43 @@ nk_harden_ss_end:
                 });
                 val_ptr.write(1);
             }
-            let st_sym = as_user_mode(|| {
+            // Handle with SYMLINK_ALL (0xF0001, no SYMBOLIC_LINK_SET 0x2) -> ACCESS_DENIED.
+            let st_sym_ro = as_user_mode(|| {
                 // SAFETY: user-mode pointers in `proc_a`.
                 unsafe {
                     crate::syscall::nt::NtCreateSymbolicLinkObject(
                         slot,
                         SYMLINK_ALL,
+                        oa_sym,
+                        target_us,
+                    )
+                }
+            });
+            if st_sym_ro != STATUS_SUCCESS {
+                return Err("phase7: user create unnamed symlink (no set) failed");
+            }
+            // SAFETY: written by syscall above.
+            let h_sym_ro = unsafe { slot.read() };
+            let st_no_set = as_user_mode(|| {
+                // SAFETY: user-mode pointer in `proc_a`.
+                unsafe {
+                    crate::syscall::nt::NtSetInformationSymbolicLink(h_sym_ro, 2, val_ptr.cast(), 4)
+                }
+            });
+            let _ = as_user_mode(|| crate::syscall::nt::NtClose(h_sym_ro));
+            if st_no_set != STATUS_ACCESS_DENIED {
+                return Err(
+                    "phase7: NtSetInformationSymbolicLink did not enforce SYMBOLIC_LINK_SET",
+                );
+            }
+
+            // Handle with SYMBOLIC_LINK_ALL_ACCESS_EX (0xF_FFFF, includes 0x2).
+            let st_sym = as_user_mode(|| {
+                // SAFETY: user-mode pointers in `proc_a`.
+                unsafe {
+                    crate::syscall::nt::NtCreateSymbolicLinkObject(
+                        slot,
+                        0x000F_FFFF,
                         oa_sym,
                         target_us,
                     )
@@ -7416,21 +7450,90 @@ nk_harden_ss_end:
             let st_no_tcb = as_user_mode(|| {
                 // SAFETY: user-mode pointer in `proc_a`.
                 unsafe {
-                    crate::syscall::nt::NtSetInformationSymbolicLink(h_sym, 1, val_ptr.cast(), 4)
+                    crate::syscall::nt::NtSetInformationSymbolicLink(h_sym, 2, val_ptr.cast(), 4)
                 }
             });
             crate::security::impersonate::set(&thread, None);
             drop(no_tcb_ref);
-            // With SYSTEM token (holds SeTcbPrivilege), succeeds.
+            // With SYSTEM token (holds SeTcbPrivilege), class 2 succeeds and
+            // class 1 returns STATUS_NOT_SUPPORTED.
             let st_with_tcb = as_user_mode(|| {
+                // SAFETY: user-mode pointer in `proc_a`.
+                unsafe {
+                    crate::syscall::nt::NtSetInformationSymbolicLink(h_sym, 2, val_ptr.cast(), 4)
+                }
+            });
+            let st_cls1 = as_user_mode(|| {
                 // SAFETY: user-mode pointer in `proc_a`.
                 unsafe {
                     crate::syscall::nt::NtSetInformationSymbolicLink(h_sym, 1, val_ptr.cast(), 4)
                 }
             });
             let _ = as_user_mode(|| crate::syscall::nt::NtClose(h_sym));
-            if st_no_tcb != STATUS_PRIVILEGE_NOT_HELD || st_with_tcb != STATUS_SUCCESS {
-                return Err("phase7: NtSetInformationSymbolicLink did not enforce SeTcbPrivilege");
+            if st_no_tcb != STATUS_PRIVILEGE_NOT_HELD
+                || st_with_tcb != STATUS_SUCCESS
+                || st_cls1 != STATUS_NOT_SUPPORTED
+            {
+                return Err(
+                    "phase7: NtSetInformationSymbolicLink did not enforce SeTcbPrivilege/classes",
+                );
+            }
+
+            // 1g2. ObInsertObject rejecting UserMode reserved access bits
+            //      (0x00E0_0000) must not leak the object's name into the
+            //      namespace (no STATUS_OBJECT_NAME_COLLISION on re-create).
+            let oa_ins_leak = write_user_oa(
+                ubuf,
+                "\\BaseNamedObjects\\NkInsertRsvdLeak",
+                OBJ_CASE_INSENSITIVE,
+            );
+            let mut raw_ev: *mut core::ffi::c_void = core::ptr::null_mut();
+            // SAFETY: `oa_ins_leak` lives on mapped user page `ubuf` in `proc_a`.
+            let st_mk = unsafe {
+                crate::object::exports::ObCreateObject(
+                    1, /* UserMode */
+                    crate::object::object::ExEventObjectType.value(),
+                    oa_ins_leak.cast(),
+                    1, /* UserMode */
+                    core::ptr::null_mut(),
+                    core::mem::size_of::<nk_ntabi::ke::KEVENT>() as u32,
+                    0,
+                    0,
+                    &raw mut raw_ev,
+                )
+            };
+            if st_mk != STATUS_SUCCESS || raw_ev.is_null() {
+                return Err("phase7: ObCreateObject(UserMode) for reserved-bit leak test failed");
+            }
+            // SAFETY: freshly created Event object body.
+            unsafe {
+                crate::kcore::exports::KeInitializeEvent(raw_ev.cast(), 0, 0);
+            }
+            let mut h_leak = Handle::NULL;
+            // SAFETY: `raw_ev` came from `ObCreateObject`; `ObInsertObject` consumes its ref.
+            let st_ins = unsafe {
+                crate::object::exports::ObInsertObject(
+                    raw_ev,
+                    core::ptr::null_mut(),
+                    0x0020_0000, /* reserved access bit */
+                    0,
+                    core::ptr::null_mut(),
+                    &raw mut h_leak,
+                )
+            };
+            if st_ins != STATUS_ACCESS_DENIED {
+                return Err("phase7: ObInsertObject(UserMode, 0x00200000) did not deny");
+            }
+            let st_after = as_user_mode(|| {
+                // SAFETY: user-mode pointers in `proc_a`; must NOT collide with a leaked name.
+                unsafe { crate::syscall::nt::NtCreateEvent(slot, EVENT_ALL, oa_ins_leak, 0, 0) }
+            });
+            if st_after == STATUS_SUCCESS {
+                // SAFETY: written by syscall above.
+                let h_ok = unsafe { slot.read() };
+                let _ = as_user_mode(|| crate::syscall::nt::NtClose(h_ok));
+            } else {
+                return Err("phase7: ObInsertObject reserved-bit refusal leaked namespace name");
             }
 
             // 1h. OBJ_EXCLUSIVE on directory, event, and private namespace:

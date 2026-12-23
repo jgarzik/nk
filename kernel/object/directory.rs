@@ -365,14 +365,34 @@ pub(super) fn query_symbolic_link_target(
     Ok((target, max_len))
 }
 
-/// Serializes updates to `OBJECT_SYMBOLIC_LINK.Flags` and `AccessMask` from
-/// concurrent `NtSetInformationSymbolicLink` calls.
+/// Serializes reads/writes of `OBJECT_SYMBOLIC_LINK.AccessMask` and `Flags`
+/// between `NtSetInformationSymbolicLink` and namespace traversal.
 static SYMLINK_INFO_LOCK: crate::kcore::SpinLock<()> =
     crate::kcore::SpinLock::new(crate::kcore::Rank::TableLeaf, ());
 
-/// Core of `NtSetInformationSymbolicLink`: store `Flags` (class 1,
-/// `SymbolicLinkGlobalInformation`) or `AccessMask` (class 2,
-/// `SymbolicLinkAccessMask`) on a `SYMBOLIC_LINK_TYPE` handle.
+/// Read the `SymbolicLinkAccessMask` configured on `link_body` (0 when unset).
+///
+/// # Safety
+/// `link_body` is a live `OBJECT_SYMBOLIC_LINK`.
+pub(super) unsafe fn symlink_access_mask(link_body: *mut u8) -> u32 {
+    let _guard = SYMLINK_INFO_LOCK.lock();
+    let mask_ptr = link_body
+        .wrapping_byte_add(core::mem::offset_of!(
+            nk_ntabi::ob::OBJECT_SYMBOLIC_LINK,
+            AccessMask
+        ))
+        .cast::<u32>();
+    // SAFETY: `link_body` is a live `OBJECT_SYMBOLIC_LINK` and reads/writes are serialized by `SYMLINK_INFO_LOCK`.
+    unsafe { mask_ptr.read_unaligned() }
+}
+
+/// Core of `NtSetInformationSymbolicLink`: requires `SYMBOLIC_LINK_SET` (`0x2`)
+/// on `link_handle` and `SeTcbPrivilege` (matching Windows 10).
+///
+/// - Class 2 (`SymbolicLinkAccessMask`): stores the access-mask cap enforced
+///   when opens traverse this link.
+/// - Class 1 (`SymbolicLinkGlobalInformation`): returns `STATUS_NOT_SUPPORTED`
+///   because per-LUID DOS device maps are not yet implemented (`doc/BUGS.md`).
 pub(super) fn set_information_symbolic_link_core(
     rq: &Requestor<'_>,
     link_handle: Handle,
@@ -381,22 +401,14 @@ pub(super) fn set_information_symbolic_link_core(
 ) -> NtResult {
     const SYMBOLIC_LINK_GLOBAL_INFORMATION: u32 = 1;
     const SYMBOLIC_LINK_ACCESS_MASK: u32 = 2;
-    let held =
-        handle::lookup::<nk_ntabi::ob::OBJECT_SYMBOLIC_LINK, handle::NoAccess>(link_handle, rq)?;
+    let held = handle::lookup::<nk_ntabi::ob::OBJECT_SYMBOLIC_LINK, object::SymbolicLinkSet>(
+        link_handle,
+        rq,
+    )?;
+    rq.require_privilege(nk_security::token::SE_TCB_PRIVILEGE)?;
     let sl = held.as_ptr();
     match link_information_class {
-        SYMBOLIC_LINK_GLOBAL_INFORMATION => {
-            let _guard = SYMLINK_INFO_LOCK.lock();
-            let flags_ptr = sl
-                .wrapping_byte_add(core::mem::offset_of!(
-                    nk_ntabi::ob::OBJECT_SYMBOLIC_LINK,
-                    Flags
-                ))
-                .cast::<u32>();
-            // SAFETY: `held` is a live `OBJECT_SYMBOLIC_LINK` and writes are serialized by `SYMLINK_INFO_LOCK`.
-            unsafe { flags_ptr.write_unaligned(value) };
-            Ok(NtSuccess::SUCCESS)
-        }
+        SYMBOLIC_LINK_GLOBAL_INFORMATION => Err(nk_ntabi::nt_err!(STATUS_NOT_SUPPORTED)),
         SYMBOLIC_LINK_ACCESS_MASK => {
             let _guard = SYMLINK_INFO_LOCK.lock();
             let mask_ptr = sl

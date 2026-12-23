@@ -39,6 +39,7 @@ pub(crate) use nk_ntabi::ob::{
     OB_OKAYTOCLOSE_METHOD, OB_OPEN_METHOD, OB_PARSE_METHOD, OB_QUERYNAME_METHOD, OB_SECURITY_METHOD,
 };
 pub(super) use nk_ntabi::ob::{
+    OB_TYPE_CASE_INSENSITIVE as CASE_INSENSITIVE,
     OB_TYPE_MAINTAIN_HANDLE_COUNT as MAINTAIN_HANDLE_COUNT,
     OB_TYPE_SECURITY_REQUIRED as SECURITY_REQUIRED,
 };
@@ -281,6 +282,13 @@ impl ObjectType {
     #[inline]
     pub(crate) fn invalid_attributes(&self) -> u32 {
         self.initializer().InvalidAttributes
+    }
+
+    /// Whether namespace lookups for this type are case-insensitive even when
+    /// `OBJ_CASE_INSENSITIVE` is omitted (`TypeInfo.ObjectTypeFlags & CASE_INSENSITIVE`).
+    #[inline]
+    pub(crate) fn case_insensitive(&self) -> bool {
+        (self.initializer().ObjectTypeFlags & CASE_INSENSITIVE) != 0
     }
 
     /// What the type does when a handle to one of its objects opens.
@@ -629,7 +637,7 @@ pub(crate) static THREAD_TYPE: ObjectType =
 pub(crate) static DEVICE_TYPE: ObjectType =
     ObjectType::new(FIRST_TYPE_INDEX + 2, &DEVICE_NAME, None)
         .rights(nk_ntabi::io::FILE_GENERIC_MAPPING, 0x001F_01FF)
-        .built(0x100, 0, 512, [0, 424]);
+        .built(0x100, CASE_INSENSITIVE, 512, [0, 424]);
 /// Registry keys: an open key's object names the key (`cm`).
 pub(crate) static KEY_TYPE: ObjectType = ObjectType::new(FIRST_TYPE_INDEX + 3, &KEY_NAME, None)
     .rights(
@@ -641,7 +649,7 @@ pub(crate) static KEY_TYPE: ObjectType = ObjectType::new(FIRST_TYPE_INDEX + 3, &
         },
         0x001F_003F,
     )
-    .built(0x030, SECURITY_REQUIRED, 1, [192, 0]);
+    .built(0x030, SECURITY_REQUIRED | CASE_INSENSITIVE, 1, [192, 0]);
 
 /// Processes (`EPROCESS`). Generic rights from `PspProcessMapping`.
 pub(crate) static PROCESS_TYPE: ObjectType =
@@ -690,7 +698,7 @@ pub(crate) static DIRECTORY_TYPE: ObjectType = ObjectType::new(
     },
     0x000F_000F,
 )
-.built(0x100, SECURITY_REQUIRED, 1, [88, 344]);
+.built(0x100, SECURITY_REQUIRED | CASE_INSENSITIVE, 1, [88, 344]);
 /// Symbolic links (`OBJECT_SYMBOLIC_LINK`). Generic rights from
 /// `ObpSymbolicLinkMapping`.
 pub(crate) static SYMBOLIC_LINK_TYPE: ObjectType =
@@ -704,19 +712,24 @@ pub(crate) static SYMBOLIC_LINK_TYPE: ObjectType =
             },
             0x000F_FFFF,
         )
-        .built(0x100, 0, 1, [88, 40]);
+        .built(0x100, CASE_INSENSITIVE, 1, [88, 40]);
 /// Drivers (`DRIVER_OBJECT`).
 pub(crate) static DRIVER_TYPE: ObjectType =
     ObjectType::new(FIRST_TYPE_INDEX + 8, &DRIVER_NAME, None)
         .rights(nk_ntabi::io::FILE_GENERIC_MAPPING, 0x001F_01FF)
-        .built(0x100, 0, 512, [0, 424]);
+        .built(0x100, CASE_INSENSITIVE, 512, [0, 424]);
 
 /// Open files (`FILE_OBJECT`): the last handle closing sends the
 /// driver a cleanup request, the last reference going a close request
 /// (`io::file`).
 pub(crate) static FILE_TYPE: ObjectType = ObjectType::new(FIRST_TYPE_INDEX + 9, &FILE_NAME, None)
     .rights(nk_ntabi::io::FILE_GENERIC_MAPPING, 0x001F_01FF)
-    .built(0x130, MAINTAIN_HANDLE_COUNT, 512, [1024, 384]);
+    .built(
+        0x130,
+        MAINTAIN_HANDLE_COUNT | CASE_INSENSITIVE,
+        512,
+        [1024, 384],
+    );
 
 /// Per-directory session tagging recorded by `NtSetInformationObject`
 /// (`ObjectSessionInformation` = 5, `ObjectSessionObjectInformation` = 6).
@@ -794,6 +807,8 @@ unsafe impl TypedBody for nk_ntabi::ob::OBJECT_SYMBOLIC_LINK {
 
 crate::define_right!(nk_ntabi::ob::OBJECT_SYMBOLIC_LINK =>
     pub(crate) struct SymbolicLinkQuery = 0x0001;
+    /// `SYMBOLIC_LINK_SET` (required by `NtSetInformationSymbolicLink`).
+    pub(crate) struct SymbolicLinkSet = 0x0002;
 );
 
 /// Body of a `PARTITION_TYPE` memory-partition object (16 bytes).

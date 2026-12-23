@@ -552,6 +552,23 @@ fn new_link(name: Option<&[u16]>, target: &[u16], max_length: u16) -> Option<*mu
     Some(body)
 }
 
+/// Whether an object-manager lookup or named insertion should match names
+/// case-insensitively: true when the caller sets `OBJ_CASE_INSENSITIVE`, when
+/// `expected_type` carries `OB_TYPE_CASE_INSENSITIVE` (such as `Directory`,
+/// `SymbolicLink`, `Key`, `Device`, `Driver`, `File`), or on an untyped lookup
+/// when Windows' `ObCaseInsensitive` boot policy is enabled.
+#[inline]
+pub(crate) fn is_case_insensitive(
+    attributes: u32,
+    expected_type: Option<&object::ObjectType>,
+) -> bool {
+    (attributes & nk_ntabi::ob::OBJ_CASE_INSENSITIVE) != 0
+        || expected_type.map_or_else(
+            crate::registry::ob_case_insensitive,
+            object::ObjectType::case_insensitive,
+        )
+}
+
 /// Make the symbolic link `path` (absolute, relative to `start`, or unnamed
 /// when `path` is empty), leading to `target` with preserved `target_max_len`.
 /// Attaches `sd` before publishing the link in `NAMESPACE` (failing closed on
@@ -569,7 +586,7 @@ pub(super) fn create_link_as(
 ) -> Result<ObRef<nk_ntabi::ob::OBJECT_SYMBOLIC_LINK>, NtError> {
     let permanent = (attributes & nk_ntabi::ob::OBJ_PERMANENT) != 0;
     let exclusive = (attributes & nk_ntabi::ob::OBJ_EXCLUSIVE) != 0;
-    let case_insensitive = (attributes & nk_ntabi::ob::OBJ_CASE_INSENSITIVE) != 0;
+    let case_insensitive = is_case_insensitive(attributes, Some(&object::SYMBOLIC_LINK_TYPE));
     check_namespace_create(
         start,
         path,
@@ -913,10 +930,9 @@ fn lookup_with_options(
 
 /// As [`lookup_with_options`], enforcing `DIRECTORY_TRAVERSE` (`0x0002`) on
 /// every intermediate object directory traversed along `path` when `mode` is
-/// `UserMode` or `force_access_check` is set, unless the caller holds
-/// `SeChangeNotifyPrivilege`. Checked before surfacing
-/// `STATUS_OBJECT_NAME_NOT_FOUND` so a traverse-denied directory hides whether
-/// its children exist.
+/// `UserMode` or `force_access_check` is set (unless the caller holds
+/// `SeChangeNotifyPrivilege`), and returning the effective
+/// `SymbolicLinkAccessMask` cap (if any traversed symbolic link set one).
 fn lookup_with_access(
     start: Option<&ObRef<object::DirectoryBody>>,
     path: &[u16],
@@ -924,15 +940,12 @@ fn lookup_with_access(
     case_insensitive: bool,
     mode: crate::syscall::capture::PreviousMode,
     force_access_check: bool,
-) -> Result<(ObRef, Vec<u16>), NtError> {
+) -> Result<(ObRef, Vec<u16>, Option<u32>), NtError> {
     const DIRECTORY_TRAVERSE: u32 = 0x0002;
     let options = tree_options(case_insensitive, open_link);
-    let need_traverse = (mode.is_user() || force_access_check)
-        && !crate::security::subject_has_traverse_privilege();
-    if !need_traverse {
-        return lookup_with_options(start, path, options);
-    }
-    let (lookup_res, visited_dirs) = {
+    let check_security = mode.is_user() || force_access_check;
+    let need_traverse = check_security && !crate::security::subject_has_traverse_privilege();
+    let (lookup_res, visited_dirs, traversed_links) = {
         let ns = NAMESPACE.read();
         let start = match start {
             None => None,
@@ -942,9 +955,14 @@ fn lookup_with_access(
             ),
         };
         let mut visited_ids = Vec::new();
-        let outcome = ns
-            .tree
-            .lookup_with_visited(start, path, options, &mut visited_ids);
+        let mut link_entries = Vec::new();
+        let outcome = ns.tree.lookup_with_trace(
+            start,
+            path,
+            options,
+            need_traverse.then_some(&mut visited_ids),
+            &mut link_entries,
+        );
         let mut visited_refs = Vec::new();
         if visited_refs.try_reserve(visited_ids.len()).is_err() {
             return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
@@ -953,6 +971,16 @@ fn lookup_with_access(
             let dir_body = directory(&ns, dir_id);
             // SAFETY: directory is live in `NAMESPACE` while `ns` read lock is held.
             visited_refs.push(unsafe { ObRef::new(dir_body) });
+        }
+        let mut link_refs = Vec::new();
+        if check_security && !link_entries.is_empty() {
+            if link_refs.try_reserve(link_entries.len()).is_err() {
+                return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
+            }
+            for entry in link_entries {
+                // SAFETY: symbolic link is live in `NAMESPACE` while `ns` read lock is held.
+                link_refs.push(unsafe { ObRef::new(entry.0) });
+            }
         }
         let found = match outcome {
             Ok(out) => {
@@ -966,12 +994,47 @@ fn lookup_with_access(
             }
             Err(e) => Err(status(e)),
         };
-        (found, visited_refs)
+        (found, visited_refs, link_refs)
     };
     for dir_ref in &visited_dirs {
         dir_ref.check_access_with_prev(DIRECTORY_TRAVERSE, 0, mode, force_access_check)?;
     }
-    lookup_res
+    let mut access_cap: Option<u32> = None;
+    for link_ref in &traversed_links {
+        // SAFETY: `link_ref` owns a live reference to a `SYMBOLIC_LINK_TYPE` object.
+        let mask = unsafe { directory::symlink_access_mask(link_ref.raw_body()) };
+        if mask != 0 {
+            access_cap = Some(match access_cap {
+                Some(prev) => prev & mask,
+                None => mask,
+            });
+        }
+    }
+    let (obj, rest) = lookup_res?;
+    Ok((obj, rest, access_cap))
+}
+
+/// Apply any `SymbolicLinkAccessMask` cap collected during link traversal
+/// against the requested rights and granted access mask.
+fn apply_symlink_access_cap(
+    ty: &object::ObjectType,
+    desired: u32,
+    granted: u32,
+    cap: Option<u32>,
+) -> Result<u32, NtError> {
+    let Some(cap) = cap else {
+        return Ok(granted);
+    };
+    let mapped = ty.map_generic(desired);
+    let explicit = mapped & !nk_security::access::MAXIMUM_ALLOWED;
+    if (explicit & !cap) != 0 {
+        return Err(nk_ntabi::nt_err!(STATUS_ACCESS_DENIED));
+    }
+    let capped = granted & cap;
+    if capped == 0 && (desired != 0 || granted != 0) {
+        return Err(nk_ntabi::nt_err!(STATUS_ACCESS_DENIED));
+    }
+    Ok(capped)
 }
 
 /// Resolve an `OBJECT_ATTRIBUTES.RootDirectory` handle for creating a named
@@ -1204,8 +1267,8 @@ pub(crate) fn open_kernel_by_name_typed<T: object::TypedBody>(
     }
     let open_link = (attributes & OBJ_OPENLINK) != 0
         || core::ptr::eq(T::TYPE, &raw const object::SYMBOLIC_LINK_TYPE);
-    let case_insensitive = (attributes & nk_ntabi::ob::OBJ_CASE_INSENSITIVE) != 0;
-    let (found, rest) = lookup_with_access(
+    let case_insensitive = is_case_insensitive(attributes, Some(T::TYPE));
+    let (found, rest, _) = lookup_with_access(
         None,
         path,
         open_link,
@@ -1276,10 +1339,10 @@ pub(crate) unsafe fn open_by_name_with_state(
     }
     let open_link = (attributes & OBJ_OPENLINK) != 0
         || expected_type.is_some_and(|t| core::ptr::eq(t, &raw const object::SYMBOLIC_LINK_TYPE));
-    let case_insensitive = (attributes & nk_ntabi::ob::OBJ_CASE_INSENSITIVE) != 0;
+    let case_insensitive = is_case_insensitive(attributes, expected_type);
     let force_access_check = attributes & OBJ_FORCE_ACCESS_CHECK != 0;
 
-    let (found, rest) = if root.is_null() {
+    let (found, rest, symlink_cap) = if root.is_null() {
         match lookup_with_access(
             None,
             path,
@@ -1325,7 +1388,7 @@ pub(crate) unsafe fn open_by_name_with_state(
                     if path.first() == Some(&u16::from(b'\\')) && !is_file {
                         return Err(nk_ntabi::nt_err!(STATUS_OBJECT_PATH_SYNTAX_BAD));
                     }
-                    (root_ref, crate::rt::try_clone_slice(path)?)
+                    (root_ref, crate::rt::try_clone_slice(path)?, None)
                 } else {
                     return Err(nk_ntabi::nt_err!(STATUS_INVALID_HANDLE));
                 }
@@ -1365,6 +1428,8 @@ pub(crate) unsafe fn open_by_name_with_state(
         } else {
             0
         };
+        let granted =
+            apply_symlink_access_cap(parsed.object_type(), desired_access, granted, symlink_cap)?;
         return Ok(OpenOutcome::Opened(
             parsed,
             granted,
@@ -1522,6 +1587,8 @@ pub(crate) unsafe fn open_by_name_with_state(
         } else {
             0
         };
+        let granted =
+            apply_symlink_access_cap(parsed.object_type(), desired_access, granted, symlink_cap)?;
         return Ok(OpenOutcome::Opened(parsed, granted, ok_st, true));
     }
 
@@ -1540,6 +1607,7 @@ pub(crate) unsafe fn open_by_name_with_state(
         unsafe { (*access_state.cast::<nk_ntabi::se::ACCESS_STATE>()).PreviouslyGrantedAccess }
     };
     let granted = found.check_access_for_open(desired_access, prev, attributes, prev_mode)?;
+    let granted = apply_symlink_access_cap(found_ty, desired_access, granted, symlink_cap)?;
     Ok(OpenOutcome::Opened(
         found,
         granted,
@@ -1661,7 +1729,7 @@ pub(crate) fn create_directory_with_sd_ref(
         (attributes & nk_ntabi::ob::OBJ_PERMANENT) != 0,
         (attributes & nk_ntabi::ob::OBJ_EXCLUSIVE) != 0,
         (attributes & nk_ntabi::ob::OBJ_OPENIF) != 0,
-        (attributes & nk_ntabi::ob::OBJ_CASE_INSENSITIVE) != 0,
+        is_case_insensitive(attributes, Some(&object::DIRECTORY_TYPE)),
         sd,
         rq.mode(),
     )
@@ -1953,7 +2021,7 @@ pub(crate) fn insert_named_typed<T: object::TypedBody>(
         obj,
         (attributes & nk_ntabi::ob::OBJ_PERMANENT) != 0,
         (attributes & nk_ntabi::ob::OBJ_OPENIF) != 0,
-        (attributes & nk_ntabi::ob::OBJ_CASE_INSENSITIVE) != 0,
+        is_case_insensitive(attributes, Some(T::TYPE)),
         rq.mode(),
     )
 }
@@ -2112,7 +2180,7 @@ pub(crate) fn create_event_with_sd_ref(
         (attributes & nk_ntabi::ob::OBJ_PERMANENT) != 0,
         (attributes & nk_ntabi::ob::OBJ_EXCLUSIVE) != 0,
         (attributes & nk_ntabi::ob::OBJ_OPENIF) != 0,
-        (attributes & nk_ntabi::ob::OBJ_CASE_INSENSITIVE) != 0,
+        is_case_insensitive(attributes, Some(&object::EVENT_TYPE)),
         event_type,
         initial_state,
         sd,
