@@ -42,13 +42,9 @@ pub(super) fn create_directory_object_core(
     let (root, name, attributes) = match oa.as_ref() {
         Some(oa) => {
             oa.validate_for(&object::DIRECTORY_TYPE)?;
-            (
-                oa.root(),
-                oa.name().map(|n| n.to_vec()).unwrap_or_default(),
-                oa.attributes(),
-            )
+            (oa.root(), oa.name().unwrap_or(&[]), oa.attributes())
         }
-        None => (core::ptr::null_mut(), alloc::vec::Vec::new(), 0),
+        None => (core::ptr::null_mut(), &[][..], 0),
     };
     rq.check_desired_access(desired_access)?;
     let assigned_sd = crate::security::assign_created_sd_from_oa(
@@ -72,7 +68,7 @@ pub(super) fn create_directory_object_core(
             };
             let made = super::create_directory_with_sd_ref(
                 start.as_ref(),
-                &name,
+                name,
                 attributes,
                 sd_bytes.as_deref(),
                 rq,
@@ -85,7 +81,7 @@ pub(super) fn create_directory_object_core(
                         kprintln!(
                             "ob-miss: pid={} NtCreateDirectoryObject(\"{}\", root={root:p}) -> {:#x}",
                             crate::process::process::current_pid(),
-                            alloc::string::String::from_utf16_lossy(&name),
+                            alloc::string::String::from_utf16_lossy(name),
                             status.as_raw().cast_unsigned()
                         );
                     }
@@ -109,7 +105,7 @@ pub(super) fn create_directory_object_core(
         Err(sd_err) if attributes & OBJ_OPENIF != 0 && !name.is_empty() => {
             match super::open_by_name_typed::<object::DirectoryBody>(
                 nk_ntabi::ob::Handle::from_raw(root),
-                &name,
+                name,
                 attributes,
                 desired_access,
                 rq,
@@ -369,6 +365,11 @@ pub(super) fn query_symbolic_link_target(
     Ok((target, max_len))
 }
 
+/// Serializes updates to `OBJECT_SYMBOLIC_LINK.Flags` and `AccessMask` from
+/// concurrent `NtSetInformationSymbolicLink` calls.
+static SYMLINK_INFO_LOCK: crate::kcore::SpinLock<()> =
+    crate::kcore::SpinLock::new(crate::kcore::Rank::TableLeaf, ());
+
 /// Core of `NtSetInformationSymbolicLink`: store `Flags` (class 1,
 /// `SymbolicLinkGlobalInformation`) or `AccessMask` (class 2,
 /// `SymbolicLinkAccessMask`) on a `SYMBOLIC_LINK_TYPE` handle.
@@ -385,24 +386,26 @@ pub(super) fn set_information_symbolic_link_core(
     let sl = held.as_ptr();
     match link_information_class {
         SYMBOLIC_LINK_GLOBAL_INFORMATION => {
+            let _guard = SYMLINK_INFO_LOCK.lock();
             let flags_ptr = sl
                 .wrapping_byte_add(core::mem::offset_of!(
                     nk_ntabi::ob::OBJECT_SYMBOLIC_LINK,
                     Flags
                 ))
                 .cast::<u32>();
-            // SAFETY: `held` is a live `OBJECT_SYMBOLIC_LINK`.
+            // SAFETY: `held` is a live `OBJECT_SYMBOLIC_LINK` and writes are serialized by `SYMLINK_INFO_LOCK`.
             unsafe { flags_ptr.write_unaligned(value) };
             Ok(NtSuccess::SUCCESS)
         }
         SYMBOLIC_LINK_ACCESS_MASK => {
+            let _guard = SYMLINK_INFO_LOCK.lock();
             let mask_ptr = sl
                 .wrapping_byte_add(core::mem::offset_of!(
                     nk_ntabi::ob::OBJECT_SYMBOLIC_LINK,
                     AccessMask
                 ))
                 .cast::<u32>();
-            // SAFETY: `held` is a live `OBJECT_SYMBOLIC_LINK`.
+            // SAFETY: `held` is a live `OBJECT_SYMBOLIC_LINK` and writes are serialized by `SYMLINK_INFO_LOCK`.
             unsafe { mask_ptr.write_unaligned(value) };
             Ok(NtSuccess::SUCCESS)
         }
@@ -531,7 +534,7 @@ pub(super) fn create_symbolic_link_object_core(
 ) -> NtResult {
     oa.validate_for(&object::SYMBOLIC_LINK_TYPE)?;
     rq.check_desired_access(desired_access)?;
-    let name = oa.name().map(|n| n.to_vec()).unwrap_or_default();
+    let name = oa.name().unwrap_or(&[]);
     let sd = crate::security::assign_created_sd_from_oa(
         Some(&oa),
         false,
@@ -541,7 +544,7 @@ pub(super) fn create_symbolic_link_object_core(
     let start = super::resolve_namespace_root(oa.root_handle(), name.is_empty(), rq)?;
     let (pending_name, granted) = match super::create_link_as(
         start.as_ref(),
-        &name,
+        name,
         target,
         target_max_len,
         oa.attributes(),
@@ -563,7 +566,7 @@ pub(super) fn create_symbolic_link_object_core(
             let (existing, granted) =
                 super::open_by_name_typed::<nk_ntabi::ob::OBJECT_SYMBOLIC_LINK>(
                     nk_ntabi::ob::Handle::from_raw(oa.root()),
-                    &name,
+                    name,
                     oa.attributes(),
                     desired_access,
                     rq,
@@ -575,7 +578,7 @@ pub(super) fn create_symbolic_link_object_core(
                 kprintln!(
                     "ob-miss: pid={} NtCreateSymbolicLinkObject(name={:?}, target={:?}, attrs={:#x}) -> {:#x}",
                     crate::process::process::current_pid(),
-                    alloc::string::String::from_utf16_lossy(&name),
+                    alloc::string::String::from_utf16_lossy(name),
                     alloc::string::String::from_utf16_lossy(target),
                     oa.attributes(),
                     st.as_raw().cast_unsigned()

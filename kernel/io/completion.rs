@@ -7,11 +7,11 @@
 pub(super) use crate::kcore::seh::{self, DriverCall, Guard};
 pub(super) use crate::kcore::spinlock::{Rank, SpinLock};
 pub(super) use crate::kcore::wait;
+use crate::memory::pool::PoolArc;
 pub(super) use crate::object::{handle, object};
 pub(super) use crate::syscall::capture::{CapturedObjectAttributes, Requestor, UserVa};
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 pub(super) use core::ffi::c_void;
 use core::pin::Pin;
@@ -119,7 +119,7 @@ unsafe fn finish_mini_packet(mini_packet: usize) {
 /// Shared handle to a pinned notification event used by a blocked
 /// `remove_ex` waiter so `post_with_mini` can hand off a packet directly
 /// without signaling `IoCompletion.ready`.
-type WaiterEvent = Arc<Pin<Box<wait::Event>>>;
+type WaiterEvent = PoolArc<Pin<Box<wait::Event>>>;
 
 /// Inner queue, direct remover-waiter handoff queues, and optional bound
 /// `WORKER_FACTORY_TYPE` weak reference protected by `IoCompletion.queue`
@@ -417,16 +417,31 @@ impl IoCompletion {
             if deadline == Some(0) {
                 return Ok(Removed::Unsatisfied(NtSuccess::TIMEOUT));
             }
-            let ev: WaiterEvent = Arc::new(wait::Event::try_boxed(
-                wait::EventKind::Notification,
-                false,
-            )?);
+            let ev: WaiterEvent = PoolArc::try_new(
+                u32::from_le_bytes(*b"IocW"),
+                wait::Event::try_boxed(wait::EventKind::Notification, false)?,
+            )?;
             let mut minis = Vec::new();
+            // Pre-reserve space for at least one mini-packet before acquiring
+            // the lock so the handed packet can never fail to record its
+            // mini-packet pointer after dequeuing.
+            minis
+                .try_reserve(1)
+                .map_err(|_| nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES))?;
             let reg = {
                 let mut q = self.queue.lock();
                 if !q.packets.is_empty() {
                     let mut n = 0usize;
                     while n < out.len() {
+                        let Some(front) = q.packets.front() else {
+                            break;
+                        };
+                        if front.mini_packet != 0 && minis.try_reserve(1).is_err() {
+                            if n == 0 {
+                                return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
+                            }
+                            break;
+                        }
                         let Some(pkt) = q.packets.pop_front() else {
                             break;
                         };
@@ -452,7 +467,7 @@ impl IoCompletion {
                     .map_err(|_| nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES))?;
                 let tok = q.next_waiter;
                 q.next_waiter = q.next_waiter.wrapping_add(1);
-                q.waiters.push_back((tok, Arc::clone(&ev)));
+                q.waiters.push_back((tok, ev.clone()));
                 tok
             };
             let st = (*ev).as_ref().wait_as(deadline, mode, alertable) as NTSTATUS;
@@ -474,6 +489,12 @@ impl IoCompletion {
                     }
                     n = 1;
                     while n < out.len() {
+                        let Some(front) = q.packets.front() else {
+                            break;
+                        };
+                        if front.mini_packet != 0 && minis.try_reserve(1).is_err() {
+                            break;
+                        }
                         let Some(more) = q.packets.pop_front() else {
                             break;
                         };

@@ -1101,8 +1101,8 @@ pub(super) fn query_system_information_core(
             })
         }
         // Set-only classes (`SystemRegisterFirmwareTableInformationHandler`,
-        // `SystemErrorPortInformation`, `SystemTimeZoneInformation`) have no
-        // query handler on Windows.
+        // `SystemErrorPortInformation`, `SystemSessionBigPoolInformation` /
+        // class 93) have no query handler on Windows.
         75 | 89 | 93 => {
             return Err(nk_ntabi::nt_err!(STATUS_INVALID_INFO_CLASS));
         }

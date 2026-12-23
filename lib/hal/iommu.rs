@@ -246,6 +246,20 @@ impl IovaAllocator {
             .any(|&(ws, we)| start >= ws && end <= we)
     }
 
+    /// Fallibly snapshot this allocator so a failed multi-step operation (such
+    /// as an aliased device join or RMRR reservation) can restore the exact
+    /// pre-existing free intervals and windows without leaking IOVA space.
+    pub fn try_clone(&self) -> Option<Self> {
+        let mut free = Vec::new();
+        free.try_reserve_exact(self.free.len()).ok()?;
+        free.extend_from_slice(&self.free);
+        Some(Self {
+            free,
+            windows: self.windows,
+            window_count: self.window_count,
+        })
+    }
+
     /// Carve `[base, base + pages * PAGE_SIZE)` out of the free pool so dynamic
     /// allocations never collide with reserved/RMRR or explicit logical ranges.
     /// No-op for ranges outside this allocator's windows.
@@ -503,38 +517,51 @@ impl<B: IommuBackend> IommuCoordinator<B> {
             }
             let dom_id = entry.domain;
             // A second aliased BDF is joining `group`'s shared default domain.
-            // Widen the IOVA allocator for `max_addr` and re-reserve any
-            // existing attached BDFs' firmware regions in the widened range,
-            // then attach `bdf` (which reserves and identity-maps `bdf`'s own
-            // firmware regions and updates hardware tracking).
-            {
+            // Snapshot `dom.iova` so any failure (OOM, RMRR conflict, or
+            // backend refusal) restores the exact pre-existing allocator state.
+            let saved_iova = {
                 let dom = self.domains.get_mut(&dom_id)?;
+                let saved = dom.iova.try_clone()?;
                 if !dom.iova.widen_for_limit(max_addr) {
+                    dom.iova = saved;
                     return None;
                 }
                 let mut existing = Vec::new();
-                existing.try_reserve_exact(dom.attached_bdfs.len()).ok()?;
+                if existing.try_reserve_exact(dom.attached_bdfs.len()).is_err() {
+                    dom.iova = saved;
+                    return None;
+                }
                 existing.extend_from_slice(&dom.attached_bdfs);
                 let mut existing_rmrrs = Vec::new();
                 for other in existing {
                     if !self.hw.reserved_ranges_for(other, &mut existing_rmrrs) {
+                        dom.iova = saved;
                         return None;
                     }
                 }
                 for (base, limit) in existing_rmrrs {
                     if limit < base {
+                        dom.iova = saved;
                         return None;
                     }
                     let start = base & PAGE_MASK;
                     let last_page = limit & PAGE_MASK;
                     let pages_u64 = (last_page - start) / PAGE_SIZE + 1;
-                    let pages = usize::try_from(pages_u64).ok()?;
+                    let Ok(pages) = usize::try_from(pages_u64) else {
+                        dom.iova = saved;
+                        return None;
+                    };
                     if !dom.iova.reserve(start, pages) {
+                        dom.iova = saved;
                         return None;
                     }
                 }
-            }
+                saved
+            };
             if !self.attach_bdf(dom_id, bdf) {
+                if let Some(dom) = self.domains.get_mut(&dom_id) {
+                    dom.iova = saved_iova;
+                }
                 return None;
             }
             if let Some(entry) = self.default_groups.get_mut(&group) {
@@ -653,6 +680,14 @@ impl<B: IommuBackend> IommuCoordinator<B> {
         if !self.hw.reserved_ranges_for(bdf, &mut rmrr_ranges) {
             return false;
         }
+        let saved_iova = if rmrr_ranges.is_empty() {
+            None
+        } else {
+            let Some(saved) = self.domains.get(&domain).and_then(|d| d.iova.try_clone()) else {
+                return false;
+            };
+            Some(saved)
+        };
         let mut newly_mapped: Vec<u64> = Vec::new();
         let mut failed = false;
         for (base, limit) in rmrr_ranges {
@@ -678,11 +713,13 @@ impl<B: IommuBackend> IommuCoordinator<B> {
                     failed = true;
                     break;
                 };
+                if newly_mapped.try_reserve(1).is_err() {
+                    failed = true;
+                    break;
+                }
                 match self.hw.map_page(hw_dom, page_pa, page_pa, true, true) {
                     Ok(()) => {
-                        if newly_mapped.try_reserve(1).is_ok() {
-                            newly_mapped.push(page_pa);
-                        }
+                        newly_mapped.push(page_pa);
                     }
                     Err(IommuMapError::AlreadyMapped) => {
                         if self.hw.lookup_page(hw_dom, page_pa) != Some(page_pa) {
@@ -706,6 +743,11 @@ impl<B: IommuBackend> IommuCoordinator<B> {
                     let _ = self.hw.unmap_page(hw_dom, pa);
                 }
                 self.hw.flush_domain(hw_dom);
+            }
+            if let Some(saved) = saved_iova
+                && let Some(dom) = self.domains.get_mut(&domain)
+            {
+                dom.iova = saved;
             }
             return false;
         }
@@ -3434,9 +3476,15 @@ mod tests {
         let mut backend = MockBackend::new();
         backend.groups.insert(bdf_a, shared);
         backend.groups.insert(bdf_b, shared);
-        backend
-            .reserved
-            .insert(bdf_b, alloc::vec![(0x000F_0000, 0x000F_0FFF)]);
+        // Simulate hardware attach failure when a legacy bdf_b tries to join
+        // with an RMRR inside the default IOVA window.
+        backend.reserved.insert(
+            bdf_b,
+            alloc::vec![
+                (0x000F_0000, 0x000F_0FFF),
+                (DEFAULT_IOVA_BASE, DEFAULT_IOVA_BASE + PAGE_SIZE - 1)
+            ],
+        );
 
         let mut coord = IommuCoordinator::new(backend);
         let dom_a = coord
@@ -3444,24 +3492,31 @@ mod tests {
             .unwrap();
         let hw_a = coord.hw_domain(dom_a).unwrap();
 
-        // Simulate hardware attach failure when bdf_b tries to join.
         coord.backend_mut().fail_next_attach = true;
-        assert_eq!(
-            coord.acquire_default_domain(bdf_b, u64::from(u32::MAX)),
-            None
-        );
-        // Newly mapped RMRR for bdf_b was rolled back, and bdf_a stays live!
+        assert_eq!(coord.acquire_default_domain(bdf_b, 0x00FF_FFFF), None);
+        // Newly mapped RMRR for bdf_b was rolled back, bdf_a stays live, and
+        // the carved IOVA page at DEFAULT_IOVA_BASE was restored (no leak).
         assert_eq!(coord.backend().lookup_page(hw_a, 0x000F_0000), None);
+        assert_eq!(coord.backend().lookup_page(hw_a, DEFAULT_IOVA_BASE), None);
         assert_eq!(coord.backend().hw_group_domain.get(&shared), Some(&hw_a));
+        let restored_iova = coord
+            .map_pages(dom_a, &[0x0040_0000], u64::from(u32::MAX), true, true)
+            .unwrap();
+        assert_eq!(restored_iova, DEFAULT_IOVA_BASE);
+        assert!(coord.unmap_explicit_range(dom_a, restored_iova, 1));
 
         // Subsequent retry succeeds cleanly.
         assert_eq!(
-            coord.acquire_default_domain(bdf_b, u64::from(u32::MAX)),
+            coord.acquire_default_domain(bdf_b, 0x00FF_FFFF),
             Some(dom_a)
         );
         assert_eq!(
             coord.backend().lookup_page(hw_a, 0x000F_0000),
             Some(0x000F_0000)
+        );
+        assert_eq!(
+            coord.backend().lookup_page(hw_a, DEFAULT_IOVA_BASE),
+            Some(DEFAULT_IOVA_BASE)
         );
         coord.release_default_domain(bdf_a, dom_a);
         coord.release_default_domain(bdf_b, dom_a);

@@ -467,13 +467,9 @@ pub(super) fn create_job_object_core(
     let (root, name, attrs) = match oa.as_ref() {
         Some(o) => {
             o.validate_for(&object::JOB_TYPE)?;
-            (
-                o.root(),
-                o.name().map(|n| n.to_vec()).unwrap_or_default(),
-                o.attributes(),
-            )
+            (o.root(), o.name().unwrap_or(&[]), o.attributes())
         }
-        None => (core::ptr::null_mut(), Vec::new(), 0),
+        None => (core::ptr::null_mut(), &[][..], 0),
     };
     rq.check_desired_access(desired_access)?;
     let sd = crate::security::assign_created_sd_from_oa(
@@ -490,7 +486,7 @@ pub(super) fn create_job_object_core(
     let creator_sid = super::process::CurrentProcess::get()
         .map_or(0, |cp| cp.with(|p| p.session_id_opt().unwrap_or(0)));
     let held =
-        Job::create(&name, creator_sid).ok_or(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES))?;
+        Job::create(name, creator_sid).ok_or(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES))?;
     if let Some(ref sd_bytes) = sd
         && !crate::object::security::set_typed(&held, sd_bytes)
     {
@@ -498,7 +494,7 @@ pub(super) fn create_job_object_core(
     }
 
     let inserted = if !name.is_empty() {
-        crate::object::insert_named_typed(start.as_ref(), &name, held, attrs, rq)?
+        crate::object::insert_named_typed(start.as_ref(), name, held, attrs, rq)?
     } else {
         crate::object::Inserted::unnamed(held)
     };

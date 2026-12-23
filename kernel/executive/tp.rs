@@ -524,11 +524,13 @@ impl UserTimer2 {
     }
 }
 
-/// `TIMER_TYPE`'s delete procedure: cancel the underlying `KTIMER2` and wait
-/// out any in-flight expiry on another processor before `ob` frees the body.
+/// Delete procedure shared by `TIMER_TYPE` (`UserTimer`) and `IR_TIMER_TYPE`
+/// (`UserTimer2`): cancel the underlying `KTIMER`/`KTIMER2` and wait out any
+/// in-flight expiry on another processor before `ob` frees the body.
 ///
 /// # Safety
-/// `body` is a `UserTimer2` with zero remaining references.
+/// `body` is a `UserTimer` or `UserTimer2` (both starting with `KTIMER`) with
+/// zero remaining references.
 pub(crate) unsafe extern "C" fn timer2_deleted(body: *mut c_void) {
     // SAFETY: `UserTimer2` starts with `Timer2` -> `KTIMER` initialized with a
     // null callback (so `KeSetTimer2` passes no DPC), and refcount is 0 so
@@ -596,7 +598,7 @@ pub(super) fn set_timer2_core(
     Ok(NtSuccess::SUCCESS)
 }
 
-/// `NtCancelTimer2`: cancel a `TIMER_TYPE` object.
+/// `NtCancelTimer2`: cancel an `IR_TIMER_TYPE` object.
 pub(super) fn cancel_timer2_core(rq: &Requestor<'_>, timer_handle: Handle) -> NtResult {
     let held = handle::lookup::<UserTimer2, TimerModifyState>(timer_handle, rq)?;
     // SAFETY: `held` keeps the `KTIMER2` alive.
