@@ -56,7 +56,7 @@ pub(crate) enum UserFault {
     /// Invalid or forbidden access; raise `STATUS_ACCESS_VIOLATION`.
     AccessViolation,
     /// Backing I/O or memory allocation failed; raise `STATUS_IN_PAGE_ERROR`.
-    InPageError(NTSTATUS),
+    InPageError(NtError),
     /// Current process has no user `AddressSpace` (System process).
     NotUser,
 }
@@ -72,7 +72,7 @@ pub(crate) enum TargetProcess<'a> {
 pub(super) fn resolve_target_process<R: handle::Right<process::Process>>(
     rq: &Requestor<'_>,
     process_handle: nk_ntabi::ob::Handle,
-) -> Result<TargetProcess<'static>, NTSTATUS> {
+) -> Result<TargetProcess<'static>, NtError> {
     TargetProcess::resolve::<R>(rq, process_handle)
 }
 
@@ -87,7 +87,7 @@ impl<'a> TargetProcess<'a> {
     pub(crate) fn resolve<R: handle::Right<process::Process>>(
         rq: &Requestor<'_>,
         process_handle: nk_ntabi::ob::Handle,
-    ) -> Result<TargetProcess<'static>, NTSTATUS> {
+    ) -> Result<TargetProcess<'static>, NtError> {
         if process_handle == nk_ntabi::ob::Handle::CURRENT_PROCESS {
             return Ok(Self::current());
         }
@@ -103,10 +103,10 @@ impl<'a> TargetProcess<'a> {
         }
     }
 
-    pub(crate) fn space(&self) -> Result<&AddressSpace, NTSTATUS> {
+    pub(crate) fn space(&self) -> Result<&AddressSpace, NtError> {
         self.as_process()
             .and_then(process::Process::space)
-            .ok_or(STATUS_INVALID_HANDLE)
+            .ok_or(nk_ntabi::nt_err!(STATUS_INVALID_HANDLE))
     }
 
     pub(super) fn pid(&self) -> u64 {
@@ -131,7 +131,7 @@ fn gran_down(va: u64) -> u64 {
 }
 
 /// Convert a `ZeroBits` parameter into an upper exclusive VA ceiling.
-pub(super) fn zero_bits_ceiling(zero_bits: usize) -> Result<u64, NTSTATUS> {
+pub(super) fn zero_bits_ceiling(zero_bits: usize) -> Result<u64, NtError> {
     if zero_bits == 0 {
         return Ok(USER_PROBE_VA);
     }
@@ -148,7 +148,7 @@ pub(super) fn zero_bits_ceiling(zero_bits: usize) -> Result<u64, NTSTATUS> {
         // allowed address (like `0x7FFF_FFFF` for 2 GiB).
         let limit = bits.saturating_add(1).min(USER_PROBE_VA);
         if limit <= MIN_USER_VA {
-            return Err(STATUS_INVALID_PARAMETER_3);
+            return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER_3));
         }
         Ok(limit)
     }
@@ -305,20 +305,20 @@ fn downgrade_shared_write_prot(
     }
 }
 
-/// Update one committed page's PTE to `new_mm_prot`. Returns `Err(STATUS_NOT_COMMITTED)`
-/// if the page is uncommitted, or `Err(STATUS_INSUFFICIENT_RESOURCES)` if page
+/// Update one committed page's PTE to `new_mm_prot`. Returns `Err(nk_ntabi::nt_err!(STATUS_NOT_COMMITTED))`
+/// if the page is uncommitted, or `Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES))` if page
 /// tables cannot be allocated. Also returns `(old_win32_prot, needs_tlb_flush)`.
 fn protect_one_page(
     inner: &mut AddressSpaceInner,
     vad: Vad,
     va: u64,
     new_mm_prot: u8,
-) -> Result<(u32, bool), NTSTATUS> {
+) -> Result<(u32, bool), NtError> {
     let arch_pt = arch::pt_arch();
     let old = inner.read_pte(va);
     if old == 0 {
         if !is_page_committed_at(inner, vad, va, 0) {
-            return Err(STATUS_NOT_COMMITTED);
+            return Err(nk_ntabi::nt_err!(STATUS_NOT_COMMITTED));
         }
         return match vad.kind {
             VadKind::Private => {
@@ -328,7 +328,7 @@ fn protect_one_page(
                 .encode();
                 inner
                     .write_pte(va, dz)
-                    .map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
+                    .map_err(|_| nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES))?;
                 Ok((vad.protect, false))
             }
             VadKind::Mapped { share_write, .. } => {
@@ -345,7 +345,7 @@ fn protect_one_page(
                 .encode();
                 inner
                     .write_pte(va, proto)
-                    .map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
+                    .map_err(|_| nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES))?;
                 Ok((old_w32, false))
             }
         };
@@ -377,7 +377,7 @@ fn protect_one_page(
         // so it is preserved in the PFN database and write-watch set.
         let (swapped, flushed) = inner
             .replace_pte_bbm(va, new_entry)
-            .ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
+            .ok_or(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES))?;
         if vad.write_watch && arch_pt.dirty(swapped) {
             inner.record_write_watch(vad.start, va);
         }
@@ -395,7 +395,9 @@ fn protect_one_page(
         Ok((mm_to_win32(old_mm), !flushed))
     } else {
         match UserSwPte::decode(old) {
-            UserSwPte::Zero | UserSwPte::Decommitted => Err(STATUS_NOT_COMMITTED),
+            UserSwPte::Zero | UserSwPte::Decommitted => {
+                Err(nk_ntabi::nt_err!(STATUS_NOT_COMMITTED))
+            }
             UserSwPte::DemandZero { mm_prot } => {
                 let new_entry = UserSwPte::DemandZero {
                     mm_prot: new_mm_prot,
@@ -403,7 +405,7 @@ fn protect_one_page(
                 .encode();
                 inner
                     .write_pte(va, new_entry)
-                    .map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
+                    .map_err(|_| nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES))?;
                 Ok((mm_to_win32(mm_prot), false))
             }
             UserSwPte::Pagefile {
@@ -419,7 +421,7 @@ fn protect_one_page(
                 .encode();
                 inner
                     .write_pte(va, new_entry)
-                    .map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
+                    .map_err(|_| nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES))?;
                 Ok((mm_to_win32(mm_prot), false))
             }
             UserSwPte::Transition { pfn, mm_prot } => {
@@ -436,7 +438,7 @@ fn protect_one_page(
                 };
                 inner
                     .write_pte(va, new_entry)
-                    .map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
+                    .map_err(|_| nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES))?;
                 Ok((mm_to_win32(mm_prot), false))
             }
             UserSwPte::Prototype { proto_va, mm_prot } => {
@@ -458,7 +460,7 @@ fn protect_one_page(
                 .encode();
                 inner
                     .write_pte(va, new_entry)
-                    .map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
+                    .map_err(|_| nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES))?;
                 Ok((old_w32, false))
             }
         }
@@ -513,36 +515,36 @@ fn allocate_vm(
     min_va: u64,
     max_va: u64,
     alignment: u64,
-) -> Result<(u64, u64), NTSTATUS> {
+) -> Result<(u64, u64), NtError> {
     let valid_flags =
         MEM_COMMIT | MEM_RESERVE | MEM_RESET | MEM_TOP_DOWN | MEM_WRITE_WATCH | MEM_LARGE_PAGES;
     if (alloc_type & !valid_flags) != 0 {
-        return Err(STATUS_INVALID_PARAMETER_5);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER_5));
     }
     let do_reserve = (alloc_type & MEM_RESERVE) != 0;
     let do_commit = (alloc_type & MEM_COMMIT) != 0;
     let do_reset = (alloc_type & MEM_RESET) != 0;
     let do_write_watch = (alloc_type & MEM_WRITE_WATCH) != 0;
     if !do_reserve && !do_commit && !do_reset {
-        return Err(STATUS_INVALID_PARAMETER_5);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER_5));
     }
     if do_reset && (do_reserve || do_commit) {
-        return Err(STATUS_INVALID_PARAMETER_5);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER_5));
     }
     if do_write_watch && !do_reserve {
-        return Err(STATUS_INVALID_PARAMETER_5);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER_5));
     }
     if req_size == 0 {
-        return Err(STATUS_INVALID_PARAMETER_4);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER_4));
     }
     let Some(mm_prot) = win32_to_mm(protect) else {
-        return Err(STATUS_INVALID_PAGE_PROTECTION);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PAGE_PROTECTION));
     };
     let space = target.space()?;
     let align = if alignment == 0 {
         ALLOC_GRANULARITY
     } else if !alignment.is_power_of_two() || alignment < ALLOC_GRANULARITY {
-        return Err(STATUS_INVALID_PARAMETER);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     } else {
         alignment
     };
@@ -552,25 +554,25 @@ fn allocate_vm(
     let mut _held_sec_ref: Option<crate::object::object::ObRef<super::section::Section>> = None;
     let mut inner = space.lock();
     if inner.is_closing() {
-        return Err(STATUS_PROCESS_IS_TERMINATING);
+        return Err(nk_ntabi::nt_err!(STATUS_PROCESS_IS_TERMINATING));
     }
 
     if do_reset {
         if req_base == 0 {
-            return Err(STATUS_INVALID_PARAMETER_2);
+            return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER_2));
         }
         let start = page_down(req_base);
         let end = page_up(
             req_base
                 .checked_add(req_size)
-                .ok_or(STATUS_INVALID_PARAMETER_4)?,
+                .ok_or(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER_4))?,
         )
-        .ok_or(STATUS_INVALID_PARAMETER_4)?;
+        .ok_or(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER_4))?;
         let Some(vad) = inner.vad_containing(start) else {
-            return Err(STATUS_MEMORY_NOT_ALLOCATED);
+            return Err(nk_ntabi::nt_err!(STATUS_MEMORY_NOT_ALLOCATED));
         };
         if end > vad.end {
-            return Err(STATUS_MEMORY_NOT_ALLOCATED);
+            return Err(nk_ntabi::nt_err!(STATUS_MEMORY_NOT_ALLOCATED));
         }
         return Ok((start, end - start));
     }
@@ -581,17 +583,17 @@ fn allocate_vm(
         let end = page_up(
             req_base
                 .checked_add(req_size)
-                .ok_or(STATUS_INVALID_PARAMETER_4)?,
+                .ok_or(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER_4))?,
         )
-        .ok_or(STATUS_INVALID_PARAMETER_4)?;
+        .ok_or(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER_4))?;
         if start < MIN_USER_VA || end > USER_PROBE_VA || start >= end {
-            return Err(STATUS_CONFLICTING_ADDRESSES);
+            return Err(nk_ntabi::nt_err!(STATUS_CONFLICTING_ADDRESSES));
         }
         let Some(&vad) = inner.vad_containing(start) else {
-            return Err(STATUS_CONFLICTING_ADDRESSES);
+            return Err(nk_ntabi::nt_err!(STATUS_CONFLICTING_ADDRESSES));
         };
         if end > vad.end {
-            return Err(STATUS_CONFLICTING_ADDRESSES);
+            return Err(nk_ntabi::nt_err!(STATUS_CONFLICTING_ADDRESSES));
         }
         // Reject `MEM_COMMIT` on image views and non-`SEC_RESERVE` mapped views (`M-14`).
         // For `SEC_RESERVE` pagefile views, commit the backing section pages
@@ -602,12 +604,12 @@ fn allocate_vm(
         } = vad.kind
         {
             let Some(sec_ref) = inner.section_ref_of(vad.start) else {
-                return Err(STATUS_CONFLICTING_ADDRESSES);
+                return Err(nk_ntabi::nt_err!(STATUS_CONFLICTING_ADDRESSES));
             };
             if is_image || !super::view::is_reserve_section(&sec_ref) {
                 drop(inner);
                 drop(sec_ref);
-                return Err(STATUS_CONFLICTING_ADDRESSES);
+                return Err(nk_ntabi::nt_err!(STATUS_CONFLICTING_ADDRESSES));
             }
             let vad_start = vad.start;
             let vad_end = vad.end;
@@ -617,7 +619,8 @@ fn allocate_vm(
             while commit_va < end {
                 let sec_page = (offset + (commit_va - vad_start)) / PAGE_SIZE as u64;
                 match super::view::section_commit_page(&sec_ref, sec_page) {
-                    Ok(()) | Err(STATUS_NOT_SUPPORTED) => {}
+                    Ok(()) => {}
+                    Err(e) if e == nk_ntabi::nt_err!(STATUS_NOT_SUPPORTED) => {}
                     Err(st) => {
                         drop(sec_ref);
                         return Err(st);
@@ -631,10 +634,10 @@ fn allocate_vm(
             let held = _held_sec_ref.insert(sec_ref);
             inner = space.lock();
             if inner.is_closing() {
-                return Err(STATUS_PROCESS_IS_TERMINATING);
+                return Err(nk_ntabi::nt_err!(STATUS_PROCESS_IS_TERMINATING));
             }
             let Some(&rechecked) = inner.vad_containing(start) else {
-                return Err(STATUS_CONFLICTING_ADDRESSES);
+                return Err(nk_ntabi::nt_err!(STATUS_CONFLICTING_ADDRESSES));
             };
             if end > rechecked.end
                 || rechecked.start != vad_start
@@ -650,11 +653,11 @@ fn allocate_vm(
                 )
                 || !inner.has_same_section(rechecked.start, held)
             {
-                return Err(STATUS_CONFLICTING_ADDRESSES);
+                return Err(nk_ntabi::nt_err!(STATUS_CONFLICTING_ADDRESSES));
             }
         }
         let Some(&vad) = inner.vad_containing(start) else {
-            return Err(STATUS_CONFLICTING_ADDRESSES);
+            return Err(nk_ntabi::nt_err!(STATUS_CONFLICTING_ADDRESSES));
         };
         let total_pages = (end - start) / PAGE_SIZE as u64;
         // O(1) lazy whole-VAD commit when committing an entire untouched reserved private VAD.
@@ -665,7 +668,7 @@ fn allocate_vm(
             && end == vad.end
         {
             if !inner.try_charge_commit(total_pages) {
-                return Err(STATUS_COMMITMENT_LIMIT);
+                return Err(nk_ntabi::nt_err!(STATUS_COMMITMENT_LIMIT));
             }
             inner.commit_whole_vad(start, protect, total_pages);
             return Ok((start, end - start));
@@ -679,7 +682,7 @@ fn allocate_vm(
             0
         };
         if to_charge > 0 && !inner.try_charge_commit(to_charge) {
-            return Err(STATUS_COMMITMENT_LIMIT);
+            return Err(nk_ntabi::nt_err!(STATUS_COMMITMENT_LIMIT));
         }
 
         // Pre-allocate intermediate page tables for `[start, end)` before
@@ -690,7 +693,7 @@ fn allocate_vm(
             if inner.ensure_pt(pt_va).is_err() {
                 inner.uncharge_commit(to_charge);
                 inner.prune_empty_tables(start, pt_va, false);
-                return Err(STATUS_INSUFFICIENT_RESOURCES);
+                return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
             }
             let next_pt = (pt_va & !0x1F_FFFF).saturating_add(0x20_0000);
             pt_va = next_pt.min(end);
@@ -718,7 +721,7 @@ fn allocate_vm(
                             crate::rt::usize_from_u64((va - start) / PAGE_SIZE as u64),
                         );
                     }
-                    return Err(STATUS_INSUFFICIENT_RESOURCES);
+                    return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
                 }
                 newly_committed += 1;
             } else {
@@ -756,26 +759,26 @@ fn allocate_vm(
     // Reserve a brand-new VAD (with optional lazy immediate commit).
     // Note: Windows treats `MEM_COMMIT` with `BaseAddress == 0` as `MEM_RESERVE | MEM_COMMIT`.
     if inner.vad_len() >= MAX_VADS_PER_PROCESS {
-        return Err(STATUS_COMMITMENT_LIMIT);
+        return Err(nk_ntabi::nt_err!(STATUS_COMMITMENT_LIMIT));
     }
     let (start, size) = if req_base == 0 {
-        let size = page_up(req_size).ok_or(STATUS_INVALID_PARAMETER_4)?;
+        let size = page_up(req_size).ok_or(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER_4))?;
         let top_down = (alloc_type & MEM_TOP_DOWN) != 0;
         let Some(base) = inner.vad_find_gap(size, align, top_down, min_va, max_va) else {
-            return Err(STATUS_NO_MEMORY);
+            return Err(nk_ntabi::nt_err!(STATUS_NO_MEMORY));
         };
         (base, size)
     } else {
         let start = gran_down(req_base);
         let raw_end = req_base
             .checked_add(req_size)
-            .ok_or(STATUS_INVALID_PARAMETER_4)?;
-        let end = page_up(raw_end).ok_or(STATUS_INVALID_PARAMETER_4)?;
+            .ok_or(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER_4))?;
+        let end = page_up(raw_end).ok_or(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER_4))?;
         if start < MIN_USER_VA || end > USER_PROBE_VA || start >= end {
-            return Err(STATUS_CONFLICTING_ADDRESSES);
+            return Err(nk_ntabi::nt_err!(STATUS_CONFLICTING_ADDRESSES));
         }
         if inner.vad_overlaps(start, end) {
-            return Err(STATUS_CONFLICTING_ADDRESSES);
+            return Err(nk_ntabi::nt_err!(STATUS_CONFLICTING_ADDRESSES));
         }
         (start, end - start)
     };
@@ -785,7 +788,7 @@ fn allocate_vm(
     // Enforce global commit limit BEFORE inserting the VAD; untouched pages
     // stay lazy (`default_committed: do_commit`) with zero eager page tables (`M-01`).
     if do_commit && !inner.try_charge_commit(pages) {
-        return Err(STATUS_COMMITMENT_LIMIT);
+        return Err(nk_ntabi::nt_err!(STATUS_COMMITMENT_LIMIT));
     }
 
     let vad = Vad {
@@ -816,8 +819,8 @@ fn allocate_vm(
             inner.uncharge_commit(pages);
         }
         return Err(match e {
-            nk_memory::vad::VadError::NoMemory => STATUS_INSUFFICIENT_RESOURCES,
-            _ => STATUS_CONFLICTING_ADDRESSES,
+            nk_memory::vad::VadError::NoMemory => nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES),
+            _ => nk_ntabi::nt_err!(STATUS_CONFLICTING_ADDRESSES),
         });
     }
     if let Some(bm) = ww_bitmap {
@@ -832,7 +835,7 @@ pub(crate) fn allocate_in_current_process(
     req_size: u64,
     allocation_type: u32,
     protect: u32,
-) -> Result<(u64, u64), NTSTATUS> {
+) -> Result<(u64, u64), NtError> {
     let target = TargetProcess::current();
     let max_va = zero_bits_ceiling(0)?;
     allocate_vm(
@@ -877,10 +880,11 @@ pub(super) fn allocate_virtual_memory_core(
         Err(st) => {
             if crate::debug::trace_miss() && !rq.is_user() {
                 kprintln!(
-                    "mm-miss: {name_tag}(base={req_base:#x} sz={req_size:#x} type={allocation_type:#x} prot={protect:#x}) -> {st:#x}"
+                    "mm-miss: {name_tag}(base={req_base:#x} sz={req_size:#x} type={allocation_type:#x} prot={protect:#x}) -> {:#x}",
+                    st.as_raw()
                 );
             }
-            Err(st.into())
+            Err(st)
         }
     }
 }
@@ -898,7 +902,7 @@ fn decommit_private_range(
     start: u64,
     end: u64,
     mark_decommitted: bool,
-) -> Result<u64, NTSTATUS> {
+) -> Result<u64, NtError> {
     if mark_decommitted {
         const PT_SPAN: u64 = 512 * PAGE_SIZE as u64;
         let mut pt_va = start & !(PT_SPAN - 1);
@@ -907,7 +911,7 @@ fn decommit_private_range(
                 if pt_va > start {
                     inner.prune_empty_tables(start, pt_va, true);
                 }
-                return Err(STATUS_INSUFFICIENT_RESOURCES);
+                return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
             }
             let Some(next) = pt_va.checked_add(PT_SPAN) else {
                 break;
@@ -999,9 +1003,9 @@ pub(crate) fn free_in_current_process(
     req_base: u64,
     req_size: u64,
     free_type: u32,
-) -> Result<(u64, u64), NTSTATUS> {
+) -> Result<(u64, u64), NtError> {
     if free_type != MEM_DECOMMIT && free_type != MEM_RELEASE {
-        return Err(STATUS_INVALID_PARAMETER_4);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER_4));
     }
     let target = TargetProcess::current();
     free_vm(&target, req_base, req_size, free_type)
@@ -1019,7 +1023,7 @@ pub(super) fn free_virtual_memory_core(
         return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER_4));
     }
     let target = TargetProcess::resolve::<process::ProcessVmOperation>(rq, process_handle)?;
-    Ok(free_vm(&target, req_base, req_size, free_type)?)
+    free_vm(&target, req_base, req_size, free_type)
 }
 
 fn free_vm(
@@ -1027,28 +1031,28 @@ fn free_vm(
     req_base: u64,
     req_size: u64,
     free_type: u32,
-) -> Result<(u64, u64), NTSTATUS> {
+) -> Result<(u64, u64), NtError> {
     let space = target.space()?;
 
     let start = page_down(req_base);
     let mut inner = space.lock();
     if inner.is_closing() {
-        return Err(STATUS_PROCESS_IS_TERMINATING);
+        return Err(nk_ntabi::nt_err!(STATUS_PROCESS_IS_TERMINATING));
     }
     let Some(vad) = inner.vad_containing(start).copied() else {
-        return Err(STATUS_MEMORY_NOT_ALLOCATED);
+        return Err(nk_ntabi::nt_err!(STATUS_MEMORY_NOT_ALLOCATED));
     };
     if !matches!(vad.kind, VadKind::Private) {
-        return Err(STATUS_UNABLE_TO_FREE_VM);
+        return Err(nk_ntabi::nt_err!(STATUS_UNABLE_TO_FREE_VM));
     }
 
     let (out_base, out_size) = if free_type == MEM_RELEASE {
         if req_size == 0 {
             if start != vad.start {
-                return Err(STATUS_FREE_VM_NOT_AT_BASE);
+                return Err(nk_ntabi::nt_err!(STATUS_FREE_VM_NOT_AT_BASE));
             }
             if inner.is_secured(vad.start, vad.end) {
-                return Err(STATUS_UNABLE_TO_FREE_VM);
+                return Err(nk_ntabi::nt_err!(STATUS_UNABLE_TO_FREE_VM));
             }
             let decommitted = decommit_private_range(&mut inner, vad, vad.start, vad.end, false)?;
             inner.clear_locks_in(vad.start, vad.end);
@@ -1058,23 +1062,23 @@ fn free_vm(
             (vad.start, vad.len())
         } else {
             let Some(end) = req_base.checked_add(req_size).and_then(page_up) else {
-                return Err(STATUS_INVALID_PARAMETER_3);
+                return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER_3));
             };
             if end > vad.end {
-                return Err(STATUS_UNABLE_TO_FREE_VM);
+                return Err(nk_ntabi::nt_err!(STATUS_UNABLE_TO_FREE_VM));
             }
             if inner.is_secured(start, end) {
-                return Err(STATUS_UNABLE_TO_FREE_VM);
+                return Err(nk_ntabi::nt_err!(STATUS_UNABLE_TO_FREE_VM));
             }
             // Splitting a private VAD in the middle adds one net VAD entry;
             // verify capacity, reserve the extra VAD slot, and pre-allocate any
             // split write-watch bitmaps before mutating PTEs or the VAD tree.
             if start > vad.start && end < vad.end {
                 if inner.vad_len() >= MAX_VADS_PER_PROCESS {
-                    return Err(STATUS_COMMITMENT_LIMIT);
+                    return Err(nk_ntabi::nt_err!(STATUS_COMMITMENT_LIMIT));
                 }
                 if inner.vad_try_reserve(1).is_err() {
-                    return Err(STATUS_INSUFFICIENT_RESOURCES);
+                    return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
                 }
             }
             let (prefix_ww, suffix_ww) = if let Some(old_bm) = inner.write_watch.get(&vad.start) {
@@ -1110,7 +1114,7 @@ fn free_vm(
                 .split_private(vad.start, start, end, prefix_committed, suffix_committed)
                 .is_err()
             {
-                return Err(STATUS_INSUFFICIENT_RESOURCES);
+                return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
             }
             if let Some(bm) = prefix_ww {
                 inner.write_watch.insert(vad.start, bm);
@@ -1127,15 +1131,15 @@ fn free_vm(
             vad.end
         } else {
             let Some(e) = req_base.checked_add(req_size).and_then(page_up) else {
-                return Err(STATUS_INVALID_PARAMETER_3);
+                return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER_3));
             };
             if e > vad.end {
-                return Err(STATUS_UNABLE_TO_FREE_VM);
+                return Err(nk_ntabi::nt_err!(STATUS_UNABLE_TO_FREE_VM));
             }
             e
         };
         if inner.is_secured(start, end) {
-            return Err(STATUS_UNABLE_TO_FREE_VM);
+            return Err(nk_ntabi::nt_err!(STATUS_UNABLE_TO_FREE_VM));
         }
         let whole_vad = start == vad.start && end == vad.end;
         let mark_decommitted = vad.default_committed && !whole_vad;
@@ -1235,7 +1239,7 @@ pub(super) fn protect_virtual_memory_core(
                         crate::rt::usize_from_u64((va - start) / PAGE_SIZE as u64),
                     );
                 }
-                return Err(st.into());
+                return Err(st);
             }
         };
         if va == start {
@@ -1552,7 +1556,7 @@ pub(super) fn lock_or_unlock_range_core(
                             UserFault::AccessViolation | UserFault::NotUser => {
                                 return Err(nk_ntabi::nt_err!(STATUS_ACCESS_VIOLATION));
                             }
-                            UserFault::InPageError(st) => return Err(st.into()),
+                            UserFault::InPageError(st) => return Err(st),
                         }
                     }
                     va += PAGE_SIZE as u64;
@@ -1756,7 +1760,7 @@ pub(super) fn open_partition_core(
     )) else {
         return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
     };
-    Ok(crate::object::handle::PendingHandle::reserve_typed(
+    crate::object::handle::PendingHandle::reserve_typed(
         &part,
         desired_access,
         nk_object::handles::Attributes {
@@ -1771,7 +1775,7 @@ pub(super) fn open_partition_core(
                 0
             },
         ),
-    )?)
+    )
 }
 
 /// Core of `NtReadVirtualMemory`: copy pages from `target` via a bounce buffer
@@ -1780,7 +1784,7 @@ pub(super) fn read_virtual_memory_core(
     target: &TargetProcess<'_>,
     src_va: u64,
     total_len: usize,
-    mut write_dst: impl FnMut(usize, &[u8]) -> Result<(), NTSTATUS>,
+    mut write_dst: impl FnMut(usize, &[u8]) -> Result<(), NtError>,
 ) -> Result<(NTSTATUS, usize), NtError> {
     let space = target.space()?;
     let mut bounce = crate::rt::try_zeroed_bytes(total_len.min(PAGE_SIZE))?;
@@ -1819,7 +1823,7 @@ pub(super) fn write_virtual_memory_core(
     target: &TargetProcess<'_>,
     dst_va: u64,
     total_len: usize,
-    mut read_src: impl FnMut(usize, &mut [u8]) -> Result<(), NTSTATUS>,
+    mut read_src: impl FnMut(usize, &mut [u8]) -> Result<(), NtError>,
 ) -> Result<(NTSTATUS, usize), NtError> {
     let space = target.space()?;
     let mut bounce = crate::rt::try_zeroed_bytes(total_len.min(PAGE_SIZE))?;
@@ -1861,7 +1865,7 @@ pub(super) fn fault_and_pin(
     va: u64,
     write: bool,
     is_current: bool,
-) -> Result<(super::pfn::FramePin, Pa), NTSTATUS> {
+) -> Result<(super::pfn::FramePin, Pa), NtError> {
     let access = if write { Access::Write } else { Access::Read };
     let page = page_down(va);
     for _ in 0..8 {
@@ -1883,10 +1887,10 @@ pub(super) fn fault_and_pin(
                 return Ok((pin, page_pa.saturating_add(va & PAGE_MASK)));
             }
             UserFault::InPageError(st) => return Err(st),
-            _ => return Err(STATUS_ACCESS_VIOLATION),
+            _ => return Err(nk_ntabi::nt_err!(STATUS_ACCESS_VIOLATION)),
         }
     }
-    Err(STATUS_ACCESS_VIOLATION)
+    Err(nk_ntabi::nt_err!(STATUS_ACCESS_VIOLATION))
 }
 
 /// Resolve and PFN-pin a user page (faulting in demand-zero / CoW / mapped
@@ -1895,15 +1899,15 @@ pub(super) fn fault_and_pin(
 pub(crate) fn probe_and_lock_user_pin(
     va: u64,
     write: bool,
-) -> Result<(super::pfn::FramePin, Pa), NTSTATUS> {
+) -> Result<(super::pfn::FramePin, Pa), NtError> {
     process::with_active_address_space(|proc| {
         let Some(space) = proc.space() else {
-            return Err(STATUS_ACCESS_VIOLATION);
+            return Err(nk_ntabi::nt_err!(STATUS_ACCESS_VIOLATION));
         };
         let page = page_down(va);
         fault_and_pin(space, page, write, true)
     })
-    .unwrap_or(Err(STATUS_ACCESS_VIOLATION))
+    .unwrap_or(Err(nk_ntabi::nt_err!(STATUS_ACCESS_VIOLATION)))
 }
 
 /// Attempt Windows-style automatic user stack growth after a `PAGE_GUARD`
@@ -2057,7 +2061,7 @@ fn resolve_in_space(
         if access == Access::Write && (raw & arch_pt.cow_bit()) != 0 {
             let old_pa = arch_pt.addr(raw);
             let Some(new_frame) = OwnedFrame::alloc() else {
-                return UserFault::InPageError(STATUS_INSUFFICIENT_RESOURCES);
+                return UserFault::InPageError(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
             };
             let new_pa = new_frame.pa();
             // SAFETY: both `old_pa` and `new_pa` are valid 4 KiB frames in the direct map.
@@ -2085,7 +2089,9 @@ fn resolve_in_space(
                     }
                 }
                 None => {
-                    return UserFault::InPageError(STATUS_INSUFFICIENT_RESOURCES);
+                    return UserFault::InPageError(nk_ntabi::nt_err!(
+                        STATUS_INSUFFICIENT_RESOURCES
+                    ));
                 }
             }
             // Release old frame ownership per VAD kind.
@@ -2135,7 +2141,9 @@ fn resolve_in_space(
             if mm_is_guard(mm_prot) {
                 let base_prot = mm_prot & !MM_PROT_GUARD;
                 let Some(frame) = OwnedFrame::alloc() else {
-                    return UserFault::InPageError(STATUS_INSUFFICIENT_RESOURCES);
+                    return UserFault::InPageError(nk_ntabi::nt_err!(
+                        STATUS_INSUFFICIENT_RESOURCES
+                    ));
                 };
                 let eff_prot = if access == Access::Write && mm_is_cow(base_prot) {
                     mm_break_cow(base_prot)
@@ -2152,7 +2160,9 @@ fn resolve_in_space(
                     .encode()
                 };
                 if inner.write_pte(page, new_entry).is_err() {
-                    return UserFault::InPageError(STATUS_INSUFFICIENT_RESOURCES);
+                    return UserFault::InPageError(nk_ntabi::nt_err!(
+                        STATUS_INSUFFICIENT_RESOURCES
+                    ));
                 }
                 frame.into_pa();
                 arch::mapping_sync();
@@ -2167,7 +2177,7 @@ fn resolve_in_space(
                 return UserFault::AccessViolation;
             }
             let Some(frame) = OwnedFrame::alloc() else {
-                return UserFault::InPageError(STATUS_INSUFFICIENT_RESOURCES);
+                return UserFault::InPageError(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
             };
             // Writing a demand-zero WRITECOPY page breaks CoW immediately.
             let eff_prot = if access == Access::Write && mm_is_cow(mm_prot) {
@@ -2185,7 +2195,7 @@ fn resolve_in_space(
                 vad.write_watch && access != Access::Write,
             );
             if inner.write_pte(page, new_pte).is_err() {
-                return UserFault::InPageError(STATUS_INSUFFICIENT_RESOURCES);
+                return UserFault::InPageError(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
             }
             frame.into_pa();
             if access == Access::Write && vad.write_watch {
@@ -2211,7 +2221,7 @@ fn resolve_in_space(
             // decommit or competing fault cannot free and recycle this slot
             // before our final PTE validation completes.
             if !super::pagefile::pin_slot(pf_index, page_offset) {
-                return UserFault::InPageError(STATUS_IO_DEVICE_ERROR);
+                return UserFault::InPageError(nk_ntabi::nt_err!(STATUS_IO_DEVICE_ERROR));
             }
             struct SlotPin(u8, u32);
             impl Drop for SlotPin {
@@ -2223,11 +2233,13 @@ fn resolve_in_space(
             // Drop `space.lock()` before performing synchronous paging-file disk read.
             drop(inner);
             let Some(frame) = OwnedFrame::alloc() else {
-                return UserFault::InPageError(STATUS_INSUFFICIENT_RESOURCES);
+                return UserFault::InPageError(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
             };
             let st = super::pagefile::read_page(pf_index, page_offset, frame.pa());
-            if nt_error(st) {
-                return UserFault::InPageError(st);
+            if let Err(err) = NtSuccess::from_status(st)
+                && nt_error(err.as_raw())
+            {
+                return UserFault::InPageError(err);
             }
             let mut inner = space.lock();
             // Re-verify PTE is still the exact same Pagefile slot. Because
@@ -2256,7 +2268,7 @@ fn resolve_in_space(
                 .encode()
             };
             if inner.write_pte(page, new_entry).is_err() {
-                return UserFault::InPageError(STATUS_INSUFFICIENT_RESOURCES);
+                return UserFault::InPageError(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
             }
             frame.into_pa();
             if !is_guard && access == Access::Write && vad.write_watch {
@@ -2316,7 +2328,9 @@ fn resolve_in_space(
                     vad.write_watch && access != Access::Write,
                 );
                 if inner.write_pte(page, new_entry).is_err() {
-                    return UserFault::InPageError(STATUS_INSUFFICIENT_RESOURCES);
+                    return UserFault::InPageError(nk_ntabi::nt_err!(
+                        STATUS_INSUFFICIENT_RESOURCES
+                    ));
                 }
                 if access == Access::Write && vad.write_watch {
                     inner.record_write_watch(vad.start, page);
@@ -2344,7 +2358,7 @@ fn resolve_in_space(
                 .encode()
             };
             if inner.write_pte(page, new_entry).is_err() {
-                return UserFault::InPageError(STATUS_INSUFFICIENT_RESOURCES);
+                return UserFault::InPageError(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
             }
             arch::flush_tlb_page(page);
             if allow_stack_growth && let Some(outcome) = try_grow_user_stack(page, vad, &mut inner)
@@ -2408,12 +2422,12 @@ pub(crate) fn commit_process_range(
     proc: &process::Process,
     base_va: u64,
     size: u64,
-) -> Result<(), NTSTATUS> {
+) -> Result<(), NtError> {
     if size == 0
         || base_va < MIN_USER_VA
         || base_va.checked_add(size).is_none_or(|e| e > USER_PROBE_VA)
     {
-        return Err(STATUS_INVALID_PARAMETER);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     }
     let target = TargetProcess::Borrowed(proc);
     let _ = allocate_vm(
@@ -2434,7 +2448,7 @@ pub(crate) fn read_process_bytes(
     proc: &process::Process,
     src_va: u64,
     dst: &mut [u8],
-) -> Result<(), NTSTATUS> {
+) -> Result<(), NtError> {
     if dst.is_empty() {
         return Ok(());
     }
@@ -2443,17 +2457,19 @@ pub(crate) fn read_process_bytes(
             .checked_add(dst.len() as u64)
             .is_none_or(|e| e > USER_PROBE_VA)
     {
-        return Err(STATUS_ACCESS_VIOLATION);
+        return Err(nk_ntabi::nt_err!(STATUS_ACCESS_VIOLATION));
     }
     let is_cur = process::in_address_space(proc);
-    let space = proc.space().ok_or(STATUS_INVALID_HANDLE)?;
+    let space = proc
+        .space()
+        .ok_or(nk_ntabi::nt_err!(STATUS_INVALID_HANDLE))?;
     let mut cur = src_va;
     let mut off_dst = 0usize;
     while off_dst < dst.len() {
         let page_off = (cur & PAGE_MASK) as usize;
         let chunk = (dst.len() - off_dst).min(PAGE_SIZE - page_off);
-        let (_pin, pa) =
-            fault_and_pin(space, cur, false, is_cur).map_err(|_| STATUS_ACCESS_VIOLATION)?;
+        let (_pin, pa) = fault_and_pin(space, cur, false, is_cur)
+            .map_err(|_| nk_ntabi::nt_err!(STATUS_ACCESS_VIOLATION))?;
         let src_ptr = phys_to_virt(pa);
         let dst_slice = &mut dst[off_dst..off_dst + chunk];
         // SAFETY: `_pin` pins `pa` for this iteration; `chunk` fits in one page.
@@ -2470,7 +2486,7 @@ pub(crate) fn write_process_bytes(
     proc: &process::Process,
     dst_va: u64,
     src: &[u8],
-) -> Result<(), NTSTATUS> {
+) -> Result<(), NtError> {
     if src.is_empty() {
         return Ok(());
     }
@@ -2479,17 +2495,19 @@ pub(crate) fn write_process_bytes(
             .checked_add(src.len() as u64)
             .is_none_or(|e| e > USER_PROBE_VA)
     {
-        return Err(STATUS_ACCESS_VIOLATION);
+        return Err(nk_ntabi::nt_err!(STATUS_ACCESS_VIOLATION));
     }
     let is_cur = process::in_address_space(proc);
-    let space = proc.space().ok_or(STATUS_INVALID_HANDLE)?;
+    let space = proc
+        .space()
+        .ok_or(nk_ntabi::nt_err!(STATUS_INVALID_HANDLE))?;
     let mut cur = dst_va;
     let mut off_src = 0usize;
     while off_src < src.len() {
         let page_off = (cur & PAGE_MASK) as usize;
         let chunk = (src.len() - off_src).min(PAGE_SIZE - page_off);
-        let (_pin, pa) =
-            fault_and_pin(space, cur, true, is_cur).map_err(|_| STATUS_ACCESS_VIOLATION)?;
+        let (_pin, pa) = fault_and_pin(space, cur, true, is_cur)
+            .map_err(|_| nk_ntabi::nt_err!(STATUS_ACCESS_VIOLATION))?;
         let dst_ptr = phys_to_virt(pa);
         let src_slice = &src[off_src..off_src + chunk];
         // SAFETY: `_pin` pins `pa` for this iteration; `chunk` fits in one page.
@@ -2508,7 +2526,7 @@ pub(crate) fn atomic_push_slist_u64(
     proc: &process::Process,
     head_va: u64,
     entry_va: u64,
-) -> Result<u64, NTSTATUS> {
+) -> Result<u64, NtError> {
     use core::sync::atomic::{AtomicU64, Ordering};
     if (head_va & 7) != 0
         || (entry_va & 7) != 0
@@ -2518,14 +2536,16 @@ pub(crate) fn atomic_push_slist_u64(
         || head_va.checked_add(8).is_none_or(|e| e > USER_PROBE_VA)
         || entry_va.checked_add(8).is_none_or(|e| e > USER_PROBE_VA)
     {
-        return Err(STATUS_ACCESS_VIOLATION);
+        return Err(nk_ntabi::nt_err!(STATUS_ACCESS_VIOLATION));
     }
     let is_cur = process::in_address_space(proc);
-    let space = proc.space().ok_or(STATUS_INVALID_HANDLE)?;
-    let (_head_pin, head_pa) =
-        fault_and_pin(space, head_va, true, is_cur).map_err(|_| STATUS_ACCESS_VIOLATION)?;
-    let (_entry_pin, entry_pa) =
-        fault_and_pin(space, entry_va, true, is_cur).map_err(|_| STATUS_ACCESS_VIOLATION)?;
+    let space = proc
+        .space()
+        .ok_or(nk_ntabi::nt_err!(STATUS_INVALID_HANDLE))?;
+    let (_head_pin, head_pa) = fault_and_pin(space, head_va, true, is_cur)
+        .map_err(|_| nk_ntabi::nt_err!(STATUS_ACCESS_VIOLATION))?;
+    let (_entry_pin, entry_pa) = fault_and_pin(space, entry_va, true, is_cur)
+        .map_err(|_| nk_ntabi::nt_err!(STATUS_ACCESS_VIOLATION))?;
     let mut prev_head = None;
     // SAFETY: `head_pa` is 8-byte aligned, writable, and pinned in PFN by `_head_pin`.
     let head_atom = unsafe { &*phys_to_virt(head_pa).cast::<AtomicU64>() };
@@ -2543,18 +2563,21 @@ pub(crate) fn atomic_push_slist_u64(
         }
         core::hint::spin_loop();
     }
-    prev_head.ok_or(STATUS_INSUFFICIENT_RESOURCES)
+    prev_head.ok_or(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES))
 }
 
 /// Atomically increment a 4-byte aligned `u32` at `va` in `proc`'s address space.
-pub(crate) fn atomic_inc_u32(proc: &process::Process, va: u64) -> Result<u32, NTSTATUS> {
+pub(crate) fn atomic_inc_u32(proc: &process::Process, va: u64) -> Result<u32, NtError> {
     use core::sync::atomic::{AtomicU32, Ordering};
     if (va & 3) != 0 || va < MIN_USER_VA || va.checked_add(4).is_none_or(|e| e > USER_PROBE_VA) {
-        return Err(STATUS_ACCESS_VIOLATION);
+        return Err(nk_ntabi::nt_err!(STATUS_ACCESS_VIOLATION));
     }
     let is_cur = process::in_address_space(proc);
-    let space = proc.space().ok_or(STATUS_INVALID_HANDLE)?;
-    let (_pin, pa) = fault_and_pin(space, va, true, is_cur).map_err(|_| STATUS_ACCESS_VIOLATION)?;
+    let space = proc
+        .space()
+        .ok_or(nk_ntabi::nt_err!(STATUS_INVALID_HANDLE))?;
+    let (_pin, pa) = fault_and_pin(space, va, true, is_cur)
+        .map_err(|_| nk_ntabi::nt_err!(STATUS_ACCESS_VIOLATION))?;
     // SAFETY: 4-byte aligned, writable, pinned frame.
     let prev = unsafe { (&*phys_to_virt(pa).cast::<AtomicU32>()).fetch_add(1, Ordering::AcqRel) };
     Ok(prev)
@@ -2562,14 +2585,17 @@ pub(crate) fn atomic_inc_u32(proc: &process::Process, va: u64) -> Result<u32, NT
 
 /// Atomically OR `mask` into a 4-byte aligned `u32` at `va` in `proc`'s
 /// address space, returning the previous value.
-pub(crate) fn atomic_or_u32(proc: &process::Process, va: u64, mask: u32) -> Result<u32, NTSTATUS> {
+pub(crate) fn atomic_or_u32(proc: &process::Process, va: u64, mask: u32) -> Result<u32, NtError> {
     use core::sync::atomic::{AtomicU32, Ordering};
     if (va & 3) != 0 || va < MIN_USER_VA || va.checked_add(4).is_none_or(|e| e > USER_PROBE_VA) {
-        return Err(STATUS_ACCESS_VIOLATION);
+        return Err(nk_ntabi::nt_err!(STATUS_ACCESS_VIOLATION));
     }
     let is_cur = process::in_address_space(proc);
-    let space = proc.space().ok_or(STATUS_INVALID_HANDLE)?;
-    let (_pin, pa) = fault_and_pin(space, va, true, is_cur).map_err(|_| STATUS_ACCESS_VIOLATION)?;
+    let space = proc
+        .space()
+        .ok_or(nk_ntabi::nt_err!(STATUS_INVALID_HANDLE))?;
+    let (_pin, pa) = fault_and_pin(space, va, true, is_cur)
+        .map_err(|_| nk_ntabi::nt_err!(STATUS_ACCESS_VIOLATION))?;
     // SAFETY: 4-byte aligned, writable, pinned frame.
     let prev = unsafe { (&*phys_to_virt(pa).cast::<AtomicU32>()).fetch_or(mask, Ordering::AcqRel) };
     Ok(prev)
@@ -2577,14 +2603,17 @@ pub(crate) fn atomic_or_u32(proc: &process::Process, va: u64, mask: u32) -> Resu
 
 /// Atomically AND `mask` into a 4-byte aligned `u32` at `va` in `proc`'s
 /// address space, returning the previous value.
-pub(crate) fn atomic_and_u32(proc: &process::Process, va: u64, mask: u32) -> Result<u32, NTSTATUS> {
+pub(crate) fn atomic_and_u32(proc: &process::Process, va: u64, mask: u32) -> Result<u32, NtError> {
     use core::sync::atomic::{AtomicU32, Ordering};
     if (va & 3) != 0 || va < MIN_USER_VA || va.checked_add(4).is_none_or(|e| e > USER_PROBE_VA) {
-        return Err(STATUS_ACCESS_VIOLATION);
+        return Err(nk_ntabi::nt_err!(STATUS_ACCESS_VIOLATION));
     }
     let is_cur = process::in_address_space(proc);
-    let space = proc.space().ok_or(STATUS_INVALID_HANDLE)?;
-    let (_pin, pa) = fault_and_pin(space, va, true, is_cur).map_err(|_| STATUS_ACCESS_VIOLATION)?;
+    let space = proc
+        .space()
+        .ok_or(nk_ntabi::nt_err!(STATUS_INVALID_HANDLE))?;
+    let (_pin, pa) = fault_and_pin(space, va, true, is_cur)
+        .map_err(|_| nk_ntabi::nt_err!(STATUS_ACCESS_VIOLATION))?;
     // SAFETY: 4-byte aligned, writable, pinned frame.
     let prev =
         unsafe { (&*phys_to_virt(pa).cast::<AtomicU32>()).fetch_and(mask, Ordering::AcqRel) };

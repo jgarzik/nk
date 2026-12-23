@@ -194,7 +194,7 @@ pub(crate) unsafe extern "C" fn ObOpenObjectByPointer(
         Err(status) => {
             // SAFETY: `handle` is non-null and writable by caller guarantee.
             unsafe { handle.write_unaligned(nk_ntabi::ob::Handle::NULL) };
-            return status;
+            return status.as_raw();
         }
     };
     let kernel =
@@ -217,7 +217,7 @@ pub(crate) unsafe extern "C" fn ObOpenObjectByPointer(
         Err(status) => {
             // SAFETY: `handle` is non-null and writable by caller guarantee.
             unsafe { handle.write_unaligned(nk_ntabi::ob::Handle::NULL) };
-            status
+            status.as_raw()
         }
     }
 }
@@ -296,6 +296,6 @@ pub(crate) unsafe extern "C" fn ObQueryObjectAuditingByHandle(
             unsafe { generate_on_close.write_unaligned(0) };
             STATUS_SUCCESS
         }
-        Err(st) => st,
+        Err(st) => st.as_raw(),
     }
 }

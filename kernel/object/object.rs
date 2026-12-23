@@ -1927,7 +1927,7 @@ pub(crate) unsafe fn set_exclusive(body: *mut u8, owner_seq: u64) {
 pub(crate) unsafe fn check_exclusive(
     body: *mut u8,
     mode: crate::syscall::capture::PreviousMode,
-) -> Result<(), NTSTATUS> {
+) -> Result<(), NtError> {
     if mode.is_kernel() {
         return Ok(());
     }
@@ -1946,7 +1946,7 @@ pub(crate) unsafe fn check_exclusive(
     if owner == Some(caller) {
         Ok(())
     } else {
-        Err(STATUS_ACCESS_DENIED)
+        Err(nk_ntabi::nt_err!(STATUS_ACCESS_DENIED))
     }
 }
 
@@ -2656,7 +2656,7 @@ impl ObRef {
         previously_granted: u32,
         mode: crate::syscall::capture::PreviousMode,
         force_access_check: bool,
-    ) -> Result<u32, NTSTATUS> {
+    ) -> Result<u32, NtError> {
         // SAFETY: `self` owns a live OB reference to `self.body`.
         unsafe {
             super::check_access_with_prev(
@@ -2676,7 +2676,7 @@ impl ObRef {
         index: usize,
         granted: u32,
         attrs: nk_object::handles::Attributes,
-    ) -> Result<u64, NTSTATUS> {
+    ) -> Result<u64, NtError> {
         // SAFETY: `self` owns a live OB reference to `self.body`.
         unsafe {
             super::handle::open_in_at(
@@ -2748,7 +2748,7 @@ impl<T> ObRef<T> {
         desired: u32,
         mode: crate::syscall::capture::PreviousMode,
         force_access_check: bool,
-    ) -> Result<u32, NTSTATUS> {
+    ) -> Result<u32, NtError> {
         // SAFETY: `self` owns a live OB reference to `self.body`.
         unsafe { super::check_access(self.body, desired, mode, force_access_check) }
     }
@@ -2764,7 +2764,7 @@ impl<T> ObRef<T> {
         &self,
         proc: DriverFn<nk_ntabi::ob::OB_SECURITY_METHOD>,
         security_information: u32,
-    ) -> Result<Option<alloc::vec::Vec<u8>>, NTSTATUS> {
+    ) -> Result<Option<alloc::vec::Vec<u8>>, NtError> {
         // SAFETY: `self` owns a live OB reference to `self.body`.
         unsafe { super::security::query_via_procedure(self.body, proc, security_information) }
     }
@@ -2830,7 +2830,7 @@ impl<T> ObRef<T> {
         attrs: nk_object::handles::Attributes,
         kernel_handle: bool,
         open_reason: u32,
-    ) -> Result<u64, NTSTATUS> {
+    ) -> Result<u64, NtError> {
         // SAFETY: `self` owns a live OB reference to `self.body`.
         unsafe {
             super::handle::open_with_reason(self.body, access, attrs, kernel_handle, open_reason)
@@ -2840,7 +2840,7 @@ impl<T> ObRef<T> {
 
 impl ObRef<DirectoryBody> {
     /// Snapshot the entries of this namespace directory object.
-    pub(crate) fn list_entries(&self) -> Result<alloc::vec::Vec<super::DirectoryEntry>, NTSTATUS> {
+    pub(crate) fn list_entries(&self) -> Result<alloc::vec::Vec<super::DirectoryEntry>, NtError> {
         super::list_directory(self)
     }
 }

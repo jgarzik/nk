@@ -248,7 +248,7 @@ pub(crate) fn impersonate_anonymous_token(
     }
     let thread =
         handle::lookup::<Thread, crate::kcore::thread::ThreadImpersonate>(thread_handle, rq)?;
-    let anon = token::anonymous_ref().ok_or(STATUS_NO_TOKEN)?;
+    let anon = token::anonymous_ref().ok_or(nk_ntabi::nt_err!(STATUS_NO_TOKEN))?;
     set(
         &thread,
         Some(Worn {
@@ -278,7 +278,7 @@ pub(crate) fn set_thread_impersonation_token(
     }
     let held = match handle::lookup::<token::TokenBody, token::TokenImpersonate>(token_handle, rq) {
         Ok(found) => found,
-        Err(status) => return status,
+        Err(status) => return status.as_raw(),
     };
     let its = held.token();
     if its.token_type == TokenType::Impersonation {
@@ -351,7 +351,7 @@ pub(super) fn open_thread_token_ex_core(
     desired_access: u32,
     open_as_self: u8,
     handle_attributes: u32,
-    publish: impl FnOnce(handle::PendingHandle) -> Result<(), NTSTATUS>,
+    publish: impl FnOnce(handle::PendingHandle) -> Result<(), NtError>,
 ) -> NtResult {
     let me = thread::CurrentThread::current().ptr();
     let suspended = (open_as_self != 0).then(SuspendedImpersonation::suspend_current);
@@ -436,13 +436,13 @@ pub(super) fn impersonate_thread_core(
             // SAFETY: `proc` is the live owning `Process` of `client`.
             unsafe { &*proc }.primary_token()
         }
-        .ok_or(STATUS_NO_TOKEN)?;
+        .ok_or(nk_ntabi::nt_err!(STATUS_NO_TOKEN))?;
         (prim, qos.ImpersonationLevel)
     };
     let level = cap_impersonation_level(&server, &tok_ref, level, rq);
     let imp_tok = tok_ref
         .duplicate(TokenType::Impersonation, level, qos.EffectiveOnly != 0)
-        .ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
+        .ok_or(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES))?;
     set(
         &server,
         Some(Worn {

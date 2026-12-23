@@ -78,7 +78,7 @@ pub(crate) unsafe fn assign_security_raw(
         // SAFETY: caller guarantees non-null `parent` points to a valid security descriptor.
         match unsafe { Copies::try_of_selected(parent.cast(), Copies::ALL_PARTS) } {
             Ok(parent) => Some(parent),
-            Err(status) => return status,
+            Err(status) => return status.as_raw(),
         }
     };
     let explicit = if explicit.is_null() {
@@ -87,7 +87,7 @@ pub(crate) unsafe fn assign_security_raw(
         // SAFETY: caller guarantees non-null `explicit` points to a valid security descriptor.
         match unsafe { Copies::try_of_selected(explicit.cast(), Copies::ALL_PARTS) } {
             Ok(explicit) => Some(explicit),
-            Err(status) => return status,
+            Err(status) => return status.as_raw(),
         }
     };
     // SAFETY: caller guarantees `subject` is a captured subject context.
@@ -220,13 +220,15 @@ pub(crate) unsafe fn set_security_info_raw(
     // SAFETY: caller guarantees `*object_descriptor` is a valid security descriptor.
     let old = match unsafe { Copies::try_of_selected(old.cast(), Copies::ALL_PARTS) } {
         Ok(c) => c,
-        Err(STATUS_INSUFFICIENT_RESOURCES) => return STATUS_INSUFFICIENT_RESOURCES,
+        Err(e) if e == nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES) => {
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
         Err(_) => return STATUS_BAD_DESCRIPTOR_FORMAT,
     };
     // SAFETY: caller guarantees `modification` is a valid security descriptor.
     let new = match unsafe { Copies::try_of_selected(modification.cast(), information) } {
         Ok(c) => c,
-        Err(st) => return st,
+        Err(st) => return st.as_raw(),
     };
     // The owner's validity is the caller's subject's to give.
     if information & nk_security::OWNER_SECURITY_INFORMATION != 0

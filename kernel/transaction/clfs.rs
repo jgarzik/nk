@@ -255,8 +255,8 @@ fn check_user_log_access(
     for probe in [&blf_path, &cont0, &cont1] {
         match crate::io::file::KernelFile::open_wide(&file_req, probe, &extra, rq) {
             Ok((kf, _)) => drop(kf),
-            Err(STATUS_OBJECT_NAME_NOT_FOUND) => {}
-            Err(st) => return Err(st),
+            Err(e) if e == nk_ntabi::nt_err!(STATUS_OBJECT_NAME_NOT_FOUND) => {}
+            Err(st) => return Err(st.as_raw()),
         }
     }
     Ok(())
@@ -555,10 +555,10 @@ impl ClfsLog {
                             total_bytes = total_bytes
                                 .checked_add(data.len())
                                 .filter(|&n| n <= super::MAX_LOG_BYTES)
-                                .ok_or(STATUS_LOG_FULL)?;
+                                .ok_or(nk_ntabi::nt_err!(STATUS_LOG_FULL))?;
                             let mut recs = records_cell.borrow_mut();
                             recs.try_reserve(1)
-                                .map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
+                                .map_err(|_| nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES))?;
                             recs.push(data);
                         }
                         if first_lsn.is_valid() {
@@ -599,10 +599,11 @@ impl ClfsLog {
                                     total_bytes = total_bytes
                                         .checked_add(data.len())
                                         .filter(|&n| n <= super::MAX_LOG_BYTES)
-                                        .ok_or(STATUS_LOG_FULL)?;
+                                        .ok_or(nk_ntabi::nt_err!(STATUS_LOG_FULL))?;
                                     let mut recs = records_cell.borrow_mut();
-                                    recs.try_reserve(1)
-                                        .map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
+                                    recs.try_reserve(1).map_err(|_| {
+                                        nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES)
+                                    })?;
                                     recs.push(data);
                                 }
                                 if cur_lsn.is_valid() {
@@ -617,9 +618,10 @@ impl ClfsLog {
 
                 let records = core::mem::take(&mut *records_cell.borrow_mut());
                 let final_last_lsn = if max_lsn != 0 { max_lsn } else { info_last_lsn };
-                Ok((records, base_lsn, final_last_lsn))
+                Ok::<_, NtError>((records, base_lsn, final_last_lsn))
             },
         )
+        .map_err(NtError::as_raw)
     }
 
     /// Advance this stream's base LSN so CLFS can recycle earlier containers.

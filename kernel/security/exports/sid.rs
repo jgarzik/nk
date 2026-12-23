@@ -156,7 +156,7 @@ pub(crate) unsafe extern "C" fn RtlCheckTokenCapability(
     let tok_ref =
         match super::super::zwtoken::lookup_token::<crate::object::handle::NoAccess>(eff, &rq) {
             Ok(g) => g,
-            Err(st) => return st,
+            Err(st) => return st.as_raw(),
         };
     let snap = tok_ref.snapshot();
     let has = snap.has_sid(&sid_bytes[..sid_len], false)

@@ -244,12 +244,12 @@ pub(crate) fn close_all_handles(process: &crate::process::process::Process) {
 pub(crate) fn inherit_handles(
     parent: &crate::process::process::Process,
     child: &crate::process::process::Process,
-) -> Result<(), NTSTATUS> {
+) -> Result<(), NtError> {
     let Some(src) = parent.object_table() else {
         return Ok(());
     };
     let Some(dst) = child.object_table() else {
-        return Err(STATUS_INVALID_HANDLE);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_HANDLE));
     };
     if core::ptr::eq(src, dst) {
         return Ok(());
@@ -265,7 +265,7 @@ pub(crate) fn inherit_handles(
                 // drop `ObRef` (potentially triggering `delete()`) while
                 // holding `PassiveRank::HandleTable`.
                 if inherited.try_reserve(1).is_err() {
-                    return Err(STATUS_INSUFFICIENT_RESOURCES);
+                    return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
                 }
                 let target = h.object.0;
                 // SAFETY: `src` holds a reference while locked.
@@ -289,7 +289,7 @@ pub(crate) fn duplicate_into_child_same_slot(
     child: &crate::process::process::Process,
     raw_handle: u64,
     require_inherit: bool,
-) -> Result<(), NTSTATUS> {
+) -> Result<(), NtError> {
     if raw_handle == 0 || (raw_handle as i64) < 0 || (raw_handle & 3) != 0 {
         return Ok(());
     }
@@ -300,7 +300,7 @@ pub(crate) fn duplicate_into_child_same_slot(
         return Ok(());
     };
     let Some(dst) = child.object_table() else {
-        return Err(STATUS_INVALID_HANDLE);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_HANDLE));
     };
     if core::ptr::eq(src, dst) {
         return Ok(());
@@ -394,7 +394,7 @@ mod selftest_api {
     /// # Safety
     /// `body` is an object from `object::create` that the caller holds a
     /// reference to.
-    pub(crate) unsafe fn open(body: *mut u8, access: u32) -> Result<u64, NTSTATUS> {
+    pub(crate) unsafe fn open(body: *mut u8, access: u32) -> Result<u64, NtError> {
         // SAFETY: per the contract.
         unsafe { open_with(body, access, Attributes::default(), true) }
     }
@@ -408,7 +408,7 @@ mod selftest_api {
         access: u32,
         attributes: Attributes,
         kernel: bool,
-    ) -> Result<u64, NTSTATUS> {
+    ) -> Result<u64, NtError> {
         // SAFETY: per the contract.
         unsafe {
             super::open_in_reason_inner(current_process(), body, access, attributes, kernel, 0)
@@ -426,7 +426,7 @@ mod selftest_api {
         attributes: Attributes,
         kernel: bool,
         open_reason: u32,
-    ) -> Result<u64, NTSTATUS> {
+    ) -> Result<u64, NtError> {
         // SAFETY: per the contract.
         unsafe {
             super::open_in_reason_inner(process, body, access, attributes, kernel, open_reason)
@@ -434,7 +434,7 @@ mod selftest_api {
     }
 
     /// Safe selftest wrapper around [`open`] taking a live [`ObRef`].
-    pub(crate) fn open_ref<T>(obj: &ObRef<T>, access: u32) -> Result<u64, NTSTATUS> {
+    pub(crate) fn open_ref<T>(obj: &ObRef<T>, access: u32) -> Result<u64, NtError> {
         obj.open_handle_with_reason(access, Attributes::default(), true, 1)
     }
 
@@ -444,7 +444,7 @@ mod selftest_api {
     pub(crate) fn reference(
         handle: u64,
         ty: Option<&'static ObjectType>,
-    ) -> Result<ObRef, NTSTATUS> {
+    ) -> Result<ObRef, NtError> {
         // SAFETY: selftest-only kernel handle lookup.
         let rq = unsafe { Requestor::kernel() };
         reference_for(handle, ty, 0, &rq).map(|(body, _)| body)
@@ -472,12 +472,12 @@ pub(crate) fn process_handle_count(process: &crate::process::process::Process) -
         .map_or(0, |t| u32::try_from(t.count()).unwrap_or(u32::MAX))
 }
 
-pub(super) fn status(error: HandleError) -> NTSTATUS {
+pub(super) fn status(error: HandleError) -> NtError {
     match error {
-        HandleError::Invalid => STATUS_INVALID_HANDLE,
-        HandleError::Denied => STATUS_ACCESS_DENIED,
-        HandleError::Protected => STATUS_HANDLE_NOT_CLOSABLE,
-        HandleError::NoMemory => STATUS_INSUFFICIENT_RESOURCES,
+        HandleError::Invalid => nk_ntabi::nt_err!(STATUS_INVALID_HANDLE),
+        HandleError::Denied => nk_ntabi::nt_err!(STATUS_ACCESS_DENIED),
+        HandleError::Protected => nk_ntabi::nt_err!(STATUS_HANDLE_NOT_CLOSABLE),
+        HandleError::NoMemory => nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES),
     }
 }
 
@@ -521,7 +521,7 @@ impl KernelHandle {
         obj: &ObRef<T>,
         access: u32,
         attributes: Attributes,
-    ) -> Result<Self, NTSTATUS> {
+    ) -> Result<Self, NtError> {
         let raw = obj.open_handle_with_reason(access, attributes, true, 0)?;
         Ok(Self(Some(nk_ntabi::ob::Handle::from_u64(raw))))
     }
@@ -607,7 +607,7 @@ pub(in crate::object) unsafe fn open_with_reason(
     attributes: Attributes,
     kernel: bool,
     open_reason: u32,
-) -> Result<u64, NTSTATUS> {
+) -> Result<u64, NtError> {
     // SAFETY: per the contract.
     unsafe {
         open_in_reason_inner(
@@ -692,7 +692,7 @@ fn claim_handle_open(
     kernel: bool,
     open_reason: u32,
     granted: &mut u32,
-) -> Result<(ObRef, Option<ObRef<crate::process::process::Process>>, bool), NTSTATUS> {
+) -> Result<(ObRef, Option<ObRef<crate::process::process::Process>>, bool), NtError> {
     struct OpenClaimGuard {
         obj: core::cell::Cell<Option<ObRef>>,
         target: core::cell::Cell<Option<ObRef<crate::process::process::Process>>>,
@@ -757,14 +757,14 @@ fn claim_handle_open(
         },
     );
     let Some(obj) = obj else {
-        return Err(STATUS_INVALID_HANDLE);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_HANDLE));
     };
-    match open_result {
-        Some(status) if !nt_success(status) => {
+    match open_result.map(NtSuccess::from_status) {
+        Some(Err(err)) => {
             undo_handle_claim(obj, target, ty, false, post_count > 1);
-            Err(status)
+            Err(err)
         }
-        Some(_) => Ok((obj, target, true)),
+        Some(Ok(_)) => Ok((obj, target, true)),
         None => Ok((obj, target, false)),
     }
 }
@@ -818,26 +818,27 @@ impl PendingHandle {
         attributes: Attributes,
         kernel: bool,
         open_reason: u32,
-    ) -> Result<Self, NTSTATUS> {
+    ) -> Result<Self, NtError> {
         let target = if kernel { None } else { target };
-        let handle_table = Self::resolve_table(&target, kernel).ok_or(STATUS_INVALID_HANDLE)?;
+        let handle_table =
+            Self::resolve_table(&target, kernel).ok_or(nk_ntabi::nt_err!(STATUS_INVALID_HANDLE))?;
         let ty = obj.object_type();
         let mut granted = ty.handle_access(access);
         if handle_table.0.read().closed {
-            return Err(STATUS_PROCESS_IS_TERMINATING);
+            return Err(nk_ntabi::nt_err!(STATUS_PROCESS_IS_TERMINATING));
         }
         let (obj, target, open_called) =
             claim_handle_open(obj, target, ty, kernel, open_reason, &mut granted)?;
         let Some(handle_table) = Self::resolve_table(&target, kernel) else {
             undo_handle_claim(obj, target, ty, open_called, true);
-            return Err(STATUS_INVALID_HANDLE);
+            return Err(nk_ntabi::nt_err!(STATUS_INVALID_HANDLE));
         };
         let index = {
             let mut table = handle_table.0.lock();
             if table.closed {
                 drop(table);
                 undo_handle_claim(obj, target, ty, open_called, true);
-                return Err(STATUS_PROCESS_IS_TERMINATING);
+                return Err(nk_ntabi::nt_err!(STATUS_PROCESS_IS_TERMINATING));
             }
             match table.handles.reserve() {
                 Ok(idx) => idx,
@@ -867,7 +868,7 @@ impl PendingHandle {
         attributes: Attributes,
         kernel: bool,
         open_reason: u32,
-    ) -> Result<Self, NTSTATUS> {
+    ) -> Result<Self, NtError> {
         let proc = current_process();
         let target = if kernel || proc.is_null() || proc == crate::process::process::system() {
             None
@@ -885,7 +886,7 @@ impl PendingHandle {
         access: u32,
         attributes: Attributes,
         kernel: bool,
-    ) -> Result<Self, NTSTATUS> {
+    ) -> Result<Self, NtError> {
         Self::reserve_current(obj.clone().into_untyped(), access, attributes, kernel, 0)
     }
 
@@ -896,7 +897,7 @@ impl PendingHandle {
         access: u32,
         attributes: Attributes,
         kernel: bool,
-    ) -> Result<Self, NTSTATUS> {
+    ) -> Result<Self, NtError> {
         Self::reserve_current(obj.clone(), access, attributes, kernel, 0)
     }
 
@@ -910,7 +911,7 @@ impl PendingHandle {
         attributes: Attributes,
         kernel: bool,
         open_reason: u32,
-    ) -> Result<Self, NTSTATUS> {
+    ) -> Result<Self, NtError> {
         Self::reserve_in(
             target.cloned(),
             obj.clone(),
@@ -928,7 +929,7 @@ impl PendingHandle {
         handle_attributes: u32,
         desired_access: u32,
         rq: &Requestor<'_>,
-    ) -> Result<Self, NTSTATUS> {
+    ) -> Result<Self, NtError> {
         let attributes = Attributes {
             inherit: handle_attributes & OBJ_INHERIT != 0,
             protect_from_close: handle_attributes & OBJ_PROTECT_CLOSE != 0,
@@ -970,17 +971,17 @@ impl PendingHandle {
     pub(crate) fn publish_after<F: FnOnce()>(
         mut self,
         before_commit: F,
-    ) -> Result<nk_ntabi::ob::Handle, NTSTATUS> {
+    ) -> Result<nk_ntabi::ob::Handle, NtError> {
         let h = self.handle();
         let Some(obj) = self.obj.as_ref() else {
-            return Err(STATUS_INVALID_HANDLE);
+            return Err(nk_ntabi::nt_err!(STATUS_INVALID_HANDLE));
         };
         let Some(handle_table) = Self::resolve_table(&self.target, self.kernel) else {
-            return Err(STATUS_INVALID_HANDLE);
+            return Err(nk_ntabi::nt_err!(STATUS_INVALID_HANDLE));
         };
         let mut table = handle_table.0.lock();
         if table.closed {
-            return Err(STATUS_PROCESS_IS_TERMINATING);
+            return Err(nk_ntabi::nt_err!(STATUS_PROCESS_IS_TERMINATING));
         }
         before_commit();
         table
@@ -999,9 +1000,9 @@ impl PendingHandle {
     }
 
     /// Atomically publish the reserved slot so it becomes visible in the handle
-    /// table. Returns `Err(STATUS_PROCESS_IS_TERMINATING)` if the owning process
+    /// table. Returns `Err(nk_ntabi::nt_err!(STATUS_PROCESS_IS_TERMINATING))` if the owning process
     /// closed its handle table concurrently (in which case `Drop` cleans up).
-    pub(crate) fn publish(self) -> Result<nk_ntabi::ob::Handle, NTSTATUS> {
+    pub(crate) fn publish(self) -> Result<nk_ntabi::ob::Handle, NtError> {
         self.publish_after(|| {})
     }
 
@@ -1011,22 +1012,22 @@ impl PendingHandle {
     pub(crate) fn publish_pair(
         mut first: Self,
         mut second: Self,
-    ) -> Result<(nk_ntabi::ob::Handle, nk_ntabi::ob::Handle), NTSTATUS> {
+    ) -> Result<(nk_ntabi::ob::Handle, nk_ntabi::ob::Handle), NtError> {
         let h1 = first.handle();
         let h2 = second.handle();
         let Some(ht1) = Self::resolve_table(&first.target, first.kernel) else {
-            return Err(STATUS_INVALID_HANDLE);
+            return Err(nk_ntabi::nt_err!(STATUS_INVALID_HANDLE));
         };
         let Some(ht2) = Self::resolve_table(&second.target, second.kernel) else {
-            return Err(STATUS_INVALID_HANDLE);
+            return Err(nk_ntabi::nt_err!(STATUS_INVALID_HANDLE));
         };
         if core::ptr::eq(ht1, ht2) {
             let (Some(obj1), Some(obj2)) = (first.obj.as_ref(), second.obj.as_ref()) else {
-                return Err(STATUS_INVALID_HANDLE);
+                return Err(nk_ntabi::nt_err!(STATUS_INVALID_HANDLE));
             };
             let mut table = ht1.0.lock();
             if table.closed {
-                return Err(STATUS_PROCESS_IS_TERMINATING);
+                return Err(nk_ntabi::nt_err!(STATUS_PROCESS_IS_TERMINATING));
             }
             table
                 .handles
@@ -1065,7 +1066,7 @@ impl PendingHandle {
             let h2 = second.publish()?;
             Ok((h1, h2))
         } else {
-            Err(STATUS_INVALID_PARAMETER)
+            Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER))
         }
     }
 }
@@ -1097,7 +1098,7 @@ pub(in crate::object) unsafe fn open_in_reason_inner(
     attributes: Attributes,
     kernel: bool,
     open_reason: u32,
-) -> Result<u64, NTSTATUS> {
+) -> Result<u64, NtError> {
     let target = if kernel || process.is_null() || process == crate::process::process::system() {
         None
     } else {
@@ -1123,17 +1124,18 @@ pub(in crate::object) unsafe fn open_in_at(
     body: *mut u8,
     access: u32,
     attributes: Attributes,
-) -> Result<u64, NTSTATUS> {
+) -> Result<u64, NtError> {
     // SAFETY: `process` is a live non-System `EPROCESS`.
     let target = unsafe { ObRef::<crate::process::process::Process>::new_typed(process) };
     // SAFETY: `body` is a live object the caller holds a reference to.
     let owned_obj = unsafe { ObRef::new(body) };
     // SAFETY: `target` keeps `process` and its `ObjectTable` alive.
-    let handle_table = unsafe { process_table(target.as_ptr()) }.ok_or(STATUS_INVALID_HANDLE)?;
+    let handle_table = unsafe { process_table(target.as_ptr()) }
+        .ok_or(nk_ntabi::nt_err!(STATUS_INVALID_HANDLE))?;
     let ty = owned_obj.object_type();
     let mut granted = ty.handle_access(access);
     if handle_table.0.read().closed {
-        return Err(STATUS_PROCESS_IS_TERMINATING);
+        return Err(nk_ntabi::nt_err!(STATUS_PROCESS_IS_TERMINATING));
     }
     let (owned_obj, target, open_called) = claim_handle_open(
         owned_obj,
@@ -1149,13 +1151,13 @@ pub(in crate::object) unsafe fn open_in_at(
         .and_then(|t| unsafe { process_table(t.as_ptr()) })
     else {
         undo_handle_claim(owned_obj, target, ty, open_called, true);
-        return Err(STATUS_INVALID_HANDLE);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_HANDLE));
     };
     let mut table = handle_table.0.lock();
     if table.closed {
         drop(table);
         undo_handle_claim(owned_obj, target, ty, open_called, true);
-        return Err(STATUS_PROCESS_IS_TERMINATING);
+        return Err(nk_ntabi::nt_err!(STATUS_PROCESS_IS_TERMINATING));
     }
     if let Err(err) =
         table
@@ -1187,7 +1189,7 @@ pub(crate) fn reference_for(
     ty: Option<&'static ObjectType>,
     desired: u32,
     rq: &Requestor<'_>,
-) -> Result<(ObRef, Information), NTSTATUS> {
+) -> Result<(ObRef, Information), NtError> {
     // SAFETY: current process is live for the duration of the call.
     unsafe {
         reference_in(
@@ -1300,9 +1302,9 @@ impl<T: object::TypedBody, C: Capability<T>> Granted<T, C> {
     pub(crate) fn check<R2: Right<T>>(
         self,
         rq: &crate::syscall::capture::Requestor<'_>,
-    ) -> Result<Granted<T, R2>, NTSTATUS> {
+    ) -> Result<Granted<T, R2>, NtError> {
         if rq.is_user() && (self.info.granted & R2::MASK) != R2::MASK {
-            return Err(STATUS_ACCESS_DENIED);
+            return Err(nk_ntabi::nt_err!(STATUS_ACCESS_DENIED));
         }
         Ok(Granted {
             obj: self.obj,
@@ -1318,9 +1320,9 @@ impl<T: object::TypedBody, C: Capability<T>> Granted<T, C> {
     pub(crate) fn check_any<R2: Right<T>>(
         self,
         rq: &crate::syscall::capture::Requestor<'_>,
-    ) -> Result<Granted<T, AnyOf<R2>>, NTSTATUS> {
+    ) -> Result<Granted<T, AnyOf<R2>>, NtError> {
         if rq.is_user() && R2::MASK != 0 && (self.info.granted & R2::MASK) == 0 {
-            return Err(STATUS_ACCESS_DENIED);
+            return Err(nk_ntabi::nt_err!(STATUS_ACCESS_DENIED));
         }
         Ok(Granted {
             obj: self.obj,
@@ -1344,11 +1346,11 @@ impl<T: object::TypedBody, C: Capability<T>> core::ops::Deref for Granted<T, C> 
 pub(crate) fn lookup<T: object::TypedBody, R: Right<T>>(
     handle: nk_ntabi::ob::Handle,
     rq: &crate::syscall::capture::Requestor<'_>,
-) -> Result<Granted<T, R>, NTSTATUS> {
+) -> Result<Granted<T, R>, NtError> {
     let (obj, info) = reference_for(handle.as_u64(), Some(T::TYPE), R::MASK, rq)?;
     let typed = obj
         .downcast::<T>()
-        .map_err(|_| STATUS_OBJECT_TYPE_MISMATCH)?;
+        .map_err(|_| nk_ntabi::nt_err!(STATUS_OBJECT_TYPE_MISMATCH))?;
     Ok(Granted {
         obj: typed,
         info,
@@ -1361,7 +1363,7 @@ pub(crate) fn lookup<T: object::TypedBody, R: Right<T>>(
 pub(crate) fn lookup_any<T: object::TypedBody, R: Right<T>>(
     handle: nk_ntabi::ob::Handle,
     rq: &crate::syscall::capture::Requestor<'_>,
-) -> Result<Granted<T, AnyOf<R>>, NTSTATUS> {
+) -> Result<Granted<T, AnyOf<R>>, NtError> {
     let base = lookup::<T, NoAccess>(handle, rq)?;
     base.check_any::<R>(rq)
 }
@@ -1377,7 +1379,7 @@ pub(crate) unsafe fn reference_in(
     ty: Option<*const ObjectType>,
     desired: u32,
     rq: &Requestor<'_>,
-) -> Result<(ObRef, Information), NTSTATUS> {
+) -> Result<(ObRef, Information), NtError> {
     let mode = to_mode(rq);
     let current = match handle {
         CURRENT_THREAD => Some((
@@ -1398,7 +1400,7 @@ pub(crate) unsafe fn reference_in(
     };
     if let Some((body, its_type)) = current {
         if ty.is_some_and(|ty| !core::ptr::eq(ty, its_type)) {
-            return Err(STATUS_OBJECT_TYPE_MISMATCH);
+            return Err(nk_ntabi::nt_err!(STATUS_OBJECT_TYPE_MISMATCH));
         }
         // SAFETY: the running thread holds a reference on itself, and
         // `process` is live per the contract.
@@ -1431,21 +1433,21 @@ pub(crate) unsafe fn reference_in(
         let tok = match handle {
             CURRENT_PROCESS_TOKEN => crate::process::process::CurrentProcess::get()
                 .and_then(|p| p.primary_token())
-                .ok_or(STATUS_NO_TOKEN)?,
+                .ok_or(nk_ntabi::nt_err!(STATUS_NO_TOKEN))?,
             CURRENT_THREAD_TOKEN => crate::kcore::thread::CurrentThread::get()
                 .and_then(|t| t.impersonation_token())
                 .map(|(t, _)| t)
-                .ok_or(STATUS_NO_TOKEN)?,
+                .ok_or(nk_ntabi::nt_err!(STATUS_NO_TOKEN))?,
             CURRENT_THREAD_EFFECTIVE_TOKEN => crate::kcore::thread::CurrentThread::get()
                 .and_then(|t| t.effective_token())
                 .map(|(t, _)| t)
-                .ok_or(STATUS_NO_TOKEN)?,
+                .ok_or(nk_ntabi::nt_err!(STATUS_NO_TOKEN))?,
             _ => unreachable!(),
         };
         if rq.is_user() {
             let mapped = object::TOKEN_TYPE.resolve_access(desired & !MAXIMUM_ALLOWED);
             if (mapped & !TOKEN_PSEUDO_GRANTED) != 0 {
-                return Err(STATUS_ACCESS_DENIED);
+                return Err(nk_ntabi::nt_err!(STATUS_ACCESS_DENIED));
             }
         }
         return Ok((
@@ -1456,21 +1458,25 @@ pub(crate) unsafe fn reference_in(
             },
         ));
     }
-    let index = handle_index(handle, rq.is_kernel()).ok_or(STATUS_INVALID_HANDLE)?;
+    let index =
+        handle_index(handle, rq.is_kernel()).ok_or(nk_ntabi::nt_err!(STATUS_INVALID_HANDLE))?;
     // SAFETY: per the contract.
     let Some(handle_table) = (unsafe { table_for(process, handle) }) else {
-        return Err(STATUS_INVALID_HANDLE);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_HANDLE));
     };
     let guard = handle_table.0.read();
-    let open = guard.handles.get(index).ok_or(STATUS_INVALID_HANDLE)?;
+    let open = guard
+        .handles
+        .get(index)
+        .ok_or(nk_ntabi::nt_err!(STATUS_INVALID_HANDLE))?;
     let Entry(raw_body) = *open.object;
     // Check object type before granted access (matches Windows `ObReferenceObjectByHandle`).
     // SAFETY: the table holds a reference while locked.
     if ty.is_some_and(|want| !core::ptr::eq(want, unsafe { object::type_of(raw_body) })) {
-        return Err(STATUS_OBJECT_TYPE_MISMATCH);
+        return Err(nk_ntabi::nt_err!(STATUS_OBJECT_TYPE_MISMATCH));
     }
     if mode == Mode::User && (desired & !open.granted) != 0 {
-        return Err(STATUS_ACCESS_DENIED);
+        return Err(nk_ntabi::nt_err!(STATUS_ACCESS_DENIED));
     }
     // SAFETY: the table holds a reference while locked, so the object cannot
     // go away before the new reference is taken.
@@ -1625,7 +1631,7 @@ fn close_in_table(
                  from close (parameters {handle:#x}, 0, 0, 0)"
             ))
         }
-        Err(error) => return status(error),
+        Err(error) => return status(error).as_raw(),
     };
     struct CloseGuard {
         body: ObRef,
@@ -1704,7 +1710,7 @@ pub(super) fn reference_by_handle_inner(
 pub(crate) fn open_kernel_handle<T: object::SafeBody>(
     obj: &ObRef<T>,
     desired_access: u32,
-) -> Result<nk_ntabi::ob::Handle, NTSTATUS> {
+) -> Result<nk_ntabi::ob::Handle, NtError> {
     let granted = T::TYPE.resolve_access(desired_access);
     let opened = obj.open_handle_with_reason(
         granted,
@@ -2207,7 +2213,7 @@ mod embedded_tests {
             let reserved_h = pending.handle().as_u64();
             if !matches!(
                 reference_for(reserved_h, None, 0, &user_rq),
-                Err(STATUS_INVALID_HANDLE)
+                Err(e) if e == nk_ntabi::nt_err!(STATUS_INVALID_HANDLE)
             ) || close_for(reserved_h, &user_rq) != STATUS_INVALID_HANDLE
                 || set_attributes(
                     reserved_h,
@@ -2225,13 +2231,13 @@ mod embedded_tests {
                 crate::syscall::capture::UserOut::<nk_ntabi::ob::Handle>::selftest_unmapped(
                     0x1000, &user_rq,
                 );
-            if pending.publish_to(bad_out) != Err(STATUS_ACCESS_VIOLATION) {
+            if pending.publish_to(bad_out) != Err(nk_ntabi::nt_err!(STATUS_ACCESS_VIOLATION)) {
                 return Err("PendingHandle::publish_to did not fail on unmapped UserOut");
             }
             if count() != before
                 || !matches!(
                     reference_for(reserved_h, None, 0, &user_rq),
-                    Err(STATUS_INVALID_HANDLE)
+                    Err(e) if e == nk_ntabi::nt_err!(STATUS_INVALID_HANDLE)
                 )
             {
                 return Err("PendingHandle::publish_to published handle before copy-out succeeded");

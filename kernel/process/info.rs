@@ -62,9 +62,9 @@ pub(super) fn get_next_process_core(
     desired_access: u32,
     handle_attributes: u32,
     flags: u32,
-) -> Result<handle::PendingHandle, NTSTATUS> {
+) -> Result<handle::PendingHandle, NtError> {
     if flags & !GET_NEXT_PROCESS_REVERSE != 0 {
-        return Err(STATUS_INVALID_PARAMETER);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     }
     let reverse = flags & GET_NEXT_PROCESS_REVERSE != 0;
     let from_pid: Option<u64> = if process_handle.is_null() {
@@ -95,11 +95,11 @@ pub(super) fn get_next_process_core(
         let next = &procs[idx];
         match handle::PendingHandle::reserve_by_ref(next, handle_attributes, desired_access, rq) {
             Ok(p) => return Ok(p),
-            Err(STATUS_ACCESS_DENIED) => continue,
+            Err(e) if e == nk_ntabi::nt_err!(STATUS_ACCESS_DENIED) => continue,
             Err(st) => return Err(st),
         }
     }
-    Err(STATUS_NO_MORE_ENTRIES)
+    Err(nk_ntabi::nt_err!(STATUS_NO_MORE_ENTRIES))
 }
 
 /// Core implementation of `NtGetNextThread`.
@@ -109,7 +109,7 @@ pub(super) fn get_next_thread_core(
     thread_handle: nk_ntabi::ob::Handle,
     desired_access: u32,
     handle_attributes: u32,
-) -> Result<handle::PendingHandle, NTSTATUS> {
+) -> Result<handle::PendingHandle, NtError> {
     let proc_ref =
         handle::lookup::<process::Process, process::ProcessQueryInformation>(process_handle, rq)?;
     let target_pid = proc_ref.pid();
@@ -125,7 +125,7 @@ pub(super) fn get_next_thread_core(
         // SAFETY: `prev` holds a live `ETHREAD`; `CID` is immutable after creation.
         let cid = unsafe { cid_slot.read_unaligned() };
         if cid[0] != target_pid {
-            return Err(STATUS_INVALID_PARAMETER);
+            return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
         }
         cid[1]
     };
@@ -144,7 +144,7 @@ pub(super) fn get_next_thread_core(
             best = Some((cid[1], idx));
         }
     }
-    let (_, idx) = best.ok_or(STATUS_NO_MORE_ENTRIES)?;
+    let (_, idx) = best.ok_or(nk_ntabi::nt_err!(STATUS_NO_MORE_ENTRIES))?;
     let next = &threads[idx];
     handle::PendingHandle::reserve_by_ref(next, handle_attributes, desired_access, rq)
 }
@@ -173,13 +173,13 @@ pub(super) fn query_information_process_core(
     process_handle: nk_ntabi::ob::Handle,
     class: u32,
     length: u32,
-    read_mitigation_policy: impl FnOnce() -> Result<u32, NTSTATUS>,
-) -> Result<ProcQueryOutput, NTSTATUS> {
+    read_mitigation_policy: impl FnOnce() -> Result<u32, NtError>,
+) -> Result<ProcQueryOutput, NtError> {
     let target =
         handle::lookup_any::<process::Process, process::ProcessQueryAny>(process_handle, rq)?;
     let lock_cfg = || target.lock_config();
     let Some(query) = nk_process::info::ProcessQuery::from_raw(class) else {
-        return Err(STATUS_INVALID_INFO_CLASS);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_INFO_CLASS));
     };
     let inline = |bytes: &[u8]| -> ProcQueryOutput {
         let mut buf = [0u8; 112];
@@ -224,7 +224,9 @@ pub(super) fn query_information_process_core(
         }
         nk_process::info::ProcessQuery::DebugPort
         | nk_process::info::ProcessQuery::Wow64Information => Ok(inline(&0u64.to_le_bytes())),
-        nk_process::info::ProcessQuery::DebugObjectHandle => Err(STATUS_PORT_NOT_SET),
+        nk_process::info::ProcessQuery::DebugObjectHandle => {
+            Err(nk_ntabi::nt_err!(STATUS_PORT_NOT_SET))
+        }
         nk_process::info::ProcessQuery::DebugFlags => Ok(inline(&1u32.to_le_bytes())),
         nk_process::info::ProcessQuery::DefaultHardErrorMode => {
             Ok(inline(&lock_cfg().default_hard_error_mode.to_le_bytes()))
@@ -295,7 +297,7 @@ pub(super) fn query_information_process_core(
         }
         nk_process::info::ProcessQuery::Cookie => {
             if rq.is_user() && !process::in_address_space(&target) {
-                return Err(STATUS_INVALID_PARAMETER);
+                return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
             }
             let cookie = target.user_state().map_or(0x4E4B_0001u32, |s| s.cookie);
             Ok(inline(&cookie.to_le_bytes()))
@@ -304,7 +306,7 @@ pub(super) fn query_information_process_core(
             let info = target
                 .user_state()
                 .map(|s| s.image_info)
-                .ok_or(STATUS_INVALID_INFO_CLASS)?;
+                .ok_or(nk_ntabi::nt_err!(STATUS_INVALID_INFO_CLASS))?;
             Ok(ProcQueryOutput::ImageInfo(info))
         }
         nk_process::info::ProcessQuery::ImageFileName
@@ -317,12 +319,12 @@ pub(super) fn query_information_process_core(
         }
         nk_process::info::ProcessQuery::MitigationPolicy => {
             if !(8..=64).contains(&length) {
-                return Err(STATUS_INFO_LENGTH_MISMATCH);
+                return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
             }
             let policy_u32 = read_mitigation_policy()?;
             let policy = policy_u32 as usize;
             if policy >= user::MAX_MITIGATION_POLICIES {
-                return Err(STATUS_INVALID_PARAMETER);
+                return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
             }
             let mut buf = [0u8; 64];
             buf[0..4].copy_from_slice(&policy_u32.to_le_bytes());
@@ -347,7 +349,7 @@ pub(super) fn query_information_process_core(
 pub(super) fn lookup_process_set(
     rq: &capture::Requestor<'_>,
     process_handle: nk_ntabi::ob::Handle,
-) -> Result<ObRef<process::Process>, NTSTATUS> {
+) -> Result<ObRef<process::Process>, NtError> {
     Ok(
         handle::lookup::<process::Process, process::ProcessSetInformation>(process_handle, rq)?
             .into_inner(),
@@ -464,9 +466,9 @@ pub(super) fn apply_process_set(
 }
 
 /// Verify caller is in `proc`'s address space before `ProcessTlsInformation`.
-pub(super) fn check_process_tls_access(proc: &process::Process) -> Result<(), NTSTATUS> {
+pub(super) fn check_process_tls_access(proc: &process::Process) -> Result<(), NtError> {
     if !process::in_address_space(proc) {
-        return Err(STATUS_ACCESS_DENIED);
+        return Err(nk_ntabi::nt_err!(STATUS_ACCESS_DENIED));
     }
     Ok(())
 }
@@ -476,7 +478,7 @@ pub(super) fn apply_process_tls(
     proc: &process::Process,
     hdr: nk_process::tls::TlsRequestHeader,
     buf: &mut [u8],
-) -> Result<(), NTSTATUS> {
+) -> Result<(), NtError> {
     use nk_process::tls::{self, ThreadTlsStep};
 
     let pid = proc.pid();
@@ -502,7 +504,7 @@ pub(super) fn apply_process_tls(
     let mut copy_tmp: Vec<u8> = Vec::new();
     if copy_bytes > 0 {
         if copy_tmp.try_reserve_exact(copy_bytes).is_err() {
-            return Err(STATUS_INSUFFICIENT_RESOURCES);
+            return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
         }
         copy_tmp.resize(copy_bytes, 0);
     }
@@ -518,33 +520,33 @@ pub(super) fn apply_process_tls(
         let user = capture::UserHalf::attached(att);
         let tls_off = core::mem::offset_of!(TEB, ThreadLocalStoragePointer);
         let mut planned: Vec<PlannedUpdate> = Vec::new();
-        let mut status = STATUS_SUCCESS;
+        let mut status: Result<(), NtError> = Ok(());
         let mut entry_idx = 0usize;
         for &(teb_va, tid) in &live_tebs {
             let Some(teb_tls_va) = teb_va.checked_add(tls_off) else {
-                status = STATUS_ACCESS_VIOLATION;
+                status = Err(nk_ntabi::nt_err!(STATUS_ACCESS_VIOLATION));
                 break;
             };
             let old_vec = match user.user_in::<u64>(teb_tls_va).read() {
                 Ok(v) => v,
                 Err(st) => {
-                    status = st;
+                    status = Err(st);
                     break;
                 }
             };
             let Some(step) = tls::plan_thread_step(hdr.operation, teb_tls_va, old_vec) else {
-                status = STATUS_ACCESS_VIOLATION;
+                status = Err(nk_ntabi::nt_err!(STATUS_ACCESS_VIOLATION));
                 break;
             };
             if step == ThreadTlsStep::Skip {
                 continue;
             }
             if entry_idx >= hdr.count {
-                status = STATUS_BUFFER_TOO_SMALL;
+                status = Err(nk_ntabi::nt_err!(STATUS_BUFFER_TOO_SMALL));
                 break;
             }
             let Some(off) = tls::entry_offset(entry_idx) else {
-                status = STATUS_BUFFER_TOO_SMALL;
+                status = Err(nk_ntabi::nt_err!(STATUS_BUFFER_TOO_SMALL));
                 break;
             };
             let new_ptr = tls::entry_new_ptr(buf, off).unwrap_or(0);
@@ -561,14 +563,14 @@ pub(super) fn apply_process_tls(
                             .user_in_buf(src_va, copy_tmp.len())
                             .copy_to_slice(&mut copy_tmp)
                         {
-                            status = st;
+                            status = Err(st);
                             break;
                         }
                         if let Err(st) = user
                             .user_out_buf(crate::rt::usize_from_u64(new_ptr), copy_tmp.len())
                             .copy_from_slice(&copy_tmp)
                         {
-                            status = st;
+                            status = Err(st);
                             break;
                         }
                     }
@@ -578,7 +580,7 @@ pub(super) fn apply_process_tls(
                     let old_slot = match user.user_in::<u64>(slot_va).read() {
                         Ok(v) => v,
                         Err(st) => {
-                            status = st;
+                            status = Err(st);
                             break;
                         }
                     };
@@ -586,7 +588,7 @@ pub(super) fn apply_process_tls(
                 }
             };
             if planned.try_reserve(1).is_err() {
-                status = STATUS_INSUFFICIENT_RESOURCES;
+                status = Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
                 break;
             }
             planned.push(PlannedUpdate {
@@ -599,10 +601,10 @@ pub(super) fn apply_process_tls(
             entry_idx += 1;
         }
 
-        if status == STATUS_SUCCESS {
+        if status.is_ok() {
             for u in &planned {
                 if let Err(st) = user.user_out::<u64>(u.target_va).write(u.new_ptr) {
-                    status = st;
+                    status = Err(st);
                     break;
                 }
                 let _ = tls::write_entry_result(buf, u.off, u.old_out, u.tid);
@@ -610,11 +612,7 @@ pub(super) fn apply_process_tls(
         }
         status
     };
-    let status = process::with_attached_process(proc, run_tls);
-    if status != STATUS_SUCCESS {
-        return Err(status);
-    }
-    Ok(())
+    process::with_attached_process(proc, run_tls)
 }
 
 /// Payload returned by [`query_information_thread_core`].
@@ -630,10 +628,10 @@ pub(super) fn query_information_thread_core(
     rq: &capture::Requestor<'_>,
     thread_handle: nk_ntabi::ob::Handle,
     class: u32,
-) -> Result<ThreadQueryOutput, NTSTATUS> {
+) -> Result<ThreadQueryOutput, NtError> {
     let target = handle::lookup_any::<thread::Thread, thread::ThreadQueryAny>(thread_handle, rq)?;
     let Some(tquery) = nk_process::info::ThreadQuery::from_raw(class) else {
-        return Err(STATUS_INVALID_INFO_CLASS);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_INFO_CLASS));
     };
     let inline = |bytes: &[u8]| -> ThreadQueryOutput {
         let mut buf = [0u8; 32];
@@ -738,8 +736,8 @@ pub(super) struct CreateThreadExInput {
 pub(super) fn create_thread_ex_core(
     rq: &capture::Requestor<'_>,
     input: CreateThreadExInput,
-    write_attrs: impl FnOnce(CLIENT_ID, nk_ntabi::UserVa) -> Result<(), NTSTATUS>,
-    publish_handle: impl FnOnce(handle::PendingHandle) -> Result<(), NTSTATUS>,
+    write_attrs: impl FnOnce(CLIENT_ID, nk_ntabi::UserVa) -> Result<(), NtError>,
+    publish_handle: impl FnOnce(handle::PendingHandle) -> Result<(), NtError>,
 ) -> NtResult {
     let target_proc =
         handle::lookup::<process::Process, process::ProcessCreateThread>(input.process_handle, rq)?;
@@ -776,7 +774,7 @@ pub(super) fn create_thread_ex_core(
     let teb_va = nk_ntabi::UserVa::from_usize(process::thread_teb(&th_ref).addr());
     if let Err(st) = write_attrs(cid, teb_va) {
         th_ref.request_terminate(STATUS_CANCELLED);
-        return Err(st.into());
+        return Err(st);
     }
 
     let kernel_handle = handle::is_kernel_handle_open(rq, attrs);
@@ -792,12 +790,12 @@ pub(super) fn create_thread_ex_core(
         Ok(p) => p,
         Err(st) => {
             th_ref.request_terminate(STATUS_CANCELLED);
-            return Err(st.into());
+            return Err(st);
         }
     };
     if let Err(st) = publish_handle(pending) {
         th_ref.request_terminate(STATUS_CANCELLED);
-        return Err(st.into());
+        return Err(st);
     }
     if !caller_suspended {
         let _ = th_ref.resume();
@@ -809,7 +807,7 @@ pub(super) fn create_thread_ex_core(
 pub(super) fn resume_thread_core(
     rq: &capture::Requestor<'_>,
     thread_handle: nk_ntabi::ob::Handle,
-) -> Result<u32, NTSTATUS> {
+) -> Result<u32, NtError> {
     let target = handle::lookup::<thread::Thread, thread::ThreadSuspendResume>(thread_handle, rq)?;
     Ok(target.resume())
 }

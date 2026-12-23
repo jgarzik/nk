@@ -205,7 +205,7 @@ pub(super) fn create_wait_completion_packet_core(
     rq: &Requestor<'_>,
     desired_access: u32,
     oa: Option<CapturedObjectAttributes>,
-) -> Result<handle::PendingHandle, NTSTATUS> {
+) -> Result<handle::PendingHandle, NtError> {
     let attrs = oa.map_or(0, |a| a.attributes());
     let Some(held) = object::create_in_place(object::InitPinned::infallible(
         WaitCompletionPacket {
@@ -239,7 +239,7 @@ pub(super) fn create_wait_completion_packet_core(
             Ok(())
         },
     )) else {
-        return Err(STATUS_INSUFFICIENT_RESOURCES);
+        return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
     };
     let kernel_handle = handle::is_kernel_handle_open(rq, attrs);
     handle::PendingHandle::reserve_typed(
@@ -265,7 +265,7 @@ pub(super) fn associate_wait_completion_packet_core(
     apc_context: UserVa,
     io_status: NTSTATUS,
     io_status_information: usize,
-) -> Result<bool, NTSTATUS> {
+) -> Result<bool, NtError> {
     let wcp_ref = handle::lookup::<WaitCompletionPacket, WcpModifyState>(wcp_handle, rq)?;
     let iocp_ref = handle::lookup::<completion::IoCompletion, completion::IoCompletionModifyState>(
         iocp_handle,
@@ -282,7 +282,7 @@ pub(super) fn associate_wait_completion_packet_core(
                  0xc00000f1"
             );
         }
-        return Err(STATUS_INVALID_PARAMETER_3);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER_3));
     };
 
     // Serialize associate/cancel on `op_lock` (released before dropping any
@@ -296,7 +296,7 @@ pub(super) fn associate_wait_completion_packet_core(
         let assoc_gen = {
             let mut guard = wcp_ref.state.lock();
             if guard.associated {
-                return Err(STATUS_INVALID_PARAMETER);
+                return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
             }
             guard.generation = guard.generation.wrapping_add(1);
             guard.associated = true;
@@ -358,9 +358,7 @@ pub(super) fn associate_wait_completion_packet_core(
                 io_status,
                 io_status_information,
             );
-            if post_st != STATUS_SUCCESS {
-                return Err(post_st);
-            }
+            NtSuccess::from_status(post_st)?;
         }
         return Ok(true);
     }
@@ -496,17 +494,17 @@ pub(super) fn create_timer2_core(
     oa: Option<CapturedObjectAttributes>,
     attributes: u32,
     desired_access: u32,
-) -> Result<handle::PendingHandle, NTSTATUS> {
+) -> Result<handle::PendingHandle, NtError> {
     let oa_attrs = oa.as_ref().map_or(0, |a| a.attributes());
     let sd =
         crate::security::assign_created_sd_for_type(oa.as_ref(), &object::TIMER_TYPE, false, rq)?;
     let Some(held) = UserTimer2::create(None, attributes) else {
-        return Err(STATUS_INSUFFICIENT_RESOURCES);
+        return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
     };
     if let Some(ref sd_bytes) = sd
         && !crate::object::security::set_typed(&held, sd_bytes)
     {
-        return Err(STATUS_INSUFFICIENT_RESOURCES);
+        return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
     }
     let kernel_handle = handle::is_kernel_handle_open(rq, oa_attrs);
     handle::PendingHandle::reserve_typed(
@@ -561,9 +559,9 @@ pub(super) fn create_ir_timer_core(
         crate::object::PendingName<UserTimer2>,
         bool,
     ),
-    NTSTATUS,
+    NtError,
 > {
-    check_ir_timer_access(id, rq.is_kernel()).map_err(|e| e.as_raw())?;
+    check_ir_timer_access(id, rq.is_kernel())?;
     create_timer_core(rq, desired_access, None, 0)
 }
 
@@ -640,18 +638,18 @@ pub(super) fn create_timer_core(
         crate::object::PendingName<UserTimer2>,
         bool,
     ),
-    NTSTATUS,
+    NtError,
 > {
     if timer_type > 1 {
-        return Err(STATUS_INVALID_PARAMETER);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     }
     let (root, name, attributes) = match oa.as_ref() {
         Some(oa) => {
             if oa.attributes() & OBJ_OPENLINK != 0 {
-                return Err(STATUS_INVALID_PARAMETER);
+                return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
             }
             if oa.attributes() & OBJ_EXCLUSIVE != 0 {
-                return Err(STATUS_NOT_IMPLEMENTED);
+                return Err(nk_ntabi::nt_err!(STATUS_NOT_IMPLEMENTED));
             }
             let cloned_name = match oa.name() {
                 Some(n) => crate::rt::try_clone_slice(n)?,
@@ -675,12 +673,12 @@ pub(super) fn create_timer_core(
     };
     let leaf = (!name.is_empty()).then(|| crate::object::leaf(&name));
     let Some(obj) = UserTimer2::create(leaf, t2_attrs) else {
-        return Err(STATUS_INSUFFICIENT_RESOURCES);
+        return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
     };
     if let Some(ref sd_bytes) = sd
         && !crate::object::security::set_typed(&obj, sd_bytes)
     {
-        return Err(STATUS_INSUFFICIENT_RESOURCES);
+        return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
     }
     let inserted = if name.is_empty() {
         crate::object::Inserted::unnamed(obj)
@@ -718,11 +716,11 @@ pub(super) fn open_timer_core(
     rq: &Requestor<'_>,
     desired_access: u32,
     oa: CapturedObjectAttributes,
-) -> Result<handle::PendingHandle, NTSTATUS> {
+) -> Result<handle::PendingHandle, NtError> {
     let root = oa.root();
     let oa_attrs = oa.attributes();
     let Some(wide) = oa.into_name() else {
-        return Err(STATUS_OBJECT_NAME_INVALID);
+        return Err(nk_ntabi::nt_err!(STATUS_OBJECT_NAME_INVALID));
     };
     let (held, granted) = crate::object::open_by_name_typed::<UserTimer2>(
         nk_ntabi::ob::Handle::from_raw(root),
@@ -749,7 +747,7 @@ pub(super) fn set_timer_core(
     timer_handle: Handle,
     due: i64,
     period: i32,
-) -> Result<bool, NTSTATUS> {
+) -> Result<bool, NtError> {
     let held = handle::lookup::<UserTimer2, TimerModifyState>(timer_handle, rq)?;
     // SAFETY: `held` keeps the `UserTimer2` alive (`KTIMER` at offset 0, no DPC).
     // Call `KeSetTimerEx` directly with the millisecond `period` so the full
@@ -766,10 +764,7 @@ pub(super) fn set_timer_core(
 }
 
 /// Core implementation of `NtCancelTimer`.
-pub(super) fn cancel_timer_core(
-    rq: &Requestor<'_>,
-    timer_handle: Handle,
-) -> Result<bool, NTSTATUS> {
+pub(super) fn cancel_timer_core(rq: &Requestor<'_>, timer_handle: Handle) -> Result<bool, NtError> {
     let held = handle::lookup::<UserTimer2, TimerModifyState>(timer_handle, rq)?;
     // SAFETY: `held` keeps the `KTIMER2` alive.
     let was_set = unsafe { timer2::cancel(held.timer.as_ptr()) };
@@ -967,7 +962,7 @@ fn spawn_reserved_worker(wf: &ObRef<WorkerFactory>) -> bool {
         Err(err_st) => {
             let mut st = wf.state.lock();
             st.spawning = st.spawning.saturating_sub(1);
-            st.last_thread_creation_status = err_st;
+            st.last_thread_creation_status = err_st.as_raw();
             false
         }
     }
@@ -1154,7 +1149,7 @@ pub(super) fn create_worker_factory_core(
     max_thread_count: u32,
     stack_reserve: usize,
     stack_commit: usize,
-    publish_handle: impl FnOnce(handle::PendingHandle) -> Result<(), NTSTATUS>,
+    publish_handle: impl FnOnce(handle::PendingHandle) -> Result<(), NtError>,
 ) -> NtResult {
     let iocp = handle::lookup::<completion::IoCompletion, completion::IoCompletionModifyState>(
         iocp_handle,
@@ -1295,11 +1290,11 @@ pub(super) fn query_information_worker_factory_core(
     rq: &Requestor<'_>,
     wf_handle: Handle,
     class: u32,
-) -> Result<WorkerFactoryBasicInformation, NTSTATUS> {
+) -> Result<WorkerFactoryBasicInformation, NtError> {
     const WORKER_FACTORY_BASIC_INFORMATION: u32 = 7;
     let held = handle::lookup::<WorkerFactory, WfQueryInfo>(wf_handle, rq)?;
     if class != WORKER_FACTORY_BASIC_INFORMATION {
-        return Err(STATUS_INVALID_INFO_CLASS);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_INFO_CLASS));
     }
     let wf: &WorkerFactory = &held;
     let pid = wf.process.pid();
@@ -1352,7 +1347,7 @@ pub(super) enum WorkerFactorySetCommand {
 pub(super) fn set_information_worker_factory_core(
     rq: &Requestor<'_>,
     wf_handle: Handle,
-    read_cmd: impl FnOnce() -> Result<WorkerFactorySetCommand, NTSTATUS>,
+    read_cmd: impl FnOnce() -> Result<WorkerFactorySetCommand, NtError>,
 ) -> NtResult {
     let held = handle::lookup::<WorkerFactory, WfSetInfo>(wf_handle, rq)?;
     match read_cmd()? {
@@ -1447,7 +1442,7 @@ pub(super) fn wait_for_work_via_worker_factory_core(
     rq: &Requestor<'_>,
     wf_handle: Handle,
     entries: &mut [FileIoCompletionInformation],
-) -> Result<WorkerFactoryWaitOutcome, NTSTATUS> {
+) -> Result<WorkerFactoryWaitOutcome, NtError> {
     let held = handle::lookup::<WorkerFactory, WfWait>(wf_handle, rq)?;
     let wf: &WorkerFactory = &held;
     let me = crate::kcore::thread::current_id();
@@ -1554,7 +1549,7 @@ pub(super) fn wait_for_work_via_worker_factory_core(
 pub(super) fn shutdown_worker_factory_core(
     rq: &Requestor<'_>,
     wf_handle: Handle,
-) -> Result<(), NTSTATUS> {
+) -> Result<(), NtError> {
     let held = handle::lookup::<WorkerFactory, WfShutdown>(wf_handle, rq)?;
     held.state.lock().shutdown = true;
     held.signal_wake();

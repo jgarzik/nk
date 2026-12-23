@@ -244,7 +244,7 @@ pub(crate) fn load_demand_service(
     } else {
         match crate::io::file::read_file_bytes_as(path, rq) {
             Ok(data) => alloc::borrow::Cow::Owned(data),
-            Err(st) => return st,
+            Err(st) => return st.as_raw(),
         }
     };
     match load(service_name, leaf, &bytes, false, false) {

@@ -55,7 +55,7 @@ pub(crate) fn open_event(
 ) -> NtResult {
     let oa = object_attributes
         .capture_oa()?
-        .ok_or(STATUS_INVALID_PARAMETER)?;
+        .ok_or(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER))?;
     let pending = event::open_event_core(rq, desired_access, oa)?;
     pending.publish_to(event_handle)?;
     Ok(NtSuccess::SUCCESS)
@@ -173,7 +173,7 @@ pub(crate) fn open_mutant(
 ) -> NtResult {
     let oa = object_attributes
         .capture_oa()?
-        .ok_or(STATUS_INVALID_PARAMETER)?;
+        .ok_or(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER))?;
     let pending = event::open_mutant_core(rq, desired_access, oa)?;
     pending.publish_to(mutant_handle)?;
     Ok(NtSuccess::SUCCESS)
@@ -222,7 +222,7 @@ pub(crate) fn open_semaphore(
 ) -> NtResult {
     let oa = object_attributes
         .capture_oa()?
-        .ok_or(STATUS_INVALID_PARAMETER)?;
+        .ok_or(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER))?;
     let pending = event::open_semaphore_core(rq, desired_access, oa)?;
     pending.publish_to(semaphore_handle)?;
     Ok(NtSuccess::SUCCESS)
@@ -350,7 +350,7 @@ pub(crate) fn open_directory_object(
 ) -> NtResult {
     let oa = object_attributes
         .capture_oa()?
-        .ok_or(STATUS_INVALID_PARAMETER)?;
+        .ok_or(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER))?;
     let pending = directory::open_directory_object_core(rq, desired_access, oa)?;
     pending.publish_to(directory_handle)?;
     Ok(NtSuccess::SUCCESS)
@@ -415,7 +415,7 @@ pub(crate) fn create_symbolic_link_object(
 ) -> NtResult {
     let oa = object_attributes
         .capture_oa()?
-        .ok_or(STATUS_INVALID_PARAMETER)?;
+        .ok_or(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER))?;
     let target = link_target.capture_unicode_string()?;
     directory::create_symbolic_link_object_core(rq, desired_access, oa, &target, |pending| {
         pending.publish_to(link_handle)
@@ -431,7 +431,7 @@ pub(crate) fn open_symbolic_link_object(
 ) -> NtResult {
     let oa = object_attributes
         .capture_oa()?
-        .ok_or(STATUS_INVALID_PARAMETER)?;
+        .ok_or(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER))?;
     let pending = directory::open_symbolic_link_object_core(rq, desired_access, oa)?;
     pending.publish_to(link_handle)?;
     Ok(NtSuccess::SUCCESS)
@@ -446,11 +446,15 @@ pub(crate) fn query_symbolic_link_object(
 ) -> NtResult {
     let target = directory::query_symbolic_link_target(rq, link_handle)?;
     let (mut out_us, mut buf_out, link_target_out) = link_target.open_target_buf()?;
-    let bytes_len = target.len().checked_mul(2).ok_or(STATUS_NAME_TOO_LONG)?;
-    let bytes_len_u16 = u16::try_from(bytes_len).map_err(|_| STATUS_NAME_TOO_LONG)?;
+    let bytes_len = target
+        .len()
+        .checked_mul(2)
+        .ok_or(nk_ntabi::nt_err!(STATUS_NAME_TOO_LONG))?;
+    let bytes_len_u16 =
+        u16::try_from(bytes_len).map_err(|_| nk_ntabi::nt_err!(STATUS_NAME_TOO_LONG))?;
     let needed = u32::from(bytes_len_u16)
         .checked_add(2)
-        .ok_or(STATUS_NAME_TOO_LONG)?;
+        .ok_or(nk_ntabi::nt_err!(STATUS_NAME_TOO_LONG))?;
     returned_length.write_opt(needed)?;
     if usize::from(out_us.MaximumLength) < bytes_len {
         return Err(nk_ntabi::nt_err!(STATUS_BUFFER_TOO_SMALL));
@@ -590,7 +594,7 @@ pub(crate) fn create_private_namespace(
     let oa = object_attributes.capture_oa()?;
     let bytes = boundary_descriptor
         .capture_descriptor()?
-        .ok_or(STATUS_ACCESS_VIOLATION)?;
+        .ok_or(nk_ntabi::nt_err!(STATUS_ACCESS_VIOLATION))?;
     let pending = private::create_private_namespace_core(rq, desired_access, oa, &bytes)?;
     pending.publish_to(namespace_handle)?;
     Ok(NtSuccess::SUCCESS)
@@ -607,7 +611,7 @@ pub(crate) fn open_private_namespace(
     let oa = object_attributes.capture_oa()?;
     let bytes = boundary_descriptor
         .capture_descriptor()?
-        .ok_or(STATUS_ACCESS_VIOLATION)?;
+        .ok_or(nk_ntabi::nt_err!(STATUS_ACCESS_VIOLATION))?;
     let pending = private::open_private_namespace_core(rq, desired_access, oa, &bytes)?;
     pending.publish_to(namespace_handle)?;
     Ok(NtSuccess::SUCCESS)

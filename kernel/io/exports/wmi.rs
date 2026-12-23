@@ -164,7 +164,7 @@ pub(crate) unsafe extern "C" fn IoWMIHandleToInstanceName(
         &rq,
     ) {
         Ok(found) => found,
-        Err(st) => return st,
+        Err(st) => return st.as_raw(),
     };
     // SAFETY: `file_ref` holds a live `FILE_OBJECT`.
     let dev = unsafe { (*file_ref.as_ptr()).DeviceObject };

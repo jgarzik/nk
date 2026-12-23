@@ -166,7 +166,7 @@ pub(crate) extern "C" fn MmCommitSessionMappedView(
                 if any_mapped {
                     arch::mapping_sync();
                 }
-                return st;
+                return st.as_raw();
             }
         };
         let map_res = {

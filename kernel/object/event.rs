@@ -38,7 +38,7 @@ pub(super) fn create_event_with_publish(
     desired_access: u32,
     event_type: u32,
     initial_state: u8,
-    publish: impl FnOnce(handle::PendingHandle) -> Result<(), NTSTATUS>,
+    publish: impl FnOnce(handle::PendingHandle) -> Result<(), NtError>,
 ) -> NtResult {
     let (pending, held, existed, named) =
         create_event_core(rq, oa, desired_access, event_type, initial_state)?;
@@ -48,7 +48,7 @@ pub(super) fn create_event_with_publish(
             // (including `OBJ_PERMANENT`) so no orphan name leaks.
             super::make_temporary_ref(&held);
         }
-        return Err(st.into());
+        return Err(st);
     }
     Ok(if existed {
         NtSuccess::OBJECT_NAME_EXISTS
@@ -70,12 +70,12 @@ fn create_event_core(
         bool,
         bool,
     ),
-    NTSTATUS,
+    NtError,
 > {
     let (root, name, attributes) = match oa.as_ref() {
         Some(oa) => {
             if oa.attributes() & OBJ_OPENLINK != 0 {
-                return Err(STATUS_INVALID_PARAMETER);
+                return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
             }
             (
                 oa.root(),
@@ -131,7 +131,10 @@ fn create_event_core(
                 rq,
             ) {
                 Ok((held, granted)) => (held, true, granted),
-                Err(STATUS_OBJECT_NAME_NOT_FOUND | STATUS_OBJECT_PATH_NOT_FOUND) => {
+                Err(e)
+                    if e == nk_ntabi::nt_err!(STATUS_OBJECT_NAME_NOT_FOUND)
+                        || e == nk_ntabi::nt_err!(STATUS_OBJECT_PATH_NOT_FOUND) =>
+                {
                     return Err(sd_err);
                 }
                 Err(st) => return Err(st),
@@ -168,7 +171,9 @@ pub(super) fn open_event_core(
     }
     let root = oa.root();
     let given = oa.attributes();
-    let wide = oa.into_name().ok_or(STATUS_OBJECT_NAME_INVALID)?;
+    let wide = oa
+        .into_name()
+        .ok_or(nk_ntabi::nt_err!(STATUS_OBJECT_NAME_INVALID))?;
     let (held, granted) = match super::open_by_name(
         Handle::from_raw(root),
         &wide,
@@ -185,10 +190,10 @@ pub(super) fn open_event_core(
                     "ob-miss: pid={} NtOpenEvent(\"{}\") -> {:#x}",
                     crate::process::process::current_pid(),
                     alloc::string::String::from_utf16_lossy(&wide),
-                    status.cast_unsigned()
+                    status.as_raw().cast_unsigned()
                 );
             }
-            return Err(status.into());
+            return Err(status);
         }
     };
     let kernel_handle = handle::is_kernel_handle_open(rq, given);
@@ -436,7 +441,7 @@ pub(super) fn create_mutant_core(
     desired_access: u32,
     oa: Option<CapturedObjectAttributes>,
     initial_owner: u8,
-    publish: impl FnOnce(handle::PendingHandle) -> Result<(), NTSTATUS>,
+    publish: impl FnOnce(handle::PendingHandle) -> Result<(), NtError>,
 ) -> NtResult {
     let (root, name, attributes) = match oa.as_ref() {
         Some(oa) => {
@@ -485,13 +490,16 @@ pub(super) fn create_mutant_core(
                     publish(pending)?;
                     return Ok(NtSuccess::OBJECT_NAME_EXISTS);
                 }
-                Err(STATUS_OBJECT_NAME_NOT_FOUND | STATUS_OBJECT_PATH_NOT_FOUND) => {
-                    return Err(sd_err.into());
+                Err(e)
+                    if e == nk_ntabi::nt_err!(STATUS_OBJECT_NAME_NOT_FOUND)
+                        || e == nk_ntabi::nt_err!(STATUS_OBJECT_PATH_NOT_FOUND) =>
+                {
+                    return Err(sd_err);
                 }
-                Err(st) => return Err(st.into()),
+                Err(st) => return Err(st),
             }
         }
-        Err(st) => return Err(st.into()),
+        Err(st) => return Err(st),
     };
     let start =
         super::resolve_namespace_root(nk_ntabi::ob::Handle::from_raw(root), name.is_empty(), rq)?;
@@ -563,7 +571,7 @@ pub(super) fn create_mutant_core(
                     unsafe { crate::kcore::mutex::try_release_mutant(created.as_ptr()) }.ok();
                 }
                 drop(created);
-                return Err(st.into());
+                return Err(st);
             }
         }
     };
@@ -603,7 +611,7 @@ pub(super) fn create_mutant_core(
                 super::make_temporary_ref(&final_ob);
             }
         }
-        return Err(st.into());
+        return Err(st);
     }
     drop(final_ob);
     Ok(if existed {
@@ -621,7 +629,9 @@ pub(super) fn open_mutant_core(
 ) -> Result<handle::PendingHandle, NtError> {
     let root = oa.root();
     let oa_attrs = oa.attributes();
-    let wide = oa.into_name().ok_or(STATUS_OBJECT_NAME_INVALID)?;
+    let wide = oa
+        .into_name()
+        .ok_or(nk_ntabi::nt_err!(STATUS_OBJECT_NAME_INVALID))?;
     let (held, granted) = match super::open_by_name(
         Handle::from_raw(root),
         &wide,
@@ -638,10 +648,10 @@ pub(super) fn open_mutant_core(
                     "ob-miss: pid={} NtOpenMutant(\"{}\") -> {:#x}",
                     crate::process::process::current_pid(),
                     alloc::string::String::from_utf16_lossy(&wide),
-                    st.cast_unsigned()
+                    st.as_raw().cast_unsigned()
                 );
             }
-            return Err(st.into());
+            return Err(st);
         }
     };
     let kernel_handle = handle::is_kernel_handle_open(rq, oa_attrs);
@@ -676,7 +686,7 @@ pub(super) fn create_semaphore_core(
     oa: Option<CapturedObjectAttributes>,
     initial_count: i32,
     maximum_count: i32,
-    publish: impl FnOnce(handle::PendingHandle) -> Result<(), NTSTATUS>,
+    publish: impl FnOnce(handle::PendingHandle) -> Result<(), NtError>,
 ) -> NtResult {
     let (root, name, attributes) = match oa.as_ref() {
         Some(oa) => {
@@ -725,13 +735,16 @@ pub(super) fn create_semaphore_core(
                     publish(pending)?;
                     return Ok(NtSuccess::OBJECT_NAME_EXISTS);
                 }
-                Err(STATUS_OBJECT_NAME_NOT_FOUND | STATUS_OBJECT_PATH_NOT_FOUND) => {
-                    return Err(sd_err.into());
+                Err(e)
+                    if e == nk_ntabi::nt_err!(STATUS_OBJECT_NAME_NOT_FOUND)
+                        || e == nk_ntabi::nt_err!(STATUS_OBJECT_PATH_NOT_FOUND) =>
+                {
+                    return Err(sd_err);
                 }
-                Err(st) => return Err(st.into()),
+                Err(st) => return Err(st),
             }
         }
-        Err(st) => return Err(st.into()),
+        Err(st) => return Err(st),
     };
     let start =
         super::resolve_namespace_root(nk_ntabi::ob::Handle::from_raw(root), name.is_empty(), rq)?;
@@ -817,7 +830,9 @@ pub(super) fn open_semaphore_core(
 ) -> Result<handle::PendingHandle, NtError> {
     let root = oa.root();
     let oa_attrs = oa.attributes();
-    let wide = oa.into_name().ok_or(STATUS_OBJECT_NAME_INVALID)?;
+    let wide = oa
+        .into_name()
+        .ok_or(nk_ntabi::nt_err!(STATUS_OBJECT_NAME_INVALID))?;
     let (held, granted) = match super::open_by_name(
         Handle::from_raw(root),
         &wide,
@@ -834,10 +849,10 @@ pub(super) fn open_semaphore_core(
                     "ob-miss: pid={} NtOpenSemaphore(\"{}\") -> {:#x}",
                     crate::process::process::current_pid(),
                     alloc::string::String::from_utf16_lossy(&wide),
-                    st.cast_unsigned()
+                    st.as_raw().cast_unsigned()
                 );
             }
-            return Err(st.into());
+            return Err(st);
         }
     };
     let kernel_handle = handle::is_kernel_handle_open(rq, oa_attrs);

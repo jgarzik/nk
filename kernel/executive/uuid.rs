@@ -24,7 +24,7 @@ pub(super) use crate::kcore::{Rank, SpinLock, time};
 pub(super) use crate::syscall::capture::Requestor;
 use nk_executive::uuid::{self, Sequencer};
 use nk_ntabi::ex::GUID;
-use nk_ntabi::status::{NTSTATUS, NtResult, NtSuccess, STATUS_ACCESS_DENIED};
+use nk_ntabi::status::{NtError, NtResult, NtSuccess, STATUS_ACCESS_DENIED};
 
 /// What this boot's UUIDs share.
 struct Identity {
@@ -78,14 +78,14 @@ pub(super) fn allocate_uuids_core() -> (u64, u16, [u8; 6]) {
 }
 
 /// Authorize caller for `NtSetUuidSeed` (`KernelMode`, `LocalSystem`, or `NetworkService`).
-pub(super) fn check_uuid_seed_access(rq: &Requestor<'_>) -> Result<(), NTSTATUS> {
+pub(super) fn check_uuid_seed_access(rq: &Requestor<'_>) -> Result<(), NtError> {
     if rq.is_user() {
         let auth_id = crate::kcore::thread::CurrentThread::get()
             .and_then(|t| t.effective_token())
             .map_or(0, |(tok, _)| tok.authentication_id());
         const NETWORK_SERVICE_LUID: u64 = 0x3E4;
         if auth_id != nk_security::token::SYSTEM_LUID && auth_id != NETWORK_SERVICE_LUID {
-            return Err(STATUS_ACCESS_DENIED);
+            return Err(nk_ntabi::nt_err!(STATUS_ACCESS_DENIED));
         }
     }
     Ok(())
@@ -113,6 +113,7 @@ pub(super) fn set_uuid_seed_core(node: [u8; 6]) -> NtResult {
 mod embedded_tests {
     use super::*;
     use nk_executive::uuid::RPC_NT_UUID_LOCAL_ONLY;
+    use nk_ntabi::status::NTSTATUS;
 
     use super::super::stress;
     use core::sync::atomic::{AtomicU64, Ordering};

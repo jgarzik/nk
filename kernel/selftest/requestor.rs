@@ -430,9 +430,7 @@ fn access() -> Result<u32, &'static str> {
     let (kf, _) = file::KernelFile::open(&ro_req, &user_rq)
         .map_err(|_| "KernelFile::open(UserMode) failed")?;
     let mut rbuf = [0u8; 4];
-    let denied = |r: Result<file::IoResult, file::IoError>| {
-        matches!(r, Err(file::IoError::Handle(STATUS_ACCESS_DENIED)))
-    };
+    let denied = |r: Result<file::IoResult, file::IoError>| matches!(r, Err(file::IoError::Handle(st)) if st.as_raw() == STATUS_ACCESS_DENIED);
     if !denied(kf.read_at(0, &mut rbuf))
         || !denied(kf.write_at(0, &[1]))
         || !denied(kf.flush())
@@ -970,7 +968,7 @@ fn pended_open() -> Result<u32, &'static str> {
         return Err("a file opened by a pended create was not cleaned up and closed, once");
     }
     let (opened, waited, asked) = open("\\Device\\NkRequestor\\pended-");
-    if opened != Err(STATUS_ACCESS_DENIED) || !waited || asked != [READ; 2] {
+    if opened != Err(nk_ntabi::nt_err!(STATUS_ACCESS_DENIED)) || !waited || asked != [READ; 2] {
         return Err("a create pended and then refused did not fail the open with its status");
     }
     if !requests(1, 1) {
@@ -1019,7 +1017,7 @@ fn user_root() -> Result<u32, &'static str> {
     if opens[0].0.is_ok() {
         return Err("an open for user mode was resolved from a kernel handle as its root");
     }
-    if opens[0] != (Err(STATUS_INVALID_HANDLE), 0) {
+    if opens[0] != (Err(nk_ntabi::nt_err!(STATUS_INVALID_HANDLE)), 0) {
         return Err("an open for user mode from a kernel handle was not an invalid handle");
     }
     if opens[1..]
@@ -1129,7 +1127,7 @@ fn create_not_completed(r: &mut Report, _: &BootInfo) {
     let opened = with_driver(|| {
         Ok(
             file::open(&OpenRequest::new("\\Device\\NkRequestor\\abandoned!"))
-                .map_or_else(|s| s as u32, |_| 0),
+                .map_or_else(|s| s.as_raw().cast_unsigned(), |_| 0),
         )
     });
     r.fail(

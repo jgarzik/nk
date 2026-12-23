@@ -128,7 +128,7 @@ fn leaf_ascii_name(path: &str) -> [u8; proc_layout::IMAGE_FILE_NAME_LEN] {
 }
 
 /// Allocate user virtual memory inside the currently attached process.
-fn alloc_in_attached(size: usize, protect: u32) -> Result<u64, NTSTATUS> {
+fn alloc_in_attached(size: usize, protect: u32) -> Result<u64, NtError> {
     let (base, _) = crate::memory::vm::allocate_in_current_process(
         0,
         size as u64,
@@ -148,7 +148,7 @@ fn alloc_in_attached(size: usize, protect: u32) -> Result<u64, NTSTATUS> {
 struct WireStruct(Vec<u8>);
 
 impl WireStruct {
-    fn new(size: usize) -> Result<Self, NTSTATUS> {
+    fn new(size: usize) -> Result<Self, NtError> {
         let mut buf = crate::rt::try_vec_with_capacity::<u8>(size)?;
         buf.resize(size, 0);
         Ok(Self(buf))
@@ -209,11 +209,12 @@ fn write_user_unicode(
     uh: &crate::syscall::capture::UserHalf<'_>,
     cursor: &mut u64,
     units: &[u16],
-) -> Result<(u16, u16, u64), NTSTATUS> {
+) -> Result<(u16, u16, u64), NtError> {
     let byte_len = units.len().saturating_sub(1) * 2;
     let total_bytes = units.len() * 2;
-    let length = u16::try_from(byte_len).map_err(|_| STATUS_NAME_TOO_LONG)?;
-    let max_length = u16::try_from(total_bytes).map_err(|_| STATUS_NAME_TOO_LONG)?;
+    let length = u16::try_from(byte_len).map_err(|_| nk_ntabi::nt_err!(STATUS_NAME_TOO_LONG))?;
+    let max_length =
+        u16::try_from(total_bytes).map_err(|_| nk_ntabi::nt_err!(STATUS_NAME_TOO_LONG))?;
     let addr = *cursor;
     uh.user_out_buf(crate::rt::usize_from_u64(addr), total_bytes)
         .copy_from_slice(nk_pod::as_bytes_slice(units))?;
@@ -235,7 +236,7 @@ fn create_peb_in_attached(
     session_id: u32,
     peb_bit_field: u8,
     primary_group: u16,
-) -> Result<(u64, u64), NTSTATUS> {
+) -> Result<(u64, u64), NtError> {
     let uh = crate::syscall::capture::UserHalf::attached(att);
     let img_w = match caller_params.filter(|p| !p.image_path.is_empty()) {
         Some(p) => p.image_path.clone(),
@@ -328,9 +329,10 @@ fn create_peb_in_attached(
     uh.user_out_buf(crate::rt::usize_from_u64(env_va), env_bytes)
         .copy_from_slice(nk_pod::as_bytes_slice(&env_w))?;
     cursor = (env_va + env_bytes as u64).next_multiple_of(8);
-    let params_len =
-        u32::try_from(cursor - params_va).map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
-    let params_max_len = u32::try_from(params_alloc).map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
+    let params_len = u32::try_from(cursor - params_va)
+        .map_err(|_| nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES))?;
+    let params_max_len = u32::try_from(params_alloc)
+        .map_err(|_| nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES))?;
 
     let mut params = WireStruct::new(size_of::<RTL_USER_PROCESS_PARAMETERS>())?;
     params.put_u32(
@@ -492,7 +494,7 @@ fn create_process(
     image_path: &str,
     cmd_line: &str,
     environment: Vec<u16>,
-) -> Result<ObRef<super::process::Process>, NTSTATUS> {
+) -> Result<ObRef<super::process::Process>, NtError> {
     let params = super::create::CapturedParams {
         image_path: wide_nul(image_path),
         command_line: wide_nul(cmd_line),
@@ -530,7 +532,7 @@ pub(crate) fn create_process_with_params(
     parent: &super::process::Process,
     inherit_handles: bool,
     session_id: u32,
-) -> Result<(ObRef<super::process::Process>, u64), NTSTATUS> {
+) -> Result<(ObRef<super::process::Process>, u64), NtError> {
     create_process_with_params_as(
         image_path,
         caller_params,
@@ -558,21 +560,21 @@ pub(crate) fn create_process_with_params_as(
     rq: Option<&crate::syscall::capture::Requestor<'_>>,
     explicit_token: Option<ObRef<crate::security::token::TokenBody>>,
     explicit_sd: Option<&[u8]>,
-) -> Result<(ObRef<super::process::Process>, u64), NTSTATUS> {
+) -> Result<(ObRef<super::process::Process>, u64), NtError> {
     sysdll::ensure_loaded()?;
     let exe_bytes = match rq {
         Some(rq) => crate::io::file::read_file_bytes_as(image_path, rq)?,
         None => crate::io::file::read_kernel_file_bytes(image_path)?,
     };
     let entry_rva = nk_pe::Pe::parse(&exe_bytes)
-        .map_err(|_| STATUS_INVALID_IMAGE_FORMAT)?
+        .map_err(|_| nk_ntabi::nt_err!(STATUS_INVALID_IMAGE_FORMAT))?
         .headers()
         .entry_rva;
     let image_path_w: Vec<u16> = image_path.encode_utf16().collect();
     let exe_sec = memory::view::create_image_section_from_bytes(&image_path_w, &exe_bytes)?;
     // SAFETY: `exe_sec` is a live `SEC_IMAGE` section.
-    let image_info =
-        unsafe { memory::view::image_info(exe_sec.as_ptr()) }.ok_or(STATUS_INVALID_IMAGE_FORMAT)?;
+    let image_info = unsafe { memory::view::image_info(exe_sec.as_ptr()) }
+        .ok_or(nk_ntabi::nt_err!(STATUS_INVALID_IMAGE_FORMAT))?;
 
     let short_name = leaf_ascii_name(image_path);
     let short_len = short_name
@@ -590,11 +592,11 @@ pub(crate) fn create_process_with_params_as(
     // Assign the process to its session (`EPROCESS.Session`, per-session PDPT
     // in PML4 slot 498, and primary token session ID).
     let st = super::session::set_process_session(&proc_ref, session_id);
-    if !nt_success(st) {
-        return Err(st);
-    }
+    NtSuccess::from_status(st)?;
 
-    let space = proc_ref.space().ok_or(STATUS_UNSUCCESSFUL)?;
+    let space = proc_ref
+        .space()
+        .ok_or(nk_ntabi::nt_err!(STATUS_UNSUCCESSFUL))?;
     // SAFETY: `exe_sec` is a live `SEC_IMAGE` section.
     let (image_base, _, _) = unsafe {
         memory::view::map_view_in_space(
@@ -649,8 +651,8 @@ pub(crate) fn create_process_with_params_as(
         None => image_path.encode_utf16().collect(),
     };
     let parent_pid = proc_ref.parent_pid();
-    let thread_rundown_done =
-        new_unsignaled_notification_event().ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
+    let thread_rundown_done = new_unsignaled_notification_event()
+        .ok_or(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES))?;
     let state = Box::new(UserProcessState {
         sysdll: mapped_sysdll,
         peb_va,
@@ -704,9 +706,7 @@ pub(crate) fn create_process_with_params_as(
     let notify_st = unsafe {
         super::notify::dispatch_process(&proc_ref, parent_pid, pid, Some(&mut notify_info))
     };
-    if !nt_success(notify_st) {
-        return Err(notify_st);
-    }
+    NtSuccess::from_status(notify_st)?;
 
     Ok((proc_ref, params_va))
 }
@@ -725,14 +725,14 @@ struct UserThreadStart {
 static PENDING_USER_STARTS: crate::kcore::SpinLock<alloc::vec::Vec<Option<UserThreadStart>>> =
     crate::kcore::SpinLock::new(crate::kcore::Rank::TableLeaf, alloc::vec::Vec::new());
 
-fn store_user_start(start: UserThreadStart) -> Result<usize, NTSTATUS> {
+fn store_user_start(start: UserThreadStart) -> Result<usize, NtError> {
     let mut slots = PENDING_USER_STARTS.lock();
     if let Some(idx) = slots.iter().position(Option::is_none) {
         slots[idx] = Some(start);
         return Ok(idx);
     }
     if slots.try_reserve(1).is_err() {
-        return Err(STATUS_INSUFFICIENT_RESOURCES);
+        return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
     }
     let idx = slots.len();
     slots.push(Some(start));
@@ -795,12 +795,14 @@ pub(crate) fn create_thread(
     initial_thread: bool,
     suspended: bool,
     explicit_sd: Option<&[u8]>,
-) -> Result<ObRef<thread::Thread>, NTSTATUS> {
-    let state = process.user_state().ok_or(STATUS_INVALID_PARAMETER)?;
+) -> Result<ObRef<thread::Thread>, NtError> {
+    let state = process
+        .user_state()
+        .ok_or(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER))?;
     let create_guard = state
         .thread_rundown
         .try_acquire()
-        .ok_or(STATUS_PROCESS_IS_TERMINATING)?;
+        .ok_or(nk_ntabi::nt_err!(STATUS_PROCESS_IS_TERMINATING))?;
     crate::kcore::seh::drop_on_unwind(create_guard, |_| {
         let sysdll = state.sysdll;
         let peb_va = state.peb_va;
@@ -809,12 +811,12 @@ pub(crate) fn create_thread(
             .max(MIN_STACK_RESERVE)
             .checked_next_multiple_of(ALLOC_GRANULARITY)
             .filter(|&r| r <= MAX_STACK_RESERVE)
-            .ok_or(STATUS_INVALID_PARAMETER)?;
+            .ok_or(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER))?;
         let commit = stack_commit
             .max(MIN_STACK_COMMIT)
             .min(reserve - 2 * PAGE_SIZE as u64)
             .checked_next_multiple_of(PAGE_SIZE as u64)
-            .ok_or(STATUS_INVALID_PARAMETER)?;
+            .ok_or(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER))?;
 
         // Create the kernel thread first (unstarted) so we know its TID for `TEB.ClientId`.
         let start_slot = store_user_start(UserThreadStart {
@@ -831,7 +833,7 @@ pub(crate) fn create_thread(
             process.primary_group_affinity(),
         ) else {
             let _ = take_user_start(start_slot);
-            return Err(STATUS_INSUFFICIENT_RESOURCES);
+            return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
         };
         if let Some(sd_bytes) = explicit_sd {
             // SAFETY: `th` is unstarted and unpublished; install any caller-supplied SD
@@ -840,7 +842,7 @@ pub(crate) fn create_thread(
             if !unsafe { crate::object::security::set(th.as_ptr().cast(), sd_bytes) } {
                 th.discard();
                 let _ = take_user_start(start_slot);
-                return Err(STATUS_INSUFFICIENT_RESOURCES);
+                return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
             }
         }
         // SAFETY: `th` is unstarted and exclusive to this creator.
@@ -848,12 +850,12 @@ pub(crate) fn create_thread(
         let [pid, tid] = th.cid();
 
         // Attach to `process` to allocate user stack + guard + TEB + initial CONTEXT.
-        let setup: Result<(u64, u64, u64), NTSTATUS> =
+        let setup: Result<(u64, u64, u64), NtError> =
             super::process::with_attached_process(process, |att| {
                 let uh = crate::syscall::capture::UserHalf::attached(att);
                 let mut stack_alloc_va: Option<u64> = None;
                 let mut teb_alloc_va: Option<u64> = None;
-                let r = (|| -> Result<(u64, u64, u64), NTSTATUS> {
+                let r = (|| -> Result<(u64, u64, u64), NtError> {
                     // 1. Reserve full stack region.
                     let (stack_reserve_lo, res_sz) =
                         crate::memory::vm::allocate_in_current_process(
@@ -1004,7 +1006,7 @@ pub(crate) fn create_thread(
             state.active_threads.fetch_sub(1, Ordering::SeqCst);
             th.discard();
             let _ = take_user_start(start_slot);
-            return Err(STATUS_PROCESS_IS_TERMINATING);
+            return Err(nk_ntabi::nt_err!(STATUS_PROCESS_IS_TERMINATING));
         }
 
         update_user_start(start_slot, teb_va, ctx_va, init_rsp);
@@ -1253,7 +1255,7 @@ pub(crate) fn create_suspended_process(
     info: &BootInfo,
     image_path: &str,
     cmd_line: &str,
-) -> Result<ObRef<super::process::Process>, NTSTATUS> {
+) -> Result<ObRef<super::process::Process>, NtError> {
     sysdll::ensure_system_root(info)?;
     create_process(image_path, cmd_line, Vec::new())
 }
@@ -1265,7 +1267,7 @@ pub(crate) fn start_first(
     info: &BootInfo,
     image_path: &str,
     cmd_line: &str,
-) -> Result<(ObRef<super::process::Process>, ObRef<thread::Thread>), NTSTATUS> {
+) -> Result<(ObRef<super::process::Process>, ObRef<thread::Thread>), NtError> {
     sysdll::ensure_system_root(info)?;
     let drive = if crate::registry::is_winpe() {
         'X'
@@ -1274,7 +1276,9 @@ pub(crate) fn start_first(
     };
     let environment = nk_process::params::first_process_environment(drive);
     let proc_ref = create_process(image_path, cmd_line, environment)?;
-    let s = proc_ref.user_state().ok_or(STATUS_UNSUCCESSFUL)?;
+    let s = proc_ref
+        .user_state()
+        .ok_or(nk_ntabi::nt_err!(STATUS_UNSUCCESSFUL))?;
     let (entry, peb_va, stack_reserve, stack_commit) = (
         s.entry_va,
         s.peb_va,

@@ -112,7 +112,7 @@ pub(crate) unsafe extern "C" fn SeFilterToken(
     }
     let body = match existing.filter(flags, &disable_list, &delete_privs, &restricted_list) {
         Ok(b) => b,
-        Err(st) => return st,
+        Err(st) => return st.as_raw(),
     };
     // SAFETY: per the contract; `into_typed_raw` transfers one caller reference.
     unsafe { new_token.write(body.into_typed_raw()) };

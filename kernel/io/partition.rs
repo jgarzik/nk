@@ -84,7 +84,7 @@ pub(super) fn read_sectors(
                         req.attach_locked_mdl(locked);
                         Ok(())
                     }
-                    Err(st) => Err(st),
+                    Err(st) => Err(st.as_raw()),
                 }
             } else {
                 Ok(())

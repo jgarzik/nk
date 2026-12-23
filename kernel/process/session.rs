@@ -227,7 +227,7 @@ pub(crate) fn set_console_foreground_pid(pid: u64) {
 /// Look up or allocate the [`Session`] record for `session_id` and increment
 /// its `process_refs` atomically under [`SESSIONS`] so it cannot be reclaimed
 /// before the caller publishes `EPROCESS.Session`.
-fn acquire_session_for_process(session_id: u32) -> Result<*mut Session, NTSTATUS> {
+fn acquire_session_for_process(session_id: u32) -> Result<*mut Session, NtError> {
     let mut table = SESSIONS.lock();
     if let Some((_, sess)) = table.0.iter().find(|(id, _)| *id == session_id) {
         let raw = sess.0;
@@ -236,10 +236,10 @@ fn acquire_session_for_process(session_id: u32) -> Result<*mut Session, NTSTATUS
         return Ok(raw);
     }
     if table.0.try_reserve(1).is_err() {
-        return Err(STATUS_INSUFFICIENT_RESOURCES);
+        return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
     }
     let Some(pdpt) = crate::memory::OwnedFrame::alloc() else {
-        return Err(STATUS_INSUFFICIENT_RESOURCES);
+        return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
     };
     let boxed = Box::new(Session {
         reference_count: AtomicU32::new(1),
@@ -412,7 +412,7 @@ pub(crate) fn alloc_session_id() -> u32 {
 pub(crate) fn set_process_session(proc: &super::process::Process, session_id: u32) -> NTSTATUS {
     let sess = match acquire_session_for_process(session_id) {
         Ok(s) => s,
-        Err(st) => return st,
+        Err(st) => return st.as_raw(),
     };
     // Swap `EPROCESS.Session` atomically inside `space.lock()` so concurrent
     // `set_process_session` / `detach_process_session` calls can never
@@ -549,13 +549,15 @@ pub(super) fn open_session_core(
         crate::object::handle::PendingHandle,
         crate::object::PendingName<SessionObject>,
     ),
-    NTSTATUS,
+    NtError,
 > {
     use nk_ntabi::ob::OBJ_INHERIT;
 
     let root = oa.root();
     let oa_attrs = oa.attributes();
-    let wide = oa.into_name().ok_or(STATUS_OBJECT_NAME_INVALID)?;
+    let wide = oa
+        .into_name()
+        .ok_or(nk_ntabi::nt_err!(STATUS_OBJECT_NAME_INVALID))?;
 
     let found = crate::object::open_by_name_typed::<SessionObject>(
         nk_ntabi::ob::Handle::from_raw(root),
@@ -566,9 +568,9 @@ pub(super) fn open_session_core(
     );
     let (held, granted) = match found {
         Ok((obj, granted)) => (crate::object::PendingName::untracked(obj), granted),
-        Err(STATUS_OBJECT_NAME_NOT_FOUND) => {
+        Err(e) if e == nk_ntabi::nt_err!(STATUS_OBJECT_NAME_NOT_FOUND) => {
             if !rq.has_privilege(nk_security::token::SE_CREATE_PERMANENT_PRIVILEGE) {
-                return Err(STATUS_OBJECT_NAME_NOT_FOUND);
+                return Err(nk_ntabi::nt_err!(STATUS_OBJECT_NAME_NOT_FOUND));
             }
             const KERNEL_OBJECTS_PREFIX: &str = "\\KernelObjects\\";
             let prefix: Vec<u16> = KERNEL_OBJECTS_PREFIX.encode_utf16().collect();
@@ -577,9 +579,10 @@ pub(super) fn open_session_core(
                     .get(..prefix.len())
                     .is_some_and(|head| nk_rtl::names_equal(head, &prefix));
             if !under_kernel_objects {
-                return Err(STATUS_OBJECT_NAME_NOT_FOUND);
+                return Err(nk_ntabi::nt_err!(STATUS_OBJECT_NAME_NOT_FOUND));
             }
-            let sid = parse_session_id_from_name(&wide).ok_or(STATUS_OBJECT_NAME_NOT_FOUND)?;
+            let sid = parse_session_id_from_name(&wide)
+                .ok_or(nk_ntabi::nt_err!(STATUS_OBJECT_NAME_NOT_FOUND))?;
             let start = crate::object::resolve_namespace_root(
                 nk_ntabi::ob::Handle::from_raw(root),
                 false,
@@ -590,7 +593,7 @@ pub(super) fn open_session_core(
                 leaf,
                 crate::object::object::InitValue(SessionObject { session_id: sid }),
             )
-            .ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
+            .ok_or(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES))?;
             // Caller passed `SeCreatePermanentPrivilege` above; kernel creates
             // the `\KernelObjects\Session*` entry on demand.
             let inserted =

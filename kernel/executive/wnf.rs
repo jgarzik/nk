@@ -22,7 +22,7 @@ use nk_executive::wnf;
 use nk_ntabi::ke::KEVENT;
 use nk_ntabi::ob::Handle;
 use nk_ntabi::status::{
-    NTSTATUS, NtResult, NtSuccess, STATUS_ACCESS_DENIED, STATUS_BUFFER_OVERFLOW,
+    NtError, NtResult, NtSuccess, STATUS_ACCESS_DENIED, STATUS_BUFFER_OVERFLOW,
     STATUS_BUFFER_TOO_SMALL, STATUS_INSUFFICIENT_RESOURCES, STATUS_INVALID_PARAMETER,
     STATUS_NO_MORE_ENTRIES, STATUS_OBJECT_NAME_NOT_FOUND,
 };
@@ -150,7 +150,7 @@ fn signal_events(events: &[ObRef<KEVENT>]) {
 pub(crate) fn get_or_create_power_setting_state(
     key: [u8; 16],
     is_user: bool,
-) -> Result<u64, NTSTATUS> {
+) -> Result<u64, NtError> {
     const MAX_POWER_SETTING_STATES: usize = 128;
     let mut g = WNF_TABLE.lock();
     if let Some(existing) = g.states.iter().find(|s| s.key == Some(key)) {
@@ -159,7 +159,7 @@ pub(crate) fn get_or_create_power_setting_state(
     let keyed_count = g.states.iter().filter(|s| s.key.is_some()).count();
     if g.states.len() >= MAX_DYN_WNF_STATES || (is_user && keyed_count >= MAX_POWER_SETTING_STATES)
     {
-        return Err(STATUS_INSUFFICIENT_RESOURCES);
+        return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
     }
     let seq = NEXT_WNF_SEQ.fetch_add(1, Ordering::Relaxed);
     // Version=1, lifetime=2 (volatile), data_scope=0 (system), XORed with WNF key.
@@ -384,13 +384,13 @@ pub(crate) fn on_process_exit(pid: u64) {
     }
 }
 
-fn find_dyn(name: u64, pid: u64, kernel: bool) -> Result<Option<(u32, Vec<u8>)>, NTSTATUS> {
+fn find_dyn(name: u64, pid: u64, kernel: bool) -> Result<Option<(u32, Vec<u8>)>, NtError> {
     let g = WNF_TABLE.read();
     let Some(s) = g.states.iter().find(|s| s.name == name) else {
         return Ok(None);
     };
     if !can_read_state(s, pid, kernel) {
-        return Err(STATUS_ACCESS_DENIED);
+        return Err(nk_ntabi::nt_err!(STATUS_ACCESS_DENIED));
     }
     Ok(Some((s.change_stamp, s.data.clone())))
 }
@@ -433,7 +433,7 @@ pub(super) enum WnfQueryDataResult {
 pub(super) fn query_wnf_state_data_core(
     rq: &Requestor<'_>,
     name: u64,
-) -> Result<WnfQueryDataResult, NTSTATUS> {
+) -> Result<WnfQueryDataResult, NtError> {
     let is_kernel = rq.is_kernel();
     if let Some((stamp, data)) = find_dyn(name, caller_pid(), is_kernel)? {
         return Ok(WnfQueryDataResult::Dynamic(stamp, data));
@@ -444,7 +444,7 @@ pub(super) fn query_wnf_state_data_core(
             let digits = core::str::from_utf8(&digits).unwrap_or("?");
             kprintln!("wnf: state {digits} asked for by ZwQueryWnfStateData: NK has no such state");
         }
-        return Err(STATUS_OBJECT_NAME_NOT_FOUND);
+        return Err(nk_ntabi::nt_err!(STATUS_OBJECT_NAME_NOT_FOUND));
     }
     Ok(WnfQueryDataResult::ListedEmpty)
 }
@@ -454,7 +454,7 @@ pub(super) fn query_wnf_state_name_information_core(
     rq: &Requestor<'_>,
     name: u64,
     name_info_class: u32,
-) -> Result<u32, NTSTATUS> {
+) -> Result<u32, NtError> {
     let dyn_exists = matches!(find_dyn(name, caller_pid(), rq.is_kernel()), Ok(Some(_)));
     let exists = is_listed(name) || dyn_exists;
     let has_subs = WNF_TABLE.read().subs.iter().any(|s| s.state_name == name);
@@ -462,7 +462,7 @@ pub(super) fn query_wnf_state_name_information_core(
         0 => Ok(u32::from(exists)),
         1 => Ok(u32::from(has_subs)),
         2 => Ok(1u32),
-        _ => Err(STATUS_INVALID_PARAMETER),
+        _ => Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER)),
     }
 }
 
@@ -473,7 +473,7 @@ pub(super) fn create_wnf_state_name_core(
     max_size: usize,
     tid: [u8; 16],
     sd: Option<crate::security::Copies>,
-    write_name: impl FnOnce(u64) -> Result<(), NTSTATUS>,
+    write_name: impl FnOnce(u64) -> Result<(), NtError>,
 ) -> NtResult {
     let seq = NEXT_WNF_SEQ.fetch_add(1, Ordering::Relaxed);
     let lifetime = name_lifetime & 3;
@@ -505,7 +505,7 @@ pub(super) fn create_wnf_state_name_core(
         let mut g = WNF_TABLE.lock();
         g.states.retain(|s| s.name != encoded);
         g.shrink_if_empty();
-        return Err(st.into());
+        return Err(st);
     }
     Ok(NtSuccess::SUCCESS)
 }
@@ -691,7 +691,7 @@ pub(super) fn subscribe_wnf_state_change_core(
     name: u64,
     change_stamp: u32,
     event_mask: u32,
-    write_sub_id: impl FnOnce(u64) -> Result<(), NTSTATUS>,
+    write_sub_id: impl FnOnce(u64) -> Result<(), NtError>,
 ) -> NtResult {
     let pid = caller_pid();
     let is_kernel = rq.is_kernel();
@@ -763,7 +763,7 @@ pub(super) fn subscribe_wnf_state_change_core(
         g.subs
             .retain(|s| !(s.pid == pid && s.subscription_id == sub_id));
         g.shrink_if_empty();
-        return Err(st.into());
+        return Err(st);
     }
     if let Some(ev) = wake {
         signal_events(&[ev]);
@@ -784,7 +784,7 @@ pub(super) fn unsubscribe_wnf_state_change_core(name: u64) -> NtResult {
 /// rollback if `write_delivery` fails.
 pub(super) fn get_complete_wnf_state_subscription_core(
     descriptor_size: u32,
-    write_delivery: impl FnOnce(WnfDeliveryDescriptor, &[u8], bool) -> Result<(), NTSTATUS>,
+    write_delivery: impl FnOnce(WnfDeliveryDescriptor, &[u8], bool) -> Result<(), NtError>,
 ) -> NtResult {
     let pid = caller_pid();
     let delivery = {
@@ -862,7 +862,7 @@ pub(super) fn get_complete_wnf_state_subscription_core(
     };
     if let Err(st) = write_delivery(desc, &data, fits) {
         restore_pending();
-        return Err(st.into());
+        return Err(st);
     }
     if !fits {
         return Err(nk_ntabi::nt_err!(STATUS_BUFFER_TOO_SMALL));

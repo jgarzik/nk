@@ -119,7 +119,9 @@ pub(crate) fn set_system_time(
     new_time: UserIn<'_, i64>,
     previous_time: UserOut<'_, i64>,
 ) -> NtResult {
-    let requested = new_time.read_opt()?.ok_or(STATUS_INVALID_PARAMETER)?;
+    let requested = new_time
+        .read_opt()?
+        .ok_or(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER))?;
     if requested < 0 {
         return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     }

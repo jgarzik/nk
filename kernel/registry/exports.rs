@@ -102,7 +102,7 @@ pub(crate) unsafe extern "C" fn RtlCheckRegistryKey(
     // SAFETY: caller upholds `RtlCheckRegistryKey` contract on `path`.
     let target = match unsafe { RelativeTarget::capture(relative_to, path) } {
         Ok(target) => target,
-        Err(st) => return st,
+        Err(st) => return st.as_raw(),
     };
     on_key(target, false, |_| STATUS_SUCCESS)
 }
@@ -123,7 +123,7 @@ pub(crate) unsafe extern "C" fn RtlCreateRegistryKey(
     // SAFETY: caller upholds `RtlCreateRegistryKey` contract on `path`.
     let target = match unsafe { RelativeTarget::capture(relative_to, path) } {
         Ok(target) => target,
-        Err(st) => return st,
+        Err(st) => return st.as_raw(),
     };
     on_key(target, true, |_| STATUS_SUCCESS)
 }
@@ -150,17 +150,17 @@ pub(crate) unsafe extern "C" fn RtlWriteRegistryValue(
     // SAFETY: caller upholds `RtlWriteRegistryValue` contract on `path`.
     let target = match unsafe { RelativeTarget::capture(relative_to, path) } {
         Ok(target) => target,
-        Err(st) => return st,
+        Err(st) => return st.as_raw(),
     };
     // SAFETY: `value_name` is null or a NUL-terminated UTF-16 string; copy before locking `HIVE`.
     let name = match unsafe { capture_wide_z(value_name) } {
         Ok(name) => name,
-        Err(st) => return st,
+        Err(st) => return st.as_raw(),
     };
     // SAFETY: `value_data`/`value_length` describe the caller's readable value payload.
     let data = match unsafe { capture_value_bytes(kind, value_data, value_length, false) } {
         Ok(data) => data,
-        Err(st) => return st,
+        Err(st) => return st.as_raw(),
     };
     on_key(target, true, |key| {
         // The type's high byte is not part of it, as on Windows.
@@ -184,12 +184,12 @@ pub(crate) unsafe extern "C" fn RtlDeleteRegistryValue(
     // SAFETY: caller upholds `RtlDeleteRegistryValue` contract on `path`.
     let target = match unsafe { RelativeTarget::capture(relative_to, path) } {
         Ok(target) => target,
-        Err(st) => return st,
+        Err(st) => return st.as_raw(),
     };
     // SAFETY: `value_name` is null or a NUL-terminated UTF-16 string.
     let name = match unsafe { capture_wide_z(value_name) } {
         Ok(name) => name,
-        Err(st) => return st,
+        Err(st) => return st.as_raw(),
     };
     on_key(target, true, |key| delete_value_of(key, &name))
 }
@@ -214,16 +214,16 @@ pub(crate) unsafe extern "C" fn RtlQueryRegistryValues(
     // SAFETY: caller upholds `RtlQueryRegistryValues` contract on `path`.
     let target = match unsafe { RelativeTarget::capture(relative_to, path) } {
         Ok(target) => target,
-        Err(st) => return st,
+        Err(st) => return st.as_raw(),
     };
     let key = match top_key(target) {
         Ok(key) => key,
-        Err(st) => return st,
+        Err(st) => return st.as_raw(),
     };
     // SAFETY: caller upholds `RtlQueryRegistryValues` contract on `table` and `context`.
     let captured = match unsafe { CapturedQuery::capture(table, context) } {
         Ok(captured) => captured,
-        Err(st) => return st,
+        Err(st) => return st.as_raw(),
     };
     run_query(key, captured)
 }
@@ -247,16 +247,16 @@ pub(crate) unsafe extern "C" fn RtlQueryRegistryValuesEx(
     // SAFETY: caller upholds `RtlQueryRegistryValuesEx` contract on `path`.
     let target = match unsafe { RelativeTarget::capture(relative_to, path) } {
         Ok(target) => target,
-        Err(st) => return st,
+        Err(st) => return st.as_raw(),
     };
     let key = match top_key(target) {
         Ok(key) => key,
-        Err(st) => return st,
+        Err(st) => return st.as_raw(),
     };
     // SAFETY: caller upholds `RtlQueryRegistryValuesEx` contract on `table` and `context`.
     let captured = match unsafe { CapturedQuery::capture(table, context) } {
         Ok(captured) => captured,
-        Err(st) => return st,
+        Err(st) => return st.as_raw(),
     };
     run_query(key, captured)
 }

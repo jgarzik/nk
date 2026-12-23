@@ -30,7 +30,7 @@ use nk_registry::Fit;
 use nk_security::token::SE_RESTORE_PRIVILEGE;
 
 /// Convert an optional `UNICODE_STRING` class parameter into raw UTF-16LE bytes.
-fn class_of(class: UserIn<'_, UNICODE_STRING>) -> Result<Vec<u8>, NTSTATUS> {
+fn class_of(class: UserIn<'_, UNICODE_STRING>) -> Result<Vec<u8>, NtError> {
     if class.is_null() {
         return Ok(Vec::new());
     }
@@ -38,10 +38,10 @@ fn class_of(class: UserIn<'_, UNICODE_STRING>) -> Result<Vec<u8>, NTSTATUS> {
     let byte_len = units
         .len()
         .checked_mul(2)
-        .ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
+        .ok_or(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES))?;
     let mut bytes = Vec::new();
     if bytes.try_reserve_exact(byte_len).is_err() {
-        return Err(STATUS_INSUFFICIENT_RESOURCES);
+        return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
     }
     for u in units {
         bytes.extend_from_slice(&u.to_le_bytes());
@@ -56,7 +56,7 @@ fn inform(
     information: UserInOutBuf<'_>,
     length: u32,
     result_length: UserOut<'_, u32>,
-    mut format: impl FnMut(&mut [u8]) -> Result<(Fit, usize), NTSTATUS>,
+    mut format: impl FnMut(&mut [u8]) -> Result<(Fit, usize), NtError>,
 ) -> NtResult {
     let mut in_buf = Some(information);
     let mut out_buf: Option<UserOutBuf<'_>> = None;
@@ -107,7 +107,9 @@ pub(crate) fn create_key(
     disposition: UserOut<'_, u32>,
 ) -> NtResult {
     let class = class_of(class)?;
-    let oa = attributes.capture_oa()?.ok_or(STATUS_INVALID_PARAMETER)?;
+    let oa = attributes
+        .capture_oa()?
+        .ok_or(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER))?;
     let (pending, disp) = super::create_key_core(rq, oa, desired_access, &class, create_options)?;
     // Write optional `disposition` before `key_handle` so a faulting
     // `disposition` pointer never leaves an unpublished handle in `*key_handle`.
@@ -160,7 +162,9 @@ pub(crate) fn open_key_ex(
     attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
     open_options: u32,
 ) -> NtResult {
-    let oa = attributes.capture_oa()?.ok_or(STATUS_INVALID_PARAMETER)?;
+    let oa = attributes
+        .capture_oa()?
+        .ok_or(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER))?;
     let pending = super::open_key_core(rq, oa, desired_access, open_options)?;
     pending.publish_to(key_handle)?;
     Ok(NtSuccess::SUCCESS)
@@ -237,7 +241,7 @@ pub(crate) fn enumerate_key(
 ) -> NtResult {
     let class = KeyInfoClass::from_raw(class)
         .filter(|c| c.is_enumerable())
-        .ok_or(STATUS_INVALID_PARAMETER)?;
+        .ok_or(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER))?;
     let held = key_of::<KeyEnumerateSubKeys>(rq, key_handle)?;
     inform(information, length, result_length, |out| {
         super::format_enumerate_key(&held, index, class, out)
@@ -253,7 +257,7 @@ pub(crate) fn query_key(
     length: u32,
     result_length: UserOut<'_, u32>,
 ) -> NtResult {
-    let class = KeyInfoClass::from_raw(class).ok_or(STATUS_INVALID_PARAMETER)?;
+    let class = KeyInfoClass::from_raw(class).ok_or(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER))?;
     let held = if class.needs_query_value() {
         key_of::<KeyQueryValue>(rq, key_handle)?
     } else {
@@ -276,7 +280,7 @@ pub(crate) fn enumerate_value_key(
 ) -> NtResult {
     let class = KeyValueInfoClass::from_raw(class)
         .filter(|c| c.is_enumerable())
-        .ok_or(STATUS_INVALID_PARAMETER)?;
+        .ok_or(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER))?;
     let held = key_of::<KeyQueryValue>(rq, key_handle)?;
     inform(information, length, result_length, |out| {
         super::format_enumerate_value_key(&held, index, class, out)
@@ -293,7 +297,8 @@ pub(crate) fn query_value_key(
     length: u32,
     result_length: UserOut<'_, u32>,
 ) -> NtResult {
-    let class = KeyValueInfoClass::from_raw(class).ok_or(STATUS_INVALID_PARAMETER)?;
+    let class =
+        KeyValueInfoClass::from_raw(class).ok_or(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER))?;
     let held = key_of::<KeyQueryValue>(rq, key_handle)?;
     let name = value_name.capture_unicode_string()?;
     let res = inform(information, length, result_length, |out| {
@@ -372,7 +377,9 @@ pub(crate) fn query_multiple_value_key<'s>(
     }
     let entry_size = size_of::<nk_ntabi::cm::KEY_VALUE_ENTRY>();
     for (i, e) in entries.iter().enumerate() {
-        let off = i.checked_mul(entry_size).ok_or(STATUS_BUFFER_OVERFLOW)?;
+        let off = i
+            .checked_mul(entry_size)
+            .ok_or(nk_ntabi::nt_err!(STATUS_BUFFER_OVERFLOW))?;
         entries_out.write_at(off, *e)?;
     }
     buffer_length.write(u32::try_from(needed).unwrap_or(u32::MAX))?;
@@ -423,8 +430,12 @@ pub(crate) fn load_key2(
     _flags: u32,
 ) -> NtResult {
     rq.require_privilege(SE_RESTORE_PRIVILEGE)?;
-    let target_oa = target_key.capture_oa()?.ok_or(STATUS_INVALID_PARAMETER)?;
-    let source_oa = source_file.capture_oa()?.ok_or(STATUS_INVALID_PARAMETER)?;
+    let target_oa = target_key
+        .capture_oa()?
+        .ok_or(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER))?;
+    let source_oa = source_file
+        .capture_oa()?
+        .ok_or(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER))?;
     hive::load_key2_captured(rq, &target_oa, &source_oa)
 }
 
@@ -443,8 +454,12 @@ pub(crate) fn load_key_ex(
 ) -> NtResult {
     io_status.reject_if_present()?;
     rq.require_privilege(SE_RESTORE_PRIVILEGE)?;
-    let target_oa = target_key.capture_oa()?.ok_or(STATUS_INVALID_PARAMETER)?;
-    let source_oa = source_file.capture_oa()?.ok_or(STATUS_INVALID_PARAMETER)?;
+    let target_oa = target_key
+        .capture_oa()?
+        .ok_or(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER))?;
+    let source_oa = source_file
+        .capture_oa()?
+        .ok_or(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER))?;
     let open_root = !root_handle.is_null();
     if let Some(pending) =
         hive::load_key_ex_captured(rq, target_oa, &source_oa, desired_access, open_root)?
@@ -499,7 +514,9 @@ pub(crate) fn unload_key2(
     flags: u32,
 ) -> NtResult {
     rq.require_privilege(SE_RESTORE_PRIVILEGE)?;
-    let target_oa = target_key.capture_oa()?.ok_or(STATUS_INVALID_PARAMETER)?;
+    let target_oa = target_key
+        .capture_oa()?
+        .ok_or(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER))?;
     hive::unload_key2_captured(rq, &target_oa, flags)
 }
 
@@ -511,7 +528,9 @@ pub(crate) fn unload_key_ex(
 ) -> NtResult {
     let ev = hive::lookup_unload_event(rq, event)?;
     rq.require_privilege(SE_RESTORE_PRIVILEGE)?;
-    let target_oa = target_key.capture_oa()?.ok_or(STATUS_INVALID_PARAMETER)?;
+    let target_oa = target_key
+        .capture_oa()?
+        .ok_or(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER))?;
     hive::unload_key_ex_captured(rq, &target_oa, ev)
 }
 
@@ -544,7 +563,7 @@ pub(crate) fn notify_change_key(
         }
         let deferred = crate::process::process::CurrentProcess::get()
             .and_then(|cp| status_block.defer(&cp))
-            .ok_or(STATUS_ACCESS_VIOLATION)?;
+            .ok_or(nk_ntabi::nt_err!(STATUS_ACCESS_VIOLATION))?;
         NotifyIosb::User(deferred)
     } else {
         NotifyIosb::Kernel(status_block)

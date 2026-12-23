@@ -377,7 +377,7 @@ pub(crate) unsafe fn init_mutant(mutant: *mut KMUTANT, initial_owner: bool) {
 /// `mutant` is a live, initialized `KMUTANT`.
 pub(crate) unsafe fn try_release_mutant(
     mutant: *mut KMUTANT,
-) -> Result<i32, nk_ntabi::status::NTSTATUS> {
+) -> Result<i32, nk_ntabi::status::NtError> {
     let me = thread::current();
     let header = mutant.cast::<DISPATCHER_HEADER>();
     let owner_slot = mutant
@@ -395,7 +395,7 @@ pub(crate) unsafe fn try_release_mutant(
         let lock = unsafe { ObjectLock::take(header) };
         // SAFETY: `lock` holds `ObjectLock` on `mutant`.
         if unsafe { owner(mutant) } != me {
-            return Err(nk_ntabi::status::STATUS_MUTANT_NOT_OWNED);
+            return Err(nk_ntabi::nt_err!(nk_ntabi::status::STATUS_MUTANT_NOT_OWNED));
         }
         let previous = lock.add_signal_state(1);
         if previous != 0 {

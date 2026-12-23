@@ -478,7 +478,7 @@ fn file_ext_test() -> Result<(), &'static str> {
             crate::io::exports::IoDeleteDevice(lower_dev);
         }
 
-        if bad != Err(STATUS_INVALID_DEVICE_OBJECT_PARAMETER) {
+        if bad != Err(nk_ntabi::nt_err!(STATUS_INVALID_DEVICE_OBJECT_PARAMETER)) {
             Err("off-stack DeviceObjectHint was not rejected")
         } else if good.is_err() {
             Err("hinted create on lower device failed")
@@ -551,7 +551,7 @@ fn open_proc_failure_does_not_call_close() -> Result<(), &'static str> {
     );
     drop(obj);
     crate::process::win32::clear_for_test();
-    if !matches!(res, Err(STATUS_ACCESS_DENIED)) {
+    if res.err().map(nk_ntabi::status::NtError::as_raw) != Some(STATUS_ACCESS_DENIED) {
         return Err("PendingHandle::reserve_untyped did not propagate OpenProcedure error");
     }
     if OPENS.load(Ordering::Acquire) != 1 || CLOSES.load(Ordering::Acquire) != 0 {

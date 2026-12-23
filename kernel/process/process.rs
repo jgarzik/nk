@@ -541,10 +541,13 @@ impl Process {
     pub(super) fn try_assign_job(
         &self,
         job: object::ObRef<super::job::Job>,
-    ) -> Result<(), (NTSTATUS, object::ObRef<super::job::Job>)> {
+    ) -> Result<(), (nk_ntabi::status::NtError, object::ObRef<super::job::Job>)> {
         let _g = JOB_LINK_LOCK.lock();
         if self.is_terminating() {
-            return Err((nk_ntabi::status::STATUS_PROCESS_IS_TERMINATING, job));
+            return Err((
+                nk_ntabi::nt_err!(nk_ntabi::status::STATUS_PROCESS_IS_TERMINATING),
+                job,
+            ));
         }
         if self
             .job_slot()
@@ -559,7 +562,10 @@ impl Process {
             let _ = job.into_typed_raw();
             Ok(())
         } else {
-            Err((nk_ntabi::status::STATUS_ACCESS_DENIED, job))
+            Err((
+                nk_ntabi::nt_err!(nk_ntabi::status::STATUS_ACCESS_DENIED),
+                job,
+            ))
         }
     }
 
@@ -850,12 +856,13 @@ pub(crate) fn create_minimal_unpublished(
     inherit: bool,
     explicit_token: Option<object::ObRef<crate::security::token::TokenBody>>,
     sd: Option<&[u8]>,
-) -> Result<object::ObRef<Process>, NTSTATUS> {
-    let table_guard = EmptyTableGuard(
-        crate::object::handle::create_table()
-            .ok_or(nk_ntabi::status::STATUS_INSUFFICIENT_RESOURCES)?,
-    );
-    let space = AddressSpace::new().ok_or(nk_ntabi::status::STATUS_INSUFFICIENT_RESOURCES)?;
+) -> Result<object::ObRef<Process>, nk_ntabi::status::NtError> {
+    let table_guard = EmptyTableGuard(crate::object::handle::create_table().ok_or(
+        nk_ntabi::nt_err!(nk_ntabi::status::STATUS_INSUFFICIENT_RESOURCES),
+    )?);
+    let space = AddressSpace::new().ok_or(nk_ntabi::nt_err!(
+        nk_ntabi::status::STATUS_INSUFFICIENT_RESOURCES
+    ))?;
     let dtb = space.root();
     let token = match explicit_token {
         Some(tok) => tok,
@@ -863,9 +870,9 @@ pub(crate) fn create_minimal_unpublished(
             // Clone parent's primary token into an independent `TokenBody` so
             // session and privilege adjustments on the child never mutate the
             // parent's token.
-            let parent_token = parent
-                .primary_token()
-                .ok_or(nk_ntabi::status::STATUS_INSUFFICIENT_RESOURCES)?;
+            let parent_token = parent.primary_token().ok_or(nk_ntabi::nt_err!(
+                nk_ntabi::status::STATUS_INSUFFICIENT_RESOURCES
+            ))?;
             crate::security::token::duplicate_for_sub_process(&parent_token)?
         }
     };
@@ -904,7 +911,9 @@ pub(crate) fn create_minimal_unpublished(
             Ok(())
         },
     ))
-    .ok_or(nk_ntabi::status::STATUS_INSUFFICIENT_RESOURCES)?;
+    .ok_or(nk_ntabi::nt_err!(
+        nk_ntabi::status::STATUS_INSUFFICIENT_RESOURCES
+    ))?;
     // Apply caller-supplied or default security descriptor BEFORE the process
     // is ever published to `PspCidTable` or announced to drivers, failing
     // closed on pool exhaustion so a process is never left with a null SD.
@@ -914,7 +923,9 @@ pub(crate) fn create_minimal_unpublished(
         None => unsafe { crate::security::assign_default_sd(held.as_ptr().cast(), false) },
     };
     if !sd_ok {
-        return Err(nk_ntabi::status::STATUS_INSUFFICIENT_RESOURCES);
+        return Err(nk_ntabi::nt_err!(
+            nk_ntabi::status::STATUS_INSUFFICIENT_RESOURCES
+        ));
     }
     if inherit {
         crate::object::handle::inherit_handles(parent, &held)?;

@@ -97,7 +97,7 @@ pub(super) fn clfs_read_first(
     first_lsn: &mut CLFS_LSN,
     context_mode: CLFS_CONTEXT_MODE,
     read_ctx_out: &mut usize,
-) -> Result<Option<(u8, Vec<u8>)>, NTSTATUS> {
+) -> Result<Option<(u8, Vec<u8>)>, NtError> {
     let mut buf_ptr: *mut c_void = core::ptr::null_mut();
     let mut buf_len: u32 = 0;
     let mut rec_type: u8 = 0;
@@ -120,19 +120,17 @@ pub(super) fn clfs_read_first(
     if st == STATUS_END_OF_FILE || st == STATUS_NO_MORE_ENTRIES || st == STATUS_LOG_START_OF_LOG {
         return Ok(None);
     }
-    if !nt_success(st) {
-        return Err(st);
-    }
+    NtSuccess::from_status(st)?;
     let len = buf_len as usize;
     if buf_ptr.is_null() || len == 0 {
         return Ok(Some((rec_type, Vec::new())));
     }
     if len > MAX_LOG_BYTES {
-        return Err(STATUS_LOG_FULL);
+        return Err(nk_ntabi::nt_err!(STATUS_LOG_FULL));
     }
     let mut data = Vec::new();
     data.try_reserve_exact(len)
-        .map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
+        .map_err(|_| nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES))?;
     data.resize(len, 0);
     // SAFETY: `ClfsReadLogRecord` returned a valid marshalling read buffer of `len` bytes
     // disjoint from our freshly allocated `data` buffer.
@@ -147,7 +145,7 @@ pub(super) fn clfs_read_next(
     read_ctx: usize,
     record_type: &mut u8,
     record_lsn: &mut CLFS_LSN,
-) -> Result<Option<Vec<u8>>, NTSTATUS> {
+) -> Result<Option<Vec<u8>>, NtError> {
     let mut buf_ptr: *mut c_void = core::ptr::null_mut();
     let mut buf_len: u32 = 0;
     let mut undo_next = CLFS_LSN::NULL;
@@ -168,19 +166,17 @@ pub(super) fn clfs_read_next(
     if st == STATUS_END_OF_FILE || st == STATUS_NO_MORE_ENTRIES || st == STATUS_LOG_START_OF_LOG {
         return Ok(None);
     }
-    if !nt_success(st) {
-        return Err(st);
-    }
+    NtSuccess::from_status(st)?;
     let len = buf_len as usize;
     if buf_ptr.is_null() || len == 0 {
         return Ok(Some(Vec::new()));
     }
     if len > MAX_LOG_BYTES {
-        return Err(STATUS_LOG_FULL);
+        return Err(nk_ntabi::nt_err!(STATUS_LOG_FULL));
     }
     let mut data = Vec::new();
     data.try_reserve_exact(len)
-        .map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
+        .map_err(|_| nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES))?;
     data.resize(len, 0);
     // SAFETY: `ClfsReadNextLogRecord` returned a valid marshalling read buffer of `len` bytes
     // disjoint from our freshly allocated `data` buffer.
@@ -219,7 +215,7 @@ pub(crate) struct LogCursor {
 fn open_direct_log_file(
     rq: &crate::syscall::capture::Requestor<'_>,
     log_name: &[u16],
-) -> Result<crate::io::file::KernelFile, NTSTATUS> {
+) -> Result<crate::io::file::KernelFile, NtError> {
     let req = crate::io::file::OpenRequest {
         desired_access: 0x8000_0000 | 0x4000_0000 | 0x0010_0000, // GENERIC_READ | GENERIC_WRITE | SYNCHRONIZE
         share_access: 0x7,
@@ -245,9 +241,12 @@ fn open_direct_log_file(
 pub(super) fn open_tm_log(
     rq: &crate::syscall::capture::Requestor<'_>,
     log_name: &[u16],
-) -> Result<(TmLogBackend, LogCursor), NTSTATUS> {
+) -> Result<(TmLogBackend, LogCursor), NtError> {
     if let Some((api, pin)) = clfs::ClfsApi::resolve() {
-        let (log, base_lsn, last_lsn) = clfs::ClfsLog::open(api, pin, Some(rq), log_name)?;
+        let (log, base_lsn, last_lsn) =
+            clfs::ClfsLog::open(api, pin, Some(rq), log_name).map_err(|st| {
+                NtError::try_from(st).unwrap_or(nk_ntabi::nt_err!(STATUS_TM_INITIALIZATION_FAILED))
+            })?;
         return Ok((
             TmLogBackend::Clfs(alloc::boxed::Box::new(log)),
             LogCursor { last_lsn, base_lsn },
@@ -640,7 +639,7 @@ pub(super) fn create_enlistment_handle(
     notification_mask: u32,
     enlistment_key_addr: usize,
     rq: &crate::syscall::capture::Requestor<'_>,
-) -> Result<handle::PendingHandle, NTSTATUS> {
+) -> Result<handle::PendingHandle, NtError> {
     let oa_attrs = oa.map_or(0, |a| a.attributes());
     let created_sd = crate::security::assign_created_sd_from_oa(
         oa,
@@ -663,7 +662,7 @@ pub(super) fn create_enlistment_handle(
     )
 }
 
-pub(super) fn register_tm(tm: &object::ObRef<TransactionManager>) -> Result<(), NTSTATUS> {
+pub(super) fn register_tm(tm: &object::ObRef<TransactionManager>) -> Result<(), NtError> {
     use alloc::collections::btree_map::Entry;
     let mut reg = TM_REGISTRY.lock();
     let (inner, witness) = reg.split_mut();
@@ -672,11 +671,11 @@ pub(super) fn register_tm(tm: &object::ObRef<TransactionManager>) -> Result<(), 
             v.insert(object::Weak::new(tm, witness));
             Ok(())
         }
-        Entry::Occupied(_) => Err(STATUS_OBJECT_NAME_COLLISION),
+        Entry::Occupied(_) => Err(nk_ntabi::nt_err!(STATUS_OBJECT_NAME_COLLISION)),
     }
 }
 
-pub(super) fn register_rm(rm: &object::ObRef<ResourceManager>) -> Result<(), NTSTATUS> {
+pub(super) fn register_rm(rm: &object::ObRef<ResourceManager>) -> Result<(), NtError> {
     use alloc::collections::btree_map::Entry;
     let parent_tm = guid_key(&rm.tm.guid);
     let mut reg = TM_REGISTRY.lock();
@@ -686,11 +685,11 @@ pub(super) fn register_rm(rm: &object::ObRef<ResourceManager>) -> Result<(), NTS
             v.insert((object::Weak::new(rm, witness), parent_tm));
             Ok(())
         }
-        Entry::Occupied(_) => Err(STATUS_OBJECT_NAME_COLLISION),
+        Entry::Occupied(_) => Err(nk_ntabi::nt_err!(STATUS_OBJECT_NAME_COLLISION)),
     }
 }
 
-pub(super) fn register_tx(tx: &object::ObRef<Transaction>) -> Result<(), NTSTATUS> {
+pub(super) fn register_tx(tx: &object::ObRef<Transaction>) -> Result<(), NtError> {
     use alloc::collections::btree_map::Entry;
     let parent_tm = tx.tm.as_ref().map(|t| guid_key(&t.guid));
     let mut reg = TM_REGISTRY.lock();
@@ -700,7 +699,7 @@ pub(super) fn register_tx(tx: &object::ObRef<Transaction>) -> Result<(), NTSTATU
             v.insert((object::Weak::new(tx, witness), parent_tm));
             Ok(())
         }
-        Entry::Occupied(_) => Err(STATUS_OBJECT_NAME_COLLISION),
+        Entry::Occupied(_) => Err(nk_ntabi::nt_err!(STATUS_OBJECT_NAME_COLLISION)),
     }
 }
 
@@ -1003,12 +1002,14 @@ pub(crate) fn wait_until_thawed(mode: crate::syscall::capture::PreviousMode) -> 
 }
 
 /// Map pure `TxError` to exact Windows `STATUS_TRANSACTION_*` code.
-pub(crate) fn tx_err_status(err: TxError) -> NTSTATUS {
+pub(crate) fn tx_err_status(err: TxError) -> NtError {
     match err {
-        TxError::AlreadyCommitted => STATUS_TRANSACTION_ALREADY_COMMITTED,
-        TxError::AlreadyAborted => STATUS_TRANSACTION_ALREADY_ABORTED,
-        TxError::NotActive => STATUS_TRANSACTION_NOT_ACTIVE,
-        TxError::InvalidState | TxError::UnknownEnlistment => STATUS_TRANSACTION_INVALID_STATE,
+        TxError::AlreadyCommitted => nk_ntabi::nt_err!(STATUS_TRANSACTION_ALREADY_COMMITTED),
+        TxError::AlreadyAborted => nk_ntabi::nt_err!(STATUS_TRANSACTION_ALREADY_ABORTED),
+        TxError::NotActive => nk_ntabi::nt_err!(STATUS_TRANSACTION_NOT_ACTIVE),
+        TxError::InvalidState | TxError::UnknownEnlistment => {
+            nk_ntabi::nt_err!(STATUS_TRANSACTION_INVALID_STATE)
+        }
     }
 }
 
@@ -1264,15 +1265,17 @@ impl TransactionManager {
         &self,
         cursor_cell: &core::cell::RefCell<crate::executive::pushlock::WriteGuard<'_, LogCursor>>,
         record: &Record,
-    ) -> Result<(), NTSTATUS> {
+    ) -> Result<(), NtError> {
         if !self.state.lock().recovered {
-            return Err(STATUS_TRANSACTIONMANAGER_NOT_ONLINE);
+            return Err(nk_ntabi::nt_err!(STATUS_TRANSACTIONMANAGER_NOT_ONLINE));
         }
         let frame = log::encode_record(record);
         kcore::seh::drop_on_unwind(frame, |frame| match &self.log_backend {
             TmLogBackend::None => Ok(()),
             TmLogBackend::Clfs(clfs_log) => {
-                let new_lsn = clfs_log.append_bytes(frame)?;
+                let new_lsn = clfs_log.append_bytes(frame).map_err(|st| {
+                    NtError::try_from(st).unwrap_or(nk_ntabi::nt_err!(STATUS_IO_DEVICE_ERROR))
+                })?;
                 let mut guard = cursor_cell.borrow_mut();
                 guard.last_lsn = new_lsn;
                 if guard.base_lsn == 0 {
@@ -1283,24 +1286,26 @@ impl TransactionManager {
             TmLogBackend::Direct(file) => {
                 let off = cursor_cell.borrow().last_lsn;
                 let Some(end) = off.checked_add(frame.len() as u64) else {
-                    return Err(STATUS_LOG_FULL);
+                    return Err(nk_ntabi::nt_err!(STATUS_LOG_FULL));
                 };
                 if end > MAX_LOG_BYTES as u64 {
-                    return Err(STATUS_LOG_FULL);
+                    return Err(nk_ntabi::nt_err!(STATUS_LOG_FULL));
                 }
                 let write_res = match file.write_at(off as i64, frame) {
                     Ok(res) if res.status == STATUS_SUCCESS && res.information == frame.len() => {
                         Ok(())
                     }
-                    Ok(res) if res.status != STATUS_SUCCESS => Err(res.status),
-                    Ok(_) => Err(STATUS_IO_DEVICE_ERROR),
-                    Err(_) => Err(STATUS_IO_DEVICE_ERROR),
+                    Ok(res) if res.status != STATUS_SUCCESS => Err(NtError::try_from(res.status)
+                        .unwrap_or(nk_ntabi::nt_err!(STATUS_IO_DEVICE_ERROR))),
+                    Ok(_) => Err(nk_ntabi::nt_err!(STATUS_IO_DEVICE_ERROR)),
+                    Err(_) => Err(nk_ntabi::nt_err!(STATUS_IO_DEVICE_ERROR)),
                 };
                 write_res?;
                 let flush_res = match file.flush() {
                     Ok(res) if res.status == STATUS_SUCCESS => Ok(()),
-                    Ok(res) => Err(res.status),
-                    Err(_) => Err(STATUS_IO_DEVICE_ERROR),
+                    Ok(res) => Err(NtError::try_from(res.status)
+                        .unwrap_or(nk_ntabi::nt_err!(STATUS_IO_DEVICE_ERROR))),
+                    Err(_) => Err(nk_ntabi::nt_err!(STATUS_IO_DEVICE_ERROR)),
                 };
                 flush_res?;
                 // Advance `last_lsn` (byte offset) only after both write and flush succeeded durably.
@@ -1316,12 +1321,12 @@ impl TransactionManager {
     /// No-op (`Ok(())`) for volatile TMs. For persistent TMs, fails cleanly
     /// without advancing `last_lsn` if the TM is offline, IRQL is above
     /// `PASSIVE_LEVEL`, the log would exceed `MAX_LOG_BYTES`, or write/flush fails.
-    fn persist_record(&self, record: &Record) -> Result<(), NTSTATUS> {
+    fn persist_record(&self, record: &Record) -> Result<(), NtError> {
         if self.volatile || !self.log_backend.is_persistent() {
             return Ok(());
         }
         if kcore::irql::current() > kcore::irql::PASSIVE_LEVEL {
-            return Err(STATUS_UNSUCCESSFUL);
+            return Err(nk_ntabi::nt_err!(STATUS_UNSUCCESSFUL));
         }
         // Serialize WAL appends against concurrent appends and recovery.
         // Wrap `log_lock` in `drop_on_unwind` so an SEH unwind inside `clfs.sys`
@@ -1659,7 +1664,7 @@ impl Transaction {
                             en.deliver_notification(TRANSACTION_NOTIFY_ROLLBACK, vclock);
                         }
                     }
-                    return st;
+                    return st.as_raw();
                 }
                 if wave_mask & TRANSACTION_NOTIFY_COMMIT != 0 {
                     self.forget_unnotified_enlistments(Outcome::Committed);
@@ -1769,7 +1774,7 @@ impl Enlistment {
                             recovery_info: bytes.borrow().clone(),
                         };
                         if let Err(st) = tm.persist_record_locked(cursor_cell, &rec) {
-                            return st;
+                            return st.as_raw();
                         }
                     }
                     // Updating `recovery_info` under `log_lock` keeps memory and
@@ -1824,7 +1829,7 @@ impl Enlistment {
                 }
             }) {
                 Ok(cleared) => cleared,
-                Err(st) => return st,
+                Err(st) => return st.as_raw(),
             };
         if !persisted_cleared {
             return STATUS_SUCCESS;
@@ -1918,7 +1923,7 @@ impl Enlistment {
         };
         match res {
             Ok(actions) => kcore::seh::drop_on_unwind(tx_ref, |tx| tx.dispatch_actions(actions)),
-            Err(e) => tx_err_status(e),
+            Err(e) => tx_err_status(e).as_raw(),
         }
     }
 
@@ -2046,7 +2051,7 @@ impl ResourceManager {
         // `TmRollbackComplete` logs `Record::Forget` or `rm_closed` runs.
         let materialize = |rm_ref: &object::ObRef<ResourceManager>,
                            entry: &RecoveredEnlistment|
-         -> Result<object::ObRef<Enlistment>, NTSTATUS> {
+         -> Result<object::ObRef<Enlistment>, NtError> {
             let g = guid_from_bytes(&entry.en_guid);
             let txg = guid_from_bytes(&entry.tx_guid);
             let en_ref = object::create_in_place(object::InitValue(Enlistment {
@@ -2069,12 +2074,12 @@ impl ResourceManager {
                     },
                 ),
             }))
-            .ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
+            .ok_or(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES))?;
             // Assign default SD before publishing in `TM_REGISTRY.ens`; fail closed
             // on pool exhaustion instead of exposing an unlabeled enlistment.
             // SAFETY: `en_ref` is a fresh live `EN_TYPE` object.
             if !unsafe { crate::security::assign_default_sd(en_ref.as_ptr().cast(), false) } {
-                return Err(STATUS_INSUFFICIENT_RESOURCES);
+                return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
             }
             let parent_rm = guid_key(&rm_ref.guid);
             {
@@ -2088,7 +2093,7 @@ impl ResourceManager {
                     Entry::Occupied(_) => {
                         drop(reg);
                         drop(en_ref);
-                        return Err(STATUS_OBJECT_NAME_COLLISION);
+                        return Err(nk_ntabi::nt_err!(STATUS_OBJECT_NAME_COLLISION));
                     }
                 }
             }
@@ -2130,7 +2135,7 @@ impl ResourceManager {
                         match borrow.front() {
                             Some(entry) => match materialize(rm_ref, entry) {
                                 Ok(en) => Some(en),
-                                Err(st) => return st,
+                                Err(st) => return st.as_raw(),
                             },
                             None => None,
                         }
@@ -2217,7 +2222,7 @@ impl ResourceManager {
                         }
                     }
                     Err(st) => {
-                        first_err = Some(st);
+                        first_err = Some(st.as_raw());
                         break;
                     }
                 }
@@ -2260,11 +2265,11 @@ fn create_enlistment_inner(
     create_options: u32,
     notification_mask: u32,
     enlistment_key: EnlistmentKey,
-) -> Result<handle::PendingHandle, NTSTATUS> {
+) -> Result<handle::PendingHandle, NtError> {
     // Persistent TMs must complete `NtRecoverTransactionManager` before accepting
     // enlistments so WAL appends never overwrite unrecovered log records.
     if !tx.tm.as_deref().is_none_or(TransactionManager::is_online) {
-        return Err(STATUS_TRANSACTIONMANAGER_NOT_ONLINE);
+        return Err(nk_ntabi::nt_err!(STATUS_TRANSACTIONMANAGER_NOT_ONLINE));
     }
     let guid = new_guid();
     let Some(en_ref) = object::create_in_place(object::InitValue(Enlistment {
@@ -2287,7 +2292,7 @@ fn create_enlistment_inner(
             },
         ),
     })) else {
-        return Err(STATUS_INSUFFICIENT_RESOURCES);
+        return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
     };
     struct PersistedPinGuard<'a> {
         pins: Option<&'a AtomicUsize>,
@@ -2323,7 +2328,7 @@ fn create_enlistment_inner(
             if let Some(sd_bytes) = created_sd
                 && !crate::object::security::set_typed(en_ref, sd_bytes)
             {
-                return Err(STATUS_INSUFFICIENT_RESOURCES);
+                return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
             }
             if let Some(tm) = persist_tm {
                 tm.persisted_pins.fetch_add(1, Ordering::AcqRel);
@@ -2361,7 +2366,7 @@ fn create_enlistment_inner(
                 let _ = en_ref.forget();
                 return Err(tx_err_status(e));
             }
-            let open_res = (|| -> Result<handle::PendingHandle, NTSTATUS> {
+            let open_res = (|| -> Result<handle::PendingHandle, NtError> {
                 use alloc::collections::btree_map::Entry;
                 {
                     let parent_rm = guid_key(&rm.guid);
@@ -2371,7 +2376,9 @@ fn create_enlistment_inner(
                         Entry::Vacant(v) => {
                             v.insert((object::Weak::new(en_ref, witness), parent_rm));
                         }
-                        Entry::Occupied(_) => return Err(STATUS_OBJECT_NAME_COLLISION),
+                        Entry::Occupied(_) => {
+                            return Err(nk_ntabi::nt_err!(STATUS_OBJECT_NAME_COLLISION));
+                        }
                     }
                 }
                 let kernel_handle = handle::is_kernel_handle_open(rq, attrs);
@@ -2381,7 +2388,7 @@ fn create_enlistment_inner(
                 };
                 let access = object::EN_TYPE.resolve_access(desired_access);
                 handle::PendingHandle::reserve_typed(en_ref, access, h_attrs, kernel_handle)
-                    .map_err(|_| STATUS_INSUFFICIENT_RESOURCES)
+                    .map_err(|_| nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES))
             })();
             match open_res {
                 Ok(h) => Ok(h),

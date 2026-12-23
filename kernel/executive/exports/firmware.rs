@@ -35,7 +35,7 @@ pub(crate) unsafe extern "C" fn ExGetSystemFirmwareTable(
     }
     let mut scratch = match crate::rt::try_zeroed_bytes(total) {
         Ok(b) => b,
-        Err(st) => return st,
+        Err(st) => return st.as_raw(),
     };
     // `SYSTEM_FIRMWARE_TABLE_INFORMATION`: ProviderSignature(0), Action=1(4), TableID(8), TableBufferLength(12).
     scratch[0..4].copy_from_slice(&provider_signature.to_le_bytes());

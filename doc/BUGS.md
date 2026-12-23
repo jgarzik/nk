@@ -302,16 +302,6 @@ judges descriptors against a token; no test makes the connection.
 
 ## Executive and object manager
 
-### A non-error status carried as an error becomes `STATUS_UNSUCCESSFUL`
-
-`From<NTSTATUS> for NtError` (`lib/ntabi/status.rs`) turns any status
-that is not negative into `STATUS_UNSUCCESSFUL`. A routine that returns
-`Err(status)` with `STATUS_TIMEOUT`, `STATUS_ALERTED` or `STATUS_USER_APC`
-therefore reports a failure where Windows reports how the wait ended. The
-wait for a synchronous file object's lock in `kernel/io/file/mod.rs`
-does; other sites have not been looked for. `NtSuccess::from_status` is
-the conversion that keeps the two apart.
-
 ### Kernel-mode callers of system-information classes NK stops on
 
 A driver that calls `ZwQuerySystemInformation` with class 8, 28, 56, 75,

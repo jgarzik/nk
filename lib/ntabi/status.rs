@@ -332,16 +332,18 @@ impl NtError {
     }
 }
 
-impl From<NTSTATUS> for NtError {
-    /// Convert a failing `NTSTATUS` propagated via `?` into [`NtError`].
-    /// Fails closed to `STATUS_UNSUCCESSFUL` if given a non-negative status
-    /// so user-reachable paths never panic.
+impl TryFrom<NTSTATUS> for NtError {
+    type Error = NtSuccess;
+
+    /// Convert a raw `NTSTATUS` into [`NtError`] iff `status < 0`, otherwise
+    /// returning `Err(NtSuccess)` so non-error statuses are never silently
+    /// collapsed to `STATUS_UNSUCCESSFUL`.
     #[inline(always)]
-    fn from(status: NTSTATUS) -> Self {
+    fn try_from(status: NTSTATUS) -> Result<Self, NtSuccess> {
         if status < 0 {
-            Self(status)
+            Ok(Self(status))
         } else {
-            Self(STATUS_UNSUCCESSFUL)
+            Err(NtSuccess(status))
         }
     }
 }
@@ -350,6 +352,34 @@ impl From<NtError> for NTSTATUS {
     #[inline(always)]
     fn from(err: NtError) -> Self {
         err.0
+    }
+}
+
+impl core::fmt::LowerHex for NtError {
+    #[inline]
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        core::fmt::LowerHex::fmt(&self.0, f)
+    }
+}
+
+impl core::fmt::UpperHex for NtError {
+    #[inline]
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        core::fmt::UpperHex::fmt(&self.0, f)
+    }
+}
+
+impl core::fmt::LowerHex for NtSuccess {
+    #[inline]
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        core::fmt::LowerHex::fmt(&self.0, f)
+    }
+}
+
+impl core::fmt::UpperHex for NtSuccess {
+    #[inline]
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        core::fmt::UpperHex::fmt(&self.0, f)
     }
 }
 
@@ -406,10 +436,14 @@ mod tests {
             Err(NtError::new(STATUS_ACCESS_DENIED))
         );
         assert_eq!(
-            NtError::from(STATUS_ACCESS_DENIED).as_raw(),
-            STATUS_ACCESS_DENIED
+            NtError::try_from(STATUS_ACCESS_DENIED),
+            Ok(NtError::new(STATUS_ACCESS_DENIED))
         );
-        assert_eq!(NtError::from(STATUS_SUCCESS).as_raw(), STATUS_UNSUCCESSFUL);
+        assert_eq!(NtError::try_from(STATUS_SUCCESS), Err(NtSuccess::SUCCESS));
+        assert_eq!(
+            NtError::try_from(STATUS_ALERTED),
+            Err(NtSuccess::new(STATUS_ALERTED))
+        );
         assert_eq!(crate::nt_ok!(STATUS_PENDING), NtSuccess::PENDING);
         assert_eq!(
             crate::nt_err!(STATUS_BUFFER_TOO_SMALL).as_raw(),

@@ -55,7 +55,7 @@ pub(crate) unsafe extern "C" fn TmCreateEnlistment(
         )
     } {
         Ok(sd) => sd,
-        Err(st) => return st,
+        Err(st) => return st.as_raw(),
     };
     // SAFETY: `resource_manager` is a live `RM_TYPE` object per caller contract.
     let rm_ref = unsafe { object::ObRef::new_typed(resource_manager) };
@@ -83,7 +83,7 @@ pub(crate) unsafe extern "C" fn TmCreateEnlistment(
             unsafe { enlistment_handle.write_unaligned(h.as_raw()) };
             STATUS_SUCCESS
         }
-        Err(st) => st,
+        Err(st) => st.as_raw(),
     }
 }
 

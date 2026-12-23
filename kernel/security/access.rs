@@ -141,7 +141,7 @@ pub(super) unsafe fn access_check_with_token(
         // SAFETY: caller guarantees `sd` points to a readable security descriptor.
         match unsafe { Copies::try_of_selected(sd.cast(), Copies::ALL_PARTS) } {
             Ok(copies) => copies,
-            Err(STATUS_INSUFFICIENT_RESOURCES) => {
+            Err(e) if e == nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES) => {
                 // SAFETY: caller guarantees `status` is writable.
                 unsafe { status.write_unaligned(STATUS_INSUFFICIENT_RESOURCES) };
                 return 0;
@@ -235,7 +235,7 @@ pub(crate) unsafe fn check_subject_sd_slice(
     desired: u32,
     previously_granted: u32,
     mode: crate::syscall::capture::PreviousMode,
-) -> Result<u32, NTSTATUS> {
+) -> Result<u32, NtError> {
     let map = nk_security::access::GenericMapping {
         read: mapping.GenericRead,
         write: mapping.GenericWrite,
@@ -249,7 +249,7 @@ pub(crate) unsafe fn check_subject_sd_slice(
         empty_parts.parts()
     } else {
         let Some(p) = nk_security::parse_relative(sd_bytes) else {
-            return Err(STATUS_ACCESS_DENIED);
+            return Err(nk_ntabi::nt_err!(STATUS_ACCESS_DENIED));
         };
         parsed = p;
         parsed
@@ -257,7 +257,7 @@ pub(crate) unsafe fn check_subject_sd_slice(
     // SAFETY: `subject` is a captured `SECURITY_SUBJECT_CONTEXT` with live token refs.
     let Some(snap) = unsafe { token::effective_body(subject) }.map(token::TokenBody::snapshot)
     else {
-        return Err(STATUS_NO_TOKEN);
+        return Err(nk_ntabi::nt_err!(STATUS_NO_TOKEN));
     };
     // SAFETY: `subject` is a captured `SECURITY_SUBJECT_CONTEXT`.
     let imp = unsafe { impersonation_level(subject) };
@@ -274,9 +274,9 @@ pub(crate) unsafe fn check_subject_sd_slice(
     });
     match status {
         Status::Success => Ok(granted),
-        Status::AccessDenied => Err(STATUS_ACCESS_DENIED),
-        Status::PrivilegeNotHeld => Err(STATUS_PRIVILEGE_NOT_HELD),
-        Status::BadImpersonationLevel => Err(STATUS_BAD_IMPERSONATION_LEVEL),
+        Status::AccessDenied => Err(nk_ntabi::nt_err!(STATUS_ACCESS_DENIED)),
+        Status::PrivilegeNotHeld => Err(nk_ntabi::nt_err!(STATUS_PRIVILEGE_NOT_HELD)),
+        Status::BadImpersonationLevel => Err(nk_ntabi::nt_err!(STATUS_BAD_IMPERSONATION_LEVEL)),
     }
 }
 
@@ -294,7 +294,7 @@ pub(crate) fn check_current_subject_with_prev(
     previously_granted: u32,
     mode: crate::syscall::capture::PreviousMode,
     force_access_check: bool,
-) -> Result<u32, NTSTATUS> {
+) -> Result<u32, NtError> {
     let map = nk_security::access::GenericMapping {
         read: mapping.GenericRead,
         write: mapping.GenericWrite,
@@ -320,10 +320,10 @@ pub(crate) fn check_current_subject_with_prev(
     }
     let subject = token::SubjectContext::capture();
     let Some(snap) = subject.effective_snapshot() else {
-        return Err(STATUS_NO_TOKEN);
+        return Err(nk_ntabi::nt_err!(STATUS_NO_TOKEN));
     };
     let Some(descriptor) = nk_security::parse_relative(sd_bytes) else {
-        return Err(STATUS_ACCESS_DENIED);
+        return Err(nk_ntabi::nt_err!(STATUS_ACCESS_DENIED));
     };
     let Outcome {
         granted, status, ..
@@ -338,9 +338,9 @@ pub(crate) fn check_current_subject_with_prev(
     });
     match status {
         Status::Success => Ok(granted),
-        Status::AccessDenied => Err(STATUS_ACCESS_DENIED),
-        Status::PrivilegeNotHeld => Err(STATUS_PRIVILEGE_NOT_HELD),
-        Status::BadImpersonationLevel => Err(STATUS_BAD_IMPERSONATION_LEVEL),
+        Status::AccessDenied => Err(nk_ntabi::nt_err!(STATUS_ACCESS_DENIED)),
+        Status::PrivilegeNotHeld => Err(nk_ntabi::nt_err!(STATUS_PRIVILEGE_NOT_HELD)),
+        Status::BadImpersonationLevel => Err(nk_ntabi::nt_err!(STATUS_BAD_IMPERSONATION_LEVEL)),
     }
 }
 
@@ -536,7 +536,7 @@ pub(super) fn snapshot_impersonation_for_audit() -> Result<nk_security::token::T
     const STATUS_NO_IMPERSONATION_TOKEN: NTSTATUS = 0xC000_005Bu32 as NTSTATUS;
     let (imp_tok, imp_level) = crate::kcore::thread::CurrentThread::get()
         .and_then(|t| t.impersonation_token())
-        .ok_or(STATUS_NO_IMPERSONATION_TOKEN)?;
+        .ok_or(nk_ntabi::nt_err!(STATUS_NO_IMPERSONATION_TOKEN))?;
     let mut tok = imp_tok.snapshot();
     tok.impersonation_level = imp_level;
     Ok(tok)

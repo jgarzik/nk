@@ -104,7 +104,7 @@ pub(crate) unsafe extern "C" fn MmPrefetchPages(count: u32, lists: *const *const
         }
         let s = match section::existing_section(&file_ref) {
             Some(Ok(s)) => s,
-            Some(Err(status)) => return status,
+            Some(Err(status)) => return status.as_raw(),
             None => return STATUS_INVALID_PARAMETER_2,
         };
         for e in 0..header.entries as usize {

@@ -48,7 +48,7 @@ pub(crate) unsafe extern "C" fn ExCreateCallback(
                 unsafe { callback_object.write_unaligned(body.into_raw().cast()) };
                 return STATUS_SUCCESS;
             }
-            Err(why) => status = why,
+            Err(why) => status = why.as_raw(),
         }
     }
     if create == 0 {
@@ -58,11 +58,13 @@ pub(crate) unsafe extern "C" fn ExCreateCallback(
     let made = match &path {
         Some(_) if !root.is_null() => Err(STATUS_NOT_IMPLEMENTED),
         Some(path) if attributes & OBJ_PERMANENT != 0 => {
-            create_permanent(path, allow_multiple).map(|body| {
-                // SAFETY: the permanent namespace entry keeps `body` alive;
-                // take a second reference and transfer it to the caller.
-                unsafe { object::ObRef::new_typed(body) }.into_typed_raw()
-            })
+            create_permanent(path, allow_multiple)
+                .map_err(NtError::as_raw)
+                .map(|body| {
+                    // SAFETY: the permanent namespace entry keeps `body` alive;
+                    // take a second reference and transfer it to the caller.
+                    unsafe { object::ObRef::new_typed(body) }.into_typed_raw()
+                })
         }
         _ => self::create(None, allow_multiple)
             .map(object::ObRef::into_typed_raw)

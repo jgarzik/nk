@@ -143,7 +143,7 @@ pub(crate) unsafe extern "C" fn RtlAddAtomToAtomTableEx(
             };
             match table.add_name(name, flags) {
                 Ok(v) => v,
-                Err(st) => return st,
+                Err(st) => return st.as_raw(),
             }
         }
     };
@@ -185,7 +185,7 @@ pub(crate) unsafe extern "C" fn RtlAddAtomToAtomTable(
             };
             match table.add_name(name, 0) {
                 Ok(v) => v,
-                Err(st) => return st,
+                Err(st) => return st.as_raw(),
             }
         }
     };
@@ -229,7 +229,7 @@ pub(crate) unsafe extern "C" fn RtlLookupAtomInAtomTable(
             drop(name);
             match res {
                 Ok(v) => v,
-                Err(st) => return st,
+                Err(st) => return st.as_raw(),
             }
         }
     };
@@ -303,7 +303,7 @@ pub(crate) unsafe extern "C" fn RtlQueryAtomInAtomTable(
     let (rc, pc, name_len) = if atom < MIN_STRING_ATOM {
         match GLOBAL_ATOMS.query_atom(atom, &mut name_buf) {
             Ok(v) => v,
-            Err(st) => return st,
+            Err(st) => return st.as_raw(),
         }
     } else {
         // SAFETY: validated live `AtomTable` for the duration of this call.
@@ -312,7 +312,7 @@ pub(crate) unsafe extern "C" fn RtlQueryAtomInAtomTable(
         };
         match table.query_atom(atom, &mut name_buf) {
             Ok(v) => v,
-            Err(st) => return st,
+            Err(st) => return st.as_raw(),
         }
     };
     let name = &name_buf[..name_len];

@@ -571,7 +571,7 @@ pub(crate) fn read_driver_image_bytes(name: &str) -> Option<alloc::borrow::Cow<'
 
 /// Read an image file from `\SystemRoot` / kernel driver path under `KernelMode`.
 fn read_image_file(path: &str) -> Result<Vec<u8>, NTSTATUS> {
-    crate::io::file::read_kernel_file_bytes(path)
+    crate::io::file::read_kernel_file_bytes(path).map_err(NtError::as_raw)
 }
 
 /// Read a service driver image, honoring an explicit `ImagePath` (such as

@@ -191,7 +191,7 @@ pub(crate) fn create_paging_file(
 
     let (kf, _res) = match file::KernelFile::open_kernel_wide(&req, name, &extra) {
         Ok(pair) => pair,
-        Err(st) => return st,
+        Err(st) => return st.as_raw(),
     };
 
     // Set explicit EndOfFile so paging writes across [0, min_aligned) succeed.
@@ -201,7 +201,7 @@ pub(crate) fn create_paging_file(
         Ok(res) => return res.status,
         Err(err) => {
             return match err {
-                file::IoError::Refused(st) | file::IoError::Handle(st) => st,
+                file::IoError::Refused(st) | file::IoError::Handle(st) => st.as_raw(),
                 file::IoError::NoMemory => STATUS_INSUFFICIENT_RESOURCES,
                 _ => STATUS_UNSUCCESSFUL,
             };
@@ -210,7 +210,7 @@ pub(crate) fn create_paging_file(
 
     let file_ob = match kf.reference_file_object() {
         Ok(v) => v,
-        Err(st) => return st,
+        Err(st) => return st.as_raw(),
     };
     let Ok(name_vec) = crate::rt::try_clone_slice(name) else {
         return STATUS_INSUFFICIENT_RESOURCES;

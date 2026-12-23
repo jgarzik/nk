@@ -17,7 +17,7 @@ pub(super) fn on_key(
     let is_handle = target.is_handle();
     let (start, rest) = match target.resolve() {
         Ok(found) => found,
-        Err(status) => return status,
+        Err(status) => return status.as_raw(),
     };
     if is_handle {
         // Held to the end of the call: longer than the registry's lock.
@@ -42,6 +42,6 @@ pub(super) fn on_key(
     drop(start);
     match pin {
         Ok(pin) => with(pin.id()),
-        Err(status) => status,
+        Err(status) => status.as_raw(),
     }
 }

@@ -25,18 +25,18 @@ use nk_ntabi::user::CLIENT_ID;
 use nk_object::handles::Attributes;
 
 /// Validate `PORT_MESSAGE` header lengths after single-fetch capture.
-pub(super) fn validate_port_message_header(hdr: &PORT_MESSAGE) -> Result<(), NTSTATUS> {
+pub(super) fn validate_port_message_header(hdr: &PORT_MESSAGE) -> Result<(), NtError> {
     let data_len = usize::from(hdr.DataLength);
     let total_len = usize::from(hdr.TotalLength);
     if total_len < size_of::<PORT_MESSAGE>() || data_len > MAX_INLINE_MSG {
-        return Err(STATUS_INVALID_PARAMETER);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     }
     if data_len > 0 {
         let end = size_of::<PORT_MESSAGE>()
             .checked_add(data_len)
-            .ok_or(STATUS_INVALID_PARAMETER)?;
+            .ok_or(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER))?;
         if end > total_len {
-            return Err(STATUS_INVALID_PARAMETER);
+            return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
         }
     }
     Ok(())
@@ -53,10 +53,12 @@ pub(super) struct SendInput {
 pub(super) fn build_port_message_header(
     msg: &KernelMessage,
     needed: usize,
-) -> Result<PORT_MESSAGE, NTSTATUS> {
+) -> Result<PORT_MESSAGE, NtError> {
     Ok(PORT_MESSAGE {
-        DataLength: u16::try_from(msg.payload.len()).map_err(|_| STATUS_PORT_MESSAGE_TOO_LONG)?,
-        TotalLength: u16::try_from(needed).map_err(|_| STATUS_PORT_MESSAGE_TOO_LONG)?,
+        DataLength: u16::try_from(msg.payload.len())
+            .map_err(|_| nk_ntabi::nt_err!(STATUS_PORT_MESSAGE_TOO_LONG))?,
+        TotalLength: u16::try_from(needed)
+            .map_err(|_| nk_ntabi::nt_err!(STATUS_PORT_MESSAGE_TOO_LONG))?,
         Type: msg.msg_type,
         DataInfoOffset: msg.data_info_offset,
         ClientId: CLIENT_ID {
@@ -75,13 +77,13 @@ pub(super) fn copy_message_to_kernel(
     max_total: usize,
     port_max_total: usize,
     msg: &KernelMessage,
-) -> Result<(), NTSTATUS> {
+) -> Result<(), NtError> {
     let needed = size_of::<PORT_MESSAGE>()
         .checked_add(msg.payload.len())
-        .ok_or(STATUS_PORT_MESSAGE_TOO_LONG)?;
+        .ok_or(nk_ntabi::nt_err!(STATUS_PORT_MESSAGE_TOO_LONG))?;
     let capacity = max_total.min(port_max_total);
     if capacity < needed {
-        return Err(STATUS_BUFFER_TOO_SMALL);
+        return Err(nk_ntabi::nt_err!(STATUS_BUFFER_TOO_SMALL));
     }
     let hdr = build_port_message_header(msg, needed)?;
     *out = (hdr, msg.payload.clone());
@@ -163,7 +165,7 @@ pub(super) fn wait_for_inbox_message(
                         continue;
                     }
                 }
-                Err(e) => return Err(alpc_err(e).into()),
+                Err(e) => return Err(alpc_err(e)),
             }
         }
         match NtSuccess::from_status(port_obj.wait_ready(deadline, alertable, mode))? {
@@ -237,8 +239,8 @@ pub(super) fn send_wait_receive_core(
     send: Option<SendInput>,
     echo_msg_id: impl FnOnce(u32),
     want_receive: bool,
-    write_receive: impl FnOnce(usize, &KernelMessage) -> Result<(), NTSTATUS>,
-    deliver_attrs: impl FnOnce(&mut KernelMessage) -> Result<(), NTSTATUS>,
+    write_receive: impl FnOnce(usize, &KernelMessage) -> Result<(), NtError>,
+    deliver_attrs: impl FnOnce(&mut KernelMessage) -> Result<(), NtError>,
     timeout_val: Option<i64>,
 ) -> NtResult {
     let alertable = (flags & ALPC_MSGFLG_WAIT_ALERTABLE) != 0;
@@ -255,7 +257,7 @@ pub(super) fn send_wait_receive_core(
     {
         let send_total = size_of::<PORT_MESSAGE>()
             .checked_add(payload.len())
-            .ok_or(STATUS_PORT_MESSAGE_TOO_LONG)?;
+            .ok_or(nk_ntabi::nt_err!(STATUS_PORT_MESSAGE_TOO_LONG))?;
         if send_total > port_max_message_total(port_id) {
             return Err(nk_ntabi::nt_err!(STATUS_PORT_MESSAGE_TOO_LONG));
         }
@@ -336,7 +338,7 @@ pub(super) fn send_wait_receive_core(
                         }
                         return Ok(NtSuccess::SUCCESS);
                     }
-                    return Err(alpc_err(e).into());
+                    return Err(alpc_err(e));
                 }
             };
             remove_delivered_sender(hdr.MessageId);
@@ -433,7 +435,7 @@ pub(super) fn send_wait_receive_core(
             drop(extra_handles_tx);
             let (msg_id, ready_wake) = match send_res {
                 Ok(pair) => pair,
-                Err(e) => return Err(alpc_err(e).into()),
+                Err(e) => return Err(alpc_err(e)),
             };
             // Echo the kernel-assigned `MessageId` back into `send_message`
             // (matching Windows `AlpcpSendMessage`, needed for async RPC tracking).
@@ -498,14 +500,14 @@ pub(super) fn send_wait_receive_core(
 
     let port_max_total = port_max_message_total(port_id);
     if let Err(st) = write_receive(port_max_total, &delivered) {
-        if st == STATUS_BUFFER_TOO_SMALL && from_inbox {
+        if st == nk_ntabi::nt_err!(STATUS_BUFFER_TOO_SMALL) && from_inbox {
             // Preserve the inbox message intact so the caller can retry with
             // the required `*buffer_length`.
             let requeued = STATE.lock().engine.requeue_front(port_id, delivered);
             match requeued {
                 None => {
                     port_obj.signal_ready();
-                    return Err(st.into());
+                    return Err(st);
                 }
                 Some(returned) => {
                     delivered = returned;
@@ -513,7 +515,7 @@ pub(super) fn send_wait_receive_core(
             }
         }
         drop(delivered);
-        return Err(st.into());
+        return Err(st);
     }
     let cap = delivered.sender.take();
     record_delivered_sender(
@@ -540,7 +542,7 @@ pub(super) fn cancel_message_core(port_id: PortId, message_id: u32) -> NtResult 
         let mut st = STATE.lock();
         match st.engine.cancel_message(port_id, MessageId(message_id)) {
             Ok((w, handles, senders)) => (ReadyWake::prepare(&st, w), handles, senders),
-            Err(e) => return Err(alpc_err(e).into()),
+            Err(e) => return Err(alpc_err(e)),
         }
     };
     drop(dropped_senders);
@@ -573,7 +575,8 @@ pub(super) fn impersonate_client_core(
     let requested = sender
         .impersonation_level
         .min(nk_alpc::SECURITY_IMPERSONATION);
-    let cur_thread = crate::kcore::thread::CurrentThread::get().ok_or(STATUS_NO_TOKEN)?;
+    let cur_thread =
+        crate::kcore::thread::CurrentThread::get().ok_or(nk_ntabi::nt_err!(STATUS_NO_TOKEN))?;
     let level = crate::security::impersonate::cap_impersonation_level(
         cur_thread.thread(),
         &tok_ref,

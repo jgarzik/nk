@@ -8,7 +8,7 @@
 
 #![deny(unsafe_code)]
 
-pub(super) use nk_ntabi::status::NTSTATUS;
+pub(super) use nk_ntabi::status::NtError;
 
 /// Check `SeAuditPrivilege` on the calling process's **primary** token for
 /// user-mode audit-alarm system services.
@@ -19,13 +19,15 @@ pub(super) use nk_ntabi::status::NTSTATUS;
 /// rather than the client's impersonation token.
 pub(super) fn check_audit_privilege(
     rq: &crate::syscall::capture::Requestor<'_>,
-) -> Result<(), NTSTATUS> {
+) -> Result<(), NtError> {
     if rq.is_user() {
         let held = crate::process::process::CurrentProcess::get()
             .and_then(|p| p.primary_token())
             .is_some_and(|tok| tok.privilege_enabled(nk_security::token::SE_AUDIT_PRIVILEGE));
         if !held {
-            return Err(nk_ntabi::status::STATUS_PRIVILEGE_NOT_HELD);
+            return Err(nk_ntabi::nt_err!(
+                nk_ntabi::status::STATUS_PRIVILEGE_NOT_HELD
+            ));
         }
     }
     Ok(())

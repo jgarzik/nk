@@ -145,7 +145,7 @@ pub(crate) fn write_identity(node: &Node) -> Result<(), i32> {
     if let (Some(description), None) = (&description, string(&key, "DeviceDesc")) {
         values.push(("DeviceDesc", REG_SZ, description));
     }
-    registry::write_path(&key, &values)?;
+    registry::write_path(&key, &values).map_err(nk_ntabi::status::NtError::as_raw)?;
     for subkey in ["LogConf", "Control", "Device Parameters", "Properties"] {
         registry::write_path(&format!("{key}\\{subkey}"), &[])?;
     }
@@ -298,7 +298,7 @@ pub(crate) fn install(node: &Node, record: &Record) -> Result<(), i32> {
     if let Some((kind, data)) = &lower_filters {
         values.push(("LowerFilters", *kind, data));
     }
-    registry::write_path(&key, &values)?;
+    registry::write_path(&key, &values).map_err(nk_ntabi::status::NtError::as_raw)?;
     if let Some(driver_key) = &driver_key {
         let inf = ids::sz(&record.inf);
         let section = ids::sz(&record.section);
@@ -350,6 +350,7 @@ pub(crate) fn service_serves(service: &str, instance: &str) -> Result<(), i32> {
             ("NextInstance", REG_DWORD, &next),
         ],
     )
+    .map_err(nk_ntabi::status::NtError::as_raw)
 }
 
 /// Take the device `instance` out of the list `service_serves` keeps.
@@ -393,7 +394,7 @@ pub(crate) fn write_allocation(instance: &str, filtered: &[u8], raw: &[u8]) -> R
     if !raw.is_empty() {
         values.push(("AllocConfig", REG_RESOURCE_LIST, raw));
     }
-    registry::write_path(&key, &values)
+    registry::write_path(&key, &values).map_err(nk_ntabi::status::NtError::as_raw)
 }
 
 /// Forget what `write_allocation` wrote: the device is not started.
@@ -430,6 +431,7 @@ pub(crate) fn write_connection(instance: &str, data: &[u8]) -> Result<(), i32> {
         &connection_key(instance),
         &[("", DEVPROP_REGISTRY_TYPE | DEVPROP_TYPE_BINARY, data)],
     )
+    .map_err(nk_ntabi::status::NtError::as_raw)
 }
 
 /// Take the device's interrupt connection data away.

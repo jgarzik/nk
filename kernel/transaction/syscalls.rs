@@ -49,7 +49,7 @@ fn finish_ktm_create<T: object::TypedBody>(
     desired_access: u32,
     oa: Option<&CapturedObjectAttributes>,
     out_handle: UserOut<'_, Handle>,
-    publish: impl FnOnce(&object::ObRef<T>) -> Result<(), NTSTATUS>,
+    publish: impl FnOnce(&object::ObRef<T>) -> Result<(), NtError>,
 ) -> NtResult {
     let oa_attrs = oa.map_or(0, |a| a.attributes());
     if let Some(sd_bytes) =
@@ -89,7 +89,7 @@ fn reserve_ktm_handle<T: object::TypedBody>(
     ob: &object::ObRef<T>,
     desired_access: u32,
     oa_attrs: u32,
-) -> Result<handle::PendingHandle, NTSTATUS> {
+) -> Result<handle::PendingHandle, NtError> {
     let kernel_handle = handle::is_kernel_handle_open(rq, oa_attrs);
     let h_attrs = nk_object::handles::Attributes {
         inherit: (oa_attrs & nk_ntabi::ob::OBJ_INHERIT) != 0,
@@ -97,7 +97,7 @@ fn reserve_ktm_handle<T: object::TypedBody>(
     };
     let access = T::TYPE.resolve_access(desired_access);
     handle::PendingHandle::reserve_typed(ob, access, h_attrs, kernel_handle)
-        .map_err(|_| STATUS_INSUFFICIENT_RESOURCES)
+        .map_err(|_| nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES))
 }
 
 /// Reference a KTM object from a handle, verifying its expected `ObjectType`
@@ -105,7 +105,7 @@ fn reserve_ktm_handle<T: object::TypedBody>(
 fn ref_handle<T: object::TypedBody, R: handle::Right<T>>(
     rq: &Requestor<'_>,
     h: Handle,
-) -> Result<object::ObRef<T>, NTSTATUS> {
+) -> Result<object::ObRef<T>, NtError> {
     handle::lookup::<T, R>(h, rq).map(handle::Granted::into_inner)
 }
 
@@ -148,7 +148,7 @@ pub(crate) fn create_transaction_manager(
         super::open_tm_log(rq, &log_name)?
     };
     let tm = create_tm(guid, log_name, volatile, log_backend, initial_cursor)
-        .ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
+        .ok_or(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES))?;
     finish_ktm_create(rq, tm, desired_access, oa.as_ref(), tm_handle, register_tm)
 }
 
@@ -165,11 +165,11 @@ pub(crate) fn open_transaction_manager(
     log_file_name.ignore("NtOpenTransactionManager resolves TMs by tm_identity GUID");
     let guid = tm_identity
         .read_opt()?
-        .ok_or(STATUS_OBJECT_NAME_NOT_FOUND)?;
+        .ok_or(nk_ntabi::nt_err!(STATUS_OBJECT_NAME_NOT_FOUND))?;
     let oa_attrs = object_attributes
         .capture_oa()?
         .map_or(0, |oa| oa.attributes());
-    let body = find_tm_by_guid(&guid).ok_or(STATUS_OBJECT_NAME_NOT_FOUND)?;
+    let body = find_tm_by_guid(&guid).ok_or(nk_ntabi::nt_err!(STATUS_OBJECT_NAME_NOT_FOUND))?;
     finish_ktm_open(rq, body, desired_access, oa_attrs, tm_handle)
 }
 
@@ -252,9 +252,7 @@ pub(crate) fn rollforward_transaction_manager(
 ) -> NtResult {
     let body = ref_handle::<TransactionManager, TmRecover>(rq, tm_handle)?;
     let st = body.recover_log();
-    if !nt_success(st) {
-        return Err(st.into());
-    }
+    NtSuccess::from_status(st)?;
     if let Some(clk) = tm_virtual_clock.read_opt()? {
         let _ = body.virtual_clock.fetch_max(clk, Ordering::AcqRel);
     }
@@ -291,7 +289,8 @@ pub(crate) fn create_resource_manager(
     let guid = rm_guid.read_opt()?.unwrap_or_else(new_guid);
     let oa = object_attributes.capture_oa()?;
     let desc = description.capture_unicode_string()?;
-    let rm = create_rm(guid, tm_body, create_options, desc).ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
+    let rm = create_rm(guid, tm_body, create_options, desc)
+        .ok_or(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES))?;
     finish_ktm_create(rq, rm, desired_access, oa.as_ref(), rm_handle, register_rm)
 }
 
@@ -305,13 +304,15 @@ pub(crate) fn open_resource_manager(
     object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
 ) -> NtResult {
     let tm_body = ref_handle::<TransactionManager, handle::NoAccess>(rq, tm_handle)?;
-    let guid = rm_guid.read_opt()?.ok_or(STATUS_OBJECT_NAME_NOT_FOUND)?;
+    let guid = rm_guid
+        .read_opt()?
+        .ok_or(nk_ntabi::nt_err!(STATUS_OBJECT_NAME_NOT_FOUND))?;
     let oa_attrs = object_attributes
         .capture_oa()?
         .map_or(0, |oa| oa.attributes());
     let found = find_rm_by_guid(&guid, &tm_body);
     drop(tm_body);
-    let body = found.ok_or(STATUS_OBJECT_NAME_NOT_FOUND)?;
+    let body = found.ok_or(nk_ntabi::nt_err!(STATUS_OBJECT_NAME_NOT_FOUND))?;
     finish_ktm_open(rq, body, desired_access, oa_attrs, rm_handle)
 }
 
@@ -451,7 +452,7 @@ pub(crate) fn get_notification_resource_manager(
     let total_u32 = u32::try_from(total).unwrap_or(u32::MAX);
     if let Err(st) = return_length.write_opt(total_u32) {
         requeue(n);
-        return Err(st.into());
+        return Err(st);
     }
     if (notification_length as usize) < total {
         // Re-queue at head so the caller can retry with a larger buffer.
@@ -474,7 +475,7 @@ pub(crate) fn get_notification_resource_manager(
     out.extend_from_slice(&n.argument);
     if let Err(st) = transaction_notification.copy_from_slice(&out) {
         requeue(n);
-        return Err(st.into());
+        return Err(st);
     }
     drop(rm);
     Ok(NtSuccess::SUCCESS)
@@ -520,7 +521,7 @@ pub(crate) fn create_transaction(
         to_val,
         desc,
     )
-    .ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
+    .ok_or(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES))?;
     finish_ktm_create(rq, tx, desired_access, oa.as_ref(), tx_handle, register_tx)
 }
 
@@ -533,11 +534,13 @@ pub(crate) fn open_transaction(
     uow: UserIn<'_, GUID>,
     _tm_handle: Handle,
 ) -> NtResult {
-    let guid = uow.read_opt()?.ok_or(STATUS_OBJECT_NAME_NOT_FOUND)?;
+    let guid = uow
+        .read_opt()?
+        .ok_or(nk_ntabi::nt_err!(STATUS_OBJECT_NAME_NOT_FOUND))?;
     let oa_attrs = object_attributes
         .capture_oa()?
         .map_or(0, |oa| oa.attributes());
-    let body = find_tx_by_guid(&guid).ok_or(STATUS_OBJECT_NAME_NOT_FOUND)?;
+    let body = find_tx_by_guid(&guid).ok_or(nk_ntabi::nt_err!(STATUS_OBJECT_NAME_NOT_FOUND))?;
     finish_ktm_open(rq, body, desired_access, oa_attrs, tx_handle)
 }
 
@@ -546,14 +549,14 @@ pub(crate) fn commit_transaction(rq: &Requestor<'_>, tx_handle: Handle, wait: u8
     let tx = ref_handle::<Transaction, TxCommit>(rq, tx_handle)?;
     let freeze_st = wait_until_thawed(rq.mode());
     if freeze_st != STATUS_SUCCESS {
-        return Err(freeze_st.into());
+        return NtSuccess::from_status(freeze_st);
     }
     let res = tx.state.lock().machine.begin_commit();
     match res {
         Ok(actions) => kcore::seh::drop_on_unwind(tx, |tx| {
             let dst = tx.dispatch_actions(actions);
-            if !nt_success(dst) {
-                Err(dst.into())
+            if let Err(err) = NtSuccess::from_status(dst) {
+                Err(err)
             } else if wait != 0 {
                 let wst = tx.wait_done(rq.mode());
                 if wst != 0 {
@@ -570,7 +573,7 @@ pub(crate) fn commit_transaction(rq: &Requestor<'_>, tx_handle: Handle, wait: u8
                 Ok(NtSuccess::SUCCESS)
             }
         }),
-        Err(e) => Err(tx_err_status(e).into()),
+        Err(e) => Err(tx_err_status(e)),
     }
 }
 
@@ -581,8 +584,8 @@ pub(crate) fn rollback_transaction(rq: &Requestor<'_>, tx_handle: Handle, wait: 
     match res {
         Ok(actions) => kcore::seh::drop_on_unwind(tx, |tx| {
             let dst = tx.dispatch_actions(actions);
-            if !nt_success(dst) {
-                Err(dst.into())
+            if let Err(err) = NtSuccess::from_status(dst) {
+                Err(err)
             } else if wait != 0 {
                 let wst = tx.wait_done(rq.mode());
                 if wst != 0 {
@@ -594,7 +597,7 @@ pub(crate) fn rollback_transaction(rq: &Requestor<'_>, tx_handle: Handle, wait: 
                 Ok(NtSuccess::SUCCESS)
             }
         }),
-        Err(e) => Err(tx_err_status(e).into()),
+        Err(e) => Err(tx_err_status(e)),
     }
 }
 
@@ -738,10 +741,14 @@ pub(crate) fn set_information_transaction(
             let Some(dl_b) = bytes.get(20..24) else {
                 return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
             };
-            let new_timeout =
-                i64::from_le_bytes(to_b.try_into().map_err(|_| STATUS_INVALID_PARAMETER)?);
-            let desc_len =
-                u32::from_le_bytes(dl_b.try_into().map_err(|_| STATUS_INVALID_PARAMETER)?) as usize;
+            let new_timeout = i64::from_le_bytes(
+                to_b.try_into()
+                    .map_err(|_| nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER))?,
+            );
+            let desc_len = u32::from_le_bytes(
+                dl_b.try_into()
+                    .map_err(|_| nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER))?,
+            ) as usize;
             let Some(end) = TX_PROPS_HEADER.checked_add(desc_len) else {
                 return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
             };
@@ -924,13 +931,15 @@ pub(crate) fn open_enlistment(
     object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
 ) -> NtResult {
     let rm_body = ref_handle::<ResourceManager, handle::NoAccess>(rq, rm_handle)?;
-    let guid = en_guid.read_opt()?.ok_or(STATUS_OBJECT_NAME_NOT_FOUND)?;
+    let guid = en_guid
+        .read_opt()?
+        .ok_or(nk_ntabi::nt_err!(STATUS_OBJECT_NAME_NOT_FOUND))?;
     let oa_attrs = object_attributes
         .capture_oa()?
         .map_or(0, |oa| oa.attributes());
     let found = find_en_by_guid(&guid, &rm_body);
     drop(rm_body);
-    let body = found.ok_or(STATUS_OBJECT_NAME_NOT_FOUND)?;
+    let body = found.ok_or(nk_ntabi::nt_err!(STATUS_OBJECT_NAME_NOT_FOUND))?;
     finish_ktm_open(rq, body, desired_access, oa_attrs, en_handle)
 }
 

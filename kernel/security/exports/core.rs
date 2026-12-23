@@ -554,7 +554,7 @@ pub(crate) unsafe extern "C" fn RtlCheckTokenMembership(
         >(nk_ntabi::ob::Handle::from_raw(token_handle), &rq)
         {
             Ok(r) => r,
-            Err(st) => return st,
+            Err(st) => return st.as_raw(),
         };
         token_is_member(&tok_ref.snapshot(), sid_slice)
     } else {
@@ -589,7 +589,7 @@ pub(crate) unsafe extern "C" fn RtlCapabilityCheck(
     let (val, st) =
         match check_token_capability(nk_ntabi::ob::Handle::from_raw(token_handle), &name, &rq) {
             Ok(has) => (u8::from(has), STATUS_SUCCESS),
-            Err(st) => (0, st),
+            Err(st) => (0, st.as_raw()),
         };
     // SAFETY: caller guarantees `has_capability` is writable.
     unsafe { has_capability.write(val) };
@@ -653,7 +653,7 @@ pub(crate) unsafe extern "C" fn RtlSelfRelativeToAbsoluteSD(
     // SAFETY: caller guarantees `self_relative` is a valid security descriptor.
     let copies = match unsafe { Copies::try_of_selected(self_relative.cast(), Copies::ALL_PARTS) } {
         Ok(c) => c,
-        Err(st) => return st,
+        Err(st) => return st.as_raw(),
     };
     let parts = copies.parts();
     #[expect(
@@ -796,7 +796,7 @@ pub(crate) unsafe extern "C" fn RtlSelfRelativeToAbsoluteSD2(
     // SAFETY: caller guarantees `sd` is a valid security descriptor.
     let copies = match unsafe { Copies::try_of_selected(sd.cast(), Copies::ALL_PARTS) } {
         Ok(c) => c,
-        Err(st) => return st,
+        Err(st) => return st.as_raw(),
     };
     let parts = copies.parts();
     let align8 = |n: usize| (n + 7) & !7;
@@ -883,7 +883,7 @@ pub(crate) unsafe extern "C" fn RtlAbsoluteToSelfRelativeSD(
     // SAFETY: caller guarantees `absolute` is a valid security descriptor.
     let copies = match unsafe { Copies::try_of_selected(absolute.cast(), Copies::ALL_PARTS) } {
         Ok(c) => c,
-        Err(st) => return st,
+        Err(st) => return st.as_raw(),
     };
     let needed = copies.parts().relative_length();
     // SAFETY: caller guarantees `length` is readable.
@@ -1278,7 +1278,7 @@ pub(crate) unsafe extern "C" fn SeCaptureSecurityDescriptor(
     // requestor's pointer is probed and copied fault-safely.
     let copies = match unsafe { crate::syscall::capture::ddi::capture_sd(sd, mode) } {
         Ok(copies) => copies,
-        Err(status) => return status,
+        Err(status) => return status.as_raw(),
     };
     match Copies::block(&copies.parts()) {
         Some(block) => {

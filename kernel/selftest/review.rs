@@ -2454,7 +2454,7 @@ fn io_fast_ioctl_user_probe() -> Result<(), &'static str> {
             return Err("MmCreateSection(file_object) did not switch PreviousMode to KernelMode");
         }
 
-        if !matches!(user_res, Err(st) if st == STATUS_ACCESS_VIOLATION as i32)
+        if !matches!(user_res, Err(st) if st.as_raw() == STATUS_ACCESS_VIOLATION as i32)
             || called_on_user_err
         {
             return Err(
@@ -4115,7 +4115,7 @@ fn ob_audit() -> Result<(), &'static str> {
         match crate::object::create_event_with_sd_ref(
             None, &perm_path, true, false, false, 0, 0, None, &user_rq,
         ) {
-            Err(STATUS_PRIVILEGE_NOT_HELD) => {}
+            Err(st) if st.as_raw() == STATUS_PRIVILEGE_NOT_HELD => {}
             Ok((b, _)) => {
                 // SAFETY: `b` is a live referenced event created above.
                 unsafe { crate::object::remove(b.as_ptr().cast()) };
@@ -4129,7 +4129,7 @@ fn ob_audit() -> Result<(), &'static str> {
         match crate::object::create_event_with_sd_ref(
             None, &root_path, false, false, false, 0, 0, None, &user_rq,
         ) {
-            Err(STATUS_ACCESS_DENIED) => {}
+            Err(st) if st.as_raw() == STATUS_ACCESS_DENIED => {}
             Ok((b, _)) => {
                 // SAFETY: `b` is a live referenced event created above.
                 unsafe { crate::object::remove(b.as_ptr().cast()) };
@@ -4492,8 +4492,8 @@ fn io_audit() -> Result<(), &'static str> {
             Ok(file::IoResult {
                 status: STATUS_ACCESS_DENIED,
                 ..
-            }) | Err(file::IoError::Handle(STATUS_ACCESS_DENIED))
-        )
+            })
+        ) || matches!(res, Err(file::IoError::Handle(st)) if st.as_raw() == STATUS_ACCESS_DENIED)
     };
     let user_rq = crate::syscall::capture::Requestor::user();
     let uh = crate::syscall::capture::UserHalf::new();
@@ -4558,9 +4558,10 @@ fn io_audit() -> Result<(), &'static str> {
         Ok(file::IoResult {
             status: nk_ntabi::status::STATUS_ACCESS_VIOLATION,
             ..
-        }) | Err(file::IoError::Refused(
-            nk_ntabi::status::STATUS_ACCESS_VIOLATION
-        ))
+        })
+    ) || matches!(
+        res_probe,
+        Err(file::IoError::Refused(st)) if st.as_raw() == nk_ntabi::status::STATUS_ACCESS_VIOLATION
     );
 
     let _ = handle::close_for(h_sync_only, &crate::syscall::capture::Requestor::user());

@@ -38,7 +38,7 @@ pub(crate) unsafe extern "C" fn PsCaptureUserProcessParameters(
     let (orig, cap) =
         match unsafe { capture::ddi::capture_process_params(in_params, mode, 1024 * 1024) } {
             Ok(pair) => pair,
-            Err(st) => return st,
+            Err(st) => return st.as_raw(),
         };
 
     let header_size = size_of::<RTL_USER_PROCESS_PARAMETERS>().next_multiple_of(8);

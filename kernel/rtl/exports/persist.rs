@@ -43,11 +43,11 @@ pub(crate) unsafe extern "system" fn RtlGetPersistedStateLocation(
             let value_wide = if custom_value.is_null() {
                 let mut v = match crate::rt::try_vec_with_capacity(TARGET.len()) {
                     Ok(v) => v,
-                    Err(st) => return st,
+                    Err(st) => return st.as_raw(),
                 };
                 for u in TARGET.encode_utf16() {
                     if let Err(st) = crate::rt::try_push(&mut v, u) {
-                        return st;
+                        return st.as_raw();
                     }
                 }
                 v
@@ -94,8 +94,10 @@ pub(crate) unsafe extern "system" fn RtlGetPersistedStateLocation(
                 }
                 Ok(_) => return STATUS_OBJECT_TYPE_MISMATCH,
                 // No entry for the component: its default.
-                Err(STATUS_OBJECT_NAME_NOT_FOUND) if !crate::registry::exists(&entry) => {}
-                Err(status) => return status,
+                Err(e)
+                    if e == nk_ntabi::nt_err!(STATUS_OBJECT_NAME_NOT_FOUND)
+                        && !crate::registry::exists(&entry) => {}
+                Err(status) => return status.as_raw(),
             }
         } else {
             NO_MAP.store(true, Ordering::Relaxed);

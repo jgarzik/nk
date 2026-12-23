@@ -88,7 +88,7 @@ pub(crate) unsafe extern "C" fn LpcRequestPort(
         ddi::capture_port_message(request_message, MAX_INLINE_MSG, PreviousMode::Kernel)
     } {
         Ok(m) => m,
-        Err(st) => return st,
+        Err(st) => return st.as_raw(),
     };
     match lpc_send_wait_receive_owned(&port_obj, 0, Some(msg), None, None) {
         Ok(_) => STATUS_SUCCESS,
@@ -125,7 +125,7 @@ pub(crate) unsafe extern "C" fn LpcSendWaitReceivePort(
             ddi::capture_port_message(send_message, MAX_INLINE_MSG, PreviousMode::Kernel)
         } {
             Ok(m) => Some(m),
-            Err(st) => return st,
+            Err(st) => return st.as_raw(),
         }
     };
     let timeout_val = if timeout.is_null() {
@@ -151,7 +151,7 @@ pub(crate) unsafe extern "C" fn LpcSendWaitReceivePort(
         let total = size_of::<PORT_MESSAGE>() + payload.len();
         let mut wire = match crate::rt::try_vec_with_capacity::<u8>(total) {
             Ok(v) => v,
-            Err(st) => return st,
+            Err(st) => return st.as_raw(),
         };
         wire.extend_from_slice(crate::syscall::pod::IntoBytes::as_bytes(&hdr));
         wire.extend_from_slice(&payload);
@@ -159,7 +159,7 @@ pub(crate) unsafe extern "C" fn LpcSendWaitReceivePort(
         let cp =
             unsafe { ddi::copy_to_caller(receive_message.cast(), &wire, PreviousMode::Kernel) };
         if let Err(st) = cp {
-            return st;
+            return st.as_raw();
         }
         if !buffer_length.is_null() {
             // SAFETY: kernel-mode `buffer_length` is writable per contract.

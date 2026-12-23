@@ -449,7 +449,7 @@ pub(super) fn map_view_in_session_space(
                 Ok(pa) => pa,
                 Err(st) => {
                     rollback_mapped(i);
-                    return Err(st);
+                    return Err(st.as_raw());
                 }
             };
             if map_session_page(pdpt, base + (i * PAGE_SIZE) as u64, pa, Prot::RW).is_err() {
@@ -610,7 +610,7 @@ pub(super) fn map_view_in_system_space(
                     unsafe {
                         unmap_and_unshare_system_range(base, i, pages, held_section.as_ptr());
                     }
-                    return Err(st);
+                    return Err(st.as_raw());
                 }
             }
         } else {

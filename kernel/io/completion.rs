@@ -413,7 +413,7 @@ pub(super) fn create_io_completion_core(
         crate::object::PendingName<IoCompletion>,
         bool,
     ),
-    NTSTATUS,
+    NtError,
 > {
     let (root, name, attrs) = match oa.as_ref() {
         Some(a) => (
@@ -430,11 +430,11 @@ pub(super) fn create_io_completion_core(
         rq,
     )?;
     let held = IoCompletion::create(&name, number_of_concurrent_threads)
-        .ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
+        .ok_or(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES))?;
     if let Some(ref sd_bytes) = sd
         && !crate::object::security::set_typed(&held, sd_bytes)
     {
-        return Err(STATUS_INSUFFICIENT_RESOURCES);
+        return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
     }
 
     let inserted = if !name.is_empty() {
@@ -470,12 +470,12 @@ pub(super) fn open_io_completion_core(
     rq: &Requestor<'_>,
     desired_access: u32,
     oa: CapturedObjectAttributes,
-) -> Result<handle::PendingHandle, NTSTATUS> {
+) -> Result<handle::PendingHandle, NtError> {
     let root = oa.root();
     let oa_attrs = oa.attributes();
     let name = oa.into_name().unwrap_or_default();
     if name.is_empty() {
-        return Err(STATUS_OBJECT_NAME_INVALID);
+        return Err(nk_ntabi::nt_err!(STATUS_OBJECT_NAME_INVALID));
     }
     let (found, granted) = crate::object::open_by_name_typed::<IoCompletion>(
         nk_ntabi::ob::Handle::from_raw(root),
@@ -518,7 +518,7 @@ pub(crate) fn set_io_completion(
 pub(super) fn query_io_completion_core(
     rq: &Requestor<'_>,
     io_completion_handle: Handle,
-) -> Result<u32, NTSTATUS> {
+) -> Result<u32, NtError> {
     let held = handle::lookup::<IoCompletion, IoCompletionQueryState>(io_completion_handle, rq)?;
     Ok(held.depth())
 }
@@ -528,7 +528,7 @@ pub(super) fn remove_io_completion_core(
     rq: &Requestor<'_>,
     io_completion_handle: Handle,
     timeout_val: Option<i64>,
-) -> Result<Result<FileIoCompletionInformation, NtSuccess>, NTSTATUS> {
+) -> Result<Result<FileIoCompletionInformation, NtSuccess>, NtError> {
     let held = handle::lookup::<IoCompletion, IoCompletionModifyState>(io_completion_handle, rq)?;
     let mut entry = [FileIoCompletionInformation::ZERO];
     match held.remove_ex(&mut entry, timeout_val, false, rq.mode())? {
@@ -544,7 +544,7 @@ pub(super) fn remove_io_completion_ex_core(
     capped: usize,
     timeout_val: Option<i64>,
     alertable: bool,
-) -> Result<Result<([FileIoCompletionInformation; 64], usize), NtSuccess>, NTSTATUS> {
+) -> Result<Result<([FileIoCompletionInformation; 64], usize), NtSuccess>, NtError> {
     let held = handle::lookup::<IoCompletion, IoCompletionModifyState>(io_completion_handle, rq)?;
     let mut entries = [FileIoCompletionInformation::ZERO; 64];
     match held.remove_ex(&mut entries[..capped], timeout_val, alertable, rq.mode())? {

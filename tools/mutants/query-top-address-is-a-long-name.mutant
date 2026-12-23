@@ -4,5 +4,5 @@
 scenario: x86_64
 fails: ob.query-object
 file: kernel/object/directory.rs
-replace:         nk_object::query::Refused::Address => STATUS_ACCESS_VIOLATION,
-with:         nk_object::query::Refused::Address => STATUS_NAME_TOO_LONG,
+replace:         nk_object::query::Refused::Address => nk_ntabi::nt_err!(STATUS_ACCESS_VIOLATION),
+with:         nk_object::query::Refused::Address => nk_ntabi::nt_err!(STATUS_NAME_TOO_LONG),

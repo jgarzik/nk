@@ -198,7 +198,7 @@ pub(crate) unsafe extern "C" fn ObCheckObjectAccess(
                 }
                 Err(st) => {
                     granted = 0;
-                    status = st;
+                    status = st.as_raw();
                     0
                 }
             }
@@ -208,7 +208,7 @@ pub(crate) unsafe extern "C" fn ObCheckObjectAccess(
     let allowed = match unsafe { super::super::security::with_object_sd(body, check) } {
         Ok(a) => a,
         Err(st) => {
-            status = st;
+            status = st.as_raw();
             0
         }
     };
@@ -290,7 +290,7 @@ pub(crate) unsafe extern "C" fn ObCheckCreateObjectAccess(
                     1
                 }
                 Err(st) => {
-                    status = st;
+                    status = st.as_raw();
                     0
                 }
             }
@@ -300,7 +300,7 @@ pub(crate) unsafe extern "C" fn ObCheckCreateObjectAccess(
     let allowed = match unsafe { super::super::security::with_object_sd(body, check) } {
         Ok(a) => a,
         Err(st) => {
-            status = st;
+            status = st.as_raw();
             0
         }
     };
@@ -795,13 +795,13 @@ pub(crate) unsafe extern "C" fn ObCreateObject(
         crate::syscall::capture::ddi::capture_object_attributes(object_attributes, probe_mode)
     } {
         Ok(oa) => oa,
-        Err(st) => return st,
+        Err(st) => return st.as_raw(),
     };
     let (root, path, attributes, sd) = match oa {
         Some(mut oa) => {
             let sd = match oa.take_security_descriptor() {
                 Ok(sd) => sd,
-                Err(st) => return st,
+                Err(st) => return st.as_raw(),
             };
             (
                 oa.root(),
@@ -900,10 +900,10 @@ pub(crate) unsafe extern "C" fn ObInsertObject(
                     crate::debug::print(format_args!(
                         "ob-insert-err: resolve_root root={root:p} mode={} st={:#x}\n",
                         probe_mode.as_i8(),
-                        st.cast_unsigned()
+                        st.as_raw().cast_unsigned()
                     ));
                 }
-                return st;
+                return st.as_raw();
             }
         }
     };
@@ -949,7 +949,7 @@ pub(crate) unsafe extern "C" fn ObInsertObject(
                     None
                 }
             }
-            Err(st) => return st,
+            Err(st) => return st.as_raw(),
         }
     };
     drop(parent);
@@ -984,10 +984,10 @@ pub(crate) unsafe extern "C" fn ObInsertObject(
                     crate::debug::print(format_args!(
                         "ob-insert-err: insert_named path=\"{}\" st={:#x}\n",
                         alloc::string::String::from_utf16_lossy(&path),
-                        st.cast_unsigned()
+                        st.as_raw().cast_unsigned()
                     ));
                 }
-                return st;
+                return st.as_raw();
             }
         }
     };
@@ -1033,7 +1033,7 @@ pub(crate) unsafe extern "C" fn ObInsertObject(
         match target_ref.check_access_with_prev(eff_desired, prev_granted, probe_mode, force_check)
         {
             Ok(g) => g,
-            Err(st) => return st,
+            Err(st) => return st.as_raw(),
         }
     } else {
         ty.resolve_access(eff_desired) | prev_granted
@@ -1097,7 +1097,7 @@ pub(crate) unsafe extern "C" fn ObInsertObject(
                     // open handle is respected.
                     creator_ref.make_temporary();
                 }
-                return st;
+                return st.as_raw();
             }
         }
     }

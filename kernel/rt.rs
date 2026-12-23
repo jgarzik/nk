@@ -118,10 +118,10 @@ pub(crate) const fn usize_from_u64(v: u64) -> usize {
 /// returning `STATUS_INSUFFICIENT_RESOURCES` on pool exhaustion.
 pub(crate) fn try_vec_with_capacity<T>(
     cap: usize,
-) -> Result<alloc::vec::Vec<T>, nk_ntabi::status::NTSTATUS> {
+) -> Result<alloc::vec::Vec<T>, nk_ntabi::status::NtError> {
     let mut v = alloc::vec::Vec::new();
     v.try_reserve_exact(cap)
-        .map_err(|_| nk_ntabi::status::STATUS_INSUFFICIENT_RESOURCES)?;
+        .map_err(|_| nk_ntabi::nt_err!(nk_ntabi::status::STATUS_INSUFFICIENT_RESOURCES))?;
     Ok(v)
 }
 
@@ -129,7 +129,7 @@ pub(crate) fn try_vec_with_capacity<T>(
 /// `STATUS_INSUFFICIENT_RESOURCES` on pool exhaustion.
 pub(crate) fn try_zeroed_bytes(
     len: usize,
-) -> Result<alloc::vec::Vec<u8>, nk_ntabi::status::NTSTATUS> {
+) -> Result<alloc::vec::Vec<u8>, nk_ntabi::status::NtError> {
     let mut v = try_vec_with_capacity::<u8>(len)?;
     v.resize(len, 0);
     Ok(v)
@@ -140,9 +140,9 @@ pub(crate) fn try_zeroed_bytes(
 pub(crate) fn try_push<T>(
     vec: &mut alloc::vec::Vec<T>,
     value: T,
-) -> Result<(), nk_ntabi::status::NTSTATUS> {
+) -> Result<(), nk_ntabi::status::NtError> {
     vec.try_reserve(1)
-        .map_err(|_| nk_ntabi::status::STATUS_INSUFFICIENT_RESOURCES)?;
+        .map_err(|_| nk_ntabi::nt_err!(nk_ntabi::status::STATUS_INSUFFICIENT_RESOURCES))?;
     vec.push(value);
     Ok(())
 }
@@ -150,7 +150,7 @@ pub(crate) fn try_push<T>(
 /// Fallibly allocate `value` on the kernel heap (`Box<T>`), returning
 /// `STATUS_INSUFFICIENT_RESOURCES` on pool exhaustion instead of calling the
 /// Rust allocation error handler.
-pub(crate) fn try_box<T>(value: T) -> Result<alloc::boxed::Box<T>, nk_ntabi::status::NTSTATUS> {
+pub(crate) fn try_box<T>(value: T) -> Result<alloc::boxed::Box<T>, nk_ntabi::status::NtError> {
     let layout = Layout::new::<T>();
     if layout.size() == 0 {
         let ptr = core::ptr::NonNull::<T>::dangling().as_ptr();
@@ -162,7 +162,9 @@ pub(crate) fn try_box<T>(value: T) -> Result<alloc::boxed::Box<T>, nk_ntabi::sta
     // SAFETY: `layout.size() > 0` checked above.
     let raw = unsafe { alloc::alloc::alloc(layout) }.cast::<T>();
     if raw.is_null() {
-        return Err(nk_ntabi::status::STATUS_INSUFFICIENT_RESOURCES);
+        return Err(nk_ntabi::nt_err!(
+            nk_ntabi::status::STATUS_INSUFFICIENT_RESOURCES
+        ));
     }
     // SAFETY: `raw` is a fresh, properly aligned allocation of `Layout::new::<T>()`.
     unsafe { raw.write(value) };
@@ -176,9 +178,9 @@ pub(crate) fn try_box<T>(value: T) -> Result<alloc::boxed::Box<T>, nk_ntabi::sta
 pub(crate) fn try_extend_from_slice<T: Copy>(
     vec: &mut alloc::vec::Vec<T>,
     src: &[T],
-) -> Result<(), nk_ntabi::status::NTSTATUS> {
+) -> Result<(), nk_ntabi::status::NtError> {
     vec.try_reserve(src.len())
-        .map_err(|_| nk_ntabi::status::STATUS_INSUFFICIENT_RESOURCES)?;
+        .map_err(|_| nk_ntabi::nt_err!(nk_ntabi::status::STATUS_INSUFFICIENT_RESOURCES))?;
     vec.extend_from_slice(src);
     Ok(())
 }
@@ -187,7 +189,7 @@ pub(crate) fn try_extend_from_slice<T: Copy>(
 /// `STATUS_INSUFFICIENT_RESOURCES` on pool exhaustion.
 pub(crate) fn try_clone_slice<T: Clone>(
     src: &[T],
-) -> Result<alloc::vec::Vec<T>, nk_ntabi::status::NTSTATUS> {
+) -> Result<alloc::vec::Vec<T>, nk_ntabi::status::NtError> {
     let mut v = try_vec_with_capacity::<T>(src.len())?;
     v.extend_from_slice(src);
     Ok(v)
@@ -198,17 +200,17 @@ pub(crate) fn try_clone_slice<T: Clone>(
 /// exhaustion instead of aborting.
 pub(crate) fn try_utf16_lossy(
     units: &[u16],
-) -> Result<alloc::string::String, nk_ntabi::status::NTSTATUS> {
+) -> Result<alloc::string::String, nk_ntabi::status::NtError> {
     let mut out = alloc::string::String::new();
     out.try_reserve(units.len())
-        .map_err(|_| nk_ntabi::status::STATUS_INSUFFICIENT_RESOURCES)?;
+        .map_err(|_| nk_ntabi::nt_err!(nk_ntabi::status::STATUS_INSUFFICIENT_RESOURCES))?;
     let mut buf = [0u8; 4];
     for ch in core::char::decode_utf16(units.iter().copied()) {
         let s = ch
             .unwrap_or(core::char::REPLACEMENT_CHARACTER)
             .encode_utf8(&mut buf);
         out.try_reserve(s.len())
-            .map_err(|_| nk_ntabi::status::STATUS_INSUFFICIENT_RESOURCES)?;
+            .map_err(|_| nk_ntabi::nt_err!(nk_ntabi::status::STATUS_INSUFFICIENT_RESOURCES))?;
         out.push_str(s);
     }
     Ok(out)

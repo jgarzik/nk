@@ -45,7 +45,7 @@ struct SyncNotify {
 }
 
 impl SyncNotify {
-    fn try_new() -> Result<PoolArc<Self>, NTSTATUS> {
+    fn try_new() -> Result<PoolArc<Self>, NtError> {
         let ev = crate::kcore::Event::try_boxed(crate::kcore::EventKind::Notification, false)?;
         PoolArc::try_new(
             TAG_SYNC_NOTIFY,
@@ -185,16 +185,18 @@ pub(super) fn closed(owner: usize) {
 /// `WATCHES.lock()` (matching `changed()` lock order), dropping any rejected
 /// `Watch` strictly outside `WATCHES` so object teardown never runs at
 /// `DISPATCH_LEVEL`.
-fn register_watch(key: KeyId, watch: Watch<Telling>) -> Result<(), NTSTATUS> {
+fn register_watch(key: KeyId, watch: Watch<Telling>) -> Result<(), NtError> {
     let reg_res = {
         let hive = HIVE.read();
         if !hive.is_live(key) {
-            Err((STATUS_KEY_DELETED, Some(watch)))
+            Err((nk_ntabi::nt_err!(STATUS_KEY_DELETED), Some(watch)))
         } else {
-            WATCHES
-                .lock()
-                .add(watch)
-                .map_err(|rejected| (STATUS_INSUFFICIENT_RESOURCES, Some(rejected)))
+            WATCHES.lock().add(watch).map_err(|rejected| {
+                (
+                    nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES),
+                    Some(rejected),
+                )
+            })
         }
     };
     match reg_res {
@@ -331,7 +333,7 @@ pub(super) fn run_notify_async(
         u32::try_from(queue.addr())
             .ok()
             .filter(|&q| nk_ntabi::ex::work_queue(q).is_some())
-            .ok_or(STATUS_INVALID_PARAMETER)?
+            .ok_or(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER))?
     } else {
         0
     };

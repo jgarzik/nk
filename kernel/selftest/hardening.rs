@@ -6884,7 +6884,11 @@ nk_harden_ss_end:
                 )
             };
             drop(dead);
-            if post_close != Err(nk_ntabi::status::STATUS_PROCESS_IS_TERMINATING) {
+            if post_close
+                != Err(nk_ntabi::nt_err!(
+                    nk_ntabi::status::STATUS_PROCESS_IS_TERMINATING
+                ))
+            {
                 return Err("HandleTable accepted insert after close_all_handles");
             }
         }
@@ -7009,7 +7013,11 @@ nk_harden_ss_end:
             let state = proc_ref.user_state().ok_or("minimal user state missing")?;
             let _ = state.drain_thread_creation();
             let res = crate::process::user::create_thread(proc_ref, 0, 0, 0, 0, false, true, None);
-            if res.err() != Some(nk_ntabi::status::STATUS_PROCESS_IS_TERMINATING) {
+            if res.err()
+                != Some(nk_ntabi::nt_err!(
+                    nk_ntabi::status::STATUS_PROCESS_IS_TERMINATING
+                ))
+            {
                 return Err("create_thread did not return STATUS_PROCESS_IS_TERMINATING");
             }
             let still_running_down = state.thread_rundown.is_running_down_seqcst();
@@ -7242,7 +7250,7 @@ nk_harden_ss_end:
                                     0x1,
                                     crate::syscall::capture::PreviousMode::User,
                                     true,
-                                ) == Err(STATUS_ACCESS_DENIED);
+                                ) == Err(nk_ntabi::nt_err!(STATUS_ACCESS_DENIED));
                                 crate::object::object::dereference(th.cast());
                                 denied
                             }

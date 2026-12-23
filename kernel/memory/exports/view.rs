@@ -63,7 +63,7 @@ pub(crate) unsafe extern "C" fn MmCreateSection(
             })
         } {
             Ok(r) => r,
-            Err(st) => return st,
+            Err(st) => return st.as_raw(),
         }
     } else {
         let max_size_opt = if maximum_size.is_null() {
@@ -86,7 +86,7 @@ pub(crate) unsafe extern "C" fn MmCreateSection(
             )
         } {
             Ok(oa) => oa,
-            Err(st) => return st,
+            Err(st) => return st.as_raw(),
         };
         // SAFETY: `MmCreateSection` is a kernel-mode export; switch
         // `PreviousMode` to `KernelMode` around `create_section_object` so
@@ -196,7 +196,7 @@ pub(crate) unsafe extern "C" fn MmMapViewOfSection(
     };
     let max_va = match super::super::vm::zero_bits_ceiling(zero_bits) {
         Ok(m) => m,
-        Err(e) => return e,
+        Err(e) => return e.as_raw(),
     };
     let st = match map_view_in_space_pending(
         &sec_ref,
@@ -223,7 +223,7 @@ pub(crate) unsafe extern "C" fn MmMapViewOfSection(
             notify_mapped_image(&sec_ref, target_pid, out_base, out_size);
             status
         }
-        Err(e) => e,
+        Err(e) => e.as_raw(),
     };
     if !nt_success(st) && crate::debug::trace_miss() {
         let is_sys = proc.is_system();

@@ -83,8 +83,11 @@ pub(crate) unsafe extern "C" fn ObReferenceObjectByName(
             ctx,
         )
     } {
-        Ok(res) => res,
-        Err(st) => return st,
+        Ok(OpenOutcome::Opened(found, granted, parse_st, parsed)) => {
+            (found, granted, parse_st, parsed)
+        }
+        Ok(OpenOutcome::Reparse) => return STATUS_REPARSE,
+        Err(st) => return st.as_raw(),
     };
     if !access_state.is_null() {
         let as_ptr = access_state.cast::<nk_ntabi::se::ACCESS_STATE>();
@@ -130,7 +133,7 @@ pub(crate) unsafe extern "C" fn ObOpenObjectByName(
     } {
         Ok(Some(oa)) => oa,
         Ok(None) => return STATUS_INVALID_PARAMETER,
-        Err(st) => return st,
+        Err(st) => return st.as_raw(),
     };
     let root = oa.root();
     let oa_attrs = oa.attributes();
@@ -172,7 +175,7 @@ pub(crate) unsafe extern "C" fn ObOpenObjectByName(
             ctx,
         )
     } {
-        Ok((found, granted, parse_st, parsed)) => {
+        Ok(OpenOutcome::Opened(found, granted, parse_st, parsed)) => {
             if !access_state.is_null() {
                 let as_ptr = access_state.cast::<nk_ntabi::se::ACCESS_STATE>();
                 // SAFETY: caller supplied a live `ACCESS_STATE`.
@@ -190,7 +193,7 @@ pub(crate) unsafe extern "C" fn ObOpenObjectByName(
             // object always reports `ObOpenHandle (1)` even if it currently has
             // zero open handles (e.g. a permanent or kernel-referenced object).
             let existing =
-                !parsed || found.handle_count() > 0 || parse_st == STATUS_OBJECT_NAME_EXISTS;
+                !parsed || found.handle_count() > 0 || parse_st == NtSuccess::OBJECT_NAME_EXISTS;
             let open_reason = u32::from(existing);
             match found.open_handle_with_reason(
                 granted,
@@ -205,18 +208,19 @@ pub(crate) unsafe extern "C" fn ObOpenObjectByName(
                 Err(st) => Err(st),
             }
         }
+        Ok(OpenOutcome::Reparse) => return STATUS_REPARSE,
         Err(st) => Err(st),
     };
     let (h, ok_st) = match result {
         Ok(pair) => pair,
-        Err(st) => return st,
+        Err(st) => return st.as_raw(),
     };
     // `ObOpenObjectByName` is a kernel DDI whose `Handle` out-parameter is
     // always a kernel-mode pointer, even when `AccessMode == UserMode` (which
     // governs probing `ObjectAttributes` and access checks).
     // SAFETY: per the contract, `handle_out` is a writable kernel pointer.
     unsafe { handle_out.write_unaligned(h as *mut core::ffi::c_void) };
-    ok_st
+    ok_st.as_raw()
 }
 
 /// [`ObQueryNameString`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-obquerynamestring):

@@ -601,17 +601,20 @@ fn cancel_sync_io(opened: u64) -> Result<u32, &'static str> {
 fn file_lock_contention(_opened: u64) -> Result<u32, &'static str> {
     struct LockCtx {
         file: *mut FILE_OBJECT,
+        handle: u64,
         rounds: u32,
         completed: AtomicU32,
         alert_status: AtomicI32,
         alert_thread: AtomicUsize,
+        zw_alert_status: AtomicI32,
+        zw_alert_thread: AtomicUsize,
     }
     fn contender(arg: usize) {
         let ctx = arg as *mut LockCtx;
         // SAFETY: `ctx` and `(*ctx).file` outlive all worker threads.
         unsafe {
             for _ in 0..(*ctx).rounds {
-                if let Ok(_lock) = file::FileObjectLock::acquire(
+                if let Ok(file::FileLockOutcome::Acquired(_lock)) = file::FileObjectLock::acquire(
                     (*ctx).file,
                     crate::syscall::capture::PreviousMode::Kernel,
                 ) {
@@ -633,10 +636,37 @@ fn file_lock_contention(_opened: u64) -> Result<u32, &'static str> {
                 (*ctx).file,
                 crate::syscall::capture::PreviousMode::Kernel,
             ) {
-                Ok(_lock) => STATUS_SUCCESS,
-                Err(st) => st,
+                Ok(file::FileLockOutcome::Acquired(_lock)) => STATUS_SUCCESS,
+                Ok(file::FileLockOutcome::Interrupted(st)) => st.as_raw(),
+                Err(e) => e.as_raw(),
             };
             (*ctx).alert_status.store(st, Ordering::Release);
+        }
+    }
+    fn zw_alertable_waiter(arg: usize) {
+        let ctx = arg as *mut LockCtx;
+        // SAFETY: `ctx` and `(*ctx).handle` outlive this thread.
+        unsafe {
+            (*ctx)
+                .zw_alert_thread
+                .store(thread::current_id(), Ordering::Release);
+            let mut iosb = IO_STATUS_BLOCK {
+                Status: 0,
+                Information: 0,
+            };
+            let mut buf = [0u8; 4];
+            let st = crate::syscall::zw::ZwReadFile(
+                nk_ntabi::ob::Handle::from_u64((*ctx).handle),
+                nk_ntabi::ob::Handle::NULL,
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+                &raw mut iosb,
+                buf.as_mut_ptr().cast(),
+                buf.len() as u32,
+                core::ptr::null(),
+                core::ptr::null(),
+            );
+            (*ctx).zw_alert_status.store(st, Ordering::Release);
         }
     }
 
@@ -656,15 +686,18 @@ fn file_lock_contention(_opened: u64) -> Result<u32, &'static str> {
 
     let mut ctx = LockCtx {
         file: fo,
+        handle: h,
         rounds: 40,
         completed: AtomicU32::new(0),
         alert_status: AtomicI32::new(-1),
         alert_thread: AtomicUsize::new(0),
+        zw_alert_status: AtomicI32::new(-1),
+        zw_alert_thread: AtomicUsize::new(0),
     };
 
     // Part 1: Alertable waiter returns STATUS_ALERTED while lock is held.
     // SAFETY: `fo_ref` keeps `fo` live.
-    let Ok(parent_lock) = (unsafe {
+    let Ok(file::FileLockOutcome::Acquired(parent_lock)) = (unsafe {
         file::FileObjectLock::acquire(fo, crate::syscall::capture::PreviousMode::Kernel)
     }) else {
         let _ = file::close(h);
@@ -695,9 +728,37 @@ fn file_lock_contention(_opened: u64) -> Result<u32, &'static str> {
         unsafe { wait::wait(None, Some(-10_000)) };
     }
     thread::settle(before_threads);
+    // Part 1b: ZwReadFile through NtResult must preserve STATUS_ALERTED
+    // rather than collapsing it via NtError to STATUS_UNSUCCESSFUL.
+    let before_threads_zw = thread::count();
+    thread::create(
+        zw_alertable_waiter,
+        (&raw mut ctx).addr(),
+        thread::NORMAL_PRIORITY,
+        thread::ANYWHERE,
+    )
+    .map_err(|_| "could not spawn zw alertable waiter")?;
+    for _ in 0..200 {
+        let t = ctx.zw_alert_thread.load(Ordering::Acquire);
+        // SAFETY: `fo` is live; wait until waiter increments `Waiters`.
+        if t != 0 && unsafe { (*fo).Waiters.load(Ordering::Acquire) } > 0 {
+            // SAFETY: `t` is the live waiter thread.
+            unsafe {
+                wait::alert(
+                    t as *mut thread::Thread,
+                    crate::syscall::capture::PreviousMode::Kernel,
+                )
+            };
+            break;
+        }
+        // SAFETY: 1 ms delay.
+        unsafe { wait::wait(None, Some(-10_000)) };
+    }
+    thread::settle(before_threads_zw);
     drop(parent_lock);
 
     let alert_st = ctx.alert_status.load(Ordering::Acquire);
+    let zw_alert_st = ctx.zw_alert_status.load(Ordering::Acquire);
     // SAFETY: `fo` is live.
     let waiters_after_alert = unsafe { (*fo).Waiters.load(Ordering::Acquire) };
 
@@ -720,6 +781,9 @@ fn file_lock_contention(_opened: u64) -> Result<u32, &'static str> {
 
     if alert_st != STATUS_ALERTED {
         return Err("alerted FO_ALERTABLE_IO waiter did not return STATUS_ALERTED");
+    }
+    if zw_alert_st != STATUS_ALERTED {
+        return Err("alerted ZwReadFile on FO_ALERTABLE_IO did not return STATUS_ALERTED");
     }
     if waiters_after_alert != 0 || waiters_after != 0 {
         return Err("FILE_OBJECT.Waiters leaked or underflowed under contention/alert");

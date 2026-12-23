@@ -14,16 +14,16 @@ use super::atom;
 use crate::syscall::capture::{Requestor, UserInBuf, UserOut, UserOutBuf};
 use alloc::vec::Vec;
 use nk_ntabi::status::{
-    NTSTATUS, NtResult, NtSuccess, STATUS_INFO_LENGTH_MISMATCH, STATUS_INVALID_INFO_CLASS,
+    NtError, NtResult, NtSuccess, STATUS_INFO_LENGTH_MISMATCH, STATUS_INVALID_INFO_CLASS,
     STATUS_INVALID_PARAMETER,
 };
 
-fn capture_atom_name(atom_name: UserInBuf<'_>, length: u32) -> Result<Vec<u16>, NTSTATUS> {
+fn capture_atom_name(atom_name: UserInBuf<'_>, length: u32) -> Result<Vec<u16>, NtError> {
     if atom_name.is_null() || length == 0 {
         return Ok(Vec::new());
     }
     if length > 512 || (length & 1) != 0 {
-        return Err(STATUS_INVALID_PARAMETER);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     }
     let bytes = length as usize;
     let mut raw = crate::rt::try_zeroed_bytes(bytes)?;

@@ -23,7 +23,7 @@ use nk_memory::frames::Within;
 use nk_memory::heap::Usage;
 use nk_memory::heap::{Arena, HeapError};
 use nk_memory::pooltab::{self, Entry};
-use nk_ntabi::status::{NTSTATUS, STATUS_INSUFFICIENT_RESOURCES};
+use nk_ntabi::status::{NtError, STATUS_INSUFFICIENT_RESOURCES};
 
 const ARENA_PAGES: usize = 256;
 /// Requests at least this big bypass the arenas.
@@ -557,24 +557,25 @@ unsafe impl<T: Sync> Sync for PoolBox<T> {}
 
 impl<T> PoolBox<T> {
     /// Allocate raw pool storage sized and aligned for `T` under `tag`.
-    fn alloc_raw(tag: u32) -> Result<NonNull<T>, NTSTATUS> {
+    fn alloc_raw(tag: u32) -> Result<NonNull<T>, NtError> {
         const { assert!(align_of::<T>() <= PAGE_SIZE) };
         if size_of::<T>() == 0 {
             return Ok(NonNull::dangling());
         }
         if crate::rt::pool_refused() {
-            return Err(STATUS_INSUFFICIENT_RESOURCES);
+            return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
         }
         let size = if align_of::<T>() > 16 {
             size_of::<T>().max(PAGE_SIZE)
         } else {
             size_of::<T>()
         };
-        NonNull::new(alloc(size, tag).cast::<T>()).ok_or(STATUS_INSUFFICIENT_RESOURCES)
+        NonNull::new(alloc(size, tag).cast::<T>())
+            .ok_or(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES))
     }
 
     /// Fallibly allocate `value` in the executive pool under `tag`.
-    pub(crate) fn try_new(tag: u32, value: T) -> Result<Self, NTSTATUS> {
+    pub(crate) fn try_new(tag: u32, value: T) -> Result<Self, NtError> {
         let ptr = Self::alloc_raw(tag)?;
         // SAFETY: `ptr` is a fresh aligned slot for `T` (or dangling for ZST).
         unsafe { ptr.as_ptr().write(value) };
@@ -586,7 +587,7 @@ impl<T> PoolBox<T> {
 
     /// Fallibly allocate a zero-initialized `T` in the executive pool under `tag`.
     #[allow(dead_code)]
-    pub(crate) fn try_new_zeroed(tag: u32) -> Result<Self, NTSTATUS>
+    pub(crate) fn try_new_zeroed(tag: u32) -> Result<Self, NtError>
     where
         T: nk_pod::FromBytes,
     {
@@ -692,21 +693,22 @@ pub(crate) struct PoolBlock {
 
 impl PoolBlock {
     /// Fallibly allocate an uninitialized `len`-byte pool block under `tag`.
-    pub(crate) fn try_alloc(len: usize, tag: u32) -> Result<Self, NTSTATUS> {
+    pub(crate) fn try_alloc(len: usize, tag: u32) -> Result<Self, NtError> {
         if crate::rt::pool_refused() {
-            return Err(STATUS_INSUFFICIENT_RESOURCES);
+            return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
         }
-        let ptr = NonNull::new(alloc(len.max(1), tag)).ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
+        let ptr = NonNull::new(alloc(len.max(1), tag))
+            .ok_or(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES))?;
         Ok(Self { ptr, len })
     }
 
     /// Fallibly allocate a zero-initialized `len`-byte pool block under `tag`.
-    pub(crate) fn try_alloc_zeroed(len: usize, tag: u32) -> Result<Self, NTSTATUS> {
+    pub(crate) fn try_alloc_zeroed(len: usize, tag: u32) -> Result<Self, NtError> {
         if crate::rt::pool_refused() {
-            return Err(STATUS_INSUFFICIENT_RESOURCES);
+            return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
         }
-        let ptr =
-            NonNull::new(alloc_zeroed(len.max(1), tag)).ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
+        let ptr = NonNull::new(alloc_zeroed(len.max(1), tag))
+            .ok_or(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES))?;
         Ok(Self { ptr, len })
     }
 
@@ -717,15 +719,15 @@ impl PoolBlock {
         pool_type: u32,
         len: usize,
         tag: u32,
-    ) -> Result<Self, NTSTATUS> {
+    ) -> Result<Self, NtError> {
         if crate::rt::pool_refused() {
             if pool_type & RAISE_IF_ALLOCATION_FAILURE != 0 {
                 raise_no_memory();
             }
-            return Err(STATUS_INSUFFICIENT_RESOURCES);
+            return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
         }
         let ptr = NonNull::new(alloc_with_tag(pool_type, len, tag).cast::<u8>())
-            .ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
+            .ok_or(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES))?;
         Ok(Self { ptr, len })
     }
 
@@ -735,12 +737,12 @@ impl PoolBlock {
         len: usize,
         tag: u32,
         within: &Within,
-    ) -> Result<Self, NTSTATUS> {
+    ) -> Result<Self, NtError> {
         if crate::rt::pool_refused() {
-            return Err(STATUS_INSUFFICIENT_RESOURCES);
+            return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
         }
         let ptr = NonNull::new(alloc_contiguous(len, tag, within))
-            .ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
+            .ok_or(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES))?;
         Ok(Self { ptr, len })
     }
 
@@ -831,7 +833,7 @@ unsafe impl<T: Send + Sync> Sync for PoolArc<T> {}
 impl<T> PoolArc<T> {
     /// Fallibly allocate `value` in a reference-counted pool block under `tag`.
     #[allow(dead_code)]
-    pub(crate) fn try_new(tag: u32, value: T) -> Result<Self, NTSTATUS> {
+    pub(crate) fn try_new(tag: u32, value: T) -> Result<Self, NtError> {
         let boxed = PoolBox::try_new(
             tag,
             PoolArcInner {
@@ -932,12 +934,12 @@ impl<T> PoolVec<T> {
     }
 
     /// Fallibly pre-allocate room for `cap` elements.
-    pub(crate) fn try_with_capacity(cap: usize) -> Result<Self, NTSTATUS> {
+    pub(crate) fn try_with_capacity(cap: usize) -> Result<Self, NtError> {
         Ok(Self(crate::rt::try_vec_with_capacity(cap)?))
     }
 
     /// Fallibly clone `src` into a new `PoolVec<T>`.
-    pub(crate) fn try_from_slice(src: &[T]) -> Result<Self, NTSTATUS>
+    pub(crate) fn try_from_slice(src: &[T]) -> Result<Self, NtError>
     where
         T: Clone,
     {
@@ -945,21 +947,21 @@ impl<T> PoolVec<T> {
     }
 
     /// Fallibly reserve capacity for at least `additional` more elements.
-    pub(crate) fn try_reserve(&mut self, additional: usize) -> Result<(), NTSTATUS> {
+    pub(crate) fn try_reserve(&mut self, additional: usize) -> Result<(), NtError> {
         self.0
             .try_reserve(additional)
-            .map_err(|_| STATUS_INSUFFICIENT_RESOURCES)
+            .map_err(|_| nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES))
     }
 
     /// Fallibly append one element.
-    pub(crate) fn try_push(&mut self, value: T) -> Result<(), NTSTATUS> {
+    pub(crate) fn try_push(&mut self, value: T) -> Result<(), NtError> {
         self.try_reserve(1)?;
         self.0.push(value);
         Ok(())
     }
 
     /// Fallibly append all elements of `src`.
-    pub(crate) fn try_extend_from_slice(&mut self, src: &[T]) -> Result<(), NTSTATUS>
+    pub(crate) fn try_extend_from_slice(&mut self, src: &[T]) -> Result<(), NtError>
     where
         T: Copy,
     {

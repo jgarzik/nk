@@ -452,11 +452,7 @@ pub(crate) fn read_virtual_memory(
             buffer.write_slice_at(off, chunk)
         })?;
     number_of_bytes_read.write_opt(copied).ok();
-    if nt_error(status) {
-        Err(status.into())
-    } else {
-        NtSuccess::from_status(status)
-    }
+    NtSuccess::from_status(status)
 }
 
 /// `NtWriteVirtualMemory`.
@@ -483,11 +479,7 @@ pub(crate) fn write_virtual_memory(
             buffer.copy_to_slice_at(off, dst)
         })?;
     number_of_bytes_written.write_opt(copied).ok();
-    if nt_error(status) {
-        Err(status.into())
-    } else {
-        NtSuccess::from_status(status)
-    }
+    NtSuccess::from_status(status)
 }
 
 /// `NtFlushInstructionCache`.
@@ -821,11 +813,7 @@ pub(crate) fn flush_virtual_memory(
     if !io_status.is_null() {
         io_status.write_iosb(iosb).ok();
     }
-    if nt_error(iosb.Status) {
-        Err(iosb.Status.into())
-    } else {
-        NtSuccess::from_status(iosb.Status)
-    }
+    NtSuccess::from_status(iosb.Status)
 }
 
 /// `NtExtendSection`.

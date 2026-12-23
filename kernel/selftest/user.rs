@@ -2365,7 +2365,9 @@ nk_user_stub_cb_end:
                 reloc_bomb[0x98 + 116 + 5 * 8..0x98 + 120 + 5 * 8]
                     .copy_from_slice(&0x0200_0000u32.to_le_bytes());
                 if memory::view::create_image_section_from_bytes(&img_name, &reloc_bomb).err()
-                    != Some(nk_ntabi::status::STATUS_INVALID_IMAGE_FORMAT)
+                    != Some(nk_ntabi::nt_err!(
+                        nk_ntabi::status::STATUS_INVALID_IMAGE_FORMAT
+                    ))
                 {
                     return Err("oversized virtual .reloc directory was not rejected");
                 }
@@ -4284,6 +4286,7 @@ fn run_autochk_dirty(r: &mut Report, info: &BootInfo) {
 #[cfg(target_arch = "x86_64")]
 fn read_test_file_bytes(path: &str) -> Result<alloc::vec::Vec<u8>, nk_ntabi::status::NTSTATUS> {
     super::with_kernel_rq(|krq| crate::io::file::read_file_bytes_as(path, krq))
+        .map_err(nk_ntabi::status::NtError::as_raw)
 }
 
 /// Create a permanent named kernel event for WinPE user-mode scenarios.
@@ -4295,6 +4298,7 @@ fn create_test_event(
     super::with_kernel_rq(|krq| {
         crate::object::create_event_with_sd_ref(None, path, true, false, open_if, 0, 0, None, krq)
             .map(|(ev, existed)| (ev.into_typed_raw().cast(), existed))
+            .map_err(nk_ntabi::status::NtError::as_raw)
     })
 }
 

@@ -148,7 +148,7 @@ pub(crate) unsafe extern "C" fn IoOpenDeviceRegistryKey(
             unsafe { handle.write(h) };
             STATUS_SUCCESS
         }
-        Err(st) => st,
+        Err(st) => st.as_raw(),
     }
 }
 
@@ -254,7 +254,7 @@ pub(crate) unsafe extern "C" fn IoSetDevicePropertyData(
     if kind == DEVPROP_TYPE_EMPTY {
         return match crate::registry::delete_tree(&path) {
             Ok(()) => STATUS_SUCCESS,
-            Err(status) => status,
+            Err(status) => status.as_raw(),
         };
     }
     let mut value = alloc::vec![0u8; size as usize];
@@ -267,7 +267,7 @@ pub(crate) unsafe extern "C" fn IoSetDevicePropertyData(
         &[("", DEVPROP_REGISTRY_TYPE | (kind & 0xFFFF), &value)],
     ) {
         Ok(()) => STATUS_SUCCESS,
-        Err(status) => status,
+        Err(status) => status.as_raw(),
     }
 }
 

@@ -31,16 +31,16 @@ use nk_object::handles::Attributes;
 /// With `holder`, the caller must also hold every SID in it and stand no
 /// lower than its integrity label, as Windows asks of whoever makes a
 /// namespace and of nobody who opens one: `STATUS_ACCESS_DENIED` otherwise.
-fn key(bytes: &[u8], holder: bool) -> Result<Vec<u8>, NTSTATUS> {
+fn key(bytes: &[u8], holder: bool) -> Result<Vec<u8>, NtError> {
     let parsed = boundary::parse(bytes).map_err(|error| match error {
-        boundary::Error::Invalid => STATUS_INVALID_PARAMETER,
-        boundary::Error::DuplicateName => STATUS_DUPLICATE_NAME,
-        boundary::Error::DuplicateLabel => STATUS_DUPLICATE_OBJECTID,
-        boundary::Error::NoMemory => STATUS_INSUFFICIENT_RESOURCES,
+        boundary::Error::Invalid => nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER),
+        boundary::Error::DuplicateName => nk_ntabi::nt_err!(STATUS_DUPLICATE_NAME),
+        boundary::Error::DuplicateLabel => nk_ntabi::nt_err!(STATUS_DUPLICATE_OBJECTID),
+        boundary::Error::NoMemory => nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES),
     })?;
     if holder {
-        let token =
-            crate::security::token::snapshot_current_effective().ok_or(STATUS_ACCESS_DENIED)?;
+        let token = crate::security::token::snapshot_current_effective()
+            .ok_or(nk_ntabi::nt_err!(STATUS_ACCESS_DENIED))?;
         let holds_all = parsed
             .items()
             .filter(|item| item.kind == Kind::Sid)
@@ -50,7 +50,7 @@ fn key(bytes: &[u8], holder: bool) -> Result<Vec<u8>, NTSTATUS> {
             .label_level()
             .is_some_and(|level| level > token.integrity_level());
         if !holds_all || above {
-            return Err(STATUS_ACCESS_DENIED);
+            return Err(nk_ntabi::nt_err!(STATUS_ACCESS_DENIED));
         }
     }
     let mut key = crate::rt::try_zeroed_bytes(parsed.key_size())?;
@@ -121,7 +121,8 @@ pub(super) fn open_private_namespace_core(
 ) -> Result<handle::PendingHandle, NtError> {
     let key = key(descriptor_bytes, false)?;
     let attributes = oa.as_ref().map_or(0, |oa| oa.attributes());
-    let directory = super::find_private(&key).ok_or(STATUS_OBJECT_PATH_NOT_FOUND)?;
+    let directory =
+        super::find_private(&key).ok_or(nk_ntabi::nt_err!(STATUS_OBJECT_PATH_NOT_FOUND))?;
     let granted = super::check_access_typed(
         &directory,
         desired_access,

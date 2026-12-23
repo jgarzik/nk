@@ -124,7 +124,7 @@ pub(crate) fn trace_control<'s>(
                     if let Some(n) = need {
                         return_length.write_opt(n).ok();
                     }
-                    Err(st.into())
+                    Err(st)
                 }
             }
         }

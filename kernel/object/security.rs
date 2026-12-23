@@ -325,7 +325,7 @@ pub(crate) unsafe fn query_via_procedure(
     body: *mut u8,
     proc: crate::kcore::seh::DriverFn<object::OB_SECURITY_METHOD>,
     information: u32,
-) -> Result<Option<alloc::vec::Vec<u8>>, NTSTATUS> {
+) -> Result<Option<alloc::vec::Vec<u8>>, NtError> {
     let mut info = information;
     let mut needed = 0u32;
     let mut obj_sd = core::ptr::null_mut();
@@ -355,20 +355,17 @@ pub(crate) unsafe fn query_via_procedure(
         return Ok(None);
     }
     if st != nk_ntabi::status::STATUS_BUFFER_TOO_SMALL {
-        return Err(if st == STATUS_SUCCESS {
-            STATUS_INVALID_PARAMETER
-        } else {
-            st
-        });
+        return Err(NtError::try_from(st).unwrap_or(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER)));
     }
     let mut len = needed as usize;
     for _ in 0..4 {
         let Ok(mut buf) = crate::rt::try_vec_with_capacity::<u8>(len) else {
-            return Err(STATUS_INSUFFICIENT_RESOURCES);
+            return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
         };
         buf.resize(len, 0);
         let ptr = buf.as_mut_ptr();
-        let req_len = u32::try_from(len).map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
+        let req_len =
+            u32::try_from(len).map_err(|_| nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES))?;
         let (st2, cap, maybe_buf) =
             crate::kcore::seh::drop_on_unwind(core::cell::Cell::new(Some(buf)), |buf_slot| {
                 let mut cap = req_len;
@@ -390,16 +387,14 @@ pub(crate) unsafe fn query_via_procedure(
                     )
                     .unwrap_or(STATUS_INVALID_PARAMETER)
                 };
-                let out = (st2 == STATUS_SUCCESS).then(|| buf_slot.take()).flatten();
+                let out = nt_success(st2).then(|| buf_slot.take()).flatten();
                 (st2, cap, out)
             });
         if st2 == nk_ntabi::status::STATUS_BUFFER_TOO_SMALL && (cap as usize) > len {
             len = cap as usize;
             continue;
         }
-        if st2 != STATUS_SUCCESS {
-            return Err(st2);
-        }
+        NtSuccess::from_status(st2)?;
         let mut buf = maybe_buf.unwrap_or_default();
         buf.truncate((cap as usize).min(buf.len()));
         return if buf.is_empty() {
@@ -408,7 +403,7 @@ pub(crate) unsafe fn query_via_procedure(
             Ok(Some(buf))
         };
     }
-    Err(nk_ntabi::status::STATUS_BUFFER_TOO_SMALL)
+    Err(nk_ntabi::nt_err!(nk_ntabi::status::STATUS_BUFFER_TOO_SMALL))
 }
 
 /// Invoke `f` with the immutable bytes of `body`'s self-relative security
@@ -422,7 +417,7 @@ pub(crate) unsafe fn query_via_procedure(
 pub(crate) unsafe fn with_object_sd<R>(
     body: *mut u8,
     f: impl FnOnce(Option<&[u8]>) -> R,
-) -> Result<R, NTSTATUS> {
+) -> Result<R, NtError> {
     // SAFETY: per the contract.
     let ty = unsafe { object::type_of(body) };
     let proc = ty.security_procedure();

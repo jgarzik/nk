@@ -310,23 +310,23 @@ pub(crate) fn snapshot_process_threads(pid: u64) -> alloc::vec::Vec<ObRef<Thread
 }
 
 /// Look up a live `EPROCESS` by `pid` and return a referenced handle to it.
-pub(crate) fn lookup_process(pid: u64) -> Result<ObRef<Process>, NTSTATUS> {
+pub(crate) fn lookup_process(pid: u64) -> Result<ObRef<Process>, NtError> {
     let guard = CID_TABLE.lock();
     let Some(CidEntry::Process(weak)) = guard.0.get(pid) else {
-        return Err(STATUS_INVALID_CID);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_CID));
     };
     // SAFETY: `weak` resides in `CID_TABLE` and `guard.witness()` proves `CID_TABLE` is held.
-    unsafe { weak.upgrade(guard.witness()) }.ok_or(STATUS_INVALID_CID)
+    unsafe { weak.upgrade(guard.witness()) }.ok_or(nk_ntabi::nt_err!(STATUS_INVALID_CID))
 }
 
 /// Look up a live `ETHREAD` by `tid` and return a referenced handle to it.
-pub(crate) fn lookup_thread(tid: u64) -> Result<ObRef<Thread>, NTSTATUS> {
+pub(crate) fn lookup_thread(tid: u64) -> Result<ObRef<Thread>, NtError> {
     let guard = CID_TABLE.lock();
     let Some(CidEntry::Thread { weak, .. }) = guard.0.get(tid) else {
-        return Err(STATUS_INVALID_CID);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_CID));
     };
     // SAFETY: `weak` resides in `CID_TABLE` and `guard.witness()` proves `CID_TABLE` is held.
-    unsafe { weak.upgrade(guard.witness()) }.ok_or(STATUS_INVALID_CID)
+    unsafe { weak.upgrade(guard.witness()) }.ok_or(nk_ntabi::nt_err!(STATUS_INVALID_CID))
 }
 
 /// Look up a live `ETHREAD` by its object body address and return a referenced

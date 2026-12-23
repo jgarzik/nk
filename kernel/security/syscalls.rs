@@ -257,7 +257,7 @@ pub(crate) fn adjust_privileges_token(
     if disable_all_privileges == 0 {
         let entries = new_state
             .capture_entries(MAX_PRIVS)?
-            .ok_or(STATUS_INVALID_PARAMETER)?;
+            .ok_or(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER))?;
         for la in entries {
             let luid =
                 u64::from(la.Luid.LowPart) | (u64::from(la.Luid.HighPart.cast_unsigned()) << 32);
@@ -322,9 +322,9 @@ pub(crate) fn set_information_token(
     use nk_security::information::{SetDecodeError, TokenSet, TokenSetClass};
 
     let map_decode_err = |e: SetDecodeError| match e {
-        SetDecodeError::InfoLengthMismatch => STATUS_INFO_LENGTH_MISMATCH,
-        SetDecodeError::InvalidParameter => STATUS_INVALID_PARAMETER,
-        SetDecodeError::InvalidSid => STATUS_INVALID_SID,
+        SetDecodeError::InfoLengthMismatch => nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH),
+        SetDecodeError::InvalidParameter => nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER),
+        SetDecodeError::InvalidSid => nk_ntabi::nt_err!(STATUS_INVALID_SID),
     };
 
     let base = zwtoken::lookup_token::<NoAccess>(token_handle, rq)?;
@@ -665,7 +665,7 @@ pub(crate) fn create_token_ex<'s>(
     let mut cap_groups = Vec::new();
     for entry in groups
         .capture_entries(1024)?
-        .ok_or(STATUS_INVALID_PARAMETER)?
+        .ok_or(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER))?
     {
         let attrs = entry.Attributes;
         let sid = entry
@@ -680,7 +680,7 @@ pub(crate) fn create_token_ex<'s>(
     let mut cap_privs = Vec::new();
     for entry in privileges
         .capture_entries(1024)?
-        .ok_or(STATUS_INVALID_PARAMETER)?
+        .ok_or(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER))?
     {
         let luid =
             (u64::from(entry.Luid.HighPart.cast_unsigned()) << 32) | u64::from(entry.Luid.LowPart);
@@ -847,7 +847,7 @@ pub(crate) fn adjust_groups_token(
     if reset_to_default == 0 {
         for entry in new_state
             .capture_entries(MAX_GROUPS)?
-            .ok_or(STATUS_INVALID_PARAMETER)?
+            .ok_or(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER))?
         {
             let attrs = entry.Attributes;
             let sid = entry
@@ -865,7 +865,7 @@ pub(crate) fn adjust_groups_token(
                 return_length.write_opt(needed)?;
                 return Err(nk_ntabi::nt_err!(STATUS_BUFFER_TOO_SMALL));
             }
-            token::AdjustGroupsOutcome::Error(st) => return Err(st.into()),
+            token::AdjustGroupsOutcome::Error(st) => return Err(st),
         };
 
     return_length.write_opt(needed)?;

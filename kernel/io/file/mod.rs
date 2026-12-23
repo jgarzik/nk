@@ -57,7 +57,7 @@ pub(crate) enum IoError {
     NoMemory,
     /// The handle does not name an open file, or (for user mode) was
     /// not granted the access the request needs: the status says which.
-    Handle(NTSTATUS),
+    Handle(NtError),
     /// The driver returned something other than `STATUS_PENDING` without
     /// having completed the request, which the driver contract forbids.
     NotCompleted {
@@ -71,26 +71,23 @@ pub(crate) enum IoError {
     },
     /// The I/O manager cannot use a buffer of the request: no driver
     /// saw it, and it fails with this status.
-    Refused(NTSTATUS),
+    Refused(NtError),
 }
 
 impl IoError {
     /// Canonical conversion of an I/O manager error to an `NTSTATUS`.
     /// Never turns a `StatusMismatch` or `NotCompleted` into a success status.
-    pub(crate) fn status(self) -> NTSTATUS {
+    pub(crate) fn status(self) -> NtError {
         match self {
-            Self::NoMemory => STATUS_INSUFFICIENT_RESOURCES,
+            Self::NoMemory => nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES),
             Self::Handle(s) | Self::Refused(s) => s,
             Self::NotCompleted { dispatch_status: s }
             | Self::StatusMismatch {
                 dispatch_status: s, ..
-            } => {
-                if nt_error(s) {
-                    s
-                } else {
-                    STATUS_UNSUCCESSFUL
-                }
-            }
+            } => match NtError::try_from(s) {
+                Ok(err) if nt_error(err.as_raw()) => err,
+                _ => nk_ntabi::nt_err!(STATUS_UNSUCCESSFUL),
+            },
         }
     }
 }
@@ -385,7 +382,7 @@ pub(crate) fn reference_file_for_io(
     handle: u64,
     rq: &Requestor<'_>,
     needs: Needs,
-) -> Result<(ObRef<FILE_OBJECT>, u32), NTSTATUS> {
+) -> Result<(ObRef<FILE_OBJECT>, u32), NtError> {
     let granted = handle::lookup::<FILE_OBJECT, handle::NoAccess>(
         nk_ntabi::ob::Handle::from_u64(handle),
         rq,
@@ -400,13 +397,13 @@ pub(crate) fn reference_file_for_io(
     if rq.is_user() {
         match needs {
             Needs::All(req) if (mask & req) != req => {
-                return Err(STATUS_ACCESS_DENIED);
+                return Err(nk_ntabi::nt_err!(STATUS_ACCESS_DENIED));
             }
             Needs::Write if !may_write(mask, flags) => {
-                return Err(STATUS_ACCESS_DENIED);
+                return Err(nk_ntabi::nt_err!(STATUS_ACCESS_DENIED));
             }
             Needs::Any(req) if req != 0 && (mask & req) == 0 => {
-                return Err(STATUS_ACCESS_DENIED);
+                return Err(nk_ntabi::nt_err!(STATUS_ACCESS_DENIED));
             }
             _ => {}
         }
@@ -486,7 +483,7 @@ impl Buffer {
     pub(super) fn capture_bytes(
         self,
         rq: &crate::syscall::capture::Requestor<'_>,
-    ) -> Result<Vec<u8>, NTSTATUS> {
+    ) -> Result<Vec<u8>, NtError> {
         self.inner.capture_bytes(rq)
     }
 
@@ -504,7 +501,7 @@ impl Buffer {
 
 /// Refuse a user-mode request whose buffer the I/O manager cannot use:
 /// the status of the exception Windows' own probe raises and catches.
-pub(super) const REFUSED: IoError = IoError::Refused(STATUS_ACCESS_VIOLATION);
+pub(super) const REFUSED: IoError = IoError::Refused(nk_ntabi::nt_err!(STATUS_ACCESS_VIOLATION));
 
 /// Probe a user-mode requestor's buffer for reading: it lies in the
 /// user range. Nothing is touched (`ProbeForRead`).
@@ -547,6 +544,17 @@ pub(crate) struct FileObjectLock {
     _not_send: core::marker::PhantomData<*mut ()>,
 }
 
+/// Result of acquiring a synchronous [`FILE_OBJECT`] serialization lock.
+///
+/// An alertable wait interrupted by `STATUS_ALERTED` or `STATUS_USER_APC`
+/// returns [`Self::Interrupted`] carrying a typed [`nk_ntabi::status::NtSuccess`]
+/// so callers return that wait status directly rather than coercing it to an
+/// error.
+pub(crate) enum FileLockOutcome<T> {
+    Acquired(T),
+    Interrupted(nk_ntabi::status::NtSuccess),
+}
+
 impl FileObjectLock {
     /// Acquire `file`'s per-file serialization lock (`IopAcquireFileObjectLock`).
     ///
@@ -561,7 +569,7 @@ impl FileObjectLock {
     pub(crate) unsafe fn acquire(
         file: *mut FILE_OBJECT,
         mode: PreviousMode,
-    ) -> Result<Self, NTSTATUS> {
+    ) -> Result<FileLockOutcome<Self>, nk_ntabi::status::NtError> {
         use core::sync::atomic::Ordering;
         // SAFETY: caller guarantees `file` is a live `FILE_OBJECT`.
         let alertable = unsafe { (*file).Flags.load(Ordering::Acquire) } & FO_ALERTABLE_IO != 0;
@@ -578,10 +586,10 @@ impl FileObjectLock {
             }
             .is_ok();
             if acquired {
-                return Ok(Self {
+                return Ok(FileLockOutcome::Acquired(Self {
                     file,
                     _not_send: core::marker::PhantomData,
-                });
+                }));
             }
             // SAFETY: `file` is a live `FILE_OBJECT` kept alive by the caller.
             // SeqCst: pairs with `FileObjectLock::drop`'s store(Busy)/load(Waiters) Dekker.
@@ -598,10 +606,10 @@ impl FileObjectLock {
                 // SAFETY: `file` is a live `FILE_OBJECT`; balances the `fetch_add` above.
                 // SeqCst: pairs with `FileObjectLock::drop`'s load(Waiters) Dekker.
                 unsafe { (*file).Waiters.fetch_sub(1, Ordering::SeqCst) };
-                return Ok(Self {
+                return Ok(FileLockOutcome::Acquired(Self {
                     file,
                     _not_send: core::marker::PhantomData,
-                });
+                }));
             }
             // SAFETY: `lock_ptr` points to `file.Lock` which stays live while `file` is held.
             let st =
@@ -610,7 +618,8 @@ impl FileObjectLock {
             // SeqCst: pairs with `FileObjectLock::drop`'s load(Waiters) Dekker.
             unsafe { (*file).Waiters.fetch_sub(1, Ordering::SeqCst) };
             if st != STATUS_SUCCESS {
-                return Err(st);
+                let ok_st = nk_ntabi::status::NtSuccess::from_status(st)?;
+                return Ok(FileLockOutcome::Interrupted(ok_st));
             }
         }
     }
@@ -761,14 +770,14 @@ pub(in crate::io::file) fn with_kernel_rq<R>(f: impl FnOnce(&Requestor<'_>) -> R
 
 /// Read an entire file from the NT namespace under `KernelMode` (for kernel
 /// image/driver loading and system file reads).
-pub(crate) fn read_kernel_file_bytes(path: &str) -> Result<Vec<u8>, NTSTATUS> {
+pub(crate) fn read_kernel_file_bytes(path: &str) -> Result<Vec<u8>, NtError> {
     with_kernel_rq(|rq| read_file_bytes_as(path, rq))
 }
 
 /// Read an entire file from the NT namespace using `rq` for object
 /// namespace and file-system/device DACL enforcement, keeping the
 /// internal handle strictly kernel-only so user mode cannot close or hijack it.
-pub(crate) fn read_file_bytes_as(path: &str, rq: &Requestor<'_>) -> Result<Vec<u8>, NTSTATUS> {
+pub(crate) fn read_file_bytes_as(path: &str, rq: &Requestor<'_>) -> Result<Vec<u8>, NtError> {
     const GENERIC_READ_SYNC: u32 = 0x8010_0000;
     const SHARE_READ_WRITE: u32 = 0x3;
     let req = OpenRequest {
@@ -782,14 +791,14 @@ pub(crate) fn read_file_bytes_as(path: &str, rq: &Requestor<'_>) -> Result<Vec<u
         .map_err(IoError::status)?;
     let eof = i64::from_le_bytes(std_info[8..16].try_into().unwrap_or([0; 8]));
     if eof <= 0 || eof > 64 * 1024 * 1024 {
-        return Err(STATUS_INVALID_IMAGE_FORMAT);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_IMAGE_FORMAT));
     }
     let Ok(total) = usize::try_from(eof) else {
-        return Err(STATUS_INVALID_IMAGE_FORMAT);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_IMAGE_FORMAT));
     };
     let mut buf = Vec::new();
     if buf.try_reserve_exact(total).is_err() {
-        return Err(STATUS_INSUFFICIENT_RESOURCES);
+        return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
     }
     buf.resize(total, 0);
     let mut off = 0usize;

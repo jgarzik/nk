@@ -549,6 +549,7 @@ pub(crate) unsafe fn ioctl(
             } else {
                 // SAFETY: fault-protected copy to caller `UserBuffer` under authoritative IRP mode.
                 unsafe { capture::ddi::copy_to_caller(user_out, &out, mode) }
+                    .map_err(nk_ntabi::status::NtError::as_raw)
             };
             if copy_res.is_err() {
                 // Restore dequeued events on copy-out fault so none are lost.

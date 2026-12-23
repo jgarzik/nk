@@ -77,7 +77,7 @@ pub(super) fn capture_one_handle(
     raw_handle: u64,
     hflags: u32,
     desired: u32,
-) -> Result<OwnedTransfer, NTSTATUS> {
+) -> Result<OwnedTransfer, NtError> {
     let (obj, info) = handle::reference_for(raw_handle, None, 0, rq)?;
     let ty = obj.object_type();
     let same_access = (hflags & ALPC_HANDLEFLG_DUPLICATE_SAME_ACCESS) != 0;
@@ -86,7 +86,7 @@ pub(super) fn capture_one_handle(
     } else {
         let req = ty.resolve_access(desired);
         if rq.is_user() && (req & !info.granted) != 0 {
-            return Err(STATUS_ACCESS_DENIED);
+            return Err(nk_ntabi::nt_err!(STATUS_ACCESS_DENIED));
         }
         req & info.granted
     };
@@ -148,7 +148,7 @@ pub(super) fn map_alpc_section_into_current(
     section_id: u64,
     req_size: usize,
     allow_peer: bool,
-) -> Result<AlpcPendingView, NTSTATUS> {
+) -> Result<AlpcPendingView, NtError> {
     let (owner_port, sec_ref, sec_offset, sec_size, writable) = {
         let st = STATE.read();
         let found = st.engine.ports_meta().find_map(|(owner_pid, meta)| {
@@ -167,7 +167,7 @@ pub(super) fn map_alpc_section_into_current(
                 })
         });
         let Some((owner_pid, cloned, offset, size, writable)) = found else {
-            return Err(STATUS_INVALID_HANDLE);
+            return Err(nk_ntabi::nt_err!(STATUS_INVALID_HANDLE));
         };
         let authorized = if allow_peer {
             st.engine.can_use_section(caller_port, owner_pid)
@@ -177,7 +177,7 @@ pub(super) fn map_alpc_section_into_current(
         if !authorized {
             drop(st);
             drop(cloned);
-            return Err(STATUS_INVALID_HANDLE);
+            return Err(nk_ntabi::nt_err!(STATUS_INVALID_HANDLE));
         }
         (owner_pid, cloned, offset, size, writable)
     };
@@ -246,13 +246,13 @@ pub(super) fn create_port_section_core(
         )
     };
 
-    let insert_res: Result<u64, (NTSTATUS, ObRef<crate::memory::section::Section>)> = {
+    let insert_res: Result<u64, (NtError, ObRef<crate::memory::section::Section>)> = {
         let mut st = STATE.lock();
         let next_id = st.next_section_id;
         match st.engine.port_meta_mut(port_id) {
             Some(meta) if meta.sections.len() < MAX_PORT_SECTIONS => {
                 if meta.sections.try_reserve(1).is_err() {
-                    Err((STATUS_INSUFFICIENT_RESOURCES, sec_ref))
+                    Err((nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES), sec_ref))
                 } else {
                     meta.sections.push(AlpcSection {
                         id: next_id,
@@ -266,15 +266,15 @@ pub(super) fn create_port_section_core(
                     Ok(next_id)
                 }
             }
-            Some(_) => Err((STATUS_INSUFFICIENT_RESOURCES, sec_ref)),
-            None => Err((STATUS_INVALID_PORT_HANDLE, sec_ref)),
+            Some(_) => Err((nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES), sec_ref)),
+            None => Err((nk_ntabi::nt_err!(STATUS_INVALID_PORT_HANDLE), sec_ref)),
         }
     };
     let sec_id = match insert_res {
         Ok(id) => id,
         Err((status, unused_ref)) => {
             drop(unused_ref);
-            return Err(status.into());
+            return Err(status);
         }
     };
     Ok((port_id, sec_id, size))
@@ -364,13 +364,13 @@ pub(super) fn create_security_context_core(
     let captured = capture_current_sender();
     let imp_level = req_imp.min(captured.effective_level);
     let tok_ref = captured.token;
-    let insert_res: Result<usize, (NTSTATUS, Option<ObRef<crate::security::token::TokenBody>>)> = {
+    let insert_res: Result<usize, (NtError, Option<ObRef<crate::security::token::TokenBody>>)> = {
         let mut st = STATE.lock();
         let next_id = st.next_sec_id;
         match st.engine.port_meta_mut(port_id) {
             Some(meta) if meta.sec_ctxs.len() < MAX_PORT_SEC_CTXS => {
                 if meta.sec_ctxs.try_reserve(1).is_err() {
-                    Err((STATUS_INSUFFICIENT_RESOURCES, tok_ref))
+                    Err((nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES), tok_ref))
                 } else {
                     meta.sec_ctxs.push(SecCtx {
                         handle: next_id,
@@ -381,15 +381,15 @@ pub(super) fn create_security_context_core(
                     Ok(next_id)
                 }
             }
-            Some(_) => Err((STATUS_INSUFFICIENT_RESOURCES, tok_ref)),
-            None => Err((STATUS_INVALID_PORT_HANDLE, tok_ref)),
+            Some(_) => Err((nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES), tok_ref)),
+            None => Err((nk_ntabi::nt_err!(STATUS_INVALID_PORT_HANDLE), tok_ref)),
         }
     };
     match insert_res {
         Ok(id) => Ok(id),
         Err((status, unused_tok)) => {
             drop(unused_tok);
-            Err(status.into())
+            Err(status)
         }
     }
 }

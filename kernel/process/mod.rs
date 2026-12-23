@@ -146,14 +146,14 @@ struct Start {
 static PENDING_STARTS: crate::kcore::SpinLock<alloc::vec::Vec<Option<Start>>> =
     crate::kcore::SpinLock::new(crate::kcore::Rank::TableLeaf, alloc::vec::Vec::new());
 
-fn store_start(start: Start) -> Result<usize, NTSTATUS> {
+fn store_start(start: Start) -> Result<usize, NtError> {
     let mut slots = PENDING_STARTS.lock();
     if let Some(idx) = slots.iter().position(Option::is_none) {
         slots[idx] = Some(start);
         return Ok(idx);
     }
     if slots.try_reserve(1).is_err() {
-        return Err(STATUS_INSUFFICIENT_RESOURCES);
+        return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
     }
     let idx = slots.len();
     slots.push(Some(start));
@@ -243,7 +243,7 @@ pub(crate) unsafe fn create_system_thread_raw(
             rq,
         ) {
             Ok(p) => Some(p.into_inner()),
-            Err(st) => return st,
+            Err(st) => return st.as_raw(),
         }
     } else {
         None
@@ -295,7 +295,7 @@ pub(crate) unsafe fn create_system_thread_raw(
                 unsafe { thread_handle.write_unaligned(handle as *mut c_void) };
                 STATUS_SUCCESS
             }
-            Err(status) => status,
+            Err(status) => status.as_raw(),
         }
     };
     // SAFETY: caller guarantees `routine` may be called with `start_context` in a new thread.
@@ -351,14 +351,14 @@ pub(crate) fn check_process_or_thread_access<T>(
     obj: &object::ObRef<T>,
     desired_access: u32,
     rq: &capture::Requestor<'_>,
-) -> Result<u32, NTSTATUS> {
+) -> Result<u32, NtError> {
     match obj.check_access(desired_access, rq.mode(), false) {
         Ok(g) => Ok(g),
-        Err(STATUS_ACCESS_DENIED) => {
+        Err(e) if e == nk_ntabi::nt_err!(STATUS_ACCESS_DENIED) => {
             if rq.has_privilege(nk_security::token::SE_DEBUG_PRIVILEGE) {
                 Ok(obj.object_type().resolve_access(desired_access))
             } else {
-                Err(STATUS_ACCESS_DENIED)
+                Err(nk_ntabi::nt_err!(STATUS_ACCESS_DENIED))
             }
         }
         Err(st) => Err(st),
@@ -371,7 +371,7 @@ fn open_process_core(
     desired_access: u32,
     oa_attrs: u32,
     cid: CLIENT_ID,
-) -> Result<handle::PendingHandle, NTSTATUS> {
+) -> Result<handle::PendingHandle, NtError> {
     use nk_ntabi::ob::OBJ_INHERIT;
     let pid = cid.UniqueProcess.as_u64();
     let tid = cid.UniqueThread.as_u64();
@@ -379,7 +379,7 @@ fn open_process_core(
         let th = cid::lookup_thread(tid)?;
         let th_pid = process::thread_pid(&th) as u64;
         if pid != 0 && th_pid != pid {
-            return Err(STATUS_INVALID_CID);
+            return Err(nk_ntabi::nt_err!(STATUS_INVALID_CID));
         }
         let p = process::thread_process(&th);
         // SAFETY: `th` holds a reference to a live `ETHREAD`, whose process stays
@@ -407,7 +407,7 @@ fn open_thread_core(
     desired_access: u32,
     oa_attrs: u32,
     cid: CLIENT_ID,
-) -> Result<handle::PendingHandle, NTSTATUS> {
+) -> Result<handle::PendingHandle, NtError> {
     use nk_ntabi::ob::OBJ_INHERIT;
     let pid = cid.UniqueProcess.as_u64();
     let tid = cid.UniqueThread.as_u64();
@@ -415,7 +415,7 @@ fn open_thread_core(
     if pid != 0 {
         let th_pid = process::thread_pid(&target) as u64;
         if th_pid != pid {
-            return Err(STATUS_INVALID_CID);
+            return Err(nk_ntabi::nt_err!(STATUS_INVALID_CID));
         }
     }
     let granted = check_process_or_thread_access(&target, desired_access, rq)?;
