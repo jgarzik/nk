@@ -16,6 +16,7 @@
 #![allow(non_snake_case)]
 
 mod attr;
+mod clist;
 pub(crate) mod exports;
 mod lpc;
 mod msg;
@@ -377,6 +378,8 @@ pub(super) struct PortMeta {
     pub(super) reserves: Vec<(usize, usize)>,
     /// Security contexts created on this port (`NtAlpcCreateSecurityContext`).
     pub(super) sec_ctxs: Vec<SecCtx>,
+    /// Optional completion list registered via `NtAlpcSetInformation` (class 6).
+    completion_list: Option<alloc::boxed::Box<clist::CompletionList>>,
 }
 
 /// Authenticated sender identity snapshotted at **send** time on the sending
@@ -516,10 +519,38 @@ static DELIVERED_SENDERS: PushLock<DeliveredSenderTable> = PushLock::ranked(
 );
 
 /// Record an authenticated delivered message in [`DELIVERED_SENDERS`], using
-/// the sender identity captured at send time.
+/// the sender identity captured at send time and the current process as
+/// `receiving_pid`.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn record_delivered_sender(
     receiving_port: PortId,
+    msg_id: u32,
+    pid: usize,
+    tid: usize,
+    impersonation_level: u32,
+    expects_reply: bool,
+    captured: Option<CapturedSender>,
+) {
+    let (receiving_pid, _) = current_ids();
+    record_delivered_sender_with_pid(
+        receiving_port,
+        receiving_pid,
+        msg_id,
+        pid,
+        tid,
+        impersonation_level,
+        expects_reply,
+        captured,
+    );
+}
+
+/// Record an authenticated delivered message in [`DELIVERED_SENDERS`] with an
+/// explicit `receiving_pid` (used both by normal receive and completion-list
+/// direct delivery from another sending process).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn record_delivered_sender_with_pid(
+    receiving_port: PortId,
+    receiving_pid: usize,
     msg_id: u32,
     pid: usize,
     tid: usize,
@@ -582,7 +613,6 @@ pub(super) fn record_delivered_sender(
                 }
             }
         }
-        let (receiving_pid, _) = current_ids();
         tbl.entries.insert(
             msg_id,
             DeliveredSender {
@@ -882,6 +912,20 @@ pub(super) fn alpc_err(e: AlpcError) -> NtError {
     }
 }
 
+/// Deferred sender record for a message delivered directly into a server's
+/// completion list, installed into [`DELIVERED_SENDERS`] in [`ReadyWake::fire_inner`]
+/// outside `STATE` and strictly before posting the IOCP wakeup packet.
+struct ClSenderRecord {
+    receiving_port: PortId,
+    receiving_pid: usize,
+    msg_id: u32,
+    pid: usize,
+    tid: usize,
+    impersonation_level: u32,
+    expects_reply: bool,
+    captured: Option<CapturedSender>,
+}
+
 /// Prepared wake notifications with live object references safe to fire after
 /// dropping `STATE`.
 ///
@@ -893,17 +937,87 @@ pub(super) fn alpc_err(e: AlpcError) -> NtError {
 pub(super) struct ReadyWake {
     port: Option<ObRef<AlpcPort>>,
     iocp: Option<(ObRef<completion::IoCompletion>, usize)>,
+    iocp_apc: usize,
+    iocp_count: usize,
+    cl_senders: Vec<ClSenderRecord>,
     callback: Option<(ObRef<crate::executive::callback::Callback>, usize)>,
     waiter: Option<Arc<WaiterEvent>>,
 }
 
 impl ReadyWake {
     pub(super) fn prepare(
-        st: &crate::executive::pushlock::WriteGuard<'_, AlpcState>,
+        st: &mut crate::executive::pushlock::WriteGuard<'_, AlpcState>,
         wake: KernelWake,
     ) -> Self {
+        let mut cl_senders = Vec::new();
+        let mut cl_delivered = 0usize;
+        let mut wake_port = wake.port;
+        let mut iocp = wake.iocp;
+        let mut iocp_apc = 0usize;
+        let mut iocp_count = usize::from(iocp.is_some());
+
+        if let Some(dst_port) = wake.port {
+            let cl_owner_pid = st
+                .engine
+                .port_meta(dst_port)
+                .and_then(|m| m.completion_list.as_ref())
+                .and_then(|cl| (!cl.rundown).then_some(cl.owner_pid));
+            if let Some(receiving_pid) = cl_owner_pid {
+                loop {
+                    let posted = match (
+                        st.engine.peek_inbox_front(dst_port),
+                        st.engine
+                            .port_meta(dst_port)
+                            .and_then(|m| m.completion_list.as_ref()),
+                    ) {
+                        (Some(front), Some(cl)) => clist::try_deliver_front(cl, front),
+                        _ => false,
+                    };
+                    if !posted {
+                        break;
+                    }
+                    let Ok(Some(mut msg)) = st.engine.try_receive(dst_port) else {
+                        break;
+                    };
+                    let cap = msg.sender.take();
+                    if !matches!(
+                        msg.msg_type & 0xFF,
+                        nk_ntabi::alpc::LPC_CANCELED
+                            | nk_ntabi::alpc::LPC_PORT_CLOSED
+                            | nk_ntabi::alpc::LPC_CLIENT_DIED
+                            | nk_ntabi::alpc::LPC_LOST_REPLY
+                    ) && cl_senders.try_reserve(1).is_ok()
+                    {
+                        cl_senders.push(ClSenderRecord {
+                            receiving_port: dst_port,
+                            receiving_pid,
+                            msg_id: msg.id.0,
+                            pid: msg.client_pid,
+                            tid: msg.client_tid,
+                            impersonation_level: msg.impersonation_level,
+                            expects_reply: msg.expects_reply,
+                            captured: cap,
+                        });
+                    } else {
+                        drop(cap);
+                    }
+                    cl_delivered += 1;
+                }
+                if cl_delivered > 0 {
+                    if iocp.is_none() {
+                        iocp = st.engine.port_iocp(dst_port).cloned();
+                    }
+                    iocp_apc = nk_ntabi::alpc::ALPC_COMPLETION_LIST_PACKET;
+                    iocp_count = cl_delivered;
+                    if st.engine.inbox_len(dst_port) == 0 {
+                        wake_port = None;
+                    }
+                }
+            }
+        }
+
         let witness = st.witness();
-        let port = wake.port.and_then(|pid| {
+        let port = wake_port.and_then(|pid| {
             let body = st.port_body(pid)?;
             // SAFETY: `body` lives in `STATE`'s port metadata table and is
             // unlinked in `port::deleted` under `STATE` before freeing.
@@ -911,13 +1025,28 @@ impl ReadyWake {
         });
         Self {
             port,
-            iocp: wake.iocp,
+            iocp,
+            iocp_apc,
+            iocp_count,
+            cl_senders,
             callback: wake.callback,
             waiter: wake.waiter,
         }
     }
 
     fn fire_inner(&mut self) {
+        for rec in core::mem::take(&mut self.cl_senders) {
+            record_delivered_sender_with_pid(
+                rec.receiving_port,
+                rec.receiving_pid,
+                rec.msg_id,
+                rec.pid,
+                rec.tid,
+                rec.impersonation_level,
+                rec.expects_reply,
+                rec.captured,
+            );
+        }
         if let Some(ev) = self.waiter.take() {
             ev.signal();
         }
@@ -925,7 +1054,9 @@ impl ReadyWake {
             port.arrived();
         }
         if let Some((iocp, key)) = self.iocp.take() {
-            let _ = iocp.post(key, 0, STATUS_SUCCESS, 0);
+            for _ in 0..self.iocp_count.max(1) {
+                let _ = iocp.post(key, self.iocp_apc, STATUS_SUCCESS, 0);
+            }
         }
         if let Some((cb, ctx)) = self.callback.take() {
             crate::executive::callback::notify(&cb, ctx, 0);
@@ -963,7 +1094,7 @@ pub(super) fn rollback_port(port_id: PortId, pending_msg_id: Option<nk_alpc::Mes
         let wakes = core::mem::take(&mut rem.wakes);
         let ready = wakes
             .into_iter()
-            .map(|w| ReadyWake::prepare(&st, w))
+            .map(|w| ReadyWake::prepare(&mut st, w))
             .collect::<Vec<_>>();
         (rem, ready, ab)
     };
@@ -1057,7 +1188,7 @@ pub(super) fn close_port(port_id: PortId) {
         let ready = closed
             .wakes
             .into_iter()
-            .map(|w| ReadyWake::prepare(&st, w))
+            .map(|w| ReadyWake::prepare(&mut st, w))
             .collect::<Vec<_>>();
         (
             ready,
@@ -1130,14 +1261,14 @@ pub(crate) unsafe extern "C" fn deleted(body: *mut c_void) {
         let mut ready = Vec::new();
         if ready.try_reserve_exact(wakes.len()).is_ok() {
             for w in wakes {
-                ready.push(ReadyWake::prepare(&st, w));
+                ready.push(ReadyWake::prepare(&mut st, w));
             }
         } else {
             // OOM during teardown: fire only direct waiter/handle-free wakes
             // without panicking.
             for w in wakes {
                 if w.waiter.is_some() && ready.try_reserve(1).is_ok() {
-                    ready.push(ReadyWake::prepare(&st, w));
+                    ready.push(ReadyWake::prepare(&mut st, w));
                 }
             }
         }

@@ -96,6 +96,25 @@ Server (smss / csrss)                      Client (kernel32 / wininit)
   via IOCP, `ALPC_PORFLG_WAITABLE_PORT` (`STATUS_UNSUCCESSFUL` when empty),
   or a kernel callback (`STATUS_TIMEOUT` when empty). A port binds at most one
   IOCP for life (`STATUS_PORT_ALREADY_SET` on a second).
+- **Completion lists and port information:** A port with an associated IOCP can
+  register a page-aligned user buffer (`>= 0x5000` bytes) via
+  `NtAlpcSetInformation` class 6. The kernel pins the buffer's physical frames
+  (`PinnedUserPages`) outside `STATE` and initializes the Windows 10
+  `_ALPC_COMPLETION_LIST_HEADER` (384 bytes), 2048-entry `List` ring (`0x1000`),
+  and 64-byte-chunk `Bitmap` (`0x3000`). On message arrival, `ReadyWake` drains
+  eligible messages directly into the pinned ring via the pure
+  `nk_alpc::completion_list` protocol (writing `PORT_MESSAGE` at
+  `0x4000 + off` and `ALPC_MESSAGE_ATTRIBUTES` at `align8(TotalLength)`),
+  records `DELIVERED_SENDERS` before posting IOCP packets with
+  `ApcContext = -1` (`ALPC_COMPLETION_LIST_PACKET`), and falls back to the
+  port inbox when in rundown (class 10), full, or carrying cross-process
+  views/handles. Class 7 unregisters and drops pinned frames outside `STATE`;
+  class 8 updates concurrency count; class 1 updates port attributes (exact
+  72 bytes); class 5 accepts 16-byte message-zone input; classes 0 and 11 fail
+  with `STATUS_INVALID_PARAMETER`. `NtAlpcQueryInformation` reports
+  `Flags |= 0x20000` on `Connection` ports (class 0), server `(SessionId,
+  ProcessId)` across all three port roles (class 12), and rejects class 11
+  with `STATUS_INVALID_PARAMETER`.
 - **Out-of-band transfers and sender metadata:** Supports shared section views
   (up to 64 MiB per ALPC section; active `(view_base, owner_pid)` pairs are
   tracked per port so `NtAlpcDeleteSectionView` rejects null, unknown, or

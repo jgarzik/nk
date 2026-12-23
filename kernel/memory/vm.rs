@@ -1910,6 +1910,243 @@ pub(crate) fn probe_and_lock_user_pin(
     .unwrap_or(Err(nk_ntabi::nt_err!(STATUS_ACCESS_VIOLATION)))
 }
 
+/// PFN-pinned array of contiguous user virtual pages accessible safely from
+/// any process context via the kernel direct physical map (`phys_to_virt`).
+///
+/// Dropping `PinnedUserPages` releases every [`super::pfn::FramePin`]; drop
+/// outside spinlocks / high-rank pushlocks.
+pub(crate) struct PinnedUserPages {
+    pages: alloc::vec::Vec<(super::pfn::FramePin, Pa)>,
+}
+
+impl PinnedUserPages {
+    /// Total pinned byte length (`pages.len() * PAGE_SIZE`).
+    #[inline]
+    pub(crate) fn len_bytes(&self) -> usize {
+        self.pages.len().saturating_mul(PAGE_SIZE)
+    }
+
+    /// Resolve a byte offset within `[0, len_bytes())` to `(page_pa, page_off)`.
+    #[inline]
+    fn resolve(&self, off: usize) -> Option<(Pa, usize)> {
+        let page_idx = off / PAGE_SIZE;
+        let page_off = off % PAGE_SIZE;
+        let (_, pa) = self.pages.get(page_idx)?;
+        Some((*pa, page_off))
+    }
+
+    /// Write `src` starting at byte offset `off` across pinned pages.
+    pub(crate) fn write_bytes(&self, off: usize, src: &[u8]) -> bool {
+        let Some(end) = off.checked_add(src.len()) else {
+            return false;
+        };
+        if end > self.len_bytes() {
+            return false;
+        }
+        let mut cur = off;
+        let mut copied = 0usize;
+        while copied < src.len() {
+            let Some((pa, page_off)) = self.resolve(cur) else {
+                return false;
+            };
+            let chunk = (src.len() - copied).min(PAGE_SIZE - page_off);
+            let dst = phys_to_virt(pa.saturating_add(page_off as u64));
+            // SAFETY: `pa` is PFN-pinned and writable for `PAGE_SIZE` bytes;
+            // `page_off + chunk <= PAGE_SIZE`.
+            unsafe {
+                core::ptr::copy_nonoverlapping(src[copied..copied + chunk].as_ptr(), dst, chunk);
+            }
+            cur += chunk;
+            copied += chunk;
+        }
+        true
+    }
+
+    /// Read `dst.len()` bytes starting at byte offset `off` across pinned pages.
+    pub(crate) fn read_bytes(&self, off: usize, dst: &mut [u8]) -> bool {
+        let Some(end) = off.checked_add(dst.len()) else {
+            return false;
+        };
+        if end > self.len_bytes() {
+            return false;
+        }
+        let mut cur = off;
+        let mut copied = 0usize;
+        while copied < dst.len() {
+            let Some((pa, page_off)) = self.resolve(cur) else {
+                return false;
+            };
+            let chunk = (dst.len() - copied).min(PAGE_SIZE - page_off);
+            let src = phys_to_virt(pa.saturating_add(page_off as u64));
+            // SAFETY: `pa` is PFN-pinned for `PAGE_SIZE` bytes; `page_off + chunk <= PAGE_SIZE`.
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    src,
+                    dst[copied..copied + chunk].as_mut_ptr(),
+                    chunk,
+                );
+            }
+            cur += chunk;
+            copied += chunk;
+        }
+        true
+    }
+
+    /// Zero `len` bytes starting at byte offset `off`.
+    pub(crate) fn zero_range(&self, off: usize, len: usize) -> bool {
+        let Some(end) = off.checked_add(len) else {
+            return false;
+        };
+        if end > self.len_bytes() {
+            return false;
+        }
+        let mut cur = off;
+        let mut rem = len;
+        while rem > 0 {
+            let Some((pa, page_off)) = self.resolve(cur) else {
+                return false;
+            };
+            let chunk = rem.min(PAGE_SIZE - page_off);
+            let dst = phys_to_virt(pa.saturating_add(page_off as u64));
+            // SAFETY: `pa` is PFN-pinned and writable; `page_off + chunk <= PAGE_SIZE`.
+            unsafe { core::ptr::write_bytes(dst, 0, chunk) };
+            cur += chunk;
+            rem -= chunk;
+        }
+        true
+    }
+
+    /// Fill `count` 4-byte-aligned `u32` words starting at `off` with `val`.
+    pub(crate) fn fill_u32(&self, off: usize, count: usize, val: u32) -> bool {
+        if (off & 3) != 0 {
+            return false;
+        }
+        let Some(total) = count.checked_mul(4) else {
+            return false;
+        };
+        let Some(end) = off.checked_add(total) else {
+            return false;
+        };
+        if end > self.len_bytes() {
+            return false;
+        }
+        let mut cur = off;
+        let mut rem_words = count;
+        while rem_words > 0 {
+            let Some((pa, page_off)) = self.resolve(cur) else {
+                return false;
+            };
+            let words_in_page = ((PAGE_SIZE - page_off) / 4).min(rem_words);
+            let dst = phys_to_virt(pa.saturating_add(page_off as u64)).cast::<u32>();
+            for i in 0..words_in_page {
+                let slot = dst.wrapping_add(i);
+                // SAFETY: 4-byte aligned, writable, PFN-pinned within one page.
+                unsafe { slot.write(val) };
+            }
+            cur += words_in_page * 4;
+            rem_words -= words_in_page;
+        }
+        true
+    }
+
+    /// Atomic `Acquire` load of an 8-byte aligned `u64` at `off`.
+    pub(crate) fn load_u64(&self, off: usize) -> Option<u64> {
+        use core::sync::atomic::{AtomicU64, Ordering};
+        if (off & 7) != 0 {
+            return None;
+        }
+        let (pa, page_off) = self.resolve(off)?;
+        // SAFETY: 8-byte aligned within one PFN-pinned page (`PAGE_SIZE` is a multiple of 8).
+        let atom =
+            unsafe { AtomicU64::from_ptr(phys_to_virt(pa.saturating_add(page_off as u64)).cast()) };
+        Some(atom.load(Ordering::Acquire))
+    }
+
+    /// Atomic `AcqRel`/`Acquire` compare-exchange on an 8-byte aligned `u64` at `off`.
+    pub(crate) fn cas_u64(&self, off: usize, cur: u64, new: u64) -> Result<u64, u64> {
+        use core::sync::atomic::{AtomicU64, Ordering};
+        if (off & 7) != 0 {
+            return Err(cur.wrapping_add(1));
+        }
+        let Some((pa, page_off)) = self.resolve(off) else {
+            return Err(cur.wrapping_add(1));
+        };
+        // SAFETY: 8-byte aligned, writable, PFN-pinned within one page.
+        let atom =
+            unsafe { AtomicU64::from_ptr(phys_to_virt(pa.saturating_add(page_off as u64)).cast()) };
+        atom.compare_exchange(cur, new, Ordering::AcqRel, Ordering::Acquire)
+    }
+
+    /// Atomic `Acquire` load of a 4-byte aligned `u32` at `off`.
+    pub(crate) fn load_u32(&self, off: usize) -> Option<u32> {
+        use core::sync::atomic::{AtomicU32, Ordering};
+        if (off & 3) != 0 {
+            return None;
+        }
+        let (pa, page_off) = self.resolve(off)?;
+        // SAFETY: 4-byte aligned within one PFN-pinned page.
+        let atom =
+            unsafe { AtomicU32::from_ptr(phys_to_virt(pa.saturating_add(page_off as u64)).cast()) };
+        Some(atom.load(Ordering::Acquire))
+    }
+
+    /// Atomic `AcqRel`/`Acquire` compare-exchange on a 4-byte aligned `u32` at `off`.
+    pub(crate) fn cas_u32(&self, off: usize, cur: u32, new: u32) -> Result<u32, u32> {
+        use core::sync::atomic::{AtomicU32, Ordering};
+        if (off & 3) != 0 {
+            return Err(cur.wrapping_add(1));
+        }
+        let Some((pa, page_off)) = self.resolve(off) else {
+            return Err(cur.wrapping_add(1));
+        };
+        // SAFETY: 4-byte aligned, writable, PFN-pinned within one page.
+        let atom =
+            unsafe { AtomicU32::from_ptr(phys_to_virt(pa.saturating_add(page_off as u64)).cast()) };
+        atom.compare_exchange(cur, new, Ordering::AcqRel, Ordering::Acquire)
+    }
+
+    /// Atomic `AcqRel` fetch-add on a 4-byte aligned `u32` at `off`.
+    pub(crate) fn fetch_add_u32(&self, off: usize, delta: u32) -> Option<u32> {
+        use core::sync::atomic::{AtomicU32, Ordering};
+        if (off & 3) != 0 {
+            return None;
+        }
+        let (pa, page_off) = self.resolve(off)?;
+        // SAFETY: 4-byte aligned, writable, PFN-pinned within one page.
+        let atom =
+            unsafe { AtomicU32::from_ptr(phys_to_virt(pa.saturating_add(page_off as u64)).cast()) };
+        Some(atom.fetch_add(delta, Ordering::AcqRel))
+    }
+}
+
+/// Fault and PFN-pin a page-aligned user virtual range `[base_va, base_va + size)`.
+pub(crate) fn pin_user_pages(
+    base_va: u64,
+    size: usize,
+    write: bool,
+) -> Result<PinnedUserPages, NtError> {
+    if size == 0
+        || (base_va & PAGE_MASK) != 0
+        || (size & (PAGE_SIZE - 1)) != 0
+        || base_va < MIN_USER_VA
+        || base_va
+            .checked_add(size as u64)
+            .is_none_or(|end| end > USER_PROBE_VA)
+    {
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
+    }
+    let num_pages = size / PAGE_SIZE;
+    let mut pages = alloc::vec::Vec::new();
+    pages
+        .try_reserve_exact(num_pages)
+        .map_err(|_| nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES))?;
+    for i in 0..num_pages {
+        let va = base_va.saturating_add((i * PAGE_SIZE) as u64);
+        pages.push(probe_and_lock_user_pin(va, write)?);
+    }
+    Ok(PinnedUserPages { pages })
+}
+
 /// Attempt Windows-style automatic user stack growth after a `PAGE_GUARD`
 /// fault at `page` inside `vad`. Returns `Some(UserFault::Resolved)` if stack
 /// grew transparently, `Some(UserFault::StackOverflow)` if the stack hit its

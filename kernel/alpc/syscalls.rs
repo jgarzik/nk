@@ -14,6 +14,7 @@
 )]
 
 use super::attr::{self, CapturedSendAttrs};
+use super::clist;
 use super::lpc;
 use super::msg::{self, SendInput};
 use super::port::{self, ConnectRequest, ServerIdentityCheck};
@@ -877,6 +878,25 @@ pub(crate) fn alpc_set_information(
 ) -> NtResult {
     let (_port_obj, port_id) = ref_port(rq, port_handle)?;
     match port_information_class {
+        ALPC_BASIC_INFORMATION_CLASS | ALPC_WAIT_FOR_PORT_REFERENCES => {
+            Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER))
+        }
+        ALPC_PORT_INFORMATION_CLASS_ATTR => {
+            if port_information.is_null() {
+                return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
+            }
+            if length as usize != size_of::<ALPC_PORT_ATTRIBUTES>() {
+                return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
+            }
+            let pa = port_information.read::<ALPC_PORT_ATTRIBUTES>()?;
+            validate_port_attributes(rq, &pa)?;
+            let imp = if pa.SecurityQos.Length >= 8 {
+                pa.SecurityQos.ImpersonationLevel
+            } else {
+                nk_alpc::SECURITY_IMPERSONATION
+            };
+            port::set_port_attributes(port_id, pa.MaxMessageLength, imp)
+        }
         ALPC_ASSOCIATE_COMPLETION_PORT_INFORMATION => {
             if port_information.is_null() {
                 return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
@@ -886,6 +906,42 @@ pub(crate) fn alpc_set_information(
             }
             let info = port_information.read::<ALPC_PORT_ASSOCIATE_COMPLETION_PORT>()?;
             port::associate_completion_port(rq, port_id, info)
+        }
+        ALPC_MESSAGE_ZONE_INFORMATION => {
+            if port_information.is_null() {
+                return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
+            }
+            if length != 16 {
+                return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
+            }
+            let _ = port_information.capture_bytes(16)?;
+            Ok(NtSuccess::SUCCESS)
+        }
+        ALPC_REGISTER_COMPLETION_LIST_INFORMATION => {
+            if port_information.is_null() {
+                return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
+            }
+            if length as usize != size_of::<ALPC_PORT_COMPLETION_LIST_INFORMATION>() {
+                return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
+            }
+            let info = port_information.read::<ALPC_PORT_COMPLETION_LIST_INFORMATION>()?;
+            clist::register_completion_list(port_id, info)
+        }
+        ALPC_UNREGISTER_COMPLETION_LIST_INFORMATION => {
+            if length != 0 {
+                return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
+            }
+            clist::unregister_completion_list(port_id)
+        }
+        ALPC_ADJUST_COMPLETION_LIST_CONCURRENCY_COUNT => {
+            if port_information.is_null() {
+                return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
+            }
+            if length as usize != size_of::<u32>() {
+                return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
+            }
+            let count = port_information.read::<u32>()?;
+            clist::adjust_concurrency_count(port_id, count)
         }
         ALPC_REGISTER_CALLBACK_INFORMATION => {
             if rq.is_user() {
@@ -898,13 +954,12 @@ pub(crate) fn alpc_set_information(
             let info = port_information.read::<ALPC_REGISTER_CALLBACK>()?;
             port::register_callback(port_id, info)
         }
-        ALPC_BASIC_INFORMATION_CLASS
-        | ALPC_PORT_INFORMATION_CLASS_ATTR
-        | ALPC_REGISTER_COMPLETION_LIST_INFORMATION
-        | ALPC_UNREGISTER_COMPLETION_LIST_INFORMATION
-        | ALPC_ADJUST_COMPLETION_LIST_CONCURRENCY_COUNT
-        | ALPC_COMPLETION_LIST_RUNDOWN_INFORMATION
-        | ALPC_WAIT_FOR_PORT_REFERENCES => Ok(NtSuccess::SUCCESS),
+        ALPC_COMPLETION_LIST_RUNDOWN_INFORMATION => {
+            if length != 0 {
+                return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
+            }
+            clist::rundown_completion_list(port_id)
+        }
         _ => Err(nk_ntabi::nt_err!(STATUS_INVALID_INFO_CLASS)),
     }
 }
@@ -918,7 +973,7 @@ pub(crate) fn alpc_query_information(
     length: u32,
     return_length: UserOut<'_, u32>,
 ) -> NtResult {
-    let (flags, seq, ctx, max_len, owner_pid) = port::query_basic_and_owner(rq, port_handle)?;
+    let (flags, seq, ctx, _max_len, owner_pid) = port::query_basic_and_owner(rq, port_handle)?;
     match port_information_class {
         ALPC_BASIC_INFORMATION_CLASS => {
             let needed = u32::try_from(size_of::<ALPC_BASIC_INFORMATION>()).unwrap_or(u32::MAX);
@@ -932,15 +987,6 @@ pub(crate) fn alpc_query_information(
                 PortContext: UserVa::from_usize(ctx),
             };
             port_information.write(info)?;
-            Ok(NtSuccess::SUCCESS)
-        }
-        ALPC_MAX_ALLOWED_MESSAGE_LENGTH_INFORMATION => {
-            let needed = u32::try_from(size_of::<usize>()).unwrap_or(u32::MAX);
-            return_length.write_opt(needed).ok();
-            if length < needed || port_information.is_null() {
-                return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
-            }
-            port_information.write(max_len)?;
             Ok(NtSuccess::SUCCESS)
         }
         ALPC_SERVER_INFORMATION_CLASS => {
@@ -959,6 +1005,21 @@ pub(crate) fn alpc_query_information(
                 .get(..copy_len)
                 .ok_or(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH))?;
             port_information.copy_from_slice(slice)?;
+            Ok(NtSuccess::SUCCESS)
+        }
+        ALPC_WAIT_FOR_PORT_REFERENCES => Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER)),
+        ALPC_SERVER_SESSION_INFORMATION => {
+            let needed = u32::try_from(size_of::<ALPC_SERVER_SESSION_INFO>()).unwrap_or(u32::MAX);
+            return_length.write_opt(needed).ok();
+            if length < needed || port_information.is_null() {
+                return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
+            }
+            let (session_id, process_id) = port::query_server_session(rq, port_handle)?;
+            let info = ALPC_SERVER_SESSION_INFO {
+                SessionId: session_id,
+                ProcessId: process_id,
+            };
+            port_information.write(info)?;
             Ok(NtSuccess::SUCCESS)
         }
         _ => Err(nk_ntabi::nt_err!(STATUS_INVALID_INFO_CLASS)),

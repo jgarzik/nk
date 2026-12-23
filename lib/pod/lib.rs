@@ -1421,6 +1421,33 @@ impl_pod_struct!(nk_ntabi::alpc::ALPC_BASIC_INFORMATION {
     PortContext: nk_ntabi::UserVa,
 });
 
+impl_pod_struct!(nk_ntabi::alpc::ALPC_COMPLETION_LIST_HEADER {
+    StartMagic: u64,
+    TotalSize: u32,
+    ListOffset: u32,
+    ListSize: u32,
+    BitmapOffset: u32,
+    BitmapSize: u32,
+    DataOffset: u32,
+    DataSize: u32,
+    AttributeFlags: u32,
+    AttributeSize: u32,
+    _pad0: [u8; 20],
+    State: u64,
+    LastMessageId: u32,
+    LastCallbackId: u32,
+    _pad1: [u8; 48],
+    PostCount: u32,
+    _pad2: [u8; 60],
+    ReturnCount: u32,
+    _pad3: [u8; 60],
+    LogSequenceNumber: u32,
+    _pad4: [u8; 60],
+    UserLock: u64,
+    EndMagic: u64,
+    _pad5: [u8; 48],
+});
+
 impl_pod_struct!(nk_ntabi::alpc::ALPC_SERVER_SESSION_INFO {
     SessionId: u32,
     ProcessId: u32,

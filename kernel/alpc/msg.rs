@@ -310,7 +310,7 @@ pub(super) fn send_wait_receive_core(
                             MessageId(hdr.MessageId),
                             &mut extra_handles_tx,
                         );
-                        Ok(ReadyWake::prepare(&st, wake))
+                        Ok(ReadyWake::prepare(&mut st, wake))
                     }
                     Err(e) => Err(e),
                 }
@@ -383,7 +383,7 @@ pub(super) fn send_wait_receive_core(
                             st.engine
                                 .set_message_impersonation(dp, MessageId(hdr.MessageId), imp);
                         }
-                        Ok(ReadyWake::prepare(&st, wake))
+                        Ok(ReadyWake::prepare(&mut st, wake))
                     }
                     Err(e) => Err(e),
                 }
@@ -473,7 +473,7 @@ pub(super) fn send_wait_receive_core(
                         if let (Some(dp), Some(imp)) = (wake.port, imp_override) {
                             st.engine.set_message_impersonation(dp, info.msg_id, imp);
                         }
-                        let rw = ReadyWake::prepare(&st, wake);
+                        let rw = ReadyWake::prepare(&mut st, wake);
                         Ok((info, rw))
                     }
                     Err(e) => Err(e),
@@ -608,7 +608,7 @@ pub(super) fn cancel_message_core(port_id: PortId, message_id: u32) -> NtResult 
         let mut st = STATE.lock();
         match st.engine.cancel_message(port_id, MessageId(message_id)) {
             Ok((outcome, w, handles, senders)) => {
-                (outcome, ReadyWake::prepare(&st, w), handles, senders)
+                (outcome, ReadyWake::prepare(&mut st, w), handles, senders)
             }
             Err(e) => return Err(alpc_err(e)),
         }

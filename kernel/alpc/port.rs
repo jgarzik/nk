@@ -85,9 +85,16 @@ pub(crate) fn create_kernel_port(
     )?;
     let port_id = {
         let mut st = STATE.lock();
-        st.engine
+        let pid = st
+            .engine
             .create_connection_port(flags, max_len)
-            .map_err(alpc_err)?
+            .map_err(alpc_err)?;
+        st.engine.set_server_session(
+            pid,
+            crate::process::process::current_session_id(),
+            u32::try_from(crate::process::process::current_pid()).unwrap_or(0),
+        );
+        pid
     };
     let leaf = (!name.is_empty()).then(|| crate::object::leaf(name));
     let waitable = flags & ALPC_PORFLG_WAITABLE_PORT != 0;
@@ -191,7 +198,7 @@ pub(crate) fn accept_kernel_connect(
             0,
             0,
         ) {
-            Ok((sid, wake)) => Ok((sid, ReadyWake::prepare(&st, wake))),
+            Ok((sid, wake)) => Ok((sid, ReadyWake::prepare(&mut st, wake))),
             Err(e) => Err(e),
         }
     };
@@ -270,9 +277,16 @@ pub(super) fn create_port_core(
 
     let port_id = {
         let mut st = STATE.lock();
-        st.engine
+        let pid = st
+            .engine
             .create_connection_port_with_kind(flags, max_len, kind)
-            .map_err(alpc_err)?
+            .map_err(alpc_err)?;
+        st.engine.set_server_session(
+            pid,
+            crate::process::process::current_session_id(),
+            u32::try_from(crate::process::process::current_pid()).unwrap_or(0),
+        );
+        pid
     };
 
     let leaf = (!name.is_empty()).then(|| crate::object::leaf(&name));
@@ -532,7 +546,7 @@ fn connect_core_inner(
                 }
                 let cb_id = st.engine.pending_callback_id(mid);
                 let seq = st.engine.arrivals(conn_id);
-                let rw = ReadyWake::prepare(&st, wake);
+                let rw = ReadyWake::prepare(&mut st, wake);
                 Ok((cid, mid, cb_id, seq, pre_sec_id, rw))
             }
             Err(e) => Err(alpc_err(e)),
@@ -706,7 +720,7 @@ pub(super) fn accept_connect_core(
             p_flags,
             max_len,
         ) {
-            Ok((sid, wake)) => Ok((sid, ReadyWake::prepare(&st, wake))),
+            Ok((sid, wake)) => Ok((sid, ReadyWake::prepare(&mut st, wake))),
             Err(e) => Err(e),
         }
     };
@@ -840,6 +854,30 @@ pub(super) fn query_basic_and_owner(
     Ok((flags, seq, ctx, max_len, port_obj.owner_pid))
 }
 
+/// Query server `(session_id, process_id)` for
+/// `NtAlpcQueryInformation(AlpcServerSessionInformation)` (class 12).
+pub(super) fn query_server_session(
+    rq: &Requestor<'_>,
+    port_handle: Handle,
+) -> Result<(u32, u32), NtError> {
+    let (_port_obj, port_id) = ref_port(rq, port_handle)?;
+    STATE
+        .read()
+        .engine
+        .server_session_info(port_id)
+        .map_err(alpc_err)
+}
+
+/// Apply `NtAlpcSetInformation(AlpcPortInformation)` (class 1) attributes.
+pub(super) fn set_port_attributes(port_id: PortId, max_len: usize, imp_level: u32) -> NtResult {
+    STATE
+        .lock()
+        .engine
+        .set_port_attributes(port_id, max_len, imp_level)
+        .map_err(alpc_err)?;
+    Ok(NtSuccess::SUCCESS)
+}
+
 /// `NtRegisterThreadTerminatePort`: register `port_handle` to receive an
 /// `LPC_CLIENT_DIED` notification when the current thread terminates.
 pub(super) fn register_thread_terminate_port(rq: &Requestor<'_>, port_handle: Handle) -> NtResult {
@@ -881,7 +919,7 @@ pub(crate) fn notify_thread_terminated(
             if let Some(wake) = st.engine.notify_client_died(port_id, pid, tid, create_time)
                 && ready.try_reserve(1).is_ok()
             {
-                ready.push(ReadyWake::prepare(&st, wake));
+                ready.push(ReadyWake::prepare(&mut st, wake));
             }
         }
         ready

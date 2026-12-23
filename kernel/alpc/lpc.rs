@@ -105,7 +105,7 @@ pub(super) fn accept_lpc_connect_core(
             0,
             0,
         ) {
-            Ok((srv, wake)) => Ok((srv, ReadyWake::prepare(&st, wake))),
+            Ok((srv, wake)) => Ok((srv, ReadyWake::prepare(&mut st, wake))),
             Err(e) => Err(e),
         }
     };

@@ -83,26 +83,6 @@ its not-implemented status and is named in the boot's `trace=miss` output.
 What Windows does below was measured on Windows 10 19045 from user mode
 with `tools/oracle.py`.
 
-### Set-information classes succeed without doing anything
-
-`NtAlpcSetInformation` classes 0, 1, 6, 8, 10 and 11 return success in
-NK and do nothing. On Windows class 1 sets the port's attributes (length
-72), class 6 registers a completion list, and 0, 8, 10 and 11 fail with
-`STATUS_INVALID_PARAMETER` for the buffers tried. Class 5 with sixteen
-zero bytes and class 7 with no buffer succeed on Windows and are refused
-by NK. Which of these the boot's binaries call is not known; class 6
-cannot be honoured without completion lists.
-
-### `NtAlpcQueryInformation` answers a class Windows does not have and misses one it has
-
-Class 11 returns the port's largest message in NK; Windows fails it with
-`STATUS_INVALID_PARAMETER`. Class 12 on Windows returns eight bytes, a
-session id and a process id (the server's, it is believed: client and
-server were one process when measured); NK refuses it. Windows reports
-`Flags` 0x20000 for every connection port and a client's attributes for
-its port. Class 4 was only measured with a zeroed buffer, which Windows
-refuses.
-
 ### Legacy LPC is thinner than the services' names
 
 `NtRequestPort`, `NtReplyWaitReplyPort`, `NtImpersonateClientOfPort`,

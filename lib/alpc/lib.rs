@@ -25,6 +25,8 @@
 
 extern crate alloc;
 
+pub mod completion_list;
+
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 use nk_ntabi::alpc::{
@@ -227,6 +229,10 @@ struct PortState<P, S, H, I, C> {
     /// Creation time (100 ns FILETIME) of the owning process, carried as the
     /// 8-byte payload of `LPC_PORT_CLOSED`.
     owner_create_time: i64,
+    /// Server session ID and process ID recorded on `Connection` ports for
+    /// `NtAlpcQueryInformation(AlpcServerSessionInformation)` (class 12).
+    server_session_id: u32,
+    server_pid: u32,
     disconnected: bool,
     /// True once the port's last handle has closed (`close_port` / `remove_port`).
     closed: bool,
@@ -588,6 +594,8 @@ impl<P: Default, S: Default, W, H, I: Clone, C: Clone> Engine<P, S, W, H, I, C> 
             impersonation_level: SECURITY_IMPERSONATION,
             sequence_no: 0,
             owner_create_time: 0,
+            server_session_id: 0,
+            server_pid: 0,
             disconnected: false,
             closed: false,
             inbox: VecDeque::new(),
@@ -641,6 +649,49 @@ impl<P: Default, S: Default, W, H, I: Clone, C: Clone> Engine<P, S, W, H, I, C> 
         if let Some(p) = self.port_mut(port_id) {
             p.owner_create_time = create_time;
         }
+    }
+
+    /// Record the listening server's `(session_id, process_id)` on a
+    /// `Connection` port for `AlpcServerSessionInformation` (class 12).
+    pub fn set_server_session(&mut self, port_id: PortId, session_id: u32, pid: u32) {
+        if let Some(p) = self.port_mut(port_id) {
+            p.server_session_id = session_id;
+            p.server_pid = pid;
+        }
+    }
+
+    /// Return the server's `(session_id, process_id)` for `port_id` (resolving
+    /// through `Connection` for `ServerComm` and `ClientComm` ports).
+    pub fn server_session_info(&self, port_id: PortId) -> Result<(u32, u32), AlpcError> {
+        let p = self.port(port_id).ok_or(AlpcError::InvalidPort)?;
+        let conn_id = match p.role {
+            PortRole::Connection => port_id,
+            PortRole::ServerComm { conn, .. } | PortRole::ClientComm { conn, .. } => conn,
+        };
+        let c = self.port(conn_id).ok_or(AlpcError::Disconnected)?;
+        Ok((c.server_session_id, c.server_pid))
+    }
+
+    /// Update mutable port attributes via `NtAlpcSetInformation` class 1
+    /// (`AlpcPortInformation`).
+    ///
+    /// Updates `max_message_len` and `impersonation_level` without enabling
+    /// `ALPC_PORFLG_ALLOW_IMPERSONATION` retroactively (verified on Windows 10).
+    pub fn set_port_attributes(
+        &mut self,
+        port_id: PortId,
+        max_message_len: usize,
+        impersonation_level: u32,
+    ) -> Result<(), AlpcError> {
+        let p = self.port_mut(port_id).ok_or(AlpcError::InvalidPort)?;
+        if max_message_len > 0 {
+            p.max_message_len = max_message_len;
+            if p.max_inbox_bytes < max_message_len {
+                p.max_inbox_bytes = max_message_len;
+            }
+        }
+        p.impersonation_level = impersonation_level.min(3);
+        Ok(())
     }
 
     /// Return the kernel-assigned `CallbackId` of a pending request or connect.
@@ -807,13 +858,22 @@ impl<P: Default, S: Default, W, H, I: Clone, C: Clone> Engine<P, S, W, H, I, C> 
     }
 
     /// Query basic port info: `(flags, sequence_no, port_context, max_message_len)`.
+    ///
+    /// Matches Windows 10 19045.2006: `Connection` ports always report
+    /// `ALPC_PORFLG_ALLOW_LPC_REQUESTS` (`0x20000`) set in `Flags`.
     pub fn basic_info(&self, port_id: PortId) -> Result<(u32, u32, usize, usize), AlpcError> {
         let p = self.port(port_id).ok_or(AlpcError::InvalidPort)?;
-        let ctx = match p.role {
-            PortRole::ServerComm { port_context, .. } => port_context,
-            _ => 0,
+        let (flags, ctx) = match p.role {
+            PortRole::Connection => (p.flags | ALPC_PORFLG_ALLOW_LPC_REQUESTS, 0),
+            PortRole::ServerComm { port_context, .. } => (p.flags, port_context),
+            PortRole::ClientComm { .. } => (p.flags, 0),
         };
-        Ok((p.flags, p.sequence_no, ctx, p.max_message_len))
+        Ok((flags, p.sequence_no, ctx, p.max_message_len))
+    }
+
+    /// Borrow the front queued message in `port_id`'s inbox without popping it.
+    pub fn peek_inbox_front(&self, port_id: PortId) -> Option<&Message<S, H>> {
+        self.port(port_id)?.inbox.front()
     }
 
     /// Whether `port_id` currently has at least one queued message in its inbox.
@@ -907,6 +967,8 @@ impl<P: Default, S: Default, W, H, I: Clone, C: Clone> Engine<P, S, W, H, I, C> 
             impersonation_level: clamped_imp,
             sequence_no: 0,
             owner_create_time: 0,
+            server_session_id: 0,
+            server_pid: 0,
             disconnected: false,
             closed: false,
             inbox: VecDeque::new(),
@@ -1130,6 +1192,8 @@ impl<P: Default, S: Default, W, H, I: Clone, C: Clone> Engine<P, S, W, H, I, C> 
             impersonation_level: SECURITY_IMPERSONATION,
             sequence_no: 0,
             owner_create_time: 0,
+            server_session_id: 0,
+            server_pid: 0,
             disconnected: false,
             closed: false,
             inbox: VecDeque::new(),
@@ -3361,7 +3425,10 @@ mod tests {
         let mut eng = TestEngine::default();
         // max_message_len == 0 defaults to 65536.
         let conn = eng.create_connection_port(0x10, 0).unwrap();
-        assert_eq!(eng.basic_info(conn), Ok((0x10, 0, 0, 65536)));
+        assert_eq!(
+            eng.basic_info(conn),
+            Ok((0x10 | ALPC_PORFLG_ALLOW_LPC_REQUESTS, 0, 0, 65536))
+        );
         assert_eq!(eng.basic_info(PortId(999)), Err(AlpcError::InvalidPort));
         assert!(!eng.has_messages(conn));
         assert!(!eng.has_messages(PortId(999)));
@@ -5202,5 +5269,32 @@ mod tests {
         let _ = eng.remove_port(alpc_no_imp);
         let _ = eng.remove_port(alpc_imp);
         let _ = eng.remove_port(lpc_imp);
+
+        // `basic_info` reports `0x20000` on `Connection`, `server_session_info`
+        // resolves the server's `(session_id, pid)` across all 3 roles, and
+        // `set_port_attributes` updates `max_message_len` without enabling
+        // `ALPC_PORFLG_ALLOW_IMPERSONATION`.
+        let c = eng.create_connection_port(0, 256).unwrap();
+        eng.set_server_session(c, 3, 4242);
+        assert_eq!(eng.basic_info(c).unwrap().0, ALPC_PORFLG_ALLOW_LPC_REQUESTS);
+        assert_eq!(eng.server_session_info(c), Ok((3, 4242)));
+        let (cl, mid, _) = eng
+            .begin_connect(c, 10, 20, vec![], None, &mut None, 0x100, 256, 2, &mut ())
+            .unwrap();
+        assert_eq!(eng.basic_info(cl).unwrap().0, 0x100);
+        assert_eq!(eng.server_session_info(cl), Ok((3, 4242)));
+        let _ = eng.try_receive(c).unwrap().unwrap();
+        let (sc, _) = eng
+            .accept_connect(c, mid, true, 0x5555, vec![], None, 0, 256)
+            .unwrap();
+        let sc = sc.unwrap();
+        assert_eq!(eng.basic_info(sc).unwrap().0, 0);
+        assert_eq!(eng.server_session_info(sc), Ok((3, 4242)));
+        eng.set_port_attributes(c, 1024, 1).unwrap();
+        assert_eq!(eng.basic_info(c).unwrap().3, 1024);
+        assert!(!eng.allows_impersonation(c));
+        let _ = eng.remove_port(sc);
+        let _ = eng.remove_port(cl);
+        let _ = eng.remove_port(c);
     }
 }
