@@ -3253,6 +3253,93 @@ fn io_completion_wait() -> Result<(), &'static str> {
         wait(),
         remove(),
     ];
+    // Concurrent handoff check: a packet arriving while a thread is blocked
+    // in NtRemoveIoCompletion goes directly to that remover and must NOT
+    // satisfy a concurrent wait on the port's handle.
+    struct RaceCtx {
+        port: Handle,
+        remover_started: core::sync::atomic::AtomicBool,
+        remover_status: core::sync::atomic::AtomicI32,
+        remover_info: core::sync::atomic::AtomicUsize,
+    }
+    fn remover_fn(arg: usize) {
+        let ctx = arg as *const RaceCtx;
+        // SAFETY: `ctx` outlives this worker via `thread::settle`.
+        let r = unsafe { &*ctx };
+        let (mut key, mut apc) = (core::ptr::null_mut(), core::ptr::null_mut());
+        // SAFETY: zeroed IO_STATUS_BLOCK is valid.
+        let mut iosb: IO_STATUS_BLOCK = unsafe { core::mem::zeroed() };
+        let wait_2s = -20_000_000i64;
+        r.remover_started
+            .store(true, core::sync::atomic::Ordering::Release);
+        // SAFETY: `r.port` stays open until after `thread::settle`.
+        let st = unsafe {
+            NtRemoveIoCompletion(
+                r.port,
+                &raw mut key,
+                &raw mut apc,
+                &raw mut iosb,
+                &raw const wait_2s,
+            )
+        };
+        r.remover_info
+            .store(iosb.Information, core::sync::atomic::Ordering::Release);
+        r.remover_status
+            .store(st, core::sync::atomic::Ordering::Release);
+    }
+    fn poster_fn(arg: usize) {
+        let ctx = arg as *const RaceCtx;
+        // SAFETY: `ctx` outlives this worker via `thread::settle`.
+        let r = unsafe { &*ctx };
+        // Give the handle waiter time to block on `port`.
+        // SAFETY: 25 ms relative sleep.
+        unsafe { crate::kcore::wait::wait(None, Some(-250_000)) };
+        // SAFETY: `r.port` stays open until after `thread::settle`.
+        let _ = unsafe {
+            NtSetIoCompletion(
+                r.port,
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+                STATUS_SUCCESS,
+                0xBEEF,
+            )
+        };
+    }
+    let race = RaceCtx {
+        port,
+        remover_started: core::sync::atomic::AtomicBool::new(false),
+        remover_status: core::sync::atomic::AtomicI32::new(-1),
+        remover_info: core::sync::atomic::AtomicUsize::new(0),
+    };
+    let before_threads = crate::kcore::thread::count();
+    crate::kcore::thread::create(
+        remover_fn,
+        (&raw const race).addr(),
+        crate::kcore::thread::NORMAL_PRIORITY,
+        crate::kcore::thread::ANYWHERE,
+    )
+    .map_err(|_| "could not spawn iocp remover")?;
+    while !race
+        .remover_started
+        .load(core::sync::atomic::Ordering::Acquire)
+    {
+        // SAFETY: 1 ms sleep.
+        unsafe { crate::kcore::wait::wait(None, Some(-10_000)) };
+    }
+    // Let remover block inside NtRemoveIoCompletion.
+    // SAFETY: 25 ms sleep.
+    unsafe { crate::kcore::wait::wait(None, Some(-250_000)) };
+    crate::kcore::thread::create(
+        poster_fn,
+        (&raw const race).addr(),
+        crate::kcore::thread::NORMAL_PRIORITY,
+        crate::kcore::thread::ANYWHERE,
+    )
+    .map_err(|_| "could not spawn iocp poster")?;
+    let wait_120ms = -1_200_000i64;
+    // SAFETY: `port` is live; timeout is on stack.
+    let handle_wait_st = unsafe { NtWaitForSingleObject(port, 0, &raw const wait_120ms) };
+    crate::kcore::thread::settle(before_threads);
     let _ = handle::close(port.as_u64());
     let _ = handle::close(event.as_u64());
     if empty[..2] != [STATUS_TIMEOUT; 2] {
@@ -3274,6 +3361,22 @@ fn io_completion_wait() -> Result<(), &'static str> {
         ]
     {
         return Err("the waits took a packet, or the port stayed signaled once empty");
+    }
+    if race
+        .remover_status
+        .load(core::sync::atomic::Ordering::Acquire)
+        != STATUS_SUCCESS
+        || race
+            .remover_info
+            .load(core::sync::atomic::Ordering::Acquire)
+            != 0xBEEF
+    {
+        return Err("blocked NtRemoveIoCompletion did not receive handed-off packet");
+    }
+    if handle_wait_st != STATUS_TIMEOUT {
+        return Err(
+            "handle wait on completion port was spuriously satisfied by packet taken by blocked remover",
+        );
     }
     Ok(())
 }

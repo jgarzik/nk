@@ -105,16 +105,6 @@ the boot's most frequent miss cannot be read off the log.
 `NtGetContextThread`; `NtPowerInformation` levels 12 and 16. Each returns its not-implemented status and is named in
 the boot's `trace=miss` output.
 
-## Cache manager
-
-### `CcAsyncCopyRead` completes on the caller's thread
-
-NK's `CcAsyncCopyRead` (`kernel/cache/copy.rs`) reads, calls the file
-system's completion routine on the calling thread and returns TRUE. On
-Windows the routine runs later, on a worker. Whether `ntfs.sys` holds
-anything across the call that its routine takes or frees has not been
-checked; if it does, the inline call deadlocks or uses freed context.
-
 ## ALPC and LPC
 
 What Windows does below was measured on Windows 10 19045 from user mode
@@ -301,13 +291,6 @@ the entries required of any that fails with
 judges descriptors against a token; no test makes the connection.
 
 ## Executive and object manager
-
-### A wait on a completion port's handle can be satisfied by a packet another thread took
-
-On Windows a packet that arrives while a thread is blocked removing
-from the port goes to that thread, and a wait on the port's handle is
-not satisfied. NK wakes both: the handle's waiter is satisfied once with
-nothing queued.
 
 ### Waits on handles: what is not measured or not there
 

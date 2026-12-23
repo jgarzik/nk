@@ -9,8 +9,12 @@ pub(super) use crate::kcore::spinlock::{Rank, SpinLock};
 pub(super) use crate::kcore::wait;
 pub(super) use crate::object::{handle, object};
 pub(super) use crate::syscall::capture::{CapturedObjectAttributes, Requestor, UserVa};
+use alloc::boxed::Box;
 use alloc::collections::VecDeque;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
 pub(super) use core::ffi::c_void;
+use core::pin::Pin;
 pub(super) use nk_ntabi::ke::KEVENT;
 pub(super) use nk_ntabi::ob::{Handle, OBJ_INHERIT, OBJ_OPENIF, OBJ_PERMANENT};
 pub(super) use nk_ntabi::status::*;
@@ -112,10 +116,21 @@ unsafe fn finish_mini_packet(mini_packet: usize) {
     }
 }
 
-/// Inner queue and optional bound `WORKER_FACTORY_TYPE` weak reference
-/// protected by `IoCompletion.queue` (`Rank::IoCompletion`).
+/// Shared handle to a pinned notification event used by a blocked
+/// `remove_ex` waiter so `post_with_mini` can hand off a packet directly
+/// without signaling `IoCompletion.ready`.
+type WaiterEvent = Arc<Pin<Box<wait::Event>>>;
+
+/// Inner queue, direct remover-waiter handoff queues, and optional bound
+/// `WORKER_FACTORY_TYPE` weak reference protected by `IoCompletion.queue`
+/// (`Rank::IoCompletion`).
 struct QueueState {
     packets: VecDeque<Packet>,
+    /// Blocked `remove_ex` callers awaiting direct packet handoff.
+    waiters: VecDeque<(u64, WaiterEvent)>,
+    /// Packets handed directly to a woken remover, keyed by waiter token.
+    handed: Vec<(u64, Packet)>,
+    next_waiter: u64,
     /// Lock-witnessed weak reference to a bound `WorkerFactory` (`None` if
     /// unbound). Cleared in `wf_deleted` before `WorkerFactory` drops its
     /// `iocp: ObRef`.
@@ -161,9 +176,13 @@ crate::define_right!(IoCompletion =>
 /// `body` is a live `IoCompletion` object with zero remaining references.
 pub(crate) unsafe extern "C" fn deleted(body: *mut c_void) {
     let iocp = body.cast::<IoCompletion>();
-    // SAFETY: `iocp` is a live `IoCompletion` with exclusive access during deletion.
-    let drained: alloc::vec::Vec<Packet> =
-        unsafe { (*iocp).queue.lock() }.packets.drain(..).collect();
+    let drained: Vec<Packet> = {
+        // SAFETY: `iocp` is a live `IoCompletion` with exclusive access during deletion.
+        let mut q = unsafe { (*iocp).queue.lock() };
+        let mut out: Vec<Packet> = q.packets.drain(..).collect();
+        out.extend(q.handed.drain(..).map(|(_, pkt)| pkt));
+        out
+    };
     seh::for_each_drop_on_unwind(drained.into_iter(), |pkt| {
         // SAFETY: `pkt.mini_packet` is 0 or a live `IO_MINI_COMPLETION_PACKET_USER`.
         unsafe { finish_mini_packet(pkt.mini_packet) };
@@ -182,6 +201,9 @@ impl IoCompletion {
                     Rank::IoCompletion,
                     QueueState {
                         packets: VecDeque::new(),
+                        waiters: VecDeque::new(),
+                        handed: Vec::new(),
+                        next_waiter: 1,
                         worker_factory: None,
                     },
                 ),
@@ -253,17 +275,33 @@ impl IoCompletion {
         information: usize,
         mini_packet: usize,
     ) -> NTSTATUS {
-        let mut q = self.queue.lock();
-        if q.packets.try_reserve(1).is_err() {
-            return STATUS_INSUFFICIENT_RESOURCES;
-        }
-        q.packets.push_back(Packet {
+        let pkt = Packet {
             key,
             apc_context,
             status,
             information,
             mini_packet,
-        });
+        };
+        let mut q = self.queue.lock();
+        // If a thread is blocked in `remove_ex`, hand the packet directly to
+        // it without touching `packets` or signaling `ready` (so a wait on the
+        // port's handle is not spuriously satisfied by a packet another thread
+        // already claimed).
+        if !q.waiters.is_empty() {
+            if q.handed.try_reserve(1).is_err() {
+                return STATUS_INSUFFICIENT_RESOURCES;
+            }
+            if let Some((tok, ev)) = q.waiters.pop_front() {
+                q.handed.push((tok, pkt));
+                drop(q);
+                (*ev).as_ref().set();
+                return STATUS_SUCCESS;
+            }
+        }
+        if q.packets.try_reserve(1).is_err() {
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+        q.packets.push_back(pkt);
         let wf_ref = q.worker_factory.and_then(|wf| {
             // SAFETY: `worker_factory` was minted for `self.queue` and is
             // cleared in `wf_deleted` under `self.queue` before teardown.
@@ -379,15 +417,100 @@ impl IoCompletion {
             if deadline == Some(0) {
                 return Ok(Removed::Unsatisfied(NtSuccess::TIMEOUT));
             }
-            // SAFETY: `self.ready` is a live `KEVENT`.
-            let st = unsafe {
-                wait::wait_as(Some(self.ready_event()), deadline, mode, alertable) as NTSTATUS
+            let ev: WaiterEvent = Arc::new(wait::Event::try_boxed(
+                wait::EventKind::Notification,
+                false,
+            )?);
+            let mut minis = Vec::new();
+            let reg = {
+                let mut q = self.queue.lock();
+                if !q.packets.is_empty() {
+                    let mut n = 0usize;
+                    while n < out.len() {
+                        let Some(pkt) = q.packets.pop_front() else {
+                            break;
+                        };
+                        out[n] = packet_to_info(&pkt);
+                        if pkt.mini_packet != 0 {
+                            minis.push(pkt.mini_packet);
+                        }
+                        n += 1;
+                    }
+                    let became_empty = q.packets.is_empty();
+                    drop(q);
+                    if became_empty {
+                        self.sync_ready();
+                    }
+                    seh::for_each_drop_on_unwind(minis.into_iter(), |mp| {
+                        // SAFETY: `mp` came from `post_with_mini` and is finished outside the lock.
+                        unsafe { finish_mini_packet(mp) };
+                    });
+                    return Ok(Removed::Packets(n));
+                }
+                q.waiters
+                    .try_reserve(1)
+                    .map_err(|_| nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES))?;
+                let tok = q.next_waiter;
+                q.next_waiter = q.next_waiter.wrapping_add(1);
+                q.waiters.push_back((tok, Arc::clone(&ev)));
+                tok
             };
+            let st = (*ev).as_ref().wait_as(deadline, mode, alertable) as NTSTATUS;
+            let mut handed_pkt = None;
+            let mut n = 0usize;
+            let mut became_empty = false;
+            {
+                let mut q = self.queue.lock();
+                if let Some(pos) = q.handed.iter().position(|(t, _)| *t == reg) {
+                    let (_, pkt) = q.handed.swap_remove(pos);
+                    handed_pkt = Some(pkt);
+                } else if let Some(pos) = q.waiters.iter().position(|(t, _)| *t == reg) {
+                    q.waiters.remove(pos);
+                }
+                if let Some(pkt) = handed_pkt {
+                    out[0] = packet_to_info(&pkt);
+                    if pkt.mini_packet != 0 {
+                        minis.push(pkt.mini_packet);
+                    }
+                    n = 1;
+                    while n < out.len() {
+                        let Some(more) = q.packets.pop_front() else {
+                            break;
+                        };
+                        out[n] = packet_to_info(&more);
+                        if more.mini_packet != 0 {
+                            minis.push(more.mini_packet);
+                        }
+                        n += 1;
+                    }
+                    became_empty = n > 1 && q.packets.is_empty();
+                }
+            }
+            if n > 0 {
+                if became_empty {
+                    self.sync_ready();
+                }
+                seh::for_each_drop_on_unwind(minis.into_iter(), |mp| {
+                    // SAFETY: `mp` came from `post_with_mini` and is finished outside the lock.
+                    unsafe { finish_mini_packet(mp) };
+                });
+                return Ok(Removed::Packets(n));
+            }
             match NtSuccess::from_status(st)? {
                 NtSuccess::SUCCESS => {}
                 ended => return Ok(Removed::Unsatisfied(ended)),
             }
         }
+    }
+}
+
+fn packet_to_info(pkt: &Packet) -> FileIoCompletionInformation {
+    FileIoCompletionInformation {
+        key_context: UserVa::from_usize(pkt.key),
+        apc_context: UserVa::from_usize(pkt.apc_context),
+        status: pkt.status,
+        _pad: 0,
+        information: pkt.information,
     }
 }
 

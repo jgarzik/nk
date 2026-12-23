@@ -460,6 +460,77 @@ impl IoLockedMdl {
     }
 }
 
+/// Resolve a kernel-accessible destination pointer for an async worker read
+/// (`CcAsyncCopyRead`), mapping a caller-locked MDL directly or privately
+/// probing, locking, and mapping an unlocked MDL or user-space buffer in the
+/// calling thread's address space.
+///
+/// # Safety
+/// `mdl` is null or a live `MDL`; `buffer` is valid for `length` bytes in the
+/// calling thread's address space under `requestor_mode`.
+pub(crate) unsafe fn resolve_async_read_buffer(
+    mdl: *mut MDL,
+    buffer: *mut u8,
+    length: u32,
+    mode: PreviousMode,
+) -> Option<(*mut u8, Option<IoLockedMdl>)> {
+    if length == 0 {
+        return Some((buffer, None));
+    }
+    if !mdl.is_null() {
+        // SAFETY: `mdl` is a live `MDL` per caller contract.
+        let flags = unsafe { (*mdl).MdlFlags };
+        if flags & (MDL_SOURCE_IS_NONPAGED_POOL | MDL_PAGES_LOCKED | MDL_PARTIAL) != 0 {
+            // SAFETY: `mdl` is locked/nonpaged/partial so `map_locked_pages` is valid.
+            let mapped = unsafe { map_locked_pages(mdl, PreviousMode::Kernel, 1, false) };
+            return (!mapped.is_null()).then_some((mapped.cast::<u8>(), None));
+        }
+        if flags & MDL_MAPPED_TO_SYSTEM_VA != 0 {
+            // SAFETY: `MDL_MAPPED_TO_SYSTEM_VA` is set on `mdl`.
+            let mapped = unsafe { (*mdl).MappedSystemVa };
+            return (!mapped.is_null()).then_some((mapped.cast::<u8>(), None));
+        }
+        let va = if !buffer.is_null() {
+            buffer
+        } else {
+            // SAFETY: `mdl` is a live `MDL`.
+            let start = unsafe { (*mdl).StartVa };
+            // SAFETY: `mdl` is a live `MDL`.
+            let off = unsafe { (*mdl).ByteOffset } as usize;
+            start.cast::<u8>().wrapping_add(off)
+        };
+        if va.is_null() {
+            return None;
+        }
+        // SAFETY: `va..va + length` is the caller's target buffer in the active process.
+        let locked = unsafe {
+            IoLockedMdl::probe_and_lock(va.cast(), length, mode, nk_ntabi::io::IO_WRITE_ACCESS)
+        }
+        .ok()?;
+        let mapped = locked.map_system_cached();
+        if mapped.is_null() {
+            return None;
+        }
+        return Some((mapped.cast::<u8>(), Some(locked)));
+    }
+    if buffer.is_null() {
+        return None;
+    }
+    if mode.is_user() || (buffer.addr() as u64) < user::USER_PROBE_ADDRESS {
+        // SAFETY: `buffer..buffer + length` is a user-space buffer in the active process.
+        let locked = unsafe {
+            IoLockedMdl::probe_and_lock(buffer.cast(), length, mode, nk_ntabi::io::IO_WRITE_ACCESS)
+        }
+        .ok()?;
+        let mapped = locked.map_system_cached();
+        if mapped.is_null() {
+            return None;
+        }
+        return Some((mapped.cast::<u8>(), Some(locked)));
+    }
+    Some((buffer, None))
+}
+
 impl Drop for IoLockedMdl {
     fn drop(&mut self) {
         let mdl = self.mdl.as_ptr();
