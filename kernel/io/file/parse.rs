@@ -1168,11 +1168,14 @@ pub(crate) fn open_object_as(
         .root
         .map_or(core::ptr::null_mut(), |h| h as *mut c_void);
     let mut owned_name: Option<Vec<u16>> = None;
-    let ob_attrs = if extra.location_flags & SL_FORCE_ACCESS_CHECK != 0 {
+    let mut ob_attrs = if extra.location_flags & SL_FORCE_ACCESS_CHECK != 0 {
         nk_ntabi::ob::OBJ_FORCE_ACCESS_CHECK
     } else {
         0
     };
+    if extra.location_flags & SL_CASE_SENSITIVE == 0 {
+        ob_attrs |= nk_ntabi::ob::OBJ_CASE_INSENSITIVE;
+    }
     for _ in 0..=MAX_REPARSE {
         let cur_name = owned_name.as_deref().unwrap_or(name);
         let prev = kcore::thread::open_packet_head();

@@ -4182,9 +4182,7 @@ fn ob_audit() -> Result<(), &'static str> {
         crate::object::create_event_with_sd_ref(
             None,
             &openif_path,
-            false,
-            false,
-            false,
+            nk_ntabi::ob::OBJ_CASE_INSENSITIVE,
             0,
             0,
             Some(&sys_only_sd),
@@ -4216,7 +4214,13 @@ fn ob_audit() -> Result<(), &'static str> {
             .collect();
         let user_rq = crate::syscall::capture::Requestor::user();
         match crate::object::create_event_with_sd_ref(
-            None, &perm_path, true, false, false, 0, 0, None, &user_rq,
+            None,
+            &perm_path,
+            nk_ntabi::ob::OBJ_PERMANENT | nk_ntabi::ob::OBJ_CASE_INSENSITIVE,
+            0,
+            0,
+            None,
+            &user_rq,
         ) {
             Err(st) if st.as_raw() == STATUS_PRIVILEGE_NOT_HELD => {}
             Ok((b, _)) => {
@@ -4230,7 +4234,13 @@ fn ob_audit() -> Result<(), &'static str> {
         // 2b. UserMode creation directly under `\` must fail STATUS_ACCESS_DENIED.
         let root_path: alloc::vec::Vec<u16> = "\\nk_ob_audit_root_denied".encode_utf16().collect();
         match crate::object::create_event_with_sd_ref(
-            None, &root_path, false, false, false, 0, 0, None, &user_rq,
+            None,
+            &root_path,
+            nk_ntabi::ob::OBJ_CASE_INSENSITIVE,
+            0,
+            0,
+            None,
+            &user_rq,
         ) {
             Err(st) if st.as_raw() == STATUS_ACCESS_DENIED => {}
             Ok((b, _)) => {
@@ -4246,7 +4256,13 @@ fn ob_audit() -> Result<(), &'static str> {
             .encode_utf16()
             .collect();
         match crate::object::create_event_with_sd_ref(
-            None, &bno_path, false, false, false, 0, 0, None, &user_rq,
+            None,
+            &bno_path,
+            nk_ntabi::ob::OBJ_CASE_INSENSITIVE,
+            0,
+            0,
+            None,
+            &user_rq,
         ) {
             Ok((b, false)) => {
                 // SAFETY: `b` is a live referenced event created above.

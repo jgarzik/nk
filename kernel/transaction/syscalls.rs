@@ -51,6 +51,10 @@ fn finish_ktm_create<T: object::TypedBody>(
     out_handle: UserOut<'_, Handle>,
     publish: impl FnOnce(&object::ObRef<T>) -> Result<(), NtError>,
 ) -> NtResult {
+    if let Some(a) = oa {
+        a.validate_for(T::TYPE)?;
+    }
+    rq.check_desired_access(desired_access)?;
     let oa_attrs = oa.map_or(0, |a| a.attributes());
     if let Some(sd_bytes) =
         crate::security::assign_created_sd_from_oa(oa, false, &T::TYPE.generic_mapping_copy(), rq)?
@@ -75,8 +79,7 @@ fn finish_ktm_open<T: object::TypedBody>(
     oa_attrs: u32,
     out_handle: UserOut<'_, Handle>,
 ) -> NtResult {
-    let force_check = (oa_attrs & nk_ntabi::ob::OBJ_FORCE_ACCESS_CHECK) != 0;
-    let granted = crate::object::check_access_typed(&ob, desired_access, rq, force_check)?;
+    let granted = crate::object::check_access_typed(&ob, desired_access, oa_attrs, rq)?;
     let pending = reserve_ktm_handle(rq, &ob, granted, oa_attrs)?;
     drop(ob);
     pending.publish_to(out_handle)?;

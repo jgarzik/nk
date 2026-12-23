@@ -44,7 +44,7 @@
 //! A link met on the way is replaced, together with everything before
 //! it, by its target, and the walk starts again from the root with the
 //! same options. A look-up follows at most [`MAX_LINK_DEPTH`] links. A
-//! target that is not an absolute path leads nowhere (`NameNotFound`).
+//! target that is not an absolute path is refused (`NameInvalid`).
 //! A link as the last component is followed too, unless the caller asks
 //! for the link itself ([`Options::open_link`]).
 //!
@@ -74,15 +74,15 @@ pub enum Error {
     /// An absolute path that does not start with `\`, or a relative one
     /// that does (`STATUS_OBJECT_PATH_SYNTAX_BAD`).
     PathSyntaxBad,
-    /// An empty component, or a path that names the root, `\??` or the
+    /// An empty component, a symbolic link's target that is not an
+    /// absolute path, or a path that names the root, `\??` or the
     /// starting directory where an entry is needed
     /// (`STATUS_OBJECT_NAME_INVALID`).
     NameInvalid,
     /// A component before the last names nothing, or the starting
     /// directory is not in the tree (`STATUS_OBJECT_PATH_NOT_FOUND`).
     PathNotFound,
-    /// The last component names nothing, or a symbolic link's target is
-    /// not an absolute path (`STATUS_OBJECT_NAME_NOT_FOUND`).
+    /// The last component names nothing (`STATUS_OBJECT_NAME_NOT_FOUND`).
     NameNotFound,
     /// The name is taken (`STATUS_OBJECT_NAME_COLLISION`).
     Collision,
@@ -338,7 +338,7 @@ impl<T> Tree<T> {
                 dir
             }
             None if leading => DirId::ROOT,
-            None if reparsed => return Err(Error::NameNotFound),
+            None if reparsed => return Err(Error::NameInvalid),
             None => return Err(Error::PathSyntaxBad),
         };
         if path.len() == usize::from(leading) {
@@ -972,13 +972,13 @@ mod tests {
             ("\\Dangling\\x", Err(Error::PathNotFound)),
             ("\\DanglingDeep", Err(Error::PathNotFound)),
             // A target that is not an absolute path.
-            ("\\Relative", Err(Error::NameNotFound)),
-            ("\\Relative\\x", Err(Error::NameNotFound)),
+            ("\\Relative", Err(Error::NameInvalid)),
+            ("\\Relative\\x", Err(Error::NameInvalid)),
         ];
         let mut tree = booted();
         link(&mut tree, "\\Empty", "");
         check(&tree, ANY_CASE, &cases);
-        check(&tree, ANY_CASE, &[("\\Empty", Err(Error::NameNotFound))]);
+        check(&tree, ANY_CASE, &[("\\Empty", Err(Error::NameInvalid))]);
         // A link made before its target works once the target exists.
         object(&mut tree, "\\Device\\Gone", 8);
         check(&tree, ANY_CASE, &[("\\Dangling\\x", ok("obj:8", "\\x"))]);
@@ -1655,7 +1655,7 @@ mod tests {
             return Err(if links == 0 {
                 Error::PathSyntaxBad
             } else {
-                Error::NameNotFound
+                Error::NameInvalid
             });
         }
         if path == "\\" {

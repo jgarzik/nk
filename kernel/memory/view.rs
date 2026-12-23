@@ -40,7 +40,7 @@ pub(super) use nk_ntabi::mm::{
     SECTION_BASIC_INFORMATION, SECTION_BASIC_INFORMATION_CLASS, SECTION_IMAGE_INFORMATION,
     SECTION_IMAGE_INFORMATION_CLASS, VIEW_SHARE, VIEW_UNMAP,
 };
-pub(super) use nk_ntabi::ob::{OBJ_FORCE_ACCESS_CHECK, OBJ_INHERIT, OBJ_OPENIF, OBJ_PERMANENT};
+pub(super) use nk_ntabi::ob::{OBJ_INHERIT, OBJ_OPENIF};
 pub(super) use nk_ntabi::status::*;
 use nk_object::handles::Attributes;
 use nk_pe::{DIR_BASERELOC, MACHINE_NATIVE, Pe};
@@ -2502,6 +2502,7 @@ pub(super) fn create_section_object(
 
     let (root, name, attrs) = match oa.as_ref() {
         Some(oa) => {
+            oa.validate_for(&object::SECTION_TYPE)?;
             let n = match oa.name() {
                 Some(slice) => crate::rt::try_clone_slice(slice)?,
                 None => Vec::new(),
@@ -2510,6 +2511,7 @@ pub(super) fn create_section_object(
         }
         None => (core::ptr::null_mut(), Vec::new(), 0),
     };
+    rq.check_desired_access(desired_access)?;
     let assigned_sd =
         crate::security::assign_created_sd_for_type(oa.as_ref(), &object::SECTION_TYPE, false, rq);
     let assigned_sd = match assigned_sd {
@@ -2615,20 +2617,13 @@ pub(super) fn create_section_object(
 
     // Enter into OB namespace if named.
     let inserted = if !name.is_empty() {
-        crate::object::insert_named_typed(
-            ns_root.as_ref(),
-            &name,
-            sec_ref,
-            attrs & OBJ_PERMANENT != 0,
-            attrs & OBJ_OPENIF != 0,
-            rq,
-        )?
+        crate::object::insert_named_typed(ns_root.as_ref(), &name, sec_ref, attrs, rq)?
     } else {
         crate::object::Inserted::unnamed(sec_ref)
     };
     drop(ns_root);
 
-    inserted.authorize_or_resolve(desired_access, rq, attrs & OBJ_FORCE_ACCESS_CHECK != 0)
+    inserted.authorize_or_resolve(desired_access, attrs, rq)
 }
 
 /// Core of `NtOpenSection` on already-captured object attributes.
@@ -2637,6 +2632,7 @@ pub(super) fn open_section_core(
     desired_access: u32,
     oa: CapturedObjectAttributes,
 ) -> Result<handle::PendingHandle, NtError> {
+    oa.validate_for(&object::SECTION_TYPE)?;
     let root = oa.root();
     let oa_attrs = oa.attributes();
     let name = oa.into_name().unwrap_or_default();

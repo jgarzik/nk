@@ -25,9 +25,9 @@ use nk_object::handles::Attributes;
 
 /// `SYNCHRONIZE`: the right to wait on an object.
 const SYNCHRONIZE: u32 = 0x0010_0000;
-pub(super) use nk_ntabi::ob::{
-    OBJ_EXCLUSIVE, OBJ_FORCE_ACCESS_CHECK, OBJ_INHERIT, OBJ_OPENIF, OBJ_OPENLINK, OBJ_PERMANENT,
-};
+#[cfg(feature = "selftest")]
+pub(super) use nk_ntabi::ob::OBJ_OPENLINK;
+pub(super) use nk_ntabi::ob::{OBJ_EXCLUSIVE, OBJ_INHERIT, OBJ_OPENIF, OBJ_PERMANENT};
 
 /// Core of `NtCreateEvent` on already-captured object attributes.
 /// Calls `publish` to hand out the reserved handle; rolls back any newly
@@ -74,9 +74,7 @@ fn create_event_core(
 > {
     let (root, name, attributes) = match oa.as_ref() {
         Some(oa) => {
-            if oa.attributes() & OBJ_OPENLINK != 0 {
-                return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
-            }
+            oa.validate_for(&object::EVENT_TYPE)?;
             (
                 oa.root(),
                 match oa.name() {
@@ -88,6 +86,7 @@ fn create_event_core(
         }
         None => (core::ptr::null_mut(), alloc::vec::Vec::new(), 0),
     };
+    rq.check_desired_access(desired_access)?;
     let assigned_sd =
         crate::security::assign_created_sd_for_type(oa.as_ref(), &object::EVENT_TYPE, false, rq);
     let (held, existed, granted) = match assigned_sd {
@@ -100,9 +99,7 @@ fn create_event_core(
             let made = super::create_event_with_sd_ref(
                 start.as_ref(),
                 &name,
-                attributes & OBJ_PERMANENT != 0,
-                attributes & OBJ_EXCLUSIVE != 0,
-                attributes & OBJ_OPENIF != 0,
+                attributes,
                 event_type,
                 initial_state,
                 sd_bytes.as_deref(),
@@ -111,12 +108,7 @@ fn create_event_core(
             drop(start);
             let (held, existed) = made?;
             let granted = if existed {
-                super::check_access_typed(
-                    &held,
-                    desired_access,
-                    rq,
-                    attributes & OBJ_FORCE_ACCESS_CHECK != 0,
-                )?
+                super::check_access_typed(&held, desired_access, attributes, rq)?
             } else {
                 object::EVENT_TYPE.resolve_access(desired_access)
             };
@@ -166,9 +158,7 @@ pub(super) fn open_event_core(
     desired_access: u32,
     oa: CapturedObjectAttributes,
 ) -> Result<handle::PendingHandle, NtError> {
-    if oa.attributes() & OBJ_OPENLINK != 0 {
-        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
-    }
+    oa.validate_for(&object::EVENT_TYPE)?;
     let root = oa.root();
     let given = oa.attributes();
     let wide = oa
@@ -446,9 +436,7 @@ pub(super) fn create_mutant_core(
 ) -> NtResult {
     let (root, name, attributes) = match oa.as_ref() {
         Some(oa) => {
-            if oa.attributes() & OBJ_OPENLINK != 0 {
-                return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
-            }
+            oa.validate_for(&object::MUTANT_TYPE)?;
             (
                 oa.root(),
                 match oa.name() {
@@ -460,6 +448,7 @@ pub(super) fn create_mutant_core(
         }
         None => (core::ptr::null_mut(), alloc::vec::Vec::new(), 0),
     };
+    rq.check_desired_access(desired_access)?;
     let assigned_sd = match crate::security::assign_created_sd_for_type(
         oa.as_ref(),
         &object::MUTANT_TYPE,
@@ -550,6 +539,7 @@ pub(super) fn create_mutant_core(
                 &object::MUTANT_TYPE,
                 attributes & OBJ_PERMANENT != 0,
                 attributes & OBJ_OPENIF != 0,
+                attributes & nk_ntabi::ob::OBJ_CASE_INSENSITIVE != 0,
                 rq.mode(),
             )
         } {
@@ -577,12 +567,7 @@ pub(super) fn create_mutant_core(
         }
     };
     let granted = if existed {
-        super::check_access_typed(
-            &final_ob,
-            desired_access,
-            rq,
-            attributes & OBJ_FORCE_ACCESS_CHECK != 0,
-        )?
+        super::check_access_typed(&final_ob, desired_access, attributes, rq)?
     } else {
         object::MUTANT_TYPE.resolve_access(desired_access)
     };
@@ -628,6 +613,7 @@ pub(super) fn open_mutant_core(
     desired_access: u32,
     oa: CapturedObjectAttributes,
 ) -> Result<handle::PendingHandle, NtError> {
+    oa.validate_for(&object::MUTANT_TYPE)?;
     let root = oa.root();
     let oa_attrs = oa.attributes();
     let wide = oa
@@ -691,9 +677,7 @@ pub(super) fn create_semaphore_core(
 ) -> NtResult {
     let (root, name, attributes) = match oa.as_ref() {
         Some(oa) => {
-            if oa.attributes() & OBJ_OPENLINK != 0 {
-                return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
-            }
+            oa.validate_for(&object::SEMAPHORE_TYPE)?;
             (
                 oa.root(),
                 match oa.name() {
@@ -705,6 +689,7 @@ pub(super) fn create_semaphore_core(
         }
         None => (core::ptr::null_mut(), alloc::vec::Vec::new(), 0),
     };
+    rq.check_desired_access(desired_access)?;
     let assigned_sd = match crate::security::assign_created_sd_for_type(
         oa.as_ref(),
         &object::SEMAPHORE_TYPE,
@@ -788,21 +773,11 @@ pub(super) fn create_semaphore_core(
     let inserted = if name.is_empty() {
         super::Inserted::unnamed(created)
     } else {
-        super::insert_named_typed(
-            start.as_ref(),
-            &name,
-            created,
-            attributes & OBJ_PERMANENT != 0,
-            attributes & OBJ_OPENIF != 0,
-            rq,
-        )?
+        super::insert_named_typed(start.as_ref(), &name, created, attributes, rq)?
     };
     drop(start);
-    let (final_ob, granted, existed) = inserted.authorize_or_resolve(
-        desired_access,
-        rq,
-        attributes & OBJ_FORCE_ACCESS_CHECK != 0,
-    )?;
+    let (final_ob, granted, existed) =
+        inserted.authorize_or_resolve(desired_access, attributes, rq)?;
     let kernel_handle = handle::is_kernel_handle_open(rq, attributes);
     // Keep `final_ob` (and any lookup `name_pin`) alive across reservation.
     let pending = handle::PendingHandle::reserve_typed(
@@ -829,6 +804,7 @@ pub(super) fn open_semaphore_core(
     desired_access: u32,
     oa: CapturedObjectAttributes,
 ) -> Result<handle::PendingHandle, NtError> {
+    oa.validate_for(&object::SEMAPHORE_TYPE)?;
     let root = oa.root();
     let oa_attrs = oa.attributes();
     let wide = oa
@@ -1040,6 +1016,7 @@ pub(super) fn create_io_event(
         name,
         false,
         false,
+        true,
         true,
         event_type,
         1,

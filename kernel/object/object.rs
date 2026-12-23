@@ -277,6 +277,12 @@ impl ObjectType {
         self.initializer().GenericMapping
     }
 
+    /// Attributes forbidden on objects of this type (`TypeInfo.InvalidAttributes`).
+    #[inline]
+    pub(crate) fn invalid_attributes(&self) -> u32 {
+        self.initializer().InvalidAttributes
+    }
+
     /// What the type does when a handle to one of its objects opens.
     pub(crate) fn open_procedure(&self) -> DriverFn<OB_OPEN_METHOD> {
         // SAFETY: `self` points to a live `OBJECT_TYPE`; field read via raw ptr.
@@ -1995,12 +2001,15 @@ pub(crate) unsafe fn set_exclusive(body: *mut u8, owner_seq: u64) {
 }
 
 /// Enforce `OBJ_EXCLUSIVE`: if `body` is exclusive and `mode` is user mode,
-/// require the calling process to match the creating process's sequence number.
+/// require both `(attributes & OBJ_EXCLUSIVE) != 0` and the calling process to
+/// match the creating process's sequence number (matching Windows, which
+/// refuses even the owning process when `OBJ_EXCLUSIVE` is omitted).
 ///
 /// # Safety
 /// `body` is a live object from [`create`].
 pub(crate) unsafe fn check_exclusive(
     body: *mut u8,
+    attributes: u32,
     mode: crate::syscall::capture::PreviousMode,
 ) -> Result<(), NtError> {
     if mode.is_kernel() {
@@ -2012,6 +2021,9 @@ pub(crate) unsafe fn check_exclusive(
     };
     if !is_excl {
         return Ok(());
+    }
+    if (attributes & nk_ntabi::ob::OBJ_EXCLUSIVE) == 0 {
+        return Err(nk_ntabi::nt_err!(STATUS_ACCESS_DENIED));
     }
     let caller = crate::process::process::current_process_seq();
     let owner = EXCLUSIVE_OWNERS
@@ -2724,7 +2736,7 @@ impl ObRef {
     }
 
     /// Evaluate access checks on this object with optional previously-granted
-    /// rights.
+    /// rights (DACL check only, without `OBJ_EXCLUSIVE` re-open enforcement).
     pub(in crate::object) fn check_access_with_prev(
         &self,
         desired: u32,
@@ -2741,6 +2753,22 @@ impl ObRef {
                 mode,
                 force_access_check,
             )
+        }
+    }
+
+    /// Evaluate access checks for opening a handle to this object, enforcing
+    /// `OBJ_EXCLUSIVE` (requiring `OBJ_EXCLUSIVE` in `attributes` and owning
+    /// process match) in addition to `SeAccessCheck`.
+    pub(in crate::object) fn check_access_for_open(
+        &self,
+        desired: u32,
+        previously_granted: u32,
+        attributes: u32,
+        mode: crate::syscall::capture::PreviousMode,
+    ) -> Result<u32, NtError> {
+        // SAFETY: `self` owns a live OB reference to `self.body`.
+        unsafe {
+            super::check_access_for_open(self.body, desired, previously_granted, attributes, mode)
         }
     }
 

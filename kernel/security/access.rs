@@ -309,6 +309,9 @@ pub(crate) fn check_current_subject_with_prev(
             m
         }
     };
+    if mode.is_user() && (desired & 0x00E0_0000) != 0 {
+        return Err(nk_ntabi::nt_err!(STATUS_ACCESS_DENIED));
+    }
     if mode.is_kernel() && !force_access_check {
         return Ok(expand_max(mapped) | previously_granted);
     }
@@ -316,6 +319,9 @@ pub(crate) fn check_current_subject_with_prev(
         return Ok(expand_max(mapped) | previously_granted);
     };
     if mapped == 0 {
+        if previously_granted == 0 {
+            return Err(nk_ntabi::nt_err!(STATUS_ACCESS_DENIED));
+        }
         return Ok(previously_granted);
     }
     let subject = token::SubjectContext::capture();

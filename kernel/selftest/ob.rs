@@ -46,6 +46,7 @@ pub(super) static GROUP: Group = Group {
         "ob.private-namespace.deferred",
         "ob.close-pseudo",
         "ob.set-information",
+        "ob.symlinks-and-attributes",
     ],
     run,
     manual: false,
@@ -262,6 +263,10 @@ fn run(r: &mut Report, _: &BootInfo) {
     );
     r.check("ob.close-pseudo", handle_services::close_pseudo);
     r.check("ob.set-information", handle_services::set_information);
+    r.check(
+        "ob.symlinks-and-attributes",
+        symlinks_and_attributes::services,
+    );
 }
 
 /// Regression test, and
@@ -2227,12 +2232,12 @@ mod private_namespace {
     use core::ffi::c_void;
     use core::ptr::null;
     use nk_ntabi::io::UNICODE_STRING;
-    use nk_ntabi::ob::{Handle, OBJECT_ATTRIBUTES};
+    use nk_ntabi::ob::{Handle, OBJ_CASE_INSENSITIVE, OBJ_EXCLUSIVE, OBJECT_ATTRIBUTES};
     use nk_ntabi::status::{
         NTSTATUS, STATUS_ACCESS_VIOLATION, STATUS_DUPLICATE_NAME, STATUS_DUPLICATE_OBJECTID,
         STATUS_INVALID_HANDLE, STATUS_INVALID_PARAMETER, STATUS_OBJECT_NAME_COLLISION,
-        STATUS_OBJECT_NAME_INVALID, STATUS_OBJECT_PATH_NOT_FOUND, STATUS_OBJECT_TYPE_MISMATCH,
-        STATUS_SUCCESS,
+        STATUS_OBJECT_NAME_INVALID, STATUS_OBJECT_NAME_NOT_FOUND, STATUS_OBJECT_PATH_NOT_FOUND,
+        STATUS_OBJECT_TYPE_MISMATCH, STATUS_SUCCESS,
     };
 
     const ALL: u32 = 0x000F_000F;
@@ -2313,15 +2318,17 @@ mod private_namespace {
         status
     }
 
-    /// An event called `name` in the directory `root`: made, or opened.
-    fn event(root: Handle, name: &str, make: bool) -> (NTSTATUS, Handle) {
+    /// An event called `name` in the directory `root`: made, or opened,
+    /// with optional `OBJECT_ATTRIBUTES.Attributes` flags.
+    fn event_attrs(root: Handle, name: &str, make: bool, attrs: u32) -> (NTSTATUS, Handle) {
         let text: Vec<u16> = name.encode_utf16().collect();
         let string = UNICODE_STRING {
             Length: (text.len() * 2) as u16,
             MaximumLength: (text.len() * 2) as u16,
             Buffer: text.as_ptr().cast_mut(),
         };
-        let attributes = attributes(root, Some(&string));
+        let mut attributes = attributes(root, Some(&string));
+        attributes.Attributes = attrs;
         let mut handle = Handle::NULL;
         // SAFETY: the handle is written to this stack; the attributes
         // and the name they point to live until the call returns.
@@ -2333,6 +2340,11 @@ mod private_namespace {
             }
         };
         (status, handle)
+    }
+
+    /// An event called `name` in the directory `root`: made, or opened.
+    fn event(root: Handle, name: &str, make: bool) -> (NTSTATUS, Handle) {
+        event_attrs(root, name, make, 0)
     }
 
     /// The name `NtQueryObject` gives for `handle`: `None` for no name.
@@ -2491,20 +2503,69 @@ mod private_namespace {
                 expect("a name or a root", status, STATUS_OBJECT_NAME_INVALID)?;
             }
 
+            // Flags bit 1 returns STATUS_ACCESS_VIOLATION on create and open.
+            expect(
+                "create with flags 2",
+                creates(&boundary("NkFlags2", 2, &[&EVERYONE])),
+                STATUS_ACCESS_VIOLATION,
+            )?;
+            expect(
+                "open with flags 2",
+                opens(&boundary("NkBoundary", 2, &[&EVERYONE])),
+                STATUS_ACCESS_VIOLATION,
+            )?;
+            // OBJ_EXCLUSIVE creates an exclusive private namespace directory.
+            {
+                let excl_b = boundary("NkExclPns", 0, &[&EVERYONE]);
+                let mut excl_oa = attributes(Handle::NULL, None);
+                excl_oa.Attributes = OBJ_EXCLUSIVE;
+                let mut excl_h = Handle::NULL;
+                // SAFETY: stack locals outlive the call.
+                let st_excl = unsafe {
+                    NtCreatePrivateNamespace(
+                        &raw mut excl_h,
+                        ALL,
+                        &raw const excl_oa,
+                        excl_b.as_ptr().cast(),
+                    )
+                };
+                if st_excl == STATUS_SUCCESS {
+                    let _ = NtClose(excl_h);
+                }
+                expect(
+                    "create exclusive private namespace",
+                    st_excl,
+                    STATUS_SUCCESS,
+                )?;
+            }
+
             // What is made in it is named below `\...`, where Windows
             // puts whatever is in a directory no path leads to.
             let (status, inside) = event(first, "evt", true);
             expect("an event in it", status, STATUS_SUCCESS)?;
             let name = name_of(inside);
             let (again, _) = event(first, "evt", true);
-            let (other_case, opened) = event(first, "EVT", false);
+            let (case_miss, miss_h) = event(first, "EVT", false);
+            if case_miss == STATUS_SUCCESS {
+                let _ = NtClose(miss_h);
+            }
+            let (other_case, opened) = event_attrs(first, "EVT", false, OBJ_CASE_INSENSITIVE);
             let _ = NtClose(opened);
             let _ = NtClose(inside);
             if name.as_deref() != Some("\\...\\evt") {
                 return Err("an event in a private namespace is not named \\...\\evt");
             }
             expect("the event again", again, STATUS_OBJECT_NAME_COLLISION)?;
-            expect("the event in another case", other_case, STATUS_SUCCESS)?;
+            expect(
+                "the event in another case without OBJ_CASE_INSENSITIVE",
+                case_miss,
+                STATUS_OBJECT_NAME_NOT_FOUND,
+            )?;
+            expect(
+                "the event in another case with OBJ_CASE_INSENSITIVE",
+                other_case,
+                STATUS_SUCCESS,
+            )?;
 
             // The same goes for what is in a directory that has lost
             // its name.
@@ -2760,6 +2821,584 @@ mod handle_services {
         let _ = set(event, FLAGS, &[0, 0], 2);
         let _ = NtClose(event);
         let _ = NtClose(directory);
+        verdict
+    }
+}
+
+/// Symbolic link services (`NtCreateSymbolicLinkObject`,
+/// `NtOpenSymbolicLinkObject`, `NtQuerySymbolicLinkObject`,
+/// `NtSetInformationSymbolicLink`), `OBJ_INHERIT | OBJ_EXCLUSIVE`,
+/// `InvalidAttributes`, `NtQueryDirectoryObject` `STATUS_MORE_ENTRIES`, and
+/// `OBJ_CASE_INSENSITIVE` enforcement.
+mod symlinks_and_attributes {
+    use crate::syscall::nt::{
+        NtAllocateReserveObject, NtClose, NtCreateDirectoryObject, NtCreateEvent,
+        NtCreateIoCompletion, NtCreateMutant, NtCreateSection, NtCreateSemaphore,
+        NtCreateSymbolicLinkObject, NtCreateTimer, NtOpenDirectoryObject, NtOpenEvent,
+        NtOpenSymbolicLinkObject, NtQueryDirectoryObject, NtQuerySymbolicLinkObject,
+        NtSetInformationSymbolicLink,
+    };
+    use alloc::vec::Vec;
+    use core::ptr::{null, null_mut};
+    use nk_ntabi::io::UNICODE_STRING;
+    use nk_ntabi::ob::{
+        Handle, OBJ_CASE_INSENSITIVE, OBJ_EXCLUSIVE, OBJ_INHERIT, OBJ_OPENIF, OBJ_OPENLINK,
+        OBJ_PERMANENT, OBJECT_ATTRIBUTES,
+    };
+    use nk_ntabi::status::{
+        NTSTATUS, STATUS_ACCESS_VIOLATION, STATUS_BUFFER_TOO_SMALL, STATUS_INFO_LENGTH_MISMATCH,
+        STATUS_INVALID_HANDLE, STATUS_INVALID_INFO_CLASS, STATUS_INVALID_PARAMETER,
+        STATUS_MORE_ENTRIES, STATUS_OBJECT_NAME_INVALID, STATUS_OBJECT_NAME_NOT_FOUND,
+        STATUS_OBJECT_TYPE_MISMATCH, STATUS_SUCCESS,
+    };
+
+    const SYMLINK_ALL_ACCESS: u32 = 0x000F_0001;
+    const DIR_ALL_ACCESS: u32 = 0x000F_000F;
+    const EVENT_ALL_ACCESS: u32 = 0x001F_0003;
+
+    fn expect(what: &'static str, got: NTSTATUS, want: NTSTATUS) -> Result<(), &'static str> {
+        if got == want { Ok(()) } else { Err(what) }
+    }
+
+    fn oa(name: Option<&UNICODE_STRING>, attrs: u32) -> OBJECT_ATTRIBUTES {
+        OBJECT_ATTRIBUTES {
+            Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+            RootDirectory: null_mut(),
+            ObjectName: name.map_or(null(), core::ptr::from_ref),
+            Attributes: attrs,
+            SecurityDescriptor: null_mut(),
+            SecurityQualityOfService: null_mut(),
+        }
+    }
+
+    fn us_of(buf: &[u16], max_len: u16) -> UNICODE_STRING {
+        UNICODE_STRING {
+            Length: (buf.len() * 2) as u16,
+            MaximumLength: max_len,
+            Buffer: buf.as_ptr().cast_mut(),
+        }
+    }
+
+    pub(super) fn services() -> Result<(), &'static str> {
+        symlinks()?;
+        attributes_and_invalid()?;
+        query_directory_more_entries()?;
+        case_sensitivity()?;
+        Ok(())
+    }
+
+    fn symlinks() -> Result<(), &'static str> {
+        let mut h = Handle::NULL;
+        let target_w: Vec<u16> = "\\Device\\Null".encode_utf16().collect();
+        let target_us = us_of(&target_w, 64);
+
+        // 1. Null ObjectAttributes -> STATUS_ACCESS_VIOLATION.
+        // SAFETY: stack handle and target outlive the call.
+        let st_create_null = unsafe {
+            NtCreateSymbolicLinkObject(&raw mut h, SYMLINK_ALL_ACCESS, null(), &raw const target_us)
+        };
+        expect(
+            "create symlink null OA",
+            st_create_null,
+            STATUS_ACCESS_VIOLATION,
+        )?;
+        // SAFETY: stack handle outlives the call.
+        let st_open_null =
+            unsafe { NtOpenSymbolicLinkObject(&raw mut h, SYMLINK_ALL_ACCESS, null()) };
+        expect(
+            "open symlink null OA",
+            st_open_null,
+            STATUS_ACCESS_VIOLATION,
+        )?;
+
+        // 2. Null LinkTarget -> STATUS_ACCESS_VIOLATION.
+        let unnamed_oa = oa(None, 0);
+        // SAFETY: stack locals outlive the call.
+        let st_null_target = unsafe {
+            NtCreateSymbolicLinkObject(
+                &raw mut h,
+                SYMLINK_ALL_ACCESS,
+                &raw const unnamed_oa,
+                null(),
+            )
+        };
+        expect(
+            "create symlink null target",
+            st_null_target,
+            STATUS_ACCESS_VIOLATION,
+        )?;
+
+        // 3. Target UNICODE_STRING count validation.
+        let dummy_unit: u16 = 0;
+        let bad_targets = [
+            // Length 0, MaximumLength 0, non-null Buffer -> INVALID_PARAMETER.
+            UNICODE_STRING {
+                Length: 0,
+                MaximumLength: 0,
+                Buffer: (&raw const dummy_unit).cast_mut(),
+            },
+            // Length 0, MaximumLength 8, null Buffer -> INVALID_PARAMETER.
+            UNICODE_STRING {
+                Length: 0,
+                MaximumLength: 8,
+                Buffer: null_mut(),
+            },
+            // Odd Length -> INVALID_PARAMETER.
+            UNICODE_STRING {
+                Length: 3,
+                MaximumLength: 8,
+                Buffer: target_w.as_ptr().cast_mut(),
+            },
+            // Length > MaximumLength -> INVALID_PARAMETER.
+            UNICODE_STRING {
+                Length: 10,
+                MaximumLength: 8,
+                Buffer: target_w.as_ptr().cast_mut(),
+            },
+        ];
+        for bad in &bad_targets {
+            // SAFETY: stack locals outlive the call.
+            let st = unsafe {
+                NtCreateSymbolicLinkObject(
+                    &raw mut h,
+                    SYMLINK_ALL_ACCESS,
+                    &raw const unnamed_oa,
+                    core::ptr::from_ref(bad),
+                )
+            };
+            expect("bad symlink target rejected", st, STATUS_INVALID_PARAMETER)?;
+        }
+
+        // 4. Unnamed symbolic link with empty target and non-zero MaximumLength.
+        let empty_target = UNICODE_STRING {
+            Length: 0,
+            MaximumLength: 16,
+            Buffer: (&raw const dummy_unit).cast_mut(),
+        };
+        let mut empty_h = Handle::NULL;
+        // SAFETY: stack locals outlive the call.
+        let st_empty = unsafe {
+            NtCreateSymbolicLinkObject(
+                &raw mut empty_h,
+                SYMLINK_ALL_ACCESS,
+                &raw const unnamed_oa,
+                &raw const empty_target,
+            )
+        };
+        expect(
+            "unnamed symlink with empty target",
+            st_empty,
+            STATUS_SUCCESS,
+        )?;
+        let mut qbuf = [0xAAu16; 32];
+        let mut q_small = UNICODE_STRING {
+            Length: 0,
+            MaximumLength: 8,
+            Buffer: qbuf.as_mut_ptr(),
+        };
+        let mut ret_len = 0u32;
+        // SAFETY: stack locals outlive the call.
+        let st_q_small =
+            unsafe { NtQuerySymbolicLinkObject(empty_h, &raw mut q_small, &raw mut ret_len) };
+        let mut q_ok = UNICODE_STRING {
+            Length: 0xFFFF,
+            MaximumLength: 16,
+            Buffer: qbuf.as_mut_ptr(),
+        };
+        let mut ret_len2 = 0u32;
+        // SAFETY: stack locals outlive the call.
+        let st_q_ok =
+            unsafe { NtQuerySymbolicLinkObject(empty_h, &raw mut q_ok, &raw mut ret_len2) };
+        let _ = NtClose(empty_h);
+        expect(
+            "query empty target too small",
+            st_q_small,
+            STATUS_BUFFER_TOO_SMALL,
+        )?;
+        if ret_len != 16 {
+            return Err("query empty target returned wrong needed MaximumLength");
+        }
+        expect("query empty target ok", st_q_ok, STATUS_SUCCESS)?;
+        if ret_len2 != 16 || q_ok.Length != 0 {
+            return Err("query empty target returned wrong length or returned_length");
+        }
+
+        // 5. Named symlink preserving MaximumLength=64 + OBJ_OPENIF returns STATUS_SUCCESS.
+        let link_name_w: Vec<u16> = "\\BaseNamedObjects\\NkP7Sym".encode_utf16().collect();
+        let link_name_us = us_of(&link_name_w, (link_name_w.len() * 2) as u16);
+        let named_oa = oa(Some(&link_name_us), OBJ_CASE_INSENSITIVE);
+        let mut sym_h = Handle::NULL;
+        // SAFETY: stack locals outlive the call.
+        let st_named = unsafe {
+            NtCreateSymbolicLinkObject(
+                &raw mut sym_h,
+                SYMLINK_ALL_ACCESS,
+                &raw const named_oa,
+                &raw const target_us,
+            )
+        };
+        expect("create named symlink", st_named, STATUS_SUCCESS)?;
+
+        let verdict = (|| {
+            // Query with 26 bytes (fits 24-byte string + NUL, but < preserved MaximumLength 64).
+            let mut q26 = UNICODE_STRING {
+                Length: 0,
+                MaximumLength: 26,
+                Buffer: qbuf.as_mut_ptr(),
+            };
+            let mut needed = 0u32;
+            // SAFETY: stack locals outlive the call.
+            let st26 = unsafe { NtQuerySymbolicLinkObject(sym_h, &raw mut q26, &raw mut needed) };
+            expect("query < stored max_len", st26, STATUS_BUFFER_TOO_SMALL)?;
+            if needed != 64 {
+                return Err("query did not return stored MaximumLength=64");
+            }
+            // Query with 64 bytes succeeds and returns Length=24, returned_length=64.
+            let mut q64 = UNICODE_STRING {
+                Length: 0,
+                MaximumLength: 64,
+                Buffer: qbuf.as_mut_ptr(),
+            };
+            let mut got_len = 0u32;
+            // SAFETY: stack locals outlive the call.
+            let st64 = unsafe { NtQuerySymbolicLinkObject(sym_h, &raw mut q64, &raw mut got_len) };
+            expect("query == stored max_len", st64, STATUS_SUCCESS)?;
+            if got_len != 64 || usize::from(q64.Length) != target_w.len() * 2 {
+                return Err("query succeeded with wrong Length or ReturnedLength");
+            }
+            if qbuf[..target_w.len()] != target_w[..] {
+                return Err("query copied wrong symlink target bytes");
+            }
+
+            // OBJ_OPENIF on existing symlink returns STATUS_SUCCESS (not OBJECT_NAME_EXISTS).
+            let openif_oa = oa(Some(&link_name_us), OBJ_CASE_INSENSITIVE | OBJ_OPENIF);
+            let mut sym_h2 = Handle::NULL;
+            // SAFETY: stack locals outlive the call.
+            let st_openif = unsafe {
+                NtCreateSymbolicLinkObject(
+                    &raw mut sym_h2,
+                    SYMLINK_ALL_ACCESS,
+                    &raw const openif_oa,
+                    &raw const target_us,
+                )
+            };
+            if st_openif == STATUS_SUCCESS {
+                let _ = NtClose(sym_h2);
+            }
+            expect(
+                "OBJ_OPENIF on existing symlink returns STATUS_SUCCESS",
+                st_openif,
+                STATUS_SUCCESS,
+            )?;
+
+            // NtSetInformationSymbolicLink: classes 1 & 2, length, unknown class, type check.
+            let val: u32 = 0x1234_5678;
+            // SAFETY: stack value outlives the call.
+            let st_c1 =
+                unsafe { NtSetInformationSymbolicLink(sym_h, 1, (&raw const val).cast(), 4) };
+            expect("set symlink class 1", st_c1, STATUS_SUCCESS)?;
+            // SAFETY: stack value outlives the call.
+            let st_c2 =
+                unsafe { NtSetInformationSymbolicLink(sym_h, 2, (&raw const val).cast(), 4) };
+            expect("set symlink class 2", st_c2, STATUS_SUCCESS)?;
+            for bad_len in [0u32, 2, 8] {
+                let buf = [0u8; 8];
+                // SAFETY: stack buffer covers `bad_len`.
+                let st_bl =
+                    unsafe { NtSetInformationSymbolicLink(sym_h, 1, buf.as_ptr().cast(), bad_len) };
+                expect(
+                    "set symlink wrong length",
+                    st_bl,
+                    STATUS_INFO_LENGTH_MISMATCH,
+                )?;
+            }
+            for bad_class in [0u32, 3, 99] {
+                // SAFETY: stack value outlives the call.
+                let st_bc = unsafe {
+                    NtSetInformationSymbolicLink(sym_h, bad_class, (&raw const val).cast(), 4)
+                };
+                expect(
+                    "set symlink unknown class",
+                    st_bc,
+                    STATUS_INVALID_INFO_CLASS,
+                )?;
+            }
+            // Invalid handle -> STATUS_INVALID_HANDLE.
+            // SAFETY: stack value outlives the call.
+            let st_bad_h = unsafe {
+                NtSetInformationSymbolicLink(
+                    Handle::from_u64(0x7_7774),
+                    1,
+                    (&raw const val).cast(),
+                    4,
+                )
+            };
+            expect(
+                "set symlink invalid handle",
+                st_bad_h,
+                STATUS_INVALID_HANDLE,
+            )?;
+            // Non-symlink handle (event) -> STATUS_OBJECT_TYPE_MISMATCH.
+            let mut ev_h = Handle::NULL;
+            // SAFETY: stack handle outlives the call.
+            let _ = unsafe { NtCreateEvent(&raw mut ev_h, EVENT_ALL_ACCESS, null(), 0, 0) };
+            // SAFETY: stack value outlives the call.
+            let st_mismatch =
+                unsafe { NtSetInformationSymbolicLink(ev_h, 1, (&raw const val).cast(), 4) };
+            let _ = NtClose(ev_h);
+            expect(
+                "set symlink on event handle",
+                st_mismatch,
+                STATUS_OBJECT_TYPE_MISMATCH,
+            )?;
+
+            // Open through symlink whose target is NOT a full path -> STATUS_OBJECT_NAME_INVALID.
+            let rel_name_w: Vec<u16> = "\\BaseNamedObjects\\NkP7RelSym".encode_utf16().collect();
+            let rel_name_us = us_of(&rel_name_w, (rel_name_w.len() * 2) as u16);
+            let rel_target_w: Vec<u16> = "Device\\Null".encode_utf16().collect();
+            let rel_target_us = us_of(&rel_target_w, (rel_target_w.len() * 2) as u16);
+            let rel_oa = oa(Some(&rel_name_us), OBJ_CASE_INSENSITIVE);
+            let mut rel_h = Handle::NULL;
+            // SAFETY: stack locals outlive the call.
+            let st_rel = unsafe {
+                NtCreateSymbolicLinkObject(
+                    &raw mut rel_h,
+                    SYMLINK_ALL_ACCESS,
+                    &raw const rel_oa,
+                    &raw const rel_target_us,
+                )
+            };
+            expect("create relative-target symlink", st_rel, STATUS_SUCCESS)?;
+            let mut opened = Handle::NULL;
+            // SAFETY: stack locals outlive the call.
+            let st_through =
+                unsafe { NtOpenEvent(&raw mut opened, EVENT_ALL_ACCESS, &raw const rel_oa) };
+            let _ = NtClose(rel_h);
+            expect(
+                "open through non-absolute symlink target",
+                st_through,
+                STATUS_OBJECT_NAME_INVALID,
+            )?;
+            Ok(())
+        })();
+        let _ = NtClose(sym_h);
+        verdict
+    }
+
+    fn attributes_and_invalid() -> Result<(), &'static str> {
+        let mut h = Handle::NULL;
+        // 1. OBJ_INHERIT | OBJ_EXCLUSIVE rejected in capture_object_attributes.
+        let both_oa = oa(None, OBJ_INHERIT | OBJ_EXCLUSIVE);
+        // SAFETY: stack locals outlive the call.
+        let st_ev_both =
+            unsafe { NtCreateEvent(&raw mut h, EVENT_ALL_ACCESS, &raw const both_oa, 0, 0) };
+        expect(
+            "event OBJ_INHERIT|OBJ_EXCLUSIVE",
+            st_ev_both,
+            STATUS_INVALID_PARAMETER,
+        )?;
+        // SAFETY: stack locals outlive the call.
+        let st_dir_both =
+            unsafe { NtCreateDirectoryObject(&raw mut h, DIR_ALL_ACCESS, &raw const both_oa) };
+        expect(
+            "dir OBJ_INHERIT|OBJ_EXCLUSIVE",
+            st_dir_both,
+            STATUS_INVALID_PARAMETER,
+        )?;
+
+        // 2. InvalidAttributes enforced across types.
+        let openlink_oa = oa(None, OBJ_OPENLINK);
+        // SAFETY: stack locals outlive the call.
+        let st_mut = unsafe { NtCreateMutant(&raw mut h, 0x001F_0001, &raw const openlink_oa, 0) };
+        expect("mutant OBJ_OPENLINK", st_mut, STATUS_INVALID_PARAMETER)?;
+        // SAFETY: stack locals outlive the call.
+        let st_sem =
+            unsafe { NtCreateSemaphore(&raw mut h, 0x001F_0003, &raw const openlink_oa, 0, 1) };
+        expect("semaphore OBJ_OPENLINK", st_sem, STATUS_INVALID_PARAMETER)?;
+        // SAFETY: stack locals outlive the call.
+        let st_tmr = unsafe { NtCreateTimer(&raw mut h, 0x001F_0003, &raw const openlink_oa, 0) };
+        expect("timer OBJ_OPENLINK", st_tmr, STATUS_INVALID_PARAMETER)?;
+        let max_sz = 4096i64;
+        // SAFETY: stack locals outlive the call.
+        let st_sec = unsafe {
+            NtCreateSection(
+                &raw mut h,
+                0x000F_001F,
+                &raw const openlink_oa,
+                &raw const max_sz,
+                0x04,
+                0x0800_0000,
+                Handle::NULL,
+            )
+        };
+        expect("section OBJ_OPENLINK", st_sec, STATUS_INVALID_PARAMETER)?;
+        let target_w: Vec<u16> = "\\Device\\Null".encode_utf16().collect();
+        let target_us = us_of(&target_w, (target_w.len() * 2) as u16);
+        // SAFETY: stack locals outlive the call.
+        let st_sym = unsafe {
+            NtCreateSymbolicLinkObject(
+                &raw mut h,
+                SYMLINK_ALL_ACCESS,
+                &raw const openlink_oa,
+                &raw const target_us,
+            )
+        };
+        expect("symlink OBJ_OPENLINK", st_sym, STATUS_INVALID_PARAMETER)?;
+        // IoCompletion forbids OBJ_PERMANENT (0x10) and OBJ_OPENLINK (0x100).
+        let perm_oa = oa(None, OBJ_PERMANENT);
+        // SAFETY: stack locals outlive the call.
+        let st_iocp =
+            unsafe { NtCreateIoCompletion(&raw mut h, 0x001F_0003, &raw const perm_oa, 0) };
+        expect("iocp OBJ_PERMANENT", st_iocp, STATUS_INVALID_PARAMETER)?;
+        // Reserve objects forbid OBJ_PERMANENT | OBJ_EXCLUSIVE | OBJ_OPENIF (0xB0).
+        for bad_attr in [OBJ_PERMANENT, OBJ_EXCLUSIVE, OBJ_OPENIF] {
+            let bad_oa = oa(None, bad_attr);
+            // SAFETY: stack locals outlive the call.
+            let st_res = unsafe { NtAllocateReserveObject(&raw mut h, &raw const bad_oa, 0) };
+            expect(
+                "reserve object invalid attribute",
+                st_res,
+                STATUS_INVALID_PARAMETER,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn query_directory_more_entries() -> Result<(), &'static str> {
+        let root_w: Vec<u16> = "\\".encode_utf16().collect();
+        let root_us = us_of(&root_w, (root_w.len() * 2) as u16);
+        let root_oa = oa(Some(&root_us), OBJ_CASE_INSENSITIVE);
+        let mut dir_h = Handle::NULL;
+        // SAFETY: stack locals outlive the call.
+        let st_open = unsafe { NtOpenDirectoryObject(&raw mut dir_h, 0x0001, &raw const root_oa) };
+        expect("open root dir for query", st_open, STATUS_SUCCESS)?;
+
+        let mut tiny = [0u8; 16];
+        let mut ctx = 0x1234u32;
+        let mut ret_len = 0x5678u32;
+        // Multi-entry with too-small buffer -> STATUS_MORE_ENTRIES, ret_len = 0, ctx unchanged.
+        // SAFETY: stack buffers outlive the call.
+        let st_multi = unsafe {
+            NtQueryDirectoryObject(
+                dir_h,
+                tiny.as_mut_ptr().cast(),
+                tiny.len() as u32,
+                0, // return_single_entry = false
+                1, // restart_scan = true
+                &raw mut ctx,
+                &raw mut ret_len,
+            )
+        };
+        let mut ret_single = 0u32;
+        let mut ctx_single = 0u32;
+        // Single-entry with too-small buffer -> STATUS_BUFFER_TOO_SMALL, ret_single > 16.
+        // SAFETY: stack buffers outlive the call.
+        let st_single = unsafe {
+            NtQueryDirectoryObject(
+                dir_h,
+                tiny.as_mut_ptr().cast(),
+                tiny.len() as u32,
+                1, // return_single_entry = true
+                1, // restart_scan = true
+                &raw mut ctx_single,
+                &raw mut ret_single,
+            )
+        };
+        let _ = NtClose(dir_h);
+
+        expect(
+            "query directory multi too small -> MORE_ENTRIES",
+            st_multi,
+            STATUS_MORE_ENTRIES,
+        )?;
+        if ret_len != 0 || ctx != 0x1234 {
+            return Err("query directory multi too small mutated context or return_length");
+        }
+        expect(
+            "query directory single too small -> BUFFER_TOO_SMALL",
+            st_single,
+            STATUS_BUFFER_TOO_SMALL,
+        )?;
+        if ret_single <= 16 {
+            return Err("query directory single too small did not report needed bytes");
+        }
+        Ok(())
+    }
+
+    fn case_sensitivity() -> Result<(), &'static str> {
+        let upper_w: Vec<u16> = "\\BaseNamedObjects\\NkP7Case".encode_utf16().collect();
+        let lower_w: Vec<u16> = "\\BaseNamedObjects\\nkp7case".encode_utf16().collect();
+        let upper_us = us_of(&upper_w, (upper_w.len() * 2) as u16);
+        let lower_us = us_of(&lower_w, (lower_w.len() * 2) as u16);
+
+        let exact_upper = oa(Some(&upper_us), 0);
+        let exact_lower = oa(Some(&lower_us), 0);
+        let ci_lower = oa(Some(&lower_us), OBJ_CASE_INSENSITIVE);
+
+        let mut h_upper = Handle::NULL;
+        // SAFETY: stack locals outlive the call.
+        let st_upper = unsafe {
+            NtCreateEvent(
+                &raw mut h_upper,
+                EVENT_ALL_ACCESS,
+                &raw const exact_upper,
+                0,
+                0,
+            )
+        };
+        expect("create exact-case event", st_upper, STATUS_SUCCESS)?;
+        let verdict = (|| {
+            // Case-sensitive open with mismatched case misses.
+            let mut h_miss = Handle::NULL;
+            // SAFETY: stack locals outlive the call.
+            let st_miss =
+                unsafe { NtOpenEvent(&raw mut h_miss, EVENT_ALL_ACCESS, &raw const exact_lower) };
+            if st_miss == STATUS_SUCCESS {
+                let _ = NtClose(h_miss);
+            }
+            expect(
+                "case-sensitive open misses different case",
+                st_miss,
+                STATUS_OBJECT_NAME_NOT_FOUND,
+            )?;
+
+            // Case-insensitive open with mismatched case hits.
+            let mut h_hit = Handle::NULL;
+            // SAFETY: stack locals outlive the call.
+            let st_hit =
+                unsafe { NtOpenEvent(&raw mut h_hit, EVENT_ALL_ACCESS, &raw const ci_lower) };
+            if st_hit == STATUS_SUCCESS {
+                let _ = NtClose(h_hit);
+            }
+            expect(
+                "case-insensitive open hits different case",
+                st_hit,
+                STATUS_SUCCESS,
+            )?;
+
+            // Exact-case create of differently-cased sibling coexists.
+            let mut h_lower = Handle::NULL;
+            // SAFETY: stack locals outlive the call.
+            let st_coexist = unsafe {
+                NtCreateEvent(
+                    &raw mut h_lower,
+                    EVENT_ALL_ACCESS,
+                    &raw const exact_lower,
+                    0,
+                    0,
+                )
+            };
+            if st_coexist == STATUS_SUCCESS {
+                let _ = NtClose(h_lower);
+            }
+            expect(
+                "exact-case differently-cased sibling coexists",
+                st_coexist,
+                STATUS_SUCCESS,
+            )?;
+            Ok(())
+        })();
+        let _ = NtClose(h_upper);
         verdict
     }
 }

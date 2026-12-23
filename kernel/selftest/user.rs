@@ -4112,7 +4112,15 @@ fn run_nkt(r: &mut Report, info: &BootInfo) {
     crate::test::keeps_what_it_started();
     let kd_dir: alloc::vec::Vec<u16> = "\\KnownDlls".encode_utf16().collect();
     super::with_kernel_rq(|krq| {
-        crate::object::create_directory_with_sd_ref(None, &kd_dir, true, true, None, krq)
+        crate::object::create_directory_with_sd_ref(
+            None,
+            &kd_dir,
+            nk_ntabi::ob::OBJ_PERMANENT
+                | nk_ntabi::ob::OBJ_OPENIF
+                | nk_ntabi::ob::OBJ_CASE_INSENSITIVE,
+            None,
+            krq,
+        )
     })
     .ok();
     let kd_link: alloc::vec::Vec<u16> = "\\KnownDlls\\KnownDllPath".encode_utf16().collect();
@@ -4296,7 +4304,11 @@ fn create_test_event(
     open_if: bool,
 ) -> Result<(*mut u8, bool), nk_ntabi::status::NTSTATUS> {
     super::with_kernel_rq(|krq| {
-        crate::object::create_event_with_sd_ref(None, path, true, false, open_if, 0, 0, None, krq)
+        let mut attrs = nk_ntabi::ob::OBJ_PERMANENT | nk_ntabi::ob::OBJ_CASE_INSENSITIVE;
+        if open_if {
+            attrs |= nk_ntabi::ob::OBJ_OPENIF;
+        }
+        crate::object::create_event_with_sd_ref(None, path, attrs, 0, 0, None, krq)
             .map(|(ev, existed)| (ev.into_typed_raw().cast(), existed))
             .map_err(nk_ntabi::status::NtError::as_raw)
     })

@@ -238,6 +238,7 @@ pub(super) fn create_port_core(
 > {
     let (root, name, attrs, explicit_sd) = match oa {
         Some(mut o) => {
+            o.validate_for(&object::ALPC_PORT_TYPE)?;
             let sd = o.security_descriptor()?.map(|_| ());
             let _ = sd;
             (
@@ -291,14 +292,7 @@ pub(super) fn create_port_core(
     bind_port_body(port_id, &obj);
 
     let inserted = if !name.is_empty() {
-        match crate::object::insert_named_typed(
-            start.as_ref(),
-            &name,
-            obj,
-            (attrs & OBJ_PERMANENT) != 0,
-            (attrs & OBJ_OPENIF) != 0,
-            rq,
-        ) {
+        match crate::object::insert_named_typed(start.as_ref(), &name, obj, attrs, rq) {
             Ok(res) => res,
             Err(st) => {
                 if crate::debug::trace_miss() {
@@ -316,11 +310,8 @@ pub(super) fn create_port_core(
         crate::object::Inserted::unnamed(obj)
     };
 
-    let (target_ref, granted, existed) = inserted.authorize_or_resolve(
-        PORT_ALL_ACCESS,
-        rq,
-        (attrs & nk_ntabi::ob::OBJ_FORCE_ACCESS_CHECK) != 0,
-    )?;
+    let (target_ref, granted, existed) =
+        inserted.authorize_or_resolve(PORT_ALL_ACCESS, attrs, rq)?;
     let pending = reserve_port_handle(rq, &target_ref, granted, attrs)?;
     Ok((pending, target_ref, existed))
 }
@@ -429,13 +420,21 @@ fn connect_core_inner(
         crate::syscall::capture::PreviousMode::Kernel,
         Requestor::mode,
     );
-    // Connecting requires `PORT_CONNECT`.
+    // Connecting requires `PORT_CONNECT`. Windows' `AlpcpConnectPort` always
+    // resolves the server `PortName` case-insensitively (`NtConnectPort` has
+    // no `OBJECT_ATTRIBUTES`, and `NtAlpcConnectPort`'s `ObjectAttributes`
+    // describes the client handle rather than `PortName`).
+    let lookup_attrs = oa_attrs | nk_ntabi::ob::OBJ_CASE_INSENSITIVE;
     let conn_obj = match match rq {
-        Some(rq) => {
-            crate::object::open_by_name_typed::<AlpcPort>(root, name, oa_attrs, PORT_CONNECT, rq)
-                .map(|(o, _)| o)
-        }
-        None => crate::object::open_kernel_by_name_typed::<AlpcPort>(name, oa_attrs),
+        Some(rq) => crate::object::open_by_name_typed::<AlpcPort>(
+            root,
+            name,
+            lookup_attrs,
+            PORT_CONNECT,
+            rq,
+        )
+        .map(|(o, _)| o),
+        None => crate::object::open_kernel_by_name_typed::<AlpcPort>(name, lookup_attrs),
     } {
         Ok(found) => found,
         Err(st) => {
@@ -620,8 +619,13 @@ pub(super) fn open_connection_port_id(
     name: &[u16],
     oa_attrs: u32,
 ) -> Result<PortId, NtError> {
-    let (conn_obj, _) =
-        crate::object::open_by_name_typed::<AlpcPort>(root, name, oa_attrs, PORT_CONNECT, rq)?;
+    let (conn_obj, _) = crate::object::open_by_name_typed::<AlpcPort>(
+        root,
+        name,
+        oa_attrs | nk_ntabi::ob::OBJ_CASE_INSENSITIVE,
+        PORT_CONNECT,
+        rq,
+    )?;
     Ok(conn_obj.id)
 }
 

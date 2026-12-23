@@ -305,60 +305,15 @@ from user mode; NK answers a kernel-mode wait on one with
 `SYNCHRONIZE` (WmiGuid, the Etw and Tm types, FilterConnectionPort and
 more) were not measured and are refused the same way.
 
-### Symbolic link services refuse what Windows takes
+### Per-LUID DOS device maps and shadow directories are not implemented
 
-Measured the same way, against
-`object::directory::create_symbolic_link_object` and
-`query_symbolic_link_object`:
-
-- No object attributes: Windows `STATUS_ACCESS_VIOLATION`, NK
-  `STATUS_INVALID_PARAMETER`.
-- A link with no name, and a target of no characters whose
-  `MaximumLength` is not zero: Windows makes both, NK answers
-  `STATUS_OBJECT_NAME_INVALID`. Windows judges the target by its
-  counts (`Length` even and no more than `MaximumLength`, a buffer
-  that is there: `STATUS_INVALID_PARAMETER` otherwise).
-- `OBJ_OPENIF` on a link that exists: Windows `STATUS_SUCCESS`, NK
-  `STATUS_OBJECT_NAME_EXISTS`.
-- A query's lengths: Windows keeps the target's `MaximumLength` bytes,
-  asks for a buffer that long (`STATUS_BUFFER_TOO_SMALL` and that
-  length returned otherwise) and returns it on success. NK counts the
-  target's characters and a terminator.
-- An open through a link whose target is not a full path: Windows
-  `STATUS_OBJECT_NAME_INVALID`, NK `STATUS_OBJECT_NAME_NOT_FOUND`.
-
-`NtSetInformationSymbolicLink` is not there. A device map of the
-caller's logon session is not either: `\??` is `\GLOBAL??` for
-everybody, where Windows looks in
+A device map of the caller's logon session is not implemented: `\??` is
+`\GLOBAL??` for everybody, where Windows looks in
 `\Sessions\0\DosDevices\<logon id>` first, and
 `ObIsDosDeviceLocallyMapped` says no for every drive.
 
-### Object attributes: checks Windows makes and NK does not
-
-Measured the same way. Each type's `InvalidAttributes` is recorded and
-reported, and no create or open consults it: Windows refuses an
-attribute its type forbids with `STATUS_INVALID_PARAMETER`. No test
-holds NK to Windows' answer for `OBJ_INHERIT` with `OBJ_EXCLUSIVE`
-(`STATUS_INVALID_PARAMETER`), for an open by name that asks for no
-access (`STATUS_ACCESS_DENIED`), or for access bits `0x00E00000`
-(`STATUS_ACCESS_DENIED`). `NtQueryDirectoryObject` on Windows refuses a
-buffer it cannot write before it looks at the handle
-(`STATUS_ACCESS_VIOLATION` for a bad buffer and a bad handle); NK
-probes a pointer when it writes through it, and names the handle first.
-
-Directories: `OBJ_EXCLUSIVE` is `STATUS_NOT_IMPLEMENTED` where Windows
-makes an exclusive directory; `NtCreateDirectoryObjectEx` ignores its
-shadow directory, which Windows falls through to for a name the
-directory lacks, and its flags; `NtQueryDirectoryObject` answers
-`STATUS_BUFFER_TOO_SMALL` for a buffer too small for one entry when
-asked for many, where Windows answers `STATUS_MORE_ENTRIES` with no
-entry; names are compared without regard to case whatever
-`OBJ_CASE_INSENSITIVE` says. An exclusive object opens a second time in
-its owner's process without `OBJ_EXCLUSIVE`
-(`object::object::check_exclusive`), which Windows refuses.
-
-Start at `syscall::capture` (`capture_oa`) for the attributes and
-`object::directory` for the directory services.
+`NtCreateDirectoryObjectEx` ignores its shadow directory, which Windows
+falls through to for a name the directory lacks, and its flags.
 
 ### Object-manager exports that do less than their contract
 
@@ -366,20 +321,12 @@ Start at `syscall::capture` (`capture_oa`) for the attributes and
 NK keeping no audit-on-close flag in a handle. No Microsoft binary in a
 boot scenario is known to depend on it. Start at `kernel/object/handle.rs`.
 
-### Private namespaces: what is not Windows' or not tested
+### Private namespaces: multi-error precedence not measured
 
-`NtCreatePrivateNamespace` refuses `OBJ_EXCLUSIVE` with
-`STATUS_NOT_IMPLEMENTED` where Windows makes the directory exclusive to
-the caller's process (`NtCreateDirectoryObject` does the same). A
-boundary descriptor's flags are not acted on: Windows refuses flags 2
-with `STATUS_ACCESS_VIOLATION`, for a reason not found, and NK makes
-the namespace. Where a descriptor is wrong in two ways at once (a SID
-twice and two names, say), NK reports the first in the order of the
-items, and a SID twice after everything else; which Windows reports
-was not measured. `ob.private-namespace`
-calls the services from kernel mode and `user.hardening` creates from
-user mode, so nothing tests that a user-mode caller needs `DELETE` on
-the handle it deletes by. Start at `kernel/object/private.rs`.
+Where a boundary descriptor is wrong in two ways at once (a SID twice and
+two names, say), NK reports the first in the order of the items, and a
+SID twice after everything else; which Windows reports was not measured.
+Start at `lib/object/boundary.rs`.
 
 ### UI-language services answer for one fixed language
 

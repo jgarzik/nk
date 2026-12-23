@@ -13,7 +13,7 @@ use alloc::vec::Vec;
 pub(super) use core::ffi::c_void;
 pub(super) use core::mem::size_of;
 pub(super) use nk_ntabi::ke::KEVENT;
-pub(super) use nk_ntabi::ob::{OBJ_INHERIT, OBJ_OPENIF, OBJ_PERMANENT};
+pub(super) use nk_ntabi::ob::OBJ_INHERIT;
 pub(super) use nk_ntabi::status::*;
 use nk_object::handles::Attributes;
 
@@ -465,13 +465,17 @@ pub(super) fn create_job_object_core(
     oa: Option<CapturedObjectAttributes>,
 ) -> Result<(handle::PendingHandle, crate::object::PendingName<Job>, bool), NtError> {
     let (root, name, attrs) = match oa.as_ref() {
-        Some(o) => (
-            o.root(),
-            o.name().map(|n| n.to_vec()).unwrap_or_default(),
-            o.attributes(),
-        ),
+        Some(o) => {
+            o.validate_for(&object::JOB_TYPE)?;
+            (
+                o.root(),
+                o.name().map(|n| n.to_vec()).unwrap_or_default(),
+                o.attributes(),
+            )
+        }
         None => (core::ptr::null_mut(), Vec::new(), 0),
     };
+    rq.check_desired_access(desired_access)?;
     let sd = crate::security::assign_created_sd_from_oa(
         oa.as_ref(),
         false,
@@ -494,14 +498,7 @@ pub(super) fn create_job_object_core(
     }
 
     let inserted = if !name.is_empty() {
-        crate::object::insert_named_typed(
-            start.as_ref(),
-            &name,
-            held,
-            (attrs & OBJ_PERMANENT) != 0,
-            (attrs & OBJ_OPENIF) != 0,
-            rq,
-        )?
+        crate::object::insert_named_typed(start.as_ref(), &name, held, attrs, rq)?
     } else {
         crate::object::Inserted::unnamed(held)
     };
@@ -512,11 +509,7 @@ pub(super) fn create_job_object_core(
     } else {
         desired_access
     };
-    let (target_ref, access, existed) = inserted.authorize_or_resolve(
-        desired,
-        rq,
-        (attrs & nk_ntabi::ob::OBJ_FORCE_ACCESS_CHECK) != 0,
-    )?;
+    let (target_ref, access, existed) = inserted.authorize_or_resolve(desired, attrs, rq)?;
     let pending = handle::PendingHandle::reserve_typed(
         &target_ref,
         access,
@@ -535,6 +528,7 @@ pub(super) fn open_job_object_core(
     desired_access: u32,
     oa: CapturedObjectAttributes,
 ) -> Result<handle::PendingHandle, NtError> {
+    oa.validate_for(&object::JOB_TYPE)?;
     let root = oa.root();
     let oa_attrs = oa.attributes();
     let name = oa.into_name().unwrap_or_default();

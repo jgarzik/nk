@@ -14,11 +14,10 @@ use nk_ntabi::ob::Handle;
 use nk_ntabi::status::*;
 use nk_object::handles::Attributes;
 
+use nk_ntabi::ob::{OBJ_EXCLUSIVE, OBJ_INHERIT, OBJ_OPENIF, OBJ_PROTECT_CLOSE};
 /// Object attributes (`wdm.h`).
-use nk_ntabi::ob::{
-    OBJ_EXCLUSIVE, OBJ_FORCE_ACCESS_CHECK, OBJ_INHERIT, OBJ_OPENIF, OBJ_OPENLINK, OBJ_PERMANENT,
-    OBJ_PROTECT_CLOSE,
-};
+#[cfg(feature = "selftest")]
+use nk_ntabi::ob::{OBJ_OPENLINK, OBJ_PERMANENT};
 
 /// Whether the object `body` is of the type `ty`.
 ///
@@ -42,12 +41,7 @@ pub(super) fn create_directory_object_core(
 ) -> NtResult {
     let (root, name, attributes) = match oa.as_ref() {
         Some(oa) => {
-            if oa.attributes() & OBJ_OPENLINK != 0 {
-                return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
-            }
-            if oa.attributes() & OBJ_EXCLUSIVE != 0 {
-                return Err(nk_ntabi::nt_err!(STATUS_NOT_IMPLEMENTED));
-            }
+            oa.validate_for(&object::DIRECTORY_TYPE)?;
             (
                 oa.root(),
                 oa.name().map(|n| n.to_vec()).unwrap_or_default(),
@@ -56,6 +50,7 @@ pub(super) fn create_directory_object_core(
         }
         None => (core::ptr::null_mut(), alloc::vec::Vec::new(), 0),
     };
+    rq.check_desired_access(desired_access)?;
     let assigned_sd = crate::security::assign_created_sd_from_oa(
         oa.as_ref(),
         true,
@@ -78,8 +73,7 @@ pub(super) fn create_directory_object_core(
             let made = super::create_directory_with_sd_ref(
                 start.as_ref(),
                 &name,
-                attributes & OBJ_PERMANENT != 0,
-                attributes & OBJ_OPENIF != 0,
+                attributes,
                 sd_bytes.as_deref(),
                 rq,
             );
@@ -100,12 +94,7 @@ pub(super) fn create_directory_object_core(
                 }
             };
             let granted = if existed {
-                match super::check_access_typed(
-                    &held,
-                    desired_access,
-                    rq,
-                    attributes & OBJ_FORCE_ACCESS_CHECK != 0,
-                ) {
+                match super::check_access_typed(&held, desired_access, attributes, rq) {
                     Ok(g) => g,
                     Err(status) => {
                         publish_or_clear(None).ok();
@@ -268,6 +257,7 @@ pub(super) fn open_directory_object_core(
     desired_access: u32,
     oa: CapturedObjectAttributes,
 ) -> Result<handle::PendingHandle, NtError> {
+    oa.validate_for(&object::DIRECTORY_TYPE)?;
     let root = oa.root();
     let oa_attrs = oa.attributes();
     let name = oa.into_name().unwrap_or_default();
@@ -313,17 +303,19 @@ pub(super) fn open_symbolic_link_object_core(
     desired_access: u32,
     oa: CapturedObjectAttributes,
 ) -> Result<handle::PendingHandle, NtError> {
+    oa.validate_for(&object::SYMBOLIC_LINK_TYPE)?;
     let root = oa.root();
     let oa_attrs = oa.attributes();
     let name = oa.into_name().unwrap_or_default();
     if name.is_empty() {
         return Err(nk_ntabi::nt_err!(STATUS_OBJECT_NAME_INVALID));
     }
-    // Opening a symbolic link itself always stops at the final link (`OBJ_OPENLINK`).
+    // `open_by_name_with_state` automatically stops at the final link when
+    // `expected_type == Some(&SYMBOLIC_LINK_TYPE)`.
     let (found, granted) = match super::open_by_name_typed::<nk_ntabi::ob::OBJECT_SYMBOLIC_LINK>(
         nk_ntabi::ob::Handle::from_raw(root),
         &name,
-        oa_attrs | OBJ_OPENLINK,
+        oa_attrs,
         desired_access,
         rq,
     ) {
@@ -354,11 +346,11 @@ pub(super) fn open_symbolic_link_object_core(
 }
 
 /// Core of `NtQuerySymbolicLinkObject`: look up the symbolic link and return
-/// a copy of its target UTF-16 string.
+/// a copy of its target UTF-16 string and its stored `MaximumLength`.
 pub(super) fn query_symbolic_link_target(
     rq: &Requestor<'_>,
     link_handle: Handle,
-) -> Result<alloc::vec::Vec<u16>, NtError> {
+) -> Result<(alloc::vec::Vec<u16>, u16), NtError> {
     let held = handle::lookup::<nk_ntabi::ob::OBJECT_SYMBOLIC_LINK, object::SymbolicLinkQuery>(
         link_handle,
         rq,
@@ -371,7 +363,51 @@ pub(super) fn query_symbolic_link_target(
         ))
         .cast::<UNICODE_STRING>();
     // SAFETY: `held` is a live `OBJECT_SYMBOLIC_LINK` whose `LinkTarget` is initialized.
-    Ok(unsafe { crate::rtl::copy_unicode(link_target_ptr) })
+    let max_len = unsafe { (*link_target_ptr).MaximumLength };
+    // SAFETY: `held` is a live `OBJECT_SYMBOLIC_LINK` whose `LinkTarget` is initialized.
+    let target = unsafe { crate::rtl::copy_unicode(link_target_ptr) };
+    Ok((target, max_len))
+}
+
+/// Core of `NtSetInformationSymbolicLink`: store `Flags` (class 1,
+/// `SymbolicLinkGlobalInformation`) or `AccessMask` (class 2,
+/// `SymbolicLinkAccessMask`) on a `SYMBOLIC_LINK_TYPE` handle.
+pub(super) fn set_information_symbolic_link_core(
+    rq: &Requestor<'_>,
+    link_handle: Handle,
+    link_information_class: u32,
+    value: u32,
+) -> NtResult {
+    const SYMBOLIC_LINK_GLOBAL_INFORMATION: u32 = 1;
+    const SYMBOLIC_LINK_ACCESS_MASK: u32 = 2;
+    let held =
+        handle::lookup::<nk_ntabi::ob::OBJECT_SYMBOLIC_LINK, handle::NoAccess>(link_handle, rq)?;
+    let sl = held.as_ptr();
+    match link_information_class {
+        SYMBOLIC_LINK_GLOBAL_INFORMATION => {
+            let flags_ptr = sl
+                .wrapping_byte_add(core::mem::offset_of!(
+                    nk_ntabi::ob::OBJECT_SYMBOLIC_LINK,
+                    Flags
+                ))
+                .cast::<u32>();
+            // SAFETY: `held` is a live `OBJECT_SYMBOLIC_LINK`.
+            unsafe { flags_ptr.write_unaligned(value) };
+            Ok(NtSuccess::SUCCESS)
+        }
+        SYMBOLIC_LINK_ACCESS_MASK => {
+            let mask_ptr = sl
+                .wrapping_byte_add(core::mem::offset_of!(
+                    nk_ntabi::ob::OBJECT_SYMBOLIC_LINK,
+                    AccessMask
+                ))
+                .cast::<u32>();
+            // SAFETY: `held` is a live `OBJECT_SYMBOLIC_LINK`.
+            unsafe { mask_ptr.write_unaligned(value) };
+            Ok(NtSuccess::SUCCESS)
+        }
+        _ => Err(nk_ntabi::nt_err!(STATUS_INVALID_INFO_CLASS)),
+    }
 }
 
 /// `OBJECT_DIRECTORY_INFORMATION` (`ntifs.h`, 32 bytes on 64-bit Windows).
@@ -484,40 +520,40 @@ pub(super) fn build_directory_page(
 }
 
 /// Core of `NtCreateSymbolicLinkObject` on already-captured attributes and
-/// target string.
+/// target string (with preserved `target_max_len`).
 pub(super) fn create_symbolic_link_object_core(
     rq: &Requestor<'_>,
     desired_access: u32,
     oa: CapturedObjectAttributes,
     target: &[u16],
+    target_max_len: u16,
     publish: impl FnOnce(handle::PendingHandle) -> Result<(), NtError>,
 ) -> NtResult {
+    oa.validate_for(&object::SYMBOLIC_LINK_TYPE)?;
+    rq.check_desired_access(desired_access)?;
     let name = oa.name().map(|n| n.to_vec()).unwrap_or_default();
-    if name.is_empty() || target.is_empty() {
-        return Err(nk_ntabi::nt_err!(STATUS_OBJECT_NAME_INVALID));
-    }
     let sd = crate::security::assign_created_sd_from_oa(
         Some(&oa),
         false,
         &object::SYMBOLIC_LINK_TYPE.generic_mapping_copy(),
         rq,
     )?;
-    let start = super::resolve_namespace_root(oa.root_handle(), false, rq)?;
-    let (pending_name, existed, granted) = match super::create_link_as(
+    let start = super::resolve_namespace_root(oa.root_handle(), name.is_empty(), rq)?;
+    let (pending_name, granted) = match super::create_link_as(
         start.as_ref(),
         &name,
         target,
-        oa.attributes() & OBJ_PERMANENT != 0,
+        target_max_len,
+        oa.attributes(),
         sd.as_deref(),
         rq,
     ) {
-        Ok(b) => (
-            // SAFETY: `create_link_as` returned one caller reference to a
-            // newly inserted `SYMBOLIC_LINK_TYPE` object.
-            super::PendingName::named(unsafe {
-                ObRef::<nk_ntabi::ob::OBJECT_SYMBOLIC_LINK>::adopt_typed(b.cast())
-            }),
-            false,
+        Ok(link) => (
+            if name.is_empty() {
+                super::PendingName::untracked(link)
+            } else {
+                super::PendingName::named(link)
+            },
             object::SYMBOLIC_LINK_TYPE.resolve_access(desired_access),
         ),
         Err(e)
@@ -528,11 +564,11 @@ pub(super) fn create_symbolic_link_object_core(
                 super::open_by_name_typed::<nk_ntabi::ob::OBJECT_SYMBOLIC_LINK>(
                     nk_ntabi::ob::Handle::from_raw(oa.root()),
                     &name,
-                    oa.attributes() | OBJ_OPENLINK,
+                    oa.attributes(),
                     desired_access,
                     rq,
                 )?;
-            (super::PendingName::untracked(existing), true, granted)
+            (super::PendingName::untracked(existing), granted)
         }
         Err(st) => {
             if crate::debug::trace_miss() {
@@ -562,11 +598,9 @@ pub(super) fn create_symbolic_link_object_core(
     )?;
     publish(pending)?;
     pending_name.commit();
-    Ok(if existed {
-        NtSuccess::OBJECT_NAME_EXISTS
-    } else {
-        NtSuccess::SUCCESS
-    })
+    // Windows returns `STATUS_SUCCESS` even when `OBJ_OPENIF` opened an
+    // existing symbolic link (unlike events/directories).
+    Ok(NtSuccess::SUCCESS)
 }
 
 /// [`NtDuplicateObject`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-zwduplicateobject).
@@ -975,6 +1009,9 @@ pub(super) fn allocate_reserve_object_core(
         1 => &object::IO_COMPLETION_RESERVE_TYPE,
         _ => return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER)),
     };
+    if let Some(oa) = oa.as_ref() {
+        oa.validate_for(ty)?;
+    }
     let attrs_bits = oa.as_ref().map_or(0, |o| o.attributes());
     let Some(body) = object::create(ty, 16) else {
         return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
@@ -1194,7 +1231,7 @@ mod embedded_tests {
                     STATUS_OBJECT_PATH_NOT_FOUND,
                     STATUS_INVALID_HANDLE,
                     STATUS_INVALID_PARAMETER,
-                    STATUS_NOT_IMPLEMENTED,
+                    STATUS_OBJECT_NAME_COLLISION,
                     STATUS_INVALID_PARAMETER,
                     STATUS_OBJECT_PATH_SYNTAX_BAD,
                 ]
@@ -1251,6 +1288,12 @@ mod embedded_tests {
             return Err(
                 "ZwMakeTemporaryObject did not answer for an unnamed directory or no handle",
             );
+        }
+        // Exclusive directory creation succeeds and cleans up on close.
+        let (excl_status, excl_dir) = create("\\Device\\NkExclusiveDir", 0, KERNEL | OBJ_EXCLUSIVE);
+        close(excl_dir);
+        if excl_status != STATUS_SUCCESS {
+            return Err("an exclusive directory could not be made");
         }
         let mut handle = Handle::NULL;
         // SAFETY: no attributes at all, and a local for the handle.

@@ -16,7 +16,7 @@ use alloc::vec::Vec;
 pub(super) use core::ffi::c_void;
 use core::pin::Pin;
 pub(super) use nk_ntabi::ke::KEVENT;
-pub(super) use nk_ntabi::ob::{Handle, OBJ_INHERIT, OBJ_OPENIF, OBJ_PERMANENT};
+pub(super) use nk_ntabi::ob::{Handle, OBJ_INHERIT};
 pub(super) use nk_ntabi::status::*;
 use nk_object::handles::Attributes;
 
@@ -539,13 +539,17 @@ pub(super) fn create_io_completion_core(
     NtError,
 > {
     let (root, name, attrs) = match oa.as_ref() {
-        Some(a) => (
-            a.root(),
-            a.name().map(|n| n.to_vec()).unwrap_or_default(),
-            a.attributes(),
-        ),
+        Some(a) => {
+            a.validate_for(&object::IO_COMPLETION_TYPE)?;
+            (
+                a.root(),
+                a.name().map(|n| n.to_vec()).unwrap_or_default(),
+                a.attributes(),
+            )
+        }
         None => (core::ptr::null_mut(), alloc::vec::Vec::new(), 0),
     };
+    rq.check_desired_access(desired_access)?;
     let sd = crate::security::assign_created_sd_for_type(
         oa.as_ref(),
         &object::IO_COMPLETION_TYPE,
@@ -563,18 +567,13 @@ pub(super) fn create_io_completion_core(
     let inserted = if !name.is_empty() {
         let start =
             crate::object::resolve_namespace_root(nk_ntabi::ob::Handle::from_raw(root), false, rq)?;
-        let permanent = (attrs & OBJ_PERMANENT) != 0;
-        let open_if = (attrs & OBJ_OPENIF) != 0;
-        crate::object::insert_named_typed(start.as_ref(), &name, held, permanent, open_if, rq)?
+        crate::object::insert_named_typed(start.as_ref(), &name, held, attrs, rq)?
     } else {
         crate::object::Inserted::unnamed(held)
     };
 
-    let (target_ref, granted, existed) = inserted.authorize_or_resolve(
-        desired_access,
-        rq,
-        (attrs & nk_ntabi::ob::OBJ_FORCE_ACCESS_CHECK) != 0,
-    )?;
+    let (target_ref, granted, existed) =
+        inserted.authorize_or_resolve(desired_access, attrs, rq)?;
     let kernel_handle = handle::is_kernel_handle_open(rq, attrs);
     let pending = handle::PendingHandle::reserve_typed(
         &target_ref,
@@ -594,6 +593,7 @@ pub(super) fn open_io_completion_core(
     desired_access: u32,
     oa: CapturedObjectAttributes,
 ) -> Result<handle::PendingHandle, NtError> {
+    oa.validate_for(&object::IO_COMPLETION_TYPE)?;
     let root = oa.root();
     let oa_attrs = oa.attributes();
     let name = oa.into_name().unwrap_or_default();

@@ -155,7 +155,6 @@ pub(crate) unsafe extern "C" fn ObOpenObjectByPointer(
             return STATUS_OBJECT_TYPE_MISMATCH;
         }
     }
-    let force_access_check = handle_attributes & nk_ntabi::ob::OBJ_FORCE_ACCESS_CHECK != 0;
     let (eff_desired, prev_granted) = if !access_state.is_null() {
         let as_ptr = access_state.cast::<nk_ntabi::se::ACCESS_STATE>();
         // SAFETY: caller guarantees non-null `access_state` points to a valid `ACCESS_STATE`.
@@ -173,12 +172,12 @@ pub(crate) unsafe extern "C" fn ObOpenObjectByPointer(
     };
     // SAFETY: `object` is a live referenced OB object.
     let granted = match unsafe {
-        super::super::check_access_with_prev(
+        super::super::check_access_for_open(
             object.cast(),
             eff_desired,
             prev_granted,
+            handle_attributes,
             crate::syscall::capture::PreviousMode::from_raw(access_mode),
-            force_access_check,
         )
     } {
         Ok(g) => {

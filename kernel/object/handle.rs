@@ -934,15 +934,14 @@ impl PendingHandle {
             inherit: handle_attributes & OBJ_INHERIT != 0,
             protect_from_close: handle_attributes & OBJ_PROTECT_CLOSE != 0,
         };
-        let force_access_check = handle_attributes & nk_ntabi::ob::OBJ_FORCE_ACCESS_CHECK != 0;
         // SAFETY: `obj` owns a live `T::TYPE` object reference.
         let granted = unsafe {
-            super::check_access_with_prev(
+            super::check_access_for_open(
                 obj.as_ptr().cast(),
                 desired_access,
                 0,
+                handle_attributes,
                 rq.mode(),
-                force_access_check,
             )
         }?;
         let kernel = is_kernel_handle_open(rq, handle_attributes);
@@ -2195,18 +2194,9 @@ mod embedded_tests {
         // reservation without ever publishing a live handle.
         {
             let user_rq = Requestor::user();
-            let (ev_ref, _) = crate::object::create_event_with_sd_ref(
-                None,
-                &[],
-                false,
-                false,
-                false,
-                0,
-                0,
-                None,
-                &user_rq,
-            )
-            .map_err(|_| "PendingHandle test event creation failed")?;
+            let (ev_ref, _) =
+                crate::object::create_event_with_sd_ref(None, &[], 0, 0, 0, None, &user_rq)
+                    .map_err(|_| "PendingHandle test event creation failed")?;
             let pending =
                 PendingHandle::reserve_typed(&ev_ref, 0x001F_0003, Attributes::default(), false)
                     .map_err(|_| "PendingHandle::reserve_typed failed")?;

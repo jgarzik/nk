@@ -9,10 +9,10 @@
 //! descriptor may hold). The list of namespaces is the namespace's, under
 //! its lock (`super::register_private`).
 //!
-//! What is not Windows': a descriptor's flags are not acted on (bit 0
-//! asks for the caller's app-container SID to be added, and NK runs no
-//! app containers; Windows refuses bit 1 with an access violation, for a
-//! reason not found). `OBJ_EXCLUSIVE` is refused, as for any directory.
+//! Boundary descriptor flags: bit 1 returns `STATUS_ACCESS_VIOLATION`, and
+//! bit 0 (`BOUNDARY_DESCRIPTOR_ADD_APPCONTAINER_SID`) folds the caller's
+//! AppContainer package SID into the boundary's SID set when present.
+//! `OBJ_EXCLUSIVE` makes the directory exclusive to the creating process.
 
 #![deny(unsafe_code)]
 
@@ -20,9 +20,7 @@ use super::handle;
 use super::object;
 use crate::syscall::capture::{CapturedObjectAttributes, Requestor};
 use alloc::vec::Vec;
-use nk_ntabi::ob::{
-    Handle, OBJ_EXCLUSIVE, OBJ_FORCE_ACCESS_CHECK, OBJ_INHERIT, OBJ_OPENLINK, OBJ_PERMANENT,
-};
+use nk_ntabi::ob::{Handle, OBJ_INHERIT};
 use nk_ntabi::status::*;
 use nk_object::boundary::{self, Kind};
 use nk_object::handles::Attributes;
@@ -32,19 +30,25 @@ use nk_object::handles::Attributes;
 /// lower than its integrity label, as Windows asks of whoever makes a
 /// namespace and of nobody who opens one: `STATUS_ACCESS_DENIED` otherwise.
 fn key(bytes: &[u8], holder: bool) -> Result<Vec<u8>, NtError> {
-    let parsed = boundary::parse(bytes).map_err(|error| match error {
+    let mut token_slot = None;
+    let mut parsed = boundary::parse(bytes).map_err(|error| match error {
         boundary::Error::Invalid => nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER),
         boundary::Error::DuplicateName => nk_ntabi::nt_err!(STATUS_DUPLICATE_NAME),
         boundary::Error::DuplicateLabel => nk_ntabi::nt_err!(STATUS_DUPLICATE_OBJECTID),
         boundary::Error::NoMemory => nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES),
+        boundary::Error::AccessViolation => nk_ntabi::nt_err!(STATUS_ACCESS_VIOLATION),
     })?;
+    if holder || parsed.add_appcontainer_sid() {
+        token_slot = crate::security::token::snapshot_current_effective();
+    }
     if holder {
-        let token = crate::security::token::snapshot_current_effective()
+        let token = token_slot
+            .as_ref()
             .ok_or(nk_ntabi::nt_err!(STATUS_ACCESS_DENIED))?;
         let holds_all = parsed
             .items()
             .filter(|item| item.kind == Kind::Sid)
-            .all(|item| crate::security::token_is_member(&token, item.data));
+            .all(|item| crate::security::token_is_member(token, item.data));
         // A token with no label stands at the lowest level.
         let above = parsed
             .label_level()
@@ -52,6 +56,13 @@ fn key(bytes: &[u8], holder: bool) -> Result<Vec<u8>, NtError> {
         if !holds_all || above {
             return Err(nk_ntabi::nt_err!(STATUS_ACCESS_DENIED));
         }
+    }
+    if parsed.add_appcontainer_sid()
+        && let Some(pkg) = token_slot.as_ref().and_then(|t| t.package_sid.as_ref())
+    {
+        parsed
+            .add_sid(pkg.as_bytes())
+            .map_err(|_| nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES))?;
     }
     let mut key = crate::rt::try_zeroed_bytes(parsed.key_size())?;
     parsed.write_key(&mut key);
@@ -69,18 +80,12 @@ pub(super) fn create_private_namespace_core(
     let key = key(descriptor_bytes, rq.is_user())?;
     let attributes = oa.as_ref().map_or(0, |oa| oa.attributes());
     if let Some(oa) = oa.as_ref() {
+        oa.validate_for(&object::DIRECTORY_TYPE)?;
         if oa.name().is_some_and(|name| !name.is_empty()) || !oa.root().is_null() {
             return Err(nk_ntabi::nt_err!(STATUS_OBJECT_NAME_INVALID));
         }
-        if attributes & OBJ_OPENLINK != 0 {
-            return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
-        }
-        // Windows makes the directory exclusive to the caller's process;
-        // NK has no exclusive directories (`create_directory_object`).
-        if attributes & OBJ_EXCLUSIVE != 0 {
-            return Err(nk_ntabi::nt_err!(STATUS_NOT_IMPLEMENTED));
-        }
     }
+    rq.check_desired_access(desired_access)?;
     let descriptor = crate::security::assign_created_sd_from_oa(
         oa.as_ref(),
         true,
@@ -90,8 +95,7 @@ pub(super) fn create_private_namespace_core(
     let (directory, _) = super::create_directory_with_sd_ref(
         None,
         &[],
-        attributes & OBJ_PERMANENT != 0,
-        false,
+        attributes & !nk_ntabi::ob::OBJ_OPENIF,
         descriptor.as_deref(),
         rq,
     )?;
@@ -120,15 +124,13 @@ pub(super) fn open_private_namespace_core(
     descriptor_bytes: &[u8],
 ) -> Result<handle::PendingHandle, NtError> {
     let key = key(descriptor_bytes, false)?;
+    if let Some(oa) = oa.as_ref() {
+        oa.validate_for(&object::DIRECTORY_TYPE)?;
+    }
     let attributes = oa.as_ref().map_or(0, |oa| oa.attributes());
     let directory =
         super::find_private(&key).ok_or(nk_ntabi::nt_err!(STATUS_OBJECT_PATH_NOT_FOUND))?;
-    let granted = super::check_access_typed(
-        &directory,
-        desired_access,
-        rq,
-        attributes & OBJ_FORCE_ACCESS_CHECK != 0,
-    )?;
+    let granted = super::check_access_typed(&directory, desired_access, attributes, rq)?;
     let pending = handle::PendingHandle::reserve_typed(
         &directory,
         granted,

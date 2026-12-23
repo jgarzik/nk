@@ -599,11 +599,7 @@ pub(super) fn open_session_core(
             let inserted =
                 crate::object::insert_kernel_named_typed(start.as_ref(), &wide, obj, true, true)?;
             drop(start);
-            let (held, granted, _) = inserted.authorize_or_resolve(
-                desired_access,
-                rq,
-                (oa_attrs & nk_ntabi::ob::OBJ_FORCE_ACCESS_CHECK) != 0,
-            )?;
+            let (held, granted, _) = inserted.authorize_or_resolve(desired_access, oa_attrs, rq)?;
             (held, granted)
         }
         Err(st) => return Err(st),

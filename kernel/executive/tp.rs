@@ -23,7 +23,7 @@ use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 use nk_ntabi::ke::{
     DISPATCHER_HEADER, KTIMER2, KWAIT_BLOCK, WAIT_BLOCK_ACTIVE, WAIT_BLOCK_INACTIVE,
 };
-use nk_ntabi::ob::{Handle, OBJ_EXCLUSIVE, OBJ_INHERIT, OBJ_OPENIF, OBJ_OPENLINK, OBJ_PERMANENT};
+use nk_ntabi::ob::{Handle, OBJ_EXCLUSIVE, OBJ_INHERIT};
 use nk_ntabi::status::*;
 use nk_object::handles::Attributes;
 
@@ -213,6 +213,10 @@ pub(super) fn create_wait_completion_packet_core(
     desired_access: u32,
     oa: Option<CapturedObjectAttributes>,
 ) -> Result<handle::PendingHandle, NtError> {
+    if let Some(a) = oa.as_ref() {
+        a.validate_for(&object::WAIT_COMPLETION_PACKET_TYPE)?;
+    }
+    rq.check_desired_access(desired_access)?;
     let attrs = oa.map_or(0, |a| a.attributes());
     let Some(held) = object::create_in_place(object::InitPinned::infallible(
         WaitCompletionPacket {
@@ -541,6 +545,10 @@ pub(super) fn create_timer2_core(
     attributes: u32,
     desired_access: u32,
 ) -> Result<handle::PendingHandle, NtError> {
+    if let Some(a) = oa.as_ref() {
+        a.validate_for(&object::IR_TIMER_TYPE)?;
+    }
+    rq.check_desired_access(desired_access)?;
     let oa_attrs = oa.as_ref().map_or(0, |a| a.attributes());
     let sd = crate::security::assign_created_sd_for_type(
         oa.as_ref(),
@@ -718,9 +726,7 @@ pub(super) fn create_timer_core(
     }
     let (root, name, attributes) = match oa.as_ref() {
         Some(oa) => {
-            if oa.attributes() & OBJ_OPENLINK != 0 {
-                return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
-            }
+            oa.validate_for(&object::TIMER_TYPE)?;
             if oa.attributes() & OBJ_EXCLUSIVE != 0 {
                 return Err(nk_ntabi::nt_err!(STATUS_NOT_IMPLEMENTED));
             }
@@ -732,6 +738,7 @@ pub(super) fn create_timer_core(
         }
         None => (core::ptr::null_mut(), alloc::vec::Vec::new(), 0),
     };
+    rq.check_desired_access(desired_access)?;
     let sd =
         crate::security::assign_created_sd_for_type(oa.as_ref(), &object::TIMER_TYPE, false, rq)?;
     let start = crate::object::resolve_namespace_root(
@@ -756,21 +763,11 @@ pub(super) fn create_timer_core(
     let inserted = if name.is_empty() {
         crate::object::Inserted::unnamed(obj)
     } else {
-        crate::object::insert_named_typed(
-            start.as_ref(),
-            &name,
-            obj,
-            attributes & OBJ_PERMANENT != 0,
-            attributes & OBJ_OPENIF != 0,
-            rq,
-        )?
+        crate::object::insert_named_typed(start.as_ref(), &name, obj, attributes, rq)?
     };
     drop(start);
-    let (final_obj, granted, existed) = inserted.authorize_or_resolve(
-        desired_access,
-        rq,
-        (attributes & nk_ntabi::ob::OBJ_FORCE_ACCESS_CHECK) != 0,
-    )?;
+    let (final_obj, granted, existed) =
+        inserted.authorize_or_resolve(desired_access, attributes, rq)?;
     let kernel_handle = handle::is_kernel_handle_open(rq, attributes);
     let pending = handle::PendingHandle::reserve_typed(
         &final_obj,
@@ -790,6 +787,7 @@ pub(super) fn open_timer_core(
     desired_access: u32,
     oa: CapturedObjectAttributes,
 ) -> Result<handle::PendingHandle, NtError> {
+    oa.validate_for(&object::TIMER_TYPE)?;
     let root = oa.root();
     let oa_attrs = oa.attributes();
     let Some(wide) = oa.into_name() else {
@@ -1224,6 +1222,10 @@ pub(super) fn create_worker_factory_core(
     stack_commit: usize,
     publish_handle: impl FnOnce(handle::PendingHandle) -> Result<(), NtError>,
 ) -> NtResult {
+    if let Some(a) = oa.as_ref() {
+        a.validate_for(&object::WORKER_FACTORY_TYPE)?;
+    }
+    rq.check_desired_access(desired_access)?;
     let iocp = handle::lookup::<completion::IoCompletion, completion::IoCompletionModifyState>(
         iocp_handle,
         rq,

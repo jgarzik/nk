@@ -973,6 +973,7 @@ pub(crate) unsafe extern "C" fn ObInsertObject(
                 ty,
                 attributes & OBJ_PERMANENT != 0,
                 attributes & OBJ_OPENIF != 0,
+                attributes & nk_ntabi::ob::OBJ_CASE_INSENSITIVE != 0,
                 probe_mode,
             )
         };
@@ -1029,13 +1030,14 @@ pub(crate) unsafe extern "C" fn ObInsertObject(
     // Enforce SD / OBJ_EXCLUSIVE access check when `OBJ_OPENIF` opened an
     // existing object, and resolve generic rights for newly created handles.
     let granted = if existed {
-        let force_check = (attributes & nk_ntabi::ob::OBJ_FORCE_ACCESS_CHECK) != 0;
-        match target_ref.check_access_with_prev(eff_desired, prev_granted, probe_mode, force_check)
-        {
+        match target_ref.check_access_for_open(eff_desired, prev_granted, attributes, probe_mode) {
             Ok(g) => g,
             Err(st) => return st.as_raw(),
         }
     } else {
+        if probe_mode.is_user() && (eff_desired & 0x00E0_0000) != 0 {
+            return STATUS_ACCESS_DENIED;
+        }
         ty.resolve_access(eff_desired) | prev_granted
     };
     if !access_state.is_null() {

@@ -1,6 +1,6 @@
 //! Syscall adapters for the Object Manager (`object`) subsystem.
 //!
-//! All 36 `object` system services enter here: every caller pointer is
+//! All 37 `object` system services enter here: every caller pointer is
 //! captured/written through the sealed `User*` wrappers before/after
 //! calling into the `object` core.
 
@@ -368,6 +368,9 @@ pub(crate) fn query_directory_object(
     context: UserInOut<'_, u32>,
     return_length: UserOut<'_, u32>,
 ) -> NtResult {
+    if rq.is_user() && length > 0 {
+        buffer.probe_write(length as usize, 1)?;
+    }
     let dir = directory::lookup_directory_for_query(rq, directory_handle)?;
     let (start_idx, context_out) = if restart_scan != 0 {
         (0usize, context.into_out())
@@ -384,16 +387,30 @@ pub(crate) fn query_directory_object(
     ) {
         Ok(page) => page,
         Err(directory::DirectoryPageErr::NoMoreEntries) => {
+            context_out
+                .ignore("NtQueryDirectoryObject leaves Context unchanged on no more entries");
             return_length.write_opt(0u32).ok();
             return Err(nk_ntabi::nt_err!(STATUS_NO_MORE_ENTRIES));
         }
         Err(directory::DirectoryPageErr::BufferTooSmall(needed)) => {
+            if return_single_entry == 0 {
+                context_out.ignore(
+                    "NtQueryDirectoryObject leaves Context unchanged when no entry fits in multi-entry mode",
+                );
+                return_length.write_opt(0u32)?;
+                return Ok(NtSuccess::MORE_ENTRIES);
+            }
+            context_out
+                .ignore("NtQueryDirectoryObject leaves Context unchanged on buffer too small");
             if let Some(n) = needed {
                 return_length.write_opt(n).ok();
             }
             return Err(nk_ntabi::nt_err!(STATUS_BUFFER_TOO_SMALL));
         }
-        Err(directory::DirectoryPageErr::Status(err)) => return Err(err),
+        Err(directory::DirectoryPageErr::Status(err)) => {
+            context_out.ignore("NtQueryDirectoryObject failed before writing Context");
+            return Err(err);
+        }
     };
     buffer.copy_from_slice(&page.bytes)?;
     context_out.write(page.next_ctx)?;
@@ -415,11 +432,16 @@ pub(crate) fn create_symbolic_link_object(
 ) -> NtResult {
     let oa = object_attributes
         .capture_oa()?
-        .ok_or(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER))?;
-    let target = link_target.capture_unicode_string()?;
-    directory::create_symbolic_link_object_core(rq, desired_access, oa, &target, |pending| {
-        pending.publish_to(link_handle)
-    })
+        .ok_or(nk_ntabi::nt_err!(STATUS_ACCESS_VIOLATION))?;
+    let (target, target_max_len) = link_target.capture_symbolic_link_target()?;
+    directory::create_symbolic_link_object_core(
+        rq,
+        desired_access,
+        oa,
+        &target,
+        target_max_len,
+        |pending| pending.publish_to(link_handle),
+    )
 }
 
 /// `NtOpenSymbolicLinkObject`.
@@ -431,7 +453,7 @@ pub(crate) fn open_symbolic_link_object(
 ) -> NtResult {
     let oa = object_attributes
         .capture_oa()?
-        .ok_or(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER))?;
+        .ok_or(nk_ntabi::nt_err!(STATUS_ACCESS_VIOLATION))?;
     let pending = directory::open_symbolic_link_object_core(rq, desired_access, oa)?;
     pending.publish_to(link_handle)?;
     Ok(NtSuccess::SUCCESS)
@@ -444,7 +466,7 @@ pub(crate) fn query_symbolic_link_object(
     link_target: UserInOut<'_, UNICODE_STRING>,
     returned_length: UserOut<'_, u32>,
 ) -> NtResult {
-    let target = directory::query_symbolic_link_target(rq, link_handle)?;
+    let (target, stored_max_len) = directory::query_symbolic_link_target(rq, link_handle)?;
     let (mut out_us, mut buf_out, link_target_out) = link_target.open_target_buf()?;
     let bytes_len = target
         .len()
@@ -452,11 +474,9 @@ pub(crate) fn query_symbolic_link_object(
         .ok_or(nk_ntabi::nt_err!(STATUS_NAME_TOO_LONG))?;
     let bytes_len_u16 =
         u16::try_from(bytes_len).map_err(|_| nk_ntabi::nt_err!(STATUS_NAME_TOO_LONG))?;
-    let needed = u32::from(bytes_len_u16)
-        .checked_add(2)
-        .ok_or(nk_ntabi::nt_err!(STATUS_NAME_TOO_LONG))?;
+    let needed = u32::from(stored_max_len.max(bytes_len_u16));
     returned_length.write_opt(needed)?;
-    if usize::from(out_us.MaximumLength) < bytes_len {
+    if u32::from(out_us.MaximumLength) < needed {
         return Err(nk_ntabi::nt_err!(STATUS_BUFFER_TOO_SMALL));
     }
     if bytes_len > 0 {
@@ -471,6 +491,36 @@ pub(crate) fn query_symbolic_link_object(
     out_us.Length = bytes_len_u16;
     link_target_out.write_unicode_string(out_us)?;
     Ok(NtSuccess::SUCCESS)
+}
+
+/// `NtSetInformationSymbolicLink`.
+pub(crate) fn set_information_symbolic_link(
+    rq: &Requestor<'_>,
+    link_handle: Handle,
+    link_information_class: u32,
+    link_information: UserInBuf<'_>,
+    link_information_length: u32,
+) -> NtResult {
+    const SYMBOLIC_LINK_GLOBAL_INFORMATION: u32 = 1;
+    const SYMBOLIC_LINK_ACCESS_MASK: u32 = 2;
+    match link_information_class {
+        SYMBOLIC_LINK_GLOBAL_INFORMATION | SYMBOLIC_LINK_ACCESS_MASK => {
+            if link_information_length != 4 {
+                return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
+            }
+            rq.require_privilege(nk_security::token::SE_TCB_PRIVILEGE)?;
+            let mut raw = [0u8; 4];
+            link_information.copy_to_slice(&mut raw)?;
+            let value = u32::from_le_bytes(raw);
+            directory::set_information_symbolic_link_core(
+                rq,
+                link_handle,
+                link_information_class,
+                value,
+            )
+        }
+        _ => Err(nk_ntabi::nt_err!(STATUS_INVALID_INFO_CLASS)),
+    }
 }
 
 /// `NtDuplicateObject`.

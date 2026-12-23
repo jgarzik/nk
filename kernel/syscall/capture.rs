@@ -27,7 +27,9 @@ use core::marker::PhantomData;
 use core::mem::{offset_of, size_of};
 use nk_memory::probe::{self, ProbeError};
 use nk_ntabi::io::{IO_STATUS_BLOCK, KERNEL_MODE, UNICODE_STRING};
-use nk_ntabi::ob::{OBJ_KERNEL_HANDLE, OBJ_VALID_ATTRIBUTES, OBJECT_ATTRIBUTES};
+use nk_ntabi::ob::{
+    OBJ_EXCLUSIVE, OBJ_INHERIT, OBJ_KERNEL_HANDLE, OBJ_VALID_ATTRIBUTES, OBJECT_ATTRIBUTES,
+};
 use nk_ntabi::se::SECURITY_QUALITY_OF_SERVICE;
 use nk_ntabi::status::*;
 
@@ -235,6 +237,18 @@ impl<'s> Requestor<'s> {
                 nk_ntabi::status::STATUS_PRIVILEGE_NOT_HELD
             ))
         }
+    }
+
+    /// Reject reserved access-mask bits `0x00E0_0000` for `UserMode` callers
+    /// with `STATUS_ACCESS_DENIED` (matching Windows' `SeCreateAccessStateEx`).
+    /// `KernelMode` callers are exempt (invalid bits are stripped by
+    /// `ObjectType::handle_access`).
+    #[inline]
+    pub(crate) fn check_desired_access(&self, desired_access: u32) -> Result<(), NtError> {
+        if self.is_user() && (desired_access & 0x00E0_0000) != 0 {
+            return Err(nk_ntabi::nt_err!(STATUS_ACCESS_DENIED));
+        }
+        Ok(())
     }
 }
 
@@ -499,6 +513,19 @@ impl CapturedObjectAttributes {
     #[inline]
     pub(crate) fn mode(&self) -> PreviousMode {
         self.mode
+    }
+
+    /// Reject any `OBJ_*` attribute bit forbidden by `ty`'s `InvalidAttributes`
+    /// with `STATUS_INVALID_PARAMETER`.
+    #[inline]
+    pub(crate) fn validate_for(
+        &self,
+        ty: &crate::object::object::ObjectType,
+    ) -> Result<(), NtError> {
+        if (self.attributes & ty.invalid_attributes()) != 0 {
+            return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
+        }
+        Ok(())
     }
 }
 
@@ -1267,6 +1294,60 @@ impl<'s> UserIn<'s, UNICODE_STRING> {
         } else {
             self.capture_unicode_string().map(Some)
         }
+    }
+
+    /// Consuming capture of a `NtCreateSymbolicLinkObject` target
+    /// `UNICODE_STRING`, returning `(units, maximum_length)` and validating
+    /// `Length % 2 == 0`, `Length <= MaximumLength`, `MaximumLength > 0`, and
+    /// non-null `Buffer` (`STATUS_INVALID_PARAMETER` otherwise; null
+    /// `UNICODE_STRING` pointer returns `STATUS_ACCESS_VIOLATION`).
+    #[inline]
+    pub(crate) fn capture_symbolic_link_target(self) -> Result<(Vec<u16>, u16), NtError> {
+        let mode = self.rq.access_mode()?;
+        if self.ptr.is_null() {
+            return Err(nk_ntabi::nt_err!(STATUS_ACCESS_VIOLATION));
+        }
+        // SAFETY: `UserIn` invariant for kernel; probes and fault-copies for user.
+        let header = unsafe { ddi::read(self.ptr, mode) }?;
+        if (header.Length & 1) != 0
+            || header.Length > header.MaximumLength
+            || header.MaximumLength == 0
+            || header.Buffer.is_null()
+        {
+            return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
+        }
+        let units = usize::from(header.Length >> 1);
+        if units == 0 {
+            return Ok((Vec::new(), header.MaximumLength));
+        }
+        if mode.is_user() {
+            probe::check_unicode_string(
+                header.Length,
+                header.MaximumLength,
+                header.Buffer.addr() as u64,
+                USER_PROBE_ADDRESS,
+            )
+            .map_err(map_probe)?;
+        }
+        let byte_len = units
+            .checked_mul(2)
+            .ok_or(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER))?;
+        let mut out = Vec::new();
+        if out.try_reserve_exact(units).is_err() {
+            return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
+        }
+        out.resize(units, 0);
+        // SAFETY: `out` holds `byte_len` writable bytes; `copy_from_caller_raw`
+        // routes any `< USER_PROBE_ADDRESS` buffer through `nk_fault_copy`.
+        unsafe {
+            copy_from_caller_raw(
+                out.as_mut_ptr().cast::<u8>(),
+                header.Buffer.cast::<u8>(),
+                byte_len,
+                mode,
+            )
+        }?;
+        Ok((out, header.MaximumLength))
     }
 }
 
@@ -2671,6 +2752,21 @@ impl<'s> UserOutBuf<'s> {
         probe_read(self.ptr.addr(), len, align, mode)
     }
 
+    /// Probe `[self, self + len)` for writing with alignment `align`, touching
+    /// each user page on `UserMode` as `ProbeForWrite` does.
+    #[inline]
+    pub(crate) fn probe_write(&self, len: usize, align: usize) -> Result<(), NtError> {
+        let mode = self.rq.access_mode()?;
+        let avail = self.len?;
+        if len == 0 {
+            return Ok(());
+        }
+        if self.ptr.is_null() || len > avail {
+            return Err(nk_ntabi::nt_err!(STATUS_ACCESS_VIOLATION));
+        }
+        probe_write(self.ptr.addr(), len, align, mode)
+    }
+
     /// Fault-protected write of `T` at offset 0 (bounds-checked against `self.len`).
     #[inline]
     pub(crate) fn write<T: IntoBytes>(&mut self, value: T) -> Result<(), NtError> {
@@ -3908,6 +4004,9 @@ pub(crate) mod ddi {
             attributes &= !OBJ_KERNEL_HANDLE;
         }
         if attributes & !OBJ_VALID_ATTRIBUTES != 0 {
+            return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
+        }
+        if (attributes & (OBJ_INHERIT | OBJ_EXCLUSIVE)) == (OBJ_INHERIT | OBJ_EXCLUSIVE) {
             return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
         }
         let name = if raw.ObjectName.is_null() {

@@ -1065,14 +1065,33 @@ fn unnamed_section_has_null_sd() -> Result<(), &'static str> {
             &raw mut h_user,
         )
     };
+    let mut h_user_zero = nk_ntabi::ob::Handle::NULL;
+    // SAFETY: `sec_ptr` is pinned by `ObReferenceObjectByHandle`; `h_user_zero` is writable.
+    let st_open_zero = unsafe {
+        ObOpenObjectByPointer(
+            sec_ptr,
+            0,
+            core::ptr::null_mut(),
+            0,
+            MmSectionObjectType.value(),
+            1, /* UserMode */
+            &raw mut h_user_zero,
+        )
+    };
     crate::security::impersonate::set(&cur_thr, None);
     // SAFETY: balances `ObReferenceObjectByHandle`.
     unsafe { ObfDereferenceObject(sec_ptr) };
     if !h_user.is_null() {
         ZwClose(h_user);
     }
+    if !h_user_zero.is_null() {
+        ZwClose(h_user_zero);
+    }
     if st_open != 0 || h_user.is_null() {
         return Err("ObOpenObjectByPointer(UserMode) denied non-admin open of unnamed Section");
+    }
+    if st_open_zero != 0 || h_user_zero.is_null() {
+        return Err("ObOpenObjectByPointer(UserMode, desired=0) denied open of null-SD Section");
     }
     Ok(())
 }

@@ -687,7 +687,7 @@ static NEXT_PROCESS_SEQ: AtomicU64 = AtomicU64::new(1);
 /// Monotonic sequence number of the current thread's owning process (never
 /// reused even if a PID is recycled).
 pub(crate) fn current_process_seq() -> u64 {
-    CurrentProcess::get().map_or(0, |cp| cp.with(Process::seq))
+    with_active_address_space(Process::seq).unwrap_or(0)
 }
 
 /// Allocate a new unique process or thread id (multiples of 4, starting at 8).
