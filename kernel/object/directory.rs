@@ -17,6 +17,7 @@ use nk_object::handles::Attributes;
 /// Object attributes (`wdm.h`).
 use nk_ntabi::ob::{
     OBJ_EXCLUSIVE, OBJ_FORCE_ACCESS_CHECK, OBJ_INHERIT, OBJ_OPENIF, OBJ_OPENLINK, OBJ_PERMANENT,
+    OBJ_PROTECT_CLOSE,
 };
 
 /// Whether the object `body` is of the type `ty`.
@@ -600,86 +601,82 @@ pub(super) unsafe fn duplicate_object_in(
             let st = unsafe { handle::close_in(src_proc, source_handle.as_u64(), rq) };
             return NtSuccess::from_status(st).map(|s| (s, None));
         }
-        return Ok((NtSuccess::SUCCESS, None));
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     }
 
-    let ty = obj.object_type();
-    let access = if (options & DUPLICATE_SAME_ACCESS) != 0 {
-        info.granted
-    } else if !rq.is_user() {
-        if desired_access == nk_security::access::MAXIMUM_ALLOWED {
+    let dup_result = (|| -> Result<Option<Handle>, NtError> {
+        let attrs = if (options & DUPLICATE_SAME_ATTRIBUTES) != 0 {
+            info.attributes
+        } else {
+            if (handle_attributes & OBJ_EXCLUSIVE) != 0 {
+                return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
+            }
+            Attributes {
+                inherit: (handle_attributes & OBJ_INHERIT) != 0,
+                protect_from_close: (handle_attributes & OBJ_PROTECT_CLOSE) != 0,
+            }
+        };
+
+        let ty = obj.object_type();
+        let access = if (options & DUPLICATE_SAME_ACCESS) != 0 {
             info.granted
         } else {
-            ty.map_generic(desired_access)
-        }
-    } else {
-        // Check whether the object has an attached security descriptor and
-        // evaluate `requested` against it via `SeAccessCheck`. File handles
-        // Evaluate `SeAccessCheck` through the unified `ob::check_access`
-        // choke point so open and duplicate paths share identical SD
-        // semantics; `FILE_TYPE` handles still cannot expand
-        // access via `NtDuplicateObject`.
-        let check_object_sd = |requested: u32| -> Result<u32, NtError> {
-            if core::ptr::eq(ty, &raw const object::FILE_TYPE) {
+            if (desired_access & 0x00E0_0000) != 0 {
                 return Err(nk_ntabi::nt_err!(STATUS_ACCESS_DENIED));
             }
-            // Fail closed on access expansion if the object carries no security
-            // descriptor: `se::access::check_access` grants `GenericAll`
-            // for a null SD, which must not allow expanding a restricted handle.
-            let _sd_ref = obj
-                .security_descriptor()
-                .ok_or(nk_ntabi::nt_err!(STATUS_ACCESS_DENIED))?;
-            drop(_sd_ref);
-            obj.check_access(requested, rq.mode(), false)
-        };
-        if desired_access == nk_security::access::MAXIMUM_ALLOWED {
-            match check_object_sd(nk_security::access::MAXIMUM_ALLOWED) {
-                Ok(sd_max) => info.granted | sd_max,
-                Err(_) => info.granted,
-            }
-        } else {
-            let mapped = ty.map_generic(desired_access);
-            let extra = mapped & !info.granted;
-            if extra != 0 {
-                let granted_extra = check_object_sd(extra)?;
-                if (granted_extra & extra) != extra {
-                    return Err(nk_ntabi::nt_err!(STATUS_ACCESS_DENIED));
+            // On Windows, `MAXIMUM_ALLOWED` does not expand on duplicate and
+            // yields 0 access when passed alone.
+            let mapped = ty.map_generic(desired_access & !nk_security::access::MAXIMUM_ALLOWED);
+            if rq.is_user() {
+                let extra = mapped & !info.granted;
+                if extra != 0 {
+                    // Windows refuses access expansion on File and Key objects
+                    // regardless of their security descriptors.
+                    if core::ptr::eq(ty, &raw const object::FILE_TYPE)
+                        || core::ptr::eq(ty, &raw const object::KEY_TYPE)
+                    {
+                        return Err(nk_ntabi::nt_err!(STATUS_ACCESS_DENIED));
+                    }
+                    // Objects with no security descriptor allow expansion on
+                    // Windows; objects with an SD must pass `SeAccessCheck`.
+                    if obj.security_descriptor().is_some() {
+                        let granted_extra = obj.check_access(extra, rq.mode(), false)?;
+                        if (granted_extra & extra) != extra {
+                            return Err(nk_ntabi::nt_err!(STATUS_ACCESS_DENIED));
+                        }
+                    }
                 }
             }
             mapped
-        }
-    };
-    let attrs = if (options & DUPLICATE_SAME_ATTRIBUTES) != 0 {
-        info.attributes
-    } else {
-        Attributes {
-            inherit: (handle_attributes & OBJ_INHERIT) != 0,
-            protect_from_close: false,
-        }
-    };
-    let kernel_handle = !rq.is_user()
-        && ((handle_attributes & OBJ_KERNEL_HANDLE) != 0
-            || dst_proc == crate::process::process::system());
-    let dst_target = if kernel_handle || dst_proc == crate::process::process::system() {
-        None
-    } else {
-        // SAFETY: `dst_proc` is a live non-null `EPROCESS` per caller contract.
-        Some(unsafe { ObRef::<crate::process::process::Process>::new_typed(dst_proc) })
-    };
-    let pending = handle::PendingHandle::reserve_in_process(
-        dst_target.as_ref(),
-        &obj,
-        access,
-        attrs,
-        kernel_handle,
-        2, /* ObDuplicateHandle */
-    )?;
-    let published = publish(pending)?;
+        };
+
+        let kernel_handle = !rq.is_user()
+            && ((handle_attributes & OBJ_KERNEL_HANDLE) != 0
+                || dst_proc == crate::process::process::system());
+        let dst_target = if kernel_handle || dst_proc == crate::process::process::system() {
+            None
+        } else {
+            // SAFETY: `dst_proc` is a live non-null `EPROCESS` per caller contract.
+            Some(unsafe { ObRef::<crate::process::process::Process>::new_typed(dst_proc) })
+        };
+        let pending = handle::PendingHandle::reserve_in_process(
+            dst_target.as_ref(),
+            &obj,
+            access,
+            attrs,
+            kernel_handle,
+            2, /* ObDuplicateHandle */
+        )?;
+        publish(pending)
+    })();
+
+    // Windows closes the source handle on `DUPLICATE_CLOSE_SOURCE` even when
+    // the duplication itself is refused.
     if close_source {
         // SAFETY: `src_proc` is a live `EPROCESS`.
         let _ = unsafe { handle::close_in(src_proc, source_handle.as_u64(), rq) };
     }
-    Ok((NtSuccess::SUCCESS, published))
+    dup_result.map(|published| (NtSuccess::SUCCESS, published))
 }
 
 /// Core of `NtDuplicateObject`.
@@ -694,6 +691,7 @@ pub(super) fn duplicate_object_core(
     handle_attributes: u32,
     options: u32,
 ) -> NtResult {
+    const DUPLICATE_CLOSE_SOURCE: u32 = 0x1;
     let src_proc = handle::lookup::<
         crate::process::process::Process,
         crate::process::process::ProcessDupHandle,
@@ -701,13 +699,21 @@ pub(super) fn duplicate_object_core(
     let dst_proc = if target_process_handle.is_null() {
         None
     } else {
-        Some(
-            handle::lookup::<
-                crate::process::process::Process,
-                crate::process::process::ProcessDupHandle,
-            >(target_process_handle, rq)?
-            .into_inner(),
-        )
+        match handle::lookup::<
+            crate::process::process::Process,
+            crate::process::process::ProcessDupHandle,
+        >(target_process_handle, rq)
+        {
+            Ok(p) => Some(p.into_inner()),
+            Err(err) => {
+                if (options & DUPLICATE_CLOSE_SOURCE) != 0 {
+                    // SAFETY: `src_proc` is pinned by `ObRef`.
+                    let _ =
+                        unsafe { handle::close_in(src_proc.as_ptr(), source_handle.as_u64(), rq) };
+                }
+                return Err(err);
+            }
+        }
     };
     // SAFETY: `src_proc` and `dst_proc` are pinned by `ObRef` for this call.
     unsafe {

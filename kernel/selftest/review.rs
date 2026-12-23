@@ -4354,7 +4354,9 @@ fn ob_audit() -> Result<(), &'static str> {
         return Err("SecurityProcedure set/get on DEVICE_TYPE failed");
     }
 
-    // 5. SEC-7A: NtDuplicateObject denies UserMode access expansion on a null-SD object.
+    // 5. Windows 10 NtDuplicateObject parity: null-SD objects allow UserMode
+    //    access expansion (matching Windows 10), while KEY_TYPE handles refuse
+    //    expansion regardless of their security descriptor.
     let null_sd_evt = object::create(&object::EVENT_TYPE, size_of::<KEVENT>())
         .ok_or("failed to create null-SD event")?;
     // SAFETY: fresh event body.
@@ -4378,26 +4380,96 @@ fn ob_audit() -> Result<(), &'static str> {
     // SAFETY: handle now owns a reference; drop creation reference.
     unsafe { object::dereference(null_sd_evt) };
     let mut h_dup = nk_ntabi::ob::Handle::NULL;
-    let st_dup = with_user_previous_mode(|| {
-        // SAFETY: NtDuplicateObject checks access expansion before copying handle.
-        unsafe {
-            crate::syscall::nt::NtDuplicateObject(
-                nk_ntabi::ob::Handle::CURRENT_PROCESS,
-                nk_ntabi::ob::Handle::from_u64(h_ro),
-                nk_ntabi::ob::Handle::CURRENT_PROCESS,
-                &raw mut h_dup,
-                0x001F_0003, // EVENT_ALL_ACCESS (expansion from READ_CONTROL)
-                0,
-                0,
-            )
-        }
-    });
+    let cur_proc = crate::process::process::system();
+    // SAFETY: `cur_proc` is a live `EPROCESS`; `ObDuplicateObject` accepts a
+    // kernel-mode `TargetHandle` out pointer even when `access_mode == USER_MODE`.
+    let st_dup = unsafe {
+        crate::object::exports::ObDuplicateObject(
+            cur_proc,
+            nk_ntabi::ob::Handle::from_u64(h_ro),
+            cur_proc,
+            &raw mut h_dup,
+            0x001F_0003, // EVENT_ALL_ACCESS (expansion from READ_CONTROL)
+            0,
+            0,
+            USER_MODE,
+        )
+    };
     let _ = handle::close_for(h_ro, &crate::syscall::capture::Requestor::user());
     if !h_dup.is_null() {
         let _ = handle::close_for(h_dup.as_u64(), &crate::syscall::capture::Requestor::user());
     }
-    if st_dup != STATUS_ACCESS_DENIED {
-        return Err("NtDuplicateObject allowed UserMode access expansion on null-SD object");
+    if st_dup != STATUS_SUCCESS {
+        return Err("NtDuplicateObject refused UserMode access expansion on null-SD object");
+    }
+
+    // KEY_TYPE must refuse UserMode access expansion even under SYSTEM token.
+    let reg_root: alloc::vec::Vec<u16> = "\\Registry\\Machine".encode_utf16().collect();
+    let mut reg_us = nk_ntabi::io::UNICODE_STRING {
+        Length: (reg_root.len() * 2) as u16,
+        MaximumLength: (reg_root.len() * 2) as u16,
+        Buffer: reg_root.as_ptr().cast_mut(),
+    };
+    let reg_oa = nk_ntabi::ob::OBJECT_ATTRIBUTES {
+        Length: size_of::<nk_ntabi::ob::OBJECT_ATTRIBUTES>() as u32,
+        RootDirectory: core::ptr::null_mut(),
+        ObjectName: &raw mut reg_us,
+        Attributes: 0x40, // OBJ_CASE_INSENSITIVE
+        SecurityDescriptor: core::ptr::null_mut(),
+        SecurityQualityOfService: core::ptr::null_mut(),
+    };
+    let mut key_ro = nk_ntabi::ob::Handle::NULL;
+    // SAFETY: stack handle and OA in kernel mode.
+    let st_key_open = unsafe {
+        crate::syscall::zw::ZwOpenKey(
+            &raw mut key_ro,
+            0x0001, /* KEY_QUERY_VALUE */
+            &raw const reg_oa,
+        )
+    };
+    if st_key_open == STATUS_SUCCESS {
+        // Re-open without the kernel-handle bit so `USER_MODE` lookup reaches
+        // the `KEY_TYPE` expansion check instead of rejecting a kernel handle.
+        // SAFETY: kernel-mode selftest referencing `key_ro`.
+        let k_rq = unsafe { crate::syscall::capture::Requestor::kernel() };
+        let (key_obj, _) = handle::reference_for(key_ro.as_u64(), None, 0, &k_rq)
+            .map_err(|_| "reference_for on KEY_TYPE failed")?;
+        let _ = crate::syscall::zw::ZwClose(key_ro);
+        // SAFETY: `key_obj` keeps the `KEY_TYPE` body live.
+        let h_key_ro = unsafe {
+            handle::open_with(
+                core::ptr::without_provenance_mut(key_obj.addr()),
+                0x0001, // KEY_QUERY_VALUE only
+                nk_object::handles::Attributes::default(),
+                false,
+            )
+        }
+        .map_err(|_| "open_with failed for KEY_TYPE")?;
+        drop(key_obj);
+        let mut key_dup = nk_ntabi::ob::Handle::NULL;
+        // SAFETY: `cur_proc` is live; kernel-mode out pointer with `USER_MODE`.
+        let st_key_exp = unsafe {
+            crate::object::exports::ObDuplicateObject(
+                cur_proc,
+                nk_ntabi::ob::Handle::from_u64(h_key_ro),
+                cur_proc,
+                &raw mut key_dup,
+                0x000F_003F, // KEY_ALL_ACCESS
+                0,
+                0,
+                USER_MODE,
+            )
+        };
+        let _ = handle::close_for(h_key_ro, &crate::syscall::capture::Requestor::user());
+        if !key_dup.is_null() {
+            let _ = handle::close_for(
+                key_dup.as_u64(),
+                &crate::syscall::capture::Requestor::user(),
+            );
+        }
+        if st_key_exp != STATUS_ACCESS_DENIED {
+            return Err("NtDuplicateObject allowed UserMode access expansion on KEY_TYPE");
+        }
     }
 
     Ok(())

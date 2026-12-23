@@ -2037,15 +2037,128 @@ mod valid_access {
             (0x001F_0007, 0x001F_0003),
             (0x001F_FFFF, 0x001F_0003),
             (GENERIC_ALL, 0x001F_0003),
+            (MAXIMUM_ALLOWED, 0),
         ] {
             if duplicate(asked) != Some(carried) {
                 return Err("a duplicate carries access Windows' would not");
             }
         }
+        // Duplicate parity checks: 0x00E0_0000 denied, null target without
+        // DUPLICATE_CLOSE_SOURCE is INVALID_PARAMETER, OBJ_PROTECT_CLOSE
+        // honored, OBJ_EXCLUSIVE refused, and DUPLICATE_CLOSE_SOURCE closes
+        // source even when duplication fails.
+        duplicate_windows_parity()?;
         // `ObDuplicateObject` with `PreviousMode = UserMode` still receives a
         // kernel-mode `TargetHandle` out-pointer (e.g. `win32kbase` duplicating
         // a client DComp shared-section handle into `dwm.exe`).
         duplicate_user_mode_kernel_target()?;
+        Ok(())
+    }
+
+    fn duplicate_windows_parity() -> Result<(), &'static str> {
+        use crate::syscall::nt::{
+            NtClose, NtCreateEvent, NtDuplicateObject, NtSetInformationObject,
+        };
+        use core::ptr::null_mut;
+        use nk_ntabi::ob::{OBJ_EXCLUSIVE, OBJ_PROTECT_CLOSE};
+        use nk_ntabi::status::{
+            STATUS_ACCESS_DENIED, STATUS_INVALID_HANDLE, STATUS_INVALID_PARAMETER,
+        };
+        const DUPLICATE_CLOSE_SOURCE: u32 = 0x1;
+
+        let mut src = Handle::NULL;
+        // SAFETY: stack handle pointer.
+        if unsafe { NtCreateEvent(&raw mut src, 0x001F_0003, null(), 0, 0) } != STATUS_SUCCESS {
+            return Err("duplicate parity: create event failed");
+        }
+        let mut out = Handle::NULL;
+        // 1. Null target process without DUPLICATE_CLOSE_SOURCE -> STATUS_INVALID_PARAMETER.
+        // SAFETY: stack handle pointer.
+        let st_null =
+            unsafe { NtDuplicateObject(CURRENT_PROCESS, src, Handle::NULL, &raw mut out, 0, 0, 0) };
+        if st_null != STATUS_INVALID_PARAMETER {
+            let _ = NtClose(src);
+            return Err("duplicate with null target and no CLOSE_SOURCE did not fail");
+        }
+        // 2. Access bits 0x00E0_0000 -> STATUS_ACCESS_DENIED.
+        // SAFETY: stack handle pointer.
+        let st_resv = unsafe {
+            NtDuplicateObject(
+                CURRENT_PROCESS,
+                src,
+                CURRENT_PROCESS,
+                &raw mut out,
+                0x00E0_0000,
+                0,
+                0,
+            )
+        };
+        if st_resv != STATUS_ACCESS_DENIED {
+            let _ = NtClose(src);
+            return Err("duplicate with 0x00E0_0000 did not return STATUS_ACCESS_DENIED");
+        }
+        // 3. OBJ_PROTECT_CLOSE sets protect_from_close on duplicate.
+        let mut prot = Handle::NULL;
+        // SAFETY: stack handle pointer.
+        let st_prot = unsafe {
+            NtDuplicateObject(
+                CURRENT_PROCESS,
+                src,
+                CURRENT_PROCESS,
+                &raw mut prot,
+                0x001F_0003,
+                OBJ_PROTECT_CLOSE,
+                0,
+            )
+        };
+        if st_prot != STATUS_SUCCESS || prot.is_null() {
+            let _ = NtClose(src);
+            return Err("duplicate with OBJ_PROTECT_CLOSE failed");
+        }
+        let mut flags = [0u8; 2];
+        // SAFETY: stack buffer.
+        let st_q = unsafe {
+            NtQueryObject(
+                prot,
+                4, /* ObjectHandleFlagInformation */
+                flags.as_mut_ptr().cast(),
+                2,
+                null_mut(),
+            )
+        };
+        let clear = [0u8; 2];
+        // SAFETY: stack buffer.
+        let _ = unsafe { NtSetInformationObject(prot, 4, clear.as_ptr().cast(), 2) };
+        let _ = NtClose(prot);
+        if st_q != STATUS_SUCCESS || flags[1] != 1 {
+            let _ = NtClose(src);
+            return Err("duplicate did not set OBJ_PROTECT_CLOSE on target handle");
+        }
+        // 4. OBJ_EXCLUSIVE refused with STATUS_INVALID_PARAMETER AND
+        //    DUPLICATE_CLOSE_SOURCE closes `src` despite the failure.
+        // SAFETY: stack handle pointer.
+        let st_excl = unsafe {
+            NtDuplicateObject(
+                CURRENT_PROCESS,
+                src,
+                CURRENT_PROCESS,
+                &raw mut out,
+                0x001F_0003,
+                OBJ_EXCLUSIVE,
+                DUPLICATE_CLOSE_SOURCE,
+            )
+        };
+        if st_excl != STATUS_INVALID_PARAMETER {
+            let _ = NtClose(src);
+            return Err("duplicate with OBJ_EXCLUSIVE did not fail with INVALID_PARAMETER");
+        }
+        // Source handle must already be closed.
+        // SAFETY: querying closed handle must return STATUS_INVALID_HANDLE.
+        let st_after = unsafe { NtQueryObject(src, 0, null_mut(), 0, null_mut()) };
+        if st_after != STATUS_INVALID_HANDLE {
+            let _ = NtClose(src);
+            return Err("DUPLICATE_CLOSE_SOURCE did not close source handle on failure");
+        }
         Ok(())
     }
 

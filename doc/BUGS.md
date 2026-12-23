@@ -305,35 +305,6 @@ from user mode; NK answers a kernel-mode wait on one with
 `SYNCHRONIZE` (WmiGuid, the Etw and Tm types, FilterConnectionPort and
 more) were not measured and are refused the same way.
 
-### `NtDuplicateObject` answers differently from Windows
-
-Measured on Windows 10 from user mode (`tools/oracle.py run`) and read
-against `object::directory::duplicate_object_in`; no NK test holds any
-of these:
-
-- `HandleAttributes`: Windows protects the duplicate from close for
-  `OBJ_PROTECT_CLOSE` (1) and refuses `OBJ_EXCLUSIVE` (`0x20`) with
-  `STATUS_INVALID_PARAMETER`. NK acts on `OBJ_INHERIT` alone.
-- `DUPLICATE_CLOSE_SOURCE`: Windows closes the source handle even when
-  the duplicate is refused. NK closes it only after a duplicate is
-  made.
-- No target process and no `DUPLICATE_CLOSE_SOURCE`: Windows
-  `STATUS_INVALID_PARAMETER`, NK `STATUS_SUCCESS`.
-- `MAXIMUM_ALLOWED` as the access: Windows grants the duplicate no
-  access at all. NK grants what the source has, and for a user-mode
-  caller what the object's descriptor allows besides.
-- More access than the source has: Windows grants it when the object
-  has no security descriptor (an unnamed event, a section, a job, a
-  process) and refuses it for a file and for a registry key whatever
-  their descriptors say. NK refuses it for an object with no
-  descriptor, which `user.hardening` and `review` hold it to as its own
-  decision, and judges a key by its descriptor.
-- Access bits `0x00E00000`: Windows `STATUS_ACCESS_DENIED`; NK's
-  answer is not tested.
-
-Start at `duplicate_object_in`; the first three are plain changes, the
-access rules need a decision on the tests that hold NK's own.
-
 ### Symbolic link services refuse what Windows takes
 
 Measured the same way, against

@@ -4443,17 +4443,49 @@ nk_harden_ss_end:
             let ubuf = alloc_user_buf(memory::PAGE_SIZE)?;
 
             // 1. `NtDuplicateObject` must deny access escalation in UserMode when
-            //    the caller's effective token is denied by the object's default SD
-            //   (default SD grants SYSTEM full access, not Everyone).
+            //    the caller's effective token is denied by the object's SD
+            //    (a named event gets the default SYSTEM-only SD, not Everyone),
+            //    while an unnamed (null-SD) event allows expansion per Windows 10.
             let ev_slot = ubuf.cast::<nk_ntabi::ob::Handle>();
+            let name_wide: alloc::vec::Vec<u16> = "\\BaseNamedObjects\\nk_hardening_dup_ev"
+                .encode_utf16()
+                .collect();
+            let name_dst = ubuf.wrapping_add(0x400).cast::<u16>();
+            for (i, &u) in name_wide.iter().enumerate() {
+                // SAFETY: `ubuf + 0x400` is writable mapped user memory.
+                unsafe { name_dst.add(i).write(u) };
+            }
+            let us_slot = ubuf
+                .wrapping_add(0x380)
+                .cast::<nk_ntabi::io::UNICODE_STRING>();
+            // SAFETY: `ubuf + 0x380` is writable mapped user memory.
+            unsafe {
+                us_slot.write(nk_ntabi::io::UNICODE_STRING {
+                    Length: (name_wide.len() * 2) as u16,
+                    MaximumLength: (name_wide.len() * 2) as u16,
+                    Buffer: name_dst,
+                });
+            }
+            let oa_slot = ubuf
+                .wrapping_add(0x300)
+                .cast::<nk_ntabi::ob::OBJECT_ATTRIBUTES>();
+            // SAFETY: `ubuf + 0x300` is writable mapped user memory.
+            unsafe {
+                oa_slot.write(nk_ntabi::ob::OBJECT_ATTRIBUTES {
+                    Length: size_of::<nk_ntabi::ob::OBJECT_ATTRIBUTES>() as u32,
+                    RootDirectory: core::ptr::null_mut(),
+                    ObjectName: us_slot,
+                    Attributes: 0x40, // OBJ_CASE_INSENSITIVE
+                    SecurityDescriptor: core::ptr::null_mut(),
+                    SecurityQualityOfService: core::ptr::null_mut(),
+                });
+            }
             let st = as_user_mode(|| {
-                // SAFETY: `ev_slot` is writable mapped user memory.
-                unsafe {
-                    crate::syscall::nt::NtCreateEvent(ev_slot, 0x0010_0000, core::ptr::null(), 0, 0)
-                }
+                // SAFETY: `ev_slot` and `oa_slot` are mapped user memory.
+                unsafe { crate::syscall::nt::NtCreateEvent(ev_slot, 0x0010_0000, oa_slot, 0, 0) }
             });
             if st != STATUS_SUCCESS {
-                return Err("NtCreateEvent failed");
+                return Err("NtCreateEvent (named) failed");
             }
             // SAFETY: readable user memory.
             let ev_h = unsafe { ev_slot.read() };
