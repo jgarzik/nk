@@ -295,6 +295,90 @@ fn well_known() -> Result<(), &'static str> {
             0, // KernelMode
             &raw mut gen_close,
         );
+        // Non-OB audit alarm takes 10 args with arg 5 = ACCESS_MASK (not
+        // ACCESS_STATE*); passing UserMode with a non-pointer mask must not
+        // dereference arg 5.
+        crate::security::exports::SeOpenObjectAuditAlarmForNonObObject(
+            core::ptr::null(),
+            core::ptr::null_mut(),
+            core::ptr::null(),
+            core::ptr::null_mut(),
+            0x001F_0001,
+            core::ptr::null(),
+            0x001F_0001,
+            0,
+            &raw mut gen_close,
+            1, // UserMode
+        );
+        // SeGetLinkedToken takes (class, token, out); invalid class fails,
+        // valid class (2|3) with null token writes null and returns
+        // STATUS_NO_SUCH_LOGON_SESSION.
+        let mut linked: *mut crate::security::token::TokenBody =
+            core::ptr::without_provenance_mut(0xDEAD);
+        if crate::security::exports::SeGetLinkedToken(0, core::ptr::null_mut(), &raw mut linked)
+            != nk_ntabi::status::STATUS_INVALID_PARAMETER
+            || crate::security::exports::SeGetLinkedToken(2, core::ptr::null_mut(), &raw mut linked)
+                != nk_ntabi::status::STATUS_NO_SUCH_LOGON_SESSION
+            || !linked.is_null()
+        {
+            return Err("SeGetLinkedToken 3-arg contract failed");
+        }
+        // ExInitializeFastResource validates flags and sets Flag bit 0x40
+        // when flag bit 0 is set.
+        let mut fast_res: nk_ntabi::ex::ERESOURCE = core::mem::zeroed();
+        if crate::executive::exports::ExInitializeFastResource(&raw mut fast_res, 2)
+            != nk_ntabi::status::STATUS_INVALID_PARAMETER
+            || crate::executive::exports::ExInitializeFastResource(&raw mut fast_res, 1)
+                != nk_ntabi::status::STATUS_SUCCESS
+            || (fast_res.Flag & 0x41) != 0x41
+        {
+            return Err("ExInitializeFastResource 2-arg flags contract failed");
+        }
+        crate::executive::exports::ExDeleteResourceLite(&raw mut fast_res);
+        // IoBoostThreadIo validates 4th arg flags == 0.
+        if crate::io::exports::IoBoostThreadIo(core::ptr::null_mut(), 0, 1, 1)
+            != nk_ntabi::status::STATUS_INVALID_PARAMETER
+            || crate::io::exports::IoBoostThreadIo(core::ptr::null_mut(), 0, 1, 0)
+                != nk_ntabi::status::STATUS_SUCCESS
+        {
+            return Err("IoBoostThreadIo 4-arg contract failed");
+        }
+        if crate::executive::exports::HvlUnregisterInterruptCallback(0, 0)
+            != nk_ntabi::status::STATUS_NOT_SUPPORTED
+        {
+            return Err("HvlUnregisterInterruptCallback 2-arg contract failed");
+        }
+        if crate::power::exports::TtmNotifyDeviceArrival(
+            0,
+            core::ptr::null(),
+            core::ptr::null(),
+            0,
+            core::ptr::null(),
+        ) != nk_ntabi::status::STATUS_SUCCESS
+        {
+            return Err("TtmNotifyDeviceArrival 5-arg contract failed");
+        }
+        crate::power::exports::TtmNotifyDeviceInput(0, core::ptr::null(), 0);
+        if crate::io::exports::IoCheckRedirectionTrustLevel(
+            1,
+            0,
+            core::ptr::null(),
+            0,
+            core::ptr::null_mut(),
+        ) != nk_ntabi::status::STATUS_SUCCESS
+        {
+            return Err("IoCheckRedirectionTrustLevel 5-arg contract failed");
+        }
+        if crate::fsrtl::exports::FsRtlHeatLogIo(
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+            core::ptr::null(),
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+        ) != nk_ntabi::status::STATUS_INVALID_PARAMETER_2
+        {
+            return Err("FsRtlHeatLogIo 5-arg contract failed");
+        }
         if crate::security::exports::SeSrpAccessCheck(
             core::ptr::null_mut(),
             0,

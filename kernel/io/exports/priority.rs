@@ -59,12 +59,18 @@ pub(crate) unsafe extern "C" fn IoUnregisterPriorityCallback(driver: *mut DRIVER
 }
 
 /// `IoBoostThreadIo`: temporarily boost I/O priority for `thread` (`fvevol.sys`).
-/// Parameters are unused while NK schedules all I/O uniformly.
+/// Rejects non-zero `flags` with `STATUS_INVALID_PARAMETER`; remaining
+/// parameters are unused while NK schedules all I/O uniformly.
 #[allow(non_snake_case)]
 pub(crate) extern "C" fn IoBoostThreadIo(
     _thread: *mut crate::kcore::thread::Thread,
-    _flags: u32,
+    _reserved: u32,
+    _boost: u8,
+    flags: u32,
 ) -> NTSTATUS {
+    if flags != 0 {
+        return STATUS_INVALID_PARAMETER;
+    }
     STATUS_SUCCESS
 }
 

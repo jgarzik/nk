@@ -320,17 +320,6 @@ A driver that calls `ZwQuerySystemInformation` with class 8, 28, 56, 75,
 Found by classifying the pinned drivers' calls; no driver in a scenario
 makes one yet.
 
-### Exports whose argument count may not be Windows'
-
-A scan of how the pinned kernel reads its parameters disagrees with NK's
-declared count for `ExInitializeFastResource`, `FsRtlHeatLogIo`,
-`IoBoostThreadIo`, `IoCheckRedirectionTrustLevel`,
-`KeStartDynamicProcessor`, `SeGetLinkedToken`,
-`SeOpenObjectAuditAlarmForNonObObject`,
-`HvlUnregisterInterruptCallback`, `TtmNotifyDeviceArrival` and
-`TtmNotifyDeviceInput`. None is confirmed against a caller. A wrong count
-shifts every later argument, as it did for `ObWaitForMultipleObjects`.
-
 ### A wait on a completion port's handle can be satisfied by a packet another thread took
 
 On Windows a packet that arrives while a thread is blocked removing

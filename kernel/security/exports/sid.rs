@@ -170,13 +170,17 @@ pub(crate) unsafe extern "C" fn RtlCheckTokenCapability(
 
 /// `SeGetLinkedToken`: return the UAC split-token linked to `token` (`rdbss.sys`).
 ///
+/// `token_info_class` selects the linked-token query mode (`2` or `3`); any
+/// other value fails with `STATUS_INVALID_PARAMETER`.
+///
 /// # Safety
 /// `token` is null or a valid `DriverToken`; `linked_token` is writable.
 pub(crate) unsafe extern "C" fn SeGetLinkedToken(
+    token_info_class: u32,
     token: *mut super::super::token::DriverToken,
     linked_token: *mut *mut super::super::token::TokenBody,
 ) -> NTSTATUS {
-    if linked_token.is_null() {
+    if !matches!(token_info_class, 2 | 3) || linked_token.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
     // SAFETY: per caller contract.

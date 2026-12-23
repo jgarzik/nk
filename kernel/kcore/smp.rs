@@ -736,8 +736,12 @@ mod embedded_tests {
         if buffer != [0x5A; 200] {
             return Err("flushing a buffer for a device changed it");
         }
-        if super::super::exports::KeStartDynamicProcessor(0, core::ptr::null_mut())
-            != nk_ntabi::status::STATUS_NOT_SUPPORTED
+        if super::super::exports::KeStartDynamicProcessor(
+            core::ptr::null_mut(),
+            0,
+            0,
+            core::ptr::null_mut(),
+        ) != nk_ntabi::status::STATUS_NOT_SUPPORTED
         {
             return Err("KeStartDynamicProcessor did not return STATUS_NOT_SUPPORTED");
         }

@@ -119,7 +119,7 @@ impl unsafe SeOpenObjectAuditAlarmWithTransaction(*const nk_ntabi::io::UNICODE_S
 impl unsafe SeOpenObjectForDeleteAuditAlarm(*const nk_ntabi::io::UNICODE_STRING, *mut core::ffi::c_void, *const nk_ntabi::io::UNICODE_STRING, *mut core::ffi::c_void, *mut nk_ntabi::se::ACCESS_STATE, u8, u8, i8, *mut u8) => security::exports::SeOpenObjectAuditAlarm
 impl unsafe SeOpenObjectForDeleteAuditAlarmWithTransaction(*const nk_ntabi::io::UNICODE_STRING, *mut core::ffi::c_void, *const nk_ntabi::io::UNICODE_STRING, *mut core::ffi::c_void, *mut nk_ntabi::se::ACCESS_STATE, u8, u8, i8, *const core::ffi::c_void, *mut u8) => security::exports::SeOpenObjectAuditAlarmWithTransaction
 impl safe SeAuditFipsCryptoSelftests(u8, u32) => security::exports::SeAuditFipsCryptoSelftests
-impl unsafe SeOpenObjectAuditAlarmForNonObObject(*const nk_ntabi::io::UNICODE_STRING, *mut core::ffi::c_void, *const nk_ntabi::io::UNICODE_STRING, *mut core::ffi::c_void, *mut nk_ntabi::se::ACCESS_STATE, u8, u8, i8, *mut u8) => security::exports::SeOpenObjectAuditAlarm
+impl safe_key SeOpenObjectAuditAlarmForNonObObject(*const nk_ntabi::io::UNICODE_STRING, *mut core::ffi::c_void, *const nk_ntabi::io::UNICODE_STRING, *mut core::ffi::c_void, u32, *const core::ffi::c_void, u32, u8, *mut u8, i8) => security::exports::SeOpenObjectAuditAlarmForNonObObject
 impl unsafe SeReportSecurityEventWithSubCategory(u32, *const nk_ntabi::io::UNICODE_STRING, *const u8, *const nk_ntabi::se::SE_ADT_PARAMETER_ARRAY, u32) -> nk_ntabi::status::NTSTATUS => security::exports::SeReportSecurityEventWithSubCategory
 impl unsafe SeSetAuditParameter(*mut nk_ntabi::se::SE_ADT_PARAMETER_ARRAY, u32, u32, *mut core::ffi::c_void) -> nk_ntabi::status::NTSTATUS => security::exports::SeSetAuditParameter
 impl unsafe SeSetSessionIdTokenWithLinked(*mut crate::security::token::DriverToken, u32) -> nk_ntabi::status::NTSTATUS => security::exports::SeSetSessionIdTokenWithLinked
@@ -127,7 +127,7 @@ partial unsafe SeSrpAccessCheck(*mut crate::security::token::DriverToken, u32, *
 impl unsafe SeConvertStringSidToSid(*const u16, *mut nk_ntabi::se::PSID) -> nk_ntabi::status::NTSTATUS => security::exports::SeConvertStringSidToSid
 impl var SePublicDefaultDacl => security::SePublicDefaultDacl
 impl safe_key SeAuditingFileEventsWithContext(u8, *const core::ffi::c_void, *const core::ffi::c_void) -> u8 => security::exports::SeAuditingFileEventsWithContext
-impl unsafe SeGetLinkedToken(*mut crate::security::token::DriverToken, *mut *mut crate::security::token::TokenBody) -> nk_ntabi::status::NTSTATUS => security::exports::SeGetLinkedToken
+impl unsafe SeGetLinkedToken(u32, *mut crate::security::token::DriverToken, *mut *mut crate::security::token::TokenBody) -> nk_ntabi::status::NTSTATUS => security::exports::SeGetLinkedToken
 impl leaf entry RtlInitializeSidEx => security::exports::nk_variadic_RtlInitializeSidEx
 impl unsafe RtlCheckTokenCapability(nk_ntabi::ob::Handle, nk_ntabi::se::PSID, *mut u8) -> nk_ntabi::status::NTSTATUS => security::exports::RtlCheckTokenCapability
 impl unsafe LsaFreeReturnBuffer(*mut core::ffi::c_void) -> nk_ntabi::status::NTSTATUS => security::exports::LsaFreeReturnBuffer

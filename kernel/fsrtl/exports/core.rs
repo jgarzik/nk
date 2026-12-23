@@ -574,7 +574,9 @@ pub(crate) unsafe extern "C" fn FsRtlHeatInit(
 pub(crate) unsafe extern "C" fn FsRtlHeatLogIo(
     volume_handle: *mut core::ffi::c_void,
     irp_ptr: *mut nk_ntabi::io::IRP,
-    _flags: u32,
+    _io_info: *const core::ffi::c_void,
+    _reserved: *mut core::ffi::c_void,
+    _context: *mut core::ffi::c_void,
 ) -> nk_ntabi::status::NTSTATUS {
     use nk_ntabi::io::{IRP_MJ_FILE_SYSTEM_CONTROL, IRP_MJ_READ, IRP_MJ_WRITE};
     use nk_ntabi::status::*;
