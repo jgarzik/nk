@@ -851,6 +851,7 @@ pub(crate) fn init(info: &nk_bootinfo::BootInfo) -> Result<(), &'static str> {
             winpe,
             ob_case_insensitive: ob_ci,
         });
+        crate::object::set_case_insensitive_policy(ob_ci);
         // The key object made below counts as an open of the root; `PinnedKey`
         // releases it cleanly if object creation fails before ownership transfers.
         PinnedKey::pin(&mut hive, root)

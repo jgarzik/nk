@@ -552,6 +552,22 @@ fn new_link(name: Option<&[u16]>, target: &[u16], max_length: u16) -> Option<*mu
     Some(body)
 }
 
+/// Windows' `ObCaseInsensitive` boot policy (`Control\Session Manager\kernel\ObCaseInsensitive`),
+/// published once by `registry::init` so `object` stays decoupled from `registry`.
+static OB_CASE_INSENSITIVE: nk_kcore::BootOnce<bool> = nk_kcore::BootOnce::new();
+
+/// Record the boot-time `ObCaseInsensitive` policy read from the registry hive.
+pub(crate) fn set_case_insensitive_policy(enabled: bool) {
+    OB_CASE_INSENSITIVE.init(enabled);
+}
+
+/// Whether `ObCaseInsensitive` boot policy is enabled (defaults to `false`
+/// before `registry::init`).
+#[inline]
+pub(crate) fn ob_case_insensitive_policy() -> bool {
+    OB_CASE_INSENSITIVE.try_get().copied().unwrap_or(false)
+}
+
 /// Whether an object-manager lookup or named insertion should match names
 /// case-insensitively: true when the caller sets `OBJ_CASE_INSENSITIVE`, when
 /// `expected_type` carries `OB_TYPE_CASE_INSENSITIVE` (such as `Directory`,
@@ -564,7 +580,7 @@ pub(crate) fn is_case_insensitive(
 ) -> bool {
     (attributes & nk_ntabi::ob::OBJ_CASE_INSENSITIVE) != 0
         || expected_type.map_or_else(
-            crate::registry::ob_case_insensitive,
+            ob_case_insensitive_policy,
             object::ObjectType::case_insensitive,
         )
 }
