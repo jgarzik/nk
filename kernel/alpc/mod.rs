@@ -459,6 +459,7 @@ struct DeliveredSender {
 pub(super) struct SenderSnapshot {
     pub(super) impersonation_level: u32,
     pub(super) has_security_attr: bool,
+    pub(super) expects_reply: bool,
     pub(super) sender_token: Option<ObRef<crate::security::token::TokenBody>>,
     pub(super) sender_process: Option<ObRef<crate::process::process::Process>>,
     pub(super) sender_thread: Option<ObRef<crate::kcore::thread::Thread>>,
@@ -761,6 +762,7 @@ pub(super) fn lookup_delivered_sender(
             SenderSnapshot {
                 impersonation_level: d.impersonation_level,
                 has_security_attr: d.has_security_attr,
+                expects_reply: d.expects_reply,
                 sender_token: tok,
                 sender_process: proc_ref,
                 sender_thread: thr_ref,

@@ -70,25 +70,24 @@ Server (smss / csrss)                      Client (kernel32 / wininit)
   `LPC_CLIENT_DIED` (`0x0006`) carrying the exiting thread's 8-byte creation
   time on thread exit. `NtAlpcCancelMessage` validates flags (`0xF`), returns
   `STATUS_MESSAGE_NOT_FOUND` for id 0, `STATUS_INVALID_MESSAGE` for unknown
-  ids, `STATUS_ACCESS_DENIED` for unrelated ports, `STATUS_MESSAGE_RETRIEVED`
-  when a sender cancels a held request, and `STATUS_PENDING` + `LPC_CANCELED`
-  when a receiver cancels a held request.
+  ids, `STATUS_REQUEST_CANCELED` on a second cancel of an already-canceled
+  request, `STATUS_ACCESS_DENIED` for unrelated ports,
+  `STATUS_MESSAGE_RETRIEVED` when a sender cancels a held request, and
+  `STATUS_PENDING` + `LPC_CANCELED` when a receiver cancels a held request.
 - **Server identity checks:** `NtAlpcConnectPort`'s `RequiredServerSid`
   matches the server process token's user SID; `NtAlpcConnectPortEx`'s
   `ServerSecurityRequirements` evaluates its DACL, Mandatory Integrity Control
   label (`NO_READ_UP` blocks `PORT_CONNECT`, while `NO_WRITE_UP`/`NO_EXECUTE_UP`
   permit it), and AppContainer dual-pass rules for `PORT_CONNECT` against the
   server process token (returning `STATUS_SERVER_SID_MISMATCH` on failure).
-- **Legacy LPC layering:** `NtCreatePort`, `NtCreateWaitablePort`,
-  `NtConnectPort`, `NtSecureConnectPort`, `NtListenPort`,
-  `NtAcceptConnectPort`, `NtCompleteConnectPort`, `NtRequestPort`,
-  `NtRequestWaitReplyPort`, `NtReplyPort`, `NtReplyWaitReceivePort(Ex)`,
-  `NtReplyWaitReplyPort`, `NtImpersonateClientOfPort`,
-  `NtQueryInformationPort`, and `NtQueryPortInformationProcess` share the
-  ALPC `Engine` with `PortKind::Lpc`. `NtConnectPort` / `NtAcceptConnectPort`
-  exchange bidirectional `PORT_VIEW` / `REMOTE_PORT_VIEW` section mappings
-  before waking the connecting client, and an unanswered server close fails
-  `NtConnectPort` with `STATUS_PORT_CONNECTION_REFUSED`.
+- **Legacy LPC layering:** The legacy LPC port, connect, listen/accept,
+  request/reply, impersonation, and query services share the ALPC `Engine`
+  with `PortKind::Lpc`. `NtConnectPort` / `NtAcceptConnectPort` exchange
+  bidirectional `PORT_VIEW` / `REMOTE_PORT_VIEW` section mappings before
+  waking the connecting client, an unanswered server close fails
+  `NtConnectPort` with `STATUS_PORT_CONNECTION_REFUSED`, and legacy
+  `NtImpersonateClientOfPort` rejects datagrams (`expects_reply == false`)
+  with `STATUS_REPLY_MESSAGE_MISMATCH`.
 - **Disconnect vs. last-handle close:** `NtAlpcDisconnectPort` only marks the
   port disconnected (future sends and connects fail with
   `STATUS_PORT_DISCONNECTED`, a second call returns `STATUS_PORT_DISCONNECTED`,
@@ -96,8 +95,10 @@ Server (smss / csrss)                      Client (kernel32 / wininit)
   `ALPC_PORT_TYPE`'s close procedure when the last handle closes: blocked
   receivers wake with `STATUS_PORT_CLOSED`, unanswered sync waits fail with
   `STATUS_MESSAGE_LOST`, unanswered async connects receive `LPC_CANCELED`,
-  and a closing `ClientComm` queues `LPC_PORT_CLOSED` only if its `ServerComm`
-  is still open. `ClientComm` tracks `Connecting` (sends fail with
+  and closing either `ClientComm` or `ServerComm` while its peer is still open
+  queues the 8-byte `LPC_PORT_CLOSED` notice to the surviving peer (when
+  `ServerComm` closes first, the client's later close queues nothing on
+  `Connection`). `ClientComm` tracks `Connecting` (sends fail with
   `STATUS_LPC_REQUESTS_NOT_ALLOWED`), `Connected`, and `Refused` (send and
   receive fail with `STATUS_PORT_CONNECTION_REFUSED` with nothing queued).
 - **Handle waits vs. receives:** A wait on a port handle waits on the first

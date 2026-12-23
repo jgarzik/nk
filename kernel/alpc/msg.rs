@@ -628,12 +628,20 @@ pub(super) fn cancel_message_core(port_id: PortId, message_id: u32) -> NtResult 
 
 /// Core of `NtAlpcImpersonateClientOfPort` / `NtAlpcImpersonateClientContainerOfPort` /
 /// `NtImpersonateClientOfPort`.
+///
+/// Legacy `NtImpersonateClientOfPort` sets `require_reply = true` because
+/// Windows 10 rejects datagram messages (`expects_reply == false`) with
+/// `STATUS_REPLY_MESSAGE_MISMATCH`.
 pub(super) fn impersonate_client_core(
     rq: &Requestor<'_>,
     port_id: PortId,
     message_id: u32,
+    require_reply: bool,
 ) -> NtResult {
     let sender = lookup_delivered_sender(port_id, message_id)?;
+    if require_reply && !sender.expects_reply {
+        return Err(nk_ntabi::nt_err!(STATUS_REPLY_MESSAGE_MISMATCH));
+    }
     if !sender.has_security_attr && !STATE.read().engine.allows_impersonation(port_id) {
         return Err(nk_ntabi::nt_err!(STATUS_ACCESS_DENIED));
     }

@@ -5343,7 +5343,8 @@ nk_harden_ss_end:
                             && (rcv_dg.hdr.Type & 0xFF) == nk_ntabi::alpc::LPC_DATAGRAM
                             && rcv_dg.val == 0xABCD_0001
                             && rctx.addr() == 0x5555;
-                        // `NtImpersonateClientOfPort` succeeds implicitly on legacy `NtCreatePort`.
+                        // `NtImpersonateClientOfPort` rejects LPC_DATAGRAM (expects_reply == false)
+                        // with STATUS_REPLY_MESSAGE_MISMATCH (measured on Windows 10 19045.2006).
                         // SAFETY: kernel stack pointers.
                         let st_imp = unsafe {
                             crate::syscall::nt::NtImpersonateClientOfPort(
@@ -5351,11 +5352,9 @@ nk_harden_ss_end:
                                 &raw const rcv_dg.hdr,
                             )
                         };
-                        if st_imp == STATUS_SUCCESS {
-                            imp_lpc_ok = true;
-                            crate::security::exports::PsRevertToSelf();
-                        }
-                        // `NtReplyWaitReplyPort` with bad MessageId -> STATUS_REPLY_MESSAGE_MISMATCH.
+                        imp_lpc_ok = st_imp == nk_ntabi::status::STATUS_REPLY_MESSAGE_MISMATCH;
+                        // `NtReplyWaitReplyPort` with bad MessageId -> STATUS_INVALID_MESSAGE
+                        // (measured on Windows 10 19045.2006).
                         let mut bad_rwr: PORT_MESSAGE =
                             <PORT_MESSAGE as crate::syscall::pod::FromBytes>::read_from(
                                 &[0u8; size_of::<PORT_MESSAGE>()],
@@ -5367,7 +5366,7 @@ nk_harden_ss_end:
                         let st_rwr_bad = unsafe {
                             crate::syscall::nt::NtReplyWaitReplyPort(lpc_comm, &raw mut bad_rwr)
                         };
-                        rwr_bad_ok = st_rwr_bad == nk_ntabi::status::STATUS_REPLY_MESSAGE_MISMATCH;
+                        rwr_bad_ok = st_rwr_bad == nk_ntabi::status::STATUS_INVALID_MESSAGE;
                     }
 
                     if !lpc_comm.is_null() {

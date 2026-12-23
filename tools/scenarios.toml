@@ -1673,7 +1673,7 @@ serial2 = true
 arch = "x86_64"
 tier = "gate"
 tcg_no_smap = true
-paths = ["kernel/arch/x86_64/", "kernel/memory/", "kernel/process/", "kernel/kcore/", "kernel/executive/tp.rs", "kernel/io/completion.rs", "kernel/syscall/", "kernel/selftest/user.rs", "user/"]
+paths = ["kernel/arch/x86_64/", "kernel/alpc/", "lib/alpc/", "kernel/memory/", "kernel/process/", "kernel/kcore/", "kernel/executive/tp.rs", "kernel/io/completion.rs", "kernel/syscall/", "kernel/selftest/user.rs", "user/"]
 cmdline = "test=user.nkt"
 registry = ["storage", "volumes", "mount", "fat"]
 disk = "ahci"

@@ -2051,7 +2051,8 @@ impl<P: Default, S: Default, W, H, I: Clone, C: Clone> Engine<P, S, W, H, I, C> 
                         dropped_senders,
                     ));
                 }
-                self.pending.swap_remove(s_idx);
+                self.pending[s_idx].phase = SlotPhase::Canceled;
+                self.enforce_canceled_slot_cap();
                 Ok((
                     CancelOutcome::Canceled,
                     Wake::none(),
@@ -2458,8 +2459,53 @@ impl<P: Default, S: Default, W, H, I: Clone, C: Clone> Engine<P, S, W, H, I, C> 
                 }
             }
             PortRole::ServerComm { peer, .. } => {
+                let peer_open = self.port(peer).is_some_and(|cp| !cp.closed);
                 if let Some(cp) = self.port_mut(peer) {
                     cp.disconnected = true;
+                }
+                if peer_open {
+                    let msg_id = self.alloc_msg_id();
+                    if let Some(cp) = self.port_mut(peer)
+                        && !cp.closed
+                        && cp.inbox.try_reserve(1).is_ok()
+                    {
+                        let mut payload = Vec::new();
+                        if payload.try_reserve_exact(8).is_ok() {
+                            payload.extend_from_slice(&owner_create_time.to_le_bytes());
+                        }
+                        cp.sequence_no = cp.sequence_no.wrapping_add(1);
+                        let seq = cp.sequence_no;
+                        cp.queued_bytes = cp.queued_bytes.saturating_add(payload.len());
+                        let iocp = cp.iocp.clone();
+                        let cb = cp.callback.clone();
+                        cp.inbox.push_back(Message {
+                            id: msg_id,
+                            msg_type: LPC_PORT_CLOSED,
+                            data_info_offset: 0,
+                            client_pid: 0,
+                            client_tid: 0,
+                            callback_id: 0,
+                            port_context: 0,
+                            message_context: 0,
+                            sequence: seq,
+                            impersonation_level: 0,
+                            source_port: port_id,
+                            expects_reply: false,
+                            payload,
+                            view: None,
+                            handle: None,
+                            extra_handles: Vec::new(),
+                            sender: S::default(),
+                        });
+                        if wakes.try_reserve(1).is_ok() {
+                            wakes.push(Wake {
+                                port: Some(peer),
+                                iocp,
+                                callback: cb,
+                                waiter: None,
+                            });
+                        }
+                    }
                 }
                 // Wake/fail any client threads waiting on pending synchronous
                 // requests sent through this server comm port; remove async
@@ -3771,6 +3817,10 @@ mod tests {
         let _ = eng.take_reply(m1);
         let w_srv = eng.close_port(s1).wakes;
         assert!(w_srv.iter().any(|w| w.port == Some(s1)));
+        assert!(w_srv.iter().any(|w| w.port == Some(c1)));
+        let cli_closed = eng.try_receive(c1).unwrap().unwrap();
+        assert_eq!(cli_closed.msg_type, LPC_PORT_CLOSED);
+        assert_eq!(cli_closed.payload.len(), 8);
         assert!(eng.is_disconnected(c1));
         assert_eq!(
             eng.send_message(
@@ -4129,10 +4179,17 @@ mod tests {
         let (outcome, w_cancel, _, _) = eng.cancel_message(client, m1_info.msg_id).unwrap();
         assert_eq!(outcome, CancelOutcome::Canceled);
         assert_eq!(w_cancel, Wake::none());
-        assert!(eng.pending.is_empty());
+        // Slot stays tombstoned as `Canceled` so a second cancel reports `RequestCanceled`
+        // (matching Windows 10), then is reclaimed when the port closes.
+        assert_eq!(eng.pending.len(), 1);
+        assert_eq!(eng.pending[0].phase, SlotPhase::Canceled);
+        assert_eq!(
+            eng.cancel_message(client, m1_info.msg_id),
+            Err(AlpcError::RequestCanceled)
+        );
 
-        // Async request active when server connection closes: pending slot
-        // must be reclaimed WITHOUT posting a bare IOCP packet.
+        // Async request active when server connection closes: pending slots
+        // (including canceled tombstones) must be reclaimed WITHOUT posting a bare IOCP packet.
         let _ = eng
             .send_message(
                 client,
@@ -4150,7 +4207,7 @@ mod tests {
                 &mut (),
             )
             .unwrap();
-        assert_eq!(eng.pending.len(), 1);
+        assert_eq!(eng.pending.len(), 2);
         let wakes = eng.close_port(conn).wakes;
         assert!(eng.pending.is_empty());
         assert!(
@@ -5044,6 +5101,34 @@ mod tests {
         );
 
         // Held cancel semantics: client gets Retrieved, server gets Pending + queues LPC_CANCELED,
+        // Canceling a queued async request succeeds, and a second cancel on
+        // the same message returns RequestCanceled (matching Windows 10).
+        let (q_info, _) = eng
+            .send_message(
+                cli,
+                0,
+                0,
+                20,
+                21,
+                0x77,
+                vec![7],
+                None,
+                &mut None,
+                true,
+                &mut None,
+                2,
+                &mut (),
+            )
+            .unwrap();
+        let (qc_res, _, _, _) = eng.cancel_message(cli, q_info.msg_id).unwrap();
+        assert_eq!(qc_res, CancelOutcome::Canceled);
+        assert_eq!(
+            eng.cancel_message(cli, q_info.msg_id),
+            Err(AlpcError::RequestCanceled)
+        );
+        // Drain the canceled notice from conn's inbox before next test.
+        let _ = eng.try_receive(conn).unwrap();
+
         // 2nd server cancel & reply get RequestCanceled, 2nd reply gets InvalidMessage.
         assert_eq!(
             eng.cancel_message(cli, MessageId(0)),

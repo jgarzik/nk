@@ -1231,7 +1231,7 @@ pub(crate) fn alpc_impersonate_client_of_port(
         return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     }
     let hdr = message.read()?;
-    msg::impersonate_client_core(rq, port_id, hdr.MessageId)
+    msg::impersonate_client_core(rq, port_id, hdr.MessageId, false)
 }
 
 /// `NtAlpcImpersonateClientContainerOfPort`.
@@ -1829,7 +1829,7 @@ pub(crate) fn impersonate_client_of_port(
         return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     }
     let hdr = message.read()?;
-    msg::impersonate_client_core(rq, port_id, hdr.MessageId)
+    msg::impersonate_client_core(rq, port_id, hdr.MessageId, true)
 }
 
 /// `NtReplyWaitReplyPort`: send a legacy LPC reply and wait for a reply back
@@ -1846,7 +1846,7 @@ pub(crate) fn reply_wait_reply_port<'s>(
     let port_kind = super::STATE.read().engine.port_kind(port_id);
     let (hdr, payload, out_msg) = capture_port_message_for_write(reply_message, port_kind)?;
     if hdr.MessageId == 0 {
-        return Err(nk_ntabi::nt_err!(STATUS_REPLY_MESSAGE_MISMATCH));
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_MESSAGE));
     }
     msg::send_wait_receive_core(
         rq.mode(),
@@ -1866,13 +1866,6 @@ pub(crate) fn reply_wait_reply_port<'s>(
         |_, _| Ok(()),
         None,
     )
-    .map_err(|e| {
-        if e == nk_ntabi::nt_err!(STATUS_INVALID_MESSAGE) {
-            nk_ntabi::nt_err!(STATUS_REPLY_MESSAGE_MISMATCH)
-        } else {
-            e
-        }
-    })
 }
 
 /// `NtQueryInformationPort`: legacy LPC port information query (returns 0
