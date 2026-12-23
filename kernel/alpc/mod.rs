@@ -61,7 +61,7 @@ impl KernelPort {
 
 impl Drop for KernelPort {
     fn drop(&mut self) {
-        disconnect_port(self.obj.id);
+        close_port(self.obj.id);
     }
 }
 use alloc::collections::{BTreeMap, VecDeque};
@@ -890,6 +890,9 @@ pub(super) fn alpc_err(e: AlpcError) -> NtError {
     match e {
         AlpcError::InvalidPort => nk_ntabi::nt_err!(STATUS_INVALID_PORT_HANDLE),
         AlpcError::Disconnected => nk_ntabi::nt_err!(STATUS_PORT_DISCONNECTED),
+        AlpcError::PortClosed => nk_ntabi::nt_err!(STATUS_PORT_CLOSED),
+        AlpcError::ConnectionRefused => nk_ntabi::nt_err!(STATUS_PORT_CONNECTION_REFUSED),
+        AlpcError::LpcRequestsNotAllowed => nk_ntabi::nt_err!(STATUS_LPC_REQUESTS_NOT_ALLOWED),
         AlpcError::MessageTooLong => nk_ntabi::nt_err!(STATUS_PORT_MESSAGE_TOO_LONG),
         AlpcError::ReplyMismatch => nk_ntabi::nt_err!(STATUS_REPLY_MESSAGE_MISMATCH),
         AlpcError::NotFound => nk_ntabi::nt_err!(STATUS_NOT_FOUND),
@@ -1070,11 +1073,12 @@ pub(crate) fn register_object_types() {
     }
 }
 
-/// Disconnect port `port_id` and wake what that lets go, outside `STATE`.
-pub(super) fn disconnect_port(port_id: PortId) {
+/// Close port `port_id` (last-handle close / kernel-port drop) and wake what
+/// that lets go, outside `STATE`.
+pub(super) fn close_port(port_id: PortId) {
     let wakes = {
         let mut st = STATE.lock();
-        let ws = st.engine.disconnect(port_id);
+        let ws = st.engine.close_port(port_id);
         ws.into_iter()
             .map(|w| ReadyWake::prepare(&st, w))
             .collect::<Vec<_>>()
@@ -1084,11 +1088,11 @@ pub(super) fn disconnect_port(port_id: PortId) {
     }
 }
 
-/// `ALPC_PORT_TYPE` close procedure: a port is disconnected when its last
-/// handle closes, as on Windows, not when its last reference goes. A
-/// client waiting for the port to answer a connection or a request holds
-/// a reference to it, and so would keep a port whose server has exited
-/// alive, and wait for it for ever.
+/// `ALPC_PORT_TYPE` close procedure: a port is torn down when its last handle
+/// closes, as on Windows, not when its last reference goes. A client waiting
+/// for the port to answer a connection or a request holds a reference to it,
+/// and so would keep a port whose server has exited alive, and wait for it for
+/// ever.
 ///
 /// # Safety
 /// The object manager's call for a handle of an `AlpcPort` that is closing.
@@ -1105,7 +1109,7 @@ pub(crate) unsafe extern "C" fn closing(
     }
     let port = STATE.read().port_at(object.addr());
     if let Some(port_id) = port {
-        disconnect_port(port_id);
+        close_port(port_id);
     }
 }
 

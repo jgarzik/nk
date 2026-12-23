@@ -51,11 +51,17 @@ Server (smss / csrss)                      Client (kernel32 / wininit)
   `ServerSecurityRequirements` evaluates its DACL for `PORT_CONNECT` against
   the server process token (returning `STATUS_SERVER_SID_MISMATCH` on
   failure).
-- **Disconnect on last handle close:** `ALPC_PORT_TYPE`'s close procedure
-  disconnects the port when its last handle closes (not waiting for the last
-  pointer reference, which waiting clients hold), returning
-  `STATUS_MESSAGE_LOST` to unanswered clients and unlinking the connection
-  port's name.
+- **Disconnect vs. last-handle close:** `NtAlpcDisconnectPort` only marks the
+  port disconnected (future sends and connects fail with
+  `STATUS_PORT_DISCONNECTED`, a second call returns `STATUS_PORT_DISCONNECTED`,
+  and receives continue to wait like an ordinary port). Full teardown runs in
+  `ALPC_PORT_TYPE`'s close procedure when the last handle closes: blocked
+  receivers wake with `STATUS_PORT_CLOSED`, unanswered sync waits fail with
+  `STATUS_MESSAGE_LOST`, unanswered async connects receive `LPC_CANCELED`,
+  and a closing `ClientComm` queues `LPC_PORT_CLOSED` only if its `ServerComm`
+  is still open. `ClientComm` tracks `Connecting` (sends fail with
+  `STATUS_LPC_REQUESTS_NOT_ALLOWED`), `Connected`, and `Refused` (send and
+  receive fail with `STATUS_PORT_CONNECTION_REFUSED` with nothing queued).
 - **Handle waits vs. receives:** A wait on a port handle waits on the first
   field of the port body: a semaphore (incremented per arrival) for waitable
   connection/client ports, or an always-signaled event for other ports.

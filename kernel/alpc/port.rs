@@ -29,7 +29,7 @@ fn bind_port_body(port_id: PortId, obj: &ObRef<AlpcPort>) {
         let (state, witness) = st.split_mut();
         let weak = crate::object::object::Weak::new(obj, witness);
         state.set_port_body(port_id, weak, obj.addr());
-        state.engine.has_messages(port_id) || state.engine.is_disconnected(port_id)
+        state.engine.should_stay_ready(port_id)
     };
     if should_signal {
         obj.arrived();
@@ -720,13 +720,24 @@ pub(super) fn accept_connect_core(
 }
 
 /// `NtAlpcDisconnectPort`: disconnect an ALPC port and notify peers/waiters.
+/// Disconnect an ALPC port (`NtAlpcDisconnectPort`).
+///
+/// Marks the port disconnected without failing pending requests or queuing
+/// `LPC_PORT_CLOSED`; a second call returns `STATUS_PORT_DISCONNECTED`.
 pub(super) fn alpc_disconnect_port(
     rq: &Requestor<'_>,
     port_handle: Handle,
-    _flags: u32,
+    flags: u32,
 ) -> NtResult {
+    if (flags & !nk_ntabi::alpc::ALPC_DISCONNECT_PORT_VALID_FLAGS) != 0 {
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
+    }
     let (_obj, port_id) = ref_port(rq, port_handle)?;
-    super::disconnect_port(port_id);
+    STATE
+        .lock()
+        .engine
+        .disconnect_port(port_id)
+        .map_err(alpc_err)?;
     Ok(NtSuccess::SUCCESS)
 }
 

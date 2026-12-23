@@ -25,8 +25,8 @@ use nk_ntabi::ob::{Handle, OBJ_CASE_INSENSITIVE, OBJ_KERNEL_HANDLE, OBJECT_ATTRI
 use nk_ntabi::se::SECURITY_QUALITY_OF_SERVICE;
 use nk_ntabi::status::{
     NTSTATUS, STATUS_INFO_LENGTH_MISMATCH, STATUS_INVALID_PARAMETER, STATUS_MESSAGE_LOST,
-    STATUS_OBJECT_NAME_NOT_FOUND, STATUS_PORT_ALREADY_SET, STATUS_PORT_DISCONNECTED,
-    STATUS_SUCCESS, STATUS_TIMEOUT, STATUS_UNSUCCESSFUL,
+    STATUS_OBJECT_NAME_NOT_FOUND, STATUS_PORT_ALREADY_SET, STATUS_PORT_CLOSED,
+    STATUS_PORT_DISCONNECTED, STATUS_SUCCESS, STATUS_TIMEOUT, STATUS_UNSUCCESSFUL,
 };
 use nk_ntabi::user::CLIENT_ID;
 
@@ -328,6 +328,15 @@ unsafe extern "C" fn connects(context: *mut c_void) {
     let errand = unsafe { &mut *context.cast::<Errand>() };
     let (status, port) = connect(&errand.name, &PATIENCE);
     errand.outcome = Outcome { status, port };
+}
+
+/// # Safety
+/// As [`connects`].
+unsafe extern "C" fn receives(context: *mut c_void) {
+    // SAFETY: `context` is this thread's `Errand`, and its alone for now.
+    let errand = unsafe { &mut *context.cast::<Errand>() };
+    let (status, _) = receive(errand.through, &PATIENCE);
+    errand.outcome.status = status;
 }
 
 /// # Safety
@@ -753,6 +762,23 @@ fn pending_request() -> Result<(), &'static str> {
             &mut Packet::new(DATA),
         ),
         STATUS_PORT_DISCONNECTED,
+    )?;
+    // Closing a port's last handle while a thread is blocked receiving on it
+    // wakes that receiver with `STATUS_PORT_CLOSED`.
+    let closing_port = create_unnamed(&mut made, 0)?;
+    let recv_runner = Runner::start(Errand::request(closing_port), receives)?;
+    // Give the receiver a moment to enter `wait_ready`.
+    crate::kcore::wait::delay(-50_000); // 5 ms
+    expect(
+        "closing port under receive failed",
+        made.close(closing_port),
+        STATUS_SUCCESS,
+    )?;
+    let (recv_status, _) = recv_runner.end();
+    expect(
+        "blocked receive on closed port did not return STATUS_PORT_CLOSED",
+        recv_status,
+        STATUS_PORT_CLOSED,
     )
 }
 

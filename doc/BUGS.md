@@ -128,30 +128,6 @@ it fills the send's context attribute, when there is one, with the port
 context, message id and callback id. NK writes the message id into the
 header and nothing into the attribute.
 
-### A receive on a disconnected or closing port does not do what Windows does
-
-On a disconnected port Windows waits as on any other plain port (a time
-limit ends it with `STATUS_TIMEOUT`); NK returns
-`STATUS_PORT_DISCONNECTED` once the queue is empty
-(`Engine::try_receive`). A thread blocked in a receive when the port's
-last handle closes returns `STATUS_PORT_CLOSED` (0xC0000700) on Windows;
-NK's code reads as returning `STATUS_PORT_DISCONNECTED`, and no test
-closes a port under a receive. NK also posts a completion
-packet when a port with a completion port is disconnected with
-asynchronous requests pending, without queueing a message; Windows was
-not seen to post a packet without a message. A receive through a
-server's communication port whose connection port has the completion
-port waits when nothing is queued; Windows is not measured for it.
-
-### `NtAlpcDisconnectPort` does at once what Windows leaves to the last close
-
-On Windows the service only marks the port: sends through it fail with
-`STATUS_PORT_DISCONNECTED`, a second call does too, pending connections
-and requests keep waiting, and a server learns nothing of a client that
-disconnected until the client's handle closes. NK fails the pending
-requests and queues `LPC_PORT_CLOSED` at the call, and returns success
-for a second call.
-
 ### The notices a port receives are not Windows'
 
 `LPC_PORT_CLOSED` on Windows carries eight data bytes, the creation time
@@ -162,19 +138,7 @@ received, Windows turns the queued request into `LPC_CANCELED` (0x000c);
 NK removes it. `NtRegisterThreadTerminatePort` succeeds and nothing is
 sent when the thread ends (`notify_thread_terminated`); Windows queues
 `LPC_CLIENT_DIED` (0x0006), with the thread's creation time as its eight
-data bytes, to the server of the registered port. A server that closes
-its communication port first hears nothing when the client closes.
-
-### An asynchronous connection is answered through the wrong door
-
-On Windows a client that connected without `ALPC_MSGFLG_SYNC_REQUEST`
-finds `LPC_CONNECTION_REPLY` (0x000b) in its queue when the server
-accepts; before the answer a send fails with
-`STATUS_LPC_REQUESTS_NOT_ALLOWED`; after a refusal both a receive and a
-send fail with `STATUS_PORT_CONNECTION_REFUSED` and nothing is queued. NK
-queues `LPC_PORT_CLOSED` for a refusal (`accept_connect_slot`). A
-synchronous connection whose time ran out is refused acceptance with
-`STATUS_REPLY_MESSAGE_MISMATCH` on Windows.
+data bytes, to the server of the registered port.
 
 ### `NtAlpcCancelMessage` reports and delivers less than Windows
 

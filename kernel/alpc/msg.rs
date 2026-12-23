@@ -116,14 +116,13 @@ pub(super) fn wait_for_inbox_message(
             let mut st = STATE.lock();
             match st.engine.try_receive(port_id) {
                 Ok(Some(msg)) => {
-                    let keep_signaled =
-                        st.engine.has_messages(port_id) || st.engine.is_disconnected(port_id);
+                    let keep_signaled = st.engine.should_stay_ready(port_id);
                     drop(st);
                     if !keep_signaled {
                         port_obj.clear_ready();
                         // Recheck to prevent lost wakeup between drop and clear.
                         let rd = STATE.read();
-                        if rd.engine.has_messages(port_id) || rd.engine.is_disconnected(port_id) {
+                        if rd.engine.should_stay_ready(port_id) {
                             drop(rd);
                             port_obj.signal_ready();
                         }
@@ -159,7 +158,7 @@ pub(super) fn wait_for_inbox_message(
                     // a 100% CPU busy-spin loop.
                     port_obj.clear_ready();
                     let rd = STATE.read();
-                    if rd.engine.has_messages(port_id) || rd.engine.is_disconnected(port_id) {
+                    if rd.engine.should_stay_ready(port_id) {
                         drop(rd);
                         port_obj.signal_ready();
                         continue;

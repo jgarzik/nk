@@ -3288,10 +3288,18 @@ nk_harden_ss_end:
                 return Err("NtAlpcQueryInformationMessage accepted forged MessageId");
             }
 
-            // 5. Disconnect on a port makes a receive-only call return
-            //    `STATUS_PORT_DISCONNECTED` immediately instead of hanging.
+            // 5. `NtAlpcDisconnectPort` marks the port disconnected without
+            //    failing receives immediately (a second call fails with
+            //    `STATUS_PORT_DISCONNECTED`, invalid flags fail with
+            //    `STATUS_INVALID_PARAMETER`, and a receive waits until timeout).
+            if crate::syscall::nt::NtAlpcDisconnectPort(port_b, 0x2) != STATUS_INVALID_PARAMETER {
+                return Err("NtAlpcDisconnectPort accepted invalid flag bit");
+            }
             if crate::syscall::nt::NtAlpcDisconnectPort(port_b, 0) != STATUS_SUCCESS {
                 return Err("NtAlpcDisconnectPort failed");
+            }
+            if crate::syscall::nt::NtAlpcDisconnectPort(port_b, 0) != STATUS_PORT_DISCONNECTED {
+                return Err("second NtAlpcDisconnectPort did not return STATUS_PORT_DISCONNECTED");
             }
             let mut rmsg: PORT_MESSAGE =
                 <PORT_MESSAGE as crate::syscall::pod::FromBytes>::read_from(
@@ -3299,6 +3307,7 @@ nk_harden_ss_end:
                 )
                 .ok_or("zero PORT_MESSAGE")?;
             let mut rlen = size_of::<PORT_MESSAGE>();
+            let short_to: i64 = -10_000; // 1 ms
             // SAFETY: valid kernel pointers.
             let st_disc = unsafe {
                 crate::syscall::nt::NtAlpcSendWaitReceivePort(
@@ -3309,13 +3318,166 @@ nk_harden_ss_end:
                     &raw mut rmsg,
                     &raw mut rlen,
                     core::ptr::null_mut(),
-                    core::ptr::null(),
+                    &raw const short_to,
                 )
             };
-            if st_disc != STATUS_PORT_DISCONNECTED {
-                return Err(
-                    "receive on disconnected ALPC port did not return STATUS_PORT_DISCONNECTED",
-                );
+            if st_disc != STATUS_TIMEOUT {
+                return Err("receive on disconnected ALPC port did not wait/timeout");
+            }
+
+            // 5b. Async connection: pre-accept send returns
+            //     `STATUS_LPC_REQUESTS_NOT_ALLOWED`; after refusal both send
+            //     and receive return `STATUS_PORT_CONNECTION_REFUSED`.
+            {
+                let name_buf: alloc::vec::Vec<u16> = "\\NkAlpcAsyncRef"
+                    .encode_utf16()
+                    .chain(core::iter::once(0))
+                    .collect();
+                let name_bytes = ((name_buf.len() - 1) * 2) as u16;
+                let port_name = nk_ntabi::io::UNICODE_STRING {
+                    Length: name_bytes,
+                    MaximumLength: (name_buf.len() * 2) as u16,
+                    Buffer: name_buf.as_ptr().cast_mut(),
+                };
+                let oa = OBJECT_ATTRIBUTES {
+                    Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+                    RootDirectory: core::ptr::null_mut(),
+                    ObjectName: &raw const port_name,
+                    Attributes: nk_ntabi::ob::OBJ_CASE_INSENSITIVE
+                        | nk_ntabi::ob::OBJ_KERNEL_HANDLE,
+                    SecurityDescriptor: core::ptr::null_mut(),
+                    SecurityQualityOfService: core::ptr::null_mut(),
+                };
+                let mut conn_r = nk_ntabi::ob::Handle::NULL;
+                // SAFETY: valid stack pointers.
+                if unsafe {
+                    crate::syscall::nt::NtAlpcCreatePort(
+                        &raw mut conn_r,
+                        &raw const oa,
+                        core::ptr::null(),
+                    )
+                } != STATUS_SUCCESS
+                {
+                    return Err("async refusal: NtAlpcCreatePort failed");
+                }
+                let mut cli_r = nk_ntabi::ob::Handle::NULL;
+                // SAFETY: valid stack pointers.
+                let st_conn = unsafe {
+                    crate::syscall::nt::NtAlpcConnectPort(
+                        &raw mut cli_r,
+                        &raw const port_name,
+                        core::ptr::null(),
+                        core::ptr::null(),
+                        0,
+                        core::ptr::null(),
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                        core::ptr::null(),
+                    )
+                };
+                if st_conn != STATUS_SUCCESS {
+                    let _ = crate::syscall::nt::NtClose(conn_r);
+                    return Err("async refusal: NtAlpcConnectPort failed");
+                }
+                let mut sm = rmsg;
+                sm.TotalLength = size_of::<PORT_MESSAGE>() as u16;
+                // SAFETY: valid stack pointer.
+                let st_pre = unsafe {
+                    crate::syscall::nt::NtAlpcSendWaitReceivePort(
+                        cli_r,
+                        0,
+                        &raw mut sm,
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                        core::ptr::null(),
+                    )
+                };
+                if st_pre != nk_ntabi::status::STATUS_LPC_REQUESTS_NOT_ALLOWED {
+                    let _ = crate::syscall::nt::NtClose(cli_r);
+                    let _ = crate::syscall::nt::NtClose(conn_r);
+                    return Err("pre-accept send did not return STATUS_LPC_REQUESTS_NOT_ALLOWED");
+                }
+                let mut req = rmsg;
+                let mut req_len = size_of::<PORT_MESSAGE>();
+                // SAFETY: valid stack pointers.
+                let st_rc = unsafe {
+                    crate::syscall::nt::NtAlpcSendWaitReceivePort(
+                        conn_r,
+                        0,
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                        &raw mut req,
+                        &raw mut req_len,
+                        core::ptr::null_mut(),
+                        &raw const short_to,
+                    )
+                };
+                if st_rc != STATUS_SUCCESS {
+                    let _ = crate::syscall::nt::NtClose(cli_r);
+                    let _ = crate::syscall::nt::NtClose(conn_r);
+                    return Err("async refusal: server did not receive connect request");
+                }
+                let mut dummy_srv = nk_ntabi::ob::Handle::NULL;
+                // SAFETY: valid stack pointers.
+                let st_ref = unsafe {
+                    crate::syscall::nt::NtAlpcAcceptConnectPort(
+                        &raw mut dummy_srv,
+                        conn_r,
+                        0,
+                        core::ptr::null(),
+                        core::ptr::null(),
+                        core::ptr::null_mut(),
+                        &raw mut req,
+                        core::ptr::null_mut(),
+                        0,
+                    )
+                };
+                if st_ref != STATUS_SUCCESS {
+                    let _ = crate::syscall::nt::NtClose(cli_r);
+                    let _ = crate::syscall::nt::NtClose(conn_r);
+                    return Err("async refusal: NtAlpcAcceptConnectPort(0) failed");
+                }
+                let mut after_r = rmsg;
+                let mut after_len = size_of::<PORT_MESSAGE>();
+                // SAFETY: valid stack pointers.
+                let st_after_recv = unsafe {
+                    crate::syscall::nt::NtAlpcSendWaitReceivePort(
+                        cli_r,
+                        0,
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                        &raw mut after_r,
+                        &raw mut after_len,
+                        core::ptr::null_mut(),
+                        &raw const short_to,
+                    )
+                };
+                // SAFETY: valid stack pointer.
+                let st_after_send = unsafe {
+                    crate::syscall::nt::NtAlpcSendWaitReceivePort(
+                        cli_r,
+                        0,
+                        &raw mut sm,
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                        core::ptr::null(),
+                    )
+                };
+                let _ = crate::syscall::nt::NtClose(cli_r);
+                let _ = crate::syscall::nt::NtClose(conn_r);
+                if st_after_recv != nk_ntabi::status::STATUS_PORT_CONNECTION_REFUSED
+                    || st_after_send != nk_ntabi::status::STATUS_PORT_CONNECTION_REFUSED
+                {
+                    return Err(
+                        "refused async connect did not return STATUS_PORT_CONNECTION_REFUSED",
+                    );
+                }
             }
 
             // 6. UserMode section handle access check: wrapping a section handle
