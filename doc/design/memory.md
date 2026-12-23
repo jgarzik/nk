@@ -32,7 +32,7 @@ Page fault (VA, access, mode)
         |-- Demand-zero       -> Zero fresh frame, install present PTE
         |-- Swapped PTE       -> Pin swap slot -> paging read -> install PTE
         |-- Copy-on-write     -> Copy frame to private page, mark writable
-        +-- Mapped / SEC_IMAGE-> Resolve via ControlArea prototype PTE
+        +-- Mapped/SEC_IMAGE  -> Resolve via ControlArea prototype PTE
 ```
 
 ### Private page swap-out and demand fault

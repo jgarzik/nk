@@ -99,9 +99,10 @@ flowchart TB
    - `CcMaster (101)` -> `CcVacbs (102)` -> `CcDirty (103)` -> `AddressSpace
      (110)` -> `Pfn (120)`. Because `Cc*` sit inner to `Pool (100)`, no pool
      allocation or freeing `Drop` runs under `CcMaster`/`CcVacbs`/`CcDirty`.
-     Per-`Scm` BCB mutexes (`PassiveRank::CcBcb`) and per-`Bcb` `ERESOURCE`s
-     (ordered by ascending `file_offset`) sit *inside* a filesystem's own
-     `ERESOURCE`s.
+     `cache::lazy` synchronizes its scan timer (`DispatcherObject`) outside
+     `CcDirty`. Per-`Scm` BCB mutexes (`PassiveRank::CcBcb`) and per-`Bcb`
+     `ERESOURCE`s (ordered by ascending `file_offset`) sit *inside* a
+     filesystem's own `ERESOURCE`s.
    - `ObjectHeader (235)` sits inner to `Pool`, so security-descriptor
      replacement frees old blocks after dropping it.
 4. **Never call drivers, complete IRPs, or wake waiters under a spin lock:**

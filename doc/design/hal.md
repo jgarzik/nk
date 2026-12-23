@@ -17,12 +17,12 @@ kernel glue lives in `kernel/hal/` and `kernel/executive/firmware.rs`.
 ### `acpi.sys` and `pci.sys` HAL handshake
 
 ```text
-Boot: HAL reports ROOT\ACPI_HAL\0000 -> enumerates ACPI_HAL\PNP0C08\0 (acpi.sys)
-  acpi.sys --> HalInitPowerManagement   -> receives HAL ACPI table & PM blocks
-  acpi.sys --> HalAcpiMachineStateInit  -> receives APIC (x64) / GICv3 (arm64) for _PIC
-  acpi.sys --> HalQuerySystemInformation-> AML blocked I/O ports + PCI 0xCF8/0xCFC proxy
-  acpi.sys --> HalAddInterruptRemapping -> FADT SCI placement & interrupt targets
-  pci.sys  --> HalPciInterface* / HalGetMessageRoutingInfo / IOMMU reserved regions
+Boot: HAL reports ROOT\ACPI_HAL\0000 -> enumerates ACPI_HAL\PNP0C08\0
+  acpi.sys --> HalInitPowerManagement    -> HAL ACPI table & PM blocks
+  acpi.sys --> HalAcpiMachineStateInit   -> APIC (x64) / GICv3 (arm64) _PIC
+  acpi.sys --> HalQuerySystemInformation -> AML blocked ports & PCI 0xCF8 proxy
+  acpi.sys --> HalAddInterruptRemapping  -> FADT SCI & interrupt targets
+  pci.sys  --> HalPciInterface* / GetMessageRoutingInfo / IOMMU reserved areas
 ```
 
 ## Design decisions and invariants

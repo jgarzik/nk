@@ -28,10 +28,14 @@ The authoritative lists of scenarios and pinned binaries live in
 ## Gates
 
 ```text
-make gate-fast  (every commit)  : fmt · unsafe-check · clippy · test · unwind · changed x64 boots -> GATE-FAST-OK
-make gate       (merged tip/CI) : + clippy-arm · all x64 ok boots · changed neg boots             -> GATE-OK
-make gate-arm   (arm64 CI)      : unsafe-check · clippy-arm · arm64 test · arm64 boots · unwind   -> GATE-ARM-OK
-make gate-full  (milestones)    : all checks + all x64 & arm64 boots + unwind-audit               -> GATE-FULL-OK
+make gate-fast  (every commit)  -> GATE-FAST-OK
+  fmt · unsafe-check · clippy · test · unwind · changed x64 boots
+make gate       (merged tip/CI) -> GATE-OK
+  + clippy-arm · all x64 ok boots · changed neg boots · ledger-check-x86
+make gate-arm   (arm64 CI)      -> GATE-ARM-OK
+  unsafe-check · clippy-arm · arm64 test · arm64 boots · unwind · ledger
+make gate-full  (milestones)    -> GATE-FULL-OK
+  all checks + all x64 & arm64 boots + unwind-audit
 ```
 
 `tools/gate.sh` overlaps host tests with QEMU boots and stops at the first

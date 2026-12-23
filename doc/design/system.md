@@ -64,6 +64,7 @@ checksums, debug filter masks, and framebuffer console rendering live in
 
 | Area | NK behavior vs. Windows 10 |
 | --- | --- |
+| Cross-session WER callout | `NtSetSystemInformation(177)` (`SystemWin32WerStartCallout`) runs only for the caller's own session; targeting another session returns `STATUS_NOT_IMPLEMENTED`. |
 | Crash dumps & kernel debugger | No dump files written and no KD wire protocol (`DbgkWerCaptureLiveKernelDump` returns `STATUS_DEVICE_NOT_READY`). |
 | WHEA firmware sources & `pshed.dll` | No firmware/platform WHEA sources (driver IDs start at 0); `PshedInitialize` is not called. |
 | `WheaReportHwError` generic packets | Fatal packets bugcheck `0x124`; corrected/recoverable/informational packets log and succeed without `CreateRecord`/`Recover`. |

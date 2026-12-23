@@ -20,7 +20,7 @@ kernel integration lives in `kernel/cache/`.
 File system (ntfs / fastfat, holds FCB Main / Paging ERESOURCE)
   --> CcCopyRead/Write · CcPinRead · CcMdlRead
   --> Cache manager (SharedCacheMap -> 256 KiB VACB / BCB / Obcb)
-        --[MASTER -> DIRTY -> VACB]--> Mm system-cache views (PFN lock)
+        --[MASTER -> VACB -> DIRTY]--> Mm system-cache views (PFN lock)
                                          --> Paging IRP (IRP_PAGING_IO)
                                                back into FS -> Disk
 

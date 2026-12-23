@@ -71,10 +71,14 @@ PnP resource assignment (hal::interrupt::translate / HalAddInterruptRemapping)
     to `Rank::InterruptRouting`), I/O APIC and MSI/MSI-X entries use
     remappable format, and IEC flushes via QI. Under AMD-Vi, entries keep
     unremapped wire format and the source's interrupt table gates allowed
-    vectors; when x2APIC is active and every unit advertises `EFR.GASup` and
+    vectors (allocated via `IrHandle::prepare` before `Rank::InterruptRouting`);
+    when x2APIC is active and every unit advertises `EFR.GASup` and
     `EFR.XTSup`, AMD-Vi enables `GAEn | XTEn` and writes 128-bit GA/x2APIC
     entries with 32-bit destination APIC IDs (otherwise 32-bit entries carry
     8-bit destinations and APIC IDs `>= 255` leave interrupts unremapped).
+    Remapped level-triggered lines finish EOI via the I/O APIC EOI register,
+    and interrupts stay unremapped (with a boot-log note) when firmware's
+    table omits a source for any I/O APIC.
   - Exports `IoGetIommuInterface` (v1) and `DMA_OPERATIONS` domain callbacks.
 - **Bus-master DMA (`DMA_OPERATIONS` v0–v3):** Maps common buffers,
   scatter/gather lists, and map-register transfers through the device's IOMMU

@@ -19,12 +19,12 @@ and lifecycle/notification tables live in `lib/pnp/`; kernel glue and
 
 ```text
 New (BusRelations / IoReportDetectedDevice)
-  --> Query IDs/Caps/Reqs -> DriverDatabase match --> Installed
+  --> Query IDs/Caps/Reqs -> DriverDatabase match -> Installed
   --> AddDevice -> Assign/Translate -> START_DEVICE -> Started
-        |-- Rebalance: QUERY_STOP --(veto: CANCEL_STOP)--> Started
-        |                  +-----(commit: STOP_DEVICE)---> Stopped -> START_DEVICE
-        |-- Orderly remove / eject: QUERY_REMOVE -> unlock -> REMOVE_DEVICE -> EJECT
-        |-- Disappeared: bottom-up SURPRISE_REMOVAL -> ReferenceCount == 0 -> REMOVE_DEVICE
+        |-- Rebalance: QUERY_STOP -(veto: CANCEL_STOP)-> Started
+        |                +-(commit: STOP_DEVICE)-> Stopped -> START_DEVICE
+        |-- Orderly/eject: QUERY_REMOVE -> unlock -> REMOVE_DEVICE -> EJECT
+        |-- Disappeared: SURPRISE_REMOVAL -> RefCount == 0 -> REMOVE_DEVICE
         +-- Failures at any phase -> Problem (CM_PROB_*)
 ```
 

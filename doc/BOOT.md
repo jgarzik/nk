@@ -106,12 +106,12 @@ At `nk_entry(boot_info: *const BootInfo)`:
 
 ## Firmware calls and power off
 
-Every UEFI runtime call (`ResetSystem`, `GetVariable`, `SetVariable`,
-`GetTime`) passes through `hal::firmware_call`, serialized by the `FIRMWARE`
-lock. At `PASSIVE_LEVEL`, it attaches to `PsInitialSystemProcess` via
-`KeStackAttachProcess` so rescheduling preserves the System low-half mapping;
-at elevated IRQL (panic/bugcheck reset), it switches page tables directly with
-interrupts masked.
+Every UEFI runtime call (`ResetSystem`, `GetVariable`, `GetNextVariableName`,
+`SetVariable`, `QueryVariableInfo`) passes through `hal::firmware_call`,
+serialized by the `FIRMWARE` lock. At `PASSIVE_LEVEL`, it attaches to
+`PsInitialSystemProcess` via `KeStackAttachProcess` so rescheduling preserves
+the System low-half mapping; at elevated IRQL (panic/bugcheck reset), it
+switches page tables directly with interrupts masked.
 
 ## `\SystemRoot` discovery
 

@@ -20,10 +20,10 @@ Ring 3: mov r10, rcx; mov eax, nr; syscall
   --> SWAPGS -> kernel RSP0 -> save KTRAP_FRAME + KEXCEPTION_FRAME
       set PreviousMode = UserMode, enable IRQs
   --> Dispatch by nr:
-        0..471           : NT SSDT -> copy stack args -> Nt* handler
-        0x1000..=0x1523  : Shadow SSDT -> ensure_gui_thread() -> pin Arc<ShadowTable> -> win32k
-        otherwise        : STATUS_INVALID_SYSTEM_SERVICE
-  --> Check pending User APC -> restore PreviousMode & frame -> SWAPGS -> SYSRETQ
+        0..471          : NT SSDT -> copy stack args -> Nt* handler
+        0x1000..=0x1523 : Shadow SSDT -> ensure_gui_thread -> win32k
+        otherwise       : STATUS_INVALID_SYSTEM_SERVICE
+  --> Check User APC -> restore PreviousMode & frame -> SWAPGS -> SYSRETQ
 ```
 
 arm64 (`kernel/arch/aarch64/user.rs`) follows the same dispatch path via EL0
@@ -65,10 +65,11 @@ forbidden in `register_services!` signatures):
   descriptors; `IoBuffer` bridges IRP transfers; `Granted<T, R>` binds handle
   lookups to compile-time access rights.
 - **Safe, total subsystem adapters (`kernel/<subsys>/syscalls.rs`):** Every
-  service routes to a `#![deny(unsafe_code)]` adapter denying all five
-  totality lints (`unwrap_used`, `expect_used`, `panic`, `indexing_slicing`,
-  `arithmetic_side_effects`). Subsystem interiors receive owned Rust values
-  and never see `User*` wrappers ([BOUNDARIES.md](../BOUNDARIES.md)).
+  non-`usermode_only` service routes to a `#![deny(unsafe_code)]` adapter
+  denying all five totality lints (`unwrap_used`, `expect_used`, `panic`,
+  `indexing_slicing`, `arithmetic_side_effects`). Subsystem interiors receive
+  owned Rust values and never see `User*` wrappers
+  ([BOUNDARIES.md](../BOUNDARIES.md)).
 
 ## Design decisions and invariants
 

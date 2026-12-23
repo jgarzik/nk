@@ -127,8 +127,8 @@ arm64), handle table, and VAD tree.
 
 ## Subsystem design index
 
-Each document under `doc/design/` covers **Purpose and boundary**, **Core
-architecture and flows**, **Design decisions and invariants**, and
+Each document under `doc/design/` covers **Purpose and boundary**,
+**Architecture and flows**, **Design decisions and invariants**, and
 **Departures from Windows**.
 
 ### Execution, memory, and core executive

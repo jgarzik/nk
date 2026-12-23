@@ -23,7 +23,7 @@ targeting `IoGetRelatedDeviceObject(file)` (top of filter stack):
 ```text
 Cc / Mm (Flush · Section · ModWrite)
   --> 1. Filter Manager / FS filter callback (fltmgr.sys / wimmount.sys)
-           if STATUS_FSFILTER_OP_COMPLETED_SUCCESSFULLY -> done (post-op on release)
+           STATUS_FSFILTER_OP_COMPLETED_SUCCESSFULLY -> done (post on release)
   --> 2. FAST_IO_DISPATCH Acquire routine
            if handled -> done
   --> 3. Default FCB header: Main ERESOURCE -> Paging ERESOURCE

@@ -22,10 +22,10 @@ Caller (Nt*/Zw*/IoCallDriver)
   +-- IRP path: build IRP + buffer (BUFFERED / DIRECT MDL / NEITHER)
         --> IofCallDriver (inside critical region)
               |-- Sync inline completion  --> Stage 2 (IopCompleteRequest)
-              |-- STATUS_PENDING (sync)   --> wait on event (cancel on alert)
-              |-- STATUS_PENDING (async)  --> track in Thread::irp_list -> return
-              +-- Concurrent IoCancelIrp  --> SeqCst swap CancelRoutine
-                                                -> cancel routine -> complete
+              |-- STATUS_PENDING (sync)   -> wait on event (cancel on alert)
+              |-- STATUS_PENDING (async)  -> track in Thread::irp_list -> return
+              +-- Concurrent IoCancelIrp  -> SeqCst swap CancelRoutine
+                                               -> cancel routine -> complete
         Stage 1 (IofCompleteRequest): unwind stack completion routines
         Stage 2 (IopCompleteRequest special kernel APC in issuer's space):
           copy buffered output, unlock/free MDL, write UserIosb,

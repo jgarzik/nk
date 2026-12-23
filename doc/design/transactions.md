@@ -24,10 +24,12 @@ TransactionManager (TM_TYPE: GUID, VirtualClock, Volatile or Log-backed)
 
 Active --[NtCommitTransaction (waits for thaw)]--> PrePreparing
   |--[All PrePrepareComplete]--> Preparing
-  |     |--[All PrepareComplete / ReadOnly]--> Committing --[All CommitComplete]--> Committed
-  |     +--[Any Rollback / Enlistment drop]--> RollingBack --[All RollbackComplete]--> RolledBack
-  +--[Any Rollback / Enlistment drop]--------> RollingBack
+  |     |--[All PrepareComplete / ReadOnly]--> Committing
+  |     |     --[All CommitComplete]---------> Committed
+  |     +--[Rollback / Enlistment drop]------> RollingBack
+  +--[Rollback / Enlistment drop]------------> RollingBack
 Active --[NtRollbackTransaction]-------------> RollingBack
+RollingBack --[All RollbackComplete]---------> RolledBack
 ```
 
 ## Design decisions and invariants

@@ -20,11 +20,11 @@ parameter/TLS, silo-slot, API-set v6, and NLS logic lives in `lib/process/`,
 ```text
 Parent (kernel / smss / kernel32) -> NtCreateUserProcess(image, params, attrs)
   1. Create AddressSpace (new CR3/TTBR0 sharing kernel high half)
-  2. Map executable SEC_IMAGE + cached ntdll.dll + API-Set v6 + NLS + KUSER_SHARED_DATA
-  3. Allocate PEB, normalize RTL_USER_PROCESS_PARAMETERS, allocate user stack + TEB
+  2. Map SEC_IMAGE + cached ntdll.dll + API-Set v6 + NLS + KUSER_SHARED_DATA
+  3. Allocate PEB, normalize process parameters, allocate user stack + TEB
   4. Fire process, thread, and image-load notify callbacks
   5. Enter Ring 3 at ntdll!LdrInitializeThunk(CONTEXT*, ntdll_base)
-       -> ntdll resolves imports via PEB->ApiSetMap and calls image entry point
+       -> ntdll resolves imports via PEB->ApiSetMap and calls image entry
 ```
 
 ### Return to user mode (APCs, exceptions, termination)

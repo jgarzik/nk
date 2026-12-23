@@ -22,8 +22,8 @@ are available.
 
 ```text
 Proven today (Phases 0-12 + 11b QEMU)
-  +--> Phase 13: Full Windows NTFS boot -----------+
-  |                                                v
+  +--> Phase 13: Full Windows NTFS boot ----------------------------+
+  |                                                                 v
   +--> Track H1: Bare-metal OptiPlex 3020 --> Track H2 (AMD/NVMe) --> Phase 14
                                                                   (Hardening)
 ```

@@ -17,21 +17,21 @@ window-system, and console stacks (`dxgkrnl`, `BasicDisplay`, `BasicRender`,
 ### Session boot and interactive console pipeline
 
 ```text
-smss.exe (Session 0) --[create Session 1 + load win32k*.sys]--> csrss.exe (Session 1)
-  +--> winlogon.exe -> fontdrvhost.exe -> WinSta0\Default -> cmd.exe
+smss.exe (Session 0) --[create Session 1 + win32k*.sys]--> csrss.exe (Session 1)
+  +--> winlogon -> fontdrvhost -> WinSta0\Default -> cmd.exe
          cmd.exe <--[FastIoDeviceControl, \Device\ConDrv\Server]--> condrv.sys
          condrv.sys <--[spawns & resumes]--> conhost.exe (user32/gdi32/win32u)
          conhost.exe --[Shadow SSDT & KeUserModeCallback]--> win32k*.sys
-         win32k*.sys --[cdd + dxgkrnl + BasicDisplay]--> UEFI GOP (Write-Combined)
-         USB HID kbd --[kbdhid -> kbdclass -> kernel APC rimInputApc]--> win32kbase
+         win32k*.sys --[cdd + dxgkrnl + BasicDisplay]--> UEFI GOP (WC MMIO)
+         USB HID kbd --[kbdhid -> kbdclass -> rimInputApc]--> win32kbase.sys
 ```
 
 ### Per-session address space (`x86-64`, `PML4[498]`)
 
 ```text
 PML4[498]: 0xFFFF_F900_0000_0000 .. 0xFFFF_F980_0000_0000
-  |-- 0xFFFF_F900_0000_0000 .. 0xFFFF_F940_0000_0000 : session views & Win32k heaps
-  +-- 0xFFFF_F940_0000_0000 .. 0xFFFF_F980_0000_0000 : session driver images (win32k*, cdd)
+  |-- ..0xF940_0000_0000 : session views & Win32k session heaps
+  +-- ..0xF980_0000_0000 : session driver images (win32k*.sys, cdd.dll)
 ```
 
 Processes in the same `Session` share one `PML4[498]` PDPT across their `CR3`

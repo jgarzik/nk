@@ -21,8 +21,8 @@ Exception (ExRaise* / ProbeFor* / CPU fault)
   |     -> Immediate bugcheck (0x50 / 0xA / 0xD1 / 0x139)
   +-- Catchable in Ring 0 (user-VA fault < DISPATCH, #DE/#OF/#UD/#BP, ExRaise*)
         -> Pass 1: Virtual unwind (.pdata), invoke language handlers
-             |-- Reaches Guard::Base / unhandled -> Bugcheck (0x3B / 0x7E / 0x1E)
-             |-- Handler returns ContinueExecution -> Resume modified CONTEXT
+             |-- Guard::Base / unhandled -> Bugcheck (0x3B / 0x7E / 0x1E)
+             |-- ContinueExecution       -> Resume modified CONTEXT
              +-- Filter accepts (target frame found)
                    -> Pass 2: Collided-safe unwind (run __finally + Guard::Undo,
                       discard NK Rust frames without Drop) -> jump to __except
@@ -53,8 +53,9 @@ Faults originating in Ring 3 / EL0 skip kernel SEH: trap exit writes
      `spin_guard_depth`) on acquire and decrement on drop; `seh::call`,
      `seh::raise`, and kernel `seh::fault` assert every live guard is covered.
      Any `Drop` value that must stay live across an unwind-capable driver call
-     is wrapped in `kcore::seh::drop_on_unwind` (verified to zero allowlist
-     entries by `make unwind-audit`).
+     is wrapped in `kcore::seh::drop_on_unwind` (passing `&G` so pre-call
+     updates use `Cell`/`RefCell`, preventing LLVM `noalias` store-sinking
+     across `seh::call`; verified to zero allowlists by `make unwind-audit`).
   3. `make unwind-check` / `unwind-check-arm` guarantees every non-leaf kernel
      symbol has valid `.pdata` metadata.
 - **Deferred non-local transfers:** `NtCallbackReturn` and

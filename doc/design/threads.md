@@ -21,23 +21,23 @@ Thread ready (wakeup / create / yield)
   --> Enqueue on target CPU's 32-level ReadyQueue
   --> If higher priority than running: raise DISPATCH interrupt / IPI
   --> Dispatcher (DISPATCH_LEVEL):
-        |-- Local queue non-empty & swap_busy == 0 -> drop lock -> switch_context
-        |     (next thread clears departing swap_busy or buries exited stack)
-        |-- Local queue non-empty & swap_busy == 1 -> switch to Idle to wait
+        |-- Local queue & swap_busy == 0 -> drop lock -> switch_context
+        |     (next thread clears old swap_busy or buries exited stack)
+        |-- Local queue & swap_busy == 1 -> switch to Idle to wait
         +-- Local queue empty -> Idle steals highest-prio compatible thread
 ```
 
 ### Wait and wake handshake
 
 ```text
-Waiter thread                           Waker (signal / timer / alert / APC)
+Waiter thread                         Waker (signal / timer / alert / APC)
   1. WaitRegister::begin()
-  2. Lock ObjectLock -> check available
-     - If available: take() -> unlock
+  2. Lock ObjectLock -> check avail
+     - Available: take() -> unlock
      - Else: link wait blocks -> unlock
-  3. WaitRegister::commit_sleep()       1. Lock ObjectLock -> signal & find waiter
-                                        2. WaitRegister::claim(status) [1 winner]
-                                        3. Unlock ObjectLock -> woken.ready()
+  3. WaitRegister::commit_sleep()     1. Lock ObjectLock -> signal & find waiter
+                                      2. WaitRegister::claim(status) [1 winner]
+                                      3. Unlock ObjectLock -> woken.ready()
 ```
 
 ## Design decisions and invariants
