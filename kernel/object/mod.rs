@@ -977,7 +977,7 @@ fn lookup_with_access(
             path,
             options,
             need_traverse.then_some(&mut visited_ids),
-            &mut link_entries,
+            check_security.then_some(&mut link_entries),
         );
         let mut visited_refs = Vec::new();
         if visited_refs.try_reserve(visited_ids.len()).is_err() {
@@ -1030,6 +1030,25 @@ fn lookup_with_access(
     Ok((obj, rest, access_cap))
 }
 
+/// Pre-check explicit requested rights against any `SymbolicLinkAccessMask`
+/// cap collected during link traversal so disallowed opens fail *before*
+/// `ParseProcedure` or `TypedParser` can perform create/truncate side effects.
+fn check_symlink_access_cap_pre(
+    ty: &object::ObjectType,
+    desired: u32,
+    cap: Option<u32>,
+) -> Result<(), NtError> {
+    let Some(cap) = cap else {
+        return Ok(());
+    };
+    let mapped = ty.map_generic(desired);
+    let explicit = mapped & !nk_security::access::MAXIMUM_ALLOWED;
+    if (explicit & !cap) != 0 {
+        return Err(nk_ntabi::nt_err!(STATUS_ACCESS_DENIED));
+    }
+    Ok(())
+}
+
 /// Apply any `SymbolicLinkAccessMask` cap collected during link traversal
 /// against the requested rights and granted access mask.
 fn apply_symlink_access_cap(
@@ -1038,14 +1057,10 @@ fn apply_symlink_access_cap(
     granted: u32,
     cap: Option<u32>,
 ) -> Result<u32, NtError> {
+    check_symlink_access_cap_pre(ty, desired, cap)?;
     let Some(cap) = cap else {
         return Ok(granted);
     };
-    let mapped = ty.map_generic(desired);
-    let explicit = mapped & !nk_security::access::MAXIMUM_ALLOWED;
-    if (explicit & !cap) != 0 {
-        return Err(nk_ntabi::nt_err!(STATUS_ACCESS_DENIED));
-    }
     let capped = granted & cap;
     if capped == 0 && (desired != 0 || granted != 0) {
         return Err(nk_ntabi::nt_err!(STATUS_ACCESS_DENIED));
@@ -1413,6 +1428,14 @@ pub(crate) unsafe fn open_by_name_with_state(
     };
 
     let found_ty = found.object_type();
+    // Pre-check explicit requested rights against any `SymbolicLinkAccessMask`
+    // cap before invoking `TypedParser` or `ParseProcedure` so disallowed
+    // opens fail before creating/truncating files or registry keys.
+    check_symlink_access_cap_pre(
+        expected_type.unwrap_or(found_ty),
+        desired_access,
+        symlink_cap,
+    )?;
     // Typed fast path for NK-internal parsers (`ParseContext::Typed`):
     // avoids raw `*mut c_void` context casts and prevents cross-parser type confusion.
     if let ParseContext::Typed(parser) = parse_context {

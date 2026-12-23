@@ -492,14 +492,14 @@ pub(crate) unsafe fn resolve_async_read_buffer(
         if locked_or_nonpaged || mapped_to_sys {
             let len_usize = length as usize;
             if !buffer.is_null() && (buffer.addr() as u64) >= user::USER_PROBE_ADDRESS {
-                // Kernel caller supplied a kernel VA: validate bounds if it
-                // lies inside this MDL's system mapping or base VA range, then
-                // use `buffer` directly.
+                // Validate bounds when `buffer` lies in or at the end of this
+                // MDL's system mapping or base VA range (`off <= byte_count` so
+                // `off == byte_count` and zero-length MDLs are never bypassed).
                 if mapped_to_sys {
                     // SAFETY: `MDL_MAPPED_TO_SYSTEM_VA` is set on `mdl`.
                     let sys_base = unsafe { (*mdl).MappedSystemVa }.addr();
                     if let Some(off) = buffer.addr().checked_sub(sys_base)
-                        && off < byte_count
+                        && off <= byte_count
                     {
                         if off.checked_add(len_usize)? > byte_count {
                             return None;
@@ -508,12 +508,17 @@ pub(crate) unsafe fn resolve_async_read_buffer(
                     }
                 }
                 if let Some(off) = buffer.addr().checked_sub(mdl_va_base)
-                    && off < byte_count
+                    && off <= byte_count
                 {
                     if off.checked_add(len_usize)? > byte_count {
                         return None;
                     }
                     return Some((buffer, None));
+                }
+                // Never allow a UserMode request to fall through to an
+                // arbitrary kernel VA outside the MDL's own mapped range.
+                if mode.is_user() {
+                    return None;
                 }
                 return Some((buffer, None));
             }

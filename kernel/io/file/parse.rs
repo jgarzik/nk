@@ -1219,7 +1219,9 @@ pub(crate) fn open_object_as(
                     status: STATUS_SUCCESS,
                     information: 0,
                 });
-                let eff_granted = if pkt.granted != 0 {
+                let eff_granted = if pkt.granted != 0 && granted != 0 {
+                    pkt.granted & granted
+                } else if pkt.granted != 0 {
                     pkt.granted
                 } else {
                     granted

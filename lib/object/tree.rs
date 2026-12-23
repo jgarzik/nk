@@ -482,18 +482,18 @@ impl<T> Tree<T> {
         self.lookup_recording(start, path, options, Some(visited), None)
     }
 
-    /// Like [`lookup_with_visited`], also recording every symbolic link
+    /// Like [`lookup_with_visited`], optionally recording every symbolic link
     /// traversed along the way in `links` so the kernel can enforce
-    /// `SymbolicLinkAccessMask`.
+    /// `SymbolicLinkAccessMask` without allocating on kernel-mode lookups.
     pub fn lookup_with_trace<'a>(
         &'a self,
         start: Option<DirId>,
         path: &[u16],
         options: Options,
         visited: Option<&mut Vec<DirId>>,
-        links: &mut Vec<&'a T>,
+        links: Option<&mut Vec<&'a T>>,
     ) -> Result<Outcome<'a, T>, Error> {
-        self.lookup_recording(start, path, options, visited, Some(links))
+        self.lookup_recording(start, path, options, visited, links)
     }
 
     fn lookup_recording<'a>(

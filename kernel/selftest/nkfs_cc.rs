@@ -1088,6 +1088,23 @@ fn copies(volume: &Volume, verdicts: &mut Verdicts) -> Result<(), &'static str> 
             if taken_over != 0 || over_iosb.Status != STATUS_PENDING {
                 return Err("CcAsyncCopyRead accepted length exceeding locked MDL ByteCount");
             }
+            // Boundary offset `buffer == mdl_base + ByteCount` with length > 0 must also fail.
+            // SAFETY: refuses synchronously before touching memory past `ByteCount`.
+            let taken_end = unsafe {
+                cache::exports::CcAsyncCopyRead(
+                    file,
+                    &raw const offset,
+                    0x10,
+                    0,
+                    mdl_buf.as_mut_ptr().wrapping_add(0x200),
+                    &raw mut over_iosb,
+                    core::ptr::null_mut(),
+                    &raw const sub_ctx,
+                )
+            };
+            if taken_end != 0 || over_iosb.Status != STATUS_PENDING {
+                return Err("CcAsyncCopyRead accepted buffer at exact end of locked MDL");
+            }
             Ok(())
         })();
         // SAFETY: frees the MDL allocated above after the worker completed.

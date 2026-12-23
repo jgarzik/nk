@@ -539,7 +539,7 @@ pub(super) fn create_mutant_core(
                 &object::MUTANT_TYPE,
                 attributes & OBJ_PERMANENT != 0,
                 attributes & OBJ_OPENIF != 0,
-                attributes & nk_ntabi::ob::OBJ_CASE_INSENSITIVE != 0,
+                super::is_case_insensitive(attributes, Some(&object::MUTANT_TYPE)),
                 rq.mode(),
             )
         } {
