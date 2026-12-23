@@ -31,11 +31,14 @@
 //! - Interrupts are remapped by a table for each source, where the entry
 //!   for a vector is the one the vector numbers. A device or an I/O APIC
 //!   therefore sends the message it would send unremapped, and the table
-//!   decides whether that source may raise that vector and where. Entries
-//!   are the 32-bit format, whose destination is 8 bits, so interrupts are
-//!   left unremapped on a machine with an APIC id that needs more. They
-//!   are also left unremapped when the `IVRS` names no source for one of
-//!   the machine's I/O APICs, whose lines could not otherwise be routed.
+//!   decides whether that source may raise that vector and where. When
+//!   every unit advertises `EFR.GASup` and `EFR.XTSup` and x2APIC mode is
+//!   active, NK enables `GAEn | XTEn` and writes 128-bit GA/x2APIC entries
+//!   carrying full 32-bit APIC IDs; otherwise it writes 32-bit entries
+//!   (8-bit destination) and leaves interrupts unremapped if any processor
+//!   has an APIC ID of 255 or more. Interrupts are also left unremapped
+//!   when the `IVRS` names no source for one of the machine's I/O APICs,
+//!   whose lines could not otherwise be routed.
 //! - No entry asks for an EOI cycle (`RqEoi`): a remapped interrupt reaches
 //!   its processor edge-triggered, and NK tells the I/O APIC of the end of a
 //!   level-triggered one itself (`arch::x86_64::ioapic`), the procedure the
@@ -54,23 +57,20 @@ use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use nk_acpi::ivrs::{self, DeviceRange, Ivhd, Ivmd, SpecialDevice, parse_ivrs};
 use nk_hal::iommu::{
-    IommuMapError, IommuTableMem, PciBdf,
+    IommuMapError, IommuTableMem, MappingGroup, PciBdf,
     amdvi::{
         self, CAP_EFR_SUP, CAP_NP_CACHE, CTRL_CMD_BUF_EN, CTRL_COHERENT, CTRL_EVENT_LOG_EN,
-        CTRL_HT_TUN_EN, CTRL_IOMMU_EN, CTRL_ISOC, CTRL_PASS_PW, CTRL_RES_PASS_PW, DTE_WORDS, Dte,
-        DteInterrupts, EFR_IA_SUP, Event, IRT_ENTRIES, IRTE_ABSENT, REG_CMD_BUF_BASE,
-        REG_CMD_BUF_HEAD, REG_CMD_BUF_TAIL, REG_CONTROL, REG_DEV_TAB_BASE, REG_EVT_LOG_BASE,
-        REG_EVT_LOG_HEAD, REG_EVT_LOG_TAIL, REG_EXCLUSION_BASE, REG_EXCLUSION_LIMIT,
-        REG_EXT_FEATURES, REG_STATUS, RING_ENTRIES, RING_ENTRY_WORDS, STATUS_CMD_BUF_RUN,
-        STATUS_EVENT_LOG_INT, STATUS_EVENT_LOG_RUN, STATUS_EVENT_OVERFLOW,
+        CTRL_GA_EN, CTRL_HT_TUN_EN, CTRL_IOMMU_EN, CTRL_ISOC, CTRL_PASS_PW, CTRL_RES_PASS_PW,
+        CTRL_XT_EN, DTE_WORDS, Dte, DteInterrupts, EFR_GA_SUP, EFR_IA_SUP, EFR_XT_SUP, Event,
+        IRT_ENTRIES, IRTE_ABSENT, IRTE_GA_ABSENT, REG_CMD_BUF_BASE, REG_CMD_BUF_HEAD,
+        REG_CMD_BUF_TAIL, REG_CONTROL, REG_DEV_TAB_BASE, REG_EVT_LOG_BASE, REG_EVT_LOG_HEAD,
+        REG_EVT_LOG_TAIL, REG_EXCLUSION_BASE, REG_EXCLUSION_LIMIT, REG_EXT_FEATURES, REG_STATUS,
+        RING_ENTRIES, RING_ENTRY_WORDS, STATUS_CMD_BUF_RUN, STATUS_EVENT_LOG_INT,
+        STATUS_EVENT_LOG_RUN, STATUS_EVENT_OVERFLOW,
     },
+    poll::{ANSWER_MICROS, StallAction, UnitWatchdog, WaitResult, start_all_units},
     vtd::IrteAllocator,
 };
-
-/// Bounded poll iterations for a command to complete or a status bit to change.
-/// How long a unit has to answer a command or a register write. A stalled
-/// unit stops the machine, so this is far more than a working one takes.
-const ANSWER_MICROS: u64 = 1_000_000;
 
 /// The domain number a blocked device table entry carries
 /// ([`amdvi::Dte::encode`] with no translation); no domain is given it.
@@ -103,11 +103,18 @@ struct Unit {
     control: u64,
     /// `INVALIDATE_IOMMU_ALL` is a command here.
     invalidate_all: bool,
+    /// `EFR.GASup` (128-bit Guest Virtual APIC IRTE format).
+    ga_sup: bool,
+    /// `EFR.XTSup` (x2APIC 32-bit destination IDs in 128-bit GA IRTEs).
+    xt_sup: bool,
     /// The unit caches entries that are not present, so a new mapping
     /// needs an invalidation too.
     caches_not_present: bool,
     /// Interrupts are remapped: a source without a table has its aborted.
     remap_interrupts: bool,
+    /// Interrupt remapping uses 128-bit GA/x2APIC IRTEs (`GAEn | XTEn`).
+    x2apic_ir: bool,
+    watchdog: UnitWatchdog,
     device_table: OwnedFrames,
     device_entries: usize,
     commands: OwnedFrame,
@@ -121,15 +128,21 @@ struct Unit {
 
 impl Drop for Unit {
     fn drop(&mut self) {
-        self.control &= !(CTRL_IOMMU_EN | CTRL_CMD_BUF_EN | CTRL_EVENT_LOG_EN);
-        self.mmio.mmio().write64(REG_CONTROL, self.control);
+        self.disable();
     }
 }
 
 impl Unit {
+    /// Disable the unit's translation, command buffer, event log, and GA/XT modes.
+    fn disable(&mut self) {
+        self.control &=
+            !(CTRL_IOMMU_EN | CTRL_CMD_BUF_EN | CTRL_EVENT_LOG_EN | CTRL_GA_EN | CTRL_XT_EN);
+        self.mmio.mmio().write64(REG_CONTROL, self.control);
+    }
+
     /// Map the unit `ivhd` describes and give it its tables, a command
     /// buffer and an event log. It is left disabled.
-    fn new(ivhd: &Ivhd<'_>, efr: bool, remap_interrupts: bool) -> Option<Self> {
+    fn new(ivhd: &Ivhd<'_>, efr: bool) -> Option<Self> {
         let max_source = ivhd.max_source_id()?;
         let mmio = platform::map_acpi_mmio(Pa::new(ivhd.base_address), amdvi::MMIO_SIZE)?;
 
@@ -147,8 +160,15 @@ impl Unit {
         // Unread, the unit is taken to have the costlier behaviour and
         // not to have the optional register.
         let caches_not_present = header.is_none_or(|header| (header & CAP_NP_CACHE) != 0);
-        let efr = efr && header.is_some_and(|header| (header & CAP_EFR_SUP) != 0);
-        let invalidate_all = efr && (mmio.mmio().read64(REG_EXT_FEATURES) & EFR_IA_SUP) != 0;
+        let efr_present = efr && header.is_some_and(|header| (header & CAP_EFR_SUP) != 0);
+        let efr_val = if efr_present {
+            mmio.mmio().read64(REG_EXT_FEATURES)
+        } else {
+            0
+        };
+        let invalidate_all = (efr_val & EFR_IA_SUP) != 0;
+        let ga_sup = (efr_val & EFR_GA_SUP) != 0;
+        let xt_sup = (efr_val & EFR_XT_SUP) != 0;
 
         let mut control = CTRL_COHERENT;
         for (flag, bit) in [
@@ -181,8 +201,12 @@ impl Unit {
             mmio,
             control,
             invalidate_all,
+            ga_sup,
+            xt_sup,
             caches_not_present,
-            remap_interrupts,
+            remap_interrupts: false,
+            x2apic_ir: false,
+            watchdog: UnitWatchdog::new(),
             device_table: OwnedFrames::alloc(pages)?,
             device_entries: pages * (PAGE_SIZE / (DTE_WORDS * 8)),
             commands: OwnedFrame::alloc()?,
@@ -291,7 +315,8 @@ impl Unit {
     /// hand an address to someone else, so a unit that does not answer
     /// stops the machine: it may still be translating with what it cached.
     fn forget(&mut self, commands: &[Command]) {
-        if !self.submit(commands) {
+        let outcome = WaitResult::from_bool(self.submit(commands));
+        if let Err(StallAction::BugcheckRunning) = self.watchdog.on_wait(outcome) {
             crate::debug::bugcheck(format_args!(
                 "AMD-Vi unit @{:#x} stopped taking commands",
                 self.base_address
@@ -354,18 +379,29 @@ impl Unit {
         mmio.write64(REG_EVT_LOG_HEAD, 0);
         mmio.write64(REG_EVT_LOG_TAIL, 0);
         crate::arch::store_barrier();
+        // Program `GAEn | XTEn` before enabling the IOMMU so hardware fetches
+        // 128-bit GA/x2APIC IRTEs from the first interrupt.
+        if self.x2apic_ir {
+            self.control |= CTRL_GA_EN | CTRL_XT_EN;
+            mmio.write64(REG_CONTROL, self.control);
+        }
         for bit in [CTRL_IOMMU_EN, CTRL_EVENT_LOG_EN, CTRL_CMD_BUF_EN] {
             self.control |= bit;
             mmio.write64(REG_CONTROL, self.control);
         }
-        if !self.wait_status(STATUS_CMD_BUF_RUN, true)
-            || !self.wait_status(STATUS_EVENT_LOG_RUN, true)
+        let wait_ok = self.wait_status(STATUS_CMD_BUF_RUN, true)
+            && self.wait_status(STATUS_EVENT_LOG_RUN, true);
+        if self
+            .watchdog
+            .on_wait(WaitResult::from_bool(wait_ok))
+            .is_err()
         {
             return false;
         }
         // Nothing the unit cached under firmware's tables may outlive them.
         if self.invalidate_all {
-            return self.submit(&[amdvi::cmd_invalidate_all()]);
+            let inv_ok = self.submit(&[amdvi::cmd_invalidate_all()]);
+            return self.watchdog.on_wait(WaitResult::from_bool(inv_ok)).is_ok();
         }
         // Without that command: each source's entry and interrupt table,
         // and the translations of the domain a blocked entry names. Those of
@@ -387,14 +423,22 @@ impl Unit {
             )));
         for command in stale {
             if batch.len() == BATCH {
-                if !self.submit(&batch) {
+                let batch_ok = self.submit(&batch);
+                if self
+                    .watchdog
+                    .on_wait(WaitResult::from_bool(batch_ok))
+                    .is_err()
+                {
                     return false;
                 }
                 batch.clear();
             }
             batch.push(command);
         }
-        self.submit(&batch)
+        let tail_ok = self.submit(&batch);
+        self.watchdog
+            .on_wait(WaitResult::from_bool(tail_ok))
+            .is_ok()
     }
 
     /// Start the event log again after it overflowed, which stops it.
@@ -434,7 +478,29 @@ impl Unit {
         }
     }
 
-    /// Give `source` an interrupt remapping table, if it has none.
+    /// Give `source` an interrupt remapping table during startup (abandoning
+    /// cleanly instead of bugchecking if the unit stalls).
+    fn interrupt_table_starting(&mut self, source: u16) -> bool {
+        if self
+            .sources
+            .get(&source)
+            .is_some_and(|s| s.interrupts.is_some())
+        {
+            return true;
+        }
+        let Some(table) = OwnedFrame::alloc() else {
+            return false;
+        };
+        self.sources.entry(source).or_default().interrupts = Some(table);
+        self.write_entry(source);
+        let ok = self.submit(&[
+            amdvi::cmd_invalidate_devtab_entry(source),
+            amdvi::cmd_invalidate_interrupt_table(source),
+        ]);
+        self.watchdog.on_wait(WaitResult::from_bool(ok)).is_ok()
+    }
+
+    /// Give `source` an interrupt remapping table on a running unit, if it has none.
     fn interrupt_table(&mut self, source: u16) -> bool {
         if self
             .sources
@@ -451,8 +517,11 @@ impl Unit {
         true
     }
 
-    /// Set entry `index` of `source`'s interrupt remapping table.
-    fn set_interrupt(&mut self, source: u16, index: u8, entry: u32) {
+    /// Set entry `index` of `source`'s interrupt remapping table (`Some((vec,
+    /// dest))` to program, `None` to clear). Uses tear-free 128-bit writes
+    /// when `x2apic_ir` (`GAEn | XTEn`) is active and 32-bit writes otherwise.
+    fn set_interrupt(&mut self, source: u16, index: u8, mapping: Option<(u8, u32)>) {
+        let x2apic_ir = self.x2apic_ir;
         let Some(table) = self
             .sources
             .get_mut(&source)
@@ -460,8 +529,36 @@ impl Unit {
         else {
             return;
         };
-        let word = amdvi::irte_word(index);
-        table.write_u64(word, amdvi::irte_store(table.read_u64(word), index, entry));
+        if x2apic_ir {
+            let word = amdvi::irte_ga_word(index);
+            match mapping {
+                Some((vector, dest)) => {
+                    let entry = amdvi::irte_ga(vector, dest);
+                    // Publish high qword (vector + upper dest bits) before setting RemapEn=1.
+                    table.write_u64(word + 1, entry[1]);
+                    crate::arch::store_barrier();
+                    table.write_u64(word, entry[0]);
+                }
+                None => {
+                    // Clear RemapEn=0 before zeroing the high qword.
+                    table.write_u64(word, IRTE_GA_ABSENT[0]);
+                    crate::arch::store_barrier();
+                    table.write_u64(word + 1, IRTE_GA_ABSENT[1]);
+                }
+            }
+        } else {
+            let entry = match mapping {
+                Some((vector, dest)) => {
+                    let Ok(dest8) = u8::try_from(dest) else {
+                        return;
+                    };
+                    amdvi::irte(vector, dest8)
+                }
+                None => IRTE_ABSENT,
+            };
+            let word = amdvi::irte_word(index);
+            table.write_u64(word, amdvi::irte_store(table.read_u64(word), index, entry));
+        }
         self.forget(&[amdvi::cmd_invalidate_interrupt_table(source)]);
     }
 }
@@ -482,6 +579,7 @@ struct Domain {
 struct Remapping {
     allocator: IrteAllocator,
     entries: Vec<Option<(usize, u16, u8)>>,
+    x2apic_ir: bool,
 }
 
 /// Active AMD-Vi state across all `IVHD` units.
@@ -540,9 +638,6 @@ impl HwIommu {
             reserved.push(reserved_region(&ivmd)?);
         }
 
-        // An entry's destination is 8 bits, 255 of them every processor.
-        // And an I/O APIC the table does not name has no source to give an
-        // interrupt table to: remapping would leave its lines unroutable.
         let unnamed = platform::get()
             .controllers
             .io_apics()
@@ -554,11 +649,9 @@ impl HwIommu {
                 io.id
             );
         }
-        let remap_interrupts =
-            unnamed.is_none() && platform::get().cpus().iter().all(|cpu| cpu.hw_id < 255);
         let mut units = Vec::new();
         for ivhd in ivrs.units() {
-            let Some(unit) = Unit::new(&ivhd, ivrs.efr_supported(), remap_interrupts) else {
+            let Some(unit) = Unit::new(&ivhd, ivrs.efr_supported()) else {
                 kprintln!(
                     "iommu: AMD-Vi unit @{:#x} could not be set up",
                     ivhd.base_address
@@ -571,37 +664,68 @@ impl HwIommu {
         if units.is_empty() {
             return None;
         }
-        // If one fails, dropping the rest disables those already started.
-        for (index, unit) in units.iter_mut().enumerate() {
-            if !unit.enable() {
-                kprintln!("iommu: AMD-Vi unit {index} did not start");
-                return None;
-            }
+        let has_high_apic = platform::get().cpus().iter().any(|cpu| cpu.hw_id >= 255);
+        let use_x2apic_ir = super::apic::is_x2apic() && units.iter().all(|u| u.ga_sup && u.xt_sup);
+        let remap_interrupts = unnamed.is_none() && (use_x2apic_ir || !has_high_apic);
+        for unit in &mut units {
+            unit.remap_interrupts = remap_interrupts;
+            unit.x2apic_ir = remap_interrupts && use_x2apic_ir;
+        }
+
+        // Start every unit (including pre-allocating I/O APIC interrupt tables
+        // while still in the `Starting` phase so any startup stall abandons
+        // and rolls back all units cleanly instead of bugchecking).
+        let started = start_all_units(
+            &mut units,
+            |index, unit| {
+                if !unit.enable() {
+                    kprintln!("iommu: AMD-Vi unit {index} did not start");
+                    return false;
+                }
+                if unit.remap_interrupts {
+                    let io_apics: Vec<u16> = unit
+                        .specials
+                        .iter()
+                        .filter(|s| s.variety == ivrs::SPECIAL_IOAPIC)
+                        .map(|s| s.device_id)
+                        .collect();
+                    for source in io_apics {
+                        if usize::from(source) < unit.device_entries
+                            && !unit.interrupt_table_starting(source)
+                        {
+                            kprintln!(
+                                "iommu: AMD-Vi unit {index} failed I/O APIC interrupt table setup"
+                            );
+                            return false;
+                        }
+                    }
+                }
+                true
+            },
+            |_index, unit| {
+                unit.disable();
+                unit.watchdog.mark_abandoned();
+            },
+        );
+        if started.is_err() {
+            return None;
         }
         let remapping = if remap_interrupts {
             let allocator = IrteAllocator::new();
             let mut entries = Vec::new();
             entries.try_reserve_exact(allocator.capacity()).ok()?;
             entries.resize(allocator.capacity(), None);
-            // An I/O APIC's lines are routed under the interrupt routing
-            // lock, so its table exists from the start.
-            for unit in &mut units {
-                let io_apics: Vec<u16> = unit
-                    .specials
-                    .iter()
-                    .filter(|s| s.variety == ivrs::SPECIAL_IOAPIC)
-                    .map(|s| s.device_id)
-                    .collect();
-                for source in io_apics {
-                    if usize::from(source) < unit.device_entries && !unit.interrupt_table(source) {
-                        return None;
-                    }
-                }
-            }
-            Some(Remapping { allocator, entries })
+            Some(Remapping {
+                allocator,
+                entries,
+                x2apic_ir: use_x2apic_ir,
+            })
         } else {
             None
         };
+        for unit in &mut units {
+            unit.watchdog.mark_running();
+        }
         Some(Self {
             units,
             reserved,
@@ -639,8 +763,15 @@ impl HwIommu {
         self.source_of(bdf).is_some()
     }
 
+    pub(crate) fn mapping_group(&self, bdf: PciBdf) -> Option<MappingGroup> {
+        self.source_of(bdf).map(|(unit, source)| MappingGroup {
+            unit,
+            id: u32::from(source),
+        })
+    }
+
     pub(crate) fn input_mapping_id(&self, bdf: PciBdf) -> Option<u32> {
-        self.source_of(bdf).map(|(_, source)| u32::from(source))
+        self.mapping_group(bdf).map(|g| g.id)
     }
 
     /// A domain identifier no domain has. 0 is what blocked entries carry.
@@ -843,7 +974,7 @@ impl HwIommu {
             ires: all(REG_CONTROL, CTRL_IOMMU_EN),
             qies: all(REG_STATUS, STATUS_CMD_BUF_RUN),
             cfis: false,
-            eime: false,
+            eime: remapping.x2apic_ir && all(REG_CONTROL, CTRL_GA_EN | CTRL_XT_EN),
             active_irtes: remapping.allocator.allocated_count(),
             total_irtes: remapping.allocator.capacity(),
             ioapic_count,
@@ -871,11 +1002,13 @@ impl HwIommu {
         count: usize,
         dest_apic_id: u32,
     ) -> Option<u16> {
-        let destination = u8::try_from(dest_apic_id).ok()?;
         if count == 0 || usize::from(first_vector) + count > IRT_ENTRIES {
             return None;
         }
         let remapping = self.remapping.as_mut()?;
+        if !remapping.x2apic_ir && u8::try_from(dest_apic_id).is_err() {
+            return None;
+        }
         // One entry cannot serve two handles.
         let taken = remapping.entries.iter().flatten().any(|&(u, s, index)| {
             u == unit_index && s == source && usize::from(index.wrapping_sub(first_vector)) < count
@@ -891,7 +1024,7 @@ impl HwIommu {
         let base = remapping.allocator.alloc_contiguous(count)?;
         for (handle, vector) in (base..).zip(first_vector..=u8::MAX).take(count) {
             *remapping.entries.get_mut(usize::from(handle))? = Some((unit_index, source, vector));
-            unit.set_interrupt(source, vector, amdvi::irte(vector, destination));
+            unit.set_interrupt(source, vector, Some((vector, dest_apic_id)));
         }
         Some(base)
     }
@@ -945,7 +1078,7 @@ impl HwIommu {
         };
         let _ = remapping.allocator.free(handle);
         if let Some(unit) = self.units.get_mut(unit_index) {
-            unit.set_interrupt(source, index, IRTE_ABSENT);
+            unit.set_interrupt(source, index, None);
         }
     }
 }

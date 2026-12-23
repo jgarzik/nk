@@ -185,8 +185,13 @@ impl LineController {
             io.write(register + 1, hi);
             return true;
         }
-        let Some(target) = redirection_target(smp::hardware_id(processor)) else {
-            return false;
+        let target = match redirection_target(smp::hardware_id(processor)) {
+            Some(target) => target,
+            // Under AMD-Vi edge-delivered remapping, the IOMMU ignores the
+            // 8-bit I/O APIC destination and supplies the full 32-bit x2APIC
+            // destination from its 128-bit GA/x2APIC IRTE.
+            None if matches!(remapping, LineRemapping::EdgeDelivered) => 0,
+            None => return false,
         };
         // Masked first, so the input never fires half written.
         io.write(
@@ -243,6 +248,13 @@ pub(crate) fn acpi_device_interrupts() -> &'static [(u32, u32)] {
 /// `vector`.
 pub(crate) fn interrupt_message(vector: u32, processor: usize) -> Option<(u64, u32)> {
     message(vector, smp::hardware_id(processor))
+}
+
+/// The unremapped-format address and data (`dest = 0`) a device writes to
+/// raise `vector` when AMD-Vi edge-delivered remapping supplies the true
+/// 32-bit x2APIC destination from its 128-bit IRTE.
+pub(crate) fn interrupt_message_edge_remapped(vector: u32) -> Option<(u64, u32)> {
+    message(vector, 0)
 }
 
 /// The address and data a device writes in Intel VT-d Remappable MSI format.

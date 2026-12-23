@@ -15,7 +15,8 @@ use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use nk_acpi::dmar::{DeviceScope, DeviceScopeKind, parse_dmar};
 use nk_hal::iommu::{
-    IommuMapError, IommuTableMem, PciBdf,
+    IommuMapError, IommuTableMem, MappingGroup, PciBdf,
+    poll::{ANSWER_MICROS, StallAction, UnitWatchdog, WaitResult, start_all_units},
     vtd::{
         self, CCMD_ICC, FSTS_IQE, FSTS_PFO, FSTS_PPF, GCMD_CFI, GCMD_IRE, GCMD_QIE, GCMD_SIRTP,
         GCMD_SRTP, GCMD_TE, GSTS_CFIS, GSTS_IRES, GSTS_IRTPS, GSTS_QIES, GSTS_RTPS, GSTS_TES,
@@ -24,11 +25,6 @@ use nk_hal::iommu::{
         REG_IQA, REG_IQT, REG_IRTA, REG_RTADDR, SidVerify, VtdCaps, VtdFaultRecord,
     },
 };
-
-/// Bounded poll iterations for VT-d command completion (MMIO status bits).
-/// How long a unit has to answer a command or a register write. A stalled
-/// unit stops the machine, so this is far more than a working one takes.
-const ANSWER_MICROS: u64 = 1_000_000;
 
 /// Flush one 4 KiB page-table/root/context frame to DRAM for non-coherent
 /// VT-d hardware (`ECAP.C == 0`).
@@ -108,10 +104,17 @@ struct VtdUnit {
     qi_enabled: bool,
     ir_enabled: bool,
     translation_enabled: bool,
+    watchdog: UnitWatchdog,
 }
 
 impl Drop for VtdUnit {
     fn drop(&mut self) {
+        self.disable();
+    }
+}
+
+impl VtdUnit {
+    fn disable(&mut self) {
         if self.ir_enabled {
             self.clear_gcmd(GCMD_IRE, GSTS_IRES);
             self.ir_enabled = false;
@@ -125,9 +128,6 @@ impl Drop for VtdUnit {
             self.translation_enabled = false;
         }
     }
-}
-
-impl VtdUnit {
     fn governs(&self, bdf: PciBdf) -> bool {
         if self.segment != bdf.segment {
             return false;
@@ -286,8 +286,10 @@ impl VtdUnit {
     /// The caller goes on to free a table, or to hand an address or a vector
     /// to someone else, and a unit that did not finish the invalidation may
     /// still be translating with what it cached.
-    fn must_have(&self, forgot: bool) {
-        if !forgot {
+    fn must_have(&mut self, forgot: bool) {
+        if let Err(StallAction::BugcheckRunning) =
+            self.watchdog.on_wait(WaitResult::from_bool(forgot))
+        {
             crate::debug::bugcheck(format_args!(
                 "VT-d unit @{:#x} stopped completing invalidations",
                 self.register_base
@@ -541,6 +543,7 @@ impl HwIommu {
                 qi_enabled: false,
                 ir_enabled: false,
                 translation_enabled: false,
+                watchdog: UnitWatchdog::new(),
             };
             unit.sync_table_frame(unit.root_table.pa());
 
@@ -570,34 +573,55 @@ impl HwIommu {
         }
 
         // Enable Queued Invalidation (when supported) and DMA translation
-        // across all units in a second pass; if any unit fails, `Drop for
-        // VtdUnit` disables translation/QI/IR on already-enabled units before
-        // freeing their tables.
-        for (idx, unit) in units.iter_mut().enumerate() {
-            unit.mmio.mmio().write32(REG_FECTL, 1 << 31);
-            let mut discarded = Vec::new();
-            unit.drain_faults(idx, &mut discarded);
+        // across all units via `start_all_units`, rolling back in reverse
+        // order if any unit stalls during startup.
+        let started = start_all_units(
+            &mut units,
+            |idx, unit| {
+                unit.mmio.mmio().write32(REG_FECTL, 1 << 31);
+                let mut discarded = Vec::new();
+                unit.drain_faults(idx, &mut discarded);
 
-            if unit.caps.qi && !unit.enable_qi() {
-                kprintln!("iommu: VT-d unit {idx} failed to enable Queued Invalidation");
-            }
+                if unit.caps.qi && !unit.enable_qi() {
+                    kprintln!("iommu: VT-d unit {idx} failed to enable Queued Invalidation");
+                }
 
-            unit.mmio
-                .mmio()
-                .write64(REG_RTADDR, unit.root_table.pa().raw());
-            if !unit.write_gcmd(GCMD_SRTP, GSTS_RTPS) {
-                kprintln!("iommu: VT-d unit {idx} timed out on SRTP");
-                return None;
-            }
-            if !(unit.invalidate_context(None) && unit.invalidate_iotlb(None)) {
-                kprintln!("iommu: VT-d unit {idx} did not finish its first invalidations");
-                return None;
-            }
-            if !unit.write_gcmd(GCMD_TE, GSTS_TES) {
-                kprintln!("iommu: VT-d unit {idx} timed out on TE");
-                return None;
-            }
-            unit.translation_enabled = true;
+                unit.mmio
+                    .mmio()
+                    .write64(REG_RTADDR, unit.root_table.pa().raw());
+                let srtp_ok = unit.write_gcmd(GCMD_SRTP, GSTS_RTPS);
+                if unit
+                    .watchdog
+                    .on_wait(WaitResult::from_bool(srtp_ok))
+                    .is_err()
+                {
+                    kprintln!("iommu: VT-d unit {idx} timed out on SRTP");
+                    return false;
+                }
+                let first_inv = unit.invalidate_context(None) && unit.invalidate_iotlb(None);
+                if unit
+                    .watchdog
+                    .on_wait(WaitResult::from_bool(first_inv))
+                    .is_err()
+                {
+                    kprintln!("iommu: VT-d unit {idx} did not finish its first invalidations");
+                    return false;
+                }
+                let te_ok = unit.write_gcmd(GCMD_TE, GSTS_TES);
+                if unit.watchdog.on_wait(WaitResult::from_bool(te_ok)).is_err() {
+                    kprintln!("iommu: VT-d unit {idx} timed out on TE");
+                    return false;
+                }
+                unit.translation_enabled = true;
+                true
+            },
+            |_idx, unit| {
+                unit.disable();
+                unit.watchdog.mark_abandoned();
+            },
+        );
+        if started.is_err() {
+            return None;
         }
 
         // Enable Interrupt Remapping (with CFI=0) when firmware advertises
@@ -657,6 +681,10 @@ impl HwIommu {
             None
         };
 
+        for unit in &mut units {
+            unit.watchdog.mark_running();
+        }
+
         Some(Self {
             units,
             reserved,
@@ -698,8 +726,15 @@ impl HwIommu {
         self.unit_index_for_bdf(bdf).is_some()
     }
 
+    pub(crate) fn mapping_group(&self, bdf: PciBdf) -> Option<MappingGroup> {
+        Some(MappingGroup {
+            unit: self.unit_index_for_bdf(bdf)?,
+            id: u32::from(bdf.requester_id()),
+        })
+    }
+
     pub(crate) fn input_mapping_id(&self, bdf: PciBdf) -> Option<u32> {
-        self.covers_bdf(bdf).then(|| u32::from(bdf.requester_id()))
+        self.mapping_group(bdf).map(|g| g.id)
     }
 
     fn alloc_did(&mut self) -> Option<u16> {

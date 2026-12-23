@@ -36,33 +36,6 @@ reading the log (`Unit::drain_events` in `kernel/arch/x86_64/amdvi.rs`)
 runs against an empty log, and the event decoder has host tests alone.
 Closing this needs hardware or an emulator that logs.
 
-### AMD-Vi leaves interrupts unremapped beside an APIC id of 255 or more
-
-NK writes the 32-bit interrupt table entry, whose destination is 8 bits.
-On a machine with a larger APIC id the backend remaps DMA and leaves
-interrupts as they are. The 128-bit entry format (the specification's
-guest virtual APIC mode fields and `XTSup`) is what lifts this.
-
-### AMD-Vi: a second device behind an alias cannot get a DMA adapter
-
-Devices whose requests arrive under one source (an `IVHD` alias entry, as
-for functions behind a PCIe-to-PCI bridge) share a device table entry and
-so must share a domain. `acquire_default_domain` (`kernel/hal/iommu.rs`)
-makes a new domain for every device, and the backend's `attach_bdf` refuses
-to put a source in two domains: the first device works, and
-`IoGetDmaAdapter` fails for each later one, whose driver then cannot start.
-The coordinator should give devices with the same `input_mapping_id` the
-same default domain. QEMU's `IVRS` has no alias entry, so a scenario for
-this needs a topology that produces one.
-
-### No test stalls an IOMMU
-
-All three backends stop the machine when a running unit has not completed
-an invalidation after a second, and abandon the IOMMU when it stalls while
-starting. No
-scenario exercises either path: QEMU's units always answer and NK has no
-fault injection for device registers.
-
 ## Installed Windows 10 boot (`x86_64-win10-ntfs`)
 
 Seen while booting the installed image towards logon (ROADMAP phase 13).

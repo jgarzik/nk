@@ -41,6 +41,10 @@ pub(crate) fn interrupt_message_remappable(
     None
 }
 
+pub(crate) fn interrupt_message_edge_remapped(_vector: u32) -> Option<(u64, u32)> {
+    None
+}
+
 pub(crate) fn processor_apic_id(_processor: usize) -> Option<u32> {
     None
 }

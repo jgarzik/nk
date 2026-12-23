@@ -313,8 +313,12 @@ pub(crate) fn translate_group_for_device(
                     return Err(STATUS_INVALID_PARAMETER);
                 };
                 // Whether a message can be composed at all, for any vector.
+                let edge_remapped = ir.is_some() && !handle_in_message;
                 let msg_supported = if handle_in_message {
                     arch::interrupt_message_remappable(0, false, 0).is_some()
+                        && arch::processor_apic_id(usize::from(processor)).is_some()
+                } else if edge_remapped {
+                    arch::interrupt_message_edge_remapped(0).is_some()
                         && arch::processor_apic_id(usize::from(processor)).is_some()
                 } else {
                     arch::interrupt_message(0, usize::from(processor)).is_some()
@@ -360,10 +364,14 @@ pub(crate) fn translate_group_for_device(
                         let shv = count > 1;
                         let msg_handle = if shv { base } else { handle };
                         let subhandle = if shv { i_u16 } else { 0 };
-                        let msg = handle_in_message
-                            .then(|| arch::interrupt_message_remappable(msg_handle, shv, subhandle))
-                            .flatten()
-                            .map(|(address, data)| Message { address, data });
+                        let msg = if handle_in_message {
+                            arch::interrupt_message_remappable(msg_handle, shv, subhandle)
+                                .map(|(address, data)| Message { address, data })
+                        } else {
+                            arch::interrupt_message(vector, usize::from(processor))
+                                .or_else(|| arch::interrupt_message_edge_remapped(vector))
+                                .map(|(address, data)| Message { address, data })
+                        };
                         (Some(handle), msg)
                     } else {
                         (None, None)
@@ -388,8 +396,12 @@ pub(crate) fn translate_group_for_device(
                 let Some(fallback) = target_in_set(&allowed, 0) else {
                     return Err(STATUS_INVALID_PARAMETER);
                 };
+                let edge_remapped = ir.is_some() && !handle_in_message;
                 let msg_supported = if handle_in_message {
                     arch::interrupt_message_remappable(0, false, 0).is_some()
+                        && arch::processor_apic_id(usize::from(fallback)).is_some()
+                } else if edge_remapped {
+                    arch::interrupt_message_edge_remapped(0).is_some()
                         && arch::processor_apic_id(usize::from(fallback)).is_some()
                 } else {
                     arch::interrupt_message(0, usize::from(fallback)).is_some()
@@ -439,7 +451,13 @@ pub(crate) fn translate_group_for_device(
                             })
                             .and_then(|handle| {
                                 if !handle_in_message {
-                                    return Some((handle, None));
+                                    let msg =
+                                        arch::interrupt_message(vector, usize::from(processor))
+                                            .or_else(|| {
+                                                arch::interrupt_message_edge_remapped(vector)
+                                            })
+                                            .map(|(address, data)| Message { address, data });
+                                    return Some((handle, msg));
                                 }
                                 arch::interrupt_message_remappable(handle, false, 0).map(
                                     |(address, data)| (handle, Some(Message { address, data })),
