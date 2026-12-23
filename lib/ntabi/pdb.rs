@@ -3209,6 +3209,90 @@ fn token_access_information_matches_pdb() {
         offset(&rv, "_REMOTE_PORT_VIEW", "ViewBase")
     );
 
+    let clh = types
+        .layout("_ALPC_COMPLETION_LIST_HEADER")
+        .expect("_ALPC_COMPLETION_LIST_HEADER");
+    assert_eq!(
+        size_of::<crate::alpc::ALPC_COMPLETION_LIST_HEADER>(),
+        clh.size as usize
+    );
+    for (field, off) in [
+        (
+            "StartMagic",
+            offset_of!(crate::alpc::ALPC_COMPLETION_LIST_HEADER, StartMagic),
+        ),
+        (
+            "TotalSize",
+            offset_of!(crate::alpc::ALPC_COMPLETION_LIST_HEADER, TotalSize),
+        ),
+        (
+            "ListOffset",
+            offset_of!(crate::alpc::ALPC_COMPLETION_LIST_HEADER, ListOffset),
+        ),
+        (
+            "ListSize",
+            offset_of!(crate::alpc::ALPC_COMPLETION_LIST_HEADER, ListSize),
+        ),
+        (
+            "BitmapOffset",
+            offset_of!(crate::alpc::ALPC_COMPLETION_LIST_HEADER, BitmapOffset),
+        ),
+        (
+            "BitmapSize",
+            offset_of!(crate::alpc::ALPC_COMPLETION_LIST_HEADER, BitmapSize),
+        ),
+        (
+            "DataOffset",
+            offset_of!(crate::alpc::ALPC_COMPLETION_LIST_HEADER, DataOffset),
+        ),
+        (
+            "DataSize",
+            offset_of!(crate::alpc::ALPC_COMPLETION_LIST_HEADER, DataSize),
+        ),
+        (
+            "AttributeFlags",
+            offset_of!(crate::alpc::ALPC_COMPLETION_LIST_HEADER, AttributeFlags),
+        ),
+        (
+            "AttributeSize",
+            offset_of!(crate::alpc::ALPC_COMPLETION_LIST_HEADER, AttributeSize),
+        ),
+        (
+            "State",
+            offset_of!(crate::alpc::ALPC_COMPLETION_LIST_HEADER, State),
+        ),
+        (
+            "LastMessageId",
+            offset_of!(crate::alpc::ALPC_COMPLETION_LIST_HEADER, LastMessageId),
+        ),
+        (
+            "LastCallbackId",
+            offset_of!(crate::alpc::ALPC_COMPLETION_LIST_HEADER, LastCallbackId),
+        ),
+        (
+            "PostCount",
+            offset_of!(crate::alpc::ALPC_COMPLETION_LIST_HEADER, PostCount),
+        ),
+        (
+            "ReturnCount",
+            offset_of!(crate::alpc::ALPC_COMPLETION_LIST_HEADER, ReturnCount),
+        ),
+        (
+            "LogSequenceNumber",
+            offset_of!(crate::alpc::ALPC_COMPLETION_LIST_HEADER, LogSequenceNumber),
+        ),
+        (
+            "UserLock",
+            offset_of!(crate::alpc::ALPC_COMPLETION_LIST_HEADER, UserLock),
+        ),
+        (
+            "EndMagic",
+            offset_of!(crate::alpc::ALPC_COMPLETION_LIST_HEADER, EndMagic),
+        ),
+    ] {
+        assert_eq!(off, offset(&clh, "_ALPC_COMPLETION_LIST_HEADER", field));
+    }
+
     let icc = types
         .layout("_IO_COMPLETION_CONTEXT")
         .expect("_IO_COMPLETION_CONTEXT");

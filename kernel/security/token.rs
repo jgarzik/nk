@@ -79,6 +79,10 @@ struct TokenDefaults {
     virtualization_enabled: u32,
     /// Mutable `TOKEN_ORIGIN.OriginatingLogonSession` LUID.
     origin: u64,
+    /// Mutable `TOKEN_STATISTICS.ModifiedId` LUID, advanced on every token
+    /// mutation (`NtAdjustPrivilegesToken`, `NtAdjustGroupsToken`,
+    /// `NtSetInformationToken`).
+    modified_id: u64,
     /// `TokenId` of the token this token was derived from (via duplicate,
     /// filter, or LowBox creation), or `0` for root tokens.
     parent_token_id: u64,
@@ -283,6 +287,7 @@ fn create_with_descriptor(
                 virtualization_allowed: initial_virt_allowed,
                 virtualization_enabled: initial_virt,
                 origin: initial_origin,
+                modified_id: token.modified_id,
                 parent_token_id: 0,
                 owner: None,
                 primary_group: None,
@@ -339,37 +344,49 @@ impl TokenBody {
     /// Update this token's session ID (`TokenSessionId`).
     #[inline]
     pub(crate) fn set_session_id(&self, session_id: u32) {
-        self.defaults.lock().session_id = session_id;
+        let mut d = self.defaults.lock();
+        d.session_id = session_id;
+        d.modified_id = allocate_luid();
     }
 
     /// Update this token's mandatory policy (`TokenMandatoryPolicy`).
     #[inline]
     pub(crate) fn set_mandatory_policy(&self, policy: u32) {
-        self.defaults.lock().mandatory_policy = policy;
+        let mut d = self.defaults.lock();
+        d.mandatory_policy = policy;
+        d.modified_id = allocate_luid();
     }
 
     /// Update this token's UIAccess flag (`TokenUIAccess`).
     #[inline]
     pub(crate) fn set_ui_access(&self, ui_access: u32) {
-        self.defaults.lock().ui_access = ui_access;
+        let mut d = self.defaults.lock();
+        d.ui_access = ui_access;
+        d.modified_id = allocate_luid();
     }
 
     /// Update this token's virtualization flag (`TokenVirtualizationEnabled`).
     #[inline]
     pub(crate) fn set_virtualization_enabled(&self, enabled: u32) {
-        self.defaults.lock().virtualization_enabled = enabled;
+        let mut d = self.defaults.lock();
+        d.virtualization_enabled = enabled;
+        d.modified_id = allocate_luid();
     }
 
     /// Update this token's `TokenVirtualizationAllowed` flag.
     #[inline]
     pub(crate) fn set_virtualization_allowed(&self, val: u32) {
-        self.defaults.lock().virtualization_allowed = val;
+        let mut d = self.defaults.lock();
+        d.virtualization_allowed = val;
+        d.modified_id = allocate_luid();
     }
 
     /// Update this token's originating logon session (`TokenOrigin`).
     #[inline]
     pub(crate) fn set_origin(&self, origin: u64) {
-        self.defaults.lock().origin = origin;
+        let mut d = self.defaults.lock();
+        d.origin = origin;
+        d.modified_id = allocate_luid();
     }
 
     /// Read this token's originating logon session (`TokenOrigin`).
@@ -428,6 +445,7 @@ impl TokenBody {
         let atom = &self.integrity_rid;
         if allow_raise {
             atom.store(new_rid, Ordering::Release);
+            self.defaults.lock().modified_id = allocate_luid();
             return true;
         }
         let mut raw = atom.load(Ordering::Acquire);
@@ -437,7 +455,12 @@ impl TokenBody {
                 return false;
             }
             match atom.compare_exchange_weak(raw, new_rid, Ordering::AcqRel, Ordering::Acquire) {
-                Ok(_) => return true,
+                Ok(_) => {
+                    if raw != new_rid {
+                        self.defaults.lock().modified_id = allocate_luid();
+                    }
+                    return true;
+                }
                 Err(now) => raw = now,
             }
         }
@@ -468,6 +491,7 @@ impl TokenBody {
             if !allowed {
                 return false;
             }
+            d.modified_id = allocate_luid();
             d.owner.replace(next)
         };
         drop(old);
@@ -512,7 +536,11 @@ impl TokenBody {
     /// dropping any replaced value outside the spinlock.
     pub(crate) fn set_primary_group(&self, sid: nk_security::Sid) {
         let next = alloc::sync::Arc::new(sid);
-        let old = self.defaults.lock().primary_group.replace(next);
+        let old = {
+            let mut d = self.defaults.lock();
+            d.modified_id = allocate_luid();
+            d.primary_group.replace(next)
+        };
         drop(old);
     }
 
@@ -520,7 +548,11 @@ impl TokenBody {
     /// replaced value outside the spinlock.
     pub(crate) fn set_default_dacl(&self, dacl: Option<nk_security::Acl>) {
         let next = dacl.map(alloc::sync::Arc::new);
-        let old = self.defaults.lock().default_dacl.replace(next);
+        let old = {
+            let mut d = self.defaults.lock();
+            d.modified_id = allocate_luid();
+            d.default_dacl.replace(next)
+        };
         drop(old);
     }
 
@@ -532,7 +564,9 @@ impl TokenBody {
     /// Update the token's UAC linked token (`TokenLinkedToken`) by weak
     /// `TokenId` LUID so mutual UAC pairs never form strong reference cycles.
     pub(crate) fn set_linked_token(&self, linked_id: Option<u64>) {
-        self.defaults.lock().linked_token_id = linked_id;
+        let mut d = self.defaults.lock();
+        d.linked_token_id = linked_id;
+        d.modified_id = allocate_luid();
     }
 
     /// Upgrade and return a counted reference to this token's linked token, if
@@ -551,7 +585,11 @@ impl TokenBody {
     /// dropping any replaced buffer outside the spinlock.
     pub(crate) fn set_audit_policy(&self, policy: Option<alloc::vec::Vec<u8>>) {
         let next = policy.map(alloc::sync::Arc::new);
-        let old = core::mem::replace(&mut self.defaults.lock().audit_policy, next);
+        let old = {
+            let mut d = self.defaults.lock();
+            d.modified_id = allocate_luid();
+            core::mem::replace(&mut d.audit_policy, next)
+        };
         drop(old);
     }
 
@@ -576,6 +614,7 @@ impl TokenBody {
             let d = self.defaults.lock();
             tok.session_id = d.session_id;
             tok.origin = d.origin;
+            tok.modified_id = d.modified_id;
             tok.mandatory_policy = d.mandatory_policy;
             tok.ui_access = d.ui_access;
             tok.virtualization_allowed = d.virtualization_allowed;
@@ -805,6 +844,9 @@ impl TokenBody {
                 }
                 return AdjustGroupsOutcome::BufferTooSmall(needed);
             }
+            if !changed.is_empty() {
+                d.modified_id = allocate_luid();
+            }
             (all_assigned, needed)
         };
 
@@ -883,7 +925,12 @@ impl TokenBody {
                 Ordering::AcqRel,
                 Ordering::Acquire,
             ) {
-                Ok(_) => return AdjustPrivilegesOutcome::Applied((prev, all_assigned), needed),
+                Ok(_) => {
+                    if old_mask != new_mask {
+                        self.defaults.lock().modified_id = allocate_luid();
+                    }
+                    return AdjustPrivilegesOutcome::Applied((prev, all_assigned), needed);
+                }
                 Err(actual) => old_mask = actual,
             }
         }

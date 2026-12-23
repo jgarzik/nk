@@ -673,7 +673,11 @@ pub(super) fn query_information_thread_core(
                 BasePriority: i32::from(target.base_priority() as i8),
             }))
         }
-        nk_process::info::ThreadQuery::Times => Ok(inline(&[0u8; 32])),
+        nk_process::info::ThreadQuery::Times => {
+            let mut times = [0u8; 32];
+            times[0..8].copy_from_slice(&target.create_time().to_le_bytes());
+            Ok(inline(&times))
+        }
         nk_process::info::ThreadQuery::QuerySetWin32StartAddress => {
             // SAFETY: `target` keeps the `ETHREAD` live; `START_ADDRESS` is initialized before start.
             let addr = unsafe { target.field_ptr(thread_layout::field::START_ADDRESS).read() };

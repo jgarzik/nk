@@ -25,8 +25,9 @@ and zero-alloc Authenticode/X.509/PKCS#7/RSA-4096 verification live in
   token (with Windows' default enabled/disabled privileges) and anonymous
   token (`S-1-5-7`). User and group SIDs are immutable; privilege enable bits
   mutate lock-free via `AtomicU64`, integrity RIDs lower via CAS, and mutable
-  defaults (default DACL, primary group, group attributes, owner) update
-  under `TokenBody::defaults` (`Rank::Descriptors`). All access and privilege
+  defaults (default DACL, primary group, group attributes, owner, and live
+  `modified_id` LUID bumped on every mutation) update under
+  `TokenBody::defaults` (`Rank::Descriptors`). All access and privilege
   checks read live snapshots. `SeSubProcessToken` gives child processes a
   distinct primary token whose object descriptor uses the child's defaults
   (verified against the Windows 10 oracle).

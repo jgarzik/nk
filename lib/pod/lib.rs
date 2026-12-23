@@ -1415,6 +1415,19 @@ impl_pod_struct!(nk_ntabi::alpc::ALPC_BASIC_INFORMATION {
     PortContext: nk_ntabi::UserVa,
 });
 
+impl_pod_struct!(nk_ntabi::alpc::ALPC_SERVER_SESSION_INFO {
+    SessionId: u32,
+    ProcessId: u32,
+});
+
+impl_pod_struct!(nk_ntabi::alpc::ALPC_PORT_COMPLETION_LIST_INFORMATION {
+    Buffer: nk_ntabi::UserVa,
+    Size: u32,
+    ConcurrencyCount: u32,
+    AttributeFlags: u32,
+    _pad: u32,
+});
+
 impl_pod_struct!(nk_ntabi::alpc::PORT_VIEW {
     Length: u32,
     _pad: u32,

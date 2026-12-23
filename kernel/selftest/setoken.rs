@@ -1457,6 +1457,28 @@ fn token_query() -> Result<(), &'static str> {
             if query(token, 0x7F) != (INVALID_INFO_CLASS, UNTOUCHED) {
                 return Err("a class there is not was answered");
             }
+            // Mutating a token must advance `ModifiedId` in snapshots.
+            let fresh = create(nk_security::token::Token::system())
+                .ok_or("failed to allocate temporary token for ModifiedId check")?;
+            let m0 = fresh.snapshot().modified_id;
+            if m0 == 0 {
+                return Err("fresh token ModifiedId is zero");
+            }
+            fresh.set_session_id(7);
+            let m1 = fresh.snapshot().modified_id;
+            if m1 <= m0 {
+                return Err("set_session_id did not advance ModifiedId");
+            }
+            let _ = fresh.adjust_privileges(false, &[(17, 2)], None);
+            let m2 = fresh.snapshot().modified_id;
+            if m2 <= m1 {
+                return Err("adjust_privileges did not advance ModifiedId");
+            }
+            if let Some(cur) = crate::kcore::thread::CurrentThread::get()
+                && cur.create_time() <= 0
+            {
+                return Err("current thread create_time not initialized");
+            }
             Ok(())
         })()
     };
