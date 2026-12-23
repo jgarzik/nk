@@ -44,7 +44,7 @@
 //! A link met on the way is replaced, together with everything before
 //! it, by its target, and the walk starts again from the root with the
 //! same options. A look-up follows at most [`MAX_LINK_DEPTH`] links. A
-//! target that is not an absolute path leads nowhere (`NameNotFound`).
+//! target that is not an absolute path is refused (`NameInvalid`).
 //! A link as the last component is followed too, unless the caller asks
 //! for the link itself ([`Options::open_link`]).
 //!
@@ -74,15 +74,15 @@ pub enum Error {
     /// An absolute path that does not start with `\`, or a relative one
     /// that does (`STATUS_OBJECT_PATH_SYNTAX_BAD`).
     PathSyntaxBad,
-    /// An empty component, or a path that names the root, `\??` or the
+    /// An empty component, a symbolic link's target that is not an
+    /// absolute path, or a path that names the root, `\??` or the
     /// starting directory where an entry is needed
     /// (`STATUS_OBJECT_NAME_INVALID`).
     NameInvalid,
     /// A component before the last names nothing, or the starting
     /// directory is not in the tree (`STATUS_OBJECT_PATH_NOT_FOUND`).
     PathNotFound,
-    /// The last component names nothing, or a symbolic link's target is
-    /// not an absolute path (`STATUS_OBJECT_NAME_NOT_FOUND`).
+    /// The last component names nothing (`STATUS_OBJECT_NAME_NOT_FOUND`).
     NameNotFound,
     /// The name is taken (`STATUS_OBJECT_NAME_COLLISION`).
     Collision,
@@ -232,7 +232,11 @@ enum Stop {
 enum Step {
     Stop(Stop),
     /// A symbolic link: walk this path instead.
-    Link(Vec<u16>),
+    Link {
+        to: Vec<u16>,
+        dir: DirId,
+        index: usize,
+    },
 }
 
 fn copy(text: &[u16]) -> Result<Vec<u16>, Error> {
@@ -338,7 +342,7 @@ impl<T> Tree<T> {
                 dir
             }
             None if leading => DirId::ROOT,
-            None if reparsed => return Err(Error::NameNotFound),
+            None if reparsed => return Err(Error::NameInvalid),
             None => return Err(Error::PathSyntaxBad),
         };
         if path.len() == usize::from(leading) {
@@ -391,7 +395,7 @@ impl<T> Tree<T> {
                     to.try_reserve_exact(path.len() - end)
                         .map_err(|_| Error::NoMemory)?;
                     to.extend_from_slice(&path[end..]);
-                    return Ok(Step::Link(to));
+                    return Ok(Step::Link { to, dir, index });
                 }
                 _ => {
                     let rest = end;
@@ -411,16 +415,17 @@ impl<T> Tree<T> {
         options: Options,
         follow_last: bool,
     ) -> Result<(Option<Vec<u16>>, Stop), Error> {
-        self.walk_recording(start, path, options, follow_last, None)
+        self.walk_recording(start, path, options, follow_last, None, None)
     }
 
-    fn walk_recording(
-        &self,
+    fn walk_recording<'a>(
+        &'a self,
         start: Option<DirId>,
         path: &[u16],
         options: Options,
         follow_last: bool,
         mut visited: Option<&mut Vec<DirId>>,
+        mut links: Option<&mut Vec<&'a T>>,
     ) -> Result<(Option<Vec<u16>>, Stop), Error> {
         let mut start = start;
         let mut replaced: Option<Vec<u16>> = None;
@@ -436,7 +441,14 @@ impl<T> Tree<T> {
                 visited.as_deref_mut(),
             )? {
                 Step::Stop(stop) => return Ok((replaced, stop)),
-                Step::Link(to) => {
+                Step::Link { to, dir, index } => {
+                    if let Some(ref mut link_list) = links
+                        && let Some(entries) = self.entries_of(dir)
+                        && let Node::SymbolicLink(_, entry) = &entries[index].node
+                    {
+                        link_list.try_reserve(1).map_err(|_| Error::NoMemory)?;
+                        link_list.push(entry);
+                    }
                     replaced = Some(to);
                     start = None;
                 }
@@ -454,7 +466,7 @@ impl<T> Tree<T> {
         path: &[u16],
         options: Options,
     ) -> Result<Outcome<'_, T>, Error> {
-        self.lookup_recording(start, path, options, None)
+        self.lookup_recording(start, path, options, None, None)
     }
 
     /// Like [`lookup`], recording every intermediate directory searched along
@@ -467,18 +479,33 @@ impl<T> Tree<T> {
         options: Options,
         visited: &mut Vec<DirId>,
     ) -> Result<Outcome<'_, T>, Error> {
-        self.lookup_recording(start, path, options, Some(visited))
+        self.lookup_recording(start, path, options, Some(visited), None)
     }
 
-    fn lookup_recording(
-        &self,
+    /// Like [`lookup_with_visited`], optionally recording every symbolic link
+    /// traversed along the way in `links` so the kernel can enforce
+    /// `SymbolicLinkAccessMask` without allocating on kernel-mode lookups.
+    pub fn lookup_with_trace<'a>(
+        &'a self,
         start: Option<DirId>,
         path: &[u16],
         options: Options,
         visited: Option<&mut Vec<DirId>>,
-    ) -> Result<Outcome<'_, T>, Error> {
+        links: Option<&mut Vec<&'a T>>,
+    ) -> Result<Outcome<'a, T>, Error> {
+        self.lookup_recording(start, path, options, visited, links)
+    }
+
+    fn lookup_recording<'a>(
+        &'a self,
+        start: Option<DirId>,
+        path: &[u16],
+        options: Options,
+        visited: Option<&mut Vec<DirId>>,
+        links: Option<&mut Vec<&'a T>>,
+    ) -> Result<Outcome<'a, T>, Error> {
         let (replaced, stop) =
-            self.walk_recording(start, path, options, !options.open_link, visited)?;
+            self.walk_recording(start, path, options, !options.open_link, visited, links)?;
         let path = replaced.as_deref().unwrap_or(path);
         match stop {
             Stop::Directory(dir) => Ok(Outcome {
@@ -972,13 +999,13 @@ mod tests {
             ("\\Dangling\\x", Err(Error::PathNotFound)),
             ("\\DanglingDeep", Err(Error::PathNotFound)),
             // A target that is not an absolute path.
-            ("\\Relative", Err(Error::NameNotFound)),
-            ("\\Relative\\x", Err(Error::NameNotFound)),
+            ("\\Relative", Err(Error::NameInvalid)),
+            ("\\Relative\\x", Err(Error::NameInvalid)),
         ];
         let mut tree = booted();
         link(&mut tree, "\\Empty", "");
         check(&tree, ANY_CASE, &cases);
-        check(&tree, ANY_CASE, &[("\\Empty", Err(Error::NameNotFound))]);
+        check(&tree, ANY_CASE, &[("\\Empty", Err(Error::NameInvalid))]);
         // A link made before its target works once the target exists.
         object(&mut tree, "\\Device\\Gone", 8);
         check(&tree, ANY_CASE, &[("\\Dangling\\x", ok("obj:8", "\\x"))]);
@@ -1655,7 +1682,7 @@ mod tests {
             return Err(if links == 0 {
                 Error::PathSyntaxBad
             } else {
-                Error::NameNotFound
+                Error::NameInvalid
             });
         }
         if path == "\\" {

@@ -68,23 +68,23 @@ pub(super) struct MountedHive {
 }
 
 /// Fallible clone of a `&str` into an owned `String`.
-pub(super) fn try_string(s: &str) -> Result<String, NTSTATUS> {
+pub(super) fn try_string(s: &str) -> Result<String, NtError> {
     let mut out = String::new();
     out.try_reserve_exact(s.len())
-        .map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
+        .map_err(|_| nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES))?;
     out.push_str(s);
     Ok(out)
 }
 
 /// Fallible concatenation of two string slices into an owned `String`.
-pub(super) fn try_concat_str(a: &str, b: &str) -> Result<String, NTSTATUS> {
+pub(super) fn try_concat_str(a: &str, b: &str) -> Result<String, NtError> {
     let len = a
         .len()
         .checked_add(b.len())
-        .ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
+        .ok_or(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES))?;
     let mut out = String::new();
     out.try_reserve_exact(len)
-        .map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
+        .map_err(|_| nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES))?;
     out.push_str(a);
     out.push_str(b);
     Ok(out)
@@ -101,11 +101,11 @@ pub(super) fn with_mounts_read<R>(f: impl FnOnce(&[MountedHive]) -> R) -> R {
 /// preserving the `MOUNTS -> HIVE` lock order.
 pub(super) fn guard_not_mounted<R>(
     key: KeyId,
-    f: impl FnOnce() -> Result<R, NTSTATUS>,
-) -> Result<R, NTSTATUS> {
+    f: impl FnOnce() -> Result<R, NtError>,
+) -> Result<R, NtError> {
     with_mounts_read(|mounts| {
         if mounts.iter().any(|m| m.root == key) {
-            return Err(STATUS_CANNOT_DELETE);
+            return Err(nk_ntabi::nt_err!(STATUS_CANNOT_DELETE));
         }
         f()
     })
@@ -138,17 +138,17 @@ fn next_mount_id() -> MountId {
     MountId(NEXT_MOUNT_ID.fetch_add(1, Ordering::Relaxed))
 }
 
-fn save_err(e: SaveError) -> NTSTATUS {
+fn save_err(e: SaveError) -> NtError {
     match e {
         SaveError::Tree(te) => status(te),
-        SaveError::NoMemory => STATUS_INSUFFICIENT_RESOURCES,
-        SaveError::TooLarge => STATUS_REGISTRY_IO_FAILED,
+        SaveError::NoMemory => nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES),
+        SaveError::TooLarge => nk_ntabi::nt_err!(STATUS_REGISTRY_IO_FAILED),
     }
 }
 
-fn import_err(e: ImportError) -> NTSTATUS {
+fn import_err(e: ImportError) -> NtError {
     match e {
-        ImportError::File(_) => STATUS_REGISTRY_CORRUPT,
+        ImportError::File(_) => nk_ntabi::nt_err!(STATUS_REGISTRY_CORRUPT),
         ImportError::Tree(te) => status(te),
     }
 }
@@ -160,7 +160,7 @@ fn next_seq(cur: u32) -> u32 {
 
 /// Read an entire NT file path into memory using `rq` for access
 /// validation on the open.
-fn read_nt_file_as(path: &str, rq: Option<&Requestor<'_>>) -> Result<Vec<u8>, NTSTATUS> {
+fn read_nt_file_as(path: &str, rq: Option<&Requestor<'_>>) -> Result<Vec<u8>, NtError> {
     let req = OpenRequest {
         desired_access: GENERIC_READ_SYNC,
         share_access: SHARE_RWD,
@@ -180,15 +180,15 @@ fn read_nt_file_as(path: &str, rq: Option<&Requestor<'_>>) -> Result<Vec<u8>, NT
             .map_err(IoError::status)?;
         let eof = i64::from_le_bytes(std_info[8..16].try_into().unwrap_or([0; 8]));
         let Ok(total) = usize::try_from(eof) else {
-            return Err(STATUS_REGISTRY_CORRUPT);
+            return Err(nk_ntabi::nt_err!(STATUS_REGISTRY_CORRUPT));
         };
         if total > MAX_HIVE_BYTES {
-            return Err(STATUS_REGISTRY_CORRUPT);
+            return Err(nk_ntabi::nt_err!(STATUS_REGISTRY_CORRUPT));
         }
         {
             let mut buf = buf_cell.borrow_mut();
             if buf.try_reserve_exact(total).is_err() {
-                return Err(STATUS_INSUFFICIENT_RESOURCES);
+                return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
             }
             buf.resize(total, 0);
         }
@@ -197,17 +197,19 @@ fn read_nt_file_as(path: &str, rq: Option<&Requestor<'_>>) -> Result<Vec<u8>, NT
         while off < total {
             let chunk = (total - off).min(tmp.len());
             match kf.read_at(off as i64, &mut tmp[..chunk]) {
-                Ok(r) if nt_success(r.status) && r.information > 0 => {
-                    let got = r.information.min(chunk);
-                    buf_cell.borrow_mut()[off..off + got].copy_from_slice(&tmp[..got]);
-                    off += got;
-                }
-                Ok(r) if !nt_success(r.status) => {
-                    return Err(r.status);
-                }
-                Ok(_) => {
-                    return Err(STATUS_REGISTRY_IO_FAILED);
-                }
+                Ok(r) => match NtSuccess::from_status(r.status) {
+                    Ok(_) if r.information > 0 => {
+                        let got = r.information.min(chunk);
+                        buf_cell.borrow_mut()[off..off + got].copy_from_slice(&tmp[..got]);
+                        off += got;
+                    }
+                    Ok(_) => {
+                        return Err(nk_ntabi::nt_err!(STATUS_REGISTRY_IO_FAILED));
+                    }
+                    Err(err) => {
+                        return Err(err);
+                    }
+                },
                 Err(e) => {
                     return Err(IoError::status(e));
                 }
@@ -219,35 +221,30 @@ fn read_nt_file_as(path: &str, rq: Option<&Requestor<'_>>) -> Result<Vec<u8>, NT
 
 /// Write `data` at offset `start` on an open kernel file in chunks,
 /// verifying completion status and exact byte counts.
-fn write_chunks(file: &KernelFile, start: usize, data: &[u8]) -> Result<(), NTSTATUS> {
+fn write_chunks(file: &KernelFile, start: usize, data: &[u8]) -> Result<(), NtError> {
     let mut off = 0usize;
     while off < data.len() {
         let chunk = (data.len() - off).min(IO_CHUNK);
         let r = file
             .write_at((start + off) as i64, &data[off..off + chunk])
             .map_err(IoError::status)?;
-        if !nt_success(r.status) {
-            return Err(r.status);
-        }
+        NtSuccess::from_status(r.status)?;
         if r.information != chunk {
-            return Err(STATUS_REGISTRY_IO_FAILED);
+            return Err(nk_ntabi::nt_err!(STATUS_REGISTRY_IO_FAILED));
         }
         off += chunk;
     }
     Ok(())
 }
 
-fn flush_checked(file: &KernelFile) -> Result<(), NTSTATUS> {
+fn flush_checked(file: &KernelFile) -> Result<(), NtError> {
     let r = file.flush().map_err(IoError::status)?;
-    if nt_success(r.status) {
-        Ok(())
-    } else {
-        Err(r.status)
-    }
+    NtSuccess::from_status(r.status)?;
+    Ok(())
 }
 
 /// Create/overwrite an NT file with `data` and flush it to disk.
-fn write_new_file(path: &str, data: &[u8]) -> Result<(), NTSTATUS> {
+fn write_new_file(path: &str, data: &[u8]) -> Result<(), NtError> {
     let req = OpenRequest {
         desired_access: GENERIC_RW_SYNC,
         share_access: SHARE_RW,
@@ -279,14 +276,14 @@ fn atomic_flush_hive(
     prev_image: Option<&[u8]>,
     new_image: &[u8],
     log_committed: &Cell<bool>,
-) -> Result<(), NTSTATUS> {
+) -> Result<(), NtError> {
     let dirty = log::diff_dirty_pages(prev_image, new_image).map_err(|e| match e {
-        LogError::NoMemory => STATUS_INSUFFICIENT_RESOURCES,
-        _ => STATUS_REGISTRY_IO_FAILED,
+        LogError::NoMemory => nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES),
+        _ => nk_ntabi::nt_err!(STATUS_REGISTRY_IO_FAILED),
     })?;
     let log_bytes = log::build_log_file(new_image, new_seq, &dirty).map_err(|e| match e {
-        LogError::NoMemory => STATUS_INSUFFICIENT_RESOURCES,
-        _ => STATUS_REGISTRY_IO_FAILED,
+        LogError::NoMemory => nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES),
+        _ => nk_ntabi::nt_err!(STATUS_REGISTRY_IO_FAILED),
     })?;
 
     seh::drop_on_unwind((dirty, log_bytes), |(dirty, log_bytes)| {
@@ -331,9 +328,7 @@ fn atomic_flush_hive(
                 let r = kf
                     .set_information(FILE_END_OF_FILE_INFORMATION, &eof)
                     .map_err(IoError::status)?;
-                if !nt_success(r.status) {
-                    return Err(r.status);
-                }
+                NtSuccess::from_status(r.status)?;
             }
             flush_checked(kf)?;
 
@@ -413,7 +408,7 @@ fn update_hivelist(reg_path: &str, file_path: Option<&str>) {
 fn resolve_captured_oa_path(
     rq: &Requestor<'_>,
     oa: &CapturedObjectAttributes,
-) -> Result<String, NTSTATUS> {
+) -> Result<String, NtError> {
     let root = oa.root();
     let rel_str = crate::rt::try_utf16_lossy(oa.name().unwrap_or(&[]))?;
     if root.is_null() {
@@ -439,16 +434,16 @@ fn resolve_captured_oa_path(
 
 /// Strip `\REGISTRY\` (case-insensitive) prefix from an NT registry key path to
 /// obtain the path relative to `Hive::root()`.
-fn strip_registry_root(path: &str) -> Result<&str, NTSTATUS> {
+fn strip_registry_root(path: &str) -> Result<&str, NtError> {
     let trimmed = path.trim_start_matches('\\');
     let mut parts = trimmed.splitn(2, '\\');
     let first = parts.next().unwrap_or("");
     if !first.eq_ignore_ascii_case("REGISTRY") {
-        return Err(STATUS_OBJECT_PATH_SYNTAX_BAD);
+        return Err(nk_ntabi::nt_err!(STATUS_OBJECT_PATH_SYNTAX_BAD));
     }
     let rest = parts.next().unwrap_or("").trim_matches('\\');
     if rest.is_empty() {
-        return Err(STATUS_INVALID_PARAMETER);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     }
     Ok(rest)
 }
@@ -459,7 +454,7 @@ fn strip_registry_root(path: &str) -> Result<&str, NTSTATUS> {
 fn read_and_recover_hive(
     file_path: &str,
     rq: Option<&Requestor<'_>>,
-) -> Result<(Vec<u8>, u32, usize, Option<LogSlot>), NTSTATUS> {
+) -> Result<(Vec<u8>, u32, usize, Option<LogSlot>), NtError> {
     let log1_path = try_concat_str(file_path, ".LOG1")?;
     let log2_path = try_concat_str(file_path, ".LOG2")?;
     struct ReadState {
@@ -496,9 +491,11 @@ fn read_and_recover_hive(
                     Err(LogError::BadPrimary)
                     | Err(LogError::MissingLog)
                     | Err(LogError::Corrupt) => {
-                        return Err(STATUS_REGISTRY_CORRUPT);
+                        return Err(nk_ntabi::nt_err!(STATUS_REGISTRY_CORRUPT));
                     }
-                    Err(LogError::NoMemory) => return Err(STATUS_INSUFFICIENT_RESOURCES),
+                    Err(LogError::NoMemory) => {
+                        return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
+                    }
                 };
             let seq = if primary.len() >= 8 {
                 u32::from_le_bytes([primary[4], primary[5], primary[6], primary[7]])
@@ -512,8 +509,8 @@ fn read_and_recover_hive(
 
 /// Validate and stage a REGF image into a standalone temporary `Hive` so
 /// corrupt hives fail before any live `HIVE` mutation.
-fn stage_regf_image(primary: &[u8]) -> Result<(nk_registry::Hive, KeyId), NTSTATUS> {
-    let regf = Regf::parse(primary).map_err(|_| STATUS_REGISTRY_CORRUPT)?;
+fn stage_regf_image(primary: &[u8]) -> Result<(nk_registry::Hive, KeyId), NtError> {
+    let regf = Regf::parse(primary).map_err(|_| nk_ntabi::nt_err!(STATUS_REGISTRY_CORRUPT))?;
     let mut staged = nk_registry::Hive::new();
     let staged_root = staged.root().map_err(status)?;
     nk_registry::import(&mut staged, staged_root, &regf).map_err(import_err)?;
@@ -528,7 +525,7 @@ fn load_hive_internal(
     reg_full: &str,
     file_path: &str,
     rq: Option<&Requestor<'_>>,
-) -> Result<KeyId, NTSTATUS> {
+) -> Result<KeyId, NtError> {
     let rel = strip_registry_root(reg_full)?;
     with_flush_lock(|| {
         let (primary, seq, replayed, active_slot) = read_and_recover_hive(file_path, rq)?;
@@ -538,7 +535,7 @@ fn load_hive_internal(
         for part in rel.split('\\').filter(|p| !p.is_empty()) {
             parts_wide
                 .try_reserve(1)
-                .map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
+                .map_err(|_| nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES))?;
             parts_wide.push(try_wide(part)?);
         }
         let mut canonical_reg = try_concat_str("\\REGISTRY\\", rel)?;
@@ -562,7 +559,7 @@ fn load_hive_internal(
             let mut mounts = MOUNTS.lock();
             mounts
                 .try_reserve(1)
-                .map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
+                .map_err(|_| nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES))?;
             let stamp = now();
             let mut hive = HIVE.lock();
             let mut cur = hive.root().map_err(status)?;
@@ -605,7 +602,7 @@ fn load_hive_internal(
             }
             if mounts.iter().any(|m| m.root == cur) {
                 rollback_created(&mut hive, &mut mounts, first_created, cur);
-                return Err(STATUS_OBJECT_NAME_COLLISION);
+                return Err(nk_ntabi::nt_err!(STATUS_OBJECT_NAME_COLLISION));
             }
             if let Err(e) = hive.graft(cur, &staged, staged_root) {
                 rollback_created(&mut hive, &mut mounts, first_created, cur);
@@ -678,7 +675,7 @@ impl Drop for FlushCommitGuard {
 /// Returns `Ok(write_seq)` where `write_seq` is the `HiveState::write_seq` value
 /// captured under `HIVE.read()` when the flushed image was serialized (or
 /// verified clean).
-fn flush_mount_locked(key: KeyId) -> Result<u64, NTSTATUS> {
+fn flush_mount_locked(key: KeyId) -> Result<u64, NtError> {
     // Snapshot mount metadata briefly under `MOUNTS.read()` + `HIVE.read()` —
     // never serialize or clone large buffers while holding `MOUNTS` + `HIVE`.
     let meta = {
@@ -755,7 +752,7 @@ fn flush_mount_locked(key: KeyId) -> Result<u64, NTSTATUS> {
             &g.log_committed,
         )?;
         g.log_committed.set(false);
-        Ok::<_, NTSTATUS>(PoolArc::clone(&g.new_image))
+        Ok::<_, NtError>(PoolArc::clone(&g.new_image))
     })?;
 
     let mut mounts = MOUNTS.lock();
@@ -779,7 +776,7 @@ fn flush_mount_locked(key: KeyId) -> Result<u64, NTSTATUS> {
 }
 
 /// Flush a single mounted hive by its `root` (or any descendant) `KeyId`.
-fn flush_mount_by_key(key: KeyId) -> Result<(), NTSTATUS> {
+fn flush_mount_by_key(key: KeyId) -> Result<(), NtError> {
     with_flush_lock(|| flush_mount_locked(key).map(|_| ()))
 }
 
@@ -802,8 +799,10 @@ pub(crate) fn load_drivers_hive() {
         None,
     ) {
         Ok(_) => kprintln!("cm: loaded \\SystemRoot\\System32\\Config\\DRIVERS"),
-        Err(STATUS_OBJECT_NAME_NOT_FOUND | STATUS_OBJECT_PATH_NOT_FOUND) => {}
-        Err(st) => kprintln!("cm: could not load DRIVERS hive: {st:#x}"),
+        Err(e)
+            if e == nk_ntabi::nt_err!(STATUS_OBJECT_NAME_NOT_FOUND)
+                || e == nk_ntabi::nt_err!(STATUS_OBJECT_PATH_NOT_FOUND) => {}
+        Err(st) => kprintln!("cm: could not load DRIVERS hive: {:#x}", st.as_raw()),
     }
 }
 
@@ -852,7 +851,8 @@ pub(crate) fn initialize_registry(rq: &Requestor<'_>, _boot_condition: u16) -> N
                                     }
                                     Err(st) => {
                                         kprintln!(
-                                            "cm: failed to stage recovered SYSTEM hive: {st:#x}"
+                                            "cm: failed to stage recovered SYSTEM hive: {:#x}",
+                                            st.as_raw()
                                         );
                                     }
                                 }
@@ -919,8 +919,13 @@ pub(crate) fn initialize_registry(rq: &Requestor<'_>, _boot_condition: u16) -> N
         ] {
             if let Err(st) = load_hive_internal(reg, file, None) {
                 // Missing optional hives are normal in minimal images.
-                if st != STATUS_OBJECT_NAME_NOT_FOUND && st != STATUS_OBJECT_PATH_NOT_FOUND {
-                    kprintln!("cm: NtInitializeRegistry could not load {file}: {st:#x}");
+                if st != nk_ntabi::nt_err!(STATUS_OBJECT_NAME_NOT_FOUND)
+                    && st != nk_ntabi::nt_err!(STATUS_OBJECT_PATH_NOT_FOUND)
+                {
+                    kprintln!(
+                        "cm: NtInitializeRegistry could not load {file}: {:#x}",
+                        st.as_raw()
+                    );
                 }
             }
         }
@@ -969,10 +974,14 @@ fn link_key_to_hive(link: &str, target: &str) {
                 &bytes,
             )
         }
-        Ok((_, false)) | Err(STATUS_OBJECT_NAME_NOT_FOUND | STATUS_OBJECT_NAME_COLLISION) => {
+        Ok((_, false)) => STATUS_SUCCESS,
+        Err(e)
+            if e == nk_ntabi::nt_err!(STATUS_OBJECT_NAME_NOT_FOUND)
+                || e == nk_ntabi::nt_err!(STATUS_OBJECT_NAME_COLLISION) =>
+        {
             STATUS_SUCCESS
         }
-        Err(st) => st,
+        Err(st) => st.as_raw(),
     };
     if st != STATUS_SUCCESS {
         kprintln!("cm: could not link {link} to {target}: {st:#x}");
@@ -1025,9 +1034,7 @@ pub(crate) fn save_key_ex(
             let eof_res = kf
                 .set_information(FILE_END_OF_FILE_INFORMATION, &eof)
                 .map_err(IoError::status)?;
-            if !nt_success(eof_res.status) {
-                return Err(eof_res.status);
-            }
+            NtSuccess::from_status(eof_res.status)?;
             flush_checked(kf)
         })
     })?;
@@ -1064,7 +1071,9 @@ pub(super) fn load_key_ex_captured(
         (Cell::new(Some(target_oa)), reg_path, file_path),
         |(oa_cell, reg_path, file_path)| {
             load_hive_internal(reg_path, file_path, Some(rq))?;
-            oa_cell.take().ok_or(STATUS_INVALID_PARAMETER)
+            oa_cell
+                .take()
+                .ok_or(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER))
         },
     )?;
     if open_root {
@@ -1088,7 +1097,9 @@ pub(super) fn unload_key2_captured(
         let key = {
             let mounts = MOUNTS.read();
             let hive = HIVE.read();
-            let root_id = hive.root_id().ok_or(STATUS_OBJECT_NAME_NOT_FOUND)?;
+            let root_id = hive
+                .root_id()
+                .ok_or(nk_ntabi::nt_err!(STATUS_OBJECT_NAME_NOT_FOUND))?;
             let key = hive.open(root_id, &rel_wide).map_err(status)?;
             // Only an exact mounted hive root may be unloaded (never arbitrary keys).
             if !mounts.iter().any(|m| m.root == key) {
@@ -1134,7 +1145,7 @@ pub(super) fn unload_key2_captured(
             hive.closed(key);
             if let Err(err) = hive.remove_subtree(key, force) {
                 hive.opened(key);
-                return Err(status(err).into());
+                return Err(status(err));
             }
             hive.bump_write_seq();
             drop(hive);

@@ -8,6 +8,7 @@
 //! frame allocation stay in `kernel/arch/{x86_64/{vtd,amdvi}.rs, aarch64/smmu.rs}`
 //! and `kernel/hal/iommu.rs`.
 
+use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
 pub const PAGE_SIZE: u64 = 4096;
@@ -90,6 +91,15 @@ impl PciBdf {
     }
 }
 
+/// Hardware IOMMU source-aliasing group: `(unit, id)` where every PCI function
+/// resolving to the same `MappingGroup` shares one hardware Device Table,
+/// Stream Table, or Context Entry and must share one translation domain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct MappingGroup {
+    pub unit: usize,
+    pub id: u32,
+}
+
 /// Errors from IOMMU page-table mapping operations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IommuMapError {
@@ -115,13 +125,16 @@ pub trait IommuTableMem {
 /// Free-interval allocator for a single IOMMU domain's IOVA space.
 ///
 /// Tracks sorted, non-overlapping free intervals `[start, end)` in 4 KiB page
-/// multiples and supports carving out reserved regions (RMRR / identity maps)
-/// plus coalescing on free.
+/// multiples and supports carving out reserved regions (RMRR / identity maps),
+/// widening for aliased devices with different address limits, and coalescing
+/// on free.
 pub struct IovaAllocator {
     /// Sorted free intervals `(start_byte, end_byte)` (page-aligned, `start < end`).
     free: Vec<(u64, u64)>,
-    window_start: u64,
-    window_end: u64,
+    /// Sorted, disjoint covered windows `(start, end)`. At most two: the
+    /// legacy `< 16 MiB` window and the default `[2 GiB, 3.75 GiB)` window.
+    windows: [(u64, u64); 2],
+    window_count: usize,
 }
 
 impl IovaAllocator {
@@ -137,26 +150,119 @@ impl IovaAllocator {
         free.push((start, end));
         Some(Self {
             free,
-            window_start: start,
-            window_end: end,
+            windows: [(start, end), (0, 0)],
+            window_count: 1,
         })
+    }
+
+    fn window_for_limit(max_addr: u64) -> Option<(u64, u64)> {
+        let (base, limit) = if max_addr >= DEFAULT_IOVA_BASE + PAGE_SIZE {
+            (
+                DEFAULT_IOVA_BASE,
+                max_addr.saturating_add(1).min(DEFAULT_IOVA_LIMIT),
+            )
+        } else {
+            (LEGACY_IOVA_BASE, max_addr.saturating_add(1))
+        };
+        let start = base.checked_add(PAGE_SIZE - 1)? & PAGE_MASK;
+        let end = limit & PAGE_MASK;
+        (start < end).then_some((start, end))
     }
 
     /// Create an allocator with the default non-identity window appropriate for
     /// a device that can drive addresses up to `max_addr` (inclusive).
     pub fn for_limit(max_addr: u64) -> Option<Self> {
-        if max_addr >= DEFAULT_IOVA_BASE + PAGE_SIZE {
-            let end = max_addr.saturating_add(1).min(DEFAULT_IOVA_LIMIT);
-            Self::new(DEFAULT_IOVA_BASE, end)
-        } else {
-            let end = max_addr.saturating_add(1);
-            Self::new(LEGACY_IOVA_BASE, end)
+        let (start, end) = Self::window_for_limit(max_addr)?;
+        Self::new(start, end)
+    }
+
+    /// Widen this allocator so a second aliased device with DMA limit
+    /// `max_addr` can also allocate within its reachable window. Never exposes
+    /// the gap between the legacy `< 16 MiB` window and `DEFAULT_IOVA_BASE`.
+    pub fn widen_for_limit(&mut self, max_addr: u64) -> bool {
+        let Some((t_start, t_end)) = Self::window_for_limit(max_addr) else {
+            return false;
+        };
+        // Check if an existing window already starts at `t_start`.
+        for idx in 0..self.window_count {
+            let (ws, we) = self.windows[idx];
+            if ws <= t_start && t_end <= we {
+                return true;
+            }
+            if ws == t_start && t_end > we {
+                // Extend this window upward by `[we, t_end)`.
+                if !self.insert_free_span(we, t_end) {
+                    return false;
+                }
+                self.windows[idx].1 = t_end;
+                return true;
+            }
         }
+        // Disjoint second window (legacy <-> default).
+        if self.window_count >= 2 {
+            return false;
+        }
+        if !self.insert_free_span(t_start, t_end) {
+            return false;
+        }
+        let pos = usize::from(self.window_count == 1 && self.windows[0].0 < t_start);
+        if pos == 0 && self.window_count == 1 {
+            self.windows[1] = self.windows[0];
+        }
+        self.windows[pos] = (t_start, t_end);
+        self.window_count += 1;
+        true
+    }
+
+    fn insert_free_span(&mut self, start: u64, end: u64) -> bool {
+        let pos = self.free.partition_point(|&(s, _)| s < start);
+        let merge_prev = pos > 0 && self.free[pos - 1].1 == start;
+        let merge_next = pos < self.free.len() && self.free[pos].0 == end;
+        match (merge_prev, merge_next) {
+            (true, true) => {
+                let next_end = self.free[pos].1;
+                self.free[pos - 1].1 = next_end;
+                self.free.remove(pos);
+            }
+            (true, false) => {
+                self.free[pos - 1].1 = end;
+            }
+            (false, true) => {
+                self.free[pos].0 = start;
+            }
+            (false, false) => {
+                if self.free.try_reserve(1).is_err() {
+                    return false;
+                }
+                self.free.insert(pos, (start, end));
+            }
+        }
+        true
+    }
+
+    fn within_windows(&self, start: u64, end: u64) -> bool {
+        self.windows[..self.window_count]
+            .iter()
+            .any(|&(ws, we)| start >= ws && end <= we)
+    }
+
+    /// Fallibly snapshot this allocator so a failed multi-step operation (such
+    /// as an aliased device join or RMRR reservation) can restore the exact
+    /// pre-existing free intervals and windows without leaking IOVA space.
+    pub fn try_clone(&self) -> Option<Self> {
+        let mut free = Vec::new();
+        free.try_reserve_exact(self.free.len()).ok()?;
+        free.extend_from_slice(&self.free);
+        Some(Self {
+            free,
+            windows: self.windows,
+            window_count: self.window_count,
+        })
     }
 
     /// Carve `[base, base + pages * PAGE_SIZE)` out of the free pool so dynamic
     /// allocations never collide with reserved/RMRR or explicit logical ranges.
-    /// No-op for ranges outside this allocator's window.
+    /// No-op for ranges outside this allocator's windows.
     pub fn reserve(&mut self, base: u64, pages: usize) -> bool {
         let Some(bytes) = (pages as u64).checked_mul(PAGE_SIZE) else {
             return false;
@@ -165,7 +271,10 @@ impl IovaAllocator {
         let Some(r_end) = r_start.checked_add(bytes) else {
             return false;
         };
-        if r_end <= self.window_start || r_start >= self.window_end {
+        let overlaps_any = self.windows[..self.window_count]
+            .iter()
+            .any(|&(ws, we)| r_end > ws && r_start < we);
+        if !overlaps_any {
             return true;
         }
         let mut i = 0;
@@ -204,6 +313,38 @@ impl IovaAllocator {
         self.alloc_in_range(pages, 0, max_addr, align_pages)
     }
 
+    fn take_from_interval(
+        &mut self,
+        i: usize,
+        min_addr: u64,
+        cap: u64,
+        bytes: u64,
+        align: u64,
+    ) -> Option<u64> {
+        let (s, e) = self.free[i];
+        let floor = s.max(min_addr);
+        if floor >= e {
+            return None;
+        }
+        let aligned = floor.checked_add(align - 1)? & !(align - 1);
+        let end = aligned.checked_add(bytes)?;
+        if end <= e && end <= cap {
+            if aligned == s && end == e {
+                self.free.remove(i);
+            } else if aligned == s {
+                self.free[i] = (end, e);
+            } else if end == e {
+                self.free[i] = (s, aligned);
+            } else {
+                self.free.try_reserve(1).ok()?;
+                self.free[i] = (s, aligned);
+                self.free.insert(i + 1, (end, e));
+            }
+            return Some(aligned);
+        }
+        None
+    }
+
     /// Allocate `pages` contiguous IOVA pages aligned to `align_pages` pages
     /// (power of two >= 1) within `[min_addr, max_addr]` (inclusive).
     pub fn alloc_in_range(
@@ -219,27 +360,23 @@ impl IovaAllocator {
         let bytes = (pages as u64).checked_mul(PAGE_SIZE)?;
         let align = (align_pages as u64).checked_mul(PAGE_SIZE)?;
         let cap = max_addr.saturating_add(1);
-        for i in 0..self.free.len() {
-            let (s, e) = self.free[i];
-            let floor = s.max(min_addr);
-            if floor >= e {
-                continue;
-            }
-            let aligned = floor.checked_add(align - 1)? & !(align - 1);
-            let end = aligned.checked_add(bytes)?;
-            if end <= e && end <= cap {
-                if aligned == s && end == e {
-                    self.free.remove(i);
-                } else if aligned == s {
-                    self.free[i] = (end, e);
-                } else if end == e {
-                    self.free[i] = (s, aligned);
-                } else {
-                    self.free.try_reserve(1).ok()?;
-                    self.free[i] = (s, aligned);
-                    self.free.insert(i + 1, (end, e));
+        // When a shared domain has both a legacy (< 16 MiB) and a default
+        // (>= 2 GiB) window, prefer the upper window for 32/64-bit devices so
+        // they do not starve a co-aliased legacy device.
+        if min_addr == 0 && max_addr >= DEFAULT_IOVA_BASE + PAGE_SIZE {
+            for i in 0..self.free.len() {
+                if self.free[i].1 <= DEFAULT_IOVA_BASE {
+                    continue;
                 }
-                return Some(aligned);
+                if let Some(addr) = self.take_from_interval(i, DEFAULT_IOVA_BASE, cap, bytes, align)
+                {
+                    return Some(addr);
+                }
+            }
+        }
+        for i in 0..self.free.len() {
+            if let Some(addr) = self.take_from_interval(i, min_addr, cap, bytes, align) {
+                return Some(addr);
             }
         }
         None
@@ -258,7 +395,7 @@ impl IovaAllocator {
         let Some(end) = iova.checked_add(bytes) else {
             return false;
         };
-        if iova < self.window_start || end > self.window_end {
+        if !self.within_windows(iova, end) {
             return false;
         }
         let pos = self.free.partition_point(|&(s, _)| s < iova);
@@ -268,28 +405,772 @@ impl IovaAllocator {
         if pos < self.free.len() && self.free[pos].0 < end {
             return false;
         }
-        let merge_prev = pos > 0 && self.free[pos - 1].1 == iova;
-        let merge_next = pos < self.free.len() && self.free[pos].0 == end;
-        match (merge_prev, merge_next) {
-            (true, true) => {
-                let next_end = self.free[pos].1;
-                self.free[pos - 1].1 = next_end;
-                self.free.remove(pos);
+        self.insert_free_span(iova, end)
+    }
+}
+
+/// Hardware backend operations consumed by [`IommuCoordinator`].
+pub trait IommuBackend {
+    fn covers_bdf(&self, bdf: PciBdf) -> bool;
+    fn mapping_group(&self, bdf: PciBdf) -> Option<MappingGroup>;
+    fn max_iova_exclusive(&self) -> u64;
+    /// Append firmware-reserved `(base, limit)` identity ranges applying to
+    /// `bdf` into `out`; return `false` on allocation failure.
+    fn reserved_ranges_for(&self, bdf: PciBdf, out: &mut Vec<(u64, u64)>) -> bool;
+    fn create_domain(&mut self) -> Option<u32>;
+    fn destroy_domain(&mut self, hw_domain: u32);
+    fn attach_bdf(&mut self, bdf: PciBdf, hw_domain: u32) -> bool;
+    fn detach_bdf(&mut self, bdf: PciBdf);
+    fn lookup_page(&self, hw_domain: u32, iova: u64) -> Option<u64>;
+    fn map_page(
+        &mut self,
+        hw_domain: u32,
+        iova: u64,
+        pa: u64,
+        read: bool,
+        write: bool,
+    ) -> Result<(), IommuMapError>;
+    fn unmap_page(&mut self, hw_domain: u32, iova: u64) -> Option<u64>;
+    fn flush_domain(&mut self, hw_domain: u32);
+}
+
+struct ManagedDomain {
+    hw: u32,
+    iova: IovaAllocator,
+    attached_bdfs: Vec<PciBdf>,
+    fault_reporting: bool,
+}
+
+struct DefaultGroupEntry {
+    domain: u32,
+    bdf_refs: BTreeMap<PciBdf, u32>,
+}
+
+/// Pure `#![no_std]` IOMMU domain & aliasing coordinator shared between
+/// `kernel/hal/iommu.rs` and host unit tests.
+///
+/// Devices resolving to the same [`MappingGroup`] share a single default
+/// domain because they share one hardware Device Table, Stream Table, or
+/// Context Entry.
+pub struct IommuCoordinator<B: IommuBackend> {
+    hw: B,
+    domains: BTreeMap<u32, ManagedDomain>,
+    default_groups: BTreeMap<MappingGroup, DefaultGroupEntry>,
+    next_id: u32,
+}
+
+impl<B: IommuBackend> IommuCoordinator<B> {
+    pub fn new(hw: B) -> Self {
+        Self {
+            hw,
+            domains: BTreeMap::new(),
+            default_groups: BTreeMap::new(),
+            next_id: 1,
+        }
+    }
+
+    pub fn backend(&self) -> &B {
+        &self.hw
+    }
+
+    pub fn backend_mut(&mut self) -> &mut B {
+        &mut self.hw
+    }
+
+    pub fn contains_domain(&self, domain: u32) -> bool {
+        self.domains.contains_key(&domain)
+    }
+
+    pub fn hw_domain(&self, domain: u32) -> Option<u32> {
+        self.domains.get(&domain).map(|d| d.hw)
+    }
+
+    pub fn create_domain(&mut self, max_addr: u64) -> Option<u32> {
+        let iova = IovaAllocator::for_limit(max_addr)?;
+        let hw = self.hw.create_domain()?;
+        let id = self.next_id;
+        let Some(next) = id.checked_add(1) else {
+            self.hw.destroy_domain(hw);
+            return None;
+        };
+        self.next_id = next;
+        self.domains.insert(
+            id,
+            ManagedDomain {
+                hw,
+                iova,
+                attached_bdfs: Vec::new(),
+                fault_reporting: true,
+            },
+        );
+        Some(id)
+    }
+
+    /// Acquire (or join with an incremented per-BDF reference count) the
+    /// default IOMMU domain for `bdf`'s [`MappingGroup`].
+    pub fn acquire_default_domain(&mut self, bdf: PciBdf, max_addr: u64) -> Option<u32> {
+        let group = self.hw.mapping_group(bdf)?;
+        if let Some(entry) = self.default_groups.get_mut(&group) {
+            if let Some(refs) = entry.bdf_refs.get_mut(&bdf) {
+                *refs = refs.checked_add(1)?;
+                return Some(entry.domain);
             }
-            (true, false) => {
-                self.free[pos - 1].1 = end;
-            }
-            (false, true) => {
-                self.free[pos].0 = iova;
-            }
-            (false, false) => {
-                if self.free.try_reserve(1).is_err() {
-                    return false;
+            let dom_id = entry.domain;
+            // A second aliased BDF is joining `group`'s shared default domain.
+            // Snapshot `dom.iova` so any failure (OOM, RMRR conflict, or
+            // backend refusal) restores the exact pre-existing allocator state.
+            let saved_iova = {
+                let dom = self.domains.get_mut(&dom_id)?;
+                let saved = dom.iova.try_clone()?;
+                if !dom.iova.widen_for_limit(max_addr) {
+                    dom.iova = saved;
+                    return None;
                 }
-                self.free.insert(pos, (iova, end));
+                let mut existing = Vec::new();
+                if existing.try_reserve_exact(dom.attached_bdfs.len()).is_err() {
+                    dom.iova = saved;
+                    return None;
+                }
+                existing.extend_from_slice(&dom.attached_bdfs);
+                let mut existing_rmrrs = Vec::new();
+                for other in existing {
+                    if !self.hw.reserved_ranges_for(other, &mut existing_rmrrs) {
+                        dom.iova = saved;
+                        return None;
+                    }
+                }
+                for (base, limit) in existing_rmrrs {
+                    if limit < base {
+                        dom.iova = saved;
+                        return None;
+                    }
+                    let start = base & PAGE_MASK;
+                    let last_page = limit & PAGE_MASK;
+                    let pages_u64 = (last_page - start) / PAGE_SIZE + 1;
+                    let Ok(pages) = usize::try_from(pages_u64) else {
+                        dom.iova = saved;
+                        return None;
+                    };
+                    if !dom.iova.reserve(start, pages) {
+                        dom.iova = saved;
+                        return None;
+                    }
+                }
+                saved
+            };
+            if !self.attach_bdf(dom_id, bdf) {
+                if let Some(dom) = self.domains.get_mut(&dom_id) {
+                    dom.iova = saved_iova;
+                }
+                return None;
+            }
+            if let Some(entry) = self.default_groups.get_mut(&group) {
+                entry.bdf_refs.insert(bdf, 1);
+            }
+            return Some(dom_id);
+        }
+
+        let dom = self.create_domain(max_addr)?;
+        if !self.attach_bdf(dom, bdf) {
+            if let Some(removed) = self.domains.remove(&dom) {
+                self.hw.destroy_domain(removed.hw);
+            }
+            return None;
+        }
+        let mut bdf_refs = BTreeMap::new();
+        bdf_refs.insert(bdf, 1);
+        self.default_groups.insert(
+            group,
+            DefaultGroupEntry {
+                domain: dom,
+                bdf_refs,
+            },
+        );
+        Some(dom)
+    }
+
+    /// Release one adapter reference to `bdf`'s default domain. Detaches `bdf`
+    /// once its own count hits 0, and destroys the domain only once every
+    /// aliased BDF in the group has released its references.
+    pub fn release_default_domain(&mut self, bdf: PciBdf, domain: u32) {
+        let Some(group) = self
+            .hw
+            .mapping_group(bdf)
+            .filter(|g| {
+                self.default_groups
+                    .get(g)
+                    .is_some_and(|e| e.domain == domain)
+            })
+            .or_else(|| {
+                self.default_groups
+                    .iter()
+                    .find(|(_, e)| e.domain == domain && e.bdf_refs.contains_key(&bdf))
+                    .map(|(&g, _)| g)
+            })
+        else {
+            return;
+        };
+        let (detach_bdf, group_empty) = {
+            let Some(entry) = self.default_groups.get_mut(&group) else {
+                return;
+            };
+            let Some(refs) = entry.bdf_refs.get_mut(&bdf) else {
+                return;
+            };
+            *refs = refs.saturating_sub(1);
+            if *refs > 0 {
+                return;
+            }
+            let _ = entry.bdf_refs.remove(&bdf);
+            (true, entry.bdf_refs.is_empty())
+        };
+        if detach_bdf {
+            let _ = self.detach_bdf_from(domain, bdf);
+        }
+        if group_empty {
+            let _ = self.default_groups.remove(&group);
+            if self
+                .domains
+                .get(&domain)
+                .is_some_and(|d| d.attached_bdfs.is_empty())
+                && let Some(removed) = self.domains.remove(&domain)
+            {
+                self.hw.destroy_domain(removed.hw);
+            }
+        }
+    }
+
+    /// Destroy `domain`, refusing while devices remain attached or while it is
+    /// a live adapter default domain.
+    pub fn destroy_domain(&mut self, domain: u32) -> bool {
+        if self.default_groups.values().any(|e| e.domain == domain) {
+            return false;
+        }
+        if self
+            .domains
+            .get(&domain)
+            .is_none_or(|d| !d.attached_bdfs.is_empty())
+        {
+            return false;
+        }
+        let Some(dom) = self.domains.remove(&domain) else {
+            return false;
+        };
+        self.hw.destroy_domain(dom.hw);
+        true
+    }
+
+    /// Attach PCI device `bdf` to `domain`, identity-mapping any applicable
+    /// firmware-reserved regions first (rolling back newly mapped pages on
+    /// conflict or OOM so existing domain state remains intact).
+    pub fn attach_bdf(&mut self, domain: u32, bdf: PciBdf) -> bool {
+        if !self.hw.covers_bdf(bdf) {
+            return false;
+        }
+        let Some(hw_dom) = self.domains.get(&domain).map(|d| d.hw) else {
+            return false;
+        };
+        if let Some(dom) = self.domains.get_mut(&domain)
+            && !dom.attached_bdfs.contains(&bdf)
+            && dom.attached_bdfs.try_reserve(1).is_err()
+        {
+            return false;
+        }
+        let mut rmrr_ranges: Vec<(u64, u64)> = Vec::new();
+        if !self.hw.reserved_ranges_for(bdf, &mut rmrr_ranges) {
+            return false;
+        }
+        let saved_iova = if rmrr_ranges.is_empty() {
+            None
+        } else {
+            let Some(saved) = self.domains.get(&domain).and_then(|d| d.iova.try_clone()) else {
+                return false;
+            };
+            Some(saved)
+        };
+        let mut newly_mapped: Vec<u64> = Vec::new();
+        let mut failed = false;
+        for (base, limit) in rmrr_ranges {
+            if limit < base {
+                failed = true;
+                break;
+            }
+            let start = base & PAGE_MASK;
+            let last_page = limit & PAGE_MASK;
+            let pages_u64 = (last_page - start) / PAGE_SIZE + 1;
+            let Ok(pages) = usize::try_from(pages_u64) else {
+                failed = true;
+                break;
+            };
+            if let Some(dom) = self.domains.get_mut(&domain)
+                && !dom.iova.reserve(start, pages)
+            {
+                failed = true;
+                break;
+            }
+            for i in 0..pages {
+                let Some(page_pa) = start.checked_add((i as u64) * PAGE_SIZE) else {
+                    failed = true;
+                    break;
+                };
+                if newly_mapped.try_reserve(1).is_err() {
+                    failed = true;
+                    break;
+                }
+                match self.hw.map_page(hw_dom, page_pa, page_pa, true, true) {
+                    Ok(()) => {
+                        newly_mapped.push(page_pa);
+                    }
+                    Err(IommuMapError::AlreadyMapped) => {
+                        if self.hw.lookup_page(hw_dom, page_pa) != Some(page_pa) {
+                            failed = true;
+                            break;
+                        }
+                    }
+                    Err(_) => {
+                        failed = true;
+                        break;
+                    }
+                }
+            }
+            if failed {
+                break;
+            }
+        }
+        if failed || !self.hw.attach_bdf(bdf, hw_dom) {
+            if !newly_mapped.is_empty() {
+                for pa in newly_mapped {
+                    let _ = self.hw.unmap_page(hw_dom, pa);
+                }
+                self.hw.flush_domain(hw_dom);
+            }
+            if let Some(saved) = saved_iova
+                && let Some(dom) = self.domains.get_mut(&domain)
+            {
+                dom.iova = saved;
+            }
+            return false;
+        }
+        for (&id, d) in self.domains.iter_mut() {
+            if id != domain
+                && let Some(pos) = d.attached_bdfs.iter().position(|&b| b == bdf)
+            {
+                d.attached_bdfs.remove(pos);
+            }
+        }
+        if let Some(dom) = self.domains.get_mut(&domain)
+            && !dom.attached_bdfs.contains(&bdf)
+        {
+            dom.attached_bdfs.push(bdf);
+        }
+        true
+    }
+
+    pub fn detach_bdf_from(&mut self, domain: u32, bdf: PciBdf) -> bool {
+        if !self.hw.covers_bdf(bdf) {
+            return false;
+        }
+        let Some(dom) = self.domains.get_mut(&domain) else {
+            return false;
+        };
+        let Some(pos) = dom.attached_bdfs.iter().position(|&b| b == bdf) else {
+            return false;
+        };
+        dom.attached_bdfs.remove(pos);
+        self.hw.detach_bdf(bdf);
+        true
+    }
+
+    pub fn map_pages(
+        &mut self,
+        domain: u32,
+        phys_pages: &[u64],
+        max_addr: u64,
+        read: bool,
+        write: bool,
+    ) -> Option<u64> {
+        self.map_pages_with(
+            domain,
+            phys_pages.len(),
+            |i| phys_pages[i],
+            max_addr,
+            read,
+            write,
+        )
+    }
+
+    pub fn map_pages_with(
+        &mut self,
+        domain: u32,
+        page_count: usize,
+        mut page_pa: impl FnMut(usize) -> u64,
+        max_addr: u64,
+        read: bool,
+        write: bool,
+    ) -> Option<u64> {
+        if page_count == 0 || (!read && !write) {
+            return None;
+        }
+        let (hw_dom, base_iova) = {
+            let dom = self.domains.get_mut(&domain)?;
+            let base_iova = dom.iova.alloc(page_count, max_addr, 1)?;
+            (dom.hw, base_iova)
+        };
+        for i in 0..page_count {
+            let iova = base_iova + (i as u64) * PAGE_SIZE;
+            let pa = page_pa(i);
+            if self.hw.map_page(hw_dom, iova, pa, read, write).is_err() {
+                for j in 0..i {
+                    let undo = base_iova + (j as u64) * PAGE_SIZE;
+                    let _ = self.hw.unmap_page(hw_dom, undo);
+                }
+                self.hw.flush_domain(hw_dom);
+                if let Some(dom) = self.domains.get_mut(&domain) {
+                    let _ = dom.iova.free(base_iova, page_count);
+                }
+                return None;
+            }
+        }
+        Some(base_iova)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn map_contiguous_in_range(
+        &mut self,
+        domain: u32,
+        base_pa: u64,
+        pages: usize,
+        min_addr: u64,
+        max_addr: u64,
+        read: bool,
+        write: bool,
+    ) -> Option<u64> {
+        if pages == 0 || (!read && !write) {
+            return None;
+        }
+        let (hw_dom, base_iova) = {
+            let dom = self.domains.get_mut(&domain)?;
+            let base_iova = dom.iova.alloc_in_range(pages, min_addr, max_addr, 1)?;
+            (dom.hw, base_iova)
+        };
+        for i in 0..pages {
+            let iova = base_iova + (i as u64) * PAGE_SIZE;
+            let pa = base_pa + (i as u64) * PAGE_SIZE;
+            if self.hw.map_page(hw_dom, iova, pa, read, write).is_err() {
+                for j in 0..i {
+                    let undo = base_iova + (j as u64) * PAGE_SIZE;
+                    let _ = self.hw.unmap_page(hw_dom, undo);
+                }
+                self.hw.flush_domain(hw_dom);
+                if let Some(dom) = self.domains.get_mut(&domain) {
+                    let _ = dom.iova.free(base_iova, pages);
+                }
+                return None;
+            }
+        }
+        Some(base_iova)
+    }
+
+    pub fn map_explicit_pages(
+        &mut self,
+        domain: u32,
+        logical_base: u64,
+        phys_pages: &[u64],
+        read: bool,
+        write: bool,
+    ) -> Result<(), IommuMapError> {
+        self.map_explicit_pages_with(
+            domain,
+            logical_base,
+            phys_pages.len(),
+            |i| phys_pages[i],
+            read,
+            write,
+        )
+    }
+
+    pub fn map_explicit_pages_with(
+        &mut self,
+        domain: u32,
+        logical_base: u64,
+        page_count: usize,
+        mut page_pa: impl FnMut(usize) -> u64,
+        read: bool,
+        write: bool,
+    ) -> Result<(), IommuMapError> {
+        if page_count == 0 || (!read && !write) {
+            return Err(IommuMapError::OutOfRange);
+        }
+        if (logical_base & (PAGE_SIZE - 1)) != 0 {
+            return Err(IommuMapError::Unaligned);
+        }
+        let total_bytes = (page_count as u64)
+            .checked_mul(PAGE_SIZE)
+            .ok_or(IommuMapError::OutOfRange)?;
+        let end = logical_base
+            .checked_add(total_bytes)
+            .ok_or(IommuMapError::OutOfRange)?;
+        if end > self.hw.max_iova_exclusive() {
+            return Err(IommuMapError::OutOfRange);
+        }
+        let hw_dom = {
+            let dom = self
+                .domains
+                .get_mut(&domain)
+                .ok_or(IommuMapError::OutOfRange)?;
+            if !dom.iova.reserve(logical_base, page_count) {
+                return Err(IommuMapError::OutOfMemory);
+            }
+            dom.hw
+        };
+        for i in 0..page_count {
+            let iova = logical_base + (i as u64) * PAGE_SIZE;
+            let pa = page_pa(i);
+            if let Err(e) = self.hw.map_page(hw_dom, iova, pa, read, write) {
+                for j in 0..i {
+                    let undo = logical_base + (j as u64) * PAGE_SIZE;
+                    let _ = self.hw.unmap_page(hw_dom, undo);
+                }
+                self.hw.flush_domain(hw_dom);
+                if let Some(dom) = self.domains.get_mut(&domain) {
+                    let _ = dom.iova.free(logical_base, page_count);
+                }
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn unmap_explicit_range(&mut self, domain: u32, logical_base: u64, pages: usize) -> bool {
+        if pages == 0 || (logical_base & (PAGE_SIZE - 1)) != 0 {
+            return false;
+        }
+        let Some(total_bytes) = (pages as u64).checked_mul(PAGE_SIZE) else {
+            return false;
+        };
+        let Some(end) = logical_base.checked_add(total_bytes) else {
+            return false;
+        };
+        if end > self.hw.max_iova_exclusive() {
+            return false;
+        }
+        let Some(hw_dom) = self.domains.get(&domain).map(|d| d.hw) else {
+            return false;
+        };
+        let mut any = false;
+        for i in 0..pages {
+            let iova = logical_base + (i as u64) * PAGE_SIZE;
+            if self.hw.unmap_page(hw_dom, iova).is_some() {
+                any = true;
+            }
+        }
+        self.hw.flush_domain(hw_dom);
+        if let Some(dom) = self.domains.get_mut(&domain) {
+            let _ = dom.iova.free(logical_base, pages);
+        }
+        any
+    }
+
+    pub fn unmap_chunk(
+        &mut self,
+        domain: u32,
+        base_iova: u64,
+        start_page: usize,
+        end_page: usize,
+        total_pages: usize,
+        out_pas: &mut [u64],
+    ) -> Option<(bool, usize)> {
+        let hw_dom = self.domains.get(&domain).map(|d| d.hw)?;
+        let mut any = false;
+        let mut count = 0usize;
+        for i in start_page..end_page {
+            let iova = base_iova.wrapping_add((i as u64).wrapping_mul(PAGE_SIZE));
+            if let Some(pa) = self.hw.unmap_page(hw_dom, iova) {
+                any = true;
+                if count < out_pas.len() {
+                    out_pas[count] = pa;
+                    count += 1;
+                }
+            }
+        }
+        if end_page == total_pages {
+            self.hw.flush_domain(hw_dom);
+            if let Some(dom) = self.domains.get_mut(&domain) {
+                let _ = dom.iova.free(base_iova, total_pages);
+            }
+        }
+        Some((any, count))
+    }
+
+    pub fn flush_domain(&mut self, domain: u32) -> bool {
+        let Some(hw_dom) = self.domains.get(&domain).map(|d| d.hw) else {
+            return false;
+        };
+        self.hw.flush_domain(hw_dom);
+        true
+    }
+
+    pub fn set_fault_reporting_for_bdf(&mut self, bdf: PciBdf, enabled: bool) -> bool {
+        if !self.hw.covers_bdf(bdf) {
+            return false;
+        }
+        for dom in self.domains.values_mut() {
+            if dom.attached_bdfs.contains(&bdf) {
+                dom.fault_reporting = enabled;
+                let _ = dom.fault_reporting;
             }
         }
         true
+    }
+}
+
+/// Bounded hardware polling, startup abandonment / reverse rollback, and
+/// running-unit stall classification shared across Intel VT-d, AMD-Vi, and
+/// ARM SMMUv3.
+pub mod poll {
+    /// How long an IOMMU unit has to answer a command or a register write
+    /// (1 second). A stalled running unit stops the machine, so this is far
+    /// longer than a working unit takes.
+    pub const ANSWER_MICROS: u64 = 1_000_000;
+
+    /// Outcome of a bounded hardware wait.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum WaitResult {
+        Completed,
+        TimedOut,
+    }
+
+    impl WaitResult {
+        #[inline]
+        pub const fn from_bool(completed: bool) -> Self {
+            if completed {
+                Self::Completed
+            } else {
+                Self::TimedOut
+            }
+        }
+
+        #[inline]
+        pub const fn is_completed(self) -> bool {
+            matches!(self, Self::Completed)
+        }
+    }
+
+    /// Poll `ready` until it returns `true` or `now().wrapping_sub(start)`
+    /// reaches `timeout`. Checks `ready` immediately before reading the clock
+    /// and once more after the deadline expires so a completion racing the
+    /// final clock read is never misclassified as a timeout.
+    pub fn poll_until(
+        timeout: u64,
+        mut now: impl FnMut() -> u64,
+        mut ready: impl FnMut() -> bool,
+    ) -> WaitResult {
+        if ready() {
+            return WaitResult::Completed;
+        }
+        let start = now();
+        loop {
+            if ready() {
+                return WaitResult::Completed;
+            }
+            if now().wrapping_sub(start) >= timeout {
+                return WaitResult::from_bool(ready());
+            }
+            core::hint::spin_loop();
+        }
+    }
+
+    /// Lifecycle phase of a single IOMMU unit.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum UnitPhase {
+        /// Unit is being initialized; a stall abandons IOMMU startup and rolls
+        /// back every unit cleanly without bugchecking.
+        Starting,
+        /// Unit is live and translating DMA/interrupts; a stall on an
+        /// invalidation must bugcheck because NK is about to free or reuse
+        /// memory or vectors the unit may still cache.
+        Running,
+        /// Unit stalled during startup and was disabled/abandoned.
+        Abandoned,
+    }
+
+    /// Policy action for a timed-out hardware wait.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum StallAction {
+        AbandonStartup,
+        BugcheckRunning,
+    }
+
+    /// Per-unit stall policy state machine.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct UnitWatchdog {
+        phase: UnitPhase,
+    }
+
+    impl Default for UnitWatchdog {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
+    impl UnitWatchdog {
+        pub const fn new() -> Self {
+            Self {
+                phase: UnitPhase::Starting,
+            }
+        }
+
+        pub const fn phase(&self) -> UnitPhase {
+            self.phase
+        }
+
+        /// Transition from `Starting` to `Running` once every unit in the
+        /// backend has enabled cleanly.
+        pub fn mark_running(&mut self) {
+            if self.phase == UnitPhase::Starting {
+                self.phase = UnitPhase::Running;
+            }
+        }
+
+        /// Mark the unit abandoned (e.g. during rollback after a peer unit
+        /// failed startup).
+        pub fn mark_abandoned(&mut self) {
+            self.phase = UnitPhase::Abandoned;
+        }
+
+        /// Classify a bounded wait outcome according to the unit's current
+        /// lifecycle phase.
+        pub fn on_wait(&mut self, result: WaitResult) -> Result<(), StallAction> {
+            match result {
+                WaitResult::Completed => Ok(()),
+                WaitResult::TimedOut => match self.phase {
+                    UnitPhase::Starting | UnitPhase::Abandoned => {
+                        self.phase = UnitPhase::Abandoned;
+                        Err(StallAction::AbandonStartup)
+                    }
+                    UnitPhase::Running => Err(StallAction::BugcheckRunning),
+                },
+            }
+        }
+    }
+
+    /// Start units `0..units.len()` in order. If unit `k` fails to start, run
+    /// `rollback` on units `k, k-1, ..., 0` in reverse order and return
+    /// `Err(k)`.
+    pub fn start_all_units<T>(
+        units: &mut [T],
+        mut start: impl FnMut(usize, &mut T) -> bool,
+        mut rollback: impl FnMut(usize, &mut T),
+    ) -> Result<(), usize> {
+        for index in 0..units.len() {
+            if !start(index, &mut units[index]) {
+                for undo in (0..=index).rev() {
+                    rollback(undo, &mut units[undo]);
+                }
+                return Err(index);
+            }
+        }
+        Ok(())
     }
 }
 
@@ -1402,6 +2283,11 @@ pub mod amdvi {
     pub const CTRL_COHERENT: u64 = 1 << 10;
     pub const CTRL_ISOC: u64 = 1 << 11;
     pub const CTRL_CMD_BUF_EN: u64 = 1 << 12;
+    /// Guest Virtual APIC Enable (`GAEn`): selects the 128-bit IRTE format.
+    pub const CTRL_GA_EN: u64 = 1 << 17;
+    /// x2APIC Mode Enable (`XTEn`): enables 32-bit x2APIC destination IDs in
+    /// 128-bit GA IRTEs (`[31:8]` and `[127:120]`).
+    pub const CTRL_XT_EN: u64 = 1 << 50;
 
     /// Status register bits. The overflow and interrupt bits clear when
     /// written 1; the two `RUN` bits are read-only.
@@ -1410,8 +2296,11 @@ pub mod amdvi {
     pub const STATUS_EVENT_LOG_RUN: u64 = 1 << 3;
     pub const STATUS_CMD_BUF_RUN: u64 = 1 << 4;
 
-    /// Extended Feature Register: `INVALIDATE_IOMMU_ALL` is a command.
+    /// Extended Feature Register: x2APIC (`XTSup`), `INVALIDATE_IOMMU_ALL`
+    /// (`IASup`), and Guest Virtual APIC (`GASup`, 128-bit IRTE format).
+    pub const EFR_XT_SUP: u64 = 1 << 2;
     pub const EFR_IA_SUP: u64 = 1 << 6;
+    pub const EFR_GA_SUP: u64 = 1 << 7;
 
     /// Capability header, the first register of the capability block in
     /// the unit's own PCI function: the Extended Feature Register exists,
@@ -1726,6 +2615,38 @@ pub mod amdvi {
     pub const fn irte_store(word: u64, index: u8, entry: u32) -> u64 {
         let shift = (index as u32 % 2) * 32;
         (word & !(0xFFFF_FFFF << shift)) | ((entry as u64) << shift)
+    }
+
+    /// A 128-bit GA / x2APIC interrupt remapping table entry (`GAEn = 1`,
+    /// `XTEn = 1`, `GuestMode = 0`) that aborts the interrupt (`RemapEn = 0`).
+    pub const IRTE_GA_ABSENT: [u64; 2] = [0, 0];
+
+    /// A 128-bit GA / x2APIC interrupt remapping table entry (AMD IOMMU Spec
+    /// 48882 §2.2.5.2, `GAEn = 1`, `XTEn = 1`, `GuestMode = 0`) that delivers
+    /// `vector`, fixed, physical destination, to the processor whose 32-bit
+    /// x2APIC ID is `destination`. `RqEoi` is clear.
+    pub const fn irte_ga(vector: u8, destination: u32) -> [u64; 2] {
+        let lo = (1u64 << 0) | (((destination & 0x00FF_FFFF) as u64) << 8);
+        let hi = (vector as u64) | ((((destination >> 24) & 0xFF) as u64) << 56);
+        [lo, hi]
+    }
+
+    /// Decode a 128-bit GA / x2APIC IRTE (`GuestMode = 0`), returning
+    /// `Some((vector, destination))` if `RemapEn = 1` or `None` if absent.
+    pub const fn irte_ga_decode(entry: [u64; 2]) -> Option<(u8, u32)> {
+        if (entry[0] & 1) == 0 {
+            return None;
+        }
+        let vector = (entry[1] & 0xFF) as u8;
+        let lo_dest = ((entry[0] >> 8) & 0x00FF_FFFF) as u32;
+        let hi_dest = ((entry[1] >> 56) & 0xFF) as u32;
+        Some((vector, lo_dest | (hi_dest << 24)))
+    }
+
+    /// First 64-bit word index of 128-bit GA IRTE `index` inside a 4 KiB
+    /// interrupt remapping table (256 entries * 16 bytes = 4096 bytes).
+    pub const fn irte_ga_word(index: u8) -> usize {
+        (index as usize) * 2
     }
 }
 
@@ -2257,5 +3178,512 @@ mod tests {
             amdvi::irte_store(word, 0x60, amdvi::IRTE_ABSENT),
             0x2222_2222_0000_0000
         );
+    }
+
+    #[test]
+    fn amdvi_ga_x2apic_irte_encode_decode() {
+        assert_eq!(amdvi::IRTE_GA_ABSENT, [0, 0]);
+        assert_eq!(amdvi::irte_ga_decode(amdvi::IRTE_GA_ABSENT), None);
+        assert_eq!(amdvi::irte_ga_word(0), 0);
+        assert_eq!(amdvi::irte_ga_word(1), 2);
+        assert_eq!(amdvi::irte_ga_word(255), 510);
+
+        for (vec, dest) in [
+            (0x30u8, 0u32),
+            (0x61, 255),
+            (0x62, 256),
+            (0x94, 0x00FF_FFFF),
+            (0xA5, 0xFF00_0000),
+            (0xB0, 0x1234_5678),
+            (0xFF, u32::MAX),
+        ] {
+            let entry = amdvi::irte_ga(vec, dest);
+            // RemapEn=1, SupIOPF=0, IntType=0, RqEoi=0, DM=0, GuestMode=0, GATag=0.
+            assert_eq!(entry[0] & 0xFF, 1);
+            assert_eq!(entry[0] >> 32, 0);
+            assert_eq!((entry[0] >> 8) & 0x00FF_FFFF, u64::from(dest & 0x00FF_FFFF));
+            assert_eq!(entry[1] & 0xFF, u64::from(vec));
+            assert_eq!((entry[1] >> 8) & 0x0000_FFFF_FFFF_FFFF, 0);
+            assert_eq!(entry[1] >> 56, u64::from(dest >> 24));
+            assert_eq!(amdvi::irte_ga_decode(entry), Some((vec, dest)));
+        }
+    }
+
+    #[test]
+    fn iova_allocator_widen_and_upper_window_preference() {
+        // 32-bit device creates domain first, then a 24-bit legacy alias widens it.
+        let mut alloc = IovaAllocator::for_limit(u64::from(u32::MAX)).unwrap();
+        assert!(alloc.widen_for_limit(0x00FF_FFFF));
+        // 32-bit allocation still comes from >= DEFAULT_IOVA_BASE, leaving legacy pool intact.
+        let hi = alloc.alloc(2, u64::from(u32::MAX), 1).unwrap();
+        assert!(hi >= DEFAULT_IOVA_BASE);
+        // 24-bit legacy allocation comes from [LEGACY_IOVA_BASE, 16 MiB).
+        let lo = alloc.alloc(2, 0x00FF_FFFF, 1).unwrap();
+        assert!(lo >= LEGACY_IOVA_BASE && lo + 2 * PAGE_SIZE <= 0x0100_0000);
+        // Gap [16 MiB, 2 GiB) is never allocated and cannot be freed.
+        assert!(!alloc.free(0x0100_0000, 1));
+        assert!(!alloc.free(0x4000_0000, 1));
+        assert!(alloc.free(hi, 2));
+        assert!(alloc.free(lo, 2));
+
+        // Reverse order: 24-bit legacy device first, then 32-bit alias widens it.
+        let mut rev = IovaAllocator::for_limit(0x00FF_FFFF).unwrap();
+        assert!(rev.widen_for_limit(u64::MAX));
+        let hi2 = rev.alloc(1, u64::MAX, 1).unwrap();
+        assert!(hi2 >= DEFAULT_IOVA_BASE);
+        let lo2 = rev.alloc(1, 0x00FF_FFFF, 1).unwrap();
+        assert!(lo2 >= LEGACY_IOVA_BASE && lo2 + PAGE_SIZE <= 0x0100_0000);
+        assert!(rev.free(hi2, 1));
+        assert!(rev.free(lo2, 1));
+    }
+
+    struct MockBackend {
+        groups: BTreeMap<PciBdf, MappingGroup>,
+        reserved: BTreeMap<PciBdf, Vec<(u64, u64)>>,
+        next_hw: u32,
+        /// hw_domain -> (iova -> pa)
+        mappings: BTreeMap<u32, BTreeMap<u64, u64>>,
+        /// hw_domain -> attached BDFs
+        attached: BTreeMap<u32, Vec<PciBdf>>,
+        /// MappingGroup -> currently programmed hw_domain
+        hw_group_domain: BTreeMap<MappingGroup, u32>,
+        flushes: usize,
+        fail_next_attach: bool,
+    }
+
+    impl MockBackend {
+        fn new() -> Self {
+            Self {
+                groups: BTreeMap::new(),
+                reserved: BTreeMap::new(),
+                next_hw: 1,
+                mappings: BTreeMap::new(),
+                attached: BTreeMap::new(),
+                hw_group_domain: BTreeMap::new(),
+                flushes: 0,
+                fail_next_attach: false,
+            }
+        }
+    }
+
+    impl IommuBackend for MockBackend {
+        fn covers_bdf(&self, bdf: PciBdf) -> bool {
+            self.groups.contains_key(&bdf)
+        }
+
+        fn mapping_group(&self, bdf: PciBdf) -> Option<MappingGroup> {
+            self.groups.get(&bdf).copied()
+        }
+
+        fn max_iova_exclusive(&self) -> u64 {
+            1u64 << 48
+        }
+
+        fn reserved_ranges_for(&self, bdf: PciBdf, out: &mut Vec<(u64, u64)>) -> bool {
+            if let Some(ranges) = self.reserved.get(&bdf) {
+                out.extend_from_slice(ranges);
+            }
+            true
+        }
+
+        fn create_domain(&mut self) -> Option<u32> {
+            let id = self.next_hw;
+            self.next_hw += 1;
+            self.mappings.insert(id, BTreeMap::new());
+            self.attached.insert(id, Vec::new());
+            Some(id)
+        }
+
+        fn destroy_domain(&mut self, hw_domain: u32) {
+            assert!(
+                self.attached.get(&hw_domain).is_none_or(|v| v.is_empty()),
+                "destroying domain with attached BDFs"
+            );
+            self.mappings.remove(&hw_domain);
+            self.attached.remove(&hw_domain);
+        }
+
+        fn attach_bdf(&mut self, bdf: PciBdf, hw_domain: u32) -> bool {
+            if self.fail_next_attach {
+                self.fail_next_attach = false;
+                return false;
+            }
+            let Some(&group) = self.groups.get(&bdf) else {
+                return false;
+            };
+            // Mirror AMD-Vi / SMMUv3 hardware constraint: one MappingGroup
+            // cannot be attached to two distinct hardware domains at once.
+            if let Some(&existing) = self.hw_group_domain.get(&group)
+                && existing != hw_domain
+            {
+                return false;
+            }
+            self.hw_group_domain.insert(group, hw_domain);
+            let list = self.attached.get_mut(&hw_domain).unwrap();
+            if !list.contains(&bdf) {
+                list.push(bdf);
+            }
+            true
+        }
+
+        fn detach_bdf(&mut self, bdf: PciBdf) {
+            let Some(&group) = self.groups.get(&bdf) else {
+                return;
+            };
+            for (&hw_dom, list) in &mut self.attached {
+                if let Some(pos) = list.iter().position(|&b| b == bdf) {
+                    list.remove(pos);
+                    let still_shared = list
+                        .iter()
+                        .any(|other| self.groups.get(other) == Some(&group));
+                    if !still_shared && self.hw_group_domain.get(&group) == Some(&hw_dom) {
+                        self.hw_group_domain.remove(&group);
+                    }
+                    break;
+                }
+            }
+        }
+
+        fn lookup_page(&self, hw_domain: u32, iova: u64) -> Option<u64> {
+            self.mappings.get(&hw_domain)?.get(&iova).copied()
+        }
+
+        fn map_page(
+            &mut self,
+            hw_domain: u32,
+            iova: u64,
+            pa: u64,
+            _read: bool,
+            _write: bool,
+        ) -> Result<(), IommuMapError> {
+            let table = self
+                .mappings
+                .get_mut(&hw_domain)
+                .ok_or(IommuMapError::OutOfRange)?;
+            if table.contains_key(&iova) {
+                return Err(IommuMapError::AlreadyMapped);
+            }
+            table.insert(iova, pa);
+            Ok(())
+        }
+
+        fn unmap_page(&mut self, hw_domain: u32, iova: u64) -> Option<u64> {
+            self.mappings.get_mut(&hw_domain)?.remove(&iova)
+        }
+
+        fn flush_domain(&mut self, _hw_domain: u32) {
+            self.flushes += 1;
+        }
+    }
+
+    #[test]
+    fn coordinator_shares_default_domain_across_aliased_bdfs() {
+        let bdf_a = PciBdf::new(0, 2, 0, 0).unwrap();
+        let bdf_b = PciBdf::new(0, 2, 1, 0).unwrap();
+        let bdf_other_unit = PciBdf::new(0, 3, 0, 0).unwrap();
+
+        let shared_group = MappingGroup {
+            unit: 0,
+            id: 0x0100,
+        };
+        let other_unit_same_id = MappingGroup {
+            unit: 1,
+            id: 0x0100,
+        };
+
+        let mut backend = MockBackend::new();
+        backend.groups.insert(bdf_a, shared_group);
+        backend.groups.insert(bdf_b, shared_group);
+        backend.groups.insert(bdf_other_unit, other_unit_same_id);
+        // Device B has its own IVMD/RMRR region.
+        backend
+            .reserved
+            .insert(bdf_b, alloc::vec![(0x000E_0000, 0x000E_1FFF)]);
+
+        let mut coord = IommuCoordinator::new(backend);
+
+        // First aliased device (32-bit) acquires default domain.
+        let dom_a = coord
+            .acquire_default_domain(bdf_a, u64::from(u32::MAX))
+            .unwrap();
+        // Second aliased device (24-bit legacy) behind the same source gets the SAME domain!
+        let dom_b = coord.acquire_default_domain(bdf_b, 0x00FF_FFFF).unwrap();
+        assert_eq!(dom_a, dom_b);
+
+        // Device on a DIFFERENT unit with the same numeric source ID gets a distinct domain.
+        let dom_other = coord
+            .acquire_default_domain(bdf_other_unit, u64::from(u32::MAX))
+            .unwrap();
+        assert_ne!(dom_other, dom_a);
+
+        // Device B's reserved pages were identity-mapped into the shared domain.
+        let hw_a = coord.hw_domain(dom_a).unwrap();
+        assert_eq!(
+            coord.backend().lookup_page(hw_a, 0x000E_0000),
+            Some(0x000E_0000)
+        );
+        assert_eq!(
+            coord.backend().lookup_page(hw_a, 0x000E_1000),
+            Some(0x000E_1000)
+        );
+
+        // Both 32-bit and 24-bit devices can map pages in the shared domain.
+        let iova_a = coord
+            .map_pages(dom_a, &[0x0040_0000], u64::from(u32::MAX), true, true)
+            .unwrap();
+        assert!(iova_a >= DEFAULT_IOVA_BASE);
+        let iova_b = coord
+            .map_pages(dom_b, &[0x0050_0000], 0x00FF_FFFF, true, true)
+            .unwrap();
+        assert!((LEGACY_IOVA_BASE..0x0100_0000).contains(&iova_b));
+
+        // Duplicate acquire on bdf_a bumps its refcount; releasing once keeps it attached.
+        assert_eq!(
+            coord.acquire_default_domain(bdf_a, u64::from(u32::MAX)),
+            Some(dom_a)
+        );
+        coord.release_default_domain(bdf_a, dom_a);
+        assert!(coord.contains_domain(dom_a));
+        assert!(!coord.destroy_domain(dom_a));
+
+        // Releasing bdf_a's final reference detaches bdf_a, but hardware group stays attached for bdf_b!
+        coord.release_default_domain(bdf_a, dom_a);
+        assert!(coord.contains_domain(dom_a));
+        assert_eq!(
+            coord.backend().hw_group_domain.get(&shared_group),
+            Some(&hw_a)
+        );
+
+        // Releasing bdf_b detaches the group and destroys the shared domain cleanly.
+        coord.release_default_domain(bdf_b, dom_b);
+        assert!(!coord.contains_domain(dom_a));
+        assert_eq!(coord.backend().hw_group_domain.get(&shared_group), None);
+
+        // Clean up the other unit's domain.
+        coord.release_default_domain(bdf_other_unit, dom_other);
+        assert!(!coord.contains_domain(dom_other));
+    }
+
+    #[test]
+    fn coordinator_alias_join_failure_rolls_back_and_preserves_first_bdf() {
+        let bdf_a = PciBdf::new(0, 4, 0, 0).unwrap();
+        let bdf_b = PciBdf::new(0, 4, 1, 0).unwrap();
+        let shared = MappingGroup {
+            unit: 0,
+            id: 0x0400,
+        };
+
+        let mut backend = MockBackend::new();
+        backend.groups.insert(bdf_a, shared);
+        backend.groups.insert(bdf_b, shared);
+        // Simulate hardware attach failure when a legacy bdf_b tries to join
+        // with an RMRR inside the default IOVA window.
+        backend.reserved.insert(
+            bdf_b,
+            alloc::vec![
+                (0x000F_0000, 0x000F_0FFF),
+                (DEFAULT_IOVA_BASE, DEFAULT_IOVA_BASE + PAGE_SIZE - 1)
+            ],
+        );
+
+        let mut coord = IommuCoordinator::new(backend);
+        let dom_a = coord
+            .acquire_default_domain(bdf_a, u64::from(u32::MAX))
+            .unwrap();
+        let hw_a = coord.hw_domain(dom_a).unwrap();
+
+        coord.backend_mut().fail_next_attach = true;
+        assert_eq!(coord.acquire_default_domain(bdf_b, 0x00FF_FFFF), None);
+        // Newly mapped RMRR for bdf_b was rolled back, bdf_a stays live, and
+        // the carved IOVA page at DEFAULT_IOVA_BASE was restored (no leak).
+        assert_eq!(coord.backend().lookup_page(hw_a, 0x000F_0000), None);
+        assert_eq!(coord.backend().lookup_page(hw_a, DEFAULT_IOVA_BASE), None);
+        assert_eq!(coord.backend().hw_group_domain.get(&shared), Some(&hw_a));
+        let restored_iova = coord
+            .map_pages(dom_a, &[0x0040_0000], u64::from(u32::MAX), true, true)
+            .unwrap();
+        assert_eq!(restored_iova, DEFAULT_IOVA_BASE);
+        assert!(coord.unmap_explicit_range(dom_a, restored_iova, 1));
+
+        // Subsequent retry succeeds cleanly.
+        assert_eq!(
+            coord.acquire_default_domain(bdf_b, 0x00FF_FFFF),
+            Some(dom_a)
+        );
+        assert_eq!(
+            coord.backend().lookup_page(hw_a, 0x000F_0000),
+            Some(0x000F_0000)
+        );
+        assert_eq!(
+            coord.backend().lookup_page(hw_a, DEFAULT_IOVA_BASE),
+            Some(DEFAULT_IOVA_BASE)
+        );
+        coord.release_default_domain(bdf_a, dom_a);
+        coord.release_default_domain(bdf_b, dom_a);
+        assert!(!coord.contains_domain(dom_a));
+    }
+
+    #[test]
+    fn poll_until_wraparound_and_watchdog_and_start_rollback() {
+        use poll::{
+            ANSWER_MICROS, StallAction, UnitPhase, UnitWatchdog, WaitResult, poll_until,
+            start_all_units,
+        };
+
+        // Immediate completion works even with timeout = 0.
+        let mut clock = 100u64;
+        assert_eq!(poll_until(0, || clock, || true), WaitResult::Completed);
+
+        // Completes right on deadline wraparound across u64::MAX.
+        clock = u64::MAX - 5;
+        let mut checks = 0u32;
+        assert_eq!(
+            poll_until(
+                10,
+                || {
+                    clock = clock.wrapping_add(4);
+                    clock
+                },
+                || {
+                    checks += 1;
+                    checks >= 3
+                }
+            ),
+            WaitResult::Completed
+        );
+
+        // Stalled hardware times out after ANSWER_MICROS (including across u64::MAX wrap).
+        clock = u64::MAX - 500_000;
+        assert_eq!(
+            poll_until(
+                ANSWER_MICROS,
+                || {
+                    clock = clock.wrapping_add(250_000);
+                    clock
+                },
+                || false
+            ),
+            WaitResult::TimedOut
+        );
+
+        // UnitWatchdog classifies startup stall as AbandonStartup and transitions to Abandoned.
+        let mut wd = UnitWatchdog::new();
+        assert_eq!(wd.phase(), UnitPhase::Starting);
+        assert_eq!(wd.on_wait(WaitResult::Completed), Ok(()));
+        assert_eq!(
+            wd.on_wait(WaitResult::TimedOut),
+            Err(StallAction::AbandonStartup)
+        );
+        assert_eq!(wd.phase(), UnitPhase::Abandoned);
+        // Once abandoned, mark_running is ignored.
+        wd.mark_running();
+        assert_eq!(wd.phase(), UnitPhase::Abandoned);
+
+        // Running unit classifies stall as BugcheckRunning.
+        let mut running = UnitWatchdog::new();
+        running.mark_running();
+        assert_eq!(running.phase(), UnitPhase::Running);
+        assert_eq!(running.on_wait(WaitResult::Completed), Ok(()));
+        assert_eq!(
+            running.on_wait(WaitResult::TimedOut),
+            Err(StallAction::BugcheckRunning)
+        );
+
+        // Multi-unit startup rollback runs in reverse order 2 -> 1 -> 0 when unit 2 stalls.
+        struct SimUnit {
+            id: usize,
+            stalls_on_start: bool,
+            enabled: bool,
+            watchdog: UnitWatchdog,
+        }
+        let mut units = alloc::vec![
+            SimUnit {
+                id: 0,
+                stalls_on_start: false,
+                enabled: false,
+                watchdog: UnitWatchdog::new(),
+            },
+            SimUnit {
+                id: 1,
+                stalls_on_start: false,
+                enabled: false,
+                watchdog: UnitWatchdog::new(),
+            },
+            SimUnit {
+                id: 2,
+                stalls_on_start: true,
+                enabled: false,
+                watchdog: UnitWatchdog::new(),
+            },
+            SimUnit {
+                id: 3,
+                stalls_on_start: false,
+                enabled: false,
+                watchdog: UnitWatchdog::new(),
+            },
+        ];
+        let mut rolled_back = Vec::new();
+        let res = start_all_units(
+            &mut units,
+            |_idx, u| {
+                u.enabled = true;
+                let mut t = 0u64;
+                let outcome = poll_until(
+                    ANSWER_MICROS,
+                    || {
+                        t += 500_000;
+                        t
+                    },
+                    || !u.stalls_on_start,
+                );
+                u.watchdog.on_wait(outcome).is_ok()
+            },
+            |idx, u| {
+                u.enabled = false;
+                u.watchdog.mark_abandoned();
+                rolled_back.push(idx);
+            },
+        );
+        assert_eq!(res, Err(2));
+        assert_eq!(rolled_back, alloc::vec![2, 1, 0]);
+        assert!(units.iter().all(|u| !u.enabled));
+        assert_eq!(units[0].watchdog.phase(), UnitPhase::Abandoned);
+        assert_eq!(units[1].watchdog.phase(), UnitPhase::Abandoned);
+        assert_eq!(units[2].watchdog.phase(), UnitPhase::Abandoned);
+        // Unit 3 was never started.
+        assert_eq!(units[3].id, 3);
+        assert_eq!(units[3].watchdog.phase(), UnitPhase::Starting);
+
+        // Clean startup across all units followed by post-startup stall on VT-d / AMD-Vi / SMMUv3
+        // protocol registers classifies every backend's stall as BugcheckRunning.
+        for backend in ["VT-d", "AMD-Vi", "SMMUv3"] {
+            let mut wd_unit = UnitWatchdog::new();
+            let ticks = core::cell::Cell::new(0u64);
+            let init_wait = poll_until(
+                ANSWER_MICROS,
+                || {
+                    let next = ticks.get() + 100;
+                    ticks.set(next);
+                    next
+                },
+                || ticks.get() >= 200,
+            );
+            assert_eq!(wd_unit.on_wait(init_wait), Ok(()), "{backend} init");
+            wd_unit.mark_running();
+            let runtime_stall = poll_until(
+                ANSWER_MICROS,
+                || {
+                    let next = ticks.get() + 500_000;
+                    ticks.set(next);
+                    next
+                },
+                || false,
+            );
+            assert_eq!(
+                wd_unit.on_wait(runtime_stall),
+                Err(StallAction::BugcheckRunning),
+                "{backend} runtime stall"
+            );
+        }
     }
 }

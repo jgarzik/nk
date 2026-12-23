@@ -82,7 +82,7 @@ pub(crate) struct WriteWatchBitmap {
 
 impl WriteWatchBitmap {
     /// Fallibly allocate a zeroed bitmap covering `[start, end)`.
-    pub(crate) fn try_new(start: u64, end: u64) -> Result<Self, nk_ntabi::status::NTSTATUS> {
+    pub(crate) fn try_new(start: u64, end: u64) -> Result<Self, nk_ntabi::status::NtError> {
         let pages = crate::rt::usize_from_u64((end.saturating_sub(start)) / PAGE_SIZE as u64);
         let nwords = pages.div_ceil(64);
         let mut words = crate::rt::try_vec_with_capacity::<u64>(nwords)?;
@@ -128,7 +128,7 @@ impl WriteWatchBitmap {
         end: u64,
         limit: usize,
         reset: bool,
-    ) -> Result<Vec<u64>, nk_ntabi::status::NTSTATUS> {
+    ) -> Result<Vec<u64>, nk_ntabi::status::NtError> {
         let mut out = Vec::new();
         let lo = start.max(self.base);
         let hi = end.min(self.base + (self.pages as u64) * PAGE_SIZE as u64);
@@ -164,7 +164,9 @@ impl WriteWatchBitmap {
                 let idx = (w << 6) + tz as usize;
                 let page = self.base + (idx as u64) * PAGE_SIZE as u64;
                 if out.try_reserve(1).is_err() {
-                    return Err(nk_ntabi::status::STATUS_INSUFFICIENT_RESOURCES);
+                    return Err(nk_ntabi::nt_err!(
+                        nk_ntabi::status::STATUS_INSUFFICIENT_RESOURCES
+                    ));
                 }
                 out.push(page);
                 cleared |= bit;
@@ -182,7 +184,7 @@ impl WriteWatchBitmap {
         &self,
         new_start: u64,
         new_end: u64,
-    ) -> Result<Self, nk_ntabi::status::NTSTATUS> {
+    ) -> Result<Self, nk_ntabi::status::NtError> {
         let mut sliced = Self::try_new(new_start, new_end)?;
         let lo = new_start.max(self.base);
         let hi = new_end.min(self.base + (self.pages as u64) * PAGE_SIZE as u64);

@@ -98,7 +98,7 @@ impl AtomTable {
         Some(table.into_raw().cast::<c_void>())
     }
 
-    pub(super) fn add_name(&self, name: Vec<u16>, flags: u32) -> Result<u16, NTSTATUS> {
+    pub(super) fn add_name(&self, name: Vec<u16>, flags: u32) -> Result<u16, NtError> {
         if let Some(val) = parse_integer_atom_str(&name) {
             return Ok(val);
         }
@@ -108,20 +108,22 @@ impl AtomTable {
         };
         match added {
             Ok(val) => Ok(val),
-            Err(AddError::EmptyName) => Err(STATUS_OBJECT_NAME_INVALID),
-            Err(AddError::Full) => Err(STATUS_NO_MEMORY),
+            Err(AddError::EmptyName) => Err(nk_ntabi::nt_err!(STATUS_OBJECT_NAME_INVALID)),
+            Err(AddError::Full) => Err(nk_ntabi::nt_err!(STATUS_NO_MEMORY)),
         }
     }
 
-    pub(super) fn lookup_name(&self, name: &[u16]) -> Result<u16, NTSTATUS> {
+    pub(super) fn lookup_name(&self, name: &[u16]) -> Result<u16, NtError> {
         if let Some(val) = parse_integer_atom_str(name) {
             return Ok(val);
         }
         if name.is_empty() {
-            return Err(STATUS_OBJECT_NAME_INVALID);
+            return Err(nk_ntabi::nt_err!(STATUS_OBJECT_NAME_INVALID));
         }
         let inner = self.inner.read();
-        inner.lookup(name).ok_or(STATUS_OBJECT_NAME_NOT_FOUND)
+        inner
+            .lookup(name)
+            .ok_or(nk_ntabi::nt_err!(STATUS_OBJECT_NAME_NOT_FOUND))
     }
 
     pub(super) fn delete_atom(&self, atom: u16) -> NTSTATUS {
@@ -137,9 +139,9 @@ impl AtomTable {
         &self,
         atom: u16,
         name_buf: &mut [u16; 256],
-    ) -> Result<(u32, u32, usize), NTSTATUS> {
+    ) -> Result<(u32, u32, usize), NtError> {
         if atom == 0 {
-            return Err(STATUS_INVALID_HANDLE);
+            return Err(nk_ntabi::nt_err!(STATUS_INVALID_HANDLE));
         }
         if atom < MIN_STRING_ATOM {
             let mut digits = [0u8; 8];
@@ -161,7 +163,7 @@ impl AtomTable {
         }
         let inner = self.inner.read();
         let Some(info) = inner.query(atom) else {
-            return Err(STATUS_INVALID_HANDLE);
+            return Err(nk_ntabi::nt_err!(STATUS_INVALID_HANDLE));
         };
         let n = info.name.len().min(name_buf.len());
         name_buf[..n].copy_from_slice(&info.name[..n]);
@@ -191,11 +193,11 @@ fn global_atom_table_ref() -> &'static AtomTable {
     &GLOBAL_ATOMS
 }
 
-pub(super) fn add_global_atom(wide: Vec<u16>, flags: u32) -> Result<u16, NTSTATUS> {
+pub(super) fn add_global_atom(wide: Vec<u16>, flags: u32) -> Result<u16, NtError> {
     global_atom_table_ref().add_name(wide, flags)
 }
 
-pub(super) fn find_global_atom(wide: &[u16]) -> Result<u16, NTSTATUS> {
+pub(super) fn find_global_atom(wide: &[u16]) -> Result<u16, NtError> {
     global_atom_table_ref().lookup_name(wide)
 }
 
@@ -206,6 +208,6 @@ pub(super) fn delete_global_atom(atom: u16) -> NTSTATUS {
 pub(super) fn query_global_atom(
     atom: u16,
     name_buf: &mut [u16; 256],
-) -> Result<(u32, u32, usize), NTSTATUS> {
+) -> Result<(u32, u32, usize), NtError> {
     global_atom_table_ref().query_atom(atom, name_buf)
 }

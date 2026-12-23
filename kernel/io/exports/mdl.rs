@@ -594,7 +594,7 @@ pub(crate) unsafe extern "C" fn MmProbeAndLockProcessPages(
         }
     });
     if let Err(status) = result {
-        raise_status(status);
+        raise_status(status.as_raw());
     }
 }
 
@@ -648,7 +648,7 @@ pub(crate) unsafe extern "C" fn MmProbeAndLockSelectedPages(
                 crate::syscall::capture::ddi::capture_bytes(segment_array.cast::<u8>(), n, mode)
             } {
                 Ok(b) => b,
-                Err(st) => raise_status(st),
+                Err(st) => raise_status(st.as_raw()),
             }
         }
         None => raise_status(STATUS_INSUFFICIENT_RESOURCES),
@@ -704,7 +704,7 @@ pub(crate) unsafe extern "C" fn MmProbeAndLockSelectedPages(
                 Err(status) => {
                     // SAFETY: the first `i` PFNs were locked and written into `mdl` above.
                     unsafe { unlock_locked_pages(mdl, i, true) };
-                    result = Err(status);
+                    result = Err(status.as_raw());
                     break;
                 }
             }

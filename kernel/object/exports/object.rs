@@ -198,7 +198,7 @@ pub(crate) unsafe extern "C" fn ObCheckObjectAccess(
                 }
                 Err(st) => {
                     granted = 0;
-                    status = st;
+                    status = st.as_raw();
                     0
                 }
             }
@@ -208,7 +208,7 @@ pub(crate) unsafe extern "C" fn ObCheckObjectAccess(
     let allowed = match unsafe { super::super::security::with_object_sd(body, check) } {
         Ok(a) => a,
         Err(st) => {
-            status = st;
+            status = st.as_raw();
             0
         }
     };
@@ -290,7 +290,7 @@ pub(crate) unsafe extern "C" fn ObCheckCreateObjectAccess(
                     1
                 }
                 Err(st) => {
-                    status = st;
+                    status = st.as_raw();
                     0
                 }
             }
@@ -300,7 +300,7 @@ pub(crate) unsafe extern "C" fn ObCheckCreateObjectAccess(
     let allowed = match unsafe { super::super::security::with_object_sd(body, check) } {
         Ok(a) => a,
         Err(st) => {
-            status = st;
+            status = st.as_raw();
             0
         }
     };
@@ -795,13 +795,13 @@ pub(crate) unsafe extern "C" fn ObCreateObject(
         crate::syscall::capture::ddi::capture_object_attributes(object_attributes, probe_mode)
     } {
         Ok(oa) => oa,
-        Err(st) => return st,
+        Err(st) => return st.as_raw(),
     };
     let (root, path, attributes, sd) = match oa {
         Some(mut oa) => {
             let sd = match oa.take_security_descriptor() {
                 Ok(sd) => sd,
-                Err(st) => return st,
+                Err(st) => return st.as_raw(),
             };
             (
                 oa.root(),
@@ -900,10 +900,10 @@ pub(crate) unsafe extern "C" fn ObInsertObject(
                     crate::debug::print(format_args!(
                         "ob-insert-err: resolve_root root={root:p} mode={} st={:#x}\n",
                         probe_mode.as_i8(),
-                        st.cast_unsigned()
+                        st.as_raw().cast_unsigned()
                     ));
                 }
-                return st;
+                return st.as_raw();
             }
         }
     };
@@ -949,7 +949,7 @@ pub(crate) unsafe extern "C" fn ObInsertObject(
                     None
                 }
             }
-            Err(st) => return st,
+            Err(st) => return st.as_raw(),
         }
     };
     drop(parent);
@@ -959,45 +959,10 @@ pub(crate) unsafe extern "C" fn ObInsertObject(
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
-    let existing_ref: Option<ObRef> = if path.is_empty() {
-        drop(start);
-        None
-    } else {
-        // SAFETY: `creator_ref` keeps `body` alive; keep any `OBJ_OPENIF` match
-        // name-pinned through access checking and handle insertion.
-        let inserted = unsafe {
-            super::super::insert_named_ref(
-                start.as_ref(),
-                &path,
-                body,
-                ty,
-                attributes & OBJ_PERMANENT != 0,
-                attributes & OBJ_OPENIF != 0,
-                probe_mode,
-            )
-        };
-        drop(start);
-        match inserted {
-            Ok(existing) => existing,
-            Err(st) => {
-                if crate::debug::trace_miss() {
-                    crate::debug::print(format_args!(
-                        "ob-insert-err: insert_named path=\"{}\" st={:#x}\n",
-                        alloc::string::String::from_utf16_lossy(&path),
-                        st.cast_unsigned()
-                    ));
-                }
-                return st;
-            }
-        }
-    };
-    let (target_ref, existed) = match &existing_ref {
-        Some(existing) => (existing, true),
-        None => (&creator_ref, false),
-    };
-    let target = target_ref.raw_body();
-
-    // Forward `ACCESS_STATE` remaining/previously-granted rights when provided.
+    // Forward `ACCESS_STATE` remaining/previously-granted rights when provided,
+    // and reject UserMode reserved access bits (`0x00E0_0000`) BEFORE
+    // publishing the name in the namespace so a rejected insert never leaks a
+    // permanent/unreachable namespace entry.
     let (eff_desired, prev_granted) = if !access_state.is_null() {
         let as_ptr = access_state.cast::<nk_ntabi::se::ACCESS_STATE>();
         let rem_ptr = as_ptr
@@ -1025,15 +990,55 @@ pub(crate) unsafe extern "C" fn ObInsertObject(
     } else {
         (desired_access, 0)
     };
+    if probe_mode.is_user() && (eff_desired & 0x00E0_0000) != 0 {
+        return STATUS_ACCESS_DENIED;
+    }
+
+    let existing_ref: Option<ObRef> = if path.is_empty() {
+        drop(start);
+        None
+    } else {
+        // SAFETY: `creator_ref` keeps `body` alive; keep any `OBJ_OPENIF` match
+        // name-pinned through access checking and handle insertion.
+        let inserted = unsafe {
+            super::super::insert_named_ref(
+                start.as_ref(),
+                &path,
+                body,
+                ty,
+                attributes & OBJ_PERMANENT != 0,
+                attributes & OBJ_OPENIF != 0,
+                super::super::is_case_insensitive(attributes, Some(ty)),
+                probe_mode,
+            )
+        };
+        drop(start);
+        match inserted {
+            Ok(existing) => existing,
+            Err(st) => {
+                if crate::debug::trace_miss() {
+                    crate::debug::print(format_args!(
+                        "ob-insert-err: insert_named path=\"{}\" st={:#x}\n",
+                        alloc::string::String::from_utf16_lossy(&path),
+                        st.as_raw().cast_unsigned()
+                    ));
+                }
+                return st.as_raw();
+            }
+        }
+    };
+    let (target_ref, existed) = match &existing_ref {
+        Some(existing) => (existing, true),
+        None => (&creator_ref, false),
+    };
+    let target = target_ref.raw_body();
 
     // Enforce SD / OBJ_EXCLUSIVE access check when `OBJ_OPENIF` opened an
     // existing object, and resolve generic rights for newly created handles.
     let granted = if existed {
-        let force_check = (attributes & nk_ntabi::ob::OBJ_FORCE_ACCESS_CHECK) != 0;
-        match target_ref.check_access_with_prev(eff_desired, prev_granted, probe_mode, force_check)
-        {
+        match target_ref.check_access_for_open(eff_desired, prev_granted, attributes, probe_mode) {
             Ok(g) => g,
-            Err(st) => return st,
+            Err(st) => return st.as_raw(),
         }
     } else {
         ty.resolve_access(eff_desired) | prev_granted
@@ -1097,7 +1102,7 @@ pub(crate) unsafe extern "C" fn ObInsertObject(
                     // open handle is respected.
                     creator_ref.make_temporary();
                 }
-                return st;
+                return st.as_raw();
             }
         }
     }

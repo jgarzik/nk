@@ -147,7 +147,7 @@ impl<'a> Replay<'a> {
                         self.files.push((handle, file));
                         format!("{:08x}", 0)
                     }
-                    Err(status) => format!("{:08x}", status as u32),
+                    Err(status) => format!("{:08x}", status.as_raw().cast_unsigned()),
                 }
             }
             Step::Pipe { handle, path, args } => {
@@ -178,7 +178,7 @@ impl<'a> Replay<'a> {
                         self.files.push((handle, file));
                         (0, information)
                     }
-                    Err(status) => (status as u32, 0),
+                    Err(status) => (status.as_raw().cast_unsigned(), 0),
                 };
                 format!(
                     "{}",
@@ -215,7 +215,7 @@ impl<'a> Replay<'a> {
                         self.files.push((handle, file));
                         (0, information)
                     }
-                    Err(status) => (status as u32, 0),
+                    Err(status) => (status.as_raw().cast_unsigned(), 0),
                 };
                 format!(
                     "{}",

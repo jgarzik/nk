@@ -40,7 +40,7 @@ pub(super) use nk_ntabi::mm::{
     SECTION_BASIC_INFORMATION, SECTION_BASIC_INFORMATION_CLASS, SECTION_IMAGE_INFORMATION,
     SECTION_IMAGE_INFORMATION_CLASS, VIEW_SHARE, VIEW_UNMAP,
 };
-pub(super) use nk_ntabi::ob::{OBJ_FORCE_ACCESS_CHECK, OBJ_INHERIT, OBJ_OPENIF, OBJ_PERMANENT};
+pub(super) use nk_ntabi::ob::{OBJ_INHERIT, OBJ_OPENIF};
 pub(super) use nk_ntabi::status::*;
 use nk_object::handles::Attributes;
 use nk_pe::{DIR_BASERELOC, MACHINE_NATIVE, Pe};
@@ -78,9 +78,9 @@ impl PagefileBacking {
     /// and returning its physical address). When `alloc_if_missing` is `false`,
     /// returns `Ok(None)` if the page has not been committed yet; pages swapped
     /// to disk (`Proto::Pagefile`) are transparently paged back in.
-    fn share_page(&self, page_idx: u64, alloc_if_missing: bool) -> Result<Option<Pa>, NTSTATUS> {
+    fn share_page(&self, page_idx: u64, alloc_if_missing: bool) -> Result<Option<Pa>, NtError> {
         if page_idx.saturating_mul(PAGE_SIZE as u64) >= self.max_size.peek_acquire() {
-            return Err(STATUS_INVALID_VIEW_SIZE);
+            return Err(nk_ntabi::nt_err!(STATUS_INVALID_VIEW_SIZE));
         }
         let ss_idx = crate::rt::usize_from_u64(page_idx / SUBSECTION_PAGES as u64);
         let pg_idx = crate::rt::usize_from_u64(page_idx % SUBSECTION_PAGES as u64);
@@ -100,7 +100,7 @@ impl PagefileBacking {
                         proto.set(&mut g, Proto::Valid(frame).encode());
                         return Ok(Some(frame.pa()));
                     }
-                    return Err(STATUS_INSUFFICIENT_RESOURCES);
+                    return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
                 }
                 Proto::Subsection(_) | Proto::Zero => return Ok(None),
                 Proto::Pagefile { .. } => {
@@ -134,7 +134,7 @@ impl PagefileBacking {
                             proto.set(&mut g, Proto::Valid(frame).encode());
                             Action::Shared(frame.pa())
                         } else {
-                            return Err(STATUS_INSUFFICIENT_RESOURCES);
+                            return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
                         }
                     }
                     Proto::Subsection(_) | Proto::Zero => {
@@ -160,13 +160,13 @@ impl PagefileBacking {
                 Action::AllocZero => {
                     let charge_on_commit = (self.alloc_attrs & SEC_RESERVE) != 0;
                     if charge_on_commit && !super::try_charge_commit(1) {
-                        return Err(STATUS_COMMITMENT_LIMIT);
+                        return Err(nk_ntabi::nt_err!(STATUS_COMMITMENT_LIMIT));
                     }
                     let Some(owned) = OwnedFrame::alloc() else {
                         if charge_on_commit {
                             super::uncharge_commit(1);
                         }
-                        return Err(STATUS_INSUFFICIENT_RESOURCES);
+                        return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
                     };
                     let frame = owned.pfn();
                     let won = {
@@ -227,11 +227,13 @@ impl PagefileBacking {
                         continue;
                     }
                     let Some(owned) = OwnedFrame::alloc() else {
-                        return Err(STATUS_INSUFFICIENT_RESOURCES);
+                        return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
                     };
                     let st = super::pagefile::read_page(pf_index, page_offset, owned.pa());
-                    if nt_error(st) {
-                        return Err(st);
+                    if let Err(err) = NtSuccess::from_status(st)
+                        && nt_error(err.as_raw())
+                    {
+                        return Err(err);
                     }
                     let frame = owned.pfn();
                     let won = {
@@ -317,14 +319,14 @@ unsafe fn paging_read_file_range(
     file_obj: *mut FILE_OBJECT,
     offset: u64,
     dst: &mut [u8],
-) -> Result<(), NTSTATUS> {
+) -> Result<(), NtError> {
     use nk_ntabi::ke::KEVENT;
 
     if dst.is_empty() {
         return Ok(());
     }
     let Some(scratch) = OwnedFrame::alloc() else {
-        return Err(STATUS_INSUFFICIENT_RESOURCES);
+        return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
     };
     let scratch_pa = scratch.pa();
     let mut done = 0usize;
@@ -371,8 +373,11 @@ unsafe fn paging_read_file_range(
         }
         let status = iosb.Status;
         drop(mdl);
-        if nt_error(status) && status != STATUS_END_OF_FILE {
-            return Err(status);
+        if let Err(err) = NtSuccess::from_status(status)
+            && nt_error(err.as_raw())
+            && status != STATUS_END_OF_FILE
+        {
+            return Err(err);
         }
         let valid_bytes = if status == STATUS_END_OF_FILE {
             0
@@ -397,7 +402,7 @@ unsafe fn paging_read_file_range(
 }
 
 impl ImageSource {
-    fn read_at(&self, file_off: u64, dst: &mut [u8]) -> Result<(), NTSTATUS> {
+    fn read_at(&self, file_off: u64, dst: &mut [u8]) -> Result<(), NtError> {
         dst.fill(0);
         match self {
             Self::Memory(data) => {
@@ -467,9 +472,9 @@ impl ImageBacking {
     /// Return the shared preferred-base prototype frame for image page `idx`
     /// with a PFN share count held (balanced by [`release_proto_page`]),
     /// paging it in outside `pfn::lock()` on first access or after standby reclaim.
-    fn share_proto_frame(&self, idx: usize) -> Result<Pa, NTSTATUS> {
+    fn share_proto_frame(&self, idx: usize) -> Result<Pa, NtError> {
         if idx >= self.pages.len() {
-            return Err(STATUS_ACCESS_VIOLATION);
+            return Err(nk_ntabi::nt_err!(STATUS_ACCESS_VIOLATION));
         }
         let ss_idx = idx / SUBSECTION_PAGES;
         let pg_idx = idx % SUBSECTION_PAGES;
@@ -487,14 +492,14 @@ impl ImageBacking {
                             proto.set(&mut g, Proto::Valid(frame).encode());
                             return Ok(frame.pa());
                         }
-                        return Err(STATUS_INSUFFICIENT_RESOURCES);
+                        return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
                     }
                     Proto::Subsection(_) | Proto::Zero => {}
-                    Proto::Pagefile { .. } => return Err(STATUS_IN_PAGE_ERROR),
+                    Proto::Pagefile { .. } => return Err(nk_ntabi::nt_err!(STATUS_IN_PAGE_ERROR)),
                 }
             }
             let Some(owned) = OwnedFrame::alloc() else {
-                return Err(STATUS_INSUFFICIENT_RESOURCES);
+                return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
             };
             // SAFETY: fresh 4 KiB frame in the direct map.
             let page_buf = unsafe { &mut *phys_to_virt(owned.pa()).cast::<[u8; PAGE_SIZE]>() };
@@ -529,7 +534,7 @@ impl ImageBacking {
     }
 
     /// Fill `dst` (4096 bytes) with the un-relocated contents of image page `idx`.
-    fn fill_page(&self, idx: usize, dst: &mut [u8; PAGE_SIZE]) -> Result<(), NTSTATUS> {
+    fn fill_page(&self, idx: usize, dst: &mut [u8; PAGE_SIZE]) -> Result<(), NtError> {
         dst.fill(0);
         if let Some(desc) = self.pages.get(idx)
             && desc.copy_len > 0
@@ -554,10 +559,10 @@ fn read_unrelocated_source(
     source: &ImageSource,
     rva: u32,
     out: &mut [u8],
-) -> Result<(), NTSTATUS> {
+) -> Result<(), NtError> {
     read_unrelocated_image(pages, rva, out, |off, dst| source.read_at(off, dst)).map_err(
         |e| match e {
-            ImageReadError::OutOfBounds => STATUS_INVALID_IMAGE_FORMAT,
+            ImageReadError::OutOfBounds => nk_ntabi::nt_err!(STATUS_INVALID_IMAGE_FORMAT),
             ImageReadError::Source(st) => st,
         },
     )
@@ -634,11 +639,11 @@ fn parse_image_backing_from_source(
     file_size: u64,
     source: ImageSource,
     alloc_attrs: u32,
-) -> Result<PoolArc<ImageBacking>, NTSTATUS> {
-    let pe =
-        Pe::parse_header_view(header_bytes, file_size).map_err(|_| STATUS_INVALID_IMAGE_FORMAT)?;
+) -> Result<PoolArc<ImageBacking>, NtError> {
+    let pe = Pe::parse_header_view(header_bytes, file_size)
+        .map_err(|_| nk_ntabi::nt_err!(STATUS_INVALID_IMAGE_FORMAT))?;
     pe.check_machine(MACHINE_NATIVE)
-        .map_err(|_| STATUS_IMAGE_MACHINE_TYPE_MISMATCH)?;
+        .map_err(|_| nk_ntabi::nt_err!(STATUS_INVALID_IMAGE_FORMAT))?;
     let h = pe.headers();
     // The shared `ImageSectionObject` always retains true PE section
     // protections; `SEC_IMAGE_NO_EXECUTE` is enforced per `SECTION_TYPE` object
@@ -657,8 +662,8 @@ fn parse_image_backing_from_source(
         false,
     )
     .map_err(|e| match e {
-        ImageLayoutError::InvalidImageSize => STATUS_INVALID_IMAGE_FORMAT,
-        ImageLayoutError::OutOfMemory => STATUS_INSUFFICIENT_RESOURCES,
+        ImageLayoutError::InvalidImageSize => nk_ntabi::nt_err!(STATUS_INVALID_IMAGE_FORMAT),
+        ImageLayoutError::OutOfMemory => nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES),
     })?;
 
     // Copy out `.reloc` directory bytes if present, within `image_size`, and
@@ -667,22 +672,23 @@ fn parse_image_backing_from_source(
     let mut relocs = Vec::new();
     if reloc_dir.rva != 0 && reloc_dir.size != 0 {
         if !validate_reloc_dir(reloc_dir.rva, reloc_dir.size, image_size, file_size) {
-            return Err(STATUS_INVALID_IMAGE_FORMAT);
+            return Err(nk_ntabi::nt_err!(STATUS_INVALID_IMAGE_FORMAT));
         }
         let mut buf = Vec::new();
         if buf.try_reserve_exact(reloc_dir.size as usize).is_err() {
-            return Err(STATUS_INSUFFICIENT_RESOURCES);
+            return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
         }
         buf.resize(reloc_dir.size as usize, 0);
         if read_unrelocated_source(&pages, &source, reloc_dir.rva, &mut buf).is_ok() {
             relocs = buf;
         }
     }
-    let reloc_index = RelocIndex::build(&relocs).ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
+    let reloc_index =
+        RelocIndex::build(&relocs).ok_or(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES))?;
 
     let mut file_name = Vec::new();
     if file_name.try_reserve_exact(name.len()).is_err() {
-        return Err(STATUS_INSUFFICIENT_RESOURCES);
+        return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
     }
     file_name.extend_from_slice(name);
 
@@ -712,7 +718,7 @@ fn parse_image_backing(
     name: &[u16],
     file_data: Vec<u8>,
     alloc_attrs: u32,
-) -> Result<PoolArc<ImageBacking>, NTSTATUS> {
+) -> Result<PoolArc<ImageBacking>, NtError> {
     let file_size = file_data.len() as u64;
     let hdr_len = file_data.len().min(64 * 1024);
     let hdr_copy = crate::rt::try_clone_slice(&file_data[..hdr_len])?;
@@ -762,7 +768,7 @@ pub(crate) fn create_pagefile_section(
     max_size: u64,
     protect: u32,
     committed: bool,
-) -> Result<object::ObRef<section::Section>, NTSTATUS> {
+) -> Result<object::ObRef<section::Section>, NtError> {
     create_pagefile_section_named(max_size, protect, committed, None)
 }
 
@@ -773,22 +779,22 @@ pub(crate) fn create_pagefile_section(
 pub(crate) fn create_pagefile_section_from_bytes(
     bytes: &[u8],
     protect: u32,
-) -> Result<object::ObRef<section::Section>, NTSTATUS> {
+) -> Result<object::ObRef<section::Section>, NtError> {
     if bytes.is_empty() {
-        return Err(STATUS_INVALID_PARAMETER);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     }
     if !valid_section_protect(protect) {
-        return Err(STATUS_INVALID_PAGE_PROTECTION);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PAGE_PROTECTION));
     }
     let Some(size) = (bytes.len() as u64).checked_next_multiple_of(PAGE_SIZE as u64) else {
-        return Err(STATUS_SECTION_TOO_BIG);
+        return Err(nk_ntabi::nt_err!(STATUS_SECTION_TOO_BIG));
     };
     if size > USER_PROBE_VA {
-        return Err(STATUS_SECTION_TOO_BIG);
+        return Err(nk_ntabi::nt_err!(STATUS_SECTION_TOO_BIG));
     }
     let npages = size / PAGE_SIZE as u64;
     if !super::try_charge_commit(npages) {
-        return Err(STATUS_COMMITMENT_LIMIT);
+        return Err(nk_ntabi::nt_err!(STATUS_COMMITMENT_LIMIT));
     }
     let ca = match section::create_backing_control_area(size, 0, false) {
         Ok(ca) => ca,
@@ -810,7 +816,7 @@ pub(crate) fn create_pagefile_section_from_bytes(
     for idx in 0..npages {
         let pa = match backing.share_page(idx, true) {
             Ok(Some(pa)) => pa,
-            Ok(None) => return Err(STATUS_NO_MEMORY),
+            Ok(None) => return Err(nk_ntabi::nt_err!(STATUS_NO_MEMORY)),
             Err(st) => return Err(st),
         };
         let off = crate::rt::usize_from_u64(idx) * PAGE_SIZE;
@@ -835,23 +841,23 @@ fn create_pagefile_section_named(
     protect: u32,
     committed: bool,
     leaf_name: Option<&[u16]>,
-) -> Result<object::ObRef<section::Section>, NTSTATUS> {
+) -> Result<object::ObRef<section::Section>, NtError> {
     if max_size == 0 {
-        return Err(STATUS_INVALID_PARAMETER);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     }
     if !valid_section_protect(protect) {
-        return Err(STATUS_INVALID_PAGE_PROTECTION);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PAGE_PROTECTION));
     }
     let Some(size) = max_size.checked_next_multiple_of(PAGE_SIZE as u64) else {
-        return Err(STATUS_SECTION_TOO_BIG);
+        return Err(nk_ntabi::nt_err!(STATUS_SECTION_TOO_BIG));
     };
     if size > USER_PROBE_VA {
-        return Err(STATUS_SECTION_TOO_BIG);
+        return Err(nk_ntabi::nt_err!(STATUS_SECTION_TOO_BIG));
     }
     let charge = if committed {
         let pages = size / PAGE_SIZE as u64;
         if !super::try_charge_commit(pages) {
-            return Err(STATUS_COMMITMENT_LIMIT);
+            return Err(nk_ntabi::nt_err!(STATUS_COMMITMENT_LIMIT));
         }
         pages
     } else {
@@ -884,7 +890,7 @@ fn create_pagefile_section_named(
 pub(crate) fn create_image_section_from_bytes(
     name: &[u16],
     bytes: &[u8],
-) -> Result<object::ObRef<section::Section>, NTSTATUS> {
+) -> Result<object::ObRef<section::Section>, NtError> {
     let owned = crate::rt::try_clone_slice(bytes)?;
     let backing = parse_image_backing(name, owned, SEC_IMAGE)?;
     let size = backing.image_size;
@@ -906,21 +912,8 @@ pub(crate) unsafe fn image_info(
     }
 }
 
-fn io_err_status(e: file::IoError) -> NTSTATUS {
-    match e {
-        file::IoError::NoMemory => STATUS_INSUFFICIENT_RESOURCES,
-        file::IoError::Handle(s) | file::IoError::Refused(s) => s,
-        file::IoError::NotCompleted { dispatch_status }
-        | file::IoError::StatusMismatch {
-            dispatch_status, ..
-        } => {
-            if nt_error(dispatch_status) {
-                dispatch_status
-            } else {
-                STATUS_UNSUCCESSFUL
-            }
-        }
-    }
+fn io_err_status(e: file::IoError) -> NtError {
+    e.status()
 }
 
 /// Read only the PE header prefix of `file_obj` via paging I/O so file-backed
@@ -928,18 +921,16 @@ fn io_err_status(e: file::IoError) -> NTSTATUS {
 ///
 /// # Safety
 /// `file_obj` is a live `FILE_OBJECT` at `PASSIVE_LEVEL`.
-unsafe fn read_image_headers_object(
-    file_obj: *mut FILE_OBJECT,
-) -> Result<(Vec<u8>, u64), NTSTATUS> {
+unsafe fn read_image_headers_object(file_obj: *mut FILE_OBJECT) -> Result<(Vec<u8>, u64), NtError> {
     // SAFETY: per the contract.
     let file_size = unsafe { query_file_size_object(file_obj) }?;
     if file_size == 0 || file_size > 256 * 1024 * 1024 {
-        return Err(STATUS_INVALID_IMAGE_FORMAT);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_IMAGE_FORMAT));
     }
     let init_len = crate::rt::usize_from_u64(file_size).min(PAGE_SIZE);
     let mut hdr_buf = Vec::new();
     if hdr_buf.try_reserve_exact(init_len).is_err() {
-        return Err(STATUS_INSUFFICIENT_RESOURCES);
+        return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
     }
     hdr_buf.resize(init_len, 0);
     // SAFETY: per the contract.
@@ -950,7 +941,7 @@ unsafe fn read_image_headers_object(
         if want > hdr_buf.len() {
             let old_len = hdr_buf.len();
             if hdr_buf.try_reserve_exact(want - old_len).is_err() {
-                return Err(STATUS_INSUFFICIENT_RESOURCES);
+                return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
             }
             hdr_buf.resize(want, 0);
             // SAFETY: per the contract.
@@ -964,7 +955,7 @@ unsafe fn read_image_headers_object(
 ///
 /// # Safety
 /// `file_obj` is a live `FILE_OBJECT`.
-unsafe fn query_file_size_object(file_obj: *mut FILE_OBJECT) -> Result<u64, NTSTATUS> {
+unsafe fn query_file_size_object(file_obj: *mut FILE_OBJECT) -> Result<u64, NtError> {
     let mut std_info = [0u8; 24];
     // SAFETY: per the contract.
     unsafe { file::query_information_object(file_obj, 5, &mut std_info) }.map_err(io_err_status)?;
@@ -982,7 +973,7 @@ pub(crate) fn create_file_section_from_object(
     allocation_attributes: u32,
     is_image: bool,
     leaf_name: Option<&[u16]>,
-) -> Result<object::ObRef<section::Section>, NTSTATUS> {
+) -> Result<object::ObRef<section::Section>, NtError> {
     let file_obj = file.as_ptr();
     // SAFETY: `file` owns a live `FILE_OBJECT`.
     let fname_ptr = unsafe { &raw const (*file_obj).FileName };
@@ -1037,14 +1028,14 @@ pub(crate) fn create_file_section_from_object(
         )
     } else {
         if !valid_section_protect(section_page_protection) {
-            return Err(STATUS_INVALID_PAGE_PROTECTION);
+            return Err(nk_ntabi::nt_err!(STATUS_INVALID_PAGE_PROTECTION));
         }
         // SAFETY: `file` owns a live `FILE_OBJECT`.
         let file_size = unsafe { query_file_size_object(file_obj) }?;
         let req_size = max_size_opt.unwrap_or(0);
         let eff_size = if req_size > 0 { req_size } else { file_size };
         if eff_size == 0 {
-            return Err(STATUS_MAPPED_FILE_SIZE_ZERO);
+            return Err(nk_ntabi::nt_err!(STATUS_MAPPED_FILE_SIZE_ZERO));
         }
         // Per Windows `NtCreateSection` contract: creating a writable data-file
         // section with `MaximumSize > FileSize` extends the backing file's EOF
@@ -1059,8 +1050,10 @@ pub(crate) fn create_file_section_from_object(
             // SAFETY: `file_obj` is a live `FILE_OBJECT`; `FileEndOfFileInformation` = 20.
             let res = unsafe { file::set_information_object(file_obj, 20, &eof_bytes) }
                 .map_err(io_err_status)?;
-            if nt_error(res.status) {
-                return Err(res.status);
+            if let Err(err) = NtSuccess::from_status(res.status)
+                && nt_error(err.as_raw())
+            {
+                return Err(err);
             }
         }
         // SAFETY: `file` owns a live `FILE_OBJECT`.
@@ -1100,7 +1093,7 @@ fn adjust_data_view_counts(
     len: u64,
     writable: bool,
     mapping: bool,
-) -> Result<(), NTSTATUS> {
+) -> Result<(), NtError> {
     if len == 0 {
         return Ok(());
     }
@@ -1135,7 +1128,7 @@ fn adjust_data_view_counts(
                     }
                     section::check(&mut g, ca_ref);
                 }
-                return Err(STATUS_INSUFFICIENT_RESOURCES);
+                return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
             }
         }
         let mut g = pfn::lock();
@@ -1207,7 +1200,7 @@ pub(crate) unsafe fn map_view_in_space(
     alloc_type: u32,
     win32_protect: u32,
     max_va: u64,
-) -> Result<(u64, u64, NTSTATUS), NTSTATUS> {
+) -> Result<(u64, u64, NTSTATUS), NtError> {
     // SAFETY: per the contract.
     unsafe {
         map_view_in_space_commit(
@@ -1326,11 +1319,11 @@ pub(crate) fn map_view_in_current_pending(
     section_offset: u64,
     req_view_size: u64,
     win32_protect: u32,
-) -> Result<PendingProcessView, NTSTATUS> {
-    let proc_ref =
-        crate::process::process::active_address_space_ref().ok_or(STATUS_INVALID_HANDLE)?;
+) -> Result<PendingProcessView, NtError> {
+    let proc_ref = crate::process::process::active_address_space_ref()
+        .ok_or(nk_ntabi::nt_err!(STATUS_INVALID_HANDLE))?;
     let Some(space) = proc_ref.space() else {
-        return Err(STATUS_INVALID_HANDLE);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_HANDLE));
     };
     let (pending, _) = map_view_in_space_pending(
         section,
@@ -1370,7 +1363,7 @@ pub(crate) unsafe fn map_view_in_space_commit(
     alloc_type: u32,
     win32_protect: u32,
     max_va: u64,
-) -> Result<(u64, u64, NTSTATUS), NTSTATUS> {
+) -> Result<(u64, u64, NTSTATUS), NtError> {
     // SAFETY: per the contract.
     let sec_ref = unsafe { object::ObRef::new_typed(section_body) };
     let (pending, status) = map_view_in_space_pending(
@@ -1400,23 +1393,23 @@ pub(crate) fn map_view_in_space_pending<'a>(
     alloc_type: u32,
     win32_protect: u32,
     max_va: u64,
-) -> Result<(PendingView<'a>, NTSTATUS), NTSTATUS> {
+) -> Result<(PendingView<'a>, NTSTATUS), NtError> {
     let section_body = section.as_ptr();
     let Some(user_sec) = section.user_section() else {
-        return Err(STATUS_INVALID_HANDLE);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_HANDLE));
     };
     let sec_size = section.size();
     let is_image = user_sec.is_image();
 
     let (section_offset, req_view_size) = if !is_image {
         if !valid_section_protect(win32_protect) {
-            return Err(STATUS_INVALID_PAGE_PROTECTION);
+            return Err(nk_ntabi::nt_err!(STATUS_INVALID_PAGE_PROTECTION));
         }
         if !view_protect_compatible(user_sec.section_protect(), win32_protect) {
-            return Err(STATUS_SECTION_PROTECTION);
+            return Err(nk_ntabi::nt_err!(STATUS_SECTION_PROTECTION));
         }
         if req_base != 0 && !req_base.is_multiple_of(ALLOC_GRANULARITY) {
-            return Err(STATUS_MAPPED_ALIGNMENT);
+            return Err(nk_ntabi::nt_err!(STATUS_MAPPED_ALIGNMENT));
         }
         // Windows rounds non-image `SectionOffset` down to 64 KiB allocation
         // granularity and grows a non-zero `ViewSize` by the rounding delta
@@ -1428,31 +1421,31 @@ pub(crate) fn map_view_in_space_pending<'a>(
         } else {
             req_view_size
                 .checked_add(delta)
-                .ok_or(STATUS_INVALID_VIEW_SIZE)?
+                .ok_or(nk_ntabi::nt_err!(STATUS_INVALID_VIEW_SIZE))?
         };
         (aligned, adj_size)
     } else {
         if section_offset != 0 {
-            return Err(STATUS_INVALID_PARAMETER_6);
+            return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER_6));
         }
         (0, req_view_size)
     };
 
     if section_offset >= sec_size {
-        return Err(STATUS_INVALID_VIEW_SIZE);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_VIEW_SIZE));
     }
     let max_view = sec_size - section_offset;
     let Some(max_view_aligned) = max_view.checked_next_multiple_of(PAGE_SIZE as u64) else {
-        return Err(STATUS_INVALID_VIEW_SIZE);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_VIEW_SIZE));
     };
     let view_size = if req_view_size == 0 {
         max_view_aligned
     } else {
         let Some(rounded) = req_view_size.checked_next_multiple_of(PAGE_SIZE as u64) else {
-            return Err(STATUS_INVALID_VIEW_SIZE);
+            return Err(nk_ntabi::nt_err!(STATUS_INVALID_VIEW_SIZE));
         };
         if rounded > max_view_aligned {
-            return Err(STATUS_INVALID_VIEW_SIZE);
+            return Err(nk_ntabi::nt_err!(STATUS_INVALID_VIEW_SIZE));
         }
         rounded
     };
@@ -1475,10 +1468,10 @@ pub(crate) fn map_view_in_space_pending<'a>(
 
     let mut inner = space.lock();
     if inner.is_closing() {
-        return Err(STATUS_PROCESS_IS_TERMINATING);
+        return Err(nk_ntabi::nt_err!(STATUS_PROCESS_IS_TERMINATING));
     }
     if inner.vad_len() >= super::vm::MAX_VADS_PER_PROCESS {
-        return Err(STATUS_COMMITMENT_LIMIT);
+        return Err(nk_ntabi::nt_err!(STATUS_COMMITMENT_LIMIT));
     }
     let (base, status) = if is_image {
         let UserSection::Image(img, _) = user_sec else {
@@ -1500,7 +1493,7 @@ pub(crate) fn map_view_in_space_pending<'a>(
                     .is_none_or(|e| e > USER_PROBE_VA)
                 || inner.vad_overlaps(aligned, aligned + view_size)
             {
-                return Err(STATUS_CONFLICTING_ADDRESSES);
+                return Err(nk_ntabi::nt_err!(STATUS_CONFLICTING_ADDRESSES));
             }
             let st = if aligned == img.preferred_base {
                 STATUS_SUCCESS
@@ -1529,7 +1522,7 @@ pub(crate) fn map_view_in_space_pending<'a>(
                     inner.vad_find_gap(view_size, ALLOC_GRANULARITY, top_down, MIN_USER_VA, max_va)
                 });
             let Some(found) = found else {
-                return Err(STATUS_NO_MEMORY);
+                return Err(nk_ntabi::nt_err!(STATUS_NO_MEMORY));
             };
             (found, relocated_status)
         }
@@ -1541,7 +1534,7 @@ pub(crate) fn map_view_in_space_pending<'a>(
                 .is_none_or(|e| e > USER_PROBE_VA)
             || inner.vad_overlaps(aligned, aligned + view_size)
         {
-            return Err(STATUS_CONFLICTING_ADDRESSES);
+            return Err(nk_ntabi::nt_err!(STATUS_CONFLICTING_ADDRESSES));
         }
         (aligned, STATUS_SUCCESS)
     } else {
@@ -1549,7 +1542,7 @@ pub(crate) fn map_view_in_space_pending<'a>(
         let Some(found) =
             inner.vad_find_gap(view_size, ALLOC_GRANULARITY, top_down, MIN_USER_VA, max_va)
         else {
-            return Err(STATUS_NO_MEMORY);
+            return Err(nk_ntabi::nt_err!(STATUS_NO_MEMORY));
         };
         (found, STATUS_SUCCESS)
     };
@@ -1613,7 +1606,7 @@ pub(crate) fn map_view_in_space_pending<'a>(
         if let Some(ica) = section.ica() {
             section::adjust_image_view_counts(ica, false);
         }
-        return Err(STATUS_CONFLICTING_ADDRESSES);
+        return Err(nk_ntabi::nt_err!(STATUS_CONFLICTING_ADDRESSES));
     };
     drop(inner);
 
@@ -2108,7 +2101,7 @@ pub(crate) fn fault_mapped_page(
         }
         .encode();
         if inner.write_pte(page, next).is_err() {
-            return UserFault::InPageError(STATUS_INSUFFICIENT_RESOURCES);
+            return UserFault::InPageError(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
         }
         return UserFault::GuardViolation;
     }
@@ -2145,7 +2138,9 @@ pub(crate) fn fault_mapped_page(
                     let Some(priv_frame) = OwnedFrame::alloc() else {
                         // SAFETY: `shared_pa` holds our share count from `share_page`.
                         unsafe { release_proto_page(Some(pf.ca()), idx, shared_pa, false) };
-                        return UserFault::InPageError(STATUS_INSUFFICIENT_RESOURCES);
+                        return UserFault::InPageError(nk_ntabi::nt_err!(
+                            STATUS_INSUFFICIENT_RESOURCES
+                        ));
                     };
                     let priv_pa = priv_frame.pa();
                     // SAFETY: both frames are valid 4 KiB pages in the direct map.
@@ -2185,7 +2180,7 @@ pub(crate) fn fault_mapped_page(
                     // SAFETY: `shared_pa` holds our share count from `share_page`.
                     unsafe { release_proto_page(Some(pf.ca()), idx, shared_pa, false) };
                 }
-                return UserFault::InPageError(STATUS_INSUFFICIENT_RESOURCES);
+                return UserFault::InPageError(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
             }
             if let Some(owned) = priv_frame {
                 owned.into_pa();
@@ -2212,7 +2207,7 @@ pub(crate) fn fault_mapped_page(
                 .write_pte(page, valid_user_pte(pa, hw_prot, false))
                 .is_err()
             {
-                return UserFault::InPageError(STATUS_INSUFFICIENT_RESOURCES);
+                return UserFault::InPageError(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
             }
             arch::mapping_sync();
             UserFault::Resolved
@@ -2237,7 +2232,9 @@ pub(crate) fn fault_mapped_page(
 
             let (priv_frame, install_pa, eff_prot) = if is_relocated {
                 let Some(owned) = OwnedFrame::alloc() else {
-                    return UserFault::InPageError(STATUS_INSUFFICIENT_RESOURCES);
+                    return UserFault::InPageError(nk_ntabi::nt_err!(
+                        STATUS_INSUFFICIENT_RESOURCES
+                    ));
                 };
                 let pa = owned.pa();
                 // SAFETY: `pa` is our fresh 4 KiB frame in the direct map.
@@ -2246,7 +2243,7 @@ pub(crate) fn fault_mapped_page(
                     return UserFault::InPageError(st);
                 }
                 let Ok(page_rva) = u32::try_from(idx * PAGE_SIZE) else {
-                    return UserFault::InPageError(STATUS_INVALID_IMAGE_FORMAT);
+                    return UserFault::InPageError(nk_ntabi::nt_err!(STATUS_INVALID_IMAGE_FORMAT));
                 };
                 if apply_page_relocs_indexed(
                     &img.relocs,
@@ -2258,7 +2255,7 @@ pub(crate) fn fault_mapped_page(
                 )
                 .is_err()
                 {
-                    return UserFault::InPageError(STATUS_INVALID_IMAGE_FORMAT);
+                    return UserFault::InPageError(nk_ntabi::nt_err!(STATUS_INVALID_IMAGE_FORMAT));
                 }
                 let eff = if access == Access::Write && mm_is_cow(mm_prot) {
                     mm_break_cow(mm_prot)
@@ -2276,7 +2273,9 @@ pub(crate) fn fault_mapped_page(
                     let Some(priv_frame) = OwnedFrame::alloc() else {
                         // SAFETY: `proto_pa` holds our share count from `share_proto_frame`.
                         unsafe { release_proto_page(Some(img.ca()), idx as u64, proto_pa, false) };
-                        return UserFault::InPageError(STATUS_INSUFFICIENT_RESOURCES);
+                        return UserFault::InPageError(nk_ntabi::nt_err!(
+                            STATUS_INSUFFICIENT_RESOURCES
+                        ));
                     };
                     let priv_pa = priv_frame.pa();
                     // SAFETY: both frames are valid 4 KiB pages in the direct map.
@@ -2323,7 +2322,7 @@ pub(crate) fn fault_mapped_page(
                     // SAFETY: `install_pa` holds our share count from `share_proto_frame`.
                     unsafe { release_proto_page(Some(img.ca()), idx as u64, install_pa, false) };
                 }
-                return UserFault::InPageError(STATUS_INSUFFICIENT_RESOURCES);
+                return UserFault::InPageError(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
             }
             if let Some(owned) = priv_frame {
                 owned.into_pa();
@@ -2348,14 +2347,18 @@ pub(crate) fn fault_mapped_page(
             // Hold a temporary subsection view ref across `fault::resolve_and_share`
             // so a concurrent `NtUnmapViewOfSection` cannot reap `ss` mid-I/O.
             let Ok(ss_hold) = SubsectionHold::acquire(ca, ss_idx) else {
-                return UserFault::InPageError(STATUS_INSUFFICIENT_RESOURCES);
+                return UserFault::InPageError(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
             };
 
             // Bring the file page into memory and atomically take its PFN share
             // count under the PFN lock (`M-05`), closing the standby-reclaim window.
             let frame = match fault::resolve_and_share(&ss_hold, pg_idx) {
                 Ok(f) => f,
-                Err(st) => return UserFault::InPageError(st),
+                Err(st) => {
+                    return UserFault::InPageError(
+                        NtError::try_from(st).unwrap_or(nk_ntabi::nt_err!(STATUS_IN_PAGE_ERROR)),
+                    );
+                }
             };
             drop(ss_hold);
             let shared_pa = frame.pa();
@@ -2366,7 +2369,9 @@ pub(crate) fn fault_mapped_page(
                     let Some(priv_frame) = OwnedFrame::alloc() else {
                         // SAFETY: `shared_pa` holds our share count from `resolve_and_share`.
                         unsafe { release_proto_page(Some(ca), file_page, shared_pa, false) };
-                        return UserFault::InPageError(STATUS_INSUFFICIENT_RESOURCES);
+                        return UserFault::InPageError(nk_ntabi::nt_err!(
+                            STATUS_INSUFFICIENT_RESOURCES
+                        ));
                     };
                     let priv_pa = priv_frame.pa();
                     // SAFETY: both frames are valid 4 KiB pages in the direct map.
@@ -2408,7 +2413,7 @@ pub(crate) fn fault_mapped_page(
                     // SAFETY: `shared_pa` holds our share count from `resolve_and_share`.
                     unsafe { release_proto_page(Some(ca), file_page, shared_pa, false) };
                 }
-                return UserFault::InPageError(STATUS_INSUFFICIENT_RESOURCES);
+                return UserFault::InPageError(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
             }
             if let Some(owned) = priv_frame {
                 owned.into_pa();
@@ -2497,6 +2502,7 @@ pub(super) fn create_section_object(
 
     let (root, name, attrs) = match oa.as_ref() {
         Some(oa) => {
+            oa.validate_for(&object::SECTION_TYPE)?;
             let n = match oa.name() {
                 Some(slice) => crate::rt::try_clone_slice(slice)?,
                 None => Vec::new(),
@@ -2505,6 +2511,7 @@ pub(super) fn create_section_object(
         }
         None => (core::ptr::null_mut(), Vec::new(), 0),
     };
+    rq.check_desired_access(desired_access)?;
     let assigned_sd =
         crate::security::assign_created_sd_for_type(oa.as_ref(), &object::SECTION_TYPE, false, rq);
     let assigned_sd = match assigned_sd {
@@ -2520,13 +2527,16 @@ pub(super) fn create_section_object(
                 Ok((found, granted)) => {
                     return Ok((crate::object::PendingName::untracked(found), granted, true));
                 }
-                Err(STATUS_OBJECT_NAME_NOT_FOUND | STATUS_OBJECT_PATH_NOT_FOUND) => {
-                    return Err(sd_err.into());
+                Err(e)
+                    if e == nk_ntabi::nt_err!(STATUS_OBJECT_NAME_NOT_FOUND)
+                        || e == nk_ntabi::nt_err!(STATUS_OBJECT_PATH_NOT_FOUND) =>
+                {
+                    return Err(sd_err);
                 }
-                Err(st) => return Err(st.into()),
+                Err(st) => return Err(st),
             }
         }
-        Err(st) => return Err(st.into()),
+        Err(st) => return Err(st),
     };
 
     // Resolve optional namespace root directory before allocating the section.
@@ -2607,22 +2617,13 @@ pub(super) fn create_section_object(
 
     // Enter into OB namespace if named.
     let inserted = if !name.is_empty() {
-        crate::object::insert_named_typed(
-            ns_root.as_ref(),
-            &name,
-            sec_ref,
-            attrs & OBJ_PERMANENT != 0,
-            attrs & OBJ_OPENIF != 0,
-            rq,
-        )?
+        crate::object::insert_named_typed(ns_root.as_ref(), &name, sec_ref, attrs, rq)?
     } else {
         crate::object::Inserted::unnamed(sec_ref)
     };
     drop(ns_root);
 
-    inserted
-        .authorize_or_resolve(desired_access, rq, attrs & OBJ_FORCE_ACCESS_CHECK != 0)
-        .map_err(NtError::from)
+    inserted.authorize_or_resolve(desired_access, attrs, rq)
 }
 
 /// Core of `NtOpenSection` on already-captured object attributes.
@@ -2631,6 +2632,7 @@ pub(super) fn open_section_core(
     desired_access: u32,
     oa: CapturedObjectAttributes,
 ) -> Result<handle::PendingHandle, NtError> {
+    oa.validate_for(&object::SECTION_TYPE)?;
     let root = oa.root();
     let oa_attrs = oa.attributes();
     let name = oa.into_name().unwrap_or_default();
@@ -2730,8 +2732,8 @@ pub(super) fn map_view_of_section_core<W>(
     inherit_disposition: u32,
     allocation_type: u32,
     win32_protect: u32,
-    read_inputs: impl FnOnce() -> Result<(u64, u64, Option<i64>, W), NTSTATUS>,
-    write_outputs: impl FnOnce(W, u64, u64, Option<i64>) -> Result<(), NTSTATUS>,
+    read_inputs: impl FnOnce() -> Result<(u64, u64, Option<i64>, W), NtError>,
+    write_outputs: impl FnOnce(W, u64, u64, Option<i64>) -> Result<(), NtError>,
 ) -> NtResult {
     if inherit_disposition != VIEW_SHARE && inherit_disposition != VIEW_UNMAP {
         return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER_8));
@@ -2873,8 +2875,8 @@ pub(crate) fn are_mapped_files_the_same(
     {
         return Err(nk_ntabi::nt_err!(STATUS_INVALID_ADDRESS));
     }
-    let proc_ref =
-        crate::process::process::active_address_space_ref().ok_or(STATUS_INVALID_ADDRESS)?;
+    let proc_ref = crate::process::process::active_address_space_ref()
+        .ok_or(nk_ntabi::nt_err!(STATUS_INVALID_ADDRESS))?;
     let Some(space) = proc_ref.space() else {
         return Err(nk_ntabi::nt_err!(STATUS_INVALID_ADDRESS));
     };
@@ -3103,8 +3105,10 @@ pub(super) fn extend_section_core(
                         // SAFETY: `fobj` is live; `FileEndOfFileInformation` = 20.
                         let r = unsafe { file::set_information_object(fobj, 20, &eof_bytes) }
                             .map_err(io_err_status)?;
-                        if nt_error(r.status) {
-                            return Err(r.status.into());
+                        if let Err(err) = NtSuccess::from_status(r.status)
+                            && nt_error(err.as_raw())
+                        {
+                            return Err(err);
                         }
                     }
                 }
@@ -3204,21 +3208,21 @@ pub(super) fn section_is_page_committed(section: &section::Section, page_index: 
 pub(super) fn section_commit_page(
     section: &section::Section,
     page_index: u64,
-) -> Result<(), NTSTATUS> {
+) -> Result<(), NtError> {
     let Some(user_sec) = section.user_section() else {
-        return Err(STATUS_INVALID_PARAMETER);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     };
     match user_sec {
         UserSection::Pagefile(pf) => {
             let pa = pf
                 .share_page(page_index, true)?
-                .ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
+                .ok_or(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES))?;
             // SAFETY: `pa` holds our share count from `share_page`.
             unsafe { release_proto_page(Some(pf.ca()), page_index, pa, true) };
             Ok(())
         }
         UserSection::PhysicalMemory => Ok(()),
-        _ => Err(STATUS_NOT_SUPPORTED),
+        _ => Err(nk_ntabi::nt_err!(STATUS_NOT_SUPPORTED)),
     }
 }
 
@@ -3245,17 +3249,17 @@ pub(super) fn section_share_if_committed(
 pub(crate) unsafe fn section_share_frame(
     section_body: *const section::Section,
     page_index: u64,
-) -> Result<Pa, NTSTATUS> {
+) -> Result<Pa, NtError> {
     // SAFETY: per the contract.
     let Some(user_sec) = (unsafe { section::user_section(section_body) }) else {
-        return Err(STATUS_INVALID_PARAMETER);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     };
     match user_sec {
         UserSection::Pagefile(pf) => pf
             .share_page(page_index, true)?
-            .ok_or(STATUS_INSUFFICIENT_RESOURCES),
+            .ok_or(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES)),
         UserSection::PhysicalMemory => Ok(Pfn::new(page_index).pa()),
-        _ => Err(STATUS_NOT_SUPPORTED),
+        _ => Err(nk_ntabi::nt_err!(STATUS_NOT_SUPPORTED)),
     }
 }
 

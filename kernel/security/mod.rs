@@ -307,7 +307,7 @@ impl Copies {
     /// # Safety
     /// `sd` points to a security descriptor whose selected parts are readable
     /// where the header says.
-    pub(crate) unsafe fn try_of_selected(sd: *const u8, info_mask: u32) -> Result<Self, NTSTATUS> {
+    pub(crate) unsafe fn try_of_selected(sd: *const u8, info_mask: u32) -> Result<Self, NtError> {
         if (sd.addr() as u64) < crate::memory::USER_PROBE_ADDRESS {
             // SAFETY: `ddi::capture_sd` copies a user-range descriptor fault-safely.
             let all = unsafe {
@@ -338,11 +338,13 @@ impl Copies {
                 // SAFETY: `part` points to a readable SID header in `sd`.
                 let len = unsafe { sid_length(part) };
                 if len > nk_security::SID_MAX_SIZE {
-                    return Err(STATUS_INVALID_SID);
+                    return Err(nk_ntabi::nt_err!(STATUS_INVALID_SID));
                 }
                 // SAFETY: `part` is readable for `len` bytes.
-                let bytes = unsafe { copied(part, len) }.ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
-                let sid = nk_security::Sid::from_vec(bytes).ok_or(STATUS_INVALID_SID)?;
+                let bytes = unsafe { copied(part, len) }
+                    .ok_or(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES))?;
+                let sid = nk_security::Sid::from_vec(bytes)
+                    .ok_or(nk_ntabi::nt_err!(STATUS_INVALID_SID))?;
                 if i == 0 {
                     owner = Some(sid);
                 } else {
@@ -352,11 +354,13 @@ impl Copies {
                 // SAFETY: `part` points to a readable ACL header in `sd`.
                 let len = unsafe { acl_length(part) };
                 if len < nk_security::ACL_HEADER {
-                    return Err(STATUS_INVALID_ACL);
+                    return Err(nk_ntabi::nt_err!(STATUS_INVALID_ACL));
                 }
                 // SAFETY: `part` is readable for `len` bytes.
-                let bytes = unsafe { copied(part, len) }.ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
-                let acl = nk_security::Acl::from_vec(bytes).ok_or(STATUS_INVALID_ACL)?;
+                let bytes = unsafe { copied(part, len) }
+                    .ok_or(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES))?;
+                let acl = nk_security::Acl::from_vec(bytes)
+                    .ok_or(nk_ntabi::nt_err!(STATUS_INVALID_ACL))?;
                 if i == 2 {
                     sacl = Some(acl);
                 } else {
@@ -662,13 +666,16 @@ pub(crate) fn check_token_capability(
     token_handle: nk_ntabi::ob::Handle,
     capability_name: &[u16],
     rq: &crate::syscall::capture::Requestor<'_>,
-) -> Result<bool, NTSTATUS> {
+) -> Result<bool, NtError> {
     if capability_name.is_empty() {
-        return Err(STATUS_INVALID_PARAMETER);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     }
     let tok = if token_handle.is_null() {
         let subject = token::SubjectContext::capture();
-        subject.effective().ok_or(STATUS_NO_TOKEN)?.snapshot()
+        subject
+            .effective()
+            .ok_or(nk_ntabi::nt_err!(STATUS_NO_TOKEN))?
+            .snapshot()
     } else {
         zwtoken::lookup_token::<token::TokenQuery>(token_handle, rq)?.snapshot()
     };
@@ -749,7 +756,7 @@ pub(super) fn query_security_object_bytes(
         // SAFETY: `def` is a fresh pool self-relative SD from `default_device_sd()`.
         let b = unsafe { Copies::of(def.as_ptr()) }.and_then(|c| encode_filtered(&c));
         drop(def);
-        b.ok_or(STATUS_INSUFFICIENT_RESOURCES)?
+        b.ok_or(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES))?
     } else {
         return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
     };
@@ -817,7 +824,8 @@ pub(super) fn set_security_object_captured(
         None
     };
     let (body, _) = handle::reference_for(handle.as_u64(), None, req_access, rq)?;
-    let kblock = Copies::block(&captured.parts()).ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
+    let kblock =
+        Copies::block(&captured.parts()).ok_or(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES))?;
     let st = crate::kcore::seh::drop_on_unwind((body, kblock), |(body, kblock)| {
         if let Some(caller_il) = check_relabel_caller {
             let existing_il = if let Some(sd) = body.security_descriptor() {
@@ -989,7 +997,7 @@ pub(crate) fn assign_created_sd_for_type(
     ty: &crate::object::object::ObjectType,
     is_directory: bool,
     rq: &crate::syscall::capture::Requestor<'_>,
-) -> Result<Option<Vec<u8>>, NTSTATUS> {
+) -> Result<Option<Vec<u8>>, NtError> {
     let explicit = match oa {
         Some(o) => o.security_descriptor()?,
         None => None,
@@ -1023,7 +1031,7 @@ pub(crate) fn assign_created_sd_from_oa(
     is_directory: bool,
     mapping: &nk_ntabi::ob::GENERIC_MAPPING,
     rq: &crate::syscall::capture::Requestor<'_>,
-) -> Result<Option<Vec<u8>>, NTSTATUS> {
+) -> Result<Option<Vec<u8>>, NtError> {
     let explicit = match oa {
         Some(o) => o.security_descriptor()?,
         None => None,
@@ -1045,7 +1053,7 @@ pub(crate) fn assign_created_sd_from_copies(
     is_directory: bool,
     mapping: &nk_ntabi::ob::GENERIC_MAPPING,
     rq: &crate::syscall::capture::Requestor<'_>,
-) -> Result<Option<Vec<u8>>, NTSTATUS> {
+) -> Result<Option<Vec<u8>>, NtError> {
     let parent_sd = parent_body.and_then(crate::object::object::ObRef::security_descriptor);
     assign_created_sd_inner(parent_sd, explicit, is_directory, mapping, rq.is_kernel())
 }
@@ -1056,7 +1064,7 @@ pub(crate) fn assign_created_sd_kernel(
     parent_body: Option<&crate::object::object::ObRef>,
     is_directory: bool,
     mapping: &nk_ntabi::ob::GENERIC_MAPPING,
-) -> Result<Option<Vec<u8>>, NTSTATUS> {
+) -> Result<Option<Vec<u8>>, NtError> {
     let parent_sd = parent_body.and_then(crate::object::object::ObRef::security_descriptor);
     assign_created_sd_inner(parent_sd, None, is_directory, mapping, true)
 }
@@ -1078,7 +1086,7 @@ pub(crate) unsafe fn assign_created_sd(
     is_directory: bool,
     mapping: *const nk_ntabi::ob::GENERIC_MAPPING,
     mode: crate::syscall::capture::PreviousMode,
-) -> Result<Option<Vec<u8>>, NTSTATUS> {
+) -> Result<Option<Vec<u8>>, NtError> {
     // SAFETY: per the contract.
     unsafe { assign_created_sd_with_parent(None, explicit, is_directory, mapping, mode) }
 }
@@ -1096,7 +1104,7 @@ pub(crate) unsafe fn assign_created_sd_with_parent(
     is_directory: bool,
     mapping: *const nk_ntabi::ob::GENERIC_MAPPING,
     mode: crate::syscall::capture::PreviousMode,
-) -> Result<Option<Vec<u8>>, NTSTATUS> {
+) -> Result<Option<Vec<u8>>, NtError> {
     let captured = if explicit.is_null() {
         None
     } else {
@@ -1122,7 +1130,7 @@ pub(crate) fn assign_created_sd_for_kernel(
     explicit: Option<&Copies>,
     is_directory: bool,
     mapping: &nk_ntabi::ob::GENERIC_MAPPING,
-) -> Result<Option<Vec<u8>>, NTSTATUS> {
+) -> Result<Option<Vec<u8>>, NtError> {
     assign_created_sd_inner(None, explicit, is_directory, mapping, true)
 }
 
@@ -1132,7 +1140,7 @@ fn assign_created_sd_inner(
     is_directory: bool,
     mapping: &nk_ntabi::ob::GENERIC_MAPPING,
     kernel_mode: bool,
-) -> Result<Option<Vec<u8>>, NTSTATUS> {
+) -> Result<Option<Vec<u8>>, NtError> {
     let Some(eff_snap) = token::snapshot_current_effective() else {
         return Ok(None);
     };
@@ -1150,9 +1158,15 @@ fn assign_created_sd_inner(
     });
     match assigned {
         Ok(bytes) => Ok(Some(bytes)),
-        Err(nk_security::assign::AssignError::InvalidOwner) => Err(STATUS_INVALID_OWNER),
-        Err(nk_security::assign::AssignError::PrivilegeNotHeld) => Err(STATUS_PRIVILEGE_NOT_HELD),
-        Err(nk_security::assign::AssignError::InvalidAcl) => Err(STATUS_INVALID_ACL),
+        Err(nk_security::assign::AssignError::InvalidOwner) => {
+            Err(nk_ntabi::nt_err!(STATUS_INVALID_OWNER))
+        }
+        Err(nk_security::assign::AssignError::PrivilegeNotHeld) => {
+            Err(nk_ntabi::nt_err!(STATUS_PRIVILEGE_NOT_HELD))
+        }
+        Err(nk_security::assign::AssignError::InvalidAcl) => {
+            Err(nk_ntabi::nt_err!(STATUS_INVALID_ACL))
+        }
     }
 }
 

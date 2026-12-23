@@ -10,8 +10,8 @@ use crate::syscall::capture::Requestor;
 use alloc::vec::Vec;
 use nk_executive::sysinfo_ex::{self as rules, Answer};
 use nk_ntabi::status::{
-    NTSTATUS, STATUS_BUFFER_TOO_SMALL, STATUS_INFO_LENGTH_MISMATCH, STATUS_INVALID_PARAMETER,
-    STATUS_NOT_IMPLEMENTED, STATUS_SUCCESS,
+    NTSTATUS, NtError, STATUS_BUFFER_TOO_SMALL, STATUS_INFO_LENGTH_MISMATCH,
+    STATUS_INVALID_PARAMETER, STATUS_NOT_IMPLEMENTED, STATUS_SUCCESS,
 };
 use nk_ntabi::sysinfo::{
     RELATION_GROUP, RELATION_NUMA_NODE, SYSTEM_INTERRUPT_STEERING_INFORMATION_INPUT,
@@ -85,10 +85,10 @@ pub(super) fn query_logical_processor_and_group(
 pub(super) fn query_node_distance(
     node: u16,
     output_length: u32,
-) -> Result<SysInfoExOutcome, NTSTATUS> {
+) -> Result<SysInfoExOutcome, NtError> {
     let highest = smp::highest_node_number();
     if node > highest {
-        return Err(STATUS_INVALID_PARAMETER);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     }
     let count = usize::from(highest) + 1;
     let needed = u32::try_from(count * 4).unwrap_or(u32::MAX);

@@ -77,6 +77,23 @@ pub(crate) unsafe extern "C" fn SeOpenObjectAuditAlarmWithTransaction(
     unsafe { (*access_state).GenerateAudit = 0 };
 }
 
+/// `SeOpenObjectAuditAlarmForNonObObject`: non-OB variant of
+/// [`SeOpenObjectAuditAlarm`]. Takes 10 parameters (arg 5 is `ACCESS_MASK`,
+/// not `ACCESS_STATE*`); no-op while auditing is off.
+pub(crate) extern "C" fn SeOpenObjectAuditAlarmForNonObObject(
+    _object_type_name: *const UNICODE_STRING,
+    _object: *mut c_void,
+    _absolute_object_name: *const UNICODE_STRING,
+    _security_descriptor: *mut c_void,
+    _desired_access: u32,
+    _privileges: *const c_void,
+    _access_granted: u32,
+    _object_created: u8,
+    _generate_on_close: *mut u8,
+    _access_mode: i8,
+) {
+}
+
 /// `SeDeleteObjectAuditAlarm`: no-op while auditing is off.
 pub(crate) extern "C" fn SeDeleteObjectAuditAlarm(_object: *mut c_void, _handle: *mut c_void) {}
 

@@ -119,7 +119,7 @@ unsafe fn io_create_file_impl(
     } {
         Ok(Some(oa)) => oa,
         Ok(None) => return STATUS_INVALID_PARAMETER,
-        Err(st) => return st,
+        Err(st) => return st.as_raw(),
     };
     let alloc_sz = if allocation_size.is_null() {
         0
@@ -127,7 +127,7 @@ unsafe fn io_create_file_impl(
         // SAFETY: `allocation_size` satisfies `mode`.
         match unsafe { crate::syscall::capture::ddi::read(allocation_size, mode) } {
             Ok(v) => v,
-            Err(st) => return st,
+            Err(st) => return st.as_raw(),
         }
     };
     const MAX_EA_LENGTH: u32 = 64 * 1024;
@@ -140,7 +140,7 @@ unsafe fn io_create_file_impl(
             crate::syscall::capture::ddi::capture_bytes(ea_buffer, ea_length as usize, mode)
         } {
             Ok(raw) => Some(raw),
-            Err(st) => return st,
+            Err(st) => return st.as_raw(),
         }
     } else {
         None
@@ -166,7 +166,7 @@ unsafe fn io_create_file_impl(
     let fh_write =
         unsafe { crate::syscall::capture::ddi::write(file_handle, pending.handle(), mode) };
     if let Err(st) = fh_write {
-        return st;
+        return st.as_raw();
     }
     let iosb_bytes = crate::syscall::capture::ddi::encode_iosb(iosb);
     // SAFETY: `io_status_block` satisfies `mode`.
@@ -178,10 +178,10 @@ unsafe fn io_create_file_impl(
         )
     };
     if let Err(st) = iosb_write {
-        return st;
+        return st.as_raw();
     }
     if let Err(st) = pending.publish() {
-        return st;
+        return st.as_raw();
     }
     ok.as_raw()
 }
@@ -407,7 +407,7 @@ pub(crate) unsafe extern "C" fn IoQueryInformationByName(
         } {
             Ok(Some(oa)) => oa,
             Ok(None) => return STATUS_INVALID_PARAMETER,
-            Err(st) => return st,
+            Err(st) => return st.as_raw(),
         };
         let (pending, open_iosb, _ok) = match create_file_captured(
             &rq,
@@ -437,7 +437,7 @@ pub(crate) unsafe extern "C" fn IoQueryInformationByName(
         };
         let handle = pending.handle();
         if let Err(st) = pending.publish() {
-            return st;
+            return st.as_raw();
         }
         let _ = open_iosb;
         let len = length as usize;
@@ -445,7 +445,7 @@ pub(crate) unsafe extern "C" fn IoQueryInformationByName(
             Ok(b) => b,
             Err(st) => {
                 let _ = crate::object::handle::close_for(handle.as_u64(), &rq);
-                return st;
+                return st.as_raw();
             }
         };
         let out = file::Buffer::of_mut(&mut kbuf);
@@ -460,7 +460,7 @@ pub(crate) unsafe extern "C" fn IoQueryInformationByName(
                 if copy_len != 0
                     && let Err(st) = copy_out(file_information, &kbuf[..copy_len])
                 {
-                    return st;
+                    return st.as_raw();
                 }
                 if !io_status_block.is_null() {
                     let bytes = crate::syscall::capture::ddi::encode_iosb(IO_STATUS_BLOCK {
@@ -471,7 +471,7 @@ pub(crate) unsafe extern "C" fn IoQueryInformationByName(
                 }
                 r.status
             }
-            Err(e) => e.status(),
+            Err(e) => e.status().as_raw(),
         }
     };
     // SAFETY: kernel-mode export with valid caller pointers; restores `PreviousMode` on return/unwind.

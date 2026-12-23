@@ -121,7 +121,7 @@ pub(crate) fn page_fault(
                 super::vm::UserFault::Resolved => Some(Ok(())),
                 super::vm::UserFault::GuardViolation => Some(Err(STATUS_GUARD_PAGE_VIOLATION)),
                 super::vm::UserFault::StackOverflow => Some(Err(STATUS_STACK_OVERFLOW)),
-                super::vm::UserFault::InPageError(st) => Some(Err(st)),
+                super::vm::UserFault::InPageError(st) => Some(Err(st.as_raw())),
                 super::vm::UserFault::AccessViolation | super::vm::UserFault::NotUser => None,
             };
         });

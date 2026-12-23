@@ -314,7 +314,10 @@ pub struct OBJECT_TYPE_INITIALIZER {
 }
 
 /// `OBJECT_TYPE_INITIALIZER.ObjectTypeFlags` (the kernel's public symbols
-/// name each bit): an object of the type always has a security
+/// name each bit): namespace lookups for objects of this type are
+/// case-insensitive even when the caller omits `OBJ_CASE_INSENSITIVE`.
+pub const OB_TYPE_CASE_INSENSITIVE: u16 = 0x0001;
+/// `ObjectTypeFlags`: an object of the type always has a security
 /// descriptor, named or not.
 pub const OB_TYPE_SECURITY_REQUIRED: u16 = 0x0008;
 /// `ObjectTypeFlags`: the type counts the handles each process has to

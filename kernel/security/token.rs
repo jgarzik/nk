@@ -480,7 +480,7 @@ impl TokenBody {
         op: nk_security::information::TokenSet,
         allow_raise_integrity: bool,
         allow_arbitrary_owner: bool,
-    ) -> Result<(), NTSTATUS> {
+    ) -> Result<(), NtError> {
         use nk_security::information::TokenSet;
         match op {
             TokenSet::SessionId(sid) => self.set_session_id(sid),
@@ -491,12 +491,12 @@ impl TokenBody {
             TokenSet::VirtualizationAllowed(val) => self.set_virtualization_allowed(val),
             TokenSet::IntegrityLevel { rid } => {
                 if !self.try_set_integrity_rid(rid, allow_raise_integrity) {
-                    return Err(STATUS_PRIVILEGE_NOT_HELD);
+                    return Err(nk_ntabi::nt_err!(STATUS_PRIVILEGE_NOT_HELD));
                 }
             }
             TokenSet::Owner(sid) => {
                 if !self.try_set_owner(sid, allow_arbitrary_owner) {
-                    return Err(STATUS_INVALID_OWNER);
+                    return Err(nk_ntabi::nt_err!(STATUS_INVALID_OWNER));
                 }
             }
             TokenSet::PrimaryGroup(sid) => self.set_primary_group(sid),
@@ -627,20 +627,20 @@ impl TokenBody {
         sids_to_disable: &[nk_security::Sid],
         privileges_to_delete: &[u64],
         restricted_sids: &[nk_security::Sid],
-    ) -> Result<object::ObRef<TokenBody>, NTSTATUS> {
+    ) -> Result<object::ObRef<TokenBody>, NtError> {
         const SE_GROUP_OWNER: u32 = 0x0000_0008;
         const RESTRICTED_ATTRS: u32 = nk_security::token::SE_GROUP_MANDATORY
             | nk_security::token::SE_GROUP_ENABLED_BY_DEFAULT
             | SE_GROUP_ENABLED;
 
         if (flags & !FILTER_VALID_FLAGS) != 0 {
-            return Err(STATUS_INVALID_PARAMETER);
+            return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
         }
         let mut new_restricted: alloc::vec::Vec<SidAndAttributes> = alloc::vec::Vec::new();
         for sid in restricted_sids {
             if !new_restricted.iter().any(|r| r.sid == *sid) {
                 if new_restricted.try_reserve(1).is_err() {
-                    return Err(STATUS_INSUFFICIENT_RESOURCES);
+                    return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
                 }
                 new_restricted.push(SidAndAttributes {
                     sid: sid.clone(),
@@ -649,7 +649,7 @@ impl TokenBody {
             }
         }
         if (flags & FILTER_WRITE_RESTRICTED) != 0 && new_restricted.is_empty() {
-            return Err(STATUS_INVALID_PARAMETER);
+            return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
         }
         let mut copy = self.snapshot();
         let parent_id = self.token.token_id;
@@ -690,7 +690,7 @@ impl TokenBody {
             copy.privileges.retain(|p| p.luid != luid);
         }
         let Some(body) = create(copy) else {
-            return Err(STATUS_INSUFFICIENT_RESOURCES);
+            return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
         };
         body.set_parent(parent_id, orig);
         Ok(body)
@@ -723,7 +723,9 @@ impl TokenBody {
                         .find(|g| g.sid.as_slice() == sid.as_slice())
                     && (g.attributes & SE_GROUP_MANDATORY) != 0
                 {
-                    return AdjustGroupsOutcome::Error(STATUS_CANT_DISABLE_MANDATORY);
+                    return AdjustGroupsOutcome::Error(nk_ntabi::nt_err!(
+                        STATUS_CANT_DISABLE_MANDATORY
+                    ));
                 }
             }
         }
@@ -737,7 +739,9 @@ impl TokenBody {
         };
         let mut changed: alloc::vec::Vec<(usize, u32)> = alloc::vec::Vec::new();
         if changed.try_reserve(max_changes).is_err() {
-            return AdjustGroupsOutcome::Error(nk_ntabi::status::STATUS_INSUFFICIENT_RESOURCES);
+            return AdjustGroupsOutcome::Error(nk_ntabi::nt_err!(
+                nk_ntabi::status::STATUS_INSUFFICIENT_RESOURCES
+            ));
         }
 
         let (all_assigned, needed) = {
@@ -909,14 +913,14 @@ impl TokenBody {
 /// than from the creating thread's default security descriptor.
 pub(crate) fn duplicate_for_sub_process(
     source: &object::ObRef<TokenBody>,
-) -> Result<object::ObRef<TokenBody>, NTSTATUS> {
+) -> Result<object::ObRef<TokenBody>, NtError> {
     let snap = source.snapshot();
     let child = snap.duplicate(TokenType::Primary, 0, false);
     let mapping = super::access::mapping_of_ref(&object::TOKEN_TYPE.generic_mapping_copy());
     let sd_bytes = nk_security::assign::assign_sub_process_token_security(&child, mapping)
-        .map_err(|_| STATUS_INVALID_ACL)?;
-    let dup =
-        create_with_descriptor(child, Some(&sd_bytes)).ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
+        .map_err(|_| nk_ntabi::nt_err!(STATUS_INVALID_ACL))?;
+    let dup = create_with_descriptor(child, Some(&sd_bytes))
+        .ok_or(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES))?;
     dup.set_parent(snap.token_id, snap.origin);
     Ok(dup)
 }
@@ -954,7 +958,7 @@ pub(crate) enum AdjustGroupsOutcome {
     /// groups were modified.
     BufferTooSmall(u32),
     /// Validation error (e.g. `STATUS_CANT_DISABLE_MANDATORY`); no groups were modified.
-    Error(NTSTATUS),
+    Error(NtError),
 }
 
 /// Changed privilege list plus whether every requested privilege was held.

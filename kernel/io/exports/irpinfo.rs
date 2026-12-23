@@ -439,6 +439,7 @@ pub(crate) unsafe extern "C" fn IoCheckRedirectionTrustLevel(
     access_mode: i8,
     _subject_context: *const nk_ntabi::se::SECURITY_SUBJECT_CONTEXT,
     flags: u32,
+    _audit_info: *mut core::ffi::c_void,
 ) -> NTSTATUS {
     if access_mode == KERNEL_MODE || (flags & !2) == 0 || trust_level >= 1 {
         return STATUS_SUCCESS;

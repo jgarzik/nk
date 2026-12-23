@@ -21,7 +21,9 @@ use crate::memory::{OwnedFrame, PAGE_SIZE, Pa};
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use nk_bootinfo::BootInfo;
-use nk_hal::iommu::{IommuMapError, IommuTableMem, IovaAllocator, PciBdf};
+use nk_hal::iommu::{
+    IommuBackend, IommuCoordinator, IommuMapError, IommuTableMem, MappingGroup, PciBdf,
+};
 
 /// Opaque hardware-backend domain identifier managed by `arch::iommu::HwIommu`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -150,26 +152,72 @@ impl IommuTableMem for FrameTablePool {
     }
 }
 
-struct ManagedDomain {
-    hw: HwDomainId,
-    iova: IovaAllocator,
-    attached_bdfs: Vec<PciBdf>,
-    fault_reporting: bool,
+impl IommuBackend for HwIommu {
+    fn covers_bdf(&self, bdf: PciBdf) -> bool {
+        HwIommu::covers_bdf(self, bdf)
+    }
+
+    fn mapping_group(&self, bdf: PciBdf) -> Option<MappingGroup> {
+        HwIommu::mapping_group(self, bdf)
+    }
+
+    fn max_iova_exclusive(&self) -> u64 {
+        HwIommu::max_iova_exclusive(self)
+    }
+
+    fn reserved_ranges_for(&self, bdf: PciBdf, out: &mut Vec<(u64, u64)>) -> bool {
+        for r in self.reserved_regions() {
+            if r.applies_to(bdf) {
+                if out.try_reserve(1).is_err() {
+                    return false;
+                }
+                out.push((r.base, r.limit));
+            }
+        }
+        true
+    }
+
+    fn create_domain(&mut self) -> Option<u32> {
+        HwIommu::create_domain(self).map(|d| d.0)
+    }
+
+    fn destroy_domain(&mut self, hw_domain: u32) {
+        HwIommu::destroy_domain(self, HwDomainId(hw_domain));
+    }
+
+    fn attach_bdf(&mut self, bdf: PciBdf, hw_domain: u32) -> bool {
+        HwIommu::attach_bdf(self, bdf, HwDomainId(hw_domain))
+    }
+
+    fn detach_bdf(&mut self, bdf: PciBdf) {
+        HwIommu::detach_bdf(self, bdf);
+    }
+
+    fn lookup_page(&self, hw_domain: u32, iova: u64) -> Option<u64> {
+        HwIommu::lookup_page(self, HwDomainId(hw_domain), iova).map(Pa::raw)
+    }
+
+    fn map_page(
+        &mut self,
+        hw_domain: u32,
+        iova: u64,
+        pa: u64,
+        read: bool,
+        write: bool,
+    ) -> Result<(), IommuMapError> {
+        HwIommu::map_page(self, HwDomainId(hw_domain), iova, Pa::new(pa), read, write)
+    }
+
+    fn unmap_page(&mut self, hw_domain: u32, iova: u64) -> Option<u64> {
+        HwIommu::unmap_page(self, HwDomainId(hw_domain), iova).map(Pa::raw)
+    }
+
+    fn flush_domain(&mut self, hw_domain: u32) {
+        HwIommu::flush_domain(self, HwDomainId(hw_domain));
+    }
 }
 
-struct DefaultDomainEntry {
-    domain: DomainId,
-    refs: u32,
-}
-
-struct IommuState {
-    hw: HwIommu,
-    domains: BTreeMap<u32, ManagedDomain>,
-    /// Refcounted per-BDF default domains created by `IoGetDmaAdapter` so
-    /// multiple adapters for the same PCI function share one domain cleanly.
-    default_domains: BTreeMap<PciBdf, DefaultDomainEntry>,
-    next_id: u32,
-}
+type IommuState = IommuCoordinator<HwIommu>;
 
 /// Global hardware IOMMU coordinator lock (`Rank::Iommu = 56`, strictly inner to
 /// `Rank::TableLeaf = 40` and strictly outer to `Rank::Pool = 100` / `Pfn = 120`).
@@ -189,12 +237,7 @@ pub(crate) fn init(info: &BootInfo) {
     let units = hw.unit_count();
     let rmrrs = hw.reserved_regions().len();
     let ir_on = crate::arch::iommu_ir_active(&hw);
-    *IOMMU.lock() = Some(IommuState {
-        hw,
-        domains: BTreeMap::new(),
-        default_domains: BTreeMap::new(),
-        next_id: 1,
-    });
+    *IOMMU.lock() = Some(IommuCoordinator::new(hw));
     if ir_on {
         kprintln!(
             "iommu: {backend} active ({units} unit(s), {rmrrs} reserved region(s); strict IOVA, interrupts remapped)"
@@ -213,37 +256,21 @@ pub(crate) fn is_active() -> bool {
 
 /// True if `bdf` is governed by an active hardware IOMMU unit.
 pub(crate) fn covers_bdf(bdf: PciBdf) -> bool {
-    IOMMU.lock().as_ref().is_some_and(|s| s.hw.covers_bdf(bdf))
+    IOMMU
+        .lock()
+        .as_ref()
+        .is_some_and(|s| s.backend().covers_bdf(bdf))
 }
 
 /// True if firmware reported at least one reserved DMA memory region (RMRR)
 /// applying to `bdf` (used by `HalQuerySystemInformation(IOMMU_RESERVED_REGIONS)`).
 pub(crate) fn has_reserved_regions(bdf: PciBdf) -> bool {
-    IOMMU
-        .lock()
-        .as_ref()
-        .is_some_and(|s| s.hw.reserved_regions().iter().any(|r| r.applies_to(bdf)))
-}
-
-fn create_domain_locked(st: &mut IommuState, max_addr: u64) -> Option<DomainId> {
-    let iova = IovaAllocator::for_limit(max_addr)?;
-    let hw = st.hw.create_domain()?;
-    let id = st.next_id;
-    let Some(next) = id.checked_add(1) else {
-        st.hw.destroy_domain(hw);
-        return None;
-    };
-    st.next_id = next;
-    st.domains.insert(
-        id,
-        ManagedDomain {
-            hw,
-            iova,
-            attached_bdfs: Vec::new(),
-            fault_reporting: true,
-        },
-    );
-    Some(DomainId(id))
+    IOMMU.lock().as_ref().is_some_and(|s| {
+        s.backend()
+            .reserved_regions()
+            .iter()
+            .any(|r| r.applies_to(bdf))
+    })
 }
 
 /// Create a fresh empty IOMMU translation domain with an IOVA window compatible
@@ -251,66 +278,26 @@ fn create_domain_locked(st: &mut IommuState, max_addr: u64) -> Option<DomainId> 
 pub(crate) fn create_domain(max_addr: u64) -> Option<DomainId> {
     let mut guard = IOMMU.lock();
     let st = guard.as_mut()?;
-    create_domain_locked(st, max_addr)
+    st.create_domain(max_addr).map(DomainId)
 }
 
-/// Acquire (or share with an incremented reference count) the default per-BDF
-/// IOMMU domain for `IoGetDmaAdapter`.
+/// Acquire (or share with an incremented reference count) the default
+/// per-`MappingGroup` IOMMU domain for `IoGetDmaAdapter`.
 pub(crate) fn acquire_default_domain(bdf: PciBdf, max_addr: u64) -> Option<DomainId> {
     let mut guard = IOMMU.lock();
     let st = guard.as_mut()?;
-    if !st.hw.covers_bdf(bdf) {
-        return None;
-    }
-    if let Some(entry) = st.default_domains.get_mut(&bdf) {
-        entry.refs = entry.refs.checked_add(1)?;
-        return Some(entry.domain);
-    }
-    let dom = create_domain_locked(st, max_addr)?;
-    if !attach_bdf_locked(st, dom, bdf) {
-        if let Some(removed) = st.domains.remove(&dom.0) {
-            st.hw.destroy_domain(removed.hw);
-        }
-        return None;
-    }
-    st.default_domains.insert(
-        bdf,
-        DefaultDomainEntry {
-            domain: dom,
-            refs: 1,
-        },
-    );
-    Some(dom)
+    st.acquire_default_domain(bdf, max_addr).map(DomainId)
 }
 
 /// Release one adapter reference to `bdf`'s default domain. Detaches `bdf`
 /// (only if still attached to `domain`) and destroys `domain` once the last
-/// referencing adapter drops.
+/// referencing adapter in its `MappingGroup` drops.
 pub(crate) fn release_default_domain(bdf: PciBdf, domain: DomainId) {
     let mut guard = IOMMU.lock();
     let Some(st) = guard.as_mut() else {
         return;
     };
-    let should_remove = match st.default_domains.get_mut(&bdf) {
-        Some(entry) if entry.domain == domain => {
-            entry.refs = entry.refs.saturating_sub(1);
-            entry.refs == 0
-        }
-        _ => false,
-    };
-    if !should_remove {
-        return;
-    }
-    let _ = st.default_domains.remove(&bdf);
-    let _ = detach_bdf_from_locked(st, domain, bdf);
-    if st
-        .domains
-        .get(&domain.0)
-        .is_some_and(|d| d.attached_bdfs.is_empty())
-        && let Some(removed) = st.domains.remove(&domain.0)
-    {
-        st.hw.destroy_domain(removed.hw);
-    }
+    st.release_default_domain(bdf, domain.0);
 }
 
 /// Destroy `domain`, refusing while devices remain attached or while it is a
@@ -320,127 +307,18 @@ pub(crate) fn destroy_domain(domain: DomainId) -> bool {
     let Some(st) = guard.as_mut() else {
         return false;
     };
-    if st.default_domains.values().any(|e| e.domain == domain) {
-        return false;
-    }
-    if st
-        .domains
-        .get(&domain.0)
-        .is_none_or(|d| !d.attached_bdfs.is_empty())
-    {
-        return false;
-    }
-    let Some(dom) = st.domains.remove(&domain.0) else {
-        return false;
-    };
-    st.hw.destroy_domain(dom.hw);
-    true
-}
-
-fn attach_bdf_locked(st: &mut IommuState, domain: DomainId, bdf: PciBdf) -> bool {
-    if !st.hw.covers_bdf(bdf) {
-        return false;
-    }
-    let Some(hw_dom) = st.domains.get(&domain.0).map(|d| d.hw) else {
-        return false;
-    };
-    // Pre-reserve target attached list before mutating any state.
-    if let Some(dom) = st.domains.get_mut(&domain.0)
-        && !dom.attached_bdfs.contains(&bdf)
-        && dom.attached_bdfs.try_reserve(1).is_err()
-    {
-        return false;
-    }
-    // Collect any RMRR ranges applicable to `bdf` — fail closed on OOM rather
-    // than silently dropping firmware-reserved DMA regions.
-    let mut rmrr_ranges: Vec<(u64, u64)> = Vec::new();
-    for r in st.hw.reserved_regions() {
-        if r.applies_to(bdf) {
-            if rmrr_ranges.try_reserve(1).is_err() {
-                return false;
-            }
-            rmrr_ranges.push((r.base, r.limit));
-        }
-    }
-    // Identity-map each RMRR page and carve it out of dynamic IOVA space.
-    for (base, limit) in rmrr_ranges {
-        if limit < base {
-            return false;
-        }
-        let start = base & !(PAGE_SIZE as u64 - 1);
-        let last_page = limit & !(PAGE_SIZE as u64 - 1);
-        let pages_u64 = (last_page - start) / (PAGE_SIZE as u64) + 1;
-        let Ok(pages) = usize::try_from(pages_u64) else {
-            return false;
-        };
-        if let Some(dom) = st.domains.get_mut(&domain.0)
-            && !dom.iova.reserve(start, pages)
-        {
-            return false;
-        }
-        for i in 0..pages {
-            let Some(page_pa) = start.checked_add((i as u64) * (PAGE_SIZE as u64)) else {
-                return false;
-            };
-            match st
-                .hw
-                .map_page(hw_dom, page_pa, Pa::new(page_pa), true, true)
-            {
-                Ok(()) => {}
-                Err(IommuMapError::AlreadyMapped) => {
-                    if st.hw.lookup_page(hw_dom, page_pa) != Some(Pa::new(page_pa)) {
-                        return false;
-                    }
-                }
-                Err(_) => return false,
-            }
-        }
-    }
-    // Program hardware first (backends pre-allocate before detaching previous
-    // hardware state so an OOM leaves the previous attachment intact).
-    if !st.hw.attach_bdf(bdf, hw_dom) {
-        return false;
-    }
-    // Update software tracking lists only after hardware attach succeeded.
-    for (&id, d) in st.domains.iter_mut() {
-        if id != domain.0
-            && let Some(pos) = d.attached_bdfs.iter().position(|&b| b == bdf)
-        {
-            d.attached_bdfs.remove(pos);
-        }
-    }
-    if let Some(dom) = st.domains.get_mut(&domain.0)
-        && !dom.attached_bdfs.contains(&bdf)
-    {
-        dom.attached_bdfs.push(bdf);
-    }
-    true
+    st.destroy_domain(domain.0)
 }
 
 /// Attach PCI device `bdf` to `domain`, identity-mapping any applicable ACPI
-/// `DMAR` RMRR regions into `domain` first so firmware-reserved DMA continues
-/// safely.
+/// `DMAR` RMRR / `IVRS` IVMD regions into `domain` first so firmware-reserved
+/// DMA continues safely.
 pub(crate) fn attach_bdf(domain: DomainId, bdf: PciBdf) -> bool {
     let mut guard = IOMMU.lock();
     let Some(st) = guard.as_mut() else {
         return false;
     };
-    attach_bdf_locked(st, domain, bdf)
-}
-
-fn detach_bdf_from_locked(st: &mut IommuState, domain: DomainId, bdf: PciBdf) -> bool {
-    if !st.hw.covers_bdf(bdf) {
-        return false;
-    }
-    let Some(dom) = st.domains.get_mut(&domain.0) else {
-        return false;
-    };
-    let Some(pos) = dom.attached_bdfs.iter().position(|&b| b == bdf) else {
-        return false;
-    };
-    dom.attached_bdfs.remove(pos);
-    st.hw.detach_bdf(bdf);
-    true
+    st.attach_bdf(domain.0, bdf)
 }
 
 /// Detach PCI device `bdf` from `domain`, failing if `bdf` is not attached to
@@ -450,7 +328,7 @@ pub(crate) fn detach_bdf_from(domain: DomainId, bdf: PciBdf) -> bool {
     let Some(st) = guard.as_mut() else {
         return false;
     };
-    detach_bdf_from_locked(st, domain, bdf)
+    st.detach_bdf_from(domain.0, bdf)
 }
 
 /// Allocate a contiguous IOVA run in `domain` within `max_addr`, map the
@@ -463,31 +341,16 @@ pub(crate) fn map_pages(
     read: bool,
     write: bool,
 ) -> Option<u64> {
-    if phys_pages.is_empty() || (!read && !write) {
-        return None;
-    }
     let mut guard = IOMMU.lock();
     let st = guard.as_mut()?;
-    let (hw_dom, base_iova) = {
-        let dom = st.domains.get_mut(&domain.0)?;
-        let base_iova = dom.iova.alloc(phys_pages.len(), max_addr, 1)?;
-        (dom.hw, base_iova)
-    };
-    for (i, &pa) in phys_pages.iter().enumerate() {
-        let iova = base_iova + (i as u64) * (PAGE_SIZE as u64);
-        if st.hw.map_page(hw_dom, iova, pa, read, write).is_err() {
-            for j in 0..i {
-                let undo = base_iova + (j as u64) * (PAGE_SIZE as u64);
-                let _ = st.hw.unmap_page(hw_dom, undo);
-            }
-            st.hw.flush_domain(hw_dom);
-            if let Some(dom) = st.domains.get_mut(&domain.0) {
-                let _ = dom.iova.free(base_iova, phys_pages.len());
-            }
-            return None;
-        }
-    }
-    Some(base_iova)
+    st.map_pages_with(
+        domain.0,
+        phys_pages.len(),
+        |i| phys_pages[i].raw(),
+        max_addr,
+        read,
+        write,
+    )
 }
 
 /// Allocate a contiguous IOVA run in `domain` within `[min_addr, max_addr]` and
@@ -501,32 +364,17 @@ pub(crate) fn map_contiguous_in_range(
     read: bool,
     write: bool,
 ) -> Option<u64> {
-    if pages == 0 || (!read && !write) {
-        return None;
-    }
     let mut guard = IOMMU.lock();
     let st = guard.as_mut()?;
-    let (hw_dom, base_iova) = {
-        let dom = st.domains.get_mut(&domain.0)?;
-        let base_iova = dom.iova.alloc_in_range(pages, min_addr, max_addr, 1)?;
-        (dom.hw, base_iova)
-    };
-    for i in 0..pages {
-        let iova = base_iova + (i as u64) * (PAGE_SIZE as u64);
-        let pa = Pa::new(base_pa.raw() + (i as u64) * (PAGE_SIZE as u64));
-        if st.hw.map_page(hw_dom, iova, pa, read, write).is_err() {
-            for j in 0..i {
-                let undo = base_iova + (j as u64) * (PAGE_SIZE as u64);
-                let _ = st.hw.unmap_page(hw_dom, undo);
-            }
-            st.hw.flush_domain(hw_dom);
-            if let Some(dom) = st.domains.get_mut(&domain.0) {
-                let _ = dom.iova.free(base_iova, pages);
-            }
-            return None;
-        }
-    }
-    Some(base_iova)
+    st.map_contiguous_in_range(
+        domain.0,
+        base_pa.raw(),
+        pages,
+        min_addr,
+        max_addr,
+        read,
+        write,
+    )
 }
 
 /// Unmap `[base_iova, base_iova + pages * PAGE_SIZE)` from `domain`,
@@ -544,52 +392,46 @@ pub(crate) fn unmap_range(
     }
     // Sync physical pages using a fixed stack batch (zero heap allocation,
     // cannot fail under OOM) after clearing PTEs and flushing the IOTLB.
-    let mut batch = [Pa::ZERO; 32];
+    let mut batch = [0u64; 32];
     let mut remaining_start = 0usize;
     let mut any = false;
     while remaining_start < pages {
         let chunk_end = (remaining_start + batch.len()).min(pages);
         let is_last = chunk_end == pages;
-        let mut batch_len = 0usize;
-        {
+        let batch_len = {
             let mut guard = IOMMU.lock();
             let Some(st) = guard.as_mut() else {
                 return false;
             };
-            let Some(hw_dom) = st.domains.get(&domain.0).map(|d| d.hw) else {
+            let Some((chunk_any, count)) = st.unmap_chunk(
+                domain.0,
+                base_iova,
+                remaining_start,
+                chunk_end,
+                pages,
+                if sync_from_device {
+                    &mut batch
+                } else {
+                    &mut []
+                },
+            ) else {
                 return false;
             };
-            for i in remaining_start..chunk_end {
-                let iova = base_iova.wrapping_add((i as u64).wrapping_mul(PAGE_SIZE as u64));
-                if let Some(pa) = st.hw.unmap_page(hw_dom, iova) {
-                    any = true;
-                    if sync_from_device {
-                        batch[batch_len] = pa;
-                        batch_len += 1;
-                    }
-                }
-            }
-            if is_last {
-                st.hw.flush_domain(hw_dom);
-                if let Some(dom) = st.domains.get_mut(&domain.0) {
-                    let _ = dom.iova.free(base_iova, pages);
-                }
-            }
-        }
+            any |= chunk_any;
+            count
+        };
         // On final chunk IOTLB is already flushed; for multi-chunk transfers
         // flush CPU caches only after the IOTLB flush (perform flush per chunk
         // if sync_from_device is needed across >32 pages).
         if sync_from_device && batch_len > 0 {
             if !is_last {
                 let mut guard = IOMMU.lock();
-                if let Some(st) = guard.as_mut()
-                    && let Some(hw_dom) = st.domains.get(&domain.0).map(|d| d.hw)
-                {
-                    st.hw.flush_domain(hw_dom);
+                if let Some(st) = guard.as_mut() {
+                    let _ = st.flush_domain(domain.0);
                 }
             }
             for &pa in &batch[..batch_len] {
-                crate::arch::dma_cache_sync_ram(pa, PAGE_SIZE, false);
+                crate::arch::dma_cache_sync_ram(Pa::new(pa), PAGE_SIZE, false);
             }
         }
         remaining_start = chunk_end;
@@ -603,8 +445,8 @@ pub(crate) fn drain_faults() -> Vec<HwFault> {
     let mut out = Vec::new();
     let mut ir_on = false;
     if let Some(st) = IOMMU.lock().as_mut() {
-        ir_on = crate::arch::iommu_ir_active(&st.hw);
-        st.hw.drain_faults(&mut out);
+        ir_on = crate::arch::iommu_ir_active(st.backend());
+        st.backend_mut().drain_faults(&mut out);
     }
     for f in &out {
         if ir_on && let Some(name) = nk_hal::iommu::vtd::ir_fault_reason_name(f.reason) {
@@ -642,7 +484,7 @@ pub(crate) fn lookup_handle(handle_addr: usize) -> Option<DomainId> {
     let raw_id = u32::try_from((handle_addr & !HANDLE_TAG_MASK) >> 4).ok()?;
     let guard = IOMMU.lock();
     let st = guard.as_ref()?;
-    st.domains.contains_key(&raw_id).then_some(DomainId(raw_id))
+    st.contains_domain(raw_id).then_some(DomainId(raw_id))
 }
 
 /// Explicitly map a caller-chosen logical range `[logical_base, logical_base +
@@ -654,87 +496,29 @@ pub(crate) fn map_explicit_pages(
     read: bool,
     write: bool,
 ) -> Result<(), IommuMapError> {
-    if phys_pages.is_empty() || (!read && !write) {
-        return Err(IommuMapError::OutOfRange);
-    }
-    if (logical_base & (PAGE_SIZE as u64 - 1)) != 0 {
-        return Err(IommuMapError::Unaligned);
-    }
-    let total_bytes = (phys_pages.len() as u64)
-        .checked_mul(PAGE_SIZE as u64)
-        .ok_or(IommuMapError::OutOfRange)?;
-    let end = logical_base
-        .checked_add(total_bytes)
-        .ok_or(IommuMapError::OutOfRange)?;
     let mut guard = IOMMU.lock();
     let st = guard.as_mut().ok_or(IommuMapError::OutOfRange)?;
-    if end > st.hw.max_iova_exclusive() {
-        return Err(IommuMapError::OutOfRange);
-    }
-    let hw_dom = {
-        let dom = st
-            .domains
-            .get_mut(&domain.0)
-            .ok_or(IommuMapError::OutOfRange)?;
-        if !dom.iova.reserve(logical_base, phys_pages.len()) {
-            return Err(IommuMapError::OutOfMemory);
-        }
-        dom.hw
-    };
-    for (i, &pa) in phys_pages.iter().enumerate() {
-        let iova = logical_base + (i as u64) * (PAGE_SIZE as u64);
-        if let Err(e) = st.hw.map_page(hw_dom, iova, pa, read, write) {
-            for j in 0..i {
-                let undo = logical_base + (j as u64) * (PAGE_SIZE as u64);
-                let _ = st.hw.unmap_page(hw_dom, undo);
-            }
-            st.hw.flush_domain(hw_dom);
-            if let Some(dom) = st.domains.get_mut(&domain.0) {
-                let _ = dom.iova.free(logical_base, phys_pages.len());
-            }
-            return Err(e);
-        }
-    }
-    Ok(())
+    st.map_explicit_pages_with(
+        domain.0,
+        logical_base,
+        phys_pages.len(),
+        |i| phys_pages[i].raw(),
+        read,
+        write,
+    )
 }
 
 /// Explicitly unmap `[logical_base, logical_base + pages * PAGE_SIZE)` from
 /// `domain`, synchronously flush the IOTLB, and release any dynamic IOVA span.
 pub(crate) fn unmap_explicit_range(domain: DomainId, logical_base: u64, pages: usize) -> bool {
-    if pages == 0
-        || pages > MAX_EXPLICIT_UNMAP_PAGES
-        || (logical_base & (PAGE_SIZE as u64 - 1)) != 0
-    {
+    if pages == 0 || pages > MAX_EXPLICIT_UNMAP_PAGES {
         return false;
     }
-    let Some(total_bytes) = (pages as u64).checked_mul(PAGE_SIZE as u64) else {
-        return false;
-    };
-    let Some(end) = logical_base.checked_add(total_bytes) else {
-        return false;
-    };
     let mut guard = IOMMU.lock();
     let Some(st) = guard.as_mut() else {
         return false;
     };
-    if end > st.hw.max_iova_exclusive() {
-        return false;
-    }
-    let Some(hw_dom) = st.domains.get(&domain.0).map(|d| d.hw) else {
-        return false;
-    };
-    let mut any = false;
-    for i in 0..pages {
-        let iova = logical_base + (i as u64) * (PAGE_SIZE as u64);
-        if st.hw.unmap_page(hw_dom, iova).is_some() {
-            any = true;
-        }
-    }
-    st.hw.flush_domain(hw_dom);
-    if let Some(dom) = st.domains.get_mut(&domain.0) {
-        let _ = dom.iova.free(logical_base, pages);
-    }
-    any
+    st.unmap_explicit_range(domain.0, logical_base, pages)
 }
 
 /// Synchronously flush IOTLB entries for `domain`.
@@ -743,11 +527,7 @@ pub(crate) fn flush_domain(domain: DomainId) -> bool {
     let Some(st) = guard.as_mut() else {
         return false;
     };
-    let Some(hw_dom) = st.domains.get(&domain.0).map(|d| d.hw) else {
-        return false;
-    };
-    st.hw.flush_domain(hw_dom);
-    true
+    st.flush_domain(domain.0)
 }
 
 /// Record whether fault reporting is enabled for `bdf`'s attached domain.
@@ -756,24 +536,15 @@ pub(crate) fn set_fault_reporting_for_bdf(bdf: PciBdf, enabled: bool) -> bool {
     let Some(st) = guard.as_mut() else {
         return false;
     };
-    if !st.hw.covers_bdf(bdf) {
-        return false;
-    }
-    for dom in st.domains.values_mut() {
-        if dom.attached_bdfs.contains(&bdf) {
-            dom.fault_reporting = enabled;
-            let _ = dom.fault_reporting;
-        }
-    }
-    true
+    st.set_fault_reporting_for_bdf(bdf, enabled)
 }
 
-/// Query the IOMMU input mapping ID (VT-d PCI Requester ID or IORT-translated
-/// SMMUv3 StreamID) for `bdf`, if governed.
+/// Query the IOMMU input mapping ID (VT-d PCI Requester ID, AMD-Vi source ID,
+/// or IORT-translated SMMUv3 StreamID) for `bdf`, if governed.
 pub(crate) fn query_input_mapping(bdf: PciBdf) -> Option<u32> {
     let guard = IOMMU.lock();
     let st = guard.as_ref()?;
-    st.hw.input_mapping_id(bdf)
+    st.backend().input_mapping_id(bdf)
 }
 
 /// Borrowed handle to the active Interrupt Remapping hardware backend while
@@ -834,9 +605,9 @@ impl IrHandle<'_> {
 pub(crate) fn with_ir<R>(f: impl FnOnce(Option<&mut IrHandle<'_>>) -> R) -> R {
     let mut guard = IOMMU.lock();
     if let Some(st) = guard.as_mut()
-        && crate::arch::iommu_ir_active(&st.hw)
+        && crate::arch::iommu_ir_active(st.backend())
     {
-        let mut handle = IrHandle(&mut st.hw);
+        let mut handle = IrHandle(st.backend_mut());
         f(Some(&mut handle))
     } else {
         drop(guard);
@@ -850,13 +621,13 @@ pub(crate) fn ir_active() -> bool {
     IOMMU
         .lock()
         .as_ref()
-        .is_some_and(|s| crate::arch::iommu_ir_active(&s.hw))
+        .is_some_and(|s| crate::arch::iommu_ir_active(s.backend()))
 }
 
 /// The name of the hardware IOMMU in use, if one is.
 #[allow(dead_code)]
 pub(crate) fn backend_name() -> Option<&'static str> {
-    IOMMU.lock().as_ref().map(|s| s.hw.backend_name())
+    IOMMU.lock().as_ref().map(|s| s.backend().backend_name())
 }
 
 /// True if a remapped interrupt's message carries its handle
@@ -866,7 +637,7 @@ pub(crate) fn ir_uses_remappable_format() -> bool {
     IOMMU
         .lock()
         .as_ref()
-        .is_some_and(|s| crate::arch::iommu_ir_uses_remappable_format(&s.hw))
+        .is_some_and(|s| crate::arch::iommu_ir_uses_remappable_format(s.backend()))
 }
 
 /// Read live hardware Interrupt Remapping status (`GSTS.IRES/QIES/CFIS` and
@@ -875,7 +646,7 @@ pub(crate) fn ir_uses_remappable_format() -> bool {
 pub(crate) fn ir_status() -> Option<IrStatus> {
     let guard = IOMMU.lock();
     let st = guard.as_ref()?;
-    crate::arch::iommu_ir_status(&st.hw)
+    crate::arch::iommu_ir_status(st.backend())
 }
 
 /// Allocate an IRTE for an I/O APIC line governed by `ioapic_id`.
@@ -888,7 +659,13 @@ pub(crate) fn ir_alloc_ioapic(
 ) -> Option<u16> {
     let mut guard = IOMMU.lock();
     let st = guard.as_mut()?;
-    crate::arch::iommu_ir_alloc_ioapic(&mut st.hw, ioapic_id, vector, dest_apic_id, level_triggered)
+    crate::arch::iommu_ir_alloc_ioapic(
+        st.backend_mut(),
+        ioapic_id,
+        vector,
+        dest_apic_id,
+        level_triggered,
+    )
 }
 
 /// Allocate an IRTE for a PCI MSI/MSI-X vector with strict BDF SID verification.
@@ -896,7 +673,7 @@ pub(crate) fn ir_alloc_ioapic(
 pub(crate) fn ir_alloc_msi(bdf: Option<PciBdf>, vector: u8, dest_apic_id: u32) -> Option<u16> {
     let mut guard = IOMMU.lock();
     let st = guard.as_mut()?;
-    crate::arch::iommu_ir_alloc_msi(&mut st.hw, bdf, vector, dest_apic_id)
+    crate::arch::iommu_ir_alloc_msi(st.backend_mut(), bdf, vector, dest_apic_id)
 }
 
 /// Allocate an IRTE with an explicit Source-ID and verification mode.
@@ -909,7 +686,7 @@ pub(crate) fn ir_alloc_raw_sid(
 ) -> Option<u16> {
     let mut guard = IOMMU.lock();
     let st = guard.as_mut()?;
-    crate::arch::iommu_ir_alloc_raw_sid(&mut st.hw, sid, svt, vector, dest_apic_id)
+    crate::arch::iommu_ir_alloc_raw_sid(st.backend_mut(), sid, svt, vector, dest_apic_id)
 }
 
 /// Clear and free a previously allocated IRTE handle with synchronous IEC invalidation.
@@ -917,7 +694,7 @@ pub(crate) fn ir_alloc_raw_sid(
 pub(crate) fn ir_free(handle: u16) {
     let mut guard = IOMMU.lock();
     if let Some(st) = guard.as_mut() {
-        crate::arch::iommu_ir_free(&mut st.hw, handle);
+        crate::arch::iommu_ir_free(st.backend_mut(), handle);
     }
 }
 
@@ -926,5 +703,5 @@ pub(crate) fn ir_free(handle: u16) {
 pub(crate) fn ir_find_unused_handle() -> Option<u16> {
     let guard = IOMMU.lock();
     let st = guard.as_ref()?;
-    crate::arch::iommu_ir_find_unused_handle(&st.hw)
+    crate::arch::iommu_ir_find_unused_handle(st.backend())
 }

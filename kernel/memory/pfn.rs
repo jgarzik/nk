@@ -206,16 +206,16 @@ pub(crate) fn give_back(guard: &mut Guard, first: Pfn, count: PageCount) {
 /// until [`unpin_frame`]. When `mark_dirty_if_proto` is true and `pfn` is a
 /// prototype frame, sets `flag::MODIFIED` so direct-map or DMA writes are not
 /// lost when hardware PTE dirty bits are bypassed.
-fn pin_frame(pfn: Pfn, mark_dirty_if_proto: bool) -> Result<(), nk_ntabi::status::NTSTATUS> {
+fn pin_frame(pfn: Pfn, mark_dirty_if_proto: bool) -> Result<(), nk_ntabi::status::NtError> {
     let mut guard = lock();
     let db = &mut frames(&mut guard).db;
     if pfn.raw() >= db.len().raw() {
-        return Err(nk_ntabi::status::STATUS_ACCESS_VIOLATION);
+        return Err(nk_ntabi::nt_err!(nk_ntabi::status::STATUS_ACCESS_VIOLATION));
     }
     let e = *db.get(pfn);
     if let Some(backing) = e.proto_backing() {
         db.reference(pfn)
-            .map_err(|_| nk_ntabi::status::STATUS_INSUFFICIENT_RESOURCES)?;
+            .map_err(|_| nk_ntabi::nt_err!(nk_ntabi::status::STATUS_INSUFFICIENT_RESOURCES))?;
         if mark_dirty_if_proto {
             db.mark_modified(pfn);
         }
@@ -228,7 +228,7 @@ fn pin_frame(pfn: Pfn, mark_dirty_if_proto: bool) -> Result<(), nk_ntabi::status
         Ok(())
     } else {
         db.pin_kernel(pfn)
-            .map_err(|_| nk_ntabi::status::STATUS_INSUFFICIENT_RESOURCES)
+            .map_err(|_| nk_ntabi::nt_err!(nk_ntabi::status::STATUS_INSUFFICIENT_RESOURCES))
     }
 }
 
@@ -237,7 +237,7 @@ fn pin_frame(pfn: Pfn, mark_dirty_if_proto: bool) -> Result<(), nk_ntabi::status
 pub(crate) fn pin_frame_for_test(
     pfn: Pfn,
     mark_dirty_if_proto: bool,
-) -> Result<(), nk_ntabi::status::NTSTATUS> {
+) -> Result<(), nk_ntabi::status::NtError> {
     pin_frame(pfn, mark_dirty_if_proto)
 }
 
@@ -287,7 +287,7 @@ impl FramePin {
         page_va: u64,
         require_write: bool,
         mark_dirty_if_proto: bool,
-    ) -> Result<Option<(Self, Pa)>, nk_ntabi::status::NTSTATUS> {
+    ) -> Result<Option<(Self, Pa)>, nk_ntabi::status::NtError> {
         let arch_pt = crate::arch::pt_arch();
         let raw = inner.read_pte(page_va);
         if !arch_pt.present(raw) || (require_write && !arch_pt.writable(raw)) {

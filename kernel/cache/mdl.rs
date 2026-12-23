@@ -128,7 +128,7 @@ fn lock_range(
                     Err(status) => {
                         // SAFETY: ours, not locked.
                         unsafe { free_mdl(mdl) };
-                        Err(io_status(status))
+                        Err(io_status(status.as_raw()))
                     }
                 }
             })?;

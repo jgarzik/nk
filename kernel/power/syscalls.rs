@@ -216,8 +216,11 @@ pub(crate) fn power_information(
             let Some(req_b) = raw.get(0..4) else {
                 return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
             };
-            let request =
-                u32::from_le_bytes(req_b.try_into().map_err(|_| STATUS_INVALID_PARAMETER)?);
+            let request = u32::from_le_bytes(
+                req_b
+                    .try_into()
+                    .map_err(|_| nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER))?,
+            );
             match request {
                 INTERNAL_DRIPS_SET_DEVICE_FLAGS | INTERNAL_DRIPS_CLEAR_DEVICE_FLAGS => {
                     if is_user {

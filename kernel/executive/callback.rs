@@ -174,17 +174,16 @@ pub(super) fn create(
 pub(super) fn create_permanent(
     path: &[u16],
     allow_multiple: bool,
-) -> Result<*mut Callback, NTSTATUS> {
+) -> Result<*mut Callback, NtError> {
     let obj = create(Some(crate::object::leaf(path)), allow_multiple)
-        .ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
+        .ok_or(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES))?;
     let raw = obj.as_ptr();
     // SAFETY: `obj` was created with `path`'s last component as its name; on
     // success the namespace assumes ownership of `obj`'s reference, and on
     // failure `obj` drops via RAII.
-    match unsafe { crate::object::insert(path, raw.cast()) } {
-        STATUS_SUCCESS => Ok(obj.into_typed_raw()),
-        status => Err(status),
-    }
+    let st = unsafe { crate::object::insert(path, raw.cast()) };
+    NtSuccess::from_status(st)?;
+    Ok(obj.into_typed_raw())
 }
 
 /// Register `CALLBACK_TYPE`'s `Kind<Callback>` metadata and delete procedure
@@ -238,7 +237,7 @@ pub(crate) fn check_range_unused(base: u64, end: u64) -> usize {
 }
 
 /// Open an existing named [`Callback`] object in the object namespace (kernel mode).
-pub(crate) fn open_by_name(path: &[u16]) -> Result<object::ObRef<Callback>, NTSTATUS> {
+pub(crate) fn open_by_name(path: &[u16]) -> Result<object::ObRef<Callback>, NtError> {
     crate::object::open_kernel_by_name_typed::<Callback>(
         path,
         nk_ntabi::ob::OBJ_CASE_INSENSITIVE | nk_ntabi::ob::OBJ_KERNEL_HANDLE,

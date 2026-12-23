@@ -129,6 +129,7 @@ pub(crate) extern "C" fn TtmNotifyDeviceArrival(
     _device_name: *const c_void,
     _session_id: *const c_void,
     _flags: u32,
+    _info: *const c_void,
 ) -> nk_ntabi::status::NTSTATUS {
     nk_ntabi::status::STATUS_SUCCESS
 }
@@ -144,7 +145,12 @@ pub(crate) extern "C" fn TtmNotifyDeviceDeparture(
 
 /// `TtmNotifyDeviceInput`: Terminal Timeout Manager user-input notification (no-op).
 #[allow(non_snake_case)]
-pub(crate) extern "C" fn TtmNotifyDeviceInput(_device_type: u32) {}
+pub(crate) extern "C" fn TtmNotifyDeviceInput(
+    _device_type: u32,
+    _device_handle: *const c_void,
+    _flags: u32,
+) {
+}
 
 /// `PoLatencySensitivityHint`: scheduler latency-sensitivity hint (no-op).
 #[allow(non_snake_case)]

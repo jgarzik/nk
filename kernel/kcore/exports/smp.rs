@@ -411,8 +411,10 @@ pub(crate) extern "C" fn KeFlushWriteBuffer() {
 /// at runtime honestly reports `STATUS_NOT_SUPPORTED`.
 #[allow(non_snake_case)]
 pub(crate) extern "C" fn KeStartDynamicProcessor(
-    _processor_number: u32,
-    _proc_number: *mut core::ffi::c_void,
+    _context: *mut core::ffi::c_void,
+    _hardware_id: u32,
+    _group: u16,
+    _processor_number: *mut u32,
 ) -> nk_ntabi::status::NTSTATUS {
     nk_ntabi::status::STATUS_NOT_SUPPORTED
 }

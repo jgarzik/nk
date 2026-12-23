@@ -16,7 +16,8 @@ use core::sync::atomic::{Ordering, fence};
 use nk_acpi::iort::{IdMapping, parse_iort};
 use nk_hal::iommu::smmu::SmmuEvent;
 use nk_hal::iommu::{
-    IommuMapError, IommuTableMem, PciBdf,
+    IommuMapError, IommuTableMem, MappingGroup, PciBdf,
+    poll::{ANSWER_MICROS, StallAction, UnitWatchdog, WaitResult, start_all_units},
     smmu::{
         self, CR0_CMDQEN, CR0_EVENTQEN, CR0_SMMUEN, CR1_DEFAULT, CR2_PTM, GBPA_ABORT, GBPA_UPDATE,
         REG_CMDQ_BASE, REG_CMDQ_CONS, REG_CMDQ_PROD, REG_CR0, REG_CR0ACK, REG_CR1, REG_CR2,
@@ -28,10 +29,6 @@ use nk_memory::frames::Within;
 
 /// Size of an ARM SMMUv3 register space (Page 0 + Page 1 = 128 KiB).
 const SMMU_MMIO_BYTES: usize = 0x20000;
-/// Bounded poll iterations for SMMUv3 `CR0ACK` / `GBPA` / `CMDQ_CONS`.
-/// How long a unit has to answer a command or a register write. A stalled
-/// unit stops the machine, so this is far more than a working one takes.
-const ANSWER_MICROS: u64 = 1_000_000;
 /// Maximum linear stream table size: `2^11 = 2048` StreamIDs (128 KiB).
 const MAX_LINEAR_LOG2: u8 = 11;
 /// 2-level Stream Table split (`SPLIT = 8`: 256 STEs = 16 KiB per L2 table).
@@ -91,18 +88,22 @@ struct SmmuUnit {
     eventq_log2: u8,
     eventq_cons: u32,
     enabled: bool,
+    watchdog: UnitWatchdog,
 }
 
 impl Drop for SmmuUnit {
     fn drop(&mut self) {
+        self.disable();
+    }
+}
+
+impl SmmuUnit {
+    fn disable(&mut self) {
         if self.enabled {
             let _ = self.set_cr0(0);
             self.enabled = false;
         }
     }
-}
-
-impl SmmuUnit {
     fn sync_mem(&self, pa: Pa, bytes: usize, to_device: bool) {
         fence(Ordering::Release);
         if !self.caps.coherent {
@@ -172,7 +173,8 @@ impl SmmuUnit {
     /// hand an address to someone else, so a unit that does not run them
     /// stops the machine: it may still be translating with what it cached.
     fn forget(&mut self, commands: &[[u64; 2]]) {
-        if !self.submit(commands) {
+        let outcome = WaitResult::from_bool(self.submit(commands));
+        if let Err(StallAction::BugcheckRunning) = self.watchdog.on_wait(outcome) {
             crate::debug::bugcheck(format_args!(
                 "SMMUv3 unit @{:#x} stopped running commands",
                 self.base_address
@@ -451,6 +453,7 @@ impl HwIommu {
                 eventq_log2,
                 eventq_cons: 0,
                 enabled: false,
+                watchdog: UnitWatchdog::new(),
             };
             unit.sync_mem(unit.strtab.base_pa(), strtab_sync_bytes, true);
             unit.sync_mem(unit.cmdq.pa(), PAGE_SIZE, true);
@@ -494,22 +497,51 @@ impl HwIommu {
             return None;
         }
 
-        // Enable queues and translation in a final pass; `Drop for SmmuUnit`
-        // disables any already-enabled unit cleanly if a later unit fails.
-        for (idx, unit) in units.iter_mut().enumerate() {
-            if !unit.set_cr0(CR0_CMDQEN | CR0_EVENTQEN) {
-                kprintln!("iommu: SMMUv3 unit {idx} timed out enabling queues");
-                return None;
-            }
-            unit.enabled = true;
-            if !unit.submit(&[smmu::cmd_cfgi_all(), smmu::cmd_tlbi_nsnh_all()]) {
-                kprintln!("iommu: SMMUv3 unit {idx} did not run its first commands");
-                return None;
-            }
-            if !unit.set_cr0(CR0_SMMUEN | CR0_CMDQEN | CR0_EVENTQEN) {
-                kprintln!("iommu: SMMUv3 unit {idx} timed out enabling SMMUEN");
-                return None;
-            }
+        // Enable queues and translation via `start_all_units`, rolling back
+        // already-enabled units in reverse order if any unit stalls on startup.
+        let started = start_all_units(
+            &mut units,
+            |idx, unit| {
+                let queues_ok = unit.set_cr0(CR0_CMDQEN | CR0_EVENTQEN);
+                if unit
+                    .watchdog
+                    .on_wait(WaitResult::from_bool(queues_ok))
+                    .is_err()
+                {
+                    kprintln!("iommu: SMMUv3 unit {idx} timed out enabling queues");
+                    return false;
+                }
+                unit.enabled = true;
+                let first_ok = unit.submit(&[smmu::cmd_cfgi_all(), smmu::cmd_tlbi_nsnh_all()]);
+                if unit
+                    .watchdog
+                    .on_wait(WaitResult::from_bool(first_ok))
+                    .is_err()
+                {
+                    kprintln!("iommu: SMMUv3 unit {idx} did not run its first commands");
+                    return false;
+                }
+                let smmu_ok = unit.set_cr0(CR0_SMMUEN | CR0_CMDQEN | CR0_EVENTQEN);
+                if unit
+                    .watchdog
+                    .on_wait(WaitResult::from_bool(smmu_ok))
+                    .is_err()
+                {
+                    kprintln!("iommu: SMMUv3 unit {idx} timed out enabling SMMUEN");
+                    return false;
+                }
+                true
+            },
+            |_idx, unit| {
+                unit.disable();
+                unit.watchdog.mark_abandoned();
+            },
+        );
+        if started.is_err() {
+            return None;
+        }
+        for unit in &mut units {
+            unit.watchdog.mark_running();
         }
 
         let mut routes = Vec::new();
@@ -576,8 +608,13 @@ impl HwIommu {
         self.route_bdf(bdf).is_some()
     }
 
+    pub(crate) fn mapping_group(&self, bdf: PciBdf) -> Option<MappingGroup> {
+        self.route_bdf(bdf)
+            .map(|(unit, id)| MappingGroup { unit, id })
+    }
+
     pub(crate) fn input_mapping_id(&self, bdf: PciBdf) -> Option<u32> {
-        self.route_bdf(bdf).map(|(_, sid)| sid)
+        self.mapping_group(bdf).map(|g| g.id)
     }
 
     fn alloc_asid(&mut self) -> Option<u16> {
@@ -639,17 +676,41 @@ impl HwIommu {
         let Some((unit_idx, stream_id)) = self.route_bdf(bdf) else {
             return false;
         };
+        // Devices sharing `(unit_idx, stream_id)` share one STE and must be in
+        // the same domain.
+        let shared_elsewhere = self.domains.iter().any(|(&handle, dom)| {
+            handle != domain.0
+                && dom
+                    .attached
+                    .iter()
+                    .any(|&(u, other, sid)| u == unit_idx && sid == stream_id && other != bdf)
+        });
+        if shared_elsewhere {
+            return false;
+        }
         // Pre-validate and pre-allocate before detaching any previous domain so
         // OOM never strands a previously attached device in abort state.
-        let (asid, cd_pa) = {
+        let (asid, cd_pa, already_on_stream) = {
             let Some(dom) = self.domains.get_mut(&domain.0) else {
                 return false;
             };
             if dom.attached.try_reserve(1).is_err() {
                 return false;
             }
-            (dom.asid, dom.cd_frame.pa().raw())
+            let same_stream = dom
+                .attached
+                .iter()
+                .any(|&(u, _, sid)| u == unit_idx && sid == stream_id);
+            (dom.asid, dom.cd_frame.pa().raw(), same_stream)
         };
+        if already_on_stream {
+            if let Some(dom) = self.domains.get_mut(&domain.0)
+                && !dom.attached.iter().any(|&(_, other, _)| other == bdf)
+            {
+                dom.attached.push((unit_idx, bdf, stream_id));
+            }
+            return true;
+        }
         if !self.units[unit_idx].ensure_l2_for_stream(stream_id) {
             return false;
         }
@@ -675,12 +736,20 @@ impl HwIommu {
             return;
         };
         let mut prev_asid = None;
+        let mut still_shared = false;
         for dom in self.domains.values_mut() {
             if let Some(pos) = dom.attached.iter().position(|&(_, b, _)| b == bdf) {
                 dom.attached.remove(pos);
+                still_shared = dom
+                    .attached
+                    .iter()
+                    .any(|&(u, _, sid)| u == unit_idx && sid == stream_id);
                 prev_asid = Some(dom.asid);
                 break;
             }
+        }
+        if still_shared {
+            return;
         }
         let unit = &mut self.units[unit_idx];
         unit.clear_ste_abort(stream_id, prev_asid);

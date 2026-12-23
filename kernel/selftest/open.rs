@@ -578,7 +578,9 @@ fn open_from(name: &str, root: u64) -> Result<u64, NTSTATUS> {
         root: Some(root),
         ..OpenRequest::new(name)
     };
-    file::open(&request).map(|(handle, _)| handle)
+    file::open(&request)
+        .map(|(handle, _)| handle)
+        .map_err(nk_ntabi::status::NtError::as_raw)
 }
 
 /// A path that goes on below a device reaches the device's driver as
@@ -1021,7 +1023,9 @@ fn mailslot(_: *mut DEVICE_OBJECT) -> Result<u32, &'static str> {
         create_options: FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE,
         ..request
     });
-    if refused != Err(STATUS_INVALID_PARAMETER) || CREATES.load(Ordering::Acquire) != before {
+    if refused != Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER))
+        || CREATES.load(Ordering::Acquire) != before
+    {
         return Err("a mailslot was created with an option that is not a mailslot's");
     }
     Ok(1)
@@ -1069,14 +1073,20 @@ fn fs_control(_: *mut DEVICE_OBJECT) -> Result<u32, &'static str> {
         let refused = [
             (
                 file::fs_control(thread, code, b"abc", &mut output),
-                STATUS_OBJECT_TYPE_MISMATCH,
+                nk_ntabi::nt_err!(STATUS_OBJECT_TYPE_MISMATCH),
             ),
             (
                 file::fs_control(opened + 4096, code, b"abc", &mut output),
-                STATUS_INVALID_HANDLE,
+                nk_ntabi::nt_err!(STATUS_INVALID_HANDLE),
             ),
-            (file::read(thread, &mut output), STATUS_OBJECT_TYPE_MISMATCH),
-            (file::write(0, b"abc"), STATUS_INVALID_HANDLE),
+            (
+                file::read(thread, &mut output),
+                nk_ntabi::nt_err!(STATUS_OBJECT_TYPE_MISMATCH),
+            ),
+            (
+                file::write(0, b"abc"),
+                nk_ntabi::nt_err!(STATUS_INVALID_HANDLE),
+            ),
         ];
         if refused
             .iter()

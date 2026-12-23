@@ -3,5 +3,5 @@
 scenario: x86_64-se-acl
 fails: se.acl
 file: kernel/object/event.rs
-replace:                     attributes & OBJ_FORCE_ACCESS_CHECK != 0,
-with:                     false,
+replace:                 super::check_access_typed(&held, desired_access, attributes, rq)?
+with:                 super::check_access_typed(&held, desired_access, attributes & !nk_ntabi::ob::OBJ_FORCE_ACCESS_CHECK, rq)?

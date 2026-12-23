@@ -382,7 +382,7 @@ fn create(
     let size = nk_cache::first_section_size(sizes.AllocationSize.cast_unsigned(), write_access);
     let section = section::create_cache_manager_section(&file, size).map_err(|status| {
         nk_fsrtl::status::normalize(
-            status.cast_unsigned(),
+            status.as_raw().cast_unsigned(),
             STATUS_UNEXPECTED_MM_CREATE_ERR.cast_unsigned(),
         ) as NTSTATUS
     })?;
@@ -465,7 +465,7 @@ pub(crate) fn extend_for(scm: &Scm, allocation: u64) -> Result<(), NTSTATUS> {
     let size = nk_cache::extended_section_size(allocation);
     let grown = section::extend_section(scm.section(), size).map_err(|status| {
         nk_fsrtl::status::normalize(
-            status.cast_unsigned(),
+            status.as_raw().cast_unsigned(),
             STATUS_UNEXPECTED_MM_EXTEND_ERR.cast_unsigned(),
         ) as NTSTATUS
     })?;

@@ -266,7 +266,7 @@ impl SubsectionHold {
 
     /// Materialize (if needed) and pin subsection `index` of `ca` with a
     /// temporary `ss.views` hold, allocating any spare outside `pfn::lock()`.
-    pub(crate) fn acquire(ca: &CaRef, index: usize) -> Result<Self, NTSTATUS> {
+    pub(crate) fn acquire(ca: &CaRef, index: usize) -> Result<Self, NtError> {
         let mut spare = SpareSubsection::empty();
         loop {
             {
@@ -276,11 +276,11 @@ impl SubsectionHold {
                 }
             }
             if spare.is_some() {
-                return Err(STATUS_INVALID_PARAMETER);
+                return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
             }
             spare = SpareSubsection::alloc();
             if !spare.is_some() {
-                return Err(STATUS_INSUFFICIENT_RESOURCES);
+                return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
             }
         }
     }
@@ -552,7 +552,7 @@ pub(super) fn create_backing_control_area(
     size: u64,
     flags: u32,
     sparse_dir: bool,
-) -> Result<CaRef, NTSTATUS> {
+) -> Result<CaRef, NtError> {
     let size = size
         .next_multiple_of(PAGE_SIZE as u64)
         .max(PAGE_SIZE as u64);
@@ -561,7 +561,7 @@ pub(super) fn create_backing_control_area(
     } else {
         rule::subsections(size).max(1)
     };
-    let mut dir = SubDir::new(dir_len).ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
+    let mut dir = SubDir::new(dir_len).ok_or(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES))?;
     let dir_ptr = dir.as_ptr();
     let len = dir.len;
     let fresh = pool::PoolBox::try_new(
@@ -591,7 +591,7 @@ pub(super) fn create_backing_control_area(
 
 /// Ensure a backing `ControlArea`'s subsection directory has at least `needed`
 /// entries, allocating outside `pfn::lock()` and swapping atomically under it.
-pub(super) fn ensure_dir_capacity(ca: &CaRef, needed: usize) -> Result<(), NTSTATUS> {
+pub(super) fn ensure_dir_capacity(ca: &CaRef, needed: usize) -> Result<(), NtError> {
     {
         let g = pfn::lock();
         if ca.as_ref().dir_len.read(&g) >= needed {
@@ -599,7 +599,7 @@ pub(super) fn ensure_dir_capacity(ca: &CaRef, needed: usize) -> Result<(), NTSTA
         }
     }
     let new_len = needed.next_power_of_two().max(1);
-    let new_dir = SubDir::new(new_len).ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
+    let new_dir = SubDir::new(new_len).ok_or(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES))?;
     let unused = {
         let mut g = pfn::lock();
         let ca_ref = ca.as_ref();
@@ -721,20 +721,20 @@ pub(super) fn purge_backing_control_area(ca: CaRef) {
 pub(crate) fn attach_data_section(
     file: &ObRef<FILE_OBJECT>,
     max_size: u64,
-) -> Result<CaRef, NTSTATUS> {
+) -> Result<CaRef, NtError> {
     // SAFETY: `file` owns a live `FILE_OBJECT` whose `SectionObjectPointer`
     // stays live as long as the file object.
     let sop_ptr =
         unsafe { (*file.as_ptr()).SectionObjectPointer }.cast::<SECTION_OBJECT_POINTERS>();
     // SAFETY: `file` keeps `sop_ptr` alive across this call and inside `ControlArea`.
     let Some(sop) = (unsafe { Sop::from_driver(sop_ptr) }) else {
-        return Err(STATUS_INVALID_PARAMETER);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     };
     if max_size == 0 {
-        return Err(STATUS_INVALID_PARAMETER);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     }
     let size = max_size.next_multiple_of(PAGE_SIZE as u64);
-    let dir = SubDir::for_size(size).ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
+    let dir = SubDir::for_size(size).ok_or(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES))?;
     let fresh_block =
         pool::PoolBlock::try_alloc_zeroed(size_of::<ControlArea>(), TAG_CONTROL_AREA)?;
     let file_clone = file.clone();
@@ -793,7 +793,7 @@ pub(crate) fn attach_data_section(
 pub(crate) fn create_cache_manager_section(
     file: &ObRef<FILE_OBJECT>,
     max_size: u64,
-) -> Result<SectionRef, NTSTATUS> {
+) -> Result<SectionRef, NtError> {
     let ca = attach_data_section(file, max_size)?;
     let ca_ptr = ca.as_ptr();
     let size = max_size.next_multiple_of(PAGE_SIZE as u64);
@@ -803,7 +803,7 @@ pub(crate) fn create_cache_manager_section(
         size: PeekU64::new(size),
         ext: None,
     })) else {
-        return Err(STATUS_INSUFFICIENT_RESOURCES);
+        return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
     };
     trace(format_args!(
         "create section {:p} size {size:#x} control area {ca_ptr:p}",
@@ -815,7 +815,7 @@ pub(crate) fn create_cache_manager_section(
 /// A reference to the data section `file` already has, as Windows'
 /// prefetcher takes one: `None` if it has none; the section is never
 /// made here.
-pub(crate) fn existing_section(file: &ObRef<FILE_OBJECT>) -> Option<Result<SectionRef, NTSTATUS>> {
+pub(crate) fn existing_section(file: &ObRef<FILE_OBJECT>) -> Option<Result<SectionRef, NtError>> {
     // SAFETY: `file` owns a live `FILE_OBJECT`.
     let sop_ptr =
         unsafe { (*file.as_ptr()).SectionObjectPointer }.cast::<SECTION_OBJECT_POINTERS>();
@@ -834,7 +834,7 @@ pub(crate) fn existing_section(file: &ObRef<FILE_OBJECT>) -> Option<Result<Secti
         size: PeekU64::new(size),
         ext: None,
     })) else {
-        return Some(Err(STATUS_INSUFFICIENT_RESOURCES));
+        return Some(Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES)));
     };
     Some(Ok(SectionRef(section)))
 }
@@ -847,7 +847,7 @@ pub(super) fn create_user_section(
     ica: Option<IcaRef>,
     ext: super::view::UserSection,
     leaf_name: Option<&[u16]>,
-) -> Result<ObRef<Section>, NTSTATUS> {
+) -> Result<ObRef<Section>, NtError> {
     let val = object::InitValue(Section {
         ca,
         ica,
@@ -858,7 +858,7 @@ pub(super) fn create_user_section(
         Some(name) if !name.is_empty() => object::create_named_in_place(name, val),
         _ => object::create_in_place(val),
     }
-    .ok_or(STATUS_INSUFFICIENT_RESOURCES)
+    .ok_or(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES))
 }
 
 /// Access the [`super::view::UserSection`] inside a live `Section` object.
@@ -899,7 +899,7 @@ pub(super) fn reuse_image_section(
 pub(super) fn attach_image_section(
     file: &ObRef<FILE_OBJECT>,
     backing: PoolArc<super::view::ImageBacking>,
-) -> Result<(Option<IcaRef>, PoolArc<super::view::ImageBacking>), NTSTATUS> {
+) -> Result<(Option<IcaRef>, PoolArc<super::view::ImageBacking>), NtError> {
     // SAFETY: `file` owns a live `FILE_OBJECT`.
     let sop_ptr =
         unsafe { (*file.as_ptr()).SectionObjectPointer }.cast::<SECTION_OBJECT_POINTERS>();
@@ -1046,9 +1046,9 @@ pub(super) fn section_size(body: &Section) -> u64 {
 
 /// Grow `ca`'s subsection directory and size to at least `new_size` rounded up
 /// to a page boundary.
-pub(crate) fn extend_control_area(ca: &CaRef, new_size: u64) -> Result<u64, NTSTATUS> {
+pub(crate) fn extend_control_area(ca: &CaRef, new_size: u64) -> Result<u64, NtError> {
     let size = new_size.next_multiple_of(PAGE_SIZE as u64);
-    let dir = SubDir::for_size(size).ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
+    let dir = SubDir::for_size(size).ok_or(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES))?;
     let (final_size, unused) = {
         let mut g = pfn::lock();
         let ca_ref = ca.as_ref();
@@ -1063,7 +1063,7 @@ pub(crate) fn extend_control_area(ca: &CaRef, new_size: u64) -> Result<u64, NTST
     Ok(final_size)
 }
 
-pub(crate) fn extend_section(s: &SectionRef, new_size: u64) -> Result<u64, NTSTATUS> {
+pub(crate) fn extend_section(s: &SectionRef, new_size: u64) -> Result<u64, NtError> {
     let size = new_size.next_multiple_of(PAGE_SIZE as u64);
     if size <= s.size() {
         return Ok(s.size());

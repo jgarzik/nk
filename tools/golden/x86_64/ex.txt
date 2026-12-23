@@ -10,6 +10,7 @@ ex.secure-devices ok
 ex.hypervisor ok
 ex.sysinfo.with-input ok
 ex.sysinfo.firmware-provider ok
+ex.sysinfo.kernel-classes ok
 ex.sysinfo.no-hsti ok
 ex.no-notification-states ok
 ex.pushlock.words ok

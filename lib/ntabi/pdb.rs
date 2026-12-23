@@ -416,6 +416,10 @@ fn shared_data_page_matches_the_kernel() {
         SHARED_UNPARKED_PROCESSOR_COUNT,
         field("UnparkedProcessorCount")
     );
+    assert_eq!(
+        SHARED_IMAGE_FILE_EXECUTION_OPTIONS,
+        field("ImageFileExecutionOptions")
+    );
     assert_eq!(SHARED_ACTIVE_PROCESSOR_COUNT, field("ActiveProcessorCount"));
     assert_eq!(SHARED_ACTIVE_GROUP_COUNT, field("ActiveGroupCount"));
     assert_eq!(SHARED_QPC_DATA, field("QpcData"));
@@ -1386,6 +1390,7 @@ fn object_types_match_the_kernel() {
         WaitObjectPointerOffset
     );
     for (name, flag) in [
+        ("CaseInsensitive", OB_TYPE_CASE_INSENSITIVE),
         ("SecurityRequired", OB_TYPE_SECURITY_REQUIRED),
         ("MaintainHandleCount", OB_TYPE_MAINTAIN_HANDLE_COUNT),
     ] {

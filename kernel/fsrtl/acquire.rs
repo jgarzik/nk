@@ -445,7 +445,7 @@ impl FileAcquired {
     pub(crate) fn acquire_for_nt_create_section(
         file: &ObRef<FILE_OBJECT>,
         page_protection: u32,
-    ) -> Result<Self, NTSTATUS> {
+    ) -> Result<Self, nk_ntabi::status::NtError> {
         const OP: Operation = Operation {
             code: FS_FILTER_ACQUIRE_FOR_SECTION_SYNCHRONIZATION,
             pre: PRE_ACQUIRE_FOR_SECTION_SYNCHRONIZATION,
@@ -458,8 +458,10 @@ impl FileAcquired {
         let param0 = u64::from(SYNC_TYPE_CREATE_SECTION) | (u64::from(page_protection) << 32);
         // SAFETY: `file` owns a live `FILE_OBJECT` reference at <= APC_LEVEL.
         let st = unsafe { run(file.as_ptr(), &OP, [param0, 0, 0, 0, 0]) };
-        if nt_error(st) {
-            Err(st)
+        if let Err(err) = nk_ntabi::status::NtSuccess::from_status(st)
+            && nt_error(err.as_raw())
+        {
+            Err(err)
         } else {
             Ok(Self { file: file.clone() })
         }

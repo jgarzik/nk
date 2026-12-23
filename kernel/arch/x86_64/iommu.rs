@@ -8,7 +8,7 @@ use super::{amdvi, vtd};
 use crate::hal::iommu::{HwDomainId, HwFault, IrStatus, ReservedRegion};
 use crate::memory::Pa;
 use alloc::vec::Vec;
-use nk_hal::iommu::{IommuMapError, PciBdf, vtd::SidVerify};
+use nk_hal::iommu::{IommuMapError, MappingGroup, PciBdf, vtd::SidVerify};
 
 pub(crate) enum HwIommu {
     Vtd(vtd::HwIommu),
@@ -51,6 +51,10 @@ impl HwIommu {
 
     pub(crate) fn covers_bdf(&self, bdf: PciBdf) -> bool {
         backend!(self, hw => hw.covers_bdf(bdf))
+    }
+
+    pub(crate) fn mapping_group(&self, bdf: PciBdf) -> Option<MappingGroup> {
+        backend!(self, hw => hw.mapping_group(bdf))
     }
 
     pub(crate) fn input_mapping_id(&self, bdf: PciBdf) -> Option<u32> {

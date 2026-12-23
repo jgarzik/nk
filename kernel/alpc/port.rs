@@ -76,7 +76,7 @@ pub(crate) fn create_kernel_port(
     oa_attrs: u32,
     flags: u32,
     max_len: usize,
-) -> Result<super::KernelPort, NTSTATUS> {
+) -> Result<super::KernelPort, NtError> {
     let parent_dir = crate::object::resolve_parent_dir_ref(None, name);
     let sd = crate::security::assign_created_sd_kernel(
         parent_dir.as_ref(),
@@ -101,7 +101,7 @@ pub(crate) fn create_kernel_port(
     if let Some(ref sd_bytes) = sd
         && !crate::object::security::set_typed(&obj, sd_bytes)
     {
-        return Err(STATUS_INSUFFICIENT_RESOURCES);
+        return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
     }
     bind_port_body(port_id, &obj);
     let inserted = if !name.is_empty() {
@@ -121,7 +121,9 @@ pub(crate) fn create_kernel_port(
             pending_name.commit();
             Ok(super::KernelPort::new(obj))
         }
-        crate::object::Inserted::Existing(_) => Err(STATUS_OBJECT_NAME_COLLISION),
+        crate::object::Inserted::Existing(_) => {
+            Err(nk_ntabi::nt_err!(STATUS_OBJECT_NAME_COLLISION))
+        }
     }
 }
 
@@ -130,7 +132,7 @@ pub(crate) fn connect_kernel_port(
     name: &[u16],
     qos_imp: u32,
 ) -> Result<super::KernelPort, NTSTATUS> {
-    let connected = connect_core_inner(
+    let connected = match connect_core_inner(
         None,
         ConnectRequest {
             root: Handle::NULL,
@@ -150,7 +152,10 @@ pub(crate) fn connect_kernel_port(
             server_check: ServerIdentityCheck::None,
             from_driver: false,
         },
-    )?;
+    )? {
+        ConnectResult::Connected(c) => c,
+        ConnectResult::WaitEnded(ended) => return Err(ended.as_raw()),
+    };
     if let Some(outcome) = connected.outcome
         && let KernelReplyOutcome::Disconnected | KernelReplyOutcome::Canceled = outcome
     {
@@ -166,13 +171,13 @@ pub(crate) fn accept_kernel_connect(
     hdr: &PORT_MESSAGE,
     reply_payload: Vec<u8>,
     accept: bool,
-) -> Result<Option<super::KernelPort>, NTSTATUS> {
+) -> Result<Option<super::KernelPort>, NtError> {
     let conn_id = match connection_port {
         Some(port) => port.id(),
         None => {
             let (caller_pid, _) = current_ids();
             super::lookup_delivered_connect_port(hdr.MessageId, caller_pid)
-                .ok_or(STATUS_REPLY_MESSAGE_MISMATCH)?
+                .ok_or(nk_ntabi::nt_err!(STATUS_REPLY_MESSAGE_MISMATCH))?
         }
     };
     let accept_res = {
@@ -229,10 +234,11 @@ pub(super) fn create_port_core(
         crate::object::PendingName<AlpcPort>,
         bool,
     ),
-    NTSTATUS,
+    NtError,
 > {
     let (root, name, attrs, explicit_sd) = match oa {
         Some(mut o) => {
+            o.validate_for(&object::ALPC_PORT_TYPE)?;
             let sd = o.security_descriptor()?.map(|_| ());
             let _ = sd;
             (
@@ -281,19 +287,12 @@ pub(super) fn create_port_core(
     if let Some(ref sd_bytes) = sd
         && !crate::object::security::set_typed(&obj, sd_bytes)
     {
-        return Err(STATUS_INSUFFICIENT_RESOURCES);
+        return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
     }
     bind_port_body(port_id, &obj);
 
     let inserted = if !name.is_empty() {
-        match crate::object::insert_named_typed(
-            start.as_ref(),
-            &name,
-            obj,
-            (attrs & OBJ_PERMANENT) != 0,
-            (attrs & OBJ_OPENIF) != 0,
-            rq,
-        ) {
+        match crate::object::insert_named_typed(start.as_ref(), &name, obj, attrs, rq) {
             Ok(res) => res,
             Err(st) => {
                 if crate::debug::trace_miss() {
@@ -301,7 +300,7 @@ pub(super) fn create_port_core(
                         "alpc-miss: pid={} create(\"{}\") -> {:#x}",
                         crate::process::process::current_pid(),
                         alloc::string::String::from_utf16_lossy(&name),
-                        st.cast_unsigned()
+                        st.as_raw().cast_unsigned()
                     );
                 }
                 return Err(st);
@@ -311,11 +310,8 @@ pub(super) fn create_port_core(
         crate::object::Inserted::unnamed(obj)
     };
 
-    let (target_ref, granted, existed) = inserted.authorize_or_resolve(
-        PORT_ALL_ACCESS,
-        rq,
-        (attrs & nk_ntabi::ob::OBJ_FORCE_ACCESS_CHECK) != 0,
-    )?;
+    let (target_ref, granted, existed) =
+        inserted.authorize_or_resolve(PORT_ALL_ACCESS, attrs, rq)?;
     let pending = reserve_port_handle(rq, &target_ref, granted, attrs)?;
     Ok((pending, target_ref, existed))
 }
@@ -376,17 +372,29 @@ pub(super) struct ConnectedPort {
 
 /// Shared connection state machine used by `NtAlpcConnectPort`,
 /// `NtAlpcConnectPortEx`, and legacy `NtConnectPort`.
+/// Outcome of [`connect_core`], keeping non-error wait statuses
+/// (`STATUS_TIMEOUT`, `STATUS_ALERTED`, `STATUS_USER_APC`) distinct from
+/// negative [`NtError`] failures.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "short-lived connect return value, immediately destructured by syscall callers"
+)]
+pub(super) enum ConnectResult {
+    Connected(ConnectedPort),
+    WaitEnded(NtSuccess),
+}
+
 pub(super) fn connect_core(
     rq: &Requestor<'_>,
     req: ConnectRequest<'_>,
-) -> Result<ConnectedPort, NTSTATUS> {
+) -> Result<ConnectResult, NtError> {
     connect_core_inner(Some(rq), req)
 }
 
 fn connect_core_inner(
     rq: Option<&Requestor<'_>>,
     req: ConnectRequest<'_>,
-) -> Result<ConnectedPort, NTSTATUS> {
+) -> Result<ConnectResult, NtError> {
     let ConnectRequest {
         root,
         name,
@@ -406,19 +414,27 @@ fn connect_core_inner(
         from_driver,
     } = req;
     if name.is_empty() {
-        return Err(STATUS_OBJECT_NAME_INVALID);
+        return Err(nk_ntabi::nt_err!(STATUS_OBJECT_NAME_INVALID));
     }
     let wait_mode = rq.map_or(
         crate::syscall::capture::PreviousMode::Kernel,
         Requestor::mode,
     );
-    // Connecting requires `PORT_CONNECT`.
+    // Connecting requires `PORT_CONNECT`. Windows' `AlpcpConnectPort` always
+    // resolves the server `PortName` case-insensitively (`NtConnectPort` has
+    // no `OBJECT_ATTRIBUTES`, and `NtAlpcConnectPort`'s `ObjectAttributes`
+    // describes the client handle rather than `PortName`).
+    let lookup_attrs = oa_attrs | nk_ntabi::ob::OBJ_CASE_INSENSITIVE;
     let conn_obj = match match rq {
-        Some(rq) => {
-            crate::object::open_by_name_typed::<AlpcPort>(root, name, oa_attrs, PORT_CONNECT, rq)
-                .map(|(o, _)| o)
-        }
-        None => crate::object::open_kernel_by_name_typed::<AlpcPort>(name, oa_attrs),
+        Some(rq) => crate::object::open_by_name_typed::<AlpcPort>(
+            root,
+            name,
+            lookup_attrs,
+            PORT_CONNECT,
+            rq,
+        )
+        .map(|(o, _)| o),
+        None => crate::object::open_kernel_by_name_typed::<AlpcPort>(name, lookup_attrs),
     } {
         Ok(found) => found,
         Err(st) => {
@@ -427,7 +443,7 @@ fn connect_core_inner(
                     "alpc-miss: pid={} connect(\"{}\") -> {:#x}",
                     crate::process::process::current_pid(),
                     alloc::string::String::from_utf16_lossy(name),
-                    st.cast_unsigned()
+                    st.as_raw().cast_unsigned()
                 );
             }
             return Err(st);
@@ -438,13 +454,17 @@ fn connect_core_inner(
         ServerIdentityCheck::Sid(req_sid) => {
             if conn_obj.owner_sid() != req_sid.as_slice() {
                 trace_server_mismatch(name, &conn_obj, &server_check);
-                return Err(nk_ntabi::status::STATUS_SERVER_SID_MISMATCH);
+                return Err(nk_ntabi::nt_err!(
+                    nk_ntabi::status::STATUS_SERVER_SID_MISMATCH
+                ));
             }
         }
         ServerIdentityCheck::SecurityDescriptor(sd) => {
             if !conn_obj.satisfies_security_requirements(sd) {
                 trace_server_mismatch(name, &conn_obj, &server_check);
-                return Err(nk_ntabi::status::STATUS_SERVER_SID_MISMATCH);
+                return Err(nk_ntabi::nt_err!(
+                    nk_ntabi::status::STATUS_SERVER_SID_MISMATCH
+                ));
             }
         }
     }
@@ -459,7 +479,7 @@ fn connect_core_inner(
     let mut sender_slot = Some(sender_snap);
     let mut pending_client_sec = client_section;
 
-    let begin_res: Result<(PortId, MessageId, Option<u64>, ReadyWake), NTSTATUS> = {
+    let begin_res: Result<(PortId, MessageId, Option<u64>, ReadyWake), NtError> = {
         let mut st = STATE.lock();
         let pre_sec_id = if let Some((_, _, sz)) = pending_client_sec {
             let id = st.next_section_id;
@@ -536,7 +556,7 @@ fn connect_core_inner(
     bind_port_body(client_id, &client_obj);
 
     if is_async {
-        return Ok(ConnectedPort {
+        return Ok(ConnectResult::Connected(ConnectedPort {
             conn_id,
             client_id,
             client_obj,
@@ -544,7 +564,7 @@ fn connect_core_inner(
             client_sec_id,
             outcome: None,
             async_wake: Some(ready_wake),
-        });
+        }));
     }
 
     // Wake listening server / IOCP / kernel callback!
@@ -570,14 +590,17 @@ fn connect_core_inner(
     }
 
     let Some(outcome) = outcome else {
-        return Err(if wst != STATUS_SUCCESS {
-            wst
+        return if wst != STATUS_SUCCESS {
+            match NtSuccess::from_status(wst) {
+                Ok(ended) => Ok(ConnectResult::WaitEnded(ended)),
+                Err(err) => Err(err),
+            }
         } else {
-            STATUS_PORT_DISCONNECTED
-        });
+            Err(nk_ntabi::nt_err!(STATUS_PORT_DISCONNECTED))
+        };
     };
 
-    Ok(ConnectedPort {
+    Ok(ConnectResult::Connected(ConnectedPort {
         conn_id,
         client_id,
         client_obj,
@@ -585,7 +608,7 @@ fn connect_core_inner(
         client_sec_id,
         outcome: Some(outcome),
         async_wake: None,
-    })
+    }))
 }
 
 /// Resolve a target connection port's [`PortId`] for validating send-side
@@ -595,9 +618,14 @@ pub(super) fn open_connection_port_id(
     root: Handle,
     name: &[u16],
     oa_attrs: u32,
-) -> Result<PortId, NTSTATUS> {
-    let (conn_obj, _) =
-        crate::object::open_by_name_typed::<AlpcPort>(root, name, oa_attrs, PORT_CONNECT, rq)?;
+) -> Result<PortId, NtError> {
+    let (conn_obj, _) = crate::object::open_by_name_typed::<AlpcPort>(
+        root,
+        name,
+        oa_attrs | nk_ntabi::ob::OBJ_CASE_INSENSITIVE,
+        PORT_CONNECT,
+        rq,
+    )?;
     Ok(conn_obj.id)
 }
 
@@ -628,7 +656,7 @@ pub(super) fn finish_accept_server_port_handle(
     srv_id_opt: Option<PortId>,
     oa_attrs: u32,
     ready_wake: ReadyWake,
-) -> Result<Option<handle::PendingHandle>, NTSTATUS> {
+) -> Result<Option<handle::PendingHandle>, NtError> {
     let mut out = None;
     if let Some(srv_id) = srv_id_opt {
         let srv_obj = match alloc_port_object(srv_id, None, false) {
@@ -684,13 +712,11 @@ pub(super) fn accept_connect_core(
         }
         Err(e) => {
             remove_delivered_sender_if_owned(conn_id, message_id);
-            return Err(alpc_err(e).into());
+            return Err(alpc_err(e));
         }
     };
 
-    Ok(finish_accept_server_port_handle(
-        rq, srv_id_opt, oa_attrs, ready_wake,
-    )?)
+    finish_accept_server_port_handle(rq, srv_id_opt, oa_attrs, ready_wake)
 }
 
 /// `NtAlpcDisconnectPort`: disconnect an ALPC port and notify peers/waiters.

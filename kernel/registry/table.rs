@@ -80,7 +80,7 @@ impl Table for Rows {
 ///
 /// # Safety
 /// `text` must be null or point to readable UTF-16 code units terminated by `0`.
-pub(super) unsafe fn capture_wide_z(text: *const u16) -> Result<Vec<u16>, NTSTATUS> {
+pub(super) unsafe fn capture_wide_z(text: *const u16) -> Result<Vec<u16>, NtError> {
     if text.is_null() {
         return Ok(Vec::new());
     }
@@ -92,10 +92,10 @@ pub(super) unsafe fn capture_wide_z(text: *const u16) -> Result<Vec<u16>, NTSTAT
             return Ok(out);
         }
         out.try_reserve(1)
-            .map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
+            .map_err(|_| nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES))?;
         out.push(unit);
     }
-    Err(STATUS_NAME_TOO_LONG)
+    Err(nk_ntabi::nt_err!(STATUS_NAME_TOO_LONG))
 }
 
 /// Capture caller-supplied registry value bytes (`DefaultData` in a query table
@@ -116,7 +116,7 @@ pub(super) unsafe fn capture_value_bytes(
     data: *const u8,
     length: u32,
     cap_scalars: bool,
-) -> Result<Vec<u8>, NTSTATUS> {
+) -> Result<Vec<u8>, NtError> {
     const REG_DWORD: u32 = 4;
     const REG_DWORD_BIG_ENDIAN: u32 = 5;
     const REG_QWORD: u32 = 11;
@@ -128,7 +128,7 @@ pub(super) unsafe fn capture_value_bytes(
             let mut units = 0usize;
             loop {
                 if units >= MAX_WIDE_UNITS {
-                    return Err(STATUS_NAME_TOO_LONG);
+                    return Err(nk_ntabi::nt_err!(STATUS_NAME_TOO_LONG));
                 }
                 // SAFETY: caller guarantees `data` is a NUL-terminated UTF-16 string.
                 let u = unsafe { data.cast::<u16>().wrapping_add(units).read_unaligned() };
@@ -137,7 +137,9 @@ pub(super) unsafe fn capture_value_bytes(
                     break;
                 }
             }
-            units.checked_mul(2).ok_or(STATUS_NAME_TOO_LONG)?
+            units
+                .checked_mul(2)
+                .ok_or(nk_ntabi::nt_err!(STATUS_NAME_TOO_LONG))?
         }
         (0, REG_MULTI_SZ) => {
             let mut units = 0usize;
@@ -145,7 +147,7 @@ pub(super) unsafe fn capture_value_bytes(
                 let mut part = 0usize;
                 loop {
                     if units + part >= MAX_WIDE_UNITS {
-                        return Err(STATUS_NAME_TOO_LONG);
+                        return Err(nk_ntabi::nt_err!(STATUS_NAME_TOO_LONG));
                     }
                     // SAFETY: caller guarantees `data` is a double-NUL-terminated UTF-16 list.
                     let u = unsafe {
@@ -163,7 +165,9 @@ pub(super) unsafe fn capture_value_bytes(
                     break;
                 }
             }
-            units.checked_mul(2).ok_or(STATUS_NAME_TOO_LONG)?
+            units
+                .checked_mul(2)
+                .ok_or(nk_ntabi::nt_err!(STATUS_NAME_TOO_LONG))?
         }
         (0, REG_DWORD | REG_DWORD_BIG_ENDIAN) if cap_scalars => 4,
         (n, REG_DWORD | REG_DWORD_BIG_ENDIAN) if cap_scalars => (n as usize).min(4),
@@ -174,9 +178,10 @@ pub(super) unsafe fn capture_value_bytes(
     };
     // SAFETY: `data` is readable for `byte_len` bytes as established above.
     let Some(view) = (unsafe { crate::foreign::ForeignSlice::from_raw(data, byte_len) }) else {
-        return Err(STATUS_INVALID_PARAMETER);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     };
-    view.try_to_vec().ok_or(STATUS_INSUFFICIENT_RESOURCES)
+    view.try_to_vec()
+        .ok_or(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES))
 }
 
 /// Validated query table and caller context captured once at the
@@ -207,9 +212,9 @@ impl CapturedQuery {
     pub(super) unsafe fn capture(
         table: *const RTL_QUERY_REGISTRY_TABLE,
         context: *mut c_void,
-    ) -> Result<Self, NTSTATUS> {
+    ) -> Result<Self, NtError> {
         if table.is_null() {
-            return Err(STATUS_INVALID_PARAMETER);
+            return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
         }
         let mut rows = Vec::new();
         for index in 0.. {
@@ -254,7 +259,7 @@ impl CapturedQuery {
                 (default_type & !0xFF, Vec::new())
             };
             rows.try_reserve(1)
-                .map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
+                .map_err(|_| nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES))?;
             rows.push(Row {
                 routine,
                 flags,
@@ -271,14 +276,18 @@ impl CapturedQuery {
     }
 
     /// Store a string in the `UNICODE_STRING` at `slot` past `row.context`.
-    fn store_string(&self, entry: usize, slot: usize, text: &[u8]) -> Result<(), NTSTATUS> {
+    fn store_string(&self, entry: usize, slot: usize, text: &[u8]) -> Result<(), NtError> {
         let target = self.rows.0[entry].context;
         if target.is_null() {
-            return Err(STATUS_INVALID_PARAMETER);
+            return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
         }
         let chars = query::string_to_store(text);
-        let room = chars.len().checked_add(2).ok_or(STATUS_BUFFER_TOO_SMALL)?;
-        let room_u16 = u16::try_from(room).map_err(|_| STATUS_BUFFER_TOO_SMALL)?;
+        let room = chars
+            .len()
+            .checked_add(2)
+            .ok_or(nk_ntabi::nt_err!(STATUS_BUFFER_TOO_SMALL))?;
+        let room_u16 =
+            u16::try_from(room).map_err(|_| nk_ntabi::nt_err!(STATUS_BUFFER_TOO_SMALL))?;
         let chars_len = room_u16 - 2;
         let string_base = target
             .cast::<UNICODE_STRING>()
@@ -301,7 +310,7 @@ impl CapturedQuery {
             // SAFETY: `owned` is a freshly allocated writable block of `room` bytes.
             let Some(mut dst) = (unsafe { ForeignSliceMut::from_raw(owned.as_mut_ptr(), room) })
             else {
-                return Err(STATUS_INSUFFICIENT_RESOURCES);
+                return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
             };
             dst.copy_from_at(0, chars);
             dst.copy_from_at(chars.len(), &[0, 0]);
@@ -320,11 +329,11 @@ impl CapturedQuery {
             // SAFETY: per `CapturedQuery` invariants, `MaximumLength` is readable.
             let maximum = usize::from(unsafe { max_ptr.read_unaligned() });
             if maximum < room {
-                return Err(STATUS_BUFFER_TOO_SMALL);
+                return Err(nk_ntabi::nt_err!(STATUS_BUFFER_TOO_SMALL));
             }
             // SAFETY: caller's `UNICODE_STRING.Buffer` has at least `maximum >= room` writable bytes.
             let Some(mut dst) = (unsafe { ForeignSliceMut::from_raw(existing, room) }) else {
-                return Err(STATUS_INVALID_PARAMETER);
+                return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
             };
             dst.copy_from_at(0, chars);
             dst.copy_from_at(chars.len(), &[0, 0]);
@@ -335,40 +344,41 @@ impl CapturedQuery {
     }
 
     /// Store small scalar data directly at `row.context`.
-    fn store_small(&self, entry: usize, data: &[u8]) -> Result<(), NTSTATUS> {
+    fn store_small(&self, entry: usize, data: &[u8]) -> Result<(), NtError> {
         let to = self.rows.0[entry].context.cast::<u8>();
         if to.is_null() {
-            return Err(STATUS_INVALID_PARAMETER);
+            return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
         }
         // SAFETY: per `CapturedQuery` invariants, `to` is writable for `data.len()` bytes.
         let Some(mut dst) = (unsafe { ForeignSliceMut::from_raw(to, data.len()) }) else {
-            return Err(STATUS_INVALID_PARAMETER);
+            return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
         };
         dst.copy_from_at(0, data);
         Ok(())
     }
 
     /// Store data of more than four bytes in the length-prefixed buffer at `row.context`.
-    fn store_buffer(&self, entry: usize, kind: u32, data: &[u8]) -> Result<(), NTSTATUS> {
+    fn store_buffer(&self, entry: usize, kind: u32, data: &[u8]) -> Result<(), NtError> {
         let target = self.rows.0[entry].context;
         if target.is_null() {
-            return Err(STATUS_INVALID_PARAMETER);
+            return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
         }
         let buffer = target.cast::<u8>();
         // SAFETY: per `CapturedQuery` invariants, `target` begins with a 32-bit declared length.
         let declared = unsafe { buffer.cast::<i32>().read_unaligned() };
         let Some(offset) = query::buffer_data_offset(declared, data.len()) else {
-            return Err(STATUS_BUFFER_TOO_SMALL);
+            return Err(nk_ntabi::nt_err!(STATUS_BUFFER_TOO_SMALL));
         };
         let total = offset
             .checked_add(data.len())
-            .ok_or(STATUS_BUFFER_OVERFLOW)?;
+            .ok_or(nk_ntabi::nt_err!(STATUS_BUFFER_OVERFLOW))?;
         // SAFETY: declared buffer size covers `offset + data.len()` writable bytes.
         let Some(mut dst) = (unsafe { ForeignSliceMut::from_raw(buffer, total) }) else {
-            return Err(STATUS_INVALID_PARAMETER);
+            return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
         };
         if offset != 0 {
-            let data_len = u32::try_from(data.len()).map_err(|_| STATUS_BUFFER_OVERFLOW)?;
+            let data_len =
+                u32::try_from(data.len()).map_err(|_| nk_ntabi::nt_err!(STATUS_BUFFER_OVERFLOW))?;
             dst.copy_from_at(0, &data_len.to_le_bytes());
             dst.copy_from_at(4, &kind.to_le_bytes());
         }
@@ -378,10 +388,10 @@ impl CapturedQuery {
 }
 
 /// A copy of `items`.
-fn copy<T: Copy>(items: &[T]) -> Result<Vec<T>, NTSTATUS> {
+fn copy<T: Copy>(items: &[T]) -> Result<Vec<T>, NtError> {
     let mut copy = Vec::new();
     copy.try_reserve_exact(items.len())
-        .map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
+        .map_err(|_| nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES))?;
     copy.extend_from_slice(items);
     Ok(copy)
 }
@@ -402,7 +412,7 @@ impl Reader for Registry {
         match self.key(&HIVE.read(), Some(subkey)) {
             Ok(_) => Ok(true),
             Err(Error::NotFound) => Ok(false),
-            Err(error) => Err(status(error)),
+            Err(error) => Err(status(error).as_raw()),
         }
     }
 
@@ -412,7 +422,7 @@ impl Reader for Registry {
         match hive.value(key, name) {
             Ok((_, kind, data)) => Ok(Some((kind, copy(data)?))),
             Err(Error::NotFound) => Ok(None),
-            Err(error) => Err(status(error)),
+            Err(error) => Err(status(error).as_raw()),
         }
     }
 
@@ -487,7 +497,7 @@ fn lend(name: &[u16], data: &[u8]) -> Option<(pool::PoolBlock, *mut u16)> {
 /// longer needed for it.
 enum Rest {
     /// Nothing: it was done, and went so.
-    Done(Result<(), NTSTATUS>),
+    Done(Result<(), NtError>),
     /// Call the routine.
     Call(RoutineCall),
 }
@@ -510,7 +520,9 @@ fn act(
             // The call that carries no value carries no pointers.
             let (block, name) = match name.map(|name| lend(name, data)) {
                 Some(Some((blk, text))) => (Some(blk), text),
-                Some(None) => return Rest::Done(Err(STATUS_INSUFFICIENT_RESOURCES)),
+                Some(None) => {
+                    return Rest::Done(Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES)));
+                }
                 None => (None, core::ptr::null_mut()),
             };
             let data_ptr = block
@@ -565,7 +577,7 @@ fn work(run: &Run) -> NTSTATUS {
             }
         };
         done = match rest {
-            Rest::Done(result) => result,
+            Rest::Done(result) => result.map_err(NtError::as_raw),
             Rest::Call(call) => {
                 // SAFETY: per `CapturedQuery` invariants, `call.routine` is a valid
                 // driver query routine callable with these six arguments; the
@@ -617,7 +629,7 @@ impl RelativeTarget {
     /// If `RTL_REGISTRY_HANDLE` is set in `relative_to`, `path` is a key handle
     /// value; otherwise `path` must be null or a readable NUL-terminated UTF-16
     /// string.
-    pub(super) unsafe fn capture(relative_to: u32, path: *const u16) -> Result<Self, NTSTATUS> {
+    pub(super) unsafe fn capture(relative_to: u32, path: *const u16) -> Result<Self, NtError> {
         // A key that is called optional is opened like any other.
         let relative_to = relative_to & !RTL_REGISTRY_OPTIONAL;
         if by_handle(relative_to) {
@@ -632,7 +644,7 @@ impl RelativeTarget {
             RTL_REGISTRY_WINDOWS_NT => WINDOWS_NT,
             RTL_REGISTRY_DEVICEMAP => DEVICEMAP,
             RTL_REGISTRY_USER => USER,
-            _ => return Err(STATUS_INVALID_PARAMETER),
+            _ => return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER)),
         };
         let mut full = crate::rt::try_vec_with_capacity::<u16>(prefix.len())?;
         full.extend(prefix.encode_utf16());
@@ -651,7 +663,7 @@ impl RelativeTarget {
 
     /// Resolve this target into its starting [`Held`] key object and remaining
     /// relative path below it.
-    pub(super) fn resolve(self) -> Result<(Held, Vec<u16>), NTSTATUS> {
+    pub(super) fn resolve(self) -> Result<(Held, Vec<u16>), NtError> {
         match self {
             Self::Handle(h) => {
                 // SAFETY: `Rtl*Registry*` are kernel-mode DDIs.
@@ -667,7 +679,7 @@ impl RelativeTarget {
 }
 
 /// Resolve `target` and open its top key, pinned via [`PinnedKey`].
-pub(super) fn top_key(target: RelativeTarget) -> Result<PinnedKey, NTSTATUS> {
+pub(super) fn top_key(target: RelativeTarget) -> Result<PinnedKey, NtError> {
     let (start, rest) = target.resolve()?;
     // `start` stays held until `PinnedKey::open` pins the resolved key, then
     // drops after `HIVE` is unlocked.

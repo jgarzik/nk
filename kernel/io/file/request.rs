@@ -433,7 +433,7 @@ unsafe fn send_async_referenced_ex(
 pub(in crate::io) fn refused(result: Result<IoResult, IoError>) -> Result<IoResult, IoError> {
     match result {
         Err(IoError::Refused(status) | IoError::Handle(status)) => Ok(IoResult {
-            status,
+            status: status.as_raw(),
             information: 0,
         }),
         other => other,
@@ -441,8 +441,8 @@ pub(in crate::io) fn refused(result: Result<IoResult, IoError>) -> Result<IoResu
 }
 
 /// Map an [`mdl::IoLockedMdl`] probe-and-lock error into [`IoError`].
-fn mdl_lock_error(status: NTSTATUS) -> IoError {
-    if status == STATUS_INSUFFICIENT_RESOURCES {
+fn mdl_lock_error(status: NtError) -> IoError {
+    if status == nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES) {
         IoError::NoMemory
     } else {
         IoError::Refused(status)
@@ -498,8 +498,8 @@ unsafe fn setup_transfer_buffers(
         }
         super::super::device::IoMethod::Direct => {
             if len != 0 {
-                let len_u32 =
-                    u32::try_from(len).map_err(|_| IoError::Refused(STATUS_INVALID_PARAMETER))?;
+                let len_u32 = u32::try_from(len)
+                    .map_err(|_| IoError::Refused(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER)))?;
                 let operation = if major == IRP_MJ_READ {
                     IO_WRITE_ACCESS
                 } else {
@@ -539,7 +539,8 @@ unsafe fn transfer(
     rq: &Requestor<'_>,
 ) -> Result<Pending, IoError> {
     let len = buffer.len;
-    let len_u32 = u32::try_from(len).map_err(|_| IoError::Refused(STATUS_INVALID_PARAMETER))?;
+    let len_u32 = u32::try_from(len)
+        .map_err(|_| IoError::Refused(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER)))?;
     // SAFETY: `file` is an open file, referenced.
     let parameters = |file: *mut FILE_OBJECT| unsafe {
         rw_parameters(len_u32, offset.unwrap_or((*file).CurrentByteOffset))
@@ -568,7 +569,8 @@ pub(crate) unsafe fn transfer_referenced_sync(
     caller_iosb: usize,
 ) -> Result<IoResult, IoError> {
     let len = buffer.len;
-    let len_u32 = u32::try_from(len).map_err(|_| IoError::Refused(STATUS_INVALID_PARAMETER))?;
+    let len_u32 = u32::try_from(len)
+        .map_err(|_| IoError::Refused(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER)))?;
     let file = file_ref.into_typed_raw();
     // SAFETY: `file` is an open file, referenced.
     let parameters = |f: *mut FILE_OBJECT| unsafe {
@@ -689,7 +691,7 @@ pub(crate) unsafe fn set_completion_context(
         rq,
     ) {
         Ok(found) => found,
-        Err(st) => return st,
+        Err(st) => return st.as_raw(),
     };
     let Ok(mut ctx_block) =
         pool::PoolBlock::try_alloc_zeroed(size_of::<IO_COMPLETION_CONTEXT>(), TAG_COMPLETION_CTX)
@@ -1002,7 +1004,7 @@ unsafe fn setup_control_buffers(
             buffered(input.len)?;
             if output.len != 0 {
                 let out_len_u32 = u32::try_from(output.len)
-                    .map_err(|_| IoError::Refused(STATUS_INVALID_PARAMETER))?;
+                    .map_err(|_| IoError::Refused(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER)))?;
                 // SAFETY: `output` satisfies `mode` and stays valid until completion.
                 let locked = unsafe {
                     mdl::IoLockedMdl::probe_and_lock(
@@ -1188,7 +1190,8 @@ pub(crate) unsafe fn notify_directory_as(
         }
         Ok(())
     };
-    let len_u32 = u32::try_from(len).map_err(|_| IoError::Refused(STATUS_INVALID_PARAMETER))?;
+    let len_u32 = u32::try_from(len)
+        .map_err(|_| IoError::Refused(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER)))?;
     // SAFETY: `out_buf` stays live until synchronous `.wait()` returns.
     unsafe {
         send(
@@ -1400,8 +1403,8 @@ pub(in crate::io) unsafe fn setup_device_buffer(
         }
     } else if dev_flags & DO_DIRECT_IO != 0 {
         if buf.len != 0 {
-            let len_u32 =
-                u32::try_from(buf.len).map_err(|_| IoError::Refused(STATUS_INVALID_PARAMETER))?;
+            let len_u32 = u32::try_from(buf.len)
+                .map_err(|_| IoError::Refused(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER)))?;
             let access = if is_output {
                 IO_WRITE_ACCESS
             } else {
@@ -1521,7 +1524,7 @@ pub(crate) unsafe fn try_fast_device_control(
     apc_routine: usize,
     apc_context: usize,
     rq: &Requestor<'_>,
-) -> Result<Result<IoResult, ObRef<FILE_OBJECT>>, NTSTATUS> {
+) -> Result<Result<IoResult, ObRef<FILE_OBJECT>>, NtError> {
     let file = file_ref.as_ptr();
     // SAFETY: `file_ref` keeps `file` live for the duration of this call.
     let device = unsafe { related_device(file) };
@@ -1697,7 +1700,7 @@ mod selftest_ops {
     use crate::syscall::capture::IoBuffer;
 
     /// Open `request` under `KernelMode` for selftests.
-    pub(crate) fn open(request: &super::super::OpenRequest<'_>) -> Result<(u64, usize), NTSTATUS> {
+    pub(crate) fn open(request: &super::super::OpenRequest<'_>) -> Result<(u64, usize), NtError> {
         super::super::with_kernel_rq(|rq| open_for(request, rq))
     }
 
@@ -1705,7 +1708,7 @@ mod selftest_ops {
     pub(crate) fn open_for(
         request: &super::super::OpenRequest<'_>,
         rq: &Requestor<'_>,
-    ) -> Result<(u64, usize), NTSTATUS> {
+    ) -> Result<(u64, usize), NtError> {
         let name: alloc::vec::Vec<u16> = request.name.encode_utf16().collect();
         let (pending, result) =
             super::super::open_pending_as(request, &name, &super::super::Extra::default(), rq)?;

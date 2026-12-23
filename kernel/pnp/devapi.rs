@@ -158,6 +158,7 @@ impl<'s> Caller<'s> {
         // fault-copies for `UserMode`.
         unsafe {
             capture::ddi::copy_to_caller(self.out_ptr.wrapping_add(offset), bytes, self.rq.mode())
+                .map_err(nk_ntabi::status::NtError::as_raw)
         }
     }
     fn copy_wide_field(&self, ptr_off: usize, len_off: usize) -> Result<Option<String>, NTSTATUS> {
@@ -330,11 +331,11 @@ fn open_and_write_handle(
             if nt_success(res.0)
                 && let Err(st) = pending.publish()
             {
-                return (st, 0);
+                return (st.as_raw(), 0);
             }
             res
         }
-        Err(st) => caller.write_handle(st, 0),
+        Err(st) => caller.write_handle(st.as_raw(), 0),
     }
 }
 
@@ -1076,7 +1077,7 @@ fn handle_set_object_property(caller: Caller<'_>) -> (NTSTATUS, usize) {
             )
         } {
             Ok(b) => b,
-            Err(st) => return (st, 0),
+            Err(st) => return (st.as_raw(), 0),
         }
     };
 
@@ -1153,7 +1154,7 @@ fn handle_set_object_property(caller: Caller<'_>) -> (NTSTATUS, usize) {
             data.clone()
         };
         if let Err(st) = crate::registry::write(&base_key, &[(val_name, reg_type, &encoded)]) {
-            return caller.write_basic(st);
+            return caller.write_basic(st.as_raw());
         }
         crate::registry::delete_value(&prop_path, "");
         if key.pid == 10 {
@@ -1165,7 +1166,7 @@ fn handle_set_object_property(caller: Caller<'_>) -> (NTSTATUS, usize) {
     let stored_type = registry::DEVPROP_REGISTRY_TYPE | (prop_type & 0xFFFF);
     let st = match crate::registry::write_path(&prop_path, &[("", stored_type, &data)]) {
         Ok(()) => STATUS_SUCCESS,
-        Err(st) => st,
+        Err(st) => st.as_raw(),
     };
     caller.write_basic(st)
 }
@@ -1447,6 +1448,7 @@ unsafe extern "C" fn ioctl(_dev: *mut DEVICE_OBJECT, req: *mut IRP) -> NTSTATUS 
                 // SAFETY: `type3_in` / `in_len` satisfy the IOCTL contract for `mode`.
                 unsafe {
                     capture::ddi::capture_bytes(type3_in.addr() as *const u8, in_len as usize, mode)
+                        .map_err(nk_ntabi::status::NtError::as_raw)
                 }
             };
             match in_res {

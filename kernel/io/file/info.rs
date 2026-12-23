@@ -27,7 +27,8 @@ pub(crate) unsafe fn query_information_object(
     output: &mut [u8],
 ) -> Result<IoResult, IoError> {
     let out = Buffer::of_mut(output);
-    let out_len = u32::try_from(out.len).map_err(|_| IoError::Refused(STATUS_INVALID_PARAMETER))?;
+    let out_len = u32::try_from(out.len)
+        .map_err(|_| IoError::Refused(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER)))?;
     // SAFETY: take a reference on live `file` to be consumed by `send_referenced`.
     let file = unsafe { object::ObRef::<FILE_OBJECT>::new_typed(file) }.into_typed_raw();
     let build = |_, irp: &super::super::irp::FreshIrp, _| {
@@ -69,7 +70,8 @@ pub(crate) unsafe fn set_information_object(
     input: &[u8],
 ) -> Result<IoResult, IoError> {
     let buf = Buffer::of(input);
-    let buf_len = u32::try_from(buf.len).map_err(|_| IoError::Refused(STATUS_INVALID_PARAMETER))?;
+    let buf_len = u32::try_from(buf.len)
+        .map_err(|_| IoError::Refused(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER)))?;
     // SAFETY: take a reference on live `file` to be consumed by `send_referenced`.
     let file = unsafe { object::ObRef::<FILE_OBJECT>::new_typed(file) }.into_typed_raw();
     let build = |_, irp: &super::super::irp::FreshIrp, _| {
@@ -141,7 +143,9 @@ pub(crate) unsafe fn set_information_as(
 
     if matches!(class, 10 | 11 | 65 | 66) {
         if input.len < 20 || input.len > 65536 {
-            return Err(IoError::Refused(STATUS_INFO_LENGTH_MISMATCH));
+            return Err(IoError::Refused(nk_ntabi::nt_err!(
+                STATUS_INFO_LENGTH_MISMATCH
+            )));
         }
         let cap = input.capture_bytes(rq).map_err(IoError::Refused)?;
         let replace = if matches!(class, 10 | 11) {
@@ -154,7 +158,9 @@ pub(crate) unsafe fn set_information_as(
         ]);
         let fname_bytes = u32::from_le_bytes([cap[16], cap[17], cap[18], cap[19]]) as usize;
         if (fname_bytes & 1) != 0 || 20usize.saturating_add(fname_bytes) > cap.len() {
-            return Err(IoError::Refused(STATUS_INVALID_PARAMETER));
+            return Err(IoError::Refused(nk_ntabi::nt_err!(
+                STATUS_INVALID_PARAMETER
+            )));
         }
         let fname_u16: Vec<u16> = cap[20..20 + fname_bytes]
             .as_chunks::<2>()
@@ -197,7 +203,7 @@ pub(crate) unsafe fn set_information_as(
             let t_vpb = unsafe { (*t).Vpb };
             let same_device = s_dev == t_dev && s_vpb == t_vpb;
             if !same_device {
-                return Err(IoError::Refused(STATUS_NOT_SAME_DEVICE));
+                return Err(IoError::Refused(nk_ntabi::nt_err!(STATUS_NOT_SAME_DEVICE)));
             }
             param2 = ob.addr() as u64;
             target_guard = Some(ob);
@@ -209,8 +215,8 @@ pub(crate) unsafe fn set_information_as(
         Some(slice) => (Buffer::of(slice), PreviousMode::Kernel),
         None => (input, mode),
     };
-    let eff_len =
-        u32::try_from(eff_buf.len).map_err(|_| IoError::Refused(STATUS_INVALID_PARAMETER))?;
+    let eff_len = u32::try_from(eff_buf.len)
+        .map_err(|_| IoError::Refused(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER)))?;
     let build = |_, irp: &super::super::irp::FreshIrp, _| {
         if eff_mode.is_user() {
             probe_read(eff_buf)?;
@@ -279,8 +285,8 @@ pub(crate) fn query_volume_information_as(
         });
     }
     let out_buf = Buffer::from_io_buffer(output);
-    let out_len =
-        u32::try_from(out_buf.len).map_err(|_| IoError::Refused(STATUS_INVALID_PARAMETER))?;
+    let out_len = u32::try_from(out_buf.len)
+        .map_err(|_| IoError::Refused(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER)))?;
     let build = |_, irp: &super::super::irp::FreshIrp, _| {
         if mode.is_user() {
             probe_write(out_buf)?;
@@ -314,8 +320,9 @@ pub(crate) fn query_volume_information_as(
 /// `IoCheckEaBufferValidity` and `NtCreateFile` / `NtSetEaFile`.
 pub(crate) fn validate_ea_buffer(
     buf: &(impl nk_pod::ByteSource + ?Sized),
-) -> Result<(), (NTSTATUS, usize)> {
-    nk_io::ea::validate_full_ea_list(buf).map_err(|off| (STATUS_EA_LIST_INCONSISTENT, off))
+) -> Result<(), (NtError, usize)> {
+    nk_io::ea::validate_full_ea_list(buf)
+        .map_err(|off| (nk_ntabi::nt_err!(STATUS_EA_LIST_INCONSISTENT), off))
 }
 
 /// Shared `FILE_QUOTA_INFORMATION` buffer validation used by both
@@ -323,11 +330,17 @@ pub(crate) fn validate_ea_buffer(
 pub(crate) fn validate_quota_buffer(
     buf: &(impl nk_pod::ByteSource + ?Sized),
     aligned_8: bool,
-) -> Result<(), (NTSTATUS, usize)> {
+) -> Result<(), (NtError, usize)> {
     nk_io::quota::validate_quota_list(buf, aligned_8).map_err(|err| match err {
-        nk_io::quota::QuotaError::LengthTooLarge => (STATUS_EA_LIST_INCONSISTENT, 0),
-        nk_io::quota::QuotaError::Misaligned => (STATUS_DATATYPE_MISALIGNMENT, 0),
-        nk_io::quota::QuotaError::Inconsistent(off) => (STATUS_QUOTA_LIST_INCONSISTENT, off),
+        nk_io::quota::QuotaError::LengthTooLarge => {
+            (nk_ntabi::nt_err!(STATUS_EA_LIST_INCONSISTENT), 0)
+        }
+        nk_io::quota::QuotaError::Misaligned => {
+            (nk_ntabi::nt_err!(STATUS_DATATYPE_MISALIGNMENT), 0)
+        }
+        nk_io::quota::QuotaError::Inconsistent(off) => {
+            (nk_ntabi::nt_err!(STATUS_QUOTA_LIST_INCONSISTENT), off)
+        }
     })
 }
 
@@ -340,8 +353,8 @@ pub(crate) fn set_volume_information_as(
 ) -> Result<IoResult, IoError> {
     let mode = rq.mode();
     let in_buf = Buffer::from_io_buffer(input);
-    let in_len =
-        u32::try_from(in_buf.len).map_err(|_| IoError::Refused(STATUS_INVALID_PARAMETER))?;
+    let in_len = u32::try_from(in_buf.len)
+        .map_err(|_| IoError::Refused(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER)))?;
     let build = |_, irp: &super::super::irp::FreshIrp, _| {
         if mode.is_user() {
             probe_read(in_buf)?;
@@ -377,8 +390,8 @@ pub(crate) fn query_ea_as(
     const FILE_READ_EA: u32 = 0x0008;
     let mode = rq.mode();
     let out_buf = Buffer::from_io_buffer(output);
-    let out_len =
-        u32::try_from(out_buf.len).map_err(|_| IoError::Refused(STATUS_INVALID_PARAMETER))?;
+    let out_len = u32::try_from(out_buf.len)
+        .map_err(|_| IoError::Refused(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER)))?;
     let mut sl_flags = 0u8;
     if restart_scan {
         sl_flags |= SL_RESTART_SCAN;
@@ -391,9 +404,8 @@ pub(crate) fn query_ea_as(
     }
     let ea_list_ptr = ea_list.map_or(0usize, |s| s.as_ptr().addr());
     let ea_list_len = match ea_list {
-        Some(s) => {
-            u32::try_from(s.len()).map_err(|_| IoError::Refused(STATUS_INVALID_PARAMETER))?
-        }
+        Some(s) => u32::try_from(s.len())
+            .map_err(|_| IoError::Refused(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER)))?,
         None => 0,
     };
     let build = |_, irp: &super::super::irp::FreshIrp, _| {
@@ -437,8 +449,8 @@ pub(crate) fn set_ea_captured(
 ) -> Result<IoResult, IoError> {
     const FILE_WRITE_EA: u32 = 0x0010;
     let input = Buffer::of(data);
-    let in_len =
-        u32::try_from(input.len).map_err(|_| IoError::Refused(STATUS_INVALID_PARAMETER))?;
+    let in_len = u32::try_from(input.len)
+        .map_err(|_| IoError::Refused(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER)))?;
     let build = |_, irp: &super::super::irp::FreshIrp, _| {
         let next = irp
             .next_location()
@@ -476,8 +488,8 @@ pub(crate) fn query_quota_as(
 ) -> Result<IoResult, IoError> {
     let mode = rq.mode();
     let out_buf = Buffer::from_io_buffer(output);
-    let out_len =
-        u32::try_from(out_buf.len).map_err(|_| IoError::Refused(STATUS_INVALID_PARAMETER))?;
+    let out_len = u32::try_from(out_buf.len)
+        .map_err(|_| IoError::Refused(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER)))?;
     let mut sl_flags = 0u8;
     if restart_scan {
         sl_flags |= SL_RESTART_SCAN;
@@ -487,9 +499,8 @@ pub(crate) fn query_quota_as(
     }
     let sid_list_ptr = sid_list.map_or(0usize, |s| s.as_ptr().addr());
     let sid_list_len = match sid_list {
-        Some(s) => {
-            u32::try_from(s.len()).map_err(|_| IoError::Refused(STATUS_INVALID_PARAMETER))?
-        }
+        Some(s) => u32::try_from(s.len())
+            .map_err(|_| IoError::Refused(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER)))?,
         None => 0,
     };
     let start_sid_ptr = start_sid.map_or(0usize, |s| s.as_ptr().addr());
@@ -533,8 +544,8 @@ pub(crate) fn set_quota_captured(
     rq: &Requestor<'_>,
 ) -> Result<IoResult, IoError> {
     let input = Buffer::of(data);
-    let in_len =
-        u32::try_from(input.len).map_err(|_| IoError::Refused(STATUS_INVALID_PARAMETER))?;
+    let in_len = u32::try_from(input.len)
+        .map_err(|_| IoError::Refused(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER)))?;
     let build = |_, irp: &super::super::irp::FreshIrp, _| {
         let next = irp
             .next_location()
@@ -586,7 +597,7 @@ pub(crate) unsafe fn query_directory_as(
         None => Vec::new(),
     };
     let name_bytes = u16::try_from(name_buf.len().saturating_mul(2))
-        .map_err(|_| IoError::Refused(STATUS_NAME_TOO_LONG))?;
+        .map_err(|_| IoError::Refused(nk_ntabi::nt_err!(STATUS_NAME_TOO_LONG)))?;
     let mut name_us = UNICODE_STRING {
         Length: name_bytes,
         MaximumLength: name_bytes,
@@ -598,7 +609,8 @@ pub(crate) unsafe fn query_directory_as(
         0
     };
     let len = out_buf.len;
-    let len_u32 = u32::try_from(len).map_err(|_| IoError::Refused(STATUS_INVALID_PARAMETER))?;
+    let len_u32 = u32::try_from(len)
+        .map_err(|_| IoError::Refused(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER)))?;
     let build = |_, irp: &super::super::irp::FreshIrp, _| {
         let next = irp
             .next_location()
@@ -656,8 +668,8 @@ pub(crate) unsafe fn query_information_as(
     rq: &Requestor<'_>,
 ) -> Result<IoResult, IoError> {
     let mode = rq.mode();
-    let out_len =
-        u32::try_from(output.len).map_err(|_| IoError::Refused(STATUS_INVALID_PARAMETER))?;
+    let out_len = u32::try_from(output.len)
+        .map_err(|_| IoError::Refused(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER)))?;
     let build = |_, irp: &super::super::irp::FreshIrp, _| {
         if mode.is_user() {
             probe_write(output)?;

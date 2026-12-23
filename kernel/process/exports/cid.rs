@@ -24,7 +24,7 @@ pub(crate) unsafe extern "C" fn PsLookupProcessByProcessId(
         Err(st) => {
             // SAFETY: per the contract; Windows leaves null on failure.
             unsafe { process.write_unaligned(core::ptr::null_mut()) };
-            st
+            st.as_raw()
         }
     }
 }
@@ -47,7 +47,7 @@ pub(crate) unsafe extern "C" fn PsLookupThreadByThreadId(
         Err(st) => {
             // SAFETY: per the contract.
             unsafe { thread.write_unaligned(core::ptr::null_mut()) };
-            st
+            st.as_raw()
         }
     }
 }

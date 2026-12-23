@@ -336,7 +336,7 @@ pub(crate) unsafe extern "C" fn parse_device(
         } {
             // SAFETY: the count taken above.
             unsafe { device::dereference(device) };
-            return status;
+            return status.as_raw();
         }
     }
     let vpb = if has_vpb && !mount::direct_open(itself, desired) {
@@ -686,7 +686,7 @@ pub(crate) unsafe extern "C" fn parse_device(
                 STATUS_UNSUCCESSFUL
             };
         }
-        Err(e) => e.status(),
+        Err(e) => e.status().as_raw(),
     };
     // The create failed or reparsed, so the driver has nothing open:
     // clear `DeviceObject` and `Vpb` so `deleted` skips `IRP_MJ_CLEANUP`/`IRP_MJ_CLOSE`.
@@ -943,7 +943,7 @@ pub(crate) struct KernelFile {
 impl KernelFile {
     /// Open `request` under `KernelMode` into NK's private kernel handle table
     /// (for kernel-internal system/hive/driver/device opens).
-    pub(crate) fn open_kernel(request: &OpenRequest<'_>) -> Result<(Self, usize), NTSTATUS> {
+    pub(crate) fn open_kernel(request: &OpenRequest<'_>) -> Result<(Self, usize), NtError> {
         super::with_kernel_rq(|rq| Self::open(request, rq))
     }
 
@@ -952,7 +952,7 @@ impl KernelFile {
         request: &OpenRequest<'_>,
         name: &[u16],
         extra: &Extra,
-    ) -> Result<(Self, IoResult), NTSTATUS> {
+    ) -> Result<(Self, IoResult), NtError> {
         super::with_kernel_rq(|rq| Self::open_wide(request, name, extra, rq))
     }
 
@@ -961,7 +961,7 @@ impl KernelFile {
     pub(crate) fn open(
         request: &OpenRequest<'_>,
         rq: &Requestor<'_>,
-    ) -> Result<(Self, usize), NTSTATUS> {
+    ) -> Result<(Self, usize), NtError> {
         let name: Vec<u16> = request.name.encode_utf16().collect();
         Self::open_wide(request, &name, &Extra::default(), rq)
             .map(|(kf, result)| (kf, result.information))
@@ -974,7 +974,7 @@ impl KernelFile {
         name: &[u16],
         extra: &Extra,
         rq: &Requestor<'_>,
-    ) -> Result<(Self, IoResult), NTSTATUS> {
+    ) -> Result<(Self, IoResult), NtError> {
         open_as_inner(request, name, extra, rq, true).map(|(handle, granted, file_flags, r)| {
             (
                 Self {
@@ -999,7 +999,7 @@ impl KernelFile {
         if ok {
             Ok(())
         } else {
-            Err(IoError::Handle(STATUS_ACCESS_DENIED))
+            Err(IoError::Handle(nk_ntabi::nt_err!(STATUS_ACCESS_DENIED)))
         }
     }
 
@@ -1049,7 +1049,7 @@ impl KernelFile {
     }
 
     /// Take an owned [`ObRef<FILE_OBJECT>`] to this kernel-owned file.
-    pub(crate) fn reference_file_object(&self) -> Result<ObRef<FILE_OBJECT>, NTSTATUS> {
+    pub(crate) fn reference_file_object(&self) -> Result<ObRef<FILE_OBJECT>, NtError> {
         super::with_kernel_rq(|rq| {
             handle::lookup::<FILE_OBJECT, handle::NoAccess>(
                 nk_ntabi::ob::Handle::from_u64(self.handle),
@@ -1066,7 +1066,7 @@ impl KernelFile {
     pub(crate) fn from_granted<R: handle::Right<FILE_OBJECT>>(
         granted: &handle::Granted<FILE_OBJECT, R>,
         rq: &Requestor<'_>,
-    ) -> Result<Self, NTSTATUS> {
+    ) -> Result<Self, NtError> {
         let access = granted.granted_access();
         let (handle, prev_flags) = install_file_handle(
             granted,
@@ -1155,24 +1155,27 @@ pub(crate) fn open_object_as(
     name: &[u16],
     extra: &Extra,
     rq: &Requestor<'_>,
-) -> Result<(ObRef, u32, IoResult), NTSTATUS> {
+) -> Result<(ObRef, u32, IoResult), NtError> {
     // A pipe or a mailslot is created with few options
     // (`FILE_VALID_PIPE_OPTION_FLAGS`, `FILE_VALID_MAILSLOT_OPTION_FLAGS`
     // in `ntifs.h`): any other is refused before the name is looked at.
     if !matches!(request.kind, Kind::File)
         && request.create_options & !FILE_VALID_PIPE_OPTION_FLAGS != 0
     {
-        return Err(STATUS_INVALID_PARAMETER);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     }
     let mut cur_root = request
         .root
         .map_or(core::ptr::null_mut(), |h| h as *mut c_void);
     let mut owned_name: Option<Vec<u16>> = None;
-    let ob_attrs = if extra.location_flags & SL_FORCE_ACCESS_CHECK != 0 {
+    let mut ob_attrs = if extra.location_flags & SL_FORCE_ACCESS_CHECK != 0 {
         nk_ntabi::ob::OBJ_FORCE_ACCESS_CHECK
     } else {
         0
     };
+    if extra.location_flags & SL_CASE_SENSITIVE == 0 {
+        ob_attrs |= nk_ntabi::ob::OBJ_CASE_INSENSITIVE;
+    }
     for _ in 0..=MAX_REPARSE {
         let cur_name = owned_name.as_deref().unwrap_or(name);
         let prev = kcore::thread::open_packet_head();
@@ -1211,24 +1214,26 @@ pub(crate) fn open_object_as(
         });
         let mut pkt = pkt.into_inner();
         match open_res {
-            Ok((ob, granted, _, _)) => {
+            Ok(crate::object::OpenOutcome::Opened(ob, granted, _, _)) => {
                 let res = pkt.io_result.unwrap_or(IoResult {
                     status: STATUS_SUCCESS,
                     information: 0,
                 });
-                let eff_granted = if pkt.granted != 0 {
+                let eff_granted = if pkt.granted != 0 && granted != 0 {
+                    pkt.granted & granted
+                } else if pkt.granted != 0 {
                     pkt.granted
                 } else {
                     granted
                 };
                 return Ok((ob, eff_granted, res));
             }
-            Err(STATUS_REPARSE) => {
+            Ok(crate::object::OpenOutcome::Reparse) => {
                 let Some(next_name) = pkt.reparse_name.take() else {
-                    return Err(STATUS_REPARSE_POINT_NOT_RESOLVED);
+                    return Err(nk_ntabi::nt_err!(STATUS_REPARSE_POINT_NOT_RESOLVED));
                 };
                 if next_name.is_empty() {
-                    return Err(STATUS_REPARSE_POINT_NOT_RESOLVED);
+                    return Err(nk_ntabi::nt_err!(STATUS_REPARSE_POINT_NOT_RESOLVED));
                 }
                 cur_root = core::ptr::null_mut();
                 owned_name = Some(next_name);
@@ -1236,7 +1241,7 @@ pub(crate) fn open_object_as(
             Err(st) => return Err(st),
         }
     }
-    Err(STATUS_REPARSE_POINT_NOT_RESOLVED)
+    Err(nk_ntabi::nt_err!(STATUS_REPARSE_POINT_NOT_RESOLVED))
 }
 
 /// A reserved handle to an open [`FILE_OBJECT`] whose `FO_HANDLE_CREATED` flag
@@ -1260,7 +1265,7 @@ impl PendingFileHandle {
         granted: u32,
         attributes: nk_object::handles::Attributes,
         kernel: bool,
-    ) -> Result<Self, NTSTATUS> {
+    ) -> Result<Self, NtError> {
         let pending = handle::PendingHandle::reserve_typed(&file_ob, granted, attributes, kernel)?;
         Ok(Self { pending, file_ob })
     }
@@ -1272,7 +1277,7 @@ impl PendingFileHandle {
     }
 
     /// Mark `FO_HANDLE_CREATED` and atomically publish the reserved handle.
-    pub(crate) fn publish(self) -> Result<(u64, u32), NTSTATUS> {
+    pub(crate) fn publish(self) -> Result<(u64, u32), NtError> {
         let file = self.file_ob.as_ptr();
         let mut prev_flags = 0u32;
         let mut marked = false;
@@ -1305,7 +1310,7 @@ pub(crate) fn open_pending_as(
     name: &[u16],
     extra: &Extra,
     rq: &Requestor<'_>,
-) -> Result<(PendingFileHandle, IoResult), NTSTATUS> {
+) -> Result<(PendingFileHandle, IoResult), NtError> {
     open_pending_inner(request, name, extra, rq, false).map(|(p, _, r)| (p, r))
 }
 
@@ -1316,7 +1321,7 @@ fn install_file_handle(
     granted: u32,
     attributes: nk_object::handles::Attributes,
     kernel: bool,
-) -> Result<(u64, u32), NTSTATUS> {
+) -> Result<(u64, u32), NtError> {
     PendingFileHandle::reserve(file_ob.clone(), granted, attributes, kernel)?.publish()
 }
 
@@ -1326,11 +1331,11 @@ fn open_pending_inner(
     extra: &Extra,
     rq: &Requestor<'_>,
     force_kernel: bool,
-) -> Result<(PendingFileHandle, u32, IoResult), NTSTATUS> {
+) -> Result<(PendingFileHandle, u32, IoResult), NtError> {
     let (ob, granted, r) = open_object_as(request, name, extra, rq)?;
     let file_ob = ob
         .downcast::<FILE_OBJECT>()
-        .map_err(|_| STATUS_OBJECT_TYPE_MISMATCH)?;
+        .map_err(|_| nk_ntabi::nt_err!(STATUS_OBJECT_TYPE_MISMATCH))?;
     let kernel =
         force_kernel || extra.force_kernel_handle || (rq.is_kernel() && !extra.process_handle);
     let attributes = nk_object::handles::Attributes {
@@ -1347,7 +1352,7 @@ fn open_as_inner(
     extra: &Extra,
     rq: &Requestor<'_>,
     force_kernel: bool,
-) -> Result<(u64, u32, u32, IoResult), NTSTATUS> {
+) -> Result<(u64, u32, u32, IoResult), NtError> {
     let (pending, granted, r) = open_pending_inner(request, name, extra, rq, force_kernel)?;
     let (handle, prev_flags) = pending.publish()?;
     Ok((handle, granted, prev_flags, r))
@@ -1592,10 +1597,11 @@ pub(crate) fn get_device_object_pointer(
         Err(status) => {
             if crate::debug::trace_miss() {
                 crate::debug::print(format_args!(
-                    "dev-miss: IoGetDeviceObjectPointer(\"{name}\") -> {status:#x}\n"
+                    "dev-miss: IoGetDeviceObjectPointer(\"{name}\") -> {:#x}\n",
+                    status.as_raw()
                 ));
             }
-            return Err(status);
+            return Err(status.as_raw());
         }
     };
     let Ok(ob) = kf.reference_file_object() else {

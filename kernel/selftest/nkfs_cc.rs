@@ -895,66 +895,221 @@ fn copies(volume: &Volume, verdicts: &mut Verdicts) -> Result<(), &'static str> 
     nkfs::take_log();
     verdicts.push(("cc.copy-read", read));
 
-    // The read a file system pends: taken on with TRUE, the status block
-    // filled and the routine called once with its context, for pages that
-    // were not in memory and with no waiting asked for. Without a routine
-    // nothing is taken on.
+    // The read a file system pends: taken on with TRUE, executed on a worker
+    // thread (not inline on the caller's thread), the status block filled, and
+    // the routine called once with its context, for pages that were not in
+    // memory and with no waiting asked for. Without a routine nothing is taken on.
     let async_read = (|| {
-        /// `PASYNC_READ_COMPLETION_CALLBACK`: count the call.
+        struct AsyncDoneCtx {
+            calls: core::sync::atomic::AtomicU32,
+            worker_tid: core::sync::atomic::AtomicUsize,
+            done: core::pin::Pin<alloc::boxed::Box<crate::kcore::wait::Event>>,
+        }
+        /// `PASYNC_READ_COMPLETION_CALLBACK`: record worker thread id, count
+        /// the call, and signal completion.
         ///
         /// # Safety
-        /// `context` points to a `u32` nothing else is using.
+        /// `context` points to a live `AsyncDoneCtx`.
         unsafe extern "C" fn done(context: *mut c_void) -> u8 {
-            // SAFETY: the context below is this counter.
-            unsafe { *context.cast::<u32>() += 1 };
+            // SAFETY: caller keeps `AsyncDoneCtx` alive until `done` is signaled.
+            let ctx = unsafe { &*context.cast::<AsyncDoneCtx>() };
+            ctx.worker_tid.store(
+                crate::kcore::thread::current_id(),
+                core::sync::atomic::Ordering::Release,
+            );
+            ctx.calls.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
+            ctx.done.as_ref().set();
             1
         }
-        let mut calls = 0u32;
+        let caller_tid = crate::kcore::thread::current_id();
+        let mut done_ctx = AsyncDoneCtx {
+            calls: core::sync::atomic::AtomicU32::new(0),
+            worker_tid: core::sync::atomic::AtomicUsize::new(0),
+            done: crate::kcore::wait::Event::boxed(
+                crate::kcore::wait::EventKind::Notification,
+                false,
+            ),
+        };
         let mut buffer = [0u8; 0x1800];
         let offset: i64 = 0x2A0080;
         let mut context = CC_ASYNC_READ_CONTEXT {
             CompletionRoutine: Some(done),
-            Context: (&raw mut calls).cast(),
+            Context: (&raw mut done_ctx).cast(),
             Mdl: core::ptr::null_mut(),
             RequestorMode: 0,
             NestingLevel: 0,
         };
-        let read = |context: &CC_ASYNC_READ_CONTEXT, buffer: &mut [u8]| {
-            let mut iosb = IO_STATUS_BLOCK {
-                Status: STATUS_PENDING,
-                Information: 0,
-            };
-            // SAFETY: a cached nkfs file; the buffer, block and context on
-            // this stack.
-            let taken = unsafe {
-                cache::exports::CcAsyncCopyRead(
-                    file,
-                    &raw const offset,
-                    buffer.len() as u32,
-                    0,
-                    buffer.as_mut_ptr(),
-                    &raw mut iosb,
-                    core::ptr::null_mut(),
-                    context,
-                )
-            };
-            (taken, iosb)
+        let mut iosb = IO_STATUS_BLOCK {
+            Status: STATUS_PENDING,
+            Information: 0,
         };
-        let (taken, iosb) = read(&context, &mut buffer);
-        if taken != 1 || iosb.Status != STATUS_SUCCESS || iosb.Information != 0x1800 {
-            return Err("CcAsyncCopyRead did not take the read on and fill the status block");
+        // SAFETY: a cached nkfs file; the buffer, block, and context outlive
+        // the worker callback because we wait on `done_ctx.done` before returning.
+        let taken = unsafe {
+            cache::exports::CcAsyncCopyRead(
+                file,
+                &raw const offset,
+                buffer.len() as u32,
+                0,
+                buffer.as_mut_ptr(),
+                &raw mut iosb,
+                core::ptr::null_mut(),
+                &raw const context,
+            )
+        };
+        if taken != 1 {
+            return Err("CcAsyncCopyRead did not take the read on");
         }
-        if calls != 1 {
+        if done_ctx.done.as_ref().wait(Some(-20_000_000)) != 0 {
+            return Err("CcAsyncCopyRead completion routine did not fire within 2s");
+        }
+        if iosb.Status != STATUS_SUCCESS || iosb.Information != 0x1800 {
+            return Err("CcAsyncCopyRead did not fill the status block");
+        }
+        if done_ctx.calls.load(core::sync::atomic::Ordering::Acquire) != 1 {
             return Err("CcAsyncCopyRead did not call the completion routine once");
+        }
+        if done_ctx
+            .worker_tid
+            .load(core::sync::atomic::Ordering::Acquire)
+            == caller_tid
+        {
+            return Err("CcAsyncCopyRead ran completion routine inline on caller thread");
         }
         if (0..buffer.len()).any(|i| buffer[i] != nkfs::pattern(0x2A0080 + i)) {
             return Err("CcAsyncCopyRead did not copy the file's bytes");
         }
         context.CompletionRoutine = None;
-        let (taken, iosb) = read(&context, &mut buffer);
-        if taken != 0 || iosb.Status != STATUS_PENDING || calls != 1 {
+        let mut iosb2 = IO_STATUS_BLOCK {
+            Status: STATUS_PENDING,
+            Information: 0,
+        };
+        // SAFETY: as above; no callback so call refuses synchronously.
+        let taken2 = unsafe {
+            cache::exports::CcAsyncCopyRead(
+                file,
+                &raw const offset,
+                buffer.len() as u32,
+                0,
+                buffer.as_mut_ptr(),
+                &raw mut iosb2,
+                core::ptr::null_mut(),
+                &raw const context,
+            )
+        };
+        if taken2 != 0
+            || iosb2.Status != STATUS_PENDING
+            || done_ctx.calls.load(core::sync::atomic::Ordering::Acquire) != 1
+        {
             return Err("CcAsyncCopyRead with no routine to call did not refuse the read");
         }
+
+        // Locked MDL sub-offset and bounds-check regression:
+        // 1) A caller-supplied locked MDL with `buffer = mdl_base + 0x80` and
+        //    `length = 0x80` must write ONLY into bytes `[0x80..0x100)`.
+        // 2) A `length` exceeding the remaining `ByteCount` must be refused (`0`).
+        let mut mdl_buf = [0xCCu8; 0x200];
+        // SAFETY: `mdl_buf` is a live kernel nonpaged buffer outliving `mdl`.
+        let mdl = unsafe {
+            crate::io::exports::IoAllocateMdl(
+                mdl_buf.as_mut_ptr().cast(),
+                mdl_buf.len() as u32,
+                0,
+                0,
+                core::ptr::null_mut(),
+            )
+        };
+        if mdl.is_null() {
+            return Err("IoAllocateMdl failed for CcAsyncCopyRead locked-MDL test");
+        }
+        // SAFETY: `mdl` covers nonpaged kernel memory `mdl_buf`.
+        unsafe { crate::io::exports::MmBuildMdlForNonPagedPool(mdl) };
+        let sub_res = (|| {
+            done_ctx.done.as_ref().clear();
+            let sub_ctx = CC_ASYNC_READ_CONTEXT {
+                CompletionRoutine: Some(done),
+                Context: (&raw mut done_ctx).cast(),
+                Mdl: mdl,
+                RequestorMode: 0,
+                NestingLevel: 0,
+            };
+            let mut sub_iosb = IO_STATUS_BLOCK {
+                Status: STATUS_PENDING,
+                Information: 0,
+            };
+            // SAFETY: `mdl_buf` and `mdl` stay alive until `done_ctx.done` fires.
+            let taken_sub = unsafe {
+                cache::exports::CcAsyncCopyRead(
+                    file,
+                    &raw const offset,
+                    0x80,
+                    0,
+                    mdl_buf.as_mut_ptr().wrapping_add(0x80),
+                    &raw mut sub_iosb,
+                    core::ptr::null_mut(),
+                    &raw const sub_ctx,
+                )
+            };
+            if taken_sub != 1 {
+                return Err("CcAsyncCopyRead rejected valid sub-offset into locked MDL");
+            }
+            if done_ctx.done.as_ref().wait(Some(-20_000_000)) != 0 {
+                return Err("CcAsyncCopyRead locked-MDL sub-offset completion timed out");
+            }
+            if sub_iosb.Status != STATUS_SUCCESS || sub_iosb.Information != 0x80 {
+                return Err("CcAsyncCopyRead locked-MDL sub-offset bad IOSB");
+            }
+            if mdl_buf[..0x80].iter().any(|&b| b != 0xCC)
+                || mdl_buf[0x100..].iter().any(|&b| b != 0xCC)
+            {
+                return Err("CcAsyncCopyRead locked-MDL wrote outside sub-offset slice");
+            }
+            if (0..0x80).any(|i| mdl_buf[0x80 + i] != nkfs::pattern(0x2A0080 + i)) {
+                return Err("CcAsyncCopyRead locked-MDL copied wrong bytes at sub-offset");
+            }
+            // Oversized length (0x180 + 0x100 > 0x200) must be rejected synchronously.
+            let mut over_iosb = IO_STATUS_BLOCK {
+                Status: STATUS_PENDING,
+                Information: 0,
+            };
+            // SAFETY: refuses synchronously before touching memory past `ByteCount`.
+            let taken_over = unsafe {
+                cache::exports::CcAsyncCopyRead(
+                    file,
+                    &raw const offset,
+                    0x100,
+                    0,
+                    mdl_buf.as_mut_ptr().wrapping_add(0x180),
+                    &raw mut over_iosb,
+                    core::ptr::null_mut(),
+                    &raw const sub_ctx,
+                )
+            };
+            if taken_over != 0 || over_iosb.Status != STATUS_PENDING {
+                return Err("CcAsyncCopyRead accepted length exceeding locked MDL ByteCount");
+            }
+            // Boundary offset `buffer == mdl_base + ByteCount` with length > 0 must also fail.
+            // SAFETY: refuses synchronously before touching memory past `ByteCount`.
+            let taken_end = unsafe {
+                cache::exports::CcAsyncCopyRead(
+                    file,
+                    &raw const offset,
+                    0x10,
+                    0,
+                    mdl_buf.as_mut_ptr().wrapping_add(0x200),
+                    &raw mut over_iosb,
+                    core::ptr::null_mut(),
+                    &raw const sub_ctx,
+                )
+            };
+            if taken_end != 0 || over_iosb.Status != STATUS_PENDING {
+                return Err("CcAsyncCopyRead accepted buffer at exact end of locked MDL");
+            }
+            Ok(())
+        })();
+        // SAFETY: frees the MDL allocated above after the worker completed.
+        unsafe { crate::io::exports::IoFreeMdl(mdl) };
+        sub_res?;
         Ok(())
     })();
     nkfs::take_log();

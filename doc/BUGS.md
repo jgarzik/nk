@@ -36,33 +36,6 @@ reading the log (`Unit::drain_events` in `kernel/arch/x86_64/amdvi.rs`)
 runs against an empty log, and the event decoder has host tests alone.
 Closing this needs hardware or an emulator that logs.
 
-### AMD-Vi leaves interrupts unremapped beside an APIC id of 255 or more
-
-NK writes the 32-bit interrupt table entry, whose destination is 8 bits.
-On a machine with a larger APIC id the backend remaps DMA and leaves
-interrupts as they are. The 128-bit entry format (the specification's
-guest virtual APIC mode fields and `XTSup`) is what lifts this.
-
-### AMD-Vi: a second device behind an alias cannot get a DMA adapter
-
-Devices whose requests arrive under one source (an `IVHD` alias entry, as
-for functions behind a PCIe-to-PCI bridge) share a device table entry and
-so must share a domain. `acquire_default_domain` (`kernel/hal/iommu.rs`)
-makes a new domain for every device, and the backend's `attach_bdf` refuses
-to put a source in two domains: the first device works, and
-`IoGetDmaAdapter` fails for each later one, whose driver then cannot start.
-The coordinator should give devices with the same `input_mapping_id` the
-same default domain. QEMU's `IVRS` has no alias entry, so a scenario for
-this needs a topology that produces one.
-
-### No test stalls an IOMMU
-
-All three backends stop the machine when a running unit has not completed
-an invalidation after a second, and abandon the IOMMU when it stalls while
-starting. No
-scenario exercises either path: QEMU's units always answer and NK has no
-fault injection for device registers.
-
 ## Installed Windows 10 boot (`x86_64-win10-ntfs`)
 
 Seen while booting the installed image towards logon (ROADMAP phase 13).
@@ -102,18 +75,8 @@ the boot's most frequent miss cannot be read off the log.
 ### System calls the boot asks for and NK does not answer
 
 `NtQuerySystemInformation` classes 134, 21, 185, 221, 158 and 113;
-`NtGetContextThread`; `NtPowerInformation` levels 12 and 16. Each returns its not-implemented status and is named in
-the boot's `trace=miss` output.
-
-## Cache manager
-
-### `CcAsyncCopyRead` completes on the caller's thread
-
-NK's `CcAsyncCopyRead` (`kernel/cache/copy.rs`) reads, calls the file
-system's completion routine on the calling thread and returns TRUE. On
-Windows the routine runs later, on a worker. Whether `ntfs.sys` holds
-anything across the call that its routine takes or frees has not been
-checked; if it does, the inline call deadlocks or uses freed context.
+`NtGetContextThread`; `NtPowerInformation` levels 12 and 16. Each returns
+its not-implemented status and is named in the boot's `trace=miss` output.
 
 ## ALPC and LPC
 
@@ -302,42 +265,6 @@ judges descriptors against a token; no test makes the connection.
 
 ## Executive and object manager
 
-### A non-error status carried as an error becomes `STATUS_UNSUCCESSFUL`
-
-`From<NTSTATUS> for NtError` (`lib/ntabi/status.rs`) turns any status
-that is not negative into `STATUS_UNSUCCESSFUL`. A routine that returns
-`Err(status)` with `STATUS_TIMEOUT`, `STATUS_ALERTED` or `STATUS_USER_APC`
-therefore reports a failure where Windows reports how the wait ended. The
-wait for a synchronous file object's lock in `kernel/io/file/mod.rs`
-does; other sites have not been looked for. `NtSuccess::from_status` is
-the conversion that keeps the two apart.
-
-### Kernel-mode callers of system-information classes NK stops on
-
-A driver that calls `ZwQuerySystemInformation` with class 8, 28, 56, 75,
-89, 93, 119 or 151, or `ZwSetSystemInformation` with class 24, 75, 94 or
-107, stops the system: those classes are answered for user mode only.
-Found by classifying the pinned drivers' calls; no driver in a scenario
-makes one yet.
-
-### Exports whose argument count may not be Windows'
-
-A scan of how the pinned kernel reads its parameters disagrees with NK's
-declared count for `ExInitializeFastResource`, `FsRtlHeatLogIo`,
-`IoBoostThreadIo`, `IoCheckRedirectionTrustLevel`,
-`KeStartDynamicProcessor`, `SeGetLinkedToken`,
-`SeOpenObjectAuditAlarmForNonObObject`,
-`HvlUnregisterInterruptCallback`, `TtmNotifyDeviceArrival` and
-`TtmNotifyDeviceInput`. None is confirmed against a caller. A wrong count
-shifts every later argument, as it did for `ObWaitForMultipleObjects`.
-
-### A wait on a completion port's handle can be satisfied by a packet another thread took
-
-On Windows a packet that arrives while a thread is blocked removing
-from the port goes to that thread, and a wait on the port's handle is
-not satisfied. NK wakes both: the handle's waiter is satisfied once with
-nothing queued.
-
 ### Waits on handles: what is not measured or not there
 
 `object::event::waitable_dispatcher` answers for the types Windows was
@@ -349,138 +276,34 @@ caller is granted it), so what a wait on one would do cannot be seen
 from user mode; NK answers a kernel-mode wait on one with
 `STATUS_INVALID_HANDLE`. The other types whose valid access includes
 `SYNCHRONIZE` (WmiGuid, the Etw and Tm types, FilterConnectionPort and
-more) were not measured and are refused the same way. No test calls
-`NtWaitForMultipleObjects` from user mode with pointers it cannot read,
-or with an alert or a user APC pending; the dispatcher's own tests hold
-the latter.
+more) were not measured and are refused the same way.
 
-### `NtDuplicateObject` answers differently from Windows
+### Per-LUID DOS device maps and shadow directories are not implemented
 
-Measured on Windows 10 from user mode (`tools/oracle.py run`) and read
-against `object::directory::duplicate_object_in`; no NK test holds any
-of these:
-
-- `HandleAttributes`: Windows protects the duplicate from close for
-  `OBJ_PROTECT_CLOSE` (1) and refuses `OBJ_EXCLUSIVE` (`0x20`) with
-  `STATUS_INVALID_PARAMETER`. NK acts on `OBJ_INHERIT` alone.
-- `DUPLICATE_CLOSE_SOURCE`: Windows closes the source handle even when
-  the duplicate is refused. NK closes it only after a duplicate is
-  made.
-- No target process and no `DUPLICATE_CLOSE_SOURCE`: Windows
-  `STATUS_INVALID_PARAMETER`, NK `STATUS_SUCCESS`.
-- `MAXIMUM_ALLOWED` as the access: Windows grants the duplicate no
-  access at all. NK grants what the source has, and for a user-mode
-  caller what the object's descriptor allows besides.
-- More access than the source has: Windows grants it when the object
-  has no security descriptor (an unnamed event, a section, a job, a
-  process) and refuses it for a file and for a registry key whatever
-  their descriptors say. NK refuses it for an object with no
-  descriptor, which `user.hardening` and `review` hold it to as its own
-  decision, and judges a key by its descriptor.
-- Access bits `0x00E00000`: Windows `STATUS_ACCESS_DENIED`; NK's
-  answer is not tested.
-
-Start at `duplicate_object_in`; the first three are plain changes, the
-access rules need a decision on the tests that hold NK's own.
-
-### Symbolic link services refuse what Windows takes
-
-Measured the same way, against
-`object::directory::create_symbolic_link_object` and
-`query_symbolic_link_object`:
-
-- No object attributes: Windows `STATUS_ACCESS_VIOLATION`, NK
-  `STATUS_INVALID_PARAMETER`.
-- A link with no name, and a target of no characters whose
-  `MaximumLength` is not zero: Windows makes both, NK answers
-  `STATUS_OBJECT_NAME_INVALID`. Windows judges the target by its
-  counts (`Length` even and no more than `MaximumLength`, a buffer
-  that is there: `STATUS_INVALID_PARAMETER` otherwise).
-- `OBJ_OPENIF` on a link that exists: Windows `STATUS_SUCCESS`, NK
-  `STATUS_OBJECT_NAME_EXISTS`.
-- A query's lengths: Windows keeps the target's `MaximumLength` bytes,
-  asks for a buffer that long (`STATUS_BUFFER_TOO_SMALL` and that
-  length returned otherwise) and returns it on success. NK counts the
-  target's characters and a terminator.
-- An open through a link whose target is not a full path: Windows
-  `STATUS_OBJECT_NAME_INVALID`, NK `STATUS_OBJECT_NAME_NOT_FOUND`.
-
-`NtSetInformationSymbolicLink` is not there. A device map of the
-caller's logon session is not either: `\??` is `\GLOBAL??` for
-everybody, where Windows looks in
+A device map of the caller's logon session is not implemented: `\??` is
+`\GLOBAL??` for everybody, where Windows looks in
 `\Sessions\0\DosDevices\<logon id>` first, and
-`ObIsDosDeviceLocallyMapped` says no for every drive.
+`ObIsDosDeviceLocallyMapped` says no for every drive. For the same
+reason `NtSetInformationSymbolicLink` refuses
+`SymbolicLinkGlobalInformation` (class 1) with `STATUS_NOT_SUPPORTED`
+(`SymbolicLinkAccessMask`, class 2, is implemented and enforced on
+traversal).
 
-### Object attributes: checks Windows makes and NK does not
-
-Measured the same way. Each type's `InvalidAttributes` is recorded and
-reported, and no create or open consults it: Windows refuses an
-attribute its type forbids with `STATUS_INVALID_PARAMETER`. No test
-holds NK to Windows' answer for `OBJ_INHERIT` with `OBJ_EXCLUSIVE`
-(`STATUS_INVALID_PARAMETER`), for an open by name that asks for no
-access (`STATUS_ACCESS_DENIED`), or for access bits `0x00E00000`
-(`STATUS_ACCESS_DENIED`). `NtQueryDirectoryObject` on Windows refuses a
-buffer it cannot write before it looks at the handle
-(`STATUS_ACCESS_VIOLATION` for a bad buffer and a bad handle); NK
-probes a pointer when it writes through it, and names the handle first.
-
-Directories: `OBJ_EXCLUSIVE` is `STATUS_NOT_IMPLEMENTED` where Windows
-makes an exclusive directory; `NtCreateDirectoryObjectEx` ignores its
-shadow directory, which Windows falls through to for a name the
-directory lacks, and its flags; `NtQueryDirectoryObject` answers
-`STATUS_BUFFER_TOO_SMALL` for a buffer too small for one entry when
-asked for many, where Windows answers `STATUS_MORE_ENTRIES` with no
-entry; names are compared without regard to case whatever
-`OBJ_CASE_INSENSITIVE` says. An exclusive object opens a second time in
-its owner's process without `OBJ_EXCLUSIVE`
-(`object::object::check_exclusive`), which Windows refuses.
-
-Start at `syscall::capture` (`capture_oa`) for the attributes and
-`object::directory` for the directory services.
-
-### Two object types answer for four
-
-NK has one timer type, named `IRTimer`, and one reserve type, named
-`UserApcReserve`. Windows makes a `Timer` for `NtCreateTimer` and an
-`IoCompletionReserve` for `NtAllocateReserveObject(1)`, each with its
-own index and pool charge; on NK `NtQueryObject` names the other type
-for those handles. Start at `object::object::TIMER_TYPE`,
-`RESERVE_OBJECT_TYPE` and `executive::tp::create_timer`.
+`NtCreateDirectoryObjectEx` ignores its shadow directory, which Windows
+falls through to for a name the directory lacks, and its flags.
 
 ### Object-manager exports that do less than their contract
 
 `ObQueryObjectAuditingByHandle` reports no auditing for every handle,
-NK keeping no audit-on-close flag in a handle. `ObFindHandleForObject`
-does not read its `HandleInformation`, by which Windows finds only a
-handle of that access and those attributes. No Microsoft binary in a
-boot scenario is known to depend on either. Start at
-`kernel/object/handle.rs`.
+NK keeping no audit-on-close flag in a handle. No Microsoft binary in a
+boot scenario is known to depend on it. Start at `kernel/object/handle.rs`.
 
-### `NtSetInformationObject`'s session classes change nothing
+### Private namespaces: multi-error precedence not measured
 
-`ObjectSessionInformation` (5) and `ObjectSessionObjectInformation` (6)
-check the caller's `SeTcbPrivilege` and that the handle names a
-directory, and then do nothing: NK keeps nothing per session in a
-directory. Windows refuses class 6 a second time on the same directory
-with `STATUS_ACCESS_DENIED`; NK succeeds again. No test makes the call
-from user mode, so the privilege check and `STATUS_ACCESS_VIOLATION`
-for a flags buffer that is not there are untested. Start at
-`object::directory::set_information_object`.
-
-### Private namespaces: what is not Windows' or not tested
-
-`NtCreatePrivateNamespace` refuses `OBJ_EXCLUSIVE` with
-`STATUS_NOT_IMPLEMENTED` where Windows makes the directory exclusive to
-the caller's process (`NtCreateDirectoryObject` does the same). A
-boundary descriptor's flags are not acted on: Windows refuses flags 2
-with `STATUS_ACCESS_VIOLATION`, for a reason not found, and NK makes
-the namespace. Where a descriptor is wrong in two ways at once (a SID
-twice and two names, say), NK reports the first in the order of the
-items, and a SID twice after everything else; which Windows reports
-was not measured. `ob.private-namespace`
-calls the services from kernel mode and `user.hardening` creates from
-user mode, so nothing tests that a user-mode caller needs `DELETE` on
-the handle it deletes by. Start at `kernel/object/private.rs`.
+Where a boundary descriptor is wrong in two ways at once (a SID twice and
+two names, say), NK reports the first in the order of the items, and a
+SID twice after everything else; which Windows reports was not measured.
+Start at `lib/object/boundary.rs`.
 
 ### UI-language services answer for one fixed language
 

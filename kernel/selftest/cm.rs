@@ -2161,7 +2161,7 @@ fn namespace() -> Result<(), &'static str> {
             ..OpenRequest::new("System")
         });
         ZwClose(nk_ntabi::ob::Handle::from_raw(opened));
-        let mismatch = Err(0xC000_0024u32 as i32);
+        let mismatch = Err(nk_ntabi::nt_err!(0xC000_0024u32 as i32));
         if machine != 0 || by_name != mismatch || relative != mismatch {
             return Err("a key was opened as a file");
         }

@@ -84,13 +84,24 @@ static NAMESPACE: PushLock<Namespace> = PushLock::ranked(
     },
 );
 
-/// How every path is read: any case, links followed.
+/// How kernel-internal paths (without caller attributes) are read: any case,
+/// links followed.
 const OPTIONS: Options = Options::new(true);
 /// The same, stopping at a symbolic link the path ends on.
 const THE_LINK: Options = Options {
     open_link: true,
     ..OPTIONS
 };
+
+/// Construct tree lookup/insert options from explicit flags.
+#[inline]
+const fn tree_options(case_insensitive: bool, open_link: bool) -> Options {
+    Options {
+        case_insensitive,
+        open_link,
+        dos_devices: None,
+    }
+}
 
 /// The directories in the root, as on Windows. (`\KnownDlls` is created by
 /// `smss.exe`, not `ntoskrnl.exe`.)
@@ -106,16 +117,18 @@ const DIRECTORIES: [&str; 9] = [
     "Callback",
 ];
 
-fn status(error: Error) -> NTSTATUS {
+fn status(error: Error) -> NtError {
     match error {
-        Error::PathSyntaxBad => STATUS_OBJECT_PATH_SYNTAX_BAD,
-        Error::NameInvalid => STATUS_OBJECT_NAME_INVALID,
-        Error::PathNotFound => STATUS_OBJECT_PATH_NOT_FOUND,
-        Error::NameNotFound | Error::TooManyLinks => STATUS_OBJECT_NAME_NOT_FOUND,
-        Error::Collision => STATUS_OBJECT_NAME_COLLISION,
-        Error::TypeMismatch => STATUS_OBJECT_TYPE_MISMATCH,
-        Error::NotEmpty => STATUS_DIRECTORY_NOT_EMPTY,
-        Error::NoMemory => STATUS_INSUFFICIENT_RESOURCES,
+        Error::PathSyntaxBad => nk_ntabi::nt_err!(STATUS_OBJECT_PATH_SYNTAX_BAD),
+        Error::NameInvalid => nk_ntabi::nt_err!(STATUS_OBJECT_NAME_INVALID),
+        Error::PathNotFound => nk_ntabi::nt_err!(STATUS_OBJECT_PATH_NOT_FOUND),
+        Error::NameNotFound | Error::TooManyLinks => {
+            nk_ntabi::nt_err!(STATUS_OBJECT_NAME_NOT_FOUND)
+        }
+        Error::Collision => nk_ntabi::nt_err!(STATUS_OBJECT_NAME_COLLISION),
+        Error::TypeMismatch => nk_ntabi::nt_err!(STATUS_OBJECT_TYPE_MISMATCH),
+        Error::NotEmpty => nk_ntabi::nt_err!(STATUS_DIRECTORY_NOT_EMPTY),
+        Error::NoMemory => nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES),
     }
 }
 
@@ -196,13 +209,13 @@ fn record(ns: &mut Namespace, dir: DirId, entry: Entry) -> bool {
 pub(super) fn register_private(
     key: Vec<u8>,
     directory: &ObRef<object::DirectoryBody>,
-) -> Result<(), NTSTATUS> {
+) -> Result<(), NtError> {
     let mut ns = NAMESPACE.lock();
     if ns.private.iter().any(|(taken, _)| *taken == key) {
-        return Err(STATUS_OBJECT_NAME_COLLISION);
+        return Err(nk_ntabi::nt_err!(STATUS_OBJECT_NAME_COLLISION));
     }
     if ns.private.try_reserve_exact(1).is_err() {
-        return Err(STATUS_INSUFFICIENT_RESOURCES);
+        return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
     }
     ns.private.push((key, directory.clone()));
     Ok(())
@@ -352,6 +365,7 @@ pub(crate) fn init() -> Result<(), &'static str> {
             true,
             false,
             false,
+            true,
             0,
             signaled,
             Some(&memory_sd),
@@ -370,6 +384,7 @@ pub(crate) fn init() -> Result<(), &'static str> {
         true,
         false,
         false,
+        true,
         0,
         0,
         Some(&error_port_sd),
@@ -427,7 +442,7 @@ pub(crate) unsafe fn insert(path: &[u16], body: *mut u8) -> NTSTATUS {
             unsafe { object::entered(body, parent) };
             STATUS_SUCCESS
         }
-        Err(error) => status(error),
+        Err(error) => status(error).as_raw(),
     }
 }
 
@@ -483,7 +498,7 @@ pub(crate) unsafe fn insert_alias(path: &[u16], body: *mut u8) -> NTSTATUS {
         .insert_object(None, path, OPTIONS, Entry(body, false))
     {
         Ok(_) => STATUS_SUCCESS,
-        Err(error) => status(error),
+        Err(error) => status(error).as_raw(),
     }
 }
 
@@ -506,16 +521,23 @@ pub(crate) unsafe fn remove_alias(path: &[u16], body: *mut u8) {
     }
 }
 
-/// A symbolic-link object called `name` that leads to `target`: the
-/// body Windows gives one, then the target's characters.
-fn new_link(name: &[u16], target: &[u16]) -> Option<*mut u8> {
+/// A symbolic-link object (named if `name` is `Some`, unnamed if `None`) that
+/// leads to `target`, preserving `max_length` in `LinkTarget.MaximumLength`.
+fn new_link(name: Option<&[u16]>, target: &[u16], max_length: u16) -> Option<*mut u8> {
     let bytes = u16::try_from(target.len() * 2).ok()?;
-    let size = size_of::<OBJECT_SYMBOLIC_LINK>() + usize::from(bytes);
-    let body = object::create_named(&object::SYMBOLIC_LINK_TYPE, size, name)?;
+    let stored_max = max_length.max(bytes);
+    let size = size_of::<OBJECT_SYMBOLIC_LINK>() + usize::from(stored_max);
+    let body = match name {
+        Some(n) => object::create_named(&object::SYMBOLIC_LINK_TYPE, size, n)?,
+        None => object::create(&object::SYMBOLIC_LINK_TYPE, size)?,
+    };
     let link = body.cast::<OBJECT_SYMBOLIC_LINK>();
     let characters = link.wrapping_add(1).cast::<u16>();
-    // SAFETY: `body` is a fresh zeroed allocation of `size_of::<OBJECT_SYMBOLIC_LINK>() + bytes`.
-    unsafe { characters.copy_from_nonoverlapping(target.as_ptr(), target.len()) };
+    if !target.is_empty() {
+        // SAFETY: `body` is a fresh zeroed allocation of
+        // `size_of::<OBJECT_SYMBOLIC_LINK>() + stored_max` and `bytes <= stored_max`.
+        unsafe { characters.copy_from_nonoverlapping(target.as_ptr(), target.len()) };
+    }
     let creation_time = crate::kcore::time::system_time() as i64;
     // SAFETY: `link` is a fresh 16-byte-aligned `OBJECT_SYMBOLIC_LINK` exclusively owned here.
     unsafe { (*link).CreationTime = creation_time };
@@ -523,29 +545,76 @@ fn new_link(name: &[u16], target: &[u16]) -> Option<*mut u8> {
     unsafe {
         (*link).LinkTarget = UNICODE_STRING {
             Length: bytes,
-            MaximumLength: bytes,
+            MaximumLength: stored_max,
             Buffer: characters,
         };
     }
     Some(body)
 }
 
-/// Make the symbolic link `path` (absolute, or relative to `start`), leading to
-/// `target`. Attaches `sd` before publishing the link in `NAMESPACE` (failing
-/// closed on OOM) and enforces `OBJ_PERMANENT` privilege and parent directory
-/// `DIRECTORY_CREATE_OBJECT` / `DIRECTORY_TRAVERSE` checks for `UserMode`
-/// callers. Returns the referenced `SYMBOLIC_LINK_TYPE` body on success.
+/// Windows' `ObCaseInsensitive` boot policy (`Control\Session Manager\kernel\ObCaseInsensitive`),
+/// published once by `registry::init` so `object` stays decoupled from `registry`.
+static OB_CASE_INSENSITIVE: nk_kcore::BootOnce<bool> = nk_kcore::BootOnce::new();
+
+/// Record the boot-time `ObCaseInsensitive` policy read from the registry hive.
+pub(crate) fn set_case_insensitive_policy(enabled: bool) {
+    OB_CASE_INSENSITIVE.init(enabled);
+}
+
+/// Whether `ObCaseInsensitive` boot policy is enabled (defaults to `false`
+/// before `registry::init`).
+#[inline]
+pub(crate) fn ob_case_insensitive_policy() -> bool {
+    OB_CASE_INSENSITIVE.try_get().copied().unwrap_or(false)
+}
+
+/// Whether an object-manager lookup or named insertion should match names
+/// case-insensitively: true when the caller sets `OBJ_CASE_INSENSITIVE`, when
+/// `expected_type` carries `OB_TYPE_CASE_INSENSITIVE` (such as `Directory`,
+/// `SymbolicLink`, `Key`, `Device`, `Driver`, `File`), or on an untyped lookup
+/// when Windows' `ObCaseInsensitive` boot policy is enabled.
+#[inline]
+pub(crate) fn is_case_insensitive(
+    attributes: u32,
+    expected_type: Option<&object::ObjectType>,
+) -> bool {
+    (attributes & nk_ntabi::ob::OBJ_CASE_INSENSITIVE) != 0
+        || expected_type.map_or_else(
+            ob_case_insensitive_policy,
+            object::ObjectType::case_insensitive,
+        )
+}
+
+/// Make the symbolic link `path` (absolute, relative to `start`, or unnamed
+/// when `path` is empty), leading to `target` with preserved `target_max_len`.
+/// Attaches `sd` before publishing the link in `NAMESPACE` (failing closed on
+/// OOM) and enforces `OBJ_PERMANENT` privilege, `OBJ_EXCLUSIVE`,
+/// `OBJ_CASE_INSENSITIVE`, and parent directory `DIRECTORY_CREATE_OBJECT` /
+/// `DIRECTORY_TRAVERSE` checks for `UserMode` callers.
 pub(super) fn create_link_as(
     start: Option<&ObRef<object::DirectoryBody>>,
     path: &[u16],
     target: &[u16],
-    permanent: bool,
+    target_max_len: u16,
+    attributes: u32,
     sd: Option<&[u8]>,
     rq: &crate::syscall::capture::Requestor<'_>,
-) -> Result<*mut u8, NTSTATUS> {
-    check_namespace_create(start, path, false, permanent, false, rq.mode())?;
-    let Some(raw) = new_link(leaf(path), target) else {
-        return Err(STATUS_INSUFFICIENT_RESOURCES);
+) -> Result<ObRef<nk_ntabi::ob::OBJECT_SYMBOLIC_LINK>, NtError> {
+    let permanent = (attributes & nk_ntabi::ob::OBJ_PERMANENT) != 0;
+    let exclusive = (attributes & nk_ntabi::ob::OBJ_EXCLUSIVE) != 0;
+    let case_insensitive = is_case_insensitive(attributes, Some(&object::SYMBOLIC_LINK_TYPE));
+    check_namespace_create(
+        start,
+        path,
+        false,
+        permanent,
+        false,
+        case_insensitive,
+        rq.mode(),
+    )?;
+    let link_name = (!path.is_empty()).then(|| leaf(path));
+    let Some(raw) = new_link(link_name, target, target_max_len) else {
+        return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
     };
     // SAFETY: `raw` starts with 1 reference; RAII `ObRef` prevents leaking on
     // any early error path.
@@ -555,17 +624,37 @@ pub(super) fn create_link_as(
         // SAFETY: `link` is not yet published in `NAMESPACE`; attach its SD
         // atomically before insertion so no concurrent opener observes a null SD.
         if !unsafe { security::set(link_raw, bytes) } {
-            return Err(STATUS_INSUFFICIENT_RESOURCES);
+            return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
         }
+    }
+    if exclusive {
+        let seq = crate::process::process::current_process_seq();
+        // SAFETY: `link_raw` is a newly created symbolic link not yet visible.
+        unsafe { object::set_exclusive(link_raw, seq) };
+    }
+    if path.is_empty() {
+        if permanent {
+            // SAFETY: `link_raw` is a newly created unnamed symbolic link.
+            unsafe { object::set_permanent(link_raw, true) };
+        }
+        return Ok(link);
     }
     let mut ns = NAMESPACE.lock();
     let start_dir = match start {
-        Some(dir) => Some(dir_of(&ns, dir.as_ptr().addr()).ok_or(STATUS_INVALID_HANDLE)?),
+        Some(dir) => {
+            Some(dir_of(&ns, dir.as_ptr().addr()).ok_or(nk_ntabi::nt_err!(STATUS_INVALID_HANDLE))?)
+        }
         None => None,
     };
     let dir = ns
         .tree
-        .insert_link(start_dir, path, OPTIONS, target, Entry(link_raw, true))
+        .insert_link(
+            start_dir,
+            path,
+            tree_options(case_insensitive, false),
+            target,
+            Entry(link_raw, true),
+        )
         .map_err(status)?;
     // SAFETY: `link_raw` is a newly created named symbolic link object.
     unsafe { object::set_permanent(link_raw, permanent) };
@@ -573,7 +662,7 @@ pub(super) fn create_link_as(
     // SAFETY: `link_raw` is a named symbolic link just inserted into `parent`.
     unsafe { object::entered(link_raw, parent) };
     let _ns_ref = link.clone().into_typed_raw();
-    Ok(link.into_typed_raw().cast())
+    Ok(link)
 }
 
 /// One entry returned by [`list_directory`] for `NtQueryDirectoryObject`.
@@ -602,13 +691,13 @@ pub(crate) fn list_directory_page(
     rec_size: usize,
     avail_bytes: usize,
     single_entry: bool,
-) -> Result<DirectoryPage, NTSTATUS> {
+) -> Result<DirectoryPage, NtError> {
     let ns = NAMESPACE.read();
     let Some(dir_id) = dir_of(&ns, dir.as_ptr().addr()) else {
-        return Err(STATUS_INVALID_HANDLE);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_HANDLE));
     };
     let Some(iter) = ns.tree.entries(dir_id) else {
-        return Err(STATUS_INVALID_HANDLE);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_HANDLE));
     };
     let mut entries = Vec::new();
     let mut str_bytes = 0usize;
@@ -651,7 +740,7 @@ pub(crate) fn list_directory_page(
         str_bytes += entry_str;
     }
     if !seen_at_start {
-        return Err(STATUS_NO_MORE_ENTRIES);
+        return Err(nk_ntabi::nt_err!(STATUS_NO_MORE_ENTRIES));
     }
     Ok(DirectoryPage {
         entries,
@@ -664,10 +753,10 @@ pub(crate) fn list_directory_page(
 /// the namespace directory object `dir` (fallible).
 pub(crate) fn list_directory(
     dir: &ObRef<object::DirectoryBody>,
-) -> Result<Vec<DirectoryEntry>, NTSTATUS> {
+) -> Result<Vec<DirectoryEntry>, NtError> {
     match list_directory_page(dir, 0, 0, usize::MAX, false) {
         Ok(page) => Ok(page.entries),
-        Err(STATUS_NO_MORE_ENTRIES) => Ok(Vec::new()),
+        Err(e) if e == nk_ntabi::nt_err!(STATUS_NO_MORE_ENTRIES) => Ok(Vec::new()),
         Err(st) => Err(st),
     }
 }
@@ -741,7 +830,11 @@ pub(crate) fn query_dos_device_map() -> (u32, [u8; 32]) {
 /// Make the symbolic link `path`, which leads to `target`. The target
 /// is not looked at until the link is followed.
 pub(crate) fn insert_link(path: &[u16], target: &[u16]) -> NTSTATUS {
-    let Some(link) = new_link(leaf(path), target) else {
+    let Ok(bytes) = u16::try_from(target.len() * 2) else {
+        return STATUS_NAME_TOO_LONG;
+    };
+    let max_len = bytes.checked_add(2).unwrap_or(bytes);
+    let Some(link) = new_link(Some(leaf(path)), target, max_len) else {
         return STATUS_INSUFFICIENT_RESOURCES;
     };
     let inserted = {
@@ -765,7 +858,7 @@ pub(crate) fn insert_link(path: &[u16], target: &[u16]) -> NTSTATUS {
             // SAFETY: the link never got its name: this is its only
             // reference.
             unsafe { object::dereference(link) };
-            status(error)
+            status(error).as_raw()
         }
     }
 }
@@ -778,7 +871,7 @@ pub(crate) fn remove_link(path: &[u16]) -> NTSTATUS {
         match ns.tree.lookup(None, path, THE_LINK) {
             Ok(outcome) if matches!(outcome.found, Found::SymbolicLink(..)) => {}
             Ok(_) => return STATUS_OBJECT_TYPE_MISMATCH,
-            Err(error) => return status(error),
+            Err(error) => return status(error).as_raw(),
         }
         match ns.tree.remove(None, path, OPTIONS) {
             Ok(Removed::SymbolicLink(_, Entry(link, _))) => {
@@ -787,7 +880,7 @@ pub(crate) fn remove_link(path: &[u16]) -> NTSTATUS {
                 (link, unsafe { object::left(link) })
             }
             Ok(_) => return STATUS_OBJECT_TYPE_MISMATCH,
-            Err(error) => return status(error),
+            Err(error) => return status(error).as_raw(),
         }
     };
     // SAFETY: releases the reference the removed link entry held, outside the lock.
@@ -810,7 +903,7 @@ pub(crate) fn remove_link(path: &[u16]) -> NTSTATUS {
 pub(crate) fn lookup(
     start: Option<&ObRef<object::DirectoryBody>>,
     path: &[u16],
-) -> Result<(ObRef, Vec<u16>), NTSTATUS> {
+) -> Result<(ObRef, Vec<u16>), NtError> {
     lookup_with(start, path, false)
 }
 
@@ -820,12 +913,23 @@ pub(crate) fn lookup_with(
     start: Option<&ObRef<object::DirectoryBody>>,
     path: &[u16],
     open_link: bool,
-) -> Result<(ObRef, Vec<u16>), NTSTATUS> {
+) -> Result<(ObRef, Vec<u16>), NtError> {
     let options = if open_link { THE_LINK } else { OPTIONS };
+    lookup_with_options(start, path, options)
+}
+
+fn lookup_with_options(
+    start: Option<&ObRef<object::DirectoryBody>>,
+    path: &[u16],
+    options: Options,
+) -> Result<(ObRef, Vec<u16>), NtError> {
     let ns = NAMESPACE.read();
     let start = match start {
         None => None,
-        Some(dir) => Some(dir_of(&ns, dir.as_ptr().addr()).ok_or(STATUS_OBJECT_TYPE_MISMATCH)?),
+        Some(dir) => Some(
+            dir_of(&ns, dir.as_ptr().addr())
+                .ok_or(nk_ntabi::nt_err!(STATUS_OBJECT_TYPE_MISMATCH))?,
+        ),
     };
     let outcome = ns.tree.lookup(start, path, options).map_err(status)?;
     let body = match outcome.found {
@@ -840,44 +944,59 @@ pub(crate) fn lookup_with(
     Ok((unsafe { ObRef::new_name_pinned(body) }, outcome.remainder))
 }
 
-/// As [`lookup_with`], enforcing `DIRECTORY_TRAVERSE` (`0x0002`) on every
-/// intermediate object directory traversed along `path` when `mode` is
-/// `UserMode` or `force_access_check` is set, unless the caller holds
-/// `SeChangeNotifyPrivilege`. Checked before surfacing
-/// `STATUS_OBJECT_NAME_NOT_FOUND` so a traverse-denied directory hides whether
-/// its children exist.
+/// As [`lookup_with_options`], enforcing `DIRECTORY_TRAVERSE` (`0x0002`) on
+/// every intermediate object directory traversed along `path` when `mode` is
+/// `UserMode` or `force_access_check` is set (unless the caller holds
+/// `SeChangeNotifyPrivilege`), and returning the effective
+/// `SymbolicLinkAccessMask` cap (if any traversed symbolic link set one).
 fn lookup_with_access(
     start: Option<&ObRef<object::DirectoryBody>>,
     path: &[u16],
     open_link: bool,
+    case_insensitive: bool,
     mode: crate::syscall::capture::PreviousMode,
     force_access_check: bool,
-) -> Result<(ObRef, Vec<u16>), NTSTATUS> {
+) -> Result<(ObRef, Vec<u16>, Option<u32>), NtError> {
     const DIRECTORY_TRAVERSE: u32 = 0x0002;
-    let need_traverse = (mode.is_user() || force_access_check)
-        && !crate::security::subject_has_traverse_privilege();
-    if !need_traverse {
-        return lookup_with(start, path, open_link);
-    }
-    let options = if open_link { THE_LINK } else { OPTIONS };
-    let (lookup_res, visited_dirs) = {
+    let options = tree_options(case_insensitive, open_link);
+    let check_security = mode.is_user() || force_access_check;
+    let need_traverse = check_security && !crate::security::subject_has_traverse_privilege();
+    let (lookup_res, visited_dirs, traversed_links) = {
         let ns = NAMESPACE.read();
         let start = match start {
             None => None,
-            Some(dir) => Some(dir_of(&ns, dir.as_ptr().addr()).ok_or(STATUS_OBJECT_TYPE_MISMATCH)?),
+            Some(dir) => Some(
+                dir_of(&ns, dir.as_ptr().addr())
+                    .ok_or(nk_ntabi::nt_err!(STATUS_OBJECT_TYPE_MISMATCH))?,
+            ),
         };
         let mut visited_ids = Vec::new();
-        let outcome = ns
-            .tree
-            .lookup_with_visited(start, path, options, &mut visited_ids);
+        let mut link_entries = Vec::new();
+        let outcome = ns.tree.lookup_with_trace(
+            start,
+            path,
+            options,
+            need_traverse.then_some(&mut visited_ids),
+            check_security.then_some(&mut link_entries),
+        );
         let mut visited_refs = Vec::new();
         if visited_refs.try_reserve(visited_ids.len()).is_err() {
-            return Err(STATUS_INSUFFICIENT_RESOURCES);
+            return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
         }
         for dir_id in visited_ids {
             let dir_body = directory(&ns, dir_id);
             // SAFETY: directory is live in `NAMESPACE` while `ns` read lock is held.
             visited_refs.push(unsafe { ObRef::new(dir_body) });
+        }
+        let mut link_refs = Vec::new();
+        if check_security && !link_entries.is_empty() {
+            if link_refs.try_reserve(link_entries.len()).is_err() {
+                return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
+            }
+            for entry in link_entries {
+                // SAFETY: symbolic link is live in `NAMESPACE` while `ns` read lock is held.
+                link_refs.push(unsafe { ObRef::new(entry.0) });
+            }
         }
         let found = match outcome {
             Ok(out) => {
@@ -891,12 +1010,62 @@ fn lookup_with_access(
             }
             Err(e) => Err(status(e)),
         };
-        (found, visited_refs)
+        (found, visited_refs, link_refs)
     };
     for dir_ref in &visited_dirs {
         dir_ref.check_access_with_prev(DIRECTORY_TRAVERSE, 0, mode, force_access_check)?;
     }
-    lookup_res
+    let mut access_cap: Option<u32> = None;
+    for link_ref in &traversed_links {
+        // SAFETY: `link_ref` owns a live reference to a `SYMBOLIC_LINK_TYPE` object.
+        let mask = unsafe { directory::symlink_access_mask(link_ref.raw_body()) };
+        if mask != 0 {
+            access_cap = Some(match access_cap {
+                Some(prev) => prev & mask,
+                None => mask,
+            });
+        }
+    }
+    let (obj, rest) = lookup_res?;
+    Ok((obj, rest, access_cap))
+}
+
+/// Pre-check explicit requested rights against any `SymbolicLinkAccessMask`
+/// cap collected during link traversal so disallowed opens fail *before*
+/// `ParseProcedure` or `TypedParser` can perform create/truncate side effects.
+fn check_symlink_access_cap_pre(
+    ty: &object::ObjectType,
+    desired: u32,
+    cap: Option<u32>,
+) -> Result<(), NtError> {
+    let Some(cap) = cap else {
+        return Ok(());
+    };
+    let mapped = ty.map_generic(desired);
+    let explicit = mapped & !nk_security::access::MAXIMUM_ALLOWED;
+    if (explicit & !cap) != 0 {
+        return Err(nk_ntabi::nt_err!(STATUS_ACCESS_DENIED));
+    }
+    Ok(())
+}
+
+/// Apply any `SymbolicLinkAccessMask` cap collected during link traversal
+/// against the requested rights and granted access mask.
+fn apply_symlink_access_cap(
+    ty: &object::ObjectType,
+    desired: u32,
+    granted: u32,
+    cap: Option<u32>,
+) -> Result<u32, NtError> {
+    check_symlink_access_cap_pre(ty, desired, cap)?;
+    let Some(cap) = cap else {
+        return Ok(granted);
+    };
+    let capped = granted & cap;
+    if capped == 0 && (desired != 0 || granted != 0) {
+        return Err(nk_ntabi::nt_err!(STATUS_ACCESS_DENIED));
+    }
+    Ok(capped)
 }
 
 /// Resolve an `OBJECT_ATTRIBUTES.RootDirectory` handle for creating a named
@@ -908,7 +1077,7 @@ pub(crate) fn resolve_namespace_root(
     root: nk_ntabi::ob::Handle,
     name_empty: bool,
     rq: &crate::syscall::capture::Requestor<'_>,
-) -> Result<Option<ObRef<object::DirectoryBody>>, NTSTATUS> {
+) -> Result<Option<ObRef<object::DirectoryBody>>, NtError> {
     if root.is_null() || name_empty {
         return Ok(None);
     }
@@ -917,9 +1086,9 @@ pub(crate) fn resolve_namespace_root(
         Ok(dir) => Ok(Some(dir)),
         Err(other) => {
             if other.object_type().parse_procedure().is_some() {
-                Err(STATUS_OBJECT_TYPE_MISMATCH)
+                Err(nk_ntabi::nt_err!(STATUS_OBJECT_TYPE_MISMATCH))
             } else {
-                Err(STATUS_INVALID_HANDLE)
+                Err(nk_ntabi::nt_err!(STATUS_INVALID_HANDLE))
             }
         }
     }
@@ -936,24 +1105,28 @@ pub(crate) unsafe fn check_access(
     desired: u32,
     mode: crate::syscall::capture::PreviousMode,
     force_access_check: bool,
-) -> Result<u32, NTSTATUS> {
+) -> Result<u32, NtError> {
     // SAFETY: per the contract.
     unsafe { check_access_with_prev(body, desired, 0, mode, force_access_check) }
 }
 
-/// Safe typed wrapper around [`check_access`] for an owned [`object::ObRef<T>`].
+/// Safe typed wrapper around [`check_access_for_open`] for an owned
+/// [`object::ObRef<T>`], enforcing both `OBJ_EXCLUSIVE` and `SeAccessCheck`
+/// (honoring `OBJ_FORCE_ACCESS_CHECK`).
 pub(crate) fn check_access_typed<T: object::TypedBody>(
     obj: &object::ObRef<T>,
     desired: u32,
+    attributes: u32,
     rq: &crate::syscall::capture::Requestor<'_>,
-    force_access_check: bool,
-) -> Result<u32, NTSTATUS> {
+) -> Result<u32, NtError> {
     // SAFETY: `obj` owns a live OB reference to a `T::TYPE` object.
-    unsafe { check_access(obj.as_ptr().cast(), desired, rq.mode(), force_access_check) }
+    unsafe { check_access_for_open(obj.as_ptr().cast(), desired, 0, attributes, rq.mode()) }
 }
 
 /// Like [`check_access`], carrying `previously_granted` rights forward from a
-/// `ParseProcedure` (`ACCESS_STATE.PreviouslyGrantedAccess`).
+/// `ParseProcedure` (`ACCESS_STATE.PreviouslyGrantedAccess`). Evaluates the
+/// security descriptor without `OBJ_EXCLUSIVE` re-open enforcement (suitable
+/// for directory traverse, create-child, and handle-duplication DACL checks).
 ///
 /// # Safety
 /// `body` is a live object the caller holds a reference to.
@@ -963,9 +1136,7 @@ pub(crate) unsafe fn check_access_with_prev(
     previously_granted: u32,
     mode: crate::syscall::capture::PreviousMode,
     force_access_check: bool,
-) -> Result<u32, NTSTATUS> {
-    // SAFETY: per the contract.
-    unsafe { object::check_exclusive(body, mode) }?;
+) -> Result<u32, NtError> {
     // SAFETY: per the contract.
     let ty = unsafe { object::type_of(body) };
     if mode.is_kernel() && !force_access_check {
@@ -983,6 +1154,33 @@ pub(crate) unsafe fn check_access_with_prev(
                 force_access_check,
             )
         })?
+    }
+}
+
+/// Evaluate access checks for opening a handle to `body`: enforces
+/// `OBJ_EXCLUSIVE` (requiring `OBJ_EXCLUSIVE` in `attributes` and owning
+/// process match in `UserMode`) and then runs [`check_access_with_prev`].
+///
+/// # Safety
+/// `body` is a live object the caller holds a reference to.
+pub(crate) unsafe fn check_access_for_open(
+    body: *mut u8,
+    desired: u32,
+    previously_granted: u32,
+    attributes: u32,
+    mode: crate::syscall::capture::PreviousMode,
+) -> Result<u32, NtError> {
+    // SAFETY: per the contract.
+    unsafe { object::check_exclusive(body, attributes, mode) }?;
+    // SAFETY: per the contract.
+    unsafe {
+        check_access_with_prev(
+            body,
+            desired,
+            previously_granted,
+            mode,
+            (attributes & OBJ_FORCE_ACCESS_CHECK) != 0,
+        )
     }
 }
 
@@ -1029,7 +1227,7 @@ pub(crate) trait TypedParser {
         remaining: &[u16],
         desired_access: u32,
         prev_mode: crate::syscall::capture::PreviousMode,
-    ) -> Result<(ObRef, u32, u32), NTSTATUS>;
+    ) -> Result<(ObRef, u32, u32), NtError>;
 }
 
 /// Typed parse context passed into [`open_by_name`] and
@@ -1049,6 +1247,13 @@ pub(crate) enum ParseContext<'a, 'b> {
     Driver(DriverParseContext),
 }
 
+/// Outcome of [`open_by_name_with_state`], keeping `STATUS_REPARSE` (`0x104`,
+/// numerically `NT_SUCCESS`) distinct from negative [`NtError`] failures.
+pub(crate) enum OpenOutcome {
+    Opened(ObRef, u32, NtSuccess, bool),
+    Reparse,
+}
+
 /// Unified namespace lookup, `ParseProcedure` dispatch, type check, and
 /// `SeAccessCheck` (`ObOpenObjectByName` / `ObpLookupObjectName`).
 ///
@@ -1061,10 +1266,10 @@ pub(crate) fn open_by_name(
     desired_access: u32,
     rq: &crate::syscall::capture::Requestor<'_>,
     parse_context: ParseContext<'_, '_>,
-) -> Result<(ObRef, u32), NTSTATUS> {
+) -> Result<(ObRef, u32), NtError> {
     // SAFETY: `access_state` is null (creates a local `ACCESS_STATE` when
     // invoking a `ParseProcedure`); `parse_context` is typed.
-    let (obj, granted, _st, _parsed) = unsafe {
+    match unsafe {
         open_by_name_with_state(
             root.as_raw(),
             path,
@@ -1076,8 +1281,10 @@ pub(crate) fn open_by_name(
             core::ptr::null_mut(),
             parse_context,
         )
-    }?;
-    Ok((obj, granted))
+    }? {
+        OpenOutcome::Opened(obj, granted, _st, _parsed) => Ok((obj, granted)),
+        OpenOutcome::Reparse => Err(nk_ntabi::nt_err!(STATUS_REPARSE_POINT_NOT_RESOLVED)),
+    }
 }
 
 /// Kernel-internal namespace lookup by absolute path (no root handle, no
@@ -1085,21 +1292,27 @@ pub(crate) fn open_by_name(
 pub(crate) fn open_kernel_by_name_typed<T: object::TypedBody>(
     path: &[u16],
     attributes: u32,
-) -> Result<ObRef<T>, NTSTATUS> {
-    let open_link = attributes & OBJ_OPENLINK != 0;
-    let (found, rest) = lookup_with_access(
+) -> Result<ObRef<T>, NtError> {
+    if (attributes & T::TYPE.invalid_attributes()) != 0 {
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
+    }
+    let open_link = (attributes & OBJ_OPENLINK) != 0
+        || core::ptr::eq(T::TYPE, &raw const object::SYMBOLIC_LINK_TYPE);
+    let case_insensitive = is_case_insensitive(attributes, Some(T::TYPE));
+    let (found, rest, _) = lookup_with_access(
         None,
         path,
         open_link,
+        case_insensitive,
         crate::syscall::capture::PreviousMode::Kernel,
         false,
     )?;
     if !rest.is_empty() {
-        return Err(STATUS_OBJECT_NAME_NOT_FOUND);
+        return Err(nk_ntabi::nt_err!(STATUS_OBJECT_NAME_NOT_FOUND));
     }
     found
         .downcast::<T>()
-        .map_err(|_| STATUS_OBJECT_TYPE_MISMATCH)
+        .map_err(|_| nk_ntabi::nt_err!(STATUS_OBJECT_TYPE_MISMATCH))
 }
 
 /// Safe typed wrapper around [`open_by_name`] for objects without a custom
@@ -1110,7 +1323,7 @@ pub(crate) fn open_by_name_typed<T: object::TypedBody>(
     attributes: u32,
     desired_access: u32,
     rq: &crate::syscall::capture::Requestor<'_>,
-) -> Result<(ObRef<T>, u32), NTSTATUS> {
+) -> Result<(ObRef<T>, u32), NtError> {
     let (obj, granted) = open_by_name(
         root,
         path,
@@ -1122,7 +1335,7 @@ pub(crate) fn open_by_name_typed<T: object::TypedBody>(
     )?;
     let typed = obj
         .downcast::<T>()
-        .map_err(|_| STATUS_OBJECT_TYPE_MISMATCH)?;
+        .map_err(|_| nk_ntabi::nt_err!(STATUS_OBJECT_TYPE_MISMATCH))?;
     Ok((typed, granted))
 }
 
@@ -1146,12 +1359,29 @@ pub(crate) unsafe fn open_by_name_with_state(
     rq: Option<&crate::syscall::capture::Requestor<'_>>,
     access_state: *mut core::ffi::c_void,
     parse_context: ParseContext<'_, '_>,
-) -> Result<(ObRef, u32, NTSTATUS, bool), NTSTATUS> {
-    let open_link = attributes & OBJ_OPENLINK != 0;
+) -> Result<OpenOutcome, NtError> {
+    if let Some(expected) = expected_type
+        && (attributes & expected.invalid_attributes()) != 0
+    {
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
+    }
+    if prev_mode.is_user() && (desired_access & 0x00E0_0000) != 0 {
+        return Err(nk_ntabi::nt_err!(STATUS_ACCESS_DENIED));
+    }
+    let open_link = (attributes & OBJ_OPENLINK) != 0
+        || expected_type.is_some_and(|t| core::ptr::eq(t, &raw const object::SYMBOLIC_LINK_TYPE));
+    let case_insensitive = is_case_insensitive(attributes, expected_type);
     let force_access_check = attributes & OBJ_FORCE_ACCESS_CHECK != 0;
 
-    let (found, rest) = if root.is_null() {
-        match lookup_with_access(None, path, open_link, prev_mode, force_access_check) {
+    let (found, rest, symlink_cap) = if root.is_null() {
+        match lookup_with_access(
+            None,
+            path,
+            open_link,
+            case_insensitive,
+            prev_mode,
+            force_access_check,
+        ) {
             Ok(v) => v,
             Err(st) => {
                 if crate::debug::trace_miss() && prev_mode.is_kernel() {
@@ -1159,7 +1389,7 @@ pub(crate) unsafe fn open_by_name_with_state(
                         "ob-miss: pid={} open_by_name({:?}) -> {:#x}",
                         crate::process::process::current_pid(),
                         alloc::string::String::from_utf16_lossy(path),
-                        st.cast_unsigned()
+                        st.as_raw().cast_unsigned()
                     );
                 }
                 return Err(st);
@@ -1167,7 +1397,7 @@ pub(crate) unsafe fn open_by_name_with_state(
         }
     } else {
         let Some(rq) = rq else {
-            return Err(STATUS_INVALID_HANDLE);
+            return Err(nk_ntabi::nt_err!(STATUS_INVALID_HANDLE));
         };
         let (root_ref, _) = handle::reference_for(root as u64, None, 0, rq)?;
         match root_ref.downcast::<object::DirectoryBody>() {
@@ -1175,6 +1405,7 @@ pub(crate) unsafe fn open_by_name_with_state(
                 Some(&dir_ref),
                 path,
                 open_link,
+                case_insensitive,
                 prev_mode,
                 force_access_check,
             )?,
@@ -1186,29 +1417,37 @@ pub(crate) unsafe fn open_by_name_with_state(
                     // `ObpLookupObjectName`.
                     let is_file = core::ptr::eq(root_ty, &raw const object::FILE_TYPE);
                     if path.first() == Some(&u16::from(b'\\')) && !is_file {
-                        return Err(STATUS_OBJECT_PATH_SYNTAX_BAD);
+                        return Err(nk_ntabi::nt_err!(STATUS_OBJECT_PATH_SYNTAX_BAD));
                     }
-                    (root_ref, crate::rt::try_clone_slice(path)?)
+                    (root_ref, crate::rt::try_clone_slice(path)?, None)
                 } else {
-                    return Err(STATUS_INVALID_HANDLE);
+                    return Err(nk_ntabi::nt_err!(STATUS_INVALID_HANDLE));
                 }
             }
         }
     };
 
     let found_ty = found.object_type();
+    // Pre-check explicit requested rights against any `SymbolicLinkAccessMask`
+    // cap before invoking `TypedParser` or `ParseProcedure` so disallowed
+    // opens fail before creating/truncating files or registry keys.
+    check_symlink_access_cap_pre(
+        expected_type.unwrap_or(found_ty),
+        desired_access,
+        symlink_cap,
+    )?;
     // Typed fast path for NK-internal parsers (`ParseContext::Typed`):
     // avoids raw `*mut c_void` context casts and prevents cross-parser type confusion.
     if let ParseContext::Typed(parser) = parse_context {
         debug_assert!(access_state.is_null());
         let target = parser.target_type();
         if !core::ptr::eq(found_ty, target) {
-            return Err(STATUS_OBJECT_TYPE_MISMATCH);
+            return Err(nk_ntabi::nt_err!(STATUS_OBJECT_TYPE_MISMATCH));
         }
         if let Some(expected) = expected_type
             && !core::ptr::eq(expected, target)
         {
-            return Err(STATUS_OBJECT_TYPE_MISMATCH);
+            return Err(nk_ntabi::nt_err!(STATUS_OBJECT_TYPE_MISMATCH));
         }
         // As Windows' `ObpLookupObjectName`: a forced access check parses
         // as `UserMode`, so the parser checks what it creates as well.
@@ -1221,14 +1460,21 @@ pub(crate) unsafe fn open_by_name_with_state(
         if let Some(expected) = expected_type
             && !core::ptr::eq(parsed.object_type(), expected)
         {
-            return Err(STATUS_OBJECT_TYPE_MISMATCH);
+            return Err(nk_ntabi::nt_err!(STATUS_OBJECT_TYPE_MISMATCH));
         }
         let granted = if rem != 0 || extra_prev != 0 || force_access_check {
-            parsed.check_access_with_prev(rem, extra_prev, prev_mode, force_access_check)?
+            parsed.check_access_for_open(rem, extra_prev, attributes, prev_mode)?
         } else {
             0
         };
-        return Ok((parsed, granted, STATUS_SUCCESS, true));
+        let granted =
+            apply_symlink_access_cap(parsed.object_type(), desired_access, granted, symlink_cap)?;
+        return Ok(OpenOutcome::Opened(
+            parsed,
+            granted,
+            NtSuccess::SUCCESS,
+            true,
+        ));
     }
 
     let parse = found_ty.parse_procedure();
@@ -1241,7 +1487,7 @@ pub(crate) unsafe fn open_by_name_with_state(
                 {
                     pkt.get().cast()
                 } else {
-                    return Err(STATUS_OBJECT_TYPE_MISMATCH);
+                    return Err(nk_ntabi::nt_err!(STATUS_OBJECT_TYPE_MISMATCH));
                 }
             }
             ParseContext::Driver(d) => d.as_ptr(),
@@ -1249,10 +1495,10 @@ pub(crate) unsafe fn open_by_name_with_state(
         };
         let complete_buf = crate::rt::try_clone_slice(path)?;
         let remaining_buf = rest;
-        let complete_len =
-            u16::try_from(complete_buf.len() * 2).map_err(|_| STATUS_OBJECT_NAME_INVALID)?;
-        let remaining_len =
-            u16::try_from(remaining_buf.len() * 2).map_err(|_| STATUS_OBJECT_NAME_INVALID)?;
+        let complete_len = u16::try_from(complete_buf.len() * 2)
+            .map_err(|_| nk_ntabi::nt_err!(STATUS_OBJECT_NAME_INVALID))?;
+        let remaining_len = u16::try_from(remaining_buf.len() * 2)
+            .map_err(|_| nk_ntabi::nt_err!(STATUS_OBJECT_NAME_INVALID))?;
         let expected_ptr = expected_type.map_or(core::ptr::null_mut(), |t| {
             core::ptr::from_ref(t).cast_mut().cast()
         });
@@ -1270,9 +1516,7 @@ pub(crate) unsafe fn open_by_name_with_state(
                 desired_access,
                 Some(mapping),
             );
-            if !nt_success(cst) {
-                return Err(cst);
-            }
+            NtSuccess::from_status(cst)?;
             local_state.as_mut_ptr().cast::<core::ffi::c_void>()
         } else {
             access_state
@@ -1357,20 +1601,18 @@ pub(crate) unsafe fn open_by_name_with_state(
         // so check it before `nt_success(st)` and propagate it to the caller's
         // reparse loop.
         if st == STATUS_REPARSE {
-            return Err(STATUS_REPARSE);
+            return Ok(OpenOutcome::Reparse);
         }
-        if !nt_success(st) {
-            return Err(st);
-        }
+        let ok_st = NtSuccess::from_status(st)?;
         if out_obj.is_null() {
-            return Err(STATUS_OBJECT_NAME_NOT_FOUND);
+            return Err(nk_ntabi::nt_err!(STATUS_OBJECT_NAME_NOT_FOUND));
         }
         // SAFETY: `ParseProcedure` returns a referenced object in `out_obj`.
         let parsed = unsafe { ObRef::adopt(out_obj.cast()) };
         if let Some(expected) = expected_type
             && !parsed.is(expected)
         {
-            return Err(STATUS_OBJECT_TYPE_MISMATCH);
+            return Err(nk_ntabi::nt_err!(STATUS_OBJECT_TYPE_MISMATCH));
         }
         let eff_desired = if parsed_remaining != 0 {
             parsed_remaining
@@ -1380,25 +1622,22 @@ pub(crate) unsafe fn open_by_name_with_state(
             desired_access
         };
         let granted = if eff_desired != 0 || parsed_prev != 0 || force_access_check {
-            parsed.check_access_with_prev(
-                eff_desired,
-                parsed_prev,
-                prev_mode,
-                force_access_check,
-            )?
+            parsed.check_access_for_open(eff_desired, parsed_prev, attributes, prev_mode)?
         } else {
             0
         };
-        return Ok((parsed, granted, st, true));
+        let granted =
+            apply_symlink_access_cap(parsed.object_type(), desired_access, granted, symlink_cap)?;
+        return Ok(OpenOutcome::Opened(parsed, granted, ok_st, true));
     }
 
     if let Some(expected) = expected_type
         && !core::ptr::eq(found_ty, expected)
     {
-        return Err(STATUS_OBJECT_TYPE_MISMATCH);
+        return Err(nk_ntabi::nt_err!(STATUS_OBJECT_TYPE_MISMATCH));
     }
     if !rest.is_empty() {
-        return Err(STATUS_OBJECT_NAME_NOT_FOUND);
+        return Err(nk_ntabi::nt_err!(STATUS_OBJECT_NAME_NOT_FOUND));
     }
     let prev = if access_state.is_null() {
         0
@@ -1406,9 +1645,14 @@ pub(crate) unsafe fn open_by_name_with_state(
         // SAFETY: `access_state` is a valid caller-supplied `ACCESS_STATE`.
         unsafe { (*access_state.cast::<nk_ntabi::se::ACCESS_STATE>()).PreviouslyGrantedAccess }
     };
-    let granted =
-        found.check_access_with_prev(desired_access, prev, prev_mode, force_access_check)?;
-    Ok((found, granted, STATUS_SUCCESS, false))
+    let granted = found.check_access_for_open(desired_access, prev, attributes, prev_mode)?;
+    let granted = apply_symlink_access_cap(found_ty, desired_access, granted, symlink_cap)?;
+    Ok(OpenOutcome::Opened(
+        found,
+        granted,
+        NtSuccess::SUCCESS,
+        false,
+    ))
 }
 
 /// Make a directory object: called `path` (absolute, or relative to
@@ -1428,8 +1672,9 @@ fn check_namespace_create(
     is_directory: bool,
     permanent: bool,
     open_if: bool,
+    case_insensitive: bool,
     mode: crate::syscall::capture::PreviousMode,
-) -> Result<(), NTSTATUS> {
+) -> Result<(), NtError> {
     const DIRECTORY_TRAVERSE: u32 = 0x0002;
     const DIRECTORY_CREATE_OBJECT: u32 = 0x0004;
     const DIRECTORY_CREATE_SUBDIRECTORY: u32 = 0x0008;
@@ -1446,26 +1691,30 @@ fn check_namespace_create(
             mode,
         )
     {
-        return Err(STATUS_PRIVILEGE_NOT_HELD);
+        return Err(nk_ntabi::nt_err!(STATUS_PRIVILEGE_NOT_HELD));
     }
     if path.is_empty() {
         return Ok(());
     }
     let need_traverse = !crate::security::subject_has_traverse_privilege();
+    let options = tree_options(case_insensitive, false);
     let (visited_refs, parent_ref, already_exists) = {
         let ns = NAMESPACE.read();
         let start_id = match start {
             None => None,
-            Some(dir) => Some(dir_of(&ns, dir.as_ptr().addr()).ok_or(STATUS_OBJECT_TYPE_MISMATCH)?),
+            Some(dir) => Some(
+                dir_of(&ns, dir.as_ptr().addr())
+                    .ok_or(nk_ntabi::nt_err!(STATUS_OBJECT_TYPE_MISMATCH))?,
+            ),
         };
         let mut visited_ids = Vec::new();
         let outcome = ns
             .tree
-            .lookup_with_visited(start_id, path, OPTIONS, &mut visited_ids);
+            .lookup_with_visited(start_id, path, options, &mut visited_ids);
         let mut visited_refs = Vec::new();
         if need_traverse {
             if visited_refs.try_reserve(visited_ids.len()).is_err() {
-                return Err(STATUS_INSUFFICIENT_RESOURCES);
+                return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
             }
             for dir_id in &visited_ids {
                 let dir_body = directory(&ns, *dir_id);
@@ -1501,18 +1750,28 @@ fn check_namespace_create(
 }
 
 /// Create a directory object and return a typed [`ObRef`] (name-pinned when
-/// `open_if` matched an existing entry), enforcing `OBJ_PERMANENT` privilege
-/// and parent `DIRECTORY_CREATE_SUBDIRECTORY` / `DIRECTORY_TRAVERSE` checks for
+/// `open_if` matched an existing entry), honoring `OBJ_PERMANENT`,
+/// `OBJ_EXCLUSIVE`, `OBJ_OPENIF`, and `OBJ_CASE_INSENSITIVE` in `attributes`
+/// and enforcing `OBJ_PERMANENT` privilege and parent
+/// `DIRECTORY_CREATE_SUBDIRECTORY` / `DIRECTORY_TRAVERSE` checks for
 /// `UserMode` callers.
 pub(crate) fn create_directory_with_sd_ref(
     start: Option<&ObRef<object::DirectoryBody>>,
     path: &[u16],
-    permanent: bool,
-    open_if: bool,
+    attributes: u32,
     sd: Option<&[u8]>,
     rq: &crate::syscall::capture::Requestor<'_>,
-) -> Result<(ObRef<object::DirectoryBody>, bool), NTSTATUS> {
-    create_directory_with_sd_inner(start, path, permanent, open_if, sd, rq.mode())
+) -> Result<(ObRef<object::DirectoryBody>, bool), NtError> {
+    create_directory_with_sd_inner(
+        start,
+        path,
+        (attributes & nk_ntabi::ob::OBJ_PERMANENT) != 0,
+        (attributes & nk_ntabi::ob::OBJ_EXCLUSIVE) != 0,
+        (attributes & nk_ntabi::ob::OBJ_OPENIF) != 0,
+        is_case_insensitive(attributes, Some(&object::DIRECTORY_TYPE)),
+        sd,
+        rq.mode(),
+    )
 }
 
 /// Kernel-internal counterpart of [`create_directory_with_sd_ref`] for boot/system
@@ -1523,12 +1782,14 @@ pub(crate) fn create_kernel_directory_with_sd_ref(
     permanent: bool,
     open_if: bool,
     sd: Option<&[u8]>,
-) -> Result<(ObRef<object::DirectoryBody>, bool), NTSTATUS> {
+) -> Result<(ObRef<object::DirectoryBody>, bool), NtError> {
     create_directory_with_sd_inner(
         start,
         path,
         permanent,
+        false,
         open_if,
+        true,
         sd,
         crate::syscall::capture::PreviousMode::Kernel,
     )
@@ -1540,7 +1801,7 @@ pub(crate) fn create_kernel_directory_with_sd_ref(
 pub(crate) fn create_kernel_directory(
     path: &[u16],
     explicit: &crate::security::Copies,
-) -> Result<(), NTSTATUS> {
+) -> Result<(), NtError> {
     let mapping = object::DIRECTORY_TYPE.generic_mapping_copy();
     let sd = crate::security::assign_created_sd_for_kernel(Some(explicit), true, &mapping)?;
     create_directory_with_sd_inner(
@@ -1548,21 +1809,34 @@ pub(crate) fn create_kernel_directory(
         path,
         true,
         false,
+        false,
+        true,
         sd.as_deref(),
         crate::syscall::capture::PreviousMode::Kernel,
     )
     .map(drop)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn create_directory_with_sd_inner(
     start: Option<&ObRef<object::DirectoryBody>>,
     path: &[u16],
     permanent: bool,
+    exclusive: bool,
     open_if: bool,
+    case_insensitive: bool,
     sd: Option<&[u8]>,
     mode: crate::syscall::capture::PreviousMode,
-) -> Result<(ObRef<object::DirectoryBody>, bool), NTSTATUS> {
-    check_namespace_create(start, path, true, permanent, open_if, mode)?;
+) -> Result<(ObRef<object::DirectoryBody>, bool), NtError> {
+    check_namespace_create(
+        start,
+        path,
+        true,
+        permanent,
+        open_if,
+        case_insensitive,
+        mode,
+    )?;
     // A directory made with no name has the room for one all the same,
     // with no name in it. The check its last handle's close asks for,
     // which ends a private namespace, waits in that room for a worker
@@ -1571,21 +1845,27 @@ fn create_directory_with_sd_inner(
     let name = if path.is_empty() { &[] } else { leaf(path) };
     let created =
         object::create_named_in_place(name, object::InitValue(object::DirectoryBody::zeroed()))
-            .ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
+            .ok_or(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES))?;
     let body = created.as_ptr().cast::<u8>();
     if let Some(bytes) = sd {
         // SAFETY: `created` is a freshly created directory object not yet visible
         // in the namespace; attach its security descriptor before insertion.
         if !unsafe { security::set(created.as_ptr().cast(), bytes) } {
-            return Err(STATUS_INSUFFICIENT_RESOURCES);
+            return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
         }
     }
+    if exclusive {
+        let seq = crate::process::process::current_process_seq();
+        // SAFETY: `body` is a freshly created directory object not yet visible.
+        unsafe { object::set_exclusive(body, seq) };
+    }
+    let options = tree_options(case_insensitive, false);
     let mut ns = NAMESPACE.lock();
     if path.is_empty() {
         let dir = ns.tree.new_directory().map_err(status)?;
         if !record(&mut ns, dir, Entry(body, false)) {
             ns.tree.release(dir).ok();
-            return Err(STATUS_INSUFFICIENT_RESOURCES);
+            return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
         }
         // SAFETY: the object made above.
         unsafe { object::set_permanent(body, permanent) };
@@ -1593,14 +1873,17 @@ fn create_directory_with_sd_inner(
     }
     let start = match start {
         None => None,
-        Some(dir) => Some(dir_of(&ns, dir.as_ptr().addr()).ok_or(STATUS_OBJECT_TYPE_MISMATCH)?),
+        Some(dir) => Some(
+            dir_of(&ns, dir.as_ptr().addr())
+                .ok_or(nk_ntabi::nt_err!(STATUS_OBJECT_TYPE_MISMATCH))?,
+        ),
     };
-    match ns.tree.create_directory(start, path, OPTIONS) {
+    match ns.tree.create_directory(start, path, options) {
         Ok(dir) => {
             if !record(&mut ns, dir, Entry(body, false)) {
                 ns.tree.detach(dir);
                 ns.tree.release(dir).ok();
-                return Err(STATUS_INSUFFICIENT_RESOURCES);
+                return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
             }
             let parent = ns
                 .tree
@@ -1615,7 +1898,7 @@ fn create_directory_with_sd_inner(
             Ok((created, false))
         }
         Err(Error::Collision) if open_if => {
-            let outcome = ns.tree.lookup(start, path, OPTIONS).map_err(status)?;
+            let outcome = ns.tree.lookup(start, path, options).map_err(status)?;
             match outcome.found {
                 Found::Directory(dir) if outcome.remainder.is_empty() => {
                     let existing = directory(&ns, dir);
@@ -1627,10 +1910,10 @@ fn create_directory_with_sd_inner(
                     drop(created);
                     match pinned.downcast::<object::DirectoryBody>() {
                         Ok(typed) => Ok((typed, true)),
-                        Err(_) => Err(STATUS_OBJECT_TYPE_MISMATCH),
+                        Err(_) => Err(nk_ntabi::nt_err!(STATUS_OBJECT_TYPE_MISMATCH)),
                     }
                 }
-                _ => Err(STATUS_OBJECT_TYPE_MISMATCH),
+                _ => Err(nk_ntabi::nt_err!(STATUS_OBJECT_TYPE_MISMATCH)),
             }
         }
         Err(error) => Err(status(error)),
@@ -1651,10 +1934,10 @@ impl<T: object::TypedBody> UncheckedExisting<T> {
     pub(crate) fn authorize(
         self,
         desired: u32,
+        attributes: u32,
         rq: &crate::syscall::capture::Requestor<'_>,
-        force_access_check: bool,
-    ) -> Result<(ObRef<T>, u32), NTSTATUS> {
-        let granted = check_access_typed(&self.0, desired, rq, force_access_check)?;
+    ) -> Result<(ObRef<T>, u32), NtError> {
+        let granted = check_access_typed(&self.0, desired, attributes, rq)?;
         Ok((self.0, granted))
     }
 }
@@ -1739,13 +2022,16 @@ impl<T: object::TypedBody> Inserted<T> {
     pub(crate) fn authorize_or_resolve(
         self,
         desired: u32,
+        attributes: u32,
         rq: &crate::syscall::capture::Requestor<'_>,
-        force_access_check: bool,
-    ) -> Result<(PendingName<T>, u32, bool), NTSTATUS> {
+    ) -> Result<(PendingName<T>, u32, bool), NtError> {
         match self {
-            Self::Created(pending) => Ok((pending, T::TYPE.resolve_access(desired), false)),
+            Self::Created(pending) => {
+                rq.check_desired_access(desired)?;
+                Ok((pending, T::TYPE.resolve_access(desired), false))
+            }
             Self::Existing(existing) => {
-                let (obj, granted) = existing.authorize(desired, rq, force_access_check)?;
+                let (obj, granted) = existing.authorize(desired, attributes, rq)?;
                 Ok((PendingName::untracked(obj), granted, true))
             }
         }
@@ -1754,21 +2040,29 @@ impl<T: object::TypedBody> Inserted<T> {
 
 /// Safe typed wrapper around [`insert_named_ref`].
 ///
-/// Inserts `obj` into the object namespace (checking `T::TYPE` on `OBJ_OPENIF`
-/// collisions) and returns [`Inserted::Created`] (armed to roll back the new
-/// namespace entry on drop until [`PendingName::commit`]) or
-/// [`Inserted::Existing`]. When an object already exists, `obj` is dropped and
-/// callers must authorise access before opening a handle to the pre-existing
-/// object.
+/// Inserts `obj` into the object namespace (honoring `OBJ_PERMANENT`,
+/// `OBJ_OPENIF`, and `OBJ_CASE_INSENSITIVE` in `attributes`, checking
+/// `T::TYPE` on `OBJ_OPENIF` collisions) and returns [`Inserted::Created`]
+/// (armed to roll back the new namespace entry on drop until
+/// [`PendingName::commit`]) or [`Inserted::Existing`]. When an object already
+/// exists, `obj` is dropped and callers must authorise access before opening a
+/// handle to the pre-existing object.
 pub(crate) fn insert_named_typed<T: object::TypedBody>(
     start: Option<&ObRef<object::DirectoryBody>>,
     path: &[u16],
     obj: ObRef<T>,
-    permanent: bool,
-    open_if: bool,
+    attributes: u32,
     rq: &crate::syscall::capture::Requestor<'_>,
-) -> Result<Inserted<T>, NTSTATUS> {
-    insert_named_typed_mode(start, path, obj, permanent, open_if, rq.mode())
+) -> Result<Inserted<T>, NtError> {
+    insert_named_typed_mode(
+        start,
+        path,
+        obj,
+        (attributes & nk_ntabi::ob::OBJ_PERMANENT) != 0,
+        (attributes & nk_ntabi::ob::OBJ_OPENIF) != 0,
+        is_case_insensitive(attributes, Some(T::TYPE)),
+        rq.mode(),
+    )
 }
 
 /// Kernel-internal counterpart of [`insert_named_typed`] (`PreviousMode::Kernel`,
@@ -1779,13 +2073,14 @@ pub(crate) fn insert_kernel_named_typed<T: object::TypedBody>(
     obj: ObRef<T>,
     permanent: bool,
     open_if: bool,
-) -> Result<Inserted<T>, NTSTATUS> {
+) -> Result<Inserted<T>, NtError> {
     insert_named_typed_mode(
         start,
         path,
         obj,
         permanent,
         open_if,
+        true,
         crate::syscall::capture::PreviousMode::Kernel,
     )
 }
@@ -1796,8 +2091,9 @@ fn insert_named_typed_mode<T: object::TypedBody>(
     obj: ObRef<T>,
     permanent: bool,
     open_if: bool,
+    case_insensitive: bool,
     mode: crate::syscall::capture::PreviousMode,
-) -> Result<Inserted<T>, NTSTATUS> {
+) -> Result<Inserted<T>, NtError> {
     // SAFETY: `obj` is a live `T::TYPE` object; `insert_named_ref` enforces `T::TYPE`
     // and pins existing entries.
     match unsafe {
@@ -1808,12 +2104,13 @@ fn insert_named_typed_mode<T: object::TypedBody>(
             T::TYPE,
             permanent,
             open_if,
+            case_insensitive,
             mode,
         )
     } {
         Ok(Some(found)) => match found.downcast::<T>() {
             Ok(typed) => Ok(Inserted::Existing(UncheckedExisting(typed))),
-            Err(_) => Err(STATUS_OBJECT_TYPE_MISMATCH),
+            Err(_) => Err(nk_ntabi::nt_err!(STATUS_OBJECT_TYPE_MISMATCH)),
         },
         Ok(None) => Ok(Inserted::Created(PendingName::named(obj))),
         Err(st) => Err(st),
@@ -1828,6 +2125,7 @@ fn insert_named_typed_mode<T: object::TypedBody>(
 /// # Safety
 /// `body` is a live object of type `ty` allocated via `object::create` or
 /// `object::create_named`.
+#[allow(clippy::too_many_arguments)]
 pub(super) unsafe fn insert_named_ref(
     start: Option<&ObRef<object::DirectoryBody>>,
     path: &[u16],
@@ -1835,23 +2133,36 @@ pub(super) unsafe fn insert_named_ref(
     ty: &object::ObjectType,
     permanent: bool,
     open_if: bool,
+    case_insensitive: bool,
     mode: crate::syscall::capture::PreviousMode,
-) -> Result<Option<ObRef>, NTSTATUS> {
+) -> Result<Option<ObRef>, NtError> {
     // Fail closed if the object was not created with `OBJECT_HEADER_NAME_INFO`,
     // preventing a null dereference in `object::entered`.
     // SAFETY: `body` is a live OB object.
     if !unsafe { object::has_name_info(body) } {
-        return Err(STATUS_INVALID_PARAMETER);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     }
-    check_namespace_create(start, path, false, permanent, open_if, mode)?;
+    check_namespace_create(
+        start,
+        path,
+        false,
+        permanent,
+        open_if,
+        case_insensitive,
+        mode,
+    )?;
+    let options = tree_options(case_insensitive, false);
     let mut ns = NAMESPACE.lock();
     let start = match start {
         None => None,
-        Some(dir) => Some(dir_of(&ns, dir.as_ptr().addr()).ok_or(STATUS_OBJECT_TYPE_MISMATCH)?),
+        Some(dir) => Some(
+            dir_of(&ns, dir.as_ptr().addr())
+                .ok_or(nk_ntabi::nt_err!(STATUS_OBJECT_TYPE_MISMATCH))?,
+        ),
     };
     match ns
         .tree
-        .insert_object(start, path, OPTIONS, Entry(body, true))
+        .insert_object(start, path, options, Entry(body, true))
     {
         Ok(dir) => {
             let parent = directory(&ns, dir);
@@ -1864,7 +2175,7 @@ pub(super) unsafe fn insert_named_ref(
             Ok(None)
         }
         Err(Error::Collision) if open_if => {
-            let outcome = ns.tree.lookup(start, path, OPTIONS).map_err(status)?;
+            let outcome = ns.tree.lookup(start, path, options).map_err(status)?;
             match outcome.found {
                 Found::Object(&Entry(existing, _)) if outcome.remainder.is_empty() => {
                     // SAFETY: `existing` is live under `NAMESPACE.lock()`.
@@ -1874,10 +2185,10 @@ pub(super) unsafe fn insert_named_ref(
                         // cannot unlink it before the caller opens a handle.
                         Ok(Some(unsafe { ObRef::new_name_pinned(existing) }))
                     } else {
-                        Err(STATUS_OBJECT_TYPE_MISMATCH)
+                        Err(nk_ntabi::nt_err!(STATUS_OBJECT_TYPE_MISMATCH))
                     }
                 }
-                _ => Err(STATUS_OBJECT_TYPE_MISMATCH),
+                _ => Err(nk_ntabi::nt_err!(STATUS_OBJECT_TYPE_MISMATCH)),
             }
         }
         Err(error) => Err(status(error)),
@@ -1889,26 +2200,26 @@ pub(super) unsafe fn insert_named_ref(
 /// Returns the event with a reference for the caller, and whether it
 /// existed already.
 /// Create an event object and return a typed [`ObRef`] (name-pinned when
-/// `open_if` matched an existing entry), enforcing `SeCreatePermanentPrivilege`
-/// and parent directory DACL checks when `rq.is_user()`.
-#[allow(clippy::too_many_arguments)]
+/// `open_if` matched an existing entry), honoring `OBJ_PERMANENT`,
+/// `OBJ_EXCLUSIVE`, `OBJ_OPENIF`, and `OBJ_CASE_INSENSITIVE` in `attributes`
+/// and enforcing `SeCreatePermanentPrivilege` and parent directory DACL checks
+/// when `rq.is_user()`.
 pub(crate) fn create_event_with_sd_ref(
     start: Option<&ObRef<object::DirectoryBody>>,
     path: &[u16],
-    permanent: bool,
-    exclusive: bool,
-    open_if: bool,
+    attributes: u32,
     event_type: u32,
     initial_state: u8,
     sd: Option<&[u8]>,
     rq: &crate::syscall::capture::Requestor<'_>,
-) -> Result<(ObRef<KEVENT>, bool), NTSTATUS> {
+) -> Result<(ObRef<KEVENT>, bool), NtError> {
     create_event_with_sd_inner(
         start,
         path,
-        permanent,
-        exclusive,
-        open_if,
+        (attributes & nk_ntabi::ob::OBJ_PERMANENT) != 0,
+        (attributes & nk_ntabi::ob::OBJ_EXCLUSIVE) != 0,
+        (attributes & nk_ntabi::ob::OBJ_OPENIF) != 0,
+        is_case_insensitive(attributes, Some(&object::EVENT_TYPE)),
         event_type,
         initial_state,
         sd,
@@ -1920,12 +2231,13 @@ pub(crate) fn create_event_with_sd_ref(
 /// kernel's default security (or open it, if it is there), as a kernel
 /// component makes an event for user mode to signal. Returns the event with
 /// a reference for the caller.
-pub(crate) fn create_permanent_event(path: &str) -> Result<ObRef<KEVENT>, NTSTATUS> {
+pub(crate) fn create_permanent_event(path: &str) -> Result<ObRef<KEVENT>, NtError> {
     create_event_with_sd_inner(
         None,
         &wide(path),
         true,
         false,
+        true,
         true,
         0,
         0,
@@ -1944,6 +2256,7 @@ pub(crate) fn create_notification_event_ref() -> Option<ObRef<KEVENT>> {
         false,
         false,
         false,
+        true,
         0,
         0,
         None,
@@ -1960,18 +2273,27 @@ fn create_event_with_sd_inner(
     permanent: bool,
     exclusive: bool,
     open_if: bool,
+    case_insensitive: bool,
     event_type: u32,
     initial_state: u8,
     sd: Option<&[u8]>,
     mode: crate::syscall::capture::PreviousMode,
-) -> Result<(ObRef<KEVENT>, bool), NTSTATUS> {
-    check_namespace_create(start, path, false, permanent, open_if, mode)?;
+) -> Result<(ObRef<KEVENT>, bool), NtError> {
+    check_namespace_create(
+        start,
+        path,
+        false,
+        permanent,
+        open_if,
+        case_insensitive,
+        mode,
+    )?;
     let body = if path.is_empty() {
         object::create(&object::EVENT_TYPE, size_of::<KEVENT>())
     } else {
         object::create_named(&object::EVENT_TYPE, size_of::<KEVENT>(), leaf(path))
     }
-    .ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
+    .ok_or(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES))?;
     let kind = if event_type == 0 {
         crate::kcore::EventKind::Notification
     } else {
@@ -1990,20 +2312,24 @@ fn create_event_with_sd_inner(
         // SAFETY: `created` is a freshly created event not yet visible in the
         // namespace; attach its security descriptor before insertion.
         if !unsafe { security::set(created.as_ptr().cast(), bytes) } {
-            return Err(STATUS_INSUFFICIENT_RESOURCES);
+            return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
         }
     }
     if path.is_empty() {
         return Ok((created, false));
     }
+    let options = tree_options(case_insensitive, false);
     let mut ns = NAMESPACE.lock();
     let start = match start {
         None => None,
-        Some(dir) => Some(dir_of(&ns, dir.as_ptr().addr()).ok_or(STATUS_OBJECT_TYPE_MISMATCH)?),
+        Some(dir) => Some(
+            dir_of(&ns, dir.as_ptr().addr())
+                .ok_or(nk_ntabi::nt_err!(STATUS_OBJECT_TYPE_MISMATCH))?,
+        ),
     };
     match ns
         .tree
-        .insert_object(start, path, OPTIONS, Entry(body, true))
+        .insert_object(start, path, options, Entry(body, true))
     {
         Ok(dir) => {
             let parent = directory(&ns, dir);
@@ -2016,7 +2342,7 @@ fn create_event_with_sd_inner(
             Ok((created, false))
         }
         Err(Error::Collision) if open_if => {
-            let outcome = ns.tree.lookup(start, path, OPTIONS).map_err(status)?;
+            let outcome = ns.tree.lookup(start, path, options).map_err(status)?;
             match outcome.found {
                 Found::Object(&Entry(existing, _)) if outcome.remainder.is_empty() => {
                     // SAFETY: `existing` is live under `NAMESPACE.lock()`.
@@ -2033,10 +2359,10 @@ fn create_event_with_sd_inner(
                     drop(created);
                     match pinned.and_then(|r| r.downcast::<KEVENT>().ok()) {
                         Some(typed) => Ok((typed, true)),
-                        None => Err(STATUS_OBJECT_TYPE_MISMATCH),
+                        None => Err(nk_ntabi::nt_err!(STATUS_OBJECT_TYPE_MISMATCH)),
                     }
                 }
-                _ => Err(STATUS_OBJECT_TYPE_MISMATCH),
+                _ => Err(nk_ntabi::nt_err!(STATUS_OBJECT_TYPE_MISMATCH)),
             }
         }
         Err(error) => Err(status(error)),
@@ -2336,7 +2662,7 @@ pub(crate) unsafe fn query_name(body: *mut u8) -> Option<Vec<u16>> {
 /// Query an object's name as UTF-16 units for `NtQueryObject(ObjectNameInformation)`,
 /// honoring `ObjectType::query_name_procedure` via a kernel staging buffer when
 /// registered, and falling back to [`query_name`] otherwise.
-pub(super) fn query_name_for_info(held: &ObRef) -> Result<Option<Vec<u16>>, NTSTATUS> {
+pub(super) fn query_name_for_info(held: &ObRef) -> Result<Option<Vec<u16>>, NtError> {
     let body = held.cast::<u8>();
     let ty = held.object_type();
     let query_proc = ty.query_name_procedure();
@@ -2349,10 +2675,11 @@ pub(super) fn query_name_for_info(held: &ObRef) -> Result<Option<Vec<u16>>, NTST
     let hdr_size = size_of::<UNICODE_STRING>();
     let mut cap = 512usize;
     for _ in 0..3 {
-        let mut buf =
-            crate::rt::try_zeroed_bytes(cap).map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
+        let mut buf = crate::rt::try_zeroed_bytes(cap)
+            .map_err(|_| nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES))?;
         let buf_ptr = buf.as_mut_ptr();
-        let req_len = u32::try_from(cap).map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
+        let req_len =
+            u32::try_from(cap).map_err(|_| nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES))?;
         let (st, ret_len, maybe_buf) =
             crate::kcore::seh::drop_on_unwind(core::cell::Cell::new(Some(buf)), |buf_slot| {
                 let mut ret_len = 0u32;
@@ -2372,7 +2699,7 @@ pub(super) fn query_name_for_info(held: &ObRef) -> Result<Option<Vec<u16>>, NTST
                         )
                         .unwrap_or(STATUS_NOT_SUPPORTED)
                 };
-                let out = (st == STATUS_SUCCESS).then(|| buf_slot.take()).flatten();
+                let out = nt_success(st).then(|| buf_slot.take()).flatten();
                 (st, ret_len, out)
             });
         if matches!(
@@ -2389,9 +2716,7 @@ pub(super) fn query_name_for_info(held: &ObRef) -> Result<Option<Vec<u16>>, NTST
         if st == STATUS_OBJECT_NAME_NOT_FOUND {
             return Ok(None);
         }
-        if st != STATUS_SUCCESS {
-            return Err(st);
-        }
+        NtSuccess::from_status(st)?;
         let Some(buf) = maybe_buf else {
             return Ok(None);
         };
@@ -2407,7 +2732,7 @@ pub(super) fn query_name_for_info(held: &ObRef) -> Result<Option<Vec<u16>>, NTST
         let units = unsafe { crate::rtl::copy_unicode(&raw const us) };
         return Ok((!units.is_empty()).then_some(units));
     }
-    Err(STATUS_INFO_LENGTH_MISMATCH)
+    Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH))
 }
 
 /// The directory type's delete procedure: the last reference to a
@@ -2461,12 +2786,12 @@ mod embedded_tests {
     /// What `path` leads to and the rest of the path, as text; the
     /// look-up's reference is dropped at once, so the pointer is only an
     /// identity.
-    fn find(path: &str) -> Result<(*mut u8, alloc::string::String), NTSTATUS> {
+    fn find(path: &str) -> Result<(*mut u8, alloc::string::String), NtError> {
         let (body, rest) = lookup(None, &wide(path))?;
         Ok((body.cast(), alloc::string::String::from_utf16_lossy(&rest)))
     }
 
-    fn found(body: *mut u8, rest: &str) -> Result<(*mut u8, alloc::string::String), NTSTATUS> {
+    fn found(body: *mut u8, rest: &str) -> Result<(*mut u8, alloc::string::String), NtError> {
         Ok((body, rest.into()))
     }
 
@@ -2488,12 +2813,12 @@ mod embedded_tests {
                 ("\\Device\\", STATUS_OBJECT_NAME_INVALID),
             ];
             for (path, expected) in missing {
-                if find(path) != Err(expected) {
+                if find(path).map_err(NtError::as_raw) != Err(expected) {
                     return Err("a path that leads nowhere did not fail with its own status");
                 }
             }
             let (root, device) = (find("\\"), find("\\Device"));
-            let is_directory = |found: &Result<(*mut u8, alloc::string::String), NTSTATUS>| {
+            let is_directory = |found: &Result<(*mut u8, alloc::string::String), NtError>| {
                 found.as_ref().is_ok_and(|(body, rest)| {
                     // SAFETY: `*body` is a live permanent boot directory found by `find`.
                     let ty = unsafe { object::type_of(*body) };
@@ -2549,7 +2874,7 @@ mod embedded_tests {
             }
             // SAFETY: `first` is a live named object created above.
             unsafe { remove(first) };
-            if find(AT) != Err(STATUS_OBJECT_NAME_NOT_FOUND) {
+            if find(AT) != Err(nk_ntabi::nt_err!(STATUS_OBJECT_NAME_NOT_FOUND)) {
                 return Err("a name taken away still leads to its object");
             }
             Ok(missing.len() + leads.len() + 5)
@@ -2622,7 +2947,7 @@ mod embedded_tests {
                     ("\\??\\NkNoLink", STATUS_OBJECT_NAME_NOT_FOUND),
                 ];
                 for (path, expected) in nowhere {
-                    if find(path) != Err(expected) {
+                    if find(path).map_err(NtError::as_raw) != Err(expected) {
                         return Err("a ring of links, or a link to nothing, led somewhere");
                     }
                 }
@@ -2637,8 +2962,9 @@ mod embedded_tests {
                 // The link goes; what it led to stays.
                 if unlink("\\DosDevices\\nklink") != STATUS_SUCCESS
                     || unlink("\\??\\NkLink") != STATUS_OBJECT_NAME_NOT_FOUND
-                    || find("\\??\\NkLink") != Err(STATUS_OBJECT_NAME_NOT_FOUND)
-                    || find("\\??\\NkSecond") != Err(STATUS_OBJECT_NAME_NOT_FOUND)
+                    || find("\\??\\NkLink") != Err(nk_ntabi::nt_err!(STATUS_OBJECT_NAME_NOT_FOUND))
+                    || find("\\??\\NkSecond")
+                        != Err(nk_ntabi::nt_err!(STATUS_OBJECT_NAME_NOT_FOUND))
                     || find(TARGET) != found(target, "")
                 {
                     return Err("removing a link did not remove the link alone");
@@ -2869,6 +3195,7 @@ mod embedded_tests {
                 false,
                 false,
                 false,
+                true,
                 0,
                 0,
                 None,
@@ -2946,7 +3273,7 @@ mod embedded_tests {
                 // SAFETY: releases the creation reference on `host`.
                 unsafe { object::dereference(host) };
                 match open_res {
-                    Err(STATUS_OBJECT_TYPE_MISMATCH) => Ok(()),
+                    Err(e) if e == nk_ntabi::nt_err!(STATUS_OBJECT_TYPE_MISMATCH) => Ok(()),
                     Ok(_) => Err("open_by_name_typed accepted mismatched type from ParseProcedure"),
                     Err(_) => {
                         Err("open_by_name_typed returned unexpected status on parse mismatch")
@@ -2965,6 +3292,7 @@ mod embedded_tests {
                 false,
                 false,
                 false,
+                true,
                 0,
                 0,
                 None,
@@ -3016,6 +3344,7 @@ mod embedded_tests {
                         false,
                         false,
                         false,
+                        true,
                         0,
                         0,
                         None,
@@ -3090,9 +3419,9 @@ mod embedded_tests {
                     let p_ev = wide("\\KernelObjects\\NkOpenIfPinEv");
                     // SAFETY: kernel selftest running in kernel mode.
                     let kern_rq = unsafe { crate::syscall::capture::Requestor::kernel() };
-                    let Ok((ev1, false)) = create_event_with_sd_ref(
-                        None, &p_ev, false, false, false, 0, 0, None, &kern_rq,
-                    ) else {
+                    let Ok((ev1, false)) =
+                        create_event_with_sd_ref(None, &p_ev, 0, 0, 0, None, &kern_rq)
+                    else {
                         return Err("openif-pin test: create_event_with_sd_ref failed");
                     };
                     // SAFETY: `ev1` is a live `ObRef<KEVENT>`.
@@ -3103,7 +3432,13 @@ mod embedded_tests {
                     };
                     drop(ev1);
                     let Ok((ev_pin, true)) = create_event_with_sd_ref(
-                        None, &p_ev, false, false, true, 0, 0, None, &kern_rq,
+                        None,
+                        &p_ev,
+                        nk_ntabi::ob::OBJ_OPENIF,
+                        0,
+                        0,
+                        None,
+                        &kern_rq,
                     ) else {
                         let _ = handle::close(h_ev);
                         return Err("openif-pin test: OBJ_OPENIF event collision failed");
@@ -3144,6 +3479,7 @@ mod embedded_tests {
                             &object::EVENT_TYPE,
                             false,
                             false,
+                            true,
                             crate::syscall::capture::PreviousMode::Kernel,
                         )
                     }) else {
@@ -3185,6 +3521,7 @@ mod embedded_tests {
                             raw2,
                             &object::EVENT_TYPE,
                             false,
+                            true,
                             true,
                             crate::syscall::capture::PreviousMode::Kernel,
                         )

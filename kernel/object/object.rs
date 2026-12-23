@@ -39,6 +39,7 @@ pub(crate) use nk_ntabi::ob::{
     OB_OKAYTOCLOSE_METHOD, OB_OPEN_METHOD, OB_PARSE_METHOD, OB_QUERYNAME_METHOD, OB_SECURITY_METHOD,
 };
 pub(super) use nk_ntabi::ob::{
+    OB_TYPE_CASE_INSENSITIVE as CASE_INSENSITIVE,
     OB_TYPE_MAINTAIN_HANDLE_COUNT as MAINTAIN_HANDLE_COUNT,
     OB_TYPE_SECURITY_REQUIRED as SECURITY_REQUIRED,
 };
@@ -275,6 +276,19 @@ impl ObjectType {
     /// storage.
     pub(crate) fn generic_mapping_copy(&self) -> GENERIC_MAPPING {
         self.initializer().GenericMapping
+    }
+
+    /// Attributes forbidden on objects of this type (`TypeInfo.InvalidAttributes`).
+    #[inline]
+    pub(crate) fn invalid_attributes(&self) -> u32 {
+        self.initializer().InvalidAttributes
+    }
+
+    /// Whether namespace lookups for this type are case-insensitive even when
+    /// `OBJ_CASE_INSENSITIVE` is omitted (`TypeInfo.ObjectTypeFlags & CASE_INSENSITIVE`).
+    #[inline]
+    pub(crate) fn case_insensitive(&self) -> bool {
+        (self.initializer().ObjectTypeFlags & CASE_INSENSITIVE) != 0
     }
 
     /// What the type does when a handle to one of its objects opens.
@@ -566,7 +580,8 @@ static CALLBACK_NAME: [u16; 8] = wide(b"Callback");
 static SECTION_NAME: [u16; 7] = wide(b"Section");
 static IO_COMPLETION_NAME: [u16; 12] = wide(b"IoCompletion");
 static WAIT_COMPLETION_PACKET_NAME: [u16; 20] = wide(b"WaitCompletionPacket");
-static TIMER_NAME: [u16; 7] = wide(b"IRTimer");
+static TIMER_NAME: [u16; 5] = wide(b"Timer");
+static IR_TIMER_NAME: [u16; 7] = wide(b"IRTimer");
 static WORKER_FACTORY_NAME: [u16; 15] = wide(b"TpWorkerFactory");
 static MUTANT_NAME: [u16; 6] = wide(b"Mutant");
 static SEMAPHORE_NAME: [u16; 9] = wide(b"Semaphore");
@@ -581,6 +596,7 @@ static RAW_INPUT_MANAGER_NAME: [u16; 15] = wide(b"RawInputManager");
 static CORE_MESSAGING_NAME: [u16; 13] = wide(b"CoreMessaging");
 static ACTIVATION_NAME: [u16; 16] = wide(b"ActivationObject");
 static RESERVE_OBJECT_NAME: [u16; 14] = wide(b"UserApcReserve");
+static IO_COMPLETION_RESERVE_NAME: [u16; 19] = wide(b"IoCompletionReserve");
 static PARTITION_NAME: [u16; 9] = wide(b"Partition");
 static WMI_GUID_NAME: [u16; 7] = wide(b"WmiGuid");
 static TM_NAME: [u16; 4] = wide(b"TmTm");
@@ -621,7 +637,7 @@ pub(crate) static THREAD_TYPE: ObjectType =
 pub(crate) static DEVICE_TYPE: ObjectType =
     ObjectType::new(FIRST_TYPE_INDEX + 2, &DEVICE_NAME, None)
         .rights(nk_ntabi::io::FILE_GENERIC_MAPPING, 0x001F_01FF)
-        .built(0x100, 0, 512, [0, 424]);
+        .built(0x100, CASE_INSENSITIVE, 512, [0, 424]);
 /// Registry keys: an open key's object names the key (`cm`).
 pub(crate) static KEY_TYPE: ObjectType = ObjectType::new(FIRST_TYPE_INDEX + 3, &KEY_NAME, None)
     .rights(
@@ -633,7 +649,7 @@ pub(crate) static KEY_TYPE: ObjectType = ObjectType::new(FIRST_TYPE_INDEX + 3, &
         },
         0x001F_003F,
     )
-    .built(0x030, SECURITY_REQUIRED, 1, [192, 0]);
+    .built(0x030, SECURITY_REQUIRED | CASE_INSENSITIVE, 1, [192, 0]);
 
 /// Processes (`EPROCESS`). Generic rights from `PspProcessMapping`.
 pub(crate) static PROCESS_TYPE: ObjectType =
@@ -682,7 +698,7 @@ pub(crate) static DIRECTORY_TYPE: ObjectType = ObjectType::new(
     },
     0x000F_000F,
 )
-.built(0x100, SECURITY_REQUIRED, 1, [88, 344]);
+.built(0x100, SECURITY_REQUIRED | CASE_INSENSITIVE, 1, [88, 344]);
 /// Symbolic links (`OBJECT_SYMBOLIC_LINK`). Generic rights from
 /// `ObpSymbolicLinkMapping`.
 pub(crate) static SYMBOLIC_LINK_TYPE: ObjectType =
@@ -696,28 +712,76 @@ pub(crate) static SYMBOLIC_LINK_TYPE: ObjectType =
             },
             0x000F_FFFF,
         )
-        .built(0x100, 0, 1, [88, 40]);
+        .built(0x100, CASE_INSENSITIVE, 1, [88, 40]);
 /// Drivers (`DRIVER_OBJECT`).
 pub(crate) static DRIVER_TYPE: ObjectType =
     ObjectType::new(FIRST_TYPE_INDEX + 8, &DRIVER_NAME, None)
         .rights(nk_ntabi::io::FILE_GENERIC_MAPPING, 0x001F_01FF)
-        .built(0x100, 0, 512, [0, 424]);
+        .built(0x100, CASE_INSENSITIVE, 512, [0, 424]);
 
 /// Open files (`FILE_OBJECT`): the last handle closing sends the
 /// driver a cleanup request, the last reference going a close request
 /// (`io::file`).
 pub(crate) static FILE_TYPE: ObjectType = ObjectType::new(FIRST_TYPE_INDEX + 9, &FILE_NAME, None)
     .rights(nk_ntabi::io::FILE_GENERIC_MAPPING, 0x001F_01FF)
-    .built(0x130, MAINTAIN_HANDLE_COUNT, 512, [1024, 384]);
+    .built(
+        0x130,
+        MAINTAIN_HANDLE_COUNT | CASE_INSENSITIVE,
+        512,
+        [1024, 384],
+    );
+
+/// Per-directory session tagging recorded by `NtSetInformationObject`
+/// (`ObjectSessionInformation` = 5, `ObjectSessionObjectInformation` = 6).
+#[derive(Clone, Copy)]
+struct DirectorySession {
+    session_id: Option<u32>,
+    session_object: bool,
+}
 
 /// Body of a `DIRECTORY_TYPE` object (`OBJECT_DIRECTORY_SIZE` bytes).
 #[repr(C)]
-pub(crate) struct DirectoryBody([u8; nk_ntabi::ob::OBJECT_DIRECTORY_SIZE]);
+pub(crate) struct DirectoryBody {
+    session: crate::kcore::spinlock::SpinLock<DirectorySession>,
+    _pad: [u8; nk_ntabi::ob::OBJECT_DIRECTORY_SIZE
+        - core::mem::size_of::<crate::kcore::spinlock::SpinLock<DirectorySession>>()],
+}
+
+const _: () = assert!(core::mem::size_of::<DirectoryBody>() == nk_ntabi::ob::OBJECT_DIRECTORY_SIZE);
 
 impl DirectoryBody {
     /// Construct a zeroed directory body.
     pub(crate) const fn zeroed() -> Self {
-        Self([0; nk_ntabi::ob::OBJECT_DIRECTORY_SIZE])
+        Self {
+            session: crate::kcore::spinlock::SpinLock::new(
+                crate::kcore::spinlock::Rank::TableLeaf,
+                DirectorySession {
+                    session_id: None,
+                    session_object: false,
+                },
+            ),
+            _pad: [0; nk_ntabi::ob::OBJECT_DIRECTORY_SIZE
+                - core::mem::size_of::<crate::kcore::spinlock::SpinLock<DirectorySession>>()],
+        }
+    }
+
+    /// Record session ownership (`ObjectSessionInformation` = 5) or mark as a
+    /// session object (`ObjectSessionObjectInformation` = 6, failing with
+    /// `STATUS_ACCESS_DENIED` on a repeat call).
+    pub(crate) fn set_session(
+        &self,
+        session_id: u32,
+        is_session_object: bool,
+    ) -> Result<(), nk_ntabi::status::NtError> {
+        let mut s = self.session.lock();
+        if is_session_object {
+            if s.session_object {
+                return Err(nk_ntabi::nt_err!(nk_ntabi::status::STATUS_ACCESS_DENIED));
+            }
+            s.session_object = true;
+        }
+        s.session_id = Some(session_id);
+        Ok(())
     }
 }
 
@@ -743,6 +807,8 @@ unsafe impl TypedBody for nk_ntabi::ob::OBJECT_SYMBOLIC_LINK {
 
 crate::define_right!(nk_ntabi::ob::OBJECT_SYMBOLIC_LINK =>
     pub(crate) struct SymbolicLinkQuery = 0x0001;
+    /// `SYMBOLIC_LINK_SET` (required by `NtSetInformationSymbolicLink`).
+    pub(crate) struct SymbolicLinkSet = 0x0002;
 );
 
 /// Body of a `PARTITION_TYPE` memory-partition object (16 bytes).
@@ -886,9 +952,23 @@ pub(crate) static WAIT_COMPLETION_PACKET_TYPE: ObjectType =
         )
         .built(0x110, 0, 512, [0, 200]);
 
-/// User-mode Timer2 objects (`ex::tp` over `KTIMER2`).
+/// User-mode Timer objects (`NtCreateTimer` / `ExTimerObjectType`).
 pub(crate) static TIMER_TYPE: ObjectType =
     ObjectType::new(FIRST_TYPE_INDEX + 17, &TIMER_NAME, None)
+        .rights(
+            GENERIC_MAPPING {
+                GenericRead: 0x0002_0001,
+                GenericWrite: 0x0002_0002,
+                GenericExecute: 0x0012_0000,
+                GenericAll: 0x001F_0003,
+            },
+            0x001F_0003,
+        )
+        .built(0x100, 0, 512, [0, 416]);
+
+/// User-mode IR/Timer2 objects (`NtCreateIRTimer` / `NtCreateTimer2`).
+pub(crate) static IR_TIMER_TYPE: ObjectType =
+    ObjectType::new(FIRST_TYPE_INDEX + 38, &IR_TIMER_NAME, None)
         .rights(
             GENERIC_MAPPING {
                 GenericRead: 0x0002_0001,
@@ -1115,7 +1195,7 @@ pub(crate) static ACTIVATION_TYPE: ObjectType =
             [96, 0],
         );
 
-/// Reserve objects (`NtAllocateReserveObject`: UserApcReserve / IoCompletionReserve).
+/// Reserve objects (`NtAllocateReserveObject(0)`: `UserApcReserve`).
 pub(crate) static RESERVE_OBJECT_TYPE: ObjectType =
     ObjectType::new(FIRST_TYPE_INDEX + 29, &RESERVE_OBJECT_NAME, None)
         .rights(
@@ -1128,6 +1208,20 @@ pub(crate) static RESERVE_OBJECT_TYPE: ObjectType =
             0x000F_0003,
         )
         .built(0x0B0, 0, 512, [0, 184]);
+
+/// Reserve objects (`NtAllocateReserveObject(1)`: `IoCompletionReserve`).
+pub(crate) static IO_COMPLETION_RESERVE_TYPE: ObjectType =
+    ObjectType::new(FIRST_TYPE_INDEX + 39, &IO_COMPLETION_RESERVE_NAME, None)
+        .rights(
+            GENERIC_MAPPING {
+                GenericRead: 0x0002_0001,
+                GenericWrite: 0x0002_0002,
+                GenericExecute: 0x0002_0000,
+                GenericAll: 0x000F_0003,
+            },
+            0x000F_0003,
+        )
+        .built(0x0B0, 0, 512, [0, 176]);
 
 /// Memory partition objects (`PsPartitionType`, imported by `dxgmms2.sys`).
 pub(crate) static PARTITION_TYPE: ObjectType =
@@ -1250,7 +1344,7 @@ pub(crate) static ETW_CONSUMER_TYPE: ObjectType =
         );
 
 /// Every type, by index from `FIRST_TYPE_INDEX`.
-pub(super) static TYPES: [&ObjectType; 38] = [
+pub(super) static TYPES: [&ObjectType; 40] = [
     &EVENT_TYPE,
     &THREAD_TYPE,
     &DEVICE_TYPE,
@@ -1289,6 +1383,8 @@ pub(super) static TYPES: [&ObjectType; 38] = [
     &TX_TYPE,
     &ETW_REG_TYPE,
     &ETW_CONSUMER_TYPE,
+    &IR_TIMER_TYPE,
+    &IO_COMPLETION_RESERVE_TYPE,
 ];
 
 /// How many types drivers may make: Windows' table of types holds 256
@@ -1920,14 +2016,17 @@ pub(crate) unsafe fn set_exclusive(body: *mut u8, owner_seq: u64) {
 }
 
 /// Enforce `OBJ_EXCLUSIVE`: if `body` is exclusive and `mode` is user mode,
-/// require the calling process to match the creating process's sequence number.
+/// require both `(attributes & OBJ_EXCLUSIVE) != 0` and the calling process to
+/// match the creating process's sequence number (matching Windows, which
+/// refuses even the owning process when `OBJ_EXCLUSIVE` is omitted).
 ///
 /// # Safety
 /// `body` is a live object from [`create`].
 pub(crate) unsafe fn check_exclusive(
     body: *mut u8,
+    attributes: u32,
     mode: crate::syscall::capture::PreviousMode,
-) -> Result<(), NTSTATUS> {
+) -> Result<(), NtError> {
     if mode.is_kernel() {
         return Ok(());
     }
@@ -1938,6 +2037,9 @@ pub(crate) unsafe fn check_exclusive(
     if !is_excl {
         return Ok(());
     }
+    if (attributes & nk_ntabi::ob::OBJ_EXCLUSIVE) == 0 {
+        return Err(nk_ntabi::nt_err!(STATUS_ACCESS_DENIED));
+    }
     let caller = crate::process::process::current_process_seq();
     let owner = EXCLUSIVE_OWNERS
         .lock()
@@ -1946,7 +2048,7 @@ pub(crate) unsafe fn check_exclusive(
     if owner == Some(caller) {
         Ok(())
     } else {
-        Err(STATUS_ACCESS_DENIED)
+        Err(nk_ntabi::nt_err!(STATUS_ACCESS_DENIED))
     }
 }
 
@@ -2649,14 +2751,14 @@ impl ObRef {
     }
 
     /// Evaluate access checks on this object with optional previously-granted
-    /// rights.
+    /// rights (DACL check only, without `OBJ_EXCLUSIVE` re-open enforcement).
     pub(in crate::object) fn check_access_with_prev(
         &self,
         desired: u32,
         previously_granted: u32,
         mode: crate::syscall::capture::PreviousMode,
         force_access_check: bool,
-    ) -> Result<u32, NTSTATUS> {
+    ) -> Result<u32, NtError> {
         // SAFETY: `self` owns a live OB reference to `self.body`.
         unsafe {
             super::check_access_with_prev(
@@ -2669,6 +2771,22 @@ impl ObRef {
         }
     }
 
+    /// Evaluate access checks for opening a handle to this object, enforcing
+    /// `OBJ_EXCLUSIVE` (requiring `OBJ_EXCLUSIVE` in `attributes` and owning
+    /// process match) in addition to `SeAccessCheck`.
+    pub(in crate::object) fn check_access_for_open(
+        &self,
+        desired: u32,
+        previously_granted: u32,
+        attributes: u32,
+        mode: crate::syscall::capture::PreviousMode,
+    ) -> Result<u32, NtError> {
+        // SAFETY: `self` owns a live OB reference to `self.body`.
+        unsafe {
+            super::check_access_for_open(self.body, desired, previously_granted, attributes, mode)
+        }
+    }
+
     /// Open a handle to this object in `child` at fixed handle table `index`.
     pub(in crate::object) fn open_in_at(
         &self,
@@ -2676,7 +2794,7 @@ impl ObRef {
         index: usize,
         granted: u32,
         attrs: nk_object::handles::Attributes,
-    ) -> Result<u64, NTSTATUS> {
+    ) -> Result<u64, NtError> {
         // SAFETY: `self` owns a live OB reference to `self.body`.
         unsafe {
             super::handle::open_in_at(
@@ -2748,7 +2866,7 @@ impl<T> ObRef<T> {
         desired: u32,
         mode: crate::syscall::capture::PreviousMode,
         force_access_check: bool,
-    ) -> Result<u32, NTSTATUS> {
+    ) -> Result<u32, NtError> {
         // SAFETY: `self` owns a live OB reference to `self.body`.
         unsafe { super::check_access(self.body, desired, mode, force_access_check) }
     }
@@ -2764,7 +2882,7 @@ impl<T> ObRef<T> {
         &self,
         proc: DriverFn<nk_ntabi::ob::OB_SECURITY_METHOD>,
         security_information: u32,
-    ) -> Result<Option<alloc::vec::Vec<u8>>, NTSTATUS> {
+    ) -> Result<Option<alloc::vec::Vec<u8>>, NtError> {
         // SAFETY: `self` owns a live OB reference to `self.body`.
         unsafe { super::security::query_via_procedure(self.body, proc, security_information) }
     }
@@ -2830,7 +2948,7 @@ impl<T> ObRef<T> {
         attrs: nk_object::handles::Attributes,
         kernel_handle: bool,
         open_reason: u32,
-    ) -> Result<u64, NTSTATUS> {
+    ) -> Result<u64, NtError> {
         // SAFETY: `self` owns a live OB reference to `self.body`.
         unsafe {
             super::handle::open_with_reason(self.body, access, attrs, kernel_handle, open_reason)
@@ -2840,7 +2958,7 @@ impl<T> ObRef<T> {
 
 impl ObRef<DirectoryBody> {
     /// Snapshot the entries of this namespace directory object.
-    pub(crate) fn list_entries(&self) -> Result<alloc::vec::Vec<super::DirectoryEntry>, NTSTATUS> {
+    pub(crate) fn list_entries(&self) -> Result<alloc::vec::Vec<super::DirectoryEntry>, NtError> {
         super::list_directory(self)
     }
 }

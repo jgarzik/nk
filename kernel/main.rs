@@ -362,7 +362,7 @@ fn run_os_boot(info: &BootInfo) -> ! {
         Ok(pair) => pair,
         Err(st) => test::abort(
             "os-boot",
-            format_args!("failed to start {init_path}: {st:#010x}"),
+            format_args!("failed to start {init_path}: {:#010x}", st.as_raw()),
         ),
     };
     kprintln!("NK-OS-BOOT started {init_path}");

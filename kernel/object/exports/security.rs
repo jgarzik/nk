@@ -118,7 +118,7 @@ pub(crate) unsafe extern "C" fn ObGetObjectSecurity(
                 return STATUS_SUCCESS;
             }
             Ok(None) => {}
-            Err(st) => return st,
+            Err(st) => return st.as_raw(),
         }
     } else {
         // SAFETY: `body` is a live referenced object at IRQL <= `DISPATCH_LEVEL`.

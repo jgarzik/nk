@@ -362,6 +362,7 @@ pub(crate) fn init() -> Result<(), &'static str> {
                 &registry::enum_key(ROOT_INSTANCE),
                 &[("ConfigFlags", REG_DWORD, &[0; 4])],
             )
+            .map_err(nk_ntabi::status::NtError::as_raw)
         })
         .map_err(|_| "the root device's key could not be written")?;
     adopt(top).ok_or("no memory for the root device's node")

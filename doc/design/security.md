@@ -2,54 +2,83 @@
 
 Part of NK's design ([DESIGN.md](../DESIGN.md)): the principles there apply.
 
-## Purpose & Boundary
+## Purpose and boundary
 
-`security` implements Windows security descriptors, SDDL parsing, capability SIDs, tokens and thread impersonation, privilege checking/adjustment, `SeAccessCheck`, and `ACCESS_STATE` capture for filesystems (`fastfat.sys`, `ntfs.sys`, `npfs.sys`), device security (`IoCreateDeviceSecure`), and Ring 3 object opens.
+`security` implements Windows security descriptors, SDDL parsing, capability
+SIDs, tokens and thread impersonation, privilege checking and adjustment,
+`SeAccessCheck` (MIC, DACL, restricted tokens, AppContainer), Security
+Reference Monitor Phase 1 (`\SeRmCommandPort`), and Code Integrity / UEFI
+Secure Boot verification. Pure domain types, SDDL/ACL/SD/access evaluation,
+and zero-alloc Authenticode/X.509/PKCS#7/RSA-4096 verification live in
+`lib/security/`; kernel glue lives in `kernel/security/` and
+`kernel/object/security.rs`.
 
-- **Pure logic (`lib/security/`):** validated domain types (`types.rs`: `Sid`, `SidRef`, `Acl`, `AclRef`, `SecurityDescriptor`; `lib.rs`: `Parts` with crate-private fields), security-descriptor/ACL/SID validation & manipulation (`lib.rs`, `sid.rs`, `acl.rs`, `assign.rs`, `descriptor.rs`), SDDL compiler (`sddl.rs`), capability SID SHA-256 derivation (`capability.rs`), `Token` model & `SeAccessCheck` evaluation (`token.rs`, `access.rs`), token query/set info-class rules (`information.rs`: `TokenSetClass`, `TokenSet`), and pure-Rust zero-alloc Authenticode PE / X.509 v3 / PKCS#7 / RSA-PKCS#1 v1.5 / UEFI `db`/`dbx` verification (`ci.rs`, `ci_roots.rs`).
-- **Kernel glue (`kernel/security/`):** `mod.rs`, `ci.rs`, `rm.rs`, `token.rs`, `access.rs`, `audit.rs`, `impersonate.rs`, `zwtoken.rs`, `kernel/object/security.rs`.
+## Design decisions and invariants
 
----
+- **Deduplicated security-descriptor store:** `ObLogSecurityDescriptor`
+  hashes and stores refcounted self-relative descriptors behind
+  `OBJECT_HEADER.SecurityDescriptor` so identical descriptors across
+  thousands of files share one pool block (fast-failing `0x139` on
+  over-dereference). Callers read descriptors as `&[u8]` through `SdRef`.
+  Device objects keep their own descriptor on `DEVICE_OBJECT`.
+- **Token model and lock-free privilege updates:** Boot creates the SYSTEM
+  token (with Windows' default enabled/disabled privileges) and anonymous
+  token (`S-1-5-7`). User and group SIDs are immutable; privilege enable bits
+  mutate lock-free via `AtomicU64`, integrity RIDs lower via CAS, and mutable
+  defaults (default DACL, primary group, group attributes, owner) update
+  under `TokenBody::defaults` (`Rank::Descriptors`). All access and privilege
+  checks read live snapshots. `SeSubProcessToken` gives child processes a
+  distinct primary token whose object descriptor uses the child's defaults
+  (verified against the Windows 10 oracle).
+- **Impersonation:** Stored at Windows' PDB-checked `ETHREAD.ClientSecurity`
+  and `CrossThreadFlags` offsets under one global impersonation lock
+  (dropping token refs outside the lock). Supports `SeCreateClientSecurity`,
+  `SeImpersonateClientEx`, `PsImpersonateClient`, anonymous impersonation,
+  `OpenAsSelf` RAII suspension, and `NtOpenThreadTokenEx` /
+  `ZwDuplicateToken`.
+- **Security Reference Monitor Phase 1:** Boot creates `\SECURITY`,
+  `\SECURITY\LSA_AUTHENTICATION_INITIALIZED`, `\SeRmCommandPort`, and the
+  `0x3e7` SYSTEM logon session. A kernel thread accepts `lsass.exe`, connects
+  to `\SeLsaCommandPort`, and handles logon-session commands so unmodified
+  `lsass.exe` initializes and creates service/logon and LowBox tokens.
+- **MIC, DACL, restricted tokens, and AppContainer:** Access checks evaluate
+  MS-DTYP 2.5.3.2 Mandatory Integrity Control (`SYSTEM_MANDATORY_LABEL_ACE`,
+  defaulting unlabeled objects to Medium `0x2000` with `NO_WRITE_UP`) before
+  DACL evaluation, followed by dual-pass restricted-SID checks and
+  AppContainer Pass 2 sandbox checks (`ALL APPLICATION PACKAGES`, package
+  SID, parent package SID, enabled capability SIDs).
+  `LABEL_SECURITY_INFORMATION` merges mandatory labels into the SACL without
+  dropping audit ACEs and requires `SeRelabelPrivilege` in `UserMode` to raise
+  labels.
+  `RtlCapabilityCheck` and `SeIsParentOfChildAppContainer` enforce package
+  and capability relationships. Privileged syscalls gate on their exact
+  Windows privilege (`SeTcbPrivilege`, `SeLoadDriverPrivilege`,
+  `SeBackupPrivilege`, `SeCreatePagefilePrivilege`, `SeLockMemoryPrivilege`,
+  `SeCreatePermanentPrivilege`, `SeAuditPrivilege`, etc.), and kernel-pointer
+  info classes reject `UserMode`.
+- **SDDL and capability SIDs:** SDDL parsing supports owner, group, DACL, and
+  SACL mandatory labels (`S:(ML;...)`), failing loudly on unrecognized syntax.
+  `RtlDeriveCapabilitySidsFromName` computes SHA-256 capability SIDs and
+  preserves Windows 8's 12 legacy capability SIDs.
+- **Code Integrity and UEFI Secure Boot:** `nkload` captures `SecureBoot`,
+  `SetupMode`, and bounded `db`/`dbx` snapshots (256 KiB cap each, mapped
+  RO+NX), verifying `\NK\nkkrnl.exe` against `db`/`dbx` and ignoring unsigned
+  `\NK\cmdline.txt` when `SecureBoot == 1`. `lib/security/ci.rs`
+  (`#![forbid(unsafe_code)]`, zero-alloc, totality-linted) verifies
+  Authenticode PE32/PE32+ SHA-256/384/512 digests, canonical DER X.509 v3
+  chains, PKCS#7 `SignedData` (including nested SHA-256 signatures), stack-
+  only 2048/3072/4096-bit RSA-PKCS#1 v1.5, and UEFI `EFI_SIGNATURE_LIST`
+  entries. When `SecureBoot == 1` or `ci=enforce`, `kernel/loader` enforces
+  Windows KMCS (chaining to Microsoft Root CA 2010 with Windows System
+  Component or WHQL EKU; UEFI `db`/`dbx` do not trust third-party ring-0 CAs
+  or brick inbox drivers), returning `STATUS_INVALID_IMAGE_HASH` on rejection.
 
-## Key Design Decisions & Invariants
+## Departures from Windows
 
-- **Deduplicated security-descriptor store (`kernel/object/security.rs`, `lib/object/descriptors.rs`):** File and object descriptors (`ObLogSecurityDescriptor`) are hashed and stored as refcounted self-relative copies behind Windows' fast-reference slot in `OBJECT_HEADER.SecurityDescriptor` (low count bits zero). Equal descriptors across thousands of NTFS/FAT files share one pool allocation; over-dereferencing fast-fails (`0x139`). Internal callers read stored descriptors as immutable `&[u8]` slices through `#[must_use] SdRef::bytes()` rather than raw pointers. Device objects keep their own descriptor in `DEVICE_OBJECT.SecurityDescriptor` (defaulted via `security::default_device_sd` or parsed from SDDL in `IoCreateDeviceSecure`).
-- **Token model & lock-free privilege adjustment (`lib/security/token.rs`, `kernel/security/zwtoken.rs`):**
-  - Boot creates the SYSTEM logon token (`Token::system`, with Windows' default enabled/disabled privileges — notably `SeCreatePagefilePrivilege` and `SeLockMemoryPrivilege` enabled by default, `SeBackupPrivilege`/`SeRestorePrivilege` disabled by default) and the anonymous logon token (`Token::anonymous`, `S-1-5-7`, zero groups/privileges).
-  - Initial user SID and group SIDs are immutable after creation (stored as validated `nk_security::Sid`); privilege enable bits (`luid < 64`) mutate lock-free via `AtomicU64` in `NtAdjustPrivilegesToken`, integrity RIDs lower atomically via CAS, and mutable defaults (default DACL as `Option<nk_security::Acl>`, primary group, `group_attrs`, and `TokenOwner` owner-check-and-store) mutate atomically under `TokenBody::defaults` (`Rank::Descriptors`). All access/privilege checks (`SeAccessCheck`, `NtAccessCheck`, `SePrivilegeCheck`, `SeSinglePrivilegeCheck`, `NtPrivilegeCheck`, `NtCompareTokens`, `SeAssignSecurity`, `SeFilterToken`) read live snapshots so adjusted privileges and group attributes take effect immediately. Interior subject capture uses RAII `security::token::SubjectContext` (owning `ObRef<TokenBody>` references released on drop); `SeLockSubjectContext` enters the critical regions drivers expect without needing a contended token lock.
-  - `NtAllocateLocallyUniqueId` and `security::token::allocate_luid` share one monotonic LUID generator.
-  - `SeSubProcessToken` gives the child process a distinct primary token. Its object descriptor uses the child token's owner, primary group, default DACL, and effective integrity label. The Windows 10 19045.2006 oracle reproduced this by changing the token's default DACL and object DACL independently before `CreateProcessAsUser`.
-- **Impersonation (`kernel/security/impersonate.rs`):** Stored directly at Windows' PDB-checked `ETHREAD.ClientSecurity` and `CrossThreadFlags` offsets so drivers can inspect them inline, serialized under one global impersonation lock (references are dropped outside the lock). Interior callers pass owned, non-`Copy` `Worn { token: ObRef<TokenBody>, .. }` values and `OpenAsSelf` temporarily suspends impersonation behind RAII `SuspendedImpersonation`. Supports `SeCreateClientSecurity` (using the target thread's impersonation token or its owning process's primary token), `SeImpersonateClientEx`, `PsImpersonateClient`, `ZwImpersonateAnonymousToken` (enforcing `THREAD_IMPERSONATE` in `UserMode`), `ThreadImpersonationToken`, `NtOpenThreadTokenEx` (enforcing thread query access in `UserMode` and duplicating primary tokens to `TokenType::Impersonation` on open, including ALPC client impersonation), and `ZwDuplicateToken` (enforcing `TOKEN_DUPLICATE` and effective-only stripping).
-- **Security Reference Monitor Phase 1 (`kernel/security/rm.rs`):** Boot creates permanent `\SECURITY`, permanent notification event `\SECURITY\LSA_AUTHENTICATION_INITIALIZED`, permanent LPC port `\SeRmCommandPort`, and seeds the `0x3e7` SYSTEM logon session (`Rank::TableLeaf`). A dedicated kernel thread accepts `lsass.exe`, connects back to `\SeLsaCommandPort`, and services RM logon-session create/delete and initialization commands so unmodified Windows `lsass.exe` (`lsasrv.dll` + `samsrv.dll`) initializes and creates real service/logon tokens via `NtCreateToken`/`NtCreateTokenEx` (including `TOKEN_MANDATORY_POLICY` capture)/`NtCreateLowBoxToken` (validating package and `S-1-15-3-*` capability SIDs, clamping LowBox integrity level to Low `0x1000`, assigning monotonic `TokenAppContainerNumber`, and reporting `TokenCapabilities`, `TokenAppContainerSid`, `TokenIsAppContainer`, `TokenIsSandboxed`, and `TokenAccessInformation`) and `NtAdjustGroupsToken`.
-- **Mandatory Integrity Control (MIC) & AppContainer enforcement (`lib/security/{access,acl,descriptor,sddl,token}.rs`, `kernel/security/{mod,access,token,zwtoken}.rs`):**
-  - `SeAccessCheck`, `SeAccessCheckFromState`, `NtAccessCheck`, `NtAccessCheckByType`, `NtAccessCheckAndAuditAlarm`, and `NtAccessCheckByTypeAndAuditAlarm` evaluate MS-DTYP 2.5.3.2 Mandatory Integrity Control (`SYSTEM_MANDATORY_LABEL_ACE` in SACL, defaulting unlabeled objects to Medium `0x2000` with `NO_WRITE_UP`, enforcing `NO_WRITE_UP` / `NO_READ_UP` / `NO_EXECUTE_UP` and `MAXIMUM_ALLOWED` masking against `TOKEN_MANDATORY_POLICY_NO_WRITE_UP`) before DACL evaluation, followed by DACL evaluation, dual-pass restricted-SID checks (`NtFilterToken`), and AppContainer Pass 2 sandbox checks (`ALL APPLICATION PACKAGES` `S-1-15-2-1`, package SID, parent package SID for child AppContainers, and enabled capability SIDs). `SeAccessCheckFromState` reconstructs `PackageSid` and `CapabilitiesHash` from `TOKEN_ACCESS_INFORMATION`.
-  - `NtSetSecurityObject(LABEL_SECURITY_INFORMATION)` merges `SYSTEM_MANDATORY_LABEL_ACE` entries into the object's SACL without dropping existing audit ACEs (`nk_security::descriptor::replaced_relative`) and requires `SeRelabelPrivilege` in `UserMode` to raise a mandatory label above the caller's own integrity level.
-  - `RtlCapabilityCheck` (and forwarded `RtlCapabilityCheckForSingleSessionSku`) resolves token handles (including `-4`/`-5`/`-6` pseudo-handles and null subject context), granting non-AppContainer tokens and checking derived capability/group SIDs on AppContainer tokens; `SeIsParentOfChildAppContainer` validates parent/child AppContainer SID relationships via `nk_security::sid::app_container_parent`.
-  - Audit-alarm syscalls (`Nt*AuditAlarm`) enforce `SeAuditPrivilege` in `UserMode` and report `GenerateOnClose = FALSE` while auditing is off. `\Device\PhysicalMemory` carries a `LOCAL_SYSTEM`-only security descriptor.
-  - `SeSinglePrivilegeCheck` gates privileged syscalls (`NtCreatePagingFile` -> `SeCreatePagefilePrivilege`, `NtLockVirtualMemory(MAP_SYSTEM)` -> `SeLockMemoryPrivilege`, `NtLoadDriver`/`NtUnloadDriver`/`NtSetSystemInformation(38)` -> `SeLoadDriverPrivilege`, `NtSetSystemInformation(39/47/48/123, and 177 with a process handle)` -> `SeTcbPrivilege`, `NtSetSystemInformation(195)` -> `SeTcbPrivilege`/`SeLoadDriverPrivilege`, `NtSetSystemInformation(82)` -> `SeIncreaseBasePriorityPrivilege`, `NtOpenSession` lazy permanent creation -> `SeCreatePermanentPrivilege`, `NtFreeze/ThawTransactions` -> `SeBackupPrivilege`). Kernel-only exports (`NtGetEnvironmentVariableEx`, `NtQueryEnvironmentVariableInfoEx`) return `STATUS_PRIVILEGE_NOT_HELD` in `UserMode`, and kernel-pointer classes in `NtSetSystemInformation` (`26`, `27`, `54`, `0x4B`, `0x83`) and `NtPowerInformation` (`41`, `INTERNAL_DRIPS_*`) are restricted to `KernelMode`.
-  - `NtSetSecurityObject` validates owner SIDs in `UserMode` via `Token::valid_owner`, maps generic access bits in newly supplied DACL/SACL entries against the object type's `GenericMapping` (`ObSetSecurityObjectByPointer` -> `nk_security::acl::applied`, matching `RtlpApplyAclToObject`), and `SeAssignSecurity` honors the caller's `PreviousMode`.
-  - `RtlReplaceSidInSd` verifies `RtlLengthSid(owner/group) == old_len` before comparing slices to avoid OOB reads on shorter SIDs.
-- **SDDL & capability SIDs:** `IoCreateDeviceSecure` and internal security tests parse SDDL owner/group/DACL and SACL mandatory-label (`S:(ML;;NW|NR|NX;;;UN|LW|ME|MP|HI|SI)`) strings (`lib/security/sddl.rs`, stopping on unrecognized syntax rather than silently ignoring it). `RtlDeriveCapabilitySidsFromName` derives SHA-256 capability SIDs (`S-1-5-32-*` / `S-1-15-3-1024-*`) and preserves Windows 8's 12 legacy capability SIDs (`0x139` fast-fail on null output).
-- **Code Integrity & UEFI Secure Boot (`lib/security/{ci,ci_roots}.rs`, `kernel/security/ci.rs`, `boot/{efi,main}.rs`, `kernel/loader/mod.rs`):**
-  - `nkload` snapshots UEFI `EFI_GLOBAL_VARIABLE::{SecureBoot,SetupMode}` and bounded `EFI_IMAGE_SECURITY_DATABASE_GUID::{db,dbx}` (capped at 256 KiB, freeing pages on failed reads and flagging `dbx_failed` when `dbx` cannot be captured) into `BootInfo::secure_boot` (v12) and maps `db`/`dbx` pages RO+NX in the direct map. When `SecureBoot == 1`, `nkload` verifies `\NK\nkkrnl.exe` against UEFI `db`/`dbx` (`CiPolicy::UefiSecureBoot`) before mapping it and ignores unsigned `\NK\cmdline.txt`.
-  - `lib/security/ci.rs` (`#![forbid(unsafe_code)]`, zero-alloc, totality-linted) computes Authenticode PE32/PE32+ SHA-256/384/512 digests, enforces strict canonical DER (including no explicit defaults, exact inner/outer `AlgorithmIdentifier` match, unknown critical extension rejection, and no duplicate extension OIDs), parses PKCS#7 `SignedData` (`SPC_PE_IMAGE_DATAOBJ`, nested SHA-256 signatures `1.3.6.1.4.1.311.2.4.1`, full Certificate Table padding validation), validates X.509 v3 chains via bounded DFS with hard RSA budget propagation, verifies 2048/3072/4096-bit RSA-PKCS#1 v1.5 signatures on a stack-only `[u64; 64]` Montgomery engine, and parses UEFI `EFI_SIGNATURE_LIST` (`SHA256`/`SHA384`/`SHA512`, `X509`, and `X509_SHA256`/`384`/`512` TBS revocations).
-  - `kernel/security/ci.rs` (`#![deny(unsafe_code)]`) enforces Windows KMCS (`CiPolicy::Strict`) in `kernel/loader/mod.rs` whenever UEFI `SecureBoot == 1` or cmdline `ci=enforce` is set: drivers must chain to the built-in Microsoft Root CA 2010 anchor with Windows System Component (`1.3.6.1.4.1.311.10.3.6`) or WHQL (`1.3.6.1.4.1.311.10.3.5`) EKU (UEFI `db` third-party CAs/hashes are excluded from ring-0 kernel trust, and UEFI `dbx` cert revocations are not applied to kernel driver chains so KB5025885 PCA 2011 `dbx` updates do not brick Windows inbox drivers). Rejections return `STATUS_INVALID_IMAGE_HASH` (`0xC0000428`); `ci=testsigning` is honored only when `SecureBoot == 0`; `SystemCodeIntegrityInformation` (`0x67`) and `SystemSecureBootInformation` (`0x91`) report live state. Proven in host `nk-security` tests (109 tests including real Microsoft-signed `.sys` fixtures) and live QEMU `x86_64-ci` / `aarch64-ci` (`ci.verify`).
-
----
-
-## Departures from Windows & Limits
-
-| Area | NK Behavior vs. Windows 10 |
+| Area | NK behavior vs. Windows 10 |
 | --- | --- |
-| AppContainer named-object isolation & LPAC | MIC and AppContainer DACL/capability/parent-child checks are enforced in `SeAccessCheck`, `SeAccessCheckFromState`, `RtlCapabilityCheck`, and `SeIsParentOfChildAppContainer`; per-package `\Sessions\<id>\AppContainerNamedObjects` redirection and LPAC (`S-1-15-2-2`) are not yet implemented. |
-| Security auditing (SACLs) | SACLs are stored and preserved in descriptors, but no audit events are generated. |
-| Logon sessions | RM tracks active logon sessions and `lsass.exe` creates real service/logon tokens via `NtCreateToken*`, though interactive multi-user domain/Kerberos authentication is not yet exercised. |
+| AppContainer namespace & LPAC | MIC, AppContainer DACL/capability, and parent-child checks are enforced; per-package `\AppContainerNamedObjects` redirection and LPAC (`S-1-15-2-2`) are not yet implemented. |
+| Security auditing (SACLs) | SACLs are stored and preserved, but no audit events are generated. |
+| Logon sessions | RM tracks sessions and `lsass.exe` creates real logon tokens; interactive multi-user domain/Kerberos authentication is not exercised. |
 | `SE_EXPORTS` tail | Verified against WDK probe through `0x210`; trailing fields (`0x210..0x230`) unexercised. |
-| Code Integrity catalogs & HVCI | Embedded PE Authenticode signatures and UEFI `db`/`dbx` are enforced; external `.cat` catalog databases, OCSP/CRL revocation, and HVCI/ELAM policies are not yet implemented. |
-
----
-
-## Pointers
-
-- Pure logic: `lib/security/` (`lib.rs`, `types.rs`, `sid.rs`, `acl.rs`, `assign.rs`, `descriptor.rs`, `sddl.rs`, `capability.rs`, `token.rs`, `access.rs`, `information.rs`, `ci.rs`, `ci_roots.rs`)
-- Kernel implementation: `kernel/security/` (`mod.rs`, `ci.rs`, `rm.rs`, `token.rs`, `access.rs`, `audit.rs`, `impersonate.rs`, `zwtoken.rs`), `kernel/object/security.rs`
+| Catalogs & HVCI | Embedded PE Authenticode and UEFI `db`/`dbx` are enforced; `.cat` catalogs, OCSP/CRL, and HVCI/ELAM are not yet implemented. |

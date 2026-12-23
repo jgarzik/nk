@@ -209,7 +209,7 @@ impl unsafe IoSetFsTrackOffsetState(*mut nk_ntabi::io::IRP, *mut core::ffi::c_vo
 impl unsafe IoClearFsTrackOffsetState(*mut nk_ntabi::io::IRP) -> nk_ntabi::status::NTSTATUS => io::exports::IoClearFsTrackOffsetState
 impl unsafe IoIrpHasFsTrackOffsetExtensionType(*const nk_ntabi::io::IRP) -> u8 => io::exports::IoIrpHasFsTrackOffsetExtensionType
 impl safe_key IoTransferActivityId(*const nk_ntabi::etw::GUID, *const nk_ntabi::etw::GUID) => io::exports::IoTransferActivityId
-impl unsafe IoCheckRedirectionTrustLevel(u32, i8, *const nk_ntabi::se::SECURITY_SUBJECT_CONTEXT, u32) -> nk_ntabi::status::NTSTATUS => io::exports::IoCheckRedirectionTrustLevel
+impl unsafe IoCheckRedirectionTrustLevel(u32, i8, *const nk_ntabi::se::SECURITY_SUBJECT_CONTEXT, u32, *mut core::ffi::c_void) -> nk_ntabi::status::NTSTATUS => io::exports::IoCheckRedirectionTrustLevel
 impl unsafe IoComputeRedirectionTrustLevel(*mut nk_ntabi::io::IRP, i8, *const nk_ntabi::se::SECURITY_SUBJECT_CONTEXT, *mut u32) -> nk_ntabi::status::NTSTATUS => io::exports::IoComputeRedirectionTrustLevel
 impl unsafe IoRaiseHardError(*mut nk_ntabi::io::IRP, *mut nk_ntabi::io::VPB, *mut nk_ntabi::io::DEVICE_OBJECT) => io::exports::IoRaiseHardError
 impl unsafe IoRaiseInformationalHardError(nk_ntabi::status::NTSTATUS, *const nk_ntabi::io::UNICODE_STRING, *mut crate::kcore::thread::Thread) -> u8 => io::exports::IoRaiseInformationalHardError
@@ -241,7 +241,7 @@ impl unsafe IoDeleteController(*mut nk_ntabi::io::CONTROLLER_OBJECT) => io::expo
 impl unsafe IoAllocateController(*mut nk_ntabi::io::CONTROLLER_OBJECT, *mut nk_ntabi::io::DEVICE_OBJECT, Option<nk_ntabi::dma::DRIVER_CONTROL>, *mut core::ffi::c_void) => io::exports::IoAllocateController
 impl unsafe IoFreeController(*mut nk_ntabi::io::CONTROLLER_OBJECT) => io::exports::IoFreeController
 impl safe_key IoGetSiloParameters(*mut nk_ntabi::io::FILE_OBJECT) -> *mut core::ffi::c_void => process::exports::IoGetSiloParameters
-impl safe_key IoBoostThreadIo(*mut crate::kcore::thread::Thread, u32) -> nk_ntabi::status::NTSTATUS => io::exports::IoBoostThreadIo
+impl safe_key IoBoostThreadIo(*mut crate::kcore::thread::Thread, u32, u8, u32) -> nk_ntabi::status::NTSTATUS => io::exports::IoBoostThreadIo
 impl safe_key IoGetFsTrackOffsetState(*mut core::ffi::c_void, *mut core::ffi::c_void, *mut u32) -> nk_ntabi::status::NTSTATUS => io::exports::IoGetFsTrackOffsetState
 impl safe_key IoSetAdapterCryptoEngineExtension(*mut nk_ntabi::io::DRIVER_OBJECT, *mut core::ffi::c_void) -> nk_ntabi::status::NTSTATUS => io::exports::IoSetAdapterCryptoEngineExtension
 impl safe_key IoClearAdapterCryptoEngineExtension(*mut nk_ntabi::io::DEVICE_OBJECT) => io::exports::IoClearAdapterCryptoEngineExtension

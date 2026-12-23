@@ -13,7 +13,7 @@ use alloc::vec::Vec;
 pub(super) use core::ffi::c_void;
 pub(super) use core::mem::size_of;
 pub(super) use nk_ntabi::ke::KEVENT;
-pub(super) use nk_ntabi::ob::{OBJ_INHERIT, OBJ_OPENIF, OBJ_PERMANENT};
+pub(super) use nk_ntabi::ob::OBJ_INHERIT;
 pub(super) use nk_ntabi::status::*;
 use nk_object::handles::Attributes;
 
@@ -399,14 +399,14 @@ pub(crate) fn assign_process(job: &ObRef<Job>, proc: &ObRef<super::process::Proc
             // reclaimed `ObRef<Job>` outside `inner`.
             if let Some(reclaimed) = proc.take_job_if_eq(job) {
                 dropped_job = Some(reclaimed);
-                Err(STATUS_PROCESS_IS_TERMINATING)
+                Err(nk_ntabi::nt_err!(STATUS_PROCESS_IS_TERMINATING))
             } else {
                 // `on_process_exit` already took `EPROCESS.Job` and is waiting
                 // for `inner`; insert so `on_process_exit` removes us symmetrically.
                 inner.members.push(object::Weak::new(proc, witness));
                 inner.member_pids.push(pid);
                 inner.total_processes = inner.total_processes.saturating_add(1);
-                Err(STATUS_PROCESS_IS_TERMINATING)
+                Err(nk_ntabi::nt_err!(STATUS_PROCESS_IS_TERMINATING))
             }
         } else {
             inner.members.push(object::Weak::new(proc, witness));
@@ -421,7 +421,7 @@ pub(crate) fn assign_process(job: &ObRef<Job>, proc: &ObRef<super::process::Proc
             post_job_msg(iocp, JOB_OBJECT_MSG_NEW_PROCESS, pid);
             STATUS_SUCCESS
         }
-        Err(st) => st,
+        Err(st) => st.as_raw(),
     }
 }
 
@@ -463,15 +463,15 @@ pub(super) fn create_job_object_core(
     rq: &Requestor<'_>,
     desired_access: u32,
     oa: Option<CapturedObjectAttributes>,
-) -> Result<(handle::PendingHandle, crate::object::PendingName<Job>, bool), NTSTATUS> {
+) -> Result<(handle::PendingHandle, crate::object::PendingName<Job>, bool), NtError> {
     let (root, name, attrs) = match oa.as_ref() {
-        Some(o) => (
-            o.root(),
-            o.name().map(|n| n.to_vec()).unwrap_or_default(),
-            o.attributes(),
-        ),
-        None => (core::ptr::null_mut(), Vec::new(), 0),
+        Some(o) => {
+            o.validate_for(&object::JOB_TYPE)?;
+            (o.root(), o.name().unwrap_or(&[]), o.attributes())
+        }
+        None => (core::ptr::null_mut(), &[][..], 0),
     };
+    rq.check_desired_access(desired_access)?;
     let sd = crate::security::assign_created_sd_from_oa(
         oa.as_ref(),
         false,
@@ -485,22 +485,16 @@ pub(super) fn create_job_object_core(
     )?;
     let creator_sid = super::process::CurrentProcess::get()
         .map_or(0, |cp| cp.with(|p| p.session_id_opt().unwrap_or(0)));
-    let held = Job::create(&name, creator_sid).ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
+    let held =
+        Job::create(name, creator_sid).ok_or(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES))?;
     if let Some(ref sd_bytes) = sd
         && !crate::object::security::set_typed(&held, sd_bytes)
     {
-        return Err(STATUS_INSUFFICIENT_RESOURCES);
+        return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
     }
 
     let inserted = if !name.is_empty() {
-        crate::object::insert_named_typed(
-            start.as_ref(),
-            &name,
-            held,
-            (attrs & OBJ_PERMANENT) != 0,
-            (attrs & OBJ_OPENIF) != 0,
-            rq,
-        )?
+        crate::object::insert_named_typed(start.as_ref(), name, held, attrs, rq)?
     } else {
         crate::object::Inserted::unnamed(held)
     };
@@ -511,11 +505,7 @@ pub(super) fn create_job_object_core(
     } else {
         desired_access
     };
-    let (target_ref, access, existed) = inserted.authorize_or_resolve(
-        desired,
-        rq,
-        (attrs & nk_ntabi::ob::OBJ_FORCE_ACCESS_CHECK) != 0,
-    )?;
+    let (target_ref, access, existed) = inserted.authorize_or_resolve(desired, attrs, rq)?;
     let pending = handle::PendingHandle::reserve_typed(
         &target_ref,
         access,
@@ -533,12 +523,13 @@ pub(super) fn open_job_object_core(
     rq: &Requestor<'_>,
     desired_access: u32,
     oa: CapturedObjectAttributes,
-) -> Result<handle::PendingHandle, NTSTATUS> {
+) -> Result<handle::PendingHandle, NtError> {
+    oa.validate_for(&object::JOB_TYPE)?;
     let root = oa.root();
     let oa_attrs = oa.attributes();
     let name = oa.into_name().unwrap_or_default();
     if name.is_empty() {
-        return Err(STATUS_OBJECT_NAME_INVALID);
+        return Err(nk_ntabi::nt_err!(STATUS_OBJECT_NAME_INVALID));
     }
     let (found, granted) = crate::object::open_by_name_typed::<Job>(
         nk_ntabi::ob::Handle::from_raw(root),
@@ -584,7 +575,7 @@ pub(super) enum JobQueryPayload {
     CpuRate([u8; 16]),
     ProcessIdList {
         needed: u32,
-        out: Result<(Vec<u8>, NtSuccess), NTSTATUS>,
+        out: Result<(Vec<u8>, NtSuccess), NtError>,
     },
 }
 
@@ -594,11 +585,11 @@ pub(super) fn query_information_job_object_core(
     job_handle: nk_ntabi::ob::Handle,
     info_class: u32,
     length: u32,
-) -> Result<JobQueryPayload, NTSTATUS> {
+) -> Result<JobQueryPayload, NtError> {
     let job_ref = if job_handle.is_null() {
         super::process::CurrentProcess::get()
             .and_then(|cp| cp.with(super::process::Process::reference_job))
-            .ok_or(STATUS_ACCESS_DENIED)?
+            .ok_or(nk_ntabi::nt_err!(STATUS_ACCESS_DENIED))?
     } else {
         handle::lookup::<Job, JobQuery>(job_handle, rq)?.into_inner()
     };
@@ -641,7 +632,7 @@ pub(super) fn query_information_job_object_core(
                 u32::try_from(8usize.saturating_add(count.saturating_mul(size_of::<usize>())))
                     .unwrap_or(u32::MAX);
             let out = if length < 8 {
-                Err(STATUS_INFO_LENGTH_MISMATCH)
+                Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH))
             } else {
                 let max_fit = ((length as usize) - 8) / size_of::<usize>();
                 let fit = count.min(max_fit);
@@ -661,14 +652,14 @@ pub(super) fn query_information_job_object_core(
                         };
                         Ok((buf, st))
                     }
-                    Err(_) => Err(STATUS_INSUFFICIENT_RESOURCES),
+                    Err(_) => Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES)),
                 }
             };
             Ok(JobQueryPayload::ProcessIdList { needed, out })
         }
         JOB_OBJECT_GROUP_INFORMATION => Ok(JobQueryPayload::Group(0u16)),
         JOB_OBJECT_CPU_RATE_CONTROL_INFORMATION => Ok(JobQueryPayload::CpuRate([0u8; 16])),
-        _ => Err(STATUS_INVALID_INFO_CLASS),
+        _ => Err(nk_ntabi::nt_err!(STATUS_INVALID_INFO_CLASS)),
     }
 }
 
@@ -685,7 +676,7 @@ pub(super) enum JobSetInput {
 pub(super) fn set_information_job_object_core(
     rq: &Requestor<'_>,
     job_handle: nk_ntabi::ob::Handle,
-    read_input: impl FnOnce() -> Result<JobSetInput, NTSTATUS>,
+    read_input: impl FnOnce() -> Result<JobSetInput, NtError>,
 ) -> NtResult {
     let job_ref = handle::lookup::<Job, JobSetAttributes>(job_handle, rq)?;
     match read_input()? {

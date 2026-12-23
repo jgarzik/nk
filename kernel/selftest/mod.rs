@@ -110,7 +110,9 @@ use nk_ntabi::status::NTSTATUS;
 /// Open `name` the way the oracle's plain `open` step does, for a
 /// handle.
 fn open(name: &str) -> Result<u64, NTSTATUS> {
-    file::open(&OpenRequest::new(name)).map(|(handle, _)| handle)
+    file::open(&OpenRequest::new(name))
+        .map(|(handle, _)| handle)
+        .map_err(nk_ntabi::status::NtError::as_raw)
 }
 
 /// Open `name` as [`open`] does, on behalf of user mode: the handle is
@@ -124,7 +126,9 @@ pub(super) fn with_kernel_rq<R>(f: impl FnOnce(&crate::syscall::capture::Request
 
 fn open_as_user(name: &str) -> Result<u64, NTSTATUS> {
     let request = OpenRequest::new(name);
-    file::open_for(&request, &crate::syscall::capture::Requestor::user()).map(|(handle, _)| handle)
+    file::open_for(&request, &crate::syscall::capture::Requestor::user())
+        .map(|(handle, _)| handle)
+        .map_err(nk_ntabi::status::NtError::as_raw)
 }
 
 /// Where the tests that make requests as user mode keep the two

@@ -112,7 +112,7 @@ pub(super) struct CreateUserProcessOutputs {
 pub(super) fn create_user_process_core(
     rq: &capture::Requestor<'_>,
     input: CreateUserProcessInput,
-    write_outputs: impl FnOnce(CreateUserProcessOutputs) -> Result<(), NTSTATUS>,
+    write_outputs: impl FnOnce(CreateUserProcessOutputs) -> Result<(), NtError>,
 ) -> NtResult {
     let CreateUserProcessInput {
         process_desired_access,
@@ -188,7 +188,7 @@ pub(super) fn create_user_process_core(
         .into_inner()
     } else {
         process::CurrentProcess::get()
-            .ok_or(STATUS_INVALID_HANDLE)?
+            .ok_or(nk_ntabi::nt_err!(STATUS_INVALID_HANDLE))?
             .reference()
     };
 
@@ -268,7 +268,7 @@ pub(super) fn create_user_process_core(
 
     let caller_suspended = (thread_flags & THREAD_CREATE_FLAGS_CREATE_SUSPENDED) != 0;
 
-    let setup_res = (|| -> Result<ObRef<crate::kcore::thread::Thread>, NTSTATUS> {
+    let setup_res = (|| -> Result<ObRef<crate::kcore::thread::Thread>, NtError> {
         let same_parent = process::CurrentProcess::get().is_some_and(|cp| cp.ptr_eq(&parent_ref));
         if let Some(ref cp) = captured_params {
             if same_parent {
@@ -293,21 +293,15 @@ pub(super) fn create_user_process_core(
 
         if initial_session_id != 0 {
             let st = session::set_process_session(&proc_ref, initial_session_id);
-            if !nt_success(st) {
-                return Err(st);
-            }
+            NtSuccess::from_status(st)?;
         }
 
         if let Some(first_job) = job_refs.first() {
             let st = job::assign_process(first_job, &proc_ref);
-            if !nt_success(st) {
-                return Err(st);
-            }
+            NtSuccess::from_status(st)?;
         } else if let Some(jr) = parent_ref.reference_job() {
             let st = job::assign_process(&jr, &proc_ref);
-            if !nt_success(st) {
-                return Err(st);
-            }
+            NtSuccess::from_status(st)?;
         }
 
         let (entry, peb_va, stack_reserve, stack_commit, image_info) = match proc_ref.user_state() {
@@ -318,7 +312,7 @@ pub(super) fn create_user_process_core(
                 s.image_info.CommittedStackSize,
                 s.image_info,
             ),
-            None => return Err(STATUS_UNSUCCESSFUL),
+            None => return Err(nk_ntabi::nt_err!(STATUS_UNSUCCESSFUL)),
         };
         let th_ref = user::create_thread(
             &proc_ref,
@@ -389,7 +383,7 @@ pub(super) fn create_user_process_core(
         Ok(t) => t,
         Err(st) => {
             user::mark_process_terminated(&proc_ref, STATUS_CANCELLED);
-            return Err(st.into());
+            return Err(st);
         }
     };
 

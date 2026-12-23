@@ -24,9 +24,9 @@ pub(super) fn flush_install_ui_language(rq: &Requestor<'_>, install_ui_language:
 
 /// Core implementation of `NtInitializeNlsFiles`: map `locale.nls` into the
 /// calling process, returning `(base, size)`.
-pub(super) fn initialize_nls_files_core() -> Result<(u64, usize), NTSTATUS> {
+pub(super) fn initialize_nls_files_core() -> Result<(u64, usize), NtError> {
     let me = crate::process::process::CurrentProcess::get()
-        .ok_or(STATUS_INVALID_PARAMETER)?
+        .ok_or(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER))?
         .reference();
     crate::process::sysdll::map_locale_nls_into(&me)
 }
@@ -36,9 +36,9 @@ pub(super) fn initialize_nls_files_core() -> Result<(u64, usize), NTSTATUS> {
 pub(super) fn get_nls_section_ptr_core(
     nls_type: u32,
     code_page: u32,
-) -> Result<(u64, u32), NTSTATUS> {
+) -> Result<(u64, u32), NtError> {
     let me = crate::process::process::CurrentProcess::get()
-        .ok_or(STATUS_INVALID_PARAMETER)?
+        .ok_or(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER))?
         .reference();
     crate::process::sysdll::map_nls_section_into(&me, nls_type, code_page)
 }

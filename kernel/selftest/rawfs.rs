@@ -31,7 +31,9 @@ fn open(name: &str, access: u32) -> Result<u64, NTSTATUS> {
         share_access: SHARE_READ_WRITE,
         ..OpenRequest::new(name)
     };
-    file::open(&request).map(|(handle, _)| handle)
+    file::open(&request)
+        .map(|(handle, _)| handle)
+        .map_err(nk_ntabi::status::NtError::as_raw)
 }
 
 /// The test disk's device and its block's flags and mounted device.
@@ -139,7 +141,7 @@ fn mount() -> Result<(), &'static str> {
             ..OpenRequest::new(testdisk::NAME)
         };
         match file::open(&excl) {
-            Err(STATUS_SHARING_VIOLATION) => {}
+            Err(st) if st.as_raw() == STATUS_SHARING_VIOLATION => {}
             Ok((other, _)) => {
                 file::close(other);
                 return Err("RAW allowed a conflicting exclusive open");

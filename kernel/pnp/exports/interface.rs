@@ -197,7 +197,7 @@ pub(crate) unsafe extern "C" fn IoSetDeviceInterfacePropertyData(
     };
     match done {
         Ok(()) => STATUS_SUCCESS,
-        Err(status) => status,
+        Err(status) => status.as_raw(),
     }
 }
 
@@ -291,6 +291,6 @@ pub(crate) unsafe extern "C" fn IoOpenDeviceInterfaceRegistryKey(
             unsafe { device_interface_key.write(h) };
             STATUS_SUCCESS
         }
-        Err(st) => st,
+        Err(st) => st.as_raw(),
     }
 }

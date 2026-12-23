@@ -114,11 +114,9 @@ pub(super) fn accept_lpc_connect_core(
             remove_delivered_sender(message_id);
             pair
         }
-        Err(e) => return Err(alpc_err(e).into()),
+        Err(e) => return Err(alpc_err(e)),
     };
-    Ok(finish_accept_server_port_handle(
-        rq, srv_opt, 0, ready_wake,
-    )?)
+    finish_accept_server_port_handle(rq, srv_opt, 0, ready_wake)
 }
 
 /// `NtCompleteConnectPort` (1 arg): legacy LPC completion (no-op once

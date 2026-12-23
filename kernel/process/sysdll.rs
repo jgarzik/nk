@@ -81,12 +81,12 @@ fn wide(s: &str) -> Vec<u16> {
 }
 
 /// Open a kernel-owned system file during boot / sysdll initialization.
-fn open_system_file(req: &OpenRequest<'_>) -> Result<KernelFile, NTSTATUS> {
+fn open_system_file(req: &OpenRequest<'_>) -> Result<KernelFile, NtError> {
     KernelFile::open_kernel(req).map(|(kf, _)| kf)
 }
 
 /// Read an entire fixed system file (`ntdll.dll`, NLS tables) under `KernelMode`.
-fn read_system_file(path: &str) -> Result<Vec<u8>, NTSTATUS> {
+fn read_system_file(path: &str) -> Result<Vec<u8>, NtError> {
     file::read_kernel_file_bytes(path)
 }
 
@@ -187,7 +187,7 @@ fn discover_volumes() -> Vec<String> {
 /// and `\Device` enumeration (`HarddiskVolume*`, `Ramdisk*`), preferring the
 /// volume matching `BootInfo::system_partition` and falling back to the first
 /// volume containing `\Windows\System32\ntdll.dll`.
-pub(crate) fn ensure_system_root(info: &BootInfo) -> Result<(), NTSTATUS> {
+pub(crate) fn ensure_system_root(info: &BootInfo) -> Result<(), NtError> {
     let sysroot = wide("\\SystemRoot");
     if object::lookup(None, &sysroot).is_ok() {
         return Ok(());
@@ -251,7 +251,7 @@ pub(crate) fn ensure_system_root(info: &BootInfo) -> Result<(), NTSTATUS> {
         unsafe { crate::kcore::wait::wait(None, Some(-1_000_000)) };
     }
     let Some(target) = chosen.or(fallback) else {
-        return Err(STATUS_OBJECT_NAME_NOT_FOUND);
+        return Err(nk_ntabi::nt_err!(STATUS_OBJECT_NAME_NOT_FOUND));
     };
 
     let boot_dev = wide("\\Device\\BootDevice");
@@ -263,8 +263,8 @@ pub(crate) fn ensure_system_root(info: &BootInfo) -> Result<(), NTSTATUS> {
         }
     }
     let st = object::insert_link(&sysroot, &wide("\\Device\\BootDevice\\Windows"));
-    if st != STATUS_SUCCESS && st != STATUS_OBJECT_NAME_COLLISION {
-        return Err(st);
+    if st != STATUS_OBJECT_NAME_COLLISION {
+        NtSuccess::from_status(st)?;
     }
     kprintln!(
         "ps: \\Device\\BootDevice -> {target}, \\SystemRoot -> \\Device\\BootDevice\\Windows"
@@ -274,8 +274,8 @@ pub(crate) fn ensure_system_root(info: &BootInfo) -> Result<(), NTSTATUS> {
 
 /// Lay out a PE32+ file into a temporary virtual image buffer and resolve the
 /// required `ntdll.dll` exports.
-fn parse_ntdll_exports(bytes: &[u8]) -> Result<NtdllExports, NTSTATUS> {
-    let pe = Pe::parse(bytes).map_err(|_| STATUS_INVALID_IMAGE_FORMAT)?;
+fn parse_ntdll_exports(bytes: &[u8]) -> Result<NtdllExports, NtError> {
+    let pe = Pe::parse(bytes).map_err(|_| nk_ntabi::nt_err!(STATUS_INVALID_IMAGE_FORMAT))?;
     let h = pe.headers();
     let img_sz = (h.size_of_image as usize).next_multiple_of(PAGE_SIZE);
     let mut image = vec![0u8; img_sz];
@@ -289,18 +289,18 @@ fn parse_ntdll_exports(bytes: &[u8]) -> Result<NtdllExports, NTSTATUS> {
             image[rva..rva + copy_len].copy_from_slice(&bytes[raw_off..raw_off + copy_len]);
         }
     }
-    let Some(exports) =
-        Exports::parse(&image, h.dir(DIR_EXPORT)).map_err(|_| STATUS_INVALID_IMAGE_FORMAT)?
+    let Some(exports) = Exports::parse(&image, h.dir(DIR_EXPORT))
+        .map_err(|_| nk_ntabi::nt_err!(STATUS_INVALID_IMAGE_FORMAT))?
     else {
-        return Err(STATUS_INVALID_IMAGE_FORMAT);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_IMAGE_FORMAT));
     };
-    let resolve = |sym: &[u8]| -> Result<u32, NTSTATUS> {
+    let resolve = |sym: &[u8]| -> Result<u32, NtError> {
         match exports
             .by_name(sym)
-            .map_err(|_| STATUS_INVALID_IMAGE_FORMAT)?
+            .map_err(|_| nk_ntabi::nt_err!(STATUS_INVALID_IMAGE_FORMAT))?
         {
             Some(Export::Rva(rva)) => Ok(rva),
-            _ => Err(STATUS_PROCEDURE_NOT_FOUND),
+            _ => Err(nk_ntabi::nt_err!(STATUS_PROCEDURE_NOT_FOUND)),
         }
     };
     Ok(NtdllExports {
@@ -316,7 +316,7 @@ fn parse_ntdll_exports(bytes: &[u8]) -> Result<NtdllExports, NTSTATUS> {
 }
 
 /// Ensure `ntdll.dll`, NLS, and API-Set v6 sections are loaded and cached.
-pub(crate) fn ensure_loaded() -> Result<(), NTSTATUS> {
+pub(crate) fn ensure_loaded() -> Result<(), NtError> {
     if SYSDLL.read().is_some() {
         return Ok(());
     }
@@ -375,15 +375,17 @@ pub(crate) fn ensure_loaded() -> Result<(), NTSTATUS> {
 
 /// Map `ntdll.dll`, the read-only NLS tables, and the API-Set v6 schema into
 /// `process`, and patch `ntdll!LdrSystemDllInitBlock` in `process`'s address space.
-pub(crate) fn map_into_process(
-    process: &super::process::Process,
-) -> Result<MappedSysDll, NTSTATUS> {
+pub(crate) fn map_into_process(process: &super::process::Process) -> Result<MappedSysDll, NtError> {
     ensure_loaded()?;
-    let space = process.space().ok_or(STATUS_INVALID_PARAMETER)?;
+    let space = process
+        .space()
+        .ok_or(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER))?;
 
     let (ntdll_base, ntdll_size, exports, nls_base, oem_off, case_off, apiset_base) = {
         let guard = SYSDLL.read();
-        let cached = guard.as_ref().ok_or(STATUS_UNSUCCESSFUL)?;
+        let cached = guard
+            .as_ref()
+            .ok_or(nk_ntabi::nt_err!(STATUS_UNSUCCESSFUL))?;
         // SAFETY: `cached.*_section` are live `SECTION_TYPE` objects held by `guard`.
         let (ntdll_base, ntdll_size, _) = unsafe {
             memory::view::map_view_in_space(
@@ -465,7 +467,7 @@ pub(crate) fn map_into_process(
             .map_err(|_| ())
     });
     if patch_res.is_err() {
-        return Err(STATUS_ACCESS_VIOLATION);
+        return Err(nk_ntabi::nt_err!(STATUS_ACCESS_VIOLATION));
     }
 
     Ok(MappedSysDll {
@@ -489,8 +491,10 @@ fn map_cached_nls_file(
     process: &super::process::Process,
     cache: &PushLock<Option<CachedNlsBlob>>,
     paths: &[&str],
-) -> Result<(u64, usize), NTSTATUS> {
-    let space = process.space().ok_or(STATUS_INVALID_PARAMETER)?;
+) -> Result<(u64, usize), NtError> {
+    let space = process
+        .space()
+        .ok_or(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER))?;
     if cache.read().is_none() {
         let mut loaded: Option<Vec<u8>> = None;
         for path in paths {
@@ -502,7 +506,7 @@ fn map_cached_nls_file(
             }
         }
         let Some(bytes) = loaded else {
-            return Err(STATUS_OBJECT_NAME_NOT_FOUND);
+            return Err(nk_ntabi::nt_err!(STATUS_OBJECT_NAME_NOT_FOUND));
         };
         let size = bytes.len();
         let section = memory::view::create_pagefile_section_from_bytes(&bytes, PAGE_READONLY)?;
@@ -512,7 +516,9 @@ fn map_cached_nls_file(
         }
     }
     let guard = cache.read();
-    let cached = guard.as_ref().ok_or(STATUS_OBJECT_NAME_NOT_FOUND)?;
+    let cached = guard
+        .as_ref()
+        .ok_or(nk_ntabi::nt_err!(STATUS_OBJECT_NAME_NOT_FOUND))?;
     // SAFETY: `cached.section` is a live `SECTION_TYPE` object held by `guard`.
     let (base, _, _) = unsafe {
         memory::view::map_view_in_space(
@@ -532,7 +538,7 @@ fn map_cached_nls_file(
 /// Map `\SystemRoot\System32\locale.nls` read-only into `process`.
 pub(crate) fn map_locale_nls_into(
     process: &super::process::Process,
-) -> Result<(u64, usize), NTSTATUS> {
+) -> Result<(u64, usize), NtError> {
     map_cached_nls_file(
         process,
         &LOCALE_NLS,
@@ -545,8 +551,10 @@ pub(crate) fn map_nls_section_into(
     process: &super::process::Process,
     nls_type: u32,
     code_page: u32,
-) -> Result<(u64, u32), NTSTATUS> {
-    let space = process.space().ok_or(STATUS_INVALID_PARAMETER)?;
+) -> Result<(u64, u32), NtError> {
+    let space = process
+        .space()
+        .ok_or(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER))?;
     match nls_type {
         // Code page section (`C_<cp>.NLS`).
         11 => {
@@ -564,11 +572,13 @@ pub(crate) fn map_nls_section_into(
                 }
             }
             let path = format!("\\SystemRoot\\System32\\C_{code_page}.NLS");
-            let bytes = read_system_file(&path).map_err(|_| STATUS_OBJECT_NAME_NOT_FOUND)?;
+            let bytes = read_system_file(&path)
+                .map_err(|_| nk_ntabi::nt_err!(STATUS_OBJECT_NAME_NOT_FOUND))?;
             if bytes.is_empty() {
-                return Err(STATUS_OBJECT_NAME_NOT_FOUND);
+                return Err(nk_ntabi::nt_err!(STATUS_OBJECT_NAME_NOT_FOUND));
             }
-            let len = u32::try_from(bytes.len()).map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
+            let len = u32::try_from(bytes.len())
+                .map_err(|_| nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES))?;
             let section = memory::view::create_pagefile_section_from_bytes(&bytes, PAGE_READONLY)?;
             // SAFETY: `section` is live.
             let (base, _, _) = unsafe {
@@ -595,9 +605,10 @@ pub(crate) fn map_nls_section_into(
                     "\\SystemRoot\\System32\\SortDefault.nls",
                 ],
             )?;
-            let size_u32 = u32::try_from(size).map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
+            let size_u32 = u32::try_from(size)
+                .map_err(|_| nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES))?;
             Ok((base, size_u32))
         }
-        _ => Err(STATUS_OBJECT_NAME_NOT_FOUND),
+        _ => Err(nk_ntabi::nt_err!(STATUS_OBJECT_NAME_NOT_FOUND)),
     }
 }

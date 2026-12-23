@@ -224,7 +224,7 @@ fn create_umdf_directory() -> Result<(), &'static str> {
     crate::object::create_kernel_directory(&path, &explicit).map_err(|st| {
         kprintln!(
             "io: \\UMDFCommunicationPorts not made: {:#010x}",
-            st.cast_unsigned()
+            st.as_raw().cast_unsigned()
         );
         FAILED
     })
@@ -264,7 +264,10 @@ pub(crate) fn start_boot_services(info: &nk_bootinfo::BootInfo) -> Result<(), &'
             start_boot_ramdisk(info);
         }
         if let Err(st) = crate::process::sysdll::ensure_system_root(info) {
-            kprintln!("io: ensure_system_root after Start=0 failed: {st:#010x}");
+            kprintln!(
+                "io: ensure_system_root after Start=0 failed: {:#010x}",
+                st.as_raw()
+            );
         } else {
             crate::registry::hive::load_drivers_hive();
         }
@@ -368,12 +371,12 @@ fn parse_service_key_path(
     rq: &Requestor<'_>,
     routine: &str,
     path: &[u16],
-) -> Result<String, NTSTATUS> {
+) -> Result<String, NtError> {
     let (root, rest) = crate::object::lookup(None, path)?;
     let is_key = root.is(&crate::object::object::KEY_TYPE);
     drop(root);
     if !is_key {
-        return Err(STATUS_OBJECT_TYPE_MISMATCH);
+        return Err(nk_ntabi::nt_err!(STATUS_OBJECT_TYPE_MISMATCH));
     }
     // What follows `\Registry`, without its backslash.
     let rest = rest.get(1..).unwrap_or(&[]);
@@ -389,10 +392,10 @@ fn parse_service_key_path(
     let Some(name) = name else {
         let rest = String::from_utf16_lossy(rest);
         if !registry::exists(&rest) {
-            return Err(STATUS_OBJECT_NAME_NOT_FOUND);
+            return Err(nk_ntabi::nt_err!(STATUS_OBJECT_NAME_NOT_FOUND));
         }
         if rq.is_user() {
-            return Err(STATUS_NOT_IMPLEMENTED);
+            return Err(nk_ntabi::nt_err!(STATUS_NOT_IMPLEMENTED));
         }
         crate::debug::bugcheck(format_args!(
             "{routine}: key \\Registry\\{rest} is not under ...\\Services, which is not implemented"
@@ -402,13 +405,13 @@ fn parse_service_key_path(
 }
 
 /// Check `SeLoadDriverPrivilege` for user-mode driver load/unload calls.
-pub(super) fn require_load_driver_privilege(rq: &Requestor<'_>) -> Result<(), NTSTATUS> {
+pub(super) fn require_load_driver_privilege(rq: &Requestor<'_>) -> Result<(), NtError> {
     if !rq.is_user() {
         return Ok(());
     }
     if !crate::security::access::has_privilege_id(nk_security::token::SE_LOAD_DRIVER_PRIVILEGE, rq)
     {
-        return Err(STATUS_PRIVILEGE_NOT_HELD);
+        return Err(nk_ntabi::nt_err!(STATUS_PRIVILEGE_NOT_HELD));
     }
     Ok(())
 }
@@ -421,7 +424,7 @@ pub(super) fn load_driver_core(rq: &Requestor<'_>, path: &[u16]) -> NtResult {
             driver::reinitialize_drivers();
             Ok(NtSuccess::SUCCESS)
         }
-        Err(error) => Err(error.status().into()),
+        Err(error) => NtSuccess::from_status(error.status()),
     }
 }
 

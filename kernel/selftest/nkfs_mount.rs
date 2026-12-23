@@ -333,7 +333,9 @@ fn create_device(
 }
 
 fn open(name: &str) -> Result<u64, NTSTATUS> {
-    file::open(&OpenRequest::new(name)).map(|(handle, _)| handle)
+    file::open(&OpenRequest::new(name))
+        .map(|(handle, _)| handle)
+        .map_err(nk_ntabi::status::NtError::as_raw)
 }
 
 fn check(r: &mut Report, name: &str, ok: bool, why: &str) {

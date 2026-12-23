@@ -271,16 +271,23 @@ pub(crate) unsafe extern "C" fn ExGetSharedWaiterCount(resource: *mut ERESOURCE)
 }
 
 /// `ExInitializeFastResource`: initialize an `ERESOURCE` as a fast executive
-/// resource (`Flag |= 1`).
+/// resource (`Flag |= 1`; `flags & 1` also sets `Flag |= 0x40`).
 ///
 /// # Safety
 /// `resource` points to uninitialized or deleted `ERESOURCE` storage.
-pub(crate) unsafe extern "C" fn ExInitializeFastResource(resource: *mut ERESOURCE) -> NTSTATUS {
+pub(crate) unsafe extern "C" fn ExInitializeFastResource(
+    resource: *mut ERESOURCE,
+    flags: u32,
+) -> NTSTATUS {
+    if flags & !1 != 0 {
+        return nk_ntabi::status::STATUS_INVALID_PARAMETER;
+    }
     // SAFETY: per the contract.
     let st = init(unsafe { &mut *resource.cast::<MaybeUninit<ERESOURCE>>() });
     if st == STATUS_SUCCESS {
+        let extra = if flags & 1 != 0 { 0x40 } else { 0 };
         // SAFETY: `resource` was just initialized above and is exclusively owned.
-        unsafe { (*resource).Flag |= 1 };
+        unsafe { (*resource).Flag |= 1 | extra };
     }
     st
 }

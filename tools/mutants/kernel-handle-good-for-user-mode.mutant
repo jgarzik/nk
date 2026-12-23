@@ -3,5 +3,5 @@
 scenario: x86_64
 fails: ob.handle-access
 file: kernel/object/handle.rs
-replace:     let index = handle_index(handle, rq.is_kernel()).ok_or(STATUS_INVALID_HANDLE)?;
-with:     let index = handle_index(handle, true).ok_or(STATUS_INVALID_HANDLE)?;
+replace:         handle_index(handle, rq.is_kernel()).ok_or(nk_ntabi::nt_err!(STATUS_INVALID_HANDLE))?;
+with:         handle_index(handle, true).ok_or(nk_ntabi::nt_err!(STATUS_INVALID_HANDLE))?;

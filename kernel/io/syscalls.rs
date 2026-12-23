@@ -33,7 +33,7 @@ impl IosbSink for UserOut<'_, IO_STATUS_BLOCK> {
         UserOut::addr(self)
     }
 
-    fn write_iosb(self, iosb: IO_STATUS_BLOCK) -> Result<(), NTSTATUS> {
+    fn write_iosb(self, iosb: IO_STATUS_BLOCK) -> Result<(), NtError> {
         UserOut::write_iosb(self, iosb)
     }
 
@@ -74,7 +74,7 @@ pub(crate) fn create_file(
 ) -> NtResult {
     let oa = object_attributes
         .capture_oa()?
-        .ok_or(STATUS_INVALID_PARAMETER)?;
+        .ok_or(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER))?;
     let allocation_size = allocation_size.read_opt()?.unwrap_or(0);
     const MAX_EA_LENGTH: u32 = 64 * 1024;
     let ea_data = if !ea_buffer.is_null() && ea_length != 0 {
@@ -140,7 +140,7 @@ pub(crate) fn query_attributes_file(
 ) -> NtResult {
     let oa = object_attributes
         .capture_oa()?
-        .ok_or(STATUS_INVALID_PARAMETER)?;
+        .ok_or(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER))?;
     let (status, basic) = zwfile::query_attributes_file_core(rq, oa)?;
     if nt_success(status) {
         file_information.copy_from_slice(&basic)?;
@@ -153,7 +153,7 @@ pub(crate) fn query_attributes_file(
 fn capture_transfer_offset(
     major: u8,
     byte_offset: UserIn<'_, i64>,
-) -> Result<Option<i64>, NTSTATUS> {
+) -> Result<Option<i64>, NtError> {
     const FILE_WRITE_TO_END_OF_FILE: i64 = -1;
     const FILE_USE_FILE_POINTER_POSITION: i64 = -2;
     match byte_offset.read_opt()? {
@@ -161,7 +161,7 @@ fn capture_transfer_offset(
         Some(FILE_WRITE_TO_END_OF_FILE) if major == IRP_MJ_WRITE => {
             Ok(Some(FILE_WRITE_TO_END_OF_FILE))
         }
-        Some(v) if v < 0 => Err(STATUS_INVALID_PARAMETER),
+        Some(v) if v < 0 => Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER)),
         Some(v) => Ok(Some(v)),
     }
 }
@@ -387,7 +387,7 @@ pub(crate) fn set_information_file(
             move || match file_information_class {
                 FILE_COMPLETION_INFORMATION_CLASS => {
                     if len < size_of::<FILE_COMPLETION_INFORMATION>() {
-                        return Err(STATUS_INFO_LENGTH_MISMATCH);
+                        return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
                     }
                     Ok(LocalSetFileInfo::Completion(
                         file_information.read::<FILE_COMPLETION_INFORMATION>()?,
@@ -395,7 +395,7 @@ pub(crate) fn set_information_file(
                 }
                 FILE_IO_COMPLETION_NOTIFICATION_CLASS => {
                     if len < size_of::<FILE_IO_COMPLETION_NOTIFICATION_INFORMATION>() {
-                        return Err(STATUS_INFO_LENGTH_MISMATCH);
+                        return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
                     }
                     Ok(LocalSetFileInfo::CompletionNotification(
                         file_information.read::<FILE_IO_COMPLETION_NOTIFICATION_INFORMATION>()?,
@@ -403,7 +403,7 @@ pub(crate) fn set_information_file(
                 }
                 FILE_POSITION_INFORMATION => {
                     if len < 8 {
-                        return Err(STATUS_INFO_LENGTH_MISMATCH);
+                        return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
                     }
                     let mut raw = [0u8; 8];
                     file_information.copy_to_slice(&mut raw)?;
@@ -411,7 +411,7 @@ pub(crate) fn set_information_file(
                 }
                 _ => {
                     if len < 4 {
-                        return Err(STATUS_INFO_LENGTH_MISMATCH);
+                        return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
                     }
                     let mut raw = [0u8; 4];
                     file_information.copy_to_slice(&mut raw)?;
@@ -606,7 +606,7 @@ pub(crate) fn query_full_attributes_file(
 ) -> NtResult {
     let oa = object_attributes
         .capture_oa()?
-        .ok_or(STATUS_INVALID_PARAMETER)?;
+        .ok_or(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER))?;
     let (status, net_info) = zwfile::query_full_attributes_file_core(rq, oa)?;
     if nt_success(status) {
         file_information.copy_from_slice(&net_info)?;
@@ -623,7 +623,7 @@ pub(crate) fn delete_file(
 ) -> NtResult {
     let oa = object_attributes
         .capture_oa()?
-        .ok_or(STATUS_INVALID_PARAMETER)?;
+        .ok_or(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER))?;
     zwfile::delete_file_core(rq, oa)
 }
 
@@ -695,7 +695,7 @@ pub(crate) fn create_named_pipe_file(
 ) -> NtResult {
     let oa = object_attributes
         .capture_oa()?
-        .ok_or(STATUS_INVALID_PARAMETER)?;
+        .ok_or(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER))?;
     let (timeout_specified, timeout_val) = match default_timeout.read_opt()? {
         Some(v) => (1u8, v),
         None => (0u8, 0i64),
@@ -836,11 +836,11 @@ pub(crate) fn set_ea_file(
     let captured = buffer.capture_bytes(length as usize)?;
     if let Err((status, err_off)) = file::validate_ea_buffer(captured.as_slice()) {
         let iosb = IO_STATUS_BLOCK {
-            Status: status,
+            Status: status.as_raw(),
             Information: err_off,
         };
         io_status_block.write_iosb(iosb).ok();
-        return Err(status.into());
+        return Err(status);
     }
     let r = zwfile::set_ea_file_core(rq, file_handle, &captured)?;
     finish_iosb(io_status_block, r)
@@ -906,11 +906,11 @@ pub(crate) fn set_quota_information_file(
     let captured = buffer.capture_bytes(length as usize)?;
     if let Err((status, off)) = file::validate_quota_buffer(captured.as_slice(), aligned8) {
         let iosb = IO_STATUS_BLOCK {
-            Status: status,
+            Status: status.as_raw(),
             Information: off,
         };
         io_status_block.write_iosb(iosb).ok();
-        return Err(status.into());
+        return Err(status);
     }
     let r = zwfile::set_quota_file_core(rq, file_handle, &captured)?;
     finish_iosb(io_status_block, r)
@@ -952,7 +952,7 @@ fn scatter_gather_adapter(
     }
     let array_bytes = n_segs
         .checked_mul(size_of::<u64>())
-        .ok_or(STATUS_INVALID_PARAMETER)?;
+        .ok_or(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER))?;
     if segment_array.addr().checked_add(array_bytes).is_none() {
         return Err(nk_ntabi::nt_err!(STATUS_ACCESS_VIOLATION));
     }
@@ -1077,7 +1077,7 @@ pub(crate) fn open_io_completion(
 ) -> NtResult {
     let oa = object_attributes
         .capture_oa()?
-        .ok_or(STATUS_INVALID_PARAMETER)?;
+        .ok_or(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER))?;
     let pending = completion::open_io_completion_core(rq, desired_access, oa)?;
     pending.publish_to(io_completion_handle)?;
     Ok(NtSuccess::SUCCESS)

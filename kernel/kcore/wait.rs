@@ -703,7 +703,7 @@ impl Event {
     pub(crate) fn try_boxed(
         kind: EventKind,
         signaled: bool,
-    ) -> Result<core::pin::Pin<alloc::boxed::Box<Self>>, nk_ntabi::status::NTSTATUS> {
+    ) -> Result<core::pin::Pin<alloc::boxed::Box<Self>>, nk_ntabi::status::NtError> {
         let slot = crate::rt::try_box(core::mem::MaybeUninit::<Self>::uninit())?;
         let raw = alloc::boxed::Box::into_raw(slot).cast::<Self>();
         // SAFETY: `raw` is a uniquely owned heap allocation at its final address.
@@ -1078,9 +1078,11 @@ pub(crate) fn init_semaphore(
 pub(crate) unsafe fn try_release_semaphore(
     semaphore: *mut KSEMAPHORE,
     adjustment: i32,
-) -> Result<i32, nk_ntabi::status::NTSTATUS> {
+) -> Result<i32, nk_ntabi::status::NtError> {
     if adjustment <= 0 {
-        return Err(nk_ntabi::status::STATUS_INVALID_PARAMETER);
+        return Err(nk_ntabi::nt_err!(
+            nk_ntabi::status::STATUS_INVALID_PARAMETER
+        ));
     }
     let header = semaphore
         .wrapping_byte_add(core::mem::offset_of!(KSEMAPHORE, Header))
@@ -1095,7 +1097,9 @@ pub(crate) unsafe fn try_release_semaphore(
         // SAFETY: `lock` holds `semaphore`'s `ObjectLock`.
         let limit = unsafe { limit_slot.read() };
         let Some(count) = nk_kcore::wait::semaphore_release(previous, adjustment, limit) else {
-            return Err(nk_ntabi::status::STATUS_SEMAPHORE_LIMIT_EXCEEDED);
+            return Err(nk_ntabi::nt_err!(
+                nk_ntabi::status::STATUS_SEMAPHORE_LIMIT_EXCEEDED
+            ));
         };
         lock.set_signal_state(count);
         (previous, lock.satisfy())

@@ -70,6 +70,10 @@ fn run(r: &mut Report, _info: &BootInfo) {
             x64::check_private_namespace_boundary,
         ),
         (
+            "ob-symlinks-and-attributes",
+            x64::check_ob_symlinks_and_attributes,
+        ),
+        (
             "system-view-and-decommit",
             x64::check_system_view_and_decommit,
         ),
@@ -129,29 +133,27 @@ mod x64 {
         crate::testhooks::with_user_previous_mode(f)
     }
 
-    /// Run `f` attached to a fresh minimal user process (`KeStackAttachProcess`)
+    /// Run `f` attached to an existing user process (`KeStackAttachProcess`)
     /// inside a driver-role `seh::call` boundary so this Ring-3 stand-in test
     /// harness can populate `USER_RW` test buffers under hardware SMAP/PAN.
-    fn with_attached_proc<R, F: FnOnce(*mut process::Process) -> R>(
-        name: &[u8],
+    fn with_attached_ref<R, F: FnOnce(*mut process::Process) -> R>(
+        proc_ref: &object::ObRef<process::Process>,
         f: F,
     ) -> Result<R, &'static str> {
         extern "C" fn run_harness<R, F: FnOnce(*mut process::Process) -> R>(
             proc: *mut process::Process,
             slot: *mut (Option<F>, Option<R>),
         ) -> usize {
-            // SAFETY: `slot` lives on `with_attached_proc`'s stack frame.
+            // SAFETY: `slot` lives on `with_attached_ref`'s stack frame.
             let (func, out) = unsafe { &mut *slot };
             if let Some(f) = func.take() {
                 *out = Some(f(proc));
             }
             0
         }
-        let proc_ref = process::create_minimal(name, process::system_ref(), false)
-            .map_err(|_| "failed to create test process")?;
         let proc = proc_ref.as_ptr();
         let mut slot = (Some(f), None);
-        process::with_attached_process(&proc_ref, |_| {
+        process::with_attached_process(proc_ref, |_| {
             // SAFETY: `proc` is kept alive by `proc_ref`; `slot` lives on this frame.
             unsafe {
                 crate::kcore::seh::call(
@@ -161,8 +163,21 @@ mod x64 {
                 );
             }
         });
-        drop(proc_ref);
         slot.1.ok_or("attached hardening closure did not run")
+    }
+
+    /// Run `f` attached to a fresh minimal user process (`KeStackAttachProcess`)
+    /// inside a driver-role `seh::call` boundary so this Ring-3 stand-in test
+    /// harness can populate `USER_RW` test buffers under hardware SMAP/PAN.
+    fn with_attached_proc<R, F: FnOnce(*mut process::Process) -> R>(
+        name: &[u8],
+        f: F,
+    ) -> Result<R, &'static str> {
+        let proc_ref = process::create_minimal(name, process::system_ref(), false)
+            .map_err(|_| "failed to create test process")?;
+        let out = with_attached_ref(&proc_ref, f);
+        drop(proc_ref);
+        out
     }
 
     /// Allocate `bytes` of RW user memory in the currently attached user process.
@@ -4443,17 +4458,49 @@ nk_harden_ss_end:
             let ubuf = alloc_user_buf(memory::PAGE_SIZE)?;
 
             // 1. `NtDuplicateObject` must deny access escalation in UserMode when
-            //    the caller's effective token is denied by the object's default SD
-            //   (default SD grants SYSTEM full access, not Everyone).
+            //    the caller's effective token is denied by the object's SD
+            //    (a named event gets the default SYSTEM-only SD, not Everyone),
+            //    while an unnamed (null-SD) event allows expansion per Windows 10.
             let ev_slot = ubuf.cast::<nk_ntabi::ob::Handle>();
+            let name_wide: alloc::vec::Vec<u16> = "\\BaseNamedObjects\\nk_hardening_dup_ev"
+                .encode_utf16()
+                .collect();
+            let name_dst = ubuf.wrapping_add(0x400).cast::<u16>();
+            for (i, &u) in name_wide.iter().enumerate() {
+                // SAFETY: `ubuf + 0x400` is writable mapped user memory.
+                unsafe { name_dst.add(i).write(u) };
+            }
+            let us_slot = ubuf
+                .wrapping_add(0x380)
+                .cast::<nk_ntabi::io::UNICODE_STRING>();
+            // SAFETY: `ubuf + 0x380` is writable mapped user memory.
+            unsafe {
+                us_slot.write(nk_ntabi::io::UNICODE_STRING {
+                    Length: (name_wide.len() * 2) as u16,
+                    MaximumLength: (name_wide.len() * 2) as u16,
+                    Buffer: name_dst,
+                });
+            }
+            let oa_slot = ubuf
+                .wrapping_add(0x300)
+                .cast::<nk_ntabi::ob::OBJECT_ATTRIBUTES>();
+            // SAFETY: `ubuf + 0x300` is writable mapped user memory.
+            unsafe {
+                oa_slot.write(nk_ntabi::ob::OBJECT_ATTRIBUTES {
+                    Length: size_of::<nk_ntabi::ob::OBJECT_ATTRIBUTES>() as u32,
+                    RootDirectory: core::ptr::null_mut(),
+                    ObjectName: us_slot,
+                    Attributes: 0x40, // OBJ_CASE_INSENSITIVE
+                    SecurityDescriptor: core::ptr::null_mut(),
+                    SecurityQualityOfService: core::ptr::null_mut(),
+                });
+            }
             let st = as_user_mode(|| {
-                // SAFETY: `ev_slot` is writable mapped user memory.
-                unsafe {
-                    crate::syscall::nt::NtCreateEvent(ev_slot, 0x0010_0000, core::ptr::null(), 0, 0)
-                }
+                // SAFETY: `ev_slot` and `oa_slot` are mapped user memory.
+                unsafe { crate::syscall::nt::NtCreateEvent(ev_slot, 0x0010_0000, oa_slot, 0, 0) }
             });
             if st != STATUS_SUCCESS {
-                return Err("NtCreateEvent failed");
+                return Err("NtCreateEvent (named) failed");
             }
             // SAFETY: readable user memory.
             let ev_h = unsafe { ev_slot.read() };
@@ -4517,11 +4564,200 @@ nk_harden_ss_end:
                 // SAFETY: null timeout.
                 unsafe { crate::syscall::nt::NtWaitForSingleObject(dir_h, 0, core::ptr::null()) }
             });
+            // User-mode NtSetInformationObject: bad flags buffer -> ACCESS_VIOLATION;
+            // session classes 5 & 6 without SeTcbPrivilege -> PRIVILEGE_NOT_HELD.
+            let st_set_bad = as_user_mode(|| {
+                // SAFETY: intentionally unmapped user pointer to test fault probing.
+                unsafe {
+                    crate::syscall::nt::NtSetInformationObject(
+                        dir_h,
+                        4,
+                        core::ptr::without_provenance_mut(0x1000),
+                        2,
+                    )
+                }
+            });
+            let Some(anon_tok_sess) =
+                crate::security::token::create(nk_security::token::Token::anonymous())
+            else {
+                let _ = as_user_mode(|| crate::syscall::nt::NtClose(dir_h));
+                return Err("create_anonymous for NtSetInformationObject failed");
+            };
+            crate::security::impersonate::set(
+                &cur_thr,
+                Some(crate::security::impersonate::Worn {
+                    token: anon_tok_sess.clone(),
+                    level: nk_security::token::SECURITY_IMPERSONATION,
+                    effective_only: false,
+                    copy_on_open: false,
+                }),
+            );
+            let st_sess5 = as_user_mode(|| {
+                // SAFETY: zero-length session info call from unprivileged UserMode.
+                unsafe {
+                    crate::syscall::nt::NtSetInformationObject(dir_h, 5, core::ptr::null_mut(), 0)
+                }
+            });
+            let st_sess6 = as_user_mode(|| {
+                // SAFETY: zero-length session object info call from unprivileged UserMode.
+                unsafe {
+                    crate::syscall::nt::NtSetInformationObject(dir_h, 6, core::ptr::null_mut(), 0)
+                }
+            });
+            crate::security::impersonate::set(&cur_thr, None);
+            drop(anon_tok_sess);
+            // User-mode NtWaitForMultipleObjects: unreadable handles / timeout ->
+            // STATUS_ACCESS_VIOLATION; alertable wait with pending alert -> STATUS_ALERTED;
+            // alertable wait with pending user APC -> STATUS_USER_APC.
+            let st_wm_bad_h = as_user_mode(|| {
+                // SAFETY: intentionally unmapped handles array pointer.
+                unsafe {
+                    crate::syscall::nt::NtWaitForMultipleObjects(
+                        1,
+                        core::ptr::without_provenance(0x1000),
+                        1, // WaitAny
+                        0,
+                        core::ptr::null(),
+                    )
+                }
+            });
+            let ev_wm_slot = ubuf.wrapping_add(24).cast::<nk_ntabi::ob::Handle>();
+            let st_ev_wm = as_user_mode(|| {
+                // SAFETY: `ev_wm_slot` is writable user memory.
+                unsafe {
+                    crate::syscall::nt::NtCreateEvent(
+                        ev_wm_slot,
+                        0x001F_0003,
+                        core::ptr::null(),
+                        0,
+                        0,
+                    )
+                }
+            });
+            let (st_wm_bad_t, st_wm_alert, st_wm_apc) = if st_ev_wm == STATUS_SUCCESS {
+                // SAFETY: readable user memory.
+                let ev_wm_h = unsafe { ev_wm_slot.read() };
+                let timeout_slot = ubuf.wrapping_add(40).cast::<i64>();
+                // SAFETY: writable mapped user memory inside `ubuf`.
+                unsafe { timeout_slot.write(-500_000) }; // 50 ms bounded wait
+                let bad_t = as_user_mode(|| {
+                    // SAFETY: `ev_wm_slot` is readable user memory; timeout is unmapped.
+                    unsafe {
+                        crate::syscall::nt::NtWaitForMultipleObjects(
+                            1,
+                            ev_wm_slot.cast(),
+                            1,
+                            0,
+                            core::ptr::without_provenance(0x1000),
+                        )
+                    }
+                });
+                // Alert current thread in UserMode, then wait alertably.
+                // SAFETY: current thread is live.
+                unsafe {
+                    crate::kcore::wait::alert(
+                        cur_thr.ptr(),
+                        crate::syscall::capture::PreviousMode::User,
+                    )
+                };
+                let alert_st = as_user_mode(|| {
+                    // SAFETY: `ev_wm_slot` and `timeout_slot` are readable user memory.
+                    unsafe {
+                        crate::syscall::nt::NtWaitForMultipleObjects(
+                            1,
+                            ev_wm_slot.cast(),
+                            1,
+                            1, // Alertable
+                            timeout_slot,
+                        )
+                    }
+                });
+                // Queue a user APC into the thread's active (attached) APC
+                // environment, then wait alertably -> STATUS_USER_APC.
+                /// # Safety
+                /// No-op kernel APC callback used by this selftest.
+                unsafe extern "C" fn noop_k(
+                    _: *mut nk_ntabi::ke::KAPC,
+                    _: *mut nk_ntabi::DriverFn<nk_ntabi::ke::PKNORMAL_ROUTINE>,
+                    _: *mut *mut core::ffi::c_void,
+                    _: *mut *mut core::ffi::c_void,
+                    _: *mut *mut core::ffi::c_void,
+                ) {
+                }
+                /// # Safety
+                /// No-op user APC normal routine used by this selftest.
+                unsafe extern "C" fn noop_u(
+                    _: *mut core::ffi::c_void,
+                    _: *mut core::ffi::c_void,
+                    _: *mut core::ffi::c_void,
+                ) {
+                }
+                // SAFETY: zeroed `KAPC` initialized before insertion and popped before drop.
+                let mut kapc: nk_ntabi::ke::KAPC = unsafe { core::mem::zeroed() };
+                // SAFETY: `kapc` lives on this stack and is popped before returning.
+                unsafe {
+                    crate::kcore::apc::initialize_apc(
+                        &raw mut kapc,
+                        cur_thr.ptr(),
+                        2, // CurrentApcEnvironment
+                        Some(noop_k),
+                        None,
+                        Some(noop_u),
+                        crate::syscall::capture::PreviousMode::User,
+                        core::ptr::null_mut(),
+                    );
+                }
+                // SAFETY: `kapc` was initialized above.
+                let queued = unsafe {
+                    crate::kcore::apc::insert_queue_apc(
+                        &raw mut kapc,
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                        0,
+                    )
+                };
+                let apc_st = if queued {
+                    let s = as_user_mode(|| {
+                        // SAFETY: `ev_wm_slot` and `timeout_slot` are readable user memory.
+                        unsafe {
+                            crate::syscall::nt::NtWaitForMultipleObjects(
+                                1,
+                                ev_wm_slot.cast(),
+                                1,
+                                1, // Alertable
+                                timeout_slot,
+                            )
+                        }
+                    });
+                    // Drain the pending user APC so `kapc` is unlinked before leaving scope.
+                    let _ = crate::kcore::apc::pop_user_apc();
+                    s
+                } else {
+                    STATUS_UNSUCCESSFUL
+                };
+                let _ = as_user_mode(|| crate::syscall::nt::NtClose(ev_wm_h));
+                (bad_t, alert_st, apc_st)
+            } else {
+                (st_ev_wm, st_ev_wm, st_ev_wm)
+            };
             let _ = as_user_mode(|| crate::syscall::nt::NtClose(dir_h));
             if st_wait != STATUS_ACCESS_DENIED {
                 return Err(
                     "NtWaitForSingleObject on directory did not return STATUS_ACCESS_DENIED",
                 );
+            }
+            if st_set_bad != STATUS_ACCESS_VIOLATION
+                || st_sess5 != nk_ntabi::status::STATUS_PRIVILEGE_NOT_HELD
+                || st_sess6 != nk_ntabi::status::STATUS_PRIVILEGE_NOT_HELD
+            {
+                return Err("user-mode NtSetInformationObject checks failed");
+            }
+            if st_wm_bad_h != STATUS_ACCESS_VIOLATION
+                || st_wm_bad_t != STATUS_ACCESS_VIOLATION
+                || st_wm_alert != nk_ntabi::status::STATUS_ALERTED
+                || st_wm_apc != nk_ntabi::status::STATUS_USER_APC
+            {
+                return Err("user-mode NtWaitForMultipleObjects fault/alert/APC checks failed");
             }
 
             // 3. `NtPowerInformation`: level 41 & DRIPS denied in UserMode;
@@ -6759,6 +6995,762 @@ nk_harden_ss_end:
         })?
     }
 
+    /// User-mode OB parity checks:
+    /// - `NtDeletePrivateNamespace` requires `DELETE` in `UserMode`
+    /// - Boundary descriptor `flags` bit 1 (`STATUS_ACCESS_VIOLATION`) and bit 0
+    ///   (`BOUNDARY_DESCRIPTOR_ADD_APPCONTAINER_SID`) folding `token.package_sid`
+    /// - `OBJ_EXCLUSIVE` on private namespaces, directories, and events: owner
+    ///   re-open without `OBJ_EXCLUSIVE` is denied, owner re-open with
+    ///   `OBJ_EXCLUSIVE` succeeds, foreign process re-open with `OBJ_EXCLUSIVE`
+    ///   is denied
+    /// - Open-by-name with `desired_access == 0` -> `STATUS_ACCESS_DENIED`
+    /// - Access bits `0x00E0_0000` on create and open -> `STATUS_ACCESS_DENIED`
+    /// - `NtQueryDirectoryObject` probes buffer BEFORE looking up handle
+    /// - `NtSetInformationSymbolicLink` enforces `SeTcbPrivilege` in `UserMode`
+    pub(super) fn check_ob_symlinks_and_attributes() -> Result<(), &'static str> {
+        use nk_ntabi::ob::{
+            Handle, OBJ_CASE_INSENSITIVE, OBJ_EXCLUSIVE, OBJ_INHERIT, OBJECT_ATTRIBUTES,
+        };
+        const DELETE: u32 = 0x0001_0000;
+        const DIR_QUERY: u32 = 0x0001;
+        const DIR_ALL: u32 = 0x000F_000F;
+        const EVENT_ALL: u32 = 0x001F_0003;
+        const SYMLINK_ALL: u32 = 0x000F_0001;
+
+        let build_boundary = |name: &str, flags: u32, sids: &[&[u8]]| -> Vec<u8> {
+            let mut items = Vec::new();
+            let mut push_item = |kind: u32, data: &[u8], size: usize| {
+                items.extend_from_slice(&kind.to_le_bytes());
+                items.extend_from_slice(&((8 + size) as u32).to_le_bytes());
+                items.extend_from_slice(data);
+                items.resize(items.len().next_multiple_of(8), 0);
+            };
+            let text: Vec<u8> = name.encode_utf16().flat_map(u16::to_le_bytes).collect();
+            push_item(1, &text, text.len());
+            for sid in sids {
+                push_item(2, sid, sid.len().next_multiple_of(8));
+            }
+            let mut out = Vec::new();
+            for w in [
+                1u32,
+                1 + sids.len() as u32,
+                (16 + items.len()) as u32,
+                flags,
+            ] {
+                out.extend_from_slice(&w.to_le_bytes());
+            }
+            out.extend_from_slice(&items);
+            out
+        };
+
+        // Helper: create a user-mode OBJECT_ATTRIBUTES + UNICODE_STRING in `ubuf`.
+        let write_user_oa = |ubuf: *mut u8, name: &str, attrs: u32| -> *const OBJECT_ATTRIBUTES {
+            let oa_ptr = ubuf.wrapping_add(128).cast::<OBJECT_ATTRIBUTES>();
+            let us_ptr = ubuf.wrapping_add(256).cast::<UNICODE_STRING>();
+            let str_ptr = ubuf.wrapping_add(320).cast::<u16>();
+            let wide: Vec<u16> = name.encode_utf16().collect();
+            // SAFETY: `ubuf` is a writable page in the attached process.
+            unsafe {
+                str_ptr.copy_from_nonoverlapping(wide.as_ptr(), wide.len());
+                us_ptr.write(UNICODE_STRING {
+                    Length: (wide.len() * 2) as u16,
+                    MaximumLength: (wide.len() * 2) as u16,
+                    Buffer: str_ptr,
+                });
+                oa_ptr.write(OBJECT_ATTRIBUTES {
+                    Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+                    RootDirectory: core::ptr::null_mut(),
+                    ObjectName: if name.is_empty() {
+                        core::ptr::null()
+                    } else {
+                        us_ptr
+                    },
+                    Attributes: attrs,
+                    SecurityDescriptor: core::ptr::null_mut(),
+                    SecurityQualityOfService: core::ptr::null_mut(),
+                });
+            }
+            oa_ptr
+        };
+
+        // 1. User-mode NtDeletePrivateNamespace DELETE check, AppContainer
+        //    flags bit 0, flags bit 1, OBJ_EXCLUSIVE directory/event/private-ns,
+        //    zero-access open, 0x00E0_0000, NtQueryDirectoryObject probe order,
+        //    and NtSetInformationSymbolicLink SeTcbPrivilege.
+        let excl_dir_name = "\\BaseNamedObjects\\NkU7ExclDir";
+        let excl_ev_name = "\\BaseNamedObjects\\NkU7ExclEv";
+        let excl_pns_bytes = build_boundary(
+            "NkU7ExclPns",
+            0,
+            &[[1, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0].as_slice()],
+        );
+
+        let mut hold_dir = Handle::NULL;
+        let mut hold_ev = Handle::NULL;
+        let mut hold_pns = Handle::NULL;
+
+        // Keep process A alive across a cross-process check in process B.
+        let proc_a = process::create_minimal(b"h-p7a.exe", process::system_ref(), false)
+            .map_err(|_| "phase7: create proc A failed")?;
+        let proc_a_res: Result<(), &'static str> = with_attached_ref(&proc_a, |_| {
+            let ubuf = alloc_user_buf(memory::PAGE_SIZE)?;
+            let slot = ubuf.cast::<Handle>();
+            let bbuf = ubuf.wrapping_add(1024);
+
+            // 1a. NtDeletePrivateNamespace requires DELETE in UserMode.
+            let del_b = build_boundary(
+                "NkU7Del",
+                0,
+                &[[1, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0].as_slice()],
+            );
+            // SAFETY: `bbuf` has room for `del_b`.
+            unsafe { bbuf.copy_from_nonoverlapping(del_b.as_ptr(), del_b.len()) };
+            let st_mk = as_user_mode(|| {
+                // SAFETY: user-mode pointers in `proc_a`.
+                unsafe {
+                    crate::syscall::nt::NtCreatePrivateNamespace(
+                        slot,
+                        DIR_QUERY, // deliberately lacks DELETE
+                        core::ptr::null(),
+                        bbuf.cast(),
+                    )
+                }
+            });
+            if st_mk != STATUS_SUCCESS {
+                return Err("phase7: create private namespace (DIR_QUERY) failed");
+            }
+            // SAFETY: written by syscall above.
+            let h_nodel = unsafe { slot.read() };
+            let st_del_denied =
+                as_user_mode(|| crate::syscall::nt::NtDeletePrivateNamespace(h_nodel));
+            if st_del_denied != STATUS_ACCESS_DENIED {
+                let _ = as_user_mode(|| crate::syscall::nt::NtClose(h_nodel));
+                return Err("phase7: NtDeletePrivateNamespace succeeded without DELETE");
+            }
+            let st_open_del = as_user_mode(|| {
+                // SAFETY: user-mode pointers in `proc_a`.
+                unsafe {
+                    crate::syscall::nt::NtOpenPrivateNamespace(
+                        slot,
+                        DELETE,
+                        core::ptr::null(),
+                        bbuf.cast(),
+                    )
+                }
+            });
+            if st_open_del != STATUS_SUCCESS {
+                let _ = as_user_mode(|| crate::syscall::nt::NtClose(h_nodel));
+                return Err("phase7: open private namespace with DELETE failed");
+            }
+            // SAFETY: written by syscall above.
+            let h_del = unsafe { slot.read() };
+            let st_del_ok = as_user_mode(|| crate::syscall::nt::NtDeletePrivateNamespace(h_del));
+            let _ = as_user_mode(|| crate::syscall::nt::NtClose(h_del));
+            let _ = as_user_mode(|| crate::syscall::nt::NtClose(h_nodel));
+            if st_del_ok != STATUS_SUCCESS {
+                return Err("phase7: NtDeletePrivateNamespace failed with DELETE");
+            }
+
+            // 1b. Boundary flags bit 1 -> STATUS_ACCESS_VIOLATION.
+            let flag2_b = build_boundary(
+                "NkU7F2",
+                2,
+                &[[1, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0].as_slice()],
+            );
+            // SAFETY: `bbuf` has room for `flag2_b`.
+            unsafe { bbuf.copy_from_nonoverlapping(flag2_b.as_ptr(), flag2_b.len()) };
+            let st_f2 = as_user_mode(|| {
+                // SAFETY: user-mode pointers in `proc_a`.
+                unsafe {
+                    crate::syscall::nt::NtCreatePrivateNamespace(
+                        slot,
+                        DIR_ALL,
+                        core::ptr::null(),
+                        bbuf.cast(),
+                    )
+                }
+            });
+            if st_f2 != STATUS_ACCESS_VIOLATION {
+                return Err("phase7: boundary flags bit 1 did not return STATUS_ACCESS_VIOLATION");
+            }
+
+            // 1c. Boundary flags bit 0 (BOUNDARY_DESCRIPTOR_ADD_APPCONTAINER_SID).
+            let everyone: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0];
+            let pkg_sid_bytes: [u8; 16] = [1, 2, 0, 0, 0, 0, 0, 15, 2, 0, 0, 0, 77, 0, 0, 0];
+            let mut ac_tok = nk_security::token::Token::system();
+            ac_tok.is_appcontainer = true;
+            ac_tok.package_sid = nk_security::Sid::from_slice(&pkg_sid_bytes);
+            let ac_tok_ref = crate::security::token::create(ac_tok)
+                .ok_or("phase7: create AppContainer token failed")?;
+            let thread = crate::kcore::thread::CurrentThread::current();
+            crate::security::impersonate::set(
+                &thread,
+                Some(crate::security::impersonate::Worn {
+                    token: ac_tok_ref.clone(),
+                    level: nk_security::token::SECURITY_IMPERSONATION,
+                    effective_only: false,
+                    copy_on_open: false,
+                }),
+            );
+            let ac_sd = nk_security::sddl::parse("D:(A;;0x000F000F;;;SY)(A;;0x000F000F;;;AC)")
+                .map_err(|_| "phase7: parse AppContainer SD failed")?;
+            let sd_ubuf = ubuf.wrapping_add(2048);
+            // SAFETY: `sd_ubuf` has room for `ac_sd` in the user page.
+            unsafe { sd_ubuf.copy_from_nonoverlapping(ac_sd.as_ptr(), ac_sd.len()) };
+            let ac_oa_ptr = ubuf.wrapping_add(192).cast::<OBJECT_ATTRIBUTES>();
+            // SAFETY: `ac_oa_ptr` is writable in the user page.
+            unsafe {
+                ac_oa_ptr.write(OBJECT_ATTRIBUTES {
+                    Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+                    RootDirectory: core::ptr::null_mut(),
+                    ObjectName: core::ptr::null(),
+                    Attributes: 0,
+                    SecurityDescriptor: sd_ubuf.cast(),
+                    SecurityQualityOfService: core::ptr::null_mut(),
+                });
+            }
+            let ac_flag1 = build_boundary("NkU7Ac", 1, &[&everyone]);
+            // SAFETY: `bbuf` has room for `ac_flag1`.
+            unsafe { bbuf.copy_from_nonoverlapping(ac_flag1.as_ptr(), ac_flag1.len()) };
+            let st_ac_mk = as_user_mode(|| {
+                // SAFETY: user-mode pointers in `proc_a`.
+                unsafe {
+                    crate::syscall::nt::NtCreatePrivateNamespace(
+                        slot,
+                        DIR_ALL,
+                        ac_oa_ptr,
+                        bbuf.cast(),
+                    )
+                }
+            });
+            if st_ac_mk != STATUS_SUCCESS {
+                crate::security::impersonate::set(&thread, None);
+                return Err("phase7: AppContainer create with flags=1 failed");
+            }
+            // SAFETY: written by syscall above.
+            let h_ac = unsafe { slot.read() };
+            // Same AppContainer token with flags=1 opens it.
+            let st_ac_open1 = as_user_mode(|| {
+                // SAFETY: user-mode pointers in `proc_a`.
+                unsafe {
+                    crate::syscall::nt::NtOpenPrivateNamespace(
+                        slot,
+                        DIR_QUERY,
+                        core::ptr::null(),
+                        bbuf.cast(),
+                    )
+                }
+            });
+            if st_ac_open1 == STATUS_SUCCESS {
+                // SAFETY: written by syscall above.
+                let h2 = unsafe { slot.read() };
+                let _ = as_user_mode(|| crate::syscall::nt::NtClose(h2));
+            }
+            // Drop impersonation (now non-AppContainer SYSTEM token).
+            crate::security::impersonate::set(&thread, None);
+            drop(ac_tok_ref);
+            // Non-AppContainer with flags=1 (no package_sid) does NOT find it.
+            let st_non_ac_miss = as_user_mode(|| {
+                // SAFETY: user-mode pointers in `proc_a`.
+                unsafe {
+                    crate::syscall::nt::NtOpenPrivateNamespace(
+                        slot,
+                        DIR_QUERY,
+                        core::ptr::null(),
+                        bbuf.cast(),
+                    )
+                }
+            });
+            // Non-AppContainer with explicit package_sid in descriptor (flags=0) DOES find it!
+            let ac_explicit = build_boundary("NkU7Ac", 0, &[&everyone, &pkg_sid_bytes]);
+            // SAFETY: `bbuf` has room for `ac_explicit`.
+            unsafe { bbuf.copy_from_nonoverlapping(ac_explicit.as_ptr(), ac_explicit.len()) };
+            let st_explicit_hit = as_user_mode(|| {
+                // SAFETY: user-mode pointers in `proc_a`.
+                unsafe {
+                    crate::syscall::nt::NtOpenPrivateNamespace(
+                        slot,
+                        DIR_QUERY,
+                        core::ptr::null(),
+                        bbuf.cast(),
+                    )
+                }
+            });
+            if st_explicit_hit == STATUS_SUCCESS {
+                // SAFETY: written by syscall above.
+                let h2 = unsafe { slot.read() };
+                let _ = as_user_mode(|| crate::syscall::nt::NtClose(h2));
+            }
+            let _ = as_user_mode(|| crate::syscall::nt::NtClose(h_ac));
+            if st_ac_open1 != STATUS_SUCCESS {
+                return Err("phase7: AppContainer open with flags=1 failed");
+            }
+            if st_non_ac_miss != STATUS_OBJECT_PATH_NOT_FOUND {
+                return Err(
+                    "phase7: non-AppContainer with flags=1 unexpectedly matched AppContainer namespace",
+                );
+            }
+            if st_explicit_hit != STATUS_SUCCESS {
+                return Err(
+                    "phase7: explicit package_sid descriptor did not match flags=1 AppContainer namespace",
+                );
+            }
+
+            // 1d. User-mode create/open with 0x00E0_0000 -> STATUS_ACCESS_DENIED.
+            let st_resv_ev = as_user_mode(|| {
+                // SAFETY: user-mode pointer in `proc_a`.
+                unsafe {
+                    crate::syscall::nt::NtCreateEvent(slot, 0x00E0_0000, core::ptr::null(), 0, 0)
+                }
+            });
+            if st_resv_ev != STATUS_ACCESS_DENIED {
+                return Err("phase7: user NtCreateEvent(0x00E0_0000) did not return ACCESS_DENIED");
+            }
+            let st_resv_dir = as_user_mode(|| {
+                // SAFETY: user-mode pointer in `proc_a`.
+                unsafe {
+                    crate::syscall::nt::NtCreateDirectoryObject(
+                        slot,
+                        0x00E0_0000,
+                        core::ptr::null(),
+                    )
+                }
+            });
+            if st_resv_dir != STATUS_ACCESS_DENIED {
+                return Err(
+                    "phase7: user NtCreateDirectoryObject(0x00E0_0000) did not return ACCESS_DENIED",
+                );
+            }
+
+            // 1e. User-mode open-by-name with desired_access == 0 -> STATUS_ACCESS_DENIED.
+            let oa_bno = write_user_oa(ubuf, "\\BaseNamedObjects", OBJ_CASE_INSENSITIVE);
+            let st_zero_dir = as_user_mode(|| {
+                // SAFETY: user-mode pointers in `proc_a`.
+                unsafe { crate::syscall::nt::NtOpenDirectoryObject(slot, 0, oa_bno) }
+            });
+            if st_zero_dir != STATUS_ACCESS_DENIED {
+                return Err("phase7: user NtOpenDirectoryObject(0) did not return ACCESS_DENIED");
+            }
+            let st_resv_open = as_user_mode(|| {
+                // SAFETY: user-mode pointers in `proc_a`.
+                unsafe { crate::syscall::nt::NtOpenDirectoryObject(slot, 0x00E0_0000, oa_bno) }
+            });
+            if st_resv_open != STATUS_ACCESS_DENIED {
+                return Err(
+                    "phase7: user NtOpenDirectoryObject(0x00E0_0000) did not return ACCESS_DENIED",
+                );
+            }
+
+            // 1f. NtQueryDirectoryObject probes buffer BEFORE looking up handle.
+            let ctx_ptr = ubuf.wrapping_add(512).cast::<u32>();
+            let ret_ptr = ubuf.wrapping_add(516).cast::<u32>();
+            // SAFETY: writable user page.
+            unsafe {
+                ctx_ptr.write(0);
+                ret_ptr.write(0);
+            }
+            let st_probe_first = as_user_mode(|| {
+                // SAFETY: deliberately unmapped user buffer + bogus handle.
+                unsafe {
+                    crate::syscall::nt::NtQueryDirectoryObject(
+                        Handle::from_u64(0x7_7774),
+                        core::ptr::without_provenance_mut(0x1000),
+                        64,
+                        1,
+                        1,
+                        ctx_ptr,
+                        ret_ptr,
+                    )
+                }
+            });
+            if st_probe_first != STATUS_ACCESS_VIOLATION {
+                return Err("phase7: NtQueryDirectoryObject did not probe buffer before handle");
+            }
+
+            // 1g. NtSetInformationSymbolicLink enforces SYMBOLIC_LINK_SET (0x2)
+            //     and SeTcbPrivilege in UserMode, supports class 2
+            //     (SymbolicLinkAccessMask), and refuses class 1 with
+            //     STATUS_NOT_SUPPORTED.
+            let oa_sym = write_user_oa(ubuf, "", 0);
+            let target_us = ubuf.wrapping_add(640).cast::<UNICODE_STRING>();
+            let target_str = ubuf.wrapping_add(664).cast::<u16>();
+            let tw: Vec<u16> = "\\Device\\Null".encode_utf16().collect();
+            let val_ptr = ubuf.wrapping_add(768).cast::<u32>();
+            // SAFETY: writable user page.
+            unsafe {
+                target_str.copy_from_nonoverlapping(tw.as_ptr(), tw.len());
+                target_us.write(UNICODE_STRING {
+                    Length: (tw.len() * 2) as u16,
+                    MaximumLength: (tw.len() * 2) as u16,
+                    Buffer: target_str,
+                });
+                val_ptr.write(1);
+            }
+            // Handle with SYMLINK_ALL (0xF0001, no SYMBOLIC_LINK_SET 0x2) -> ACCESS_DENIED.
+            let st_sym_ro = as_user_mode(|| {
+                // SAFETY: user-mode pointers in `proc_a`.
+                unsafe {
+                    crate::syscall::nt::NtCreateSymbolicLinkObject(
+                        slot,
+                        SYMLINK_ALL,
+                        oa_sym,
+                        target_us,
+                    )
+                }
+            });
+            if st_sym_ro != STATUS_SUCCESS {
+                return Err("phase7: user create unnamed symlink (no set) failed");
+            }
+            // SAFETY: written by syscall above.
+            let h_sym_ro = unsafe { slot.read() };
+            let st_no_set = as_user_mode(|| {
+                // SAFETY: user-mode pointer in `proc_a`.
+                unsafe {
+                    crate::syscall::nt::NtSetInformationSymbolicLink(h_sym_ro, 2, val_ptr.cast(), 4)
+                }
+            });
+            let _ = as_user_mode(|| crate::syscall::nt::NtClose(h_sym_ro));
+            if st_no_set != STATUS_ACCESS_DENIED {
+                return Err(
+                    "phase7: NtSetInformationSymbolicLink did not enforce SYMBOLIC_LINK_SET",
+                );
+            }
+
+            // Handle with SYMBOLIC_LINK_ALL_ACCESS_EX (0xF_FFFF, includes 0x2).
+            let st_sym = as_user_mode(|| {
+                // SAFETY: user-mode pointers in `proc_a`.
+                unsafe {
+                    crate::syscall::nt::NtCreateSymbolicLinkObject(
+                        slot,
+                        0x000F_FFFF,
+                        oa_sym,
+                        target_us,
+                    )
+                }
+            });
+            if st_sym != STATUS_SUCCESS {
+                return Err("phase7: user create unnamed symlink failed");
+            }
+            // SAFETY: written by syscall above.
+            let h_sym = unsafe { slot.read() };
+            // Impersonate a token without SeTcbPrivilege.
+            let mut no_tcb = nk_security::token::Token::system();
+            no_tcb.privileges.clear();
+            let no_tcb_ref = crate::security::token::create(no_tcb)
+                .ok_or("phase7: create unprivileged token failed")?;
+            crate::security::impersonate::set(
+                &thread,
+                Some(crate::security::impersonate::Worn {
+                    token: no_tcb_ref.clone(),
+                    level: nk_security::token::SECURITY_IMPERSONATION,
+                    effective_only: false,
+                    copy_on_open: false,
+                }),
+            );
+            let st_no_tcb = as_user_mode(|| {
+                // SAFETY: user-mode pointer in `proc_a`.
+                unsafe {
+                    crate::syscall::nt::NtSetInformationSymbolicLink(h_sym, 2, val_ptr.cast(), 4)
+                }
+            });
+            crate::security::impersonate::set(&thread, None);
+            drop(no_tcb_ref);
+            // With SYSTEM token (holds SeTcbPrivilege), class 2 succeeds and
+            // class 1 returns STATUS_NOT_SUPPORTED.
+            let st_with_tcb = as_user_mode(|| {
+                // SAFETY: user-mode pointer in `proc_a`.
+                unsafe {
+                    crate::syscall::nt::NtSetInformationSymbolicLink(h_sym, 2, val_ptr.cast(), 4)
+                }
+            });
+            let st_cls1 = as_user_mode(|| {
+                // SAFETY: user-mode pointer in `proc_a`.
+                unsafe {
+                    crate::syscall::nt::NtSetInformationSymbolicLink(h_sym, 1, val_ptr.cast(), 4)
+                }
+            });
+            let _ = as_user_mode(|| crate::syscall::nt::NtClose(h_sym));
+            if st_no_tcb != STATUS_PRIVILEGE_NOT_HELD
+                || st_with_tcb != STATUS_SUCCESS
+                || st_cls1 != STATUS_NOT_SUPPORTED
+            {
+                return Err(
+                    "phase7: NtSetInformationSymbolicLink did not enforce SeTcbPrivilege/classes",
+                );
+            }
+
+            // 1g2. ObInsertObject rejecting UserMode reserved access bits
+            //      (0x00E0_0000) must not leak the object's name into the
+            //      namespace (no STATUS_OBJECT_NAME_COLLISION on re-create).
+            let oa_ins_leak = write_user_oa(
+                ubuf,
+                "\\BaseNamedObjects\\NkInsertRsvdLeak",
+                OBJ_CASE_INSENSITIVE,
+            );
+            let mut raw_ev: *mut core::ffi::c_void = core::ptr::null_mut();
+            // SAFETY: `oa_ins_leak` lives on mapped user page `ubuf` in `proc_a`.
+            let st_mk = unsafe {
+                crate::object::exports::ObCreateObject(
+                    1, /* UserMode */
+                    crate::object::object::ExEventObjectType.value(),
+                    oa_ins_leak.cast(),
+                    1, /* UserMode */
+                    core::ptr::null_mut(),
+                    core::mem::size_of::<nk_ntabi::ke::KEVENT>() as u32,
+                    0,
+                    0,
+                    &raw mut raw_ev,
+                )
+            };
+            if st_mk != STATUS_SUCCESS || raw_ev.is_null() {
+                return Err("phase7: ObCreateObject(UserMode) for reserved-bit leak test failed");
+            }
+            // SAFETY: freshly created Event object body.
+            unsafe {
+                crate::kcore::exports::KeInitializeEvent(raw_ev.cast(), 0, 0);
+            }
+            let mut h_leak = Handle::NULL;
+            // SAFETY: `raw_ev` came from `ObCreateObject`; `ObInsertObject` consumes its ref.
+            let st_ins = unsafe {
+                crate::object::exports::ObInsertObject(
+                    raw_ev,
+                    core::ptr::null_mut(),
+                    0x0020_0000, /* reserved access bit */
+                    0,
+                    core::ptr::null_mut(),
+                    &raw mut h_leak,
+                )
+            };
+            if st_ins != STATUS_ACCESS_DENIED {
+                return Err("phase7: ObInsertObject(UserMode, 0x00200000) did not deny");
+            }
+            let st_after = as_user_mode(|| {
+                // SAFETY: user-mode pointers in `proc_a`; must NOT collide with a leaked name.
+                unsafe { crate::syscall::nt::NtCreateEvent(slot, EVENT_ALL, oa_ins_leak, 0, 0) }
+            });
+            if st_after == STATUS_SUCCESS {
+                // SAFETY: written by syscall above.
+                let h_ok = unsafe { slot.read() };
+                let _ = as_user_mode(|| crate::syscall::nt::NtClose(h_ok));
+            } else {
+                return Err("phase7: ObInsertObject reserved-bit refusal leaked namespace name");
+            }
+
+            // 1h. OBJ_EXCLUSIVE on directory, event, and private namespace:
+            //     owner re-open WITHOUT OBJ_EXCLUSIVE -> STATUS_ACCESS_DENIED,
+            //     owner re-open WITH OBJ_EXCLUSIVE -> STATUS_SUCCESS!
+            let oa_excl_dir =
+                write_user_oa(ubuf, excl_dir_name, OBJ_CASE_INSENSITIVE | OBJ_EXCLUSIVE);
+            let st_ed = as_user_mode(|| {
+                // SAFETY: user-mode pointers in `proc_a`.
+                unsafe { crate::syscall::nt::NtCreateDirectoryObject(slot, DIR_ALL, oa_excl_dir) }
+            });
+            if st_ed != STATUS_SUCCESS {
+                return Err("phase7: user create OBJ_EXCLUSIVE directory failed");
+            }
+            // SAFETY: written by syscall above.
+            hold_dir = unsafe { slot.read() };
+
+            // Owner re-open without OBJ_EXCLUSIVE -> ACCESS_DENIED.
+            let oa_no_excl_dir = write_user_oa(ubuf, excl_dir_name, OBJ_CASE_INSENSITIVE);
+            let st_ed_no = as_user_mode(|| {
+                // SAFETY: user-mode pointers in `proc_a`.
+                unsafe {
+                    crate::syscall::nt::NtOpenDirectoryObject(slot, DIR_QUERY, oa_no_excl_dir)
+                }
+            });
+            if st_ed_no != STATUS_ACCESS_DENIED {
+                return Err(
+                    "phase7: owner re-opened OBJ_EXCLUSIVE directory without OBJ_EXCLUSIVE",
+                );
+            }
+            // Owner re-open with OBJ_EXCLUSIVE -> SUCCESS.
+            let oa_re_excl_dir =
+                write_user_oa(ubuf, excl_dir_name, OBJ_CASE_INSENSITIVE | OBJ_EXCLUSIVE);
+            let st_ed_yes = as_user_mode(|| {
+                // SAFETY: user-mode pointers in `proc_a`.
+                unsafe {
+                    crate::syscall::nt::NtOpenDirectoryObject(slot, DIR_QUERY, oa_re_excl_dir)
+                }
+            });
+            if st_ed_yes != STATUS_SUCCESS {
+                return Err(
+                    "phase7: owner could not re-open OBJ_EXCLUSIVE directory with OBJ_EXCLUSIVE",
+                );
+            }
+            // SAFETY: written by syscall above; read outside `as_user_mode` while SMAP is disarmed.
+            let h_re_dir = unsafe { slot.read() };
+            let _ = as_user_mode(|| crate::syscall::nt::NtClose(h_re_dir));
+            let oa_excl_ev =
+                write_user_oa(ubuf, excl_ev_name, OBJ_CASE_INSENSITIVE | OBJ_EXCLUSIVE);
+            let st_ee = as_user_mode(|| {
+                // SAFETY: user-mode pointers in `proc_a`.
+                unsafe { crate::syscall::nt::NtCreateEvent(slot, EVENT_ALL, oa_excl_ev, 0, 0) }
+            });
+            if st_ee != STATUS_SUCCESS {
+                return Err("phase7: user create OBJ_EXCLUSIVE event failed");
+            }
+            // SAFETY: written by syscall above.
+            hold_ev = unsafe { slot.read() };
+            let oa_no_excl_ev = write_user_oa(ubuf, excl_ev_name, OBJ_CASE_INSENSITIVE);
+            let st_ee_no = as_user_mode(|| {
+                // SAFETY: user-mode pointers in `proc_a`.
+                unsafe { crate::syscall::nt::NtOpenEvent(slot, EVENT_ALL, oa_no_excl_ev) }
+            });
+            if st_ee_no != STATUS_ACCESS_DENIED {
+                return Err("phase7: owner re-opened OBJ_EXCLUSIVE event without OBJ_EXCLUSIVE");
+            }
+            let oa_re_excl_ev =
+                write_user_oa(ubuf, excl_ev_name, OBJ_CASE_INSENSITIVE | OBJ_EXCLUSIVE);
+            let st_ee_yes = as_user_mode(|| {
+                // SAFETY: user-mode pointers in `proc_a`.
+                unsafe { crate::syscall::nt::NtOpenEvent(slot, EVENT_ALL, oa_re_excl_ev) }
+            });
+            if st_ee_yes != STATUS_SUCCESS {
+                return Err(
+                    "phase7: owner could not re-open OBJ_EXCLUSIVE event with OBJ_EXCLUSIVE",
+                );
+            }
+            // SAFETY: written by syscall above; read outside `as_user_mode` while SMAP is disarmed.
+            let h_re_ev = unsafe { slot.read() };
+            let _ = as_user_mode(|| crate::syscall::nt::NtClose(h_re_ev));
+
+            // OBJ_EXCLUSIVE private namespace.
+            // SAFETY: `bbuf` has room for `excl_pns_bytes`.
+            unsafe {
+                bbuf.copy_from_nonoverlapping(excl_pns_bytes.as_ptr(), excl_pns_bytes.len());
+            }
+            let oa_excl_pns = write_user_oa(ubuf, "", OBJ_EXCLUSIVE);
+            let st_ep = as_user_mode(|| {
+                // SAFETY: user-mode pointers in `proc_a`.
+                unsafe {
+                    crate::syscall::nt::NtCreatePrivateNamespace(
+                        slot,
+                        DIR_ALL,
+                        oa_excl_pns,
+                        bbuf.cast(),
+                    )
+                }
+            });
+            if st_ep != STATUS_SUCCESS {
+                return Err("phase7: user create OBJ_EXCLUSIVE private namespace failed");
+            }
+            // SAFETY: written by syscall above.
+            hold_pns = unsafe { slot.read() };
+            // Owner re-open without OBJ_EXCLUSIVE -> ACCESS_DENIED.
+            let st_ep_no = as_user_mode(|| {
+                // SAFETY: user-mode pointers in `proc_a`.
+                unsafe {
+                    crate::syscall::nt::NtOpenPrivateNamespace(
+                        slot,
+                        DIR_QUERY,
+                        core::ptr::null(),
+                        bbuf.cast(),
+                    )
+                }
+            });
+            if st_ep_no != STATUS_ACCESS_DENIED {
+                return Err(
+                    "phase7: owner re-opened OBJ_EXCLUSIVE private namespace without OBJ_EXCLUSIVE",
+                );
+            }
+            // Owner re-open with OBJ_EXCLUSIVE -> SUCCESS.
+            let oa_re_excl_pns = write_user_oa(ubuf, "", OBJ_EXCLUSIVE);
+            let st_ep_yes = as_user_mode(|| {
+                // SAFETY: user-mode pointers in `proc_a`.
+                unsafe {
+                    crate::syscall::nt::NtOpenPrivateNamespace(
+                        slot,
+                        DIR_QUERY,
+                        oa_re_excl_pns,
+                        bbuf.cast(),
+                    )
+                }
+            });
+            if st_ep_yes != STATUS_SUCCESS {
+                return Err(
+                    "phase7: owner could not re-open OBJ_EXCLUSIVE private namespace with OBJ_EXCLUSIVE",
+                );
+            }
+            // SAFETY: written by syscall above; read outside `as_user_mode` while SMAP is disarmed.
+            let h_re_pns = unsafe { slot.read() };
+            let _ = as_user_mode(|| crate::syscall::nt::NtClose(h_re_pns));
+
+            // Also verify OBJ_INHERIT | OBJ_EXCLUSIVE is rejected in UserMode.
+            let oa_both = write_user_oa(ubuf, "", OBJ_INHERIT | OBJ_EXCLUSIVE);
+            let st_both = as_user_mode(|| {
+                // SAFETY: user-mode pointers in `proc_a`.
+                unsafe { crate::syscall::nt::NtCreateEvent(slot, EVENT_ALL, oa_both, 0, 0) }
+            });
+            if st_both != STATUS_INVALID_PARAMETER {
+                return Err("phase7: user OBJ_INHERIT|OBJ_EXCLUSIVE not rejected");
+            }
+            Ok(())
+        })?;
+
+        // 2. Cross-process check: Process B cannot open Process A's OBJ_EXCLUSIVE
+        //    directory, event, or private namespace even WITH OBJ_EXCLUSIVE!
+        let proc_b_res = if proc_a_res.is_ok() {
+            with_attached_proc(b"h-p7b.exe", |_| -> Result<(), &'static str> {
+                let ubuf = alloc_user_buf(memory::PAGE_SIZE)?;
+                let slot = ubuf.cast::<Handle>();
+                let bbuf = ubuf.wrapping_add(1024);
+
+                let oa_dir =
+                    write_user_oa(ubuf, excl_dir_name, OBJ_CASE_INSENSITIVE | OBJ_EXCLUSIVE);
+                let st_b_dir = as_user_mode(|| {
+                    // SAFETY: user-mode pointers in `proc_b`.
+                    unsafe { crate::syscall::nt::NtOpenDirectoryObject(slot, DIR_QUERY, oa_dir) }
+                });
+                if st_b_dir != STATUS_ACCESS_DENIED {
+                    return Err("phase7: foreign process opened OBJ_EXCLUSIVE directory");
+                }
+                let oa_ev = write_user_oa(ubuf, excl_ev_name, OBJ_CASE_INSENSITIVE | OBJ_EXCLUSIVE);
+                let st_b_ev = as_user_mode(|| {
+                    // SAFETY: user-mode pointers in `proc_b`.
+                    unsafe { crate::syscall::nt::NtOpenEvent(slot, EVENT_ALL, oa_ev) }
+                });
+                if st_b_ev != STATUS_ACCESS_DENIED {
+                    return Err("phase7: foreign process opened OBJ_EXCLUSIVE event");
+                }
+                // SAFETY: `bbuf` has room for `excl_pns_bytes`.
+                unsafe {
+                    bbuf.copy_from_nonoverlapping(excl_pns_bytes.as_ptr(), excl_pns_bytes.len());
+                }
+                let oa_pns = write_user_oa(ubuf, "", OBJ_EXCLUSIVE);
+                let st_b_pns = as_user_mode(|| {
+                    // SAFETY: user-mode pointers in `proc_b`.
+                    unsafe {
+                        crate::syscall::nt::NtOpenPrivateNamespace(
+                            slot,
+                            DIR_QUERY,
+                            oa_pns,
+                            bbuf.cast(),
+                        )
+                    }
+                });
+                if st_b_pns != STATUS_ACCESS_DENIED {
+                    return Err("phase7: foreign process opened OBJ_EXCLUSIVE private namespace");
+                }
+                Ok(())
+            })?
+        } else {
+            Ok(())
+        };
+
+        // Clean up Process A handles before dropping Process A.
+        process::with_attached_process(&proc_a, |_| {
+            for h in [hold_dir, hold_ev, hold_pns] {
+                if !h.is_null() {
+                    let _ = as_user_mode(|| crate::syscall::nt::NtClose(h));
+                }
+            }
+        });
+        drop(proc_a);
+        proc_a_res?;
+        proc_b_res
+    }
+
     /// Regression checks for system-space demand-fault idempotency, >64-page
     /// system-view rollback frame accounting, and partial `MEM_DECOMMIT` in a
     /// lazily committed private VAD.
@@ -6884,7 +7876,11 @@ nk_harden_ss_end:
                 )
             };
             drop(dead);
-            if post_close != Err(nk_ntabi::status::STATUS_PROCESS_IS_TERMINATING) {
+            if post_close
+                != Err(nk_ntabi::nt_err!(
+                    nk_ntabi::status::STATUS_PROCESS_IS_TERMINATING
+                ))
+            {
                 return Err("HandleTable accepted insert after close_all_handles");
             }
         }
@@ -7009,7 +8005,11 @@ nk_harden_ss_end:
             let state = proc_ref.user_state().ok_or("minimal user state missing")?;
             let _ = state.drain_thread_creation();
             let res = crate::process::user::create_thread(proc_ref, 0, 0, 0, 0, false, true, None);
-            if res.err() != Some(nk_ntabi::status::STATUS_PROCESS_IS_TERMINATING) {
+            if res.err()
+                != Some(nk_ntabi::nt_err!(
+                    nk_ntabi::status::STATUS_PROCESS_IS_TERMINATING
+                ))
+            {
                 return Err("create_thread did not return STATUS_PROCESS_IS_TERMINATING");
             }
             let still_running_down = state.thread_rundown.is_running_down_seqcst();
@@ -7242,7 +8242,7 @@ nk_harden_ss_end:
                                     0x1,
                                     crate::syscall::capture::PreviousMode::User,
                                     true,
-                                ) == Err(STATUS_ACCESS_DENIED);
+                                ) == Err(nk_ntabi::nt_err!(STATUS_ACCESS_DENIED));
                                 crate::object::object::dereference(th.cast());
                                 denied
                             }

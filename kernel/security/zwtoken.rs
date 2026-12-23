@@ -22,7 +22,7 @@ use super::token::TokenDuplicate;
 pub(super) fn lookup_token<R: Right<token::TokenBody>>(
     handle: Handle,
     rq: &Requestor<'_>,
-) -> Result<Granted<token::TokenBody, R>, NTSTATUS> {
+) -> Result<Granted<token::TokenBody, R>, NtError> {
     handle::lookup::<token::TokenBody, R>(handle, rq)
 }
 
@@ -35,7 +35,7 @@ pub(super) fn reserve_created(
     token: &ObRef<token::TokenBody>,
     access: u32,
     attributes: u32,
-) -> Result<handle::PendingHandle, NTSTATUS> {
+) -> Result<handle::PendingHandle, NtError> {
     let granted = object::TOKEN_TYPE.resolve_access(access);
     let kernel_handle = handle::is_kernel_handle_open(rq, attributes);
     handle::PendingHandle::reserve_typed(
@@ -56,7 +56,7 @@ pub(super) fn reserve_open(
     token: &ObRef<token::TokenBody>,
     access: u32,
     attributes: u32,
-) -> Result<handle::PendingHandle, NTSTATUS> {
+) -> Result<handle::PendingHandle, NtError> {
     handle::PendingHandle::reserve_by_ref(token, attributes, access, rq)
 }
 
@@ -72,7 +72,8 @@ pub(super) fn open_process_token_core(
         crate::process::process::Process,
         crate::process::process::ProcessQueryAny,
     >(process_handle, rq)?;
-    let primary = crate::process::process::primary_token_of(&process).ok_or(STATUS_NO_TOKEN)?;
+    let primary = crate::process::process::primary_token_of(&process)
+        .ok_or(nk_ntabi::nt_err!(STATUS_NO_TOKEN))?;
     let pending = reserve_open(rq, &primary, desired_access, handle_attributes)?;
     let granted = pending.granted_access();
     Ok((pending, process.pid(), granted))
@@ -102,10 +103,10 @@ pub(super) fn duplicate_token_core(
     let level = source
         .token()
         .duplicate_level(new_type, requested)
-        .map_err(|_| STATUS_BAD_IMPERSONATION_LEVEL)?;
+        .map_err(|_| nk_ntabi::nt_err!(STATUS_BAD_IMPERSONATION_LEVEL))?;
     let held = source
         .duplicate(new_type, level, effective_only)
-        .ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
+        .ok_or(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES))?;
     if let Some(ref sd_bytes) = sd
         && !crate::object::security::set_typed(&held, sd_bytes)
     {
@@ -116,7 +117,7 @@ pub(super) fn duplicate_token_core(
     } else {
         desired_access
     };
-    Ok(reserve_created(rq, &held, access, attributes)?)
+    reserve_created(rq, &held, access, attributes)
 }
 
 /// Inputs captured from the caller for `NtCreateToken` / `NtCreateTokenEx`.
@@ -208,7 +209,8 @@ pub(super) fn create_token_core(
     } else {
         None
     };
-    let new_body = token::create(new_tok).ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
+    let new_body =
+        token::create(new_tok).ok_or(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES))?;
     if let Some(ref sd_bytes) = sd
         && !crate::object::security::set_typed(&new_body, sd_bytes)
     {
@@ -296,7 +298,7 @@ pub(super) fn create_low_box_token_core(
     } else if !captured_caps.is_empty() {
         return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     }
-    let new_body = token::create(copy).ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
+    let new_body = token::create(copy).ok_or(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES))?;
     if let Some(ref sd_bytes) = sd
         && !crate::object::security::set_typed(&new_body, sd_bytes)
     {
@@ -308,7 +310,7 @@ pub(super) fn create_low_box_token_core(
     } else {
         object::TOKEN_TYPE.resolve_access(desired_access)
     };
-    Ok(reserve_created(rq, &new_body, grant, oa_attrs)?)
+    reserve_created(rq, &new_body, grant, oa_attrs)
 }
 
 /// Format a `TOKEN_GROUPS` previous-state buffer for `NtAdjustGroupsToken`.

@@ -36,7 +36,8 @@ pub(super) use nk_memory::protect;
 pub(super) use nk_memory::pt::Prot;
 pub(super) use nk_ntabi::io::*;
 pub(super) use nk_ntabi::status::{
-    NTSTATUS, STATUS_ACCESS_VIOLATION, STATUS_INSUFFICIENT_RESOURCES, STATUS_INVALID_PARAMETER,
+    NTSTATUS, NtError, STATUS_ACCESS_VIOLATION, STATUS_INSUFFICIENT_RESOURCES,
+    STATUS_INVALID_PARAMETER,
 };
 
 const TAG_MDL: u32 = u32::from_le_bytes(*b"Mdl ");
@@ -254,24 +255,27 @@ pub(super) fn lock_one_page(
     is_user_range: bool,
     mode: PreviousMode,
     operation: u32,
-) -> Result<(LockedPage, u64), NTSTATUS> {
+) -> Result<(LockedPage, u64), NtError> {
     let allowed = |writable: bool| writable || operation == IO_READ_ACCESS;
     if is_user_range {
         if va >= user::USER_PROBE_ADDRESS {
-            return Err(STATUS_ACCESS_VIOLATION);
+            return Err(nk_ntabi::nt_err!(STATUS_ACCESS_VIOLATION));
         }
         return memory::vm::probe_and_lock_user_pin(va, operation != IO_READ_ACCESS)
             .map(|(pin, pa)| (LockedPage::User(pin), pa.pfn().raw()));
     }
     if mode.is_user() && user::frame_of(va).is_none() {
-        return Err(STATUS_ACCESS_VIOLATION);
+        return Err(nk_ntabi::nt_err!(STATUS_ACCESS_VIOLATION));
     }
     if memory::cache::is_cache_va(va) {
-        let frame = memory::cache::lock_page(va)?;
+        let frame = memory::cache::lock_page(va).map_err(|st| {
+            NtError::try_from(st)
+                .unwrap_or(nk_ntabi::nt_err!(nk_ntabi::status::STATUS_IN_PAGE_ERROR))
+        })?;
         return Ok((LockedPage::CacheOrProto(CacheProtoPin(frame)), frame.raw()));
     }
     let Some((pa, _)) = map::lookup(va).filter(|(_, writable)| allowed(*writable)) else {
-        return Err(STATUS_ACCESS_VIOLATION);
+        return Err(nk_ntabi::nt_err!(STATUS_ACCESS_VIOLATION));
     };
     let frame = pa.pfn();
     // SAFETY: `va` is a resident kernel mapping whose prototype PFN pin is
@@ -335,16 +339,16 @@ impl IoLockedMdl {
         len: u32,
         mode: PreviousMode,
         operation: u32,
-    ) -> Result<Self, NTSTATUS> {
+    ) -> Result<Self, NtError> {
         let raw = allocate_mdl(va as usize, len, false, None);
         let Some(mdl_nn) = NonNull::new(raw) else {
-            return Err(STATUS_INSUFFICIENT_RESOURCES);
+            return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
         };
         let guard = FreshMdlGuard(mdl_nn);
         let mdl = mdl_nn.as_ptr();
         let page_count = span_pages(va as usize & (PAGE_SIZE - 1), len as usize);
         let mut pins = pool::PoolVec::try_with_capacity(page_count)
-            .map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
+            .map_err(|_| nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES))?;
         let start = (va as usize & !(PAGE_SIZE - 1)) as u64;
         let in_user_process =
             Some(crate::arch::current_address_space()) != crate::arch::kernel_address_space();
@@ -360,11 +364,11 @@ impl IoLockedMdl {
         }
         for i in 0..page_count {
             let Some(page_va) = start.checked_add((i * PAGE_SIZE) as u64) else {
-                return Err(STATUS_ACCESS_VIOLATION);
+                return Err(nk_ntabi::nt_err!(STATUS_ACCESS_VIOLATION));
             };
             let (pin, frame) = lock_one_page(page_va, is_user_range, mode, operation)?;
             pins.try_push(pin)
-                .map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
+                .map_err(|_| nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES))?;
             let pfn_slot = mdl.wrapping_add(1).cast::<u64>().wrapping_add(i);
             // SAFETY: `mdl` was sized for `page_count` PFNs and `i < page_count`.
             unsafe { pfn_slot.write(frame) };
@@ -389,11 +393,11 @@ impl IoLockedMdl {
         total_len: u32,
         mode: PreviousMode,
         operation: u32,
-    ) -> Result<Self, NTSTATUS> {
+    ) -> Result<Self, NtError> {
         let first_va = segs.first().copied().unwrap_or(0);
         let page_count = span_pages(first_va & (PAGE_SIZE - 1), total_len as usize);
         if page_count != segs.len() {
-            return Err(STATUS_INVALID_PARAMETER);
+            return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
         }
         let in_user_process =
             Some(crate::arch::current_address_space()) != crate::arch::kernel_address_space();
@@ -404,20 +408,20 @@ impl IoLockedMdl {
             .iter()
             .all(|&va| (va as u64) < user::USER_PROBE_ADDRESS);
         if mode.is_user() && !all_user {
-            return Err(STATUS_ACCESS_VIOLATION);
+            return Err(nk_ntabi::nt_err!(STATUS_ACCESS_VIOLATION));
         }
         if in_user_process && any_user && !all_user {
-            return Err(STATUS_INVALID_PARAMETER);
+            return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
         }
         let is_user_range = in_user_process && all_user && !segs.is_empty();
         let raw = allocate_mdl(first_va, total_len, false, None);
         let Some(mdl_nn) = NonNull::new(raw) else {
-            return Err(STATUS_INSUFFICIENT_RESOURCES);
+            return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
         };
         let guard = FreshMdlGuard(mdl_nn);
         let mdl = mdl_nn.as_ptr();
         let mut pins = pool::PoolVec::try_with_capacity(page_count)
-            .map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
+            .map_err(|_| nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES))?;
         if is_user_range {
             let proc_abi = crate::process::process::with_active_address_space(|p| {
                 core::ptr::from_ref(p).cast_mut().cast()
@@ -429,7 +433,7 @@ impl IoLockedMdl {
         for (i, &seg_va) in segs.iter().enumerate() {
             let (pin, frame) = lock_one_page(seg_va as u64, is_user_range, mode, operation)?;
             pins.try_push(pin)
-                .map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
+                .map_err(|_| nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES))?;
             let pfn_slot = mdl.wrapping_add(1).cast::<u64>().wrapping_add(i);
             // SAFETY: `mdl` was sized for `page_count` PFNs and `i < page_count`.
             unsafe { pfn_slot.write(frame) };
@@ -454,6 +458,129 @@ impl IoLockedMdl {
         // SAFETY: `self.mdl` is a live locked MDL owned by `self`.
         unsafe { map_locked_pages(self.mdl.as_ptr(), PreviousMode::Kernel, 1, false) }
     }
+}
+
+/// Resolve a kernel-accessible destination pointer for an async worker read
+/// (`CcAsyncCopyRead`), mapping a caller-locked MDL directly or privately
+/// probing, locking, and mapping an unlocked MDL or user-space buffer in the
+/// calling thread's address space.
+///
+/// # Safety
+/// `mdl` is null or a live `MDL`; `buffer` is valid for `length` bytes in the
+/// calling thread's address space under `requestor_mode`.
+pub(crate) unsafe fn resolve_async_read_buffer(
+    mdl: *mut MDL,
+    buffer: *mut u8,
+    length: u32,
+    mode: PreviousMode,
+) -> Option<(*mut u8, Option<IoLockedMdl>)> {
+    if length == 0 {
+        return Some((buffer, None));
+    }
+    if !mdl.is_null() {
+        // SAFETY: `mdl` is a live `MDL` per caller contract.
+        let flags = unsafe { (*mdl).MdlFlags };
+        // SAFETY: `mdl` is a live `MDL` per caller contract.
+        let byte_count = unsafe { (*mdl).ByteCount } as usize;
+        // SAFETY: `mdl` is a live `MDL` per caller contract.
+        let mdl_va_base = unsafe { (*mdl).StartVa }
+            .addr()
+            .checked_add(unsafe { (*mdl).ByteOffset } as usize)?;
+        let locked_or_nonpaged =
+            flags & (MDL_SOURCE_IS_NONPAGED_POOL | MDL_PAGES_LOCKED | MDL_PARTIAL) != 0;
+        let mapped_to_sys = flags & MDL_MAPPED_TO_SYSTEM_VA != 0;
+        if locked_or_nonpaged || mapped_to_sys {
+            let len_usize = length as usize;
+            if !buffer.is_null() && (buffer.addr() as u64) >= user::USER_PROBE_ADDRESS {
+                // Validate bounds when `buffer` lies in or at the end of this
+                // MDL's system mapping or base VA range (`off <= byte_count` so
+                // `off == byte_count` and zero-length MDLs are never bypassed).
+                if mapped_to_sys {
+                    // SAFETY: `MDL_MAPPED_TO_SYSTEM_VA` is set on `mdl`.
+                    let sys_base = unsafe { (*mdl).MappedSystemVa }.addr();
+                    if let Some(off) = buffer.addr().checked_sub(sys_base)
+                        && off <= byte_count
+                    {
+                        if off.checked_add(len_usize)? > byte_count {
+                            return None;
+                        }
+                        return Some((buffer, None));
+                    }
+                }
+                if let Some(off) = buffer.addr().checked_sub(mdl_va_base)
+                    && off <= byte_count
+                {
+                    if off.checked_add(len_usize)? > byte_count {
+                        return None;
+                    }
+                    return Some((buffer, None));
+                }
+                // Never allow a UserMode request to fall through to an
+                // arbitrary kernel VA outside the MDL's own mapped range.
+                if mode.is_user() {
+                    return None;
+                }
+                return Some((buffer, None));
+            }
+            let sub_offset = if buffer.is_null() {
+                0
+            } else {
+                buffer.addr().checked_sub(mdl_va_base)?
+            };
+            if sub_offset.checked_add(len_usize)? > byte_count {
+                return None;
+            }
+            let mapped = if locked_or_nonpaged {
+                // SAFETY: `mdl` is locked/nonpaged/partial so `map_locked_pages` is valid.
+                unsafe { map_locked_pages(mdl, PreviousMode::Kernel, 1, false) }
+            } else {
+                // SAFETY: `MDL_MAPPED_TO_SYSTEM_VA` is set on `mdl`.
+                unsafe { (*mdl).MappedSystemVa }
+            };
+            if mapped.is_null() {
+                return None;
+            }
+            return Some((mapped.cast::<u8>().wrapping_add(sub_offset), None));
+        }
+        let va = if !buffer.is_null() {
+            buffer
+        } else {
+            // SAFETY: `mdl` is a live `MDL`.
+            let start = unsafe { (*mdl).StartVa };
+            // SAFETY: `mdl` is a live `MDL`.
+            let off = unsafe { (*mdl).ByteOffset } as usize;
+            start.cast::<u8>().wrapping_add(off)
+        };
+        if va.is_null() {
+            return None;
+        }
+        // SAFETY: `va..va + length` is the caller's target buffer in the active process.
+        let locked = unsafe {
+            IoLockedMdl::probe_and_lock(va.cast(), length, mode, nk_ntabi::io::IO_WRITE_ACCESS)
+        }
+        .ok()?;
+        let mapped = locked.map_system_cached();
+        if mapped.is_null() {
+            return None;
+        }
+        return Some((mapped.cast::<u8>(), Some(locked)));
+    }
+    if buffer.is_null() {
+        return None;
+    }
+    if mode.is_user() || (buffer.addr() as u64) < user::USER_PROBE_ADDRESS {
+        // SAFETY: `buffer..buffer + length` is a user-space buffer in the active process.
+        let locked = unsafe {
+            IoLockedMdl::probe_and_lock(buffer.cast(), length, mode, nk_ntabi::io::IO_WRITE_ACCESS)
+        }
+        .ok()?;
+        let mapped = locked.map_system_cached();
+        if mapped.is_null() {
+            return None;
+        }
+        return Some((mapped.cast::<u8>(), Some(locked)));
+    }
+    Some((buffer, None))
 }
 
 impl Drop for IoLockedMdl {
@@ -505,7 +632,7 @@ pub(crate) unsafe fn probe_and_lock(
     mdl: *mut MDL,
     mode: PreviousMode,
     operation: u32,
-) -> Result<(), NTSTATUS> {
+) -> Result<(), NtError> {
     // SAFETY: `mdl` is a live MDL per caller contract.
     if unsafe { (*mdl).MdlFlags } & MDL_PAGES_LOCKED != 0 {
         debug::bugcheck(format_args!(
@@ -533,7 +660,7 @@ pub(crate) unsafe fn probe_and_lock(
         let Some(va) = start.checked_add((i * PAGE_SIZE) as u64) else {
             // SAFETY: the first `i` PFNs were locked and written into `mdl` above.
             unsafe { unlock_locked_pages(mdl, i, true) };
-            return Err(STATUS_ACCESS_VIOLATION);
+            return Err(nk_ntabi::nt_err!(STATUS_ACCESS_VIOLATION));
         };
         match lock_one_page(va, is_user_range, mode, operation) {
             Ok((pin, _)) => {
@@ -618,7 +745,7 @@ unsafe extern "C" fn nk_probe_and_lock_pages(
         unsafe {
             seh::raise(
                 context,
-                status.cast_unsigned(),
+                status.as_raw().cast_unsigned(),
                 seh::EXCEPTION_NONCONTINUABLE,
                 &[],
             )

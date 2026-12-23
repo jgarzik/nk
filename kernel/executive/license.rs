@@ -15,7 +15,7 @@
 use alloc::vec::Vec;
 use nk_executive::license::ProductPolicy;
 use nk_kcore::BootOnce;
-use nk_ntabi::status::{NTSTATUS, STATUS_OBJECT_NAME_NOT_FOUND};
+use nk_ntabi::status::{NtError, STATUS_OBJECT_NAME_NOT_FOUND};
 
 const REG_BINARY: u32 = 3;
 
@@ -49,7 +49,7 @@ pub(crate) fn init() {
 }
 
 /// Look up a product-policy license value by its UTF-16 name.
-pub(super) fn lookup_license_value(name: &[u16]) -> Result<(u32, &'static [u8]), NTSTATUS> {
+pub(super) fn lookup_license_value(name: &[u16]) -> Result<(u32, &'static [u8]), NtError> {
     let blob = POLICY.try_get().map_or(&[][..], Vec::as_slice);
     let value = ProductPolicy::parse(blob)
         .ok()
@@ -61,7 +61,7 @@ pub(super) fn lookup_license_value(name: &[u16]) -> Result<(u32, &'static [u8]),
                 alloc::string::String::from_utf16_lossy(name)
             );
         }
-        return Err(STATUS_OBJECT_NAME_NOT_FOUND);
+        return Err(nk_ntabi::nt_err!(STATUS_OBJECT_NAME_NOT_FOUND));
     };
     Ok((value.kind, value.data))
 }

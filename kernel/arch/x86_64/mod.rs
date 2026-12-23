@@ -40,7 +40,8 @@ pub(crate) use chkstk::nk_chkstk;
 pub(crate) use ioapic::TestSource as InterruptTestSource;
 pub(crate) use ioapic::{
     InterruptVectors, LineController, acpi_device_interrupts, hal_hardware_id, interrupt_message,
-    interrupt_message_remappable, isa_line, level_line_polarity, processor_apic_id,
+    interrupt_message_edge_remapped, interrupt_message_remappable, isa_line, level_line_polarity,
+    processor_apic_id,
 };
 
 pub(crate) fn line_controller_ioapic_id(ctrl: &LineController, gsi: u32) -> Option<u8> {

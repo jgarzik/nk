@@ -23,7 +23,7 @@ use nk_ntabi::io::UNICODE_STRING64;
 use nk_ntabi::ke::KEVENT;
 use nk_ntabi::ob::Handle;
 use nk_ntabi::status::{
-    NTSTATUS, NtResult, NtSuccess, STATUS_ACCESS_DENIED, STATUS_ALREADY_REGISTERED,
+    NTSTATUS, NtError, NtResult, NtSuccess, STATUS_ACCESS_DENIED, STATUS_ALREADY_REGISTERED,
     STATUS_BUFFER_TOO_SMALL, STATUS_INSUFFICIENT_RESOURCES, STATUS_INVALID_PARAMETER,
     STATUS_NO_MORE_ENTRIES, STATUS_OBJECT_NAME_COLLISION, STATUS_SUCCESS,
     STATUS_WMI_INSTANCE_NOT_FOUND,
@@ -539,7 +539,7 @@ pub(super) fn handle_logger_control_captured(
     name_u16: Vec<u16>,
     log_file_u16: Vec<u16>,
     out_spec: Option<(usize, u32)>,
-    write_out: impl FnOnce(&[u8]) -> Result<(), NTSTATUS>,
+    write_out: impl FnOnce(&[u8]) -> Result<(), NtError>,
 ) -> Result<(NTSTATUS, u32), nk_ntabi::status::NtError> {
     let req_logger_id = u16::try_from(in_info.Wnode.HistoricalContext & 0xFFFF).unwrap_or(0);
     let mut guid = [0u8; 16];
@@ -712,7 +712,7 @@ pub(super) fn handle_logger_control_captured(
             }
             drain_consumers_for_session(sid);
         }
-        return Err(st.into());
+        return Err(st);
     }
     Ok((status, u32::try_from(ret_len).unwrap_or(u32::MAX)))
 }
@@ -721,7 +721,7 @@ pub(super) fn handle_logger_control_captured(
 pub(super) fn handle_realtime_connect_captured(
     rq: &Requestor<'_>,
     mut ctx: ETW_REALTIME_CONNECT_CONTEXT,
-    write_out: impl FnOnce(&[u8]) -> Result<(), NTSTATUS>,
+    write_out: impl FnOnce(&[u8]) -> Result<(), NtError>,
 ) -> Result<u32, nk_ntabi::status::NtError> {
     let logger_id = u16::try_from(ctx.LoggerId & 0xFFFF).unwrap_or(0);
     let reserve_size = ctx.ReserveBufferSpaceSize;
@@ -766,7 +766,7 @@ pub(super) fn handle_realtime_connect_captured(
         )?)
     };
 
-    let ref_event = |h: u64| -> Result<Option<ObRef<KEVENT>>, NTSTATUS> {
+    let ref_event = |h: u64| -> Result<Option<ObRef<KEVENT>>, NtError> {
         if h == 0 {
             return Ok(None);
         }
@@ -832,7 +832,7 @@ pub(super) fn handle_realtime_connect_captured(
         Ok(p) => p,
         Err(st) => {
             drop((obj_ref, disconnect_event, data_available_event));
-            return Err(st.into());
+            return Err(st);
         }
     };
     let connect_handle = pending.handle().as_u64();
@@ -847,7 +847,7 @@ pub(super) fn handle_realtime_connect_captured(
     // neither a live handle nor a consumer entry.
     if let Err(st) = write_out(ctx.as_bytes()) {
         drop((pending, obj_ref, disconnect_event, data_available_event));
-        return Err(st.into());
+        return Err(st);
     }
 
     let consumer = RealtimeConsumer {
@@ -872,20 +872,20 @@ pub(super) fn handle_realtime_connect_captured(
             .find(|s| s.logger_id == logger_id && s.session_id == session_id)
         {
             if !is_admin && sess.owner_pid != pid {
-                Err((STATUS_ACCESS_DENIED, consumer))
+                Err((nk_ntabi::nt_err!(STATUS_ACCESS_DENIED), consumer))
             } else if g.consumers.len() >= MAX_CONSUMERS || g.consumers.try_reserve(1).is_err() {
-                Err((STATUS_INSUFFICIENT_RESOURCES, consumer))
+                Err((nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES), consumer))
             } else {
                 g.consumers.push(consumer);
                 Ok(())
             }
         } else {
-            Err((STATUS_WMI_INSTANCE_NOT_FOUND, consumer))
+            Err((nk_ntabi::nt_err!(STATUS_WMI_INSTANCE_NOT_FOUND), consumer))
         }
     };
     if let Err((st, consumer)) = insert_res {
         drop((pending, obj_ref, consumer));
-        return Err(st.into());
+        return Err(st);
     }
     if let Err(st) = pending.publish() {
         let removed = {
@@ -905,7 +905,7 @@ pub(super) fn handle_realtime_connect_captured(
             drop(c);
         }
         drop(obj_ref);
-        return Err(st.into());
+        return Err(st);
     }
     drop(obj_ref);
     Ok(u32::try_from(REALTIME_CONNECT_SIZE).unwrap_or(u32::MAX))
@@ -983,7 +983,7 @@ pub(super) fn handle_register_proc_event_captured(
         let mut g = TRACE_STATE.lock();
         if let Some(pe) = g.try_proc_entry_mut(pid) {
             if pe.event.is_some() {
-                Err((STATUS_ALREADY_REGISTERED, ev_obj))
+                Err((nk_ntabi::nt_err!(STATUS_ALREADY_REGISTERED), ev_obj))
             } else {
                 let has_pending = !pe.queue.is_empty();
                 let wake = has_pending.then(|| ev_obj.clone());
@@ -991,14 +991,14 @@ pub(super) fn handle_register_proc_event_captured(
                 Ok(wake)
             }
         } else {
-            Err((STATUS_INSUFFICIENT_RESOURCES, ev_obj))
+            Err((nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES), ev_obj))
         }
     };
     let wake = match reg_res {
         Ok(w) => w,
         Err((st, ev)) => {
             drop(ev);
-            return Err(st.into());
+            return Err(st);
         }
     };
     if let Some(ev) = wake {
@@ -1011,7 +1011,7 @@ pub(super) fn handle_register_proc_event_captured(
 pub(super) fn handle_register_um_guid_captured(
     rq: &Requestor<'_>,
     in_bytes: &[u8],
-    write_out: impl FnOnce(&[u8]) -> Result<(), NTSTATUS>,
+    write_out: impl FnOnce(&[u8]) -> Result<(), NtError>,
 ) -> Result<u32, nk_ntabi::status::NtError> {
     let in_hdr = ETW_REGISTER_GUID_INPUT::read_from_prefix(in_bytes)
         .ok_or(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER))?;
@@ -1103,7 +1103,7 @@ pub(super) fn handle_register_um_guid_captured(
                 g.regs.shrink_to_fit();
             }
         }
-        return Err(st.into());
+        return Err(st);
     }
 
     // Enqueue matching enable notifications only after `pending.publish()`
@@ -1159,8 +1159,8 @@ pub(super) fn handle_register_um_guid_captured(
 /// for the calling process.
 pub(super) fn handle_receive_notification_captured(
     out_cap: usize,
-    write_out: impl FnOnce(&[u8]) -> Result<(), NTSTATUS>,
-) -> Result<(bool, u32), (NTSTATUS, Option<u32>)> {
+    write_out: impl FnOnce(&[u8]) -> Result<(), NtError>,
+) -> Result<(bool, u32), (NtError, Option<u32>)> {
     let pid = crate::process::process::current_pid() as u64;
     enum Dequeue {
         Empty,
@@ -1194,8 +1194,10 @@ pub(super) fn handle_receive_notification_captured(
         }
     };
     let (pkt, more) = match res {
-        Dequeue::Empty => return Err((STATUS_NO_MORE_ENTRIES, Some(0))),
-        Dequeue::TooSmall(need) => return Err((STATUS_BUFFER_TOO_SMALL, Some(need))),
+        Dequeue::Empty => return Err((nk_ntabi::nt_err!(STATUS_NO_MORE_ENTRIES), Some(0))),
+        Dequeue::TooSmall(need) => {
+            return Err((nk_ntabi::nt_err!(STATUS_BUFFER_TOO_SMALL), Some(need)));
+        }
         Dequeue::Packet(p, m) => (p, m),
     };
     if let Err(st) = write_out(&pkt) {
@@ -1223,7 +1225,7 @@ pub(super) fn handle_receive_notification_captured(
 pub(super) fn handle_send_notification_captured(
     in_bytes: &[u8],
     out_cap: usize,
-    write_out: impl FnOnce(&[u8]) -> Result<(), NTSTATUS>,
+    write_out: impl FnOnce(&[u8]) -> Result<(), NtError>,
 ) -> Result<u32, nk_ntabi::status::NtError> {
     let in_hdr = ETW_NOTIFICATION_HEADER::read_from_prefix(in_bytes)
         .ok_or(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER))?;
@@ -1609,7 +1611,8 @@ pub(super) fn deliver_trace_event_captured(
         let unaligned = EVENT_HEADER_SIZE + payload.len();
         let aligned = (unaligned + 7) & !7;
         let mut rec = crate::rt::try_zeroed_bytes(aligned)?;
-        let unaligned_u16 = u16::try_from(unaligned).map_err(|_| STATUS_INVALID_PARAMETER)?;
+        let unaligned_u16 =
+            u16::try_from(unaligned).map_err(|_| nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER))?;
         let tid = u32::try_from(crate::process::process::current_tid()).unwrap_or(0);
         let pid = u32::try_from(crate::process::process::current_pid()).unwrap_or(0);
         let qpc = crate::kcore::time::performance_counter();

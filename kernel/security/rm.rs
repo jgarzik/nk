@@ -383,7 +383,7 @@ unsafe extern "C" fn rm_command_server(_ctx: *mut c_void) {
                     Ok(_) => {}
                     Err(acc) => {
                         if crate::debug::trace_miss() {
-                            kprintln!("se-rm: accept_kernel_connect failed: {acc:#x}");
+                            kprintln!("se-rm: accept_kernel_connect failed: {:#x}", acc.as_raw());
                         }
                     }
                 }

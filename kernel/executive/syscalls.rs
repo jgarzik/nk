@@ -124,7 +124,7 @@ pub(crate) fn query_system_information(
         pid_req,
         move |bytes| match pid_out.as_mut() {
             Some(dst) => dst.copy_from_slice(bytes),
-            None => Err(STATUS_INVALID_PARAMETER),
+            None => Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER)),
         },
     )?;
     if write_len > 0 {
@@ -262,8 +262,20 @@ pub(crate) fn set_system_information(
             _ => Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH)),
         };
     }
-    if class == 56 || class == 79 {
+    if class == 24 || class == 56 || class == 79 {
         return Err(nk_ntabi::nt_err!(STATUS_NOT_SUPPORTED));
+    }
+    if class == 94 {
+        sysinfo::check_set_privilege(nk_security::token::SE_TCB_PRIVILEGE, rq)?;
+        if information.is_null() || length != 8 {
+            return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
+        }
+        let [enable, disable] = information.read::<[u32; 2]>()?;
+        crate::kcore::kuser::KuserShared::update_image_file_execution_options(enable, disable);
+        return Ok(NtSuccess::SUCCESS);
+    }
+    if class == 107 {
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_INFO_CLASS));
     }
     if class == SYSTEM_REGISTER_FIRMWARE_TABLE_INFORMATION_HANDLER_CLASS {
         if rq.is_user() {
@@ -286,7 +298,7 @@ fn fail_sysinfo_ex(
     if let Some(length) = length {
         return_length.write_opt(length)?;
     }
-    Err(status.into())
+    NtSuccess::from_status(status)
 }
 
 /// `NtQuerySystemInformationEx`.
@@ -299,7 +311,8 @@ pub(crate) fn query_system_information_ex(
     output_length: u32,
     return_length: UserOut<'_, u32>,
 ) -> NtResult {
-    nk_executive::sysinfo_ex::has_input(input.is_null(), input_length)?;
+    nk_executive::sysinfo_ex::has_input(input.is_null(), input_length)
+        .map_err(|_| nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER))?;
     let outcome = match class {
         SYSTEM_LOGICAL_PROCESSOR_AND_GROUP_INFORMATION_CLASS => {
             if input_length < 4 {
@@ -894,14 +907,9 @@ pub(crate) fn create_ir_timer<'s>(
     desired_access: u32,
 ) -> NtResult {
     let id = reserved.read_opt()?.unwrap_or(0);
-    let (pending, final_obj, existed) = tp::create_ir_timer_core(rq, id, desired_access)?;
+    let pending = tp::create_ir_timer_core(rq, id, desired_access)?;
     pending.publish_to(timer_handle)?;
-    final_obj.commit();
-    Ok(if existed {
-        NtSuccess::OBJECT_NAME_EXISTS
-    } else {
-        NtSuccess::SUCCESS
-    })
+    Ok(NtSuccess::SUCCESS)
 }
 
 /// `NtSetIRTimer`.
@@ -911,11 +919,11 @@ pub(crate) fn set_ir_timer<'s>(
     due_time: UserIn<'s, i64>,
 ) -> NtResult {
     if due_time.is_null() {
-        let _ = tp::cancel_timer_core(rq, timer_handle)?;
+        let _ = tp::cancel_ir_timer_core(rq, timer_handle)?;
         return Ok(NtSuccess::SUCCESS);
     }
     let due = due_time.read()?;
-    let _ = tp::set_timer_core(rq, timer_handle, due, 0)?;
+    let _ = tp::set_ir_timer_core(rq, timer_handle, due)?;
     Ok(NtSuccess::SUCCESS)
 }
 
@@ -1092,7 +1100,7 @@ pub(crate) fn set_information_worker_factory(
     tp::set_information_worker_factory_core(rq, wf_handle, move || match class {
         WF_TIMEOUT | WF_IDLE_TIMEOUT => {
             if length < 8 {
-                return Err(STATUS_INFO_LENGTH_MISMATCH);
+                return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
             }
             Ok(tp::WorkerFactorySetCommand::Timeout(
                 information.read::<i64>()?,
@@ -1100,7 +1108,7 @@ pub(crate) fn set_information_worker_factory(
         }
         WF_THREAD_MINIMUM => {
             if length < 4 {
-                return Err(STATUS_INFO_LENGTH_MISMATCH);
+                return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
             }
             Ok(tp::WorkerFactorySetCommand::ThreadMinimum(
                 information.read::<u32>()?,
@@ -1108,7 +1116,7 @@ pub(crate) fn set_information_worker_factory(
         }
         WF_THREAD_MAXIMUM => {
             if length < 4 {
-                return Err(STATUS_INFO_LENGTH_MISMATCH);
+                return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
             }
             Ok(tp::WorkerFactorySetCommand::ThreadMaximum(
                 information.read::<u32>()?,
@@ -1116,7 +1124,7 @@ pub(crate) fn set_information_worker_factory(
         }
         WF_PAUSED => {
             if length < 1 {
-                return Err(STATUS_INFO_LENGTH_MISMATCH);
+                return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
             }
             Ok(tp::WorkerFactorySetCommand::Paused(
                 information.read::<u8>()?,
@@ -1124,7 +1132,7 @@ pub(crate) fn set_information_worker_factory(
         }
         WF_BINDING_COUNT => {
             if length < 4 {
-                return Err(STATUS_INFO_LENGTH_MISMATCH);
+                return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
             }
             Ok(tp::WorkerFactorySetCommand::BindingCount(
                 information.read::<u32>()?,
@@ -1132,14 +1140,14 @@ pub(crate) fn set_information_worker_factory(
         }
         WF_ADJUST_THREAD_GOAL => {
             if length < 4 {
-                return Err(STATUS_INFO_LENGTH_MISMATCH);
+                return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
             }
             Ok(tp::WorkerFactorySetCommand::AdjustThreadGoal(
                 information.read::<u32>()?,
             ))
         }
         1 | 9..=14 => Ok(tp::WorkerFactorySetCommand::NoOp),
-        _ => Err(STATUS_INVALID_INFO_CLASS),
+        _ => Err(nk_ntabi::nt_err!(STATUS_INVALID_INFO_CLASS)),
     })
 }
 

@@ -411,7 +411,7 @@
 407	NtSetInformationJobObject	0	yes	4
 408	NtSetInformationKey	0	yes	4
 409	NtSetInformationResourceManager	0	yes	4
-410	NtSetInformationSymbolicLink	0	yes	-
+410	NtSetInformationSymbolicLink	0	yes	4
 411	NtSetInformationToken	0	yes	4
 412	NtSetInformationTransaction	0	yes	4
 413	NtSetInformationTransactionManager	0	yes	4

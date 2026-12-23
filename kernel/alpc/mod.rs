@@ -259,7 +259,7 @@ pub(crate) fn server_meets(
 fn mapped_acl(
     acl: &[u8],
     mapping: &nk_security::access::GenericMapping,
-) -> Result<Vec<u8>, NTSTATUS> {
+) -> Result<Vec<u8>, NtError> {
     /// The mask's place in an entry, after the entry's four-byte header.
     const MASK: core::ops::Range<usize> = 4..8;
     let mut copy = crate::rt::try_clone_slice(acl)?;
@@ -886,15 +886,17 @@ pub(super) static STATE: PushLock<AlpcState> = PushLock::ranked(
     AlpcState::new(),
 );
 
-pub(super) fn alpc_err(e: AlpcError) -> NTSTATUS {
+pub(super) fn alpc_err(e: AlpcError) -> NtError {
     match e {
-        AlpcError::InvalidPort => STATUS_INVALID_PORT_HANDLE,
-        AlpcError::Disconnected => STATUS_PORT_DISCONNECTED,
-        AlpcError::MessageTooLong => STATUS_PORT_MESSAGE_TOO_LONG,
-        AlpcError::ReplyMismatch => STATUS_REPLY_MESSAGE_MISMATCH,
-        AlpcError::NotFound => STATUS_NOT_FOUND,
-        AlpcError::NoMemory | AlpcError::QuotaExceeded => STATUS_INSUFFICIENT_RESOURCES,
-        AlpcError::AlreadySet => STATUS_PORT_ALREADY_SET,
+        AlpcError::InvalidPort => nk_ntabi::nt_err!(STATUS_INVALID_PORT_HANDLE),
+        AlpcError::Disconnected => nk_ntabi::nt_err!(STATUS_PORT_DISCONNECTED),
+        AlpcError::MessageTooLong => nk_ntabi::nt_err!(STATUS_PORT_MESSAGE_TOO_LONG),
+        AlpcError::ReplyMismatch => nk_ntabi::nt_err!(STATUS_REPLY_MESSAGE_MISMATCH),
+        AlpcError::NotFound => nk_ntabi::nt_err!(STATUS_NOT_FOUND),
+        AlpcError::NoMemory | AlpcError::QuotaExceeded => {
+            nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES)
+        }
+        AlpcError::AlreadySet => nk_ntabi::nt_err!(STATUS_PORT_ALREADY_SET),
     }
 }
 
@@ -1002,7 +1004,7 @@ pub(super) fn alloc_port_object(
     port_id: PortId,
     leaf_name: Option<&[u16]>,
     waitable: bool,
-) -> Result<ObRef<AlpcPort>, NTSTATUS> {
+) -> Result<ObRef<AlpcPort>, NtError> {
     let pid = process::process::current_pid();
     let mut owner_sid = [0u8; nk_security::SID_MAX_SIZE];
     // Use the server process's primary token rather than any thread
@@ -1046,7 +1048,7 @@ pub(super) fn alloc_port_object(
         Some(n) if !n.is_empty() => object::create_named_in_place(n, init),
         _ => object::create_in_place(init),
     }
-    .ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
+    .ok_or(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES))?;
     // SAFETY: `held` is a live `AlpcPort`.
     unsafe {
         // Assign default SD from the creator's effective token.
@@ -1168,7 +1170,7 @@ pub(super) fn current_ids() -> (usize, usize) {
 pub(super) fn ref_port(
     rq: &Requestor<'_>,
     port_handle: Handle,
-) -> Result<(ObRef<AlpcPort>, PortId), NTSTATUS> {
+) -> Result<(ObRef<AlpcPort>, PortId), NtError> {
     let held = handle::lookup::<AlpcPort, AlpcPortConnect>(port_handle, rq)?.into_inner();
     let id = held.id;
     Ok((held, id))
@@ -1192,7 +1194,7 @@ pub(super) fn reserve_port_handle(
     port: &ObRef<AlpcPort>,
     granted: u32,
     attrs: u32,
-) -> Result<handle::PendingHandle, NTSTATUS> {
+) -> Result<handle::PendingHandle, NtError> {
     let kernel_handle = handle::is_kernel_handle_open(rq, attrs);
     handle::PendingHandle::reserve_typed(
         port,

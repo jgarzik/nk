@@ -25,7 +25,7 @@ pub(super) use nk_ntabi::status::*;
 /// and deferred async completion.
 pub(super) trait IosbSink {
     fn addr(&self) -> usize;
-    fn write_iosb(self, iosb: IO_STATUS_BLOCK) -> Result<(), NTSTATUS>;
+    fn write_iosb(self, iosb: IO_STATUS_BLOCK) -> Result<(), NtError>;
     fn into_deferred(self, cp: &crate::process::process::CurrentProcess) -> DeferredIosb;
 }
 
@@ -52,7 +52,7 @@ pub(crate) fn create_file_captured(
     if let Some(ref raw) = ea_data
         && let Err((status, _)) = file::validate_ea_buffer(raw.as_slice())
     {
-        return Err(status.into());
+        return Err(status);
     }
     let root = oa.root();
     let attributes = oa.attributes();
@@ -103,11 +103,12 @@ pub(crate) fn create_file_captured(
             if crate::debug::trace_miss() {
                 let s = alloc::string::String::from_utf16_lossy(&name);
                 kprintln!(
-                    "file-miss: pid={} NtCreateFile({s:?}) -> {status:#x}",
-                    crate::process::process::current_pid()
+                    "file-miss: pid={} NtCreateFile({s:?}) -> {:#x}",
+                    crate::process::process::current_pid(),
+                    status.as_raw()
                 );
             }
-            Err(status.into())
+            Err(status)
         }
     }
 }
@@ -118,7 +119,7 @@ pub(crate) fn create_file_captured(
 fn prepare_io_event(
     rq: &Requestor<'_>,
     event: Handle,
-) -> Result<Option<crate::object::object::ObRef<nk_ntabi::ke::KEVENT>>, NTSTATUS> {
+) -> Result<Option<crate::object::object::ObRef<nk_ntabi::ke::KEVENT>>, NtError> {
     if event.is_null() {
         return Ok(None);
     }
@@ -152,22 +153,26 @@ impl SyncFileLock {
     unsafe fn acquire_for(
         file: *mut nk_ntabi::io::FILE_OBJECT,
         mode: PreviousMode,
-    ) -> Result<Option<Self>, NTSTATUS> {
+    ) -> Result<file::FileLockOutcome<Option<Self>>, nk_ntabi::status::NtError> {
         // SAFETY: per the contract.
         let sync = unsafe {
             (*file).Flags.load(core::sync::atomic::Ordering::Acquire) & FO_SYNCHRONOUS_IO != 0
         };
         if !sync {
-            return Ok(None);
+            return Ok(file::FileLockOutcome::Acquired(None));
         }
         // SAFETY: `file` is a live `FILE_OBJECT`; take a ref held until drop.
         let file_ref = unsafe { crate::object::object::ObRef::new_typed(file) };
         // SAFETY: `file` is referenced by `file_ref` above.
-        let lock = unsafe { file::FileObjectLock::acquire(file, mode) }?;
-        Ok(Some(Self {
-            _lock: lock,
-            _file: file_ref,
-        }))
+        match unsafe { file::FileObjectLock::acquire(file, mode) }? {
+            file::FileLockOutcome::Acquired(lock) => {
+                Ok(file::FileLockOutcome::Acquired(Some(Self {
+                    _lock: lock,
+                    _file: file_ref,
+                })))
+            }
+            file::FileLockOutcome::Interrupted(st) => Ok(file::FileLockOutcome::Interrupted(st)),
+        }
     }
 }
 
@@ -215,7 +220,10 @@ pub(super) fn nt_transfer_file_core(
         };
     }
     // SAFETY: `file_ref` keeps `fo` alive while acquiring its sync lock.
-    let sync_lock = unsafe { SyncFileLock::acquire_for(fo, mode) }?;
+    let sync_lock = match unsafe { SyncFileLock::acquire_for(fo, mode) }? {
+        file::FileLockOutcome::Acquired(lock) => lock,
+        file::FileLockOutcome::Interrupted(st) => return Ok(st),
+    };
     let ev_ref = prepare_io_event(rq, event)?;
     crate::kcore::seh::drop_on_unwind((ev_ref, sync_lock), |(ev_ref, _)| {
         // SAFETY: `buf` satisfies `rq`; consumes `file_ref`.
@@ -249,7 +257,7 @@ pub(super) fn nt_transfer_file_core(
 pub(super) fn query_attributes_file_core(
     rq: &Requestor<'_>,
     oa: CapturedObjectAttributes,
-) -> Result<(NTSTATUS, [u8; 40]), NTSTATUS> {
+) -> Result<(NTSTATUS, [u8; 40]), NtError> {
     const FILE_READ_ATTRIBUTES: u32 = 0x0080;
     const FILE_SYNCHRONOUS_IO_NONALERT: u32 = 0x20;
     let root = oa.root();
@@ -293,7 +301,7 @@ pub(super) fn query_volume_information_file_core(
     file_handle: Handle,
     fs_information: IoBuffer,
     fs_information_class: u32,
-) -> Result<file::IoResult, NTSTATUS> {
+) -> Result<file::IoResult, NtError> {
     file::query_volume_information_as(
         rq,
         file_handle.as_u64(),
@@ -309,7 +317,7 @@ pub(super) fn set_volume_information_file_core(
     file_handle: Handle,
     fs_information: IoBuffer,
     fs_information_class: u32,
-) -> Result<file::IoResult, NTSTATUS> {
+) -> Result<file::IoResult, NtError> {
     file::set_volume_information_as(
         rq,
         file_handle.as_u64(),
@@ -327,7 +335,7 @@ pub(super) fn set_volume_information_file_core(
 /// passing `0x0100`).
 pub(super) const IO_NO_PARAMETER_CHECKING: u32 = 0x0100;
 
-fn io_error_to_status(e: file::IoError) -> NTSTATUS {
+fn io_error_to_status(e: file::IoError) -> NtError {
     e.status()
 }
 
@@ -473,7 +481,10 @@ pub(super) fn nt_control_file_core(
                 )
             } {
                 Ok(st) => NtSuccess::from_status(log_ioctl_miss(trace_drv, st.as_raw())),
-                Err(st) => Err(log_ioctl_miss(trace_drv, st.as_raw()).into()),
+                Err(st) => {
+                    log_ioctl_miss(trace_drv, st.as_raw());
+                    Err(st)
+                }
             }
         });
     }
@@ -481,7 +492,10 @@ pub(super) fn nt_control_file_core(
     // the caller's event (consistent with `nt_transfer_file_core` and Windows
     // `IopAcquireFileObjectLock`, `ARCH-C1`).
     // SAFETY: `file_ref` keeps `fo` alive while acquiring the lock.
-    let sync_lock = unsafe { SyncFileLock::acquire_for(fo, mode) }?;
+    let sync_lock = match unsafe { SyncFileLock::acquire_for(fo, mode) }? {
+        file::FileLockOutcome::Acquired(lock) => lock,
+        file::FileLockOutcome::Interrupted(st) => return Ok(st),
+    };
     let ev_ref = prepare_io_event(rq, event)?;
     crate::kcore::seh::drop_on_unwind((ev_ref, sync_lock, trace_drv), |(ev_ref, _, trace_drv)| {
         // SAFETY: buffers satisfy `rq`; consumes `file_ref`.
@@ -510,7 +524,11 @@ pub(super) fn nt_control_file_core(
                 }
                 NtSuccess::from_status(log_ioctl_miss(trace_drv, r.status))
             }
-            Err(e) => Err(log_ioctl_miss(trace_drv, e.status()).into()),
+            Err(e) => {
+                let err = e.status();
+                log_ioctl_miss(trace_drv, err.as_raw());
+                Err(err)
+            }
         }
     })
 }
@@ -522,7 +540,7 @@ pub(super) fn query_information_file_local(
     rq: &Requestor<'_>,
     file_handle: Handle,
     file_information_class: u32,
-) -> Result<Option<([u8; 8], usize)>, NTSTATUS> {
+) -> Result<Option<([u8; 8], usize)>, NtError> {
     const FILE_ACCESS_INFORMATION: u32 = 8;
     const FILE_POSITION_INFORMATION: u32 = 14;
     const FILE_MODE_INFORMATION: u32 = 16;
@@ -600,7 +618,7 @@ pub(super) fn query_information_file_irp(
     file_handle: Handle,
     file_information_class: u32,
     file_information: IoBuffer,
-) -> Result<file::IoResult, NTSTATUS> {
+) -> Result<file::IoResult, NtError> {
     let out = file::Buffer::from_io_buffer(file_information);
     // SAFETY: `out` satisfies `rq`; `query_information_as` validates handle first,
     // probes user buffer, and enforces bounded system-buffer allocation.
@@ -620,8 +638,8 @@ pub(super) enum LocalSetFileInfo {
 pub(super) fn set_information_file_local(
     rq: &Requestor<'_>,
     file_handle: Handle,
-    read_cmd: impl FnOnce() -> Result<LocalSetFileInfo, NTSTATUS>,
-) -> Result<(), NTSTATUS> {
+    read_cmd: impl FnOnce() -> Result<LocalSetFileInfo, NtError>,
+) -> Result<(), NtError> {
     const FO_WRITE_THROUGH: u32 = 0x0000_0004;
     const FO_NO_INTERMEDIATE_BUFFERING: u32 = 0x0000_0008;
     const FO_SEQUENTIAL_ONLY: u32 = 0x0000_0020;
@@ -636,13 +654,11 @@ pub(super) fn set_information_file_local(
         LocalSetFileInfo::Completion(comp) => {
             // SAFETY: `held` keeps `FILE_OBJECT` alive.
             let st = unsafe { file::set_completion_context(rq, fo, comp.Port as u64, comp.Key) };
-            if st != STATUS_SUCCESS {
-                return Err(st);
-            }
+            NtSuccess::from_status(st)?;
         }
         LocalSetFileInfo::CompletionNotification(notif) => {
             if (notif.Flags & !0x7) != 0 {
-                return Err(STATUS_INVALID_PARAMETER);
+                return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
             }
             let mut set_flags = 0u32;
             if (notif.Flags & 0x1) != 0 {
@@ -662,17 +678,17 @@ pub(super) fn set_information_file_local(
         }
         LocalSetFileInfo::Position(pos) => {
             if pos < 0 {
-                return Err(STATUS_INVALID_PARAMETER);
+                return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
             }
             // SAFETY: `held` keeps `FILE_OBJECT` alive.
             unsafe { (*fo).CurrentByteOffset = pos };
         }
         LocalSetFileInfo::Mode(fmode) => {
             if (fmode & !0x3E) != 0 || (fmode & 0x30) == 0x30 {
-                return Err(STATUS_INVALID_PARAMETER);
+                return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
             }
             if (fmode & 0x30) != 0 && rq.is_user() && (held.granted_access() & SYNCHRONIZE) == 0 {
-                return Err(STATUS_INVALID_PARAMETER);
+                return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
             }
             let mode_mask = FO_WRITE_THROUGH
                 | FO_SEQUENTIAL_ONLY
@@ -710,7 +726,7 @@ pub(super) fn set_information_file_irp(
     file_handle: Handle,
     file_information_class: u32,
     file_information: IoBuffer,
-) -> Result<file::IoResult, NTSTATUS> {
+) -> Result<file::IoResult, NtError> {
     let input = file::Buffer::from_io_buffer(file_information);
     // SAFETY: `input` satisfies `rq`; `set_information_as` validates handle + access first,
     // probes user buffer, and enforces bounded system-buffer allocation.
@@ -825,7 +841,7 @@ pub(super) fn notify_directory_core(
 pub(super) fn flush_buffers_file_core(
     rq: &Requestor<'_>,
     file_handle: Handle,
-) -> Result<file::IoResult, NTSTATUS> {
+) -> Result<file::IoResult, NtError> {
     file::flush_as(file_handle.as_u64(), rq).map_err(io_error_to_status)
 }
 
@@ -833,7 +849,7 @@ pub(super) fn flush_buffers_file_core(
 pub(super) fn query_full_attributes_file_core(
     rq: &Requestor<'_>,
     oa: CapturedObjectAttributes,
-) -> Result<(NTSTATUS, [u8; 56]), NTSTATUS> {
+) -> Result<(NTSTATUS, [u8; 56]), NtError> {
     const FILE_READ_ATTRIBUTES: u32 = 0x0080;
     const FILE_SYNCHRONOUS_IO_NONALERT: u32 = 0x20;
     const FILE_NETWORK_OPEN_INFORMATION: u32 = 34;
@@ -911,7 +927,7 @@ pub(super) fn delete_file_core(rq: &Requestor<'_>, oa: CapturedObjectAttributes)
 }
 
 /// Core implementation of `NtCancelIoFile`.
-pub(super) fn cancel_io_file_core(rq: &Requestor<'_>, file_handle: Handle) -> Result<(), NTSTATUS> {
+pub(super) fn cancel_io_file_core(rq: &Requestor<'_>, file_handle: Handle) -> Result<(), NtError> {
     let held = crate::object::handle::lookup::<
         nk_ntabi::io::FILE_OBJECT,
         crate::object::handle::NoAccess,
@@ -927,7 +943,7 @@ pub(super) fn cancel_io_file_ex_core(
     rq: &Requestor<'_>,
     file_handle: Handle,
     io_request_to_cancel: UserVa,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> Result<NTSTATUS, NtError> {
     let held = crate::object::handle::lookup::<
         nk_ntabi::io::FILE_OBJECT,
         crate::object::handle::NoAccess,
@@ -947,7 +963,7 @@ pub(super) fn cancel_synchronous_io_file_core(
     rq: &Requestor<'_>,
     thread_handle: Handle,
     io_request_to_cancel: UserVa,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> Result<NTSTATUS, NtError> {
     let thread_ref = crate::object::handle::lookup::<
         crate::kcore::thread::Thread,
         crate::kcore::thread::ThreadTerminate,
@@ -974,7 +990,7 @@ pub(super) fn create_named_pipe_file_core(
     create_disposition: u32,
     create_options: u32,
     pipe_params: NAMED_PIPE_CREATE_PARAMETERS,
-) -> Result<(file::PendingFileHandle, IO_STATUS_BLOCK), NTSTATUS> {
+) -> Result<(file::PendingFileHandle, IO_STATUS_BLOCK), NtError> {
     let root = oa.root();
     let oa_attrs = oa.attributes();
     let qos = oa.qos();
@@ -1048,7 +1064,7 @@ pub(super) fn unlock_file_core(
     off: i64,
     len: i64,
     key: u32,
-) -> Result<file::IoResult, NTSTATUS> {
+) -> Result<file::IoResult, NtError> {
     file::lock_control_as(
         file_handle.as_u64(),
         IRP_MN_UNLOCK_SINGLE,
@@ -1071,7 +1087,7 @@ pub(super) fn query_ea_file_core(
     ea_list: Option<&[u8]>,
     index: Option<u32>,
     restart_scan: bool,
-) -> Result<file::IoResult, NTSTATUS> {
+) -> Result<file::IoResult, NtError> {
     file::query_ea_as(
         rq,
         file_handle.as_u64(),
@@ -1089,7 +1105,7 @@ pub(super) fn set_ea_file_core(
     rq: &Requestor<'_>,
     file_handle: Handle,
     captured: &[u8],
-) -> Result<file::IoResult, NTSTATUS> {
+) -> Result<file::IoResult, NtError> {
     file::set_ea_captured(file_handle.as_u64(), captured, rq).map_err(io_error_to_status)
 }
 
@@ -1103,7 +1119,7 @@ pub(super) fn query_quota_file_core(
     sid_list: Option<&[u8]>,
     start_sid: Option<&[u8]>,
     restart_scan: bool,
-) -> Result<file::IoResult, NTSTATUS> {
+) -> Result<file::IoResult, NtError> {
     file::query_quota_as(
         rq,
         file_handle.as_u64(),
@@ -1121,7 +1137,7 @@ pub(super) fn set_quota_file_core(
     rq: &Requestor<'_>,
     file_handle: Handle,
     captured: &[u8],
-) -> Result<file::IoResult, NTSTATUS> {
+) -> Result<file::IoResult, NtError> {
     file::set_quota_captured(file_handle.as_u64(), captured, rq).map_err(io_error_to_status)
 }
 

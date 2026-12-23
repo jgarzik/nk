@@ -155,22 +155,12 @@ pub(crate) fn stall(micros: u64) {
 /// Only once the clock is calibrated ([`init`]): before that there is no
 /// measure of time, and a wait that silently lasted no time at all would
 /// report a working device as dead.
-pub(crate) fn spin_until(micros: u64, mut done: impl FnMut() -> bool) -> bool {
+pub(crate) fn spin_until(micros: u64, done: impl FnMut() -> bool) -> bool {
     let Some(clock) = CLOCK.try_get() else {
         crate::debug::bugcheck(format_args!("a timed wait before the clock is calibrated"));
     };
-    let start = arch::counter();
     let wanted = micros_to_counter(micros, clock.frequency);
-    loop {
-        if done() {
-            return true;
-        }
-        if arch::counter().wrapping_sub(start) >= wanted {
-            // Once more: the time may have run out between the two reads.
-            return done();
-        }
-        core::hint::spin_loop();
-    }
+    nk_hal::iommu::poll::poll_until(wanted, arch::counter, done).is_completed()
 }
 
 /// Write a `KSYSTEM_TIME` into `KUSER_SHARED_DATA` using Windows' seqlock

@@ -239,7 +239,9 @@ struct RawPoolBlock(pool::PoolBlock);
 
 impl RawPoolBlock {
     fn alloc(size: usize, tag: u32) -> Result<Self, NTSTATUS> {
-        pool::PoolBlock::try_alloc(size, tag).map(Self)
+        pool::PoolBlock::try_alloc(size, tag)
+            .map(Self)
+            .map_err(|e| e.as_raw())
     }
 
     fn as_mut_ptr(&self) -> *mut u8 {

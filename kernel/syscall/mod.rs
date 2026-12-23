@@ -40,7 +40,9 @@ use nk_ntabi::alpc::{
 use nk_ntabi::io::{IO_STATUS_BLOCK, UNICODE_STRING};
 use nk_ntabi::ob::{GENERIC_MAPPING, Handle, OBJECT_ATTRIBUTES};
 use nk_ntabi::se::SECURITY_QUALITY_OF_SERVICE;
-use nk_ntabi::status::{NTSTATUS, STATUS_INVALID_PARAMETER, STATUS_INVALID_SYSTEM_SERVICE};
+use nk_ntabi::status::{
+    NTSTATUS, NtError, STATUS_INVALID_PARAMETER, STATUS_INVALID_SYSTEM_SERVICE,
+};
 
 include!(concat!(env!("OUT_DIR"), "/svc_table.rs"));
 
@@ -223,19 +225,19 @@ enum DynLen {
 trait BufLen {
     /// # Safety
     /// Any pointer carried by `self` satisfies the `mode` capture contract.
-    unsafe fn resolve(self, mode: capture::PreviousMode) -> Result<usize, NTSTATUS>;
+    unsafe fn resolve(self, mode: capture::PreviousMode) -> Result<usize, NtError>;
 }
 
 impl BufLen for usize {
     #[inline(always)]
-    unsafe fn resolve(self, _mode: capture::PreviousMode) -> Result<usize, NTSTATUS> {
+    unsafe fn resolve(self, _mode: capture::PreviousMode) -> Result<usize, NtError> {
         Ok(self)
     }
 }
 
 impl BufLen for DynLen {
     #[inline(always)]
-    unsafe fn resolve(self, mode: capture::PreviousMode) -> Result<usize, NTSTATUS> {
+    unsafe fn resolve(self, mode: capture::PreviousMode) -> Result<usize, NtError> {
         match self {
             Self::U32(p) => {
                 if p.is_null() {
@@ -252,7 +254,7 @@ impl BufLen for DynLen {
                     // SAFETY: caller length pointer satisfies the `mode` capture contract.
                     unsafe { capture::read(p, mode) }?
                         .checked_mul(stride)
-                        .ok_or(STATUS_INVALID_PARAMETER)
+                        .ok_or(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER))
                 }
             }
         }
@@ -1657,6 +1659,12 @@ register_services! {
         link_handle: Handle,
         link_target: UserInOut<'_, UNICODE_STRING>,
         returned_length: UserOut<'_, u32>,
+    );
+    typed Partial, NtSetInformationSymbolicLink => crate::object::syscalls::set_information_symbolic_link, ZwSetInformationSymbolicLink(
+        link_handle: Handle,
+        link_information_class: u32,
+        link_information: UserInBuf<'_>[link_information_length as usize],
+        link_information_length: u32,
     );
     typed Partial, NtDuplicateObject => crate::object::syscalls::duplicate_object, ZwDuplicateObject(
         source_process_handle: Handle,
@@ -3218,7 +3226,7 @@ pub(crate) fn self_test() -> Result<(), &'static str> {
                 u32::try_from(size_of::<nk_ntabi::ob::Handle>()).unwrap_or(0),
             )
         };
-        if denied != Err(nk_ntabi::status::STATUS_ACCESS_DENIED) {
+        if denied != Err(nk_ntabi::nt_err!(nk_ntabi::status::STATUS_ACCESS_DENIED)) {
             return Err("anonymous user-mode check on default device SD was not denied");
         }
         // `MAXIMUM_ALLOWED` on an object without a security descriptor (such as

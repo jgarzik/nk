@@ -59,7 +59,7 @@ pub(crate) unsafe extern "C" fn IoQueryFileInformation(
             r.status
         }
         Err(IoError::NoMemory) => STATUS_INSUFFICIENT_RESOURCES,
-        Err(IoError::Handle(s) | IoError::Refused(s)) => s,
+        Err(IoError::Handle(s) | IoError::Refused(s)) => s.as_raw(),
         Err(_) => STATUS_UNSUCCESSFUL,
     }
 }
@@ -109,7 +109,7 @@ pub(crate) unsafe extern "C" fn IoSetInformation(
     match res {
         Ok(r) => r.status,
         Err(IoError::NoMemory) => STATUS_INSUFFICIENT_RESOURCES,
-        Err(IoError::Handle(s) | IoError::Refused(s)) => s,
+        Err(IoError::Handle(s) | IoError::Refused(s)) => s.as_raw(),
         Err(_) => STATUS_UNSUCCESSFUL,
     }
 }
@@ -151,7 +151,7 @@ pub(crate) unsafe extern "C" fn IoCheckEaBufferValidity(
                 // SAFETY: per the contract.
                 unsafe { error_offset.write_unaligned(off_u32) };
             }
-            status
+            status.as_raw()
         }
     }
 }
@@ -201,7 +201,7 @@ pub(crate) unsafe extern "C" fn IoCheckQuotaBufferValidity(
                 // SAFETY: per the contract.
                 unsafe { error_offset.write_unaligned(off_u32) };
             }
-            status
+            status.as_raw()
         }
     }
 }

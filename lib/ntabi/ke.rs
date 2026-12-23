@@ -602,6 +602,8 @@ pub const SHARED_TICK_COUNT: usize = 0x320;
 pub const SHARED_COOKIE: usize = 0x330;
 /// `UnparkedProcessorCount`, 16 bits.
 pub const SHARED_UNPARKED_PROCESSOR_COUNT: usize = 0x36A;
+/// `ImageFileExecutionOptions`, 32 bits (updated by `NtSetSystemInformation` class 94).
+pub const SHARED_IMAGE_FILE_EXECUTION_OPTIONS: usize = 0x3A0;
 /// `ActiveProcessorCount`, 32 bits.
 pub const SHARED_ACTIVE_PROCESSOR_COUNT: usize = 0x3C0;
 /// `ActiveGroupCount`, 8 bits (`1`).

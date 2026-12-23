@@ -23,7 +23,7 @@ use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 use nk_ntabi::ke::{
     DISPATCHER_HEADER, KTIMER2, KWAIT_BLOCK, WAIT_BLOCK_ACTIVE, WAIT_BLOCK_INACTIVE,
 };
-use nk_ntabi::ob::{Handle, OBJ_EXCLUSIVE, OBJ_INHERIT, OBJ_OPENIF, OBJ_OPENLINK, OBJ_PERMANENT};
+use nk_ntabi::ob::{Handle, OBJ_EXCLUSIVE, OBJ_INHERIT};
 use nk_ntabi::status::*;
 use nk_object::handles::Attributes;
 
@@ -36,6 +36,13 @@ pub(crate) fn register_object_types() {
         object::Kind::<WaitCompletionPacket>::new().register(TypeProcedures {
             delete: Some(wcp_deleted),
             delete_at_dispatch: true,
+            ..Default::default()
+        });
+    }
+    // SAFETY: called once during single-threaded early boot before concurrent object creation.
+    unsafe {
+        object::Kind::<UserTimer>::new().register(TypeProcedures {
+            delete: Some(timer2_deleted),
             ..Default::default()
         });
     }
@@ -205,7 +212,11 @@ pub(super) fn create_wait_completion_packet_core(
     rq: &Requestor<'_>,
     desired_access: u32,
     oa: Option<CapturedObjectAttributes>,
-) -> Result<handle::PendingHandle, NTSTATUS> {
+) -> Result<handle::PendingHandle, NtError> {
+    if let Some(a) = oa.as_ref() {
+        a.validate_for(&object::WAIT_COMPLETION_PACKET_TYPE)?;
+    }
+    rq.check_desired_access(desired_access)?;
     let attrs = oa.map_or(0, |a| a.attributes());
     let Some(held) = object::create_in_place(object::InitPinned::infallible(
         WaitCompletionPacket {
@@ -239,7 +250,7 @@ pub(super) fn create_wait_completion_packet_core(
             Ok(())
         },
     )) else {
-        return Err(STATUS_INSUFFICIENT_RESOURCES);
+        return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
     };
     let kernel_handle = handle::is_kernel_handle_open(rq, attrs);
     handle::PendingHandle::reserve_typed(
@@ -265,7 +276,7 @@ pub(super) fn associate_wait_completion_packet_core(
     apc_context: UserVa,
     io_status: NTSTATUS,
     io_status_information: usize,
-) -> Result<bool, NTSTATUS> {
+) -> Result<bool, NtError> {
     let wcp_ref = handle::lookup::<WaitCompletionPacket, WcpModifyState>(wcp_handle, rq)?;
     let iocp_ref = handle::lookup::<completion::IoCompletion, completion::IoCompletionModifyState>(
         iocp_handle,
@@ -282,7 +293,7 @@ pub(super) fn associate_wait_completion_packet_core(
                  0xc00000f1"
             );
         }
-        return Err(STATUS_INVALID_PARAMETER_3);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER_3));
     };
 
     // Serialize associate/cancel on `op_lock` (released before dropping any
@@ -296,7 +307,7 @@ pub(super) fn associate_wait_completion_packet_core(
         let assoc_gen = {
             let mut guard = wcp_ref.state.lock();
             if guard.associated {
-                return Err(STATUS_INVALID_PARAMETER);
+                return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
             }
             guard.generation = guard.generation.wrapping_add(1);
             guard.associated = true;
@@ -358,9 +369,7 @@ pub(super) fn associate_wait_completion_packet_core(
                 io_status,
                 io_status_information,
             );
-            if post_st != STATUS_SUCCESS {
-                return Err(post_st);
-            }
+            NtSuccess::from_status(post_st)?;
         }
         return Ok(true);
     }
@@ -436,28 +445,28 @@ pub(crate) fn cancel_wait_completion_packet(
     }
 }
 
-// ---- Timer2 (`TIMER_TYPE`) ------------------------------------------------
+// ---- Timer (`TIMER_TYPE`) and IR/Timer2 (`IR_TIMER_TYPE`) -----------------
 
-/// Body of a `TIMER_TYPE` object: starts with `KTIMER2` -> `KTIMER` -> `DISPATCHER_HEADER`.
+/// Body of a `TIMER_TYPE` object (`NtCreateTimer`): starts with `KTIMER2` -> `KTIMER` -> `DISPATCHER_HEADER`.
 #[repr(C)]
-pub(crate) struct UserTimer2 {
+pub(crate) struct UserTimer {
     timer: object::Opaque<KTIMER2>,
 }
 
-// SAFETY: `TIMER_TYPE` bodies are `UserTimer2` initialized before publication.
-unsafe impl object::TypedBody for UserTimer2 {
+// SAFETY: `TIMER_TYPE` bodies are `UserTimer` initialized before publication.
+unsafe impl object::TypedBody for UserTimer {
     const TYPE: &'static object::ObjectType = &object::TIMER_TYPE;
 }
 
-crate::define_right!(UserTimer2 =>
-    struct TimerModifyState = 0x0002;
+crate::define_right!(UserTimer =>
+    struct ClassicTimerModifyState = 0x0002;
 );
 
-// SAFETY: `UserTimer2`'s only field is `Opaque<KTIMER2>`, synchronized by
-// `ke::timer` / `ke::timer2`, so `&UserTimer2` is sound across all live refs.
-unsafe impl object::SafeBody for UserTimer2 {}
+// SAFETY: `UserTimer`'s only field is `Opaque<KTIMER2>`, synchronized by
+// `ke::timer` / `ke::timer2`, so `&UserTimer` is sound across all live refs.
+unsafe impl object::SafeBody for UserTimer {}
 
-impl UserTimer2 {
+impl UserTimer {
     /// Allocate and initialize a `TIMER_TYPE` object, unnamed or named `leaf`.
     fn create(leaf: Option<&[u16]>, t2_attrs: u32) -> Option<ObRef<Self>> {
         let init = object::InitPinned::infallible(
@@ -476,11 +485,52 @@ impl UserTimer2 {
     }
 }
 
-/// `TIMER_TYPE`'s delete procedure: cancel the underlying `KTIMER2` and wait
-/// out any in-flight expiry on another processor before `ob` frees the body.
+/// Body of an `IR_TIMER_TYPE` object (`NtCreateTimer2` / `NtCreateIRTimer`):
+/// starts with `KTIMER2` -> `KTIMER` -> `DISPATCHER_HEADER`.
+#[repr(C)]
+pub(crate) struct UserTimer2 {
+    timer: object::Opaque<KTIMER2>,
+}
+
+// SAFETY: `IR_TIMER_TYPE` bodies are `UserTimer2` initialized before publication.
+unsafe impl object::TypedBody for UserTimer2 {
+    const TYPE: &'static object::ObjectType = &object::IR_TIMER_TYPE;
+}
+
+crate::define_right!(UserTimer2 =>
+    struct TimerModifyState = 0x0002;
+);
+
+// SAFETY: `UserTimer2`'s only field is `Opaque<KTIMER2>`, synchronized by
+// `ke::timer` / `ke::timer2`, so `&UserTimer2` is sound across all live refs.
+unsafe impl object::SafeBody for UserTimer2 {}
+
+impl UserTimer2 {
+    /// Allocate and initialize an `IR_TIMER_TYPE` object, unnamed or named `leaf`.
+    fn create(leaf: Option<&[u16]>, t2_attrs: u32) -> Option<ObRef<Self>> {
+        let init = object::InitPinned::infallible(
+            Self {
+                timer: object::Opaque::zeroed(),
+            },
+            |placed| {
+                placed.init_timer2(|t| &t.timer, t2_attrs);
+                Ok(())
+            },
+        );
+        match leaf {
+            Some(l) => object::create_named_in_place(l, init),
+            None => object::create_in_place(init),
+        }
+    }
+}
+
+/// Delete procedure shared by `TIMER_TYPE` (`UserTimer`) and `IR_TIMER_TYPE`
+/// (`UserTimer2`): cancel the underlying `KTIMER`/`KTIMER2` and wait out any
+/// in-flight expiry on another processor before `ob` frees the body.
 ///
 /// # Safety
-/// `body` is a `UserTimer2` with zero remaining references.
+/// `body` is a `UserTimer` or `UserTimer2` (both starting with `KTIMER`) with
+/// zero remaining references.
 pub(crate) unsafe extern "C" fn timer2_deleted(body: *mut c_void) {
     // SAFETY: `UserTimer2` starts with `Timer2` -> `KTIMER` initialized with a
     // null callback (so `KeSetTimer2` passes no DPC), and refcount is 0 so
@@ -496,17 +546,25 @@ pub(super) fn create_timer2_core(
     oa: Option<CapturedObjectAttributes>,
     attributes: u32,
     desired_access: u32,
-) -> Result<handle::PendingHandle, NTSTATUS> {
+) -> Result<handle::PendingHandle, NtError> {
+    if let Some(a) = oa.as_ref() {
+        a.validate_for(&object::IR_TIMER_TYPE)?;
+    }
+    rq.check_desired_access(desired_access)?;
     let oa_attrs = oa.as_ref().map_or(0, |a| a.attributes());
-    let sd =
-        crate::security::assign_created_sd_for_type(oa.as_ref(), &object::TIMER_TYPE, false, rq)?;
+    let sd = crate::security::assign_created_sd_for_type(
+        oa.as_ref(),
+        &object::IR_TIMER_TYPE,
+        false,
+        rq,
+    )?;
     let Some(held) = UserTimer2::create(None, attributes) else {
-        return Err(STATUS_INSUFFICIENT_RESOURCES);
+        return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
     };
     if let Some(ref sd_bytes) = sd
         && !crate::object::security::set_typed(&held, sd_bytes)
     {
-        return Err(STATUS_INSUFFICIENT_RESOURCES);
+        return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
     }
     let kernel_handle = handle::is_kernel_handle_open(rq, oa_attrs);
     handle::PendingHandle::reserve_typed(
@@ -540,7 +598,7 @@ pub(super) fn set_timer2_core(
     Ok(NtSuccess::SUCCESS)
 }
 
-/// `NtCancelTimer2`: cancel a `TIMER_TYPE` object.
+/// `NtCancelTimer2`: cancel an `IR_TIMER_TYPE` object.
 pub(super) fn cancel_timer2_core(rq: &Requestor<'_>, timer_handle: Handle) -> NtResult {
     let held = handle::lookup::<UserTimer2, TimerModifyState>(timer_handle, rq)?;
     // SAFETY: `held` keeps the `KTIMER2` alive.
@@ -555,16 +613,39 @@ pub(super) fn create_ir_timer_core(
     rq: &Requestor<'_>,
     id: u32,
     desired_access: u32,
-) -> Result<
-    (
-        handle::PendingHandle,
-        crate::object::PendingName<UserTimer2>,
-        bool,
-    ),
-    NTSTATUS,
-> {
-    check_ir_timer_access(id, rq.is_kernel()).map_err(|e| e.as_raw())?;
-    create_timer_core(rq, desired_access, None, 0)
+) -> Result<handle::PendingHandle, NtError> {
+    check_ir_timer_access(id, rq.is_kernel())?;
+    create_timer2_core(rq, None, nk_executive::timer::NOTIFICATION, desired_access)
+}
+
+/// Core implementation of `NtSetIRTimer` (set).
+pub(super) fn set_ir_timer_core(
+    rq: &Requestor<'_>,
+    timer_handle: Handle,
+    due: i64,
+) -> Result<bool, NtError> {
+    let held = handle::lookup::<UserTimer2, TimerModifyState>(timer_handle, rq)?;
+    // SAFETY: `held` keeps the `UserTimer2` alive (`KTIMER` at offset 0, no DPC).
+    let prev = unsafe {
+        crate::kcore::timer::set(
+            held.timer.as_ptr().cast::<nk_ntabi::ke::KTIMER>(),
+            due,
+            0,
+            core::ptr::null_mut(),
+        )
+    };
+    Ok(prev)
+}
+
+/// Core implementation of `NtSetIRTimer` (cancel).
+pub(super) fn cancel_ir_timer_core(
+    rq: &Requestor<'_>,
+    timer_handle: Handle,
+) -> Result<bool, NtError> {
+    let held = handle::lookup::<UserTimer2, TimerModifyState>(timer_handle, rq)?;
+    // SAFETY: `held` keeps the `KTIMER2` alive.
+    let was_set = unsafe { timer2::cancel(held.timer.as_ptr()) };
+    Ok(was_set)
 }
 
 /// Windows' `ExpCheckIRTimerAccess`: whether the caller may make an IR
@@ -637,21 +718,19 @@ pub(super) fn create_timer_core(
 ) -> Result<
     (
         handle::PendingHandle,
-        crate::object::PendingName<UserTimer2>,
+        crate::object::PendingName<UserTimer>,
         bool,
     ),
-    NTSTATUS,
+    NtError,
 > {
     if timer_type > 1 {
-        return Err(STATUS_INVALID_PARAMETER);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     }
     let (root, name, attributes) = match oa.as_ref() {
         Some(oa) => {
-            if oa.attributes() & OBJ_OPENLINK != 0 {
-                return Err(STATUS_INVALID_PARAMETER);
-            }
+            oa.validate_for(&object::TIMER_TYPE)?;
             if oa.attributes() & OBJ_EXCLUSIVE != 0 {
-                return Err(STATUS_NOT_IMPLEMENTED);
+                return Err(nk_ntabi::nt_err!(STATUS_NOT_IMPLEMENTED));
             }
             let cloned_name = match oa.name() {
                 Some(n) => crate::rt::try_clone_slice(n)?,
@@ -661,6 +740,7 @@ pub(super) fn create_timer_core(
         }
         None => (core::ptr::null_mut(), alloc::vec::Vec::new(), 0),
     };
+    rq.check_desired_access(desired_access)?;
     let sd =
         crate::security::assign_created_sd_for_type(oa.as_ref(), &object::TIMER_TYPE, false, rq)?;
     let start = crate::object::resolve_namespace_root(
@@ -674,32 +754,22 @@ pub(super) fn create_timer_core(
         0
     };
     let leaf = (!name.is_empty()).then(|| crate::object::leaf(&name));
-    let Some(obj) = UserTimer2::create(leaf, t2_attrs) else {
-        return Err(STATUS_INSUFFICIENT_RESOURCES);
+    let Some(obj) = UserTimer::create(leaf, t2_attrs) else {
+        return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
     };
     if let Some(ref sd_bytes) = sd
         && !crate::object::security::set_typed(&obj, sd_bytes)
     {
-        return Err(STATUS_INSUFFICIENT_RESOURCES);
+        return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
     }
     let inserted = if name.is_empty() {
         crate::object::Inserted::unnamed(obj)
     } else {
-        crate::object::insert_named_typed(
-            start.as_ref(),
-            &name,
-            obj,
-            attributes & OBJ_PERMANENT != 0,
-            attributes & OBJ_OPENIF != 0,
-            rq,
-        )?
+        crate::object::insert_named_typed(start.as_ref(), &name, obj, attributes, rq)?
     };
     drop(start);
-    let (final_obj, granted, existed) = inserted.authorize_or_resolve(
-        desired_access,
-        rq,
-        (attributes & nk_ntabi::ob::OBJ_FORCE_ACCESS_CHECK) != 0,
-    )?;
+    let (final_obj, granted, existed) =
+        inserted.authorize_or_resolve(desired_access, attributes, rq)?;
     let kernel_handle = handle::is_kernel_handle_open(rq, attributes);
     let pending = handle::PendingHandle::reserve_typed(
         &final_obj,
@@ -718,13 +788,14 @@ pub(super) fn open_timer_core(
     rq: &Requestor<'_>,
     desired_access: u32,
     oa: CapturedObjectAttributes,
-) -> Result<handle::PendingHandle, NTSTATUS> {
+) -> Result<handle::PendingHandle, NtError> {
+    oa.validate_for(&object::TIMER_TYPE)?;
     let root = oa.root();
     let oa_attrs = oa.attributes();
     let Some(wide) = oa.into_name() else {
-        return Err(STATUS_OBJECT_NAME_INVALID);
+        return Err(nk_ntabi::nt_err!(STATUS_OBJECT_NAME_INVALID));
     };
-    let (held, granted) = crate::object::open_by_name_typed::<UserTimer2>(
+    let (held, granted) = crate::object::open_by_name_typed::<UserTimer>(
         nk_ntabi::ob::Handle::from_raw(root),
         &wide,
         oa_attrs,
@@ -743,15 +814,15 @@ pub(super) fn open_timer_core(
     )
 }
 
-/// Core implementation of `NtSetTimer` / `NtSetTimerEx` / `NtSetIRTimer`.
+/// Core implementation of `NtSetTimer` / `NtSetTimerEx`.
 pub(super) fn set_timer_core(
     rq: &Requestor<'_>,
     timer_handle: Handle,
     due: i64,
     period: i32,
-) -> Result<bool, NTSTATUS> {
-    let held = handle::lookup::<UserTimer2, TimerModifyState>(timer_handle, rq)?;
-    // SAFETY: `held` keeps the `UserTimer2` alive (`KTIMER` at offset 0, no DPC).
+) -> Result<bool, NtError> {
+    let held = handle::lookup::<UserTimer, ClassicTimerModifyState>(timer_handle, rq)?;
+    // SAFETY: `held` keeps the `UserTimer` alive (`KTIMER` at offset 0, no DPC).
     // Call `KeSetTimerEx` directly with the millisecond `period` so the full
     // `0..=i32::MAX` ms legacy range is preserved without 100ns overflow.
     let prev = unsafe {
@@ -766,11 +837,8 @@ pub(super) fn set_timer_core(
 }
 
 /// Core implementation of `NtCancelTimer`.
-pub(super) fn cancel_timer_core(
-    rq: &Requestor<'_>,
-    timer_handle: Handle,
-) -> Result<bool, NTSTATUS> {
-    let held = handle::lookup::<UserTimer2, TimerModifyState>(timer_handle, rq)?;
+pub(super) fn cancel_timer_core(rq: &Requestor<'_>, timer_handle: Handle) -> Result<bool, NtError> {
+    let held = handle::lookup::<UserTimer, ClassicTimerModifyState>(timer_handle, rq)?;
     // SAFETY: `held` keeps the `KTIMER2` alive.
     let was_set = unsafe { timer2::cancel(held.timer.as_ptr()) };
     Ok(was_set)
@@ -967,7 +1035,7 @@ fn spawn_reserved_worker(wf: &ObRef<WorkerFactory>) -> bool {
         Err(err_st) => {
             let mut st = wf.state.lock();
             st.spawning = st.spawning.saturating_sub(1);
-            st.last_thread_creation_status = err_st;
+            st.last_thread_creation_status = err_st.as_raw();
             false
         }
     }
@@ -1154,8 +1222,12 @@ pub(super) fn create_worker_factory_core(
     max_thread_count: u32,
     stack_reserve: usize,
     stack_commit: usize,
-    publish_handle: impl FnOnce(handle::PendingHandle) -> Result<(), NTSTATUS>,
+    publish_handle: impl FnOnce(handle::PendingHandle) -> Result<(), NtError>,
 ) -> NtResult {
+    if let Some(a) = oa.as_ref() {
+        a.validate_for(&object::WORKER_FACTORY_TYPE)?;
+    }
+    rq.check_desired_access(desired_access)?;
     let iocp = handle::lookup::<completion::IoCompletion, completion::IoCompletionModifyState>(
         iocp_handle,
         rq,
@@ -1295,11 +1367,11 @@ pub(super) fn query_information_worker_factory_core(
     rq: &Requestor<'_>,
     wf_handle: Handle,
     class: u32,
-) -> Result<WorkerFactoryBasicInformation, NTSTATUS> {
+) -> Result<WorkerFactoryBasicInformation, NtError> {
     const WORKER_FACTORY_BASIC_INFORMATION: u32 = 7;
     let held = handle::lookup::<WorkerFactory, WfQueryInfo>(wf_handle, rq)?;
     if class != WORKER_FACTORY_BASIC_INFORMATION {
-        return Err(STATUS_INVALID_INFO_CLASS);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_INFO_CLASS));
     }
     let wf: &WorkerFactory = &held;
     let pid = wf.process.pid();
@@ -1352,7 +1424,7 @@ pub(super) enum WorkerFactorySetCommand {
 pub(super) fn set_information_worker_factory_core(
     rq: &Requestor<'_>,
     wf_handle: Handle,
-    read_cmd: impl FnOnce() -> Result<WorkerFactorySetCommand, NTSTATUS>,
+    read_cmd: impl FnOnce() -> Result<WorkerFactorySetCommand, NtError>,
 ) -> NtResult {
     let held = handle::lookup::<WorkerFactory, WfSetInfo>(wf_handle, rq)?;
     match read_cmd()? {
@@ -1447,7 +1519,7 @@ pub(super) fn wait_for_work_via_worker_factory_core(
     rq: &Requestor<'_>,
     wf_handle: Handle,
     entries: &mut [FileIoCompletionInformation],
-) -> Result<WorkerFactoryWaitOutcome, NTSTATUS> {
+) -> Result<WorkerFactoryWaitOutcome, NtError> {
     let held = handle::lookup::<WorkerFactory, WfWait>(wf_handle, rq)?;
     let wf: &WorkerFactory = &held;
     let me = crate::kcore::thread::current_id();
@@ -1554,7 +1626,7 @@ pub(super) fn wait_for_work_via_worker_factory_core(
 pub(super) fn shutdown_worker_factory_core(
     rq: &Requestor<'_>,
     wf_handle: Handle,
-) -> Result<(), NTSTATUS> {
+) -> Result<(), NtError> {
     let held = handle::lookup::<WorkerFactory, WfShutdown>(wf_handle, rq)?;
     held.state.lock().shutdown = true;
     held.signal_wake();

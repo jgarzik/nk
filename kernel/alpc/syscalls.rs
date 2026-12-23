@@ -42,18 +42,18 @@ use nk_object::handles::Attributes;
 // ---- Shared wire capture/writeback helpers ------------------------------
 
 /// Read a POD structure `T` from a single-fetched byte snapshot at `off`.
-fn read_pod_at<T: FromBytes>(bytes: &[u8], off: usize) -> Result<T, NTSTATUS> {
+fn read_pod_at<T: FromBytes>(bytes: &[u8], off: usize) -> Result<T, NtError> {
     let end = off
         .checked_add(size_of::<T>())
-        .ok_or(STATUS_ACCESS_VIOLATION)?;
-    let slice = bytes.get(off..end).ok_or(STATUS_ACCESS_VIOLATION)?;
-    T::read_from(slice).ok_or(STATUS_ACCESS_VIOLATION)
+        .ok_or(nk_ntabi::nt_err!(STATUS_ACCESS_VIOLATION))?;
+    let slice = bytes
+        .get(off..end)
+        .ok_or(nk_ntabi::nt_err!(STATUS_ACCESS_VIOLATION))?;
+    T::read_from(slice).ok_or(nk_ntabi::nt_err!(STATUS_ACCESS_VIOLATION))
 }
 
 /// Capture an incoming read-only `PORT_MESSAGE` + payload bytes from caller memory.
-fn capture_port_message(
-    msg: UserIn<'_, PORT_MESSAGE>,
-) -> Result<(PORT_MESSAGE, Vec<u8>), NTSTATUS> {
+fn capture_port_message(msg: UserIn<'_, PORT_MESSAGE>) -> Result<(PORT_MESSAGE, Vec<u8>), NtError> {
     let (hdr, payload) = msg.capture_port_message(MAX_INLINE_MSG)?;
     msg::validate_port_message_header(&hdr)?;
     Ok((hdr, payload))
@@ -64,7 +64,7 @@ fn capture_port_message(
 /// or writing a capacity-bounded reply.
 fn capture_port_message_for_write<'s>(
     msg: UserInOut<'s, PORT_MESSAGE>,
-) -> Result<(PORT_MESSAGE, Vec<u8>, UserMsgOut<'s>), NTSTATUS> {
+) -> Result<(PORT_MESSAGE, Vec<u8>, UserMsgOut<'s>), NtError> {
     let (hdr, payload, out) = msg.capture_port_message_for_write(MAX_INLINE_MSG)?;
     msg::validate_port_message_header(&hdr)?;
     Ok((hdr, payload, out))
@@ -77,17 +77,17 @@ fn write_port_message(
     buf_len: UserInOut<'_, usize>,
     port_max_total: usize,
     msg: &KernelMessage,
-) -> Result<(), NTSTATUS> {
+) -> Result<(), NtError> {
     let needed = size_of::<PORT_MESSAGE>()
         .checked_add(msg.payload.len())
-        .ok_or(STATUS_PORT_MESSAGE_TOO_LONG)?;
+        .ok_or(nk_ntabi::nt_err!(STATUS_PORT_MESSAGE_TOO_LONG))?;
     let (avail_opt, buf_len_out) = buf_len.read_opt_for_write()?;
     let capacity = avail_opt.unwrap_or(port_max_total);
     if capacity < needed {
         if avail_opt.is_some() {
             buf_len_out.write(needed).ok();
         }
-        return Err(STATUS_BUFFER_TOO_SMALL);
+        return Err(nk_ntabi::nt_err!(STATUS_BUFFER_TOO_SMALL));
     }
     let hdr = msg::build_port_message_header(msg, needed)?;
     dst.write_message(capacity, hdr, &msg.payload)?;
@@ -103,7 +103,7 @@ fn capture_send_attrs<'s>(
     rq: &'s Requestor<'s>,
     port_id: PortId,
     attr: UserInOut<'s, ALPC_MESSAGE_ATTRIBUTES>,
-) -> Result<CapturedSendAttrs, NTSTATUS> {
+) -> Result<CapturedSendAttrs, NtError> {
     if attr.is_null() {
         return Ok(CapturedSendAttrs::empty());
     }
@@ -138,7 +138,7 @@ fn capture_send_attrs<'s>(
         let v = read_pod_at::<ALPC_DATA_VIEW_ATTR>(bytes, off)?;
         let sec_id = v.SectionHandle.as_u64();
         if !attr::is_section_authorized(port_id, sec_id) {
-            return Err(STATUS_INVALID_HANDLE);
+            return Err(nk_ntabi::nt_err!(STATUS_INVALID_HANDLE));
         }
         view_tx = Some(ViewTransfer {
             section_id: sec_id,
@@ -169,7 +169,7 @@ fn capture_send_attrs<'s>(
                 } else {
                     extra_handles_tx
                         .try_reserve(1)
-                        .map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
+                        .map_err(|_| nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES))?;
                     extra_handles_tx.push(ht);
                 }
             }
@@ -206,7 +206,7 @@ fn write_recv_attrs(
     receiving_port: PortId,
     attr: UserInOut<'_, ALPC_MESSAGE_ATTRIBUTES>,
     msg: &mut KernelMessage,
-) -> Result<(), NTSTATUS> {
+) -> Result<(), NtError> {
     let mut pending_handles: Vec<OwnedTransfer> = Vec::new();
     if let Some(ht) = msg.handle.take() {
         pending_handles.push(ht);
@@ -214,7 +214,7 @@ fn write_recv_attrs(
     pending_handles.extend(core::mem::take(&mut msg.extra_handles));
     let mut mapped_view = None;
     let mut pending_delivered: Vec<(handle::PendingHandle, u32, u32)> = Vec::new();
-    let res = (|| -> Result<(), NTSTATUS> {
+    let res = (|| -> Result<(), NtError> {
         if attr.is_null() {
             return Ok(());
         }
@@ -388,7 +388,7 @@ fn connect_port_common<'s>(
 
     let is_async = (flags & ALPC_MSGFLG_SYNC_REQUEST) == 0;
     let alertable = (flags & ALPC_MSGFLG_WAIT_ALERTABLE) != 0;
-    let connected = port::connect_core(
+    let connected = match port::connect_core(
         rq,
         ConnectRequest {
             root,
@@ -408,7 +408,10 @@ fn connect_port_common<'s>(
             server_check,
             from_driver: !rq.is_user(),
         },
-    )?;
+    )? {
+        port::ConnectResult::Connected(c) => c,
+        port::ConnectResult::WaitEnded(ended) => return Ok(ended),
+    };
 
     if is_async {
         let pending =
@@ -416,12 +419,12 @@ fn connect_port_common<'s>(
                 Ok(p) => p,
                 Err(st) => {
                     rollback_port(connected.client_id, Some(connected.msg_id));
-                    return Err(st.into());
+                    return Err(st);
                 }
             };
         if let Err(st) = pending.publish_to(port_handle) {
             rollback_port(connected.client_id, Some(connected.msg_id));
-            return Err(st.into());
+            return Err(st);
         }
         if let Some(mut out_buf) = conn_out_buf {
             out_buf.write_message_id(connected.msg_id.0).ok();
@@ -541,7 +544,7 @@ fn connect_port_inner(
         client_section = Some((sec_ref, sec_offset, csize_usize));
     }
 
-    let connected = port::connect_core(
+    let connected = match port::connect_core(
         rq,
         ConnectRequest {
             root: Handle::NULL,
@@ -564,7 +567,10 @@ fn connect_port_inner(
             },
             from_driver: !rq.is_user(),
         },
-    )?;
+    )? {
+        port::ConnectResult::Connected(c) => c,
+        port::ConnectResult::WaitEnded(ended) => return Ok(ended),
+    };
 
     match connected.outcome {
         Some(KernelReplyOutcome::Accepted { payload, .. }) => {
@@ -1021,7 +1027,8 @@ pub(crate) fn alpc_query_information_message(
                 return Err(nk_ntabi::nt_err!(STATUS_NO_MORE_ENTRIES));
             };
             req.Flags = 0;
-            req.Handle = u32::try_from(dh.handle).map_err(|_| STATUS_INVALID_HANDLE)?;
+            req.Handle =
+                u32::try_from(dh.handle).map_err(|_| nk_ntabi::nt_err!(STATUS_INVALID_HANDLE))?;
             req.ObjectType = dh.object_type;
             req.GrantedAccess = dh.granted_access;
             out.write(req)?;
@@ -1120,11 +1127,11 @@ pub(crate) fn alpc_create_port_section(
         attr::create_port_section_core(rq, port_handle, section_handle, section_size)?;
     if let Err(st) = alpc_section_handle.write(UserVa::from_u64(sec_id)) {
         let _ = attr::remove_port_section(port_id, sec_id);
-        return Err(st.into());
+        return Err(st);
     }
     if let Err(st) = actual_section_size.write_opt(size) {
         let _ = attr::remove_port_section(port_id, sec_id);
-        return Err(st.into());
+        return Err(st);
     }
     Ok(NtSuccess::SUCCESS)
 }
@@ -1187,7 +1194,7 @@ pub(crate) fn alpc_create_resource_reserve(
     let (port_id, id) = attr::create_resource_reserve_core(rq, port_handle, message_size)?;
     if let Err(st) = resource_id.write_opt(UserVa::from_usize(id)) {
         attr::remove_resource_reserve(port_id, id);
-        return Err(st.into());
+        return Err(st);
     }
     Ok(NtSuccess::SUCCESS)
 }
@@ -1228,7 +1235,7 @@ pub(crate) fn alpc_create_security_context<'s>(
     attr.ContextHandle = ctx_id;
     if let Err(st) = attr_out.write(attr) {
         attr::remove_security_context(port_id, ctx_id);
-        return Err(st.into());
+        return Err(st);
     }
     Ok(NtSuccess::SUCCESS)
 }

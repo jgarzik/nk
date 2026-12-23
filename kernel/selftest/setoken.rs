@@ -3737,7 +3737,7 @@ fn acl_enforcement_on_thread() -> Result<(), &'static str> {
                     crate::object::handle::reference(tok_h.as_u64(), Some(&object::TOKEN_TYPE))
                         .and_then(|r| {
                             r.downcast::<TokenBody>()
-                                .map_err(|_| STATUS_OBJECT_TYPE_MISMATCH)
+                                .map_err(|_| nk_ntabi::nt_err!(STATUS_OBJECT_TYPE_MISMATCH))
                         })
                         .map_err(|_| "se.acl: failed to ref AC token")?;
                 // SAFETY: `cur_thread` is current thread.
@@ -3940,7 +3940,7 @@ fn acl_enforcement_on_thread() -> Result<(), &'static str> {
                         drop(pending);
                         STATUS_SUCCESS
                     }
-                    Err(st) => st,
+                    Err(st) => st.as_raw(),
                 }
             };
 

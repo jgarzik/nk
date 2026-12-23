@@ -113,7 +113,7 @@ pub(crate) fn open_process(
 ) -> NtResult {
     let oa = object_attributes
         .capture_oa()?
-        .ok_or(STATUS_INVALID_PARAMETER)?;
+        .ok_or(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER))?;
     let has_name = oa.name().is_some_and(|n| !n.is_empty());
     if has_name && !client_id.is_null() {
         return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER_MIX));
@@ -137,7 +137,7 @@ pub(crate) fn open_thread(
 ) -> NtResult {
     let oa = object_attributes
         .capture_oa()?
-        .ok_or(STATUS_INVALID_PARAMETER)?;
+        .ok_or(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER))?;
     let has_name = oa.name().is_some_and(|n| !n.is_empty());
     if has_name && !client_id.is_null() {
         return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER_MIX));
@@ -295,7 +295,9 @@ pub(crate) fn query_information_process(
     let mut info_slot = Some(information);
     let mut out_slot: Option<UserOutBuf<'_>> = None;
     let output = info::query_information_process_core(rq, process_handle, class, length, || {
-        let info = info_slot.take().ok_or(STATUS_UNSUCCESSFUL)?;
+        let info = info_slot
+            .take()
+            .ok_or(nk_ntabi::nt_err!(STATUS_UNSUCCESSFUL))?;
         let (policy_u32, out_buf) = info.read_for_write::<u32>()?;
         out_slot = Some(out_buf);
         Ok(policy_u32)
@@ -480,9 +482,9 @@ pub(crate) fn set_information_process(
         nk_process::info::ProcessSet::TlsInformation => {
             use nk_process::tls::{TlsError, TlsRequestHeader};
             let map_tls_err = |e: TlsError| match e {
-                TlsError::InfoLengthMismatch => STATUS_INFO_LENGTH_MISMATCH,
-                TlsError::InsufficientResources => STATUS_INSUFFICIENT_RESOURCES,
-                TlsError::InvalidParameter => STATUS_INVALID_PARAMETER,
+                TlsError::InfoLengthMismatch => nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH),
+                TlsError::InsufficientResources => nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES),
+                TlsError::InvalidParameter => nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER),
             };
             info::check_process_tls_access(&target)?;
             let len = length as usize;
@@ -833,7 +835,7 @@ pub(crate) fn open_job_object(
 ) -> NtResult {
     let oa = object_attributes
         .capture_oa()?
-        .ok_or(STATUS_INVALID_PARAMETER)?;
+        .ok_or(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER))?;
     let pending = job::open_job_object_core(rq, desired_access, oa)?;
     pending.publish_to(job_handle)?;
     Ok(NtSuccess::SUCCESS)
@@ -891,7 +893,7 @@ pub(crate) fn set_information_job_object(
     job::set_information_job_object_core(rq, job_handle, move || match info_class {
         job::JOB_OBJECT_BASIC_LIMIT_INFORMATION => {
             if length as usize != size_of::<job::JobBasicLimits>() {
-                return Err(STATUS_INFO_LENGTH_MISMATCH);
+                return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
             }
             Ok(job::JobSetInput::BasicLimits(
                 info_buf.read::<job::JobBasicLimits>()?,
@@ -899,7 +901,7 @@ pub(crate) fn set_information_job_object(
         }
         job::JOB_OBJECT_EXTENDED_LIMIT_INFORMATION => {
             if length as usize != size_of::<job::JobExtendedLimits>() {
-                return Err(STATUS_INFO_LENGTH_MISMATCH);
+                return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
             }
             Ok(job::JobSetInput::ExtendedLimits(
                 info_buf.read::<job::JobExtendedLimits>()?,
@@ -907,13 +909,13 @@ pub(crate) fn set_information_job_object(
         }
         job::JOB_OBJECT_BASIC_UI_RESTRICTIONS => {
             if length != 4 {
-                return Err(STATUS_INFO_LENGTH_MISMATCH);
+                return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
             }
             Ok(job::JobSetInput::UiRestrictions(info_buf.read::<u32>()?))
         }
         job::JOB_OBJECT_ASSOCIATE_COMPLETION_PORT_INFORMATION => {
             if length as usize != size_of::<job::JobAssociateCompletionPort>() {
-                return Err(STATUS_INFO_LENGTH_MISMATCH);
+                return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
             }
             Ok(job::JobSetInput::AssociateCompletionPort(
                 info_buf.read::<job::JobAssociateCompletionPort>()?,
@@ -922,7 +924,7 @@ pub(crate) fn set_information_job_object(
         job::JOB_OBJECT_END_OF_JOB_TIME_INFORMATION
         | job::JOB_OBJECT_SECURITY_LIMIT_INFORMATION
         | job::JOB_OBJECT_CPU_RATE_CONTROL_INFORMATION => Ok(job::JobSetInput::NoOp),
-        _ => Err(STATUS_INVALID_INFO_CLASS),
+        _ => Err(nk_ntabi::nt_err!(STATUS_INVALID_INFO_CLASS)),
     })
 }
 
@@ -953,7 +955,7 @@ pub(crate) fn open_session(
 ) -> NtResult {
     let oa = object_attributes
         .capture_oa()?
-        .ok_or(STATUS_INVALID_PARAMETER)?;
+        .ok_or(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER))?;
     let (pending, held) = session::open_session_core(rq, desired_access, oa)?;
     pending.publish_to(session_handle)?;
     held.commit();

@@ -58,7 +58,7 @@ pub(crate) fn register_object_types() {
 }
 
 /// Canonical `\REGISTRY\...` UTF-16 path of a live [`KeyBody`].
-pub(super) fn key_path(body: &KeyBody) -> Result<Vec<u16>, NTSTATUS> {
+pub(super) fn key_path(body: &KeyBody) -> Result<Vec<u16>, NtError> {
     let key = KeyId::from_index(body.index());
     HIVE.read().path(key).map_err(status)
 }
@@ -86,7 +86,7 @@ unsafe extern "C" fn key_query_name_procedure(
     let body = unsafe { &*object.cast::<KeyBody>() };
     let units = match key_path(body) {
         Ok(u) => u,
-        Err(st) => return st,
+        Err(st) => return st.as_raw(),
     };
     let hdr_size = size_of::<UNICODE_STRING>();
     let Some(byte_len) = units.len().checked_mul(2) else {
@@ -186,21 +186,21 @@ unsafe extern "C" fn key_security_procedure(
                     crate::security::Copies::empty()
                 } else {
                     crate::security::Copies::from_relative(old_slice)
-                        .ok_or(STATUS_INSUFFICIENT_RESOURCES)?
+                        .ok_or(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES))?
                 };
                 let merged =
                     nk_security::descriptor::replaced_relative(&old.parts(), &new.parts(), info)
                         .map_err(|e| match e {
                             nk_security::descriptor::SetError::NoMemory => {
-                                STATUS_INSUFFICIENT_RESOURCES
+                                nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES)
                             }
-                            _ => STATUS_INVALID_ACL,
+                            _ => nk_ntabi::nt_err!(STATUS_INVALID_ACL),
                         })?;
                 hive.set_security(key, &merged).map_err(status)?;
                 Ok(((), key, CHANGE_SECURITY))
             }) {
                 Ok(()) => STATUS_SUCCESS,
-                Err(st) => st,
+                Err(st) => st.as_raw(),
             }
         }
         QUERY_SECURITY_DESCRIPTOR => {
@@ -211,14 +211,14 @@ unsafe extern "C" fn key_security_procedure(
                 let hive = HIVE.read();
                 let sd_slice = match hive.security(key) {
                     Ok(s) => s,
-                    Err(e) => return status(e),
+                    Err(e) => return status(e).as_raw(),
                 };
                 if sd_slice.is_empty() {
                     None
                 } else {
                     match crate::rt::try_clone_slice(sd_slice) {
                         Ok(buf) => Some(buf),
-                        Err(st) => return st,
+                        Err(st) => return st.as_raw(),
                     }
                 }
             };
@@ -257,7 +257,7 @@ unsafe extern "C" fn key_security_procedure(
                 Ok(((), key, CHANGE_SECURITY))
             }) {
                 Ok(()) => STATUS_SUCCESS,
-                Err(st) => st,
+                Err(st) => st.as_raw(),
             }
         }
         _ => STATUS_INVALID_PARAMETER,
@@ -329,14 +329,14 @@ impl PinnedKey {
 
     /// [`PinnedKey::open`] for `OBJ_OPENLINK`: a link at the end of `path`
     /// is the key pinned, not followed.
-    pub(super) fn open_link(start: KeyId, path: &[u16]) -> Result<Self, NTSTATUS> {
+    pub(super) fn open_link(start: KeyId, path: &[u16]) -> Result<Self, NtError> {
         let mut hive = HIVE.lock();
         let key = hive.open_link(start, path).map_err(status)?;
         Ok(Self::pin(&mut hive, key))
     }
 
     /// Open `path` below `start` and pin the resulting key under `HIVE.lock()`.
-    pub(super) fn open(start: KeyId, path: &[u16]) -> Result<Self, NTSTATUS> {
+    pub(super) fn open(start: KeyId, path: &[u16]) -> Result<Self, NtError> {
         let mut hive = HIVE.lock();
         let key = hive.open(start, path).map_err(status)?;
         Ok(Self::pin(&mut hive, key))
@@ -366,8 +366,8 @@ impl Drop for PinnedKey {
 /// bump `write_seq` and collect matching watches under the lock, then release
 /// `HIVE` before marking mounted hives dirty and notifying watchers.
 pub(super) fn commit_hive<T>(
-    f: impl FnOnce(&mut Hive) -> Result<(T, KeyId, u32), NTSTATUS>,
-) -> Result<T, NTSTATUS> {
+    f: impl FnOnce(&mut Hive) -> Result<(T, KeyId, u32), NtError>,
+) -> Result<T, NtError> {
     let (value, dirty_key, met) = {
         let mut hive = HIVE.lock();
         let (value, dirty_key, change) = f(&mut hive)?;
@@ -540,13 +540,13 @@ fn wide(text: &str) -> Vec<u16> {
 
 /// Fallible UTF-16 encoding of `text`, returning `STATUS_INSUFFICIENT_RESOURCES`
 /// on pool exhaustion instead of aborting.
-pub(super) fn try_wide(text: &str) -> Result<Vec<u16>, NTSTATUS> {
+pub(super) fn try_wide(text: &str) -> Result<Vec<u16>, NtError> {
     let mut out = Vec::new();
     out.try_reserve(text.len())
-        .map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
+        .map_err(|_| nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES))?;
     for u in text.encode_utf16() {
         out.try_reserve(1)
-            .map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
+            .map_err(|_| nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES))?;
         out.push(u);
     }
     Ok(out)
@@ -851,6 +851,7 @@ pub(crate) fn init(info: &nk_bootinfo::BootInfo) -> Result<(), &'static str> {
             winpe,
             ob_case_insensitive: ob_ci,
         });
+        crate::object::set_case_insensitive_policy(ob_ci);
         // The key object made below counts as an open of the root; `PinnedKey`
         // releases it cleanly if object creation fails before ownership transfers.
         PinnedKey::pin(&mut hive, root)
@@ -906,14 +907,14 @@ pub(crate) fn storage() -> (usize, usize) {
     HIVE.read().storage()
 }
 
-fn status(error: Error) -> NTSTATUS {
+fn status(error: Error) -> NtError {
     match error {
-        Error::NotFound => STATUS_OBJECT_NAME_NOT_FOUND,
-        Error::NoMemory => STATUS_INSUFFICIENT_RESOURCES,
-        Error::Deleted => STATUS_KEY_DELETED,
-        Error::HasSubkeys => STATUS_CANNOT_DELETE,
-        Error::QuotaExceeded => STATUS_REGISTRY_QUOTA_LIMIT,
-        Error::ChildMustBeVolatile => STATUS_CHILD_MUST_BE_VOLATILE,
+        Error::NotFound => nk_ntabi::nt_err!(STATUS_OBJECT_NAME_NOT_FOUND),
+        Error::NoMemory => nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES),
+        Error::Deleted => nk_ntabi::nt_err!(STATUS_KEY_DELETED),
+        Error::HasSubkeys => nk_ntabi::nt_err!(STATUS_CANNOT_DELETE),
+        Error::QuotaExceeded => nk_ntabi::nt_err!(STATUS_REGISTRY_QUOTA_LIMIT),
+        Error::ChildMustBeVolatile => nk_ntabi::nt_err!(STATUS_CHILD_MUST_BE_VOLATILE),
     }
 }
 
@@ -1010,7 +1011,7 @@ crate::define_right!(KeyBody =>
 
 /// The key a key handle names, checked against right `R` for the
 /// caller's `PreviousMode`, held open until the call that asked has done with it.
-fn key_of<R: handle::Right<KeyBody>>(rq: &Requestor<'_>, handle: Handle) -> Result<Held, NTSTATUS> {
+fn key_of<R: handle::Right<KeyBody>>(rq: &Requestor<'_>, handle: Handle) -> Result<Held, NtError> {
     let body = handle::lookup::<KeyBody, R>(handle, rq)?.into_inner();
     let key = KeyId::from_index(body.index);
     Ok(Held { body, key })
@@ -1018,10 +1019,10 @@ fn key_of<R: handle::Right<KeyBody>>(rq: &Requestor<'_>, handle: Handle) -> Resu
 
 /// The key the object `body` is, held by the caller's reference. What
 /// leads elsewhere in the namespace names no key.
-fn key_object(body: ObRef) -> Result<Held, NTSTATUS> {
+fn key_object(body: ObRef) -> Result<Held, NtError> {
     let body = body
         .downcast::<KeyBody>()
-        .map_err(|_| STATUS_OBJECT_TYPE_MISMATCH)?;
+        .map_err(|_| nk_ntabi::nt_err!(STATUS_OBJECT_TYPE_MISMATCH))?;
     let key = KeyId::from_index(body.index);
     Ok(Held { body, key })
 }
@@ -1030,7 +1031,7 @@ fn key_object(body: ObRef) -> Result<Held, NTSTATUS> {
 /// there: the name is looked up in the object namespace, where it must
 /// lead to a key, the registry's root, with the rest of the path left
 /// over.
-fn absolute(path: &[u16]) -> Result<(Held, Vec<u16>), NTSTATUS> {
+fn absolute(path: &[u16]) -> Result<(Held, Vec<u16>), NtError> {
     let (body, rest) = crate::object::lookup(None, path)?;
     Ok((key_object(body)?, rest))
 }
@@ -1056,7 +1057,7 @@ struct KeyParseContext<'a> {
     open_link: bool,
     options: u32,
     class: &'a [u8],
-    explicit_sd: Result<Option<&'a crate::security::Copies>, NTSTATUS>,
+    explicit_sd: Result<Option<&'a crate::security::Copies>, NtError>,
     caller_token: Option<&'a nk_security::token::Token>,
     is_new: bool,
     asked: Option<&'a mut Vec<u16>>,
@@ -1125,10 +1126,10 @@ impl crate::object::TypedParser for KeyParseContext<'_> {
         remaining: &[u16],
         desired_access: u32,
         prev_mode: PreviousMode,
-    ) -> Result<(ObRef, u32, u32), NTSTATUS> {
+    ) -> Result<(ObRef, u32, u32), NtError> {
         let key_obj = found
             .downcast::<KeyBody>()
-            .map_err(|_| STATUS_OBJECT_TYPE_MISMATCH)?;
+            .map_err(|_| nk_ntabi::nt_err!(STATUS_OBJECT_TYPE_MISMATCH))?;
         let (opened, extra_prev, rem) =
             parse_key_typed(&key_obj, remaining, desired_access, prev_mode, self)?;
         Ok((opened.into_untyped(), extra_prev, rem))
@@ -1145,7 +1146,7 @@ fn parse_key_typed(
     desired_access: u32,
     prev_mode: PreviousMode,
     ctx: &mut KeyParseContext<'_>,
-) -> Result<(ObRef<KeyBody>, u32, u32), NTSTATUS> {
+) -> Result<(ObRef<KeyBody>, u32, u32), NtError> {
     let start_key = KeyId::from_index(parse_object.index());
     if let Some(asked) = ctx.asked.as_mut() {
         asked.clear();
@@ -1170,7 +1171,7 @@ fn parse_key_typed(
         PinnedKey::open(start_key, remaining)?
     };
     let created = object::create_in_place(object::InitValue(KeyBody::new(pin.id().index())))
-        .ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
+        .ok_or(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES))?;
     let _ = pin.into_key();
     let mut extra_prev = 0u32;
     let mut rem = object::KEY_TYPE.map_generic(desired_access);
@@ -1286,7 +1287,7 @@ unsafe extern "C" fn parse_key(
         &mut ctx,
     ) {
         Ok(res) => res,
-        Err(st) => return st,
+        Err(st) => return st.as_raw(),
     };
     if !access_state.is_null() && extra_prev != 0 {
         let as_base = access_state.cast::<u8>();
@@ -1333,7 +1334,7 @@ unsafe extern "C" fn closed(body: *mut c_void) {
 /// Give the key at `path` (from the registry's root; its parent
 /// exists) the `values`, each a name, a type and data, creating the key
 /// if it is not there. For the kernel's own use.
-pub(crate) fn write(path: &str, values: &[(&str, u32, &[u8])]) -> Result<(), NTSTATUS> {
+pub(crate) fn write(path: &str, values: &[(&str, u32, &[u8])]) -> Result<(), NtError> {
     let path = try_wide(path)?;
     let now = now();
     let mut hive = HIVE.lock();
@@ -1388,11 +1389,13 @@ fn new_key_seen(hive: &Hive, key: KeyId) -> notify::Met {
 
 /// The type and data of the value `name` of the key at `path` (from
 /// the registry's root). For the kernel's own use.
-pub(crate) fn read(path: &str, name: &str) -> Result<(u32, Vec<u8>), NTSTATUS> {
+pub(crate) fn read(path: &str, name: &str) -> Result<(u32, Vec<u8>), NtError> {
     let path = try_wide(path)?;
     let name = try_wide(name)?;
     let hive = HIVE.read();
-    let root = hive.root_id().ok_or(STATUS_OBJECT_NAME_NOT_FOUND)?;
+    let root = hive
+        .root_id()
+        .ok_or(nk_ntabi::nt_err!(STATUS_OBJECT_NAME_NOT_FOUND))?;
     let key = hive.open(root, &path).map_err(status)?;
     let (_, kind, data) = hive.value(key, &name).map_err(status)?;
     let copy = crate::rt::try_clone_slice(data)?;
@@ -1407,7 +1410,7 @@ pub(crate) fn open_for_caller(
     full_path: &str,
     desired_access: u32,
     create: bool,
-) -> Result<handle::PendingHandle, NTSTATUS> {
+) -> Result<handle::PendingHandle, NtError> {
     let oa = CapturedObjectAttributes::for_kernel_name(
         try_wide(full_path)?,
         0x40, // OBJ_CASE_INSENSITIVE
@@ -1486,7 +1489,7 @@ pub(crate) fn exists(path: &str) -> bool {
 /// As [`write`], making every key of `path` that is not there, not
 /// only the last: an instance path is several keys deep, and the first
 /// device of a kind brings all of them. For the kernel's own use.
-pub(crate) fn write_path(path: &str, values: &[(&str, u32, &[u8])]) -> Result<(), NTSTATUS> {
+pub(crate) fn write_path(path: &str, values: &[(&str, u32, &[u8])]) -> Result<(), NtError> {
     for (at, _) in path.match_indices('\\') {
         if at > 0 && path.as_bytes()[at - 1] != b'\\' {
             write(&path[..at], &[])?;
@@ -1541,7 +1544,7 @@ pub(crate) fn values(path: &str) -> Vec<Value> {
 }
 
 /// Join `base` and `child` with a `\` separator without panicking on OOM.
-fn try_join_path(base: &str, child: &str) -> Result<String, NTSTATUS> {
+fn try_join_path(base: &str, child: &str) -> Result<String, NtError> {
     let with_sep = hive::try_concat_str(base, "\\")?;
     hive::try_concat_str(&with_sep, child)
 }
@@ -1551,11 +1554,11 @@ fn try_join_path(base: &str, child: &str) -> Result<String, NTSTATUS> {
 /// is not there: values of the same name are replaced, others stay.
 /// For the kernel's own use: what installing a device copies from the
 /// driver database into the device's key.
-pub(crate) fn copy_tree(from: &str, to: &str) -> Result<(), NTSTATUS> {
+pub(crate) fn copy_tree(from: &str, to: &str) -> Result<(), NtError> {
     let mut stack = Vec::new();
     stack
         .try_reserve(8)
-        .map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
+        .map_err(|_| nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES))?;
     stack.push((hive::try_string(from)?, hive::try_string(to)?));
     while let Some((src, dst)) = stack.pop() {
         let found = values(&src);
@@ -1570,7 +1573,7 @@ pub(crate) fn copy_tree(from: &str, to: &str) -> Result<(), NTSTATUS> {
             let child_dst = try_join_path(&dst, &child)?;
             stack
                 .try_reserve(1)
-                .map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
+                .map_err(|_| nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES))?;
             stack.push((child_src, child_dst));
         }
     }
@@ -1580,19 +1583,19 @@ pub(crate) fn copy_tree(from: &str, to: &str) -> Result<(), NTSTATUS> {
 /// Delete the key at `path` (from the registry's root) and everything
 /// below it. A key that is not there is not an error. Watches on the parent
 /// key are notified (`CHANGE_NAME`). For the kernel's own use.
-pub(crate) fn delete_tree(path: &str) -> Result<(), NTSTATUS> {
+pub(crate) fn delete_tree(path: &str) -> Result<(), NtError> {
     // Iterative post-order traversal avoids kernel stack overflow on deep trees.
     let mut stack = Vec::new();
     stack
         .try_reserve(8)
-        .map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
+        .map_err(|_| nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES))?;
     stack.push((hive::try_string(path)?, false));
     while let Some((cur_path, children_pushed)) = stack.pop() {
         if !children_pushed {
             let children = subkeys(&cur_path);
             stack
                 .try_reserve(1 + children.len())
-                .map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
+                .map_err(|_| nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES))?;
             let parent_copy = hive::try_string(&cur_path)?;
             stack.push((parent_copy, true));
             for child in children {
@@ -1616,7 +1619,7 @@ pub(crate) fn delete_tree(path: &str) -> Result<(), NTSTATUS> {
                 Err(e) => return Err(status(e)),
             };
             if mounts.iter().any(|m| m.root == key) {
-                return Err(STATUS_CANNOT_DELETE);
+                return Err(nk_ntabi::nt_err!(STATUS_CANNOT_DELETE));
             }
             let parent = hive
                 .parent(key)
@@ -1710,7 +1713,7 @@ pub(crate) fn open_or_create_kernel_key(
     create: bool,
     path: &[u16],
     desired_access: u32,
-) -> Result<Handle, NTSTATUS> {
+) -> Result<Handle, NtError> {
     const ATTRS: u32 = nk_ntabi::ob::OBJ_CASE_INSENSITIVE | nk_ntabi::ob::OBJ_KERNEL_HANDLE;
     let oa = CapturedObjectAttributes::for_kernel_name(crate::rt::try_clone_slice(path)?, ATTRS);
     // SAFETY: kernel-mode driver/device registry key open helper.
@@ -1727,7 +1730,7 @@ pub(super) fn open_key_core(
     oa: CapturedObjectAttributes,
     desired_access: u32,
     open_options: u32,
-) -> Result<handle::PendingHandle, NTSTATUS> {
+) -> Result<handle::PendingHandle, NtError> {
     let desired_access = desired_access & !KEY_WOW64_RES;
     let root = oa.root();
     let oa_attrs = oa.attributes();
@@ -1762,7 +1765,7 @@ pub(super) fn open_key_core(
     });
     let status = match res {
         Ok(_) => STATUS_SUCCESS,
-        Err(st) => st,
+        Err(st) => st.as_raw(),
     };
     if crate::debug::trace_registry() {
         kprintln!(
@@ -1827,12 +1830,12 @@ fn create_below_id(
     open_link: bool,
     options: u32,
     class: &[u8],
-    explicit_sd: Result<Option<&crate::security::Copies>, NTSTATUS>,
+    explicit_sd: Result<Option<&crate::security::Copies>, NtError>,
     caller_token: Option<&nk_security::token::Token>,
     mode: PreviousMode,
-) -> Result<(PinnedKey, bool), NTSTATUS> {
+) -> Result<(PinnedKey, bool), NtError> {
     if mode.is_user() && caller_token.is_none() {
-        return Err(STATUS_NO_TOKEN);
+        return Err(nk_ntabi::nt_err!(STATUS_NO_TOKEN));
     }
     let now = now();
     let mut hive = HIVE.lock();
@@ -1845,7 +1848,7 @@ fn create_below_id(
             return Ok((PinnedKey::pin(&mut hive, last), false));
         }
         if options & REG_OPTION_CREATE_LINK != 0 && hive.is_link(last).unwrap_or(false) {
-            return Err(STATUS_OBJECT_NAME_COLLISION);
+            return Err(nk_ntabi::nt_err!(STATUS_OBJECT_NAME_COLLISION));
         }
     }
     if let Ok(existing) = hive.open(start, path) {
@@ -1865,7 +1868,7 @@ fn create_below_id(
             break;
         };
         if hop == MAX_REPARSE {
-            return Err(STATUS_OBJECT_NAME_NOT_FOUND);
+            return Err(nk_ntabi::nt_err!(STATUS_OBJECT_NAME_NOT_FOUND));
         }
         start = hive.root().map_err(status)?;
         reparsed = Some(target);
@@ -1892,7 +1895,7 @@ fn create_below_id(
     let link = options & REG_OPTION_CREATE_LINK != 0;
     let create_rights = KEY_CREATE_SUB_KEY | if link { KEY_CREATE_LINK } else { 0 };
     if link && mode.is_user() && caller_token.is_some_and(nk_security::token::Token::is_sandboxed) {
-        return Err(STATUS_ACCESS_DENIED);
+        return Err(nk_ntabi::nt_err!(STATUS_ACCESS_DENIED));
     }
     let assigned_bytes = if let Some(tok) = caller_token {
         // Walk up ancestors from `parent_key` to inherit the nearest persisted
@@ -1924,7 +1927,7 @@ fn create_below_id(
                             & create_rights)
                             != create_rights
                     {
-                        return Err(STATUS_ACCESS_DENIED);
+                        return Err(nk_ntabi::nt_err!(STATUS_ACCESS_DENIED));
                     }
                     None
                 }
@@ -1959,10 +1962,12 @@ fn create_below_id(
             if out.status != nk_security::access::Status::Success {
                 return Err(match out.status {
                     nk_security::access::Status::BadImpersonationLevel => {
-                        STATUS_BAD_IMPERSONATION_LEVEL
+                        nk_ntabi::nt_err!(STATUS_BAD_IMPERSONATION_LEVEL)
                     }
-                    nk_security::access::Status::PrivilegeNotHeld => STATUS_PRIVILEGE_NOT_HELD,
-                    _ => STATUS_ACCESS_DENIED,
+                    nk_security::access::Status::PrivilegeNotHeld => {
+                        nk_ntabi::nt_err!(STATUS_PRIVILEGE_NOT_HELD)
+                    }
+                    _ => nk_ntabi::nt_err!(STATUS_ACCESS_DENIED),
                 });
             }
         }
@@ -1981,9 +1986,15 @@ fn create_below_id(
             Ok(bytes) => Some(bytes),
             Err(assign_err) => {
                 return Err(match assign_err {
-                    nk_security::assign::AssignError::InvalidOwner => STATUS_INVALID_OWNER,
-                    nk_security::assign::AssignError::PrivilegeNotHeld => STATUS_PRIVILEGE_NOT_HELD,
-                    nk_security::assign::AssignError::InvalidAcl => STATUS_INVALID_ACL,
+                    nk_security::assign::AssignError::InvalidOwner => {
+                        nk_ntabi::nt_err!(STATUS_INVALID_OWNER)
+                    }
+                    nk_security::assign::AssignError::PrivilegeNotHeld => {
+                        nk_ntabi::nt_err!(STATUS_PRIVILEGE_NOT_HELD)
+                    }
+                    nk_security::assign::AssignError::InvalidAcl => {
+                        nk_ntabi::nt_err!(STATUS_INVALID_ACL)
+                    }
                 });
             }
         }
@@ -2037,7 +2048,7 @@ fn set_value(key: KeyId, name: &[u16], kind: u32, data: &[u8]) -> NTSTATUS {
         Ok(((), key, CHANGE_LAST_SET))
     }) {
         Ok(()) => STATUS_SUCCESS,
-        Err(st) => st,
+        Err(st) => st.as_raw(),
     }
 }
 
@@ -2051,7 +2062,7 @@ fn delete_value_of(key: KeyId, name: &[u16]) -> NTSTATUS {
         Ok(((), key, CHANGE_LAST_SET))
     }) {
         Ok(()) => STATUS_SUCCESS,
-        Err(st) => st,
+        Err(st) => st.as_raw(),
     }
 }
 
@@ -2061,7 +2072,7 @@ pub(super) fn create_key_core(
     desired_access: u32,
     class: &[u8],
     create_options: u32,
-) -> Result<(handle::PendingHandle, u32), NTSTATUS> {
+) -> Result<(handle::PendingHandle, u32), NtError> {
     let desired_access = desired_access & !KEY_WOW64_RES;
     let root = oa.root();
     let oa_attrs = oa.attributes();
@@ -2151,12 +2162,12 @@ fn format_enumerate_key(
     index: u32,
     class: KeyInfoClass,
     out: &mut [u8],
-) -> Result<(Fit, usize), NTSTATUS> {
+) -> Result<(Fit, usize), NtError> {
     let hive = HIVE.read();
     let subkey = hive
         .subkey(held.key(), index as usize)
         .map_err(status)?
-        .ok_or(STATUS_NO_MORE_ENTRIES)?;
+        .ok_or(nk_ntabi::nt_err!(STATUS_NO_MORE_ENTRIES))?;
     let info = hive.info(subkey).map_err(status)?;
     Ok(key_information(class, &info, out))
 }
@@ -2166,7 +2177,7 @@ fn format_query_key(
     held: &Held,
     class: KeyInfoClass,
     out: &mut [u8],
-) -> Result<(Fit, usize), NTSTATUS> {
+) -> Result<(Fit, usize), NtError> {
     let hive = HIVE.read();
     let info = hive.info(held.key()).map_err(status)?;
     Ok(match class {
@@ -2191,12 +2202,12 @@ fn format_enumerate_value_key(
     index: u32,
     class: KeyValueInfoClass,
     out: &mut [u8],
-) -> Result<(Fit, usize), NTSTATUS> {
+) -> Result<(Fit, usize), NtError> {
     let hive = HIVE.read();
     let (name, kind, data) = hive
         .value_at(held.key(), index as usize)
         .map_err(status)?
-        .ok_or(STATUS_NO_MORE_ENTRIES)?;
+        .ok_or(nk_ntabi::nt_err!(STATUS_NO_MORE_ENTRIES))?;
     Ok(value_information(class, name, kind, data, out))
 }
 
@@ -2206,7 +2217,7 @@ fn format_query_value_key(
     name: &[u16],
     class: KeyValueInfoClass,
     out: &mut [u8],
-) -> Result<(Fit, usize), NTSTATUS> {
+) -> Result<(Fit, usize), NtError> {
     let hive = HIVE.read();
     let (stored_name, kind, data) = hive.value(held.key(), name).map_err(status)?;
     Ok(value_information(class, stored_name, kind, data, out))
@@ -2250,10 +2261,10 @@ fn query_multiple_value_key_core(
         let (_, _, data) = hive.value(key, n).map_err(status)?;
         let aligned = needed
             .checked_next_multiple_of(4)
-            .ok_or(STATUS_BUFFER_OVERFLOW)?;
+            .ok_or(nk_ntabi::nt_err!(STATUS_BUFFER_OVERFLOW))?;
         needed = aligned
             .checked_add(data.len())
-            .ok_or(STATUS_BUFFER_OVERFLOW)?;
+            .ok_or(nk_ntabi::nt_err!(STATUS_BUFFER_OVERFLOW))?;
     }
     if needed > buf_cap {
         return Ok((needed, None));
@@ -2368,7 +2379,7 @@ mod embedded_tests {
             Err(st) => Some(st),
         };
         HIVE.lock().delete(parent_id).ok();
-        if create_err != Some(STATUS_ACCESS_DENIED) {
+        if create_err != Some(nk_ntabi::nt_err!(STATUS_ACCESS_DENIED)) {
             return Err(
                 "UserMode subkey creation under unparsable ancestor SD did not fail closed",
             );

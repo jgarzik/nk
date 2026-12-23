@@ -47,6 +47,8 @@ pub enum Error {
     DuplicateLabel,
     /// No memory to list its SIDs: `STATUS_INSUFFICIENT_RESOURCES`.
     NoMemory,
+    /// Flags bit 1 is set: `STATUS_ACCESS_VIOLATION` on Windows.
+    AccessViolation,
 }
 
 /// What an item is.
@@ -73,6 +75,7 @@ pub struct Item<'a> {
 /// caller's, and its cost must not grow faster than its length.
 #[derive(Debug)]
 pub struct Boundary<'a> {
+    flags: u32,
     name: Option<&'a [u8]>,
     /// The SIDs from the least up, as bytes; none is there twice.
     sids: Vec<&'a [u8]>,
@@ -123,15 +126,19 @@ fn read_item(bytes: &[u8]) -> Option<(Item<'_>, usize)> {
 /// The descriptor in `bytes`, which is as long as the descriptor's own
 /// header says it is ([`total_size`]).
 pub fn parse(bytes: &[u8]) -> Result<Boundary<'_>, Error> {
-    let (version, count) = (word(bytes, 0), word(bytes, 4));
-    let (Some(1), Some(count)) = (version, count) else {
+    let (version, count, flags) = (word(bytes, 0), word(bytes, 4), word(bytes, 12));
+    let (Some(1), Some(count), Some(flags)) = (version, count, flags) else {
         return Err(Error::Invalid);
     };
     if count == 0 || total_size(bytes) != Some(bytes.len()) {
         return Err(Error::Invalid);
     }
+    if flags & 2 != 0 {
+        return Err(Error::AccessViolation);
+    }
     let mut rest = &bytes[HEADER..];
     let mut boundary = Boundary {
+        flags,
         name: None,
         sids: Vec::new(),
         label: None,
@@ -183,6 +190,30 @@ pub fn total_size(header: &[u8]) -> Option<usize> {
 }
 
 impl<'a> Boundary<'a> {
+    /// Raw header `Flags` word (offset 12).
+    pub fn flags(&self) -> u32 {
+        self.flags
+    }
+
+    /// Whether `BOUNDARY_DESCRIPTOR_ADD_APPCONTAINER_SID` (bit 0) is set.
+    pub fn add_appcontainer_sid(&self) -> bool {
+        (self.flags & 1) != 0
+    }
+
+    /// Include `sid` in the sorted SID set (used when bit 0 asks for the
+    /// caller's AppContainer package SID to be folded into the boundary key),
+    /// ignoring it if already present.
+    pub fn add_sid(&mut self, sid: &'a [u8]) -> Result<(), Error> {
+        match self.sids.binary_search(&sid) {
+            Ok(_) => Ok(()),
+            Err(pos) => {
+                self.sids.try_reserve(1).map_err(|_| Error::NoMemory)?;
+                self.sids.insert(pos, sid);
+                Ok(())
+            }
+        }
+    }
+
     /// The items in the order the key has them, which is the same for
     /// every order a descriptor may have them in: the name, the SIDs
     /// from the least up, the label.
@@ -343,10 +374,26 @@ mod tests {
         assert_eq!(broken(&|b| set(b, 16, 2)), Err(Error::Invalid));
         assert_eq!(broken(&|b| set(b, 20, 4)), Err(Error::Invalid));
         assert_eq!(broken(&|b| set(b, 20, 0x7FFF_FFF0)), Err(Error::Invalid));
-        // The flags are not judged, and eight bytes after the last item
-        // are let be.
+        // Flags bit 1 is refused with AccessViolation; bit 0 and other
+        // bits (and eight bytes after the last item) are accepted.
+        assert_eq!(broken(&|b| set(b, 12, 2)), Err(Error::AccessViolation));
+        assert_eq!(broken(&|b| set(b, 12, 3)), Err(Error::AccessViolation));
+        assert_eq!(broken(&|b| set(b, 12, 0x82)), Err(Error::AccessViolation));
         assert_eq!(broken(&|b| set(b, 12, 0x80)), Ok(()));
         assert_eq!(broken(&|b| set(b, 12, 1)), Ok(()));
+        let mut with_flag1 = made("NkBoundary", &[(2, &EVERYONE)]);
+        set(&mut with_flag1, 12, 1);
+        let mut parsed_flag1 = parse(&with_flag1).unwrap();
+        assert!(parsed_flag1.add_appcontainer_sid());
+        assert_eq!(parsed_flag1.flags(), 1);
+        let pkg: [u8; 16] = [1, 2, 0, 0, 0, 0, 0, 15, 2, 0, 0, 0, 42, 0, 0, 0];
+        parsed_flag1.add_sid(&pkg).unwrap();
+        // Adding the same SID again is idempotent.
+        parsed_flag1.add_sid(&pkg).unwrap();
+        let mut k1 = alloc::vec![0u8; parsed_flag1.key_size()];
+        parsed_flag1.write_key(&mut k1);
+        let explicit = made("NkBoundary", &[(2, &EVERYONE), (2, &pkg)]);
+        assert_eq!(k1, key(&explicit));
         let longer = |b: &mut Vec<u8>| {
             set(b, 8, 80);
             b.resize(80, 0);

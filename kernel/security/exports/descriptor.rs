@@ -77,7 +77,7 @@ pub(crate) unsafe extern "C" fn SeQuerySecurityDescriptorInfo(
         // SAFETY: caller guarantees non-null `*object` points to a valid security descriptor.
         match unsafe { Copies::try_of_selected(raw_obj.cast(), Copies::ALL_PARTS) } {
             Ok(object) => Some(object),
-            Err(status) => return status,
+            Err(status) => return status.as_raw(),
         }
     };
     let parts = object.as_ref().map(Copies::parts);

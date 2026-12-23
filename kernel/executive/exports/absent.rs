@@ -223,8 +223,8 @@ pub(crate) extern "C" fn HvlRegisterInterruptCallback(
 }
 
 /// `HvlUnregisterInterruptCallback` (undocumented): unregister a Hyper-V
-/// synthetic interrupt callback (`vmbus.sys`). `_index` is unused while no
+/// synthetic interrupt callback (`vmbus.sys`). Parameters are unused while no
 /// Microsoft hypervisor is active; returns `STATUS_NOT_SUPPORTED`.
-pub(crate) extern "C" fn HvlUnregisterInterruptCallback(_index: u32) -> NTSTATUS {
+pub(crate) extern "C" fn HvlUnregisterInterruptCallback(_index: u32, _callback: usize) -> NTSTATUS {
     nk_ntabi::status::STATUS_NOT_SUPPORTED
 }

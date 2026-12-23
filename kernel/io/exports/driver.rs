@@ -236,7 +236,7 @@ pub(crate) unsafe extern "C" fn IoOpenDriverRegistryKey(
             unsafe { driver_reg_key.write(h) };
             STATUS_SUCCESS
         }
-        Err(st) => st,
+        Err(st) => st.as_raw(),
     }
 }
 

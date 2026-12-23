@@ -566,8 +566,8 @@ pub(super) fn query_system_information_core(
     buffer_orig_addr: usize,
     staged: &mut [u8],
     pid_req: Option<(usize, u16, bool)>,
-    write_pid_image: impl FnOnce(&[u8]) -> Result<(), NTSTATUS>,
-) -> Result<(NTSTATUS, Option<u32>, usize), NTSTATUS> {
+    write_pid_image: impl FnOnce(&[u8]) -> Result<(), NtError>,
+) -> Result<(NTSTATUS, Option<u32>, usize), NtError> {
     let fixed = |out: &mut [u8], rule: Fixed, write: &dyn Fn(&mut [u8])| {
         let answer = rule.answer(length);
         if answer.fits {
@@ -658,7 +658,7 @@ pub(super) fn query_system_information_core(
         }
         SYSTEM_BOOT_GRAPHICS_INFORMATION_CLASS => {
             if let Err(st) = require_set_privilege(nk_security::token::SE_TCB_PRIVILEGE, rq) {
-                (st, 0)
+                (st.as_raw(), 0)
             } else {
                 let size = const { size_u32(SYSTEM_BOOT_GRAPHICS_INFORMATION_SIZE) };
                 if length != size {
@@ -721,7 +721,7 @@ pub(super) fn query_system_information_core(
         }
         SYSTEM_BOOT_ENTROPY_INFORMATION_CLASS => {
             if rq.is_user() {
-                return Err(STATUS_ACCESS_DENIED);
+                return Err(nk_ntabi::nt_err!(STATUS_ACCESS_DENIED));
             }
             let size = const { size_u32(SYSTEM_BOOT_ENTROPY_INFORMATION_SIZE) };
             if let Ok(exact) =
@@ -737,11 +737,11 @@ pub(super) fn query_system_information_core(
                 let copy_len = written.min(staged.len());
                 return Ok((status, Some(reported), copy_len));
             }
-            None => return Err(STATUS_INSUFFICIENT_RESOURCES),
+            None => return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES)),
         },
         SYSTEM_MODULE_INFORMATION_EX_CLASS => match modules_ex(staged, length) {
             Some(answer) => answer,
-            None => return Err(STATUS_INSUFFICIENT_RESOURCES),
+            None => return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES)),
         },
         // `SystemProcessorInformation` (1) & `SystemEmulationProcessorInformation` (63): 12 bytes.
         1 | 63 => fixed(staged, Fixed::Exactly(12), &|out| {
@@ -848,7 +848,7 @@ pub(super) fn query_system_information_core(
                     total_needed = total_needed.saturating_add(entry_size);
                 }
                 let Ok(needed_u32) = u32::try_from(total_needed) else {
-                    return Err(STATUS_INSUFFICIENT_RESOURCES);
+                    return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
                 };
                 if length < needed_u32 {
                     (STATUS_INFO_LENGTH_MISMATCH, needed_u32)
@@ -953,7 +953,7 @@ pub(super) fn query_system_information_core(
         88 => {
             if let Some((pid, max_len, dst_is_null)) = pid_req {
                 match crate::process::cid::lookup_process(pid as u64) {
-                    Err(st) => (st, 0),
+                    Err(st) => (st.as_raw(), 0),
                     Ok(proc_ref) => {
                         let units: Vec<u16> = if proc_ref.is_system() {
                             Vec::new()
@@ -987,7 +987,7 @@ pub(super) fn query_system_information_core(
                                         put_u16(staged, 8, byte_len_u16);
                                         (STATUS_SUCCESS, 24)
                                     }
-                                    Err(err) => (err, 0),
+                                    Err(err) => (err.as_raw(), 0),
                                 }
                             }
                         }
@@ -1041,17 +1041,84 @@ pub(super) fn query_system_information_core(
             put_u64(out, 40, total_bytes);
             put_u64(out, 48, committed_bytes);
         }),
-        // `SystemBigPoolInformation`, `SystemSessionPoolTagInformation`, `SystemCoverageInformation`,
-        // `SystemPlatformBinaryInformation`, `SystemMemoryTopologyInformation`,
-        // `SystemSecureBootPolicyInformation`, `SystemBootMetadataInformation`,
-        // `SystemVmGenerationCountInformation`, `SystemWriteConstraintInformation`: not present on NK.
-        66 | 67 | 95 | 133 | 138 | 143 | 150 | 161 | 195 => (STATUS_NOT_SUPPORTED, 0),
+        // `SystemProcessorPerformanceInformation` (8): 48 bytes per active
+        // processor in group 0 (`IdleTime`, `KernelTime`, `UserTime`,
+        // `DpcTime`, `InterruptTime`, `InterruptCount`, `Spare0`).
+        8 => {
+            const ENTRY: usize = 48;
+            let n = (smp::active_processor_count(0) as usize).max(1);
+            let needed = n * ENTRY;
+            if staged.len() < ENTRY {
+                (
+                    STATUS_INFO_LENGTH_MISMATCH,
+                    u32::try_from(needed).unwrap_or(u32::MAX),
+                )
+            } else {
+                let count = (staged.len() / ENTRY).min(n);
+                let inc = u64::from(time::time_increment());
+                for cpu in 0..count {
+                    let off = cpu * ENTRY;
+                    staged[off..off + ENTRY].fill(0);
+                    let ticks = crate::arch::percpu_of(cpu).map_or(0, |p| p.ticks());
+                    let kernel_time = ticks.saturating_mul(inc);
+                    put_u64(staged, off + 8, kernel_time);
+                    #[expect(
+                        clippy::cast_possible_truncation,
+                        reason = "InterruptCount is a wrapping 32-bit Windows counter"
+                    )]
+                    let irq_count = ticks as u32;
+                    put_u32(staged, off + 40, irq_count);
+                }
+                (
+                    STATUS_SUCCESS,
+                    u32::try_from(count * ENTRY).unwrap_or(u32::MAX),
+                )
+            }
+        }
+        // `SystemTimeAdjustmentInformation` (28): 12 bytes (`TimeAdjustment`,
+        // `TimeIncrement`, `Enable = 1` indicating fixed-tick increment with no
+        // drift adjustment).
+        28 => fixed(staged, Fixed::Exactly(12), &|out| {
+            let inc = time::time_increment();
+            out[..12].fill(0);
+            put_u32(out, 0, inc);
+            put_u32(out, 4, inc);
+            out[8] = 1;
+        }),
+        // `SystemSoftRebootInformation` (151): 4-byte `ExSoftRebootFlags`
+        // (NK never soft-reboots, matching `ExIsSoftBoot() == 0`).
+        151 => {
+            if rq.is_user()
+                && !crate::security::access::check_privilege(
+                    rq,
+                    nk_security::token::SE_SHUTDOWN_PRIVILEGE,
+                )
+            {
+                return Err(nk_ntabi::nt_err!(STATUS_PRIVILEGE_NOT_HELD));
+            }
+            fixed(staged, Fixed::Exactly(4), &|out| {
+                put_u32(out, 0, 0);
+            })
+        }
+        // Set-only classes (`SystemRegisterFirmwareTableInformationHandler`,
+        // `SystemErrorPortInformation`, `SystemSessionBigPoolInformation` /
+        // class 93) have no query handler on Windows.
+        75 | 89 | 93 => {
+            return Err(nk_ntabi::nt_err!(STATUS_INVALID_INFO_CLASS));
+        }
+        // `SystemPrefetcherInformation`, `SystemBigPoolInformation`,
+        // `SystemSessionPoolTagInformation`, `SystemCoverageInformation`,
+        // `SystemPagedPoolInformationEx`, `SystemPlatformBinaryInformation`,
+        // `SystemMemoryTopologyInformation`, `SystemSecureBootPolicyInformation`,
+        // `SystemBootMetadataInformation`, `SystemVmGenerationCountInformation`,
+        // `SystemWriteConstraintInformation`: not present on NK.
+        56 | 66 | 67 | 95 | 119 | 133 | 138 | 143 | 150 | 161 | 195 => (STATUS_NOT_SUPPORTED, 0),
         // `SystemHardwareSecurityTestInterfaceResultsInformation`: the HSTI
         // results the boot loader handed over. NK's hands over none, so, as
         // Windows' `SeQueryHSTIResults` answers then, none are found.
         166 => (STATUS_NOT_FOUND, 0),
         c if c >= MAX_SYSTEM_INFO_CLASS => {
-            return Err(STATUS_INVALID_INFO_CLASS);
+            return Err(nk_ntabi::nt_err!(STATUS_INVALID_INFO_CLASS));
         }
         other if rq.is_user() => {
             if debug::trace_miss() {
@@ -1111,12 +1178,12 @@ pub(crate) fn answers_test() -> Result<(), &'static str> {
 }
 
 /// Require `privilege` when the caller is in `UserMode`.
-fn require_set_privilege(luid: u64, rq: &Requestor<'_>) -> Result<(), NTSTATUS> {
+fn require_set_privilege(luid: u64, rq: &Requestor<'_>) -> Result<(), NtError> {
     if !rq.is_user() {
         return Ok(());
     }
     if !crate::security::access::has_privilege_id(luid, rq) {
-        return Err(STATUS_PRIVILEGE_NOT_HELD);
+        return Err(nk_ntabi::nt_err!(STATUS_PRIVILEGE_NOT_HELD));
     }
     Ok(())
 }
@@ -1138,7 +1205,7 @@ pub(super) struct GdiDriverOutputs {
 }
 
 /// Check caller privilege for `NtSetSystemInformation` classes.
-pub(super) fn check_set_privilege(luid: u64, rq: &Requestor<'_>) -> Result<(), NTSTATUS> {
+pub(super) fn check_set_privilege(luid: u64, rq: &Requestor<'_>) -> Result<(), NtError> {
     require_set_privilege(luid, rq)
 }
 
@@ -1175,9 +1242,9 @@ pub(super) fn load_gdi_driver_core(
     rq: &Requestor<'_>,
     class: u32,
     driver_wide: &[u16],
-) -> Result<(NTSTATUS, Option<GdiDriverOutputs>), NTSTATUS> {
+) -> Result<(NTSTATUS, Option<GdiDriverOutputs>), NtError> {
     if rq.is_user() {
-        return Err(STATUS_ACCESS_DENIED);
+        return Err(nk_ntabi::nt_err!(STATUS_ACCESS_DENIED));
     }
     let load_flags = if class == 26 { 1 } else { 0 };
     let (st, section, base) = crate::memory::load_system_image(driver_wide, None, load_flags, true);
@@ -1275,15 +1342,13 @@ pub(super) fn set_console_information_core(rq: &Requestor<'_>) -> NtResult {
 }
 
 /// Core implementation of `SystemSessionCreate` (47).
-pub(super) fn session_create_core() -> Result<u32, NTSTATUS> {
+pub(super) fn session_create_core() -> Result<u32, NtError> {
     let sid = crate::process::session::alloc_session_id();
     let proc_ref = crate::process::process::CurrentProcess::get()
-        .ok_or(STATUS_INVALID_HANDLE)?
+        .ok_or(nk_ntabi::nt_err!(STATUS_INVALID_HANDLE))?
         .reference();
     let assign_st = crate::process::session::set_process_session(&proc_ref, sid);
-    if !nk_ntabi::status::nt_success(assign_st) {
-        return Err(assign_st);
-    }
+    nk_ntabi::status::NtSuccess::from_status(assign_st)?;
     Ok(sid)
 }
 
@@ -1305,7 +1370,7 @@ pub(super) fn wer_start_core(
     match process_handle {
         None => {
             let process = crate::process::process::CurrentProcess::get()
-                .ok_or(STATUS_INVALID_HANDLE)?
+                .ok_or(nk_ntabi::nt_err!(STATUS_INVALID_HANDLE))?
                 .reference();
             NtSuccess::from_status(crate::process::win32::wer_start(&process))
         }
