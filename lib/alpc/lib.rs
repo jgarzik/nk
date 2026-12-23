@@ -1095,6 +1095,19 @@ impl<P: Default, S: Default, W, H, I: Clone, C: Clone> Engine<P, S, W, H, I, C> 
         )
     }
 
+    /// Return the connecting `ClientComm` port ID for a pending connection
+    /// request `msg_id` owned by `conn_port` (used by legacy `NtAcceptConnectPort`
+    /// to map the client's `PORT_VIEW` into the server process before waking
+    /// the client).
+    pub fn pending_connect_client(&self, conn_port: PortId, msg_id: MessageId) -> Option<PortId> {
+        self.pending
+            .iter()
+            .find(|s| {
+                s.id == msg_id && s.is_connect && s.holder_port == conn_port && s.outcome.is_none()
+            })
+            .map(|s| s.other_port)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn accept_connect_slot(
         &mut self,

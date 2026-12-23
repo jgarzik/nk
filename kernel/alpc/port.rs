@@ -23,6 +23,10 @@ use nk_ntabi::status::*;
 /// Bind `obj`'s body pointer to `port_id` under `STATE` and signal its `ready`
 /// event outside `STATE` if messages or a disconnect already arrived while the
 /// body pointer was still unset.
+pub(super) fn bind_port_body_pub(port_id: PortId, obj: &ObRef<AlpcPort>) {
+    bind_port_body(port_id, obj);
+}
+
 fn bind_port_body(port_id: PortId, obj: &ObRef<AlpcPort>) {
     let should_signal = {
         let mut st = STATE.lock();

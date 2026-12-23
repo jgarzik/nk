@@ -585,7 +585,6 @@ fn connect_port_inner(
     connection_information: UserInOutBuf<'_>,
     connection_information_length: UserOut<'_, u32>,
 ) -> NtResult {
-    server_view.ignore("LPC server-to-client remote view output is not yet populated");
     let qos_imp = match security_qos.read_opt()? {
         Some(q) if q.Length >= 8 => q.ImpersonationLevel,
         _ => nk_alpc::SECURITY_IMPERSONATION,
@@ -639,7 +638,34 @@ fn connect_port_inner(
     };
 
     match connected.outcome {
-        Some(KernelReplyOutcome::Accepted { payload, .. }) => {
+        Some(KernelReplyOutcome::Accepted { payload, view, .. }) => {
+            let mut mapped_server_view = None;
+            if let Some(v) = view
+                && !server_view.is_null()
+            {
+                let pending_sv = attr::map_alpc_section_into_current(
+                    connected.client_id,
+                    v.section_id,
+                    v.view_size,
+                    true,
+                )?;
+                let rv = REMOTE_PORT_VIEW {
+                    Length: u32::try_from(size_of::<REMOTE_PORT_VIEW>()).unwrap_or(u32::MAX),
+                    _pad: 0,
+                    ViewSize: pending_sv.size(),
+                    ViewBase: pending_sv.view_va(),
+                };
+                server_view.write(rv)?;
+                mapped_server_view = Some(pending_sv);
+            } else if !server_view.is_null() {
+                let rv = REMOTE_PORT_VIEW {
+                    Length: u32::try_from(size_of::<REMOTE_PORT_VIEW>()).unwrap_or(u32::MAX),
+                    _pad: 0,
+                    ViewSize: 0,
+                    ViewBase: UserVa::NULL,
+                };
+                server_view.write(rv).ok();
+            }
             if let (Some((pv, _)), Some(sec_id)) = (mapped_view.as_mut(), connected.client_sec_id) {
                 let remote_base = port::lookup_remote_view_base(connected.client_id, sec_id);
                 let remote_usize = usize::try_from(remote_base).unwrap_or(0);
@@ -666,13 +692,16 @@ fn connect_port_inner(
             if let Some((_, pending_view)) = mapped_view {
                 let _ = pending_view.commit();
             }
+            if let Some(pending_sv) = mapped_server_view {
+                let _ = pending_sv.commit();
+            }
             Ok(NtSuccess::SUCCESS)
         }
-        Some(KernelReplyOutcome::Refused { .. }) => {
+        Some(KernelReplyOutcome::Refused { .. }) | Some(KernelReplyOutcome::Disconnected) => {
             Err(nk_ntabi::nt_err!(STATUS_PORT_CONNECTION_REFUSED))
         }
         Some(KernelReplyOutcome::Canceled) => Err(nk_ntabi::nt_err!(STATUS_CANCELLED)),
-        _ => Err(nk_ntabi::nt_err!(STATUS_PORT_DISCONNECTED)),
+        _ => Err(nk_ntabi::nt_err!(STATUS_PORT_CONNECTION_REFUSED)),
     }
 }
 
@@ -1679,20 +1708,73 @@ pub(crate) fn accept_connect_port(
     server_view: UserInOut<'_, PORT_VIEW>,
     client_view: UserOut<'_, REMOTE_PORT_VIEW>,
 ) -> NtResult {
-    server_view.ignore("LPC server view mapping on accept is not yet implemented");
-    client_view.ignore("LPC client remote view output on accept is not yet implemented");
     if connection_request.is_null() {
         return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     }
     let (hdr, reply_payload) = capture_port_message(connection_request, nk_alpc::PortKind::Lpc)?;
-    if let Some(pending) = lpc::accept_lpc_connect_core(
+    let accept = accept_connection != 0;
+    let (sv_opt, server_view_out) = server_view.read_opt_for_write()?;
+    let mut mapped_srv_view: Option<(PORT_VIEW, view::PendingProcessView)> = None;
+    let mut server_section = None;
+    if accept
+        && let Some(mut sv) = sv_opt
+        && let Some((pending_view, sec_ref, sec_offset, sz)) =
+            lpc::map_lpc_client_view(rq, &mut sv)?
+    {
+        sv.ViewRemoteBase = UserVa::NULL;
+        mapped_srv_view = Some((sv, pending_view));
+        server_section = Some(lpc::LpcServerViewSection {
+            section: sec_ref,
+            offset: sec_offset,
+            size: sz,
+        });
+    }
+    let want_client_view = accept && !client_view.is_null();
+    let lpc::AcceptedLpcConnect {
+        pending_handle,
+        mapped_client_view: mapped_cli_view,
+        ready_wake,
+    } = lpc::accept_lpc_connect_core(
         rq,
         port_context,
         hdr.MessageId,
         reply_payload,
-        accept_connection != 0,
-    )? {
+        accept,
+        server_section,
+        want_client_view,
+    )?;
+
+    if let Some(ref pv_cli) = mapped_cli_view {
+        let rv = REMOTE_PORT_VIEW {
+            Length: u32::try_from(size_of::<REMOTE_PORT_VIEW>()).unwrap_or(u32::MAX),
+            _pad: 0,
+            ViewSize: pv_cli.size(),
+            ViewBase: pv_cli.view_va(),
+        };
+        client_view.write(rv)?;
+    } else if want_client_view {
+        let rv = REMOTE_PORT_VIEW {
+            Length: u32::try_from(size_of::<REMOTE_PORT_VIEW>()).unwrap_or(u32::MAX),
+            _pad: 0,
+            ViewSize: 0,
+            ViewBase: UserVa::NULL,
+        };
+        client_view.write(rv).ok();
+    }
+    if let Some((sv, _)) = mapped_srv_view.as_ref() {
+        server_view_out.write(*sv)?;
+    }
+    if let Some(pending) = pending_handle {
         pending.publish_to(port_handle)?;
+    }
+    if let Some((_, pending_sv)) = mapped_srv_view {
+        let _ = pending_sv.commit();
+    }
+    if let Some(pending_cv) = mapped_cli_view {
+        let _ = pending_cv.commit();
+    }
+    if let Some(rw) = ready_wake {
+        rw.fire();
     }
     Ok(NtSuccess::SUCCESS)
 }
@@ -1700,6 +1782,125 @@ pub(crate) fn accept_connect_port(
 /// `NtCompleteConnectPort`.
 pub(crate) fn complete_connect_port(rq: &Requestor<'_>, port_handle: Handle) -> NtResult {
     lpc::complete_connect_port(rq, port_handle)
+}
+
+/// `NtRequestPort`: send an asynchronous legacy LPC datagram (`LPC_DATAGRAM`).
+pub(crate) fn request_port<'s>(
+    rq: &'s Requestor<'s>,
+    port_handle: Handle,
+    request_message: UserIn<'s, PORT_MESSAGE>,
+) -> NtResult {
+    if request_message.is_null() {
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
+    }
+    let (port_obj, port_id) = ref_port(rq, port_handle)?;
+    let port_kind = super::STATE.read().engine.port_kind(port_id);
+    let (mut hdr, payload) = capture_port_message(request_message, port_kind)?;
+    // `NtRequestPort` always sends a new datagram and ignores any stale `MessageId`.
+    hdr.MessageId = 0;
+    msg::send_wait_receive_core(
+        rq.mode(),
+        &port_obj,
+        port_id,
+        ALPC_MSGFLG_LPC_MODE | ALPC_MSGFLG_RELEASE_MESSAGE,
+        Some(SendInput {
+            hdr,
+            payload,
+            attrs: CapturedSendAttrs::empty(),
+        }),
+        |_| {},
+        false,
+        |_, _| Ok(()),
+        |_, _| Ok(()),
+        None,
+    )
+}
+
+/// `NtImpersonateClientOfPort`: legacy LPC client impersonation.
+pub(crate) fn impersonate_client_of_port(
+    rq: &Requestor<'_>,
+    port_handle: Handle,
+    message: UserIn<'_, PORT_MESSAGE>,
+) -> NtResult {
+    let Ok((_obj, port_id)) = ref_port(rq, port_handle) else {
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PORT_HANDLE));
+    };
+    if message.is_null() {
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
+    }
+    let hdr = message.read()?;
+    msg::impersonate_client_core(rq, port_id, hdr.MessageId)
+}
+
+/// `NtReplyWaitReplyPort`: send a legacy LPC reply and wait for a reply back
+/// into the same `PORT_MESSAGE` buffer.
+pub(crate) fn reply_wait_reply_port<'s>(
+    rq: &'s Requestor<'s>,
+    port_handle: Handle,
+    reply_message: UserInOut<'s, PORT_MESSAGE>,
+) -> NtResult {
+    if reply_message.is_null() {
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
+    }
+    let (port_obj, port_id) = ref_port(rq, port_handle)?;
+    let port_kind = super::STATE.read().engine.port_kind(port_id);
+    let (hdr, payload, out_msg) = capture_port_message_for_write(reply_message, port_kind)?;
+    if hdr.MessageId == 0 {
+        return Err(nk_ntabi::nt_err!(STATUS_REPLY_MESSAGE_MISMATCH));
+    }
+    msg::send_wait_receive_core(
+        rq.mode(),
+        &port_obj,
+        port_id,
+        ALPC_MSGFLG_LPC_MODE | ALPC_MSGFLG_REPLY_MESSAGE,
+        Some(SendInput {
+            hdr,
+            payload,
+            attrs: CapturedSendAttrs::empty(),
+        }),
+        |_| {},
+        true,
+        |port_max_total, delivered| {
+            write_port_message(out_msg, UserInOut::null(rq), port_max_total, delivered)
+        },
+        |_, _| Ok(()),
+        None,
+    )
+    .map_err(|e| {
+        if e == nk_ntabi::nt_err!(STATUS_INVALID_MESSAGE) {
+            nk_ntabi::nt_err!(STATUS_REPLY_MESSAGE_MISMATCH)
+        } else {
+            e
+        }
+    })
+}
+
+/// `NtQueryInformationPort`: legacy LPC port information query (returns 0
+/// bytes and `STATUS_SUCCESS` on valid port handles as measured on Windows 10).
+pub(crate) fn query_information_port(
+    rq: &Requestor<'_>,
+    port_handle: Handle,
+    _port_information_class: u32,
+    port_information: UserOutBuf<'_>,
+    length: u32,
+    return_length: UserOut<'_, u32>,
+) -> NtResult {
+    let (_obj, _port_id) = ref_port(rq, port_handle)?;
+    if !port_information.is_null() && length > 0 {
+        let _ = port_information.len_checked()?;
+    }
+    return_length.write_opt(0)?;
+    Ok(NtSuccess::SUCCESS)
+}
+
+/// `NtQueryPortInformationProcess`: returns `1` when the current process has
+/// an exception port attached, `0` otherwise.
+pub(crate) fn query_port_information_process(_rq: &Requestor<'_>) -> NtResult {
+    if crate::process::process::current_has_exception_port() {
+        Ok(nk_ntabi::nt_ok!(1))
+    } else {
+        Ok(NtSuccess::SUCCESS)
+    }
 }
 
 /// `NtReplyPort`.

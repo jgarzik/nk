@@ -1656,11 +1656,6 @@ impl<'s, T> UserInOut<'s, T> {
         Self { ptr, rq }
     }
 
-    /// Explicitly acknowledge that this optional/unused in/out pointer is
-    /// intentionally not accessed by this service.
-    #[inline(always)]
-    pub(crate) const fn ignore(self, _reason: &'static str) {}
-
     /// Construct a null `UserInOut<'s, T>` bound to `rq`.
     #[inline(always)]
     pub(crate) const fn null(rq: &'s Requestor<'s>) -> Self {

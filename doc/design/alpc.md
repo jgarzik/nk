@@ -75,9 +75,20 @@ Server (smss / csrss)                      Client (kernel32 / wininit)
   when a receiver cancels a held request.
 - **Server identity checks:** `NtAlpcConnectPort`'s `RequiredServerSid`
   matches the server process token's user SID; `NtAlpcConnectPortEx`'s
-  `ServerSecurityRequirements` evaluates its DACL for `PORT_CONNECT` against
-  the server process token (returning `STATUS_SERVER_SID_MISMATCH` on
-  failure).
+  `ServerSecurityRequirements` evaluates its DACL, Mandatory Integrity Control
+  label (`NO_READ_UP` blocks `PORT_CONNECT`, while `NO_WRITE_UP`/`NO_EXECUTE_UP`
+  permit it), and AppContainer dual-pass rules for `PORT_CONNECT` against the
+  server process token (returning `STATUS_SERVER_SID_MISMATCH` on failure).
+- **Legacy LPC layering:** `NtCreatePort`, `NtCreateWaitablePort`,
+  `NtConnectPort`, `NtSecureConnectPort`, `NtListenPort`,
+  `NtAcceptConnectPort`, `NtCompleteConnectPort`, `NtRequestPort`,
+  `NtRequestWaitReplyPort`, `NtReplyPort`, `NtReplyWaitReceivePort(Ex)`,
+  `NtReplyWaitReplyPort`, `NtImpersonateClientOfPort`,
+  `NtQueryInformationPort`, and `NtQueryPortInformationProcess` share the
+  ALPC `Engine` with `PortKind::Lpc`. `NtConnectPort` / `NtAcceptConnectPort`
+  exchange bidirectional `PORT_VIEW` / `REMOTE_PORT_VIEW` section mappings
+  before waking the connecting client, and an unanswered server close fails
+  `NtConnectPort` with `STATUS_PORT_CONNECTION_REFUSED`.
 - **Disconnect vs. last-handle close:** `NtAlpcDisconnectPort` only marks the
   port disconnected (future sends and connects fail with
   `STATUS_PORT_DISCONNECTED`, a second call returns `STATUS_PORT_DISCONNECTED`,

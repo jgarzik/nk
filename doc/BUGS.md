@@ -83,29 +83,11 @@ its not-implemented status and is named in the boot's `trace=miss` output.
 What Windows does below was measured on Windows 10 19045 from user mode
 with `tools/oracle.py`.
 
-### Legacy LPC is thinner than the services' names
+### Hard errors are not forwarded to the default hard-error port
 
-`NtRequestPort`, `NtReplyWaitReplyPort`, `NtImpersonateClientOfPort`,
-`NtQueryInformationPort` and `NtQueryPortInformationProcess` are not
-implemented.
-`NtConnectPort` returns `STATUS_PORT_DISCONNECTED` when the server closes
-its port with the connection unanswered, where Windows returns
-`STATUS_PORT_CONNECTION_REFUSED`. `NtCompleteConnectPort` does nothing,
-the views of `NtConnectPort` and `NtAcceptConnectPort` are ignored, and
-the port `NtSetDefaultHardErrorPort` names is never sent a hard error.
-
-### Which servers meet a client's requirements is measured for one kind of server
-
-`alpc::server_meets` follows Windows for a server that is an ordinary
-process at high integrity, asked from user mode. What Windows decides
-for a server in an AppContainer, or at low integrity, and for a
-connection a driver makes, is not measured; NK applies its ordinary
-access check, AppContainer and integrity rules included. It is not
-checked that the `ZwAlpcConnectPortEx` calls of the installed boot's
-drivers succeed: a boot with `trace=miss` names the port, the server and
-the entries required of any that fails with
-`STATUS_SERVER_SID_MISMATCH`. The self-test `alpc.connect.requirements`
-judges descriptors against a token; no test makes the connection.
+`NtSetDefaultHardErrorPort` records the system hard-error port, but
+`NtRaiseHardError` does not yet enqueue an `LPC_ERROR_EVENT` message to
+that port.
 
 ## Executive and object manager
 

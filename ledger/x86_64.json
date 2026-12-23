@@ -62151,10 +62151,10 @@
  "services": {
   "note": "NT system service dispatch table (SSDT) entries registered in kernel/syscall/mod.rs",
   "total": 471,
-  "implemented": 259,
+  "implemented": 264,
   "partial": 91,
   "traps": 0,
-  "missing": 121,
+  "missing": 116,
   "registered": [
    {
     "number": 0,
@@ -62304,6 +62304,11 @@
    {
     "number": 30,
     "name": "NtFreeVirtualMemory",
+    "state": "implemented"
+   },
+   {
+    "number": 31,
+    "name": "NtImpersonateClientOfPort",
     "state": "implemented"
    },
    {
@@ -63432,6 +63437,11 @@
     "state": "implemented"
    },
    {
+    "number": 331,
+    "name": "NtQueryInformationPort",
+    "state": "implemented"
+   },
+   {
     "number": 332,
     "name": "NtQueryInformationResourceManager",
     "state": "implemented"
@@ -63474,6 +63484,11 @@
    {
     "number": 341,
     "name": "NtQueryMutant",
+    "state": "implemented"
+   },
+   {
+    "number": 344,
+    "name": "NtQueryPortInformationProcess",
     "state": "implemented"
    },
    {
@@ -63574,6 +63589,16 @@
    {
     "number": 371,
     "name": "NtRenameTransactionManager",
+    "state": "implemented"
+   },
+   {
+    "number": 374,
+    "name": "NtReplyWaitReplyPort",
+    "state": "implemented"
+   },
+   {
+    "number": 375,
+    "name": "NtRequestPort",
     "state": "implemented"
    },
    {

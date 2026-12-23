@@ -451,6 +451,7 @@ pub(super) fn apply_process_set(
             if !port_h.is_null() {
                 let _ = handle::reference_for(port_h as u64, Some(&object::ALPC_PORT_TYPE), 0, rq)?;
             }
+            lock_cfg().has_exception_port = !port_h.is_null();
             Ok(NtSuccess::SUCCESS)
         }
         ProcSetCommand::ConsoleHostProcess(val) => {

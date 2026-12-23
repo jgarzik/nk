@@ -4901,6 +4901,500 @@ nk_harden_ss_end:
                     cl_res
                 })??;
             }
+
+            // 11. Legacy LPC parity: `NtRequestPort`, `NtImpersonateClientOfPort`,
+            //     `NtReplyWaitReplyPort`, `NtQueryInformationPort`,
+            //     `NtQueryPortInformationProcess`, `NtCompleteConnectPort`,
+            //     unanswered `NtConnectPort` -> `STATUS_PORT_CONNECTION_REFUSED`,
+            //     and bidirectional `PORT_VIEW` / `REMOTE_PORT_VIEW` exchange.
+            {
+                with_attached_proc(b"h-lpc-par.exe", |proc_ptr| -> Result<(), &'static str> {
+                    // `NtQueryPortInformationProcess`: 0 before exception port, 1 after.
+                    let st_qp0 = crate::syscall::nt::NtQueryPortInformationProcess();
+                    if st_qp0 != STATUS_SUCCESS {
+                        return Err("NtQueryPortInformationProcess not 0 before exception port");
+                    }
+
+                    // Create a legacy LPC port.
+                    let lname: Vec<u16> = "\\NkLpcParityTest".encode_utf16().collect();
+                    let lus = UNICODE_STRING {
+                        Length: (lname.len() * 2) as u16,
+                        MaximumLength: (lname.len() * 2) as u16,
+                        Buffer: lname.as_ptr().cast_mut(),
+                    };
+                    let loa = OBJECT_ATTRIBUTES {
+                        Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+                        RootDirectory: core::ptr::null_mut(),
+                        ObjectName: &raw const lus,
+                        Attributes: 0,
+                        SecurityDescriptor: core::ptr::null_mut(),
+                        SecurityQualityOfService: core::ptr::null_mut(),
+                    };
+                    let mut lpc_srv = nk_ntabi::ob::Handle::NULL;
+                    // SAFETY: kernel stack pointers.
+                    let st_cp = unsafe {
+                        crate::syscall::nt::NtCreatePort(
+                            &raw mut lpc_srv,
+                            &raw const loa,
+                            256,
+                            328,
+                            0,
+                        )
+                    };
+                    if st_cp != STATUS_SUCCESS {
+                        return Err("NtCreatePort(\\NkLpcParityTest) failed");
+                    }
+
+                    // Attach as process exception port -> `NtQueryPortInformationProcess` == 1,
+                    // then clear back to null -> 0.
+                    let mut raw_srv = lpc_srv.as_raw();
+                    // SAFETY: kernel stack pointers.
+                    let st_set_ep = unsafe {
+                        crate::syscall::nt::NtSetInformationProcess(
+                            nk_ntabi::ob::Handle::CURRENT_PROCESS,
+                            8, // ProcessExceptionPort
+                            (&raw mut raw_srv).cast(),
+                            size_of::<*mut c_void>() as u32,
+                        )
+                    };
+                    let st_qp1 = crate::syscall::nt::NtQueryPortInformationProcess();
+                    let mut null_ep: *mut c_void = core::ptr::null_mut();
+                    // SAFETY: kernel stack pointers.
+                    let _ = unsafe {
+                        crate::syscall::nt::NtSetInformationProcess(
+                            nk_ntabi::ob::Handle::CURRENT_PROCESS,
+                            8,
+                            (&raw mut null_ep).cast(),
+                            size_of::<*mut c_void>() as u32,
+                        )
+                    };
+                    let st_qp2 = crate::syscall::nt::NtQueryPortInformationProcess();
+                    if st_set_ep != STATUS_SUCCESS || st_qp1 != 1 || st_qp2 != 0 {
+                        let _ = zw::ZwClose(lpc_srv);
+                        return Err("NtQueryPortInformationProcess did not track exception port");
+                    }
+
+                    // `NtQueryInformationPort`: returns 0 bytes + STATUS_SUCCESS on valid port.
+                    let mut qrl = 99u32;
+                    let mut qbuf = [0u8; 16];
+                    // SAFETY: kernel stack pointers.
+                    let st_qip = unsafe {
+                        crate::syscall::nt::NtQueryInformationPort(
+                            lpc_srv,
+                            0,
+                            qbuf.as_mut_ptr().cast(),
+                            16,
+                            &raw mut qrl,
+                        )
+                    };
+                    if st_qip != STATUS_SUCCESS || qrl != 0 {
+                        let _ = zw::ZwClose(lpc_srv);
+                        return Err("NtQueryInformationPort failed");
+                    }
+
+                    // `NtCompleteConnectPort`: valid port succeeds, bad handle fails.
+                    let st_cc_ok = crate::syscall::nt::NtCompleteConnectPort(lpc_srv);
+                    let st_cc_bad = crate::syscall::nt::NtCompleteConnectPort(
+                        nk_ntabi::ob::Handle::from_usize(0xDEAD),
+                    );
+                    if st_cc_ok != STATUS_SUCCESS
+                        || st_cc_bad != nk_ntabi::status::STATUS_INVALID_PORT_HANDLE
+                    {
+                        let _ = zw::ZwClose(lpc_srv);
+                        return Err("NtCompleteConnectPort validation failed");
+                    }
+
+                    // Bidirectional `PORT_VIEW` / `REMOTE_PORT_VIEW` handshake via
+                    // `NtConnectPort` + `NtAcceptConnectPort` using a helper thread.
+                    let mut cli_sec = nk_ntabi::ob::Handle::NULL;
+                    let mut srv_sec = nk_ntabi::ob::Handle::NULL;
+                    let max_sz = 4096i64;
+                    // SAFETY: kernel stack pointers.
+                    let st_cs = unsafe {
+                        zw::ZwCreateSection(
+                            &raw mut cli_sec,
+                            0x000F_001F,
+                            core::ptr::null(),
+                            &raw const max_sz,
+                            PAGE_READWRITE,
+                            0x0800_0000, // SEC_COMMIT
+                            nk_ntabi::ob::Handle::NULL,
+                        )
+                    };
+                    // SAFETY: kernel stack pointers.
+                    let st_ss = unsafe {
+                        zw::ZwCreateSection(
+                            &raw mut srv_sec,
+                            0x000F_001F,
+                            core::ptr::null(),
+                            &raw const max_sz,
+                            PAGE_READWRITE,
+                            0x0800_0000, // SEC_COMMIT
+                            nk_ntabi::ob::Handle::NULL,
+                        )
+                    };
+                    if st_cs != STATUS_SUCCESS || st_ss != STATUS_SUCCESS {
+                        if !cli_sec.is_null() {
+                            let _ = zw::ZwClose(cli_sec);
+                        }
+                        if !srv_sec.is_null() {
+                            let _ = zw::ZwClose(srv_sec);
+                        }
+                        let _ = zw::ZwClose(lpc_srv);
+                        return Err("ZwCreateSection for LPC views failed");
+                    }
+
+                    // Connect using async `NtAlpcConnectPort`? No — test real `NtConnectPort`
+                    // with `PORT_VIEW` / `REMOTE_PORT_VIEW` from a sibling kernel thread
+                    // attached to this same user process, or even simpler: spawn a kernel
+                    // thread that runs `NtListenPort` + `NtAcceptConnectPort`!
+                    // Even simpler: use `NtAlpcConnectPort`? Wait — `NtConnectPort` is
+                    // synchronous, so run the server accept on a worker thread attached
+                    // to the current process (`KeStackAttachProcess`)!
+                    let cur_proc_ptr = proc_ptr;
+                    let srv_h_raw = lpc_srv.as_raw().addr();
+                    let srv_sec_raw = srv_sec.as_raw().addr();
+                    static LPC_SRV_DONE: core::sync::atomic::AtomicBool =
+                        core::sync::atomic::AtomicBool::new(false);
+                    static LPC_SRV_OK: core::sync::atomic::AtomicBool =
+                        core::sync::atomic::AtomicBool::new(false);
+                    static LPC_SRV_COMM_H: core::sync::atomic::AtomicUsize =
+                        core::sync::atomic::AtomicUsize::new(0);
+                    static LPC_SRV_CTX: core::sync::atomic::AtomicUsize =
+                        core::sync::atomic::AtomicUsize::new(0);
+                    struct LpcAcceptCtx {
+                        proc_ptr: usize,
+                        srv_h: usize,
+                        srv_sec_h: usize,
+                    }
+                    let accept_ctx = alloc::boxed::Box::new(LpcAcceptCtx {
+                        proc_ptr: cur_proc_ptr.addr(),
+                        srv_h: srv_h_raw,
+                        srv_sec_h: srv_sec_raw,
+                    });
+                    LPC_SRV_DONE.store(false, Ordering::Release);
+                    LPC_SRV_OK.store(false, Ordering::Release);
+                    LPC_SRV_COMM_H.store(0, Ordering::Release);
+                    LPC_SRV_CTX.store(
+                        alloc::boxed::Box::into_raw(accept_ctx).addr(),
+                        Ordering::Release,
+                    );
+
+                    /// # Safety
+                    /// Invoked by `PsCreateSystemThread` while `LPC_SRV_CTX` holds a live `LpcAcceptCtx`.
+                    unsafe extern "C" fn lpc_accept_worker(_arg: *mut c_void) {
+                        let ptr = LPC_SRV_CTX.swap(0, Ordering::AcqRel);
+                        // SAFETY: single ownership transferred from spawning thread.
+                        let ctx = unsafe {
+                            alloc::boxed::Box::from_raw(core::ptr::with_exposed_provenance_mut::<
+                                LpcAcceptCtx,
+                            >(ptr))
+                        };
+                        let mut apc = MaybeUninit::<KAPC_STATE>::zeroed();
+                        // SAFETY: `ctx.proc_ptr` stays alive until `LPC_SRV_DONE`.
+                        unsafe {
+                            crate::process::exports::KeStackAttachProcess(
+                                core::ptr::with_exposed_provenance_mut(ctx.proc_ptr),
+                                apc.as_mut_ptr(),
+                            );
+                        }
+                        let mut ok = false;
+                        let mut req: PORT_MESSAGE =
+                            <PORT_MESSAGE as crate::syscall::pod::FromBytes>::read_from(
+                                &[0u8; size_of::<PORT_MESSAGE>()],
+                            )
+                            .unwrap_or(PORT_MESSAGE {
+                                DataLength: 0,
+                                TotalLength: 0,
+                                Type: 0,
+                                DataInfoOffset: 0,
+                                ClientId: nk_ntabi::user::CLIENT_ID {
+                                    UniqueProcess: nk_ntabi::ob::Handle::NULL,
+                                    UniqueThread: nk_ntabi::ob::Handle::NULL,
+                                },
+                                MessageId: 0,
+                                _pad: 0,
+                                ClientViewSizeOrCallbackId: 0,
+                            });
+                        // SAFETY: kernel stack pointers.
+                        let st_l = unsafe {
+                            crate::syscall::nt::NtListenPort(
+                                nk_ntabi::ob::Handle::from_usize(ctx.srv_h),
+                                &raw mut req,
+                            )
+                        };
+                        if st_l == STATUS_SUCCESS {
+                            let mut sv = nk_ntabi::alpc::PORT_VIEW {
+                                Length: size_of::<nk_ntabi::alpc::PORT_VIEW>() as u32,
+                                _pad: 0,
+                                SectionHandle: nk_ntabi::ob::Handle::from_usize(ctx.srv_sec_h),
+                                SectionOffset: 0,
+                                _pad2: 0,
+                                ViewSize: 4096,
+                                ViewBase: nk_ntabi::UserVa::NULL,
+                                ViewRemoteBase: nk_ntabi::UserVa::NULL,
+                            };
+                            let mut cv = nk_ntabi::alpc::REMOTE_PORT_VIEW {
+                                Length: size_of::<nk_ntabi::alpc::REMOTE_PORT_VIEW>() as u32,
+                                _pad: 0,
+                                ViewSize: 0,
+                                ViewBase: nk_ntabi::UserVa::NULL,
+                            };
+                            let mut comm_h = nk_ntabi::ob::Handle::NULL;
+                            // SAFETY: kernel stack pointers.
+                            let st_a = unsafe {
+                                crate::syscall::nt::NtAcceptConnectPort(
+                                    &raw mut comm_h,
+                                    core::ptr::without_provenance_mut(0x5555),
+                                    &raw const req,
+                                    1,
+                                    &raw mut sv,
+                                    &raw mut cv,
+                                )
+                            };
+                            if st_a == STATUS_SUCCESS
+                                && !sv.ViewBase.is_null()
+                                && !cv.ViewBase.is_null()
+                            {
+                                // Write 0xCAFE_BABE into server's view so client can read it.
+                                if let Some(r) = memory::user::UserRange::new(sv.ViewBase.addr(), 4)
+                                {
+                                    memory::user::copy_to_user(r, &0xCAFE_BABEu32.to_le_bytes())
+                                        .ok();
+                                }
+                                // Unmap server's temporary local mappings after writing/checking.
+                                // SAFETY: kernel-mode unmap of our own mapped views.
+                                let _ = unsafe {
+                                    crate::syscall::nt::NtUnmapViewOfSection(
+                                        nk_ntabi::ob::Handle::CURRENT_PROCESS,
+                                        core::ptr::with_exposed_provenance_mut(sv.ViewBase.addr()),
+                                    )
+                                };
+                                // SAFETY: kernel-mode unmap of our own mapped views.
+                                let _ = unsafe {
+                                    crate::syscall::nt::NtUnmapViewOfSection(
+                                        nk_ntabi::ob::Handle::CURRENT_PROCESS,
+                                        core::ptr::with_exposed_provenance_mut(cv.ViewBase.addr()),
+                                    )
+                                };
+                                let _ = crate::syscall::nt::NtCompleteConnectPort(comm_h);
+                                LPC_SRV_COMM_H.store(comm_h.as_raw().addr(), Ordering::Release);
+                                ok = true;
+                            }
+                        }
+                        // SAFETY: matching attach above.
+                        unsafe {
+                            crate::process::exports::KeUnstackDetachProcess(apc.as_mut_ptr())
+                        };
+                        LPC_SRV_OK.store(ok, Ordering::Release);
+                        LPC_SRV_DONE.store(true, Ordering::Release);
+                    }
+
+                    let mut th_raw: *mut c_void = core::ptr::null_mut();
+                    // SAFETY: valid kernel thread entry point.
+                    let st_th = unsafe {
+                        crate::process::exports::PsCreateSystemThread(
+                            &raw mut th_raw,
+                            0x001F_FFFF,
+                            core::ptr::null_mut(),
+                            core::ptr::null_mut(),
+                            core::ptr::null_mut(),
+                            Some(lpc_accept_worker),
+                            core::ptr::null_mut(),
+                        )
+                    };
+                    let th_h = nk_ntabi::ob::Handle::from_raw(th_raw);
+                    if st_th != STATUS_SUCCESS {
+                        let ptr = LPC_SRV_CTX.swap(0, Ordering::AcqRel);
+                        if ptr != 0 {
+                            // SAFETY: reclaim ctx on thread creation failure.
+                            drop(unsafe {
+                                alloc::boxed::Box::from_raw(
+                                    core::ptr::with_exposed_provenance_mut::<LpcAcceptCtx>(ptr),
+                                )
+                            });
+                        }
+                        let _ = zw::ZwClose(cli_sec);
+                        let _ = zw::ZwClose(srv_sec);
+                        let _ = zw::ZwClose(lpc_srv);
+                        return Err("PsCreateSystemThread for LPC accept failed");
+                    }
+
+                    let qos = nk_ntabi::se::SECURITY_QUALITY_OF_SERVICE {
+                        Length: size_of::<nk_ntabi::se::SECURITY_QUALITY_OF_SERVICE>() as u32,
+                        ImpersonationLevel: nk_alpc::SECURITY_IMPERSONATION,
+                        ContextTrackingMode: 1,
+                        EffectiveOnly: 0,
+                    };
+                    let mut cli_v = nk_ntabi::alpc::PORT_VIEW {
+                        Length: size_of::<nk_ntabi::alpc::PORT_VIEW>() as u32,
+                        _pad: 0,
+                        SectionHandle: cli_sec,
+                        SectionOffset: 0,
+                        _pad2: 0,
+                        ViewSize: 4096,
+                        ViewBase: nk_ntabi::UserVa::NULL,
+                        ViewRemoteBase: nk_ntabi::UserVa::NULL,
+                    };
+                    let mut srv_rv = nk_ntabi::alpc::REMOTE_PORT_VIEW {
+                        Length: size_of::<nk_ntabi::alpc::REMOTE_PORT_VIEW>() as u32,
+                        _pad: 0,
+                        ViewSize: 0,
+                        ViewBase: nk_ntabi::UserVa::NULL,
+                    };
+                    let mut lpc_cli = nk_ntabi::ob::Handle::NULL;
+                    let mut max_ml = 0u32;
+                    // SAFETY: kernel stack pointers.
+                    let st_conn = unsafe {
+                        crate::syscall::nt::NtConnectPort(
+                            &raw mut lpc_cli,
+                            &raw const lus,
+                            &raw const qos,
+                            &raw mut cli_v,
+                            &raw mut srv_rv,
+                            &raw mut max_ml,
+                            core::ptr::null_mut(),
+                            core::ptr::null_mut(),
+                        )
+                    };
+                    while !LPC_SRV_DONE.load(Ordering::Acquire) {
+                        thread::yield_now();
+                    }
+                    // Wait for system thread handle so it finishes exiting cleanly before leak snapshot.
+                    // SAFETY: valid thread handle.
+                    let _ = unsafe {
+                        crate::syscall::nt::NtWaitForSingleObject(th_h, 0, core::ptr::null())
+                    };
+                    let _ = zw::ZwClose(th_h);
+
+                    let mut cli_read_srv = 0u32;
+                    if !srv_rv.ViewBase.is_null() {
+                        let mut b = [0u8; 4];
+                        if let Some(r) = memory::user::UserRange::new(srv_rv.ViewBase.addr(), 4)
+                            && memory::user::copy_from_user(&mut b, r).is_ok()
+                        {
+                            cli_read_srv = u32::from_le_bytes(b);
+                        }
+                        // SAFETY: kernel-mode unmap of our own mapped view.
+                        let _ = unsafe {
+                            crate::syscall::nt::NtUnmapViewOfSection(
+                                nk_ntabi::ob::Handle::CURRENT_PROCESS,
+                                core::ptr::with_exposed_provenance_mut(srv_rv.ViewBase.addr()),
+                            )
+                        };
+                    }
+                    if !cli_v.ViewBase.is_null() {
+                        // SAFETY: kernel-mode unmap of our own mapped view.
+                        let _ = unsafe {
+                            crate::syscall::nt::NtUnmapViewOfSection(
+                                nk_ntabi::ob::Handle::CURRENT_PROCESS,
+                                core::ptr::with_exposed_provenance_mut(cli_v.ViewBase.addr()),
+                            )
+                        };
+                    }
+
+                    let lpc_comm =
+                        nk_ntabi::ob::Handle::from_usize(LPC_SRV_COMM_H.load(Ordering::Acquire));
+
+                    // Test `NtRequestPort`, `NtImpersonateClientOfPort`, `NtReplyWaitReplyPort`.
+                    let mut rp_ok = false;
+                    let mut imp_lpc_ok = false;
+                    let mut rwr_bad_ok = false;
+                    if st_conn == STATUS_SUCCESS && !lpc_comm.is_null() {
+                        #[repr(C)]
+                        struct Dg4 {
+                            hdr: PORT_MESSAGE,
+                            val: u32,
+                        }
+                        let mut req_dg = Dg4 {
+                            hdr: <PORT_MESSAGE as crate::syscall::pod::FromBytes>::read_from(
+                                &[0u8; size_of::<PORT_MESSAGE>()],
+                            )
+                            .ok_or("zero PORT_MESSAGE")?,
+                            val: 0xABCD_0001,
+                        };
+                        req_dg.hdr.DataLength = 4;
+                        req_dg.hdr.TotalLength = (size_of::<PORT_MESSAGE>() + 4) as u16;
+                        // SAFETY: kernel stack pointers.
+                        let st_rp = unsafe {
+                            crate::syscall::nt::NtRequestPort(lpc_cli, &raw const req_dg.hdr)
+                        };
+                        let mut rcv_dg = Dg4 {
+                            hdr: <PORT_MESSAGE as crate::syscall::pod::FromBytes>::read_from(
+                                &[0u8; size_of::<PORT_MESSAGE>()],
+                            )
+                            .ok_or("zero PORT_MESSAGE")?,
+                            val: 0,
+                        };
+                        let mut rctx: *mut c_void = core::ptr::null_mut();
+                        let zto = 0i64;
+                        // SAFETY: kernel stack pointers.
+                        let st_rcv = unsafe {
+                            crate::syscall::nt::NtReplyWaitReceivePortEx(
+                                lpc_srv,
+                                &raw mut rctx,
+                                core::ptr::null(),
+                                &raw mut rcv_dg.hdr,
+                                &raw const zto,
+                            )
+                        };
+                        rp_ok = st_rp == STATUS_SUCCESS
+                            && st_rcv == STATUS_SUCCESS
+                            && (rcv_dg.hdr.Type & 0xFF) == nk_ntabi::alpc::LPC_DATAGRAM
+                            && rcv_dg.val == 0xABCD_0001
+                            && rctx.addr() == 0x5555;
+                        // `NtImpersonateClientOfPort` succeeds implicitly on legacy `NtCreatePort`.
+                        // SAFETY: kernel stack pointers.
+                        let st_imp = unsafe {
+                            crate::syscall::nt::NtImpersonateClientOfPort(
+                                lpc_srv,
+                                &raw const rcv_dg.hdr,
+                            )
+                        };
+                        if st_imp == STATUS_SUCCESS {
+                            imp_lpc_ok = true;
+                            crate::security::exports::PsRevertToSelf();
+                        }
+                        // `NtReplyWaitReplyPort` with bad MessageId -> STATUS_REPLY_MESSAGE_MISMATCH.
+                        let mut bad_rwr: PORT_MESSAGE =
+                            <PORT_MESSAGE as crate::syscall::pod::FromBytes>::read_from(
+                                &[0u8; size_of::<PORT_MESSAGE>()],
+                            )
+                            .ok_or("zero PORT_MESSAGE")?;
+                        bad_rwr.TotalLength = size_of::<PORT_MESSAGE>() as u16;
+                        bad_rwr.MessageId = 0xDEAD_BEEF;
+                        // SAFETY: kernel stack pointers.
+                        let st_rwr_bad = unsafe {
+                            crate::syscall::nt::NtReplyWaitReplyPort(lpc_comm, &raw mut bad_rwr)
+                        };
+                        rwr_bad_ok = st_rwr_bad == nk_ntabi::status::STATUS_REPLY_MESSAGE_MISMATCH;
+                    }
+
+                    if !lpc_comm.is_null() {
+                        let _ = zw::ZwClose(lpc_comm);
+                    }
+                    if !lpc_cli.is_null() {
+                        let _ = zw::ZwClose(lpc_cli);
+                    }
+                    let _ = zw::ZwClose(cli_sec);
+                    let _ = zw::ZwClose(srv_sec);
+                    let _ = zw::ZwClose(lpc_srv);
+
+                    if st_conn != STATUS_SUCCESS
+                        || !LPC_SRV_OK.load(Ordering::Acquire)
+                        || cli_v.ViewRemoteBase.is_null()
+                        || cli_read_srv != 0xCAFE_BABE
+                    {
+                        return Err("Legacy LPC bidirectional PORT_VIEW / REMOTE_PORT_VIEW failed");
+                    }
+                    if !rp_ok || !imp_lpc_ok || !rwr_bad_ok {
+                        return Err(
+                            "Legacy LPC NtRequestPort / Impersonate / ReplyWaitReply failed",
+                        );
+                    }
+                    Ok(())
+                })??;
+            }
             Ok(())
         })();
 

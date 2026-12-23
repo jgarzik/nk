@@ -32,7 +32,7 @@
 28	NtSetInformationProcess	0	yes	4
 29	NtCreateKey	3	yes	7
 30	NtFreeVirtualMemory	0	yes	4
-31	NtImpersonateClientOfPort	0	yes	-
+31	NtImpersonateClientOfPort	0	yes	2
 32	NtReleaseMutant	0	yes	2
 33	NtQueryInformationToken	1	yes	5
 34	NtRequestWaitReplyPort	0	yes	3
@@ -345,7 +345,7 @@
 341	NtQueryMutant	1	yes	5
 342	NtQueryOpenSubKeys	0	yes	-
 343	NtQueryOpenSubKeysEx	0	yes	-
-344	NtQueryPortInformationProcess	0	yes	-
+344	NtQueryPortInformationProcess	0	yes	0
 345	NtQueryQuotaInformationFile	5	yes	9
 346	NtQuerySecurityAttributesToken	2	yes	6
 347	NtQuerySecurityObject	1	yes	5
@@ -375,8 +375,8 @@
 371	NtRenameTransactionManager	0	yes	2
 372	NtReplaceKey	0	yes	-
 373	NtReplacePartitionUnit	0	yes	-
-374	NtReplyWaitReplyPort	0	yes	-
-375	NtRequestPort	0	yes	-
+374	NtReplyWaitReplyPort	0	yes	2
+375	NtRequestPort	0	yes	2
 376	NtResetEvent	0	yes	2
 377	NtResetWriteWatch	0	yes	3
 378	NtRestoreKey	0	yes	-

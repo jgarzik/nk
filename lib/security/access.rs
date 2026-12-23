@@ -1833,6 +1833,14 @@ mod tests {
             (MAPPING.read, OK)
         );
 
+        // 2b. ALL APPLICATION PACKAGES alone (without a Pass-1 user/group ACE)
+        // denies AppContainer, matching Windows 10 dual-pass enforcement.
+        let ac_only_acl = dacl(&[(ALLOW, 0, MAPPING.read, &ALL_APPLICATION_PACKAGES)]);
+        assert_eq!(
+            ask_ac(&ac_parent, Some(&ac_only_acl), Some(BOB), MAPPING.read),
+            (0, NO)
+        );
+
         // 3. Explicit deny for specific package SID overrides ALL APPLICATION PACKAGES.
         let deny_pkg_acl = list(&[
             entry(DENY, 0, MAPPING.read, parent_pkg.as_slice()),

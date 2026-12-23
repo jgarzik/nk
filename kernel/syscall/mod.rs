@@ -2122,6 +2122,26 @@ register_services! {
     safe Implemented, NtCompleteConnectPort => crate::alpc::syscalls::complete_connect_port, ZwCompleteConnectPort(
         port_handle: Handle,
     );
+    typed Implemented, NtRequestPort => crate::alpc::syscalls::request_port, ZwRequestPort(
+        port_handle: Handle,
+        request_message: UserIn<'_, PORT_MESSAGE>,
+    );
+    typed Implemented, NtImpersonateClientOfPort => crate::alpc::syscalls::impersonate_client_of_port, ZwImpersonateClientOfPort(
+        port_handle: Handle,
+        message: UserIn<'_, PORT_MESSAGE>,
+    );
+    typed Implemented, NtReplyWaitReplyPort => crate::alpc::syscalls::reply_wait_reply_port, ZwReplyWaitReplyPort(
+        port_handle: Handle,
+        reply_message: UserInOut<'_, PORT_MESSAGE>,
+    );
+    typed Implemented, NtQueryInformationPort => crate::alpc::syscalls::query_information_port, ZwQueryInformationPort(
+        port_handle: Handle,
+        port_information_class: u32,
+        port_information: UserOutBuf<'_>[length as usize],
+        length: u32,
+        return_length: UserOut<'_, u32>,
+    );
+    safe Implemented, NtQueryPortInformationProcess => crate::alpc::syscalls::query_port_information_process, ZwQueryPortInformationProcess();
 
     // Job objects (`kernel/ps/job.rs`) and token setters (`kernel/se/zwtoken.rs`)
     typed Implemented, NtCreateJobObject => crate::process::syscalls::create_job_object, ZwCreateJobObject(

@@ -484,7 +484,7 @@ impl Token {
         }) {
             return true;
         }
-        self.has_appcontainer_sid(sid, deny)
+        false
     }
 
     /// Whether an access-list entry naming `sid` matches this AppContainer
