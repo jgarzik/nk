@@ -29,7 +29,7 @@ If unsure whether something qualifies, ask before writing it.
   host unit test in its `lib/` crate; a structure a binary sees gets a
   layout check; a kernel behaviour no Microsoft binary reaches gets a
   boot test (`NK-TEST` line). A bug fix starts with a test that
-  reproduces the bug (`doc/TESTING.md`, What gets a test).
+  reproduces the bug (`doc/TESTING.md`).
 - **Stay honest at the driver boundary.** No export reports success for
   work it did not do. An incomplete routine is `Partial` or `Traps` in
   its list under `kernel/export/list/`, with the gap in its doc comment.
@@ -37,7 +37,8 @@ If unsure whether something qualifies, ask before writing it.
   the pinned corpus or a pinned fixture imports it.
 - **Do not reimplement Windows drivers or stacks.** NK provides NT kernel
   and HAL primitives only; treat a driver failure as a missing kernel
-  contract, not an invitation to reimplement the driver ([doc/DESIGN.md](doc/DESIGN.md#scope)).
+  contract, not an invitation to reimplement the driver
+  ([doc/DESIGN.md](doc/DESIGN.md#scope)).
 - **Stay portable.** CPU-specific code lives in `kernel/arch/`; pure
   logic in `lib/`. Both x86-64 and arm64 compile and boot in CI on every
   push and PR (`make gate` on x86-64, `make gate-arm` on `ubuntu-24.04-arm`,
@@ -48,8 +49,9 @@ If unsure whether something qualifies, ask before writing it.
   and leave exhaustive inventories to code, `tools/scenarios.toml`, and
   `ledger/`. Docs state the present, not history.
 
-Conventions: `doc/BOUNDARIES.md`, `doc/LOCKING.md`, `doc/DESIGN.md` (and the part documents in `doc/design/`).
-Driver-visible structures and routines keep their Windows names.
+Conventions: `doc/BOUNDARIES.md`, `doc/LOCKING.md`, `doc/DESIGN.md` (and the
+subsystem documents in `doc/design/`). Driver-visible structures and routines
+keep their Windows names.
 
 ## Commits
 

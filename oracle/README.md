@@ -143,7 +143,9 @@ Windows does not report one for a failed request. The last line is `end`.
 A step may stop Windows instead (a bugcheck). Then its line is the
 transcript's last, with no `end` after it:
 
-    load event: stopped 0000007e 80000003
+```text
+load event: stopped 0000007e 80000003
+```
 
 `stopped`, the bugcheck code, and the bugcheck's first parameter, eight
 hex digits each. The runner writes a record of its steps through to disk

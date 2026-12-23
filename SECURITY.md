@@ -15,13 +15,13 @@ NK is a research kernel, not a system to deploy.
   and UEFI `dbx` cert revocations are not applied to inbox driver chains;
   `STATUS_INVALID_IMAGE_HASH` on unsigned, tampered, or untrusted images;
   `ci=testsigning` is honored only when Secure Boot is disabled). When
-  firmware advertises an IOMMU (ACPI `DMAR` Intel VT-d on x86-64 or ACPI
-  `IORT` ARM SMMUv3 on arm64), NK auto-enables strict per-device non-identity
-  IOVA DMA isolation with deny-all default and synchronous IOTLB invalidation
-  (disable with `iommu=off`). However, in default non-Secure-Boot development
-  boots signature enforcement is off, and once loaded a driver still executes
-  in Ring 0 without HVCI/VBS confinement. Load only drivers you trust, in a
-  virtual machine.
+  firmware advertises an IOMMU (ACPI `DMAR` Intel VT-d or `IVRS` AMD-Vi on
+  x86-64, or `IORT` ARM SMMUv3 on arm64), NK auto-enables strict per-device
+  non-identity IOVA DMA isolation with deny-all default and synchronous IOTLB
+  invalidation (disable with `iommu=off`). However, in default non-Secure-Boot
+  development boots signature enforcement is off, and once loaded a driver
+  still executes in Ring 0 without HVCI/VBS confinement. Load only drivers you
+  trust, in a virtual machine.
 - **Not hardened against untrusted user-mode code.** NK runs unmodified
   Windows 10 Ring 3 binaries (`ntdll.dll`, `smss.exe`, `csrss.exe`,
   `cmd.exe`, etc.) in per-process address spaces and enforces `PreviousMode`
@@ -33,15 +33,15 @@ NK is a research kernel, not a system to deploy.
   NT compatibility, not as a production security boundary (full security
   hardening is Phase 14).
 - **Known weaknesses** in the boot memory layout are listed under "Known
-  Limits" in `doc/BOOT.md` (UEFI runtime code regions mapped RWX and the
+  limits" in `doc/BOOT.md` (UEFI runtime code regions mapped RWX and the
   early boot stack prior to switching to a guarded kernel stack); the direct
   physical map itself is NX everywhere and maps kernel/driver non-writable
   sections, `BootInfo`, immutable boot modules, Secure Boot `db`/`dbx`
-  snapshots, `ZERO_FRAME`, and wiped boot
-  entropy RO+NX on both x86-64 and arm64. Security cookies (driver stack
-  cookies, KUSD cookie, per-process cookies, and `ntdll` `RngData`) are drawn
-  from an in-kernel ChaCha20 CSPRNG seeded early from `BootInfo::entropy`
-  without consuming the loader's one-shot block for `cng.sys`.
+  snapshots, `ZERO_FRAME`, and wiped boot entropy RO+NX on both x86-64 and
+  arm64. Security cookies (driver stack cookies, KUSD cookie, per-process
+  cookies, and `ntdll` `RngData`) are drawn from an in-kernel ChaCha20 CSPRNG
+  seeded early from `BootInfo::entropy` without consuming the loader's
+  one-shot block for `cng.sys`.
 
 Checks such as pool guard bytes and bad-free detection exist to catch
 bugs during development. They are not security mitigations.

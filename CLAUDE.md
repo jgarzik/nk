@@ -46,9 +46,10 @@ where the host can unit-test it.
 - No fake success. A missing import rejects the driver load and names
   the symbol. An export that cannot do its job fails per its contract or
   bugchecks; it never returns success without doing the work.
-- Structs a binary can see, documented or private, live in `lib/ntabi`
-  as `#[repr(C)]` with const size/offset asserts. Never hand a driver a larger private struct, and
-  never hold a Rust reference into memory a driver can write.
+- Structs a binary can see, documented or private, live in `lib/ntabi` as
+  `#[repr(C)]` with const size/offset asserts. Never hand a driver a larger
+  private struct, and never hold a Rust reference into memory a driver can
+  write.
 - Windows binaries are never committed. Fixtures are fetched by URL and
   pinned by SHA-256 (`fixtures/manifest.toml`); a missing fixture is a
   SKIP, never a PASS.
@@ -56,8 +57,8 @@ where the host can unit-test it.
   no scattered `#[cfg(target_arch)]`.
 - SMP-safe from the start: per-CPU state behind the PCR, real locks, no
   single-CPU assumptions, even while only the boot CPU runs.
-- Boundaries & `unsafe`: `doc/BOUNDARIES.md`. `// SAFETY:` on every block, `# Safety` on
-  every unsafe fn, no `static mut`.
+- Boundaries and `unsafe`: `doc/BOUNDARIES.md`. `// SAFETY:` on every block,
+  `# Safety` on every unsafe fn, no `static mut`.
 - Document as you go, in the same commit. Record NK's decisions; link to
   Microsoft's documentation instead of restating it.
 - No CHANGELOG/NEWS files. No dead or speculative code.
@@ -71,4 +72,5 @@ where the host can unit-test it.
   (`kernel/kcore/spinlock.rs` is the authoritative rank list); update
   `doc/LOCKING.md` whenever rank bands or cross-subsystem ordering rules change.
 
-Design: `doc/DESIGN.md`, per part `doc/design/`. Phases: `doc/ROADMAP.md`. Tests: `doc/TESTING.md`. Known bugs: `doc/BUGS.md`.
+Design: `doc/DESIGN.md`, per part `doc/design/`. Phases: `doc/ROADMAP.md`.
+Tests: `doc/TESTING.md`. Known bugs: `doc/BUGS.md`.

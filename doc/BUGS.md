@@ -75,8 +75,8 @@ the boot's most frequent miss cannot be read off the log.
 ### System calls the boot asks for and NK does not answer
 
 `NtQuerySystemInformation` classes 134, 21, 185, 221, 158 and 113;
-`NtGetContextThread`; `NtPowerInformation` levels 12 and 16. Each returns its not-implemented status and is named in
-the boot's `trace=miss` output.
+`NtGetContextThread`; `NtPowerInformation` levels 12 and 16. Each returns
+its not-implemented status and is named in the boot's `trace=miss` output.
 
 ## ALPC and LPC
 
