@@ -11,4 +11,9 @@ NKT seh.veh: guard=1 av=1
 NKT ob.dir: open=0x00000000 link=1
 NKT proc.basic: status=0x00000000 peb_eq=1 pid_nz=1 len=48
 NKT heap.alloc: ok=1
+NKT alpc.lifecycle: create=0x00000000 conn=1 sync=1 cancel=1 disc=1
+NKT alpc.info: info=1 views=1
+NKT alpc.security: sec=1 ex_sd=1
+NKT alpc.clist: reg=1 ring=1 ctrl=1
+NKT lpc.legacy: views=1 syscalls=1 refuse=1
 NKT done

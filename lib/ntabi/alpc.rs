@@ -218,6 +218,66 @@ pub struct ALPC_BASIC_INFORMATION {
     pub PortContext: UserVa,
 }
 
+/// `ALPC_SERVER_SESSION_INFORMATION` (8 bytes, class 12).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ALPC_SERVER_SESSION_INFO {
+    pub SessionId: u32,
+    pub ProcessId: u32,
+}
+
+/// `ALPC_PORT_COMPLETION_LIST_INFORMATION` (24 bytes, class 6).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ALPC_PORT_COMPLETION_LIST_INFORMATION {
+    pub Buffer: UserVa,
+    pub Size: u32,
+    pub ConcurrencyCount: u32,
+    pub AttributeFlags: u32,
+    pub _pad: u32,
+}
+
+/// `_ALPC_COMPLETION_LIST_HEADER` (384 bytes on 64-bit, verified against
+/// `ntkrnlmp.x64.pdb`). Shared between kernel and user mode for ALPC
+/// completion-list delivery (`ntdll!AlpcGetMessageFromCompletionList` /
+/// `AlpcFreeCompletionListMessage`).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ALPC_COMPLETION_LIST_HEADER {
+    pub StartMagic: u64,
+    pub TotalSize: u32,
+    pub ListOffset: u32,
+    pub ListSize: u32,
+    pub BitmapOffset: u32,
+    pub BitmapSize: u32,
+    pub DataOffset: u32,
+    pub DataSize: u32,
+    pub AttributeFlags: u32,
+    pub AttributeSize: u32,
+    pub _pad0: [u8; 20],
+    pub State: u64,
+    pub LastMessageId: u32,
+    pub LastCallbackId: u32,
+    pub _pad1: [u8; 48],
+    pub PostCount: u32,
+    pub _pad2: [u8; 60],
+    pub ReturnCount: u32,
+    pub _pad3: [u8; 60],
+    pub LogSequenceNumber: u32,
+    pub _pad4: [u8; 60],
+    pub UserLock: u64,
+    pub EndMagic: u64,
+    pub _pad5: [u8; 48],
+}
+
+/// Magic values written to `_ALPC_COMPLETION_LIST_HEADER.{StartMagic,EndMagic}`.
+pub const ALPC_COMPLETION_LIST_START_MAGIC: u64 = 0xDEAD_BEEF_BAAD_F00D;
+pub const ALPC_COMPLETION_LIST_END_MAGIC: u64 = 0xBAAD_F00D_DEAD_BEEF;
+/// Empty `State` word (`Head = 0xFFFFFF, Tail = 0xFFFFFF, Active = 0`).
+pub const ALPC_COMPLETION_LIST_EMPTY_STATE: u64 = 0x0000_FFFF_FFFF_FFFF;
+/// `ApcContext` value posted to IOCP to wake a completion-list consumer (`-1`).
+pub const ALPC_COMPLETION_LIST_PACKET: usize = usize::MAX;
+
 /// `_REMOTE_PORT_VIEW` (24 bytes on 64-bit).
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -253,6 +313,27 @@ const _: () = {
     assert!(size_of::<ALPC_PORT_ASSOCIATE_COMPLETION_PORT>() == 16);
     assert!(size_of::<ALPC_REGISTER_CALLBACK>() == 16);
     assert!(size_of::<ALPC_BASIC_INFORMATION>() == 16);
+    assert!(size_of::<ALPC_SERVER_SESSION_INFO>() == 8);
+    assert!(size_of::<ALPC_PORT_COMPLETION_LIST_INFORMATION>() == 24);
+    assert!(size_of::<ALPC_COMPLETION_LIST_HEADER>() == 384);
+    assert!(offset_of!(ALPC_COMPLETION_LIST_HEADER, StartMagic) == 0);
+    assert!(offset_of!(ALPC_COMPLETION_LIST_HEADER, TotalSize) == 8);
+    assert!(offset_of!(ALPC_COMPLETION_LIST_HEADER, ListOffset) == 12);
+    assert!(offset_of!(ALPC_COMPLETION_LIST_HEADER, ListSize) == 16);
+    assert!(offset_of!(ALPC_COMPLETION_LIST_HEADER, BitmapOffset) == 20);
+    assert!(offset_of!(ALPC_COMPLETION_LIST_HEADER, BitmapSize) == 24);
+    assert!(offset_of!(ALPC_COMPLETION_LIST_HEADER, DataOffset) == 28);
+    assert!(offset_of!(ALPC_COMPLETION_LIST_HEADER, DataSize) == 32);
+    assert!(offset_of!(ALPC_COMPLETION_LIST_HEADER, AttributeFlags) == 36);
+    assert!(offset_of!(ALPC_COMPLETION_LIST_HEADER, AttributeSize) == 40);
+    assert!(offset_of!(ALPC_COMPLETION_LIST_HEADER, State) == 64);
+    assert!(offset_of!(ALPC_COMPLETION_LIST_HEADER, LastMessageId) == 72);
+    assert!(offset_of!(ALPC_COMPLETION_LIST_HEADER, LastCallbackId) == 76);
+    assert!(offset_of!(ALPC_COMPLETION_LIST_HEADER, PostCount) == 128);
+    assert!(offset_of!(ALPC_COMPLETION_LIST_HEADER, ReturnCount) == 192);
+    assert!(offset_of!(ALPC_COMPLETION_LIST_HEADER, LogSequenceNumber) == 256);
+    assert!(offset_of!(ALPC_COMPLETION_LIST_HEADER, UserLock) == 320);
+    assert!(offset_of!(ALPC_COMPLETION_LIST_HEADER, EndMagic) == 328);
     assert!(size_of::<REMOTE_PORT_VIEW>() == 24);
     assert!(offset_of!(REMOTE_PORT_VIEW, ViewSize) == 8);
     assert!(offset_of!(REMOTE_PORT_VIEW, ViewBase) == 16);
@@ -268,12 +349,30 @@ pub const ALPC_MSGFLG_WAIT_USER_MODE: u32 = 0x0010_0000;
 pub const ALPC_MSGFLG_WAIT_ALERTABLE: u32 = 0x0020_0000;
 pub const ALPC_MSGFLG_WOW64_CALL: u32 = 0x8000_0000;
 
-// `ALPC_PORT_ATTRIBUTES.Flags`.
+// `NtAlpcDisconnectPort` flags.
+pub const ALPC_DISCONNECT_PORT_NO_FLUSH_ON_CLOSE: u32 = 0x0000_0001;
+pub const ALPC_DISCONNECT_PORT_VALID_FLAGS: u32 = ALPC_DISCONNECT_PORT_NO_FLUSH_ON_CLOSE;
+
+// `NtAlpcCancelMessage` flags (measured on Windows 10 19045.2006).
+pub const ALPC_CANCELFLG_TRY_CANCEL: u32 = 0x0000_0001;
+pub const ALPC_CANCELFLG_NO_CONTEXT_CHECK: u32 = 0x0000_0008;
+pub const ALPC_CANCELFLG_VALID_MASK: u32 = 0x0000_000F;
+
+// `NtAlpcCreatePortSection` flags.
+pub const ALPC_CREATE_PORT_SECTION_VALID_MASK: u32 = 0x0004_0000;
+
+// `ALPC_PORT_ATTRIBUTES.Flags` & message length bounds (measured on Windows 10 19045.2006).
 pub const ALPC_PORFLG_LPC_MODE: u32 = 0x0000_1000;
 pub const ALPC_PORFLG_ALLOW_IMPERSONATION: u32 = 0x0001_0000;
 pub const ALPC_PORFLG_ALLOW_LPC_REQUESTS: u32 = 0x0002_0000;
 pub const ALPC_PORFLG_WAITABLE_PORT: u32 = 0x0004_0000;
+pub const ALPC_PORFLG_ALLOW_DUP_OBJECT: u32 = 0x0008_0000;
 pub const ALPC_PORFLG_SYSTEM_PROCESS: u32 = 0x0010_0000;
+/// Bitmask of `ALPC_PORT_ATTRIBUTES.Flags` permitted from UserMode (bit 20
+/// `ALPC_PORFLG_SYSTEM_PROCESS` is kernel-only).
+pub const ALPC_PORFLG_USER_VALID_MASK: u32 = !ALPC_PORFLG_SYSTEM_PROCESS;
+/// Maximum `MaxMessageLength` accepted in `ALPC_PORT_ATTRIBUTES`.
+pub const ALPC_MAX_MESSAGE_LENGTH: usize = 0xFFFF;
 
 // `ALPC_PORT_INFORMATION_CLASS`.
 pub const ALPC_BASIC_INFORMATION_CLASS: u32 = 0;

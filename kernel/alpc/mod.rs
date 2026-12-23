@@ -16,6 +16,7 @@
 #![allow(non_snake_case)]
 
 mod attr;
+mod clist;
 pub(crate) mod exports;
 mod lpc;
 mod msg;
@@ -61,7 +62,7 @@ impl KernelPort {
 
 impl Drop for KernelPort {
     fn drop(&mut self) {
-        disconnect_port(self.obj.id);
+        close_port(self.obj.id);
     }
 }
 use alloc::collections::{BTreeMap, VecDeque};
@@ -371,10 +372,14 @@ pub(super) struct PortMeta {
     released: u32,
     /// Port sections created on this port (`NtAlpcCreatePortSection`).
     pub(super) sections: Vec<AlpcSection>,
+    /// Active ALPC section views mapped through this port: `(view_base, owner_pid)`.
+    pub(super) views: Vec<(u64, usize)>,
     /// Resource reserves created on this port (`(reserve_id, message_size)`).
     pub(super) reserves: Vec<(usize, usize)>,
     /// Security contexts created on this port (`NtAlpcCreateSecurityContext`).
     pub(super) sec_ctxs: Vec<SecCtx>,
+    /// Optional completion list registered via `NtAlpcSetInformation` (class 6).
+    completion_list: Option<alloc::boxed::Box<clist::CompletionList>>,
 }
 
 /// Authenticated sender identity snapshotted at **send** time on the sending
@@ -388,6 +393,11 @@ pub(super) struct CapturedSender {
     /// active impersonation level when impersonating, or `3` (`Delegation`)
     /// when acting under its primary token.
     pub(super) effective_level: u32,
+    /// True when the sender attached an explicit `ALPC_MESSAGE_SECURITY_ATTRIBUTE`
+    /// (`NtAlpcCreateSecurityContext` or inline QoS). On Windows 10, this both
+    /// authorizes `NtAlpcImpersonateClientOfPort` regardless of port flags and
+    /// populates `ALPC_MESSAGE_TOKEN_ATTRIBUTE` on receive.
+    pub(super) has_security_attr: bool,
 }
 
 /// Snapshot the sending thread's effective token, effective impersonation
@@ -411,6 +421,7 @@ pub(super) fn capture_current_sender() -> CapturedSender {
         process,
         thread,
         effective_level,
+        has_security_attr: false,
     }
 }
 
@@ -427,9 +438,6 @@ pub(super) struct DeliveredHandle {
 /// `receiving_port` (never trusted from caller-supplied `ClientId`).
 struct DeliveredSender {
     receiving_port: PortId,
-    /// The port the message came from: a reply to a request whose sender
-    /// stopped waiting fails only if this port is disconnected.
-    source_port: PortId,
     /// Owning process PID that received this message (used to bind legacy
     /// `NtAcceptConnectPort` to the server process that received the
     /// `LPC_CONNECTION_REQUEST`).
@@ -439,6 +447,7 @@ struct DeliveredSender {
     #[allow(dead_code)]
     tid: usize,
     impersonation_level: u32,
+    has_security_attr: bool,
     expects_reply: bool,
     sender_token: Option<ObRef<crate::security::token::TokenBody>>,
     sender_process: Option<ObRef<crate::process::process::Process>>,
@@ -449,6 +458,8 @@ struct DeliveredSender {
 /// Snapshot returned from [`lookup_delivered_sender`] outside locks.
 pub(super) struct SenderSnapshot {
     pub(super) impersonation_level: u32,
+    pub(super) has_security_attr: bool,
+    pub(super) expects_reply: bool,
     pub(super) sender_token: Option<ObRef<crate::security::token::TokenBody>>,
     pub(super) sender_process: Option<ObRef<crate::process::process::Process>>,
     pub(super) sender_thread: Option<ObRef<crate::kcore::thread::Thread>>,
@@ -509,11 +520,141 @@ static DELIVERED_SENDERS: PushLock<DeliveredSenderTable> = PushLock::ranked(
 );
 
 /// Record an authenticated delivered message in [`DELIVERED_SENDERS`], using
-/// the sender identity captured at send time.
+/// the sender identity captured at send time and the current process as
+/// `receiving_pid`.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn record_delivered_sender(
     receiving_port: PortId,
-    source_port: PortId,
+    msg_id: u32,
+    pid: usize,
+    tid: usize,
+    impersonation_level: u32,
+    expects_reply: bool,
+    captured: Option<CapturedSender>,
+) {
+    let (receiving_pid, _) = current_ids();
+    record_delivered_sender_with_pid(
+        receiving_port,
+        receiving_pid,
+        msg_id,
+        pid,
+        tid,
+        impersonation_level,
+        expects_reply,
+        captured,
+    );
+}
+
+/// Insert into [`DELIVERED_SENDERS`] and return any evicted records so the
+/// caller can drop their `ObRef`s outside any ALPC lock (`AlpcState` rank 14
+/// strictly precedes `AlpcDelivered` rank 15).
+#[allow(clippy::too_many_arguments)]
+fn insert_delivered_sender_returning_evicted(
+    receiving_port: PortId,
+    receiving_pid: usize,
+    msg_id: u32,
+    pid: usize,
+    tid: usize,
+    impersonation_level: u32,
+    expects_reply: bool,
+    captured: Option<CapturedSender>,
+) -> Vec<DeliveredSender> {
+    let (sender_token, sender_process, sender_thread, has_security_attr) = match captured {
+        Some(c) => (c.token, c.process, c.thread, c.has_security_attr),
+        None => (None, None, None, false),
+    };
+    let mut tbl = DELIVERED_SENDERS.lock();
+    let mut old_senders = Vec::new();
+    if let Some(prev) = tbl.remove_entry(msg_id) {
+        old_senders.push(prev);
+    }
+    let (cap, over) = {
+        let q = tbl.ports.entry(receiving_port).or_default();
+        let live = if expects_reply {
+            q.request_live
+        } else {
+            q.dgram_live
+        };
+        let cap = if expects_reply {
+            MAX_PORT_REQUEST_SENDERS
+        } else {
+            MAX_PORT_DATAGRAM_SENDERS
+        };
+        (cap, live >= cap)
+    };
+    if over {
+        loop {
+            let oldest = tbl.ports.get_mut(&receiving_port).and_then(|q| {
+                if expects_reply {
+                    q.requests.pop_front()
+                } else {
+                    q.dgrams.pop_front()
+                }
+            });
+            let Some(oldest_id) = oldest else {
+                break;
+            };
+            if let Some(removed) = tbl.remove_entry(oldest_id) {
+                old_senders.push(removed);
+                let live = tbl.ports.get(&receiving_port).map_or(0, |q| {
+                    if expects_reply {
+                        q.request_live
+                    } else {
+                        q.dgram_live
+                    }
+                });
+                if live < cap {
+                    break;
+                }
+            }
+        }
+    }
+    tbl.entries.insert(
+        msg_id,
+        DeliveredSender {
+            receiving_port,
+            receiving_pid,
+            pid,
+            tid,
+            impersonation_level,
+            has_security_attr,
+            expects_reply,
+            sender_token,
+            sender_process,
+            sender_thread,
+            handles: Vec::new(),
+        },
+    );
+    let q = tbl.ports.entry(receiving_port).or_default();
+    if expects_reply {
+        q.requests.push_back(msg_id);
+        q.request_live += 1;
+    } else {
+        q.dgrams.push_back(msg_id);
+        q.dgram_live += 1;
+    }
+    old_senders
+}
+
+/// Remove a just-inserted `DeliveredSender` (on completion-list post rollback)
+/// and reconstruct its [`CapturedSender`] without dropping any `ObRef` under lock.
+fn take_delivered_sender_back(msg_id: u32) -> Option<CapturedSender> {
+    let removed = DELIVERED_SENDERS.lock().remove_entry(msg_id)?;
+    Some(CapturedSender {
+        token: removed.sender_token,
+        process: removed.sender_process,
+        thread: removed.sender_thread,
+        effective_level: removed.impersonation_level,
+        has_security_attr: removed.has_security_attr,
+    })
+}
+
+/// Record an authenticated delivered message in [`DELIVERED_SENDERS`] with an
+/// explicit `receiving_pid`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn record_delivered_sender_with_pid(
+    receiving_port: PortId,
+    receiving_pid: usize,
     msg_id: u32,
     pid: usize,
     tid: usize,
@@ -525,84 +666,16 @@ pub(super) fn record_delivered_sender(
         drop(captured);
         return;
     }
-    let (sender_token, sender_process, sender_thread) = match captured {
-        Some(c) => (c.token, c.process, c.thread),
-        None => (None, None, None),
-    };
-    let evicted = {
-        let mut tbl = DELIVERED_SENDERS.lock();
-        let mut old_senders = Vec::new();
-        if let Some(prev) = tbl.remove_entry(msg_id) {
-            old_senders.push(prev);
-        }
-        let (cap, over) = {
-            let q = tbl.ports.entry(receiving_port).or_default();
-            let live = if expects_reply {
-                q.request_live
-            } else {
-                q.dgram_live
-            };
-            let cap = if expects_reply {
-                MAX_PORT_REQUEST_SENDERS
-            } else {
-                MAX_PORT_DATAGRAM_SENDERS
-            };
-            (cap, live >= cap)
-        };
-        if over {
-            loop {
-                let oldest = tbl.ports.get_mut(&receiving_port).and_then(|q| {
-                    if expects_reply {
-                        q.requests.pop_front()
-                    } else {
-                        q.dgrams.pop_front()
-                    }
-                });
-                let Some(oldest_id) = oldest else {
-                    break;
-                };
-                if let Some(removed) = tbl.remove_entry(oldest_id) {
-                    old_senders.push(removed);
-                    let live = tbl.ports.get(&receiving_port).map_or(0, |q| {
-                        if expects_reply {
-                            q.request_live
-                        } else {
-                            q.dgram_live
-                        }
-                    });
-                    if live < cap {
-                        break;
-                    }
-                }
-            }
-        }
-        let (receiving_pid, _) = current_ids();
-        tbl.entries.insert(
-            msg_id,
-            DeliveredSender {
-                receiving_port,
-                source_port,
-                receiving_pid,
-                pid,
-                tid,
-                impersonation_level,
-                expects_reply,
-                sender_token,
-                sender_process,
-                sender_thread,
-                handles: Vec::new(),
-            },
-        );
-        let q = tbl.ports.entry(receiving_port).or_default();
-        if expects_reply {
-            q.requests.push_back(msg_id);
-            q.request_live += 1;
-        } else {
-            q.dgrams.push_back(msg_id);
-            q.dgram_live += 1;
-        }
-        old_senders
-    };
+    let evicted = insert_delivered_sender_returning_evicted(
+        receiving_port,
+        receiving_pid,
+        msg_id,
+        pid,
+        tid,
+        impersonation_level,
+        expects_reply,
+        captured,
+    );
     drop(evicted);
 }
 
@@ -624,86 +697,41 @@ pub(super) fn remove_delivered_sender(msg_id: u32) {
     drop(removed);
 }
 
-/// Release a delivered non-reply-expecting message (such as a received
-/// `LPC_REPLY` carrying handle or view attributes) when the receiver passes it
-/// back to `NtAlpcSendWaitReceivePort` to dispose of its kernel context. Never
-/// holds `DELIVERED_SENDERS` and `STATE` simultaneously.
-pub(super) fn release_delivered_reply(caller_port: PortId, msg_id: u32) -> bool {
+/// Remove a sender record on a failed reply only if `msg_id` belongs to
+/// `caller_port`'s server group (never holding `DELIVERED_SENDERS` and `STATE`
+/// simultaneously).
+pub(super) fn remove_delivered_sender_if_owned(caller_port: PortId, msg_id: u32) {
     if msg_id == 0 {
-        return false;
+        return;
     }
-    let recv_port = DELIVERED_SENDERS
+    let Some(recv_port) = DELIVERED_SENDERS
         .read()
         .entries
         .get(&msg_id)
-        .and_then(|d| (!d.expects_reply).then_some(d.receiving_port));
-    let Some(recv_port) = recv_port else {
-        return false;
+        .map(|d| d.receiving_port)
+    else {
+        return;
     };
-    let same_group = recv_port == caller_port
-        || STATE
-            .read()
-            .engine
-            .same_server_group(caller_port, recv_port);
-    if !same_group {
-        return false;
+    if !STATE
+        .read()
+        .engine
+        .same_server_group(caller_port, recv_port)
+    {
+        return;
     }
     let removed = {
         let mut tbl = DELIVERED_SENDERS.lock();
         if tbl
             .entries
             .get(&msg_id)
-            .is_some_and(|d| !d.expects_reply && d.receiving_port == recv_port)
+            .is_some_and(|d| d.receiving_port == recv_port)
         {
             tbl.remove_entry(msg_id)
         } else {
             None
         }
     };
-    let ok = removed.is_some();
     drop(removed);
-    ok
-}
-
-/// Remove a sender record on a failed reply only if `msg_id` belongs to
-/// `caller_port`'s server group (never holding `DELIVERED_SENDERS` and `STATE`
-/// simultaneously). Returns the port a removed request came from.
-pub(super) fn remove_delivered_sender_if_owned(caller_port: PortId, msg_id: u32) -> Option<PortId> {
-    if msg_id == 0 {
-        return None;
-    }
-    let recv_port = DELIVERED_SENDERS
-        .read()
-        .entries
-        .get(&msg_id)
-        .map(|d| d.receiving_port);
-    let recv_port = recv_port?;
-    if !STATE
-        .read()
-        .engine
-        .same_server_group(caller_port, recv_port)
-    {
-        return None;
-    }
-    {
-        let removed = {
-            let mut tbl = DELIVERED_SENDERS.lock();
-            if tbl
-                .entries
-                .get(&msg_id)
-                .is_some_and(|d| d.receiving_port == recv_port)
-            {
-                tbl.remove_entry(msg_id)
-            } else {
-                None
-            }
-        };
-        let request_from = removed
-            .as_ref()
-            .and_then(|d| d.expects_reply.then_some(d.source_port));
-        drop(removed);
-        request_from
-    }
 }
 
 /// Remove all sender records bound to `port_id` on port deletion without
@@ -747,13 +775,21 @@ pub(super) fn lookup_delivered_connect_port(msg_id: u32, caller_pid: usize) -> O
 
 /// Look up an authenticated sender record for `msg_id` visible to `caller_port`.
 /// Never holds `DELIVERED_SENDERS` and `STATE` simultaneously.
-pub(super) fn lookup_delivered_sender(caller_port: PortId, msg_id: u32) -> Option<SenderSnapshot> {
+///
+/// Returns `STATUS_INVALID_MESSAGE` if `msg_id` is zero or unknown, and
+/// `STATUS_ACCESS_DENIED` if `msg_id` belongs to a different port group.
+pub(super) fn lookup_delivered_sender(
+    caller_port: PortId,
+    msg_id: u32,
+) -> Result<SenderSnapshot, NtError> {
     if msg_id == 0 {
-        return None;
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_MESSAGE));
     }
     let (recv_port, snap) = {
         let tbl = DELIVERED_SENDERS.read();
-        let d = tbl.entries.get(&msg_id)?;
+        let Some(d) = tbl.entries.get(&msg_id) else {
+            return Err(nk_ntabi::nt_err!(STATUS_INVALID_MESSAGE));
+        };
         let tok = d.sender_token.as_ref().map(ObRef::clone_ref);
         let proc_ref = d.sender_process.as_ref().map(ObRef::clone_ref);
         let thr_ref = d.sender_thread.as_ref().map(ObRef::clone_ref);
@@ -761,6 +797,8 @@ pub(super) fn lookup_delivered_sender(caller_port: PortId, msg_id: u32) -> Optio
             d.receiving_port,
             SenderSnapshot {
                 impersonation_level: d.impersonation_level,
+                has_security_attr: d.has_security_attr,
+                expects_reply: d.expects_reply,
                 sender_token: tok,
                 sender_process: proc_ref,
                 sender_thread: thr_ref,
@@ -768,11 +806,16 @@ pub(super) fn lookup_delivered_sender(caller_port: PortId, msg_id: u32) -> Optio
             },
         )
     };
-    STATE
+    if STATE
         .read()
         .engine
         .same_server_group(caller_port, recv_port)
-        .then_some(snap)
+    {
+        Ok(snap)
+    } else {
+        drop(snap);
+        Err(nk_ntabi::nt_err!(STATUS_ACCESS_DENIED))
+    }
 }
 
 /// Record receiver-opened handles on a delivered message for subsequent
@@ -890,6 +933,13 @@ pub(super) fn alpc_err(e: AlpcError) -> NtError {
     match e {
         AlpcError::InvalidPort => nk_ntabi::nt_err!(STATUS_INVALID_PORT_HANDLE),
         AlpcError::Disconnected => nk_ntabi::nt_err!(STATUS_PORT_DISCONNECTED),
+        AlpcError::PortClosed => nk_ntabi::nt_err!(STATUS_PORT_CLOSED),
+        AlpcError::ConnectionRefused => nk_ntabi::nt_err!(STATUS_PORT_CONNECTION_REFUSED),
+        AlpcError::LpcRequestsNotAllowed => nk_ntabi::nt_err!(STATUS_LPC_REQUESTS_NOT_ALLOWED),
+        AlpcError::InvalidMessage => nk_ntabi::nt_err!(STATUS_INVALID_MESSAGE),
+        AlpcError::RequestCanceled => nk_ntabi::nt_err!(STATUS_REQUEST_CANCELED),
+        AlpcError::AccessDenied => nk_ntabi::nt_err!(STATUS_ACCESS_DENIED),
+        AlpcError::MessageNotFound => nk_ntabi::nt_err!(STATUS_MESSAGE_NOT_FOUND),
         AlpcError::MessageTooLong => nk_ntabi::nt_err!(STATUS_PORT_MESSAGE_TOO_LONG),
         AlpcError::ReplyMismatch => nk_ntabi::nt_err!(STATUS_REPLY_MESSAGE_MISMATCH),
         AlpcError::NotFound => nk_ntabi::nt_err!(STATUS_NOT_FOUND),
@@ -911,17 +961,134 @@ pub(super) fn alpc_err(e: AlpcError) -> NtError {
 pub(super) struct ReadyWake {
     port: Option<ObRef<AlpcPort>>,
     iocp: Option<(ObRef<completion::IoCompletion>, usize)>,
+    iocp_apc: usize,
+    iocp_count: usize,
+    iocp_inbox_extra: bool,
+    deferred_drops: Vec<DeliveredSender>,
+    deferred_senders: Vec<CapturedSender>,
     callback: Option<(ObRef<crate::executive::callback::Callback>, usize)>,
     waiter: Option<Arc<WaiterEvent>>,
 }
 
 impl ReadyWake {
     pub(super) fn prepare(
-        st: &crate::executive::pushlock::WriteGuard<'_, AlpcState>,
+        st: &mut crate::executive::pushlock::WriteGuard<'_, AlpcState>,
         wake: KernelWake,
     ) -> Self {
+        let mut deferred_drops = Vec::new();
+        let mut deferred_senders = Vec::new();
+        let mut cl_delivered = 0usize;
+        let mut wake_port = wake.port;
+        let mut iocp = wake.iocp;
+        let mut iocp_apc = 0usize;
+        let mut iocp_count = usize::from(iocp.is_some());
+        let mut iocp_inbox_extra = false;
+
+        if let Some(dst_port) = wake.port {
+            let cl_owner_pid = st
+                .engine
+                .port_meta(dst_port)
+                .and_then(|m| m.completion_list.as_ref())
+                .and_then(|cl| (!cl.rundown).then_some(cl.owner_pid));
+            if let Some(receiving_pid) = cl_owner_pid {
+                loop {
+                    let eligible = match (
+                        st.engine.peek_inbox_front(dst_port),
+                        st.engine
+                            .port_meta(dst_port)
+                            .and_then(|m| m.completion_list.as_ref()),
+                    ) {
+                        (Some(front), Some(cl)) => clist::can_deliver_front(cl, front),
+                        _ => false,
+                    };
+                    if !eligible {
+                        break;
+                    }
+                    let Ok(Some(mut msg)) = st.engine.try_receive(dst_port) else {
+                        break;
+                    };
+                    let token_ids = msg
+                        .sender
+                        .as_ref()
+                        .filter(|s| s.has_security_attr)
+                        .and_then(|s| s.token.as_ref())
+                        .map(|tok| {
+                            let snap = tok.snapshot();
+                            (snap.token_id, snap.authentication_id, snap.modified_id)
+                        });
+                    let is_notice = matches!(
+                        msg.msg_type & 0xFF,
+                        nk_ntabi::alpc::LPC_CANCELED
+                            | nk_ntabi::alpc::LPC_PORT_CLOSED
+                            | nk_ntabi::alpc::LPC_CLIENT_DIED
+                            | nk_ntabi::alpc::LPC_LOST_REPLY
+                    );
+                    let mut installed_sender = false;
+                    let mut unused_cap = None;
+                    if !is_notice && msg.id.0 != 0 && msg.client_pid != 0 {
+                        // Install into `DELIVERED_SENDERS` (rank 15 > `AlpcState`
+                        // rank 14) BEFORE publishing `Header.State` into user
+                        // memory so a concurrent consumer never observes a
+                        // missing sender record or leaks a stale one after reply.
+                        let evicted = insert_delivered_sender_returning_evicted(
+                            dst_port,
+                            receiving_pid,
+                            msg.id.0,
+                            msg.client_pid,
+                            msg.client_tid,
+                            msg.impersonation_level,
+                            msg.expects_reply,
+                            msg.sender.take(),
+                        );
+                        if !evicted.is_empty() && deferred_drops.try_reserve(evicted.len()).is_ok()
+                        {
+                            deferred_drops.extend(evicted);
+                        } else {
+                            let _ = evicted;
+                        }
+                        installed_sender = true;
+                    } else {
+                        unused_cap = msg.sender.take();
+                    }
+
+                    let posted = st
+                        .engine
+                        .port_meta(dst_port)
+                        .and_then(|m| m.completion_list.as_ref())
+                        .is_some_and(|cl| clist::try_deliver_front(cl, &msg, token_ids));
+                    if !posted {
+                        if installed_sender {
+                            msg.sender = take_delivered_sender_back(msg.id.0);
+                        } else {
+                            msg.sender = unused_cap;
+                        }
+                        st.engine.requeue_front(dst_port, msg);
+                        break;
+                    }
+                    if let Some(cap) = unused_cap
+                        && deferred_senders.try_reserve(1).is_ok()
+                    {
+                        deferred_senders.push(cap);
+                    }
+                    cl_delivered += 1;
+                }
+                if cl_delivered > 0 {
+                    if iocp.is_none() {
+                        iocp = st.engine.port_iocp(dst_port).cloned();
+                    }
+                    iocp_apc = nk_ntabi::alpc::ALPC_COMPLETION_LIST_PACKET;
+                    iocp_count = cl_delivered;
+                    if st.engine.inbox_len(dst_port) == 0 {
+                        wake_port = None;
+                    } else {
+                        iocp_inbox_extra = true;
+                    }
+                }
+            }
+        }
+
         let witness = st.witness();
-        let port = wake.port.and_then(|pid| {
+        let port = wake_port.and_then(|pid| {
             let body = st.port_body(pid)?;
             // SAFETY: `body` lives in `STATE`'s port metadata table and is
             // unlinked in `port::deleted` under `STATE` before freeing.
@@ -929,13 +1096,20 @@ impl ReadyWake {
         });
         Self {
             port,
-            iocp: wake.iocp,
+            iocp,
+            iocp_apc,
+            iocp_count,
+            iocp_inbox_extra,
+            deferred_drops,
+            deferred_senders,
             callback: wake.callback,
             waiter: wake.waiter,
         }
     }
 
     fn fire_inner(&mut self) {
+        drop(core::mem::take(&mut self.deferred_drops));
+        drop(core::mem::take(&mut self.deferred_senders));
         if let Some(ev) = self.waiter.take() {
             ev.signal();
         }
@@ -943,7 +1117,12 @@ impl ReadyWake {
             port.arrived();
         }
         if let Some((iocp, key)) = self.iocp.take() {
-            let _ = iocp.post(key, 0, STATUS_SUCCESS, 0);
+            for _ in 0..self.iocp_count.max(1) {
+                let _ = iocp.post(key, self.iocp_apc, STATUS_SUCCESS, 0);
+            }
+            if self.iocp_inbox_extra {
+                let _ = iocp.post(key, 0, STATUS_SUCCESS, 0);
+            }
         }
         if let Some((cb, ctx)) = self.callback.take() {
             crate::executive::callback::notify(&cb, ctx, 0);
@@ -974,22 +1153,18 @@ pub(super) fn finish_removed_port(removed: KernelRemovedPort, ready_wakes: Vec<R
 /// Remove `port_id` from `STATE` and drain all owned references and wakes
 /// cleanly outside `STATE.lock()`.
 pub(super) fn rollback_port(port_id: PortId, pending_msg_id: Option<nk_alpc::MessageId>) {
-    let (removed, ready_wakes, abandoned_outcome, abandoned_waiter) = {
+    let (removed, ready_wakes, abandoned) = {
         let mut st = STATE.lock();
-        let (ao, aw) = match pending_msg_id {
-            Some(mid) => st.engine.abandon_pending(mid),
-            None => (None, None),
-        };
+        let ab = pending_msg_id.map(|mid| st.engine.abandon_pending(mid));
         let mut rem = st.engine.remove_port(port_id);
         let wakes = core::mem::take(&mut rem.wakes);
         let ready = wakes
             .into_iter()
-            .map(|w| ReadyWake::prepare(&st, w))
+            .map(|w| ReadyWake::prepare(&mut st, w))
             .collect::<Vec<_>>();
-        (rem, ready, ao, aw)
+        (rem, ready, ab)
     };
-    drop(abandoned_waiter);
-    drop(abandoned_outcome);
+    drop(abandoned);
     if let Some(mid) = pending_msg_id {
         remove_delivered_sender(mid.0);
     }
@@ -1070,25 +1245,37 @@ pub(crate) fn register_object_types() {
     }
 }
 
-/// Disconnect port `port_id` and wake what that lets go, outside `STATE`.
-pub(super) fn disconnect_port(port_id: PortId) {
-    let wakes = {
+/// Close port `port_id` (last-handle close / kernel-port drop) and wake what
+/// that lets go, dropping drained handles/senders/waiters outside `STATE`.
+pub(super) fn close_port(port_id: PortId) {
+    let (wakes, dropped_handles, dropped_senders, dropped_waiters) = {
         let mut st = STATE.lock();
-        let ws = st.engine.disconnect(port_id);
-        ws.into_iter()
-            .map(|w| ReadyWake::prepare(&st, w))
-            .collect::<Vec<_>>()
+        let closed = st.engine.close_port(port_id);
+        let ready = closed
+            .wakes
+            .into_iter()
+            .map(|w| ReadyWake::prepare(&mut st, w))
+            .collect::<Vec<_>>();
+        (
+            ready,
+            closed.dropped_handles,
+            closed.dropped_senders,
+            closed.dropped_waiters,
+        )
     };
+    drop(dropped_senders);
+    drop(dropped_handles);
+    drop(dropped_waiters);
     for rw in wakes {
         rw.fire();
     }
 }
 
-/// `ALPC_PORT_TYPE` close procedure: a port is disconnected when its last
-/// handle closes, as on Windows, not when its last reference goes. A
-/// client waiting for the port to answer a connection or a request holds
-/// a reference to it, and so would keep a port whose server has exited
-/// alive, and wait for it for ever.
+/// `ALPC_PORT_TYPE` close procedure: a port is torn down when its last handle
+/// closes, as on Windows, not when its last reference goes. A client waiting
+/// for the port to answer a connection or a request holds a reference to it,
+/// and so would keep a port whose server has exited alive, and wait for it for
+/// ever.
 ///
 /// # Safety
 /// The object manager's call for a handle of an `AlpcPort` that is closing.
@@ -1105,7 +1292,7 @@ pub(crate) unsafe extern "C" fn closing(
     }
     let port = STATE.read().port_at(object.addr());
     if let Some(port_id) = port {
-        disconnect_port(port_id);
+        close_port(port_id);
     }
 }
 
@@ -1140,14 +1327,14 @@ pub(crate) unsafe extern "C" fn deleted(body: *mut c_void) {
         let mut ready = Vec::new();
         if ready.try_reserve_exact(wakes.len()).is_ok() {
             for w in wakes {
-                ready.push(ReadyWake::prepare(&st, w));
+                ready.push(ReadyWake::prepare(&mut st, w));
             }
         } else {
             // OOM during teardown: fire only direct waiter/handle-free wakes
             // without panicking.
             for w in wakes {
                 if w.waiter.is_some() && ready.try_reserve(1).is_ok() {
-                    ready.push(ReadyWake::prepare(&st, w));
+                    ready.push(ReadyWake::prepare(&mut st, w));
                 }
             }
         }

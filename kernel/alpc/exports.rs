@@ -84,13 +84,21 @@ pub(crate) unsafe extern "C" fn LpcRequestPort(
         return STATUS_OBJECT_TYPE_MISMATCH;
     };
     // SAFETY: kernel-mode `request_message` pointer per contract.
-    let msg = match unsafe {
+    let mut msg = match unsafe {
         ddi::capture_port_message(request_message, MAX_INLINE_MSG, PreviousMode::Kernel)
     } {
         Ok(m) => m,
         Err(st) => return st.as_raw(),
     };
-    match lpc_send_wait_receive_owned(&port_obj, 0, Some(msg), None, None) {
+    // `LpcRequestPort` always sends a new datagram and ignores any stale `MessageId`.
+    msg.0.MessageId = 0;
+    match lpc_send_wait_receive_owned(
+        &port_obj,
+        nk_ntabi::alpc::ALPC_MSGFLG_RELEASE_MESSAGE,
+        Some(msg),
+        None,
+        None,
+    ) {
         Ok(_) => STATUS_SUCCESS,
         Err(st) => st,
     }

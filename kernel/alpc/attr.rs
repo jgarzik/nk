@@ -107,10 +107,11 @@ pub(super) fn pending_view_va(v: &view::PendingProcessView) -> UserVa {
 }
 
 /// A pending ALPC port-section view whose `AlpcSection.remote_view_base`
-/// metadata is written only when [`Self::commit`] publishes the view after
-/// user copy-out succeeds.
+/// and per-port active-view tracking metadata are written only when
+/// [`Self::commit`] publishes the view after user copy-out succeeds.
 pub(super) struct AlpcPendingView {
     view: view::PendingProcessView,
+    caller_port: PortId,
     owner_port: PortId,
     section_id: u64,
 }
@@ -128,11 +129,19 @@ impl AlpcPendingView {
 
     pub(super) fn commit(self) -> (u64, u64) {
         let (base, size) = self.view.commit();
+        let cur_pid = crate::process::process::current_pid();
         let mut st = STATE.lock();
         if let Some(meta) = st.engine.port_meta_mut(self.owner_port)
             && let Some(sec) = meta.sections.iter_mut().find(|s| s.id == self.section_id)
         {
             sec.remote_view_base = base;
+        }
+        if let Some(meta) = st.engine.port_meta_mut(self.caller_port)
+            && !meta.views.contains(&(base, cur_pid))
+            && meta.views.len() < super::MAX_PORT_SECTIONS
+            && meta.views.try_reserve(1).is_ok()
+        {
+            meta.views.push((base, cur_pid));
         }
         (base, size)
     }
@@ -195,6 +204,7 @@ pub(super) fn map_alpc_section_into_current(
         view::map_view_in_current_pending(&sec_ref, sec_offset, map_size as u64, protect)?;
     Ok(AlpcPendingView {
         view: pending_view,
+        caller_port,
         owner_port,
         section_id,
     })
@@ -222,9 +232,13 @@ pub(super) fn remove_port_section(port_id: PortId, sec_id: u64) -> bool {
 pub(super) fn create_port_section_core(
     rq: &Requestor<'_>,
     port_handle: Handle,
+    flags: u32,
     section_handle: Handle,
     section_size: usize,
 ) -> Result<(PortId, u64, usize), NtError> {
+    if (flags & !ALPC_CREATE_PORT_SECTION_VALID_MASK) != 0 {
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
+    }
     let (_obj, port_id) = ref_port(rq, port_handle)?;
     if section_size == 0 || section_size > MAX_ALPC_SECTION_SIZE {
         return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
@@ -285,37 +299,84 @@ pub(super) fn create_port_section_core(
 pub(super) fn delete_port_section_core(
     rq: &Requestor<'_>,
     port_handle: Handle,
+    flags: u32,
     section_handle: UserVa,
 ) -> NtResult {
+    if flags != 0 {
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
+    }
     let (_obj, port_id) = ref_port(rq, port_handle)?;
     if remove_port_section(port_id, section_handle.as_u64()) {
         Ok(NtSuccess::SUCCESS)
     } else {
-        Err(nk_ntabi::nt_err!(STATUS_NOT_FOUND))
+        Err(nk_ntabi::nt_err!(STATUS_INVALID_HANDLE))
     }
 }
 
 /// Core of `NtAlpcDeleteSectionView`.
+///
+/// Only unmaps a view that was mapped through `port_handle` (or its server
+/// group) into the current process; null, unknown, or non-ALPC bases fail
+/// with `STATUS_INVALID_ADDRESS` as on Windows 10.
 pub(super) fn delete_section_view_core(
     rq: &Requestor<'_>,
     port_handle: Handle,
+    flags: u32,
     view_base: UserVa,
 ) -> NtResult {
-    if ref_port(rq, port_handle).is_err() {
-        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PORT_HANDLE));
+    if flags != 0 {
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     }
+    let (_obj, port_id) =
+        ref_port(rq, port_handle).map_err(|_| nk_ntabi::nt_err!(STATUS_INVALID_PORT_HANDLE))?;
     if view_base.is_null() {
-        return Ok(NtSuccess::SUCCESS);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_ADDRESS));
     }
-    crate::memory::view::unmap_view_of_section(rq, nk_ntabi::ob::Handle::CURRENT_PROCESS, view_base)
+    let base = view_base.as_u64();
+    let cur_pid = crate::process::process::current_pid();
+    let owner_view_port = {
+        let mut st = STATE.lock();
+        let found = st.engine.ports_meta().find_map(|(pid, meta)| {
+            (st.engine.same_server_group(port_id, pid) && meta.views.contains(&(base, cur_pid)))
+                .then_some(pid)
+        });
+        if let Some(vp) = found
+            && let Some(meta) = st.engine.port_meta_mut(vp)
+        {
+            meta.views.retain(|&(b, p)| !(b == base && p == cur_pid));
+        }
+        found
+    };
+    let Some(view_port) = owner_view_port else {
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_ADDRESS));
+    };
+    if let Err(st_err) = crate::memory::view::unmap_view_of_section(
+        rq,
+        nk_ntabi::ob::Handle::CURRENT_PROCESS,
+        view_base,
+    ) {
+        let mut st = STATE.lock();
+        if let Some(meta) = st.engine.port_meta_mut(view_port)
+            && !meta.views.contains(&(base, cur_pid))
+            && meta.views.try_reserve(1).is_ok()
+        {
+            meta.views.push((base, cur_pid));
+        }
+        return Err(st_err);
+    }
+    Ok(NtSuccess::SUCCESS)
 }
 
 /// Core of `NtAlpcCreateResourceReserve`.
 pub(super) fn create_resource_reserve_core(
     rq: &Requestor<'_>,
     port_handle: Handle,
+    flags: u32,
     message_size: usize,
 ) -> Result<(PortId, usize), NtError> {
+    if flags != 0 {
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
+    }
     let (_obj, port_id) = ref_port(rq, port_handle)?;
     let id = {
         let mut st = STATE.lock();
@@ -333,7 +394,7 @@ pub(super) fn create_resource_reserve_core(
     Ok((port_id, id))
 }
 
-/// Remove a resource reserve entry on rollback or delete.
+/// Remove a resource reserve entry on rollback.
 pub(super) fn remove_resource_reserve(port_id: PortId, rid: usize) {
     let mut st = STATE.lock();
     if let Some(meta) = st.engine.port_meta_mut(port_id) {
@@ -342,13 +403,32 @@ pub(super) fn remove_resource_reserve(port_id: PortId, rid: usize) {
 }
 
 /// Core of `NtAlpcDeleteResourceReserve`.
+///
+/// Returns `STATUS_INVALID_PARAMETER` for an id that was never a valid
+/// resource reserve and `STATUS_INVALID_HANDLE` for a previously allocated id
+/// that is not currently owned by `port_handle`.
 pub(super) fn delete_resource_reserve_core(
     rq: &Requestor<'_>,
     port_handle: Handle,
+    flags: u32,
     resource_id: UserVa,
 ) -> NtResult {
+    if flags != 0 {
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
+    }
     let (_obj, port_id) = ref_port(rq, port_handle)?;
-    remove_resource_reserve(port_id, resource_id.addr());
+    let rid = resource_id.addr();
+    let mut st = STATE.lock();
+    if rid == 0 || rid >= st.next_reserve_id {
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
+    }
+    let Some(meta) = st.engine.port_meta_mut(port_id) else {
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PORT_HANDLE));
+    };
+    let Some(pos) = meta.reserves.iter().position(|&(id, _)| id == rid) else {
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_HANDLE));
+    };
+    meta.reserves.swap_remove(pos);
     Ok(NtSuccess::SUCCESS)
 }
 
@@ -395,7 +475,8 @@ pub(super) fn create_security_context_core(
 }
 
 /// Remove a security context entry, dropping its token outside `STATE.lock()`.
-pub(super) fn remove_security_context(port_id: PortId, cid: usize) {
+/// Returns `true` if `cid` existed on `port_id`.
+pub(super) fn remove_security_context(port_id: PortId, cid: usize) -> bool {
     let removed = {
         let mut st = STATE.lock();
         st.engine.port_meta_mut(port_id).and_then(|meta| {
@@ -405,16 +486,25 @@ pub(super) fn remove_security_context(port_id: PortId, cid: usize) {
                 .map(|pos| meta.sec_ctxs.swap_remove(pos))
         })
     };
+    let found = removed.is_some();
     drop(removed);
+    found
 }
 
 /// Core of `NtAlpcDeleteSecurityContext` / `NtAlpcRevokeSecurityContext`.
 pub(super) fn delete_security_context_core(
     rq: &Requestor<'_>,
     port_handle: Handle,
+    flags: u32,
     context_handle: UserVa,
 ) -> NtResult {
+    if flags != 0 {
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
+    }
     let (_obj, port_id) = ref_port(rq, port_handle)?;
-    remove_security_context(port_id, context_handle.addr());
-    Ok(NtSuccess::SUCCESS)
+    if remove_security_context(port_id, context_handle.addr()) {
+        Ok(NtSuccess::SUCCESS)
+    } else {
+        Err(nk_ntabi::nt_err!(STATUS_INVALID_HANDLE))
+    }
 }

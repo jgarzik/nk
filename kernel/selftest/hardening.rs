@@ -3220,7 +3220,8 @@ nk_harden_ss_end:
                 return Err("NtAlpcCreateSectionView allowed cross-port section");
             }
 
-            // 4. Forged `MessageId` / `ClientId` must be rejected by all sender queries.
+            // 4. Forged `MessageId` / `ClientId` must be rejected by all sender queries
+            //    with `STATUS_INVALID_MESSAGE`.
             let mut forged: PORT_MESSAGE =
                 <PORT_MESSAGE as crate::syscall::pod::FromBytes>::read_from(
                     &[0u8; size_of::<PORT_MESSAGE>()],
@@ -3232,9 +3233,11 @@ nk_harden_ss_end:
             // SAFETY: valid kernel pointer.
             if unsafe {
                 crate::syscall::nt::NtAlpcImpersonateClientOfPort(port_a, &raw const forged, 0)
-            } != STATUS_INVALID_PARAMETER
+            } != nk_ntabi::status::STATUS_INVALID_MESSAGE
             {
-                return Err("NtAlpcImpersonateClientOfPort accepted forged MessageId");
+                return Err(
+                    "NtAlpcImpersonateClientOfPort did not reject forged MessageId with STATUS_INVALID_MESSAGE",
+                );
             }
             let mut out_proc = nk_ntabi::ob::Handle::NULL;
             // SAFETY: valid kernel pointers.
@@ -3247,12 +3250,14 @@ nk_harden_ss_end:
                     0x0400,
                     core::ptr::null(),
                 )
-            } != STATUS_INVALID_PARAMETER
+            } != nk_ntabi::status::STATUS_INVALID_MESSAGE
             {
                 if !out_proc.is_null() {
                     let _ = zw::ZwClose(out_proc);
                 }
-                return Err("NtAlpcOpenSenderProcess accepted forged MessageId");
+                return Err(
+                    "NtAlpcOpenSenderProcess did not return STATUS_INVALID_MESSAGE for forged MessageId",
+                );
             }
             let mut out_thr = nk_ntabi::ob::Handle::NULL;
             // SAFETY: valid kernel pointers.
@@ -3265,12 +3270,14 @@ nk_harden_ss_end:
                     0x0040,
                     core::ptr::null(),
                 )
-            } != STATUS_INVALID_PARAMETER
+            } != nk_ntabi::status::STATUS_INVALID_MESSAGE
             {
                 if !out_thr.is_null() {
                     let _ = zw::ZwClose(out_thr);
                 }
-                return Err("NtAlpcOpenSenderThread accepted forged MessageId");
+                return Err(
+                    "NtAlpcOpenSenderThread did not return STATUS_INVALID_MESSAGE for forged MessageId",
+                );
             }
             let mut sid_buf = [0u8; 16];
             // SAFETY: valid kernel pointers.
@@ -3283,15 +3290,160 @@ nk_harden_ss_end:
                     sid_buf.len() as u32,
                     core::ptr::null_mut(),
                 )
-            } != STATUS_INVALID_PARAMETER
+            } != nk_ntabi::status::STATUS_INVALID_MESSAGE
             {
-                return Err("NtAlpcQueryInformationMessage accepted forged MessageId");
+                return Err(
+                    "NtAlpcQueryInformationMessage did not return STATUS_INVALID_MESSAGE for forged MessageId",
+                );
             }
 
-            // 5. Disconnect on a port makes a receive-only call return
-            //    `STATUS_PORT_DISCONNECTED` immediately instead of hanging.
+            // 4b. Delete-unknown-ID status codes, flag masks, and `NtAlpcDeleteSectionView`
+            //     per-port ownership (Entry 10 & Entry 11).
+            // SAFETY: valid kernel handles and stack buffers.
+            unsafe {
+                if crate::syscall::nt::NtAlpcDeletePortSection(
+                    port_a,
+                    0,
+                    0x9999_9999usize as *mut core::ffi::c_void,
+                ) != STATUS_INVALID_HANDLE
+                {
+                    return Err(
+                        "NtAlpcDeletePortSection unknown id did not return STATUS_INVALID_HANDLE",
+                    );
+                }
+                if crate::syscall::nt::NtAlpcDeletePortSection(
+                    port_a,
+                    1,
+                    core::ptr::without_provenance_mut(1),
+                ) != STATUS_INVALID_PARAMETER
+                {
+                    return Err("NtAlpcDeletePortSection accepted invalid flags");
+                }
+                if crate::syscall::nt::NtAlpcDeleteSecurityContext(
+                    port_a,
+                    0,
+                    0x9999_9999usize as *mut core::ffi::c_void,
+                ) != STATUS_INVALID_HANDLE
+                {
+                    return Err(
+                        "NtAlpcDeleteSecurityContext unknown id did not return STATUS_INVALID_HANDLE",
+                    );
+                }
+                if crate::syscall::nt::NtAlpcRevokeSecurityContext(
+                    port_a,
+                    0,
+                    0x9999_9999usize as *mut core::ffi::c_void,
+                ) != STATUS_INVALID_HANDLE
+                {
+                    return Err(
+                        "NtAlpcRevokeSecurityContext unknown id did not return STATUS_INVALID_HANDLE",
+                    );
+                }
+                // Never-allocated reserve id -> STATUS_INVALID_PARAMETER;
+                // previously allocated then deleted -> STATUS_INVALID_HANDLE.
+                if crate::syscall::nt::NtAlpcDeleteResourceReserve(
+                    port_a,
+                    0,
+                    0x7FFF_FFFFusize as *mut core::ffi::c_void,
+                ) != STATUS_INVALID_PARAMETER
+                {
+                    return Err(
+                        "NtAlpcDeleteResourceReserve never-valid id did not return STATUS_INVALID_PARAMETER",
+                    );
+                }
+                let mut res_id: *mut core::ffi::c_void = core::ptr::null_mut();
+                if crate::syscall::nt::NtAlpcCreateResourceReserve(port_a, 1, 256, &raw mut res_id)
+                    != STATUS_INVALID_PARAMETER
+                {
+                    return Err("NtAlpcCreateResourceReserve accepted invalid flags");
+                }
+                if crate::syscall::nt::NtAlpcCreateResourceReserve(port_a, 0, 256, &raw mut res_id)
+                    != STATUS_SUCCESS
+                {
+                    return Err("NtAlpcCreateResourceReserve failed");
+                }
+                if crate::syscall::nt::NtAlpcDeleteResourceReserve(port_a, 0, res_id)
+                    != STATUS_SUCCESS
+                {
+                    return Err("NtAlpcDeleteResourceReserve failed on live id");
+                }
+                if crate::syscall::nt::NtAlpcDeleteResourceReserve(port_a, 0, res_id)
+                    != STATUS_INVALID_HANDLE
+                {
+                    return Err(
+                        "second NtAlpcDeleteResourceReserve did not return STATUS_INVALID_HANDLE",
+                    );
+                }
+                // Null or unknown view base -> STATUS_INVALID_ADDRESS.
+                if crate::syscall::nt::NtAlpcDeleteSectionView(port_a, 0, core::ptr::null_mut())
+                    != STATUS_INVALID_ADDRESS
+                {
+                    return Err(
+                        "NtAlpcDeleteSectionView(NULL) did not return STATUS_INVALID_ADDRESS",
+                    );
+                }
+                if crate::syscall::nt::NtAlpcDeleteSectionView(
+                    port_a,
+                    0,
+                    0x10000usize as *mut core::ffi::c_void,
+                ) != STATUS_INVALID_ADDRESS
+                {
+                    return Err(
+                        "NtAlpcDeleteSectionView(unknown) did not return STATUS_INVALID_ADDRESS",
+                    );
+                }
+                // `MaxMessageLength` validation (< 0x28 or > 0xFFFF -> STATUS_INVALID_PARAMETER)
+                // and `PORT_MESSAGE.TotalLength != DataLength + 40` -> STATUS_INVALID_PARAMETER.
+                let mut bad_pa: ALPC_PORT_ATTRIBUTES =
+                    <ALPC_PORT_ATTRIBUTES as crate::syscall::pod::FromBytes>::read_from(
+                        &[0u8; size_of::<ALPC_PORT_ATTRIBUTES>()],
+                    )
+                    .ok_or("zero ALPC_PORT_ATTRIBUTES")?;
+                let mut tmp_h = nk_ntabi::ob::Handle::NULL;
+                for bad_len in [0usize, 0x27, 0x10000] {
+                    bad_pa.MaxMessageLength = bad_len;
+                    let st_bad = crate::syscall::nt::NtAlpcCreatePort(
+                        &raw mut tmp_h,
+                        core::ptr::null(),
+                        &raw const bad_pa,
+                    );
+                    if st_bad != STATUS_INVALID_PARAMETER {
+                        return Err("NtAlpcCreatePort accepted out-of-range MaxMessageLength");
+                    }
+                }
+                let mut bad_msg = forged;
+                bad_msg.MessageId = 0;
+                bad_msg.DataLength = 4;
+                bad_msg.TotalLength = (size_of::<PORT_MESSAGE>() + 12) as u16; // != 44
+                let st_bad_len = crate::syscall::nt::NtAlpcSendWaitReceivePort(
+                    port_a,
+                    nk_ntabi::alpc::ALPC_MSGFLG_RELEASE_MESSAGE,
+                    &raw mut bad_msg,
+                    core::ptr::null_mut(),
+                    core::ptr::null_mut(),
+                    core::ptr::null_mut(),
+                    core::ptr::null_mut(),
+                    core::ptr::null(),
+                );
+                if st_bad_len != STATUS_INVALID_PARAMETER {
+                    return Err(
+                        "NtAlpcSendWaitReceivePort accepted TotalLength != DataLength + 40",
+                    );
+                }
+            }
+
+            // 5. `NtAlpcDisconnectPort` marks the port disconnected without
+            //    failing receives immediately (a second call fails with
+            //    `STATUS_PORT_DISCONNECTED`, invalid flags fail with
+            //    `STATUS_INVALID_PARAMETER`, and a receive waits until timeout).
+            if crate::syscall::nt::NtAlpcDisconnectPort(port_b, 0x2) != STATUS_INVALID_PARAMETER {
+                return Err("NtAlpcDisconnectPort accepted invalid flag bit");
+            }
             if crate::syscall::nt::NtAlpcDisconnectPort(port_b, 0) != STATUS_SUCCESS {
                 return Err("NtAlpcDisconnectPort failed");
+            }
+            if crate::syscall::nt::NtAlpcDisconnectPort(port_b, 0) != STATUS_PORT_DISCONNECTED {
+                return Err("second NtAlpcDisconnectPort did not return STATUS_PORT_DISCONNECTED");
             }
             let mut rmsg: PORT_MESSAGE =
                 <PORT_MESSAGE as crate::syscall::pod::FromBytes>::read_from(
@@ -3299,6 +3451,7 @@ nk_harden_ss_end:
                 )
                 .ok_or("zero PORT_MESSAGE")?;
             let mut rlen = size_of::<PORT_MESSAGE>();
+            let short_to: i64 = -10_000; // 1 ms
             // SAFETY: valid kernel pointers.
             let st_disc = unsafe {
                 crate::syscall::nt::NtAlpcSendWaitReceivePort(
@@ -3309,13 +3462,166 @@ nk_harden_ss_end:
                     &raw mut rmsg,
                     &raw mut rlen,
                     core::ptr::null_mut(),
-                    core::ptr::null(),
+                    &raw const short_to,
                 )
             };
-            if st_disc != STATUS_PORT_DISCONNECTED {
-                return Err(
-                    "receive on disconnected ALPC port did not return STATUS_PORT_DISCONNECTED",
-                );
+            if st_disc != STATUS_TIMEOUT {
+                return Err("receive on disconnected ALPC port did not wait/timeout");
+            }
+
+            // 5b. Async connection: pre-accept send returns
+            //     `STATUS_LPC_REQUESTS_NOT_ALLOWED`; after refusal both send
+            //     and receive return `STATUS_PORT_CONNECTION_REFUSED`.
+            {
+                let name_buf: alloc::vec::Vec<u16> = "\\NkAlpcAsyncRef"
+                    .encode_utf16()
+                    .chain(core::iter::once(0))
+                    .collect();
+                let name_bytes = ((name_buf.len() - 1) * 2) as u16;
+                let port_name = nk_ntabi::io::UNICODE_STRING {
+                    Length: name_bytes,
+                    MaximumLength: (name_buf.len() * 2) as u16,
+                    Buffer: name_buf.as_ptr().cast_mut(),
+                };
+                let oa = OBJECT_ATTRIBUTES {
+                    Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+                    RootDirectory: core::ptr::null_mut(),
+                    ObjectName: &raw const port_name,
+                    Attributes: nk_ntabi::ob::OBJ_CASE_INSENSITIVE
+                        | nk_ntabi::ob::OBJ_KERNEL_HANDLE,
+                    SecurityDescriptor: core::ptr::null_mut(),
+                    SecurityQualityOfService: core::ptr::null_mut(),
+                };
+                let mut conn_r = nk_ntabi::ob::Handle::NULL;
+                // SAFETY: valid stack pointers.
+                if unsafe {
+                    crate::syscall::nt::NtAlpcCreatePort(
+                        &raw mut conn_r,
+                        &raw const oa,
+                        core::ptr::null(),
+                    )
+                } != STATUS_SUCCESS
+                {
+                    return Err("async refusal: NtAlpcCreatePort failed");
+                }
+                let mut cli_r = nk_ntabi::ob::Handle::NULL;
+                // SAFETY: valid stack pointers.
+                let st_conn = unsafe {
+                    crate::syscall::nt::NtAlpcConnectPort(
+                        &raw mut cli_r,
+                        &raw const port_name,
+                        core::ptr::null(),
+                        core::ptr::null(),
+                        0,
+                        core::ptr::null(),
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                        core::ptr::null(),
+                    )
+                };
+                if st_conn != STATUS_SUCCESS {
+                    let _ = crate::syscall::nt::NtClose(conn_r);
+                    return Err("async refusal: NtAlpcConnectPort failed");
+                }
+                let mut sm = rmsg;
+                sm.TotalLength = size_of::<PORT_MESSAGE>() as u16;
+                // SAFETY: valid stack pointer.
+                let st_pre = unsafe {
+                    crate::syscall::nt::NtAlpcSendWaitReceivePort(
+                        cli_r,
+                        0,
+                        &raw mut sm,
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                        core::ptr::null(),
+                    )
+                };
+                if st_pre != nk_ntabi::status::STATUS_LPC_REQUESTS_NOT_ALLOWED {
+                    let _ = crate::syscall::nt::NtClose(cli_r);
+                    let _ = crate::syscall::nt::NtClose(conn_r);
+                    return Err("pre-accept send did not return STATUS_LPC_REQUESTS_NOT_ALLOWED");
+                }
+                let mut req = rmsg;
+                let mut req_len = size_of::<PORT_MESSAGE>();
+                // SAFETY: valid stack pointers.
+                let st_rc = unsafe {
+                    crate::syscall::nt::NtAlpcSendWaitReceivePort(
+                        conn_r,
+                        0,
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                        &raw mut req,
+                        &raw mut req_len,
+                        core::ptr::null_mut(),
+                        &raw const short_to,
+                    )
+                };
+                if st_rc != STATUS_SUCCESS {
+                    let _ = crate::syscall::nt::NtClose(cli_r);
+                    let _ = crate::syscall::nt::NtClose(conn_r);
+                    return Err("async refusal: server did not receive connect request");
+                }
+                let mut dummy_srv = nk_ntabi::ob::Handle::NULL;
+                // SAFETY: valid stack pointers.
+                let st_ref = unsafe {
+                    crate::syscall::nt::NtAlpcAcceptConnectPort(
+                        &raw mut dummy_srv,
+                        conn_r,
+                        0,
+                        core::ptr::null(),
+                        core::ptr::null(),
+                        core::ptr::null_mut(),
+                        &raw mut req,
+                        core::ptr::null_mut(),
+                        0,
+                    )
+                };
+                if st_ref != STATUS_SUCCESS {
+                    let _ = crate::syscall::nt::NtClose(cli_r);
+                    let _ = crate::syscall::nt::NtClose(conn_r);
+                    return Err("async refusal: NtAlpcAcceptConnectPort(0) failed");
+                }
+                let mut after_r = rmsg;
+                let mut after_len = size_of::<PORT_MESSAGE>();
+                // SAFETY: valid stack pointers.
+                let st_after_recv = unsafe {
+                    crate::syscall::nt::NtAlpcSendWaitReceivePort(
+                        cli_r,
+                        0,
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                        &raw mut after_r,
+                        &raw mut after_len,
+                        core::ptr::null_mut(),
+                        &raw const short_to,
+                    )
+                };
+                // SAFETY: valid stack pointer.
+                let st_after_send = unsafe {
+                    crate::syscall::nt::NtAlpcSendWaitReceivePort(
+                        cli_r,
+                        0,
+                        &raw mut sm,
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                        core::ptr::null(),
+                    )
+                };
+                let _ = crate::syscall::nt::NtClose(cli_r);
+                let _ = crate::syscall::nt::NtClose(conn_r);
+                if st_after_recv != nk_ntabi::status::STATUS_PORT_CONNECTION_REFUSED
+                    || st_after_send != nk_ntabi::status::STATUS_PORT_CONNECTION_REFUSED
+                {
+                    return Err(
+                        "refused async connect did not return STATUS_PORT_CONNECTION_REFUSED",
+                    );
+                }
             }
 
             // 6. UserMode section handle access check: wrapping a section handle
@@ -3338,6 +3644,31 @@ nk_harden_ss_end:
                 }
                 // SAFETY: `uport_ptr` was written by `NtAlpcCreatePort`.
                 let uport = unsafe { *uport_ptr };
+                // UserMode must reject `ALPC_PORFLG_SYSTEM_PROCESS` (bit 20) and
+                // `NtAlpcDeleteSectionView` must refuse non-ALPC user bases (`ubuf`).
+                // SAFETY: `ubuf + 128` holds an `ALPC_PORT_ATTRIBUTES` inside mapped user page.
+                let st_sysflg = unsafe {
+                    let upa = ubuf.add(128).cast::<ALPC_PORT_ATTRIBUTES>();
+                    core::ptr::write_bytes(upa, 0, 1);
+                    (*upa).Flags = nk_ntabi::alpc::ALPC_PORFLG_SYSTEM_PROCESS;
+                    (*upa).MaxMessageLength = 256;
+                    let up_tmp = ubuf.add(256).cast::<nk_ntabi::ob::Handle>();
+                    as_user_mode(|| {
+                        crate::syscall::nt::NtAlpcCreatePort(up_tmp, core::ptr::null(), upa)
+                    })
+                };
+                if st_sysflg != STATUS_INVALID_PARAMETER {
+                    let _ = as_user_mode(|| crate::syscall::nt::NtClose(uport));
+                    return Err("UserMode NtAlpcCreatePort accepted ALPC_PORFLG_SYSTEM_PROCESS");
+                }
+                // SAFETY: `ubuf` is mapped user memory; `uport` is a valid user port handle.
+                let st_non_alpc_view = as_user_mode(|| unsafe {
+                    crate::syscall::nt::NtAlpcDeleteSectionView(uport, 0, ubuf.cast())
+                });
+                if st_non_alpc_view != STATUS_INVALID_ADDRESS {
+                    let _ = as_user_mode(|| crate::syscall::nt::NtClose(uport));
+                    return Err("NtAlpcDeleteSectionView accepted non-ALPC user mapping base");
+                }
 
                 let sec_obj =
                     crate::memory::view::create_pagefile_section(4096, PAGE_READWRITE, true)
@@ -3485,10 +3816,9 @@ nk_harden_ss_end:
                 Ok(())
             })??;
 
-            // 9. ALPC impersonation-level escalation guard:
-            //    a thread impersonating at `SecurityIdentification` (1) connecting
-            //    with QoS requesting `SecurityImpersonation` (2) must NOT escalate
-            //    to level 2 when the server calls `NtAlpcImpersonateClientOfPort`.
+            // 9. ALPC impersonation-level escalation guard, `ALPC_TOKEN_ATTR`,
+            //    `ModifiedId` query, foreign-port `STATUS_ACCESS_DENIED`, and
+            //    `NtAlpcOpenSenderProcess` `OBJECT_ATTRIBUTES` enforcement.
             {
                 let pname: Vec<u16> = "\\NkAlpcImpCapTest".encode_utf16().collect();
                 let pus = UNICODE_STRING {
@@ -3504,13 +3834,20 @@ nk_harden_ss_end:
                     SecurityDescriptor: core::ptr::null_mut(),
                     SecurityQualityOfService: core::ptr::null_mut(),
                 };
+                let mut srv_pa: ALPC_PORT_ATTRIBUTES =
+                    <ALPC_PORT_ATTRIBUTES as crate::syscall::pod::FromBytes>::read_from(
+                        &[0u8; size_of::<ALPC_PORT_ATTRIBUTES>()],
+                    )
+                    .ok_or("zero ALPC_PORT_ATTRIBUTES")?;
+                srv_pa.Flags = nk_ntabi::alpc::ALPC_PORFLG_ALLOW_IMPERSONATION;
+                srv_pa.MaxMessageLength = 256;
                 let mut srv_port = nk_ntabi::ob::Handle::NULL;
                 // SAFETY: kernel-mode pointers.
                 let st_sp = unsafe {
                     crate::syscall::nt::NtAlpcCreatePort(
                         &raw mut srv_port,
                         &raw const poa,
-                        core::ptr::null(),
+                        &raw const srv_pa,
                     )
                 };
                 if st_sp != STATUS_SUCCESS {
@@ -3542,6 +3879,7 @@ nk_harden_ss_end:
                 pa.SecurityQos.Length =
                     size_of::<nk_ntabi::se::SECURITY_QUALITY_OF_SERVICE>() as u32;
                 pa.SecurityQos.ImpersonationLevel = nk_alpc::SECURITY_IMPERSONATION;
+                pa.MaxMessageLength = 256;
                 let mut cli_port = nk_ntabi::ob::Handle::NULL;
                 // SAFETY: kernel-mode async connect (flags = 0 -> no SYNC_REQUEST).
                 let st_conn = unsafe {
@@ -3561,7 +3899,27 @@ nk_harden_ss_end:
                 };
                 crate::security::exports::PsRevertToSelf();
                 let mut imp_ok = false;
+                let mut tok_attr_ok = false;
+                let mut mod_id_ok = false;
+                let mut foreign_denied = false;
+                let mut oa_check_ok = false;
                 if st_conn == STATUS_SUCCESS {
+                    #[repr(C)]
+                    struct RecvTokAttrBuf {
+                        hdr: nk_ntabi::alpc::ALPC_MESSAGE_ATTRIBUTES,
+                        tok: nk_ntabi::alpc::ALPC_TOKEN_ATTR,
+                    }
+                    let mut r_tok_buf = RecvTokAttrBuf {
+                        hdr: nk_ntabi::alpc::ALPC_MESSAGE_ATTRIBUTES {
+                            AllocatedAttributes: nk_ntabi::alpc::ALPC_MESSAGE_TOKEN_ATTRIBUTE,
+                            ValidAttributes: 0,
+                        },
+                        tok: nk_ntabi::alpc::ALPC_TOKEN_ATTR {
+                            TokenId: 0,
+                            AuthenticationId: 0,
+                            ModifiedId: 0,
+                        },
+                    };
                     let mut req_msg: PORT_MESSAGE =
                         <PORT_MESSAGE as crate::syscall::pod::FromBytes>::read_from(
                             &[0u8; size_of::<PORT_MESSAGE>()],
@@ -3569,7 +3927,7 @@ nk_harden_ss_end:
                         .ok_or("zero PORT_MESSAGE")?;
                     let mut rlen = size_of::<PORT_MESSAGE>();
                     let zero_to = 0i64;
-                    // SAFETY: kernel-mode receive + impersonate.
+                    // SAFETY: kernel-mode receive + token attribute + impersonate.
                     let st_rcv = unsafe {
                         crate::syscall::nt::NtAlpcSendWaitReceivePort(
                             srv_port,
@@ -3578,11 +3936,61 @@ nk_harden_ss_end:
                             core::ptr::null_mut(),
                             &raw mut req_msg,
                             &raw mut rlen,
-                            core::ptr::null_mut(),
+                            &raw mut r_tok_buf.hdr,
                             &raw const zero_to,
                         )
                     };
                     if st_rcv == STATUS_SUCCESS {
+                        // Without `ALPC_MESSAGE_SECURITY_ATTRIBUTE`, Windows 10
+                        // leaves `ALPC_MESSAGE_TOKEN_ATTRIBUTE` unset.
+                        let no_tok_without_sec = (r_tok_buf.hdr.ValidAttributes
+                            & nk_ntabi::alpc::ALPC_MESSAGE_TOKEN_ATTRIBUTE)
+                            == 0;
+                        let mut q_mod_id = 0u64;
+                        let mut q_ret = 0u32;
+                        // SAFETY: kernel stack pointers.
+                        let st_qmod = unsafe {
+                            crate::syscall::nt::NtAlpcQueryInformationMessage(
+                                srv_port,
+                                &raw const req_msg,
+                                nk_ntabi::alpc::ALPC_MESSAGE_TOKEN_MODIFIED_ID_INFORMATION,
+                                (&raw mut q_mod_id).cast(),
+                                8,
+                                &raw mut q_ret,
+                            )
+                        };
+                        mod_id_ok = st_qmod == STATUS_SUCCESS && q_ret == 8 && q_mod_id != 0;
+                        // Foreign port (`port_a`) querying `srv_port`'s message -> STATUS_ACCESS_DENIED.
+                        // SAFETY: kernel stack pointers.
+                        let st_foreign = unsafe {
+                            crate::syscall::nt::NtAlpcQueryInformationMessage(
+                                port_a,
+                                &raw const req_msg,
+                                nk_ntabi::alpc::ALPC_MESSAGE_TOKEN_MODIFIED_ID_INFORMATION,
+                                (&raw mut q_mod_id).cast(),
+                                8,
+                                &raw mut q_ret,
+                            )
+                        };
+                        foreign_denied = st_foreign == STATUS_ACCESS_DENIED;
+                        // `NtAlpcOpenSenderProcess` rejects named `OBJECT_ATTRIBUTES`
+                        // with `STATUS_INVALID_PARAMETER`.
+                        let mut bad_p = nk_ntabi::ob::Handle::NULL;
+                        // SAFETY: kernel stack pointers.
+                        let st_bad_oa = unsafe {
+                            crate::syscall::nt::NtAlpcOpenSenderProcess(
+                                &raw mut bad_p,
+                                srv_port,
+                                &raw const req_msg,
+                                0,
+                                0x0400,
+                                &raw const poa,
+                            )
+                        };
+                        if !bad_p.is_null() {
+                            let _ = zw::ZwClose(bad_p);
+                        }
+                        oa_check_ok = st_bad_oa == STATUS_INVALID_PARAMETER;
                         // SAFETY: kernel-mode impersonate.
                         let st_imp = unsafe {
                             crate::syscall::nt::NtAlpcImpersonateClientOfPort(
@@ -3599,15 +4007,1392 @@ nk_harden_ss_end:
                             }
                             crate::security::exports::PsRevertToSelf();
                         }
+                        // Accept the connection and send a message carrying
+                        // `ALPC_MESSAGE_SECURITY_ATTRIBUTE` (`NtAlpcCreateSecurityContext`):
+                        // Windows 10 populates `ALPC_TOKEN_ATTR` with live IDs.
+                        let mut comm_port = nk_ntabi::ob::Handle::NULL;
+                        // SAFETY: kernel stack pointers.
+                        let st_acc = unsafe {
+                            crate::syscall::nt::NtAlpcAcceptConnectPort(
+                                &raw mut comm_port,
+                                srv_port,
+                                0,
+                                core::ptr::null(),
+                                core::ptr::null(),
+                                core::ptr::null_mut(),
+                                &raw const req_msg,
+                                core::ptr::null_mut(),
+                                1,
+                            )
+                        };
+                        if st_acc == STATUS_SUCCESS {
+                            let qos = nk_ntabi::se::SECURITY_QUALITY_OF_SERVICE {
+                                Length: size_of::<nk_ntabi::se::SECURITY_QUALITY_OF_SERVICE>()
+                                    as u32,
+                                ImpersonationLevel: nk_alpc::SECURITY_IMPERSONATION,
+                                ContextTrackingMode: 0,
+                                EffectiveOnly: 0,
+                            };
+                            #[repr(C)]
+                            struct SendSecAttrBuf {
+                                hdr: nk_ntabi::alpc::ALPC_MESSAGE_ATTRIBUTES,
+                                sec: nk_ntabi::alpc::ALPC_SECURITY_ATTR,
+                            }
+                            let mut s_sec_buf = SendSecAttrBuf {
+                                hdr: nk_ntabi::alpc::ALPC_MESSAGE_ATTRIBUTES {
+                                    AllocatedAttributes:
+                                        nk_ntabi::alpc::ALPC_MESSAGE_SECURITY_ATTRIBUTE,
+                                    ValidAttributes:
+                                        nk_ntabi::alpc::ALPC_MESSAGE_SECURITY_ATTRIBUTE,
+                                },
+                                sec: nk_ntabi::alpc::ALPC_SECURITY_ATTR {
+                                    Flags: 0,
+                                    _pad: 0,
+                                    QoS: nk_ntabi::user::UserVa::from_usize(
+                                        (&raw const qos).addr(),
+                                    ),
+                                    ContextHandle: 0,
+                                },
+                            };
+                            // SAFETY: kernel stack pointers.
+                            let st_sc = unsafe {
+                                crate::syscall::nt::NtAlpcCreateSecurityContext(
+                                    cli_port,
+                                    0,
+                                    &raw mut s_sec_buf.sec,
+                                )
+                            };
+                            let mut smsg: PORT_MESSAGE =
+                                <PORT_MESSAGE as crate::syscall::pod::FromBytes>::read_from(
+                                    &[0u8; size_of::<PORT_MESSAGE>()],
+                                )
+                                .ok_or("zero PORT_MESSAGE")?;
+                            smsg.TotalLength = size_of::<PORT_MESSAGE>() as u16;
+                            // SAFETY: kernel stack pointers.
+                            let st_snd = unsafe {
+                                crate::syscall::nt::NtAlpcSendWaitReceivePort(
+                                    cli_port,
+                                    nk_ntabi::alpc::ALPC_MSGFLG_RELEASE_MESSAGE,
+                                    &raw mut smsg,
+                                    &raw mut s_sec_buf.hdr,
+                                    core::ptr::null_mut(),
+                                    core::ptr::null_mut(),
+                                    core::ptr::null_mut(),
+                                    core::ptr::null(),
+                                )
+                            };
+                            r_tok_buf.hdr.ValidAttributes = 0;
+                            r_tok_buf.tok = nk_ntabi::alpc::ALPC_TOKEN_ATTR {
+                                TokenId: 0,
+                                AuthenticationId: 0,
+                                ModifiedId: 0,
+                            };
+                            rlen = size_of::<PORT_MESSAGE>();
+                            // SAFETY: kernel stack pointers.
+                            let st_rcv2 = unsafe {
+                                crate::syscall::nt::NtAlpcSendWaitReceivePort(
+                                    srv_port,
+                                    0,
+                                    core::ptr::null_mut(),
+                                    core::ptr::null_mut(),
+                                    &raw mut req_msg,
+                                    &raw mut rlen,
+                                    &raw mut r_tok_buf.hdr,
+                                    &raw const zero_to,
+                                )
+                            };
+                            let mut q_mod2 = 0u64;
+                            // SAFETY: kernel stack pointers.
+                            let st_qm2 = unsafe {
+                                crate::syscall::nt::NtAlpcQueryInformationMessage(
+                                    srv_port,
+                                    &raw const req_msg,
+                                    nk_ntabi::alpc::ALPC_MESSAGE_TOKEN_MODIFIED_ID_INFORMATION,
+                                    (&raw mut q_mod2).cast(),
+                                    8,
+                                    &raw mut q_ret,
+                                )
+                            };
+                            tok_attr_ok = no_tok_without_sec
+                                && st_sc == STATUS_SUCCESS
+                                && st_snd == STATUS_SUCCESS
+                                && st_rcv2 == STATUS_SUCCESS
+                                && st_qm2 == STATUS_SUCCESS
+                                && (r_tok_buf.hdr.ValidAttributes
+                                    & nk_ntabi::alpc::ALPC_MESSAGE_TOKEN_ATTRIBUTE)
+                                    != 0
+                                && r_tok_buf.tok.TokenId != 0
+                                && r_tok_buf.tok.ModifiedId == q_mod2.cast_signed();
+                            let _ = zw::ZwClose(comm_port);
+                        }
                     }
                     let _ = zw::ZwClose(cli_port);
                 }
                 let _ = zw::ZwClose(srv_port);
+                if !tok_attr_ok {
+                    return Err("ALPC receive did not populate ALPC_TOKEN_ATTR");
+                }
+                if !mod_id_ok {
+                    return Err("NtAlpcQueryInformationMessage(ModifiedId) did not match token");
+                }
+                if !foreign_denied {
+                    return Err(
+                        "NtAlpcQueryInformationMessage on foreign port did not return STATUS_ACCESS_DENIED",
+                    );
+                }
+                if !oa_check_ok {
+                    return Err("NtAlpcOpenSenderProcess did not validate OBJECT_ATTRIBUTES");
+                }
                 if !imp_ok {
                     return Err(
                         "NtAlpcImpersonateClientOfPort escalated SecurityIdentification sender",
                     );
                 }
+            }
+
+            // 9b. Without `ALPC_PORFLG_ALLOW_IMPERSONATION`, a plain message
+            //     fails `NtAlpcImpersonateClientOfPort` with `STATUS_ACCESS_DENIED`,
+            //     while a message carrying `ALPC_MESSAGE_SECURITY_ATTRIBUTE` succeeds.
+            {
+                let pname2: Vec<u16> = "\\NkAlpcNoImpTest".encode_utf16().collect();
+                let pus2 = UNICODE_STRING {
+                    Length: (pname2.len() * 2) as u16,
+                    MaximumLength: (pname2.len() * 2) as u16,
+                    Buffer: pname2.as_ptr().cast_mut(),
+                };
+                let poa2 = OBJECT_ATTRIBUTES {
+                    Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+                    RootDirectory: core::ptr::null_mut(),
+                    ObjectName: &raw const pus2,
+                    Attributes: 0,
+                    SecurityDescriptor: core::ptr::null_mut(),
+                    SecurityQualityOfService: core::ptr::null_mut(),
+                };
+                let mut sp2 = nk_ntabi::ob::Handle::NULL;
+                let mut cp2 = nk_ntabi::ob::Handle::NULL;
+                let mut comm2 = nk_ntabi::ob::Handle::NULL;
+                // SAFETY: kernel stack pointers.
+                let st_c = unsafe {
+                    crate::syscall::nt::NtAlpcCreatePort(
+                        &raw mut sp2,
+                        &raw const poa2,
+                        core::ptr::null(),
+                    )
+                };
+                // SAFETY: kernel stack pointers.
+                let st_cn = unsafe {
+                    crate::syscall::nt::NtAlpcConnectPort(
+                        &raw mut cp2,
+                        &raw const pus2,
+                        core::ptr::null(),
+                        core::ptr::null(),
+                        0,
+                        core::ptr::null(),
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                        core::ptr::null(),
+                    )
+                };
+                let mut rmsg: PORT_MESSAGE =
+                    <PORT_MESSAGE as crate::syscall::pod::FromBytes>::read_from(
+                        &[0u8; size_of::<PORT_MESSAGE>()],
+                    )
+                    .ok_or("zero PORT_MESSAGE")?;
+                let mut rlen = size_of::<PORT_MESSAGE>();
+                let zero_to = 0i64;
+                // SAFETY: kernel stack pointers.
+                let st_r1 = unsafe {
+                    crate::syscall::nt::NtAlpcSendWaitReceivePort(
+                        sp2,
+                        0,
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                        &raw mut rmsg,
+                        &raw mut rlen,
+                        core::ptr::null_mut(),
+                        &raw const zero_to,
+                    )
+                };
+                // SAFETY: kernel stack pointers.
+                let st_imp_denied = unsafe {
+                    crate::syscall::nt::NtAlpcImpersonateClientOfPort(sp2, &raw const rmsg, 0)
+                };
+                // SAFETY: kernel stack pointers.
+                let st_acc = unsafe {
+                    crate::syscall::nt::NtAlpcAcceptConnectPort(
+                        &raw mut comm2,
+                        sp2,
+                        0,
+                        core::ptr::null(),
+                        core::ptr::null(),
+                        core::ptr::null_mut(),
+                        &raw const rmsg,
+                        core::ptr::null_mut(),
+                        1,
+                    )
+                };
+                let qos = nk_ntabi::se::SECURITY_QUALITY_OF_SERVICE {
+                    Length: size_of::<nk_ntabi::se::SECURITY_QUALITY_OF_SERVICE>() as u32,
+                    ImpersonationLevel: nk_alpc::SECURITY_IMPERSONATION,
+                    ContextTrackingMode: 0,
+                    EffectiveOnly: 0,
+                };
+                #[repr(C)]
+                struct SendSecBuf {
+                    hdr: nk_ntabi::alpc::ALPC_MESSAGE_ATTRIBUTES,
+                    sec: nk_ntabi::alpc::ALPC_SECURITY_ATTR,
+                }
+                let mut sb = SendSecBuf {
+                    hdr: nk_ntabi::alpc::ALPC_MESSAGE_ATTRIBUTES {
+                        AllocatedAttributes: nk_ntabi::alpc::ALPC_MESSAGE_SECURITY_ATTRIBUTE,
+                        ValidAttributes: nk_ntabi::alpc::ALPC_MESSAGE_SECURITY_ATTRIBUTE,
+                    },
+                    sec: nk_ntabi::alpc::ALPC_SECURITY_ATTR {
+                        Flags: 0,
+                        _pad: 0,
+                        QoS: nk_ntabi::user::UserVa::from_usize((&raw const qos).addr()),
+                        ContextHandle: 0,
+                    },
+                };
+                // SAFETY: kernel stack pointers.
+                let st_sc = unsafe {
+                    crate::syscall::nt::NtAlpcCreateSecurityContext(cp2, 0, &raw mut sb.sec)
+                };
+                let mut smsg: PORT_MESSAGE =
+                    <PORT_MESSAGE as crate::syscall::pod::FromBytes>::read_from(
+                        &[0u8; size_of::<PORT_MESSAGE>()],
+                    )
+                    .ok_or("zero PORT_MESSAGE")?;
+                smsg.TotalLength = size_of::<PORT_MESSAGE>() as u16;
+                // SAFETY: kernel stack pointers.
+                let st_s2 = unsafe {
+                    crate::syscall::nt::NtAlpcSendWaitReceivePort(
+                        cp2,
+                        nk_ntabi::alpc::ALPC_MSGFLG_RELEASE_MESSAGE,
+                        &raw mut smsg,
+                        &raw mut sb.hdr,
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                        core::ptr::null(),
+                    )
+                };
+                rlen = size_of::<PORT_MESSAGE>();
+                // SAFETY: kernel stack pointers.
+                let st_r2 = unsafe {
+                    crate::syscall::nt::NtAlpcSendWaitReceivePort(
+                        sp2,
+                        0,
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                        &raw mut rmsg,
+                        &raw mut rlen,
+                        core::ptr::null_mut(),
+                        &raw const zero_to,
+                    )
+                };
+                // SAFETY: kernel stack pointers.
+                let st_imp_ok = unsafe {
+                    crate::syscall::nt::NtAlpcImpersonateClientOfPort(comm2, &raw const rmsg, 0)
+                };
+                if st_imp_ok == STATUS_SUCCESS {
+                    crate::security::exports::PsRevertToSelf();
+                }
+                if !comm2.is_null() {
+                    let _ = zw::ZwClose(comm2);
+                }
+                if !cp2.is_null() {
+                    let _ = zw::ZwClose(cp2);
+                }
+                if !sp2.is_null() {
+                    let _ = zw::ZwClose(sp2);
+                }
+                if st_c != STATUS_SUCCESS
+                    || st_cn != STATUS_SUCCESS
+                    || st_r1 != STATUS_SUCCESS
+                    || st_imp_denied != STATUS_ACCESS_DENIED
+                    || st_acc != STATUS_SUCCESS
+                    || st_sc != STATUS_SUCCESS
+                    || st_s2 != STATUS_SUCCESS
+                    || st_r2 != STATUS_SUCCESS
+                    || st_imp_ok != STATUS_SUCCESS
+                {
+                    return Err("ALPC_PORFLG_ALLOW_IMPERSONATION / SecCtx override check failed");
+                }
+            }
+
+            // 10. `NtAlpcQueryInformation` (0, 11, 12), `NtAlpcSetInformation`
+            //     (0, 1, 5, 6, 7, 8, 10, 11), and full completion-list ring/bitmap
+            //     delivery + IOCP `-1` wakeup + rundown + unregister.
+            {
+                let mut bi = nk_ntabi::alpc::ALPC_BASIC_INFORMATION {
+                    Flags: 0,
+                    SequenceNo: 0,
+                    PortContext: nk_ntabi::UserVa::NULL,
+                };
+                let mut rl = 0u32;
+                // SAFETY: kernel stack pointers.
+                let st_q0 = unsafe {
+                    crate::syscall::nt::NtAlpcQueryInformation(
+                        port_a,
+                        nk_ntabi::alpc::ALPC_BASIC_INFORMATION_CLASS,
+                        (&raw mut bi).cast(),
+                        size_of::<nk_ntabi::alpc::ALPC_BASIC_INFORMATION>() as u32,
+                        &raw mut rl,
+                    )
+                };
+                if st_q0 != STATUS_SUCCESS
+                    || (bi.Flags & nk_ntabi::alpc::ALPC_PORFLG_ALLOW_LPC_REQUESTS) == 0
+                {
+                    return Err("NtAlpcQueryInformation(0) did not set 0x20000 on Connection");
+                }
+                let mut dummy_q = 0usize;
+                // SAFETY: kernel stack pointers.
+                let st_q11 = unsafe {
+                    crate::syscall::nt::NtAlpcQueryInformation(
+                        port_a,
+                        nk_ntabi::alpc::ALPC_WAIT_FOR_PORT_REFERENCES,
+                        (&raw mut dummy_q).cast(),
+                        size_of::<usize>() as u32,
+                        &raw mut rl,
+                    )
+                };
+                if st_q11 != STATUS_INVALID_PARAMETER {
+                    return Err(
+                        "NtAlpcQueryInformation(11) did not return STATUS_INVALID_PARAMETER",
+                    );
+                }
+                let mut ssi = nk_ntabi::alpc::ALPC_SERVER_SESSION_INFO {
+                    SessionId: u32::MAX,
+                    ProcessId: 0,
+                };
+                // SAFETY: kernel stack pointers.
+                let st_q12 = unsafe {
+                    crate::syscall::nt::NtAlpcQueryInformation(
+                        port_a,
+                        nk_ntabi::alpc::ALPC_SERVER_SESSION_INFORMATION,
+                        (&raw mut ssi).cast(),
+                        size_of::<nk_ntabi::alpc::ALPC_SERVER_SESSION_INFO>() as u32,
+                        &raw mut rl,
+                    )
+                };
+                if st_q12 != STATUS_SUCCESS
+                    || rl != 8
+                    || ssi.ProcessId != crate::process::process::current_pid() as u32
+                {
+                    return Err("NtAlpcQueryInformation(12) did not return server session/pid");
+                }
+
+                // SetInformation class validation on plain port (`port_a`, no IOCP/CL).
+                let zero16 = [0u8; 16];
+                let mut pa_set: ALPC_PORT_ATTRIBUTES =
+                    <ALPC_PORT_ATTRIBUTES as crate::syscall::pod::FromBytes>::read_from(
+                        &[0u8; size_of::<ALPC_PORT_ATTRIBUTES>()],
+                    )
+                    .ok_or("zero ALPC_PORT_ATTRIBUTES")?;
+                pa_set.MaxMessageLength = 512;
+                let conc_one = 1u32;
+                // SAFETY: kernel stack pointers.
+                let (
+                    st_s0,
+                    st_s11,
+                    st_s1_bad,
+                    st_s1_ok,
+                    st_s5_ok,
+                    st_s7_plain,
+                    st_s8_no_cl,
+                    st_s10_no_cl,
+                ) = unsafe {
+                    (
+                        crate::syscall::nt::NtAlpcSetInformation(
+                            port_a,
+                            nk_ntabi::alpc::ALPC_BASIC_INFORMATION_CLASS,
+                            zero16.as_ptr().cast(),
+                            16,
+                        ),
+                        crate::syscall::nt::NtAlpcSetInformation(
+                            port_a,
+                            nk_ntabi::alpc::ALPC_WAIT_FOR_PORT_REFERENCES,
+                            core::ptr::null(),
+                            0,
+                        ),
+                        crate::syscall::nt::NtAlpcSetInformation(
+                            port_a,
+                            nk_ntabi::alpc::ALPC_PORT_INFORMATION_CLASS_ATTR,
+                            (&raw const pa_set).cast(),
+                            64,
+                        ),
+                        crate::syscall::nt::NtAlpcSetInformation(
+                            port_a,
+                            nk_ntabi::alpc::ALPC_PORT_INFORMATION_CLASS_ATTR,
+                            (&raw const pa_set).cast(),
+                            size_of::<ALPC_PORT_ATTRIBUTES>() as u32,
+                        ),
+                        crate::syscall::nt::NtAlpcSetInformation(
+                            port_a,
+                            nk_ntabi::alpc::ALPC_MESSAGE_ZONE_INFORMATION,
+                            zero16.as_ptr().cast(),
+                            16,
+                        ),
+                        crate::syscall::nt::NtAlpcSetInformation(
+                            port_a,
+                            nk_ntabi::alpc::ALPC_UNREGISTER_COMPLETION_LIST_INFORMATION,
+                            core::ptr::null(),
+                            0,
+                        ),
+                        crate::syscall::nt::NtAlpcSetInformation(
+                            port_a,
+                            nk_ntabi::alpc::ALPC_ADJUST_COMPLETION_LIST_CONCURRENCY_COUNT,
+                            (&raw const conc_one).cast(),
+                            4,
+                        ),
+                        crate::syscall::nt::NtAlpcSetInformation(
+                            port_a,
+                            nk_ntabi::alpc::ALPC_COMPLETION_LIST_RUNDOWN_INFORMATION,
+                            core::ptr::null(),
+                            0,
+                        ),
+                    )
+                };
+                if st_s0 != STATUS_INVALID_PARAMETER
+                    || st_s11 != STATUS_INVALID_PARAMETER
+                    || st_s1_bad != STATUS_INFO_LENGTH_MISMATCH
+                    || st_s1_ok != STATUS_SUCCESS
+                    || st_s5_ok != STATUS_SUCCESS
+                    || st_s7_plain != STATUS_SUCCESS
+                    || st_s8_no_cl != STATUS_INVALID_PARAMETER
+                    || st_s10_no_cl != STATUS_INVALID_PARAMETER
+                {
+                    return Err("NtAlpcSetInformation plain-port class validation failed");
+                }
+
+                // End-to-end ALPC completion list test inside an attached user
+                // process so the 64 KiB user VA allocation tears down cleanly.
+                with_attached_proc(b"h-alpc-cl.exe", |_proc| -> Result<(), &'static str> {
+                    let cl_size = 0x10000usize;
+                    let cl_buf = alloc_user_buf(cl_size)?;
+                    let cl_name: Vec<u16> = "\\NkAlpcClTest".encode_utf16().collect();
+                    let cl_us = UNICODE_STRING {
+                        Length: (cl_name.len() * 2) as u16,
+                        MaximumLength: (cl_name.len() * 2) as u16,
+                        Buffer: cl_name.as_ptr().cast_mut(),
+                    };
+                    let cl_oa = OBJECT_ATTRIBUTES {
+                        Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+                        RootDirectory: core::ptr::null_mut(),
+                        ObjectName: &raw const cl_us,
+                        Attributes: 0,
+                        SecurityDescriptor: core::ptr::null_mut(),
+                        SecurityQualityOfService: core::ptr::null_mut(),
+                    };
+                    let mut cl_srv = nk_ntabi::ob::Handle::NULL;
+                    let mut cl_iocp = nk_ntabi::ob::Handle::NULL;
+                    let mut cl_cli = nk_ntabi::ob::Handle::NULL;
+                    let mut cl_comm = nk_ntabi::ob::Handle::NULL;
+                    let cl_res = (|| -> Result<(), &'static str> {
+                        let cl_info = nk_ntabi::alpc::ALPC_PORT_COMPLETION_LIST_INFORMATION {
+                            Buffer: nk_ntabi::UserVa::from_usize(cl_buf.addr()),
+                            Size: cl_size as u32,
+                            ConcurrencyCount: 2,
+                            AttributeFlags: nk_ntabi::alpc::ALPC_MESSAGE_CONTEXT_ATTRIBUTE,
+                            _pad: 0,
+                        };
+                        // SAFETY: kernel stack pointers.
+                        let st_p = unsafe {
+                            crate::syscall::nt::NtAlpcCreatePort(
+                                &raw mut cl_srv,
+                                &raw const cl_oa,
+                                core::ptr::null(),
+                            )
+                        };
+                        // SAFETY: kernel stack pointers.
+                        let st_i = unsafe {
+                            crate::syscall::nt::NtCreateIoCompletion(
+                                &raw mut cl_iocp,
+                                0x001F_0003,
+                                core::ptr::null(),
+                                1,
+                            )
+                        };
+                        if st_p != STATUS_SUCCESS || st_i != STATUS_SUCCESS {
+                            return Err("CL test port/IOCP create failed");
+                        }
+                        // Class 6 without IOCP must fail with STATUS_INVALID_PARAMETER.
+                        // SAFETY: kernel stack pointers.
+                        let st_no_iocp = unsafe {
+                            crate::syscall::nt::NtAlpcSetInformation(
+                                cl_srv,
+                                nk_ntabi::alpc::ALPC_REGISTER_COMPLETION_LIST_INFORMATION,
+                                (&raw const cl_info).cast(),
+                                size_of::<nk_ntabi::alpc::ALPC_PORT_COMPLETION_LIST_INFORMATION>()
+                                    as u32,
+                            )
+                        };
+                        if st_no_iocp != STATUS_INVALID_PARAMETER {
+                            return Err("NtAlpcSetInformation(6) succeeded without IOCP");
+                        }
+                        let assoc = nk_ntabi::alpc::ALPC_PORT_ASSOCIATE_COMPLETION_PORT {
+                            CompletionKey: core::ptr::without_provenance_mut(0x4242),
+                            CompletionPort: cl_iocp.as_raw(),
+                        };
+                        // SAFETY: kernel stack pointers.
+                        let st_a = unsafe {
+                            crate::syscall::nt::NtAlpcSetInformation(
+                                cl_srv,
+                                nk_ntabi::alpc::ALPC_ASSOCIATE_COMPLETION_PORT_INFORMATION,
+                                (&raw const assoc).cast(),
+                                size_of::<nk_ntabi::alpc::ALPC_PORT_ASSOCIATE_COMPLETION_PORT>()
+                                    as u32,
+                            )
+                        };
+                        // SAFETY: kernel stack pointers.
+                        let st_r6 = unsafe {
+                            crate::syscall::nt::NtAlpcSetInformation(
+                                cl_srv,
+                                nk_ntabi::alpc::ALPC_REGISTER_COMPLETION_LIST_INFORMATION,
+                                (&raw const cl_info).cast(),
+                                size_of::<nk_ntabi::alpc::ALPC_PORT_COMPLETION_LIST_INFORMATION>()
+                                    as u32,
+                            )
+                        };
+                        if st_a != STATUS_SUCCESS || st_r6 != STATUS_SUCCESS {
+                            return Err("CL associate/register failed");
+                        }
+                        // Second class 6 -> STATUS_PORT_ALREADY_SET.
+                        // SAFETY: kernel stack pointers.
+                        let st_r6_dup = unsafe {
+                            crate::syscall::nt::NtAlpcSetInformation(
+                                cl_srv,
+                                nk_ntabi::alpc::ALPC_REGISTER_COMPLETION_LIST_INFORMATION,
+                                (&raw const cl_info).cast(),
+                                size_of::<nk_ntabi::alpc::ALPC_PORT_COMPLETION_LIST_INFORMATION>()
+                                    as u32,
+                            )
+                        };
+                        if st_r6_dup != STATUS_PORT_ALREADY_SET {
+                            return Err("duplicate CL registration did not fail");
+                        }
+                        // Class 8: 0 -> STATUS_INVALID_PARAMETER, 4 -> STATUS_SUCCESS.
+                        let c0 = 0u32;
+                        let c4 = 4u32;
+                        // SAFETY: kernel stack pointers.
+                        let st_c0 = unsafe {
+                            crate::syscall::nt::NtAlpcSetInformation(
+                                cl_srv,
+                                nk_ntabi::alpc::ALPC_ADJUST_COMPLETION_LIST_CONCURRENCY_COUNT,
+                                (&raw const c0).cast(),
+                                4,
+                            )
+                        };
+                        // SAFETY: kernel stack pointers.
+                        let st_c4 = unsafe {
+                            crate::syscall::nt::NtAlpcSetInformation(
+                                cl_srv,
+                                nk_ntabi::alpc::ALPC_ADJUST_COMPLETION_LIST_CONCURRENCY_COUNT,
+                                (&raw const c4).cast(),
+                                4,
+                            )
+                        };
+                        if st_c0 != STATUS_INVALID_PARAMETER || st_c4 != STATUS_SUCCESS {
+                            return Err("CL adjust concurrency count failed");
+                        }
+                        let read_cl = |off: usize, dst: &mut [u8]| -> Result<(), &'static str> {
+                            let r = memory::user::UserRange::new(
+                                cl_buf.wrapping_add(off).addr(),
+                                dst.len(),
+                            )
+                            .ok_or("UserRange(CL read) failed")?;
+                            memory::user::copy_from_user(dst, r)
+                                .map_err(|_| "copy_from_user(CL) failed")
+                        };
+                        let write_cl = |off: usize, src: &[u8]| -> Result<(), &'static str> {
+                            let r = memory::user::UserRange::new(
+                                cl_buf.wrapping_add(off).addr(),
+                                src.len(),
+                            )
+                            .ok_or("UserRange(CL write) failed")?;
+                            memory::user::copy_to_user(r, src)
+                                .map_err(|_| "copy_to_user(CL) failed")
+                        };
+                        // Verify initialized header magic, empty state, and list sentinel.
+                        let mut hdr_bytes =
+                            [0u8; size_of::<nk_ntabi::alpc::ALPC_COMPLETION_LIST_HEADER>()];
+                        read_cl(0, &mut hdr_bytes)?;
+                        let hdr_init = <nk_ntabi::alpc::ALPC_COMPLETION_LIST_HEADER as crate::syscall::pod::FromBytes>::read_from(&hdr_bytes)
+                        .ok_or("decode CL header")?;
+                        if hdr_init.StartMagic != nk_ntabi::alpc::ALPC_COMPLETION_LIST_START_MAGIC
+                            || hdr_init.EndMagic != nk_ntabi::alpc::ALPC_COMPLETION_LIST_END_MAGIC
+                            || hdr_init.State != nk_ntabi::alpc::ALPC_COMPLETION_LIST_EMPTY_STATE
+                            || hdr_init.DataOffset != 0x4000
+                            || hdr_init.DataSize != 0xC000
+                            || hdr_init.AttributeSize != 40
+                        {
+                            return Err("CL header initialization mismatch");
+                        }
+                        // Async connect should deliver directly into CL + post IOCP `-1`.
+                        // SAFETY: kernel stack pointers.
+                        let st_cn = unsafe {
+                            crate::syscall::nt::NtAlpcConnectPort(
+                                &raw mut cl_cli,
+                                &raw const cl_us,
+                                core::ptr::null(),
+                                core::ptr::null(),
+                                0,
+                                core::ptr::null(),
+                                core::ptr::null_mut(),
+                                core::ptr::null_mut(),
+                                core::ptr::null_mut(),
+                                core::ptr::null_mut(),
+                                core::ptr::null(),
+                            )
+                        };
+                        if st_cn != STATUS_SUCCESS {
+                            return Err("CL async connect failed");
+                        }
+                        // Check `Query(12)` on `ClientComm` too.
+                        let mut cli_ssi = nk_ntabi::alpc::ALPC_SERVER_SESSION_INFO {
+                            SessionId: u32::MAX,
+                            ProcessId: 0,
+                        };
+                        // SAFETY: kernel stack pointers.
+                        let st_cq12 = unsafe {
+                            crate::syscall::nt::NtAlpcQueryInformation(
+                                cl_cli,
+                                nk_ntabi::alpc::ALPC_SERVER_SESSION_INFORMATION,
+                                (&raw mut cli_ssi).cast(),
+                                8,
+                                &raw mut rl,
+                            )
+                        };
+                        if st_cq12 != STATUS_SUCCESS
+                            || cli_ssi.ProcessId != crate::process::process::current_pid() as u32
+                        {
+                            return Err("Query(12) on ClientComm failed");
+                        }
+                        let mut iocp_key: *mut c_void = core::ptr::null_mut();
+                        let mut iocp_apc: *mut c_void = core::ptr::null_mut();
+                        let mut iosb = IO_STATUS_BLOCK {
+                            Status: 0,
+                            Information: 0,
+                        };
+                        let zto = 0i64;
+                        // SAFETY: kernel stack pointers.
+                        let st_rm = unsafe {
+                            crate::syscall::nt::NtRemoveIoCompletion(
+                                cl_iocp,
+                                &raw mut iocp_key,
+                                &raw mut iocp_apc,
+                                &raw mut iosb,
+                                &raw const zto,
+                            )
+                        };
+                        if st_rm != STATUS_SUCCESS
+                            || iocp_key.addr() != 0x4242
+                            || iocp_apc.addr() != nk_ntabi::alpc::ALPC_COMPLETION_LIST_PACKET
+                        {
+                            return Err("CL connect did not post IOCP -1 packet");
+                        }
+                        read_cl(0, &mut hdr_bytes)?;
+                        let h1 = <nk_ntabi::alpc::ALPC_COMPLETION_LIST_HEADER as crate::syscall::pod::FromBytes>::read_from(&hdr_bytes)
+                        .ok_or("decode CL header 1")?;
+                        let mut b0_bytes = [0u8; 4];
+                        read_cl(0x3000, &mut b0_bytes)?;
+                        let bmp1 = u32::from_le_bytes(b0_bytes);
+                        let mut cm_bytes = [0u8; size_of::<PORT_MESSAGE>()];
+                        read_cl(0x4000, &mut cm_bytes)?;
+                        let conn_msg =
+                            <PORT_MESSAGE as crate::syscall::pod::FromBytes>::read_from(&cm_bytes)
+                                .ok_or("decode CL PORT_MESSAGE")?;
+                        let mut ah_bytes =
+                            [0u8; size_of::<nk_ntabi::alpc::ALPC_MESSAGE_ATTRIBUTES>()];
+                        read_cl(0x4028, &mut ah_bytes)?;
+                        let conn_attr_hdr = <nk_ntabi::alpc::ALPC_MESSAGE_ATTRIBUTES as crate::syscall::pod::FromBytes>::read_from(&ah_bytes)
+                        .ok_or("decode CL attr header")?;
+                        let (st1, post1) = (h1.State, h1.PostCount);
+                        if st1 != 0
+                            || post1 != 1
+                            || bmp1 != 0x3
+                            || (conn_msg.Type & !nk_ntabi::alpc::LPC_KERNELMODE_MESSAGE)
+                                != (nk_ntabi::alpc::LPC_CONNECTION_REQUEST
+                                    | nk_ntabi::alpc::LPC_CONTINUATION_REQUIRED)
+                            || (conn_attr_hdr.ValidAttributes
+                                & nk_ntabi::alpc::ALPC_MESSAGE_CONTEXT_ATTRIBUTE)
+                                == 0
+                        {
+                            return Err("CL connect entry layout mismatch");
+                        }
+                        // Accept connection, then simulate `ntdll` pop+free (clear state & bitmap).
+                        // SAFETY: kernel stack pointers.
+                        let st_acc = unsafe {
+                            crate::syscall::nt::NtAlpcAcceptConnectPort(
+                                &raw mut cl_comm,
+                                cl_srv,
+                                0,
+                                core::ptr::null(),
+                                core::ptr::null(),
+                                core::ptr::without_provenance_mut(0x9999),
+                                &raw const conn_msg,
+                                core::ptr::null_mut(),
+                                1,
+                            )
+                        };
+                        if st_acc != STATUS_SUCCESS {
+                            return Err("CL NtAlpcAcceptConnectPort failed");
+                        }
+                        write_cl(
+                            64,
+                            &nk_ntabi::alpc::ALPC_COMPLETION_LIST_EMPTY_STATE.to_le_bytes(),
+                        )?;
+                        write_cl(0x3000, &0u32.to_le_bytes())?;
+                        // Send a 4-byte datagram and verify CL delivery + `PortContext == 0x9999` at `0x4030`.
+                        #[repr(C)]
+                        struct Dg4 {
+                            hdr: PORT_MESSAGE,
+                            val: u32,
+                        }
+                        let mut dg = Dg4 {
+                            hdr: <PORT_MESSAGE as crate::syscall::pod::FromBytes>::read_from(
+                                &[0u8; size_of::<PORT_MESSAGE>()],
+                            )
+                            .ok_or("zero PORT_MESSAGE")?,
+                            val: 0x1122_3344,
+                        };
+                        dg.hdr.DataLength = 4;
+                        dg.hdr.TotalLength = (size_of::<PORT_MESSAGE>() + 4) as u16;
+                        // SAFETY: kernel stack pointers.
+                        let st_dg = unsafe {
+                            crate::syscall::nt::NtAlpcSendWaitReceivePort(
+                                cl_cli,
+                                nk_ntabi::alpc::ALPC_MSGFLG_RELEASE_MESSAGE,
+                                &raw mut dg.hdr,
+                                core::ptr::null_mut(),
+                                core::ptr::null_mut(),
+                                core::ptr::null_mut(),
+                                core::ptr::null_mut(),
+                                core::ptr::null(),
+                            )
+                        };
+                        // SAFETY: kernel stack pointers.
+                        let st_rm2 = unsafe {
+                            crate::syscall::nt::NtRemoveIoCompletion(
+                                cl_iocp,
+                                &raw mut iocp_key,
+                                &raw mut iocp_apc,
+                                &raw mut iosb,
+                                &raw const zto,
+                            )
+                        };
+                        let mut dg_val_bytes = [0u8; 4];
+                        read_cl(0x4000 + 40, &mut dg_val_bytes)?;
+                        let dg_val = u32::from_le_bytes(dg_val_bytes);
+                        let mut ca_bytes = [0u8; size_of::<nk_ntabi::alpc::ALPC_CONTEXT_ATTR>()];
+                        read_cl(0x4030 + 8, &mut ca_bytes)?;
+                        let ctx_attr = <nk_ntabi::alpc::ALPC_CONTEXT_ATTR as crate::syscall::pod::FromBytes>::read_from(&ca_bytes)
+                        .ok_or("decode CL ALPC_CONTEXT_ATTR")?;
+                        if st_dg != STATUS_SUCCESS
+                            || st_rm2 != STATUS_SUCCESS
+                            || iocp_apc.addr() != nk_ntabi::alpc::ALPC_COMPLETION_LIST_PACKET
+                            || dg_val != 0x1122_3344
+                            || ctx_attr.PortContext.addr() != 0x9999
+                        {
+                            return Err("CL datagram delivery / PortContext mismatch");
+                        }
+                        // Class 10 (rundown): subsequent datagram falls back to normal IOCP (`apc == 0`).
+                        // SAFETY: kernel stack pointers.
+                        let st_rd = unsafe {
+                            crate::syscall::nt::NtAlpcSetInformation(
+                                cl_srv,
+                                nk_ntabi::alpc::ALPC_COMPLETION_LIST_RUNDOWN_INFORMATION,
+                                core::ptr::null(),
+                                0,
+                            )
+                        };
+                        // SAFETY: kernel stack pointers.
+                        let st_dg2 = unsafe {
+                            crate::syscall::nt::NtAlpcSendWaitReceivePort(
+                                cl_cli,
+                                nk_ntabi::alpc::ALPC_MSGFLG_RELEASE_MESSAGE,
+                                &raw mut dg.hdr,
+                                core::ptr::null_mut(),
+                                core::ptr::null_mut(),
+                                core::ptr::null_mut(),
+                                core::ptr::null_mut(),
+                                core::ptr::null(),
+                            )
+                        };
+                        // SAFETY: kernel stack pointers.
+                        let st_rm3 = unsafe {
+                            crate::syscall::nt::NtRemoveIoCompletion(
+                                cl_iocp,
+                                &raw mut iocp_key,
+                                &raw mut iocp_apc,
+                                &raw mut iosb,
+                                &raw const zto,
+                            )
+                        };
+                        let mut rdg = Dg4 {
+                            hdr: <PORT_MESSAGE as crate::syscall::pod::FromBytes>::read_from(
+                                &[0u8; size_of::<PORT_MESSAGE>()],
+                            )
+                            .ok_or("zero PORT_MESSAGE")?,
+                            val: 0,
+                        };
+                        let mut rdg_len = size_of::<Dg4>();
+                        // SAFETY: kernel stack pointers.
+                        let st_rcv_fb = unsafe {
+                            crate::syscall::nt::NtAlpcSendWaitReceivePort(
+                                cl_srv,
+                                0,
+                                core::ptr::null_mut(),
+                                core::ptr::null_mut(),
+                                &raw mut rdg.hdr,
+                                &raw mut rdg_len,
+                                core::ptr::null_mut(),
+                                &raw const zto,
+                            )
+                        };
+                        // Class 7 (unregister) releases pinned frames.
+                        // SAFETY: kernel stack pointers.
+                        let st_u7 = unsafe {
+                            crate::syscall::nt::NtAlpcSetInformation(
+                                cl_srv,
+                                nk_ntabi::alpc::ALPC_UNREGISTER_COMPLETION_LIST_INFORMATION,
+                                core::ptr::null(),
+                                0,
+                            )
+                        };
+                        if st_rd != STATUS_SUCCESS
+                            || st_dg2 != STATUS_SUCCESS
+                            || st_rm3 != STATUS_SUCCESS
+                            || iocp_apc.addr() != 0
+                            || st_rcv_fb != STATUS_SUCCESS
+                            || rdg.val != 0x1122_3344
+                            || st_u7 != STATUS_SUCCESS
+                        {
+                            return Err("CL rundown fallback / unregister failed");
+                        }
+                        Ok(())
+                    })();
+                    if !cl_comm.is_null() {
+                        let _ = zw::ZwClose(cl_comm);
+                    }
+                    if !cl_cli.is_null() {
+                        let _ = zw::ZwClose(cl_cli);
+                    }
+                    if !cl_srv.is_null() {
+                        let _ = zw::ZwClose(cl_srv);
+                    }
+                    if !cl_iocp.is_null() {
+                        let _ = zw::ZwClose(cl_iocp);
+                    }
+                    let mut free_base = cl_buf.cast::<c_void>();
+                    let mut free_sz = 0usize;
+                    // SAFETY: freeing our own user allocation after unregister/close.
+                    let _ = unsafe {
+                        zw::ZwFreeVirtualMemory(
+                            nk_ntabi::ob::Handle::CURRENT_PROCESS,
+                            &raw mut free_base,
+                            &raw mut free_sz,
+                            0x8000, // MEM_RELEASE
+                        )
+                    };
+                    cl_res
+                })??;
+            }
+
+            // 11. Legacy LPC parity: `NtRequestPort`, `NtImpersonateClientOfPort`,
+            //     `NtReplyWaitReplyPort`, `NtQueryInformationPort`,
+            //     `NtQueryPortInformationProcess`, `NtCompleteConnectPort`,
+            //     unanswered `NtConnectPort` -> `STATUS_PORT_CONNECTION_REFUSED`,
+            //     and bidirectional `PORT_VIEW` / `REMOTE_PORT_VIEW` exchange.
+            {
+                with_attached_proc(b"h-lpc-par.exe", |proc_ptr| -> Result<(), &'static str> {
+                    // `NtQueryPortInformationProcess`: 0 before exception port, 1 after.
+                    let st_qp0 = crate::syscall::nt::NtQueryPortInformationProcess();
+                    if st_qp0 != STATUS_SUCCESS {
+                        return Err("NtQueryPortInformationProcess not 0 before exception port");
+                    }
+
+                    // Create a legacy LPC port.
+                    let lname: Vec<u16> = "\\NkLpcParityTest".encode_utf16().collect();
+                    let lus = UNICODE_STRING {
+                        Length: (lname.len() * 2) as u16,
+                        MaximumLength: (lname.len() * 2) as u16,
+                        Buffer: lname.as_ptr().cast_mut(),
+                    };
+                    let loa = OBJECT_ATTRIBUTES {
+                        Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+                        RootDirectory: core::ptr::null_mut(),
+                        ObjectName: &raw const lus,
+                        Attributes: 0,
+                        SecurityDescriptor: core::ptr::null_mut(),
+                        SecurityQualityOfService: core::ptr::null_mut(),
+                    };
+                    let mut lpc_srv = nk_ntabi::ob::Handle::NULL;
+                    // SAFETY: kernel stack pointers.
+                    let st_cp = unsafe {
+                        crate::syscall::nt::NtCreatePort(
+                            &raw mut lpc_srv,
+                            &raw const loa,
+                            256,
+                            328,
+                            0,
+                        )
+                    };
+                    if st_cp != STATUS_SUCCESS {
+                        return Err("NtCreatePort(\\NkLpcParityTest) failed");
+                    }
+
+                    // Attach as process exception port -> `NtQueryPortInformationProcess` == 1,
+                    // then clear back to null -> 0.
+                    let mut raw_srv = lpc_srv.as_raw();
+                    // SAFETY: kernel stack pointers.
+                    let st_set_ep = unsafe {
+                        crate::syscall::nt::NtSetInformationProcess(
+                            nk_ntabi::ob::Handle::CURRENT_PROCESS,
+                            8, // ProcessExceptionPort
+                            (&raw mut raw_srv).cast(),
+                            size_of::<*mut c_void>() as u32,
+                        )
+                    };
+                    let st_qp1 = crate::syscall::nt::NtQueryPortInformationProcess();
+                    let mut null_ep: *mut c_void = core::ptr::null_mut();
+                    // SAFETY: kernel stack pointers.
+                    let _ = unsafe {
+                        crate::syscall::nt::NtSetInformationProcess(
+                            nk_ntabi::ob::Handle::CURRENT_PROCESS,
+                            8,
+                            (&raw mut null_ep).cast(),
+                            size_of::<*mut c_void>() as u32,
+                        )
+                    };
+                    let st_qp2 = crate::syscall::nt::NtQueryPortInformationProcess();
+                    if st_set_ep != STATUS_SUCCESS || st_qp1 != 1 || st_qp2 != 0 {
+                        let _ = zw::ZwClose(lpc_srv);
+                        return Err("NtQueryPortInformationProcess did not track exception port");
+                    }
+
+                    // `NtQueryInformationPort`: returns 0 bytes + STATUS_SUCCESS on valid port.
+                    let mut qrl = 99u32;
+                    let mut qbuf = [0u8; 16];
+                    // SAFETY: kernel stack pointers.
+                    let st_qip = unsafe {
+                        crate::syscall::nt::NtQueryInformationPort(
+                            lpc_srv,
+                            0,
+                            qbuf.as_mut_ptr().cast(),
+                            16,
+                            &raw mut qrl,
+                        )
+                    };
+                    if st_qip != STATUS_SUCCESS || qrl != 0 {
+                        let _ = zw::ZwClose(lpc_srv);
+                        return Err("NtQueryInformationPort failed");
+                    }
+
+                    // `NtCompleteConnectPort`: valid port succeeds, bad handle fails.
+                    let st_cc_ok = crate::syscall::nt::NtCompleteConnectPort(lpc_srv);
+                    let st_cc_bad = crate::syscall::nt::NtCompleteConnectPort(
+                        nk_ntabi::ob::Handle::from_usize(0xDEAD),
+                    );
+                    if st_cc_ok != STATUS_SUCCESS
+                        || st_cc_bad != nk_ntabi::status::STATUS_INVALID_PORT_HANDLE
+                    {
+                        let _ = zw::ZwClose(lpc_srv);
+                        return Err("NtCompleteConnectPort validation failed");
+                    }
+
+                    // Bidirectional `PORT_VIEW` / `REMOTE_PORT_VIEW` handshake via
+                    // `NtConnectPort` + `NtAcceptConnectPort` using a helper thread.
+                    let mut cli_sec = nk_ntabi::ob::Handle::NULL;
+                    let mut srv_sec = nk_ntabi::ob::Handle::NULL;
+                    let max_sz = 4096i64;
+                    // SAFETY: kernel stack pointers.
+                    let st_cs = unsafe {
+                        zw::ZwCreateSection(
+                            &raw mut cli_sec,
+                            0x000F_001F,
+                            core::ptr::null(),
+                            &raw const max_sz,
+                            PAGE_READWRITE,
+                            0x0800_0000, // SEC_COMMIT
+                            nk_ntabi::ob::Handle::NULL,
+                        )
+                    };
+                    // SAFETY: kernel stack pointers.
+                    let st_ss = unsafe {
+                        zw::ZwCreateSection(
+                            &raw mut srv_sec,
+                            0x000F_001F,
+                            core::ptr::null(),
+                            &raw const max_sz,
+                            PAGE_READWRITE,
+                            0x0800_0000, // SEC_COMMIT
+                            nk_ntabi::ob::Handle::NULL,
+                        )
+                    };
+                    if st_cs != STATUS_SUCCESS || st_ss != STATUS_SUCCESS {
+                        if !cli_sec.is_null() {
+                            let _ = zw::ZwClose(cli_sec);
+                        }
+                        if !srv_sec.is_null() {
+                            let _ = zw::ZwClose(srv_sec);
+                        }
+                        let _ = zw::ZwClose(lpc_srv);
+                        return Err("ZwCreateSection for LPC views failed");
+                    }
+
+                    // Connect using async `NtAlpcConnectPort`? No — test real `NtConnectPort`
+                    // with `PORT_VIEW` / `REMOTE_PORT_VIEW` from a sibling kernel thread
+                    // attached to this same user process, or even simpler: spawn a kernel
+                    // thread that runs `NtListenPort` + `NtAcceptConnectPort`!
+                    // Even simpler: use `NtAlpcConnectPort`? Wait — `NtConnectPort` is
+                    // synchronous, so run the server accept on a worker thread attached
+                    // to the current process (`KeStackAttachProcess`)!
+                    let cur_proc_ptr = proc_ptr;
+                    let srv_h_raw = lpc_srv.as_raw().addr();
+                    let srv_sec_raw = srv_sec.as_raw().addr();
+                    static LPC_SRV_DONE: core::sync::atomic::AtomicBool =
+                        core::sync::atomic::AtomicBool::new(false);
+                    static LPC_SRV_OK: core::sync::atomic::AtomicBool =
+                        core::sync::atomic::AtomicBool::new(false);
+                    static LPC_SRV_COMM_H: core::sync::atomic::AtomicUsize =
+                        core::sync::atomic::AtomicUsize::new(0);
+                    static LPC_SRV_CTX: core::sync::atomic::AtomicUsize =
+                        core::sync::atomic::AtomicUsize::new(0);
+                    struct LpcAcceptCtx {
+                        proc_ptr: usize,
+                        srv_h: usize,
+                        srv_sec_h: usize,
+                    }
+                    let accept_ctx = alloc::boxed::Box::new(LpcAcceptCtx {
+                        proc_ptr: cur_proc_ptr.addr(),
+                        srv_h: srv_h_raw,
+                        srv_sec_h: srv_sec_raw,
+                    });
+                    LPC_SRV_DONE.store(false, Ordering::Release);
+                    LPC_SRV_OK.store(false, Ordering::Release);
+                    LPC_SRV_COMM_H.store(0, Ordering::Release);
+                    LPC_SRV_CTX.store(
+                        alloc::boxed::Box::into_raw(accept_ctx).addr(),
+                        Ordering::Release,
+                    );
+
+                    /// # Safety
+                    /// Invoked by `PsCreateSystemThread` while `LPC_SRV_CTX` holds a live `LpcAcceptCtx`.
+                    unsafe extern "C" fn lpc_accept_worker(_arg: *mut c_void) {
+                        let ptr = LPC_SRV_CTX.swap(0, Ordering::AcqRel);
+                        // SAFETY: single ownership transferred from spawning thread.
+                        let ctx = unsafe {
+                            alloc::boxed::Box::from_raw(core::ptr::with_exposed_provenance_mut::<
+                                LpcAcceptCtx,
+                            >(ptr))
+                        };
+                        let mut apc = MaybeUninit::<KAPC_STATE>::zeroed();
+                        // SAFETY: `ctx.proc_ptr` stays alive until `LPC_SRV_DONE`.
+                        unsafe {
+                            crate::process::exports::KeStackAttachProcess(
+                                core::ptr::with_exposed_provenance_mut(ctx.proc_ptr),
+                                apc.as_mut_ptr(),
+                            );
+                        }
+                        let mut ok = false;
+                        let mut req: PORT_MESSAGE =
+                            <PORT_MESSAGE as crate::syscall::pod::FromBytes>::read_from(
+                                &[0u8; size_of::<PORT_MESSAGE>()],
+                            )
+                            .unwrap_or(PORT_MESSAGE {
+                                DataLength: 0,
+                                TotalLength: 0,
+                                Type: 0,
+                                DataInfoOffset: 0,
+                                ClientId: nk_ntabi::user::CLIENT_ID {
+                                    UniqueProcess: nk_ntabi::ob::Handle::NULL,
+                                    UniqueThread: nk_ntabi::ob::Handle::NULL,
+                                },
+                                MessageId: 0,
+                                _pad: 0,
+                                ClientViewSizeOrCallbackId: 0,
+                            });
+                        // SAFETY: kernel stack pointers.
+                        let st_l = unsafe {
+                            crate::syscall::nt::NtListenPort(
+                                nk_ntabi::ob::Handle::from_usize(ctx.srv_h),
+                                &raw mut req,
+                            )
+                        };
+                        if st_l == STATUS_SUCCESS {
+                            let mut sv = nk_ntabi::alpc::PORT_VIEW {
+                                Length: size_of::<nk_ntabi::alpc::PORT_VIEW>() as u32,
+                                _pad: 0,
+                                SectionHandle: nk_ntabi::ob::Handle::from_usize(ctx.srv_sec_h),
+                                SectionOffset: 0,
+                                _pad2: 0,
+                                ViewSize: 4096,
+                                ViewBase: nk_ntabi::UserVa::NULL,
+                                ViewRemoteBase: nk_ntabi::UserVa::NULL,
+                            };
+                            let mut cv = nk_ntabi::alpc::REMOTE_PORT_VIEW {
+                                Length: size_of::<nk_ntabi::alpc::REMOTE_PORT_VIEW>() as u32,
+                                _pad: 0,
+                                ViewSize: 0,
+                                ViewBase: nk_ntabi::UserVa::NULL,
+                            };
+                            let mut comm_h = nk_ntabi::ob::Handle::NULL;
+                            // SAFETY: kernel stack pointers.
+                            let st_a = unsafe {
+                                crate::syscall::nt::NtAcceptConnectPort(
+                                    &raw mut comm_h,
+                                    core::ptr::without_provenance_mut(0x5555),
+                                    &raw const req,
+                                    1,
+                                    &raw mut sv,
+                                    &raw mut cv,
+                                )
+                            };
+                            if st_a == STATUS_SUCCESS
+                                && !sv.ViewBase.is_null()
+                                && !cv.ViewBase.is_null()
+                            {
+                                // Write 0xCAFE_BABE into server's view so client can read it.
+                                if let Some(r) = memory::user::UserRange::new(sv.ViewBase.addr(), 4)
+                                {
+                                    memory::user::copy_to_user(r, &0xCAFE_BABEu32.to_le_bytes())
+                                        .ok();
+                                }
+                                // Unmap server's temporary local mappings after writing/checking.
+                                // SAFETY: kernel-mode unmap of our own mapped views.
+                                let _ = unsafe {
+                                    crate::syscall::nt::NtUnmapViewOfSection(
+                                        nk_ntabi::ob::Handle::CURRENT_PROCESS,
+                                        core::ptr::with_exposed_provenance_mut(sv.ViewBase.addr()),
+                                    )
+                                };
+                                // SAFETY: kernel-mode unmap of our own mapped views.
+                                let _ = unsafe {
+                                    crate::syscall::nt::NtUnmapViewOfSection(
+                                        nk_ntabi::ob::Handle::CURRENT_PROCESS,
+                                        core::ptr::with_exposed_provenance_mut(cv.ViewBase.addr()),
+                                    )
+                                };
+                                let _ = crate::syscall::nt::NtCompleteConnectPort(comm_h);
+                                LPC_SRV_COMM_H.store(comm_h.as_raw().addr(), Ordering::Release);
+                                ok = true;
+                            }
+                        }
+                        // SAFETY: matching attach above.
+                        unsafe {
+                            crate::process::exports::KeUnstackDetachProcess(apc.as_mut_ptr())
+                        };
+                        LPC_SRV_OK.store(ok, Ordering::Release);
+                        LPC_SRV_DONE.store(true, Ordering::Release);
+                    }
+
+                    let mut th_raw: *mut c_void = core::ptr::null_mut();
+                    // SAFETY: valid kernel thread entry point.
+                    let st_th = unsafe {
+                        crate::process::exports::PsCreateSystemThread(
+                            &raw mut th_raw,
+                            0x001F_FFFF,
+                            core::ptr::null_mut(),
+                            core::ptr::null_mut(),
+                            core::ptr::null_mut(),
+                            Some(lpc_accept_worker),
+                            core::ptr::null_mut(),
+                        )
+                    };
+                    let th_h = nk_ntabi::ob::Handle::from_raw(th_raw);
+                    if st_th != STATUS_SUCCESS {
+                        let ptr = LPC_SRV_CTX.swap(0, Ordering::AcqRel);
+                        if ptr != 0 {
+                            // SAFETY: reclaim ctx on thread creation failure.
+                            drop(unsafe {
+                                alloc::boxed::Box::from_raw(
+                                    core::ptr::with_exposed_provenance_mut::<LpcAcceptCtx>(ptr),
+                                )
+                            });
+                        }
+                        let _ = zw::ZwClose(cli_sec);
+                        let _ = zw::ZwClose(srv_sec);
+                        let _ = zw::ZwClose(lpc_srv);
+                        return Err("PsCreateSystemThread for LPC accept failed");
+                    }
+
+                    let qos = nk_ntabi::se::SECURITY_QUALITY_OF_SERVICE {
+                        Length: size_of::<nk_ntabi::se::SECURITY_QUALITY_OF_SERVICE>() as u32,
+                        ImpersonationLevel: nk_alpc::SECURITY_IMPERSONATION,
+                        ContextTrackingMode: 1,
+                        EffectiveOnly: 0,
+                    };
+                    let mut cli_v = nk_ntabi::alpc::PORT_VIEW {
+                        Length: size_of::<nk_ntabi::alpc::PORT_VIEW>() as u32,
+                        _pad: 0,
+                        SectionHandle: cli_sec,
+                        SectionOffset: 0,
+                        _pad2: 0,
+                        ViewSize: 4096,
+                        ViewBase: nk_ntabi::UserVa::NULL,
+                        ViewRemoteBase: nk_ntabi::UserVa::NULL,
+                    };
+                    let mut srv_rv = nk_ntabi::alpc::REMOTE_PORT_VIEW {
+                        Length: size_of::<nk_ntabi::alpc::REMOTE_PORT_VIEW>() as u32,
+                        _pad: 0,
+                        ViewSize: 0,
+                        ViewBase: nk_ntabi::UserVa::NULL,
+                    };
+                    let mut lpc_cli = nk_ntabi::ob::Handle::NULL;
+                    let mut max_ml = 0u32;
+                    // SAFETY: kernel stack pointers.
+                    let st_conn = unsafe {
+                        crate::syscall::nt::NtConnectPort(
+                            &raw mut lpc_cli,
+                            &raw const lus,
+                            &raw const qos,
+                            &raw mut cli_v,
+                            &raw mut srv_rv,
+                            &raw mut max_ml,
+                            core::ptr::null_mut(),
+                            core::ptr::null_mut(),
+                        )
+                    };
+                    while !LPC_SRV_DONE.load(Ordering::Acquire) {
+                        thread::yield_now();
+                    }
+                    // Wait for system thread handle so it finishes exiting cleanly before leak snapshot.
+                    // SAFETY: valid thread handle.
+                    let _ = unsafe {
+                        crate::syscall::nt::NtWaitForSingleObject(th_h, 0, core::ptr::null())
+                    };
+                    let _ = zw::ZwClose(th_h);
+
+                    let mut cli_read_srv = 0u32;
+                    if !srv_rv.ViewBase.is_null() {
+                        let mut b = [0u8; 4];
+                        if let Some(r) = memory::user::UserRange::new(srv_rv.ViewBase.addr(), 4)
+                            && memory::user::copy_from_user(&mut b, r).is_ok()
+                        {
+                            cli_read_srv = u32::from_le_bytes(b);
+                        }
+                        // SAFETY: kernel-mode unmap of our own mapped view.
+                        let _ = unsafe {
+                            crate::syscall::nt::NtUnmapViewOfSection(
+                                nk_ntabi::ob::Handle::CURRENT_PROCESS,
+                                core::ptr::with_exposed_provenance_mut(srv_rv.ViewBase.addr()),
+                            )
+                        };
+                    }
+                    if !cli_v.ViewBase.is_null() {
+                        // SAFETY: kernel-mode unmap of our own mapped view.
+                        let _ = unsafe {
+                            crate::syscall::nt::NtUnmapViewOfSection(
+                                nk_ntabi::ob::Handle::CURRENT_PROCESS,
+                                core::ptr::with_exposed_provenance_mut(cli_v.ViewBase.addr()),
+                            )
+                        };
+                    }
+
+                    let lpc_comm =
+                        nk_ntabi::ob::Handle::from_usize(LPC_SRV_COMM_H.load(Ordering::Acquire));
+
+                    // Test `NtRequestPort`, `NtImpersonateClientOfPort`, `NtReplyWaitReplyPort`.
+                    let mut rp_ok = false;
+                    let mut imp_lpc_ok = false;
+                    let mut rwr_bad_ok = false;
+                    if st_conn == STATUS_SUCCESS && !lpc_comm.is_null() {
+                        #[repr(C)]
+                        struct Dg4 {
+                            hdr: PORT_MESSAGE,
+                            val: u32,
+                        }
+                        let mut req_dg = Dg4 {
+                            hdr: <PORT_MESSAGE as crate::syscall::pod::FromBytes>::read_from(
+                                &[0u8; size_of::<PORT_MESSAGE>()],
+                            )
+                            .ok_or("zero PORT_MESSAGE")?,
+                            val: 0xABCD_0001,
+                        };
+                        req_dg.hdr.DataLength = 4;
+                        req_dg.hdr.TotalLength = (size_of::<PORT_MESSAGE>() + 4) as u16;
+                        // SAFETY: kernel stack pointers.
+                        let st_rp = unsafe {
+                            crate::syscall::nt::NtRequestPort(lpc_cli, &raw const req_dg.hdr)
+                        };
+                        let mut rcv_dg = Dg4 {
+                            hdr: <PORT_MESSAGE as crate::syscall::pod::FromBytes>::read_from(
+                                &[0u8; size_of::<PORT_MESSAGE>()],
+                            )
+                            .ok_or("zero PORT_MESSAGE")?,
+                            val: 0,
+                        };
+                        let mut rctx: *mut c_void = core::ptr::null_mut();
+                        let zto = 0i64;
+                        // SAFETY: kernel stack pointers.
+                        let st_rcv = unsafe {
+                            crate::syscall::nt::NtReplyWaitReceivePortEx(
+                                lpc_srv,
+                                &raw mut rctx,
+                                core::ptr::null(),
+                                &raw mut rcv_dg.hdr,
+                                &raw const zto,
+                            )
+                        };
+                        rp_ok = st_rp == STATUS_SUCCESS
+                            && st_rcv == STATUS_SUCCESS
+                            && (rcv_dg.hdr.Type & 0xFF) == nk_ntabi::alpc::LPC_DATAGRAM
+                            && rcv_dg.val == 0xABCD_0001
+                            && rctx.addr() == 0x5555;
+                        // `NtImpersonateClientOfPort` rejects LPC_DATAGRAM (expects_reply == false)
+                        // with STATUS_REPLY_MESSAGE_MISMATCH (measured on Windows 10 19045.2006).
+                        // SAFETY: kernel stack pointers.
+                        let st_imp = unsafe {
+                            crate::syscall::nt::NtImpersonateClientOfPort(
+                                lpc_srv,
+                                &raw const rcv_dg.hdr,
+                            )
+                        };
+                        imp_lpc_ok = st_imp == nk_ntabi::status::STATUS_REPLY_MESSAGE_MISMATCH;
+                        // `NtReplyWaitReplyPort` with bad MessageId -> STATUS_INVALID_MESSAGE
+                        // (measured on Windows 10 19045.2006).
+                        let mut bad_rwr: PORT_MESSAGE =
+                            <PORT_MESSAGE as crate::syscall::pod::FromBytes>::read_from(
+                                &[0u8; size_of::<PORT_MESSAGE>()],
+                            )
+                            .ok_or("zero PORT_MESSAGE")?;
+                        bad_rwr.TotalLength = size_of::<PORT_MESSAGE>() as u16;
+                        bad_rwr.MessageId = 0xDEAD_BEEF;
+                        // SAFETY: kernel stack pointers.
+                        let st_rwr_bad = unsafe {
+                            crate::syscall::nt::NtReplyWaitReplyPort(lpc_comm, &raw mut bad_rwr)
+                        };
+                        rwr_bad_ok = st_rwr_bad == nk_ntabi::status::STATUS_INVALID_MESSAGE;
+                    }
+
+                    if !lpc_comm.is_null() {
+                        let _ = zw::ZwClose(lpc_comm);
+                    }
+                    if !lpc_cli.is_null() {
+                        let _ = zw::ZwClose(lpc_cli);
+                    }
+                    let _ = zw::ZwClose(cli_sec);
+                    let _ = zw::ZwClose(srv_sec);
+                    let _ = zw::ZwClose(lpc_srv);
+
+                    if st_conn != STATUS_SUCCESS
+                        || !LPC_SRV_OK.load(Ordering::Acquire)
+                        || cli_v.ViewRemoteBase.is_null()
+                        || cli_read_srv != 0xCAFE_BABE
+                    {
+                        return Err("Legacy LPC bidirectional PORT_VIEW / REMOTE_PORT_VIEW failed");
+                    }
+                    if !rp_ok || !imp_lpc_ok || !rwr_bad_ok {
+                        return Err(
+                            "Legacy LPC NtRequestPort / Impersonate / ReplyWaitReply failed",
+                        );
+                    }
+                    Ok(())
+                })??;
             }
             Ok(())
         })();
@@ -6305,8 +8090,13 @@ nk_harden_ss_end:
                         &[0u8; size_of::<PORT_MESSAGE>()],
                     )
                     .ok_or("zero PORT_MESSAGE")?;
+                // Client sends a sync request with a 1ms timeout while unreceived
+                // (also carrying non-zero stale `MessageId` as `CsrClientCallServer`
+                // does on stack buffers — `ALPC_MSGFLG_SYNC_REQUEST` ignores it):
+                // Windows turns the queued message in place into `LPC_CANCELED` (0x000c).
                 let mut reply_buf = req;
                 req.TotalLength = size_of::<PORT_MESSAGE>() as u16;
+                req.MessageId = 0x7FFF_9EAB;
                 let mut reply_len = size_of::<PORT_MESSAGE>();
                 let short_to: i64 = -10_000; // 1 ms
                 // SAFETY: kernel pointers.
@@ -6322,7 +8112,6 @@ nk_harden_ss_end:
                         &raw const short_to,
                     )
                 };
-                // Server receives the now-abandoned request and tries to reply.
                 let mut srv_msg: PORT_MESSAGE =
                     <PORT_MESSAGE as crate::syscall::pod::FromBytes>::read_from(
                         &[0u8; size_of::<PORT_MESSAGE>()],
@@ -6342,27 +8131,268 @@ nk_harden_ss_end:
                         &raw const short_to,
                     )
                 };
-                let mut st_reply = STATUS_SUCCESS;
-                if st_recv == STATUS_SUCCESS {
-                    // Server replies to the abandoned message as RPC does
-                    // (a release of it on the connection port). The client's
-                    // port is still connected, so the reply succeeds and is
-                    // dropped, and the `DELIVERED_SENDERS` entry goes.
-                    // SAFETY: kernel pointers.
-                    st_reply = unsafe {
-                        crate::syscall::nt::NtAlpcSendWaitReceivePort(
-                            srv_port,
-                            ALPC_MSGFLG_RELEASE_MESSAGE,
-                            &raw mut srv_msg,
-                            core::ptr::null_mut(),
-                            core::ptr::null_mut(),
-                            core::ptr::null_mut(),
-                            core::ptr::null_mut(),
-                            core::ptr::null(),
-                        )
-                    };
+                let unrecv_canceled_ok = st_req == STATUS_TIMEOUT
+                    && st_recv == STATUS_SUCCESS
+                    && srv_msg.Type == nk_ntabi::alpc::LPC_CANCELED
+                    && srv_msg.DataLength == 0
+                    && srv_msg.MessageId != 0
+                    && srv_msg.ClientViewSizeOrCallbackId != 0;
+
+                // Async send with `ALPC_MESSAGE_CONTEXT_ATTRIBUTE`: header stays
+                // untouched while `ALPC_CONTEXT_ATTR` receives kernel-assigned
+                // `MessageId` + `CallbackId` and preserves `MessageContext`.
+                #[repr(C)]
+                struct SendCtxAttrBuf {
+                    hdr: nk_ntabi::alpc::ALPC_MESSAGE_ATTRIBUTES,
+                    ctx: nk_ntabi::alpc::ALPC_CONTEXT_ATTR,
                 }
-                let after_senders = crate::alpc::delivered_sender_count();
+                let mut ctx_buf = SendCtxAttrBuf {
+                    hdr: nk_ntabi::alpc::ALPC_MESSAGE_ATTRIBUTES {
+                        AllocatedAttributes: nk_ntabi::alpc::ALPC_MESSAGE_CONTEXT_ATTRIBUTE,
+                        ValidAttributes: nk_ntabi::alpc::ALPC_MESSAGE_CONTEXT_ATTRIBUTE,
+                    },
+                    ctx: nk_ntabi::alpc::ALPC_CONTEXT_ATTR {
+                        PortContext: nk_ntabi::user::UserVa::NULL,
+                        MessageContext: nk_ntabi::user::UserVa::from_usize(0xCAFE_1234),
+                        Sequence: 0,
+                        MessageId: 0,
+                        CallbackId: 0,
+                        _pad: 0,
+                    },
+                };
+                let mut async_req = req;
+                async_req.MessageId = 0;
+                async_req.ClientViewSizeOrCallbackId = 0x7777;
+                // SAFETY: kernel stack buffers.
+                let st_async_send = unsafe {
+                    crate::syscall::nt::NtAlpcSendWaitReceivePort(
+                        cli_port,
+                        0,
+                        &raw mut async_req,
+                        &raw mut ctx_buf.hdr,
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                        core::ptr::null(),
+                    )
+                };
+                let async_ctx_ok = st_async_send == STATUS_SUCCESS
+                    && async_req.MessageId == 0
+                    && async_req.ClientViewSizeOrCallbackId == 0x7777
+                    && ctx_buf.ctx.MessageId != 0
+                    && ctx_buf.ctx.CallbackId != 0
+                    && ctx_buf.ctx.CallbackId != 0x7777
+                    && ctx_buf.ctx.MessageContext.addr() == 0xCAFE_1234;
+                // Server retrieves the async request so it is held; test cancel
+                // semantics (`STATUS_MESSAGE_RETRIEVED`, `STATUS_PENDING`,
+                // `STATUS_REQUEST_CANCELED`, `STATUS_INVALID_MESSAGE`).
+                srv_len = size_of::<PORT_MESSAGE>();
+                // SAFETY: kernel stack pointers.
+                let st_recv_a = unsafe {
+                    crate::syscall::nt::NtAlpcSendWaitReceivePort(
+                        srv_port,
+                        0,
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                        &raw mut srv_msg,
+                        &raw mut srv_len,
+                        core::ptr::null_mut(),
+                        &raw const short_to,
+                    )
+                };
+                let mut cancel_ctx = ctx_buf.ctx;
+                // SAFETY: kernel stack pointer.
+                let st_canc_bad_flags = unsafe {
+                    crate::syscall::nt::NtAlpcCancelMessage(srv_port, 0x10, &raw mut cancel_ctx)
+                };
+                let mut zero_ctx = cancel_ctx;
+                zero_ctx.MessageId = 0;
+                // SAFETY: kernel stack pointer.
+                let st_canc_zero = unsafe {
+                    crate::syscall::nt::NtAlpcCancelMessage(srv_port, 0, &raw mut zero_ctx)
+                };
+                // Client cancels held request -> `STATUS_MESSAGE_RETRIEVED`.
+                // SAFETY: kernel stack pointer.
+                let st_canc_cli = unsafe {
+                    crate::syscall::nt::NtAlpcCancelMessage(cli_port, 0, &raw mut cancel_ctx)
+                };
+                // Server cancels held request -> `STATUS_PENDING` + client gets `LPC_CANCELED`.
+                // SAFETY: kernel stack pointer.
+                let st_canc_srv1 = unsafe {
+                    crate::syscall::nt::NtAlpcCancelMessage(srv_port, 0, &raw mut cancel_ctx)
+                };
+                // Second server cancel -> `STATUS_REQUEST_CANCELED`.
+                // SAFETY: kernel stack pointer.
+                let st_canc_srv2 = unsafe {
+                    crate::syscall::nt::NtAlpcCancelMessage(srv_port, 0, &raw mut cancel_ctx)
+                };
+                // Server's 1st reply consumes tombstone -> `STATUS_REQUEST_CANCELED`;
+                // 2nd reply -> `STATUS_INVALID_MESSAGE`.
+                // SAFETY: kernel stack pointer.
+                let st_rep_after_canc1 = unsafe {
+                    crate::syscall::nt::NtAlpcSendWaitReceivePort(
+                        srv_port,
+                        ALPC_MSGFLG_RELEASE_MESSAGE,
+                        &raw mut srv_msg,
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                        core::ptr::null(),
+                    )
+                };
+                // SAFETY: kernel stack pointer.
+                let st_rep_after_canc2 = unsafe {
+                    crate::syscall::nt::NtAlpcSendWaitReceivePort(
+                        srv_port,
+                        ALPC_MSGFLG_RELEASE_MESSAGE,
+                        &raw mut srv_msg,
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                        core::ptr::null(),
+                    )
+                };
+                let mut cli_canc_msg = req;
+                let mut cli_canc_len = size_of::<PORT_MESSAGE>();
+                // SAFETY: kernel stack pointers.
+                let st_cli_got_canc = unsafe {
+                    crate::syscall::nt::NtAlpcSendWaitReceivePort(
+                        cli_port,
+                        0,
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                        &raw mut cli_canc_msg,
+                        &raw mut cli_canc_len,
+                        core::ptr::null_mut(),
+                        &raw const short_to,
+                    )
+                };
+                let cancel_ok = st_recv_a == STATUS_SUCCESS
+                    && st_canc_bad_flags == STATUS_INVALID_PARAMETER
+                    && st_canc_zero == nk_ntabi::status::STATUS_MESSAGE_NOT_FOUND
+                    && st_canc_cli == nk_ntabi::status::STATUS_MESSAGE_RETRIEVED
+                    && st_canc_srv1 == STATUS_PENDING
+                    && st_canc_srv2 == nk_ntabi::status::STATUS_REQUEST_CANCELED
+                    && st_rep_after_canc1 == nk_ntabi::status::STATUS_REQUEST_CANCELED
+                    && st_rep_after_canc2 == nk_ntabi::status::STATUS_INVALID_MESSAGE
+                    && st_cli_got_canc == STATUS_SUCCESS
+                    && cli_canc_msg.Type == nk_ntabi::alpc::LPC_CANCELED
+                    && cli_canc_msg.MessageId == ctx_buf.ctx.MessageId;
+
+                // Continuation without `RELEASE_MESSAGE` transfers ownership to
+                // client; server's later release fails with `STATUS_ACCESS_DENIED`.
+                let mut cont_req = req;
+                cont_req.MessageId = 0;
+                // SAFETY: kernel stack pointers.
+                let _ = unsafe {
+                    crate::syscall::nt::NtAlpcSendWaitReceivePort(
+                        cli_port,
+                        0,
+                        &raw mut cont_req,
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                        core::ptr::null(),
+                    )
+                };
+                srv_len = size_of::<PORT_MESSAGE>();
+                // SAFETY: kernel stack pointers.
+                let _ = unsafe {
+                    crate::syscall::nt::NtAlpcSendWaitReceivePort(
+                        srv_port,
+                        0,
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                        &raw mut srv_msg,
+                        &raw mut srv_len,
+                        core::ptr::null_mut(),
+                        &raw const short_to,
+                    )
+                };
+                // Continue without `ALPC_MSGFLG_RELEASE_MESSAGE`.
+                // SAFETY: kernel stack pointer.
+                let st_cont = unsafe {
+                    crate::syscall::nt::NtAlpcSendWaitReceivePort(
+                        srv_port,
+                        0,
+                        &raw mut srv_msg,
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                        core::ptr::null(),
+                    )
+                };
+                // Server no longer owns the message -> `STATUS_ACCESS_DENIED`.
+                // SAFETY: kernel stack pointer.
+                let st_cont_denied = unsafe {
+                    crate::syscall::nt::NtAlpcSendWaitReceivePort(
+                        srv_port,
+                        ALPC_MSGFLG_RELEASE_MESSAGE,
+                        &raw mut srv_msg,
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                        core::ptr::null(),
+                    )
+                };
+                // Client receives continuation and releases it back to server.
+                let mut cli_cont = req;
+                let mut cli_cont_len = size_of::<PORT_MESSAGE>();
+                // SAFETY: kernel stack pointers.
+                let st_cli_cont = unsafe {
+                    crate::syscall::nt::NtAlpcSendWaitReceivePort(
+                        cli_port,
+                        0,
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                        &raw mut cli_cont,
+                        &raw mut cli_cont_len,
+                        core::ptr::null_mut(),
+                        &raw const short_to,
+                    )
+                };
+                // SAFETY: kernel stack pointer.
+                let st_cli_rel = unsafe {
+                    crate::syscall::nt::NtAlpcSendWaitReceivePort(
+                        cli_port,
+                        ALPC_MSGFLG_RELEASE_MESSAGE,
+                        &raw mut cli_cont,
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                        core::ptr::null(),
+                    )
+                };
+                srv_len = size_of::<PORT_MESSAGE>();
+                // SAFETY: kernel stack pointers.
+                let st_srv_fin = unsafe {
+                    crate::syscall::nt::NtAlpcSendWaitReceivePort(
+                        srv_port,
+                        0,
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                        &raw mut srv_msg,
+                        &raw mut srv_len,
+                        core::ptr::null_mut(),
+                        &raw const short_to,
+                    )
+                };
+                let cont_ok = st_cont == STATUS_SUCCESS
+                    && st_cont_denied == STATUS_ACCESS_DENIED
+                    && st_cli_cont == STATUS_SUCCESS
+                    && (cli_cont.Type & 0x20FF)
+                        == (nk_ntabi::alpc::LPC_REQUEST
+                            | nk_ntabi::alpc::LPC_CONTINUATION_REQUIRED)
+                    && st_cli_rel == STATUS_SUCCESS
+                    && st_srv_fin == STATUS_SUCCESS
+                    && srv_msg.Type == nk_ntabi::alpc::LPC_REPLY;
+
                 // Verify `MaxMessageLength` (256 total bytes) is not double-counted:
                 // a 240-byte payload has TotalLength = 280 > 256 and must be rejected.
                 #[repr(C)]
@@ -6392,23 +8422,27 @@ nk_harden_ss_end:
                         core::ptr::null(),
                     )
                 };
-                // A request whose client port then closes: the reply fails
-                // with `STATUS_PORT_DISCONNECTED`, as in Windows.
-                // SAFETY: kernel pointers.
+                // Held async request whose client port closes: server's 1st reply
+                // returns `STATUS_REQUEST_CANCELED`, 2nd returns
+                // `STATUS_INVALID_MESSAGE`, and server receives `LPC_PORT_CLOSED`
+                // with 8-byte creation time payload.
+                let mut held_req = req;
+                held_req.MessageId = 0;
+                // SAFETY: kernel stack pointers.
                 let st_req2 = unsafe {
                     crate::syscall::nt::NtAlpcSendWaitReceivePort(
                         cli_port,
-                        ALPC_MSGFLG_SYNC_REQUEST,
-                        &raw mut req,
+                        0,
+                        &raw mut held_req,
                         core::ptr::null_mut(),
-                        &raw mut reply_buf,
-                        &raw mut reply_len,
                         core::ptr::null_mut(),
-                        &raw const short_to,
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                        core::ptr::null(),
                     )
                 };
                 srv_len = size_of::<PORT_MESSAGE>();
-                // SAFETY: kernel pointers.
+                // SAFETY: kernel stack pointers.
                 let st_recv2 = unsafe {
                     crate::syscall::nt::NtAlpcSendWaitReceivePort(
                         srv_port,
@@ -6422,7 +8456,7 @@ nk_harden_ss_end:
                     )
                 };
                 let _ = crate::syscall::nt::NtClose(cli_port);
-                // SAFETY: kernel pointers.
+                // SAFETY: kernel stack pointer.
                 let st_reply2 = unsafe {
                     crate::syscall::nt::NtAlpcSendWaitReceivePort(
                         srv_port,
@@ -6435,21 +8469,83 @@ nk_harden_ss_end:
                         core::ptr::null(),
                     )
                 };
+                // SAFETY: kernel stack pointer.
+                let st_reply2_again = unsafe {
+                    crate::syscall::nt::NtAlpcSendWaitReceivePort(
+                        srv_port,
+                        ALPC_MSGFLG_RELEASE_MESSAGE,
+                        &raw mut srv_msg,
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                        core::ptr::null(),
+                    )
+                };
+                #[repr(C)]
+                struct PortClosedMsg {
+                    hdr: PORT_MESSAGE,
+                    create_time: i64,
+                }
+                let mut closed_msg = PortClosedMsg {
+                    hdr: req,
+                    create_time: 0,
+                };
+                let mut closed_len = size_of::<PortClosedMsg>();
+                // SAFETY: kernel stack pointers.
+                let st_closed_notice = unsafe {
+                    crate::syscall::nt::NtAlpcSendWaitReceivePort(
+                        srv_port,
+                        0,
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                        &raw mut closed_msg.hdr,
+                        &raw mut closed_len,
+                        core::ptr::null_mut(),
+                        &raw const short_to,
+                    )
+                };
                 let _ = crate::syscall::nt::NtClose(comm_port);
                 let _ = crate::syscall::nt::NtClose(srv_port);
-                if st_reply != STATUS_SUCCESS {
-                    kprintln!("selftest: ALPC reply to a timed-out request: {st_reply:#x}");
-                    return Err("ALPC release-reply to a timed-out request did not succeed");
+                let after_senders = crate::alpc::delivered_sender_count();
+                if !unrecv_canceled_ok {
+                    return Err(
+                        "unreceived sync timeout did not convert queued msg to LPC_CANCELED",
+                    );
                 }
-                if st_req2 != STATUS_TIMEOUT
+                if !async_ctx_ok {
+                    return Err(
+                        "async send did not leave header untouched and fill ALPC_CONTEXT_ATTR",
+                    );
+                }
+                if !cancel_ok {
+                    return Err(
+                        "NtAlpcCancelMessage did not match Windows 10 status/delivery semantics",
+                    );
+                }
+                if !cont_ok {
+                    return Err("ALPC continuation did not transfer ownership cleanly");
+                }
+                if st_req2 != STATUS_SUCCESS
                     || st_recv2 != STATUS_SUCCESS
-                    || st_reply2 != nk_ntabi::status::STATUS_PORT_DISCONNECTED
+                    || st_reply2 != nk_ntabi::status::STATUS_REQUEST_CANCELED
+                    || st_reply2_again != nk_ntabi::status::STATUS_INVALID_MESSAGE
                 {
                     kprintln!(
-                        "selftest: ALPC reply after client close: {st_req2:#x} {st_recv2:#x} {st_reply2:#x}"
+                        "selftest: ALPC reply after client close: {st_req2:#x} {st_recv2:#x} {st_reply2:#x} {st_reply2_again:#x}"
                     );
                     return Err(
-                        "ALPC reply to a closed client did not fail with STATUS_PORT_DISCONNECTED",
+                        "ALPC reply after client close did not return REQUEST_CANCELED then INVALID_MESSAGE",
+                    );
+                }
+                if st_closed_notice != STATUS_SUCCESS
+                    || closed_msg.hdr.Type != nk_ntabi::alpc::LPC_PORT_CLOSED
+                    || closed_msg.hdr.DataLength != 8
+                    || !closed_msg.hdr.ClientId.UniqueProcess.is_null()
+                    || !closed_msg.hdr.ClientId.UniqueThread.is_null()
+                {
+                    return Err(
+                        "LPC_PORT_CLOSED notice did not carry 8-byte creation time and zero ClientId",
                     );
                 }
                 if st_big != nk_ntabi::status::STATUS_PORT_MESSAGE_TOO_LONG {
@@ -6457,11 +8553,8 @@ nk_harden_ss_end:
                         "ALPC accepted TotalLength > MaxMessageLength (double-counted header)",
                     );
                 }
-                if st_req != STATUS_TIMEOUT
-                    || st_recv != STATUS_SUCCESS
-                    || after_senders > before_senders
-                {
-                    return Err("ALPC abandoned sync request leaked DELIVERED_SENDERS record");
+                if after_senders > before_senders {
+                    return Err("ALPC abandoned/canceled requests leaked DELIVERED_SENDERS record");
                 }
                 // Verify `NtAlpcConnectPort` with `BufferLength == NULL` bounds the
                 // connect reply to `connection_message.TotalLength` rather than the
@@ -6751,6 +8844,7 @@ nk_harden_ss_end:
                             {
                                 return Err("ALPC handle-type test: NtCreateEvent failed");
                             }
+                            (*sc).smsg.Type = 0xFFFF; // forged LPC_KERNELMODE_MESSAGE + bogus kind
                             (*sc).smsg.TotalLength = size_of::<PORT_MESSAGE>() as u16;
                             (*sc).s_hdr = nk_ntabi::alpc::ALPC_MESSAGE_ATTRIBUTES {
                                 AllocatedAttributes: nk_ntabi::alpc::ALPC_MESSAGE_HANDLE_ATTRIBUTE,
@@ -6803,6 +8897,13 @@ nk_harden_ss_end:
                             }) != STATUS_SUCCESS
                             {
                                 return Err("ALPC handle-type test: recv failed");
+                            }
+                            // User-mode sender's `Type` must be sanitized to 0x6F01
+                            // (`LPC_REQUEST | LPC_CONTINUATION_REQUIRED | 0x4F00`, no 0x8000).
+                            if (*sc).rmsg.Type != 0x6F01 {
+                                return Err(
+                                    "ALPC user-mode message Type was not sanitized to 0x6F01",
+                                );
                             }
                             let (hi_p, hi_ret_p) =
                                 ((&raw mut (*sc).hi).cast(), &raw mut (*sc).hi_ret);

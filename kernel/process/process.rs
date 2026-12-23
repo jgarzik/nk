@@ -54,6 +54,9 @@ pub(crate) struct ProcessConfig {
     pub console_host_process: u64,
     /// `ProcessRaiseUMExceptionOnInvalidHandleClose` (class 71).
     pub raise_on_invalid_handle_close: u32,
+    /// True once `NtSetInformationProcess(ProcessExceptionPort)` attached an
+    /// exception port (`NtQueryPortInformationProcess` returns 1).
+    pub has_exception_port: bool,
     /// `ProcessMitigationPolicy` (class 52): stored flags payload per policy enum.
     pub mitigation_policies: [u64; super::user::MAX_MITIGATION_POLICIES],
 }
@@ -67,6 +70,7 @@ impl ProcessConfig {
             execute_flags: 0x0A,
             console_host_process,
             raise_on_invalid_handle_close: 0,
+            has_exception_port: false,
             mitigation_policies: [0; super::user::MAX_MITIGATION_POLICIES],
         }
     }
@@ -1474,6 +1478,12 @@ static JOB_LINK_LOCK: crate::kcore::spinlock::SpinLock<()> =
 /// Session ID of the calling thread's active process (`0` when no session).
 pub(crate) fn current_session_id() -> u32 {
     with_active_address_space(|p| p.session_id_opt().unwrap_or(0)).unwrap_or(0)
+}
+
+/// Whether the current process has an exception port attached
+/// (`NtQueryPortInformationProcess`).
+pub(crate) fn current_has_exception_port() -> bool {
+    with_active_address_space(|p| p.config.lock().has_exception_port).unwrap_or(false)
 }
 
 /// `IoIsProcessAntiMalware` (not exported; slot 2 of the I/O rate

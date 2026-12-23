@@ -270,6 +270,9 @@ pub(crate) struct Thread {
     /// Counted in [`count`]: every thread but the idle threads and the
     /// executive's worker threads.
     counted: bool,
+    /// Wall-clock creation time (100 ns FILETIME since 1601 UTC), immutable
+    /// after thread creation (`ThreadTimes.CreateTime`, `LPC_CLIENT_DIED`).
+    create_time: i64,
     /// Clock ticks left before threads of this priority get a turn.
     /// Accessed exclusively on the thread's owner CPU with interrupts masked.
     quantum: nk_kcore::OwnerCell<u8, CurrentThread>,
@@ -295,7 +298,7 @@ pub(crate) struct Thread {
 
 // SAFETY: `Thread` is an OB-managed kernel object allocated in place at 16-byte
 // alignment. Every field is either `Opaque<T>` (`Send + Sync`), immutable after
-// creation (`entry`, `argument`, `idle`, `counted`), a lock/atomic/
+// creation (`entry`, `argument`, `idle`, `counted`, `create_time`), a lock/atomic/
 // `LockedCell`/`PeekPtr` (`wait`, `queue`, `thread_name`, `ready_since`, `apc`,
 // `irp_lock`, `queued_on`, `object_state`, `swap_busy`, `quantum_reset`,
 // `queued_at`, `terminating`, `affinity_seq`), owned exclusively by the
@@ -347,6 +350,12 @@ impl Thread {
     #[inline(always)]
     fn ethread_base(&self) -> *mut u8 {
         self.object.as_ptr().cast()
+    }
+
+    /// Wall-clock creation time (100 ns FILETIME since 1601 UTC).
+    #[inline]
+    pub(crate) fn create_time(&self) -> i64 {
+        self.create_time
     }
 
     /// Project a typed [`nk_ntabi::Field<layout::ETHREAD, T>`] token onto this
@@ -1857,6 +1866,7 @@ fn allocate(
             swap_busy: AtomicBool::new(false),
             idle,
             counted,
+            create_time: super::time::system_time() as i64,
             quantum: nk_kcore::OwnerCell::new(QUANTUM_TICKS),
             quantum_reset: AtomicBool::new(false),
             queued_at: nk_kcore::LockedCell::new(0),

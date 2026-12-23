@@ -7,37 +7,47 @@ use super::attr::CapturedSendAttrs;
 use super::{
     AlpcPort, KernelMessage, KernelReplyOutcome, MAX_INLINE_MSG, ReadyWake, STATE, WaiterEvent,
     alpc_err, capture_current_sender, current_ids, lookup_delivered_sender, port_max_message_total,
-    record_delivered_sender, release_delivered_reply, remove_delivered_sender,
-    remove_delivered_sender_if_owned,
+    record_delivered_sender, remove_delivered_sender, remove_delivered_sender_if_owned,
 };
 use crate::object::handle;
 use crate::object::object::ObRef;
 use crate::process;
-use crate::syscall::capture::Requestor;
+use crate::syscall::capture::{CapturedObjectAttributes, Requestor};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::mem::size_of;
-use nk_alpc::{AlpcError, MessageId, PortId};
+use nk_alpc::{AlpcError, CancelOutcome, MessageId, PortId, PortKind, SendInfo};
 use nk_ntabi::alpc::*;
-use nk_ntabi::ob::Handle;
+use nk_ntabi::ob::{Handle, OBJ_INHERIT};
 use nk_ntabi::status::*;
 use nk_ntabi::user::CLIENT_ID;
 use nk_object::handles::Attributes;
 
 /// Validate `PORT_MESSAGE` header lengths after single-fetch capture.
-pub(super) fn validate_port_message_header(hdr: &PORT_MESSAGE) -> Result<(), NtError> {
+///
+/// Matches Windows 10 19045.2006 oracle measurements:
+/// - On `PortKind::Alpc` ports (`NtAlpcCreatePort`), `TotalLength` must equal
+///   `size_of::<PORT_MESSAGE>() + DataLength` when `DataInfoOffset == 0`.
+/// - On `PortKind::Lpc` ports (`NtCreatePort`), `TotalLength` may exceed
+///   `size_of::<PORT_MESSAGE>() + DataLength` (e.g. `smss.exe`'s `SBAPIMSG`
+///   with `DataLength = 152, TotalLength = 288`).
+pub(super) fn validate_port_message_header(
+    hdr: &PORT_MESSAGE,
+    kind: PortKind,
+) -> Result<(), NtError> {
     let data_len = usize::from(hdr.DataLength);
     let total_len = usize::from(hdr.TotalLength);
     if total_len < size_of::<PORT_MESSAGE>() || data_len > MAX_INLINE_MSG {
         return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     }
-    if data_len > 0 {
-        let end = size_of::<PORT_MESSAGE>()
-            .checked_add(data_len)
-            .ok_or(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER))?;
-        if end > total_len {
-            return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
-        }
+    let expected = size_of::<PORT_MESSAGE>()
+        .checked_add(data_len)
+        .ok_or(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER))?;
+    if total_len < expected {
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
+    }
+    if kind == PortKind::Alpc && hdr.DataInfoOffset == 0 && total_len != expected {
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     }
     Ok(())
 }
@@ -116,14 +126,13 @@ pub(super) fn wait_for_inbox_message(
             let mut st = STATE.lock();
             match st.engine.try_receive(port_id) {
                 Ok(Some(msg)) => {
-                    let keep_signaled =
-                        st.engine.has_messages(port_id) || st.engine.is_disconnected(port_id);
+                    let keep_signaled = st.engine.should_stay_ready(port_id);
                     drop(st);
                     if !keep_signaled {
                         port_obj.clear_ready();
                         // Recheck to prevent lost wakeup between drop and clear.
                         let rd = STATE.read();
-                        if rd.engine.has_messages(port_id) || rd.engine.is_disconnected(port_id) {
+                        if rd.engine.should_stay_ready(port_id) {
                             drop(rd);
                             port_obj.signal_ready();
                         }
@@ -159,7 +168,7 @@ pub(super) fn wait_for_inbox_message(
                     // a 100% CPU busy-spin loop.
                     port_obj.clear_ready();
                     let rd = STATE.read();
-                    if rd.engine.has_messages(port_id) || rd.engine.is_disconnected(port_id) {
+                    if rd.engine.should_stay_ready(port_id) {
                         drop(rd);
                         port_obj.signal_ready();
                         continue;
@@ -185,7 +194,8 @@ pub(crate) fn send_wait_receive_kernel(
 ) -> Result<(PORT_MESSAGE, Vec<u8>), NTSTATUS> {
     let send_in = match send {
         Some((hdr, payload)) => {
-            validate_port_message_header(&hdr)?;
+            let kind = STATE.read().engine.port_kind(port.id());
+            validate_port_message_header(&hdr, kind)?;
             Some(SendInput {
                 hdr,
                 payload,
@@ -221,7 +231,7 @@ pub(crate) fn send_wait_receive_kernel(
         |port_max_total, msg| {
             copy_message_to_kernel(&mut recv_out, max_recv_total, port_max_total, msg)
         },
-        |_| Ok(()),
+        |_, _| Ok(()),
         None,
     )?;
     Ok(recv_out)
@@ -237,16 +247,16 @@ pub(super) fn send_wait_receive_core(
     port_id: PortId,
     flags: u32,
     send: Option<SendInput>,
-    echo_msg_id: impl FnOnce(u32),
+    on_async_send: impl FnOnce(SendInfo),
     want_receive: bool,
     write_receive: impl FnOnce(usize, &KernelMessage) -> Result<(), NtError>,
-    deliver_attrs: impl FnOnce(&mut KernelMessage) -> Result<(), NtError>,
+    deliver_attrs: impl FnOnce(&mut KernelMessage, Option<(u64, u64, u64)>) -> Result<(), NtError>,
     timeout_val: Option<i64>,
 ) -> NtResult {
     let alertable = (flags & ALPC_MSGFLG_WAIT_ALERTABLE) != 0;
     let (pid, tid) = current_ids();
 
-    // Track whether we sent a synchronous request whose reply we should wait on.
+    // Track whether we sent a synchronous request/continuation whose reply we should wait on.
     let mut sync_wait: Option<(MessageId, Arc<WaiterEvent>)> = None;
 
     if let Some(SendInput {
@@ -269,32 +279,14 @@ pub(super) fn send_wait_receive_core(
             sec_override,
         } = attrs;
 
-        let low_type = hdr.Type & 0xFF;
-        let is_release_delivered = hdr.MessageId != 0
-            && (flags & ALPC_MSGFLG_REPLY_MESSAGE) == 0
-            && (low_type == LPC_REPLY || (flags & ALPC_MSGFLG_RELEASE_MESSAGE) != 0)
-            && view_tx.is_none()
-            && handle_tx.is_none()
-            && extra_handles_tx.is_empty()
-            && release_delivered_reply(port_id, hdr.MessageId);
-        // As Windows types a message: outside LPC mode, a release of a
-        // message the caller was sent is its reply.
-        let explicit_reply = low_type == LPC_REPLY
-            || (flags & ALPC_MSGFLG_REPLY_MESSAGE) != 0
-            || (hdr.MessageId != 0
-                && flags & (ALPC_MSGFLG_RELEASE_MESSAGE | ALPC_MSGFLG_LPC_MODE)
-                    == ALPC_MSGFLG_RELEASE_MESSAGE);
-        let is_reply = !is_release_delivered
-            && (explicit_reply
-                || (hdr.MessageId != 0
-                    && STATE
-                        .read()
-                        .engine
-                        .is_pending_reply(port_id, MessageId(hdr.MessageId))));
+        let is_release = (flags & (ALPC_MSGFLG_RELEASE_MESSAGE | ALPC_MSGFLG_REPLY_MESSAGE)) != 0;
+        // `ALPC_MSGFLG_SYNC_REQUEST` (without release/reply) always initiates a
+        // new synchronous request and ignores any uninitialized/reused
+        // `MessageId` in the caller's stack buffer (e.g. `ntdll!CsrClientCallServer`).
+        let is_sync_new = (flags & ALPC_MSGFLG_SYNC_REQUEST) != 0 && !is_release;
 
-        if is_release_delivered {
-            // Receiver is disposing of a delivered non-reply-expecting message.
-        } else if is_reply {
+        if hdr.MessageId != 0 && !is_sync_new && is_release {
+            // Final reply (`LPC_REPLY`, 0x0002) consuming ownership of `hdr.MessageId`.
             let reply_sender = capture_current_sender();
             let eff_imp = reply_sender.effective_level;
             let mut sender_slot = Some(reply_sender);
@@ -303,6 +295,7 @@ pub(super) fn send_wait_receive_core(
                 match st.engine.send_reply(
                     port_id,
                     MessageId(hdr.MessageId),
+                    hdr.Type,
                     pid,
                     tid,
                     payload,
@@ -317,7 +310,7 @@ pub(super) fn send_wait_receive_core(
                             MessageId(hdr.MessageId),
                             &mut extra_handles_tx,
                         );
-                        Ok(ReadyWake::prepare(&st, wake))
+                        Ok(ReadyWake::prepare(&mut st, wake))
                     }
                     Err(e) => Err(e),
                 }
@@ -328,48 +321,105 @@ pub(super) fn send_wait_receive_core(
             let ready_wake = match reply_res {
                 Ok(rw) => rw,
                 Err(e) => {
-                    let request_from = remove_delivered_sender_if_owned(port_id, hdr.MessageId);
-                    // The requester stopped waiting (it timed out, or its
-                    // port closed). As in Windows, the reply fails only if
-                    // the requester's port is disconnected; NK drops it.
-                    if let (AlpcError::ReplyMismatch, Some(from)) = (e, request_from) {
-                        if STATE.read().engine.is_disconnected(from) {
-                            return Err(nk_ntabi::nt_err!(STATUS_PORT_DISCONNECTED));
-                        }
-                        return Ok(NtSuccess::SUCCESS);
+                    if e == AlpcError::RequestCanceled {
+                        remove_delivered_sender_if_owned(port_id, hdr.MessageId);
                     }
                     return Err(alpc_err(e));
                 }
             };
             remove_delivered_sender(hdr.MessageId);
             ready_wake.fire();
-        } else {
-            let is_sync = want_receive
-                && ((flags & ALPC_MSGFLG_SYNC_REQUEST) != 0
-                    || low_type == 0
-                    || low_type == LPC_REQUEST);
-            let port_has_iocp = !want_receive && STATE.read().engine.port_has_iocp(port_id);
-            let is_async_req = !want_receive
-                && (low_type == LPC_REQUEST
-                    || (low_type == 0
-                        && (msg_ctx != 0
-                            || hdr.ClientViewSizeOrCallbackId != 0
-                            || (hdr.Type & 0x2000) != 0
-                            || port_has_iocp)));
-            let expects_reply = is_sync || is_async_req;
-            // What a user-mode caller wrote in `Type` chose the kind of
-            // send above and goes no further: the receiver is handed the
-            // kernel's word for what it was sent.
-            let hdr = if mode.is_user() {
-                PORT_MESSAGE {
-                    Type: nk_alpc::user_message_type(hdr.Type, expects_reply),
-                    ..hdr
-                }
+        } else if hdr.MessageId != 0 && !is_sync_new {
+            // Continuation (`MessageId != 0` without `ALPC_MSGFLG_RELEASE_MESSAGE`):
+            // transfers ownership of `hdr.MessageId` to the other side as 0x2001/0x0001.
+            let port_kind = STATE.read().engine.port_kind(port_id);
+            let cont_type = if mode.is_user() {
+                nk_alpc::user_message_type(hdr.Type, true, port_kind)
             } else {
-                PORT_MESSAGE {
-                    Type: hdr.Type | LPC_KERNELMODE_MESSAGE,
-                    ..hdr
+                nk_alpc::user_message_type(hdr.Type, true, port_kind) | LPC_KERNELMODE_MESSAGE
+            };
+            let mut waiter_slot = None;
+            let mut sender_snap = capture_current_sender();
+            let caller_eff_level = sender_snap.effective_level;
+            let (max_imp, imp_override) = if let Some((sec_tok, imp, from_ctx)) = sec_override {
+                sender_snap.has_security_attr = true;
+                if let Some(t) = sec_tok {
+                    sender_snap.token = Some(t);
                 }
+                let clamped = if from_ctx {
+                    imp.min(3)
+                } else {
+                    imp.min(3).min(caller_eff_level)
+                };
+                (clamped, Some(clamped))
+            } else {
+                (caller_eff_level, None)
+            };
+            let mut sender_slot = Some(sender_snap);
+
+            let cont_res = {
+                let mut st = STATE.lock();
+                match st.engine.continue_message(
+                    port_id,
+                    MessageId(hdr.MessageId),
+                    cont_type,
+                    hdr.DataInfoOffset,
+                    pid,
+                    tid,
+                    payload,
+                    view_tx,
+                    &mut handle_tx,
+                    &mut waiter_slot,
+                    max_imp,
+                    &mut sender_slot,
+                ) {
+                    Ok(wake) => {
+                        st.engine.set_message_extra_handles(
+                            wake.port,
+                            MessageId(hdr.MessageId),
+                            &mut extra_handles_tx,
+                        );
+                        if let (Some(dp), Some(imp)) = (wake.port, imp_override) {
+                            st.engine
+                                .set_message_impersonation(dp, MessageId(hdr.MessageId), imp);
+                        }
+                        Ok(ReadyWake::prepare(&mut st, wake))
+                    }
+                    Err(e) => Err(e),
+                }
+            };
+            drop(sender_slot);
+            drop(waiter_slot);
+            drop(handle_tx);
+            drop(extra_handles_tx);
+            let ready_wake = match cont_res {
+                Ok(rw) => rw,
+                Err(e) => return Err(alpc_err(e)),
+            };
+            remove_delivered_sender(hdr.MessageId);
+            ready_wake.fire();
+        } else {
+            // New send (`MessageId == 0`): datagram with `ALPC_MSGFLG_RELEASE_MESSAGE`,
+            // request otherwise. Synchronous wait only when `ALPC_MSGFLG_SYNC_REQUEST`
+            // and a receive buffer are supplied.
+            let expects_reply = (flags & ALPC_MSGFLG_RELEASE_MESSAGE) == 0;
+            let is_sync = expects_reply && want_receive && (flags & ALPC_MSGFLG_SYNC_REQUEST) != 0;
+            let port_kind = STATE.read().engine.port_kind(port_id);
+            let msg_type = if mode.is_user() {
+                nk_alpc::user_message_type(hdr.Type, expects_reply, port_kind)
+            } else if (hdr.Type & 0xFF) == 0 {
+                nk_alpc::user_message_type(hdr.Type, expects_reply, port_kind)
+                    | LPC_KERNELMODE_MESSAGE
+            } else {
+                let extra_cont = if expects_reply
+                    && port_kind == PortKind::Alpc
+                    && (hdr.Type & 0xFF) == LPC_REQUEST
+                {
+                    LPC_CONTINUATION_REQUIRED
+                } else {
+                    0
+                };
+                hdr.Type | extra_cont | LPC_KERNELMODE_MESSAGE
             };
             let waiter = is_sync.then(WaiterEvent::new);
             let mut waiter_slot = waiter.clone();
@@ -381,6 +431,7 @@ pub(super) fn send_wait_receive_core(
             // - An inline QoS override is clamped against `caller_eff_level`;
             // - Otherwise `caller_eff_level` caps the port's configured level.
             let (max_imp, imp_override) = if let Some((sec_tok, imp, from_ctx)) = sec_override {
+                sender_snap.has_security_attr = true;
                 if let Some(t) = sec_tok {
                     sender_snap.token = Some(t);
                 }
@@ -399,7 +450,7 @@ pub(super) fn send_wait_receive_core(
                 let mut st = STATE.lock();
                 let res = st.engine.send_message(
                     port_id,
-                    hdr.Type,
+                    msg_type,
                     hdr.DataInfoOffset,
                     pid,
                     tid,
@@ -413,18 +464,17 @@ pub(super) fn send_wait_receive_core(
                     &mut sender_slot,
                 );
                 match res {
-                    Ok((mid, wake)) => {
-                        st.engine
-                            .set_message_extra_handles(wake.port, mid, &mut extra_handles_tx);
+                    Ok((info, wake)) => {
+                        st.engine.set_message_extra_handles(
+                            wake.port,
+                            info.msg_id,
+                            &mut extra_handles_tx,
+                        );
                         if let (Some(dp), Some(imp)) = (wake.port, imp_override) {
-                            st.engine.set_message_impersonation(dp, mid, imp);
+                            st.engine.set_message_impersonation(dp, info.msg_id, imp);
                         }
-                        if is_async_req && hdr.ClientViewSizeOrCallbackId != 0 {
-                            st.engine
-                                .set_pending_callback_id(mid, hdr.ClientViewSizeOrCallbackId);
-                        }
-                        let rw = ReadyWake::prepare(&st, wake);
-                        Ok((mid, rw))
+                        let rw = ReadyWake::prepare(&mut st, wake);
+                        Ok((info, rw))
                     }
                     Err(e) => Err(e),
                 }
@@ -433,18 +483,18 @@ pub(super) fn send_wait_receive_core(
             drop(waiter_slot);
             drop(handle_tx);
             drop(extra_handles_tx);
-            let (msg_id, ready_wake) = match send_res {
+            let (send_info, ready_wake) = match send_res {
                 Ok(pair) => pair,
                 Err(e) => return Err(alpc_err(e)),
             };
-            // Echo the kernel-assigned `MessageId` back into `send_message`
-            // (matching Windows `AlpcpSendMessage`, needed for async RPC tracking).
-            if expects_reply {
-                echo_msg_id(msg_id.0);
+            // On asynchronous sends, Windows leaves the `PORT_MESSAGE` header
+            // untouched and populates `ALPC_CONTEXT_ATTR` only when requested.
+            if !is_sync {
+                on_async_send(send_info);
             }
             ready_wake.fire();
             if let Some(w) = waiter {
-                sync_wait = Some((msg_id, w));
+                sync_wait = Some((send_info.msg_id, w));
             }
         }
     }
@@ -457,16 +507,17 @@ pub(super) fn send_wait_receive_core(
     // message from `port_id`'s inbox.
     let (mut delivered, from_inbox) = if let Some((msg_id, waiter)) = sync_wait {
         let wst = waiter.wait_until(timeout_val, alertable, mode);
-        let (outcome, abandoned, abandoned_waiter) = {
+        let (outcome, abandoned, abandoned_res) = {
             let mut st = STATE.lock();
             if wst == STATUS_SUCCESS {
                 (st.engine.take_reply(msg_id), false, None)
             } else {
-                let (ao, aw) = st.engine.abandon_pending(msg_id);
-                (ao, true, aw)
+                let mut ab = st.engine.abandon_pending(msg_id);
+                let out = ab.outcome.take();
+                (out, true, Some(ab))
             }
         };
-        drop(abandoned_waiter);
+        drop(abandoned_res);
         if abandoned {
             drop(outcome);
             remove_delivered_sender(msg_id.0);
@@ -517,50 +568,83 @@ pub(super) fn send_wait_receive_core(
         drop(delivered);
         return Err(st);
     }
+    // Snapshot sender token IDs (`TokenId`, `AuthenticationId`, `ModifiedId`)
+    // before moving `delivered.sender` into `DELIVERED_SENDERS` so
+    // `write_recv_attrs` can populate `ALPC_TOKEN_ATTR` when the sender
+    // attached `ALPC_MESSAGE_SECURITY_ATTRIBUTE` (matching Windows 10).
+    let sender_token_ids = delivered
+        .sender
+        .as_ref()
+        .filter(|s| s.has_security_attr)
+        .and_then(|s| s.token.as_ref())
+        .map(|tok| {
+            let snap = tok.snapshot();
+            (snap.token_id, snap.authentication_id, snap.modified_id)
+        });
     let cap = delivered.sender.take();
-    record_delivered_sender(
-        port_id,
-        delivered.source_port,
-        delivered.id.0,
-        delivered.client_pid,
-        delivered.client_tid,
-        delivered.impersonation_level,
-        if from_inbox {
-            delivered.expects_reply
-        } else {
-            false
-        },
-        cap,
-    );
-    deliver_attrs(&mut delivered)?;
+    if !matches!(
+        delivered.msg_type & 0xFF,
+        LPC_CANCELED | LPC_PORT_CLOSED | LPC_CLIENT_DIED | LPC_LOST_REPLY
+    ) {
+        record_delivered_sender(
+            port_id,
+            delivered.id.0,
+            delivered.client_pid,
+            delivered.client_tid,
+            delivered.impersonation_level,
+            delivered.expects_reply,
+            cap,
+        );
+    } else {
+        drop(cap);
+    }
+    deliver_attrs(&mut delivered, sender_token_ids)?;
     Ok(NtSuccess::SUCCESS)
 }
 
 /// Core of `NtAlpcCancelMessage`.
 pub(super) fn cancel_message_core(port_id: PortId, message_id: u32) -> NtResult {
-    let (rw, dropped_handles, dropped_senders) = {
+    let (outcome, rw, dropped_handles, dropped_senders) = {
         let mut st = STATE.lock();
         match st.engine.cancel_message(port_id, MessageId(message_id)) {
-            Ok((w, handles, senders)) => (ReadyWake::prepare(&st, w), handles, senders),
+            Ok((outcome, w, handles, senders)) => {
+                (outcome, ReadyWake::prepare(&mut st, w), handles, senders)
+            }
             Err(e) => return Err(alpc_err(e)),
         }
     };
     drop(dropped_senders);
     drop(dropped_handles);
-    remove_delivered_sender(message_id);
+    if outcome != CancelOutcome::Retrieved {
+        remove_delivered_sender(message_id);
+    }
     rw.fire();
-    Ok(NtSuccess::SUCCESS)
+    match outcome {
+        CancelOutcome::Canceled => Ok(NtSuccess::SUCCESS),
+        CancelOutcome::Pending => Ok(NtSuccess::PENDING),
+        CancelOutcome::Retrieved => Ok(nk_ntabi::nt_ok!(STATUS_MESSAGE_RETRIEVED)),
+    }
 }
 
-/// Core of `NtAlpcImpersonateClientOfPort` / `NtAlpcImpersonateClientContainerOfPort`.
+/// Core of `NtAlpcImpersonateClientOfPort` / `NtAlpcImpersonateClientContainerOfPort` /
+/// `NtImpersonateClientOfPort`.
+///
+/// Legacy `NtImpersonateClientOfPort` sets `require_reply = true` because
+/// Windows 10 rejects datagram messages (`expects_reply == false`) with
+/// `STATUS_REPLY_MESSAGE_MISMATCH`.
 pub(super) fn impersonate_client_core(
     rq: &Requestor<'_>,
     port_id: PortId,
     message_id: u32,
+    require_reply: bool,
 ) -> NtResult {
-    let Some(sender) = lookup_delivered_sender(port_id, message_id) else {
-        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
-    };
+    let sender = lookup_delivered_sender(port_id, message_id)?;
+    if require_reply && !sender.expects_reply {
+        return Err(nk_ntabi::nt_err!(STATUS_REPLY_MESSAGE_MISMATCH));
+    }
+    if !sender.has_security_attr && !STATE.read().engine.allows_impersonation(port_id) {
+        return Err(nk_ntabi::nt_err!(STATUS_ACCESS_DENIED));
+    }
     if sender.impersonation_level == 0 {
         // `SecurityAnonymous`: impersonate the anonymous token while honoring
         // caller `PreviousMode` (refusing restricted user-mode processes).
@@ -597,26 +681,42 @@ pub(super) fn impersonate_client_core(
     Ok(NtSuccess::SUCCESS)
 }
 
+/// Validate optional `OBJECT_ATTRIBUTES` passed to `NtAlpcOpenSenderProcess` /
+/// `NtAlpcOpenSenderThread` and return its effective attribute bits.
+fn validate_sender_open_oa(
+    oa: Option<CapturedObjectAttributes>,
+    target_type: &'static crate::object::object::ObjectType,
+) -> Result<u32, NtError> {
+    let Some(o) = oa else {
+        return Ok(0);
+    };
+    o.validate_for(target_type)?;
+    if !o.root().is_null() || o.name().is_some_and(|n| !n.is_empty()) {
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
+    }
+    Ok(o.attributes())
+}
+
 /// Core of `NtAlpcOpenSenderProcess`.
 pub(super) fn open_sender_process_core(
     rq: &Requestor<'_>,
     port_id: PortId,
     message_id: u32,
     desired_access: u32,
+    oa: Option<CapturedObjectAttributes>,
 ) -> Result<handle::PendingHandle, NtError> {
-    let Some(sender) = lookup_delivered_sender(port_id, message_id) else {
-        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
-    };
+    let oa_attrs = validate_sender_open_oa(oa, &crate::object::object::PROCESS_TYPE)?;
+    let sender = lookup_delivered_sender(port_id, message_id)?;
     let Some(held) = sender.sender_process else {
         return Err(nk_ntabi::nt_err!(STATUS_INVALID_CID));
     };
     let granted = process::check_process_or_thread_access(&held, desired_access, rq)?;
-    let kernel_handle = !rq.is_user();
+    let kernel_handle = handle::is_kernel_handle_open(rq, oa_attrs);
     let pending = handle::PendingHandle::reserve_typed(
         &held,
         granted,
         Attributes {
-            inherit: false,
+            inherit: (oa_attrs & OBJ_INHERIT) != 0,
             protect_from_close: false,
         },
         kernel_handle,
@@ -630,20 +730,20 @@ pub(super) fn open_sender_thread_core(
     port_id: PortId,
     message_id: u32,
     desired_access: u32,
+    oa: Option<CapturedObjectAttributes>,
 ) -> Result<handle::PendingHandle, NtError> {
-    let Some(sender) = lookup_delivered_sender(port_id, message_id) else {
-        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
-    };
+    let oa_attrs = validate_sender_open_oa(oa, &crate::object::object::THREAD_TYPE)?;
+    let sender = lookup_delivered_sender(port_id, message_id)?;
     let Some(held) = sender.sender_thread else {
         return Err(nk_ntabi::nt_err!(STATUS_INVALID_CID));
     };
     let granted = process::check_process_or_thread_access(&held, desired_access, rq)?;
-    let kernel_handle = !rq.is_user();
+    let kernel_handle = handle::is_kernel_handle_open(rq, oa_attrs);
     let pending = handle::PendingHandle::reserve_typed(
         &held,
         granted,
         Attributes {
-            inherit: false,
+            inherit: (oa_attrs & OBJ_INHERIT) != 0,
             protect_from_close: false,
         },
         kernel_handle,

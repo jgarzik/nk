@@ -1602,21 +1602,6 @@ impl<'s> UserMsgOut<'s> {
         self.ptr.is_null()
     }
 
-    /// Fault-protected echo of `PORT_MESSAGE.MessageId` within the fixed header
-    /// (`size_of::<PORT_MESSAGE>()` bytes).
-    #[inline]
-    pub(crate) fn write_message_id(&mut self, msg_id: u32) -> Result<(), NtError> {
-        let mut hdr_buf = UserOutBuf {
-            ptr: self.ptr.cast::<u8>(),
-            len: Ok(size_of::<nk_ntabi::alpc::PORT_MESSAGE>()),
-            rq: self.rq,
-        };
-        hdr_buf.write_at(
-            core::mem::offset_of!(nk_ntabi::alpc::PORT_MESSAGE, MessageId),
-            msg_id,
-        )
-    }
-
     /// Consuming, capacity-bounded fault-protected write of a `PORT_MESSAGE`
     /// header followed immediately by `payload`.
     ///
@@ -1670,11 +1655,6 @@ impl<'s, T> UserInOut<'s, T> {
     pub(in crate::syscall) unsafe fn new(ptr: *mut T, rq: &'s Requestor<'s>) -> Self {
         Self { ptr, rq }
     }
-
-    /// Explicitly acknowledge that this optional/unused in/out pointer is
-    /// intentionally not accessed by this service.
-    #[inline(always)]
-    pub(crate) const fn ignore(self, _reason: &'static str) {}
 
     /// Construct a null `UserInOut<'s, T>` bound to `rq`.
     #[inline(always)]

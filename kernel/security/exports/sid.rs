@@ -159,7 +159,8 @@ pub(crate) unsafe extern "C" fn RtlCheckTokenCapability(
             Err(st) => return st.as_raw(),
         };
     let snap = tok_ref.snapshot();
-    let has = snap.has_sid(&sid_bytes[..sid_len], false)
+    let has = (snap.has_sid(&sid_bytes[..sid_len], false)
+        || snap.has_appcontainer_sid(&sid_bytes[..sid_len], false))
         && (!snap.is_restricted()
             || snap.write_restricted
             || snap.has_restricted_sid(&sid_bytes[..sid_len], false));

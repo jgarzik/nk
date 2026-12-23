@@ -5,8 +5,9 @@
 //! made and the handles are the system process's.
 
 use crate::syscall::nt::{
-    NtAlpcAcceptConnectPort, NtAlpcConnectPort, NtAlpcCreatePort, NtAlpcSendWaitReceivePort,
-    NtAlpcSetInformation, NtClose, NtCreateIoCompletion, NtWaitForSingleObject,
+    NtAlpcAcceptConnectPort, NtAlpcConnectPort, NtAlpcConnectPortEx, NtAlpcCreatePort,
+    NtAlpcSendWaitReceivePort, NtAlpcSetInformation, NtClose, NtCreateIoCompletion,
+    NtWaitForSingleObject,
 };
 use crate::test::{Group, Report};
 use alloc::boxed::Box;
@@ -25,8 +26,9 @@ use nk_ntabi::ob::{Handle, OBJ_CASE_INSENSITIVE, OBJ_KERNEL_HANDLE, OBJECT_ATTRI
 use nk_ntabi::se::SECURITY_QUALITY_OF_SERVICE;
 use nk_ntabi::status::{
     NTSTATUS, STATUS_INFO_LENGTH_MISMATCH, STATUS_INVALID_PARAMETER, STATUS_MESSAGE_LOST,
-    STATUS_OBJECT_NAME_NOT_FOUND, STATUS_PORT_ALREADY_SET, STATUS_PORT_DISCONNECTED,
-    STATUS_SUCCESS, STATUS_TIMEOUT, STATUS_UNSUCCESSFUL,
+    STATUS_OBJECT_NAME_NOT_FOUND, STATUS_PORT_ALREADY_SET, STATUS_PORT_CLOSED,
+    STATUS_PORT_DISCONNECTED, STATUS_SERVER_SID_MISMATCH, STATUS_SUCCESS, STATUS_TIMEOUT,
+    STATUS_UNSUCCESSFUL,
 };
 use nk_ntabi::user::CLIENT_ID;
 
@@ -328,6 +330,15 @@ unsafe extern "C" fn connects(context: *mut c_void) {
     let errand = unsafe { &mut *context.cast::<Errand>() };
     let (status, port) = connect(&errand.name, &PATIENCE);
     errand.outcome = Outcome { status, port };
+}
+
+/// # Safety
+/// As [`connects`].
+unsafe extern "C" fn receives(context: *mut c_void) {
+    // SAFETY: `context` is this thread's `Errand`, and its alone for now.
+    let errand = unsafe { &mut *context.cast::<Errand>() };
+    let (status, _) = receive(errand.through, &PATIENCE);
+    errand.outcome.status = status;
 }
 
 /// # Safety
@@ -753,6 +764,23 @@ fn pending_request() -> Result<(), &'static str> {
             &mut Packet::new(DATA),
         ),
         STATUS_PORT_DISCONNECTED,
+    )?;
+    // Closing a port's last handle while a thread is blocked receiving on it
+    // wakes that receiver with `STATUS_PORT_CLOSED`.
+    let closing_port = create_unnamed(&mut made, 0)?;
+    let recv_runner = Runner::start(Errand::request(closing_port), receives)?;
+    // Give the receiver a moment to enter `wait_ready`.
+    crate::kcore::wait::delay(-50_000); // 5 ms
+    expect(
+        "closing port under receive failed",
+        made.close(closing_port),
+        STATUS_SUCCESS,
+    )?;
+    let (recv_status, _) = recv_runner.end();
+    expect(
+        "blocked receive on closed port did not return STATUS_PORT_CLOSED",
+        recv_status,
+        STATUS_PORT_CLOSED,
     )
 }
 
@@ -813,6 +841,133 @@ fn requirements() -> Result<(), &'static str> {
         if judge(sddl)? {
             kprintln!("alpc.connect.requirements: {sddl} is met");
             return Err("requirements the server does not meet are accepted");
+        }
+    }
+
+    // Low-integrity server token (measured on Windows 10 19045.2006):
+    // `NO_WRITE_UP` and `NO_EXECUTE_UP` permit `PORT_CONNECT` (a read-class
+    // right), whereas `NO_READ_UP` against Medium IL denies it.
+    {
+        let judge_low = |sddl: &str| -> Result<bool, &'static str> {
+            let block = nk_security::sddl::parse(sddl).map_err(|_| "low SDDL parse")?;
+            let parts = nk_security::parse_relative(&block).ok_or("no low descriptor")?;
+            let mut server = Token::system();
+            server.set_integrity_level(nk_security::token::SECURITY_MANDATORY_LOW_RID);
+            Ok(crate::alpc::server_meets(server, &parts))
+        };
+        for sddl in [
+            "D:(A;;0x1;;;WD)",
+            "D:(A;;0x1;;;WD)S:(ML;;NW;;;LW)",
+            "D:(A;;0x1;;;WD)S:(ML;;NW;;;ME)",
+            "D:(A;;0x1;;;WD)S:(ML;;NW;;;HI)",
+            "D:(A;;0x1;;;WD)S:(ML;;NX;;;ME)",
+        ] {
+            if !judge_low(sddl)? {
+                return Err("low-IL server unexpectedly rejected");
+            }
+        }
+        if judge_low("D:(A;;0x1;;;WD)S:(ML;;NR;;;ME)")? {
+            return Err("low-IL server accepted despite Medium NO_READ_UP");
+        }
+    }
+
+    // AppContainer server token (measured on Windows 10 19045.2006):
+    // requires BOTH Pass 1 (user/group) and Pass 2 (`AC` or package SID).
+    {
+        let pkg_sid_raw = nk_security::sddl::parse_sid("S-1-15-2-100-200-300-400-500-600-700")
+            .map_err(|_| "pkg sid parse")?;
+        let pkg_sid = nk_security::Sid::from_vec(pkg_sid_raw).ok_or("pkg sid valid")?;
+        let judge_ac = |sddl: &str| -> Result<bool, &'static str> {
+            let block = nk_security::sddl::parse(sddl).map_err(|_| "ac SDDL parse")?;
+            let parts = nk_security::parse_relative(&block).ok_or("no ac descriptor")?;
+            let mut server = Token::system();
+            server.is_appcontainer = true;
+            server.package_sid = Some(pkg_sid.clone());
+            Ok(crate::alpc::server_meets(server, &parts))
+        };
+        if judge_ac("D:(A;;0x1;;;WD)")? {
+            return Err("AppContainer server accepted without AC/package ACE");
+        }
+        if judge_ac("D:(A;;0x1;;;AC)")? {
+            return Err("AppContainer server accepted with AC-only ACE");
+        }
+        if !judge_ac("D:(A;;0x1;;;WD)(A;;0x1;;;AC)")? {
+            return Err("AppContainer server rejected despite WD+AC");
+        }
+        if !judge_ac("D:(A;;0x1;;;WD)(A;;0x1;;;S-1-15-2-100-200-300-400-500-600-700)")? {
+            return Err("AppContainer server rejected despite WD+package SID");
+        }
+    }
+
+    // End-to-end `NtAlpcConnectPortEx` check against a live server port.
+    {
+        let pname: Vec<u16> = "\\NkAlpcConnExReqTest".encode_utf16().collect();
+        let pus = UNICODE_STRING {
+            Length: (pname.len() * 2) as u16,
+            MaximumLength: (pname.len() * 2) as u16,
+            Buffer: pname.as_ptr().cast_mut(),
+        };
+        let poa = OBJECT_ATTRIBUTES {
+            Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+            RootDirectory: null_mut(),
+            ObjectName: &raw const pus,
+            Attributes: OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE,
+            SecurityDescriptor: null_mut(),
+            SecurityQualityOfService: null_mut(),
+        };
+        let mut srv = Handle::NULL;
+        // SAFETY: kernel stack pointers.
+        if unsafe { NtAlpcCreatePort(&raw mut srv, &raw const poa, null()) } != STATUS_SUCCESS {
+            return Err("NtAlpcCreatePort(ConnExReqTest) failed");
+        }
+        let sd_ok = nk_security::sddl::parse("D:(A;;0x1;;;SY)").map_err(|_| "sd_ok parse")?;
+        let sd_bad = nk_security::sddl::parse("D:(A;;0x1;;;LS)").map_err(|_| "sd_bad parse")?;
+        let mut cli_bad = Handle::NULL;
+        // SAFETY: kernel stack pointers; async connect (`flags = 0`).
+        let st_bad = unsafe {
+            NtAlpcConnectPortEx(
+                &raw mut cli_bad,
+                &raw const poa,
+                null(),
+                null(),
+                0,
+                sd_bad.as_ptr().cast_mut().cast(),
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null(),
+            )
+        };
+        if !cli_bad.is_null() {
+            let _ = NtClose(cli_bad);
+        }
+        let mut cli_ok = Handle::NULL;
+        // SAFETY: kernel stack pointers; async connect (`flags = 0`).
+        let st_ok = unsafe {
+            NtAlpcConnectPortEx(
+                &raw mut cli_ok,
+                &raw const poa,
+                null(),
+                null(),
+                0,
+                sd_ok.as_ptr().cast_mut().cast(),
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null(),
+            )
+        };
+        if !cli_ok.is_null() {
+            let _ = NtClose(cli_ok);
+        }
+        let _ = NtClose(srv);
+        if st_bad != STATUS_SERVER_SID_MISMATCH {
+            return Err("NtAlpcConnectPortEx did not reject unmet ServerSecurityRequirements");
+        }
+        if st_ok != STATUS_SUCCESS {
+            return Err("NtAlpcConnectPortEx rejected met ServerSecurityRequirements");
         }
     }
     Ok(())
