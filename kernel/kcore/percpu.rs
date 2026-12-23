@@ -70,7 +70,6 @@ impl PerCpu {
     }
 
     /// Clock interrupts this processor has taken. Any processor may ask.
-    #[cfg(feature = "selftest")]
     pub(crate) fn ticks(&self) -> u64 {
         self.ticks.load(Ordering::Relaxed)
     }

@@ -24,6 +24,7 @@ pub(super) static GROUP: Group = Group {
         "kd.no-debugger",
         "ex.sysinfo.with-input",
         "ex.sysinfo.firmware-provider",
+        "ex.sysinfo.kernel-classes",
         "ex.sysinfo.no-hsti",
         "etw.nobody-listens",
         "ex.no-notification-states",
@@ -585,6 +586,106 @@ fn firmware_provider() -> Result<(), &'static str> {
     result
 }
 
+/// Kernel-mode callers of the `ZwQuerySystemInformation` and
+/// `ZwSetSystemInformation` classes referenced by Windows inbox drivers must
+/// receive real data or exact Windows contract statuses without bugchecking.
+fn kernel_sysinfo_classes() -> Result<(), &'static str> {
+    use crate::syscall::zw::{ZwQuerySystemInformation, ZwSetSystemInformation};
+    use nk_ntabi::ke::SHARED_IMAGE_FILE_EXECUTION_OPTIONS;
+    use nk_ntabi::status::{STATUS_INVALID_INFO_CLASS, STATUS_NOT_SUPPORTED};
+
+    let mut ret = 0u32;
+    let mut perf = [0u8; 48 * 64];
+    // Class 8: SystemProcessorPerformanceInformation.
+    // SAFETY: stack buffer + ret out pointer.
+    let st = unsafe { ZwQuerySystemInformation(8, perf.as_mut_ptr().cast(), 16, &raw mut ret) };
+    if st != STATUS_INFO_LENGTH_MISMATCH || ret < 48 || !ret.is_multiple_of(48) {
+        return Err("class 8 short buffer did not report INFO_LENGTH_MISMATCH");
+    }
+    // SAFETY: stack buffer + ret out pointer.
+    let st = unsafe {
+        ZwQuerySystemInformation(8, perf.as_mut_ptr().cast(), perf.len() as u32, &raw mut ret)
+    };
+    let expected = crate::kcore::smp::active_processor_count(0).max(1) * 48;
+    if st != STATUS_SUCCESS || ret != expected {
+        return Err("class 8 full query failed");
+    }
+    // Class 28: SystemTimeAdjustmentInformation (12 B, Enable == 1).
+    let mut adj = [0u8; 12];
+    // SAFETY: stack buffer + ret out pointer.
+    let st = unsafe { ZwQuerySystemInformation(28, adj.as_mut_ptr().cast(), 12, &raw mut ret) };
+    let inc = crate::kcore::time::time_increment();
+    let got_adj = u32::from_le_bytes([adj[0], adj[1], adj[2], adj[3]]);
+    let got_inc = u32::from_le_bytes([adj[4], adj[5], adj[6], adj[7]]);
+    if st != STATUS_SUCCESS || ret != 12 || got_adj != inc || got_inc != inc || adj[8] != 1 {
+        return Err("class 28 time adjustment mismatch");
+    }
+    // Absent query classes: 56 (Prefetcher), 119 (PagedPoolEx).
+    for class in [56u32, 119] {
+        // SAFETY: null buffer, 0 len.
+        if unsafe { ZwQuerySystemInformation(class, core::ptr::null_mut(), 0, &raw mut ret) }
+            != STATUS_NOT_SUPPORTED
+        {
+            return Err("absent query sysinfo class did not return STATUS_NOT_SUPPORTED");
+        }
+    }
+    // Set-only query classes: 75, 89, 93.
+    for class in [75u32, 89, 93] {
+        // SAFETY: null buffer, 0 len.
+        if unsafe { ZwQuerySystemInformation(class, core::ptr::null_mut(), 0, &raw mut ret) }
+            != STATUS_INVALID_INFO_CLASS
+        {
+            return Err("set-only query sysinfo class did not return STATUS_INVALID_INFO_CLASS");
+        }
+    }
+    // Class 151: SystemSoftRebootInformation (4 B = 0).
+    let mut soft = u32::MAX;
+    // SAFETY: stack u32 + ret out pointer.
+    let st = unsafe { ZwQuerySystemInformation(151, (&raw mut soft).cast(), 4, &raw mut ret) };
+    if st != STATUS_SUCCESS || ret != 4 || soft != 0 {
+        return Err("class 151 soft reboot info mismatch");
+    }
+    // Set class 24 (DpcBehaviorInformation): absent subsystem.
+    let mut dpc_buf = [0u32; 5];
+    // SAFETY: stack buffer.
+    if unsafe { ZwSetSystemInformation(24, dpc_buf.as_mut_ptr().cast(), 20) }
+        != STATUS_NOT_SUPPORTED
+    {
+        return Err("set class 24 did not return STATUS_NOT_SUPPORTED");
+    }
+    // Set class 107 (LogicalProcessorAndGroupInformation): query-only.
+    // SAFETY: null buffer.
+    if unsafe { ZwSetSystemInformation(107, core::ptr::null_mut(), 0) } != STATUS_INVALID_INFO_CLASS
+    {
+        return Err("set class 107 did not return STATUS_INVALID_INFO_CLASS");
+    }
+    // Set class 94 (ImageFileExecutionOptions): updates KUSER_SHARED_DATA @ 0x3A0.
+    let kusd = crate::kcore::kuser::KuserShared::get();
+    let orig = kusd.read_u32::<SHARED_IMAGE_FILE_EXECUTION_OPTIONS>();
+    let mut bad = [0u32; 1];
+    // SAFETY: stack buffer with wrong length.
+    if unsafe { ZwSetSystemInformation(94, bad.as_mut_ptr().cast(), 4) }
+        != STATUS_INFO_LENGTH_MISMATCH
+    {
+        return Err("set class 94 accepted wrong length");
+    }
+    let mut enable = [0x0000_0005u32, 0u32];
+    // SAFETY: 8-byte [enable, disable] pair.
+    if unsafe { ZwSetSystemInformation(94, enable.as_mut_ptr().cast(), 8) } != STATUS_SUCCESS
+        || (kusd.read_u32::<SHARED_IMAGE_FILE_EXECUTION_OPTIONS>() & 5) != 5
+    {
+        return Err("set class 94 did not enable IFEO bits");
+    }
+    let mut restore = [orig, !orig];
+    // SAFETY: 8-byte restore pair.
+    if unsafe { ZwSetSystemInformation(94, restore.as_mut_ptr().cast(), 8) } != STATUS_SUCCESS
+        || kusd.read_u32::<SHARED_IMAGE_FILE_EXECUTION_OPTIONS>() != orig
+    {
+        return Err("set class 94 did not restore IFEO bits");
+    }
+    Ok(())
+}
+
 fn run(r: &mut Report, _: &BootInfo) {
     r.check("ex.verifier-off", verifier_off);
     r.check("ex.headless-off", headless_off);
@@ -596,6 +697,7 @@ fn run(r: &mut Report, _: &BootInfo) {
     r.check("kd.no-debugger", no_debugger);
     r.check("ex.sysinfo.with-input", sysinfo_with_input);
     r.check("ex.sysinfo.firmware-provider", firmware_provider);
+    r.check("ex.sysinfo.kernel-classes", kernel_sysinfo_classes);
     r.check("ex.sysinfo.no-hsti", no_hsti);
     r.check("etw.nobody-listens", etw_nobody_listens);
     r.check("ex.no-notification-states", no_notification_states);

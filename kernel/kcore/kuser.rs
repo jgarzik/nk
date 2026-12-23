@@ -7,14 +7,17 @@
 
 #![deny(unsafe_code)]
 
+use crate::kcore::spinlock::{Rank, SpinLock};
 use crate::memory::{PAGE_SIZE, io::MmioRegion};
 use nk_kcore::BootOnce;
 use nk_ntabi::ke::{
-    SHARED_ACTIVE_GROUP_COUNT, SHARED_ACTIVE_PROCESSOR_COUNT, SHARED_PROCESSOR_FEATURES,
-    SHARED_UNPARKED_PROCESSOR_COUNT, SHARED_XSTATE_ENABLED, SHARED_XSTATE_SUPERVISOR,
+    SHARED_ACTIVE_GROUP_COUNT, SHARED_ACTIVE_PROCESSOR_COUNT, SHARED_IMAGE_FILE_EXECUTION_OPTIONS,
+    SHARED_PROCESSOR_FEATURES, SHARED_UNPARKED_PROCESSOR_COUNT, SHARED_XSTATE_ENABLED,
+    SHARED_XSTATE_SUPERVISOR,
 };
 
 static KUSER: BootOnce<MmioRegion<'static, PAGE_SIZE>> = BootOnce::new();
+static IFEO_FLAGS: SpinLock<u32> = SpinLock::new(Rank::TableLeaf, 0);
 
 /// Handle to the permanently mapped 4 KiB `KUSER_SHARED_DATA` page.
 #[derive(Clone, Copy)]
@@ -147,5 +150,17 @@ impl KuserShared {
         kuser.write_u32::<SHARED_ACTIVE_PROCESSOR_COUNT>(active);
         kuser.write_u16::<SHARED_UNPARKED_PROCESSOR_COUNT>(unparked);
         kuser.write_u8::<SHARED_ACTIVE_GROUP_COUNT>(active_groups);
+    }
+
+    /// Atomically update `KUSER_SHARED_DATA.ImageFileExecutionOptions`
+    /// (`(cur | enable) & !disable`), returning the new flags value.
+    pub(crate) fn update_image_file_execution_options(enable: u32, disable: u32) -> u32 {
+        let mut flags = IFEO_FLAGS.lock();
+        let next = (*flags | enable) & !disable;
+        *flags = next;
+        if let Some(kuser) = Self::try_get() {
+            kuser.write_u32::<SHARED_IMAGE_FILE_EXECUTION_OPTIONS>(next);
+        }
+        next
     }
 }

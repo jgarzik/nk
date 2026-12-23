@@ -302,14 +302,6 @@ judges descriptors against a token; no test makes the connection.
 
 ## Executive and object manager
 
-### Kernel-mode callers of system-information classes NK stops on
-
-A driver that calls `ZwQuerySystemInformation` with class 8, 28, 56, 75,
-89, 93, 119 or 151, or `ZwSetSystemInformation` with class 24, 75, 94 or
-107, stops the system: those classes are answered for user mode only.
-Found by classifying the pinned drivers' calls; no driver in a scenario
-makes one yet.
-
 ### A wait on a completion port's handle can be satisfied by a packet another thread took
 
 On Windows a packet that arrives while a thread is blocked removing

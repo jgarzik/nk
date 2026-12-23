@@ -1041,11 +1041,78 @@ pub(super) fn query_system_information_core(
             put_u64(out, 40, total_bytes);
             put_u64(out, 48, committed_bytes);
         }),
-        // `SystemBigPoolInformation`, `SystemSessionPoolTagInformation`, `SystemCoverageInformation`,
-        // `SystemPlatformBinaryInformation`, `SystemMemoryTopologyInformation`,
-        // `SystemSecureBootPolicyInformation`, `SystemBootMetadataInformation`,
-        // `SystemVmGenerationCountInformation`, `SystemWriteConstraintInformation`: not present on NK.
-        66 | 67 | 95 | 133 | 138 | 143 | 150 | 161 | 195 => (STATUS_NOT_SUPPORTED, 0),
+        // `SystemProcessorPerformanceInformation` (8): 48 bytes per active
+        // processor in group 0 (`IdleTime`, `KernelTime`, `UserTime`,
+        // `DpcTime`, `InterruptTime`, `InterruptCount`, `Spare0`).
+        8 => {
+            const ENTRY: usize = 48;
+            let n = (smp::active_processor_count(0) as usize).max(1);
+            let needed = n * ENTRY;
+            if staged.len() < ENTRY {
+                (
+                    STATUS_INFO_LENGTH_MISMATCH,
+                    u32::try_from(needed).unwrap_or(u32::MAX),
+                )
+            } else {
+                let count = (staged.len() / ENTRY).min(n);
+                let inc = u64::from(time::time_increment());
+                for cpu in 0..count {
+                    let off = cpu * ENTRY;
+                    staged[off..off + ENTRY].fill(0);
+                    let ticks = crate::arch::percpu_of(cpu).map_or(0, |p| p.ticks());
+                    let kernel_time = ticks.saturating_mul(inc);
+                    put_u64(staged, off + 8, kernel_time);
+                    #[expect(
+                        clippy::cast_possible_truncation,
+                        reason = "InterruptCount is a wrapping 32-bit Windows counter"
+                    )]
+                    let irq_count = ticks as u32;
+                    put_u32(staged, off + 40, irq_count);
+                }
+                (
+                    STATUS_SUCCESS,
+                    u32::try_from(count * ENTRY).unwrap_or(u32::MAX),
+                )
+            }
+        }
+        // `SystemTimeAdjustmentInformation` (28): 12 bytes (`TimeAdjustment`,
+        // `TimeIncrement`, `Enable = 1` indicating fixed-tick increment with no
+        // drift adjustment).
+        28 => fixed(staged, Fixed::Exactly(12), &|out| {
+            let inc = time::time_increment();
+            out[..12].fill(0);
+            put_u32(out, 0, inc);
+            put_u32(out, 4, inc);
+            out[8] = 1;
+        }),
+        // `SystemSoftRebootInformation` (151): 4-byte `ExSoftRebootFlags`
+        // (NK never soft-reboots, matching `ExIsSoftBoot() == 0`).
+        151 => {
+            if rq.is_user()
+                && !crate::security::access::check_privilege(
+                    rq,
+                    nk_security::token::SE_SHUTDOWN_PRIVILEGE,
+                )
+            {
+                return Err(nk_ntabi::nt_err!(STATUS_PRIVILEGE_NOT_HELD));
+            }
+            fixed(staged, Fixed::Exactly(4), &|out| {
+                put_u32(out, 0, 0);
+            })
+        }
+        // Set-only classes (`SystemRegisterFirmwareTableInformationHandler`,
+        // `SystemErrorPortInformation`, `SystemTimeZoneInformation`) have no
+        // query handler on Windows.
+        75 | 89 | 93 => {
+            return Err(nk_ntabi::nt_err!(STATUS_INVALID_INFO_CLASS));
+        }
+        // `SystemPrefetcherInformation`, `SystemBigPoolInformation`,
+        // `SystemSessionPoolTagInformation`, `SystemCoverageInformation`,
+        // `SystemPagedPoolInformationEx`, `SystemPlatformBinaryInformation`,
+        // `SystemMemoryTopologyInformation`, `SystemSecureBootPolicyInformation`,
+        // `SystemBootMetadataInformation`, `SystemVmGenerationCountInformation`,
+        // `SystemWriteConstraintInformation`: not present on NK.
+        56 | 66 | 67 | 95 | 119 | 133 | 138 | 143 | 150 | 161 | 195 => (STATUS_NOT_SUPPORTED, 0),
         // `SystemHardwareSecurityTestInterfaceResultsInformation`: the HSTI
         // results the boot loader handed over. NK's hands over none, so, as
         // Windows' `SeQueryHSTIResults` answers then, none are found.

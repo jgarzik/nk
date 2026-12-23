@@ -262,8 +262,20 @@ pub(crate) fn set_system_information(
             _ => Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH)),
         };
     }
-    if class == 56 || class == 79 {
+    if class == 24 || class == 56 || class == 79 {
         return Err(nk_ntabi::nt_err!(STATUS_NOT_SUPPORTED));
+    }
+    if class == 94 {
+        sysinfo::check_set_privilege(nk_security::token::SE_TCB_PRIVILEGE, rq)?;
+        if information.is_null() || length != 8 {
+            return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
+        }
+        let [enable, disable] = information.read::<[u32; 2]>()?;
+        crate::kcore::kuser::KuserShared::update_image_file_execution_options(enable, disable);
+        return Ok(NtSuccess::SUCCESS);
+    }
+    if class == 107 {
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_INFO_CLASS));
     }
     if class == SYSTEM_REGISTER_FIRMWARE_TABLE_INFORMATION_HANDLER_CLASS {
         if rq.is_user() {
