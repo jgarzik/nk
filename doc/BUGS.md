@@ -103,40 +103,6 @@ server were one process when measured); NK refuses it. Windows reports
 its port. Class 4 was only measured with a zeroed buffer, which Windows
 refuses.
 
-### What a receiver learns about a message's sender
-
-Windows marks the token attribute valid on a received request and fills
-it (token, authentication and modified ids); NK never writes it.
-`NtAlpcQueryInformationMessage` class 1 returns the constant 1 instead
-of the token's modified id, and a message that is not there fails with
-`STATUS_INVALID_PARAMETER` where Windows says `STATUS_INVALID_MESSAGE`,
-or `STATUS_ACCESS_DENIED` for one another port holds.
-`NtAlpcImpersonateClientOfPort` succeeds on Windows only when the
-server's connection port was made with `ALPC_PORFLG_ALLOW_IMPERSONATION`;
-NK does not look. `NtAlpcOpenSenderProcess` and `NtAlpcOpenSenderThread`
-ignore their object attributes.
-
-### Ids that name nothing are deleted successfully
-
-`NtAlpcDeleteResourceReserve` and `NtAlpcDeleteSecurityContext` return
-success for an id the port does not have; Windows returns
-`STATUS_INVALID_HANDLE` (and `STATUS_INVALID_PARAMETER` for a reserve id
-that never was one), as it does for `NtAlpcRevokeSecurityContext` and
-`NtAlpcDeletePortSection`, where NK says `STATUS_NOT_FOUND`.
-`NtAlpcDeleteSectionView` of a null or unknown base fails with
-`STATUS_INVALID_ADDRESS` on Windows and succeeds for null in NK.
-
-### Port attributes and message lengths are checked less than on Windows
-
-Windows refuses a port whose `MaxMessageLength` is under 0x28 or over
-0xFFFF, or whose flags have unknown bits, and a message whose
-`TotalLength` is not `DataLength` plus the header, each with
-`STATUS_INVALID_PARAMETER`. NK takes a zero length as the largest and
-does not compare the two lengths. Of a port's attributes NK uses the
-flags, the largest message and the impersonation level; the flags
-argument of the accept, disconnect, section, reserve and security
-context services is ignored.
-
 ### Legacy LPC is thinner than the services' names
 
 `NtRequestPort`, `NtReplyWaitReplyPort`, `NtImpersonateClientOfPort`,

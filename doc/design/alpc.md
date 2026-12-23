@@ -96,11 +96,31 @@ Server (smss / csrss)                      Client (kernel32 / wininit)
   via IOCP, `ALPC_PORFLG_WAITABLE_PORT` (`STATUS_UNSUCCESSFUL` when empty),
   or a kernel callback (`STATUS_TIMEOUT` when empty). A port binds at most one
   IOCP for life (`STATUS_PORT_ALREADY_SET` on a second).
-- **Out-of-band transfers:** Supports shared section views (up to 64 MiB per
-  ALPC section; inline messages cap at 64 KiB), cross-process handle
+- **Out-of-band transfers and sender metadata:** Supports shared section views
+  (up to 64 MiB per ALPC section; active `(view_base, owner_pid)` pairs are
+  tracked per port so `NtAlpcDeleteSectionView` rejects null, unknown, or
+  non-ALPC bases with `STATUS_INVALID_ADDRESS`), cross-process handle
   duplication, and per-message authenticated sender metadata/tokens stored in
-  `DELIVERED_SENDERS` (cleaned on reply, cancel, or port delete) for client
-  impersonation and sender-process/thread opens.
+  `DELIVERED_SENDERS` (cleaned on reply, cancel, or port delete). Receive
+  attributes populate `ALPC_TOKEN_ATTR` (`TokenId`, `AuthenticationId`,
+  `ModifiedId`) when the sender attached `ALPC_MESSAGE_SECURITY_ATTRIBUTE`;
+  `NtAlpcQueryInformationMessage` reports the token's live `ModifiedId` and
+  distinguishes unknown (`STATUS_INVALID_MESSAGE`) from foreign-port
+  (`STATUS_ACCESS_DENIED`) messages; `NtAlpcImpersonateClientOfPort` requires
+  either `ALPC_MESSAGE_SECURITY_ATTRIBUTE` on the message,
+  `ALPC_PORFLG_ALLOW_IMPERSONATION` on the ALPC connection port (for the
+  connection handle) or paired client port (for `ServerComm`), or a legacy
+  `NtCreatePort`; and `NtAlpcOpenSender{Process,Thread}` validate and honor
+  `OBJECT_ATTRIBUTES`.
+- **Attribute, length, and resource validation:** Explicit
+  `ALPC_PORT_ATTRIBUTES` require `MaxMessageLength` in `0x28..=0xFFFF` and
+  forbid `ALPC_PORFLG_SYSTEM_PROCESS` from user mode; `PORT_MESSAGE` headers
+  require `TotalLength == DataLength + 40` on ALPC ports (when
+  `DataInfoOffset == 0`) and `TotalLength >= DataLength + 40` on legacy LPC
+  ports; service flag masks and delete calls return Windows 10 statuses
+  (`STATUS_INVALID_HANDLE` for unknown/deleted section, security-context, or
+  formerly allocated reserve IDs; `STATUS_INVALID_PARAMETER` for never-valid
+  reserve IDs or bad flags).
 - **Cancellation, rollback, and teardown:** `NtAlpcCancelMessage` enforces
   port ownership; copy-out faults roll back mapped views, duplicated handles,
   reserves, and security contexts before returning `STATUS_ACCESS_VIOLATION`.

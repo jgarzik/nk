@@ -12,31 +12,42 @@ use super::{
 use crate::object::handle;
 use crate::object::object::ObRef;
 use crate::process;
-use crate::syscall::capture::Requestor;
+use crate::syscall::capture::{CapturedObjectAttributes, Requestor};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::mem::size_of;
 use nk_alpc::{AlpcError, CancelOutcome, MessageId, PortId, PortKind, SendInfo};
 use nk_ntabi::alpc::*;
-use nk_ntabi::ob::Handle;
+use nk_ntabi::ob::{Handle, OBJ_INHERIT};
 use nk_ntabi::status::*;
 use nk_ntabi::user::CLIENT_ID;
 use nk_object::handles::Attributes;
 
 /// Validate `PORT_MESSAGE` header lengths after single-fetch capture.
-pub(super) fn validate_port_message_header(hdr: &PORT_MESSAGE) -> Result<(), NtError> {
+///
+/// Matches Windows 10 19045.2006 oracle measurements:
+/// - On `PortKind::Alpc` ports (`NtAlpcCreatePort`), `TotalLength` must equal
+///   `size_of::<PORT_MESSAGE>() + DataLength` when `DataInfoOffset == 0`.
+/// - On `PortKind::Lpc` ports (`NtCreatePort`), `TotalLength` may exceed
+///   `size_of::<PORT_MESSAGE>() + DataLength` (e.g. `smss.exe`'s `SBAPIMSG`
+///   with `DataLength = 152, TotalLength = 288`).
+pub(super) fn validate_port_message_header(
+    hdr: &PORT_MESSAGE,
+    kind: PortKind,
+) -> Result<(), NtError> {
     let data_len = usize::from(hdr.DataLength);
     let total_len = usize::from(hdr.TotalLength);
     if total_len < size_of::<PORT_MESSAGE>() || data_len > MAX_INLINE_MSG {
         return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     }
-    if data_len > 0 {
-        let end = size_of::<PORT_MESSAGE>()
-            .checked_add(data_len)
-            .ok_or(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER))?;
-        if end > total_len {
-            return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
-        }
+    let expected = size_of::<PORT_MESSAGE>()
+        .checked_add(data_len)
+        .ok_or(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER))?;
+    if total_len < expected {
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
+    }
+    if kind == PortKind::Alpc && hdr.DataInfoOffset == 0 && total_len != expected {
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     }
     Ok(())
 }
@@ -183,7 +194,8 @@ pub(crate) fn send_wait_receive_kernel(
 ) -> Result<(PORT_MESSAGE, Vec<u8>), NTSTATUS> {
     let send_in = match send {
         Some((hdr, payload)) => {
-            validate_port_message_header(&hdr)?;
+            let kind = STATE.read().engine.port_kind(port.id());
+            validate_port_message_header(&hdr, kind)?;
             Some(SendInput {
                 hdr,
                 payload,
@@ -219,7 +231,7 @@ pub(crate) fn send_wait_receive_kernel(
         |port_max_total, msg| {
             copy_message_to_kernel(&mut recv_out, max_recv_total, port_max_total, msg)
         },
-        |_| Ok(()),
+        |_, _| Ok(()),
         None,
     )?;
     Ok(recv_out)
@@ -238,7 +250,7 @@ pub(super) fn send_wait_receive_core(
     on_async_send: impl FnOnce(SendInfo),
     want_receive: bool,
     write_receive: impl FnOnce(usize, &KernelMessage) -> Result<(), NtError>,
-    deliver_attrs: impl FnOnce(&mut KernelMessage) -> Result<(), NtError>,
+    deliver_attrs: impl FnOnce(&mut KernelMessage, Option<(u64, u64, u64)>) -> Result<(), NtError>,
     timeout_val: Option<i64>,
 ) -> NtResult {
     let alertable = (flags & ALPC_MSGFLG_WAIT_ALERTABLE) != 0;
@@ -330,6 +342,7 @@ pub(super) fn send_wait_receive_core(
             let mut sender_snap = capture_current_sender();
             let caller_eff_level = sender_snap.effective_level;
             let (max_imp, imp_override) = if let Some((sec_tok, imp, from_ctx)) = sec_override {
+                sender_snap.has_security_attr = true;
                 if let Some(t) = sec_tok {
                     sender_snap.token = Some(t);
                 }
@@ -418,6 +431,7 @@ pub(super) fn send_wait_receive_core(
             // - An inline QoS override is clamped against `caller_eff_level`;
             // - Otherwise `caller_eff_level` caps the port's configured level.
             let (max_imp, imp_override) = if let Some((sec_tok, imp, from_ctx)) = sec_override {
+                sender_snap.has_security_attr = true;
                 if let Some(t) = sec_tok {
                     sender_snap.token = Some(t);
                 }
@@ -554,6 +568,19 @@ pub(super) fn send_wait_receive_core(
         drop(delivered);
         return Err(st);
     }
+    // Snapshot sender token IDs (`TokenId`, `AuthenticationId`, `ModifiedId`)
+    // before moving `delivered.sender` into `DELIVERED_SENDERS` so
+    // `write_recv_attrs` can populate `ALPC_TOKEN_ATTR` when the sender
+    // attached `ALPC_MESSAGE_SECURITY_ATTRIBUTE` (matching Windows 10).
+    let sender_token_ids = delivered
+        .sender
+        .as_ref()
+        .filter(|s| s.has_security_attr)
+        .and_then(|s| s.token.as_ref())
+        .map(|tok| {
+            let snap = tok.snapshot();
+            (snap.token_id, snap.authentication_id, snap.modified_id)
+        });
     let cap = delivered.sender.take();
     if !matches!(
         delivered.msg_type & 0xFF,
@@ -571,7 +598,7 @@ pub(super) fn send_wait_receive_core(
     } else {
         drop(cap);
     }
-    deliver_attrs(&mut delivered)?;
+    deliver_attrs(&mut delivered, sender_token_ids)?;
     Ok(NtSuccess::SUCCESS)
 }
 
@@ -599,15 +626,17 @@ pub(super) fn cancel_message_core(port_id: PortId, message_id: u32) -> NtResult 
     }
 }
 
-/// Core of `NtAlpcImpersonateClientOfPort` / `NtAlpcImpersonateClientContainerOfPort`.
+/// Core of `NtAlpcImpersonateClientOfPort` / `NtAlpcImpersonateClientContainerOfPort` /
+/// `NtImpersonateClientOfPort`.
 pub(super) fn impersonate_client_core(
     rq: &Requestor<'_>,
     port_id: PortId,
     message_id: u32,
 ) -> NtResult {
-    let Some(sender) = lookup_delivered_sender(port_id, message_id) else {
-        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
-    };
+    let sender = lookup_delivered_sender(port_id, message_id)?;
+    if !sender.has_security_attr && !STATE.read().engine.allows_impersonation(port_id) {
+        return Err(nk_ntabi::nt_err!(STATUS_ACCESS_DENIED));
+    }
     if sender.impersonation_level == 0 {
         // `SecurityAnonymous`: impersonate the anonymous token while honoring
         // caller `PreviousMode` (refusing restricted user-mode processes).
@@ -644,26 +673,42 @@ pub(super) fn impersonate_client_core(
     Ok(NtSuccess::SUCCESS)
 }
 
+/// Validate optional `OBJECT_ATTRIBUTES` passed to `NtAlpcOpenSenderProcess` /
+/// `NtAlpcOpenSenderThread` and return its effective attribute bits.
+fn validate_sender_open_oa(
+    oa: Option<CapturedObjectAttributes>,
+    target_type: &'static crate::object::object::ObjectType,
+) -> Result<u32, NtError> {
+    let Some(o) = oa else {
+        return Ok(0);
+    };
+    o.validate_for(target_type)?;
+    if !o.root().is_null() || o.name().is_some_and(|n| !n.is_empty()) {
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
+    }
+    Ok(o.attributes())
+}
+
 /// Core of `NtAlpcOpenSenderProcess`.
 pub(super) fn open_sender_process_core(
     rq: &Requestor<'_>,
     port_id: PortId,
     message_id: u32,
     desired_access: u32,
+    oa: Option<CapturedObjectAttributes>,
 ) -> Result<handle::PendingHandle, NtError> {
-    let Some(sender) = lookup_delivered_sender(port_id, message_id) else {
-        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
-    };
+    let oa_attrs = validate_sender_open_oa(oa, &crate::object::object::PROCESS_TYPE)?;
+    let sender = lookup_delivered_sender(port_id, message_id)?;
     let Some(held) = sender.sender_process else {
         return Err(nk_ntabi::nt_err!(STATUS_INVALID_CID));
     };
     let granted = process::check_process_or_thread_access(&held, desired_access, rq)?;
-    let kernel_handle = !rq.is_user();
+    let kernel_handle = handle::is_kernel_handle_open(rq, oa_attrs);
     let pending = handle::PendingHandle::reserve_typed(
         &held,
         granted,
         Attributes {
-            inherit: false,
+            inherit: (oa_attrs & OBJ_INHERIT) != 0,
             protect_from_close: false,
         },
         kernel_handle,
@@ -677,20 +722,20 @@ pub(super) fn open_sender_thread_core(
     port_id: PortId,
     message_id: u32,
     desired_access: u32,
+    oa: Option<CapturedObjectAttributes>,
 ) -> Result<handle::PendingHandle, NtError> {
-    let Some(sender) = lookup_delivered_sender(port_id, message_id) else {
-        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
-    };
+    let oa_attrs = validate_sender_open_oa(oa, &crate::object::object::THREAD_TYPE)?;
+    let sender = lookup_delivered_sender(port_id, message_id)?;
     let Some(held) = sender.sender_thread else {
         return Err(nk_ntabi::nt_err!(STATUS_INVALID_CID));
     };
     let granted = process::check_process_or_thread_access(&held, desired_access, rq)?;
-    let kernel_handle = !rq.is_user();
+    let kernel_handle = handle::is_kernel_handle_open(rq, oa_attrs);
     let pending = handle::PendingHandle::reserve_typed(
         &held,
         granted,
         Attributes {
-            inherit: false,
+            inherit: (oa_attrs & OBJ_INHERIT) != 0,
             protect_from_close: false,
         },
         kernel_handle,

@@ -138,7 +138,8 @@ pub(super) fn lpc_send_wait_receive_owned(
     let port_id = port_obj.id;
     let send_in = match send_owned {
         Some((hdr, payload)) => {
-            validate_port_message_header(&hdr)?;
+            let kind = STATE.read().engine.port_kind(port_id);
+            validate_port_message_header(&hdr, kind)?;
             Some(SendInput {
                 hdr,
                 payload,
@@ -177,7 +178,7 @@ pub(super) fn lpc_send_wait_receive_owned(
             }
             None => Ok(()),
         },
-        |_| Ok(()),
+        |_, _| Ok(()),
         timeout_val,
     )
     .map_err(|e| e.as_raw())?;

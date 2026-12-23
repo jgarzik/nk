@@ -1384,6 +1384,12 @@ impl_pod_struct!(nk_ntabi::alpc::ALPC_HANDLE_ATTR {
     DesiredAccess: u32,
 });
 
+impl_pod_struct!(nk_ntabi::alpc::ALPC_TOKEN_ATTR {
+    TokenId: i64,
+    AuthenticationId: i64,
+    ModifiedId: i64,
+});
+
 impl_pod_struct!(nk_ntabi::alpc::ALPC_HANDLE_ATTR32 {
     Flags: u32,
     Handle: u32,

@@ -371,6 +371,8 @@ pub(super) struct PortMeta {
     released: u32,
     /// Port sections created on this port (`NtAlpcCreatePortSection`).
     pub(super) sections: Vec<AlpcSection>,
+    /// Active ALPC section views mapped through this port: `(view_base, owner_pid)`.
+    pub(super) views: Vec<(u64, usize)>,
     /// Resource reserves created on this port (`(reserve_id, message_size)`).
     pub(super) reserves: Vec<(usize, usize)>,
     /// Security contexts created on this port (`NtAlpcCreateSecurityContext`).
@@ -388,6 +390,11 @@ pub(super) struct CapturedSender {
     /// active impersonation level when impersonating, or `3` (`Delegation`)
     /// when acting under its primary token.
     pub(super) effective_level: u32,
+    /// True when the sender attached an explicit `ALPC_MESSAGE_SECURITY_ATTRIBUTE`
+    /// (`NtAlpcCreateSecurityContext` or inline QoS). On Windows 10, this both
+    /// authorizes `NtAlpcImpersonateClientOfPort` regardless of port flags and
+    /// populates `ALPC_MESSAGE_TOKEN_ATTRIBUTE` on receive.
+    pub(super) has_security_attr: bool,
 }
 
 /// Snapshot the sending thread's effective token, effective impersonation
@@ -411,6 +418,7 @@ pub(super) fn capture_current_sender() -> CapturedSender {
         process,
         thread,
         effective_level,
+        has_security_attr: false,
     }
 }
 
@@ -436,6 +444,7 @@ struct DeliveredSender {
     #[allow(dead_code)]
     tid: usize,
     impersonation_level: u32,
+    has_security_attr: bool,
     expects_reply: bool,
     sender_token: Option<ObRef<crate::security::token::TokenBody>>,
     sender_process: Option<ObRef<crate::process::process::Process>>,
@@ -446,6 +455,7 @@ struct DeliveredSender {
 /// Snapshot returned from [`lookup_delivered_sender`] outside locks.
 pub(super) struct SenderSnapshot {
     pub(super) impersonation_level: u32,
+    pub(super) has_security_attr: bool,
     pub(super) sender_token: Option<ObRef<crate::security::token::TokenBody>>,
     pub(super) sender_process: Option<ObRef<crate::process::process::Process>>,
     pub(super) sender_thread: Option<ObRef<crate::kcore::thread::Thread>>,
@@ -521,9 +531,9 @@ pub(super) fn record_delivered_sender(
         drop(captured);
         return;
     }
-    let (sender_token, sender_process, sender_thread) = match captured {
-        Some(c) => (c.token, c.process, c.thread),
-        None => (None, None, None),
+    let (sender_token, sender_process, sender_thread, has_security_attr) = match captured {
+        Some(c) => (c.token, c.process, c.thread, c.has_security_attr),
+        None => (None, None, None, false),
     };
     let evicted = {
         let mut tbl = DELIVERED_SENDERS.lock();
@@ -581,6 +591,7 @@ pub(super) fn record_delivered_sender(
                 pid,
                 tid,
                 impersonation_level,
+                has_security_attr,
                 expects_reply,
                 sender_token,
                 sender_process,
@@ -697,13 +708,21 @@ pub(super) fn lookup_delivered_connect_port(msg_id: u32, caller_pid: usize) -> O
 
 /// Look up an authenticated sender record for `msg_id` visible to `caller_port`.
 /// Never holds `DELIVERED_SENDERS` and `STATE` simultaneously.
-pub(super) fn lookup_delivered_sender(caller_port: PortId, msg_id: u32) -> Option<SenderSnapshot> {
+///
+/// Returns `STATUS_INVALID_MESSAGE` if `msg_id` is zero or unknown, and
+/// `STATUS_ACCESS_DENIED` if `msg_id` belongs to a different port group.
+pub(super) fn lookup_delivered_sender(
+    caller_port: PortId,
+    msg_id: u32,
+) -> Result<SenderSnapshot, NtError> {
     if msg_id == 0 {
-        return None;
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_MESSAGE));
     }
     let (recv_port, snap) = {
         let tbl = DELIVERED_SENDERS.read();
-        let d = tbl.entries.get(&msg_id)?;
+        let Some(d) = tbl.entries.get(&msg_id) else {
+            return Err(nk_ntabi::nt_err!(STATUS_INVALID_MESSAGE));
+        };
         let tok = d.sender_token.as_ref().map(ObRef::clone_ref);
         let proc_ref = d.sender_process.as_ref().map(ObRef::clone_ref);
         let thr_ref = d.sender_thread.as_ref().map(ObRef::clone_ref);
@@ -711,6 +730,7 @@ pub(super) fn lookup_delivered_sender(caller_port: PortId, msg_id: u32) -> Optio
             d.receiving_port,
             SenderSnapshot {
                 impersonation_level: d.impersonation_level,
+                has_security_attr: d.has_security_attr,
                 sender_token: tok,
                 sender_process: proc_ref,
                 sender_thread: thr_ref,
@@ -718,11 +738,16 @@ pub(super) fn lookup_delivered_sender(caller_port: PortId, msg_id: u32) -> Optio
             },
         )
     };
-    STATE
+    if STATE
         .read()
         .engine
         .same_server_group(caller_port, recv_port)
-        .then_some(snap)
+    {
+        Ok(snap)
+    } else {
+        drop(snap);
+        Err(nk_ntabi::nt_err!(STATUS_ACCESS_DENIED))
+    }
 }
 
 /// Record receiver-opened handles on a delivered message for subsequent

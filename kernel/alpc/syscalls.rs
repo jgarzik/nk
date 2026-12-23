@@ -53,20 +53,24 @@ fn read_pod_at<T: FromBytes>(bytes: &[u8], off: usize) -> Result<T, NtError> {
 }
 
 /// Capture an incoming read-only `PORT_MESSAGE` + payload bytes from caller memory.
-fn capture_port_message(msg: UserIn<'_, PORT_MESSAGE>) -> Result<(PORT_MESSAGE, Vec<u8>), NtError> {
+fn capture_port_message(
+    msg: UserIn<'_, PORT_MESSAGE>,
+    kind: nk_alpc::PortKind,
+) -> Result<(PORT_MESSAGE, Vec<u8>), NtError> {
     let (hdr, payload) = msg.capture_port_message(MAX_INLINE_MSG)?;
-    msg::validate_port_message_header(&hdr)?;
+    msg::validate_port_message_header(&hdr, kind)?;
     Ok((hdr, payload))
 }
 
 /// Capture an incoming read-write `PORT_MESSAGE` + payload bytes from caller
-/// memory, returning a write-only [`UserMsgOut`] for echoing back `MessageId`
-/// or writing a capacity-bounded reply.
+/// memory, returning a write-only [`UserMsgOut`] for writing a capacity-bounded
+/// reply.
 fn capture_port_message_for_write<'s>(
     msg: UserInOut<'s, PORT_MESSAGE>,
+    kind: nk_alpc::PortKind,
 ) -> Result<(PORT_MESSAGE, Vec<u8>, UserMsgOut<'s>), NtError> {
     let (hdr, payload, out) = msg.capture_port_message_for_write(MAX_INLINE_MSG)?;
-    msg::validate_port_message_header(&hdr)?;
+    msg::validate_port_message_header(&hdr, kind)?;
     Ok((hdr, payload, out))
 }
 
@@ -231,12 +235,28 @@ fn capture_send_attrs<'s>(
     ))
 }
 
+/// Validate caller-supplied `ALPC_PORT_ATTRIBUTES` (measured on Windows 10
+/// 19045.2006): `MaxMessageLength` must be in `0x28..=0xFFFF`, and UserMode
+/// callers cannot set `ALPC_PORFLG_SYSTEM_PROCESS` (bit 20).
+fn validate_port_attributes(rq: &Requestor<'_>, pa: &ALPC_PORT_ATTRIBUTES) -> Result<(), NtError> {
+    if pa.MaxMessageLength < size_of::<PORT_MESSAGE>()
+        || pa.MaxMessageLength > ALPC_MAX_MESSAGE_LENGTH
+    {
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
+    }
+    if rq.is_user() && (pa.Flags & !ALPC_PORFLG_USER_VALID_MASK) != 0 {
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
+    }
+    Ok(())
+}
+
 /// Populate `ReceiveMessageAttributes` in caller memory for a delivered message.
 fn write_recv_attrs(
     rq: &Requestor<'_>,
     receiving_port: PortId,
     attr: UserInOut<'_, ALPC_MESSAGE_ATTRIBUTES>,
     msg: &mut KernelMessage,
+    sender_token_ids: Option<(u64, u64, u64)>,
 ) -> Result<(), NtError> {
     let mut pending_handles: Vec<OwnedTransfer> = Vec::new();
     if let Some(ht) = msg.handle.take() {
@@ -265,6 +285,18 @@ fn write_recv_attrs(
             };
             out.write_at(off, ctx)?;
             valid |= ALPC_MESSAGE_CONTEXT_ATTRIBUTE;
+        }
+
+        if let Some((tok_id, auth_id, mod_id)) = sender_token_ids
+            && let Some(off) = alpc_attr_offset(alloc, ALPC_MESSAGE_TOKEN_ATTRIBUTE)
+        {
+            let ta = ALPC_TOKEN_ATTR {
+                TokenId: tok_id.cast_signed(),
+                AuthenticationId: auth_id.cast_signed(),
+                ModifiedId: mod_id.cast_signed(),
+            };
+            out.write_at(off, ta)?;
+            valid |= ALPC_MESSAGE_TOKEN_ATTRIBUTE;
         }
 
         if let Some(v) = msg.view
@@ -387,6 +419,7 @@ fn connect_port_common<'s>(
     }
     let (p_flags, max_len, qos_imp) = match port_attributes.read_opt()? {
         Some(pa) => {
+            validate_port_attributes(rq, &pa)?;
             let imp = if pa.SecurityQos.Length >= 8 {
                 pa.SecurityQos.ImpersonationLevel
             } else {
@@ -400,7 +433,8 @@ fn connect_port_common<'s>(
     let (conn_payload, conn_out_buf, conn_total_len) = if connection_message.is_null() {
         (Vec::new(), None, 0usize)
     } else {
-        let (h, p, out_buf) = capture_port_message_for_write(connection_message)?;
+        let (h, p, out_buf) =
+            capture_port_message_for_write(connection_message, nk_alpc::PortKind::Alpc)?;
         (p, Some(out_buf), usize::from(h.TotalLength))
     };
 
@@ -497,6 +531,7 @@ fn connect_port_common<'s>(
                 connected.client_id,
                 in_message_attributes,
                 &mut reply_msg,
+                None,
             )?;
             let pending =
                 reserve_port_handle(rq, &connected.client_obj, PORT_ALL_ACCESS, oa_attrs)?;
@@ -670,7 +705,10 @@ pub(crate) fn alpc_create_port(
 ) -> NtResult {
     let oa = object_attributes.capture_oa()?;
     let (flags, max_len) = match port_attributes.read_opt()? {
-        Some(pa) => (pa.Flags, pa.MaxMessageLength),
+        Some(pa) => {
+            validate_port_attributes(rq, &pa)?;
+            (pa.Flags, pa.MaxMessageLength)
+        }
         None => (0u32, 65536usize),
     };
     create_port_with_params(rq, port_handle, oa, flags, max_len, nk_alpc::PortKind::Alpc)
@@ -784,9 +822,13 @@ pub(crate) fn alpc_accept_connect_port<'s>(
     if connection_request.is_null() {
         return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     }
-    let (hdr, reply_payload) = capture_port_message(connection_request)?;
+    let kind = super::STATE.read().engine.port_kind(conn_id);
+    let (hdr, reply_payload) = capture_port_message(connection_request, kind)?;
     let (p_flags, max_len) = match port_attributes.read_opt()? {
-        Some(pa) => (pa.Flags, pa.MaxMessageLength),
+        Some(pa) => {
+            validate_port_attributes(rq, &pa)?;
+            (pa.Flags, pa.MaxMessageLength)
+        }
         None => (0u32, 0usize),
     };
     let oa_attrs = match object_attributes.capture_oa()? {
@@ -953,10 +995,11 @@ pub(crate) fn alpc_send_wait_receive_port<'s>(
 ) -> NtResult {
     let timeout_val = timeout.read_opt()?;
     let (port_obj, port_id) = ref_port(rq, port_handle)?;
+    let port_kind = super::STATE.read().engine.port_kind(port_id);
     let (send_in, send_ctx_out) = if send_message.is_null() {
         (None, None)
     } else {
-        let (hdr, payload, _out) = capture_port_message_for_write(send_message)?;
+        let (hdr, payload, _out) = capture_port_message_for_write(send_message, port_kind)?;
         let (attrs, ctx_out) = capture_send_attrs(rq, port_id, send_message_attributes)?;
         (
             Some(SendInput {
@@ -983,7 +1026,15 @@ pub(crate) fn alpc_send_wait_receive_port<'s>(
         |port_max_total, delivered| {
             write_port_message(receive_message, buffer_length, port_max_total, delivered)
         },
-        |delivered| write_recv_attrs(rq, port_id, receive_message_attributes, delivered),
+        |delivered, sender_token_ids| {
+            write_recv_attrs(
+                rq,
+                port_id,
+                receive_message_attributes,
+                delivered,
+                sender_token_ids,
+            )
+        },
         timeout_val,
     )
 }
@@ -1025,17 +1076,19 @@ pub(crate) fn alpc_query_information_message(
         return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     }
     let hdr = port_message.read()?;
-    let Some(sender) = lookup_delivered_sender(port_id, hdr.MessageId) else {
-        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
-    };
+    let sender = lookup_delivered_sender(port_id, hdr.MessageId)?;
     match message_information_class {
         ALPC_MESSAGE_TOKEN_MODIFIED_ID_INFORMATION => {
+            let Some(tok_ref) = sender.sender_token else {
+                return Err(nk_ntabi::nt_err!(STATUS_NO_TOKEN));
+            };
             let needed = 8u32;
             return_length.write_opt(needed).ok();
             if length < needed || message_information.is_null() {
                 return Err(nk_ntabi::nt_err!(STATUS_BUFFER_TOO_SMALL));
             }
-            message_information.into_out().write(1u64)?;
+            let modified_id = tok_ref.snapshot().modified_id;
+            message_information.into_out().write(modified_id)?;
             Ok(NtSuccess::SUCCESS)
         }
         ALPC_MESSAGE_SID_INFORMATION => {
@@ -1107,11 +1160,14 @@ pub(crate) fn alpc_open_sender_process(
     process_handle: UserOut<'_, Handle>,
     port_handle: Handle,
     port_message: UserIn<'_, PORT_MESSAGE>,
-    _flags: u32,
+    flags: u32,
     desired_access: u32,
     object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
 ) -> NtResult {
-    object_attributes.ignore("ALPC sender handle open uses default handle attributes");
+    if flags != 0 {
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
+    }
+    let oa = object_attributes.capture_oa()?;
     let Ok((_obj, port_id)) = ref_port(rq, port_handle) else {
         return Err(nk_ntabi::nt_err!(STATUS_INVALID_PORT_HANDLE));
     };
@@ -1119,7 +1175,7 @@ pub(crate) fn alpc_open_sender_process(
         return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     }
     let hdr = port_message.read()?;
-    let pending = msg::open_sender_process_core(rq, port_id, hdr.MessageId, desired_access)?;
+    let pending = msg::open_sender_process_core(rq, port_id, hdr.MessageId, desired_access, oa)?;
     pending.publish_to(process_handle)?;
     Ok(NtSuccess::SUCCESS)
 }
@@ -1130,11 +1186,14 @@ pub(crate) fn alpc_open_sender_thread(
     thread_handle: UserOut<'_, Handle>,
     port_handle: Handle,
     port_message: UserIn<'_, PORT_MESSAGE>,
-    _flags: u32,
+    flags: u32,
     desired_access: u32,
     object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
 ) -> NtResult {
-    object_attributes.ignore("ALPC sender handle open uses default handle attributes");
+    if flags != 0 {
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
+    }
+    let oa = object_attributes.capture_oa()?;
     let Ok((_obj, port_id)) = ref_port(rq, port_handle) else {
         return Err(nk_ntabi::nt_err!(STATUS_INVALID_PORT_HANDLE));
     };
@@ -1142,7 +1201,7 @@ pub(crate) fn alpc_open_sender_thread(
         return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     }
     let hdr = port_message.read()?;
-    let pending = msg::open_sender_thread_core(rq, port_id, hdr.MessageId, desired_access)?;
+    let pending = msg::open_sender_thread_core(rq, port_id, hdr.MessageId, desired_access, oa)?;
     pending.publish_to(thread_handle)?;
     Ok(NtSuccess::SUCCESS)
 }
@@ -1153,14 +1212,14 @@ pub(crate) fn alpc_open_sender_thread(
 pub(crate) fn alpc_create_port_section(
     rq: &Requestor<'_>,
     port_handle: Handle,
-    _flags: u32,
+    flags: u32,
     section_handle: Handle,
     section_size: usize,
     alpc_section_handle: UserOut<'_, UserVa>,
     actual_section_size: UserOut<'_, usize>,
 ) -> NtResult {
     let (port_id, sec_id, size) =
-        attr::create_port_section_core(rq, port_handle, section_handle, section_size)?;
+        attr::create_port_section_core(rq, port_handle, flags, section_handle, section_size)?;
     if let Err(st) = alpc_section_handle.write(UserVa::from_u64(sec_id)) {
         let _ = attr::remove_port_section(port_id, sec_id);
         return Err(st);
@@ -1176,19 +1235,22 @@ pub(crate) fn alpc_create_port_section(
 pub(crate) fn alpc_delete_port_section(
     rq: &Requestor<'_>,
     port_handle: Handle,
-    _flags: u32,
+    flags: u32,
     section_handle: UserVa,
 ) -> NtResult {
-    attr::delete_port_section_core(rq, port_handle, section_handle)
+    attr::delete_port_section_core(rq, port_handle, flags, section_handle)
 }
 
 /// `NtAlpcCreateSectionView`.
 pub(crate) fn alpc_create_section_view(
     rq: &Requestor<'_>,
     port_handle: Handle,
-    _flags: u32,
+    flags: u32,
     view_attributes: UserInOut<'_, ALPC_DATA_VIEW_ATTR>,
 ) -> NtResult {
+    if flags != 0 {
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
+    }
     let Ok((_obj, port_id)) = ref_port(rq, port_handle) else {
         return Err(nk_ntabi::nt_err!(STATUS_INVALID_PORT_HANDLE));
     };
@@ -1213,21 +1275,21 @@ pub(crate) fn alpc_create_section_view(
 pub(crate) fn alpc_delete_section_view(
     rq: &Requestor<'_>,
     port_handle: Handle,
-    _flags: u32,
+    flags: u32,
     view_base: UserVa,
 ) -> NtResult {
-    attr::delete_section_view_core(rq, port_handle, view_base)
+    attr::delete_section_view_core(rq, port_handle, flags, view_base)
 }
 
 /// `NtAlpcCreateResourceReserve`.
 pub(crate) fn alpc_create_resource_reserve(
     rq: &Requestor<'_>,
     port_handle: Handle,
-    _flags: u32,
+    flags: u32,
     message_size: usize,
     resource_id: UserOut<'_, UserVa>,
 ) -> NtResult {
-    let (port_id, id) = attr::create_resource_reserve_core(rq, port_handle, message_size)?;
+    let (port_id, id) = attr::create_resource_reserve_core(rq, port_handle, flags, message_size)?;
     if let Err(st) = resource_id.write_opt(UserVa::from_usize(id)) {
         attr::remove_resource_reserve(port_id, id);
         return Err(st);
@@ -1239,19 +1301,22 @@ pub(crate) fn alpc_create_resource_reserve(
 pub(crate) fn alpc_delete_resource_reserve(
     rq: &Requestor<'_>,
     port_handle: Handle,
-    _flags: u32,
+    flags: u32,
     resource_id: UserVa,
 ) -> NtResult {
-    attr::delete_resource_reserve_core(rq, port_handle, resource_id)
+    attr::delete_resource_reserve_core(rq, port_handle, flags, resource_id)
 }
 
 /// `NtAlpcCreateSecurityContext`.
 pub(crate) fn alpc_create_security_context<'s>(
     rq: &'s Requestor<'s>,
     port_handle: Handle,
-    _flags: u32,
+    flags: u32,
     security_attribute: UserInOut<'s, ALPC_SECURITY_ATTR>,
 ) -> NtResult {
+    if flags != 0 {
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
+    }
     let (_obj, port_id) = ref_port(rq, port_handle)?;
     if security_attribute.is_null() {
         return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
@@ -1270,7 +1335,7 @@ pub(crate) fn alpc_create_security_context<'s>(
     let ctx_id = attr::create_security_context_core(port_id, req_imp)?;
     attr.ContextHandle = ctx_id;
     if let Err(st) = attr_out.write(attr) {
-        attr::remove_security_context(port_id, ctx_id);
+        let _ = attr::remove_security_context(port_id, ctx_id);
         return Err(st);
     }
     Ok(NtSuccess::SUCCESS)
@@ -1280,20 +1345,20 @@ pub(crate) fn alpc_create_security_context<'s>(
 pub(crate) fn alpc_delete_security_context(
     rq: &Requestor<'_>,
     port_handle: Handle,
-    _flags: u32,
+    flags: u32,
     context_handle: UserVa,
 ) -> NtResult {
-    attr::delete_security_context_core(rq, port_handle, context_handle)
+    attr::delete_security_context_core(rq, port_handle, flags, context_handle)
 }
 
 /// `NtAlpcRevokeSecurityContext`.
 pub(crate) fn alpc_revoke_security_context(
     rq: &Requestor<'_>,
     port_handle: Handle,
-    _flags: u32,
+    flags: u32,
     context_handle: UserVa,
 ) -> NtResult {
-    attr::delete_security_context_core(rq, port_handle, context_handle)
+    attr::delete_security_context_core(rq, port_handle, flags, context_handle)
 }
 
 // ---- Legacy LPC system services -----------------------------------------
@@ -1404,10 +1469,11 @@ pub(crate) fn request_wait_reply_port<'s>(
     reply_message: UserMsgOut<'s>,
 ) -> NtResult {
     let (port_obj, port_id) = ref_port(rq, port_handle)?;
+    let port_kind = super::STATE.read().engine.port_kind(port_id);
     let send_in = if request_message.is_null() {
         None
     } else {
-        let (mut hdr, payload) = capture_port_message(request_message)?;
+        let (mut hdr, payload) = capture_port_message(request_message, port_kind)?;
         // `NtRequestWaitReplyPort` always sends a new request and ignores any
         // uninitialized or reused `MessageId` in the caller's stack buffer.
         hdr.MessageId = 0;
@@ -1434,7 +1500,7 @@ pub(crate) fn request_wait_reply_port<'s>(
                 delivered,
             )
         },
-        |_| Ok(()),
+        |_, _| Ok(()),
         None,
     )
 }
@@ -1468,10 +1534,11 @@ pub(crate) fn reply_wait_receive_port_ex<'s>(
 ) -> NtResult {
     let timeout_val = timeout.read_opt()?;
     let (port_obj, port_id) = ref_port(rq, port_handle)?;
+    let port_kind = super::STATE.read().engine.port_kind(port_id);
     let (flags, send_in) = if reply_message.is_null() {
         (ALPC_MSGFLG_LPC_MODE, None)
     } else {
-        let (hdr, payload) = capture_port_message(reply_message)?;
+        let (hdr, payload) = capture_port_message(reply_message, port_kind)?;
         (
             ALPC_MSGFLG_LPC_MODE | ALPC_MSGFLG_REPLY_MESSAGE,
             Some(SendInput {
@@ -1498,7 +1565,7 @@ pub(crate) fn reply_wait_receive_port_ex<'s>(
                 delivered,
             )
         },
-        |delivered| {
+        |delivered, _| {
             port_context
                 .write_opt(UserVa::from_usize(delivered.port_context))
                 .ok();
@@ -1556,7 +1623,7 @@ pub(crate) fn accept_connect_port(
     if connection_request.is_null() {
         return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     }
-    let (hdr, reply_payload) = capture_port_message(connection_request)?;
+    let (hdr, reply_payload) = capture_port_message(connection_request, nk_alpc::PortKind::Lpc)?;
     if let Some(pending) = lpc::accept_lpc_connect_core(
         rq,
         port_context,
@@ -1581,10 +1648,11 @@ pub(crate) fn reply_port<'s>(
     reply_message: UserIn<'s, PORT_MESSAGE>,
 ) -> NtResult {
     let (port_obj, port_id) = ref_port(rq, port_handle)?;
+    let port_kind = super::STATE.read().engine.port_kind(port_id);
     let send_in = if reply_message.is_null() {
         None
     } else {
-        let (hdr, payload) = capture_port_message(reply_message)?;
+        let (hdr, payload) = capture_port_message(reply_message, port_kind)?;
         Some(SendInput {
             hdr,
             payload,
@@ -1600,7 +1668,7 @@ pub(crate) fn reply_port<'s>(
         |_| {},
         false,
         |_, _| Ok(()),
-        |_| Ok(()),
+        |_, _| Ok(()),
         None,
     )
 }

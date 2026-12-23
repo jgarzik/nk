@@ -28,9 +28,9 @@ extern crate alloc;
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 use nk_ntabi::alpc::{
-    ALPC_PORFLG_ALLOW_LPC_REQUESTS, LPC_CANCELED, LPC_CLIENT_DIED, LPC_CONNECTION_REPLY,
-    LPC_CONNECTION_REQUEST, LPC_CONTINUATION_REQUIRED, LPC_DATAGRAM, LPC_KERNELMODE_MESSAGE,
-    LPC_PORT_CLOSED, LPC_REPLY, LPC_REQUEST,
+    ALPC_PORFLG_ALLOW_IMPERSONATION, ALPC_PORFLG_ALLOW_LPC_REQUESTS, LPC_CANCELED, LPC_CLIENT_DIED,
+    LPC_CONNECTION_REPLY, LPC_CONNECTION_REQUEST, LPC_CONTINUATION_REQUIRED, LPC_DATAGRAM,
+    LPC_KERNELMODE_MESSAGE, LPC_PORT_CLOSED, LPC_REPLY, LPC_REQUEST,
 };
 
 /// How a listening connection port was created (`NtAlpcCreatePort` vs
@@ -602,6 +602,37 @@ impl<P: Default, S: Default, W, H, I: Clone, C: Clone> Engine<P, S, W, H, I, C> 
     /// Return whether `port_id` belongs to an ALPC or legacy LPC port group.
     pub fn port_kind(&self, port_id: PortId) -> PortKind {
         self.port(port_id).map_or(PortKind::Alpc, |p| p.kind)
+    }
+
+    /// Return whether a server port (`Connection` or `ServerComm`) allows
+    /// client impersonation (`NtAlpcImpersonateClientOfPort` /
+    /// `NtImpersonateClientOfPort`) without a per-message
+    /// `ALPC_MESSAGE_SECURITY_ATTRIBUTE`.
+    ///
+    /// Measured on Windows 10 19045.2006:
+    /// - Legacy `NtCreatePort` (`PortKind::Lpc`) permits impersonation on both
+    ///   `Connection` and `ServerComm` ports.
+    /// - On ALPC `Connection` ports, the connection port must have been created
+    ///   with `ALPC_PORFLG_ALLOW_IMPERSONATION`.
+    /// - On ALPC `ServerComm` ports, the paired `ClientComm` port must have
+    ///   consented via `ALPC_PORFLG_ALLOW_IMPERSONATION` at connect time.
+    pub fn allows_impersonation(&self, port_id: PortId) -> bool {
+        let Some(p) = self.port(port_id) else {
+            return false;
+        };
+        match p.role {
+            PortRole::Connection => {
+                p.kind == PortKind::Lpc || (p.flags & ALPC_PORFLG_ALLOW_IMPERSONATION) != 0
+            }
+            PortRole::ServerComm { conn, peer, .. } => {
+                let conn_lpc = self.port(conn).is_some_and(|c| c.kind == PortKind::Lpc);
+                let peer_allows = self
+                    .port(peer)
+                    .is_some_and(|c| (c.flags & ALPC_PORFLG_ALLOW_IMPERSONATION) != 0);
+                conn_lpc || peer_allows
+            }
+            PortRole::ClientComm { .. } => false,
+        }
     }
 
     /// Record the owning process's creation time (100 ns FILETIME) on
@@ -5130,5 +5161,46 @@ mod tests {
         let _ = eng.remove_port(srv_no);
         let _ = eng.remove_port(srv);
         let _ = eng.remove_port(conn);
+
+        // `allows_impersonation`: ALPC `Connection` checks its own flag,
+        // `ServerComm` checks the paired `ClientComm`'s consent flag, and
+        // legacy LPC allows impersonation on both.
+        let alpc_no_imp = eng.create_connection_port(0, 256).unwrap();
+        let alpc_imp = eng
+            .create_connection_port(ALPC_PORFLG_ALLOW_IMPERSONATION, 256)
+            .unwrap();
+        let lpc_imp = eng
+            .create_connection_port_with_kind(0, 256, PortKind::Lpc)
+            .unwrap();
+        assert!(!eng.allows_impersonation(alpc_no_imp));
+        assert!(eng.allows_impersonation(alpc_imp));
+        assert!(eng.allows_impersonation(lpc_imp));
+        let (cli_imp, cmid, _) = eng
+            .begin_connect(
+                alpc_no_imp,
+                4,
+                8,
+                vec![],
+                None,
+                &mut None,
+                ALPC_PORFLG_ALLOW_IMPERSONATION,
+                256,
+                2,
+                &mut (),
+            )
+            .unwrap();
+        let _ = eng.try_receive(alpc_no_imp).unwrap().unwrap();
+        let (srv_comm_imp, _) = eng
+            .accept_connect(alpc_no_imp, cmid, true, 0, vec![], None, 0, 256)
+            .unwrap();
+        let srv_comm_imp = srv_comm_imp.unwrap();
+        assert!(!eng.allows_impersonation(alpc_no_imp));
+        assert!(eng.allows_impersonation(srv_comm_imp));
+        assert!(!eng.allows_impersonation(cli_imp));
+        let _ = eng.remove_port(srv_comm_imp);
+        let _ = eng.remove_port(cli_imp);
+        let _ = eng.remove_port(alpc_no_imp);
+        let _ = eng.remove_port(alpc_imp);
+        let _ = eng.remove_port(lpc_imp);
     }
 }
