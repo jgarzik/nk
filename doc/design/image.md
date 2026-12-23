@@ -1,52 +1,69 @@
-# Kernel Image & Exports (`loader`, `export`)
+# Kernel image and exports (`loader`, `export`)
 
 Part of NK's design ([DESIGN.md](../DESIGN.md)): the principles there apply.
 
-## Purpose & Boundary
+## Purpose and boundary
 
-Explains how NK builds itself as a native PE32+ image on Rust's UEFI targets, exposes read-only unwind/resource image views, walks `.pdata` frames safely, and binds driver imports by name, ordinal, and API-set contract. Runtime driver/library loading and boot service ordering live in [drivers.md](drivers.md); HAL dispatch tables live in [hal.md](hal.md).
+Covers how NK compiles as a native PE32+ image on stock UEFI targets, exposes
+read-only unwind/resource image views, walks `.pdata` frames safely, and binds
+driver imports by name, ordinal, and API-set contract. Runtime driver loading
+and boot ordering live in [drivers.md](drivers.md); HAL dispatch tables live
+in [hal.md](hal.md). Pure PE, unwind, API-set, and `.exp` DSL codegen logic
+lives in `lib/pe/`, `lib/unwind/`, `lib/apiset/`, and `lib/export/`; kernel
+glue lives in `kernel/export/`, `kernel/loader/`, `kernel/kcore/unwind.rs`,
+and `kernel/rtl/image.rs`.
 
-- **Pure logic (`lib/pe/`, `lib/unwind/`, `lib/apiset/`, `lib/export/`):** PE32+ parser/relocator/import binder, module table (`nk_pe::modules`), resource/message-table reader, `.pdata` unwinder, Windows 10 22H2 API-Set Schema v6 resolver, and the `#![forbid(unsafe_code)]` `.exp` export DSL compiler (`nk-export`) invoked by `kernel/build.rs`.
-- **Kernel glue:** `kernel/export/` (`mod.rs`, `shims.rs`, `defs/*.exp`), `kernel/kcore/unwind.rs`, `kernel/loader/mod.rs`, `kernel/rtl/image.rs`.
+## Architecture and flows
 
----
+### Driver import resolution
 
-## Architecture & Flows
-
-### Import Resolution & Read-Only Image Views
-
-```mermaid
-flowchart LR
-    IMP["Driver PE Import<br/>(module, name or ordinal)"] --> KIND{"Module name?"}
-    KIND -->|"ntoskrnl.exe / HAL.dll"| EXP["Compile-Time Sorted Export Table<br/>(kernel/export/defs/*.exp via lib/export)<br/>Typed SMAP/PAN Thunks · Implemented · Partial · Traps"]
-    KIND -->|"api-ms-* / ext-ms-*"| API["API-Set Schema v6 (nk_apiset)<br/>Resolve host image (or Bind::Own<br/>for optional empty ext-ms-*)"]
-    KIND -->|"Other .sys / .dll"| MOD["Resident Module / Export Driver<br/>(load on demand under loader::LOADER)"]
-    EXP & API & MOD -->|"Missing symbol"| REJ["Reject load & name missing symbol"]
+```text
+Driver PE import (module, name or ordinal)
+  |-- ntoskrnl.exe / HAL.dll -> Compile-time sorted export table (.exp DSL)
+  |                               (Implemented / Partial / Traps; SMAP thunks)
+  |-- api-ms-* / ext-ms-*    -> API-Set Schema v6 (nk_apiset -> host image)
+  +-- Other .sys / .dll      -> Resident module or demand-loaded export driver
+  Missing symbol on any path -> Reject load and name the missing symbol
 ```
 
----
+## Design decisions and invariants
 
-## Key Design Decisions & Invariants
+- **Native PE kernel on stock UEFI targets:** `x86_64-unknown-uefi` and
+  `aarch64-unknown-uefi` require no nightly Rust, no `build-std`, and no
+  external linker. One PE loader (`lib/pe`) maps both `nkkrnl.exe` in
+  `nkload` and every driver in `kernel/loader`.
+- **Ref-pinned read-only image views and RO+NX direct map:** Every loaded
+  image receives a second read-only kernel mapping (read-only sections map
+  live pages; writable/unmapped pages map `ZERO_FRAME`), and direct-map
+  aliases of `ZERO_FRAME`, non-writable driver sections, and shared session
+  pages are write-protected RO+NX (restored to RW+NX before freeing frames on
+  unload). Unwinding, message lookup, and export resolution pin a
+  `ModuleView` whose lifetime blocks unmapping until all users drain. Loaded
+  `loader::Image` handles are `#[must_use]` and bugcheck on drop unless
+  unloaded or explicitly marked resident.
+- **`.pdata` stack walking:** Built with `-C force-unwind-tables=yes` and
+  `.seh_*` directives on assembly stubs (checked by `make unwind-check`).
+  Walks terminate at return address `0`, cross interrupt trap frames cleanly,
+  and stop with an explicit error if a non-leaf frame lacks unwind metadata
+  or points outside the active stack.
+- **Single generated export table:** `ntoskrnl.exe` and `HAL.dll` share one
+  compile-time-sorted table generated from `kernel/export/defs/*.exp` via
+  `lib/export/`. Each function declares its Rust signature, safety class,
+  optional WDK IRQL contract (checked under `selftest`), and SMAP/PAN mode
+  (`armed` by default so kernel code runs with SMAP/PAN enabled; `leaf` for
+  CRT/RTL routines drivers legally call on probed user pointers inside
+  `__try`). Build-time checks reject duplicate symbols and unannotated raw
+  pointer parameters, and the same table drives both runtime resolution and
+  `make ledger` dumps so `ledger/` cannot drift from code. Absent
+  `MmGetSystemRoutineAddress` lookups record into `looked_up_absent`.
+- **Exported variables:** Imported data symbols (`HalDispatchTable`,
+  `PsInitialSystemProcess`, `ExEventObjectType`, etc.) cannot trap; each is
+  exported only when real, unified behind `export::Variable<T>`.
 
-- **PE kernel on stock UEFI targets (`x86_64-unknown-uefi`, `aarch64-unknown-uefi`):** Requires no nightly Rust, no `build-std`, and no external linker; `extern "C"` is natively the Windows ABI, and one PE loader (`lib/pe`) maps both `nkkrnl.exe` (in `nkload`) and every driver (in `kernel/loader`).
-- **Ref-pinned read-only image views, direct-map RO+NX & `Image` ownership (`kernel/loader/mod.rs`, `kernel/memory/mod.rs`, `lib/pe/modules.rs`):** Every loaded image (including `nkkrnl.exe`) receives a second read-only kernel mapping (built via RAII `memory::map::KernelMapping`) where read-only sections map their live pages and writable/unmapped pages map zeros, and the direct-map aliases of `ZERO_FRAME`, all non-writable driver pages (`.text`, `.rdata`, PE headers, `.pdata`), and shared read-only session-image pages are write-protected RO+NX via `memory::map::set_direct_writable_range` (restored to RW+NX before `memory::free_frames` in `release`). Callers (`kcore::unwind::walk`, `kcore::seh`, `RtlFindMessage`, export resolution) acquire a ref-pinned `loader::ModuleView` via `loader::pin_module`, whose slice lifetime is tied to `&self`; `drain_remove_module` sets `view_closing` and waits for `view_users == 0` before unmapping the view. Loaded non-shared `loader::Image` values are `#[must_use]` and bugcheck on `Drop` unless consumed by `loader::unload` (which consumes `Image` by value) or explicitly kept for kernel lifetime via `Image::keep_resident()` (used when `MmLoadSystemImage` is called with a null `SectionObject`; `MmLoadSystemImage` propagates exact `LoadError::status()`). Internal loader tables (`libraries`, `quarantine`) live inside a non-reentrant leaf `PushLock<LoaderState>` (`PassiveRank::LdrState`) alongside the re-entrant `LOADER.mutex` (`PassiveRank::LdrLoader`).
-- **`.pdata` stack walking (`kernel/kcore/unwind.rs`):** Built with `-C force-unwind-tables=yes` and `.seh_*` directives on every assembly stub (checked by `make unwind-check` / `unwind-check-arm`). Stacks terminate cleanly at return address `0`, interrupt frames unwind across the trap frame like ordinary frames, and a walk stops with an explicit error (never guessing) if a non-leaf frame lacks an unwind entry or references memory outside the active thread/DPC stack.
-- **Single generated export table driving imports and ledger (`kernel/export/defs/*.exp`, `lib/export/`):** `ntoskrnl.exe` and `HAL.dll` share one compile-time-sorted export table (`Implemented`, `Partial`, `Traps`) generated by `kernel/build.rs` via `nk-export`. Every function entry declares its Rust signature, safety (`safe`, `safe_key`, or `unsafe`), optional WDK IRQL contract (`<=PASSIVE`, `<=APC`, `<=DISPATCH`, enforced via `debug::verify` under `selftest`), and SMAP/PAN Stage 2 mode (`armed` by default, calling `arch::smap_enter` / `arch::smap_exit` so NK kernel code executes with SMAP/PAN armed even when called by a driver; `leaf` for CRT/RTL byte, string, PE-inspection, and atom-table routines drivers legally call on probed user pointers inside `__try`). `nk-export` rejects duplicate symbols and unannotated `safe` exports with raw pointer parameters at build time, and `rustc` statically verifies every generated thunk against the target function's signature. The same table feeds runtime binary-search resolution (`export::resolve`) and the booted export dump used by `make ledger` (so `ledger/` cannot drift from code). Imports by ordinal resolve through a small pinned ordinal map. Dynamic lookups via `MmGetSystemRoutineAddress` that return null are logged (`looked_up_absent` in `ledger/`).
-- **Exported variables (`export::Variable<T>`):** Unlike functions, imported variables (`HalDispatchTable`, `PsInitialSystemProcess`, `ExEventObjectType`, `KdComPortInUse`, etc.) cannot trap; a variable is exported only when real, unified behind `export::Variable<T>` (`#[repr(transparent)]`) instead of per-subsystem wrapper types.
+## Departures from Windows
 
----
-
-## Departures from Windows & Limits
-
-| Area | NK Behavior vs. Windows 10 |
+| Area | NK behavior vs. Windows 10 |
 | --- | --- |
-| Uncovered unwind slices | Prebuilt `compiler_builtins`, AP bootstrap stubs, and the first/last two instructions of arm64 trap entry/exit lack `.pdata` (`tools/unwind/<arch>.txt`). `core` and `alloc` are LTO-compiled with NK (`lto = "fat"`) and carry full tables. |
-| Kernel ordinals | Only the small set of kernel ordinals actually imported by the pinned corpus (e.g., `acpi.sys`) is mapped; NK does not maintain full Windows ordinal numbering. |
-| Nested library depth | Circular mutually-importing pairs (e.g., `ndis.sys` <-> `netio.sys`) resolve via two-phase loading ([drivers.md](drivers.md)); chains deeper than 8 nested libraries are refused. |
-
----
-
-## Pointers
-
-- Pure logic: `lib/pe/`, `lib/unwind/`, `lib/apiset/`
-- Kernel implementation: `kernel/export/`, `kernel/kcore/unwind.rs`, `kernel/loader/mod.rs`, `kernel/rtl/image.rs`
+| Uncovered unwind slices | Prebuilt `compiler_builtins`, AP bootstrap stubs, and the first/last two instructions of arm64 trap entry/exit are allowlisted in `tools/unwind/<arch>.txt`; `core` and `alloc` carry full tables via fat LTO. |
+| Kernel ordinals | Only the small set of ordinals imported by the pinned corpus is mapped rather than full Windows ordinal numbering. |
+| Nested library depth | Circular mutually-importing pairs resolve via two-phase loading ([drivers.md](drivers.md)); chains deeper than 8 nested libraries are refused. |

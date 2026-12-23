@@ -1,68 +1,100 @@
-# Objects, References & Handles (`object`)
+# Objects, references, and handles (`object`)
 
 Part of NK's design ([DESIGN.md](../DESIGN.md)): the principles there apply.
 
-## Purpose & Boundary
+## Purpose and boundary
 
-`object` owns kernel object lifetimes (pointer and handle reference counts), built-in and driver-created `OBJECT_TYPE`s, the hierarchical object namespace (`\Device`, `\Driver`, `\GLOBAL??`, `\Sessions`, etc.), symbolic links, parse-procedure dispatch into filesystems and the registry, and per-process/kernel handle tables.
+`object` owns kernel object lifetimes (pointer and handle reference counts),
+built-in and driver-created `OBJECT_TYPE`s, the hierarchical object namespace
+(`\Device`, `\Driver`, `\GLOBAL??`, `\Sessions`, private namespaces), symbolic
+links, parse-procedure dispatch into filesystems and the registry, and
+per-process and kernel handle tables. Pure header cookie rules, namespace tree
+traversal, handle-table allocation, boundary-descriptor keys, and deduplicated
+security descriptors live in `lib/object/`; kernel glue lives in
+`kernel/object/`.
 
-- **Pure logic (`lib/object/`):** cookie-encoded `OBJECT_HEADER` type-index rules (`header.rs`), namespace tree & symlink traversal (`tree.rs`), handle table slot allocation & access checks (`handles.rs`), deduplicated security descriptor store (`descriptors.rs`).
-- **Kernel glue (`kernel/object/`):** `mod.rs`, `object.rs`, `handle.rs`, `directory.rs`, `event.rs`, `security.rs`.
+## Architecture and flows
 
----
+### Object block layout and name resolution (`object::open_by_name`)
 
-## Architecture & Flows
+```text
+Pool allocation: [ OBJECT_HEADER_NAME_INFO (opt) | OBJECT_HEADER | Object Body ]
 
-### Object Memory Block & Name Resolution (`object::open_by_name`)
-
-```mermaid
-flowchart LR
-    subgraph BLK["Pool Allocation for a Named Kernel Object"]
-        NI["OBJECT_HEADER_NAME_INFO (optional)"] --- HDR["OBJECT_HEADER<br/>PointerCount · HandleCount · TypeIndex (cookie)<br/>SecurityDescriptor · NextToFree"] --- BODY["Object Body<br/>(FILE_OBJECT, KEVENT, EPROCESS, Key, ...)"]
-    end
+object::open_by_name(path, root_handle, access, mode)
+  --> Walk NAMESPACE (honoring OBJ_CASE_INSENSITIVE & OB_TYPE_CASE_INSENSITIVE;
+      up to 63 symlinks; track traversed SymbolicLinkAccessMask caps)
+        |-- Missing dir / leaf      -> STATUS_OBJECT_{PATH,NAME}_NOT_FOUND
+        |-- DEVICE_OBJECT / FILE    -> Parse procedure (io::file::parse_*)
+        |-- \Registry Key           -> TypedParser (registry::open)
+        +-- Ordinary named object   -> SeAccessCheck (UserMode / FORCE_ACCESS)
+                                       -> cap by symlink mask -> open handle
 ```
 
-```mermaid
-flowchart TD
-    PATH["object::open_by_name(path, root_handle, access, mode)"] --> WALK["Walk object::NAMESPACE (honors OBJ_CASE_INSENSITIVE)<br/>Follow up to 63 symbolic links"]
-    WALK -->|"Missing dir / leaf"| ERR["STATUS_OBJECT_PATH_NOT_FOUND /<br/>STATUS_OBJECT_NAME_NOT_FOUND"]
-    WALK -->|"Hits DEVICE_OBJECT or FILE_OBJECT"| P_IO["Parse procedure -> io::file::parse_device / parse_file<br/>(remaining path becomes FILE_OBJECT.FileName)"]
-    WALK -->|"Hits \Registry Key"| P_CM["Parse procedure -> registry::open (registry hive)"]
-    WALK -->|"Hits ordinary named object"| CHK["UserMode or OBJ_FORCE_ACCESS_CHECK?<br/>-> object::check_access (SeAccessCheck)"]
-    CHK --> HND["Grant mapped rights -> insert into Process or Kernel HandleTable"]
-```
+## Design decisions and invariants
 
----
+- **Typed lifetimes (`ObRef<T>`, `Weak<T, L>`, `SafeBody`):** Internal lookups
+  return RAII `ObRef<T>` handles (`Send + Sync` for `TypedBody`) rather than
+  manual refcount pairs; back-pointers stored under a lock use `Weak<T, L>`,
+  whose upgrade requires a `LockWitness<L>` proof and unlinking in the
+  target's delete procedure under that lock. `SafeBody` types register via
+  `Kind<T>::register*` (refusing driver `ObCreateObject`) and construct in
+  place via `ObInit<T>` with driver-visible embedded structs wrapped in
+  `Opaque<T>`. Newly inserted named objects return `#[must_use] PendingName`,
+  rolling back on drop unless committed after handle publication.
+  `OBJECT_HEADER.TypeIndex` is cookie-obfuscated and `OBJECT_HEADER.Reserved`
+  holds a per-boot authentication tag verified lock-free at `DISPATCH_LEVEL`.
+- **Built-in and driver object types (`TYPE_META`):** Built-in `OBJECT_TYPE`
+  statics carry Windows 10's exact generic mapping, `ValidAccessMask`,
+  `InvalidAttributes`, pool type, default charges, and PDB-verified flags
+  (including `OB_TYPE_CASE_INSENSITIVE`). Each subsystem registers its own
+  type procedures during boot, keeping `object` decoupled from `io`,
+  `registry`, and `process`. Driver-supplied `POBJECT_TYPE` pointers are
+  validated against the static and `MADE` type tables before dereference.
+- **Waits on handles:** `waitable_dispatcher` resolves the waitable dispatcher
+  per type (the object itself, file event, IOCP queued event, transaction
+  outcome event, or the shared always-signaled event for sections and wait
+  completion packets). Multi-object waits validate count, wait type, caller
+  memory, each handle, and duplicate objects in wait-all in Windows 10's order
+  and reject self process/thread pseudo-handles or IOCPs in wait-all.
+- **Two handle spaces and kernel-handle protection:** Each user process owns
+  `EPROCESS.ObjectTable` (marked closed on teardown so concurrent
+  `NtDuplicateObject` calls cannot repopulate it); System owns the global
+  kernel handle table (high bit set). Internal callers hold kernel handles via
+  RAII `KernelHandle` / `PendingHandle`. Every handle masks granted rights
+  through `ObjectType::handle_access` (`ValidAccessMask |
+  ACCESS_SYSTEM_SECURITY`). User-mode callers cannot reference kernel handles
+  or close protected handles.
+- **Access checks, `NtDuplicateObject`, and `OBJ_EXCLUSIVE`:** User-mode and
+  `OBJ_FORCE_ACCESS_CHECK` opens run `SeAccessCheck` (handing `UserMode` to
+  typed internal parsers like `registry`). `SymbolicLinkAccessMask` caps
+  explicitly requested rights before parse procedures run and intersects final
+  granted access (including `MAXIMUM_ALLOWED`). `NtDuplicateObject` checks
+  non-`DUPLICATE_SAME_ACCESS` expansion in `UserMode` against the object's SD
+  (refusing expansion on `FILE_TYPE`/`KEY_TYPE`, allowing expansion when no SD
+  is attached, rejecting reserved bits `0x00E0_0000`, granting `0` for
+  `MAXIMUM_ALLOWED`), enforces `OBJ_PROTECT_CLOSE`, rejects `OBJ_EXCLUSIVE`,
+  and closes source on `DUPLICATE_CLOSE_SOURCE` even when duplication fails.
+- **Private namespaces:** A private namespace is an unnamed directory indexed
+  by the canonical key of its boundary descriptor (`lib/object/boundary.rs`:
+  name, sorted SIDs, integrity label, `< 32768` B). User-mode creators must
+  hold every boundary SID and at least the boundary integrity label; opens
+  check only the directory's SD. Objects in unreachable directories report
+  names under `\...`.
+- **Deferred passive deletion:** Any `ObjectType` with a `DeleteProcedure`
+  defers final deletion to a `PASSIVE_LEVEL` worker when the last reference
+  drops above `PASSIVE_LEVEL` or under a spin/inner-passive lock, unless the
+  type opted into `delete_at_dispatch: true` ([LOCKING.md](../LOCKING.md)).
+- **Namespace, sessions, and DOS device map:** Boot seeds `\Device`,
+  `\Driver`, `\FileSystem`, `\GLOBAL??`, `\BaseNamedObjects`,
+  `\KernelObjects`, `\?? -> \GLOBAL??`, `\DosDevices -> \??`,
+  `\UMDFCommunicationPorts`, and per-session `\Sessions\<id>\BaseNamedObjects`.
+  `ProcessDeviceMap` queries live drive-letter symlinks in `\GLOBAL??`.
 
-## Key Design Decisions & Invariants
+## Departures from Windows
 
-- **Reference-counted RAII (`ObRef<T>`, `object::Weak<T, L>`) & typed bodies (`kernel/object/object.rs`):** Every internal lookup (`object::handle::reference`, `object::lookup`) returns a typed `ObRef<T>` (`Send + Sync` when `T: TypedBody`; `SafeBody: Send + Sync` gates `Deref<Target = T>`) that drops its pointer reference on every exit path (`into_raw` / `into_typed_raw` transfers ownership explicitly), and raw `object::{reference,dereference}` calls are strictly confined to `kernel/object/` (`ob-ref-confinement`, `raw_ob_ref_deref = 0`). Back-pointers stored under a lock use `object::Weak<T, L>` (`Clone + Copy`, `unsafe fn upgrade(&self, witness)` requiring a `nk_kcore::LockWitness<L>` proof from the guarding `SpinLock` or `PushLock` and residency in the registry unlinked by the target object's `DeleteProcedure` under that exact lock; used by `PspCidTable`, `IoCompletion` worker-factory bindings, `TOKEN_REGISTRY`, and KTM registries). `ObRef::body()` has been deleted (`dot_body = 0`); all callers use typed `ObRef<T>` methods (`addr`, `ptr_eq`, `object_type`, `is`, `downcast`, `query_name`, `check_access`, `set_security`, `security_descriptor`, `waitable_dispatcher`, `handle_count`, etc.) rather than lowering back to raw `*mut u8`. Namespace opens pass a typed `object::ParseContext` (`None`, `Typed(&mut dyn TypedParser)` for NK-internal parsers such as registry keys while keeping `object` decoupled from `registry`, `Io(&UnsafeCell<OpenPacket>)`, or `Driver(DriverParseContext)` at the C ABI edge) and security descriptor reads expose immutable `&[u8]` slices via `SdRef::bytes(&self)` with no raw pointer escape. Driver-visible structs embedded inside a `SafeBody` struct or static live in `object::object::Opaque<T>` (`UnsafeCell` + `PhantomPinned`, `const fn zeroed()`, `Send + Sync` only for `T: ForeignAbi`, covering `KEVENT`, `KWAIT_BLOCK`, `KTIMER`, `KTIMER2`, `KDPC`, `LIST_ENTRY`, `WORK_QUEUE_ITEM`, `ERESOURCE`, `EX_RUNDOWN_REF`, `KENTROPY_TIMING_STATE`). Every `SafeBody` type registers via `Kind<T>::register` or `Kind<T>::register_plain` (tying `T` to its destructor, refusing raw `object::create`, and refusing driver `ObCreateObject`) and constructs in place exclusively via safe `ObInit<T>` (`InitValue` for `Unpin` bodies, `InitPinned` for `!Unpin`/`Opaque`-bearing bodies) through `create_in_place` / `try_create_in_place` / `create_named_in_place` / `try_create_named_in_place`. Newly inserted named objects are wrapped in `#[must_use] object::PendingName<T>`, which rolls back the namespace entry on drop unless committed after handle publication. Rights-checked handle lookups return `object::handle::Granted<T, R>`. `OBJECT_HEADER.TypeIndex` is obfuscated with a per-boot cookie and header address byte (`nk_object::header`), and `OBJECT_HEADER.Reserved` carries a per-boot authentication tag published only after body initialization completes and verified lock-free in `verified_block_of_type` (safe at `DISPATCH_LEVEL` without touching `memory::pool::POOL`).
-- **Built-in & driver-created object types (unified `TYPE_META` & decoupled callback registration):** Every `OBJECT_TYPE` carries Windows' layout and generic access mapping (`GenericRead`/`Write`/`Execute`/`All`). Exported `.data` `ObjectType` statics live in `kernel/object/object.rs` with per-type metadata (`nk_private`, `safe_body`, `delete_at_dispatch`) stored in a single `BootOnce` `TYPE_META` table; each subsystem (`kcore`, `process`, `security`, `io`, `registry`, `memory`, `executive`, `alpc`, `transaction`) registers its own `TypeProcedures` (`open`, `close`, `delete`, `security`, `query_name`, `parse`, `wait_target`, `nk_private`, `delete_at_dispatch`) via `Kind<T>::register*` or `ObjectType::register_procedures` during boot in `kernel/main.rs` — including `DEVICE_TYPE`'s `SecurityProcedure`, keeping `object::security` decoupled from `io::device`. Driver-supplied `POBJECT_TYPE` pointers passed to `ObCreateObject`, `ObAssignSecurity`, `ObReferenceObjectByName`, and `ObOpenObjectByName` are validated against the known static and `MADE` type tables via `ObjectType::from_driver_addr` without dereferencing untrusted pointers. Drivers can register custom types (`ObCreateObjectType`, e.g., `pcw.sys`) and allocate instances via `ObCreateObject`. All canonical `OBJ_*` attribute masks live in `lib/ntabi/ob.rs` (enforced by `tools/test_arch.py`).
-- **A type's initializer is Windows' table:** each built-in type's generic mapping, valid access mask, invalid attributes, `SecurityRequired` and `MaintainHandleCount` flags, pool type and default charges are the numbers Windows 10 reports for the type of the same name (`NtQueryObject`, `ObjectTypesInformation`); `ob.type-rights` holds the table and fails a type whose name Windows does not have. The valid mask is its own number, not the mapping's "all". The flag bits are the ones the kernel's public symbols name (`lib/ntabi/pdb.rs` checks them).
-- **Waits on handles (`kernel/object/event.rs`):** `waitable_dispatcher` says what a wait on a handle waits on, per type: the object itself for dispatcher objects, a file object's event, a completion port's "packet queued" event, a transaction's outcome event, and for a section or a wait completion packet the one always-signaled event Windows shares between all types without a wait state. `NtWaitForMultipleObjects`, `NtWaitForMultipleObjects32` and `ObWaitForMultipleObjects` share `wait_shape` and `wait_on_handles`, whose order of checks and statuses were measured on Windows 10 (`ob.wait-handles.*`): count, kind of wait, the caller's memory, each handle in turn, and last a repeated object in a wait for all. A wait on several handles takes neither the caller's own process and thread pseudo-handles nor, when it is for all, a completion port.
-- **Two handle spaces & kernel-handle protection (`kernel/object/handle.rs`):** Each user process owns a private `EPROCESS.ObjectTable` (marked `closed` during `close_all_handles` so concurrent `NtDuplicateObject` calls cannot re-populate a terminating table); System owns the global kernel handle table (high bit `0x8000_0000_0000_0000` set). Internal callers outside `kernel/object/` open kernel handles through RAII `#[must_use] KernelHandle` (`open` / `adopt` / `into_handle`, closing on drop through the appropriate table) or `PendingHandle`; raw-body `handle::open*` is `pub(in crate::object)` (`handle-open-confinement`, `raw_handle_open = 0`). `NtCurrentProcess()` (`-1`) and `NtCurrentThread()` (`-2`) are pseudo-handles. User-mode callers cannot reference kernel handles (`STATUS_INVALID_HANDLE`), cannot close protected handles (`STATUS_HANDLE_NOT_CLOSABLE`; kernel close bugchecks `INVALID_KERNEL_HANDLE`), and are held to each handle's granted access mask.
-- **Live DOS device map (`object::query_dos_device_map`):** `NtQueryInformationProcess(ProcessDeviceMap)` queries live drive-letter symlinks (`A:`..`Z:`) in `\GLOBAL??` / `\??` rather than hardcoding `C:`.
-- **A handle carries only its type's rights:** every handle is made in `PendingHandle::reserve_in` or, for an inherited one, `handle::open_in_at`; both pass the access through `ObjectType::handle_access`, which keeps the rights in the type's `ValidAccessMask` and `ACCESS_SYSTEM_SECURITY` and drops the rest without a word, as Windows does on create, open and duplicate (`ob.valid-access`).
-- **`NtQueryObject` writes Windows' bytes:** the layouts of `OBJECT_BASIC_INFORMATION`, `OBJECT_NAME_INFORMATION`, `OBJECT_TYPE_INFORMATION` and the list of every type are built as bytes in `lib/object/query.rs`, whose host tests hold each field's offset and each size rule as measured on Windows 10 (the basic information only for a buffer of exactly its size; a name's header, characters and terminator; a type's 104 bytes and name rounded up to eight). `object::directory::query_object` gathers the numbers; `ob.query-object` holds the statuses and return lengths.
-- **Private namespaces (`kernel/object/private.rs`):** a private namespace is a directory with no name plus an entry in the namespace's own list, under the namespace's lock: the key of its boundary descriptor and a counted reference to the directory. `lib/object/boundary.rs` reads a descriptor (layout and rules as measured on Windows 10) and reduces it to the key (the name, the SIDs sorted, the label), so that two descriptors name the same namespace exactly when they hold the same items in whatever order. A descriptor is a user-mode caller's: it is less than 32768 bytes, which is Windows' limit, and each item is read once, the SIDs gathered, sorted and compared with their neighbours. A user-mode caller makes a namespace only by a boundary whose every SID it holds and whose integrity label is no higher than its own; opening asks for neither, and is judged by the directory's security descriptor alone. The entry goes when `NtDeletePrivateNamespace` takes it or when the directory's last handle closes (`delete_name_check`); the handle is claimed before the entry is made, so an entry never outlives its handles. A directory made with no name carries name information with no name in it, so that this check, like a named object's, can wait for a worker when the close happens under a lock that forbids taking the namespace's (`object::defer_name_check`). What is in a directory no path leads to, a private namespace's or one that lost its name, is named below `\...`, as Windows names it (`object::query_name`).
-- **Access checks & `OBJ_EXCLUSIVE`:** User-mode opens and kernel-mode opens carrying `OBJ_FORCE_ACCESS_CHECK` run `object::check_access` (`SeAccessCheck`) against the object's security descriptor (failing closed if a custom `SecurityProcedure` fails); ordinary kernel opens bypass DACL checks (matching Windows). As in Windows' `ObpLookupObjectName`, an NK-internal (typed) parse procedure, such as the registry's, is handed `UserMode` under `OBJ_FORCE_ACCESS_CHECK`, so what it creates is checked as well. The new object's owner and SACL are still validated by the thread's previous mode, as in `RtlpNewSecurityObject`, so a kernel caller may name any owner. The parse procedures drivers and the I/O manager register still receive the caller's mode. `NtDuplicateObject` and `ObDuplicateObject` authorize non-`DUPLICATE_SAME_ACCESS` expansion requests in `UserMode` through `object::check_access` against the object's security descriptor (refusing expansion on `FILE_TYPE` and `KEY_TYPE`, allowing expansion when no security descriptor is attached, rejecting reserved bits `0x00E0_0000`, and granting `0` for `MAXIMUM_ALLOWED`), enforce `OBJ_PROTECT_CLOSE` and reject `OBJ_EXCLUSIVE`, require `DUPLICATE_CLOSE_SOURCE` when no target process is given, and close the source handle on `DUPLICATE_CLOSE_SOURCE` even when duplication fails. Exclusive objects (`OBJ_EXCLUSIVE`) track owner PIDs in `object::object::EXCLUSIVE_OWNERS` (`Rank::TableLeaf`).
-- **Deferred passive deletion (`ObjectType::deletes_at_passive`):** Safe-by-default: any `ObjectType` with a `DeleteProcedure` whose last pointer reference drops above `PASSIVE_LEVEL` or while holding a spin lock is pushed onto a lock-free `NextToFree` list and kicked via a static `KDPC` (`Rank::DpcQueue`) that queues `DEFERRED_WORK` at `DISPATCH_LEVEL` with `held_depth() == 0`, deleting objects on a `PASSIVE_LEVEL` worker thread (matching Windows' `ObpDeferObjectDeletion`), unless the type explicitly opted into `delete_at_dispatch: true` in `TYPE_META` (`THREAD`, `DEVICE`, `MUTANT`, `TOKEN`, `IO_COMPLETION`, `WAIT_COMPLETION_PACKET`; `CALLBACK` has no `DeleteProcedure`).
-- **Namespace & sessions:** Boot creates `\Device`, `\Driver`, `\FileSystem`, `\GLOBAL??`, `\BaseNamedObjects`, `\KernelObjects`, `\?? -> \GLOBAL??`, `\DosDevices -> \??`, and per-session directories under `\Sessions\<id>\BaseNamedObjects`. Before any driver starts, the I/O manager adds `\UMDFCommunicationPorts` (`io::service`, as Windows' `IopCreateUmdfDirectory`), whose DACL gives SYSTEM and the WUDF service SID full access. `services.exe` creates `\UMDFCommunicationPorts\WUDF` and exits if it cannot. Permanent objects (`OBJ_PERMANENT`) stay linked by the directory; temporary objects vanish from the namespace when their last handle closes. `ObQueryNameString` builds a name by walking `OBJECT_HEADER_NAME_INFO.Directory` up to the root. An object that has a name but is in no directory, such as a desktop named by its window station's parse procedure, is named directly below the root (`\Default`).
-
----
-
-## Departures from Windows & Limits
-
-| Area | NK Behavior vs. Windows 10 |
+| Area | NK behavior vs. Windows 10 |
 | --- | --- |
-| Case sensitivity | Attribute-bearing OB namespace operations honor `OBJ_CASE_INSENSITIVE` and per-type `OB_TYPE_CASE_INSENSITIVE` (`Device`, `Key`, `Directory`, `SymbolicLink`, `Driver`, `File`) gated on the registry's `ObCaseInsensitive` policy (matching Windows 10); kernel-internal helpers without caller attributes compare case-insensitively. |
-| Type statistics & object lists | `OBJECT_TYPE` counts and global object lists are zeroed, so `NtQueryObject` reports no objects and no handles for a type; `OBJECT_TYPE` instances live forever once created. |
-| Type indices | A type's index is its place in NK's own table, not the index Windows gives the type of that name. |
-| Charges | `NtQueryObject` reports an object's charges as its type's default ones; Windows reports what the creator was charged, which is nothing for an object the kernel made. |
-
----
-
-## Pointers
-
-- Pure logic: `lib/object/` (`header.rs`, `tree.rs`, `handles.rs`, `descriptors.rs`)
-- Kernel implementation: `kernel/object/` (`mod.rs`, `object.rs`, `handle.rs`, `directory.rs`, `event.rs`, `security.rs`)
+| Case sensitivity | Attribute-bearing OB operations honor `OBJ_CASE_INSENSITIVE` and `OB_TYPE_CASE_INSENSITIVE` (`Device`, `Key`, `Directory`, `SymbolicLink`, `Driver`, `File`) gated on `ObCaseInsensitive` (matching Windows 10); kernel-internal helpers without caller attributes compare case-insensitively. |
+| Type statistics & object lists | `OBJECT_TYPE` counts and global object lists are zeroed; `OBJECT_TYPE` instances live forever once created. |
+| Type indices | Each type's index is its slot in NK's table rather than Windows' fixed index. |
+| Charges | `NtQueryObject` reports the type's default charges rather than per-creator charges. |
