@@ -545,9 +545,112 @@ pub(super) fn record_delivered_sender(
     );
 }
 
+/// Insert into [`DELIVERED_SENDERS`] and return any evicted records so the
+/// caller can drop their `ObRef`s outside any ALPC lock (`AlpcState` rank 14
+/// strictly precedes `AlpcDelivered` rank 15).
+#[allow(clippy::too_many_arguments)]
+fn insert_delivered_sender_returning_evicted(
+    receiving_port: PortId,
+    receiving_pid: usize,
+    msg_id: u32,
+    pid: usize,
+    tid: usize,
+    impersonation_level: u32,
+    expects_reply: bool,
+    captured: Option<CapturedSender>,
+) -> Vec<DeliveredSender> {
+    let (sender_token, sender_process, sender_thread, has_security_attr) = match captured {
+        Some(c) => (c.token, c.process, c.thread, c.has_security_attr),
+        None => (None, None, None, false),
+    };
+    let mut tbl = DELIVERED_SENDERS.lock();
+    let mut old_senders = Vec::new();
+    if let Some(prev) = tbl.remove_entry(msg_id) {
+        old_senders.push(prev);
+    }
+    let (cap, over) = {
+        let q = tbl.ports.entry(receiving_port).or_default();
+        let live = if expects_reply {
+            q.request_live
+        } else {
+            q.dgram_live
+        };
+        let cap = if expects_reply {
+            MAX_PORT_REQUEST_SENDERS
+        } else {
+            MAX_PORT_DATAGRAM_SENDERS
+        };
+        (cap, live >= cap)
+    };
+    if over {
+        loop {
+            let oldest = tbl.ports.get_mut(&receiving_port).and_then(|q| {
+                if expects_reply {
+                    q.requests.pop_front()
+                } else {
+                    q.dgrams.pop_front()
+                }
+            });
+            let Some(oldest_id) = oldest else {
+                break;
+            };
+            if let Some(removed) = tbl.remove_entry(oldest_id) {
+                old_senders.push(removed);
+                let live = tbl.ports.get(&receiving_port).map_or(0, |q| {
+                    if expects_reply {
+                        q.request_live
+                    } else {
+                        q.dgram_live
+                    }
+                });
+                if live < cap {
+                    break;
+                }
+            }
+        }
+    }
+    tbl.entries.insert(
+        msg_id,
+        DeliveredSender {
+            receiving_port,
+            receiving_pid,
+            pid,
+            tid,
+            impersonation_level,
+            has_security_attr,
+            expects_reply,
+            sender_token,
+            sender_process,
+            sender_thread,
+            handles: Vec::new(),
+        },
+    );
+    let q = tbl.ports.entry(receiving_port).or_default();
+    if expects_reply {
+        q.requests.push_back(msg_id);
+        q.request_live += 1;
+    } else {
+        q.dgrams.push_back(msg_id);
+        q.dgram_live += 1;
+    }
+    old_senders
+}
+
+/// Remove a just-inserted `DeliveredSender` (on completion-list post rollback)
+/// and reconstruct its [`CapturedSender`] without dropping any `ObRef` under lock.
+fn take_delivered_sender_back(msg_id: u32) -> Option<CapturedSender> {
+    let removed = DELIVERED_SENDERS.lock().remove_entry(msg_id)?;
+    Some(CapturedSender {
+        token: removed.sender_token,
+        process: removed.sender_process,
+        thread: removed.sender_thread,
+        effective_level: removed.impersonation_level,
+        has_security_attr: removed.has_security_attr,
+    })
+}
+
 /// Record an authenticated delivered message in [`DELIVERED_SENDERS`] with an
-/// explicit `receiving_pid` (used both by normal receive and completion-list
-/// direct delivery from another sending process).
+/// explicit `receiving_pid`.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn record_delivered_sender_with_pid(
     receiving_port: PortId,
@@ -563,83 +666,16 @@ pub(super) fn record_delivered_sender_with_pid(
         drop(captured);
         return;
     }
-    let (sender_token, sender_process, sender_thread, has_security_attr) = match captured {
-        Some(c) => (c.token, c.process, c.thread, c.has_security_attr),
-        None => (None, None, None, false),
-    };
-    let evicted = {
-        let mut tbl = DELIVERED_SENDERS.lock();
-        let mut old_senders = Vec::new();
-        if let Some(prev) = tbl.remove_entry(msg_id) {
-            old_senders.push(prev);
-        }
-        let (cap, over) = {
-            let q = tbl.ports.entry(receiving_port).or_default();
-            let live = if expects_reply {
-                q.request_live
-            } else {
-                q.dgram_live
-            };
-            let cap = if expects_reply {
-                MAX_PORT_REQUEST_SENDERS
-            } else {
-                MAX_PORT_DATAGRAM_SENDERS
-            };
-            (cap, live >= cap)
-        };
-        if over {
-            loop {
-                let oldest = tbl.ports.get_mut(&receiving_port).and_then(|q| {
-                    if expects_reply {
-                        q.requests.pop_front()
-                    } else {
-                        q.dgrams.pop_front()
-                    }
-                });
-                let Some(oldest_id) = oldest else {
-                    break;
-                };
-                if let Some(removed) = tbl.remove_entry(oldest_id) {
-                    old_senders.push(removed);
-                    let live = tbl.ports.get(&receiving_port).map_or(0, |q| {
-                        if expects_reply {
-                            q.request_live
-                        } else {
-                            q.dgram_live
-                        }
-                    });
-                    if live < cap {
-                        break;
-                    }
-                }
-            }
-        }
-        tbl.entries.insert(
-            msg_id,
-            DeliveredSender {
-                receiving_port,
-                receiving_pid,
-                pid,
-                tid,
-                impersonation_level,
-                has_security_attr,
-                expects_reply,
-                sender_token,
-                sender_process,
-                sender_thread,
-                handles: Vec::new(),
-            },
-        );
-        let q = tbl.ports.entry(receiving_port).or_default();
-        if expects_reply {
-            q.requests.push_back(msg_id);
-            q.request_live += 1;
-        } else {
-            q.dgrams.push_back(msg_id);
-            q.dgram_live += 1;
-        }
-        old_senders
-    };
+    let evicted = insert_delivered_sender_returning_evicted(
+        receiving_port,
+        receiving_pid,
+        msg_id,
+        pid,
+        tid,
+        impersonation_level,
+        expects_reply,
+        captured,
+    );
     drop(evicted);
 }
 
@@ -914,20 +950,6 @@ pub(super) fn alpc_err(e: AlpcError) -> NtError {
     }
 }
 
-/// Deferred sender record for a message delivered directly into a server's
-/// completion list, installed into [`DELIVERED_SENDERS`] in [`ReadyWake::fire_inner`]
-/// outside `STATE` and strictly before posting the IOCP wakeup packet.
-struct ClSenderRecord {
-    receiving_port: PortId,
-    receiving_pid: usize,
-    msg_id: u32,
-    pid: usize,
-    tid: usize,
-    impersonation_level: u32,
-    expects_reply: bool,
-    captured: Option<CapturedSender>,
-}
-
 /// Prepared wake notifications with live object references safe to fire after
 /// dropping `STATE`.
 ///
@@ -941,7 +963,9 @@ pub(super) struct ReadyWake {
     iocp: Option<(ObRef<completion::IoCompletion>, usize)>,
     iocp_apc: usize,
     iocp_count: usize,
-    cl_senders: Vec<ClSenderRecord>,
+    iocp_inbox_extra: bool,
+    deferred_drops: Vec<DeliveredSender>,
+    deferred_senders: Vec<CapturedSender>,
     callback: Option<(ObRef<crate::executive::callback::Callback>, usize)>,
     waiter: Option<Arc<WaiterEvent>>,
 }
@@ -951,12 +975,14 @@ impl ReadyWake {
         st: &mut crate::executive::pushlock::WriteGuard<'_, AlpcState>,
         wake: KernelWake,
     ) -> Self {
-        let mut cl_senders = Vec::new();
+        let mut deferred_drops = Vec::new();
+        let mut deferred_senders = Vec::new();
         let mut cl_delivered = 0usize;
         let mut wake_port = wake.port;
         let mut iocp = wake.iocp;
         let mut iocp_apc = 0usize;
         let mut iocp_count = usize::from(iocp.is_some());
+        let mut iocp_inbox_extra = false;
 
         if let Some(dst_port) = wake.port {
             let cl_owner_pid = st
@@ -966,42 +992,83 @@ impl ReadyWake {
                 .and_then(|cl| (!cl.rundown).then_some(cl.owner_pid));
             if let Some(receiving_pid) = cl_owner_pid {
                 loop {
-                    let posted = match (
+                    let eligible = match (
                         st.engine.peek_inbox_front(dst_port),
                         st.engine
                             .port_meta(dst_port)
                             .and_then(|m| m.completion_list.as_ref()),
                     ) {
-                        (Some(front), Some(cl)) => clist::try_deliver_front(cl, front),
+                        (Some(front), Some(cl)) => clist::can_deliver_front(cl, front),
                         _ => false,
                     };
-                    if !posted {
+                    if !eligible {
                         break;
                     }
                     let Ok(Some(mut msg)) = st.engine.try_receive(dst_port) else {
                         break;
                     };
-                    let cap = msg.sender.take();
-                    if !matches!(
+                    let token_ids = msg
+                        .sender
+                        .as_ref()
+                        .filter(|s| s.has_security_attr)
+                        .and_then(|s| s.token.as_ref())
+                        .map(|tok| {
+                            let snap = tok.snapshot();
+                            (snap.token_id, snap.authentication_id, snap.modified_id)
+                        });
+                    let is_notice = matches!(
                         msg.msg_type & 0xFF,
                         nk_ntabi::alpc::LPC_CANCELED
                             | nk_ntabi::alpc::LPC_PORT_CLOSED
                             | nk_ntabi::alpc::LPC_CLIENT_DIED
                             | nk_ntabi::alpc::LPC_LOST_REPLY
-                    ) && cl_senders.try_reserve(1).is_ok()
-                    {
-                        cl_senders.push(ClSenderRecord {
-                            receiving_port: dst_port,
+                    );
+                    let mut installed_sender = false;
+                    let mut unused_cap = None;
+                    if !is_notice && msg.id.0 != 0 && msg.client_pid != 0 {
+                        // Install into `DELIVERED_SENDERS` (rank 15 > `AlpcState`
+                        // rank 14) BEFORE publishing `Header.State` into user
+                        // memory so a concurrent consumer never observes a
+                        // missing sender record or leaks a stale one after reply.
+                        let evicted = insert_delivered_sender_returning_evicted(
+                            dst_port,
                             receiving_pid,
-                            msg_id: msg.id.0,
-                            pid: msg.client_pid,
-                            tid: msg.client_tid,
-                            impersonation_level: msg.impersonation_level,
-                            expects_reply: msg.expects_reply,
-                            captured: cap,
-                        });
+                            msg.id.0,
+                            msg.client_pid,
+                            msg.client_tid,
+                            msg.impersonation_level,
+                            msg.expects_reply,
+                            msg.sender.take(),
+                        );
+                        if !evicted.is_empty() && deferred_drops.try_reserve(evicted.len()).is_ok()
+                        {
+                            deferred_drops.extend(evicted);
+                        } else {
+                            let _ = evicted;
+                        }
+                        installed_sender = true;
                     } else {
-                        drop(cap);
+                        unused_cap = msg.sender.take();
+                    }
+
+                    let posted = st
+                        .engine
+                        .port_meta(dst_port)
+                        .and_then(|m| m.completion_list.as_ref())
+                        .is_some_and(|cl| clist::try_deliver_front(cl, &msg, token_ids));
+                    if !posted {
+                        if installed_sender {
+                            msg.sender = take_delivered_sender_back(msg.id.0);
+                        } else {
+                            msg.sender = unused_cap;
+                        }
+                        st.engine.requeue_front(dst_port, msg);
+                        break;
+                    }
+                    if let Some(cap) = unused_cap
+                        && deferred_senders.try_reserve(1).is_ok()
+                    {
+                        deferred_senders.push(cap);
                     }
                     cl_delivered += 1;
                 }
@@ -1013,6 +1080,8 @@ impl ReadyWake {
                     iocp_count = cl_delivered;
                     if st.engine.inbox_len(dst_port) == 0 {
                         wake_port = None;
+                    } else {
+                        iocp_inbox_extra = true;
                     }
                 }
             }
@@ -1030,25 +1099,17 @@ impl ReadyWake {
             iocp,
             iocp_apc,
             iocp_count,
-            cl_senders,
+            iocp_inbox_extra,
+            deferred_drops,
+            deferred_senders,
             callback: wake.callback,
             waiter: wake.waiter,
         }
     }
 
     fn fire_inner(&mut self) {
-        for rec in core::mem::take(&mut self.cl_senders) {
-            record_delivered_sender_with_pid(
-                rec.receiving_port,
-                rec.receiving_pid,
-                rec.msg_id,
-                rec.pid,
-                rec.tid,
-                rec.impersonation_level,
-                rec.expects_reply,
-                rec.captured,
-            );
-        }
+        drop(core::mem::take(&mut self.deferred_drops));
+        drop(core::mem::take(&mut self.deferred_senders));
         if let Some(ev) = self.waiter.take() {
             ev.signal();
         }
@@ -1058,6 +1119,9 @@ impl ReadyWake {
         if let Some((iocp, key)) = self.iocp.take() {
             for _ in 0..self.iocp_count.max(1) {
                 let _ = iocp.post(key, self.iocp_apc, STATUS_SUCCESS, 0);
+            }
+            if self.iocp_inbox_extra {
+                let _ = iocp.post(key, 0, STATUS_SUCCESS, 0);
             }
         }
         if let Some((cb, ctx)) = self.callback.take() {

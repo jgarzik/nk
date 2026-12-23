@@ -140,34 +140,22 @@ pub(super) fn accept_lpc_connect_core(
     }
 
     let mut pending_srv_sec = server_section;
+    let owner_ct = crate::process::process::CurrentProcess::get()
+        .map_or(0, |p| p.with(crate::process::process::Process::create_time));
     let accept_res = {
         let mut st = STATE.lock();
-        let reply_view = if accept_connection && pending_srv_sec.is_some() {
-            let sec_id = st.next_section_id;
-            st.next_section_id = sec_id.wrapping_add(1).max(1);
-            let mut registered = None;
-            if let Some(meta) = st.engine.port_meta_mut(conn_port)
-                && meta.sections.len() < super::MAX_PORT_SECTIONS
-                && meta.sections.try_reserve(1).is_ok()
-                && let Some(sv) = pending_srv_sec.take()
-            {
-                let sz = sv.size;
-                meta.sections.push(super::AlpcSection {
-                    id: sec_id,
-                    section: sv.section,
-                    offset: sv.offset,
-                    size: sz,
-                    writable: true,
-                    remote_view_base: 0,
-                });
-                registered = Some(nk_alpc::ViewTransfer {
-                    section_id: sec_id,
-                    view_size: sz,
-                });
-            }
-            registered
+        let (sec_id, reply_view) = if accept_connection && let Some(ref sv) = pending_srv_sec {
+            let id = st.next_section_id;
+            st.next_section_id = id.wrapping_add(1).max(1);
+            (
+                Some(id),
+                Some(nk_alpc::ViewTransfer {
+                    section_id: id,
+                    view_size: sv.size,
+                }),
+            )
         } else {
-            None
+            (None, None)
         };
         match st.engine.accept_connect(
             conn_port,
@@ -179,7 +167,27 @@ pub(super) fn accept_lpc_connect_core(
             0,
             0,
         ) {
-            Ok((srv, wake)) => Ok((srv, ReadyWake::prepare(&mut st, wake))),
+            Ok((srv, wake)) => {
+                if let Some(srv_id) = srv {
+                    st.engine.set_owner_create_time(srv_id, owner_ct);
+                    // Attach the server's `PORT_VIEW` section to the new `ServerComm`
+                    // port (not `conn_port`) so it is reclaimed when `srv_id` closes.
+                    if let (Some(id), Some(sv)) = (sec_id, pending_srv_sec.take())
+                        && let Some(meta) = st.engine.port_meta_mut(srv_id)
+                        && meta.sections.try_reserve(1).is_ok()
+                    {
+                        meta.sections.push(super::AlpcSection {
+                            id,
+                            section: sv.section,
+                            offset: sv.offset,
+                            size: sv.size,
+                            writable: true,
+                            remote_view_base: 0,
+                        });
+                    }
+                }
+                Ok((srv, ReadyWake::prepare(&mut st, wake)))
+            }
             Err(e) => Err(e),
         }
     };

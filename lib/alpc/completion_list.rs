@@ -95,9 +95,9 @@ pub trait CompletionListStorage {
     fn zero_range(&self, off: usize, len: usize) -> bool;
     fn fill_u32(&self, off: usize, count: usize, val: u32) -> bool;
     fn load_u64(&self, off: usize) -> Option<u64>;
-    fn cas_u64(&self, off: usize, cur: u64, new: u64) -> Result<u64, u64>;
+    fn cas_u64(&self, off: usize, cur: u64, new: u64) -> Option<Result<u64, u64>>;
     fn load_u32(&self, off: usize) -> Option<u32>;
-    fn cas_u32(&self, off: usize, cur: u32, new: u32) -> Result<u32, u32>;
+    fn cas_u32(&self, off: usize, cur: u32, new: u32) -> Option<Result<u32, u32>>;
     fn fetch_add_u32(&self, off: usize, delta: u32) -> Option<u32>;
 }
 
@@ -248,9 +248,13 @@ fn try_set_bitmap_range<S: CompletionListStorage>(storage: &S, start: usize, cou
             if (old & mask) != 0 {
                 break;
             }
-            if storage.cas_u32(off, old, old | mask).is_ok() {
-                acquired = true;
-                break;
+            match storage.cas_u32(off, old, old | mask) {
+                Some(Ok(_)) => {
+                    acquired = true;
+                    break;
+                }
+                Some(Err(_)) => {}
+                None => break,
             }
         }
         if !acquired {
@@ -283,8 +287,9 @@ pub fn clear_bitmap_range<S: CompletionListStorage>(storage: &S, start: usize, c
             let Some(old) = storage.load_u32(off) else {
                 break;
             };
-            if storage.cas_u32(off, old, old & !mask).is_ok() {
-                break;
+            match storage.cas_u32(off, old, old & !mask) {
+                Some(Ok(_)) | None => break,
+                Some(Err(_)) => {}
             }
         }
         cur += n;
@@ -363,11 +368,18 @@ pub fn try_post_message<S: CompletionListStorage>(
             clear_bitmap_range(storage, start_chunk, chunks);
             return Err(ClError::InvalidGeometry);
         }
-        if storage.cas_u64(OFF_STATE, cur_state, new_state).is_ok() {
-            let _ = storage.write_bytes(OFF_LAST_MSG_ID, &msg_id.to_le_bytes());
-            let _ = storage.write_bytes(OFF_LAST_CB_ID, &callback_id.to_le_bytes());
-            let _ = storage.fetch_add_u32(OFF_POST_COUNT, 1);
-            return Ok(data_rel_u32);
+        match storage.cas_u64(OFF_STATE, cur_state, new_state) {
+            Some(Ok(_)) => {
+                let _ = storage.write_bytes(OFF_LAST_MSG_ID, &msg_id.to_le_bytes());
+                let _ = storage.write_bytes(OFF_LAST_CB_ID, &callback_id.to_le_bytes());
+                let _ = storage.fetch_add_u32(OFF_POST_COUNT, 1);
+                return Ok(data_rel_u32);
+            }
+            Some(Err(_)) => {}
+            None => {
+                clear_bitmap_range(storage, start_chunk, chunks);
+                return Err(ClError::InvalidGeometry);
+            }
         }
     }
 
@@ -464,13 +476,13 @@ mod tests {
             self.read_bytes(off, &mut b).then(|| u64::from_le_bytes(b))
         }
 
-        fn cas_u64(&self, off: usize, cur: u64, new: u64) -> Result<u64, u64> {
-            let actual = self.load_u64(off).unwrap_or(0);
+        fn cas_u64(&self, off: usize, cur: u64, new: u64) -> Option<Result<u64, u64>> {
+            let actual = self.load_u64(off)?;
             if actual == cur {
                 assert!(self.write_bytes(off, &new.to_le_bytes()));
-                Ok(cur)
+                Some(Ok(cur))
             } else {
-                Err(actual)
+                Some(Err(actual))
             }
         }
 
@@ -479,13 +491,13 @@ mod tests {
             self.read_bytes(off, &mut b).then(|| u32::from_le_bytes(b))
         }
 
-        fn cas_u32(&self, off: usize, cur: u32, new: u32) -> Result<u32, u32> {
-            let actual = self.load_u32(off).unwrap_or(0);
+        fn cas_u32(&self, off: usize, cur: u32, new: u32) -> Option<Result<u32, u32>> {
+            let actual = self.load_u32(off)?;
             if actual == cur {
                 assert!(self.write_bytes(off, &new.to_le_bytes()));
-                Ok(cur)
+                Some(Ok(cur))
             } else {
-                Err(actual)
+                Some(Err(actual))
             }
         }
 
@@ -512,7 +524,7 @@ mod tests {
             let nh = ((head as usize) + 1) % CL_LIST_ENTRIES;
             active | (nh as u64) | (tail << 24)
         };
-        st.cas_u64(OFF_STATE, cur, next).ok()?;
+        st.cas_u64(OFF_STATE, cur, next)?.ok()?;
         let msg_off = CL_DATA_OFFSET + data_rel;
         let mut hdr_lens = [0u8; 4];
         st.read_bytes(msg_off, &mut hdr_lens);

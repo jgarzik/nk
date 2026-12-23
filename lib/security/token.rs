@@ -463,12 +463,11 @@ impl Token {
             .any(|held| held.luid == number && held.attributes & SE_PRIVILEGE_ENABLED != 0)
     }
 
-    /// Whether an access-list entry naming `sid` applies to this token.
-    /// The user always counts and a group counts when enabled; a SID
-    /// marked "deny only" counts for an entry that denies (`deny`) and
-    /// for no other. For AppContainer tokens, `ALL APPLICATION PACKAGES`,
-    /// the package SID (and parent package SID for child packages), and
-    /// capability SIDs also participate.
+    /// Whether an access-list entry naming `sid` matches this token's user or
+    /// enabled group SIDs (Pass 1 of DACL evaluation). The user always counts
+    /// and a group counts when enabled; a SID marked "deny only" counts for an
+    /// entry that denies (`deny`) and for no other. AppContainer package and
+    /// capability SIDs are evaluated separately via [`Self::has_appcontainer_sid`].
     pub fn has_sid(&self, sid: &[u8], deny: bool) -> bool {
         let deny_only = |attributes: u32| attributes & SE_GROUP_USE_FOR_DENY_ONLY != 0;
         if self.user.sid == sid {

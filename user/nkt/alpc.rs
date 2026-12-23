@@ -555,7 +555,7 @@ unsafe extern "system" fn sync_request_worker(_arg: *mut c_void) -> u32 {
     0
 }
 
-fn run_alpc_lifecycle(log: &mut Log) {
+fn run_alpc_lifecycle(log: &mut Log) -> bool {
     let (nbuf, nlen) = wide_buf::<64>("\\BaseNamedObjects\\NkNktAlpcLife");
     let nus = UnicodeString {
         length: (nlen * 2) as u16,
@@ -585,15 +585,15 @@ fn run_alpc_lifecycle(log: &mut Log) {
     let st_create = unsafe { NtAlpcCreatePort(&raw mut conn, &raw const oa, &raw const pattr) };
     if st_create == STATUS_SUCCESS {
         // Async connect with ALPC_MESSAGE_CONTEXT_ATTRIBUTE writeback.
-        let mut send_attr_raw = [0u8; 64];
+        let mut send_attr_raw = [0u64; 8];
         let mut req_sz = 0usize;
         let send_attr = send_attr_raw.as_mut_ptr().cast::<AlpcMessageAttributes>();
-        // SAFETY: initializing attribute buffer and connecting asynchronously.
+        // SAFETY: 8-byte aligned attribute buffer and async connect.
         unsafe {
             let st_ai = AlpcInitializeMessageAttribute(
                 ALPC_MESSAGE_CONTEXT_ATTRIBUTE,
                 send_attr,
-                send_attr_raw.len(),
+                size_of_val(&send_attr_raw),
                 &raw mut req_sz,
             );
             (*send_attr).valid_attributes = ALPC_MESSAGE_CONTEXT_ATTRIBUTE;
@@ -663,12 +663,12 @@ fn run_alpc_lifecycle(log: &mut Log) {
                 SYNC_REQ_PORT.store(cli.addr(), Ordering::Release);
                 let th = spawn_and_run(sync_request_worker, 0);
 
-                let mut recv_attr_raw = [0u8; 64];
+                let mut recv_attr_raw = [0u64; 8];
                 let recv_attr = recv_attr_raw.as_mut_ptr().cast::<AlpcMessageAttributes>();
                 let _ = AlpcInitializeMessageAttribute(
                     ALPC_MESSAGE_CONTEXT_ATTRIBUTE,
                     recv_attr,
-                    recv_attr_raw.len(),
+                    size_of_val(&recv_attr_raw),
                     &raw mut req_sz,
                 );
                 let mut req_in = PortMessageBuf::default();
@@ -719,12 +719,12 @@ fn run_alpc_lifecycle(log: &mut Log) {
                 let st_c_nf = NtAlpcCancelMessage(cli, 0, &raw const bad_ctx);
 
                 // Queue an async datagram and cancel it before server receives.
-                let mut dg_attr_raw = [0u8; 64];
+                let mut dg_attr_raw = [0u64; 8];
                 let dg_attr = dg_attr_raw.as_mut_ptr().cast::<AlpcMessageAttributes>();
                 let _ = AlpcInitializeMessageAttribute(
                     ALPC_MESSAGE_CONTEXT_ATTRIBUTE,
                     dg_attr,
-                    dg_attr_raw.len(),
+                    size_of_val(&dg_attr_raw),
                     &raw mut req_sz,
                 );
                 (*dg_attr).valid_attributes = ALPC_MESSAGE_CONTEXT_ATTRIBUTE;
@@ -746,12 +746,12 @@ fn run_alpc_lifecycle(log: &mut Log) {
                 let st_c_again = NtAlpcCancelMessage(cli, 0, &raw const c1);
 
                 // Queue a second async request (without RELEASE_MESSAGE) so server holds it.
-                let mut dg2_attr_raw = [0u8; 64];
+                let mut dg2_attr_raw = [0u64; 8];
                 let dg2_attr = dg2_attr_raw.as_mut_ptr().cast::<AlpcMessageAttributes>();
                 let _ = AlpcInitializeMessageAttribute(
                     ALPC_MESSAGE_CONTEXT_ATTRIBUTE,
                     dg2_attr,
-                    dg2_attr_raw.len(),
+                    size_of_val(&dg2_attr_raw),
                     &raw mut req_sz,
                 );
                 (*dg2_attr).valid_attributes = ALPC_MESSAGE_CONTEXT_ATTRIBUTE;
@@ -893,11 +893,12 @@ fn run_alpc_lifecycle(log: &mut Log) {
         u8::from(disc_ok),
     )
     .ok();
+    st_create == STATUS_SUCCESS && connect_ok && sync_ok && cancel_ok && disc_ok
 }
 
 // ---- Test 2: QueryInformation, SetInformation, Views, Reserves ----------
 
-fn run_alpc_info_and_views(log: &mut Log) {
+fn run_alpc_info_and_views(log: &mut Log) -> bool {
     let mut conn: Handle = core::ptr::null_mut();
     let pattr = default_port_attr(ALPC_PORFLG_ALLOW_IMPERSONATION);
     let mut info_ok = false;
@@ -1058,6 +1059,7 @@ fn run_alpc_info_and_views(log: &mut Log) {
         u8::from(views_ok),
     )
     .ok();
+    info_ok && views_ok
 }
 
 // ---- Test 3: Security context, ALPC_TOKEN_ATTR, impersonation, Ex SD ----
@@ -1085,7 +1087,7 @@ const SD_DENY_WORLD: AlignedSd = AlignedSd([
     1, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, // SID S-1-1-0 (World)
 ]);
 
-fn run_alpc_security(log: &mut Log) {
+fn run_alpc_security(log: &mut Log) -> bool {
     let (nbuf, nlen) = wide_buf::<64>("\\BaseNamedObjects\\NkNktAlpcSec");
     let nus = UnicodeString {
         length: (nlen * 2) as u16,
@@ -1196,13 +1198,13 @@ fn run_alpc_security(log: &mut Log) {
                     };
                     let st_csc = NtAlpcCreateSecurityContext(cli, 0, &raw mut sa);
 
-                    let mut send_attr_raw = [0u8; 64];
+                    let mut send_attr_raw = [0u64; 8];
                     let mut req_sz = 0usize;
                     let send_attr = send_attr_raw.as_mut_ptr().cast::<AlpcMessageAttributes>();
                     let _ = AlpcInitializeMessageAttribute(
                         ALPC_MESSAGE_SECURITY_ATTRIBUTE,
                         send_attr,
-                        send_attr_raw.len(),
+                        size_of_val(&send_attr_raw),
                         &raw mut req_sz,
                     );
                     (*send_attr).valid_attributes = ALPC_MESSAGE_SECURITY_ATTRIBUTE;
@@ -1223,12 +1225,12 @@ fn run_alpc_security(log: &mut Log) {
                         core::ptr::null(),
                     );
 
-                    let mut recv_attr_raw = [0u8; 128];
+                    let mut recv_attr_raw = [0u64; 16];
                     let recv_attr = recv_attr_raw.as_mut_ptr().cast::<AlpcMessageAttributes>();
                     let _ = AlpcInitializeMessageAttribute(
                         ALPC_MESSAGE_TOKEN_ATTRIBUTE | ALPC_MESSAGE_CONTEXT_ATTRIBUTE,
                         recv_attr,
-                        recv_attr_raw.len(),
+                        size_of_val(&recv_attr_raw),
                         &raw mut req_sz,
                     );
                     let mut in_msg = PortMessageBuf::default();
@@ -1307,11 +1309,12 @@ fn run_alpc_security(log: &mut Log) {
         u8::from(ex_sd_ok),
     )
     .ok();
+    sec_ok && ex_sd_ok
 }
 
 // ---- Test 4: Unmodified ntdll completion list end-to-end ----------------
 
-fn run_alpc_completion_list(log: &mut Log) {
+fn run_alpc_completion_list(log: &mut Log) -> bool {
     let (nbuf, nlen) = wide_buf::<64>("\\BaseNamedObjects\\NkNktAlpcCl");
     let nus = UnicodeString {
         length: (nlen * 2) as u16,
@@ -1574,6 +1577,7 @@ fn run_alpc_completion_list(log: &mut Log) {
         u8::from(ctrl_ok),
     )
     .ok();
+    reg_ok && ring_ok && ctrl_ok
 }
 
 // ---- Test 5: Legacy LPC syscalls + bidirectional PORT_VIEW --------------
@@ -1727,7 +1731,7 @@ unsafe extern "system" fn lpc_refuse_worker(_arg: *mut c_void) -> u32 {
     0
 }
 
-fn run_lpc_legacy(log: &mut Log) {
+fn run_lpc_legacy(log: &mut Log) -> bool {
     let (nbuf, nlen) = wide_buf::<64>("\\BaseNamedObjects\\NkNktLpcLeg");
     let nus = UnicodeString {
         length: (nlen * 2) as u16,
@@ -1976,13 +1980,16 @@ fn run_lpc_legacy(log: &mut Log) {
         u8::from(refuse_ok),
     )
     .ok();
+    views_ok && syscalls_ok && refuse_ok
 }
 
-/// Run the full Ring 3 ALPC and legacy LPC test suite.
-pub(crate) fn run_alpc_tests(log: &mut Log) {
-    run_alpc_lifecycle(log);
-    run_alpc_info_and_views(log);
-    run_alpc_security(log);
-    run_alpc_completion_list(log);
-    run_lpc_legacy(log);
+/// Run the full Ring 3 ALPC and legacy LPC test suite, returning `true` if all
+/// checks passed.
+pub(crate) fn run_alpc_tests(log: &mut Log) -> bool {
+    let a = run_alpc_lifecycle(log);
+    let b = run_alpc_info_and_views(log);
+    let c = run_alpc_security(log);
+    let d = run_alpc_completion_list(log);
+    let e = run_lpc_legacy(log);
+    a && b && c && d && e
 }

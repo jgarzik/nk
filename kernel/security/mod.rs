@@ -649,7 +649,7 @@ fn acl_status(e: AclError) -> NTSTATUS {
 /// token that is not write-restricted, also an enabled restricting SID
 /// (`RtlCheckTokenMembership`'s answer).
 pub(crate) fn token_is_member(token: &nk_security::token::Token, sid: &[u8]) -> bool {
-    token.has_sid(sid, false)
+    (token.has_sid(sid, false) || token.has_appcontainer_sid(sid, false))
         && (!token.is_restricted()
             || token.write_restricted
             || token.has_restricted_sid(sid, false))

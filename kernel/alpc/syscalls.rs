@@ -1002,7 +1002,8 @@ pub(crate) fn alpc_query_information(
     length: u32,
     return_length: UserOut<'_, u32>,
 ) -> NtResult {
-    let (flags, seq, ctx, _max_len, owner_pid) = port::query_basic_and_owner(rq, port_handle)?;
+    let (port_id, flags, seq, ctx, _max_len, owner_pid) =
+        port::query_basic_and_owner(rq, port_handle)?;
     match port_information_class {
         ALPC_BASIC_INFORMATION_CLASS => {
             let needed = u32::try_from(size_of::<ALPC_BASIC_INFORMATION>()).unwrap_or(u32::MAX);
@@ -1043,7 +1044,7 @@ pub(crate) fn alpc_query_information(
             if length < needed || port_information.is_null() {
                 return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
             }
-            let (session_id, process_id) = port::query_server_session(rq, port_handle)?;
+            let (session_id, process_id) = port::query_server_session(port_id)?;
             let info = ALPC_SERVER_SESSION_INFO {
                 SessionId: session_id,
                 ProcessId: process_id,

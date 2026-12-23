@@ -501,6 +501,20 @@ fn connect_core_inner(
 
     let begin_res = {
         let mut st = STATE.lock();
+        let conn_max = st
+            .engine
+            .basic_info(conn_id)
+            .map_or(65536, |(_, _, _, m)| m);
+        let eff_max = if max_len == 0 {
+            conn_max
+        } else {
+            max_len.min(conn_max)
+        };
+        let total_connect_len =
+            core::mem::size_of::<nk_ntabi::alpc::PORT_MESSAGE>().saturating_add(payload.len());
+        if total_connect_len > eff_max {
+            return Err(nk_ntabi::nt_err!(STATUS_PORT_MESSAGE_TOO_LONG));
+        }
         let pre_sec_id = if let Some((_, _, sz)) = pending_client_sec {
             let id = st.next_section_id;
             st.next_section_id = id.wrapping_add(1).max(1);
@@ -712,6 +726,8 @@ pub(super) fn accept_connect_core(
     max_len: usize,
     oa_attrs: u32,
 ) -> Result<Option<handle::PendingHandle>, NtError> {
+    let owner_ct = crate::process::process::CurrentProcess::get()
+        .map_or(0, |p| p.with(crate::process::process::Process::create_time));
     let accept_res = {
         let mut st = STATE.lock();
         match st.engine.accept_connect(
@@ -724,7 +740,12 @@ pub(super) fn accept_connect_core(
             p_flags,
             max_len,
         ) {
-            Ok((sid, wake)) => Ok((sid, ReadyWake::prepare(&mut st, wake))),
+            Ok((sid, wake)) => {
+                if let Some(srv_id) = sid {
+                    st.engine.set_owner_create_time(srv_id, owner_ct);
+                }
+                Ok((sid, ReadyWake::prepare(&mut st, wake)))
+            }
             Err(e) => Err(e),
         }
     };
@@ -849,22 +870,20 @@ pub(super) fn register_callback(port_id: PortId, info: ALPC_REGISTER_CALLBACK) -
 }
 
 /// Query basic port fields and owner PID for `NtAlpcQueryInformation`.
+/// Query basic port information, owner PID, and port ID for
+/// `NtAlpcQueryInformation` (single handle lookup).
 pub(super) fn query_basic_and_owner(
     rq: &Requestor<'_>,
     port_handle: Handle,
-) -> Result<(u32, u32, usize, usize, usize), NtError> {
+) -> Result<(PortId, u32, u32, usize, usize, usize), NtError> {
     let (port_obj, port_id) = ref_port(rq, port_handle)?;
     let (flags, seq, ctx, max_len) = STATE.read().engine.basic_info(port_id).map_err(alpc_err)?;
-    Ok((flags, seq, ctx, max_len, port_obj.owner_pid))
+    Ok((port_id, flags, seq, ctx, max_len, port_obj.owner_pid))
 }
 
 /// Query server `(session_id, process_id)` for
 /// `NtAlpcQueryInformation(AlpcServerSessionInformation)` (class 12).
-pub(super) fn query_server_session(
-    rq: &Requestor<'_>,
-    port_handle: Handle,
-) -> Result<(u32, u32), NtError> {
-    let (_port_obj, port_id) = ref_port(rq, port_handle)?;
+pub(super) fn query_server_session(port_id: PortId) -> Result<(u32, u32), NtError> {
     STATE
         .read()
         .engine

@@ -62,8 +62,9 @@ Server (smss / csrss)                      Client (kernel32 / wininit)
      `PortContext`, caller `MessageContext`, `Sequence`, `MessageId`, and
      kernel-assigned `CallbackId`) only when `ALPC_MESSAGE_CONTEXT_ATTRIBUTE`
      is valid.
-- **Port notices and cancellation:** `LPC_PORT_CLOSED` carries the client
-  process's 8-byte creation time, zero `ClientId`, and `ServerComm` context.
+- **Port notices and cancellation:** `LPC_PORT_CLOSED` carries the closing
+  endpoint's 8-byte process creation time, zero `ClientId`, and (when
+  delivered to `Connection`) the `ServerComm` context.
   An unreceived request whose requester times out, closes, or cancels turns
   into `LPC_CANCELED` (`0x000c`) in place with 0 data bytes and preserved
   `MessageId`/`CallbackId`/`ClientId`. `NtRegisterThreadTerminatePort` queues

@@ -1055,6 +1055,9 @@ impl<P: Default, S: Default, W, H, I: Clone, C: Clone> Engine<P, S, W, H, I, C> 
                 s.id == msg_id && s.is_connect && s.holder_port == conn_port && s.outcome.is_none()
             })
             .ok_or(AlpcError::ReplyMismatch)?;
+        if self.pending[slot_idx].phase == SlotPhase::Canceled {
+            return Err(AlpcError::RequestCanceled);
+        }
         self.accept_connect_slot(
             slot_idx,
             accept,
@@ -1084,6 +1087,9 @@ impl<P: Default, S: Default, W, H, I: Clone, C: Clone> Engine<P, S, W, H, I, C> 
             .iter()
             .position(|s| s.id == msg_id && s.is_connect && s.outcome.is_none())
             .ok_or(AlpcError::ReplyMismatch)?;
+        if self.pending[slot_idx].phase == SlotPhase::Canceled {
+            return Err(AlpcError::RequestCanceled);
+        }
         self.accept_connect_slot(
             slot_idx,
             accept,
@@ -1103,7 +1109,11 @@ impl<P: Default, S: Default, W, H, I: Clone, C: Clone> Engine<P, S, W, H, I, C> 
         self.pending
             .iter()
             .find(|s| {
-                s.id == msg_id && s.is_connect && s.holder_port == conn_port && s.outcome.is_none()
+                s.id == msg_id
+                    && s.is_connect
+                    && s.holder_port == conn_port
+                    && s.outcome.is_none()
+                    && s.phase != SlotPhase::Canceled
             })
             .map(|s| s.other_port)
     }
@@ -5128,6 +5138,21 @@ mod tests {
         );
         // Drain the canceled notice from conn's inbox before next test.
         let _ = eng.try_receive(conn).unwrap();
+
+        // Canceling an async connection request prevents accept_connect from
+        // subsequently accepting it (returns RequestCanceled).
+        let (ac_cli, ac_mid, _) = eng
+            .begin_connect(conn, 20, 21, vec![], None, &mut None, 0, 64, 2, &mut ())
+            .unwrap();
+        let _ = eng.try_receive(conn).unwrap().unwrap();
+        let (ac_canc, _, _, _) = eng.cancel_message(conn, ac_mid).unwrap();
+        assert_eq!(ac_canc, CancelOutcome::Pending);
+        assert_eq!(eng.pending_connect_client(conn, ac_mid), None);
+        assert_eq!(
+            eng.accept_connect(conn, ac_mid, true, 0, vec![], None, 0, 64),
+            Err(AlpcError::RequestCanceled)
+        );
+        let _ = eng.close_port(ac_cli);
 
         // 2nd server cancel & reply get RequestCanceled, 2nd reply gets InvalidMessage.
         assert_eq!(

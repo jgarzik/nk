@@ -1610,14 +1610,13 @@ pub unsafe extern "C" fn NtProcessStartup(peb: *mut c_void) -> ! {
     if eq_wide_ascii(arg, "--alpc") {
         let mut log = Log::new();
         writeln!(log, "NKT alpc start").ok();
-        alpc::run_alpc_tests(&mut log);
+        let all_ok = alpc::run_alpc_tests(&mut log);
         writeln!(log, "NKT alpc done").ok();
         display_ascii(log.as_bytes());
-        let failed = log.as_bytes().windows(4).any(|w| w == b"FAIL");
-        let st = if failed {
-            0xC000_0001u32 as NtStatus
-        } else {
+        let st = if all_ok {
             STATUS_SUCCESS
+        } else {
+            0xC000_0001u32 as NtStatus
         };
         // SAFETY: terminates this process cleanly.
         unsafe {
@@ -1648,7 +1647,7 @@ pub unsafe extern "C" fn NtProcessStartup(peb: *mut c_void) -> ! {
     run_veh_tests(&mut log);
     run_ob_dir_tests(&mut log);
     run_process_and_heap_tests(&mut log, peb);
-    alpc::run_alpc_tests(&mut log);
+    let _ = alpc::run_alpc_tests(&mut log);
     writeln!(log, "NKT done").ok();
 
     display_ascii(log.as_bytes());

@@ -52,7 +52,7 @@ impl CompletionListStorage for PinnedClStorage<'_> {
         self.0.load_u64(off)
     }
 
-    fn cas_u64(&self, off: usize, cur: u64, new: u64) -> Result<u64, u64> {
+    fn cas_u64(&self, off: usize, cur: u64, new: u64) -> Option<Result<u64, u64>> {
         self.0.cas_u64(off, cur, new)
     }
 
@@ -60,7 +60,7 @@ impl CompletionListStorage for PinnedClStorage<'_> {
         self.0.load_u32(off)
     }
 
-    fn cas_u32(&self, off: usize, cur: u32, new: u32) -> Result<u32, u32> {
+    fn cas_u32(&self, off: usize, cur: u32, new: u32) -> Option<Result<u32, u32>> {
         self.0.cas_u32(off, cur, new)
     }
 
@@ -209,15 +209,25 @@ pub(super) fn rundown_completion_list(port_id: PortId) -> NtResult {
     Ok(NtSuccess::SUCCESS)
 }
 
+/// Return whether `msg` is eligible for direct completion-list delivery
+/// (i.e., `cl` is not in rundown and `msg` carries no cross-process views or
+/// handles requiring receiver-context mapping).
+pub(super) fn can_deliver_front(cl: &CompletionList, msg: &KernelMessage) -> bool {
+    !cl.rundown && msg.view.is_none() && msg.handle.is_none() && msg.extra_handles.is_empty()
+}
+
 /// Attempt to serialize `msg` (plus its requested completion-list attributes)
 /// directly into `cl`'s pinned ring/data buffer.
 ///
-/// Returns `false` if the completion list is in rundown, the message carries
-/// cross-process view/handle attributes requiring receiver-context mapping, or
-/// the completion list ring/data buffer is temporarily full (caller leaves
-/// `msg` in the port inbox for normal delivery).
-pub(super) fn try_deliver_front(cl: &CompletionList, msg: &KernelMessage) -> bool {
-    if cl.rundown || msg.view.is_some() || msg.handle.is_some() || !msg.extra_handles.is_empty() {
+/// `sender_token_ids` carries the pre-captured `(token_id, auth_id, mod_id)`
+/// when the sender attached `ALPC_MESSAGE_SECURITY_ATTRIBUTE` (needed because
+/// `msg.sender` is installed into `DELIVERED_SENDERS` before ring publish).
+pub(super) fn try_deliver_front(
+    cl: &CompletionList,
+    msg: &KernelMessage,
+    sender_token_ids: Option<(u64, u64, u64)>,
+) -> bool {
+    if !can_deliver_front(cl, msg) {
         return false;
     }
     let Some(needed) = size_of::<PORT_MESSAGE>().checked_add(msg.payload.len()) else {
@@ -259,14 +269,12 @@ pub(super) fn try_deliver_front(cl: &CompletionList, msg: &KernelMessage) -> boo
     }
 
     if let Some(off) = alpc_attr_offset(alloc, ALPC_MESSAGE_TOKEN_ATTRIBUTE)
-        && let Some(sender) = msg.sender.as_ref().filter(|s| s.has_security_attr)
-        && let Some(tok) = sender.token.as_ref()
+        && let Some((tok_id, auth_id, mod_id)) = sender_token_ids
     {
-        let snap = tok.snapshot();
         let ta = ALPC_TOKEN_ATTR {
-            TokenId: snap.token_id.cast_signed(),
-            AuthenticationId: snap.authentication_id.cast_signed(),
-            ModifiedId: snap.modified_id.cast_signed(),
+            TokenId: tok_id.cast_signed(),
+            AuthenticationId: auth_id.cast_signed(),
+            ModifiedId: mod_id.cast_signed(),
         };
         let ta_bytes = ta.as_bytes();
         if let Some(dst) = attr_bytes.get_mut(off..off + ta_bytes.len()) {

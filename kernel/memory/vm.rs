@@ -1917,6 +1917,7 @@ pub(crate) fn probe_and_lock_user_pin(
 /// outside spinlocks / high-rank pushlocks.
 pub(crate) struct PinnedUserPages {
     pages: alloc::vec::Vec<(super::pfn::FramePin, Pa)>,
+    writable: bool,
 }
 
 impl PinnedUserPages {
@@ -1937,6 +1938,9 @@ impl PinnedUserPages {
 
     /// Write `src` starting at byte offset `off` across pinned pages.
     pub(crate) fn write_bytes(&self, off: usize, src: &[u8]) -> bool {
+        if !self.writable {
+            return false;
+        }
         let Some(end) = off.checked_add(src.len()) else {
             return false;
         };
@@ -1994,6 +1998,9 @@ impl PinnedUserPages {
 
     /// Zero `len` bytes starting at byte offset `off`.
     pub(crate) fn zero_range(&self, off: usize, len: usize) -> bool {
+        if !self.writable {
+            return false;
+        }
         let Some(end) = off.checked_add(len) else {
             return false;
         };
@@ -2018,7 +2025,7 @@ impl PinnedUserPages {
 
     /// Fill `count` 4-byte-aligned `u32` words starting at `off` with `val`.
     pub(crate) fn fill_u32(&self, off: usize, count: usize, val: u32) -> bool {
-        if (off & 3) != 0 {
+        if !self.writable || (off & 3) != 0 {
             return false;
         }
         let Some(total) = count.checked_mul(4) else {
@@ -2063,18 +2070,17 @@ impl PinnedUserPages {
     }
 
     /// Atomic `AcqRel`/`Acquire` compare-exchange on an 8-byte aligned `u64` at `off`.
-    pub(crate) fn cas_u64(&self, off: usize, cur: u64, new: u64) -> Result<u64, u64> {
+    /// Returns `None` if not writable, misaligned, or out of bounds.
+    pub(crate) fn cas_u64(&self, off: usize, cur: u64, new: u64) -> Option<Result<u64, u64>> {
         use core::sync::atomic::{AtomicU64, Ordering};
-        if (off & 7) != 0 {
-            return Err(cur.wrapping_add(1));
+        if !self.writable || (off & 7) != 0 {
+            return None;
         }
-        let Some((pa, page_off)) = self.resolve(off) else {
-            return Err(cur.wrapping_add(1));
-        };
+        let (pa, page_off) = self.resolve(off)?;
         // SAFETY: 8-byte aligned, writable, PFN-pinned within one page.
         let atom =
             unsafe { AtomicU64::from_ptr(phys_to_virt(pa.saturating_add(page_off as u64)).cast()) };
-        atom.compare_exchange(cur, new, Ordering::AcqRel, Ordering::Acquire)
+        Some(atom.compare_exchange(cur, new, Ordering::AcqRel, Ordering::Acquire))
     }
 
     /// Atomic `Acquire` load of a 4-byte aligned `u32` at `off`.
@@ -2091,24 +2097,23 @@ impl PinnedUserPages {
     }
 
     /// Atomic `AcqRel`/`Acquire` compare-exchange on a 4-byte aligned `u32` at `off`.
-    pub(crate) fn cas_u32(&self, off: usize, cur: u32, new: u32) -> Result<u32, u32> {
+    /// Returns `None` if not writable, misaligned, or out of bounds.
+    pub(crate) fn cas_u32(&self, off: usize, cur: u32, new: u32) -> Option<Result<u32, u32>> {
         use core::sync::atomic::{AtomicU32, Ordering};
-        if (off & 3) != 0 {
-            return Err(cur.wrapping_add(1));
+        if !self.writable || (off & 3) != 0 {
+            return None;
         }
-        let Some((pa, page_off)) = self.resolve(off) else {
-            return Err(cur.wrapping_add(1));
-        };
+        let (pa, page_off) = self.resolve(off)?;
         // SAFETY: 4-byte aligned, writable, PFN-pinned within one page.
         let atom =
             unsafe { AtomicU32::from_ptr(phys_to_virt(pa.saturating_add(page_off as u64)).cast()) };
-        atom.compare_exchange(cur, new, Ordering::AcqRel, Ordering::Acquire)
+        Some(atom.compare_exchange(cur, new, Ordering::AcqRel, Ordering::Acquire))
     }
 
     /// Atomic `AcqRel` fetch-add on a 4-byte aligned `u32` at `off`.
     pub(crate) fn fetch_add_u32(&self, off: usize, delta: u32) -> Option<u32> {
         use core::sync::atomic::{AtomicU32, Ordering};
-        if (off & 3) != 0 {
+        if !self.writable || (off & 3) != 0 {
             return None;
         }
         let (pa, page_off) = self.resolve(off)?;
@@ -2144,7 +2149,10 @@ pub(crate) fn pin_user_pages(
         let va = base_va.saturating_add((i * PAGE_SIZE) as u64);
         pages.push(probe_and_lock_user_pin(va, write)?);
     }
-    Ok(PinnedUserPages { pages })
+    Ok(PinnedUserPages {
+        pages,
+        writable: write,
+    })
 }
 
 /// Attempt Windows-style automatic user stack growth after a `PAGE_GUARD`

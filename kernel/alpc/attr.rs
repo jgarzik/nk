@@ -138,6 +138,7 @@ impl AlpcPendingView {
         }
         if let Some(meta) = st.engine.port_meta_mut(self.caller_port)
             && !meta.views.contains(&(base, cur_pid))
+            && meta.views.len() < super::MAX_PORT_SECTIONS
             && meta.views.try_reserve(1).is_ok()
         {
             meta.views.push((base, cur_pid));
@@ -334,23 +335,34 @@ pub(super) fn delete_section_view_core(
     let base = view_base.as_u64();
     let cur_pid = crate::process::process::current_pid();
     let owner_view_port = {
-        let st = STATE.read();
-        st.engine.ports_meta().find_map(|(pid, meta)| {
+        let mut st = STATE.lock();
+        let found = st.engine.ports_meta().find_map(|(pid, meta)| {
             (st.engine.same_server_group(port_id, pid) && meta.views.contains(&(base, cur_pid)))
                 .then_some(pid)
-        })
+        });
+        if let Some(vp) = found
+            && let Some(meta) = st.engine.port_meta_mut(vp)
+        {
+            meta.views.retain(|&(b, p)| !(b == base && p == cur_pid));
+        }
+        found
     };
     let Some(view_port) = owner_view_port else {
         return Err(nk_ntabi::nt_err!(STATUS_INVALID_ADDRESS));
     };
-    crate::memory::view::unmap_view_of_section(
+    if let Err(st_err) = crate::memory::view::unmap_view_of_section(
         rq,
         nk_ntabi::ob::Handle::CURRENT_PROCESS,
         view_base,
-    )?;
-    let mut st = STATE.lock();
-    if let Some(meta) = st.engine.port_meta_mut(view_port) {
-        meta.views.retain(|&(b, p)| !(b == base && p == cur_pid));
+    ) {
+        let mut st = STATE.lock();
+        if let Some(meta) = st.engine.port_meta_mut(view_port)
+            && !meta.views.contains(&(base, cur_pid))
+            && meta.views.try_reserve(1).is_ok()
+        {
+            meta.views.push((base, cur_pid));
+        }
+        return Err(st_err);
     }
     Ok(NtSuccess::SUCCESS)
 }
