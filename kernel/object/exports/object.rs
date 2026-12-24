@@ -59,7 +59,7 @@ pub(crate) unsafe extern "C" fn ObCreateObjectType(
     let length = unsafe { (*name).Length };
     if length == 0
         || length % 2 != 0
-        || info.InvalidAttributes & 0xFFFE_E00D != 0
+        || info.InvalidAttributes & !nk_ntabi::ob::OBJ_VALID_ATTRIBUTES != 0
         || usize::from(info.Length) != size_of::<OBJECT_TYPE_INITIALIZER>()
         || info.ObjectTypeFlags >> 8 >= 2
     {

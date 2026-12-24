@@ -32,6 +32,7 @@ const STATUS_GUARD_PAGE_VIOLATION: u32 = 0x8000_0001;
 const STATUS_ACCESS_VIOLATION: u32 = 0xC000_0005;
 const STATUS_INVALID_HANDLE: NtStatus = 0xC000_0008u32 as NtStatus;
 const STATUS_MUTANT_NOT_OWNED: NtStatus = 0xC000_0046u32 as NtStatus;
+const STATUS_INVALID_PARAMETER: NtStatus = 0xC000_000Du32 as NtStatus;
 const STATUS_SEMAPHORE_LIMIT_EXCEEDED: NtStatus = 0xC000_0047u32 as NtStatus;
 
 const MEM_COMMIT: u32 = 0x0000_1000;
@@ -57,6 +58,7 @@ const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
 
 const NOTIFICATION_EVENT: u32 = 0;
 const EVENT_ALL_ACCESS: u32 = 0x001F_0003;
+const KEY_READ: u32 = 0x0002_0019;
 const MUTANT_ALL_ACCESS: u32 = 0x001F_0001;
 const SEMAPHORE_ALL_ACCESS: u32 = 0x001F_0003;
 const IO_COMPLETION_ALL_ACCESS: u32 = 0x001F_0003;
@@ -377,6 +379,20 @@ unsafe extern "system" {
         process: Handle,
         info_class: u32,
         buffer: *mut c_void,
+        length: u32,
+        return_length: *mut u32,
+    ) -> NtStatus;
+    fn NtQuerySystemInformation(
+        class: u32,
+        information: *mut c_void,
+        length: u32,
+        return_length: *mut u32,
+    ) -> NtStatus;
+    fn NtQuerySystemInformationEx(
+        class: u32,
+        input: *const c_void,
+        input_length: u32,
+        information: *mut c_void,
         length: u32,
         return_length: *mut u32,
     ) -> NtStatus;
@@ -1266,6 +1282,172 @@ fn run_ob_dir_tests(log: &mut Log) {
     .ok();
 }
 
+/// The routines [`run_ob_attribute_tests`] hands an attribute mask to.
+#[derive(Clone, Copy)]
+enum Opener {
+    Event,
+    Directory,
+    Key,
+    Link,
+}
+
+/// Make an unnamed event, or open an object every system has, with
+/// `attributes`, close it, and return the status.
+fn status_with_attributes(opener: Opener, attributes: u32) -> NtStatus {
+    let (name, chars) = wide_buf::<32>(match opener {
+        Opener::Event => "",
+        Opener::Directory => "\\KnownDlls",
+        Opener::Key => "\\REGISTRY\\MACHINE",
+        Opener::Link => "\\KnownDlls\\KnownDllPath",
+    });
+    let name = UnicodeString {
+        length: (chars * 2) as u16,
+        maximum_length: (chars * 2) as u16,
+        buffer: name.as_ptr().cast_mut(),
+    };
+    let oa = ObjectAttributes {
+        length: size_of::<ObjectAttributes>() as u32,
+        root_directory: core::ptr::null_mut(),
+        object_name: if chars == 0 {
+            core::ptr::null()
+        } else {
+            &raw const name
+        },
+        attributes,
+        security_descriptor: core::ptr::null_mut(),
+        security_qos: core::ptr::null_mut(),
+    };
+    let mut handle: Handle = core::ptr::null_mut();
+    // SAFETY: `handle` and `oa` (with `name`) are live locals.
+    let status = unsafe {
+        match opener {
+            Opener::Event => NtCreateEvent(&raw mut handle, EVENT_ALL_ACCESS, &raw const oa, 0, 0),
+            Opener::Directory => {
+                NtOpenDirectoryObject(&raw mut handle, DIRECTORY_QUERY_TRAVERSE, &raw const oa)
+            }
+            Opener::Key => NtOpenKey(&raw mut handle, KEY_READ, &raw const oa),
+            Opener::Link => {
+                NtOpenSymbolicLinkObject(&raw mut handle, SYMBOLIC_LINK_QUERY, &raw const oa)
+            }
+        }
+    };
+    if status == STATUS_SUCCESS {
+        // SAFETY: a handle this function opened.
+        let _ = unsafe { NtClose(handle) };
+    }
+    status
+}
+
+/// Bytes of the buffer [`run_system_information_tests`] asks with: more
+/// than any of its classes needs.
+const INFORMATION_ROOM: usize = 0x200;
+
+/// For classes of `NtQuerySystemInformation` with an answer of fixed size:
+/// the runs of buffer lengths up to [`INFORMATION_ROOM`] that succeed, and
+/// after the slash the lengths reported at the ends of the last run; or
+/// the status when none does. Then what
+/// `NtQuerySystemInformationEx` makes of inputs it cannot use, and the
+/// distance of node 0 from itself.
+fn run_system_information_tests(log: &mut Log) {
+    #[repr(C, align(16))]
+    struct Room([u8; INFORMATION_ROOM]);
+    let mut room = Room([0; INFORMATION_ROOM]);
+    let mut ask = |class: u32, length: u32| {
+        let mut reported = 0u32;
+        // SAFETY: `room` is live and holds `length` bytes; `reported` is a
+        // live local.
+        let status = unsafe {
+            NtQuerySystemInformation(class, room.0.as_mut_ptr().cast(), length, &raw mut reported)
+        };
+        (status, reported)
+    };
+    for classes in [
+        &[0u32, 1, 2, 3, 9, 28, 34, 35, 44, 50, 58, 62, 63][..],
+        &[70, 80, 90, 115, 123, 145, 149, 151, 154, 157, 165],
+        &[182, 184, 192, 196, 201, 206, 207, 208, 227],
+    ] {
+        write!(log, "NKT sys.length:").ok();
+        for &class in classes {
+            write!(log, " {class}=").ok();
+            let mut run = None;
+            let mut runs = 0;
+            for length in 0..=INFORMATION_ROOM as u32 + 1 {
+                let fits =
+                    length <= INFORMATION_ROOM as u32 && ask(class, length).0 == STATUS_SUCCESS;
+                match run {
+                    None if fits => run = Some(length),
+                    Some(first) if !fits => {
+                        let last = length - 1;
+                        let comma = if runs == 0 { "" } else { "," };
+                        let (least, most) = (ask(class, first).1, ask(class, last).1);
+                        write!(log, "{comma}{first:x}-{last:x}/{least:x}-{most:x}").ok();
+                        runs += 1;
+                        run = None;
+                    }
+                    _ => {}
+                }
+            }
+            if runs == 0 {
+                write!(log, "{:08x}", ask(class, INFORMATION_ROOM as u32).0 as u32).ok();
+            }
+        }
+        writeln!(log).ok();
+    }
+
+    let mut ask = |class: u32, input: [u32; 2], input_length: u32| {
+        // SAFETY: `input` is a live local of at least `input_length` bytes,
+        // and `room` is live and holds the length given.
+        let status = unsafe {
+            NtQuerySystemInformationEx(
+                class,
+                input.as_ptr().cast(),
+                input_length,
+                room.0.as_mut_ptr().cast(),
+                INFORMATION_ROOM as u32,
+                core::ptr::null_mut(),
+            )
+        } as u32;
+        let [a, b, c, d, ..] = room.0;
+        (status, u32::from_le_bytes([a, b, c, d]))
+    };
+    let groups = [ask(107, [1, 0], 0).0, ask(107, [1, 0], 3).0];
+    let relation = ask(107, [5, 0], 4).0;
+    let node = [ask(121, [0, 0], 1).0, ask(121, [1, 0], 2).0];
+    let (near, distance) = ask(121, [0, 0], 2);
+    let steering = ask(180, [0, 0], 4).0;
+    let machines = ask(181, [0, 0], 4).0;
+    let (native, machine) = ask(181, [0, 0], 8);
+    let own = ask(181, [u32::MAX, u32::MAX], 8).1;
+    writeln!(
+        log,
+        "NKT sys.ex: groups={:08x}/{:08x} relation={relation:08x} node={:08x}/{:08x} distance={near:08x}/{distance:x} steering={steering:08x} machines={machines:08x}/{native:08x}/{machine:x}/{own:x}",
+        groups[0], groups[1], node[0], node[1],
+    )
+    .ok();
+}
+
+/// Which `OBJECT_ATTRIBUTES.Attributes` bits each routine refuses with
+/// `STATUS_INVALID_PARAMETER` when they are the only ones set, and what
+/// "inherit" and "exclusive" give together.
+fn run_ob_attribute_tests(log: &mut Log) {
+    let refused = |opener| {
+        (0..32)
+            .map(|bit| 1u32 << bit)
+            .filter(|&bit| status_with_attributes(opener, bit) == STATUS_INVALID_PARAMETER)
+            .fold(0, |mask, bit| mask | bit)
+    };
+    writeln!(
+        log,
+        "NKT ob.attr: event={:#x} dir={:#x} key={:#x} link={:#x} inherit_exclusive={:#010x}",
+        refused(Opener::Event),
+        refused(Opener::Directory),
+        refused(Opener::Key),
+        refused(Opener::Link),
+        status_with_attributes(Opener::Event, 0x22) as u32,
+    )
+    .ok();
+}
+
 fn run_process_and_heap_tests(log: &mut Log, peb: *mut c_void) {
     let mut pbi = ProcessBasicInformation::default();
     let mut ret_len = 0u32;
@@ -1648,6 +1830,8 @@ pub unsafe extern "C" fn NtProcessStartup(peb: *mut c_void) -> ! {
     run_thread_and_apc_tests(&mut log);
     run_veh_tests(&mut log);
     run_ob_dir_tests(&mut log);
+    run_ob_attribute_tests(&mut log);
+    run_system_information_tests(&mut log);
     run_process_and_heap_tests(&mut log, peb);
     info::run_info_tests(&mut log);
     threads::run_context_tests(&mut log);

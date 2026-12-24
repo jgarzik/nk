@@ -1,8 +1,8 @@
 //! What `ZwQuerySystemInformation` and `RtlQueryModuleInformation` fill
 //! in. The kernel-mode headers of the WDK declare none of these; the
 //! layouts are the public ones of `winternl.h` and of the auxiliary
-//! kernel library (`aux_klib.h`), and what the pinned kernel's code
-//! writes.
+//! kernel library (`aux_klib.h`), those of the public symbols, and what
+//! `NtQuerySystemInformation` on Windows 10 19045.2006 hands a program.
 
 use core::ffi::c_void;
 

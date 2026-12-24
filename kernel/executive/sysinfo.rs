@@ -744,7 +744,7 @@ pub(super) fn query_system_information_core(
             None => return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES)),
         },
         // `SystemProcessorInformation` (1) & `SystemEmulationProcessorInformation` (63): 12 bytes.
-        1 | 63 => fixed(staged, Fixed::Exactly(12), &|out| {
+        1 | 63 => fixed(staged, Fixed::AtLeast(12), &|out| {
             put_u16(out, 0, crate::arch::PROCESSOR_ARCHITECTURE);
             put_u16(out, 2, 6); // ProcessorLevel
             put_u16(out, 4, 0); // ProcessorRevision
@@ -779,17 +779,25 @@ pub(super) fn query_system_information_core(
         197 => (STATUS_NOT_IMPLEMENTED, 0),
         // `SystemFeatureConfiguration*` (210, 211): feature staging not present.
         210 | 211 => (STATUS_NOT_IMPLEMENTED, 0),
-        // `SystemPerformanceInformation` (2): 312+ bytes (Windows 10 `SYSTEM_PERFORMANCE_INFORMATION`).
-        2 => fixed(staged, Fixed::AtLeast(312), &|out| {
-            let free = u32::try_from(crate::memory::free_frame_count()).unwrap_or(u32::MAX);
-            out.fill(0);
-            put_u32(out, 0x2C, free); // AvailablePages
-            put_u32(out, 0x34, free.max(0x10000)); // CommitLimit
-        }),
-        // `SystemTimeOfDayInformation` (3): up to 48 bytes.
+        // `SystemPerformanceInformation` (2).
+        2 => fixed(
+            staged,
+            Fixed::Grown {
+                least: 0x138,
+                whole: 0x158,
+            },
+            &|out| {
+                let free = u32::try_from(crate::memory::free_frame_count()).unwrap_or(u32::MAX);
+                out.fill(0);
+                put_u32(out, 0x2C, free); // AvailablePages
+                put_u32(out, 0x34, free.max(0x10000)); // CommitLimit
+            },
+        ),
+        // `SystemTimeOfDayInformation` (3): as many of its 48 bytes as asked
+        // for, and no more.
+        3 if length > 48 => (STATUS_INFO_LENGTH_MISMATCH, 48),
         3 => {
-            let max = 48u32;
-            let n = length.min(max);
+            let n = length;
             let now = time::system_time();
             let boot = now.saturating_sub(time::interrupt_time());
             let mut raw = [0u8; 48];
@@ -803,29 +811,39 @@ pub(super) fn query_system_information_core(
             put_u64(out, 0, nk_bootinfo::HHDM_BASE);
         }),
         // `SystemFlushInformation` (192): 32 bytes (`ProcessorCacheFlushSize = 64`).
-        192 => fixed(staged, Fixed::Exactly(32), &|out| {
+        192 => fixed(staged, Fixed::AtLeast(32), &|out| {
             out[..32].fill(0);
             put_u32(out, 4, 64);
         }),
-        // `SystemKernelVaShadowInformation` (196) & `SystemSpeculationControlInformation` (201): 4 bytes zero.
-        196 | 201 => fixed(staged, Fixed::Exactly(4), &|out| {
+        // `SystemKernelVaShadowInformation` (196): 4 bytes zero.
+        196 => fixed(staged, Fixed::AtLeast(4), &|out| {
             out[..4].fill(0);
         }),
+        // `SystemSpeculationControlInformation` (201): 8 bytes zero.
+        201 => fixed(staged, Fixed::Grown { least: 4, whole: 8 }, &|out| {
+            out.fill(0);
+        }),
         // `SystemTimeZoneInformation` (44): 172 bytes UTC (`Bias = 0`).
-        44 => fixed(staged, Fixed::Exactly(172), &|out| {
+        44 => fixed(staged, Fixed::AtLeast(172), &|out| {
             out[..172].fill(0);
         }),
-        // `SystemBootEnvironmentInformation` (90): 32 bytes (`FirmwareTypeUefi = 2`).
-        90 => fixed(staged, Fixed::Exactly(32), &|out| {
-            out[..32].fill(0);
-            put_u32(out, 16, 2); // FirmwareTypeUefi
-        }),
+        // `SystemBootEnvironmentInformation` (90): 32 bytes, or the 20 it
+        // first had (`FirmwareTypeUefi = 2`).
+        90 if length < 20 => (STATUS_INFO_LENGTH_MISMATCH, 32),
+        90 => fixed(
+            staged,
+            Fixed::AtLeast(if length < 32 { 20 } else { 32 }),
+            &|out| {
+                out.fill(0);
+                put_u32(out, 16, 2); // FirmwareTypeUefi
+            },
+        ),
         // `SystemErrorPortTimeouts` (115): 8 bytes (`StartTimeout`, `CommTimeout`).
-        115 => fixed(staged, Fixed::Exactly(8), &|out| {
+        115 => fixed(staged, Fixed::AtLeast(8), &|out| {
             out[..8].fill(0);
         }),
         // `SystemProcessorFeaturesInformation` (154): 32 bytes zero.
-        154 => fixed(staged, Fixed::Exactly(32), &|out| {
+        154 => fixed(staged, Fixed::AtLeast(32), &|out| {
             out[..32].fill(0);
         }),
         // `SystemProcessInformation` (5): snapshot of all live processes and their threads.
@@ -918,7 +936,7 @@ pub(super) fn query_system_information_core(
             }
         }
         // `SystemMemoryListInformation` (80): 176-byte page-list counts.
-        80 => fixed(staged, Fixed::Exactly(176), &|out| {
+        80 => fixed(staged, Fixed::AtLeast(176), &|out| {
             let free = crate::memory::free_frame_count();
             out[..176].fill(0);
             put_u64(out, 8, free); // FreePageCount
@@ -933,17 +951,13 @@ pub(super) fn query_system_information_core(
                 (STATUS_NOT_FOUND, 0)
             }
         }
-        // `SystemVhdBootInformation` (157): 8 bytes zero (`OsVhdBoot = FALSE`).
-        157 => fixed(staged, Fixed::AtLeast(8), &|out| {
+        // `SystemVhdBootInformation` (157): 24 bytes zero (`OsVhdBoot = FALSE`).
+        157 => fixed(staged, Fixed::AtLeast(24), &|out| {
             out.fill(0);
         }),
         // `SystemMemoryPartitionInformation` / boot partition info (184): 24 bytes zero.
         184 => fixed(staged, Fixed::Exactly(24), &|out| {
             out[..24].fill(0);
-        }),
-        // `SystemCrashDumpStateInformation` (34): crash dump disabled.
-        34 => fixed(staged, Fixed::AtLeast(1), &|out| {
-            out.fill(0);
         }),
         // `SystemObjectSecurityMode` (70): 4-byte `SeObjectSecurityMode` (0 = default).
         70 => fixed(staged, Fixed::Exactly(4), &|out| {
@@ -997,32 +1011,39 @@ pub(super) fn query_system_information_core(
                 (STATUS_INFO_LENGTH_MISMATCH, 24)
             }
         }
-        // `SystemBasicPerformanceInformation` (123): 24 bytes (`AvailablePages`,
-        // `CommittedPages`, `CommitLimit`).
-        123 => fixed(staged, Fixed::Exactly(24), &|out| {
+        // `SystemBasicPerformanceInformation` (123): 32 bytes (`AvailablePages`,
+        // `CommittedPages`, `CommitLimit`, `PeakCommitment`).
+        123 => fixed(staged, Fixed::Exactly(32), &|out| {
             let free = crate::memory::free_frame_count();
             put_u64(out, 0, free);
             put_u64(out, 8, 0);
             put_u64(out, 16, free.max(0x10000));
+            put_u64(out, 24, 0);
         }),
         // `SystemSecureBootInformation` (145): 2 bytes (`SecureBootEnabled`, `SecureBootCapable`).
-        145 => fixed(staged, Fixed::Exactly(2), &|out| {
+        145 => fixed(staged, Fixed::AtLeast(2), &|out| {
             let (enabled, capable) = crate::security::ci::secure_boot_info();
             out[0] = enabled;
             out[1] = capable;
         }),
         // `SystemKernelDebuggerInformationEx` (149): 3 bytes (`Allowed = 0, Enabled = 0, Present = 0`).
-        149 => fixed(staged, Fixed::Exactly(3), &|out| {
+        149 => fixed(staged, Fixed::AtLeast(3), &|out| {
             out[..3].fill(0);
         }),
         // `SystemLeapSecondInformation` (206): 8 bytes zero (`Enabled = 0, Flags = 0`).
         206 => fixed(staged, Fixed::Exactly(8), &|out| {
             out[..8].fill(0);
         }),
-        // `SystemFlags2Information` (207) & `SystemSecurityModelInformation` (208): 4 bytes zero.
-        207 | 208 => fixed(staged, Fixed::Exactly(4), &|out| {
+        // `SystemFlags2Information` (207): 4 bytes zero.
+        207 => fixed(staged, Fixed::Exactly(4), &|out| {
             out[..4].fill(0);
         }),
+        // `SystemSecurityModelInformation` (208): 4 bytes zero, as many of
+        // them as fit; a buffer too small for all is no error.
+        208 => {
+            staged.fill(0);
+            (STATUS_SUCCESS, 4)
+        }
         // `SystemMemoryUsageInformation` (182): 56 bytes (7 x `u64`:
         // `TotalPhysicalBytes`, `AvailableBytes`, `ResidentAvailableBytes`,
         // `CommittedBytes`, `SharedCommittedBytes`, `CommitLimitBytes`,
@@ -1078,6 +1099,14 @@ pub(super) fn query_system_information_core(
         // `SystemTimeAdjustmentInformation` (28): 12 bytes (`TimeAdjustment`,
         // `TimeIncrement`, `Enable = 1` indicating fixed-tick increment with no
         // drift adjustment).
+        // With 24 bytes, the precise form: Windows 10 19045.2006, its clock
+        // not adjusted, gives 100,000,000 for both numbers.
+        28 if length == 24 => fixed(staged, Fixed::Exactly(24), &|out| {
+            const UNADJUSTED: u64 = 100_000_000;
+            put_u64(out, 0, UNADJUSTED);
+            put_u64(out, 8, UNADJUSTED);
+            put_u64(out, 16, 1);
+        }),
         28 => fixed(staged, Fixed::Exactly(12), &|out| {
             let inc = time::time_increment();
             out[..12].fill(0);
@@ -1086,20 +1115,11 @@ pub(super) fn query_system_information_core(
             out[8] = 1;
         }),
         // `SystemSoftRebootInformation` (151): 4-byte `ExSoftRebootFlags`
-        // (NK never soft-reboots, matching `ExIsSoftBoot() == 0`).
-        151 => {
-            if rq.is_user()
-                && !crate::security::access::check_privilege(
-                    rq,
-                    nk_security::token::SE_SHUTDOWN_PRIVILEGE,
-                )
-            {
-                return Err(nk_ntabi::nt_err!(STATUS_PRIVILEGE_NOT_HELD));
-            }
-            fixed(staged, Fixed::Exactly(4), &|out| {
-                put_u32(out, 0, 0);
-            })
-        }
+        // (NK never soft-reboots, matching `ExIsSoftBoot() == 0`). Windows
+        // tells a program that holds `SeShutdownPrivilege` disabled.
+        151 => fixed(staged, Fixed::AtLeast(4), &|out| {
+            put_u32(out, 0, 0);
+        }),
         SYSTEM_FILECACHE_INFORMATION_CLASS => {
             use nk_ntabi::sysinfo::SYSTEM_FILECACHE_INFORMATION as CacheInfo;
             fixed(
@@ -1143,8 +1163,9 @@ pub(super) fn query_system_information_core(
         221 => fixed(staged, Fixed::Exactly(4), &|out| put_u32(out, 0, 0)),
         // Set-only classes (`SystemRegisterFirmwareTableInformationHandler`,
         // `SystemErrorPortInformation`, `SystemSessionBigPoolInformation` /
-        // class 93) have no query handler on Windows.
-        75 | 89 | 93 => {
+        // class 93) and `SystemCrashDumpStateInformation` (34) have no
+        // query handler on Windows.
+        34 | 75 | 89 | 93 => {
             return Err(nk_ntabi::nt_err!(STATUS_INVALID_INFO_CLASS));
         }
         // `SystemPrefetcherInformation`, `SystemBigPoolInformation`,

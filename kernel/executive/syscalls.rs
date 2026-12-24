@@ -323,16 +323,20 @@ pub(crate) fn query_system_information_ex(
         }
         121 => {
             if input_length < 2 {
-                return fail_sysinfo_ex(return_length, STATUS_INFO_LENGTH_MISMATCH, Some(2));
+                return fail_sysinfo_ex(return_length, STATUS_INVALID_PARAMETER, None);
             }
             let node = input.read::<u16>()?;
             sysinfo_ex::query_node_distance(node, output_length)?
         }
         181 => {
-            if input_length < 8 {
-                return fail_sysinfo_ex(return_length, STATUS_INFO_LENGTH_MISMATCH, Some(8));
+            if input_length != 8 {
+                return fail_sysinfo_ex(return_length, STATUS_INVALID_PARAMETER, None);
             }
-            sysinfo_ex::query_supported_architectures(output_length)
+            let process = input.read::<Handle>()?;
+            sysinfo_ex::query_supported_architectures(process, output_length)
+        }
+        SYSTEM_INTERRUPT_STEERING_INFORMATION_CLASS if rq.is_user() => {
+            return fail_sysinfo_ex(return_length, STATUS_ACCESS_DENIED, None);
         }
         SYSTEM_INTERRUPT_STEERING_INFORMATION_CLASS => {
             let whole =

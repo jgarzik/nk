@@ -2018,7 +2018,10 @@ pub(crate) unsafe fn set_exclusive(body: *mut u8, owner_seq: u64) {
 /// Enforce `OBJ_EXCLUSIVE`: if `body` is exclusive and `mode` is user mode,
 /// require both `(attributes & OBJ_EXCLUSIVE) != 0` and the calling process to
 /// match the creating process's sequence number (matching Windows, which
-/// refuses even the owning process when `OBJ_EXCLUSIVE` is omitted).
+/// refuses even the owning process when `OBJ_EXCLUSIVE` is omitted). An
+/// object that is not exclusive cannot be opened as one: Windows 10
+/// 19045.2006 answers `STATUS_INVALID_PARAMETER`, once the access is granted
+/// (`ob.attr` in `oracle/user/nkt.txt`).
 ///
 /// # Safety
 /// `body` is a live object from [`create`].
@@ -2034,10 +2037,15 @@ pub(crate) unsafe fn check_exclusive(
     let is_excl = unsafe {
         (*header!(body)).Flags.load(Ordering::Acquire) & nk_ntabi::ob::OB_FLAG_EXCLUSIVE_OBJECT != 0
     };
+    let asks = (attributes & nk_ntabi::ob::OBJ_EXCLUSIVE) != 0;
     if !is_excl {
-        return Ok(());
+        return if asks {
+            Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER))
+        } else {
+            Ok(())
+        };
     }
-    if (attributes & nk_ntabi::ob::OBJ_EXCLUSIVE) == 0 {
+    if !asks {
         return Err(nk_ntabi::nt_err!(STATUS_ACCESS_DENIED));
     }
     let caller = crate::process::process::current_process_seq();

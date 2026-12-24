@@ -1157,9 +1157,9 @@ pub(crate) unsafe fn check_access_with_prev(
     }
 }
 
-/// Evaluate access checks for opening a handle to `body`: enforces
-/// `OBJ_EXCLUSIVE` (requiring `OBJ_EXCLUSIVE` in `attributes` and owning
-/// process match in `UserMode`) and then runs [`check_access_with_prev`].
+/// Evaluate access checks for opening a handle to `body`: runs
+/// [`check_access_with_prev`] and then enforces `OBJ_EXCLUSIVE`
+/// ([`object::check_exclusive`]).
 ///
 /// # Safety
 /// `body` is a live object the caller holds a reference to.
@@ -1171,9 +1171,7 @@ pub(crate) unsafe fn check_access_for_open(
     mode: crate::syscall::capture::PreviousMode,
 ) -> Result<u32, NtError> {
     // SAFETY: per the contract.
-    unsafe { object::check_exclusive(body, attributes, mode) }?;
-    // SAFETY: per the contract.
-    unsafe {
+    let granted = unsafe {
         check_access_with_prev(
             body,
             desired,
@@ -1181,7 +1179,10 @@ pub(crate) unsafe fn check_access_for_open(
             mode,
             (attributes & OBJ_FORCE_ACCESS_CHECK) != 0,
         )
-    }
+    }?;
+    // SAFETY: per the contract.
+    unsafe { object::check_exclusive(body, attributes, mode) }?;
+    Ok(granted)
 }
 
 /// `OBJ_OPENLINK` and `OBJ_FORCE_ACCESS_CHECK` (`ntdef.h`).

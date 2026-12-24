@@ -1593,9 +1593,9 @@ const _: () = {
 #[cfg(test)]
 mod layout {
     use super::*;
-    /// `Parameters` offsets as drivers compile them (cross-checked against
-    /// the disassembly of Microsoft's null.sys, which reads Write.Length at
-    /// +0x08 and QueryFile.FileInformationClass at +0x10 of the location).
+    /// `Parameters` values as `wdm.h` lays the union of
+    /// `IO_STACK_LOCATION` out for x64, one eight-byte slot for each
+    /// `POINTER_ALIGNMENT` member.
     #[test]
     fn parameters() {
         assert_eq!(rw_parameters(0x1234, 0x55), [0x1234, 0, 0x55, 0]);
