@@ -260,8 +260,7 @@ nk_callback_return:
     ldp x27, x28, [sp, #64]
     ldp x29, x30, [sp, #80]
     add sp, sp, #192
-    msr daifclr, #2
-    ret
+    ret                                 // IRQs masked, for the caller
     .seh_endproc
 "#
 );
@@ -891,8 +890,15 @@ pub(crate) unsafe extern "C" fn KeUserModeCallback(
         unsafe { crate::memory::stack::free(seg) };
         return STATUS_STACK_OVERFLOW;
     }
-    // SAFETY: `frame` points to this thread's live syscall `Frame`; only this thread mutates it.
+    // From here to user mode, and from there until the frame is whole again,
+    // no kernel APC may come and see or set the registers.
+    super::disable_interrupts();
+    // Not the one read before: the context may have been set since.
+    // SAFETY: `frame` points to this thread's live syscall `Frame`.
+    let old_user_sp = unsafe { (*frame).sp };
+    // SAFETY: as above.
     unsafe { (*frame).sp = new_sp };
+    let outer = crate::kcore::suspend::enter_kernel(crate::kcore::suspend::UserFrame::SYSTEM_CALL);
     let nest_slot = thread::object_field!(me, thread_layout::CALLBACK_NESTING_LEVEL, u8);
     // SAFETY: `me` is the running thread; update its callback nesting counter.
     unsafe { nest_slot.write(nesting + 1) };
@@ -903,10 +909,13 @@ pub(crate) unsafe extern "C" fn KeUserModeCallback(
     // validated EL0 addresses; `cb_top` is the top of our newly pushed segment.
     let status = unsafe { nk_call_user_mode(&raw mut kframe, dispatcher, new_sp, cb_top) };
 
-    // SAFETY: `nk_call_user_mode` switched SP_EL1 back onto our outer stack.
-    unsafe { thread::pop_segment(false) };
+    crate::kcore::suspend::leave_kernel(outer);
     // SAFETY: `frame` remains live on our outer syscall stack.
     unsafe { (*frame).sp = old_user_sp };
+    // SAFETY: back at the PASSIVE_LEVEL this was called at.
+    unsafe { super::enable_interrupts() };
+    // SAFETY: `nk_call_user_mode` switched SP_EL1 back onto our outer stack.
+    unsafe { thread::pop_segment(false) };
     // SAFETY: caller guarantees `output_buffer` is a valid writable kernel pointer.
     unsafe { output_buffer.write(kframe.out_buffer) };
     // SAFETY: caller guarantees `output_length` is a valid writable kernel pointer.
@@ -918,8 +927,8 @@ pub(crate) unsafe extern "C" fn KeUserModeCallback(
 /// (`daifset #2`) and restore the suspended outer kernel frame's thread state.
 ///
 /// Leaves IRQs masked so the caller can return disposition `2` to
-/// `nk_trap_common`, which transfers directly to `nk_callback_return` (which
-/// unmasks IRQs via `msr daifclr, #2; ret`).
+/// `nk_trap_common`, which transfers directly to `nk_callback_return` (whose
+/// caller unmasks them).
 ///
 /// # Safety
 /// Must be called on the running thread `me` at the `trap_handler` return
@@ -938,7 +947,7 @@ unsafe fn pop_callback_frame_masked(me: *mut thread::Thread) -> Option<u64> {
     let saved_prev_mode = frame_ref.saved_prev_mode;
 
     // SAFETY: caller is at the `trap_handler` return boundary and returns disposition `2`
-    // straight into `nk_callback_return` (which unmasks IRQs).
+    // straight into `nk_callback_return`, with IRQs masked.
     unsafe { core::arch::asm!("msr daifset, #2", options(nostack)) };
     let nest_slot = thread::object_field!(me, thread_layout::CALLBACK_NESTING_LEVEL, u8);
     // SAFETY: `me` is the running thread with IRQs masked.
@@ -1080,7 +1089,7 @@ pub(crate) unsafe fn syscall_dispatch(frame: *mut Frame) -> u8 {
     // SAFETY: `me` is the running thread; publish the active syscall `Frame` pointer.
     unsafe { tf_slot.write(frame.expose_provenance() as u64) };
     let old_frame =
-        crate::kcore::suspend::swap_user_frame(crate::kcore::suspend::UserFrame::SYSTEM_CALL);
+        crate::kcore::suspend::enter_kernel(crate::kcore::suspend::UserFrame::SYSTEM_CALL);
     // Not sooner: a kernel APC may want the user frame.
     // SAFETY: a system call begins at PASSIVE_LEVEL with nothing held.
     unsafe { super::enable_interrupts() };
@@ -1200,7 +1209,7 @@ pub(crate) unsafe fn syscall_dispatch(frame: *mut Frame) -> u8 {
             unsafe { (*frame).x[0] = saved_sp };
             // SAFETY: `frame` is live on `nk_trap_common`'s stack.
             unsafe { (*frame).x[1] = u64::from(cb_status.cast_unsigned()) };
-            crate::kcore::suspend::swap_user_frame(old_frame);
+            crate::kcore::suspend::leave_kernel(old_frame);
             return 2;
         }
     }
@@ -1231,7 +1240,7 @@ pub(crate) unsafe fn syscall_dispatch(frame: *mut Frame) -> u8 {
                 (*frame).x[1] =
                     u64::from(nk_ntabi::status::STATUS_THREAD_IS_TERMINATING.cast_unsigned())
             };
-            crate::kcore::suspend::swap_user_frame(old_frame);
+            crate::kcore::suspend::leave_kernel(old_frame);
             return 2;
         }
         // SAFETY: restore saved `PreviousMode` verbatim before exiting.
@@ -1247,9 +1256,8 @@ pub(crate) unsafe fn syscall_dispatch(frame: *mut Frame) -> u8 {
 
     // Until user mode, so that no kernel APC sees the frame half put away.
     super::disable_interrupts();
-    // This path always returns with the whole frame.
-    crate::kcore::suspend::take_restore_all();
-    crate::kcore::suspend::swap_user_frame(old_frame);
+    // This path always returns with the whole frame, changed or not.
+    crate::kcore::suspend::leave_kernel(old_frame);
     // SAFETY: restore saved `PreviousMode` verbatim.
     unsafe { thread::set_previous_mode(old_mode) };
     let tf_slot = thread::object_field!(me, thread_layout::TRAP_FRAME, u64);

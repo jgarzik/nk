@@ -83,11 +83,15 @@ Waiter thread                         Waker (signal / timer / alert / APC)
   and `NtSetContextThread` send it a special kernel APC, which it runs even
   while suspended, that works on the frame it entered the kernel with: its
   system call's, a trap's, or the context it will start with if it has not
-  been in user mode. A thread that holds one of NK's passive locks, or its
-  frame while that is being rewritten (`FrameHold`), puts either off until it
-  lets the frame go or is about to return to user mode. A thread made
-  suspended runs up to that point and waits there. Ending a thread ends its
-  suspension.
+  been in user mode. While the frame is being rewritten (`FrameHold`) a
+  request waits until the thread lets it go, and a suspension until the
+  thread is about to return to user mode. A thread that holds one of NK's
+  passive locks is in a critical or guarded region, so it stops once it has
+  left that. `KeUserModeCallback` records an entry of its own with interrupts
+  off, so that a context set during a callback is the callback's, and the
+  outer system call gets its own registers back. A thread made suspended runs
+  up to its first entry to user mode and waits there. Ending a thread ends
+  its suspension.
 - **DPCs and timers:** Per-CPU DPC queues drain on a dedicated DPC stack
   whenever IRQL drops below `DISPATCH_LEVEL`. Per-CPU timer tables unlink
   expired timers under the table lock, drop it, and signal under `ObjectLock`.

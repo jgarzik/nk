@@ -441,8 +441,7 @@ nk_callback_return:
     pop rdi
     pop rbx
     pop rbp
-    sti
-    ret
+    ret                                 // interrupts off, for the caller
     .seh_endproc
 
     .globl nk_cstar_entry
@@ -1313,8 +1312,15 @@ pub(crate) unsafe extern "C" fn KeUserModeCallback(
         unsafe { crate::memory::stack::free(seg) };
         return STATUS_STACK_OVERFLOW;
     }
-    // SAFETY: `tf` points to this thread's live syscall trap frame; only this thread mutates it.
+    // From here to user mode, and from there until the frame is whole again,
+    // no kernel APC may come and see or set the registers.
+    super::disable_interrupts();
+    // Not the one read before: the context may have been set since.
+    // SAFETY: `tf` points to this thread's live syscall trap frame.
+    let old_user_rsp = unsafe { (*tf).Rsp };
+    // SAFETY: as above.
     unsafe { (*tf).Rsp = new_rsp };
+    let outer = crate::kcore::suspend::enter_kernel(crate::kcore::suspend::UserFrame::SYSTEM_CALL);
     let nest_slot = thread::object_field!(me, thread_layout::CALLBACK_NESTING_LEVEL, u8);
     // SAFETY: `me` is the running thread; update its callback nesting counter.
     unsafe { nest_slot.write(nesting + 1) };
@@ -1326,12 +1332,15 @@ pub(crate) unsafe extern "C" fn KeUserModeCallback(
     // SAFETY: `kframe` is pinned on our stack; `dispatcher` and `new_rsp` are validated user VAs.
     let status = unsafe { nk_call_user_mode(&raw mut kframe, dispatcher, new_rsp) };
 
-    // Pop and free the callback kernel stack segment (restoring our outer stack
-    // as `TSS.RSP0` / `GS_KERNEL_RSP0`), restore the outer user RSP, and deliver outputs.
-    // SAFETY: `nk_call_user_mode` switched RSP back onto our outer stack.
-    unsafe { thread::pop_segment(false) };
+    crate::kcore::suspend::leave_kernel(outer);
     // SAFETY: `tf` remains live on our outer syscall stack.
     unsafe { (*tf).Rsp = old_user_rsp };
+    // SAFETY: back at the PASSIVE_LEVEL this was called at.
+    unsafe { super::enable_interrupts() };
+    // Pop and free the callback kernel stack segment (restoring our outer stack
+    // as `TSS.RSP0` / `GS_KERNEL_RSP0`), and deliver outputs.
+    // SAFETY: `nk_call_user_mode` switched RSP back onto our outer stack.
+    unsafe { thread::pop_segment(false) };
     // SAFETY: caller guarantees `output_buffer` is a valid writable kernel pointer.
     unsafe { output_buffer.write(kframe.out_buffer) };
     // SAFETY: caller guarantees `output_length` is a valid writable kernel pointer.
@@ -1346,7 +1355,7 @@ pub(crate) unsafe extern "C" fn KeUserModeCallback(
 ///
 /// Leaves interrupts disabled so the caller can return disposition `2` to
 /// `nk_syscall_entry` / `nk_trap_common`, which jumps to `nk_callback_return`
-/// (which re-enables interrupts via `sti; ret`).
+/// (whose caller enables them again).
 ///
 /// # Safety
 /// Must be called on the running thread `me` at an assembly-return boundary
@@ -1366,7 +1375,7 @@ unsafe fn pop_callback_frame_cli(me: *mut thread::Thread) -> Option<u64> {
     let saved_prev_mode = frame_ref.saved_prev_mode;
 
     // SAFETY: caller is at an assembly-return boundary that exits with disposition `2`
-    // straight into `nk_callback_return` (which executes `sti`).
+    // straight into `nk_callback_return`, with interrupts off.
     unsafe { core::arch::asm!("cli", options(nostack)) };
     let nest_slot = thread::object_field!(me, thread_layout::CALLBACK_NESTING_LEVEL, u8);
     // SAFETY: `me` is the running thread with interrupts disabled.
@@ -1482,7 +1491,7 @@ unsafe extern "C" fn syscall_dispatch(tf: *mut KTRAP_FRAME, ef: *mut KEXCEPTION_
     // SAFETY: `ef` points to the live exception frame on this thread's kernel stack.
     let old_ef = unsafe { thread::swap_active_ef(ef.expose_provenance() as u64) };
     let old_frame =
-        crate::kcore::suspend::swap_user_frame(crate::kcore::suspend::UserFrame::SYSTEM_CALL);
+        crate::kcore::suspend::enter_kernel(crate::kcore::suspend::UserFrame::SYSTEM_CALL);
     // Not sooner: a kernel APC may want the user frame.
     // SAFETY: a system call begins at PASSIVE_LEVEL with nothing held.
     unsafe { super::enable_interrupts() };
@@ -1639,7 +1648,7 @@ unsafe extern "C" fn syscall_dispatch(tf: *mut KTRAP_FRAME, ef: *mut KEXCEPTION_
             unsafe { (*tf).Rcx = saved_rsp };
             // SAFETY: `tf` is live on `nk_syscall_entry`'s stack.
             unsafe { (*tf).Rdx = u64::from(cb_status.cast_unsigned()) };
-            crate::kcore::suspend::swap_user_frame(old_frame);
+            crate::kcore::suspend::leave_kernel(old_frame);
             return 2;
         }
     }
@@ -1676,7 +1685,7 @@ unsafe extern "C" fn syscall_dispatch(tf: *mut KTRAP_FRAME, ef: *mut KEXCEPTION_
                 (*tf).Rdx =
                     u64::from(nk_ntabi::status::STATUS_THREAD_IS_TERMINATING.cast_unsigned())
             };
-            crate::kcore::suspend::swap_user_frame(old_frame);
+            crate::kcore::suspend::leave_kernel(old_frame);
             return 2;
         }
         // SAFETY: restore prior `PreviousMode` verbatim before exiting.
@@ -1694,8 +1703,7 @@ unsafe extern "C" fn syscall_dispatch(tf: *mut KTRAP_FRAME, ef: *mut KEXCEPTION_
 
     // Until user mode, so that no kernel APC sees the frame half put away.
     super::disable_interrupts();
-    force_iret |= crate::kcore::suspend::take_restore_all();
-    crate::kcore::suspend::swap_user_frame(old_frame);
+    force_iret |= crate::kcore::suspend::leave_kernel(old_frame);
     // SAFETY: `me` is still the running thread; restore prior `PreviousMode` verbatim.
     unsafe { thread::set_previous_mode(old_mode) };
     // SAFETY: restore prior exception frame pointer verbatim.

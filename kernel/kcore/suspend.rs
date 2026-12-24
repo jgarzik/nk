@@ -7,11 +7,11 @@
 //! read or changed by a special kernel APC, which a suspended thread still
 //! runs, on the frame the thread entered the kernel with.
 //!
-//! Neither may happen everywhere NK's own code runs. A thread that holds one
-//! of NK's passive locks must not stop, and nothing may touch the user frame
-//! while the entry code itself is rewriting it ([`hold_frame`]). What arrives
-//! then is left for the thread to do on its way back to user mode
-//! ([`before_user`]).
+//! Nothing may touch the user frame while the entry code itself is rewriting
+//! it ([`hold_frame`]). A request that arrives then waits until the thread
+//! lets the frame go, and a suspension until it is about to return to user
+//! mode ([`before_user`]). A thread that holds one of NK's passive locks is
+//! in a critical or guarded region, where no normal kernel APC runs.
 
 use super::{apc, irql, thread, wait};
 use crate::arch;
@@ -24,6 +24,7 @@ use core::ffi::c_void;
 use nk_kcore::OwnerCell;
 use nk_ntabi::driver_fn::DriverFn;
 use nk_ntabi::ke::{KAPC, KEVENT, PKNORMAL_ROUTINE};
+use nk_ntabi::pcr::APC_LEVEL;
 use nk_ntabi::status::*;
 use nk_ntabi::thread as thread_layout;
 use thread::{CurrentThread, Thread};
@@ -41,9 +42,9 @@ pub(super) struct Stops {
     deferred: OwnerCell<bool, CurrentThread>,
     /// How many [`FrameHold`]s the thread has.
     held: OwnerCell<u8, CurrentThread>,
-    /// The frame of the system call in progress was changed: return with all
-    /// of it, not only what a call preserves.
-    restore_all: OwnerCell<bool, CurrentThread>,
+    /// The user frame was changed since the entry it is from: a system call
+    /// then returns with all of it, not only what a call preserves.
+    changed: OwnerCell<bool, CurrentThread>,
     /// The requests that arrived while the frame was held.
     waiting: OwnerCell<*const Request, CurrentThread>,
     /// Where the thread's user-mode registers are ([`UserFrame`]).
@@ -97,7 +98,7 @@ impl Stops {
         Self {
             deferred: OwnerCell::new(false),
             held: OwnerCell::new(0),
-            restore_all: OwnerCell::new(false),
+            changed: OwnerCell::new(false),
             waiting: OwnerCell::new(core::ptr::null()),
             user_frame: OwnerCell::new(UserFrame::NOT_YET),
         }
@@ -190,7 +191,7 @@ unsafe extern "C" fn suspend_kernel_routine(
     _argument1: *mut *mut c_void,
     _argument2: *mut *mut c_void,
 ) {
-    if out_of_reach() || thread::passive_ranks_depth() != 0 {
+    if out_of_reach() {
         mine(|stops, irq| stops.deferred.set(irq, true));
         // SAFETY: `normal` is delivery's own copy of the routine.
         unsafe { normal.write(DriverFn::NULL) };
@@ -212,6 +213,10 @@ unsafe extern "C" fn suspend_normal_routine(
 /// Wait until the running thread's suspend count is zero, or it is to end.
 fn stay_suspended() {
     let me = CurrentThread::current();
+    assert!(
+        thread::passive_ranks_depth() == 0,
+        "suspended with a passive lock held"
+    );
     while me.thread().suspend_count() != 0 && !me.is_terminating() {
         // A user-mode wait is one that termination ends.
         resumed(me.thread()).wait_as(None, PreviousMode::User, false);
@@ -226,13 +231,10 @@ fn stay_suspended() {
 /// Before the thread first enters user mode, with the context at `context`
 /// in its user memory: wait out a creation that asked for it suspended.
 pub(crate) fn before_first_entry(context: u64) {
-    let waiting = mine(|stops, irq| {
+    answer_waiting(true, |stops, irq| {
         stops.user_frame.set(irq, UserFrame(context));
         stops.deferred.set(irq, false);
-        stops.waiting.replace(irq, core::ptr::null())
     });
-    // SAFETY: the list was taken; every request on it is still waited for.
-    unsafe { answer_all(waiting, true) };
     stay_suspended();
 }
 
@@ -276,34 +278,79 @@ pub(crate) fn before_user(deliver: impl FnOnce()) {
 /// contexts are not read or set, and the thread does not stop, since a
 /// context could then not be read until it is resumed.
 #[must_use]
-pub(crate) struct FrameHold(core::marker::PhantomData<*mut ()>);
+pub(crate) struct FrameHold {
+    /// Whether the frame is still a user frame when the hold ends.
+    good: bool,
+    _not_send: core::marker::PhantomData<*mut ()>,
+}
 
 pub(crate) fn hold_frame() -> FrameHold {
     mine(|stops, irq| stops.held.update(irq, |held| held + 1));
-    FrameHold(core::marker::PhantomData)
+    FrameHold {
+        good: true,
+        _not_send: core::marker::PhantomData,
+    }
+}
+
+impl FrameHold {
+    /// End the hold on a frame that no longer has the user registers: what
+    /// waits for them is refused.
+    pub(crate) fn abandon(mut self) {
+        self.good = false;
+    }
 }
 
 impl Drop for FrameHold {
     fn drop(&mut self) {
-        let waiting = mine(|stops, irq| {
+        answer_waiting(self.good, |stops, irq| {
             stops.held.update(irq, |held| held - 1);
-            if stops.held.get(irq) == 0 {
-                stops.waiting.replace(irq, core::ptr::null())
-            } else {
-                core::ptr::null()
-            }
         });
-        // SAFETY: the list was taken; every request on it is still waited for.
-        unsafe { answer_all(waiting, true) };
     }
 }
 
+/// Make the user frame reachable again with `change`, and if it is, do the
+/// requests that waited for it, or without a `good` frame refuse them.
+fn answer_waiting(good: bool, change: impl FnOnce(&Stops, &arch::InterruptsOff)) {
+    // Until all are answered no other APC may use the frame, or stop the
+    // thread with requests taken.
+    let _level = irql::raise_to(APC_LEVEL);
+    let waiting = mine(|stops, irq| {
+        change(stops, irq);
+        if stops.held.get(irq) == 0 {
+            stops.waiting.replace(irq, core::ptr::null())
+        } else {
+            core::ptr::null()
+        }
+    });
+    // SAFETY: the list was taken; every request on it is still waited for.
+    unsafe { answer_all(waiting, good) };
+}
+
+/// What was recorded for the entry into the kernel around this one.
+#[must_use]
+pub(crate) struct Outer {
+    frame: UserFrame,
+    changed: bool,
+}
+
 /// Record where the running thread's user-mode registers are, from its entry
-/// into the kernel. Returns what was recorded, to be put back when the trap
-/// or call is over. Interrupts are off from the entry to this call, and from
-/// the one that puts it back to the return.
-pub(crate) fn swap_user_frame(frame: UserFrame) -> UserFrame {
-    mine(|stops, irq| stops.user_frame.replace(irq, frame))
+/// into the kernel. Interrupts are off from the entry to this call, and from
+/// [`leave_kernel`] to the return.
+pub(crate) fn enter_kernel(frame: UserFrame) -> Outer {
+    mine(|stops, irq| Outer {
+        frame: stops.user_frame.replace(irq, frame),
+        changed: stops.changed.replace(irq, false),
+    })
+}
+
+/// The entry is over: put back what was recorded for the one around it.
+/// Returns whether the context was set since: a system call then returns
+/// with its whole frame.
+pub(crate) fn leave_kernel(outer: Outer) -> bool {
+    mine(|stops, irq| {
+        stops.user_frame.set(irq, outer.frame);
+        stops.changed.replace(irq, outer.changed)
+    })
 }
 
 /// Where the running thread's user-mode registers are.
@@ -311,22 +358,13 @@ pub(crate) fn user_frame() -> UserFrameKind {
     mine(|stops, irq| stops.user_frame.get(irq)).kind()
 }
 
-/// Whether the context was set since the last call: the system call in
-/// progress then returns with its whole frame.
-pub(crate) fn take_restore_all() -> bool {
-    mine(|stops, irq| stops.restore_all.replace(irq, false))
-}
-
 /// The running thread is ending, and has no user frame any more.
 pub(super) fn on_thread_exit() {
     CurrentThread::current().thread().clear_suspend_count();
-    let waiting = mine(|stops, irq| {
+    answer_waiting(false, |stops, irq| {
         stops.user_frame.set(irq, UserFrame::NO_MORE);
         stops.held.set(irq, 0);
-        stops.waiting.replace(irq, core::ptr::null())
     });
-    // SAFETY: the list was taken; every request on it is still waited for.
-    unsafe { answer_all(waiting, false) };
 }
 
 #[derive(Clone, Copy)]
@@ -404,7 +442,7 @@ unsafe fn answer(raw: *const Request, alive: bool) {
             Operation::Set => arch::write_user_context(&context),
         };
     if done && matches!(request.operation, Operation::Set) {
-        mine(|stops, irq| stops.restore_all.set(irq, true));
+        mine(|stops, irq| stops.changed.set(irq, true));
     }
     request.context.set(context);
     request.status.set(if done {
@@ -444,6 +482,7 @@ fn ask(target: &Thread, operation: Operation, context: &mut Context) -> NtResult
         );
     }
     if core::ptr::eq(target, thread::current()) {
+        let _level = irql::raise_to(APC_LEVEL);
         // SAFETY: the running thread's own request, on no list.
         unsafe { answer(raw, true) };
     } else {

@@ -660,7 +660,7 @@ unsafe extern "C" fn trap_handler(frame: *mut Frame) -> u8 {
         // thread's user frame here.
         return exception(unsafe { &mut *frame }, vector, from_user);
     }
-    let outer = suspend::swap_user_frame(suspend::UserFrame::trap(frame));
+    let outer = suspend::enter_kernel(suspend::UserFrame::trap(frame));
     let mut disposition = 0;
     if interrupt {
         super::apic::interrupt(number);
@@ -668,13 +668,19 @@ unsafe extern "C" fn trap_handler(frame: *mut Frame) -> u8 {
         let hold = suspend::hold_frame();
         // SAFETY: while the frame is held, only this handler touches it.
         disposition = exception(unsafe { &mut *frame }, vector, true);
-        drop(hold);
+        if disposition == 0 {
+            drop(hold);
+        } else {
+            // The frame says how to leave the kernel stack, no more what
+            // the user registers are.
+            hold.abandon();
+        }
     }
     if disposition == 0 && (interrupt || suspend::wants_stop()) {
         // SAFETY: the frame is live, and interrupts are off.
         disposition = unsafe { super::user::leave_user_trap(frame) };
     }
-    suspend::swap_user_frame(outer);
+    suspend::leave_kernel(outer);
     disposition
 }
 

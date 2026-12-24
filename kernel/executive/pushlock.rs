@@ -336,6 +336,9 @@ impl RankedMutex {
                 self.mutant.get()
             ));
         }
+        // Owning the mutex holds normal kernel APCs back. Until it is owned,
+        // this does: none may run with the rank already recorded.
+        let _region = crate::kcore::mutex::CriticalRegionGuard::enter();
         let id = self.mutant.get().addr();
         let entered_rank = !is_passive_held(id);
         if entered_rank {
@@ -354,6 +357,9 @@ impl RankedMutex {
 
 impl Drop for RankedMutexGuard<'_> {
     fn drop(&mut self) {
+        // The release lets normal kernel APCs through: not before the rank
+        // is left too.
+        let _region = crate::kcore::mutex::CriticalRegionGuard::enter();
         crate::kcore::thread::guard_leave();
         // SAFETY: matching acquisition in `RankedMutex::lock`.
         if unsafe { crate::kcore::mutex::try_release_mutant(self.lock.mutant.get().cast()) }
