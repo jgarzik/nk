@@ -91,6 +91,13 @@ trap paths booted only.
 
 ## Executive and object manager
 
+### A handle to an exclusive object can be duplicated
+
+Windows 10 19045.2006 refuses `NtDuplicateObject` on a handle to an object
+created with `OBJ_EXCLUSIVE` with `STATUS_ACCESS_DENIED`, even within the
+process that made it. NK duplicates it. Duplicating into another process,
+and with an exclusive handle asked for, is not measured.
+
 ### Waits on handles: what is not measured or not there
 
 `object::event::waitable_dispatcher` answers for the types Windows was
@@ -187,3 +194,95 @@ driver would queue special and normal APCs to a thread of its own, from
 inside and outside critical and guarded regions, inside a normal APC and in
 a wait, log the order and the IRQL of each routine, and end the thread with
 some still queued.
+
+### Executive and run-time library
+
+No Microsoft page and no measurement backs these; each needs a driver of
+its own that makes the calls and logs the answers.
+
+- `ExTryQueueWorkItem`: when it answers `FALSE`, and what an item already
+  queued or a queue that does not exist does
+  (`kernel/executive/exports/work.rs`).
+- `KeUserModeCallback`: that the callback past the deepest one allowed fails
+  with `STATUS_STACK_OVERFLOW`. That 31 nest is measured
+  (`kernel/kcore/thread.rs`).
+- `ObCreateObjectType`: that a type whose `InvalidAttributes` names an
+  attribute no caller may set is refused
+  (`kernel/object/exports/object.rs`).
+- Range lists: how conflicts are marked and cleared, the order in which
+  overlapping ranges are walked, and the order a search tries addresses in
+  (`lib/rtl/range.rs`). `ntoskrnl.exe` exports the routines and `ntdll.dll`
+  does not.
+- WHEA: the default counts and sizes of an error source, and which of its
+  states allows which call (`lib/hwerror`).
+- The classes of `NtQuerySystemInformation` whose lengths `sys.length` in
+  `oracle/user/nkt.txt` does not list: those of variable size, and those
+  only a kernel-mode caller may ask (`kernel/executive/sysinfo.rs`), with
+  what a driver is told about interrupt steering
+  (`lib/executive/sysinfo_ex.rs`).
+- `RtlGetNonVolatileToken`: `ntdll.dll`'s refuses ordinary memory with
+  `STATUS_INVALID_PARAMETER`; NK's gives it a token
+  (`kernel/rtl/exports/core.rs`).
+
+### Memory and cache manager
+
+- `MmCanFileBeTruncated`: its page refuses a new size equal to the file's
+  size while users hold the section; `lib/memory/section.rs` allows it when
+  the size is the section's own, rounded up to a page, and refuses for a
+  mapped view only when a purge asks. Which statuses make a failed write
+  be tried again or given up is not documented either.
+- Read-ahead: what the last two reads must look like for the next one to be
+  read ahead, and how much of it (`lib/cache/readahead.rs`).
+- `CcUninitializeCacheMap`: when it deletes the cache map in the call and
+  when it leaves that to the lazy writer (`lib/cache/uninit.rs`).
+
+A file-system driver over a RAM disk that logs its paging reads and writes,
+fails chosen ones, and logs what these routines return would measure all of
+them.
+
+### File-system run-time library
+
+The size and fields of `EOF_LOCK` (`kernel/fsrtl/eof.rs`) and of the
+0x48-byte header in front of an extra create parameter
+(`kernel/fsrtl/exports/ecp.rs`) are in no header and no public symbol.
+`ntfs.sys` and `clfs.sys` run with NK's; a driver that hands the routines
+padded blocks and dumps what they wrote would measure them.
+
+### Win32k callouts
+
+The numbers of the callouts the kernel makes through the routine
+`win32k.sys` registers, and their parameter blocks
+(`kernel/process/win32.rs`), are in no header and no public symbol.
+Microsoft's `win32k.sys` takes the numbers the
+module's header lists as NK sends them; those of deletion, of the
+composition, core messaging and activation objects, and of error reporting
+are sent in no scenario. A driver that registers a routine of its own with
+`PsEstablishWin32Callouts` on Windows, where no window system has, and logs
+the number and the parameters of each call while a program opens, closes and
+deletes such objects would measure them.
+
+### The power service's port
+
+`\PowerPort` exists on Windows 10 19045.2006 as an ALPC port, and an
+ordinary program and an administrator's may not connect to it. The greatest
+message it takes, and what the kernel answers on it, are not measured
+(`kernel/power/umpo.rs`).
+
+### Security
+
+`nkc-se` does not ask about: `SeAccessCheckWithHint`'s extra argument
+(`kernel/security/exports/access.rs`); a descriptor with no owner, a SACL, a
+conditional entry or a restricted token in an access check
+(`lib/security/access.rs`); a privilege check of a thread that impersonates
+at a level below `SecurityImpersonation` (`lib/security/privilege.rs`); the
+"protected" and "auto-inherited" bits and the
+SACL when a descriptor is set (`lib/security/descriptor.rs`).
+
+### Comments that name the pinned kernel without a source
+
+Many comments say that a rule is "the pinned kernel's" or name an internal
+Windows routine, and do not say whether a public symbol, a measurement or
+something else is behind it; `git grep -iE "pinned kernel's|ntoskrnl!"` lists
+them. Each needs its source stated, or the rule measured. Where `ntdll.dll`
+exports the same routine, as it does `RtlGenerate8dot3Name`
+(`lib/rtl/gen83.rs`), a program can measure it as `oracle/user/rtl.ps1` does.

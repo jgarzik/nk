@@ -2,10 +2,10 @@
 //! with this security descriptor (`SeAccessCheck`).
 //!
 //! The rules are those of [MS-DTYP] 2.5.3.2 and of ["How DACLs control
-//! access to an object"], in the order and with the particulars of the
-//! pinned Windows kernel's `SeAccessCheck`, read from its code. Where
-//! this differs from [MS-DTYP] the kernel decides: it is what a driver
-//! gets.
+//! access to an object"], with the particulars Windows 10 19045.2006 showed
+//! the conformance driver `nkc-se` (`oracle/nkc-se.txt`). Where the two
+//! differ Windows decides: it is what a driver gets. What the driver does
+//! not ask is in `doc/BUGS.md`.
 //!
 //! In order:
 //!

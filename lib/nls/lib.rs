@@ -1,7 +1,8 @@
 //! Windows NLS binary table builders (`C_1252.NLS`, `C_437.NLS`, `l_intl.nls`).
 //!
-//! Layout verified against `ntdll!RtlInitCodePageTable`, `ntdll!RtlInitNlsTables`,
-//! and `ntdll!RtlUpcaseUnicodeChar` in Windows 10 19041.1949:
+//! The layout is that of Microsoft's files: read this way, `C_1252.NLS`,
+//! `C_437.NLS` and `l_intl.nls` of Windows 10 19045.2006 give every character
+//! the byte and the case that system's own routines give it:
 //!
 //! - **Code-page table (`C_1252.NLS`, `C_437.NLS`)**, array of `u16` words:
 //!   - `w[0]`: header size in words (`13`).

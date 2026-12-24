@@ -3,7 +3,9 @@
 //! [SePrivilegeCheck] and [SeSinglePrivilegeCheck] state the rules: only
 //! enabled privileges count, all of the set or any one of it as the
 //! set's control says, and a kernel-mode caller holds everything. The
-//! particulars are the pinned Windows kernel's, read from its code:
+//! particulars are what Windows 10 19045.2006 showed the conformance driver
+//! `nkc-se` (`oracle/nkc-se.txt`), but for a subject that impersonates, about
+//! whose privileges it does not ask (`doc/BUGS.md`):
 //!
 //! - for a kernel-mode caller the answer is yes and the set is left as
 //!   it was;

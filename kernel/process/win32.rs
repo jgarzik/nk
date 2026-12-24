@@ -6,7 +6,11 @@
 //! unified dispatch function:
 //! `NTSTATUS fn(PVOID Context, ULONG CalloutType, PVOID Params)`.
 //!
-//! Callout numbers verified from `win32k!W32CalloutDispatchThunk`:
+//! No header and no public symbol gives the callouts' numbers or parameters.
+//! In the window-system scenarios Microsoft's `win32k.sys` takes 0 to 2, 8
+//! to 0x0A, 0x0C, 0x0D, 0x0F, 0x10 and 0x1B to 0x1D as NK sends them, and its
+//! window stations, desktops and GUI threads work; the others are not
+//! exercised, and none is measured on Windows (`doc/BUGS.md`). The first two:
 //! - `0`: Process callout (`WIN32_PROCESS_CALLOUT_PARAMS { process, initialize }`)
 //! - `1`: Thread callout  (`WIN32_THREAD_CALLOUT_PARAMS  { thread, callout_type }`)
 //!   where `callout_type == 0` initializes and `1` exits.
@@ -258,8 +262,8 @@ pub(crate) fn query_global_atom_table() -> *mut c_void {
         }
     }
     let mut table: *mut c_void = core::ptr::null_mut();
-    // SAFETY: `CALLOUT_GLOBAL_ATOM_TABLE` takes `*mut *mut c_void` (verified
-    // from `win32kbase!W32CalloutDispatch` case 2).
+    // SAFETY: `CALLOUT_GLOBAL_ATOM_TABLE` takes `*mut *mut c_void`: win32k
+    // stores the window station's atom table there.
     let st = unsafe { invoke_callout(CALLOUT_GLOBAL_ATOM_TABLE, (&raw mut table).cast()) };
     if nt_success(st) {
         table
@@ -498,7 +502,8 @@ macro_rules! win32_ob_procs {
     };
 }
 
-// Callout numbers verified from Windows 10 19045.2006 `ntoskrnl!ExpWin32*Procedure`.
+// Open, okay-to-close, close and delete of each type; the module header
+// says which of the numbers are exercised.
 win32_ob_procs!(winsta, 0x10, 0x0C, 0x0D, 0x0E);
 win32_ob_procs!(desktop, 0x08, 0x09, 0x0A, 0x0B);
 win32_ob_procs!(composition, 0x12, 0x13, 0x14, 0x15);

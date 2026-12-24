@@ -375,8 +375,8 @@ static INHERIT_ONLY_ACE: [Ace; 1] = [(ALLOW, INHERIT_ONLY, 1, &SYSTEM)];
 type Check = (&'static Sid, Dacl, u32, u32, bool, u32, u32);
 
 /// The questions the conformance driver `nkc-se` asks of the System
-/// process's token, in its order, with the answers of the pinned
-/// kernel's code.
+/// process's token, in its order, with the answers Windows gave it
+/// (`oracle/nkc-se.txt`).
 static CHECKS: &[Check] = &[
     // Kernel mode: nothing is looked at.
     (
@@ -2051,7 +2051,7 @@ static FOR_ANONYMOUS: [Ace; 1] = [(ALLOW, 0, 1, &ANONYMOUS)];
 static UNTRUSTED_LABEL: Sid = sid(16, &[0]);
 
 /// A thread takes on the anonymous token and is nobody: as `nkc-se`
-/// does, with the answers of the pinned kernel's code.
+/// does, with the answers Windows gave it (`oracle/nkc-se.txt`).
 fn anonymous_on_thread() -> Result<(), &'static str> {
     let nobody = anonymous();
     if ZwImpersonateAnonymousToken(nk_ntabi::ob::Handle::CURRENT_THREAD) != 0 {

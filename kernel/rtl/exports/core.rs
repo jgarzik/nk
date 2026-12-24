@@ -938,7 +938,10 @@ pub(crate) extern "C" fn RtlIsNonEmptyDirectoryReparsePointAllowed(reparse_tag: 
 }
 
 /// [`RtlGetNonVolatileToken`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-rtlgetnonvolatiletoken):
-/// issue a non-volatile memory flush token (bit 0 = valid, matching `ntoskrnl`).
+/// issue a non-volatile memory flush token. `ntdll.dll` of Windows 10
+/// 19045.2006, which exports the same routines, takes a token exactly when its
+/// bit 0 is set. It refuses to issue one for ordinary memory; whether the
+/// kernel's routine does is not measured (`doc/BUGS.md`).
 ///
 /// # Safety
 /// `nv_token` is writable.

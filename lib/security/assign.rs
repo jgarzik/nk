@@ -22,16 +22,18 @@
 //!   entry that is effective and inheritable and would change that way
 //!   becomes two: the effective one, changed, then an inherit-only one,
 //!   unchanged.
-//! - A supplied ACL, or the token's default, is assigned as the pinned
-//!   kernel's code copies it (`acl::applied`), which Windows shows a
-//!   driver: the whole list, as long as it says it is, the masks of its
-//!   effective entries mapped, and no SID replaced: a creator-owner
-//!   entry of a supplied list stays one.
+//! - A supplied ACL, or the token's default, is assigned as Windows showed
+//!   the conformance driver `nkc-se` (`acl::applied`,
+//!   `oracle/nkc-se.txt`): the whole list, as long as it says it is, the
+//!   masks of its effective entries mapped, and no SID replaced: a
+//!   creator-owner entry of a supplied list stays one.
 //!
 //! - A supplied owner the token may not own with is refused
 //!   (`STATUS_INVALID_OWNER`, [SeAssignSecurity]) unless
 //!   `SeRestorePrivilege` is enabled, and only for a creator whose
-//!   previous mode is user mode: so the pinned kernel's code.
+//!   previous mode is user mode: `nkc-se`, in kernel mode, is given any
+//!   owner, and a process in user mode on Windows 10 19045.2006 is refused
+//!   one until it enables the privilege.
 //!
 //! INFERRED, for the conformance drivers:
 //! - "Inherited from the parent" means at least one entry reaches this

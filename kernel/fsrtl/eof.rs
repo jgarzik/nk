@@ -1,9 +1,9 @@
 //! File-system EOF locks (`FsRtl*EofLock`, `FsRtlGetIoAtEof`) and FCB header
-//! mutex helpers (`FsRtl*HeaderMutex`), matching Windows 10 `ntoskrnl.exe` ABI
-//! used by `ntfs.sys`.
+//! mutex helpers (`FsRtl*HeaderMutex`), which `ntfs.sys` imports.
 //!
-//! Layout of `EOF_LOCK` (`0x28` bytes, verified against `ntoskrnl.exe`
-//! `FsRtlInitializeEofLock` / `FsRtlGetIoAtEof` / `FsRtlAcquireHeaderMutex`):
+//! No header and no public symbol describes `EOF_LOCK`. The layout below is
+//! one with which Microsoft's `ntfs.sys` runs; its size and fields are not
+//! measured (`doc/BUGS.md`):
 //! - `+0x00`: `owner_thread: *mut c_void` (current `KTHREAD*` holding EOF lock, or null)
 //! - `+0x08`: `wait_list: LIST_ENTRY` (circular doubly-linked list of stack-owned waiters)
 //! - `+0x18`: `header: *mut FSRTL_ADVANCED_FCB_HEADER` (`FastMutex` at `+0x30`)
@@ -18,7 +18,7 @@ pub(super) use core::mem::MaybeUninit;
 use nk_ntabi::fsrtl::FSRTL_ADVANCED_FCB_HEADER;
 use nk_ntabi::ke::{FAST_MUTEX, KEVENT, LIST_ENTRY};
 
-/// Windows 10 `FSRTL_EOF_LOCK` (`0x28` bytes).
+/// The `EOF_LOCK` a file system hands in (`0x28` bytes).
 #[repr(C)]
 pub(crate) struct FsRtlEofLock {
     pub owner_thread: *mut Thread,

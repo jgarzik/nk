@@ -2,7 +2,8 @@
 //! (`EX_RUNDOWN_REF`): one word of the driver's memory that counts the
 //! threads using an object and lets its owner wait for them to finish.
 //!
-//! The word, as Windows keeps it: bit 0 says the object is being run
+//! A driver hands the word only to the routines, so what is in it is NK's
+//! to choose. Bit 0 says the object is being run
 //! down, after which nobody new gets in; until then the rest counts the
 //! holders, two to a holder. A thread that runs the object down while
 //! it has holders puts in the word the address of a block of its own,
@@ -15,9 +16,10 @@
 //! (`EX_RUNDOWN_REF_CACHE_AWARE`). A thread takes and gives back on the
 //! word of the processor it is running on at that moment, which need
 //! not be the same one: a word's count may go below zero, and only the
-//! sum over the words means anything. Read from the kernel NK follows
-//! (10.0.19041): how much memory the kind takes and how a caller's
-//! buffer is laid out.
+//! sum over the words means anything. The header is the public symbols'
+//! `_EX_RUNDOWN_REF_CACHE_AWARE`; how much memory the words behind it take
+//! is NK's to choose, since a caller learns it from
+//! [`ExSizeOfRundownProtectionCacheAware`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exsizeofrundownprotectioncacheaware).
 
 /// Bit 0 of the word: the object is being run down.
 pub const ACTIVE: usize = 1;

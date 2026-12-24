@@ -67,13 +67,13 @@ pub const SE_CREATE_SYMBOLIC_LINK_PRIVILEGE: Luid = 35;
 pub const SE_DELEGATE_SESSION_USER_IMPERSONATE_PRIVILEGE: Luid = 36;
 
 /// When the tokens Windows makes for itself expire: 1 January 3000,
-/// 01:01:01.001, in 100 ns since 1601. The pinned kernel builds the
-/// System token with these time fields.
+/// 01:01:01.001, in 100 ns since 1601. `TokenStatistics` of the System
+/// process's token shows it (`oracle/nkc-se.txt`).
 pub const SYSTEM_TOKEN_EXPIRATION: i64 = 0x0620_7526_B64C_EB90;
 
 /// What a token is charged for its dynamic part, the default DACL and
-/// the primary group: their size and no less than this, by the pinned
-/// kernel's code. No token made here needs more.
+/// the primary group: `DynamicCharged` of the System process's token
+/// (`oracle/nkc-se.txt`). No token made here needs more.
 pub const DYNAMIC_CHARGE: u32 = 0x1000;
 
 /// `SECURITY_IMPERSONATION_LEVEL`.
@@ -279,8 +279,8 @@ impl Token {
     /// | Authentication id `SYSTEM_LUID` (0x3E7) | CONFIRMED: `SYSTEM_LUID` in `ntifs.h`, [well-known LUIDs] |
     /// | Session 0 | CONFIRMED: [SeQueryInformationToken] ("the console session ... is zero") |
     /// | Primary token; impersonation level stored as `SecurityAnonymous` | INFERRED |
-    /// | Expires on 1 January 3000 ([`SYSTEM_TOKEN_EXPIRATION`]) | read from the pinned kernel's code |
-    /// | `DynamicCharged` 0x1000 ([`DYNAMIC_CHARGE`]), `DynamicAvailable` 0 | INFERRED |
+    /// | Expires on 1 January 3000 ([`SYSTEM_TOKEN_EXPIRATION`]) | CONFIRMED: `oracle/nkc-se.txt` |
+    /// | `DynamicCharged` 0x1000 ([`DYNAMIC_CHARGE`]), `DynamicAvailable` 0 | CONFIRMED: `oracle/nkc-se.txt` |
     ///
     /// [LocalSystem account]: https://learn.microsoft.com/en-us/windows/win32/services/localsystem-account
     /// [well-known LUIDs]: https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-sequeryauthenticationidtoken

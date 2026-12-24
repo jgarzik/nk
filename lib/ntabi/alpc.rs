@@ -102,7 +102,9 @@ const _: () = {
     assert!(offset_of!(ALPC_MESSAGE_ATTRIBUTES, ValidAttributes) == 4);
 };
 
-// Message attribute bitmasks (verified against `ntdll!AlpcGetHeaderSize`).
+// Message attribute bitmasks. `AlpcGetHeaderSize` of Windows 10 19045.2006's
+// `ntdll.dll`, asked for each bit alone and for all of them, gives these a
+// size and no other bit one.
 pub const ALPC_MESSAGE_SECURITY_ATTRIBUTE: u32 = 0x8000_0000;
 pub const ALPC_MESSAGE_VIEW_ATTRIBUTE: u32 = 0x4000_0000;
 pub const ALPC_MESSAGE_CONTEXT_ATTRIBUTE: u32 = 0x2000_0000;
@@ -396,7 +398,8 @@ pub const ALPC_MESSAGE_TOKEN_MODIFIED_ID_INFORMATION: u32 = 1;
 pub const ALPC_MESSAGE_DIRECT_STATUS_INFORMATION: u32 = 2;
 pub const ALPC_MESSAGE_HANDLE_INFORMATION: u32 = 3;
 
-/// Ordered attribute table matching `ntdll!AlpcGetHeaderSize`: `(bit, size)`.
+/// The attributes in the order they lie in a buffer, and the size
+/// `AlpcGetHeaderSize` gives each: `(bit, size)`.
 const ATTR_TABLE: [(u32, usize); 7] = [
     (ALPC_MESSAGE_SECURITY_ATTRIBUTE, 0x18),
     (ALPC_MESSAGE_VIEW_ATTRIBUTE, 0x20),
@@ -408,7 +411,7 @@ const ATTR_TABLE: [(u32, usize); 7] = [
 ];
 
 /// Total byte size of an `ALPC_MESSAGE_ATTRIBUTES` buffer for `allocated` mask
-/// (identical to `ntdll!AlpcGetHeaderSize`).
+/// (`ntdll.dll`'s `AlpcGetHeaderSize`).
 pub const fn alpc_header_size(allocated: u32) -> usize {
     let mut size = size_of::<ALPC_MESSAGE_ATTRIBUTES>();
     let mut i = 0;
