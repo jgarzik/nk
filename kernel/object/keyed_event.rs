@@ -9,17 +9,19 @@ use super::object::{self, ObRef};
 use super::{handle, named};
 use crate::kcore::spinlock::Rank;
 use crate::kcore::{Event, EventKind, SpinLock};
+use crate::memory::pool::PoolArc;
 use crate::syscall::capture::{CapturedObjectAttributes, Requestor};
 use alloc::boxed::Box;
-use alloc::sync::Arc;
 use core::pin::Pin;
 use nk_ntabi::ob::Handle;
 use nk_ntabi::status::*;
 use nk_object::keyed::{Came, Key, Line, Side};
 
+const TAG_KEYED_EVENT: u32 = u32::from_le_bytes(*b"KeyE");
+
 /// Body of a `KEYED_EVENT_TYPE` object.
 pub(crate) struct KeyedEvent {
-    line: SpinLock<Line<Arc<Pin<Box<Event>>>>>,
+    line: SpinLock<Line<PoolArc<Pin<Box<Event>>>>>,
 }
 
 // SAFETY: a `KEYED_EVENT_TYPE` body is a `KeyedEvent` before it is published.
@@ -61,19 +63,19 @@ impl KeyedEvent {
         alertable: bool,
         timeout: Option<i64>,
     ) -> NtResult {
-        let mine = Arc::new(Event::try_boxed(EventKind::Synchronization, false)?);
-        let came = self.line.lock().come(side, key, mine.clone());
+        let mine = PoolArc::try_new(
+            TAG_KEYED_EVENT,
+            Event::try_boxed(EventKind::Synchronization, false)?,
+        )?;
+        let came = self.line.lock().come(side, key, PoolArc::clone(&mine));
         match came {
             Err(_) => Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES)),
             Ok(Came::Met(other)) => {
-                other.as_ref().as_ref().set();
+                other.as_ref().set();
                 Ok(NtSuccess::SUCCESS)
             }
             Ok(Came::Stands(ticket)) => {
-                let ended = mine
-                    .as_ref()
-                    .as_ref()
-                    .wait_as(timeout, rq.mode(), alertable);
+                let ended = mine.as_ref().wait_as(timeout, rq.mode(), alertable);
                 // A thread that met this one as its time ran out has gone on
                 // believing so.
                 if ended != 0 && !self.line.lock().leave(ticket) {

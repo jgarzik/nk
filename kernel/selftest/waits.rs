@@ -136,6 +136,22 @@ pub(super) fn keyed_event() -> Result<(), &'static str> {
     );
     made.keep(common)?;
 
+    // Without memory for the wait it is refused.
+    let mut refused = 0;
+    for number in 1..=16 {
+        crate::testhooks::watch(number);
+        let status = wait_at(event, 8, &NO_WAIT);
+        if crate::testhooks::unwatch() < number {
+            expect("with memory", status, STATUS_TIMEOUT)?;
+            break;
+        }
+        expect("without memory", status, STATUS_INSUFFICIENT_RESOURCES)?;
+        refused += 1;
+    }
+    if refused == 0 {
+        return Err("a wait asked for no memory");
+    }
+
     // Of a thread that waits and one that releases, whoever comes second
     // goes on at once, and so does the first.
     let mut thread = null_mut();
