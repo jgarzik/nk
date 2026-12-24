@@ -47,8 +47,9 @@ glue live in `kernel/rtl/`.
   region-backed heaps (owned globally or per-session) with handle-magic
   validation and pure span bookkeeping in `lib/rtl/heap.rs`.
 - **Status mapping and state separation:** The NTSTATUS-to-Win32 table is
-  generated from pinned `ntoskrnl.exe` by `tools/doserror.py` (skipping TEB
-  last-status updates for system threads). `RtlGetPersistedStateLocation`
+  made by `tools/doserror.py` from what Windows' `ntdll.dll` answers for every
+  status code (`oracle/user/doserror.txt`); the kernel's routine skips the
+  TEB's last status for system threads. `RtlGetPersistedStateLocation`
   reads `Control\StateSeparation\RedirectionMap` and caches negative lookups.
 
 ## Departures from Windows
