@@ -4535,6 +4535,75 @@ fn run_win32_cmd(r: &mut Report, info: &BootInfo) {
     );
 }
 
+/// `ExRaiseHardError` in the System process, answered by `csrss.exe` as on
+/// Windows, where the System process's errors get `ResponseOk` if nobody is
+/// to be waited for and `ResponseNotHandled` otherwise. Then
+/// `IoRaiseInformationalHardError`, which a system worker raises there.
+#[cfg(target_arch = "x86_64")]
+fn ask_csrss() -> Result<(), alloc::string::String> {
+    use crate::executive::exports::ExRaiseHardError;
+    use nk_ntabi::status::{STATUS_ACCESS_VIOLATION, STATUS_SUCCESS};
+    let text: [u16; 5] = [0x4B, 0x65, 0x72, 0x6E, 0x31];
+    let string = nk_ntabi::io::UNICODE_STRING {
+        Length: 10,
+        MaximumLength: 10,
+        Buffer: text.as_ptr().cast_mut(),
+    };
+    let strings = [(&raw const string).expose_provenance(); 2];
+    let me = crate::kcore::thread::CurrentThread::current();
+    for (enabled, options, count, expected) in [
+        (true, 7, 0, 6),
+        (true, 1, 0, 1),
+        (true, 1, 2, 1),
+        (false, 1, 0, 0),
+    ] {
+        let mut answer = u32::MAX;
+        crate::process::set_thread_hard_errors_disabled(&me, !enabled);
+        // SAFETY: the parameters and the answer are live, and the two
+        // parameters are the addresses of a valid string.
+        let status = unsafe {
+            ExRaiseHardError(
+                STATUS_ACCESS_VIOLATION,
+                count,
+                (1 << count) - 1,
+                strings.as_ptr(),
+                options,
+                &raw mut answer,
+            )
+        };
+        crate::process::set_thread_hard_errors_disabled(&me, false);
+        if status != STATUS_SUCCESS || answer != expected {
+            return Err(alloc::format!(
+                "options {options}, {count} strings: {status:#x}, answer {answer}, not {expected}"
+            ));
+        }
+    }
+    let inform = || {
+        // SAFETY: a live string, and no thread but this one.
+        unsafe {
+            crate::io::exports::IoRaiseInformationalHardError(
+                STATUS_ACCESS_VIOLATION,
+                &raw const string,
+                core::ptr::null_mut(),
+            )
+        }
+    };
+    crate::process::set_thread_hard_errors_disabled(&me, true);
+    let disabled = inform();
+    crate::process::set_thread_hard_errors_disabled(&me, false);
+    let enabled = inform();
+    if (disabled, enabled) != (0, 1) {
+        return Err(alloc::format!("informational: {disabled}, {enabled}"));
+    }
+    for _ in 0..500 {
+        if crate::testhooks::hard_errors_told() {
+            return Ok(());
+        }
+        crate::kcore::wait::delay(-100_000);
+    }
+    Err("the informational error is still waiting".into())
+}
+
 #[cfg(target_arch = "x86_64")]
 fn run_win32_gui(r: &mut Report, info: &BootInfo) {
     use crate::kcore::wait;
@@ -4652,8 +4721,16 @@ fn run_win32_gui(r: &mut Report, info: &BootInfo) {
         object::object::dereference(done_ev);
     }
 
+    // While csrss.exe, the owner of the default hard-error port, still runs.
+    let hard_error = ask_csrss();
+
     crate::cache::lazy::shutdown_flush();
     crate::process::user::mark_process_terminated(&smss_proc, STATUS_SUCCESS);
+
+    if let Err(what) = hard_error {
+        r.fail("user.win32.gui", format_args!("ExRaiseHardError: {what}"));
+        return;
+    }
 
     let w32k = loader::module_named("win32k.sys").is_some()
         && loader::module_named("win32kbase.sys").is_some()

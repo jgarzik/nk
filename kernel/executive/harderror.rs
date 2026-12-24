@@ -7,17 +7,27 @@
 //! system down stops it here, whatever the process's error mode is and
 //! before any port is asked.
 
-#![deny(unsafe_code)]
-
 use crate::alpc::harderror as ports;
+use crate::kcore::spinlock::{Rank, SpinLock};
+use crate::memory::vm;
+use crate::object::object::Opaque;
 use crate::process::process;
-use crate::syscall::capture::{HardErrorStrings, Requestor, current_thread_error_mode};
+use crate::syscall::capture::{
+    HardErrorStrings, PreviousMode, Requestor, current_thread_error_mode,
+};
+use alloc::collections::VecDeque;
 use alloc::string::String;
+use alloc::vec::Vec;
+use core::ffi::c_void;
 use nk_executive::harderror::{HardError, Refused, check, response};
+use nk_memory::protect::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE};
+use nk_ntabi::ex::{DELAYED_WORK_QUEUE, WORK_QUEUE_ITEM};
 use nk_ntabi::harderror::{
-    MAXIMUM_HARDERROR_PARAMETERS, OPTION_SHUTDOWN_SYSTEM, RESPONSE_RETURN_TO_CALLER,
+    MAXIMUM_HARDERROR_PARAMETERS, OPTION_OK_NO_WAIT, OPTION_SHUTDOWN_SYSTEM,
+    RESPONSE_RETURN_TO_CALLER,
 };
 use nk_ntabi::io::UNICODE_STRING;
+use nk_ntabi::ke::LIST_ENTRY;
 use nk_ntabi::status::*;
 
 /// The arguments of a hard error whose parameters are still to be captured,
@@ -68,8 +78,15 @@ pub(super) fn raise(
     let Some(port) = process::current_exception_port().or_else(ports::default_port) else {
         return unanswered(Ok(NtSuccess::SUCCESS));
     };
-    let body = error.body(crate::kcore::time::system_time().cast_signed());
-    match ports::ask(&port, rq.mode(), &body) {
+    let mut told = *error;
+    let copies = match rq.mode() {
+        PreviousMode::User => Ok(None),
+        PreviousMode::Kernel if strings.iter().all(Option::is_none) => Ok(None),
+        PreviousMode::Kernel => UserStrings::new(&mut told, strings).map(Some),
+    };
+    let body = told.body(crate::kcore::time::system_time().cast_signed());
+    let answer = copies.and_then(|_copies| ports::ask(&port, rq.mode(), &body));
+    match answer {
         Ok(reply) => (Ok(NtSuccess::SUCCESS), response(&reply)),
         Err(failed) => unanswered(Err(failed)),
     }
@@ -139,4 +156,141 @@ fn texts(strings: &HardErrorStrings) -> String {
         }
     }
     all
+}
+
+/// The strings of an error a kernel-mode caller raises, copied into the
+/// memory of the current process, where the port's owner can read them.
+/// They go when the error has been answered.
+struct UserStrings(u64);
+
+impl UserStrings {
+    /// Copy the texts of `strings` and make `error` name the copies.
+    fn new(error: &mut HardError, strings: &HardErrorStrings) -> Result<Self, NtError> {
+        const HEADER: usize = core::mem::size_of::<UNICODE_STRING>();
+        const HEADERS: usize = HEADER * MAXIMUM_HARDERROR_PARAMETERS;
+        let texts = strings.iter().flatten().map(|text| text.len() * 2);
+        let mut image = crate::rt::try_vec_with_capacity(HEADERS + texts.sum::<usize>())?;
+        image.resize(HEADERS, 0u8);
+        let (base, _) = vm::allocate_in_current_process(
+            0,
+            image.capacity() as u64,
+            MEM_RESERVE | MEM_COMMIT,
+            PAGE_READWRITE,
+        )?;
+        let copies = Self(base);
+        let at = |offset: usize| base + offset as u64;
+        for (index, text) in strings.iter().enumerate() {
+            let Some(text) = text else { continue };
+            let length = u16::try_from(text.len() * 2)
+                .map_err(|_| nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER))?;
+            let header = &mut image[index * HEADER..][..HEADER];
+            header[..2].copy_from_slice(&length.to_le_bytes());
+            header[2..4].copy_from_slice(&length.to_le_bytes());
+            let buffer = at(image.len());
+            image[index * HEADER + 8..][..8].copy_from_slice(&buffer.to_le_bytes());
+            image.extend(text.iter().flat_map(|unit| unit.to_le_bytes()));
+            error.parameters[index] = crate::rt::usize_from_u64(at(index * HEADER));
+        }
+        process::with_active_address_space(|process| {
+            vm::write_process_bytes(process, base, &image)
+        })
+        .unwrap_or(Err(nk_ntabi::nt_err!(STATUS_INVALID_HANDLE)))?;
+        Ok(copies)
+    }
+}
+
+impl Drop for UserStrings {
+    fn drop(&mut self) {
+        // The process may have unmapped the copies itself.
+        vm::free_in_current_process(self.0, 0, MEM_RELEASE).ok();
+    }
+}
+
+/// An error a driver has the system tell the user of.
+pub(crate) struct Notice {
+    status: u32,
+    text: Option<Vec<u16>>,
+}
+
+/// The errors still to be told, oldest first, and whether a worker is
+/// telling them: one at a time, since each waits for its answer.
+pub(crate) struct Notices {
+    waiting: VecDeque<Notice>,
+    pub(crate) telling: bool,
+}
+
+pub(crate) static NOTICES: SpinLock<Notices> = SpinLock::new(
+    Rank::TableLeaf,
+    Notices {
+        waiting: VecDeque::new(),
+        telling: false,
+    },
+);
+
+/// The most errors that wait to be told. NK's own bound: a driver that
+/// raises more while the user looks at the first is refused.
+const MOST_NOTICES: usize = 32;
+
+static WORKER: Opaque<WORK_QUEUE_ITEM> = Opaque::new(WORK_QUEUE_ITEM {
+    List: LIST_ENTRY {
+        Flink: core::ptr::null_mut(),
+        Blink: core::ptr::null_mut(),
+    },
+    WorkerRoutine: crate::kcore::seh::DriverFn::some(tell),
+    Parameter: core::ptr::null_mut(),
+});
+
+/// Have a system worker raise `status`, about `text`, in the System
+/// process. False if that cannot be done: while no default port is
+/// registered, as on Windows, or with too many errors waiting already.
+pub(crate) fn inform(status: u32, text: Option<Vec<u16>>) -> bool {
+    if ports::default_port().is_none() {
+        return false;
+    }
+    let start = {
+        let mut notices = NOTICES.lock();
+        if notices.waiting.len() >= MOST_NOTICES || notices.waiting.try_reserve(1).is_err() {
+            return false;
+        }
+        notices.waiting.push_back(Notice { status, text });
+        !core::mem::replace(&mut notices.telling, true)
+    };
+    if start {
+        // SAFETY: the static item is on no queue: `telling` was clear, which
+        // the worker makes it last of all.
+        unsafe { super::work::queue_raw(WORKER.as_ptr(), DELAYED_WORK_QUEUE) };
+    }
+    true
+}
+
+/// Raise the waiting errors, one after another.
+///
+/// # Safety
+/// Called as a work routine.
+unsafe extern "C" fn tell(_: *mut c_void) {
+    loop {
+        let next = {
+            let mut notices = NOTICES.lock();
+            let next = notices.waiting.pop_front();
+            notices.telling = next.is_some();
+            next
+        };
+        let Some(Notice { status, text }) = next else {
+            return;
+        };
+        let mut strings = HardErrorStrings::default();
+        let count = u32::from(text.is_some());
+        strings[0] = text;
+        let error = HardError {
+            status,
+            count,
+            string_mask: count,
+            parameters: [0; MAXIMUM_HARDERROR_PARAMETERS],
+            options: OPTION_OK_NO_WAIT,
+        };
+        // SAFETY: a system worker raises an error the kernel made up.
+        let rq = unsafe { Requestor::kernel() };
+        // Nobody waits for the outcome.
+        raise(&rq, &error, &strings).0.ok();
+    }
 }

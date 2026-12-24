@@ -59,7 +59,11 @@ license-policy rules live in `lib/executive/`; kernel glue lives in
   not forbid it; otherwise the call succeeds with response 0. The raising
   thread waits without a time limit for the answer. The string parameters
   stay the caller's own pointers, which the port's owner reads out of the
-  raising process.
+  raising process. `ExRaiseHardError` follows the same rules, except that it
+  does not check the options; it lends the current process copies of its
+  strings until the answer is in. `IoRaiseInformationalHardError` leaves the
+  error to a system worker, which raises such errors one at a time in the
+  System process.
 - **Minor services:**
 
 | Service | NK design decision |

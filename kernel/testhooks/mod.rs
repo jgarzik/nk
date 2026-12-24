@@ -8,6 +8,13 @@
 #[allow(unused_imports)] // Used by x86-64-only `selftest::hardening`.
 pub(crate) use crate::rt::{unwatch, watch};
 
+/// Whether every error `IoRaiseInformationalHardError` took has been raised
+/// and answered.
+#[allow(dead_code)] // Used by the x86-64-only win32 GUI scenario.
+pub(crate) fn hard_errors_told() -> bool {
+    !crate::executive::harderror::NOTICES.lock().telling
+}
+
 /// Run `f` with `KTHREAD.PreviousMode` lowered to `USER_MODE`, unconditionally
 /// restoring the prior mode on return or SEH unwind via `ke::seh::drop_on_unwind`.
 ///

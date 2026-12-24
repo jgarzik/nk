@@ -77,12 +77,12 @@ and no page faults, because NK does not count either.
 What Windows does below was measured on Windows 10 19045 from user mode
 with `tools/oracle.py`.
 
-### Kernel-mode hard errors are not raised
+### `IoRaiseHardError` does not ask whether to retry the request
 
-`ExRaiseHardError` and `IoRaiseInformationalHardError` tell nobody, where
-Windows asks the same ports as `NtRaiseHardError` does.
-`IoRaiseHardError` completes the request without asking whether to retry
-it. Start at `kernel/executive/harderror.rs`.
+It completes the request with its error at once, where Windows raises a
+hard error for it and lets the user have it retried. What Windows raises,
+and in which thread, was not measured. Start at
+`kernel/io/exports/irpinfo.rs`; `kernel/executive/harderror.rs` raises.
 
 ### Unhandled exceptions are not told to the exception port
 

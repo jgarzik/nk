@@ -68,6 +68,7 @@ kernel/executive/exports/callback.rs  # export-boundary
 kernel/executive/exports/em.rs  # export-boundary
 kernel/executive/exports/extension.rs  # export-boundary
 kernel/executive/exports/firmware.rs  # export-boundary
+kernel/executive/exports/harderror.rs  # export-boundary
 kernel/executive/exports/lookaside.rs  # export-boundary
 kernel/executive/exports/pcw.rs  # export-boundary
 kernel/executive/exports/pushlock.rs  # export-boundary
@@ -85,6 +86,7 @@ kernel/executive/exports/wnf.rs  # export-boundary
 kernel/executive/exports/work.rs  # export-boundary
 kernel/executive/extension.rs  # foreign-abi
 kernel/executive/firmware.rs  # foreign-abi
+kernel/executive/harderror.rs  # foreign-abi
 kernel/executive/lookaside.rs  # mm-alloc
 kernel/executive/pcw.rs  # foreign-abi
 kernel/executive/pushlock.rs  # sync-seh
