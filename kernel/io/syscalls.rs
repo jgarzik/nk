@@ -1052,15 +1052,13 @@ pub(crate) fn create_io_completion(
     object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
     number_of_concurrent_threads: u32,
 ) -> NtResult {
-    let oa = object_attributes.capture_oa()?;
-    let (pending, target_ref, existed) = completion::create_io_completion_core(
+    let existed = crate::object::named::create(
         rq,
         desired_access,
-        oa,
-        number_of_concurrent_threads,
+        object_attributes.capture_oa()?,
+        |name| completion::IoCompletion::create(name, number_of_concurrent_threads),
+        |pending| pending.publish_to(io_completion_handle),
     )?;
-    pending.publish_to(io_completion_handle)?;
-    target_ref.commit();
     Ok(if existed {
         NtSuccess::OBJECT_NAME_EXISTS
     } else {
@@ -1078,8 +1076,8 @@ pub(crate) fn open_io_completion(
     let oa = object_attributes
         .capture_oa()?
         .ok_or(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER))?;
-    let pending = completion::open_io_completion_core(rq, desired_access, oa)?;
-    pending.publish_to(io_completion_handle)?;
+    crate::object::named::open::<completion::IoCompletion>(rq, desired_access, oa)?
+        .publish_to(io_completion_handle)?;
     Ok(NtSuccess::SUCCESS)
 }
 

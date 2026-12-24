@@ -51,6 +51,10 @@ pub(super) static GROUP: Group = Group {
         "ob.shadow-directories",
         "ob.dos-devices",
         "ob.creation",
+        "ob.keyed-event",
+        "ob.debug-object",
+        "ob.registry-transaction",
+        "ob.wait-handles.stateless",
     ],
     run,
     manual: false,
@@ -278,6 +282,13 @@ fn run(r: &mut Report, _: &BootInfo) {
     );
     r.check("ob.dos-devices", super::dos_devices::device_maps);
     r.check("ob.creation", crate::object::creation_test);
+    r.check("ob.keyed-event", super::waits::keyed_event);
+    r.check("ob.debug-object", super::waits::debug_object);
+    r.check(
+        "ob.registry-transaction",
+        super::waits::registry_transaction,
+    );
+    r.check("ob.wait-handles.stateless", super::waits::stateless);
 }
 
 /// Regression test, and

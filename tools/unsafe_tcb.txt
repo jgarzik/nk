@@ -287,6 +287,7 @@ kernel/object/exports/handle.rs  # export-boundary
 kernel/object/exports/object.rs  # export-boundary
 kernel/object/exports/security.rs  # export-boundary
 kernel/object/handle.rs  # foreign-abi
+kernel/object/keyed_event.rs  # foreign-abi
 kernel/object/mod.rs  # foreign-abi
 kernel/object/object.rs  # abi-view
 kernel/object/security.rs  # foreign-abi
@@ -314,6 +315,7 @@ kernel/power/request.rs  # foreign-abi
 kernel/power/setting.rs  # foreign-abi
 kernel/power/umpo.rs  # foreign-abi
 kernel/process/cid.rs  # foreign-abi
+kernel/process/debug.rs  # foreign-abi
 kernel/process/exports/cid.rs  # export-boundary
 kernel/process/exports/core.rs  # export-boundary
 kernel/process/exports/create.rs  # export-boundary
@@ -336,6 +338,7 @@ kernel/registry/exports.rs  # export-boundary
 kernel/registry/mod.rs  # foreign-abi
 kernel/registry/notify.rs  # foreign-abi
 kernel/registry/table.rs  # foreign-abi
+kernel/registry/transaction.rs  # foreign-abi
 kernel/rt.rs  # mm-alloc
 kernel/rtl/atom.rs  # foreign-abi
 kernel/rtl/avl.rs  # foreign-abi

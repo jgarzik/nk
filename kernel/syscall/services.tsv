@@ -166,7 +166,7 @@
 162	NtConvertBetweenAuxiliaryCounterAndPerformanceCounter	0	yes	-
 163	NtCreateCrossVmEvent	2	yes	6
 164	NtCreateCrossVmMutant	2	yes	6
-165	NtCreateDebugObject	0	yes	-
+165	NtCreateDebugObject	0	yes	4
 166	NtCreateDirectoryObject	0	yes	3
 167	NtCreateDirectoryObjectEx	1	yes	5
 168	NtCreateEnclave	5	yes	9
@@ -177,7 +177,7 @@
 173	NtCreateJobObject	0	yes	3
 174	NtCreateJobSet	0	yes	-
 175	NtCreateKeyTransacted	4	yes	8
-176	NtCreateKeyedEvent	0	yes	-
+176	NtCreateKeyedEvent	0	yes	4
 177	NtCreateLowBoxToken	5	yes	9
 178	NtCreateMailslotFile	4	yes	8
 179	NtCreateMutant	0	yes	4
@@ -292,7 +292,7 @@
 288	NtOpenKeyEx	0	yes	4
 289	NtOpenKeyTransacted	0	yes	4
 290	NtOpenKeyTransactedEx	1	yes	5
-291	NtOpenKeyedEvent	0	yes	-
+291	NtOpenKeyedEvent	0	yes	3
 292	NtOpenMutant	0	yes	3
 293	NtOpenObjectAuditAlarm	8	yes	12
 294	NtOpenPartition	0	yes	3
@@ -367,7 +367,7 @@
 363	NtRecoverTransactionManager	0	yes	1
 364	NtRegisterProtocolAddressInformation	1	yes	5
 365	NtRegisterThreadTerminatePort	0	yes	1
-366	NtReleaseKeyedEvent	0	yes	-
+366	NtReleaseKeyedEvent	0	yes	4
 367	NtReleaseWorkerFactoryWorker	0	yes	1
 368	NtRemoveIoCompletionEx	2	yes	6
 369	NtRemoveProcessDebug	0	yes	-
@@ -466,8 +466,8 @@
 462	NtUpdateWnfStateData	3	yes	7
 463	NtVdmControl	0	yes	2
 464	NtWaitForAlertByThreadId	0	yes	2
-465	NtWaitForDebugEvent	0	yes	-
-466	NtWaitForKeyedEvent	0	yes	-
+465	NtWaitForDebugEvent	0	yes	4
+466	NtWaitForKeyedEvent	0	yes	4
 467	NtWaitForWorkViaWorkerFactory	1	yes	5
 468	NtWaitHighEventPair	0	yes	-
 469	NtWaitLowEventPair	0	yes	-

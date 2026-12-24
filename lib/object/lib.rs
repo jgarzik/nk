@@ -14,6 +14,7 @@
 //! copy of each.
 //! [`query`] is what `NtQueryObject` writes, as bytes.
 //! [`boundary`] reads the descriptor a private namespace is known by.
+//! [`keyed`] is who waits at a keyed event.
 //! [`drives`] tells drive letters and the types of drives.
 //!
 //! [`descriptors`] uses `unsafe`: it links and counts blocks the kernel
@@ -30,6 +31,7 @@ pub mod descriptors;
 pub mod drives;
 pub mod handles;
 pub mod header;
+pub mod keyed;
 pub mod query;
 pub mod tree;
 

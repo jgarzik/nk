@@ -207,6 +207,7 @@ extern "C" fn on_kernel_stack(info: &'static BootInfo) -> ! {
     object::object::init(executive::entropy::random_u64());
     kcore::thread::register_object_types();
     process::register_object_types();
+    object::keyed_event::register_object_type();
     security::token::register_object_types();
     io::register_object_types();
     registry::register_object_types();

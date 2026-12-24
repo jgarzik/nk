@@ -605,6 +605,9 @@ static EN_NAME: [u16; 4] = wide(b"TmEn");
 static TX_NAME: [u16; 4] = wide(b"TmTx");
 static ETW_REG_NAME: [u16; 15] = wide(b"EtwRegistration");
 static ETW_CONSUMER_NAME: [u16; 11] = wide(b"EtwConsumer");
+static DEBUG_OBJECT_NAME: [u16; 11] = wide(b"DebugObject");
+static KEYED_EVENT_NAME: [u16; 10] = wide(b"KeyedEvent");
+static REGISTRY_TRANSACTION_NAME: [u16; 19] = wide(b"RegistryTransaction");
 
 /// Events (`KEVENT`): a temporary named event loses its name when its
 /// last handle closes. The generic rights are Windows'
@@ -1347,8 +1350,50 @@ pub(crate) static ETW_CONSUMER_TYPE: ObjectType =
             [0, 264],
         );
 
+/// Debug objects (`process::debug`).
+pub(crate) static DEBUG_OBJECT_TYPE: ObjectType =
+    ObjectType::new(FIRST_TYPE_INDEX + 40, &DEBUG_OBJECT_NAME, None)
+        .rights(
+            GENERIC_MAPPING {
+                GenericRead: 0x0002_0001,
+                GenericWrite: 0x0002_0002,
+                GenericExecute: 0x0012_0000,
+                GenericAll: 0x001F_000F,
+            },
+            0x001F_000F,
+        )
+        .built(0x000, SECURITY_REQUIRED, 512, [0, 88]);
+
+/// Keyed events (`object::keyed_event`).
+pub(crate) static KEYED_EVENT_TYPE: ObjectType =
+    ObjectType::new(FIRST_TYPE_INDEX + 41, &KEYED_EVENT_NAME, None)
+        .rights(
+            GENERIC_MAPPING {
+                GenericRead: 0x0002_0001,
+                GenericWrite: 0x0002_0002,
+                GenericExecute: 0x0002_0000,
+                GenericAll: 0x000F_0003,
+            },
+            0x001F_0003,
+        )
+        .built(0x000, 0, 1, [88, 0]);
+
+/// Registry transactions (`registry::transaction`).
+pub(crate) static REGISTRY_TRANSACTION_TYPE: ObjectType =
+    ObjectType::new(FIRST_TYPE_INDEX + 42, &REGISTRY_TRANSACTION_NAME, None)
+        .rights(
+            GENERIC_MAPPING {
+                GenericRead: 0x0012_0001,
+                GenericWrite: 0x0012_003E,
+                GenericExecute: 0x0012_0018,
+                GenericAll: 0x001F_003F,
+            },
+            0x001F_003F,
+        )
+        .built(0x030, SECURITY_REQUIRED, 1, [112, 0]);
+
 /// Every type, by index from `FIRST_TYPE_INDEX`.
-pub(super) static TYPES: [&ObjectType; 40] = [
+pub(super) static TYPES: [&ObjectType; 43] = [
     &EVENT_TYPE,
     &THREAD_TYPE,
     &DEVICE_TYPE,
@@ -1389,6 +1434,9 @@ pub(super) static TYPES: [&ObjectType; 40] = [
     &ETW_CONSUMER_TYPE,
     &IR_TIMER_TYPE,
     &IO_COMPLETION_RESERVE_TYPE,
+    &DEBUG_OBJECT_TYPE,
+    &KEYED_EVENT_TYPE,
+    &REGISTRY_TRANSACTION_TYPE,
 ];
 
 /// How many types drivers may make: Windows' table of types holds 256

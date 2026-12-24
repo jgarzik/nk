@@ -1096,3 +1096,50 @@ pub(crate) fn notify_change_session(
         new_state,
     )
 }
+
+/// `NtCreateDebugObject`.
+pub(crate) fn create_debug_object(
+    rq: &Requestor<'_>,
+    debug_handle: UserOut<'_, Handle>,
+    desired_access: u32,
+    object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
+    flags: u32,
+) -> NtResult {
+    let oa = object_attributes.capture_oa()?;
+    super::debug::create(rq, desired_access, oa, flags, |pending| {
+        pending.publish_to(debug_handle)
+    })
+}
+
+/// `NtSetInformationDebugObject`.
+pub(crate) fn set_information_debug_object(
+    rq: &Requestor<'_>,
+    debug_handle: Handle,
+    class: u32,
+    information: UserInBuf<'_>,
+    length: u32,
+    return_length: UserOut<'_, u32>,
+) -> NtResult {
+    if class != super::debug::DEBUG_OBJECT_FLAGS {
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
+    }
+    if length != 4 {
+        return_length.write_opt(4)?;
+        return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
+    }
+    super::debug::set_flags(rq, debug_handle, information.read()?)
+}
+
+/// `NtWaitForDebugEvent`: `state_change` is checked, and never written, since
+/// there is no event.
+pub(crate) fn wait_for_debug_event(
+    rq: &Requestor<'_>,
+    debug_handle: Handle,
+    alertable: u8,
+    timeout: UserIn<'_, i64>,
+    state_change: UserOutBuf<'_>,
+) -> NtResult {
+    let timeout = timeout.read_opt()?;
+    state_change.probe_write(super::debug::STATE_CHANGE_SIZE, 8)?;
+    super::debug::wait(rq, debug_handle, alertable != 0, timeout)
+}

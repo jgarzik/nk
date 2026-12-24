@@ -32,6 +32,10 @@ ob.symlinks-and-attributes ok
 ob.shadow-directories ok
 ob.dos-devices ok
 ob.creation ok
+ob.keyed-event ok
+ob.debug-object ok
+ob.registry-transaction ok
+ob.wait-handles.stateless ok
 ob.current-thread ok
 ob.handle.open-close-race ok
 ob.signal-wait.full-sem ok

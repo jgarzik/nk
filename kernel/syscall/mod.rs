@@ -1741,6 +1741,48 @@ register_services! {
         alertable: u8,
         delay_interval: UserIn<'_, i64>,
     );
+    typed Implemented, NtCreateKeyedEvent => crate::object::syscalls::create_keyed_event, ZwCreateKeyedEvent(
+        event_handle: UserOut<'_, Handle>,
+        desired_access: u32,
+        object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
+        flags: u32,
+    );
+    typed Implemented, NtOpenKeyedEvent => crate::object::syscalls::open_keyed_event, ZwOpenKeyedEvent(
+        event_handle: UserOut<'_, Handle>,
+        desired_access: u32,
+        object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
+    );
+    typed Implemented, NtWaitForKeyedEvent => crate::object::syscalls::wait_for_keyed_event, ZwWaitForKeyedEvent(
+        event_handle: Handle,
+        key: UserVa,
+        alertable: u8,
+        timeout: UserIn<'_, i64>,
+    );
+    typed Implemented, NtReleaseKeyedEvent => crate::object::syscalls::release_keyed_event, ZwReleaseKeyedEvent(
+        event_handle: Handle,
+        key: UserVa,
+        alertable: u8,
+        timeout: UserIn<'_, i64>,
+    );
+    typed Implemented, NtCreateDebugObject => crate::process::syscalls::create_debug_object, ZwCreateDebugObject(
+        debug_handle: UserOut<'_, Handle>,
+        desired_access: u32,
+        object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
+        flags: u32,
+    );
+    typed Implemented, NtSetInformationDebugObject => crate::process::syscalls::set_information_debug_object, ZwSetInformationDebugObject(
+        debug_handle: Handle,
+        class: u32,
+        information: UserInBuf<'_>[length as usize],
+        length: u32,
+        return_length: UserOut<'_, u32>,
+    );
+    typed Partial, NtWaitForDebugEvent => crate::process::syscalls::wait_for_debug_event, ZwWaitForDebugEvent(
+        debug_handle: Handle,
+        alertable: u8,
+        timeout: UserIn<'_, i64>,
+        state_change: UserOutBuf<'_>[crate::process::debug::STATE_CHANGE_SIZE],
+    );
     typed Implemented, NtDisplayString => crate::debug::syscalls::display_string, ZwDisplayString(
         string: UserIn<'_, UNICODE_STRING>,
     );
@@ -2931,22 +2973,22 @@ register_services! {
         tx_handle: nk_ntabi::ob::Handle,
         wait: u8,
     );
-    typed Partial, NtCreateRegistryTransaction => crate::transaction::syscalls::create_registry_transaction, ZwCreateRegistryTransaction(
+    typed Partial, NtCreateRegistryTransaction => crate::registry::syscalls::create_registry_transaction, ZwCreateRegistryTransaction(
         tx_handle: UserOut<'_, Handle>,
         desired_access: u32,
         object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
         create_options: u32,
     );
-    typed Partial, NtOpenRegistryTransaction => crate::transaction::syscalls::open_registry_transaction, ZwOpenRegistryTransaction(
+    typed Partial, NtOpenRegistryTransaction => crate::registry::syscalls::open_registry_transaction, ZwOpenRegistryTransaction(
         tx_handle: UserOut<'_, Handle>,
         desired_access: u32,
         object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
     );
-    safe Partial, NtCommitRegistryTransaction => crate::transaction::syscalls::commit_registry_transaction, ZwCommitRegistryTransaction(
+    safe Partial, NtCommitRegistryTransaction => crate::registry::syscalls::commit_registry_transaction, ZwCommitRegistryTransaction(
         tx_handle: nk_ntabi::ob::Handle,
         flags: u32,
     );
-    safe Partial, NtRollbackRegistryTransaction => crate::transaction::syscalls::rollback_registry_transaction, ZwRollbackRegistryTransaction(
+    safe Partial, NtRollbackRegistryTransaction => crate::registry::syscalls::rollback_registry_transaction, ZwRollbackRegistryTransaction(
         tx_handle: nk_ntabi::ob::Handle,
         flags: u32,
     );

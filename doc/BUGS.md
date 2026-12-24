@@ -98,18 +98,26 @@ created with `OBJ_EXCLUSIVE` with `STATUS_ACCESS_DENIED`, even within the
 process that made it. NK duplicates it. Duplicating into another process,
 and with an exclusive handle asked for, is not measured.
 
-### Waits on handles: what is not measured or not there
+### Kernel-mode waits on some handles are refused
 
 `object::event::waitable_dispatcher` answers for the types Windows was
-measured to wait on. Windows also waits on debug objects, keyed events
-and registry transactions, for which NK has no object type. A handle to
-a directory, a symbolic link, a reserve object or a session can never
-carry `SYNCHRONIZE` on Windows (the type's valid access lacks it, or no
-caller is granted it), so what a wait on one would do cannot be seen
-from user mode; NK answers a kernel-mode wait on one with
-`STATUS_INVALID_HANDLE`. The other types whose valid access includes
-`SYNCHRONIZE` (WmiGuid, the Etw and Tm types, FilterConnectionPort and
-more) were not measured and are refused the same way.
+measured to wait on. A driver's wait on a handle to a reserve object, a
+window station, a desktop or a CoreMessaging object times out on Windows,
+and one on a composition object goes either way: Windows waits on
+something in the object that NK's bodies do not have. NK answers
+`STATUS_INVALID_HANDLE`. No handle of a program's to one carries
+`SYNCHRONIZE`, so only a driver can tell. The other types NK has no body
+for (WmiGuid, the Etw types, the remaining Tm types, FilterConnectionPort
+and more) are refused the same way; what Windows does there is not
+measured.
+
+### Transacted registry changes take effect at once
+
+`NtCreateKeyTransacted` and `NtOpenKeyTransacted(Ex)` check the
+transaction and then act like the calls without one: what is done through
+the key is seen by everybody before the transaction is committed, and
+stays when it is rolled back, although `NtRollbackRegistryTransaction` and
+`NtRollbackTransaction` succeed.
 
 ### UI-language services answer for one fixed language
 

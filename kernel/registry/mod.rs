@@ -25,6 +25,7 @@ pub(crate) mod hive;
 pub(crate) mod notify;
 pub(crate) mod syscalls;
 mod table;
+pub(crate) mod transaction;
 
 use crate::executive::pushlock::PushLock;
 use crate::object::object::ObRef;
@@ -45,6 +46,7 @@ use nk_registry::{Error, Fit, Hive, ImportError, KeyId};
 /// Register `KEY_TYPE`'s delete, parse, query-name, and security procedures
 /// with the object manager.
 pub(crate) fn register_object_types() {
+    transaction::register_object_type();
     // SAFETY: called once during single-threaded early boot before concurrent key creation.
     unsafe {
         object::Kind::<KeyBody>::new().register(object::TypeProcedures {
@@ -1694,12 +1696,6 @@ pub(crate) fn delete_key(rq: &Requestor<'_>, key_handle: Handle) -> NtResult {
     })?;
     hive::mark_dirty(parent);
     met.tell();
-    Ok(NtSuccess::SUCCESS)
-}
-
-/// Validate a transaction handle against `TX_TYPE` for transacted key calls.
-pub(super) fn validate_transaction(rq: &Requestor<'_>, transaction_handle: Handle) -> NtResult {
-    handle::lookup::<crate::transaction::Transaction, handle::NoAccess>(transaction_handle, rq)?;
     Ok(NtSuccess::SUCCESS)
 }
 

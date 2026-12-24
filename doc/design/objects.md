@@ -52,10 +52,16 @@ object::open_by_name(path, root_handle, access, mode)
   validated against the static and `MADE` type tables before dereference.
 - **Waits on handles:** `waitable_dispatcher` resolves the waitable dispatcher
   per type (the object itself, file event, IOCP queued event, transaction
-  outcome event, or the shared always-signaled event for sections and wait
-  completion packets). Multi-object waits validate count, wait type, caller
-  memory, each handle, and duplicate objects in wait-all in Windows 10's order
-  and reject self process/thread pseudo-handles or IOCPs in wait-all.
+  outcome event, a debug object's event, or the shared always-signaled event
+  for types without a state, such as sections and directories). Multi-object
+  waits validate count, wait type, caller memory, each handle, and duplicate
+  objects in wait-all in Windows 10's order and reject self process/thread
+  pseudo-handles or IOCPs in wait-all.
+- **Keyed events** (`kernel/object/keyed_event.rs`): a thread that waits and
+  one that releases meet at a key of their process; `nk_object::keyed` keeps
+  the line of those who came first. Each brings its own event, so nothing is
+  waited for in the object, whose handle is always signalled. A caller
+  without a handle meets at `\KernelObjects\CritSecOutOfMemoryEvent`.
 - **Two handle spaces and kernel-handle protection:** Each user process owns
   `EPROCESS.ObjectTable` (marked closed on teardown so concurrent
   `NtDuplicateObject` calls cannot repopulate it); System owns the global

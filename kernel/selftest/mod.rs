@@ -99,6 +99,7 @@ mod usb_kbd;
 mod user;
 mod volumes;
 mod wait;
+mod waits;
 mod whea;
 mod without;
 mod work;

@@ -26,6 +26,8 @@ pub(crate) mod dos_devices;
 pub(crate) mod event;
 pub(crate) mod exports;
 pub(crate) mod handle;
+pub(crate) mod keyed_event;
+pub(crate) mod named;
 #[expect(
     clippy::module_inception,
     reason = "inner module retains pre-rename filename"
@@ -524,6 +526,7 @@ pub(crate) fn init() -> Result<(), &'static str> {
         crate::syscall::capture::PreviousMode::Kernel,
     )
     .map_err(|_| NO_MEMORY)?;
+    keyed_event::init().map_err(|_| NO_MEMORY)?;
     // `Global` is the way from a session's own `\??` to the global names, and
     // `GLOBALROOT`, which leads to nothing, the way from it to every name
     // there is: what follows it is read as a path of its own.

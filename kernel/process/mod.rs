@@ -7,6 +7,7 @@
 
 pub(crate) mod cid;
 pub(crate) mod create;
+pub(crate) mod debug;
 pub(crate) mod exports;
 pub(crate) mod info;
 pub(crate) mod job;
@@ -36,6 +37,7 @@ use nk_object::handles::Attributes;
 /// Register process, silo-context, job, and Win32k object-type procedures
 /// with the object manager during early boot.
 pub(crate) fn register_object_types() {
+    debug::register_object_type();
     use object::TypeProcedures;
     // SAFETY: called once during single-threaded early boot before concurrent object creation.
     unsafe {

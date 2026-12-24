@@ -206,11 +206,12 @@ static DEFAULT_OBJECT: crate::kcore::StaticEvent = crate::kcore::StaticEvent::ne
 /// its embedded `FILE_OBJECT.Event` (matching Windows `IoFileObjectType.DefaultObject`).
 /// A completion port begins with the event that is signaled while a packet
 /// is queued: a wait on its handle is satisfied then and takes no packet.
-/// A transaction begins with the event its outcome sets. A section, a
-/// wait completion packet, a token, a registry key and a memory
-/// partition, which have no wait state, are waited on by
-/// [`DEFAULT_OBJECT`], as measured on Windows 10; a type Windows was not
-/// seen to wait on has no answer here.
+/// A transaction begins with the event its outcome sets, and a debug object
+/// with the one that says there is something to report. The types that are
+/// waited on by [`DEFAULT_OBJECT`] are those Windows 10 was measured to wait
+/// on so, some of them for a kernel-mode caller alone, since no handle of a
+/// program's to one carries `SYNCHRONIZE`; a type Windows was not seen to
+/// wait on has no answer here.
 ///
 /// # Safety
 /// `body` must point to a live object of type `ty`.
@@ -227,6 +228,13 @@ pub(super) unsafe fn waitable_dispatcher(body: *mut u8, ty: &ObjectType) -> Opti
         &raw const object::TOKEN_TYPE,
         &raw const object::KEY_TYPE,
         &raw const object::PARTITION_TYPE,
+        &raw const object::KEYED_EVENT_TYPE,
+        &raw const object::REGISTRY_TRANSACTION_TYPE,
+        &raw const object::DIRECTORY_TYPE,
+        &raw const object::SYMBOLIC_LINK_TYPE,
+        &raw const object::SESSION_TYPE,
+        &raw const object::DRIVER_TYPE,
+        &raw const object::DEVICE_TYPE,
     ]
     .iter()
     .any(|&shared| core::ptr::eq(ty, shared))
@@ -246,6 +254,7 @@ pub(super) unsafe fn waitable_dispatcher(body: *mut u8, ty: &ObjectType) -> Opti
         &raw const object::JOB_TYPE,
         &raw const object::IO_COMPLETION_TYPE,
         &raw const object::TX_TYPE,
+        &raw const object::DEBUG_OBJECT_TYPE,
     ]
     .iter()
     .any(|&known| core::ptr::eq(ty, known))

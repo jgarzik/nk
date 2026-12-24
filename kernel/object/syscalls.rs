@@ -13,9 +13,9 @@
     clippy::arithmetic_side_effects
 )]
 
-use super::{directory, event, object, private};
+use super::{directory, event, keyed_event, object, private};
 use crate::syscall::capture::{
-    BoundarySpec, Requestor, UserCounted, UserIn, UserInBuf, UserInOut, UserOut, UserOutBuf,
+    BoundarySpec, Requestor, UserCounted, UserIn, UserInBuf, UserInOut, UserOut, UserOutBuf, UserVa,
 };
 use nk_ntabi::io::UNICODE_STRING;
 use nk_ntabi::ob::{Handle, OBJECT_ATTRIBUTES};
@@ -691,4 +691,68 @@ pub(crate) fn open_private_namespace(
 /// `NtDeletePrivateNamespace`.
 pub(crate) fn delete_private_namespace(rq: &Requestor<'_>, namespace_handle: Handle) -> NtResult {
     private::delete_private_namespace(rq, namespace_handle)
+}
+
+/// `NtCreateKeyedEvent`.
+pub(crate) fn create_keyed_event(
+    rq: &Requestor<'_>,
+    event_handle: UserOut<'_, Handle>,
+    desired_access: u32,
+    object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
+    flags: u32,
+) -> NtResult {
+    let oa = object_attributes.capture_oa()?;
+    keyed_event::create(rq, desired_access, oa, flags, |pending| {
+        pending.publish_to(event_handle)
+    })
+}
+
+/// `NtOpenKeyedEvent`.
+pub(crate) fn open_keyed_event(
+    rq: &Requestor<'_>,
+    event_handle: UserOut<'_, Handle>,
+    desired_access: u32,
+    object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
+) -> NtResult {
+    let oa = object_attributes
+        .capture_oa()?
+        .ok_or(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER))?;
+    keyed_event::open(rq, desired_access, oa)?.publish_to(event_handle)?;
+    Ok(NtSuccess::SUCCESS)
+}
+
+/// `NtWaitForKeyedEvent`.
+pub(crate) fn wait_for_keyed_event(
+    rq: &Requestor<'_>,
+    event_handle: Handle,
+    key: UserVa,
+    alertable: u8,
+    timeout: UserIn<'_, i64>,
+) -> NtResult {
+    keyed_event::meet(
+        rq,
+        event_handle,
+        nk_object::keyed::Side::Waits,
+        key.addr(),
+        alertable != 0,
+        || timeout.read_opt(),
+    )
+}
+
+/// `NtReleaseKeyedEvent`.
+pub(crate) fn release_keyed_event(
+    rq: &Requestor<'_>,
+    event_handle: Handle,
+    key: UserVa,
+    alertable: u8,
+    timeout: UserIn<'_, i64>,
+) -> NtResult {
+    keyed_event::meet(
+        rq,
+        event_handle,
+        nk_object::keyed::Side::Releases,
+        key.addr(),
+        alertable != 0,
+        || timeout.read_opt(),
+    )
 }
