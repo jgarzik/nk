@@ -64,8 +64,11 @@ Later user fault (memory::vm)
 - **Non-paged kernel pool:** All pool allocations stay non-paged (even when
   `PagedPool` is requested). The arena mutates headers and guard bytes via
   raw pointers rather than holding `&mut [u8]` over live allocations,
-  preventing aliasing UB with drivers. Callers allocate exclusively through
-  RAII `PoolBox`, `PoolBlock`, `PoolArc`, and `PoolVec`.
+  preventing aliasing UB with drivers. Free blocks are binned by size, so the
+  cost of an allocation does not grow with the number of live blocks; their
+  links are in the block header, never in memory a driver was given. Callers
+  allocate exclusively through RAII `PoolBox`, `PoolBlock`, `PoolArc`, and
+  `PoolVec`.
 - **Direct-map RO+NX and W^X:** The direct physical map is non-executable
   everywhere. `nkload` splits 2 MiB direct-map blocks to mark non-writable
   kernel PE sections, `BootInfo`, UEFI memory maps, boot modules, and Secure

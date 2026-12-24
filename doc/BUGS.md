@@ -5,27 +5,6 @@ doing other work is either fixed in that work or written here in the same
 commit series; an entry is deleted by the commit that fixes it. Each entry
 says what goes wrong, how it was seen, and where to start.
 
-## Boot tests
-
-### `x86_64-winpe-wim` sometimes boots too slowly for its timeout
-
-The scenario waits up to 150 s (`BOOT_TEST_TIMEOUT` raises it) for
-`E1G6032E.sys` to start. Alone on an idle host the NIC starts well inside
-that. One boot in a batch gate, with no other guest running, was still
-loading services when the timeout fired: its serial log shows ordinary
-progress at less than half the usual pace, no bugcheck, and the boot CPU
-halted when the harness sampled it. Later boots of the same kernel passed
-at the usual pace.
-
-Not known: whether the guest waits on something that only a timeout ends
-(a lost interrupt or wakeup), or the host was slow. `serial.times` in the
-scenario's directory gives each serial line's arrival time, and a boot that
-runs out of time reports whether it stalled or was still printing.
-
-Start: `tools/boot_test.py` (`run_winpe_wim_scenario`), repeat the scenario with
-`KEEP=1` and compare `serial.log` and `serial.times` in
-`target/qemu/x86_64-winpe-wim/` of a slow boot with a fast one.
-
 ## IOMMU
 
 ### AMD-Vi fault records are not proved on a running unit
