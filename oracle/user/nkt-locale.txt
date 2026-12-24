@@ -76,6 +76,13 @@ NKT lc.ui-committed system=409 user=409 ui=eeee0409 install=eeee0409 thread=409
 NKT lc.unprivileged [0, 0, 0, 0]
 NKT lc.refused [c0000022, c0000022, c0000022, 0, c0000022] system=1:0409. user=1:00000409.
 NKT lc.refused system=409 user=409 ui=eeee0409 install=eeee0409 thread=409
+NKT lc.link [0, 0]
+NKT lc.unprivileged [0, 0, 0, 0]
+NKT lc.linked 0 through=[true, true] refused=c0000022 target=none allowed=8000001a target=7:en-US..
+NKT lc.unprivileged [0, 0, 0, 0]
+NKT lc.linked 0 through=[false, false] refused=c0000022 target=none allowed=c0000022 target=none
+NKT lc.unprivileged [0, 0, 0, 0]
+NKT lc.unlinked 8000001a machine=7:en-US..
 NKT lc.mui-ask flags=0 size=0 data=false ret=0 answer=1232
 NKT lc.mui-ask flags=1 size=0 data=false ret=0 answer=1232
 NKT lc.mui-ask flags=4 size=0 data=false ret=c000000d answer=0

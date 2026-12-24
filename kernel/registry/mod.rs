@@ -915,6 +915,7 @@ fn status(error: Error) -> NtError {
         Error::Deleted => nk_ntabi::nt_err!(STATUS_KEY_DELETED),
         Error::HasSubkeys => nk_ntabi::nt_err!(STATUS_CANNOT_DELETE),
         Error::QuotaExceeded => nk_ntabi::nt_err!(STATUS_REGISTRY_QUOTA_LIMIT),
+        Error::LinkLeavesUsers => nk_ntabi::nt_err!(STATUS_ACCESS_DENIED),
         Error::ChildMustBeVolatile => nk_ntabi::nt_err!(STATUS_CHILD_MUST_BE_VOLATILE),
     }
 }
@@ -993,8 +994,8 @@ impl Held {
 }
 
 /// Registry key access rights (`winnt.h`).
-const KEY_QUERY_VALUE: u32 = 0x0001;
-const KEY_SET_VALUE: u32 = 0x0002;
+pub(crate) const KEY_QUERY_VALUE: u32 = 0x0001;
+pub(crate) const KEY_SET_VALUE: u32 = 0x0002;
 const KEY_CREATE_SUB_KEY: u32 = 0x0004;
 const KEY_CREATE_LINK: u32 = 0x0020;
 const KEY_ENUMERATE_SUB_KEYS: u32 = 0x0008;
@@ -1401,6 +1402,57 @@ pub(crate) fn read(path: &str, name: &str) -> Result<(u32, Vec<u8>), NtError> {
     let (_, kind, data) = hive.value(key, &name).map_err(status)?;
     let copy = crate::rt::try_clone_slice(data)?;
     Ok((kind, copy))
+}
+
+/// A key opened with the rights of the calling thread's token, whatever its
+/// mode, and held by its object. What was allowed is this key: a path a user
+/// may change can lead somewhere else by the time it is followed again.
+pub(crate) struct CallerKey(Held);
+
+impl CallerKey {
+    /// Open the key at `path` below the registry's root, or with `create`
+    /// make it if it is not there, for `access`.
+    pub(crate) fn open(path: &str, access: u32, create: bool) -> Result<Self, NtError> {
+        let token = crate::security::token::snapshot_current_effective();
+        let mut context = KeyParseContext {
+            create,
+            open_link: false,
+            options: 0,
+            class: &[],
+            explicit_sd: Ok(None),
+            caller_token: token.as_ref(),
+            is_new: false,
+            asked: None,
+        };
+        let mut full = try_wide("\\Registry\\")?;
+        crate::rt::try_extend_from_slice(&mut full, &try_wide(path)?)?;
+        let (body, _) = crate::object::open_by_name(
+            Handle::NULL,
+            &full,
+            nk_ntabi::ob::OBJ_CASE_INSENSITIVE,
+            Some(&object::KEY_TYPE),
+            access,
+            &Requestor::user(),
+            crate::object::ParseContext::Typed(&mut context),
+        )?;
+        key_object(body).map(Self)
+    }
+
+    /// The type and the data of the value `name`.
+    pub(crate) fn read(&self, name: &str) -> Result<(u32, Vec<u8>), NtError> {
+        let name = try_wide(name)?;
+        let hive = HIVE.read();
+        let (_, kind, data) = hive.value(self.0.key(), &name).map_err(status)?;
+        Ok((kind, crate::rt::try_clone_slice(data)?))
+    }
+
+    pub(crate) fn write(&self, name: &str, kind: u32, data: &[u8]) -> NtResult {
+        set_value_on_handle(&self.0, &try_wide(name)?, kind, data)
+    }
+
+    pub(crate) fn delete_value(&self, name: &str) -> NtResult {
+        delete_value_on_handle(&self.0, &try_wide(name)?)
+    }
 }
 
 /// The key of the calling thread's user, from the registry's root: `User\`

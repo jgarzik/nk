@@ -406,16 +406,16 @@ pub(crate) fn query_default_ui_language(
 
 /// `NtSetDefaultLocale`.
 pub(crate) fn set_default_locale(
-    rq: &Requestor<'_>,
+    _rq: &Requestor<'_>,
     user_profile: u8,
     default_locale_id: u32,
 ) -> NtResult {
-    locale::set(rq, user_profile != 0, default_locale_id)
+    locale::set(user_profile != 0, default_locale_id)
 }
 
 /// `NtSetDefaultUILanguage`.
-pub(crate) fn set_default_ui_language(rq: &Requestor<'_>, language_id: u16) -> NtResult {
-    locale::set_ui_language(rq, language_id)
+pub(crate) fn set_default_ui_language(_rq: &Requestor<'_>, language_id: u16) -> NtResult {
+    locale::set_ui_language(language_id)
 }
 
 /// `NtQueryInstallUILanguage`.

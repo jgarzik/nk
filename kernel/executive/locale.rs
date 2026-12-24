@@ -9,7 +9,7 @@
 
 use crate::kcore::spinlock::{Rank, SpinLock};
 use crate::process::session;
-use crate::registry;
+use crate::registry::{self, CallerKey, KEY_QUERY_VALUE, KEY_SET_VALUE};
 use crate::syscall::capture::Requestor;
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -19,6 +19,11 @@ use nk_ntabi::status::*;
 
 const LANGUAGE: &str = "Machine\\System\\CurrentControlSet\\Control\\Nls\\Language";
 const LANGUAGES: &str = "Machine\\System\\CurrentControlSet\\Control\\MUI\\UILanguages";
+/// Below the user's part of the registry, which the user may change at will,
+/// symbolic links included: these are only opened as a [`CallerKey`].
+const INTERNATIONAL: &str = "Control Panel\\International";
+const DESKTOP: &str = "Control Panel\\Desktop";
+const CACHED: &str = "Control Panel\\Desktop\\MuiCached";
 const SETTINGS: &str = "Machine\\System\\CurrentControlSet\\Control\\MUI\\Settings";
 
 const REG_SZ: u32 = 1;
@@ -48,8 +53,12 @@ static LOCALES: SpinLock<Locales> = SpinLock::new(
 
 /// Read the system's locale and its language from the registry.
 pub(crate) fn init() {
-    let system = read(LANGUAGE, "Default").unwrap_or_else(|_| EN_US.into());
-    let install = read(LANGUAGE, "InstallLanguage").map_or(EN_US, low);
+    let system = registry::read(LANGUAGE, "Default")
+        .and_then(locale_in)
+        .unwrap_or_else(|_| EN_US.into());
+    let install = registry::read(LANGUAGE, "InstallLanguage")
+        .and_then(locale_in)
+        .map_or(EN_US, low);
     let interface = with_installed(|installed| locale::interface_language(installed, install));
     let mut locales = LOCALES.lock();
     locales.system = system;
@@ -89,7 +98,10 @@ pub(crate) fn user() -> u32 {
     };
     let known = *session.user_locale.lock();
     known.unwrap_or_else(|| {
-        let locale = read(&user_key("Control Panel\\International"), "Locale")
+        let key = CallerKey::open(&user_key(INTERNATIONAL), KEY_QUERY_VALUE, false);
+        let locale = key
+            .and_then(|key| key.read("Locale"))
+            .and_then(locale_in)
             .unwrap_or_else(|_| EN_US.into());
         *session.user_locale.lock().get_or_insert(locale)
     })
@@ -103,9 +115,9 @@ fn user_key(below: &str) -> String {
     path
 }
 
-/// The locale that the value `name` of the key at `path` names.
-fn read(path: &str, name: &str) -> Result<u32, NtError> {
-    match registry::read(path, name)? {
+/// The locale that a registry value names.
+fn locale_in(value: (u32, Vec<u8>)) -> Result<u32, NtError> {
+    match value {
         (REG_SZ, text) => Ok(locale::parse(&units(&text))),
         (REG_DWORD, number) => number
             .first_chunk()
@@ -128,20 +140,23 @@ fn until_nul(mut text: Vec<u16>) -> Vec<u16> {
 
 /// `NtSetDefaultLocale`: make `wanted` the locale of the user or of the
 /// system, here and in the registry; 0 takes the one the registry has.
-pub(super) fn set(rq: &Requestor<'_>, for_user: bool, wanted: u32) -> NtResult {
+pub(super) fn set(for_user: bool, wanted: u32) -> NtResult {
     let (path, name, digits) = if for_user {
-        (user_key("Control Panel\\International"), "Locale", 8)
+        (user_key(INTERNATIONAL), "Locale", 8)
     } else {
         (LANGUAGE.into(), "Default", 4)
     };
-    // Windows asks for the right to write the system's even to read it.
-    if wanted != 0 || !for_user {
-        may_write(rq, &path)?;
-    }
+    let access = match (wanted, for_user) {
+        (0, true) => KEY_QUERY_VALUE,
+        // Windows asks for the right to write the system's even to read it.
+        (0, false) => KEY_QUERY_VALUE | KEY_SET_VALUE,
+        _ => KEY_SET_VALUE,
+    };
+    let key = CallerKey::open(&path, access, false)?;
     let locale = if wanted == 0 {
-        read(&path, name)?
+        key.read(name).and_then(locale_in)?
     } else {
-        registry::write(&path, &[(name, REG_SZ, &locale::format(wanted, digits))])?;
+        key.write(name, REG_SZ, &locale::format(wanted, digits))?;
         wanted
     };
     if !for_user {
@@ -157,31 +172,24 @@ pub(super) fn set(rq: &Requestor<'_>, for_user: bool, wanted: u32) -> NtResult {
 /// Windows 10. 0, which says that the user's profile is in place, makes the
 /// languages the user chose last the ones in use, and leaves a copy of the
 /// machine's in the profile.
-pub(super) fn set_ui_language(rq: &Requestor<'_>, language: u16) -> NtResult {
+pub(super) fn set_ui_language(language: u16) -> NtResult {
+    const PENDING: &str = "PreferredUILanguagesPending";
     if language != 0 {
         return Ok(NtSuccess::SUCCESS);
     }
-    let desktop = user_key("Control Panel\\Desktop");
-    may_write(rq, &desktop)?;
-    if let Ok((kind, chosen)) = registry::read(&desktop, "PreferredUILanguagesPending") {
-        registry::write(&desktop, &[("PreferredUILanguages", kind, &chosen)])?;
-        registry::delete_value(&desktop, "PreferredUILanguagesPending");
+    let desktop = CallerKey::open(&user_key(DESKTOP), KEY_QUERY_VALUE | KEY_SET_VALUE, false)?;
+    if let Ok((kind, chosen)) = desktop.read(PENDING) {
+        desktop.write("PreferredUILanguages", kind, &chosen)?;
+        desktop.delete_value(PENDING)?;
     }
     if let Ok((kind, machine)) = registry::read(SETTINGS, "PreferredUILanguages") {
-        registry::write_path(
-            &user_key("Control Panel\\Desktop\\MuiCached"),
-            &[("MachinePreferredUILanguages", kind, &machine)],
+        CallerKey::open(&user_key(CACHED), KEY_SET_VALUE, true)?.write(
+            "MachinePreferredUILanguages",
+            kind,
+            &machine,
         )?;
     }
     Err(nk_ntabi::nt_err!(STATUS_NO_MORE_ENTRIES))
-}
-
-/// Refuse a caller who may not set the values of the key at `path`.
-fn may_write(rq: &Requestor<'_>, path: &str) -> Result<(), NtError> {
-    const KEY_SET_VALUE: u32 = 2;
-    let mut full = String::from("\\Registry\\");
-    full.push_str(path);
-    registry::open_for_caller(rq, &full, KEY_SET_VALUE, false).map(drop)
 }
 
 /// `NtFlushInstallUILanguage`: confirm the language the system is installed

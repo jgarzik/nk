@@ -92,6 +92,9 @@ pub enum Error {
     /// A key that is not volatile cannot be made under a volatile one
     /// (`STATUS_CHILD_MUST_BE_VOLATILE`).
     ChildMustBeVolatile,
+    /// A symbolic link in a user's hive leads out of the users' hives
+    /// (`STATUS_ACCESS_DENIED`).
+    LinkLeavesUsers,
 }
 
 struct Value {
@@ -281,6 +284,9 @@ const MAX_LINKS: u32 = 32;
 
 /// The name of the root, as paths spell it.
 const ROOT: &[u16] = &[0x52, 0x45, 0x47, 0x49, 0x53, 0x54, 0x52, 0x59];
+
+/// The key the users' hives are below.
+const USERS: &[u16] = &[0x55, 0x53, 0x45, 0x52];
 
 fn same(a: &[u16], b: &[u16]) -> bool {
     nk_rtl::names_equal(a, b)
@@ -685,7 +691,9 @@ impl Hive {
 
     /// The path, below the root, that the link `key` names, a use of
     /// `links` spent on it. A link with no usable target, or a look-up
-    /// that has used up its `links`, leads nowhere (`NotFound`).
+    /// that has used up its `links`, leads nowhere (`NotFound`). One that a
+    /// user could have made does not lead to the system's keys: whoever
+    /// writes to the user's hive would write there.
     fn link_path(&self, key: usize, links: &mut u32) -> Result<Vec<u16>, Error> {
         *links = links.checked_sub(1).ok_or(Error::NotFound)?;
         let (_, kind, data) = self.value(KeyId(key), LINK_VALUE)?;
@@ -713,7 +721,26 @@ impl Hive {
         if !same(&path[first..end], ROOT) {
             return Err(Error::NotFound);
         }
-        Ok(path.split_off(end))
+        let path = path.split_off(end);
+        if self.in_user_hive(key)
+            && !components(&path)
+                .next()
+                .is_some_and(|name| same(name, USERS))
+        {
+            return Err(Error::LinkLeavesUsers);
+        }
+        Ok(path)
+    }
+
+    /// Whether `key` is in a hive below `\Registry\User`, not the place of
+    /// one, which is the system's.
+    fn in_user_hive(&self, key: usize) -> bool {
+        let (mut top, mut above) = (key, 0);
+        while self.keys[top].parent != 0 {
+            top = self.keys[top].parent;
+            above += 1;
+        }
+        above >= 2 && same(&self.keys[top].name, USERS)
     }
 
     /// The key the names `parts` lead to from `key`, one below
@@ -1671,6 +1698,41 @@ mod tests {
         );
         assert_eq!(hive.create(stable, &w("Fleeting")), Ok((fleeting, false)));
         assert_eq!(hive.is_volatile(stable), Ok(false));
+    }
+
+    #[test]
+    fn a_link_in_a_users_hive_does_not_lead_to_the_systems_keys() {
+        let mut hive = Hive::new();
+        let root = hive.root().unwrap();
+        for path in ["Machine", "Machine\\Target", "User", "User\\A", "User\\B"] {
+            hive.create(root, &w(path)).unwrap();
+        }
+        let mut link = |from: &str, to: &str| {
+            let (link, _) = hive.create_with(root, &w(from), true).unwrap();
+            hive.link_to(link, &w(to)).unwrap();
+            let open = hive.open(root, &w(from)).map(|_| ());
+            let reparse = hive.reparse(root, &w(from)).map(|to| to.is_some());
+            (open, reparse)
+        };
+        let refused = Error::LinkLeavesUsers;
+        for (from, to) in [("Existing", "Machine\\Target"), ("None", "Machine\\None")] {
+            assert_eq!(
+                link(&format!("User\\A\\{from}"), &format!("\\Registry\\{to}")),
+                (Err(refused), Err(refused))
+            );
+        }
+        // Within the users' hives, and from the places of hives and the
+        // system's keys, links lead on.
+        for (from, to) in [
+            ("User\\A\\Classes", "User\\B"),
+            ("User\\C", "Machine\\Target"),
+            ("Machine\\D", "Machine\\Target"),
+        ] {
+            assert_eq!(
+                link(from, &format!("\\Registry\\{to}")),
+                (Ok(()), Ok(false))
+            );
+        }
     }
 
     #[test]

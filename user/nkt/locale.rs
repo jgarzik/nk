@@ -30,8 +30,19 @@ const INTERNATIONAL: &str = "\\Registry\\User\\.DEFAULT\\Control Panel\\Internat
 const DESKTOP: &str = "\\Registry\\User\\.DEFAULT\\Control Panel\\Desktop";
 const CACHED: &str = "\\Registry\\User\\.DEFAULT\\Control Panel\\Desktop\\MuiCached";
 
+/// Where a symbolic link put at [`CACHED`] leads: keys only administrators
+/// may write, in the hive of the link and in another.
+const TARGETS: [&str; 2] = [
+    "\\Registry\\User\\.DEFAULT\\Control Panel\\NktTarget",
+    "\\Registry\\Machine\\System\\CurrentControlSet\\Control\\MUI\\NktTarget",
+];
+
+const OBJ_OPENLINK: u32 = 0x100;
+const REG_OPTION_CREATE_LINK: u32 = 2;
+
 const REG_SZ: u32 = 1;
 const REG_DWORD: u32 = 4;
+const REG_LINK: u32 = 6;
 const REG_MULTI_SZ: u32 = 7;
 const KEY_ALL_ACCESS: u32 = 0x000F_003F;
 
@@ -66,6 +77,15 @@ unsafe extern "system" {
         length: u32,
         result: *mut u32,
     ) -> NtStatus;
+    fn NtQuerySecurityObject(
+        object: Handle,
+        information: u32,
+        descriptor: *mut c_void,
+        length: u32,
+        needed: *mut u32,
+    ) -> NtStatus;
+    fn NtSetSecurityObject(object: Handle, information: u32, descriptor: *const c_void)
+    -> NtStatus;
     fn NtOpenProcessToken(process: Handle, access: u32, token: *mut Handle) -> NtStatus;
     fn NtFilterToken(
         token: Handle,
@@ -175,6 +195,12 @@ fn unprivileged(log: &mut Log, f: impl FnOnce(&mut Log)) {
 /// `path`, or its subkey `below`, opened or (`create`) made. Null if it
 /// cannot be.
 fn key(path: &str, below: &str, create: bool) -> Handle {
+    key_with(path, below, create.then_some(0), 0)
+}
+
+/// [`key`], made with the options `create` if there are any, and with
+/// `attributes` besides the usual one.
+fn key_with(path: &str, below: &str, create: Option<u32>, attributes: u32) -> Handle {
     let (mut name, length) = wide_buf::<160>(path);
     let mut length = length;
     if !below.is_empty() {
@@ -192,21 +218,21 @@ fn key(path: &str, below: &str, create: bool) -> Handle {
         length: size_of::<ObjectAttributes>() as u32,
         root_directory: core::ptr::null_mut(),
         object_name: &raw const name,
-        attributes: OBJ_CASE_INSENSITIVE,
+        attributes: OBJ_CASE_INSENSITIVE | attributes,
         security_descriptor: core::ptr::null_mut(),
         security_qos: core::ptr::null_mut(),
     };
     let mut key: Handle = core::ptr::null_mut();
     // SAFETY: every argument is live.
     let _ = unsafe {
-        if create {
+        if let Some(options) = create {
             NtCreateKey(
                 &raw mut key,
                 KEY_ALL_ACCESS,
                 &raw const attributes,
                 0,
                 core::ptr::null(),
-                0,
+                options,
                 core::ptr::null_mut(),
             )
         } else {
@@ -469,6 +495,91 @@ fn refused(log: &mut Log) {
     let _ = unsafe { [NtSetDefaultLocale(0, 0x409), NtSetDefaultLocale(1, 0x409)] };
 }
 
+/// `NtSetDefaultUILanguage(0)` with a symbolic link where the user keeps the
+/// copy of the machine's languages. The caller may write everything of the
+/// user's, but not where the link leads.
+fn linked(log: &mut Log) {
+    const DACL: u32 = 4;
+    /// `SECURITY_DESCRIPTOR` with a null DACL, which lets everybody in.
+    #[repr(C)]
+    struct Open {
+        revision: u16,
+        control: u16,
+        parts: [usize; 4],
+    }
+    let open = Open {
+        revision: 1,
+        control: 4,
+        parts: [0; 4],
+    };
+    let mut before = [0u64; 64];
+    let desktop = key(DESKTOP, "", true);
+    let mut needed = 0u32;
+    // SAFETY: the handle and the buffers are live.
+    let opened = unsafe {
+        [
+            NtQuerySecurityObject(
+                desktop,
+                DACL,
+                (&raw mut before).cast(),
+                size_of_val(&before) as u32,
+                &raw mut needed,
+            ),
+            NtSetSecurityObject(desktop, DACL, (&raw const open).cast()),
+        ]
+    };
+    for below in ["MuiCached\\MachineLanguageConfiguration", "MuiCached"] {
+        delete(key(DESKTOP, below, false));
+    }
+    writeln!(log, "NKT lc.link {opened:x?}").ok();
+    // SAFETY: a plain number.
+    let commit = || unsafe { NtSetDefaultUILanguage(0) };
+    let mut refused = 0;
+    for target in TARGETS {
+        close(key(target, "", true));
+        let link = key_with(CACHED, "", Some(REG_OPTION_CREATE_LINK), 0);
+        let (to, length) = wide_buf::<96>(target);
+        // SAFETY: the name and the text are live.
+        let linked = named("SymbolicLinkValue", |name| unsafe {
+            NtSetValueKey(
+                link,
+                name,
+                0,
+                REG_LINK,
+                to.as_ptr().cast(),
+                (length * 2) as u32,
+            )
+        });
+        close(link);
+        let through = [false, true].map(|create| {
+            let key = key(CACHED, "", create);
+            let followed = !key.is_null();
+            close(key);
+            followed
+        });
+        unprivileged(log, |_| refused = commit());
+        write!(
+            log,
+            "NKT lc.linked {linked:x} through={through:?} refused={refused:x}"
+        )
+        .ok();
+        show(log, "target", target, "MachinePreferredUILanguages");
+        write!(log, " allowed={:x}", commit()).ok();
+        show(log, "target", target, "MachinePreferredUILanguages");
+        writeln!(log).ok();
+        delete(key_with(CACHED, "", None, OBJ_OPENLINK));
+        delete(key(target, "", false));
+    }
+    // No key is there now, so that one has to be made.
+    unprivileged(log, |_| refused = commit());
+    write!(log, "NKT lc.unlinked {refused:x}").ok();
+    show(log, "machine", CACHED, "MachinePreferredUILanguages");
+    writeln!(log).ok();
+    // SAFETY: the handle and what the query wrote are live.
+    let _ = unsafe { NtSetSecurityObject(desktop, DACL, (&raw const before).cast()) };
+    close(desktop);
+}
+
 /// Room for the registry information; the services want it aligned.
 #[repr(C, align(8))]
 struct Info([u8; 2048]);
@@ -575,7 +686,11 @@ fn add(name: &str, lcid: u32, kind: Option<u32>) {
 }
 
 fn remove(name: &str) {
-    let key = key(LANGUAGES, name, false);
+    delete(key(LANGUAGES, name, false));
+}
+
+/// Delete the key `key` is open to, and close it.
+fn delete(key: Handle) {
     // SAFETY: a live key handle or null.
     let _ = unsafe { NtDeleteKey(key) };
     close(key);
@@ -664,6 +779,7 @@ pub(super) fn run(log: &mut Log) {
     locale(log, 1, INTERNATIONAL, "Locale", "00000409");
     ui_language(log);
     refused(log);
+    linked(log);
     mui_arguments(log);
     installed(log);
     state(log, "end");

@@ -81,6 +81,12 @@ flush so recovery logs are never prematurely overwritten.
   of the nearest key above it (`Hive::guard`); `\Registry` carries the one
   Windows puts on its volatile keys, so every key NK makes itself is
   read-only to all but SYSTEM and administrators.
+- **A user's keys:** A user may put a symbolic link anywhere in the user's
+  hive. `Hive` follows none of them out of `\Registry\User`, as Windows does
+  not, and kernel code that works on a user's keys opens each once as a
+  `registry::CallerKey`, with the rights of the caller's token, and does
+  everything through that; the helpers that take a path are for keys only the
+  system may write.
 - **Key-change watches (`ZwNotifyChangeKey`):** Supports sync and async
   watches (async returns `STATUS_PENDING`, triggers once with
   `STATUS_NOTIFY_ENUM_DIR`, writes user IOSB via `DeferredUserOut`, and
