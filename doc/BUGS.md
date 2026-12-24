@@ -64,7 +64,8 @@ proved. Start with the device.
 
 Others exit with `0xc0000409`, `0xc000003a` and `0xc0000034`; `MsMpEng.exe`
 with `0x80000003`, `Upfc.exe` with `0x80070005`, `MpCmdRun.exe` with
-`0xc0000142`. None of these is reduced to a cause.
+`0xc0000142`, `SearchFilterHost.exe` with `0x8007000e`, each time the
+search indexer starts it. None of these is reduced to a cause.
 
 ### The user's locale can be fixed to en-US for a whole session
 
