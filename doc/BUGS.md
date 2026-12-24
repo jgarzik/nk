@@ -40,11 +40,27 @@ power-dependency callbacks it registers through are routines in
 
 ### Services off the logon path end abnormally
 
-`svchost.exe` instances exit with `0xc0000005`, `0xc0000409` and
-`0xc0000034`; `MsMpEng.exe` with `0x80000003`, `Upfc.exe` with
-`0x80070005`, `MpCmdRun.exe` with `0xc0000142`. One of the access
-violations is in `ntdll.dll` under the network location service's
-`IntranetTerminateAuthStateCache`. None is reduced to a cause.
+The `svchost.exe` of the network services (the DNS client and network location
+among them) ends with `0xc0000005`, is started again and ends the same way,
+six times in 90 seconds. A thread-pool callback enters a critical section that
+is all zeroes: `RtlpWaitOnCriticalSection` in `ntdll.dll` writes to address
+0x24. Each time the process has shortly before failed to open
+`\??\WMIDataDevice`, which Windows' kernel makes and NK does not, so its start
+is likely to have been given up with the callback still registered; that is not
+proved. Start with the device.
+
+Others exit with `0xc0000409`, `0xc000003a` and `0xc0000034`; `MsMpEng.exe`
+with `0x80000003`, `Upfc.exe` with `0x80070005`, `MpCmdRun.exe` with
+`0xc0000142`. None of these is reduced to a cause.
+
+### `win32kbase.sys` follows a stale entry in its list of starting processes
+
+Seen once, 88 seconds into a boot, in a thread of `csrss.exe` in session 0: bug
+check 0x3B in `CheckAppStarting`, which walks the list `gppiStarting` and read
+its next entry from memory that had other contents (`0x700000003`). Four
+boots of 260 seconds did not show it. A process's Win32 part was probably
+freed while it was still listed; start at `on_process_exit` in
+`kernel/process/win32.rs`, and at what the pool block was used for since.
 
 ### System calls the boot asks for and NK does not answer
 
