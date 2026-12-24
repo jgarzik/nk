@@ -118,6 +118,7 @@ object::open_by_name(path, root_handle, access, mode)
 
 | Area | NK behavior vs. Windows 10 |
 | --- | --- |
+| Chains of shadow directories | Any number can be put behind one another, as on Windows, but one look-up looks in `nk_object::tree::MAX_SHADOW_STEPS` shadows at most and then fails with `STATUS_INSUFFICIENT_RESOURCES`, so that the namespace is not locked for as long as a caller likes. Windows goes on to the end. |
 | Case sensitivity | Attribute-bearing OB operations honor `OBJ_CASE_INSENSITIVE` and `OB_TYPE_CASE_INSENSITIVE` (`Device`, `Key`, `Directory`, `SymbolicLink`, `Driver`, `File`) gated on `ObCaseInsensitive` (matching Windows 10); kernel-internal helpers without caller attributes compare case-insensitively. |
 | Type statistics & object lists | `OBJECT_TYPE` counts and global object lists are zeroed; `OBJECT_TYPE` instances live forever once created. |
 | Type indices | Each type's index is its slot in NK's table rather than Windows' fixed index. |

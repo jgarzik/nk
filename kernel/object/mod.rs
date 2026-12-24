@@ -144,14 +144,16 @@ const fn own(options: Options) -> Options {
 }
 
 /// The directories in the root, as on Windows. (`\KnownDlls` is created by
-/// `smss.exe`, not `ntoskrnl.exe`.)
+/// `smss.exe`, not `ntoskrnl.exe`.) `\GLOBAL??` is the first, since a
+/// shadow has to be older than the directory it is behind, and any other
+/// directory may be made a process's DOS device map.
 const DIRECTORIES: [&str; 9] = [
+    "GLOBAL??",
     "ArcName",
     "Device",
     "Driver",
     "DriverStores",
     "FileSystem",
-    "GLOBAL??",
     "BaseNamedObjects",
     "KernelObjects",
     "Callback",
@@ -168,7 +170,9 @@ fn status(error: Error) -> NtError {
         Error::Collision => nk_ntabi::nt_err!(STATUS_OBJECT_NAME_COLLISION),
         Error::TypeMismatch => nk_ntabi::nt_err!(STATUS_OBJECT_TYPE_MISMATCH),
         Error::NotEmpty => nk_ntabi::nt_err!(STATUS_DIRECTORY_NOT_EMPTY),
-        Error::NoMemory => nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES),
+        Error::NoMemory | Error::TooManyShadows => {
+            nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES)
+        }
         // Whoever left it unsaid asks again (`with_dos_devices`).
         Error::DosDevicesUnsaid => nk_ntabi::nt_err!(STATUS_OBJECT_NAME_NOT_FOUND),
     }
@@ -1017,7 +1021,8 @@ fn lookup_with_options(
 }
 
 /// As [`lookup_with_options`], enforcing `DIRECTORY_TRAVERSE` (`0x0002`) on
-/// every intermediate object directory traversed along `path` when `mode` is
+/// every object directory `path` goes through, but as on Windows not on the
+/// shadows a name is looked for in, when `mode` is
 /// `UserMode` or `force_access_check` is set (unless the caller holds
 /// `SeChangeNotifyPrivilege`), and returning the effective
 /// `SymbolicLinkAccessMask` cap (if any traversed symbolic link set one).
