@@ -24,17 +24,16 @@ impl Demands {
         }
     }
 
-    /// A thread's state goes from `old` to `new`. Only a continuous state
-    /// is held; any other resets the idle timers once and is over.
+    /// A thread's state goes from `old` to `new`, both continuous.
     pub fn change(&mut self, old: u32, new: u32) {
         for (count, flag) in [
             (&mut self.system, ES_SYSTEM_REQUIRED),
             (&mut self.display, ES_DISPLAY_REQUIRED),
         ] {
-            if holds(new, flag) {
+            if new & flag != 0 {
                 *count = count.saturating_add(1);
             }
-            if holds(old, flag) {
+            if old & flag != 0 {
                 *count = count.saturating_sub(1);
             }
         }
@@ -51,10 +50,6 @@ impl Demands {
         }
         state
     }
-}
-
-const fn holds(state: u32, flag: u32) -> bool {
-    state & ES_CONTINUOUS != 0 && state & flag != 0
 }
 
 #[cfg(test)]
@@ -82,15 +77,6 @@ mod tests {
         demands.change(REST, BOTH);
         demands.change(BOTH, BOTH);
         demands.change(BOTH, REST);
-        assert_eq!(demands.state(), 0);
-    }
-
-    #[test]
-    fn a_request_that_is_not_continuous_is_not_held() {
-        let mut demands = Demands::new();
-        demands.change(REST, ES_SYSTEM_REQUIRED);
-        assert_eq!(demands.state(), 0);
-        demands.change(ES_SYSTEM_REQUIRED, REST);
         assert_eq!(demands.state(), 0);
     }
 }

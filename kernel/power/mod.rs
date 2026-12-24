@@ -181,7 +181,12 @@ pub(super) const SYSTEM_POWER_INFORMATION: i32 = 12;
 pub(super) const SYSTEM_EXECUTION_STATE: i32 = 16;
 
 /// Give the running thread the execution state `new`; returns the one it had.
+/// One that is not continuous only resets the idle timers, of which NK has
+/// none, and leaves the thread's state as it was.
 pub(crate) fn set_execution_state(new: u32) -> u32 {
+    if new & ES_CONTINUOUS == 0 {
+        return crate::kcore::thread::execution_state();
+    }
     let old = crate::kcore::thread::swap_execution_state(new);
     POWER.lock().demands.change(old, new);
     old

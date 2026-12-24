@@ -2527,6 +2527,12 @@ pub(crate) fn current_priority() -> u8 {
     unsafe { priority(me) }
 }
 
+/// The current thread's execution state flags.
+pub(crate) fn execution_state() -> u32 {
+    let irq = arch::InterruptsOff::new();
+    CurrentThread::current().execution_state.get(&irq)
+}
+
 /// Swap the current thread's execution state flags
 /// (`NtSetThreadExecutionState`), returning the previous flags.
 pub(crate) fn swap_execution_state(new_flags: u32) -> u32 {

@@ -19,6 +19,7 @@ NKT info.system: class=221 0:0xc0000004/4/0 3:0xc0000004/4/0 4:0x00000000/4/4 5:
 NKT info.power: level=12 0+0:0xc000000d/0 0+3:0xc0000023/0 0+4:0xc0000023/0 0+15:0xc0000023/0 0+16:0x00000000/16 0+32:0x00000000/16 4+16:0xc0000061/0
 NKT info.power: level=16 0+0:0xc000000d/0 0+3:0xc0000023/0 0+4:0x00000000/4 0+15:0x00000000/4 0+16:0x00000000/4 0+32:0x00000000/4 4+16:0xc0000061/0
 NKT info.execution: set=0x00000000 seen=3 reset=0x00000000/0x80000003
+NKT info.once: before=0x80000000/0x80000002 after=0x80000002 held=2
 NKT alpc.lifecycle: create=0x00000000 conn=1 sync=1 cancel=1 disc=1
 NKT alpc.info: info=1 views=1
 NKT alpc.security: sec=1 ex_sd=1

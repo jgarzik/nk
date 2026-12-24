@@ -122,4 +122,20 @@ pub(super) fn run_info_tests(log: &mut Log) {
         "NKT info.execution: set={set:#010x} seen={seen} reset={reset:#010x}/{previous:#x}"
     )
     .ok();
+    // A state that is not continuous leaves the continuous one in force.
+    let mut seen = [0u32; 3];
+    // SAFETY: `seen` outlives the calls.
+    let held = unsafe {
+        NtSetThreadExecutionState(0x8000_0002, &raw mut seen[0]);
+        NtSetThreadExecutionState(0x0000_0001, &raw mut seen[1]);
+        let (_, buffer) = power(16, 0, 4);
+        NtSetThreadExecutionState(0x8000_0000, &raw mut seen[2]);
+        buffer.0[0] & 2
+    };
+    writeln!(
+        log,
+        "NKT info.once: before={:#x}/{:#x} after={:#x} held={held}",
+        seen[0], seen[1], seen[2]
+    )
+    .ok();
 }
