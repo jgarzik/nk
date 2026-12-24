@@ -71,7 +71,9 @@ pending work before `SYSRETQ`/`IRETQ`/`ERET`:
 - **Jobs (`PsJobType`):** Tracks member processes, session ID, basic/extended
   limits, `NtTerminateJobObject`, and IOCP notifications (`smss`, `csrss`,
   `cmd`). `Process::reference_job` and `take_job` serialize under
-  `JOB_LINK_LOCK`.
+  `JOB_LINK_LOCK`. The user-interface limits are the Win32 subsystem's to
+  enforce: it is told (callout 6) when they are set, when a process with
+  windows joins, and when the job goes, in the session that was told first.
 - **Host silo:** Drivers run in the host silo (`null`), with the 288-slot
   permanent context table, `ETHREAD.Silo` attachment (`-3` default), and
   silo-monitor callbacks under `MONITORS`.

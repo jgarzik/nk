@@ -66,15 +66,6 @@ Others exit with `0xc0000409`, `0xc000003a` and `0xc0000034`; `MsMpEng.exe`
 with `0x80000003`, `Upfc.exe` with `0x80070005`, `MpCmdRun.exe` with
 `0xc0000142`. None of these is reduced to a cause.
 
-### `win32kbase.sys` follows a stale entry in its list of starting processes
-
-Seen once, 88 seconds into a boot, in a thread of `csrss.exe` in session 0: bug
-check 0x3B in `CheckAppStarting`, which walks the list `gppiStarting` and read
-its next entry from memory that had other contents (`0x700000003`). Four
-boots of 260 seconds did not show it. A process's Win32 part was probably
-freed while it was still listed; start at `on_process_exit` in
-`kernel/process/win32.rs`, and at what the pool block was used for since.
-
 ### System calls the boot asks for and NK does not answer
 
 `NtQuerySystemInformation` class 134. It returns its not-implemented status
@@ -287,7 +278,7 @@ The numbers of the callouts the kernel makes through the routine
 `win32k.sys` registers, and their parameter blocks
 (`kernel/process/win32.rs`), are in no header and no public symbol.
 Microsoft's `win32k.sys` takes the numbers the
-module's header lists as NK sends them; those of deletion, of the
+module's header lists as NK sends them, and callout 6 is measured; those of deletion, of the
 composition, core messaging and activation objects, and of error reporting
 are sent in no scenario. A driver that registers a routine of its own with
 `PsEstablishWin32Callouts` on Windows, where no window system has, and logs

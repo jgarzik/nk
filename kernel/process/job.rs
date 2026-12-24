@@ -3,6 +3,7 @@
 
 #![allow(non_snake_case)]
 
+use super::win32::{self, JobChange};
 pub(super) use crate::executive::pushlock::PushLock;
 pub(super) use crate::io::completion;
 pub(super) use crate::kcore::wait;
@@ -194,6 +195,9 @@ pub(super) struct JobInner {
     terminated_processes: u32,
     extended_limits: JobExtendedLimits,
     pub(super) ui_restrictions: u32,
+    /// The session whose Win32 subsystem was told of the limits, once they
+    /// have been set, and is to be told when the job goes.
+    win32_session: Option<u32>,
     iocp: Option<IocpBinding>,
 }
 
@@ -237,6 +241,7 @@ impl Job {
                         terminated_processes: 0,
                         extended_limits: JobExtendedLimits::default(),
                         ui_restrictions: 0,
+                        win32_session: None,
                         iocp: None,
                     },
                 ),
@@ -352,6 +357,11 @@ pub(crate) unsafe extern "C" fn closing(
 pub(crate) unsafe extern "C" fn deleted(body: *mut c_void) {
     crate::process::silo::clear_properties(body.addr());
     let job = body.cast::<Job>();
+    // SAFETY: `job` is live until it is dropped below.
+    let told = unsafe { &*job }.inner.lock().win32_session;
+    if told.is_some() {
+        win32::job_changed(job, told, &JobChange::Deleted);
+    }
     // SAFETY: `job` is live with exclusive access during object deletion.
     let lock_ptr = unsafe { (*job).job_lock.as_ptr() };
     // SAFETY: `lock_ptr` points to the initialized `ERESOURCE` owned by this deleting `Job`.
@@ -418,6 +428,12 @@ pub(crate) fn assign_process(job: &ObRef<Job>, proc: &ObRef<super::process::Proc
     drop(dropped_job);
     match outcome {
         Ok(iocp) => {
+            let told = job.inner.read().win32_session;
+            // A process that gets its Win32 part later is asked for its job
+            // then.
+            if told.is_some() && proc.has_win32_process() {
+                win32::job_changed(job.as_ptr(), told, &JobChange::Joined(proc));
+            }
             post_job_msg(iocp, JOB_OBJECT_MSG_NEW_PROCESS, pid);
             STATUS_SUCCESS
         }
@@ -683,8 +699,21 @@ pub(super) fn set_information_job_object_core(
             Ok(NtSuccess::SUCCESS)
         }
         JobSetInput::UiRestrictions(val) => {
-            job_ref.inner.lock().ui_restrictions = val;
-            Ok(NtSuccess::SUCCESS)
+            // The Win32 subsystem first: it does not let a process in a
+            // limited job in before it knows the limits.
+            crate::kcore::seh::drop_on_unwind(job_ref, |job| {
+                let session = job
+                    .inner
+                    .read()
+                    .win32_session
+                    .or_else(super::session::current_session_id);
+                let status = win32::job_changed(job.as_ptr(), session, &JobChange::Limits(val));
+                let told = NtSuccess::from_status(status)?;
+                let mut inner = job.inner.lock();
+                inner.ui_restrictions = val;
+                inner.win32_session = session;
+                Ok(told)
+            })
         }
         JobSetInput::AssociateCompletionPort(assoc) => {
             let binding = if assoc.completion_port.is_null() {

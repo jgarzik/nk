@@ -15,6 +15,9 @@
 //!      `ActivateActCtx` + `QueryActCtxW` + v6 `comctl32.dll` load +
 //!      `InitCommonControlsEx` + `BUTTON` control creation) plus negative
 //!      missing-dependency failure (`ERROR_SXS_CANT_GEN_ACTCTX = 14001`).
+//!   4. A process in a job with user-interface restrictions, as Windows'
+//!      search indexer starts its filter host, gets its window
+//!      (`nkgui.exe --in-job`, whose exit code says so).
 
 #![no_std]
 #![no_main]
@@ -55,6 +58,12 @@ const GWLP_USERDATA: i32 = -21;
 const UOI_NAME: u32 = 2;
 const INVALID_HANDLE: Handle = (-1isize) as Handle;
 const ERROR_SXS_CANT_GEN_ACTCTX: u32 = 14001;
+const CREATE_SUSPENDED: u32 = 0x4;
+const JOB_OBJECT_BASIC_UI_RESTRICTIONS: i32 = 4;
+/// Every `JOB_OBJECT_UILIMIT_*` there is.
+static JOB_OBJECT_UILIMIT_ALL: u32 = 0xFF;
+/// The exit code of a job member that got its window.
+const WINDOW_MADE: u32 = 0x4E4B;
 const ICC_STANDARD_CLASSES: u32 = 0x0000_4000;
 
 #[repr(C)]
@@ -125,6 +134,28 @@ struct InitCommonControlsExStruct {
     dw_icc: u32,
 }
 
+#[repr(C)]
+struct StartupInfoW {
+    cb: u32,
+    reserved: *mut u16,
+    desktop: *mut u16,
+    title: *mut u16,
+    position_and_size: [u32; 7],
+    flags: u32,
+    show_window: u16,
+    cb_reserved2: u16,
+    reserved2: *mut u8,
+    std_handles: [Handle; 3],
+}
+
+#[repr(C)]
+struct ProcessInformation {
+    process: Handle,
+    thread: Handle,
+    process_id: u32,
+    thread_id: u32,
+}
+
 #[link(name = "ntdll", kind = "raw-dylib")]
 unsafe extern "system" {
     fn NtCreateFile(
@@ -180,6 +211,24 @@ unsafe extern "system" {
     fn LoadLibraryW(lp_lib_file_name: *const u16) -> Hmodule;
     fn GetProcAddress(h_module: Hmodule, lp_proc_name: *const u8) -> *const c_void;
     fn GetLastError() -> u32;
+    fn GetCommandLineW() -> *const u16;
+    fn CreateProcessW(
+        application: *const u16,
+        command_line: *mut u16,
+        process_attributes: *const c_void,
+        thread_attributes: *const c_void,
+        inherit_handles: Bool,
+        creation_flags: u32,
+        environment: *const c_void,
+        current_directory: *const u16,
+        startup_info: *const StartupInfoW,
+        process_information: *mut ProcessInformation,
+    ) -> Bool;
+    fn CreateJobObjectW(attributes: *const c_void, name: *const u16) -> Handle;
+    fn SetInformationJobObject(job: Handle, class: i32, info: *const c_void, length: u32) -> Bool;
+    fn AssignProcessToJobObject(job: Handle, process: Handle) -> Bool;
+    fn ResumeThread(thread: Handle) -> u32;
+    fn GetExitCodeProcess(process: Handle, code: *mut u32) -> Bool;
     fn CreateActCtxW(p_act_ctx: *const ActCtxW) -> Handle;
     fn ActivateActCtx(h_act_ctx: Handle, lp_cookie: *mut usize) -> Bool;
     fn DeactivateActCtx(dw_flags: u32, ul_cookie: usize) -> Bool;
@@ -532,6 +581,141 @@ fn contains_ascii_ci(hay: &[u16], needle: &str) -> bool {
     false
 }
 
+/// Whether this is the copy [`window_in_restricted_job`] starts.
+fn is_job_member() -> bool {
+    // SAFETY: the process's command line, which ends in a NUL.
+    let line = unsafe { GetCommandLineW() };
+    let mut text = [0u16; 256];
+    for (i, unit) in text.iter_mut().enumerate() {
+        // SAFETY: no unit after the NUL is read.
+        *unit = unsafe { *line.add(i) };
+        if *unit == 0 {
+            return contains_ascii_ci(&text[..i], "--in-job");
+        }
+    }
+    false
+}
+
+/// Make a window and end with [`WINDOW_MADE`], or with the error.
+fn job_member() -> ! {
+    let (class, _) = encode_wide_nul::<16>("STATIC");
+    // SAFETY: a window class of the system's and no parameters.
+    let hwnd = unsafe {
+        CreateWindowExW(
+            0,
+            class.as_ptr(),
+            class.as_ptr(),
+            WS_OVERLAPPEDWINDOW,
+            0,
+            0,
+            100,
+            100,
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+        )
+    };
+    let code = if hwnd.is_null() {
+        // SAFETY: query last error.
+        unsafe { GetLastError() }
+    } else {
+        WINDOW_MADE
+    };
+    loop {
+        // SAFETY: ends this process.
+        unsafe { NtTerminateProcess(INVALID_HANDLE, code as NtStatus) };
+    }
+}
+
+/// Start a copy of this program in a job with every user-interface
+/// restriction and give its exit code, or the step that failed.
+fn window_in_restricted_job() -> Result<u32, &'static str> {
+    let mut path = [0u16; 260];
+    // SAFETY: valid buffer of that length.
+    if unsafe { GetModuleFileNameW(core::ptr::null_mut(), path.as_mut_ptr(), 260) } == 0 {
+        return Err("path");
+    }
+    // SAFETY: neither attributes nor a name.
+    let job = unsafe { CreateJobObjectW(core::ptr::null(), core::ptr::null()) };
+    if job.is_null() {
+        return Err("job");
+    }
+    // SAFETY: the class takes one `u32`.
+    let set = unsafe {
+        SetInformationJobObject(
+            job,
+            JOB_OBJECT_BASIC_UI_RESTRICTIONS,
+            (&raw const JOB_OBJECT_UILIMIT_ALL).cast(),
+            4,
+        )
+    };
+    if set == 0 {
+        return Err("restrict");
+    }
+    let (mut line, _) = encode_wide_nul::<32>("nkgui.exe --in-job");
+    let startup = StartupInfoW {
+        cb: size_of::<StartupInfoW>() as u32,
+        reserved: core::ptr::null_mut(),
+        desktop: core::ptr::null_mut(),
+        title: core::ptr::null_mut(),
+        position_and_size: [0; 7],
+        flags: 0,
+        show_window: 0,
+        cb_reserved2: 0,
+        reserved2: core::ptr::null_mut(),
+        std_handles: [core::ptr::null_mut(); 3],
+    };
+    let mut made = ProcessInformation {
+        process: core::ptr::null_mut(),
+        thread: core::ptr::null_mut(),
+        process_id: 0,
+        thread_id: 0,
+    };
+    // SAFETY: NUL-terminated strings and valid local blocks.
+    let started = unsafe {
+        CreateProcessW(
+            path.as_ptr(),
+            line.as_mut_ptr(),
+            core::ptr::null(),
+            core::ptr::null(),
+            0,
+            CREATE_SUSPENDED,
+            core::ptr::null(),
+            core::ptr::null(),
+            &raw const startup,
+            &raw mut made,
+        )
+    };
+    if started == 0 {
+        return Err("start");
+    }
+    // SAFETY: live handles of this process.
+    if unsafe { AssignProcessToJobObject(job, made.process) } == 0 {
+        // SAFETY: as above.
+        unsafe { NtTerminateProcess(made.process, 1) };
+        return Err("assign");
+    }
+    let timeout: i64 = -300_000_000; // 30 s
+    // SAFETY: live handles of this process.
+    let waited = unsafe {
+        ResumeThread(made.thread);
+        NtWaitForSingleObject(made.process, 0, &raw const timeout)
+    };
+    let mut code = 0;
+    // SAFETY: a live handle and a valid local.
+    if waited != STATUS_SUCCESS || unsafe { GetExitCodeProcess(made.process, &raw mut code) } == 0 {
+        return Err("wait");
+    }
+    // SAFETY: handles of this process, not used again.
+    unsafe {
+        NtClose(made.thread);
+        NtClose(made.process);
+        NtClose(job);
+    }
+    Ok(code)
+}
+
 const COMCTL_V6_MANIFEST: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
   <dependency>
@@ -583,6 +767,10 @@ pub extern "C" fn mainCRTStartup() -> ! {
         loop {
             core::hint::spin_loop();
         }
+    }
+
+    if is_job_member() {
+        job_member();
     }
 
     display_ascii("nkgui(S1): started in interactive Session 1!\r\n");
@@ -710,6 +898,19 @@ pub extern "C" fn mainCRTStartup() -> ! {
     )
     .ok();
     if !nest_ok {
+        all_ok = false;
+    }
+
+    // A process in a job with user-interface restrictions gets its window.
+    let in_job = window_in_restricted_job();
+    let job_ok = in_job == Ok(WINDOW_MADE);
+    writeln!(
+        log,
+        "WIN32-GUI-JOB={} {in_job:x?}",
+        if job_ok { "OK" } else { "FAIL" }
+    )
+    .ok();
+    if !job_ok {
         all_ok = false;
     }
 
