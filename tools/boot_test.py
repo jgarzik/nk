@@ -2033,6 +2033,16 @@ def run_winpe_wim_scenario(name, sc, directory, interactive=False):
             try:
                 session = QmpSession(directory, stop_event=stop_event)
                 try:
+                    # Setup's window takes the keyboard when it opens, and
+                    # covers a prompt opened before it: let it open first.
+                    setup_ppm = directory / "frame_winpe_setup_window.ppm"
+                    while guest_alive() and time.monotonic() < deadline:
+                        session.execute("screendump", {"filename": str(setup_ppm.resolve())})
+                        if screendump.setup_window_visible(*screendump.read_ppm(setup_ppm)):
+                            break
+                        time.sleep(0.5)
+                    else:
+                        host_errors.append("Windows Setup did not show its first page")
                     while not setup_prompt.is_set() and guest_alive():
                         remaining = deadline - time.monotonic()
                         if remaining <= 0:

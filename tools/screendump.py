@@ -176,6 +176,19 @@ def non_black_pixels(rgb: bytes, threshold: int = 16) -> int:
     return count
 
 
+def setup_window_visible(width: int, height: int, rgb: bytes) -> bool:
+    """Whether Windows Setup has drawn its first page.
+
+    The page is the colour of the desktop behind it; its white list boxes are
+    what tells it apart. They hold far more white than the borders and buttons
+    of a console window, and far less than a blank white screen.
+    """
+    white = sum(
+        rgb[at : at + 3] == b"\xff\xff\xff" for at in range(0, width * height * 3, 3)
+    )
+    return 8_000 <= white <= width * height // 4
+
+
 def find_console_client_rect(
     width: int,
     height: int,
