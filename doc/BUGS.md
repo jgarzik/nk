@@ -160,3 +160,16 @@ its status at `DISPATCH_LEVEL` with no room, are NK's choices
 (`kernel/kcore/expand.rs`). A driver would call it with sizes from 0 up at
 each IRQL, report `IoGetStackLimits` from inside the routine, nest it until
 it fails, and call the three routines with each argument varied.
+
+### Mounting: the walk when file systems answer differently
+
+Where one file system fails a mount request and another refuses the volume,
+NK reports the last answer, and it asks every file system even after one
+met a device that cannot be read (`lib/io/mount.rs`). What was measured has
+all of them answering alike. A disk that cannot be read is opened slowly on
+Windows (some 16 seconds of retries an open once it settles), which may mean
+that the first such answer ends the walk there. Nor is it known whether
+Windows reads `IoStatus.Information` of a failed mount request. A test file
+system would register beside another, answer each mount request with a
+status and an information value it is told, and count the requests that
+reach the one behind it.

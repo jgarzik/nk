@@ -2,13 +2,12 @@
 //! be mounted on (one with a volume parameter block, `VPB`) is opened.
 //!
 //! Unless the open is a direct device open ([`direct_open`]), the
-//! block must be mounted first ([`mounted`]), as Windows'
-//! `IopCheckVpbMounted` does: a locked volume refuses the open
+//! block must be mounted first ([`mounted`]): a locked volume refuses the open
 //! (`STATUS_ACCESS_DENIED`); an unmounted one is offered to the
 //! registered file systems (`io::fs`), the open's requests then going to
 //! the volume device the one that took it put in the block
-//! (`file::related_device`). The block is then initialised as
-//! `IopMountInitializeVpb` does it ([`mounted_by`]). A RAW volume stays
+//! (`file::related_device`). The I/O manager then marks the block
+//! ([`mounted_by`]). A RAW volume stays
 //! mounted until its device is deleted and nothing is open on it
 //! ([`device_deleted`]); another file system's volume is that file
 //! system's to dismount.
@@ -23,11 +22,11 @@ use nk_ntabi::status::*;
 #[cfg(feature = "selftest")]
 pub(crate) use crate::testhooks::mount_count;
 
-/// The lock Windows keeps for every block (`IopVpbSpinLock`): each
+/// The lock of every block, the one `IoAcquireVpbSpinLock` takes: each
 /// block's `Flags`, `DeviceObject` and `ReferenceCount` change under it.
 pub(super) static VPB_LOCK: SpinLock<()> = SpinLock::new(Rank::Vpb, ());
 
-/// Acquire `VPB_LOCK` (`IopVpbSpinLock`) for synchronized `VPB` inspection.
+/// Acquire `VPB_LOCK` for synchronized `VPB` inspection.
 pub(super) fn lock_vpb() -> crate::kcore::spinlock::Guard<'static, ()> {
     VPB_LOCK.lock()
 }
@@ -94,8 +93,9 @@ pub(crate) unsafe fn flags(vpb: *mut VPB) -> u16 {
 /// `target`, and filled in the block: mark it mounted (raw-mountable
 /// still if it was, and open to direct writes if `last`, RAW, took it),
 /// size the volume device's stack for the device beneath it, point its
-/// extension at the block and count the mount, as Windows'
-/// `IopMountInitializeVpb` does.
+/// extension at the block and count the mount. The flags are those
+/// [`VPB`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/ns-wdm-_vpb)
+/// documents the I/O manager to set.
 ///
 /// # Safety
 /// `real` and `target` are live; the file system has put its volume

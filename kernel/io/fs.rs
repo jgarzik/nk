@@ -8,11 +8,10 @@
 //! registered at boot). Opening a device with a volume parameter block
 //! that nothing is mounted on (`io::mount`) walks the queue for the
 //! device's type with `IRP_MN_MOUNT_VOLUME` until one file system takes
-//! the volume, as Windows' `IopMountVolume` does: the rules of the walk
-//! are `nk_io::mount`, read in the pinned kernel, the mounts of one
-//! device are serialised by its `DeviceLock`, and the queue is not held
-//! while a file system is asked: one that registers or goes meanwhile
-//! sends the walk back to the head.
+//! the volume. The rules of the walk, and where they come from, are
+//! `nk_io::mount`; the mounts of one device are serialised by its
+//! `DeviceLock`, and the queue is not held while a file system is asked:
+//! one that registers or goes meanwhile sends the walk back to the head.
 
 #![allow(non_snake_case)]
 
@@ -57,8 +56,8 @@ pub(super) struct Database {
     pub(super) notifications: Vec<FsNotificationSlot>,
 }
 
-/// Windows keeps this under `IopDatabaseResource`. NK holds its lock
-/// only to look at or change the queues, never across a request.
+/// The lock is held only to look at or change the queues, never across a
+/// request.
 pub(super) static DATABASE: SpinLock<Database> = SpinLock::new(
     Rank::TableLeaf,
     Database {
@@ -221,8 +220,8 @@ pub(crate) fn stop_mounting() {
 
 /// The first control device on the disk, CD-ROM and tape queues that is
 /// not in `sent`, counted: the next base file system to send its
-/// shutdown request. The queues are looked at afresh each time, as
-/// Windows walks them, since a file system unregisters as it shuts down.
+/// shutdown request. The queues are looked at afresh each time, since a
+/// file system unregisters as it shuts down.
 pub(crate) fn next_base(sent: &[usize]) -> Option<*mut DEVICE_OBJECT> {
     let database = DATABASE.lock();
     let device = database.queues[..3]
@@ -236,8 +235,8 @@ pub(crate) fn next_base(sent: &[usize]) -> Option<*mut DEVICE_OBJECT> {
     Some(device)
 }
 
-/// Mount a volume on `real`, a device with a volume parameter block,
-/// as Windows' `IopMountVolume` does. `allow_raw`: the open names the
+/// Mount a volume on `real`, a device with a volume parameter block.
+/// `allow_raw`: the open names the
 /// device itself. `STATUS_SUCCESS` also when another mount got there
 /// first.
 ///
@@ -279,7 +278,7 @@ pub(crate) unsafe fn mount_volume(real: *mut DEVICE_OBJECT, allow_raw: bool) -> 
     })
 }
 
-/// `IopMountVolume` with the device's lock held.
+/// [`mount_volume`] with the device's lock held.
 ///
 /// # Safety
 /// As [`mount_volume`].
@@ -314,7 +313,7 @@ unsafe fn mount_locked(real: *mut DEVICE_OBJECT, allow_raw: bool) -> NTSTATUS {
         let target = target_guard.as_ptr();
         let queue = index(rules::mount_queue(real_dev.device_type()));
         let raw_block = flags & VPB_RAW_MOUNT != 0;
-        let mut status = STATUS_UNSUCCESSFUL;
+        let mut status = STATUS_UNRECOGNIZED_VOLUME;
         let mut at = 0;
         enum Pick {
             Stop,
@@ -324,7 +323,6 @@ unsafe fn mount_locked(real: *mut DEVICE_OBJECT, allow_raw: bool) -> NTSTATUS {
         enum Step {
             Mounted,
             Continue(usize),
-            Break,
         }
         loop {
             let pick = {
@@ -372,20 +370,14 @@ unsafe fn mount_locked(real: *mut DEVICE_OBJECT, allow_raw: bool) -> NTSTATUS {
             let step = kcore::seh::drop_on_unwind(DeviceRefGuard(cdo), |cdo_guard| {
                 let cdo = cdo_guard.0;
                 // SAFETY: `cdo` is counted by `cdo_guard`, `target` by `target_guard`, and `vpb` belongs to `real`.
-                let (answer, information) = unsafe { ask(cdo, target, vpb, allow_raw) };
+                let answer = unsafe { ask(cdo, target, vpb, allow_raw) };
                 status = answer;
                 trace(format_args!(
                     "{real:p}: file system {cdo:p} answered {:#x}",
                     answer.cast_unsigned()
                 ));
                 let changed = DATABASE.lock().changes != changes;
-                match rules::next(
-                    answer.cast_unsigned(),
-                    information,
-                    changed,
-                    allow_raw,
-                    last,
-                ) {
+                match rules::next(answer.cast_unsigned(), changed) {
                     Next::Mounted => Step::Mounted,
                     Next::LoadFileSystem => {
                         // SAFETY: `cdo` is counted by `cdo_guard`.
@@ -402,8 +394,6 @@ unsafe fn mount_locked(real: *mut DEVICE_OBJECT, allow_raw: bool) -> NTSTATUS {
                     }
                     Next::Next => Step::Continue(at + 1),
                     Next::Restart => Step::Continue(0),
-                    Next::Raw => Step::Continue(len - 1),
-                    Next::Stop => Step::Break,
                 }
             });
             match step {
@@ -413,7 +403,6 @@ unsafe fn mount_locked(real: *mut DEVICE_OBJECT, allow_raw: bool) -> NTSTATUS {
                     break;
                 }
                 Step::Continue(next_at) => at = next_at,
-                Step::Break => break,
             }
         }
         status
@@ -422,9 +411,7 @@ unsafe fn mount_locked(real: *mut DEVICE_OBJECT, allow_raw: bool) -> NTSTATUS {
 
 /// Send the file system whose control device is `cdo` the request to
 /// mount `vpb`'s volume, whose device stack's top is `target`, and wait
-/// for its answer. Returns the status, and the information the file
-/// system returned with it if it pended the request (Windows reads it
-/// only then).
+/// for its answer.
 ///
 /// # Safety
 /// `cdo` is counted; `target` and `vpb` are live.
@@ -433,7 +420,7 @@ unsafe fn ask(
     target: *mut DEVICE_OBJECT,
     vpb: *mut VPB,
     allow_raw: bool,
-) -> (NTSTATUS, usize) {
+) -> NTSTATUS {
     // SAFETY: caller guarantees `cdo` is counted and live.
     let cdo_dev = unsafe { device::DevPtr::from_raw(cdo) };
     // SAFETY: caller guarantees `target` is live for the mount walk.
@@ -448,7 +435,7 @@ unsafe fn ask(
         .filter(|&n| n < i8::MAX)
         .unwrap_or(i8::MAX - 1);
     let Some(req) = irp::FreshIrp::try_new(stack_size) else {
-        return (STATUS_INSUFFICIENT_RESOURCES, 0);
+        return STATUS_INSUFFICIENT_RESOURCES;
     };
     req.as_view()
         .set_flags(IRP_MOUNT_COMPLETION | IRP_PAGING_IO | IRP_SYNCHRONOUS_PAGING_IO);
@@ -463,13 +450,13 @@ unsafe fn ask(
     // held inside `SyncWait` until completion.
     let wait = match unsafe { req.send_sync(&top_dev, irp::SyncSendOpts::kernel(Some(top_ref))) } {
         Ok(w) => w,
-        Err(st) => return (st, 0),
+        Err(st) => return st,
     };
     let outcome = wait.wait_outcome();
     if outcome.dispatch_status == STATUS_PENDING {
-        (outcome.iosb_status, outcome.information)
+        outcome.iosb_status
     } else {
-        (outcome.dispatch_status, 0)
+        outcome.dispatch_status
     }
 }
 
