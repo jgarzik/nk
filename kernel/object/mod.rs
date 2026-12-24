@@ -62,12 +62,25 @@ unsafe impl Send for Entry {}
 // SAFETY: as above.
 unsafe impl Sync for Entry {}
 
+/// A directory of the tree, and what goes with it.
+struct Listed {
+    id: DirId,
+    /// Its object. Null once that is gone, while `shadow` is still to be
+    /// let go of.
+    object: Entry,
+    /// Its shadow directory, which lives as long as it does.
+    shadow: Option<ObRef<object::DirectoryBody>>,
+}
+
 struct Namespace {
     tree: Tree<Entry>,
     /// The root directory's object.
     root: Entry,
-    /// Every other directory's object.
-    directories: Vec<(DirId, Entry)>,
+    /// Every other directory.
+    directories: Vec<Listed>,
+    /// A thread is letting go of the shadows of directories that are gone
+    /// ([`directory_deleted`]).
+    letting_go: bool,
     /// The private namespaces: the key of the boundary descriptor each
     /// is known by (`nk_object::boundary`), and its directory, on which
     /// the list holds a reference.
@@ -80,6 +93,7 @@ static NAMESPACE: PushLock<Namespace> = PushLock::ranked(
         tree: Tree::new(),
         root: Entry(core::ptr::null_mut(), false),
         directories: Vec::new(),
+        letting_go: false,
         private: Vec::new(),
     },
 );
@@ -100,6 +114,16 @@ const fn tree_options(case_insensitive: bool, open_link: bool) -> Options {
         case_insensitive,
         open_link,
         dos_devices: None,
+        own_entries: false,
+    }
+}
+
+/// The same, looking in no directory's shadow: how a path is read that an
+/// entry is to be added at.
+const fn own(options: Options) -> Options {
+    Options {
+        own_entries: true,
+        ..options
     }
 }
 
@@ -175,8 +199,8 @@ fn directory(ns: &Namespace, dir: DirId) -> *mut u8 {
     }
     ns.directories
         .iter()
-        .find(|(id, _)| *id == dir)
-        .map_or(core::ptr::null_mut(), |(_, object)| object.0)
+        .find(|listed| listed.id == dir)
+        .map_or(core::ptr::null_mut(), |listed| listed.object.0)
 }
 
 /// The directory the object at `object_addr` is, if it is one of the tree's.
@@ -186,19 +210,34 @@ fn dir_of(ns: &Namespace, object_addr: usize) -> Option<DirId> {
     }
     ns.directories
         .iter()
-        .find(|(_, directory)| directory.0.addr() == object_addr)
-        .map(|(id, _)| *id)
+        .find(|listed| listed.object.0.addr() == object_addr)
+        .map(|listed| listed.id)
 }
 
-/// Record that `entry` is directory `dir`. The table holds
-/// what it needs and no more, so that a directory made and removed
-/// leaves the memory in use as it was. `false` without memory.
-fn record(ns: &mut Namespace, dir: DirId, entry: Entry) -> bool {
+/// Record that `object` is the new directory `dir`, whose shadow is
+/// `shadow`. The table holds what it needs and no more, so that a directory
+/// made and removed leaves the memory in use as it was. Without memory
+/// nothing is recorded, and `dir` is for the caller to release.
+fn record(
+    ns: &mut Namespace,
+    dir: DirId,
+    object: *mut u8,
+    shadow: Option<&ObRef<object::DirectoryBody>>,
+) -> Result<(), NtError> {
     if ns.directories.try_reserve_exact(1).is_err() {
-        return false;
+        return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
     }
-    ns.directories.push((dir, entry));
-    true
+    if let Some(shadow) = shadow {
+        let id = dir_of(ns, shadow.as_ptr().addr())
+            .ok_or(nk_ntabi::nt_err!(STATUS_OBJECT_TYPE_MISMATCH))?;
+        ns.tree.set_shadow(dir, Some(id)).map_err(status)?;
+    }
+    ns.directories.push(Listed {
+        id: dir,
+        object: Entry(object, false),
+        shadow: shadow.cloned(),
+    });
+    Ok(())
 }
 
 /// Make `directory` the private namespace that the boundary descriptor
@@ -294,9 +333,7 @@ pub(crate) fn init() -> Result<(), &'static str> {
             .tree
             .create_directory(None, &path, OPTIONS)
             .map_err(|_| NO_MEMORY)?;
-        if !record(&mut ns, dir, Entry(body, false)) {
-            return Err(NO_MEMORY);
-        }
+        record(&mut ns, dir, body, None).map_err(|_| NO_MEMORY)?;
         // SAFETY: `body` is a newly created named directory object.
         unsafe { object::set_permanent(body, true) };
         // SAFETY: `body` is a named directory object just inserted into `root`.
@@ -332,9 +369,7 @@ pub(crate) fn init() -> Result<(), &'static str> {
             .tree
             .create_directory(None, &path, OPTIONS)
             .map_err(|_| NO_MEMORY)?;
-        if !record(&mut ns, dir, Entry(body, false)) {
-            return Err(NO_MEMORY);
-        }
+        record(&mut ns, dir, body, None).map_err(|_| NO_MEMORY)?;
         // SAFETY: `body` is a newly created directory object.
         unsafe { object::set_permanent(body, true) };
         // SAFETY: `body` is a named directory object just inserted under `\FileSystem`.
@@ -1698,7 +1733,7 @@ fn check_namespace_create(
         return Ok(());
     }
     let need_traverse = !crate::security::subject_has_traverse_privilege();
-    let options = tree_options(case_insensitive, false);
+    let options = own(tree_options(case_insensitive, false));
     let (visited_refs, parent_ref, already_exists) = {
         let ns = NAMESPACE.read();
         let start_id = match start {
@@ -1755,12 +1790,14 @@ fn check_namespace_create(
 /// `OBJ_EXCLUSIVE`, `OBJ_OPENIF`, and `OBJ_CASE_INSENSITIVE` in `attributes`
 /// and enforcing `OBJ_PERMANENT` privilege and parent
 /// `DIRECTORY_CREATE_SUBDIRECTORY` / `DIRECTORY_TRAVERSE` checks for
-/// `UserMode` callers.
+/// `UserMode` callers. A directory that existed keeps the shadow it has:
+/// `shadow` is a new one's.
 pub(crate) fn create_directory_with_sd_ref(
     start: Option<&ObRef<object::DirectoryBody>>,
     path: &[u16],
     attributes: u32,
     sd: Option<&[u8]>,
+    shadow: Option<&ObRef<object::DirectoryBody>>,
     rq: &crate::syscall::capture::Requestor<'_>,
 ) -> Result<(ObRef<object::DirectoryBody>, bool), NtError> {
     create_directory_with_sd_inner(
@@ -1771,6 +1808,7 @@ pub(crate) fn create_directory_with_sd_ref(
         (attributes & nk_ntabi::ob::OBJ_OPENIF) != 0,
         is_case_insensitive(attributes, Some(&object::DIRECTORY_TYPE)),
         sd,
+        shadow,
         rq.mode(),
     )
 }
@@ -1792,6 +1830,7 @@ pub(crate) fn create_kernel_directory_with_sd_ref(
         open_if,
         true,
         sd,
+        None,
         crate::syscall::capture::PreviousMode::Kernel,
     )
 }
@@ -1813,6 +1852,7 @@ pub(crate) fn create_kernel_directory(
         false,
         true,
         sd.as_deref(),
+        None,
         crate::syscall::capture::PreviousMode::Kernel,
     )
     .map(drop)
@@ -1827,6 +1867,7 @@ fn create_directory_with_sd_inner(
     open_if: bool,
     case_insensitive: bool,
     sd: Option<&[u8]>,
+    shadow: Option<&ObRef<object::DirectoryBody>>,
     mode: crate::syscall::capture::PreviousMode,
 ) -> Result<(ObRef<object::DirectoryBody>, bool), NtError> {
     check_namespace_create(
@@ -1864,9 +1905,9 @@ fn create_directory_with_sd_inner(
     let mut ns = NAMESPACE.lock();
     if path.is_empty() {
         let dir = ns.tree.new_directory().map_err(status)?;
-        if !record(&mut ns, dir, Entry(body, false)) {
+        if let Err(status) = record(&mut ns, dir, body, shadow) {
             ns.tree.release(dir).ok();
-            return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
+            return Err(status);
         }
         // SAFETY: the object made above.
         unsafe { object::set_permanent(body, permanent) };
@@ -1881,10 +1922,10 @@ fn create_directory_with_sd_inner(
     };
     match ns.tree.create_directory(start, path, options) {
         Ok(dir) => {
-            if !record(&mut ns, dir, Entry(body, false)) {
+            if let Err(status) = record(&mut ns, dir, body, shadow) {
                 ns.tree.detach(dir);
                 ns.tree.release(dir).ok();
-                return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
+                return Err(status);
             }
             let parent = ns
                 .tree
@@ -1899,7 +1940,7 @@ fn create_directory_with_sd_inner(
             Ok((created, false))
         }
         Err(Error::Collision) if open_if => {
-            let outcome = ns.tree.lookup(start, path, options).map_err(status)?;
+            let outcome = ns.tree.lookup(start, path, own(options)).map_err(status)?;
             match outcome.found {
                 Found::Directory(dir) if outcome.remainder.is_empty() => {
                     let existing = directory(&ns, dir);
@@ -2176,7 +2217,7 @@ pub(super) unsafe fn insert_named_ref(
             Ok(None)
         }
         Err(Error::Collision) if open_if => {
-            let outcome = ns.tree.lookup(start, path, options).map_err(status)?;
+            let outcome = ns.tree.lookup(start, path, own(options)).map_err(status)?;
             match outcome.found {
                 Found::Object(&Entry(existing, _)) if outcome.remainder.is_empty() => {
                     // SAFETY: `existing` is live under `NAMESPACE.lock()`.
@@ -2343,7 +2384,7 @@ fn create_event_with_sd_inner(
             Ok((created, false))
         }
         Err(Error::Collision) if open_if => {
-            let outcome = ns.tree.lookup(start, path, options).map_err(status)?;
+            let outcome = ns.tree.lookup(start, path, own(options)).map_err(status)?;
             match outcome.found {
                 Found::Object(&Entry(existing, _)) if outcome.remainder.is_empty() => {
                     // SAFETY: `existing` is live under `NAMESPACE.lock()`.
@@ -2747,18 +2788,43 @@ pub(crate) unsafe extern "C" fn directory_deleted(object: *mut core::ffi::c_void
     let Some(at) = ns
         .directories
         .iter()
-        .position(|(_, directory)| directory.0 == object.cast())
+        .position(|listed| listed.object.0 == object.cast())
     else {
         // It never became a directory of the tree.
         return;
     };
-    let (dir, _) = ns.directories.swap_remove(at);
-    ns.directories.shrink_to_fit();
+    let dir = ns.directories[at].id;
     if ns.tree.release(dir).is_err() {
         crate::debug::bugcheck(format_args!(
             "a directory object was deleted while it had a name or entries"
         ));
     }
+    if ns.directories[at].shadow.is_none() {
+        ns.directories.swap_remove(at);
+        ns.directories.shrink_to_fit();
+        return;
+    }
+    // Its shadow goes with it, and that one's shadow with it in turn, as
+    // far as nothing else holds them. A program can make that chain as long
+    // as it likes, so it is followed here and not by the calls to this
+    // routine that dropping each makes.
+    ns.directories[at].object = Entry(core::ptr::null_mut(), false);
+    if ns.letting_go {
+        return;
+    }
+    ns.letting_go = true;
+    while let Some(at) = ns
+        .directories
+        .iter()
+        .position(|listed| listed.object.0.is_null())
+    {
+        let gone = ns.directories.swap_remove(at);
+        ns.directories.shrink_to_fit();
+        drop(ns);
+        drop(gone);
+        ns = NAMESPACE.lock();
+    }
+    ns.letting_go = false;
 }
 
 #[cfg(feature = "selftest")]

@@ -25,6 +25,7 @@ mod csq;
 mod diskio;
 mod display;
 mod dma;
+mod dos_devices;
 mod dpc;
 mod driver_api;
 mod echo;

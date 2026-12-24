@@ -315,16 +315,36 @@ pub(crate) fn query_mutant(
 
 // ---- Directories, symbolic links, generic handle/object queries ---------
 
-/// `NtCreateDirectoryObjectEx`.
+/// `NtCreateDirectoryObjectEx`: a directory in which a name it lacks is
+/// looked for in the directory `shadow_directory_handle` is a handle to
+/// (`nk_object::tree`). Bit 0 of `flags` is accepted, and nothing was seen to
+/// differ with it on Windows.
 pub(crate) fn create_directory_object_ex(
     rq: &Requestor<'_>,
     directory_handle: UserOut<'_, Handle>,
     desired_access: u32,
     object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
-    _shadow_directory_handle: Handle,
-    _flags: u32,
+    shadow_directory_handle: Handle,
+    flags: u32,
 ) -> NtResult {
-    create_directory_object(rq, directory_handle, desired_access, object_attributes)
+    if flags & !1 != 0 {
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER_5));
+    }
+    let shadow = if shadow_directory_handle.is_null() {
+        None
+    } else {
+        Some(super::handle::lookup::<
+            super::object::DirectoryBody,
+            super::object::DirectorySearch,
+        >(shadow_directory_handle, rq)?)
+    };
+    let oa = object_attributes.capture_oa()?;
+    directory::create_directory_object_core(rq, desired_access, oa, shadow.as_deref(), |pending| {
+        match pending {
+            Some(p) => p.publish_to(directory_handle),
+            None => directory_handle.write(Handle::NULL),
+        }
+    })
 }
 
 /// `NtCreateDirectoryObject`.
@@ -334,11 +354,14 @@ pub(crate) fn create_directory_object(
     desired_access: u32,
     object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
 ) -> NtResult {
-    let oa = object_attributes.capture_oa()?;
-    directory::create_directory_object_core(rq, desired_access, oa, |pending| match pending {
-        Some(p) => p.publish_to(directory_handle),
-        None => directory_handle.write(Handle::NULL),
-    })
+    create_directory_object_ex(
+        rq,
+        directory_handle,
+        desired_access,
+        object_attributes,
+        Handle::NULL,
+        0,
+    )
 }
 
 /// `NtOpenDirectoryObject`.

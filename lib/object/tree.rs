@@ -48,6 +48,17 @@
 //! A link as the last component is followed too, unless the caller asks
 //! for the link itself ([`Options::open_link`]).
 //!
+//! # Shadow directories
+//!
+//! A directory may have a shadow ([`Tree::set_shadow`]): a name the
+//! directory lacks is then looked for in the shadow, in the shadow's own,
+//! and so on. That is for finding only. A new entry goes into the
+//! directory the path names ([`Options::own_entries`]), even if the shadow
+//! has the name; every directory on the way to it must be found without a
+//! shadow; and an enumeration shows a directory's own entries. A
+//! subdirectory that both have is the directory's own, and hides all that
+//! is below the shadow's.
+//!
 //! # `\??`, `\GLOBAL??` and `\DosDevices`
 //!
 //! On Windows `\??` is not an entry of the root: it names the calling
@@ -131,6 +142,8 @@ pub struct Options {
     pub open_link: bool,
     /// The directory `\??` names; `None` for `\GLOBAL??`.
     pub dos_devices: Option<DirId>,
+    /// Look in no directory's shadow, as whatever adds an entry does.
+    pub own_entries: bool,
 }
 
 impl Options {
@@ -140,6 +153,7 @@ impl Options {
             case_insensitive,
             open_link: false,
             dos_devices: None,
+            own_entries: false,
         }
     }
 }
@@ -208,6 +222,8 @@ struct Entry<T> {
 struct Directory<T> {
     serial: u64,
     entries: Vec<Entry<T>>,
+    /// Where a name that is not in `entries` is looked for next.
+    shadow: Option<DirId>,
 }
 
 /// Where one pass over a path ended.
@@ -316,6 +332,56 @@ impl<T> Tree<T> {
         }
     }
 
+    /// The directory `dir` falls back on, if it has one still in the tree.
+    fn shadow_of(&self, dir: DirId) -> Option<DirId> {
+        // The root's index is past the end of any table.
+        let directory = self.directories.get(dir.index)?.as_ref()?;
+        let shadow = directory
+            .shadow
+            .filter(|_| directory.serial == dir.serial)?;
+        self.entries_of(shadow).map(|_| shadow)
+    }
+
+    /// The entry of `dir` called `name`, and the directory it is in: `dir`,
+    /// or the first of its shadows that has the name.
+    fn find_entry(&self, dir: DirId, name: &[u16], options: Options) -> Option<(DirId, usize)> {
+        let mut from = Some(dir);
+        while let Some(dir) = from {
+            if let Some(index) = find(self.entries_of(dir)?, name, options.case_insensitive) {
+                return Some((dir, index));
+            }
+            from = self.shadow_of(dir).filter(|_| !options.own_entries);
+        }
+        None
+    }
+
+    /// From now on a name `dir` lacks is looked for in `shadow`, or
+    /// nowhere. `PathNotFound` if either is not in the tree, and
+    /// `NameInvalid` for a shadow of the root, or one whose own shadows
+    /// lead back to `dir`.
+    pub fn set_shadow(&mut self, dir: DirId, shadow: Option<DirId>) -> Result<(), Error> {
+        if dir == DirId::ROOT {
+            return Err(Error::NameInvalid);
+        }
+        if self.entries_of(dir).is_none() {
+            return Err(Error::PathNotFound);
+        }
+        let mut next = shadow;
+        while let Some(below) = next {
+            if below == dir {
+                return Err(Error::NameInvalid);
+            }
+            if self.entries_of(below).is_none() {
+                return Err(Error::PathNotFound);
+            }
+            next = self.shadow_of(below);
+        }
+        if let Some(Some(directory)) = self.directories.get_mut(dir.index) {
+            directory.shadow = shadow;
+        }
+        Ok(())
+    }
+
     /// Walk `path` once, as far as its end, an object or a link to
     /// follow. `reparsed`: the path came from a symbolic link.
     /// Every directory whose entries are searched is pushed to `visited`
@@ -377,14 +443,15 @@ impl<T> Tree<T> {
                 at = end;
                 continue;
             }
-            let entries = self.entries_of(dir).ok_or(Error::PathNotFound)?;
-            let Some(index) = find(entries, name, options.case_insensitive) else {
+            let Some((dir_found, index)) = self.find_entry(dir, name, options) else {
                 return if last {
                     Ok(Step::Stop(Stop::Missing { dir, begin, end }))
                 } else {
                     Err(Error::PathNotFound)
                 };
             };
+            dir = dir_found;
+            let entries = self.entries_of(dir).ok_or(Error::PathNotFound)?;
             match &entries[index].node {
                 Node::Directory(below) if !last => {
                     dir = *below;
@@ -533,6 +600,10 @@ impl<T> Tree<T> {
         path: &[u16],
         options: Options,
     ) -> Result<(DirId, Vec<u16>), Error> {
+        let options = Options {
+            own_entries: true,
+            ..options
+        };
         let (replaced, stop) = self.walk(start, path, options, false)?;
         let path = replaced.as_deref().unwrap_or(path);
         match stop {
@@ -587,6 +658,7 @@ impl<T> Tree<T> {
         self.directories[index] = Some(Directory {
             serial,
             entries: Vec::new(),
+            shadow: None,
         });
         Ok(DirId { index, serial })
     }
@@ -1831,5 +1903,149 @@ mod tests {
         );
         assert_eq!(look(&tree, "\\Device\\SameId", ANY_CASE), ok("obj:42", ""));
         assert_eq!(tree.remove_link_object(&42), 0);
+    }
+
+    /// `\Shadow` with `a`, `b`, `sub\x`, `only\y` and the link `lk`, and
+    /// `\Over`, whose shadow it is, with `b`, `c` and `sub\z`.
+    fn shadowed() -> (Tree<u32>, DirId, DirId) {
+        let mut tree = booted();
+        let shadow = dir(&mut tree, "\\Shadow");
+        dir(&mut tree, "\\Shadow\\sub");
+        dir(&mut tree, "\\Shadow\\only");
+        for (path, id) in [("a", 1), ("b", 2), ("sub\\x", 3), ("only\\y", 4)] {
+            object(&mut tree, &format!("\\Shadow\\{path}"), id);
+        }
+        link(&mut tree, "\\Shadow\\lk", "\\Shadow\\a");
+        let over = dir(&mut tree, "\\Over");
+        dir(&mut tree, "\\Over\\sub");
+        for (path, id) in [("b", 12), ("c", 13), ("sub\\z", 15)] {
+            object(&mut tree, &format!("\\Over\\{path}"), id);
+        }
+        tree.set_shadow(over, Some(shadow)).unwrap();
+        (tree, shadow, over)
+    }
+
+    /// What Windows 10 answered to these paths, from the root and from a
+    /// handle to `\Over` alike.
+    #[test]
+    fn a_name_a_directory_lacks_is_looked_for_in_its_shadow() {
+        let (tree, _, over) = shadowed();
+        for (path, want) in [
+            ("a", ok("obj:1", "")),
+            ("A", ok("obj:1", "")),
+            ("b", ok("obj:12", "")),
+            ("c", ok("obj:13", "")),
+            ("sub\\x", Err(Error::NameNotFound)),
+            ("sub\\z", ok("obj:15", "")),
+            ("only\\y", ok("obj:4", "")),
+            ("none", Err(Error::NameNotFound)),
+            ("none\\y", Err(Error::PathNotFound)),
+            ("lk", ok("obj:1", "")),
+            ("a\\q", ok("obj:1", "\\q")),
+        ] {
+            assert_eq!(look_from(&tree, over, path), want, "{path}");
+            assert_eq!(look(&tree, &format!("\\Over\\{path}"), ANY_CASE), want);
+        }
+        assert_eq!(look(&tree, "\\Over\\A", EXACT), Err(Error::NameNotFound));
+        assert_eq!(
+            look(&tree, "\\Over\\lk", THE_LINK),
+            ok("link:\\Shadow\\a", "")
+        );
+        let own = Options {
+            own_entries: true,
+            ..ANY_CASE
+        };
+        assert_eq!(look(&tree, "\\Over\\a", own), Err(Error::NameNotFound));
+        let names: Vec<String> = tree.entries(over).unwrap().map(|(n, _)| s(n)).collect();
+        assert_eq!(names, ["sub", "b", "c"]);
+    }
+
+    #[test]
+    fn a_new_entry_never_goes_into_a_shadow() {
+        let (mut tree, shadow, over) = shadowed();
+        let put = |tree: &mut Tree<u32>, path: &str, id| {
+            tree.insert_object(Some(over), &w(path), ANY_CASE, id)
+        };
+        // The shadow's name is free here; its directories are not on the way.
+        assert_eq!(put(&mut tree, "a", 21), Ok(over));
+        assert_eq!(look(&tree, "\\Over\\a", ANY_CASE), ok("obj:21", ""));
+        assert_eq!(look(&tree, "\\Shadow\\a", ANY_CASE), ok("obj:1", ""));
+        assert_eq!(put(&mut tree, "only\\new", 22), Err(Error::PathNotFound));
+        assert_eq!(put(&mut tree, "b", 23), Err(Error::Collision));
+        assert_eq!(tree.entries(shadow).unwrap().count(), 5);
+        // Taking a name away finds it as a look-up does, and uncovers the
+        // shadow's.
+        assert!(tree.remove(Some(over), &w("a"), ANY_CASE).is_ok());
+        assert_eq!(look(&tree, "\\Over\\a", ANY_CASE), ok("obj:1", ""));
+        assert!(tree.remove(Some(over), &w("a"), ANY_CASE).is_ok());
+        assert_eq!(
+            look(&tree, "\\Shadow\\a", ANY_CASE),
+            Err(Error::NameNotFound)
+        );
+    }
+
+    #[test]
+    fn a_shadow_may_have_a_shadow_but_no_ring() {
+        let (mut tree, shadow, over) = shadowed();
+        let top = tree.new_directory().unwrap();
+        tree.set_shadow(top, Some(over)).unwrap();
+        assert_eq!(look_from(&tree, top, "c"), ok("obj:13", ""));
+        assert_eq!(look_from(&tree, top, "a"), ok("obj:1", ""));
+        for (of, to) in [(shadow, top), (over, top), (over, over)] {
+            assert_eq!(tree.set_shadow(of, Some(to)), Err(Error::NameInvalid));
+        }
+        assert_eq!(
+            tree.set_shadow(DirId::ROOT, Some(over)),
+            Err(Error::NameInvalid)
+        );
+        // Without one, and with one that is no longer in the tree.
+        tree.set_shadow(top, None).unwrap();
+        assert_eq!(look_from(&tree, top, "a"), Err(Error::NameNotFound));
+        let gone = tree.new_directory().unwrap();
+        tree.set_shadow(top, Some(gone)).unwrap();
+        tree.release(gone).unwrap();
+        assert_eq!(look_from(&tree, top, "a"), Err(Error::NameNotFound));
+        assert_eq!(tree.set_shadow(top, Some(gone)), Err(Error::PathNotFound));
+        assert_eq!(tree.set_shadow(gone, None), Err(Error::PathNotFound));
+    }
+
+    /// A logon session's `\??` is a directory whose shadow is `\GLOBAL??`:
+    /// what it holds hides the global name, and what is made in `\??` is
+    /// made there.
+    #[test]
+    fn a_dos_device_map_is_a_shadow_of_the_global_one() {
+        let mut tree = booted();
+        let Ok(Outcome {
+            found: Found::Directory(global),
+            ..
+        }) = tree.lookup(None, &w("\\GLOBAL??"), ANY_CASE)
+        else {
+            panic!("no \\GLOBAL??");
+        };
+        let map = dir(&mut tree, "\\Map");
+        tree.set_shadow(map, Some(global)).unwrap();
+        object(&mut tree, "\\GLOBAL??\\NkB", 31);
+        link(&mut tree, "\\GLOBAL??\\GLOBALROOT", "");
+        link(&mut tree, "\\Map\\Global", "\\Global??");
+        let mine = Options {
+            dos_devices: Some(map),
+            ..ANY_CASE
+        };
+        for path in ["\\??\\NkB", "\\DosDevices\\NkB", "\\??\\Global\\NkB"] {
+            assert_eq!(look(&tree, path, mine), ok("obj:31", ""), "{path}");
+        }
+        assert_eq!(look(&tree, "\\??", mine), ok("dir:\\Map", ""));
+        assert_eq!(
+            look(&tree, "\\??\\GLOBALROOT\\??", mine),
+            ok("dir:\\Map", "")
+        );
+        assert_eq!(
+            look(&tree, "\\??\\GLOBALROOT", mine),
+            Err(Error::NameInvalid)
+        );
+        tree.insert_object(None, &w("\\??\\NkB"), mine, 32).unwrap();
+        assert_eq!(look(&tree, "\\??\\NkB", mine), ok("obj:32", ""));
+        assert_eq!(look(&tree, "\\??\\Global\\NkB", mine), ok("obj:31", ""));
+        assert_eq!(look(&tree, "\\??\\NkB", ANY_CASE), ok("obj:31", ""));
     }
 }

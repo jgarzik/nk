@@ -96,6 +96,7 @@ pub(super) fn create_private_namespace_core(
         &[],
         attributes & !nk_ntabi::ob::OBJ_OPENIF,
         descriptor.as_deref(),
+        None,
         rq,
     )?;
     // The handle is claimed before the boundary names the directory, so

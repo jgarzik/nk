@@ -48,6 +48,7 @@ pub(super) static GROUP: Group = Group {
         "ob.set-information",
         "ob.audit-on-close",
         "ob.symlinks-and-attributes",
+        "ob.shadow-directories",
     ],
     run,
     manual: false,
@@ -268,6 +269,10 @@ fn run(r: &mut Report, _: &BootInfo) {
     r.check(
         "ob.symlinks-and-attributes",
         symlinks_and_attributes::services,
+    );
+    r.check(
+        "ob.shadow-directories",
+        super::dos_devices::shadow_directories,
     );
 }
 

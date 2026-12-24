@@ -86,6 +86,11 @@ object::open_by_name(path, root_handle, access, mode)
   hold every boundary SID and at least the boundary integrity label; opens
   check only the directory's SD. Objects in unreachable directories report
   names under `\...`.
+- **Shadow directories:** A directory made with a shadow
+  (`NtCreateDirectoryObjectEx`) holds a reference on it for as long as it
+  lives. A lookup that misses a component goes on in the shadow, and in the
+  shadow's own; creation and enumeration see a directory's own entries only
+  (`lib/object/tree.rs`).
 - **Deferred passive deletion:** Any `ObjectType` with a `DeleteProcedure`
   defers final deletion to a `PASSIVE_LEVEL` worker when the last reference
   drops above `PASSIVE_LEVEL` or under a spin/inner-passive lock, unless the

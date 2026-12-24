@@ -4119,6 +4119,7 @@ fn run_nkt(r: &mut Report, info: &BootInfo) {
                 | nk_ntabi::ob::OBJ_OPENIF
                 | nk_ntabi::ob::OBJ_CASE_INSENSITIVE,
             None,
+            None,
             krq,
         )
     })

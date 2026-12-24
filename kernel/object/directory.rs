@@ -30,13 +30,15 @@ pub(super) unsafe fn is(body: *mut u8, ty: &'static object::ObjectType) -> bool 
 }
 
 /// Core of `NtCreateDirectoryObject` / `NtCreateDirectoryObjectEx` on
-/// already-captured object attributes. `publish_or_clear` is invoked at most
-/// once: `Some(pending)` to publish the reserved handle, or `None` to write
+/// already-captured object attributes. A new directory's shadow is `shadow`;
+/// one that `OBJ_OPENIF` finds keeps its own. `publish_or_clear` is invoked
+/// at most once: `Some(pending)` to publish the reserved handle, or `None` to write
 /// `Handle::NULL` to the caller's out-slot on post-validation failure.
 pub(super) fn create_directory_object_core(
     rq: &Requestor<'_>,
     desired_access: u32,
     oa: Option<CapturedObjectAttributes>,
+    shadow: Option<&ObRef<object::DirectoryBody>>,
     publish_or_clear: impl FnOnce(Option<handle::PendingHandle>) -> Result<(), NtError>,
 ) -> NtResult {
     let (root, name, attributes) = match oa.as_ref() {
@@ -71,6 +73,7 @@ pub(super) fn create_directory_object_core(
                 name,
                 attributes,
                 sd_bytes.as_deref(),
+                shadow,
                 rq,
             );
             drop(start);
