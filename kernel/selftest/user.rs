@@ -39,7 +39,7 @@ pub(super) static GROUP: Group = Group {
 };
 
 pub(super) static NKT: Group = Group {
-    names: &["user.nkt", "user.nkt-hard-error"],
+    names: &["user.nkt", "user.nkt-hard-error", "user.nkt-locale"],
     run: run_nkt,
     manual: true,
 };
@@ -140,6 +140,7 @@ fn run(r: &mut Report, _info: &BootInfo) {
 fn run_nkt(r: &mut Report, _info: &BootInfo) {
     r.skip("user.nkt", format_args!("x86-64 only"));
     r.skip("user.nkt-hard-error", format_args!("x86-64 only"));
+    r.skip("user.nkt-locale", format_args!("x86-64 only"));
 }
 
 #[cfg(not(target_arch = "x86_64"))]
@@ -4138,6 +4139,13 @@ fn run_nkt(r: &mut Report, info: &BootInfo) {
         "user.nkt-hard-error",
         "\\SystemRoot\\System32\\nkt.exe --hard-error \\Device\\BootDevice\\nkt-he.txt",
         include_str!("../../oracle/user/nkt-hard-error.txt"),
+    );
+    run_nkt_suite(
+        r,
+        info,
+        "user.nkt-locale",
+        "\\SystemRoot\\System32\\nkt.exe --locale \\Device\\BootDevice\\nkt-lc.txt",
+        include_str!("../../oracle/user/nkt-locale.txt"),
     );
 }
 

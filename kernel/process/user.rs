@@ -896,7 +896,10 @@ pub(crate) fn create_thread(
                     teb.put_cid(core::mem::offset_of!(TEB, ClientId), pid, tid);
                     teb.put_cid(core::mem::offset_of!(TEB, RealClientId), pid, tid);
                     teb.put_u64(core::mem::offset_of!(TEB, ProcessEnvironmentBlock), peb_va);
-                    teb.put_u32(core::mem::offset_of!(TEB, CurrentLocale), 0x0409); // en-US
+                    teb.put_u32(
+                        core::mem::offset_of!(TEB, CurrentLocale),
+                        crate::executive::locale::user(),
+                    );
                     let act_va = teb_va + core::mem::offset_of!(TEB, ActivationStack) as u64;
                     let flc_va = act_va
                         + core::mem::offset_of!(

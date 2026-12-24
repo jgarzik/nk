@@ -1,0 +1,146 @@
+NKT locale start
+NKT lc.start system=409 user=409 ui=eeee0409 install=eeee0409 thread=409
+NKT lc.pointer-null [c0000005, c0000005, c0000005]
+NKT lc.pointer-kernel [c0000005, c0000005, c0000005]
+NKT lc.committed 0x0
+NKT lc.flush tcb=false [c0000022, c0000022, c0000022, c0000022, c0000022]
+NKT lc.flush tcb=true [0, 0, c0000001, c0000001, c0000001]
+NKT lc.flushed system=409 user=409 ui=eeee0409 install=eeee0409 thread=409
+NKT lc.set user=0 407 ret=0 value=1:0407.
+NKT lc.set system=407 user=409 ui=eeee0409 install=eeee0409 thread=409
+NKT lc.set user=0 10407 ret=0 value=1:0407.
+NKT lc.set system=10407 user=409 ui=eeee0409 install=eeee0409 thread=409
+NKT lc.set user=0 ffffffff ret=0 value=1:FFFF.
+NKT lc.set system=ffffffff user=409 ui=eeee0409 install=eeee0409 thread=409
+NKT lc.read user=0 [zz] ret=0
+NKT lc.read system=0 user=409 ui=eeee0409 install=eeee0409 thread=409
+NKT lc.read user=0 [] ret=0
+NKT lc.read system=0 user=409 ui=eeee0409 install=eeee0409 thread=409
+NKT lc.read user=0 [407] ret=0
+NKT lc.read system=407 user=409 ui=eeee0409 install=eeee0409 thread=409
+NKT lc.read user=0 [ 407] ret=0
+NKT lc.read system=0 user=409 ui=eeee0409 install=eeee0409 thread=409
+NKT lc.read user=0 [0x407] ret=0
+NKT lc.read system=0 user=409 ui=eeee0409 install=eeee0409 thread=409
+NKT lc.read user=0 [+407] ret=0
+NKT lc.read system=0 user=409 ui=eeee0409 install=eeee0409 thread=409
+NKT lc.read user=0 [00010407] ret=0
+NKT lc.read system=10407 user=409 ui=eeee0409 install=eeee0409 thread=409
+NKT lc.read user=0 [040C,x] ret=0
+NKT lc.read system=40c user=409 ui=eeee0409 install=eeee0409 thread=409
+NKT lc.read user=0 [1234567890] ret=0
+NKT lc.read system=34567890 user=409 ui=eeee0409 install=eeee0409 thread=409
+NKT lc.read user=0 dword ret=0
+NKT lc.read system=40c user=409 ui=eeee0409 install=eeee0409 thread=409
+NKT lc.read user=0 multi ret=c0000001
+NKT lc.read system=40c user=409 ui=eeee0409 install=eeee0409 thread=409
+NKT lc.read user=0 none ret=c0000034
+NKT lc.read system=40c user=409 ui=eeee0409 install=eeee0409 thread=409
+NKT lc.restore ret=0 value=1:0409.
+NKT lc.set user=1 407 ret=0 value=1:00000407.
+NKT lc.set system=409 user=407 ui=eeee0409 install=eeee0409 thread=407
+NKT lc.set user=1 10407 ret=0 value=1:00010407.
+NKT lc.set system=409 user=10407 ui=eeee0409 install=eeee0409 thread=10407
+NKT lc.set user=1 ffffffff ret=0 value=1:FFFFFFFF.
+NKT lc.set system=409 user=ffffffff ui=eeee0409 install=eeee0409 thread=ffffffff
+NKT lc.read user=1 [zz] ret=0
+NKT lc.read system=409 user=0 ui=eeee0409 install=eeee0409 thread=0
+NKT lc.read user=1 [] ret=0
+NKT lc.read system=409 user=0 ui=eeee0409 install=eeee0409 thread=0
+NKT lc.read user=1 [407] ret=0
+NKT lc.read system=409 user=407 ui=eeee0409 install=eeee0409 thread=407
+NKT lc.read user=1 [ 407] ret=0
+NKT lc.read system=409 user=0 ui=eeee0409 install=eeee0409 thread=0
+NKT lc.read user=1 [0x407] ret=0
+NKT lc.read system=409 user=0 ui=eeee0409 install=eeee0409 thread=0
+NKT lc.read user=1 [+407] ret=0
+NKT lc.read system=409 user=0 ui=eeee0409 install=eeee0409 thread=0
+NKT lc.read user=1 [00010407] ret=0
+NKT lc.read system=409 user=10407 ui=eeee0409 install=eeee0409 thread=10407
+NKT lc.read user=1 [040C,x] ret=0
+NKT lc.read system=409 user=40c ui=eeee0409 install=eeee0409 thread=40c
+NKT lc.read user=1 [1234567890] ret=0
+NKT lc.read system=409 user=34567890 ui=eeee0409 install=eeee0409 thread=34567890
+NKT lc.read user=1 dword ret=0
+NKT lc.read system=409 user=40c ui=eeee0409 install=eeee0409 thread=40c
+NKT lc.read user=1 multi ret=c0000001
+NKT lc.read system=409 user=40c ui=eeee0409 install=eeee0409 thread=40c
+NKT lc.read user=1 none ret=c0000034
+NKT lc.read system=409 user=40c ui=eeee0409 install=eeee0409 thread=40c
+NKT lc.restore ret=0 value=1:00000409.
+NKT lc.ui-set 0 0 8000001a
+NKT lc.ui system=409 user=409 ui=eeee0409 install=eeee0409 thread=409
+NKT lc.ui-commit 8000001a preferred=none pending=none machine=7:en-US..
+NKT lc.ui-commit 8000001a preferred=7:de-DE.. pending=none machine=7:en-US..
+NKT lc.ui-committed system=409 user=409 ui=eeee0409 install=eeee0409 thread=409
+NKT lc.unprivileged [0, 0, 0, 0]
+NKT lc.refused [c0000022, c0000022, c0000022, 0, c0000022] system=1:0409. user=1:00000409.
+NKT lc.refused system=409 user=409 ui=eeee0409 install=eeee0409 thread=409
+NKT lc.mui-ask flags=0 size=0 data=false ret=0 answer=1232
+NKT lc.mui-ask flags=1 size=0 data=false ret=0 answer=1232
+NKT lc.mui-ask flags=4 size=0 data=false ret=c000000d answer=0
+NKT lc.mui-ask flags=10 size=0 data=false ret=c000000d answer=0
+NKT lc.mui-ask flags=3 size=0 data=false ret=0 answer=1232
+NKT lc.mui-ask flags=9 size=0 data=false ret=0 answer=1232
+NKT lc.mui-ask flags=0 size=0 data=true ret=c000000d answer=0
+NKT lc.mui-ask flags=0 size=2048 data=false ret=c000000d answer=2048
+NKT lc.mui-ask flags=0 size=100 data=true ret=c0000023 answer=1232
+NKT lc.mui-ask flags=0 size=2048 data=true ret=c0000005 answer=1232
+NKT lc.mui-size [c000000d, c0000005]
+NKT lc.mui en-US size=1232 sum=40239520d9ffa796 at=a8,130,1a8,1c8 409:931
+NKT lc.type 11: NKT lc.mui de-DE size=1232 sum=bc4d7ec0a0b2c67e at=a8,130,1a8,1c8 407:8b1 409:931
+NKT lc.type 12: NKT lc.mui de-DE size=1232 sum=5481df5a0cbad1bd at=a8,130,1a8,1c8 407:18b2 409:931
+NKT lc.type 14: NKT lc.mui de-DE size=1232 sum=5048e0da5799929e at=a8,130,1a8,1c8 409:931
+NKT lc.type 31: NKT lc.mui de-DE size=1232 sum=bc4d7ec0a0b2c67e at=a8,130,1a8,1c8 407:8b1 409:931
+NKT lc.type 51: NKT lc.mui de-DE size=1232 sum=bc4d7ec0a0b2c67e at=a8,130,1a8,1c8 407:8b1 409:931
+NKT lc.type 91: NKT lc.mui de-DE size=1232 sum=bc4d7ec0a0b2c67e at=a8,130,1a8,1c8 407:8b1 409:931
+NKT lc.type 92: NKT lc.mui de-DE size=1232 sum=5481df5a0cbad1bd at=a8,130,1a8,1c8 407:18b2 409:931
+NKT lc.type 93: NKT lc.mui de-DE size=1232 sum=40239520d9ffa796 at=a8,130,1a8,1c8 409:931
+NKT lc.type 94: NKT lc.mui de-DE size=1232 sum=5048e0da5799929e at=a8,130,1a8,1c8 409:931
+NKT lc.type 101: NKT lc.mui de-DE size=1232 sum=40239520d9ffa796 at=a8,130,1a8,1c8 409:931
+NKT lc.type 103: NKT lc.mui de-DE size=1232 sum=40239520d9ffa796 at=a8,130,1a8,1c8 409:931
+NKT lc.type 110: NKT lc.mui de-DE size=1232 sum=40239520d9ffa796 at=a8,130,1a8,1c8 409:931
+NKT lc.type 111: NKT lc.mui de-DE size=1232 sum=26efec4a0b8f13c9 at=a8,130,1a8,1c8 407:931 409:931
+NKT lc.type 112: NKT lc.mui de-DE size=1232 sum=08ca6152779636c2 at=a8,130,1a8,1c8 407:1932 409:931
+NKT lc.type 113: NKT lc.mui de-DE size=1232 sum=40239520d9ffa796 at=a8,130,1a8,1c8 409:931
+NKT lc.type 114: NKT lc.mui de-DE size=1232 sum=5048e0da5799929e at=a8,130,1a8,1c8 409:931
+NKT lc.type 115: NKT lc.mui de-DE size=1232 sum=40239520d9ffa796 at=a8,130,1a8,1c8 409:931
+NKT lc.type 118: NKT lc.mui de-DE size=1232 sum=40239520d9ffa796 at=a8,130,1a8,1c8 409:931
+NKT lc.type 131: NKT lc.mui de-DE size=1232 sum=26efec4a0b8f13c9 at=a8,130,1a8,1c8 407:931 409:931
+NKT lc.type 151: NKT lc.mui de-DE size=1232 sum=26efec4a0b8f13c9 at=a8,130,1a8,1c8 407:931 409:931
+NKT lc.type 191: NKT lc.mui de-DE size=1232 sum=40239520d9ffa796 at=a8,130,1a8,1c8 409:931
+NKT lc.type 211: NKT lc.mui de-DE size=1232 sum=bc4d7ec0a0b2c67e at=a8,130,1a8,1c8 407:8b1 409:931
+NKT lc.type 311: NKT lc.mui de-DE size=1232 sum=26efec4a0b8f13c9 at=a8,130,1a8,1c8 407:931 409:931
+NKT lc.type 1111: NKT lc.mui de-DE size=1232 sum=40239520d9ffa796 at=a8,130,1a8,1c8 409:931
+NKT lc.mui DE-de size=1232 sum=93f4c20a22821389 at=a8,130,1a8,1c8 407:931 409:931
+NKT lc.mui de-DE size=1232 sum=26efec4a0b8f13c9 at=a8,130,1a8,1c8 407:931 409:931
+NKT lc.mui xx-YY size=1232 sum=40239520d9ffa796 at=a8,130,1a8,1c8 409:931
+NKT lc.mui sr-Latn-RS size=1232 sum=9b4f141ff8a6c679 at=a8,130,1a8,1c8 409:931 241a:931
+NKT lc.mui sr-Latn-CS size=1232 sum=e0fdd4424bb2ea2c at=a8,130,1a8,1c8 409:931 81a:931
+NKT lc.mui ca-ES size=1232 sum=141fe8a0bd52f312 at=a8,130,1a8,1c8 409:931
+NKT lc.mui ca-ES-valencia size=1232 sum=0612e56b5440f55a at=a8,130,1a8,1c8 409:931
+NKT lc.mui qps-ploc size=1232 sum=ee154327637e2e73 at=a8,130,1a8,1c8 409:931 501:931
+NKT lc.mui untyped-en-US size=1232 sum=187eb9c383229a49 at=a8,130,1a8,1c8 409:31
+NKT lc.mui no-en-US size=1232 sum=187eb9c383229a49 at=a8,130,1a8,1c8 409:31
+NKT lc.mui only-fr-FR size=1232 sum=599a4316dec3294d at=a8,130,1a8,1c8 40c:931 409:31
+NKT lc.mui only-de-DE size=1232 sum=327f501fb5265f96 at=a8,130,1a8,1c8 407:931 409:31
+NKT lc.mui fr-FR size=1232 sum=c28379c35ffefdc9 at=a8,130,1a8,1c8 407:931 409:931 40c:931
+NKT lc.mui it-IT size=1240 sum=de626fd44df2fbbe at=a8,130,1b0,1d0 407:931 409:931 40c:931 410:931
+NKT lc.mui ja-JP size=1352 sum=a5f8666626081977 at=a8,1a0,220,240 407:931 409:931 40c:931 410:931 411:931
+NKT lc.mui ko-KR size=1360 sum=46e28f27b9f25f0d at=a8,1a0,228,248 407:931 409:931 40c:931 410:931 411:931 412:931
+NKT lc.mui pl-PL size=1376 sum=263b39e4499e8d40 at=a8,1a0,238,258 407:931 409:931 40c:931 410:931 411:931 412:931 415:931
+NKT lc.mui ca-ES size=1232 sum=d620d6a86cb08b44 at=a8,130,1a8,1c8 403:1934 409:931
+NKT lc.base DefaultFallback: NKT lc.mui ca-ES size=1232 sum=d620d6a86cb08b44 at=a8,130,1a8,1c8 403:1934 409:931
+NKT lc.base fr-FR: NKT lc.mui ca-ES size=1232 sum=0399658354adf9a1 at=a8,130,1a8,1c8 403:1934 409:931
+NKT lc.base en-US: NKT lc.mui ca-ES size=1232 sum=e81369b072fd3213 at=a8,130,1a8,1c8 403:934 409:931
+NKT lc.mui eu-ES size=1232 sum=aa4d16ba9b82d510 at=a8,130,1a8,1c8 409:931 42d:1934
+NKT lc.base DefaultFallback: NKT lc.mui eu-ES size=1232 sum=aa4d16ba9b82d510 at=a8,130,1a8,1c8 409:931 42d:1934
+NKT lc.base fr-FR: NKT lc.mui eu-ES size=1232 sum=729921b3d47a7dbc at=a8,130,1a8,1c8 409:931 42d:1934
+NKT lc.base en-US: NKT lc.mui eu-ES size=1232 sum=905d6ce38d8800be at=a8,130,1a8,1c8 409:931 42d:934
+NKT lc.mui de-DE size=1232 sum=08ca6152779636c2 at=a8,130,1a8,1c8 407:1932 409:931
+NKT lc.base DefaultFallback: NKT lc.mui de-DE size=1232 sum=08ca6152779636c2 at=a8,130,1a8,1c8 407:1932 409:931
+NKT lc.base fr-FR: NKT lc.mui de-DE size=1232 sum=08ca6152779636c2 at=a8,130,1a8,1c8 407:1932 409:931
+NKT lc.base en-US: NKT lc.mui de-DE size=1232 sum=08ca6152779636c2 at=a8,130,1a8,1c8 407:1932 409:931
+NKT lc.mui restored size=1232 sum=40239520d9ffa796 at=a8,130,1a8,1c8 409:931
+NKT lc.end system=409 user=409 ui=eeee0409 install=eeee0409 thread=409
+NKT locale done

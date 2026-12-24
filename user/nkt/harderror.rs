@@ -17,7 +17,7 @@ use core::fmt::Write as _;
 use core::mem::size_of;
 use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering::SeqCst};
 
-const SE_TCB: u32 = 7;
+pub(super) const SE_TCB: u32 = 7;
 pub(super) const SE_SHUTDOWN: u32 = 19;
 const PROCESS_EXCEPTION_PORT: u32 = 8;
 const PROCESS_DEFAULT_HARD_ERROR_MODE: u32 = 12;

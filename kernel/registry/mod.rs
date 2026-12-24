@@ -1403,6 +1403,22 @@ pub(crate) fn read(path: &str, name: &str) -> Result<(u32, Vec<u8>), NtError> {
     Ok((kind, copy))
 }
 
+/// The key of the calling thread's user, from the registry's root: `User\`
+/// and the user's SID. SYSTEM's own is `User\.DEFAULT`, which Windows also
+/// reaches by the SID.
+pub(crate) fn current_user_path() -> String {
+    const SYSTEM: &str = "S-1-5-18";
+    let mut path = String::from("User\\");
+    let user = crate::kcore::thread::CurrentThread::current()
+        .effective_token()
+        .and_then(|(token, _)| nk_security::sddl::sid_string(token.token().user.sid.as_slice()));
+    path.push_str(match &user {
+        Some(sid) if sid != SYSTEM => sid,
+        _ => ".DEFAULT",
+    });
+    path
+}
+
 /// Open (or create when `create` is true) a registry key at full NT path
 /// `full_path` (e.g. `\Registry\Machine\...`) and return a handle in the
 /// caller's handle table using the current thread's `PreviousMode`.

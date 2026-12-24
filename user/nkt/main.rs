@@ -13,6 +13,7 @@
 mod alpc;
 mod harderror;
 mod info;
+mod locale;
 mod storm;
 mod threads;
 
@@ -426,14 +427,14 @@ unsafe extern "system" {
 /// Fixed-capacity ASCII transcript buffer written both to the optional output
 /// file and to `NtDisplayString`.
 struct Log {
-    buf: [u8; 16384],
+    buf: [u8; 32768],
     len: usize,
 }
 
 impl Log {
     const fn new() -> Self {
         Self {
-            buf: [0; 16384],
+            buf: [0; 32768],
             len: 0,
         }
     }
@@ -1901,11 +1902,17 @@ pub unsafe extern "C" fn NtProcessStartup(peb: *mut c_void) -> ! {
             core::hint::spin_loop();
         }
     }
-    if eq_wide_ascii(arg, "--hard-error") {
+    for (mode, name, run) in [
+        ("--hard-error", "hard-error", harderror::run as fn(&mut Log)),
+        ("--locale", "locale", locale::run),
+    ] {
+        if !eq_wide_ascii(arg, mode) {
+            continue;
+        }
         let mut log = Log::new();
-        writeln!(log, "NKT hard-error start").ok();
-        harderror::run(&mut log);
-        writeln!(log, "NKT hard-error done").ok();
+        writeln!(log, "NKT {name} start").ok();
+        run(&mut log);
+        writeln!(log, "NKT {name} done").ok();
         display_ascii(log.as_bytes());
         write_transcript_file(second, log.as_bytes());
         // SAFETY: terminates this process cleanly.

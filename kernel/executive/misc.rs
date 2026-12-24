@@ -1,4 +1,4 @@
-//! Executive miscellaneous kernel helpers: locale/UI language, NLS section
+//! Executive miscellaneous kernel helpers: NLS section
 //! mapping, boot serialization, and system shutdown
 //! (`ARCH-C4`, relocated from `ps::info`).
 
@@ -7,20 +7,6 @@
 
 use crate::syscall::capture::Requestor;
 use nk_ntabi::status::*;
-
-/// The UI language Windows was installed in, as NK answers it: en-US.
-pub(super) const INSTALL_UI_LANGUAGE: u16 = 0x0409;
-
-/// Core implementation of `NtFlushInstallUILanguage`.
-pub(super) fn flush_install_ui_language(rq: &Requestor<'_>, install_ui_language: u16) -> NtResult {
-    if !rq.has_privilege(nk_security::token::SE_TCB_PRIVILEGE) {
-        return Err(nk_ntabi::nt_err!(STATUS_ACCESS_DENIED));
-    }
-    if install_ui_language != INSTALL_UI_LANGUAGE {
-        return Err(nk_ntabi::nt_err!(STATUS_UNSUCCESSFUL));
-    }
-    Ok(NtSuccess::SUCCESS)
-}
 
 /// Core implementation of `NtInitializeNlsFiles`: map `locale.nls` into the
 /// calling process, returning `(base, size)`.

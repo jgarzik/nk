@@ -1,0 +1,15 @@
+# The languages of a Windows installed in US English, as its SYSTEM hive has
+# them, for nkt.exe --locale: its transcript was recorded on such a system.
+
+key "ControlSet001\\Control\\MUI\\UILanguages\\en-US"
+value LCID dword 1033
+value Type dword 273
+
+key "ControlSet001\\Control\\MUI\\Settings"
+value PreferredUILanguages multi_sz en-US
+
+key "ControlSet001\\Control\\Nls\\Language"
+value Default sz 0409
+value InstallLanguage sz 0409
+
+key "User\\.DEFAULT\\Control Panel\\Desktop"

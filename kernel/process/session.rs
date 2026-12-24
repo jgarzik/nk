@@ -20,6 +20,7 @@
 
 use crate::arch;
 use crate::executive::pushlock::PushLock;
+use crate::kcore::spinlock::{Rank, SpinLock};
 use crate::memory::session::SessionViews;
 use crate::syscall::shadow::ShadowTable;
 use alloc::boxed::Box;
@@ -81,6 +82,9 @@ pub(crate) struct Session {
     /// or null if none is established for this session.
     // ATOMIC(protocol(Lock-Free Publication and Claims)): per-session Win32k callout routine published atomically
     win32_callout: AtomicPtr<c_void>,
+    /// The locale of the session's user, once it was asked for or set
+    /// (`executive::locale`).
+    pub user_locale: SpinLock<Option<u32>>,
     /// Per-session region-backed kernel heaps (`(heap_base, owned KernelHeap)`).
     pub region_heaps: PushLock<
         Vec<(
@@ -256,6 +260,7 @@ fn acquire_session_for_process(session_id: u32) -> Result<*mut Session, NtError>
             [None, None],
         ),
         win32_callout: AtomicPtr::new(core::ptr::null_mut()),
+        user_locale: SpinLock::new(Rank::TableLeaf, None),
         region_heaps: PushLock::ranked(
             crate::executive::pushlock::PassiveRank::RegionHeaps,
             Vec::new(),

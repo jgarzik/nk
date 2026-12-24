@@ -141,7 +141,7 @@ Harness knobs: `BOOT_TEST_TIMEOUT`, `QEMU_SMP`, `QEMU_MEM`, `NO_KVM=1`,
   replay identically on Windows 10 19045.2006 and NK, diffing status, byte
   counts, and `0xEE`-poisoned buffers ([oracle/README.md](../oracle/README.md)).
   `oracle/user/*.txt` are the transcripts `nkt.exe` wrote on Windows, started
-  by `oracle/user/run-native.ps1`; the ones named for a mode (`--hard-error`)
+  by `oracle/user/run-native.ps1`; the ones named for a mode (`--hard-error`, `--locale`)
   were recorded as SYSTEM.
 - **Mutation testing (`tools/mutants/`):** `make mutants` applies one-line
   breaks in temporary git worktrees and requires each mutant's target test to

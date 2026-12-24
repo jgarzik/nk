@@ -295,6 +295,7 @@ fn system_thread(_: usize) {
         test::abort("cm", format_args!("{why}"));
     }
     executive::license::init();
+    executive::locale::init();
     fsrtl::init();
     if let Err(why) = fsrtl::device::init_smss_event() {
         test::abort("fsrtl.smss-event", format_args!("{why:#x}"));

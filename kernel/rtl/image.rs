@@ -6,14 +6,6 @@
 #![cfg_attr(not(feature = "selftest"), deny(unsafe_code))]
 #![allow(non_snake_case)]
 
-pub(super) use nk_pe::resources::LANG_EN_US;
-
-/// The machine's UI language, the language Windows was installed in
-/// and the system's default locale, which the pinned kernel keeps in
-/// `PsMachineUILanguageId`, `PsInstallUILanguageId` and
-/// `PsDefaultSystemLocaleId`: NK is a US English system.
-pub(super) const SYSTEM_LANGUAGE: u16 = LANG_EN_US;
-
 /// Maximum PE header span (`e_lfanew + COFF + Optional + section table`)
 /// copied when parsing a caller-supplied non-module buffer.
 pub(super) const MAX_PE_HEADER_BYTES: usize = 1024 * 1024;

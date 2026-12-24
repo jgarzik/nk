@@ -11,6 +11,7 @@ pub(crate) mod harderror;
 pub(crate) mod license;
 pub(crate) mod lookaside;
 pub(crate) use spinlock::list;
+pub(crate) mod locale;
 pub(crate) mod misc;
 pub(crate) mod pcw;
 pub(crate) mod pushlock;

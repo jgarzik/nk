@@ -1921,7 +1921,7 @@ register_services! {
         language_id: u16,
     );
     safe Implemented, NtFlushInstallUILanguage => crate::executive::syscalls::flush_install_ui_language, ZwFlushInstallUILanguage(
-        install_ui_language: u16,
+        install_ui_language: u32,
         set_comitted_flag: u32,
     );
     typed Implemented, NtAllocateReserveObject => crate::object::syscalls::allocate_reserve_object, ZwAllocateReserveObject(
@@ -1943,7 +1943,7 @@ register_services! {
     typed Implemented, NtQueryInstallUILanguage => crate::executive::syscalls::query_install_ui_language, ZwQueryInstallUILanguage(
         language_id: UserOut<'_, u16>,
     );
-    typed Partial, NtGetMUIRegistryInfo => crate::executive::syscalls::get_mui_registry_info, ZwGetMUIRegistryInfo(
+    typed Implemented, NtGetMUIRegistryInfo => crate::executive::syscalls::get_mui_registry_info, ZwGetMUIRegistryInfo(
         flags: u32,
         data_size: UserOut<'_, u32>,
         data: UserOutBuf<'_>[DynLen::U32(data_size)],

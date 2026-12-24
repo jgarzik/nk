@@ -26,7 +26,8 @@
 
 //!
 //! [`license`] reads the product policy, the licence values of the
-//! installed edition.
+//! installed edition. [`locale`] reads the registry's locales and lays out
+//! the installed UI languages.
 //!
 //! [`em`] is the errata manager's database. [`firmware`] is who
 //! provides firmware tables. [`headless`] is the headless
@@ -40,6 +41,7 @@ pub mod firmware;
 pub mod harderror;
 pub mod headless;
 pub mod license;
+pub mod locale;
 pub mod lookaside;
 pub mod pushlock;
 pub mod resource;

@@ -15,6 +15,7 @@
 )]
 #![allow(non_snake_case)]
 
+use super::locale;
 use super::{firmware, license, misc, sysinfo, sysinfo_ex, tp, uuid, wnf};
 use crate::io::completion::FileIoCompletionInformation;
 use crate::syscall::capture::{
@@ -382,10 +383,15 @@ pub(crate) fn query_system_information_ex(
 /// `NtQueryDefaultLocale`.
 pub(crate) fn query_default_locale(
     _rq: &Requestor<'_>,
-    _user_profile: u8,
+    user_profile: u8,
     default_locale_id: UserOut<'_, u32>,
 ) -> NtResult {
-    default_locale_id.write(0x0409u32)?;
+    let locale = if user_profile != 0 {
+        locale::user()
+    } else {
+        locale::system()
+    };
+    default_locale_id.write(locale)?;
     Ok(NtSuccess::SUCCESS)
 }
 
@@ -394,22 +400,22 @@ pub(crate) fn query_default_ui_language(
     _rq: &Requestor<'_>,
     language_id: UserOut<'_, u16>,
 ) -> NtResult {
-    language_id.write(0x0409u16)?;
+    language_id.write(locale::interface_language())?;
     Ok(NtSuccess::SUCCESS)
 }
 
 /// `NtSetDefaultLocale`.
 pub(crate) fn set_default_locale(
-    _rq: &Requestor<'_>,
-    _user_profile: u8,
-    _default_locale_id: u32,
+    rq: &Requestor<'_>,
+    user_profile: u8,
+    default_locale_id: u32,
 ) -> NtResult {
-    Ok(NtSuccess::SUCCESS)
+    locale::set(rq, user_profile != 0, default_locale_id)
 }
 
 /// `NtSetDefaultUILanguage`.
-pub(crate) fn set_default_ui_language(_rq: &Requestor<'_>, _language_id: u16) -> NtResult {
-    Ok(NtSuccess::SUCCESS)
+pub(crate) fn set_default_ui_language(rq: &Requestor<'_>, language_id: u16) -> NtResult {
+    locale::set_ui_language(rq, language_id)
 }
 
 /// `NtQueryInstallUILanguage`.
@@ -417,31 +423,54 @@ pub(crate) fn query_install_ui_language(
     _rq: &Requestor<'_>,
     language_id: UserOut<'_, u16>,
 ) -> NtResult {
-    language_id.write(misc::INSTALL_UI_LANGUAGE)?;
+    language_id.write(locale::interface_language())?;
     Ok(NtSuccess::SUCCESS)
 }
 
 /// `NtFlushInstallUILanguage`.
 pub(crate) fn flush_install_ui_language(
     rq: &Requestor<'_>,
-    install_ui_language: u16,
+    install_ui_language: u32,
     _set_comitted_flag: u32,
 ) -> NtResult {
-    misc::flush_install_ui_language(rq, install_ui_language)
+    locale::confirm(rq, install_ui_language)
 }
 
-/// `NtGetMUIRegistryInfo`.
+/// `NtGetMUIRegistryInfo`. A call that only names `REFRESH` or
+/// `OUT_OF_DATE` returns nothing.
 pub(crate) fn get_mui_registry_info(
     _rq: &Requestor<'_>,
-    _flags: u32,
+    flags: u32,
     data_size: UserOut<'_, u32>,
-    data: UserOutBuf<'_>,
+    mut data: UserOutBuf<'_>,
 ) -> NtResult {
-    if !data_size.is_null() {
-        let _initial_len = data.len_checked()?;
+    /// Return the information, which is also what no flag means.
+    const RETURN: u32 = 1;
+    /// Read the registry again.
+    const REFRESH: u32 = 2;
+    /// Let processes know that theirs is out of date.
+    const OUT_OF_DATE: u32 = 8;
+    if flags & !(RETURN | REFRESH | OUT_OF_DATE) != 0 || data_size.is_null() {
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     }
-    data_size.write_opt(0u32).ok();
-    Err(nk_ntabi::nt_err!(STATUS_OBJECT_NAME_NOT_FOUND))
+    let room = data.len_checked()?;
+    if flags & RETURN == 0 && flags != 0 {
+        locale::refresh(flags & OUT_OF_DATE != 0)?;
+        return Ok(NtSuccess::SUCCESS);
+    }
+    if (room == 0) != data.is_null() {
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
+    }
+    let info = locale::information()?;
+    data_size.write(u32::try_from(info.len()).unwrap_or(u32::MAX))?;
+    if room == 0 {
+        return Ok(NtSuccess::SUCCESS);
+    }
+    if room < info.len() {
+        return Err(nk_ntabi::nt_err!(STATUS_BUFFER_TOO_SMALL));
+    }
+    data.copy_from_slice(&info)?;
+    Ok(NtSuccess::SUCCESS)
 }
 
 /// `NtIsUILanguageComitted`.
@@ -456,7 +485,7 @@ pub(crate) fn initialize_nls_files(
     default_locale_id: UserOut<'_, u32>,
     default_casing_table_size: UserOut<'_, i64>,
 ) -> NtResult {
-    default_locale_id.write_opt(0x0409u32)?;
+    default_locale_id.write_opt(locale::system())?;
     let (base, size) = misc::initialize_nls_files_core()?;
     base_address.write_opt(UserVa::from_u64(base))?;
     default_casing_table_size.write_opt(size as i64)?;
