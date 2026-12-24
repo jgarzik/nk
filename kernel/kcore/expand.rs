@@ -3,21 +3,36 @@
 //! A caller that needs more stack than may be left (a file system on
 //! every create and every transfer to its disk) asks for a size and a
 //! routine; the routine runs on the current stack if that has the room,
-//! else on a stack segment of its own. The rules are those of Windows'
-//! `KiExpandKernelStackAndCalloutSwitchStack`, read in the pinned
-//! kernel:
+//! else on a stack segment of its own. The contract is
+//! [`KeExpandKernelStackAndCalloutEx`]'s page:
 //!
 //! - A size above `MAXIMUM_EXPANSION` fails with
-//!   `STATUS_INVALID_PARAMETER_3`; above `DISPATCH_LEVEL` the system
-//!   stops (`IRQL_NOT_LESS_OR_EQUAL`); at `DISPATCH_LEVEL` a caller that
-//!   says it may wait fails with `STATUS_INVALID_PARAMETER_4`.
-//! - A size equal to the kernel stack's, or 0x6000 (which is not more
-//!   than it), always gets a segment; any other gets one only if the
-//!   current stack has less room left.
+//!   `STATUS_INVALID_PARAMETER_3`; a caller at `DISPATCH_LEVEL` that says
+//!   it may wait, with `STATUS_INVALID_PARAMETER_4`.
+//! - With no memory for a segment the call fails with
+//!   `STATUS_NO_MEMORY`; past the most segments a thread may have
+//!   (`thread::MAX_SEGMENTS`), with `STATUS_STACK_OVERFLOW`. The routine
+//!   has not run then.
+//!
+//! What the page leaves open is NK's choice:
+//!
+//! - A size of the WDK's `KERNEL_STACK_SIZE` or more always gets a
+//!   segment below `DISPATCH_LEVEL`: Microsoft's fastfat sample asks for
+//!   that much and says it "always switches to a new stack". A smaller
+//!   one gets a segment if the current stack has not that much left and
+//!   `HEADROOM` besides.
+//! - At `DISPATCH_LEVEL` no stack is allocated: the routine runs on the
+//!   current stack if it has the room, else on a segment the caller set
+//!   aside (`KeAllocateCalloutStack`), else the answer is that there is
+//!   no memory.
+//! - Above `DISPATCH_LEVEL`, where the page allows no call, the system
+//!   stops (`IRQL_NOT_LESS_OR_EQUAL`).
+//!
+//! [`KeExpandKernelStackAndCalloutEx`]: https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-keexpandkernelstackandcalloutex
 //!
 //! A segment is a kernel stack like a thread's (`mm::stack`: the same
-//! size, alignment and unmapped guard, so the overflow checks hold on
-//! it), switched to by `arch::call_on_stack`, whose unwind information
+//! alignment and unmapped guard, and no smaller, so the overflow checks
+//! hold on it), switched to by `arch::call_on_stack`, whose unwind information
 //! leads a stack walk back to the stack it came from. While the routine
 //! runs there the thread's `KTHREAD` stack fields, `IoGetStackLimits`,
 //! the overflow check and the unwinder all see the segment
@@ -30,13 +45,6 @@
 //! ends. The bookkeeping is done at
 //! `DISPATCH_LEVEL`, after the segment is allocated, so an APC that
 //! expands the stack in between finds it whole.
-//!
-//! What NK does not do as Windows does: a segment is never larger than a
-//! thread's stack, so a size it cannot hold fails with
-//! `STATUS_INSUFFICIENT_RESOURCES`, as does one at `DISPATCH_LEVEL` the
-//! current stack cannot hold, where Windows may switch; and nesting
-//! stops at `thread::MAX_SEGMENTS`, with `STATUS_NO_MEMORY`, Windows'
-//! answer when it cannot have a segment.
 
 #![allow(non_snake_case)]
 
@@ -48,8 +56,7 @@ pub(super) use crate::memory::stack::StackBounds;
 pub(super) use crate::memory::stack::{self, KernelStack};
 pub(super) use alloc::vec::Vec;
 pub(super) use core::ffi::c_void;
-use nk_bootinfo::KERNEL_STACK_SIZE;
-use nk_ntabi::status::{NTSTATUS, STATUS_INSUFFICIENT_RESOURCES, STATUS_SUCCESS};
+use nk_ntabi::status::{NTSTATUS, STATUS_STACK_OVERFLOW, STATUS_SUCCESS};
 
 /// Pre-allocated pool of callout stack segments returned by
 /// `KeAllocateCalloutStack` / `KeAllocateCalloutStackEx` and freed by
@@ -72,13 +79,19 @@ impl CalloutStackPool {
     }
 }
 
-/// What Windows answers when it cannot have a segment: `STATUS_NO_MEMORY`.
 const STATUS_NO_MEMORY: NTSTATUS = 0xC000_0017_u32 as NTSTATUS;
 
-/// The largest size a caller may ask for.
+/// The largest size a caller may ask for: `MAXIMUM_EXPANSION_SIZE` of
+/// `ntddk.h`.
 pub(crate) const MAXIMUM_EXPANSION: usize = 0x11800;
-/// The size Windows' file systems ask for, which always gets a segment.
+/// `KERNEL_STACK_SIZE` of the WDK for x64, the size a file system asks
+/// for. A thread's stack is that large on Windows, so there no thread has
+/// it left.
 const FILE_SYSTEM_SIZE: usize = 0x6000;
+/// What must be left beyond the size asked for to run a routine on the
+/// current stack: NK's own frames under the routine's calls are larger
+/// than those a driver was measured with.
+const HEADROOM: usize = 0x2000;
 /// Room on a segment kept for the frames that switch to it and call the
 /// routine: whatever is asked for must fit beneath.
 const SWITCH_FRAMES: usize = 0x200;
@@ -125,92 +138,55 @@ pub(crate) unsafe fn expand_and_callout_ex(
     }
     let room = super::unwind::stack_holding(stack_pointer() as u64)
         .map_or(0, |on| stack_pointer() - crate::rt::usize_from_u64(on.base));
-    if level == irql::DISPATCH_LEVEL {
-        if wait != 0 {
-            return STATUS_INVALID_PARAMETER_4;
-        }
-        if room >= size {
-            // SAFETY: caller guarantees `routine` is callable with `parameter`.
-            unsafe { routine(parameter) };
-            return STATUS_SUCCESS;
-        }
-        // At DISPATCH_LEVEL, switch onto a caller-supplied pre-allocated callout stack if available.
-        let need = size.saturating_add(SWITCH_FRAMES);
-        if !context.is_null() {
-            // SAFETY: caller supplied a handle from `KeAllocateCalloutStack{,Ex}`.
-            let pool = unsafe { &*context.cast::<CalloutStackPool>() };
-            if let Some(segment) = pool.take_fitting(need) {
-                let top = segment.top();
-                // SAFETY: `segment` is a valid exclusive kernel stack from `CalloutStackPool`.
-                if let Err(segment) = unsafe { thread::push_segment(segment) } {
-                    pool.give_back(segment);
-                    return STATUS_NO_MEMORY;
-                }
-                let callout = Callout { routine, parameter };
-                // SAFETY: segment is mapped, owned by this thread while active.
-                unsafe { arch::call_on_stack(top, on_segment, (&raw const callout).addr()) };
-                // SAFETY: `call_on_stack` returned normally on our original stack.
-                if let Some(returned) = unsafe { thread::pop_segment_returning(false) } {
-                    pool.give_back(returned);
-                }
-                return STATUS_SUCCESS;
-            }
-        }
-        return STATUS_INSUFFICIENT_RESOURCES;
+    let at_dispatch = level == irql::DISPATCH_LEVEL;
+    if at_dispatch && wait != 0 {
+        return STATUS_INVALID_PARAMETER_4;
     }
-    let forced = size == crate::rt::usize_from_u64(KERNEL_STACK_SIZE) || size == FILE_SYSTEM_SIZE;
-    if !forced && room >= size.saturating_add(0x2000) {
+    let in_place = if at_dispatch {
+        room >= size
+    } else {
+        size < FILE_SYSTEM_SIZE && room >= size + HEADROOM
+    };
+    if in_place {
         // SAFETY: caller guarantees `routine` is callable with `parameter`.
         unsafe { routine(parameter) };
         return STATUS_SUCCESS;
     }
-    let need = size.saturating_add(SWITCH_FRAMES);
-    // Use a pre-allocated callout segment if caller supplied `context`, else
-    // allocate a dynamically sized segment (supporting >32 KiB up to `MAXIMUM_EXPANSION`).
-    let (segment, from_pool) = if !context.is_null() {
-        // SAFETY: caller supplied a handle from `KeAllocateCalloutStack{,Ex}`.
-        let pool = unsafe { &*context.cast::<CalloutStackPool>() };
-        if let Some(seg) = pool.take_fitting(need) {
-            (Some(seg), true)
-        } else {
-            (stack::alloc_sized(need), false)
-        }
-    } else {
-        (stack::alloc_sized(need), false)
+    let need = size + SWITCH_FRAMES;
+    // SAFETY: `context` is null or a handle from `KeAllocateCalloutStack{,Ex}`,
+    // which the caller keeps until this returns.
+    let pool = unsafe { context.cast::<CalloutStackPool>().as_ref() };
+    let give_back = |segment: KernelStack, lender: Option<&CalloutStackPool>| match lender {
+        Some(pool) => pool.give_back(segment),
+        // SAFETY: nothing runs on the segment.
+        None => unsafe { stack::free(segment) },
     };
-    let Some(segment) = segment else {
-        return STATUS_NO_MEMORY;
+    let (segment, lender) = match pool.and_then(|pool| pool.take_fitting(need)) {
+        Some(segment) => (segment, pool),
+        None if at_dispatch => return STATUS_NO_MEMORY,
+        None => match stack::alloc_sized(need) {
+            Some(segment) => (segment, None),
+            None => return STATUS_NO_MEMORY,
+        },
     };
-    let seg_top = segment.top();
-    // SAFETY: `segment` is a valid exclusive kernel stack.
+    let top = segment.top();
+    // SAFETY: `segment` is a kernel stack nothing else uses.
     if let Err(segment) = unsafe { thread::push_segment(segment) } {
-        if from_pool {
-            // SAFETY: `from_pool` implies `context` is a live `CalloutStackPool`.
-            unsafe { (*context.cast::<CalloutStackPool>()).give_back(segment) };
-        } else {
-            // SAFETY: kernel stack is no longer in use by any thread or CPU.
-            unsafe { stack::free(segment) };
-        }
-        return STATUS_NO_MEMORY;
+        give_back(segment, lender);
+        return STATUS_STACK_OVERFLOW;
     }
     let callout = Callout { routine, parameter };
     // SAFETY: the segment is mapped, the thread's own and unused; the
     // callout outlives the call.
-    unsafe { arch::call_on_stack(seg_top, on_segment, (&raw const callout).addr()) };
+    unsafe { arch::call_on_stack(top, on_segment, (&raw const callout).addr()) };
     // SAFETY: `call_on_stack` returned normally on our original stack.
-    if let Some(returned) = unsafe { thread::pop_segment_returning(false) } {
-        if from_pool {
-            // SAFETY: `from_pool` implies `context` is a live `CalloutStackPool`.
-            unsafe { (*context.cast::<CalloutStackPool>()).give_back(returned) };
-        } else {
-            // SAFETY: kernel stack is no longer in use by any thread or CPU.
-            unsafe { stack::free(returned) };
-        }
+    if let Some(segment) = unsafe { thread::pop_segment_returning(false) } {
+        give_back(segment, lender);
     }
     STATUS_SUCCESS
 }
 
-/// Large callout stack size (64 KiB + switch overhead, matching Windows `LargeStack`).
+/// What a large callout stack holds beneath the switch's frames.
 pub(super) const LARGE_CALLOUT_STACK_BYTES: usize = 0x10000 + SWITCH_FRAMES;
 
 /// Run the callout at `callout` on the segment, guarded: an exception it
@@ -254,6 +230,7 @@ mod embedded_tests {
     use super::*;
 
     use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use nk_bootinfo::KERNEL_STACK_SIZE;
 
     /// Where the last test callout ran, and the stack limits it was told.
     static SEEN_SP: AtomicUsize = AtomicUsize::new(0);
@@ -338,21 +315,32 @@ mod embedded_tests {
         {
             return Err("a size above the maximum was not refused with STATUS_INVALID_PARAMETER_3");
         }
-        // `KeExpandKernelStackAndCallout` is documented for IRQL <= DISPATCH_LEVEL
-        // and must succeed at DISPATCH_LEVEL when the current stack has room.
-        SEEN_SP.store(0, Ordering::Relaxed);
-        let dispatch_st = irql::at(irql::DISPATCH_LEVEL, || {
-            // SAFETY: `note` takes a null parameter.
-            unsafe {
-                crate::kcore::exports::KeExpandKernelStackAndCallout(
-                    Some(note),
-                    core::ptr::null_mut(),
-                    0x400,
-                )
-            }
-        });
-        if dispatch_st != STATUS_SUCCESS || SEEN_SP.load(Ordering::Relaxed) == 0 {
-            return Err("KeExpandKernelStackAndCallout failed at DISPATCH_LEVEL");
+        // At DISPATCH_LEVEL a caller may not say it can wait; the routine
+        // runs where there is room for it, and not at all without.
+        let at_dispatch = |size, wait| {
+            SEEN_SP.store(0, Ordering::Relaxed);
+            let status = irql::at(irql::DISPATCH_LEVEL, || {
+                // SAFETY: `note` takes a null parameter.
+                unsafe {
+                    crate::kcore::exports::KeExpandKernelStackAndCalloutEx(
+                        note,
+                        core::ptr::null_mut(),
+                        size,
+                        wait,
+                        core::ptr::null_mut(),
+                    )
+                }
+            });
+            (status, SEEN_SP.load(Ordering::Relaxed) != 0)
+        };
+        if at_dispatch(0x400, 0) != (STATUS_SUCCESS, true) {
+            return Err("a small callout did not run at DISPATCH_LEVEL");
+        }
+        if at_dispatch(0x400, 1) != (STATUS_INVALID_PARAMETER_4, false) {
+            return Err("a waiting callout was not refused at DISPATCH_LEVEL");
+        }
+        if at_dispatch(MAXIMUM_EXPANSION, 0) != (STATUS_NO_MEMORY, false) {
+            return Err("a callout no stack holds did not fail with STATUS_NO_MEMORY");
         }
         Ok(())
     }

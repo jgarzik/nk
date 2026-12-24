@@ -2,7 +2,6 @@
 
 #![allow(non_snake_case)]
 
-use super::super::irql;
 use super::super::thread::*;
 use crate::arch;
 use core::sync::atomic::Ordering;
@@ -18,9 +17,8 @@ pub(crate) extern "C" fn KeGetCurrentThread() -> *mut Thread {
 }
 
 /// [`KeExpandKernelStackAndCallout`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-keexpandkernelstackandcallout):
-/// invoke `callout(parameter)` with at least `size` bytes of kernel stack at
-/// `IRQL <= DISPATCH_LEVEL`, delegating to the segmented-stack expander
-/// (`ke::expand::KeExpandKernelStackAndCalloutEx`).
+/// invoke `callout(parameter)` with at least `size` bytes of kernel stack, at
+/// `IRQL <= APC_LEVEL`: `kcore::expand` for a caller that may wait.
 ///
 /// # Safety
 /// `callout` is a valid `EXPAND_STACK_CALLOUT` function pointer.
@@ -33,18 +31,9 @@ pub(crate) unsafe extern "C" fn KeExpandKernelStackAndCallout(
     let Some(func) = callout else {
         return nk_ntabi::status::STATUS_INVALID_PARAMETER_1;
     };
-    let wait = u8::from(irql::current() < irql::DISPATCH_LEVEL);
-    // SAFETY: per the contract; pass `wait = 0` at `DISPATCH_LEVEL` so callers
-    // at `DISPATCH_LEVEL` run on the current stack instead of failing with
-    // `STATUS_INVALID_PARAMETER_4`.
+    // SAFETY: per the contract.
     unsafe {
-        super::super::expand::expand_and_callout_ex(
-            func,
-            parameter,
-            size,
-            wait,
-            core::ptr::null_mut(),
-        )
+        super::super::expand::expand_and_callout_ex(func, parameter, size, 1, core::ptr::null_mut())
     }
 }
 

@@ -139,3 +139,24 @@ Start at `lib/object/boundary.rs`.
 nothing; `NtGetMUIRegistryInfo` returns `STATUS_OBJECT_NAME_NOT_FOUND`
 where Windows succeeds with the size of its data. No test covers
 `NtFlushInstallUILanguage` refusing a caller without `SeTcbPrivilege`.
+
+## Rules that rest on no measurement
+
+NK's rules come from Microsoft's documentation, headers and samples, from
+public symbols, or from what Windows was seen to do (`CONTRIBUTING.md`).
+Those below have none of these behind them. Each needs the question put to
+Windows, most by a driver of `nk-fixtures` whose transcript joins
+`oracle/`; what Windows then answers replaces the rule, or proves it.
+
+### Kernel stack expansion: the callout stacks and where a routine runs
+
+`KeAllocateCalloutStack`, `KeAllocateCalloutStackEx` and
+`KeFreeCalloutStack` are exported and undocumented. That
+`KeAllocateCalloutStackEx` takes a type, a count, a reserved zero and a
+place for the handle, and how large a large stack is, rests on
+`netio.sys`, `ntfs.sys` and `tcpip.sys` running with what NK answers. Which
+sizes make `KeExpandKernelStackAndCalloutEx` leave the current stack, and
+its status at `DISPATCH_LEVEL` with no room, are NK's choices
+(`kernel/kcore/expand.rs`). A driver would call it with sizes from 0 up at
+each IRQL, report `IoGetStackLimits` from inside the routine, nest it until
+it fails, and call the three routines with each argument varied.

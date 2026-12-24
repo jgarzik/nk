@@ -94,7 +94,7 @@ Waiter thread                         Waker (signal / timer / alert / APC)
 - **Dynamic stack expansion and callout pools:**
   `KeExpandKernelStackAndCalloutEx` switches onto guarded stack segments up to
   `0x11800` bytes with full `.pdata` unwind links back to the parent stack.
-  Pre-allocated 64 KiB callout pools work at `DISPATCH_LEVEL` and recycle on
+  Pre-allocated callout pools work at `DISPATCH_LEVEL` and recycle on
   normal return, freeing only on exception unwind.
 - **Executive work queues:** `Delayed`, `Critical`, and `HyperCritical` pools
   grow dynamically up to a cap so work items never deadlock on a single worker.
