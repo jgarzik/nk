@@ -37,6 +37,7 @@ pub(crate) mod syscalls;
 
 use crate::executive::pushlock::PushLock;
 use alloc::vec::Vec;
+pub(crate) use dos_devices::Whose;
 use dos_devices::{Refused, with_dos_devices};
 use nk_ntabi::io::UNICODE_STRING;
 use nk_ntabi::ke::KEVENT;
@@ -204,11 +205,11 @@ pub(crate) fn resolve_parent_dir_ref(
     match path.iter().rposition(|&c| c == u16::from(b'\\')) {
         None => start.map(|s| s.clone().into_untyped()),
         Some(0) => {
-            let (dir, rest) = lookup_with(start, &[u16::from(b'\\')], false).ok()?;
+            let (dir, rest) = lookup_for_caller(start, &[u16::from(b'\\')]).ok()?;
             rest.is_empty().then_some(dir)
         }
         Some(pos) => {
-            let (dir, rest) = lookup_with(start, &path[..pos], false).ok()?;
+            let (dir, rest) = lookup_for_caller(start, &path[..pos]).ok()?;
             rest.is_empty().then_some(dir)
         }
     }
@@ -569,7 +570,7 @@ pub(crate) fn error_port_ready_sddl() -> alloc::string::String {
 /// component of `path` as its name. The caller holds a reference to it
 /// and calls [`remove`] before giving that reference up.
 pub(crate) unsafe fn insert(path: &[u16], body: *mut u8) -> NTSTATUS {
-    let inserted = with_dos_devices(0, |dos| {
+    let inserted = with_dos_devices(Whose::default(), |dos| {
         let mut ns = NAMESPACE.lock();
         let options = dos.options(&ns, OPTIONS);
         let dir = ns
@@ -632,7 +633,7 @@ pub(crate) unsafe fn remove(body: *mut u8) -> bool {
 /// # Safety
 /// `body` is a live referenced object kept alive until [`remove_alias`].
 pub(crate) unsafe fn insert_alias(path: &[u16], body: *mut u8) -> NTSTATUS {
-    let inserted = with_dos_devices(0, |dos| {
+    let inserted = with_dos_devices(Whose::default(), |dos| {
         let mut ns = NAMESPACE.lock();
         let options = dos.options(&ns, OPTIONS);
         ns.tree
@@ -649,7 +650,7 @@ pub(crate) unsafe fn insert_alias(path: &[u16], body: *mut u8) -> NTSTATUS {
 /// # Safety
 /// `body` is a live referenced object.
 pub(crate) unsafe fn remove_alias(path: &[u16], body: *mut u8) {
-    with_dos_devices(0, |dos| {
+    with_dos_devices(Whose::default(), |dos| {
         let mut ns = NAMESPACE.lock();
         let options = dos.options(&ns, OPTIONS);
         let outcome = ns.tree.lookup(None, path, options)?;
@@ -780,7 +781,7 @@ pub(super) fn create_link_as(
         }
         return Ok(link);
     }
-    with_dos_devices(attributes, |dos| {
+    with_dos_devices(Whose::caller(attributes), |dos| {
         let mut ns = NAMESPACE.lock();
         let start_dir = match start {
             Some(dir) => Some(
@@ -909,7 +910,7 @@ pub(crate) fn insert_link(path: &[u16], target: &[u16]) -> NTSTATUS {
     let Some(link) = new_link(Some(leaf(path)), target, max_len) else {
         return STATUS_INSUFFICIENT_RESOURCES;
     };
-    let inserted = with_dos_devices(0, |dos| {
+    let inserted = with_dos_devices(Whose::default(), |dos| {
         let mut ns = NAMESPACE.lock();
         let options = dos.options(&ns, OPTIONS);
         let dir = ns
@@ -937,7 +938,7 @@ pub(crate) fn insert_link(path: &[u16], target: &[u16]) -> NTSTATUS {
 /// Remove the symbolic link called `path`. Anything else of that name
 /// stays, and the caller is told it is no link.
 pub(crate) fn remove_link(path: &[u16]) -> NTSTATUS {
-    let removed = with_dos_devices(0, |dos| {
+    let removed = with_dos_devices(Whose::default(), |dos| {
         const NO_LINK: NtError = nk_ntabi::nt_err!(STATUS_OBJECT_TYPE_MISMATCH);
         let mut ns = NAMESPACE.lock();
         let options = dos.options(&ns, THE_LINK);
@@ -973,31 +974,30 @@ pub(crate) fn remove_link(path: &[u16]) -> NTSTATUS {
 /// lock is dropped before anything is done with it.
 ///
 /// The path is absolute, or relative to the directory object `start`
-/// (the `RootDirectory` of `OBJECT_ATTRIBUTES`).
+/// (the `RootDirectory` of `OBJECT_ATTRIBUTES`). It is one of the kernel's
+/// own: `\??` is `\GLOBAL??` in it, whichever thread this runs on.
 pub(crate) fn lookup(
     start: Option<&ObRef<object::DirectoryBody>>,
     path: &[u16],
 ) -> Result<(ObRef, Vec<u16>), NtError> {
-    lookup_with(start, path, false)
+    lookup_with(start, path, OPTIONS, Whose::Kernel)
 }
 
-/// As [`lookup`], stopping at a trailing symbolic link when `open_link` is
-/// set (`OBJ_OPENLINK`).
-pub(crate) fn lookup_with(
+/// As [`lookup`], for a path that a caller gave.
+pub(crate) fn lookup_for_caller(
     start: Option<&ObRef<object::DirectoryBody>>,
     path: &[u16],
-    open_link: bool,
 ) -> Result<(ObRef, Vec<u16>), NtError> {
-    let options = if open_link { THE_LINK } else { OPTIONS };
-    lookup_with_options(start, path, options)
+    lookup_with(start, path, OPTIONS, Whose::default())
 }
 
-fn lookup_with_options(
+fn lookup_with(
     start: Option<&ObRef<object::DirectoryBody>>,
     path: &[u16],
     options: Options,
+    whose: Whose,
 ) -> Result<(ObRef, Vec<u16>), NtError> {
-    with_dos_devices(0, |dos| {
+    with_dos_devices(whose, |dos| {
         let ns = NAMESPACE.read();
         let start = match start {
             None => None,
@@ -1020,14 +1020,14 @@ fn lookup_with_options(
     })
 }
 
-/// As [`lookup_with_options`], enforcing `DIRECTORY_TRAVERSE` (`0x0002`) on
+/// As [`lookup`], enforcing `DIRECTORY_TRAVERSE` (`0x0002`) on
 /// every object directory `path` goes through, but as on Windows not on the
 /// shadows a name is looked for in, when `mode` is
 /// `UserMode` or `force_access_check` is set (unless the caller holds
 /// `SeChangeNotifyPrivilege`), and returning the effective
 /// `SymbolicLinkAccessMask` cap (if any traversed symbolic link set one).
-/// `attributes` are the caller's, of which `OBJ_FORCE_ACCESS_CHECK` and
-/// `OBJ_IGNORE_IMPERSONATED_DEVICEMAP` are looked at.
+/// `attributes` are the caller's, of which `OBJ_FORCE_ACCESS_CHECK` is looked
+/// at.
 fn lookup_with_access(
     start: Option<&ObRef<object::DirectoryBody>>,
     path: &[u16],
@@ -1035,13 +1035,14 @@ fn lookup_with_access(
     case_insensitive: bool,
     mode: crate::syscall::capture::PreviousMode,
     attributes: u32,
+    whose: Whose,
 ) -> Result<(ObRef, Vec<u16>, Option<u32>), NtError> {
     const DIRECTORY_TRAVERSE: u32 = 0x0002;
     let force_access_check = attributes & OBJ_FORCE_ACCESS_CHECK != 0;
     let options = tree_options(case_insensitive, open_link);
     let check_security = mode.is_user() || force_access_check;
     let need_traverse = check_security && !crate::security::subject_has_traverse_privilege();
-    let (lookup_res, visited_dirs, traversed_links) = with_dos_devices(attributes, |dos| {
+    let (lookup_res, visited_dirs, traversed_links) = with_dos_devices(whose, |dos| {
         let ns = NAMESPACE.read();
         let start = match start {
             None => None,
@@ -1356,6 +1357,7 @@ pub(crate) fn open_by_name(
             root.as_raw(),
             path,
             attributes,
+            Whose::caller(attributes),
             expected_type,
             desired_access,
             rq.mode(),
@@ -1388,6 +1390,7 @@ pub(crate) fn open_kernel_by_name_typed<T: object::TypedBody>(
         case_insensitive,
         crate::syscall::capture::PreviousMode::Kernel,
         attributes & !OBJ_FORCE_ACCESS_CHECK,
+        Whose::Kernel,
     )?;
     if !rest.is_empty() {
         return Err(nk_ntabi::nt_err!(STATUS_OBJECT_NAME_NOT_FOUND));
@@ -1428,6 +1431,8 @@ pub(crate) fn open_by_name_typed<T: object::TypedBody>(
 /// whether a `ParseProcedure` ran alongside the resolved object and granted
 /// access mask.
 ///
+/// `whose` says what `\??` is in the path.
+///
 /// # Safety
 /// `access_state` is null or points to a valid `ACCESS_STATE`.
 #[allow(clippy::too_many_arguments)]
@@ -1435,6 +1440,7 @@ pub(crate) unsafe fn open_by_name_with_state(
     root: *mut core::ffi::c_void,
     path: &[u16],
     attributes: u32,
+    whose: Whose,
     expected_type: Option<&'static object::ObjectType>,
     desired_access: u32,
     prev_mode: crate::syscall::capture::PreviousMode,
@@ -1463,6 +1469,7 @@ pub(crate) unsafe fn open_by_name_with_state(
             case_insensitive,
             prev_mode,
             attributes,
+            whose,
         ) {
             Ok(v) => v,
             Err(st) => {
@@ -1490,6 +1497,7 @@ pub(crate) unsafe fn open_by_name_with_state(
                 case_insensitive,
                 prev_mode,
                 attributes,
+                whose,
             )?,
             Err(root_ref) => {
                 let root_ty = root_ref.object_type();
@@ -1779,49 +1787,50 @@ fn check_namespace_create(
     }
     let need_traverse = !crate::security::subject_has_traverse_privilege();
     let options = own(tree_options(case_insensitive, false));
-    let (visited_refs, parent_ref, already_exists) = with_dos_devices(attributes, |dos| {
-        let ns = NAMESPACE.read();
-        let start_id = match start {
-            None => None,
-            Some(dir) => Some(
-                dir_of(&ns, dir.as_ptr().addr())
-                    .ok_or(nk_ntabi::nt_err!(STATUS_OBJECT_TYPE_MISMATCH))?,
-            ),
-        };
-        let mut visited_ids = Vec::new();
-        let outcome = ns.tree.lookup_with_visited(
-            start_id,
-            path,
-            dos.options(&ns, options),
-            &mut visited_ids,
-        );
-        if matches!(outcome, Err(Error::DosDevicesUnsaid)) {
-            return Err(Refused::DosDevicesUnsaid);
-        }
-        let mut visited_refs = Vec::new();
-        if need_traverse {
-            if visited_refs.try_reserve(visited_ids.len()).is_err() {
-                return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES).into());
+    let (visited_refs, parent_ref, already_exists) =
+        with_dos_devices(Whose::caller(attributes), |dos| {
+            let ns = NAMESPACE.read();
+            let start_id = match start {
+                None => None,
+                Some(dir) => Some(
+                    dir_of(&ns, dir.as_ptr().addr())
+                        .ok_or(nk_ntabi::nt_err!(STATUS_OBJECT_TYPE_MISMATCH))?,
+                ),
+            };
+            let mut visited_ids = Vec::new();
+            let outcome = ns.tree.lookup_with_visited(
+                start_id,
+                path,
+                dos.options(&ns, options),
+                &mut visited_ids,
+            );
+            if matches!(outcome, Err(Error::DosDevicesUnsaid)) {
+                return Err(Refused::DosDevicesUnsaid);
             }
-            for dir_id in &visited_ids {
-                let dir_body = directory(&ns, *dir_id);
+            let mut visited_refs = Vec::new();
+            if need_traverse {
+                if visited_refs.try_reserve(visited_ids.len()).is_err() {
+                    return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES).into());
+                }
+                for dir_id in &visited_ids {
+                    let dir_body = directory(&ns, *dir_id);
+                    // SAFETY: directory is live while `ns` read lock is held.
+                    visited_refs.push(unsafe { ObRef::new(dir_body) });
+                }
+            }
+            let exists = matches!(&outcome, Ok(o) if o.remainder.is_empty());
+            let parent_ref = if let Some(&id) = visited_ids.last() {
+                let parent_body = directory(&ns, id);
                 // SAFETY: directory is live while `ns` read lock is held.
-                visited_refs.push(unsafe { ObRef::new(dir_body) });
-            }
-        }
-        let exists = matches!(&outcome, Ok(o) if o.remainder.is_empty());
-        let parent_ref = if let Some(&id) = visited_ids.last() {
-            let parent_body = directory(&ns, id);
-            // SAFETY: directory is live while `ns` read lock is held.
-            unsafe { ObRef::new(parent_body) }
-        } else if let Some(dir) = start {
-            dir.clone().into_untyped()
-        } else {
-            // SAFETY: root directory is live while `ns` read lock is held.
-            unsafe { ObRef::new(ns.root.0) }
-        };
-        Ok((visited_refs, parent_ref, exists))
-    })?;
+                unsafe { ObRef::new(parent_body) }
+            } else if let Some(dir) = start {
+                dir.clone().into_untyped()
+            } else {
+                // SAFETY: root directory is live while `ns` read lock is held.
+                unsafe { ObRef::new(ns.root.0) }
+            };
+            Ok((visited_refs, parent_ref, exists))
+        })?;
     for dir_ref in &visited_refs {
         dir_ref.check_access(DIRECTORY_TRAVERSE, mode, false)?;
     }
@@ -1937,7 +1946,7 @@ fn create_directory_with_sd_inner(
         unsafe { object::set_permanent(body, permanent) };
         return Ok((created, false));
     }
-    let existing = with_dos_devices(attributes, |dos| {
+    let existing = with_dos_devices(Whose::caller(attributes), |dos| {
         let mut ns = NAMESPACE.lock();
         let start = match start {
             None => None,
@@ -2189,7 +2198,7 @@ pub(super) unsafe fn insert_named_ref(
     }
     let case_insensitive = is_case_insensitive(attributes, Some(ty));
     check_namespace_create(start, path, false, attributes, case_insensitive, mode)?;
-    with_dos_devices(attributes, |dos| {
+    with_dos_devices(Whose::caller(attributes), |dos| {
         let mut ns = NAMESPACE.lock();
         let start = match start {
             None => None,

@@ -4,7 +4,7 @@
 use crate::syscall::nt::{
     NtClose, NtCreateDirectoryObject, NtCreateDirectoryObjectEx, NtCreateEvent,
     NtCreateSymbolicLinkObject, NtMakeTemporaryObject, NtOpenDirectoryObject, NtOpenEvent,
-    NtQueryInformationProcess, NtSetInformationProcess,
+    NtOpenFile, NtQueryInformationProcess, NtSetInformationProcess,
 };
 use alloc::vec::Vec;
 use core::ptr::null_mut;
@@ -14,6 +14,7 @@ use nk_ntabi::ob::{
 };
 use nk_ntabi::status::*;
 
+const NONE: Handle = Handle::NULL;
 const DIRECTORY_ALL: u32 = 0x000F_000F;
 const EVENT_ALL: u32 = 0x001F_0003;
 
@@ -116,7 +117,6 @@ fn expect(what: &'static str, got: NTSTATUS, want: NTSTATUS) -> Result<(), &'sta
 }
 
 pub(super) fn shadow_directories() -> Result<(), &'static str> {
-    const NONE: Handle = Handle::NULL;
     let before = crate::object::count();
     {
         let mut kept = Handles(Vec::new());
@@ -255,9 +255,51 @@ fn drives() -> Result<u32, &'static str> {
     Ok(out[0])
 }
 
+/// `\??\NkImage` is the directory `\Device` to everybody and nothing at all in
+/// the session this runs in: which of them a file is looked for in. What the
+/// kernel opens for itself is never the session's.
+fn whose_file() -> Result<(), &'static str> {
+    use crate::io::file::{KernelFile, OpenRequest, read_kernel_file_bytes};
+    const NAME: &str = "\\??\\NkImage";
+    let request = OpenRequest::new(NAME);
+    let refused = |opened: Result<(), NtError>| opened.err().map_or(0, NtError::as_raw);
+    expect(
+        "an image the kernel reads",
+        refused(read_kernel_file_bytes(NAME).map(drop)),
+        STATUS_OBJECT_TYPE_MISMATCH,
+    )?;
+    expect(
+        "a file the kernel opens",
+        refused(KernelFile::open_kernel(&request).map(drop)),
+        STATUS_OBJECT_TYPE_MISMATCH,
+    )?;
+    expect(
+        "a file a driver names",
+        refused(KernelFile::open_for_driver(&request).map(drop)),
+        STATUS_OBJECT_NAME_NOT_FOUND,
+    )?;
+    for (attributes, want) in [
+        (0, STATUS_OBJECT_NAME_NOT_FOUND),
+        (
+            OBJ_IGNORE_IMPERSONATED_DEVICEMAP,
+            STATUS_OBJECT_TYPE_MISMATCH,
+        ),
+    ] {
+        let opened = named(NONE, NAME, attributes, |handle, oa| {
+            let mut done = nk_ntabi::io::IO_STATUS_BLOCK {
+                Status: 0,
+                Information: 0,
+            };
+            // SAFETY: everything pointed at outlives the call.
+            unsafe { NtOpenFile(handle, 0x0010_0080, oa, &raw mut done, 7, 0x20) }
+        });
+        expect("a file a caller names", opened.err().unwrap_or(0), want)?;
+    }
+    Ok(())
+}
+
 /// A logon session's `\??` is its own, with the global one behind it.
 pub(super) fn device_maps() -> Result<(), &'static str> {
-    const NONE: Handle = Handle::NULL;
     const SESSION: u32 = 0x004E_4B01;
     const MAP: &str = "\\Sessions\\0\\DosDevices\\00000000-004e4b01";
     const IMPERSONATION: u32 = nk_security::token::SECURITY_IMPERSONATION;
@@ -292,6 +334,7 @@ pub(super) fn device_maps() -> Result<(), &'static str> {
     let mut kept = Handles(Vec::new());
     kept.keep(event(NONE, "\\GLOBAL??\\NkGlobal"))?;
     kept.keep(event(NONE, "\\GLOBAL??\\NkBoth"))?;
+    kept.keep(link("\\GLOBAL??\\NkImage", "\\Device"))?;
     let created = crate::security::rm::create_logon_session(luid);
     expect("a logon session", created, STATUS_SUCCESS)?;
     let checked = (|| {
@@ -328,6 +371,8 @@ pub(super) fn device_maps() -> Result<(), &'static str> {
                 .unwrap_or(STATUS_SUCCESS),
                 STATUS_OBJECT_NAME_NOT_FOUND,
             )?;
+            mine.keep(link("\\??\\NkImage", "\\Device\\NkNoSuch"))?;
+            whose_file()?;
             mine.keep(link("\\??\\G:", "\\Device\\NkNoSuch"))?;
             mine.keep(link("\\??\\H:", "\\Device"))?;
             for (index, want) in [(7, 1u8), (8, 0), (9, 0)] {
@@ -412,7 +457,6 @@ pub(super) fn device_maps() -> Result<(), &'static str> {
 /// `ProcessDeviceMap`: a directory in place of the session's.
 fn map_of_a_process() -> Result<(), &'static str> {
     use crate::process::process;
-    const NONE: Handle = Handle::NULL;
     let mut kept = Handles(Vec::new());
     let target = process::create_minimal(b"dosdev.exe", process::system_ref(), false)
         .map_err(|_| "no process")?;

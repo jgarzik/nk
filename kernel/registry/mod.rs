@@ -1032,7 +1032,7 @@ fn key_object(body: ObRef) -> Result<Held, NtError> {
 /// lead to a key, the registry's root, with the rest of the path left
 /// over.
 fn absolute(path: &[u16]) -> Result<(Held, Vec<u16>), NtError> {
-    let (body, rest) = crate::object::lookup(None, path)?;
+    let (body, rest) = crate::object::lookup_for_caller(None, path)?;
     Ok((key_object(body)?, rest))
 }
 

@@ -189,7 +189,7 @@ pub(crate) fn create_paging_file(
         ..file::Extra::default()
     };
 
-    let (kf, _res) = match file::KernelFile::open_kernel_wide(&req, name, &extra) {
+    let (kf, _res) = match file::KernelFile::open_kernel_wide(&req, name, extra) {
         Ok(pair) => pair,
         Err(st) => return st.as_raw(),
     };

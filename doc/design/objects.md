@@ -113,6 +113,13 @@ object::open_by_name(path, root_handle, access, mode)
   whose `\??` it is, and again if it comes there, so that finding out costs
   the other paths nothing. Device interface links are made in `\GLOBAL??`
   whoever enables the interface.
+- **Whose `\??`** (`dos_devices::Whose`): what the kernel opens for itself
+  (driver and system images, a paging file, its registry hives) is looked for
+  in `\GLOBAL??`, whichever thread it runs on, so that no caller leads it to a
+  file of its own by a link in its own directory. `object::lookup` and
+  `KernelFile::open_kernel` do so; a path a caller or a driver gives is read
+  with the running thread's, by `object::lookup_for_caller`,
+  `KernelFile::open_for_driver` and every service.
 
 ## Departures from Windows
 

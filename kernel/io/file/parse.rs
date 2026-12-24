@@ -942,8 +942,17 @@ pub(crate) struct KernelFile {
 
 impl KernelFile {
     /// Open `request` under `KernelMode` into NK's private kernel handle table
-    /// (for kernel-internal system/hive/driver/device opens).
+    /// (for kernel-internal system/hive/driver/device opens). `\??` is
+    /// `\GLOBAL??` in the name, whichever thread this runs on.
     pub(crate) fn open_kernel(request: &OpenRequest<'_>) -> Result<(Self, usize), NtError> {
+        let name: Vec<u16> = request.name.encode_utf16().collect();
+        Self::open_kernel_wide(request, &name, Extra::default())
+            .map(|(kf, result)| (kf, result.information))
+    }
+
+    /// As [`KernelFile::open_kernel`], for a name that a driver gave: `\??`
+    /// is the running thread's.
+    pub(crate) fn open_for_driver(request: &OpenRequest<'_>) -> Result<(Self, usize), NtError> {
         super::with_kernel_rq(|rq| Self::open(request, rq))
     }
 
@@ -951,9 +960,10 @@ impl KernelFile {
     pub(crate) fn open_kernel_wide(
         request: &OpenRequest<'_>,
         name: &[u16],
-        extra: &Extra,
+        mut extra: Extra,
     ) -> Result<(Self, IoResult), NtError> {
-        super::with_kernel_rq(|rq| Self::open_wide(request, name, extra, rq))
+        extra.dos_devices = crate::object::Whose::Kernel;
+        super::with_kernel_rq(|rq| Self::open_wide(request, name, &extra, rq))
     }
 
     /// Open `request` under `rq` (enforcing `rq`'s mode for access checks) and
@@ -1142,6 +1152,8 @@ pub(crate) struct Extra {
     pub qos: Option<nk_ntabi::se::SECURITY_QUALITY_OF_SERVICE>,
     /// Optional kernel driver create-context pointers.
     pub driver_ctx: DriverCreateContext,
+    /// What `\??` is in the name, and in those it is reparsed to.
+    pub dos_devices: crate::object::Whose,
 }
 
 /// Open a `FILE_OBJECT` without inserting a handle into any handle table,
@@ -1203,6 +1215,7 @@ pub(crate) fn open_object_as(
                     cur_root,
                     cur_name,
                     ob_attrs,
+                    extra.dos_devices,
                     Some(&object::FILE_TYPE),
                     request.desired_access,
                     rq.mode(),
@@ -1589,7 +1602,7 @@ pub(crate) fn get_device_object_pointer(
         disposition: FILE_OPEN,
         kind: Kind::File,
     };
-    let kf = match KernelFile::open_kernel(&request) {
+    let kf = match KernelFile::open_for_driver(&request) {
         Ok((kf, _)) => kf,
         Err(status) => {
             if crate::debug::trace_miss() {

@@ -227,11 +227,7 @@ pub(crate) fn running(name: &str) -> Option<*mut DRIVER_OBJECT> {
 
 /// Load a demand-started driver service (e.g. `condrv.sys` via
 /// `NtSetSystemInformation(132 /* SystemConsoleInformation */)`).
-pub(crate) fn load_demand_service(
-    service_name: &str,
-    path: &str,
-    rq: &crate::syscall::capture::Requestor<'_>,
-) -> NTSTATUS {
+pub(crate) fn load_demand_service(service_name: &str, path: &str) -> NTSTATUS {
     if running(service_name).is_some() {
         return STATUS_SUCCESS;
     }
@@ -242,7 +238,7 @@ pub(crate) fn load_demand_service(
     let bytes = if let Some(boot_data) = loader::boot_file(leaf) {
         alloc::borrow::Cow::Borrowed(boot_data)
     } else {
-        match crate::io::file::read_file_bytes_as(path, rq) {
+        match crate::io::file::read_kernel_file_bytes(path) {
             Ok(data) => alloc::borrow::Cow::Owned(data),
             Err(st) => return st.as_raw(),
         }

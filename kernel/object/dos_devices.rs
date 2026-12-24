@@ -26,6 +26,33 @@ use nk_ntabi::status::*;
 use nk_object::handles::Attributes;
 use nk_object::tree::{self, Found, Options};
 
+/// Whose `\??` a path is read with.
+#[derive(Clone, Copy)]
+pub(crate) enum Whose {
+    /// The running thread's, or, if its token is to be ignored, its
+    /// process's.
+    Caller { ignore_impersonation: bool },
+    /// `\GLOBAL??`: for what the kernel opens for itself, such as a driver's
+    /// image. A caller could otherwise lead the kernel to a file of its own
+    /// choice, by a link in its own directory.
+    Kernel,
+}
+
+impl Whose {
+    /// The caller's, as its `OBJECT_ATTRIBUTES` say.
+    pub(crate) fn caller(attributes: u32) -> Self {
+        Self::Caller {
+            ignore_impersonation: attributes & OBJ_IGNORE_IMPERSONATED_DEVICEMAP != 0,
+        }
+    }
+}
+
+impl Default for Whose {
+    fn default() -> Self {
+        Self::caller(0)
+    }
+}
+
 /// What an operation on a path knows of `\??`.
 #[derive(Clone, Copy)]
 pub(super) enum DosDevices<'a> {
@@ -76,18 +103,24 @@ impl From<tree::Error> for Refused {
 /// Do `operation`, which reads a path under the namespace's lock and changes
 /// nothing if it refuses. Most paths never come to `\??`; what that is to the
 /// caller is found out, outside the lock, for one that does, and the
-/// operation is done again. `attributes` are those of the caller's
-/// `OBJECT_ATTRIBUTES`.
+/// operation is done again.
 pub(super) fn with_dos_devices<R>(
-    attributes: u32,
+    whose: Whose,
     mut operation: impl FnMut(DosDevices<'_>) -> Result<R, Refused>,
 ) -> Result<R, NtError> {
-    match operation(DosDevices::Unsaid) {
-        Ok(done) => return Ok(done),
-        Err(Refused::With(error)) => return Err(error),
-        Err(Refused::DosDevicesUnsaid) => {}
-    }
-    let mine = of_caller(attributes & OBJ_IGNORE_IMPERSONATED_DEVICEMAP != 0)?;
+    let mine = match whose {
+        Whose::Kernel => None,
+        Whose::Caller {
+            ignore_impersonation,
+        } => {
+            match operation(DosDevices::Unsaid) {
+                Ok(done) => return Ok(done),
+                Err(Refused::With(error)) => return Err(error),
+                Err(Refused::DosDevicesUnsaid) => {}
+            }
+            of_caller(ignore_impersonation)?
+        }
+    };
     operation(DosDevices::Said(mine.as_ref())).map_err(|refused| match refused {
         Refused::With(error) => error,
         Refused::DosDevicesUnsaid => super::status(tree::Error::DosDevicesUnsaid),
@@ -327,7 +360,7 @@ fn global_link(
     match made {
         // Another thread is making the same directory.
         Err(error) if error == nk_ntabi::nt_err!(STATUS_OBJECT_NAME_COLLISION) => {
-            super::lookup_with(Some(directory), &name, true)?
+            super::lookup_with(Some(directory), &name, super::THE_LINK, Whose::Kernel)?
                 .0
                 .downcast()
                 .map_err(|_| nk_ntabi::nt_err!(STATUS_OBJECT_TYPE_MISMATCH))
