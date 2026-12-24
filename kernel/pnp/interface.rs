@@ -63,7 +63,10 @@ pub(super) fn keys(class: &[u8; 16], link: &str) -> (String, String) {
 /// so concurrent enable/disable/stop calls cannot reorder link creation and
 /// removal; driver notifications run after dropping `INTERFACES`.
 fn switch_link(link: &str, class: &[u8; 16], pdo: &Pdo, on: bool) -> NTSTATUS {
-    let wide: Vec<u16> = link.encode_utf16().collect();
+    // `\??` is not the same directory to every thread that comes here, and the
+    // link is for all to see.
+    let global = link.replacen("\\??\\", "\\GLOBAL??\\", 1);
+    let wide: Vec<u16> = global.encode_utf16().collect();
     let (_, instance_key) = keys(class, link);
     let control = format!("{instance_key}\\Control");
     if on {

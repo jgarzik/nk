@@ -112,6 +112,9 @@ pub(crate) struct Process {
     pub(super) exit_rundown: crate::executive::rundown::Rundown,
     /// Mutable per-process flags, priority class, and mitigation policies.
     pub(super) config: crate::kcore::SpinLock<ProcessConfig>,
+    /// The directory `\??` is to the process, if it was given one in place of
+    /// its logon session's (`object::dos_devices`).
+    device_map: crate::kcore::SpinLock<Option<crate::object::dos_devices::ProcessMap>>,
 }
 
 // SAFETY: `PROCESS_TYPE` is registered through `Kind<Process>` and constructed
@@ -209,6 +212,21 @@ impl Process {
         // SAFETY: `f` is naturally aligned inside the 16-byte-aligned `Opaque`
         // `EPROCESS` prefix and accessed atomically at every site.
         unsafe { &*self.field_ptr(f) }
+    }
+
+    /// The DOS device directory the process was given, if it was.
+    pub(crate) fn device_map(&self) -> Option<object::ObRef<object::DirectoryBody>> {
+        let map = self.device_map.lock();
+        map.as_ref().map(|map| map.directory().clone())
+    }
+
+    /// Give the process the DOS device directory `new`; returns the one it
+    /// had been given.
+    pub(crate) fn set_device_map(
+        &self,
+        new: crate::object::dos_devices::ProcessMap,
+    ) -> Option<crate::object::dos_devices::ProcessMap> {
+        self.device_map.lock().replace(new)
     }
 
     /// Monotonic never-reused process sequence number.
@@ -804,6 +822,7 @@ pub(crate) fn init(time: u64, winpe: bool) -> Result<(), &'static str> {
                 crate::kcore::Rank::TableLeaf,
                 ProcessConfig::new(0),
             ),
+            device_map: crate::kcore::SpinLock::new(crate::kcore::Rank::TableLeaf, None),
         },
         |placed| {
             init_eprocess_prefix(
@@ -901,6 +920,7 @@ pub(crate) fn create_minimal_unpublished(
                 crate::kcore::Rank::TableLeaf,
                 ProcessConfig::new(0),
             ),
+            device_map: crate::kcore::SpinLock::new(crate::kcore::Rank::TableLeaf, None),
         },
         |placed| {
             init_eprocess_prefix(

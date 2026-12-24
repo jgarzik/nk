@@ -856,7 +856,7 @@ pub(crate) unsafe extern "C" fn ObInsertObject(
     new_object: *mut *mut c_void,
     handle: *mut nk_ntabi::ob::Handle,
 ) -> NTSTATUS {
-    use nk_ntabi::ob::{OBJ_EXCLUSIVE, OBJ_INHERIT, OBJ_OPENIF, OBJ_PERMANENT};
+    use nk_ntabi::ob::{OBJ_EXCLUSIVE, OBJ_INHERIT};
     if object.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
@@ -1002,16 +1002,7 @@ pub(crate) unsafe extern "C" fn ObInsertObject(
         // SAFETY: `creator_ref` keeps `body` alive; keep any `OBJ_OPENIF` match
         // name-pinned through access checking and handle insertion.
         let inserted = unsafe {
-            super::super::insert_named_ref(
-                start.as_ref(),
-                &path,
-                body,
-                ty,
-                attributes & OBJ_PERMANENT != 0,
-                attributes & OBJ_OPENIF != 0,
-                super::super::is_case_insensitive(attributes, Some(ty)),
-                probe_mode,
-            )
+            super::super::insert_named_ref(start.as_ref(), &path, body, ty, attributes, probe_mode)
         };
         drop(start);
         match inserted {

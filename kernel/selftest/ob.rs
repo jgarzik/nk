@@ -49,6 +49,7 @@ pub(super) static GROUP: Group = Group {
         "ob.audit-on-close",
         "ob.symlinks-and-attributes",
         "ob.shadow-directories",
+        "ob.dos-devices",
     ],
     run,
     manual: false,
@@ -274,6 +275,7 @@ fn run(r: &mut Report, _: &BootInfo) {
         "ob.shadow-directories",
         super::dos_devices::shadow_directories,
     );
+    r.check("ob.dos-devices", super::dos_devices::device_maps);
 }
 
 /// Regression test, and
@@ -2978,9 +2980,8 @@ mod symlinks_and_attributes {
     use nk_ntabi::status::{
         NTSTATUS, STATUS_ACCESS_DENIED, STATUS_ACCESS_VIOLATION, STATUS_BUFFER_TOO_SMALL,
         STATUS_INFO_LENGTH_MISMATCH, STATUS_INVALID_HANDLE, STATUS_INVALID_INFO_CLASS,
-        STATUS_INVALID_PARAMETER, STATUS_MORE_ENTRIES, STATUS_NOT_SUPPORTED,
-        STATUS_OBJECT_NAME_INVALID, STATUS_OBJECT_NAME_NOT_FOUND, STATUS_OBJECT_TYPE_MISMATCH,
-        STATUS_SUCCESS,
+        STATUS_INVALID_PARAMETER, STATUS_MORE_ENTRIES, STATUS_OBJECT_NAME_INVALID,
+        STATUS_OBJECT_NAME_NOT_FOUND, STATUS_OBJECT_TYPE_MISMATCH, STATUS_SUCCESS,
     };
 
     const SYMLINK_ALL_ACCESS: u32 = 0x000F_0001;
@@ -3222,8 +3223,8 @@ mod symlinks_and_attributes {
                 STATUS_SUCCESS,
             )?;
 
-            // NtSetInformationSymbolicLink: class 1 (STATUS_NOT_SUPPORTED
-            // without per-LUID device maps), class 2 (SymbolicLinkAccessMask
+            // NtSetInformationSymbolicLink: class 1
+            // (SymbolicLinkGlobalInformation, any value), class 2 (SymbolicLinkAccessMask
             // enforced on traversal), length, unknown class, and type check.
             // (UserMode SYMBOLIC_LINK_SET handle-right enforcement is covered
             // in `user.hardening`.)
@@ -3238,15 +3239,10 @@ mod symlinks_and_attributes {
                 st_open_set,
                 STATUS_SUCCESS,
             )?;
-            // Class 1 (SymbolicLinkGlobalInformation) -> STATUS_NOT_SUPPORTED.
             // SAFETY: stack value outlives the call.
             let st_c1 =
                 unsafe { NtSetInformationSymbolicLink(sym_set_h, 1, (&raw const val).cast(), 4) };
-            expect(
-                "set symlink class 1 -> NOT_SUPPORTED",
-                st_c1,
-                STATUS_NOT_SUPPORTED,
-            )?;
+            expect("set symlink class 1", st_c1, STATUS_SUCCESS)?;
             // Class 2 (SymbolicLinkAccessMask) -> STATUS_SUCCESS.
             // SAFETY: stack value outlives the call.
             let st_c2 =

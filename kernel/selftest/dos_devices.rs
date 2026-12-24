@@ -1,13 +1,17 @@
-//! Shadow directories (`NtCreateDirectoryObjectEx`): what Windows 10 19045
-//! answered to the same calls.
+//! Shadow directories (`NtCreateDirectoryObjectEx`) and what `\??` is to whom:
+//! what Windows 10 19045 answered to the same calls.
 
 use crate::syscall::nt::{
-    NtClose, NtCreateDirectoryObject, NtCreateDirectoryObjectEx, NtCreateEvent, NtOpenEvent,
+    NtClose, NtCreateDirectoryObject, NtCreateDirectoryObjectEx, NtCreateEvent,
+    NtCreateSymbolicLinkObject, NtMakeTemporaryObject, NtOpenDirectoryObject, NtOpenEvent,
+    NtQueryInformationProcess, NtSetInformationProcess,
 };
 use alloc::vec::Vec;
 use core::ptr::null_mut;
 use nk_ntabi::io::UNICODE_STRING;
-use nk_ntabi::ob::{Handle, OBJ_CASE_INSENSITIVE, OBJ_OPENIF, OBJECT_ATTRIBUTES};
+use nk_ntabi::ob::{
+    Handle, OBJ_CASE_INSENSITIVE, OBJ_IGNORE_IMPERSONATED_DEVICEMAP, OBJ_OPENIF, OBJECT_ATTRIBUTES,
+};
 use nk_ntabi::status::*;
 
 const DIRECTORY_ALL: u32 = 0x000F_000F;
@@ -183,4 +187,308 @@ pub(super) fn shadow_directories() -> Result<(), &'static str> {
         return Err("shadow directories left entries in the namespace");
     }
     Ok(())
+}
+
+fn link(path: &str, target: &str) -> Result<Handle, NTSTATUS> {
+    let text: Vec<u16> = target.encode_utf16().collect();
+    let bytes = u16::try_from(text.len() * 2).map_err(|_| STATUS_NAME_TOO_LONG)?;
+    let target = UNICODE_STRING {
+        Length: bytes,
+        MaximumLength: bytes,
+        Buffer: text.as_ptr().cast_mut(),
+    };
+    named(Handle::NULL, path, 0, |handle, oa| {
+        // SAFETY: the handle, the attributes and the target outlive the call.
+        unsafe { NtCreateSymbolicLinkObject(handle, 0x000F_0001, oa, &raw const target) }
+    })
+}
+
+/// What opening the directory `path` with `attributes` answers.
+fn directory_there(path: &str, attributes: u32) -> NTSTATUS {
+    let opened = named(Handle::NULL, path, attributes, |handle, oa| {
+        // SAFETY: the handle and the attributes outlive the call.
+        unsafe { NtOpenDirectoryObject(handle, 3, oa) }
+    });
+    match opened {
+        Ok(handle) => {
+            let _ = NtClose(handle);
+            STATUS_SUCCESS
+        }
+        Err(status) => status,
+    }
+}
+
+/// Run `f` as a token of the logon session `session`, worn at `level`.
+fn as_session<R>(session: u32, level: u32, f: impl FnOnce() -> R) -> Result<R, &'static str> {
+    let mut token = nk_security::token::Token::system();
+    token.authentication_id = u64::from(session);
+    let token = crate::security::token::create(token).ok_or("no memory for a token")?;
+    let thread = crate::kcore::thread::CurrentThread::current();
+    crate::security::impersonate::set(
+        &thread,
+        Some(crate::security::impersonate::Worn {
+            token,
+            level,
+            effective_only: false,
+            copy_on_open: false,
+        }),
+    );
+    let answer = f();
+    crate::security::impersonate::set(&thread, None);
+    Ok(answer)
+}
+
+/// The process the test runs in.
+fn myself() -> Handle {
+    Handle::from_raw(core::ptr::without_provenance_mut(usize::MAX))
+}
+
+/// The drives this thread has, bit 0 for `A:`.
+fn drives() -> Result<u32, &'static str> {
+    let mut out = [0u32; 9];
+    let mut length = 0;
+    // SAFETY: the buffer and the length outlive the call.
+    let status = unsafe {
+        NtQueryInformationProcess(myself(), 23, out.as_mut_ptr().cast(), 36, &raw mut length)
+    };
+    expect("ProcessDeviceMap", status, STATUS_SUCCESS)?;
+    Ok(out[0])
+}
+
+/// A logon session's `\??` is its own, with the global one behind it.
+pub(super) fn device_maps() -> Result<(), &'static str> {
+    const NONE: Handle = Handle::NULL;
+    const SESSION: u32 = 0x004E_4B01;
+    const MAP: &str = "\\Sessions\\0\\DosDevices\\00000000-004e4b01";
+    const IMPERSONATION: u32 = nk_security::token::SECURITY_IMPERSONATION;
+    let luid = nk_ntabi::se::LUID {
+        LowPart: SESSION,
+        HighPart: 0,
+    };
+    for (path, want) in [
+        ("\\??", STATUS_SUCCESS),
+        ("\\??\\Global", STATUS_SUCCESS),
+        ("\\??\\GLOBALROOT", STATUS_OBJECT_NAME_INVALID),
+        ("\\??\\GLOBALROOT\\??", STATUS_SUCCESS),
+        ("\\??\\", STATUS_OBJECT_NAME_INVALID),
+        (MAP, STATUS_OBJECT_NAME_NOT_FOUND),
+    ] {
+        let got = match directory_there(path, 0) {
+            // Nobody has logged on before the first map is made.
+            STATUS_OBJECT_PATH_NOT_FOUND if path == MAP => want,
+            got => got,
+        };
+        expect("a path as SYSTEM", got, want)?;
+    }
+
+    // A token of a session that nobody announced sees the global directory.
+    let unknown = as_session(SESSION, IMPERSONATION, || directory_there("\\??", 0))?;
+    expect("an unknown session", unknown, STATUS_SUCCESS)?;
+    if directory_there(MAP, 0) == STATUS_SUCCESS {
+        return Err("a session nobody announced has a directory");
+    }
+
+    let sessions = directory_there("\\Sessions", 0) == STATUS_SUCCESS;
+    let mut kept = Handles(Vec::new());
+    kept.keep(event(NONE, "\\GLOBAL??\\NkGlobal"))?;
+    kept.keep(event(NONE, "\\GLOBAL??\\NkBoth"))?;
+    let created = crate::security::rm::create_logon_session(luid);
+    expect("a logon session", created, STATUS_SUCCESS)?;
+    let checked = (|| {
+        let mine = as_session(SESSION, IMPERSONATION, || {
+            expect(
+                "the global name",
+                opened(NONE, "\\??\\NkGlobal"),
+                STATUS_SUCCESS,
+            )?;
+            let mut mine = Handles(Vec::new());
+            mine.keep(event(NONE, "\\??\\NkMine"))?;
+            mine.keep(event(NONE, "\\DosDevices\\NkBoth"))?;
+            for (path, want) in [
+                ("\\??\\NkMine", STATUS_SUCCESS),
+                ("\\??\\Global\\NkMine", STATUS_OBJECT_NAME_NOT_FOUND),
+                ("\\??\\Global\\NkBoth", STATUS_SUCCESS),
+                ("\\??\\GLOBALROOT\\??\\NkMine", STATUS_SUCCESS),
+            ] {
+                expect("a name of the session's", opened(NONE, path), want)?;
+            }
+            // The map of the process, which is SYSTEM's.
+            expect(
+                "with the token's map ignored",
+                named(
+                    NONE,
+                    "\\??\\NkMine",
+                    OBJ_IGNORE_IMPERSONATED_DEVICEMAP,
+                    |handle, oa| {
+                        // SAFETY: the handle and the attributes outlive the call.
+                        unsafe { NtOpenEvent(handle, EVENT_ALL, oa) }
+                    },
+                )
+                .err()
+                .unwrap_or(STATUS_SUCCESS),
+                STATUS_OBJECT_NAME_NOT_FOUND,
+            )?;
+            mine.keep(link("\\??\\G:", "\\Device\\NkNoSuch"))?;
+            mine.keep(link("\\??\\H:", "\\Device"))?;
+            for (index, want) in [(7, 1u8), (8, 0), (9, 0)] {
+                let mut mapped = 0xEE;
+                // SAFETY: the output outlives the call.
+                let status = unsafe {
+                    crate::object::exports::ObIsDosDeviceLocallyMapped(index, &raw mut mapped)
+                };
+                expect("ObIsDosDeviceLocallyMapped", status, STATUS_SUCCESS)?;
+                if mapped != want {
+                    return Err("ObIsDosDeviceLocallyMapped is wrong of a drive");
+                }
+            }
+            Ok(mine)
+        })??;
+        // Seen by nobody else, but by its whole path.
+        for (path, want) in [
+            ("\\??\\NkMine", STATUS_OBJECT_NAME_NOT_FOUND),
+            ("\\GLOBAL??\\NkMine", STATUS_OBJECT_NAME_NOT_FOUND),
+        ] {
+            expect("a name of another's", opened(NONE, path), want)?;
+        }
+        // It can be a process's as well.
+        let mut maps = Handles(Vec::new());
+        for path in [MAP, "\\GLOBAL??"] {
+            let mut map = maps.keep(named(NONE, path, 0, |handle, oa| {
+                // SAFETY: the handle and the attributes outlive the call.
+                unsafe { NtOpenDirectoryObject(handle, DIRECTORY_ALL, oa) }
+            }))?;
+            // SAFETY: the buffer is of 8 bytes and outlives the call.
+            let set = unsafe { NtSetInformationProcess(myself(), 23, (&raw mut map).cast(), 8) };
+            expect("a session's map for a process", set, STATUS_SUCCESS)?;
+        }
+        drop(maps);
+        let whole = alloc::format!("{MAP}\\NkMine");
+        expect("the whole path", opened(NONE, &whole), STATUS_SUCCESS)?;
+        let whole = alloc::format!("{MAP}\\NkGlobal");
+        expect(
+            "the shadow's by the whole path",
+            opened(NONE, &whole),
+            STATUS_SUCCESS,
+        )?;
+        drop(mine);
+
+        let identification = nk_security::token::SECURITY_IMPERSONATION - 1;
+        let refused = as_session(SESSION, identification, || directory_there("\\??", 0))?;
+        expect(
+            "a token worn to identify",
+            refused,
+            STATUS_BAD_IMPERSONATION_LEVEL,
+        )
+    })();
+    expect("the map", directory_there(MAP, 0), STATUS_SUCCESS)?;
+    let deleted = crate::security::rm::delete_logon_session(luid);
+    let left = directory_there(MAP, 0);
+    if !sessions {
+        // `\Sessions` is permanent, and what follows counts what there is.
+        let made = kept.keep(named(NONE, "\\Sessions", 0, |handle, oa| {
+            // SAFETY: the handle and the attributes outlive the call.
+            unsafe { NtOpenDirectoryObject(handle, DIRECTORY_ALL, oa) }
+        }))?;
+        expect(
+            "\\Sessions made temporary",
+            NtMakeTemporaryObject(made),
+            STATUS_SUCCESS,
+        )?;
+    }
+    checked?;
+    expect("the session's end", deleted, STATUS_SUCCESS)?;
+    // Without a session manager the session was all that kept the directories
+    // its own is in.
+    let gone = if sessions {
+        STATUS_OBJECT_NAME_NOT_FOUND
+    } else {
+        STATUS_OBJECT_PATH_NOT_FOUND
+    };
+    expect("the map of a session that ended", left, gone)?;
+    drop(kept);
+    map_of_a_process()
+}
+
+/// `ProcessDeviceMap`: a directory in place of the session's.
+fn map_of_a_process() -> Result<(), &'static str> {
+    use crate::process::process;
+    const NONE: Handle = Handle::NULL;
+    let mut kept = Handles(Vec::new());
+    let target = process::create_minimal(b"dosdev.exe", process::system_ref(), false)
+        .map_err(|_| "no process")?;
+    let other = kept.keep(
+        crate::object::handle::KernelHandle::open(
+            &target,
+            0x001F_FFFF,
+            nk_object::handles::Attributes::default(),
+        )
+        .map(crate::object::handle::KernelHandle::into_handle)
+        .map_err(NtError::as_raw),
+    )?;
+    let global = kept.keep(named(NONE, "\\GLOBAL??", 0, |handle, oa| {
+        // SAFETY: the handle and the attributes outlive the call.
+        unsafe { NtOpenDirectoryObject(handle, DIRECTORY_ALL, oa) }
+    }))?;
+    let map = kept.keep(directory("\\NkMap"))?;
+    let shadow = kept.keep(directory("\\NkShadow"))?;
+    let shadowed = kept.keep(over("\\NkShadowed", 0, shadow, 0))?;
+    let over_global = kept.keep(over("\\NkOverGlobal", 0, global, 0))?;
+    kept.keep(link("\\NkMap\\q:", "\\Device\\NkNoSuch"))?;
+    kept.keep(link("\\NkMap\\r:", "\\Device"))?;
+    let mine = kept.keep(event(map, "F:"))?;
+    let set = |of: Handle, handle: Handle, length| {
+        let mut raw = [handle, NONE];
+        // SAFETY: the buffer is of 16 bytes and outlives the call.
+        unsafe { NtSetInformationProcess(of, 23, raw.as_mut_ptr().cast(), length) }
+    };
+    for (what, handle, length, want) in [
+        ("a length", map, 16, STATUS_INFO_LENGTH_MISMATCH),
+        ("no handle", NONE, 8, STATUS_INVALID_HANDLE),
+        ("an event", mine, 8, STATUS_OBJECT_TYPE_MISMATCH),
+        ("another's shadow", shadowed, 8, STATUS_INVALID_PARAMETER),
+        (
+            "the global shadow",
+            over_global,
+            8,
+            STATUS_INVALID_PARAMETER,
+        ),
+        ("a directory", map, 8, STATUS_SUCCESS),
+        ("the directory again", map, 8, STATUS_SUCCESS),
+    ] {
+        expect(what, set(other, handle, length), want)?;
+    }
+    // The global names are behind it, by any way that leads there.
+    expect(
+        "the global directory's names",
+        directory_there("\\NkMap\\Global", 0),
+        STATUS_SUCCESS,
+    )?;
+    let mut answer = [0u32; 9];
+    // SAFETY: the buffer is of the length given and outlives the call.
+    let asked =
+        unsafe { NtQueryInformationProcess(other, 23, answer.as_mut_ptr().cast(), 36, null_mut()) };
+    expect("another's drives", asked, STATUS_INVALID_PARAMETER)?;
+
+    let before = drives()?;
+    expect("my own map", set(myself(), map, 8), STATUS_SUCCESS)?;
+    let seen = drives();
+    let own_event = opened(NONE, "\\??\\F:");
+    expect(
+        "the global map again",
+        set(myself(), global, 8),
+        STATUS_SUCCESS,
+    )?;
+    expect("a name in my map", own_event, STATUS_SUCCESS)?;
+    // The event is no drive and nor is a link to a directory; the link to
+    // nowhere is one, and has no root.
+    let after = seen?;
+    if after != before | 1 << (b'q' - b'a') {
+        kprintln!("selftest: drives {before:#x}, then {after:#x}");
+        return Err("ProcessDeviceMap is not the directory's drives and the global ones");
+    }
+    expect(
+        "a name no longer in my map",
+        opened(NONE, "\\??\\F:"),
+        STATUS_OBJECT_NAME_NOT_FOUND,
+    )
 }

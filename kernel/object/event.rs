@@ -27,7 +27,7 @@ use nk_object::handles::Attributes;
 const SYNCHRONIZE: u32 = 0x0010_0000;
 #[cfg(feature = "selftest")]
 pub(super) use nk_ntabi::ob::OBJ_OPENLINK;
-pub(super) use nk_ntabi::ob::{OBJ_EXCLUSIVE, OBJ_INHERIT, OBJ_OPENIF, OBJ_PERMANENT};
+pub(super) use nk_ntabi::ob::{OBJ_EXCLUSIVE, OBJ_INHERIT, OBJ_OPENIF};
 
 /// Core of `NtCreateEvent` on already-captured object attributes.
 /// Calls `publish` to hand out the reserved handle; rolls back any newly
@@ -528,9 +528,7 @@ pub(super) fn create_mutant_core(
                 &name,
                 created.as_ptr().cast(),
                 &object::MUTANT_TYPE,
-                attributes & OBJ_PERMANENT != 0,
-                attributes & OBJ_OPENIF != 0,
-                super::is_case_insensitive(attributes, Some(&object::MUTANT_TYPE)),
+                attributes,
                 rq.mode(),
             )
         } {
@@ -990,10 +988,7 @@ pub(super) fn create_io_event(
     let (obj_ref, existed) = super::create_event_with_sd_inner(
         None,
         name,
-        false,
-        false,
-        true,
-        true,
+        OBJ_OPENIF | nk_ntabi::ob::OBJ_CASE_INSENSITIVE,
         event_type,
         1,
         sd_bytes.as_deref(),
@@ -1157,7 +1152,11 @@ mod embedded_tests {
             return Err("a temporary named event did not follow Windows' rules");
         }
         // Permanent: outlives its handle until ZwMakeTemporaryObject.
-        let (status, perm) = create(Some(&with_name(OBJ_KERNEL_HANDLE | OBJ_PERMANENT)), 0, 0);
+        let (status, perm) = create(
+            Some(&with_name(OBJ_KERNEL_HANDLE | nk_ntabi::ob::OBJ_PERMANENT)),
+            0,
+            0,
+        );
         if status != STATUS_SUCCESS {
             return Err("a permanent named event could not be created");
         }

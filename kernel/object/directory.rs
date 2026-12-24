@@ -386,8 +386,9 @@ pub(super) unsafe fn symlink_access_mask(link_body: *mut u8) -> u32 {
 ///
 /// - Class 2 (`SymbolicLinkAccessMask`): stores the access-mask cap enforced
 ///   when opens traverse this link.
-/// - Class 1 (`SymbolicLinkGlobalInformation`): returns `STATUS_NOT_SUPPORTED`
-///   because per-LUID DOS device maps are not yet implemented (`doc/BUGS.md`).
+/// - Class 1 (`SymbolicLinkGlobalInformation`): accepted with any value, as on
+///   Windows, where no way of following a link was seen to differ by it, and
+///   there is no telling from outside what it was set to.
 pub(super) fn set_information_symbolic_link_core(
     rq: &Requestor<'_>,
     link_handle: Handle,
@@ -403,7 +404,7 @@ pub(super) fn set_information_symbolic_link_core(
     rq.require_privilege(nk_security::token::SE_TCB_PRIVILEGE)?;
     let sl = held.as_ptr();
     match link_information_class {
-        SYMBOLIC_LINK_GLOBAL_INFORMATION => Err(nk_ntabi::nt_err!(STATUS_NOT_SUPPORTED)),
+        SYMBOLIC_LINK_GLOBAL_INFORMATION => Ok(NtSuccess::SUCCESS),
         SYMBOLIC_LINK_ACCESS_MASK => {
             let _guard = SYMLINK_INFO_LOCK.lock();
             let mask_ptr = sl
@@ -556,7 +557,7 @@ pub(super) fn create_symbolic_link_object_core(
         target_max_len,
         oa.attributes(),
         sd.as_deref(),
-        rq,
+        rq.mode(),
     ) {
         Ok(link) => (
             if name.is_empty() {

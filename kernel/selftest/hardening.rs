@@ -9443,9 +9443,9 @@ nk_harden_ss_end:
             }
 
             // 1g. NtSetInformationSymbolicLink enforces SYMBOLIC_LINK_SET (0x2)
-            //     and SeTcbPrivilege in UserMode, supports class 2
-            //     (SymbolicLinkAccessMask), and refuses class 1 with
-            //     STATUS_NOT_SUPPORTED.
+            //     and SeTcbPrivilege in UserMode, and supports classes
+            //     1 (SymbolicLinkGlobalInformation) and 2
+            //     (SymbolicLinkAccessMask).
             let oa_sym = write_user_oa(ubuf, "", 0);
             let target_us = ubuf.wrapping_add(640).cast::<UNICODE_STRING>();
             let target_str = ubuf.wrapping_add(664).cast::<u16>();
@@ -9530,8 +9530,7 @@ nk_harden_ss_end:
             });
             crate::security::impersonate::set(&thread, None);
             drop(no_tcb_ref);
-            // With SYSTEM token (holds SeTcbPrivilege), class 2 succeeds and
-            // class 1 returns STATUS_NOT_SUPPORTED.
+            // With SYSTEM token (holds SeTcbPrivilege), both succeed.
             let st_with_tcb = as_user_mode(|| {
                 // SAFETY: user-mode pointer in `proc_a`.
                 unsafe {
@@ -9547,7 +9546,7 @@ nk_harden_ss_end:
             let _ = as_user_mode(|| crate::syscall::nt::NtClose(h_sym));
             if st_no_tcb != STATUS_PRIVILEGE_NOT_HELD
                 || st_with_tcb != STATUS_SUCCESS
-                || st_cls1 != STATUS_NOT_SUPPORTED
+                || st_cls1 != STATUS_SUCCESS
             {
                 return Err(
                     "phase7: NtSetInformationSymbolicLink did not enforce SeTcbPrivilege/classes",

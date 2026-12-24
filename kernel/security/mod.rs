@@ -1144,6 +1144,45 @@ fn assign_created_sd_inner(
     let Some(eff_snap) = token::snapshot_current_effective() else {
         return Ok(None);
     };
+    assign_sd(
+        parent_sd,
+        explicit,
+        is_directory,
+        mapping,
+        &eff_snap,
+        kernel_mode,
+    )
+    .map(Some)
+}
+
+/// `SeAssignSecurity` for an object the kernel makes for whoever `token`
+/// stands for: its owner and group are the token's, and its access list is
+/// `parent`'s, inherited.
+pub(crate) fn assign_created_sd_for_token(
+    parent: Option<&crate::object::object::ObRef>,
+    is_directory: bool,
+    mapping: &nk_ntabi::ob::GENERIC_MAPPING,
+    token: &token::TokenBody,
+) -> Result<Vec<u8>, NtError> {
+    let parent_sd = parent.and_then(crate::object::object::ObRef::security_descriptor);
+    assign_sd(
+        parent_sd,
+        None,
+        is_directory,
+        mapping,
+        &token.snapshot(),
+        true,
+    )
+}
+
+fn assign_sd(
+    parent_sd: Option<crate::object::security::SdRef>,
+    explicit: Option<&Copies>,
+    is_directory: bool,
+    mapping: &nk_ntabi::ob::GENERIC_MAPPING,
+    token: &nk_security::token::Token,
+    kernel_mode: bool,
+) -> Result<Vec<u8>, NtError> {
     let parent_copies = parent_sd.and_then(|psd| Copies::from_relative(psd.bytes()));
     let parent_parts = parent_copies.as_ref().map(Copies::parts);
     let explicit_parts = explicit.map(Copies::parts);
@@ -1151,13 +1190,13 @@ fn assign_created_sd_inner(
     let assigned = nk_security::assign::assign_security(&nk_security::assign::Creation {
         parent: parent_parts.as_ref(),
         explicit: explicit_parts.as_ref(),
-        token: &eff_snap,
+        token,
         is_directory,
         mapping: generic_mapping,
         kernel_mode,
     });
     match assigned {
-        Ok(bytes) => Ok(Some(bytes)),
+        Ok(bytes) => Ok(bytes),
         Err(nk_security::assign::AssignError::InvalidOwner) => {
             Err(nk_ntabi::nt_err!(STATUS_INVALID_OWNER))
         }

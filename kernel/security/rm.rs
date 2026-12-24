@@ -143,6 +143,11 @@ pub(crate) fn create_logon_session(luid: LUID) -> NTSTATUS {
     STATUS_SUCCESS
 }
 
+/// Whether the logon session `id` is in the RM table.
+pub(crate) fn is_logon_session(id: u64) -> bool {
+    LOGON_SESSIONS.lock().sessions.contains_key(&LuidKey(id))
+}
+
 /// Remove a logon session from the RM table, decrementing its reference count
 /// and invoking any registered termination callbacks when the last reference
 /// drops and the session was marked for notification.
@@ -175,6 +180,7 @@ pub(crate) fn delete_logon_session(mut luid: LUID) -> NTSTATUS {
             Vec::new()
         }
     };
+    crate::object::dos_devices::forget_session(luid_key(luid));
     if !callbacks.is_empty() {
         seh::drop_on_unwind(core::cell::RefCell::new(callbacks), |callbacks| {
             let count = callbacks.borrow().len();
@@ -208,12 +214,15 @@ pub(crate) fn delete_logon_session(mut luid: LUID) -> NTSTATUS {
 /// (`\SECURITY`, `\SECURITY\LSA_AUTHENTICATION_INITIALIZED`,
 /// `\SeRmCommandPort`) and start the RM command server thread.
 pub(crate) fn init() -> Result<(), &'static str> {
-    // Seed the well-known SYSTEM logon session (`0x3e7`) that `PsInitialSystemProcess`
-    // and boot tokens already carry.
-    let _ = create_logon_session(LUID {
-        LowPart: 0x3e7,
-        HighPart: 0,
-    });
+    // The logon sessions that are there before anybody logs on: SYSTEM's
+    // (`0x3e7`), which `PsInitialSystemProcess` and boot tokens carry, and the
+    // anonymous one (`0x3e6`).
+    for id in [0x3e7, 0x3e6] {
+        let _ = create_logon_session(LUID {
+            LowPart: id,
+            HighPart: 0,
+        });
+    }
 
     // 1. Create permanent `\SECURITY` object directory.
     let sec_dir_name: Vec<u16> = "\\SECURITY".encode_utf16().collect();

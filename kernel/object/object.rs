@@ -796,6 +796,7 @@ unsafe impl SafeBody for DirectoryBody {}
 
 crate::define_right!(DirectoryBody =>
     pub(crate) struct DirectoryQuery = 0x0001;
+    pub(crate) struct DirectoryTraverse = 0x0002;
     /// `DIRECTORY_QUERY | DIRECTORY_TRAVERSE`: finding names in one through
     /// another.
     pub(crate) struct DirectorySearch = 0x0003;

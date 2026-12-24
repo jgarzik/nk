@@ -111,17 +111,6 @@ from user mode; NK answers a kernel-mode wait on one with
 `SYNCHRONIZE` (WmiGuid, the Etw and Tm types, FilterConnectionPort and
 more) were not measured and are refused the same way.
 
-### Per-LUID DOS device maps are not implemented
-
-A device map of the caller's logon session is not implemented: `\??` is
-`\GLOBAL??` for everybody, where Windows looks in
-`\Sessions\0\DosDevices\<logon id>` first, and
-`ObIsDosDeviceLocallyMapped` says no for every drive. For the same
-reason `NtSetInformationSymbolicLink` refuses
-`SymbolicLinkGlobalInformation` (class 1) with `STATUS_NOT_SUPPORTED`
-(`SymbolicLinkAccessMask`, class 2, is implemented and enforced on
-traversal).
-
 ### UI-language services answer for one fixed language
 
 `NtQueryDefaultUILanguage`, `NtQueryInstallUILanguage` and

@@ -397,6 +397,18 @@ pub(crate) fn set_information_process(
         return Err(nk_ntabi::nt_err!(STATUS_NOT_IMPLEMENTED));
     };
     let cmd = match set_class {
+        nk_process::info::ProcessSet::DeviceMap => {
+            // The query's form of the structure is longer; its first member
+            // here is a handle, and is all there is.
+            if length != 8 {
+                return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
+            }
+            let directory = super::handle::lookup::<
+                super::object::DirectoryBody,
+                super::object::DirectoryTraverse,
+            >(information.read::<Handle>()?, rq)?;
+            info::ProcSetCommand::DeviceMap(super::object::ObRef::clone(&directory))
+        }
         nk_process::info::ProcessSet::DefaultHardErrorMode => {
             if length != 4 {
                 return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));

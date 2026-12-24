@@ -95,11 +95,24 @@ object::open_by_name(path, root_handle, access, mode)
   defers final deletion to a `PASSIVE_LEVEL` worker when the last reference
   drops above `PASSIVE_LEVEL` or under a spin/inner-passive lock, unless the
   type opted into `delete_at_dispatch: true` ([LOCKING.md](../LOCKING.md)).
-- **Namespace, sessions, and DOS device map:** Boot seeds `\Device`,
-  `\Driver`, `\FileSystem`, `\GLOBAL??`, `\BaseNamedObjects`,
-  `\KernelObjects`, `\?? -> \GLOBAL??`, `\DosDevices -> \??`,
+- **Namespace and sessions:** Boot seeds `\Device`, `\Driver`, `\FileSystem`,
+  `\GLOBAL??` (with the links `Global` and `GLOBALROOT` in it),
+  `\BaseNamedObjects`, `\KernelObjects`, `\DosDevices -> \??`,
   `\UMDFCommunicationPorts`, and per-session `\Sessions\<id>\BaseNamedObjects`.
-  `ProcessDeviceMap` queries live drive-letter symlinks in `\GLOBAL??`.
+- **DOS device maps** (`kernel/object/dos_devices.rs`): `\??` is no entry of
+  the root but the directory of whoever asks: `\GLOBAL??` for SYSTEM's logon
+  session, and for any other `\Sessions\0\DosDevices\<logon id>`, a
+  directory whose shadow is `\GLOBAL??`. It is made when a path of the session
+  first comes to `\??`, and goes with the logon session. A session the
+  reference monitor was not told of has none and sees `\GLOBAL??`.
+  `ProcessDeviceMap` gives a process another directory instead, and that one
+  `\GLOBAL??` as its shadow; a directory made with a shadow is refused. A thread
+  that impersonates uses its token's session, unless
+  `OBJ_IGNORE_IMPERSONATED_DEVICEMAP` is given; a token worn at a lower level
+  than impersonation is refused. The namespace reads a path without knowing
+  whose `\??` it is, and again if it comes there, so that finding out costs
+  the other paths nothing. Device interface links are made in `\GLOBAL??`
+  whoever enables the interface.
 
 ## Departures from Windows
 

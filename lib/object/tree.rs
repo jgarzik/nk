@@ -28,6 +28,7 @@
 //! | `\` | the root directory |
 //! | relative, empty | the starting directory |
 //! | an empty component: `\\A`, `\A\\B`, `\A\` below a directory | `NameInvalid` |
+//! | a second `\` after `\??` | nothing: `\??\\C:` is `\??\C:` |
 //! | a component before the last is missing | `PathNotFound` |
 //! | the last component is missing | `NameNotFound` |
 //! | an object with components after it | that object and the remainder |
@@ -64,11 +65,16 @@
 //! On Windows `\??` is not an entry of the root: it names the calling
 //! process's DOS-devices directory, and the system-wide one is
 //! `\GLOBAL??`. Here, an absolute path whose first component is `??`
-//! continues in [`Options::dos_devices`] or, when that is `None`, in the
-//! directory called `GLOBAL??` in the root. With neither, `??` is an
-//! ordinary name. A relative path gets no such treatment. `\DosDevices`
-//! is an ordinary symbolic link to `\??` that the kernel creates at
-//! boot, as it creates `\GLOBAL??`.
+//! continues in the directory [`Options::dos_devices`] says, the
+//! caller's own or the one called `GLOBAL??` in the root. Without that,
+//! `??` is an ordinary name. A relative path gets no such treatment.
+//! `\DosDevices` is an ordinary symbolic link to `\??` that the kernel
+//! creates at boot, as it creates `\GLOBAL??`.
+//!
+//! A caller's own directory is a shadow of `\GLOBAL??`'s. Which it is
+//! takes finding out, and most paths never come to `\??`, by themselves or
+//! through a link; so a path may be read without saying
+//! ([`DosDevices::Unsaid`]), and again if it turns out to matter.
 
 use crate::MAX_LINK_DEPTH;
 use alloc::vec::Vec;
@@ -110,6 +116,9 @@ pub enum Error {
     NotEmpty,
     /// No memory; nothing was changed (`STATUS_INSUFFICIENT_RESOURCES`).
     NoMemory,
+    /// The path came to `\??`, and the caller had not said what that is
+    /// ([`DosDevices::Unsaid`]). Nothing was changed.
+    DosDevicesUnsaid,
 }
 
 /// Names a directory of one tree. It stops naming anything when the
@@ -128,6 +137,18 @@ impl DirId {
     };
 }
 
+/// What `\??` is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DosDevices {
+    /// `\GLOBAL??`.
+    Global,
+    /// This directory.
+    At(DirId),
+    /// Not known: a path that comes to `\??` is refused with
+    /// [`Error::DosDevicesUnsaid`].
+    Unsaid,
+}
+
 /// How to read a path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Options {
@@ -140,8 +161,8 @@ pub struct Options {
     /// of following it: what `ZwOpenSymbolicLinkObject` needs, and
     /// `OBJ_OPENLINK`.
     pub open_link: bool,
-    /// The directory `\??` names; `None` for `\GLOBAL??`.
-    pub dos_devices: Option<DirId>,
+    /// What `\??` is.
+    pub dos_devices: DosDevices,
     /// Look in no directory's shadow, as whatever adds an entry does.
     pub own_entries: bool,
 }
@@ -152,7 +173,7 @@ impl Options {
         Self {
             case_insensitive,
             open_link: false,
-            dos_devices: None,
+            dos_devices: DosDevices::Global,
             own_entries: false,
         }
     }
@@ -320,16 +341,17 @@ impl<T> Tree<T> {
     }
 
     /// The directory `\??` names, if there is one.
-    fn dos_devices(&self, options: Options) -> Option<DirId> {
-        match options.dos_devices {
-            Some(dir) => self.entries_of(dir).map(|_| dir),
-            None => self.root.iter().find_map(|e| match e.node {
+    fn dos_devices(&self, options: Options) -> Result<Option<DirId>, Error> {
+        Ok(match options.dos_devices {
+            DosDevices::Unsaid => return Err(Error::DosDevicesUnsaid),
+            DosDevices::At(dir) => self.entries_of(dir).map(|_| dir),
+            DosDevices::Global => self.root.iter().find_map(|e| match e.node {
                 Node::Directory(dir) if nk_rtl::names_equal(&e.name, &GLOBAL_DOS_DEVICES) => {
                     Some(dir)
                 }
                 _ => None,
             }),
-        }
+        })
     }
 
     /// The directory `dir` falls back on, if it has one still in the tree.
@@ -431,7 +453,7 @@ impl<T> Tree<T> {
                 list.push(dir);
             }
             let alias = if absolute && at == 0 && name == DOS_DEVICES {
-                self.dos_devices(options)
+                self.dos_devices(options)?
             } else {
                 None
             };
@@ -440,7 +462,9 @@ impl<T> Tree<T> {
                     return Ok(Step::Stop(Stop::Directory(dos_devices)));
                 }
                 dir = dos_devices;
-                at = end;
+                // Windows makes nothing of a second backslash here, and
+                // here alone.
+                at = end + usize::from(path.get(end + 1) == Some(&SEPARATOR));
                 continue;
             }
             let Some((dir_found, index)) = self.find_entry(dir, name, options) else {
@@ -999,7 +1023,7 @@ mod tests {
             ("\\BaseNamedObjects\\Ev", ok("obj:3", "")),
         ];
         let any_case = Options::new(true);
-        assert!(!any_case.open_link && any_case.dos_devices.is_none());
+        assert!(!any_case.open_link && any_case.dos_devices == DosDevices::Global);
         check(&booted(), any_case, &cases);
     }
 
@@ -1028,6 +1052,8 @@ mod tests {
             ("\\Device\\", Err(Error::NameInvalid)),
             ("\\Device\\\\Null", Err(Error::NameInvalid)),
             ("\\??\\", Err(Error::NameInvalid)),
+            ("\\??\\\\", Err(Error::NameInvalid)),
+            ("\\??\\\\\\C:", Err(Error::NameInvalid)),
         ];
         check(&booted(), ANY_CASE, &cases);
     }
@@ -1092,6 +1118,7 @@ mod tests {
             ("\\??\\NUL", ok("obj:1", "")),
             ("\\DosDevices\\NUL", ok("obj:1", "")),
             ("\\dosdevices\\nul", ok("obj:1", "")),
+            ("\\??\\\\NUL", ok("obj:1", "")),
             ("\\??\\nul\\a", ok("obj:1", "\\a")),
             ("\\DosDevices\\PIPE\\srvsvc", ok("obj:2", "\\srvsvc")),
             ("\\??\\Global\\PIPE", ok("obj:2", "")),
@@ -1110,7 +1137,7 @@ mod tests {
         let local = dir(&mut tree, "\\Local");
         object(&mut tree, "\\Local\\NUL", 9);
         let options = Options {
-            dos_devices: Some(local),
+            dos_devices: DosDevices::At(local),
             ..ANY_CASE
         };
         let cases = [
@@ -1400,7 +1427,7 @@ mod tests {
         link(&mut tree, "\\??\\Global\\LPT1", "\\Device\\Null");
         let sub = dir(&mut tree, "\\DosDevices\\Sub");
         let names: Vec<String> = tree
-            .entries(tree.dos_devices(ANY_CASE).unwrap())
+            .entries(tree.dos_devices(ANY_CASE).unwrap().unwrap())
             .unwrap()
             .map(|(name, _)| s(name))
             .collect();
@@ -1661,7 +1688,7 @@ mod tests {
         let target = w("\\Device\\Null");
         // The new name goes where the links on its path lead, and the
         // tree says where that is.
-        let global = tree.dos_devices(ANY_CASE).unwrap();
+        let global = tree.dos_devices(ANY_CASE).unwrap().unwrap();
         assert_eq!(
             tree.insert_link(None, &at, ANY_CASE, &target, 77),
             Ok(global)
@@ -2028,7 +2055,7 @@ mod tests {
         link(&mut tree, "\\GLOBAL??\\GLOBALROOT", "");
         link(&mut tree, "\\Map\\Global", "\\Global??");
         let mine = Options {
-            dos_devices: Some(map),
+            dos_devices: DosDevices::At(map),
             ..ANY_CASE
         };
         for path in ["\\??\\NkB", "\\DosDevices\\NkB", "\\??\\Global\\NkB"] {
@@ -2047,5 +2074,16 @@ mod tests {
         assert_eq!(look(&tree, "\\??\\NkB", mine), ok("obj:32", ""));
         assert_eq!(look(&tree, "\\??\\Global\\NkB", mine), ok("obj:31", ""));
         assert_eq!(look(&tree, "\\??\\NkB", ANY_CASE), ok("obj:31", ""));
+        // Not having said is no matter, until a path comes to `\??`.
+        let unsaid = Options {
+            dos_devices: DosDevices::Unsaid,
+            ..ANY_CASE
+        };
+        assert_eq!(look(&tree, "\\GLOBAL??\\NkB", unsaid), ok("obj:31", ""));
+        for path in ["\\??", "\\??\\NkB", "\\DosDevices\\NkB"] {
+            assert_eq!(look(&tree, path, unsaid), Err(Error::DosDevicesUnsaid));
+        }
+        let made = tree.insert_object(None, &w("\\??\\NkC"), unsaid, 33);
+        assert_eq!(made, Err(Error::DosDevicesUnsaid));
     }
 }

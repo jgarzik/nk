@@ -42,8 +42,9 @@ const ACCESS_ALLOWED_ACE: u8 = 0;
 const ACL_REVISION: u8 = 2;
 
 /// The SIDs known by name: `(name, authority, sub-authorities)`.
-const ALIASES: [(&str, u8, &[u32]); 20] = [
+const ALIASES: [(&str, u8, &[u32]); 21] = [
     ("WD", 1, &[0]),
+    ("CO", 3, &[0]),
     ("NU", 5, &[2]),
     ("IU", 5, &[4]),
     ("SY", 5, &[18]),
@@ -353,6 +354,17 @@ mod tests {
             assert_eq!(sid_string(&sid).as_deref(), Some(text));
         }
         assert_eq!(sid_string(&[1, 2, 0]), None);
+    }
+
+    /// The access list of a logon session's directories, from Windows 10.
+    #[test]
+    fn what_is_made_can_be_its_creators() {
+        let sd = parse("O:BAG:SYD:(A;OICI;0xF000F;;;SY)(A;OICIIO;GA;;;CO)").unwrap();
+        let parts = parse_relative(&sd).unwrap();
+        let aces: Vec<_> = crate::acl::aces(parts.dacl.unwrap()).collect();
+        let (mask, sid) = aces[1].basic().unwrap();
+        assert_eq!(mask, 0x1000_0000);
+        assert_eq!(sid, parse_sid("S-1-3-0").unwrap());
     }
 
     #[test]

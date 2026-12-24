@@ -240,13 +240,17 @@ pub(super) fn query_information_process_core(
         }
         nk_process::info::ProcessQuery::SubsystemInformation => Ok(inline(&0u32.to_le_bytes())),
         nk_process::info::ProcessQuery::DeviceMap => {
-            let (drive_map, drive_type) = crate::object::query_dos_device_map();
+            // Windows tells a process of no drives but its own.
+            if !process::CurrentProcess::get().is_some_and(|own| own.ptr_eq(&target)) {
+                return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
+            }
+            let (drive_map, drive_type) = crate::object::dos_devices::drives()?;
             let mut dm = [0u8; size_of::<proc_layout::PROCESS_DEVICEMAP_INFORMATION_QUERY>()];
             dm[0..4].copy_from_slice(&drive_map.to_le_bytes());
             dm[4..36].copy_from_slice(&drive_type);
             Ok(inline(&dm))
         }
-        nk_process::info::ProcessQuery::LuidDeviceMapsEnabled => Ok(inline(&0u32.to_le_bytes())),
+        nk_process::info::ProcessQuery::LuidDeviceMapsEnabled => Ok(inline(&1u32.to_le_bytes())),
         nk_process::info::ProcessQuery::ExecuteFlags => {
             Ok(inline(&lock_cfg().execute_flags.to_le_bytes()))
         }
@@ -358,6 +362,7 @@ pub(super) fn lookup_process_set(
 
 /// Owned command captured for `NtSetInformationProcess`.
 pub(super) enum ProcSetCommand {
+    DeviceMap(object::ObRef<object::DirectoryBody>),
     DefaultHardErrorMode(u32),
     PriorityClass([u8; 2]),
     BreakOnTermination(u32),
@@ -379,6 +384,10 @@ pub(super) fn apply_process_set(
 ) -> NtResult {
     let lock_cfg = || target.lock_config();
     match cmd {
+        ProcSetCommand::DeviceMap(directory) => {
+            crate::object::dos_devices::set_for_process(target, directory)?;
+            Ok(NtSuccess::SUCCESS)
+        }
         ProcSetCommand::DefaultHardErrorMode(val) => {
             lock_cfg().default_hard_error_mode = val;
             Ok(NtSuccess::SUCCESS)
