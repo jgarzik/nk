@@ -443,9 +443,14 @@ pub(crate) fn alert_thread(
     thread_handle: nk_ntabi::ob::Handle,
 ) -> NtResult {
     let thread = handle::lookup::<thread::Thread, thread::ThreadAlert>(thread_handle, rq)?;
-    // SAFETY: a thread, referenced by the look-up until the alert is made.
-    unsafe { crate::kcore::wait::alert(thread.as_ptr(), rq.mode()) };
+    alert(&thread, rq);
     Ok(NtSuccess::SUCCESS)
+}
+
+/// Alert `thread`, in the mode of the caller.
+pub(super) fn alert(thread: &object::ObRef<thread::Thread>, rq: &capture::Requestor<'_>) {
+    // SAFETY: a thread, referenced for the call.
+    unsafe { crate::kcore::wait::alert(thread.as_ptr(), rq.mode()) };
 }
 
 /// Run `set` on the thread `thread_handle` names, referenced meanwhile,

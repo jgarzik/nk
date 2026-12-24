@@ -940,6 +940,17 @@ impl Drop for StaticEvent {
     }
 }
 
+/// The event in `slot`, part of a kernel object.
+///
+/// The object initialized it in place before anything could reach it, and
+/// stays where it is.
+pub(super) fn event_of(slot: &crate::object::object::Opaque<KEVENT>) -> core::pin::Pin<&Event> {
+    // SAFETY: `Event` is `#[repr(transparent)]` over `Opaque<KEVENT>`.
+    let event = unsafe { &*core::ptr::from_ref(slot).cast::<Event>() };
+    // SAFETY: a kernel object's body never moves.
+    unsafe { core::pin::Pin::new_unchecked(event) }
+}
+
 /// Initialize a raw driver- or ABI-owned `KEVENT` in place.
 ///
 /// # Safety

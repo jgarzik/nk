@@ -111,7 +111,7 @@
 107	NtAddDriverEntry	0	yes	-
 108	NtAdjustGroupsToken	2	yes	6
 109	NtAdjustTokenClaimsAndDeviceGroups	12	yes	16
-110	NtAlertResumeThread	0	yes	-
+110	NtAlertResumeThread	0	yes	2
 111	NtAlertThread	0	yes	1
 112	NtAlertThreadByThreadId	0	yes	1
 113	NtAllocateLocallyUniqueId	0	yes	1
@@ -243,7 +243,7 @@
 239	NtFreezeTransactions	0	yes	2
 240	NtGetCachedSigningLevel	2	yes	6
 241	NtGetCompleteWnfStateSubscription	2	yes	6
-242	NtGetContextThread	0	yes	-
+242	NtGetContextThread	0	yes	2
 243	NtGetCurrentProcessorNumber	0	yes	-
 244	NtGetCurrentProcessorNumberEx	0	yes	-
 245	NtGetDevicePowerState	0	yes	-
@@ -380,7 +380,7 @@
 376	NtResetEvent	0	yes	2
 377	NtResetWriteWatch	0	yes	3
 378	NtRestoreKey	0	yes	-
-379	NtResumeProcess	0	yes	-
+379	NtResumeProcess	0	yes	1
 380	NtRevertContainerImpersonation	0	yes	-
 381	NtRollbackComplete	0	yes	2
 382	NtRollbackEnlistment	0	yes	2
@@ -396,7 +396,7 @@
 392	NtSetBootOptions	0	yes	-
 393	NtSetCachedSigningLevel	1	yes	5
 394	NtSetCachedSigningLevel2	2	yes	6
-395	NtSetContextThread	0	yes	-
+395	NtSetContextThread	0	yes	2
 396	NtSetDebugFilterState	0	yes	3
 397	NtSetDefaultHardErrorPort	0	yes	1
 398	NtSetDefaultLocale	0	yes	2
@@ -444,7 +444,7 @@
 440	NtStartProfile	0	yes	-
 441	NtStopProfile	0	yes	-
 442	NtSubscribeWnfStateChange	0	yes	4
-443	NtSuspendProcess	0	yes	-
+443	NtSuspendProcess	0	yes	1
 444	NtSuspendThread	0	yes	2
 445	NtSystemDebugControl	2	yes	6
 446	NtTerminateEnclave	0	yes	-

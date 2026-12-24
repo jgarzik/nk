@@ -20,6 +20,19 @@ NKT info.power: level=12 0+0:0xc000000d/0 0+3:0xc0000023/0 0+4:0xc0000023/0 0+15
 NKT info.power: level=16 0+0:0xc000000d/0 0+3:0xc0000023/0 0+4:0x00000000/4 0+15:0x00000000/4 0+16:0x00000000/4 0+32:0x00000000/4 4+16:0xc0000061/0
 NKT info.execution: set=0x00000000 seen=3 reset=0x00000000/0x80000003
 NKT info.once: before=0x80000000/0x80000002 after=0x80000002 held=2
+NKT thread.suspend: new=0x0/1,0x0/2,0x0/1 idle=0x0/0 first=0x0/0 frozen=1 deep=127 limit=0xc000004a/0 null=0x0 process=0x0 left=124 runs=1
+NKT thread.dead: end=0x0 wait=0x0 suspend=0xc000004b/0 resume=0x0/0 get=0xc0000001 set=0xc0000001
+NKT thread.rights: 0x2=1100 0x8=0010 0x10=0001 0x800=0000 0x1000=0100
+NKT context.spin: live=0x0 rbx=0xbbbb get=0x0 flags=0x10001f r12=0x1212 xmm6=0x1212 xmm15=0x1515 segments=[33, 2b, 2b, 53, 2b, 2b] mxcsr=0x1f80 in=1
+NKT context.set: set=0x0 ended=0x0 r12=0xc0de rbx=0xbeef xmm6=0x6666 xmm15=0xffff
+NKT context.control: flags=0x100001 ef:0=0x0/200 ef:202=0x0/200 ef:ffffffff=0x0/210fd5 seg=0x0/33/2b sp:low=0x0/0 sp:kernel=0x0/0 sp:above=0x0/0 sp:odd=0x0/0
+NKT context.rsp: 0=0x0/0 800000000000=0x0/800000000000 4000000000000000=0x0/4000000000000000 ffff7fffffffffff=0x0/ffff7fffffffffff ffff800000001000=0x0/ffff800000001000
+NKT context.rip: 0=0x0/0 7ffffffeffff=0x0/7ffffffeffff 7fffffff0000=0x0/7fffffff0000 7fffffffffff=0x0/7fffffffffff 800000000000=0x0/ffff800000000000 4000000000000000=0x0/0 ffff7fffffffffff=0x0/7fffffffffff ffff800000001000=0x0/ffff800000001000
+NKT context.jump: set=0x0 ended=0x0 null=0xc0000005 none=0x0
+NKT context.wild: 1000=0x0/c0000005/1000/8/1000 800000000000=0x0/c0000005/ffff800000000000/8/ffff800000000000 ffff800000001000=0x0/c0000005/ffff800000001000/8/ffff800000001000
+NKT context.wait: get=0x0 stub=1 r12=0x1212 xmm6=0x1212 xmm15=0x1515 taken=0x0 set=0x0/0x0 ended=0x0 r12=0xc0de xmm6=0x6666 rax=0x0
+NKT context.new: get=0x0 rcx=1 rdx=1 sp=8 ef=200 set=0x0 seen=1 ended=0x0 old=0 other=9
+NKT thread.alert: resume=0x0/1 ended=0x0 woken=0x101
 NKT alpc.lifecycle: create=0x00000000 conn=1 sync=1 cancel=1 disc=1
 NKT alpc.info: info=1 views=1
 NKT alpc.security: sec=1 ex_sd=1

@@ -267,25 +267,6 @@ nk_fault_copy_fixup:
     jmp 2b
     .seh_endproc
 
-    .globl nk_load_xmm6_to_15
-// rcx: ten 16-byte values. Loads them into xmm6-xmm15: the registers a
-// trap frame does not hold, for a context a handler changed.
-nk_load_xmm6_to_15:
-    .seh_proc nk_load_xmm6_to_15
-    .seh_endprologue
-    movups xmm6, xmmword ptr [rcx + 0x00]
-    movups xmm7, xmmword ptr [rcx + 0x10]
-    movups xmm8, xmmword ptr [rcx + 0x20]
-    movups xmm9, xmmword ptr [rcx + 0x30]
-    movups xmm10, xmmword ptr [rcx + 0x40]
-    movups xmm11, xmmword ptr [rcx + 0x50]
-    movups xmm12, xmmword ptr [rcx + 0x60]
-    movups xmm13, xmmword ptr [rcx + 0x70]
-    movups xmm14, xmmword ptr [rcx + 0x80]
-    movups xmm15, xmmword ptr [rcx + 0x90]
-    ret
-    .seh_endproc
-
     .globl nk_restore_context
 // rcx: a CONTEXT. Continue at its `rip` with its stack pointer, the
 // registers a call preserves and `rax`. The stack pointer is loaded
@@ -378,7 +359,6 @@ unsafe extern "C" {
     ) -> u32;
     fn nk_restore_context(context: *const Context) -> !;
     fn nk_fault_copy(to: *mut u8, from: *const u8, len: usize, fault: *mut [u64; 2]) -> u64;
-    fn nk_load_xmm6_to_15(values: *const M128A);
     static nk_fault_copy_access: u8;
     static nk_fault_copy_access_end: u8;
     static nk_fault_copy_fixup: u8;
@@ -543,14 +523,6 @@ pub(crate) fn fixup(pc: u64) -> Option<u64> {
     (start..end)
         .contains(&pc)
         .then_some(&raw const nk_fault_copy_fixup as u64)
-}
-
-/// Load xmm6-xmm15 from `context`.
-pub(super) fn load_nonvolatile_vectors(context: &Context) {
-    // SAFETY: ten registers' worth of the context's sixteen, which a
-    // called function is expected to leave as it found them: the caller
-    // is the trap handler, restoring the interrupted code's.
-    unsafe { nk_load_xmm6_to_15(context.FltSave.XmmRegisters[6..].as_ptr()) };
 }
 
 #[cfg(feature = "selftest")]

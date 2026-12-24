@@ -13,6 +13,7 @@
 mod alpc;
 mod info;
 mod storm;
+mod threads;
 
 use core::ffi::c_void;
 use core::fmt::{self, Write as _};
@@ -1649,6 +1650,7 @@ pub unsafe extern "C" fn NtProcessStartup(peb: *mut c_void) -> ! {
     run_ob_dir_tests(&mut log);
     run_process_and_heap_tests(&mut log, peb);
     info::run_info_tests(&mut log);
+    threads::run_context_tests(&mut log);
     let _ = alpc::run_alpc_tests(&mut log);
     writeln!(log, "NKT done").ok();
 

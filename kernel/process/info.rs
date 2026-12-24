@@ -813,6 +813,6 @@ pub(super) fn resume_thread_core(
     rq: &capture::Requestor<'_>,
     thread_handle: nk_ntabi::ob::Handle,
 ) -> Result<u32, NtError> {
-    let target = handle::lookup::<thread::Thread, thread::ThreadSuspendResume>(thread_handle, rq)?;
+    let target = handle::lookup_any::<thread::Thread, thread::ThreadResumeAny>(thread_handle, rq)?;
     Ok(target.resume())
 }

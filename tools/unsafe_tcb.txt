@@ -240,6 +240,7 @@ kernel/kcore/queue.rs  # sync-seh
 kernel/kcore/seh.rs  # sync-seh
 kernel/kcore/smp.rs  # sync-seh
 kernel/kcore/spinlock.rs  # sync-seh
+kernel/kcore/suspend.rs  # sync-seh
 kernel/kcore/thread.rs  # sync-seh
 kernel/kcore/time.rs  # sync-seh
 kernel/kcore/timer.rs  # sync-seh

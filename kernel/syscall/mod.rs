@@ -308,6 +308,7 @@ impl_direct_out_slot!(
     ALPC_SECURITY_ATTR,
     ALPC_CONTEXT_ATTR,
     crate::process::create::PsCreateInfo,
+    crate::arch::seh::Context,
 );
 
 impl OutSlot for UserVa {
@@ -1820,9 +1821,27 @@ register_services! {
         information: UserInBuf<'_>[length as usize],
         length: u32,
     );
-    typed Partial, NtSuspendThread => crate::process::syscalls::suspend_thread, ZwSuspendThread(
+    typed Implemented, NtSuspendThread => crate::process::syscalls::suspend_thread, ZwSuspendThread(
         thread_handle: nk_ntabi::ob::Handle,
         previous_suspend_count: UserOut<'_, u32>,
+    );
+    typed Implemented, NtAlertResumeThread => crate::process::syscalls::alert_resume_thread, ZwAlertResumeThread(
+        thread_handle: nk_ntabi::ob::Handle,
+        previous_suspend_count: UserOut<'_, u32>,
+    );
+    typed Implemented, NtSuspendProcess => crate::process::syscalls::suspend_process, ZwSuspendProcess(
+        process_handle: nk_ntabi::ob::Handle,
+    );
+    typed Implemented, NtResumeProcess => crate::process::syscalls::resume_process, ZwResumeProcess(
+        process_handle: nk_ntabi::ob::Handle,
+    );
+    typed Implemented, NtGetContextThread => crate::process::syscalls::get_context_thread, ZwGetContextThread(
+        thread_handle: nk_ntabi::ob::Handle,
+        thread_context: UserInOut<'_, crate::arch::seh::Context>,
+    );
+    typed Partial, NtSetContextThread => crate::process::syscalls::set_context_thread, ZwSetContextThread(
+        thread_handle: nk_ntabi::ob::Handle,
+        thread_context: UserIn<'_, crate::arch::seh::Context>,
     );
     safe Partial, NtTerminateProcess => crate::process::syscalls::terminate_process, ZwTerminateProcess(
         process_handle: nk_ntabi::ob::Handle,

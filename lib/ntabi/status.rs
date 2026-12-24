@@ -216,6 +216,7 @@ pub const STATUS_INVALID_CID: NTSTATUS = err(0xC000_000B);
 pub const STATUS_QUOTA_NOT_ENABLED: NTSTATUS = err(0xC000_01A9);
 pub const STATUS_PROCESS_IS_TERMINATING: NTSTATUS = err(0xC000_010A);
 /// Attempt to operate on a thread that is terminating.
+pub const STATUS_SUSPEND_COUNT_EXCEEDED: NTSTATUS = err(0xC000_004A);
 pub const STATUS_THREAD_IS_TERMINATING: NTSTATUS = err(0xC000_004B);
 /// A worker factory or system shutdown is in progress.
 pub const STATUS_SHUTDOWN_IN_PROGRESS: NTSTATUS = err(0xC000_02FE);

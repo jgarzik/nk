@@ -62151,10 +62151,10 @@
  "services": {
   "note": "NT system service dispatch table (SSDT) entries registered in kernel/syscall/mod.rs",
   "total": 471,
-  "implemented": 264,
+  "implemented": 269,
   "partial": 91,
   "traps": 0,
-  "missing": 116,
+  "missing": 111,
   "registered": [
    {
     "number": 0,
@@ -62630,6 +62630,11 @@
     "number": 108,
     "name": "NtAdjustGroupsToken",
     "state": "partial"
+   },
+   {
+    "number": 110,
+    "name": "NtAlertResumeThread",
+    "state": "implemented"
    },
    {
     "number": 111,
@@ -63122,6 +63127,11 @@
     "state": "partial"
    },
    {
+    "number": 242,
+    "name": "NtGetContextThread",
+    "state": "implemented"
+   },
+   {
     "number": 246,
     "name": "NtGetMUIRegistryInfo",
     "state": "partial"
@@ -63612,6 +63622,11 @@
     "state": "implemented"
    },
    {
+    "number": 379,
+    "name": "NtResumeProcess",
+    "state": "implemented"
+   },
+   {
     "number": 381,
     "name": "NtRollbackComplete",
     "state": "implemented"
@@ -63659,6 +63674,11 @@
    {
     "number": 393,
     "name": "NtSetCachedSigningLevel",
+    "state": "partial"
+   },
+   {
+    "number": 395,
+    "name": "NtSetContextThread",
     "state": "partial"
    },
    {
@@ -63837,9 +63857,14 @@
     "state": "partial"
    },
    {
+    "number": 443,
+    "name": "NtSuspendProcess",
+    "state": "implemented"
+   },
+   {
     "number": 444,
     "name": "NtSuspendThread",
-    "state": "partial"
+    "state": "implemented"
    },
    {
     "number": 445,

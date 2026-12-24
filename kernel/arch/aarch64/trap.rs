@@ -9,6 +9,7 @@
 //! made of it. The rest are fatal: a bugcheck with a register dump.
 
 use super::seh::{self, Context};
+use crate::kcore::suspend;
 use core::arch::global_asm;
 use nk_ntabi::seh::arm64::CONTEXT_FULL;
 
@@ -782,7 +783,55 @@ fn deliver(frame: &mut Frame, code: u32, parameters: &[u64]) -> u8 {
     0
 }
 
-extern "C" fn trap_handler(frame: &mut Frame, vector: u64) -> u8 {
+/// Where the entry stubs come to: handle the trap and say how to leave it.
+///
+/// # Safety
+/// Called by the entry stub alone, with the frame it made on this stack and
+/// interrupts off.
+unsafe extern "C" fn trap_handler(frame: *mut Frame, vector: u64) -> u8 {
+    // SAFETY: the entry stub hands over the frame it made on this stack. The
+    // reference is gone before anything else may look at the frame.
+    let (from_user, class) = unsafe {
+        let frame = &*frame;
+        (frame.spsr & SPSR_M == 0, frame.esr >> 26)
+    };
+    let interrupt = vector & 3 == 1;
+    // FIQ and SError are hardware errors, not a thread's own doing.
+    if !from_user || vector & 3 > 1 {
+        if interrupt {
+            super::gic::interrupt();
+            return 0;
+        }
+        // SAFETY: the frame is this handler's alone: no one looks for a
+        // thread's user frame here.
+        return exception(unsafe { &mut *frame }, vector);
+    }
+    if !interrupt && class == EC_SVC64 {
+        // SAFETY: `frame` is the live EL0 `Frame` on this thread's kernel
+        // stack, and interrupts are off.
+        return unsafe { super::user::syscall_dispatch(frame) };
+    }
+    let outer = suspend::swap_user_frame(suspend::UserFrame::trap(frame));
+    let mut disposition = 0;
+    if interrupt {
+        super::gic::interrupt();
+    } else {
+        let hold = suspend::hold_frame();
+        // SAFETY: while the frame is held, only this handler touches it.
+        disposition = exception(unsafe { &mut *frame }, vector);
+        drop(hold);
+    }
+    if disposition == 0 && (interrupt || suspend::wants_stop()) {
+        // SAFETY: the frame is live, and interrupts are off.
+        disposition = unsafe { super::user::leave_user_trap(frame) };
+    }
+    suspend::swap_user_frame(outer);
+    disposition
+}
+
+/// Handle a synchronous exception, FIQ or SError. Entered and left with
+/// interrupts off.
+fn exception(frame: &mut Frame, vector: u64) -> u8 {
     use crate::kcore::seh::{
         ACCESS_EXECUTE, ACCESS_READ, ACCESS_WRITE, STATUS_ACCESS_VIOLATION, STATUS_BREAKPOINT,
         STATUS_ILLEGAL_INSTRUCTION, STATUS_IN_PAGE_ERROR, STATUS_INTEGER_DIVIDE_BY_ZERO,
@@ -792,38 +841,10 @@ extern "C" fn trap_handler(frame: &mut Frame, vector: u64) -> u8 {
     // Vectors come in fours: synchronous, IRQ, FIQ, SError.
     let class = (vector & 3 == 0).then_some(frame.esr >> 26);
 
-    if vector & 3 == 1 {
-        super::gic::interrupt();
-        if from_user && let Some(me) = crate::kcore::thread::CurrentThread::get() {
-            if me.is_terminating() {
-                return super::user::finish_user_trap_exit(frame);
-            }
-            if crate::kcore::apc::user_pending() {
-                // SAFETY: returning to EL0 at PASSIVE_LEVEL to push user APC frame.
-                unsafe { super::enable_interrupts() };
-                let _ = super::user::deliver_user_apc(frame);
-                if me.is_terminating() {
-                    return super::user::finish_user_trap_exit(frame);
-                }
-                super::disable_interrupts();
-            }
-        }
-        return 0;
-    }
-
-    // EL0 synchronous traps: `svc` system calls and user-mode exceptions.
+    // EL0 synchronous traps but `svc`: user-mode exceptions.
     // FIQ (vector & 3 == 2) and SError (vector & 3 == 3) are hardware errors,
     // not user exceptions, and fall through to the fatal stop below.
     if from_user && vector & 3 == 0 {
-        if class == Some(EC_SVC64) {
-            let frame_ptr = core::ptr::from_mut(frame);
-            // SAFETY: EL0 `svc` runs at PASSIVE_LEVEL with no masked-IRQ guard held.
-            unsafe { super::enable_interrupts() };
-            // SAFETY: `frame_ptr` points to the live EL0 `Frame` on this thread's kernel stack.
-            let disp = unsafe { super::user::syscall_dispatch(frame_ptr) };
-            super::disable_interrupts();
-            return disp;
-        }
         let brk = (class == Some(EC_BRK)).then_some(frame.esr & 0xFFFF);
         let disp = match class {
             Some(EC_PC_ALIGNMENT | EC_SP_ALIGNMENT) => {

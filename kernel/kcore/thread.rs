@@ -118,7 +118,7 @@ unsafe impl nk_kcore::OwnerWitness<CurrentThread> for arch::InterruptsOff {}
 /// Per-thread lifecycle fields guarded exclusively by this thread's own
 /// dispatcher [`super::object::ObjectLock`].
 struct ThreadObjectState {
-    /// Initial-suspend count (`CREATE_SUSPENDED` / `NtResumeThread`).
+    /// How many times the thread is suspended (`super::suspend`).
     suspend_count: u32,
     /// Recorded thread exit status (`STATUS_PENDING` until termination).
     exit_status: nk_ntabi::status::NTSTATUS,
@@ -207,12 +207,11 @@ pub(crate) struct Thread {
     /// Per-thread synchronization event used by `NtWaitForAlertByThreadId` /
     /// `NtAlertThreadByThreadId` (SRW locks, condition variables, `RtlWaitOnAddress`).
     tid_alert_event: object::object::Opaque<KEVENT>,
+    /// What suspending the thread and reaching its user context need.
+    stops: super::suspend::Stops,
     /// Active `KQUEUE` currently counting this thread toward `CurrentCount`,
     /// or null when not associated with a queue (`ke::queue`).
     queue: nk_kcore::PeekPtr<nk_ntabi::ke::KQUEUE, super::queue::QueueAttachLock>,
-    /// Link in `(*queue).ThreadListHead`, guarded by `queue`'s `ObjectLock` so
-    /// `KeRundownQueue` can detach every active thread cleanly.
-    queue_link: object::object::Opaque<nk_ntabi::ke::LIST_ENTRY>,
     /// UTF-16 thread description set by `NtSetInformationThread(ThreadNameInformation)`.
     thread_name: crate::executive::pushlock::PushLock<alloc::boxed::Box<[u16]>>,
     /// Interrupt-time timestamp when this thread was last enqueued on a ready
@@ -270,9 +269,6 @@ pub(crate) struct Thread {
     /// Counted in [`count`]: every thread but the idle threads and the
     /// executive's worker threads.
     counted: bool,
-    /// Wall-clock creation time (100 ns FILETIME since 1601 UTC), immutable
-    /// after thread creation (`ThreadTimes.CreateTime`, `LPC_CLIENT_DIED`).
-    create_time: i64,
     /// Clock ticks left before threads of this priority get a turn.
     /// Accessed exclusively on the thread's owner CPU with interrupts masked.
     quantum: nk_kcore::OwnerCell<u8, CurrentThread>,
@@ -298,7 +294,7 @@ pub(crate) struct Thread {
 
 // SAFETY: `Thread` is an OB-managed kernel object allocated in place at 16-byte
 // alignment. Every field is either `Opaque<T>` (`Send + Sync`), immutable after
-// creation (`entry`, `argument`, `idle`, `counted`, `create_time`), a lock/atomic/
+// creation (`entry`, `argument`, `idle`, `counted`), a lock/atomic/
 // `LockedCell`/`PeekPtr` (`wait`, `queue`, `thread_name`, `ready_since`, `apc`,
 // `irp_lock`, `queued_on`, `object_state`, `swap_busy`, `quantum_reset`,
 // `queued_at`, `terminating`, `affinity_seq`), owned exclusively by the
@@ -335,6 +331,9 @@ const _: () = {
 crate::define_right!(Thread =>
     pub(crate) struct ThreadTerminate = 0x0001;
     pub(crate) struct ThreadSuspendResume = 0x0002;
+    /// `THREAD_SUSPEND_RESUME` or `THREAD_RESUME`: either lets a caller resume.
+    pub(crate) struct ThreadResumeAny = 0x0002 | 0x1000;
+    pub(crate) struct ThreadGetContext = 0x0008;
     pub(crate) struct ThreadAlert = 0x0004;
     pub(crate) struct ThreadSetContext = 0x0010;
     pub(crate) struct ThreadSetInformation = 0x0020;
@@ -355,7 +354,8 @@ impl Thread {
     /// Wall-clock creation time (100 ns FILETIME since 1601 UTC).
     #[inline]
     pub(crate) fn create_time(&self) -> i64 {
-        self.create_time
+        // SAFETY: written once, before the thread was published.
+        unsafe { self.field_ptr(layout::field::CREATE_TIME).read() }
     }
 
     /// Project a typed [`nk_ntabi::Field<layout::ETHREAD, T>`] token onto this
@@ -668,34 +668,57 @@ impl Thread {
         self.thread_name.read().to_vec()
     }
 
-    /// Mark an unstarted thread as initially suspended (`suspend_count = 1`).
+    pub(super) fn stops(&self) -> &super::suspend::Stops {
+        &self.stops
+    }
+
+    /// Whether this is a thread of the kernel's, not a user process's.
+    pub(super) fn is_system_thread(&self) -> bool {
+        self.misc_flags().load(Ordering::Relaxed) & layout::MISC_FLAG_SYSTEM_THREAD != 0
+    }
+
+    /// Suspend this thread once more. Returns the count before.
+    pub(crate) fn suspend(&self) -> Result<u32, nk_ntabi::status::NtError> {
+        if self.is_terminating() {
+            return Err(nk_ntabi::nt_err!(
+                nk_ntabi::status::STATUS_THREAD_IS_TERMINATING
+            ));
+        }
+        let before = self.with_object_state(|st| {
+            let before = st.suspend_count;
+            if before < super::suspend::MAXIMUM_SUSPEND_COUNT {
+                st.suspend_count = before + 1;
+            }
+            before
+        });
+        if before == super::suspend::MAXIMUM_SUSPEND_COUNT {
+            return Err(nk_ntabi::nt_err!(
+                nk_ntabi::status::STATUS_SUSPEND_COUNT_EXCEEDED
+            ));
+        }
+        if before == 0 {
+            super::suspend::stop(self);
+        }
+        Ok(before)
+    }
+
+    pub(super) fn suspend_count(&self) -> u32 {
+        self.with_object_state(|st| st.suspend_count)
+    }
+
+    /// Mark a thread not yet begun as suspended once: it stops before it
+    /// first enters user mode.
     #[inline]
     pub(crate) fn mark_suspended(&self) {
         self.set_initial_suspended();
     }
 
-    /// Decrement this thread's suspend count, starting it if the count drops
-    /// from 1 to 0. Returns the previous suspend count.
+    /// Decrement this thread's suspend count, letting it go on if the count
+    /// drops from 1 to 0. Returns the previous suspend count.
     pub(crate) fn resume(&self) -> u32 {
         let prev = self.decrement_suspend_count();
-        if prev == 0 {
-            return 0;
-        }
         if prev == 1 {
-            // Atomically claim the `INITIALIZED -> READY` transition so a
-            // concurrent `request_terminate` cannot double-enqueue this thread.
-            let claimed = self
-                .atomic_u8(layout::field::STATE)
-                .compare_exchange(
-                    layout::state::INITIALIZED,
-                    layout::state::READY,
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                )
-                .is_ok();
-            if claimed {
-                self.ready_unstarted();
-            }
+            super::suspend::go(self);
         }
         prev
     }
@@ -966,11 +989,7 @@ impl Thread {
     /// (`NtWaitForAlertByThreadId` / `NtAlertThreadByThreadId`).
     #[inline]
     pub(crate) fn tid_alert_event(&self) -> core::pin::Pin<&super::Event> {
-        // SAFETY: `tid_alert_event` was initialized in place before OB publication
-        // and `Event` is `#[repr(transparent)]` over `Opaque<KEVENT>`.
-        let ev_ref: &super::Event = unsafe { &*(self.tid_alert_event.as_ptr().cast()) };
-        // SAFETY: `Thread` is permanently pinned in OB pool memory.
-        unsafe { core::pin::Pin::new_unchecked(ev_ref) }
+        super::wait::event_of(&self.tid_alert_event)
     }
 
     /// Take this thread's own dispatcher [`super::object::ObjectLock`].
@@ -1033,7 +1052,7 @@ impl Thread {
         self.with_object_state(|st| st.suspend_count = 1);
     }
 
-    fn clear_suspend_count(&self) {
+    pub(super) fn clear_suspend_count(&self) {
         self.with_object_state(|st| st.suspend_count = 0);
     }
 
@@ -1844,8 +1863,8 @@ fn allocate(
             callback_frame: nk_kcore::OwnerCell::new(core::ptr::null_mut()),
             pending_cb_return: nk_kcore::OwnerCell::new(0),
             tid_alert_event: object::object::Opaque::zeroed(),
+            stops: super::suspend::Stops::new(),
             queue: nk_kcore::PeekPtr::new(core::ptr::null_mut()),
-            queue_link: object::object::Opaque::zeroed(),
             thread_name: crate::executive::pushlock::PushLock::ranked(
                 crate::executive::pushlock::PassiveRank::ThreadName,
                 alloc::boxed::Box::default(),
@@ -1866,7 +1885,6 @@ fn allocate(
             swap_busy: AtomicBool::new(false),
             idle,
             counted,
-            create_time: super::time::system_time() as i64,
             quantum: nk_kcore::OwnerCell::new(QUANTUM_TICKS),
             quantum_reset: AtomicBool::new(false),
             queued_at: nk_kcore::LockedCell::new(0),
@@ -1902,11 +1920,18 @@ fn allocate(
                 th.field_ptr(layout::field::STATE_SAVE_AREA)
                     .write(xstate_area);
             }
+            // SAFETY: `th` is exclusively owned unpublished `Thread` storage.
+            unsafe {
+                th.field_ptr(layout::field::CREATE_TIME)
+                    .write(super::time::system_time() as i64);
+            }
             // Every thread NK makes starts as a system thread.
             th.atomic_u32(layout::field::MISC_FLAGS)
                 .store(layout::MISC_FLAG_SYSTEM_THREAD, Ordering::Relaxed);
             // SAFETY: `thread` is exclusively owned unpublished `Thread` storage.
             unsafe { super::apc::init_thread(thread) };
+            // SAFETY: as above, and its APC queues are ready.
+            unsafe { super::suspend::init_thread(thread) };
             super::wait::init_thread(th);
             // SAFETY: `thread` is exclusively owned unpublished `Thread` storage.
             unsafe { super::mutex::init_thread(thread) };
@@ -3607,26 +3632,26 @@ pub(super) unsafe fn set_active_queue(
     }
 }
 
-/// Pointer to the calling thread's `queue_link` entry (owned by `ke::queue`
+/// Pointer to the calling thread's `KTHREAD.QueueListEntry` (owned by `ke::queue`
 /// under the associated queue's `ObjectLock`).
 pub(crate) fn queue_link_ptr() -> *mut nk_ntabi::ke::LIST_ENTRY {
     let me = CurrentThread::get().expect("queue_link_ptr before thread init");
-    me.thread().queue_link.as_ptr()
+    me.thread().field_ptr(layout::field::QUEUE_LIST_ENTRY)
 }
 
-/// Recover the owning `Thread` from a `queue_link` pointer and clear its active
+/// Recover the owning `Thread` from a `QueueListEntry` pointer and clear its active
 /// `KQUEUE` association (used by `KeRundownQueue` under `QUEUE_ATTACH_LOCK`
 /// and the queue's `ObjectLock`).
 ///
 /// # Safety
-/// `link` must point to the `queue_link` field of a live `Thread`.
+/// `link` must point to the `QueueListEntry` field of a live `Thread`.
 pub(super) unsafe fn clear_queue_from_link(
     attach: &mut super::spinlock::Guard<'_, super::queue::QueueAttachState>,
     link: *mut nk_ntabi::ke::LIST_ENTRY,
 ) {
-    let off = core::mem::offset_of!(Thread, queue_link);
+    let off = layout::QUEUE_LIST_ENTRY;
     let th = link.wrapping_byte_sub(off).cast::<Thread>();
-    // SAFETY: caller guarantees `link` points to `queue_link` of a live `Thread`.
+    // SAFETY: caller guarantees `link` points to the `QueueListEntry` of a live `Thread`.
     unsafe { (*th).queue.set_release(attach, core::ptr::null_mut()) };
 }
 
@@ -3657,6 +3682,7 @@ pub(crate) unsafe fn exit() -> ! {
     }
     crate::syscall::shadow::on_thread_exit();
     crate::power::on_thread_exit();
+    super::suspend::on_thread_exit();
     super::queue::thread_exit();
     // SAFETY: cancelling any IRPs queued to this exiting thread at PASSIVE_LEVEL.
     unsafe { crate::io::irp::cancel_thread_irps(current().cast()) };

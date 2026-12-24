@@ -20,6 +20,7 @@ pub(crate) mod queue;
 pub(crate) mod seh;
 pub(crate) mod smp;
 pub(crate) mod spinlock;
+pub(crate) mod suspend;
 pub(crate) mod syscalls;
 pub(crate) mod thread;
 pub(crate) mod time;

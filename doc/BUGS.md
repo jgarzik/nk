@@ -48,8 +48,8 @@ violations is in `ntdll.dll` under the network location service's
 
 ### System calls the boot asks for and NK does not answer
 
-`NtQuerySystemInformation` class 134 and `NtGetContextThread`. Each returns
-its not-implemented status and is named in the boot's `trace=miss` output.
+`NtQuerySystemInformation` class 134. It returns its not-implemented status
+and is named in the boot's `trace=miss` output.
 
 ### The file cache's peak size and fault count are not kept
 
@@ -66,6 +66,28 @@ with `tools/oracle.py`.
 `NtSetDefaultHardErrorPort` records the system hard-error port, but
 `NtRaiseHardError` does not yet enqueue an `LPC_ERROR_EVENT` message to
 that port.
+
+## Threads
+
+### A context's debug registers and extended state are not there
+
+`NtSetContextThread` refuses a context whose `Dr7` enables a breakpoint, and
+`NtGetContextThread` and `NtSetContextThread` refuse `CONTEXT_XSTATE`; Windows
+keeps debug registers per thread and handles the extended state behind the
+`CONTEXT`. Start at `write_user_context` in `kernel/arch/x86_64/user.rs`.
+
+### Windows refuses some stack pointers in `NtSetContextThread`
+
+In a PowerShell process Windows 10 19045 refused, with
+`STATUS_INVALID_PARAMETER`, an `Rsp` outside the thread's stack; in the
+natively started `nkt.exe` it accepted every value. What tells the two apart
+was not found, and NK accepts every value.
+
+### The arm64 user context is not proved in user mode
+
+No arm64 scenario runs a user-mode program that suspends threads or reads
+contexts; the arm64 side of `kernel/kcore/suspend.rs` is compiled and its
+trap paths booted only.
 
 ## Executive and object manager
 

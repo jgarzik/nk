@@ -2499,6 +2499,8 @@ pub(crate) unsafe trait ForeignAbi: 'static {}
 // SAFETY: driver-visible Windows ABI dispatcher, lock, list, rundown, and work-item structs.
 unsafe impl ForeignAbi for nk_ntabi::ke::KEVENT {}
 // SAFETY: as above.
+unsafe impl ForeignAbi for nk_ntabi::ke::KAPC {}
+// SAFETY: as above.
 unsafe impl ForeignAbi for nk_ntabi::ke::KWAIT_BLOCK {}
 // SAFETY: as above.
 unsafe impl ForeignAbi for nk_ntabi::ke::KTIMER {}

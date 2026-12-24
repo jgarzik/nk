@@ -10,6 +10,7 @@
 
 use super::seh::{self, Context};
 use super::unwind::Regs;
+use crate::kcore::suspend;
 use core::arch::global_asm;
 use core::cell::UnsafeCell;
 use nk_ntabi::seh::x64::{CONTEXT_FULL, CONTEXT_SEGMENTS};
@@ -19,15 +20,14 @@ compile_error!("kernel x86-64 SEH XMM6..XMM15 capture/restore requires soft-floa
 
 /// Registers saved by the entry stub, lowest address first.
 ///
-/// The floating-point part is what Windows saves in a trap frame: the
-/// volatile registers XMM0-XMM5 and MXCSR. Kernel code that an interrupt
-/// goes on to run (a driver's DPC, say) may use those freely, so the
-/// interrupted code would otherwise find them changed. XMM6-XMM15 are
-/// preserved by every function that uses them, under the calling
-/// convention, and are not saved here.
+/// Kernel code that an interrupt goes on to run (a driver's DPC, say) may
+/// use XMM0-XMM5 and MXCSR freely, so the interrupted code would otherwise
+/// find them changed. XMM6-XMM15 every function preserves, under the calling
+/// convention; they are here so that a thread's whole user-mode context can
+/// be read and changed while the thread is in the kernel.
 #[repr(C)]
 pub(crate) struct Frame {
-    pub xmm: [[u64; 2]; 6],
+    pub xmm: [[u64; 2]; 16],
     /// MXCSR of the interrupted code, in the low 32 bits.
     pub mxcsr: u64,
     /// Scratch: the stub loads the kernel's MXCSR from here.
@@ -91,7 +91,7 @@ pub(crate) fn breakpoints() -> u32 {
 // Every vector has an eight-byte stub that pushes a zero error code where
 // the CPU pushes none and calls the common path; the return address the
 // call leaves says which stub, so which vector. The common path saves the
-// general-purpose registers, then XMM0-XMM5 and MXCSR, gives the handler
+// general-purpose registers, then XMM0-XMM15 and MXCSR, gives the handler
 // the kernel's own MXCSR (all exceptions masked, round to nearest), and
 // calls it with the Windows x64 convention: argument in rcx, 32 bytes of
 // shadow space, 16-byte aligned.
@@ -183,6 +183,26 @@ nk_trap_common:
     .seh_savexmm xmm4, 64
     movups xmmword ptr [rsp + 80], xmm5
     .seh_savexmm xmm5, 80
+    movups xmmword ptr [rsp + 96], xmm6
+    .seh_savexmm xmm6, 96
+    movups xmmword ptr [rsp + 112], xmm7
+    .seh_savexmm xmm7, 112
+    movups xmmword ptr [rsp + 128], xmm8
+    .seh_savexmm xmm8, 128
+    movups xmmword ptr [rsp + 144], xmm9
+    .seh_savexmm xmm9, 144
+    movups xmmword ptr [rsp + 160], xmm10
+    .seh_savexmm xmm10, 160
+    movups xmmword ptr [rsp + 176], xmm11
+    .seh_savexmm xmm11, 176
+    movups xmmword ptr [rsp + 192], xmm12
+    .seh_savexmm xmm12, 192
+    movups xmmword ptr [rsp + 208], xmm13
+    .seh_savexmm xmm13, 208
+    movups xmmword ptr [rsp + 224], xmm14
+    .seh_savexmm xmm14, 224
+    movups xmmword ptr [rsp + 240], xmm15
+    .seh_savexmm xmm15, 240
     stmxcsr dword ptr [rsp + {mxcsr_off}]
     mov dword ptr [rsp + {scratch_off}], 0x1F80
     ldmxcsr dword ptr [rsp + {scratch_off}]
@@ -272,6 +292,16 @@ nk_trap_common:
     movups xmm3, xmmword ptr [rsp + 48]
     movups xmm4, xmmword ptr [rsp + 64]
     movups xmm5, xmmword ptr [rsp + 80]
+    movups xmm6, xmmword ptr [rsp + 96]
+    movups xmm7, xmmword ptr [rsp + 112]
+    movups xmm8, xmmword ptr [rsp + 128]
+    movups xmm9, xmmword ptr [rsp + 144]
+    movups xmm10, xmmword ptr [rsp + 160]
+    movups xmm11, xmmword ptr [rsp + 176]
+    movups xmm12, xmmword ptr [rsp + 192]
+    movups xmm13, xmmword ptr [rsp + 208]
+    movups xmm14, xmmword ptr [rsp + 224]
+    movups xmm15, xmmword ptr [rsp + 240]
     add rsp, {fp_area}
     pop r15
     pop r14
@@ -450,9 +480,7 @@ const PF_FETCH: u64 = 0x10;
 /// The faulting access was made in user mode.
 const PF_USER: u64 = 4;
 
-/// The interrupted code as a `CONTEXT`. XMM6-XMM15 are read from the
-/// processor: nothing between the interrupted code and here has touched
-/// them (`doc/ABI.md`).
+/// The interrupted code as a `CONTEXT`.
 pub(super) fn context_of(frame: &Frame) -> Context {
     let mut c = seh::empty_context();
     c.ContextFlags = CONTEXT_FULL | CONTEXT_SEGMENTS;
@@ -476,14 +504,14 @@ pub(super) fn context_of(frame: &Frame) -> Context {
     )]
     let eflags = frame.rflags as u32;
     c.EFlags = eflags;
-    let live = super::unwind::capture();
     let regs = Regs {
         gpr: [
             frame.rax, frame.rcx, frame.rdx, frame.rbx, frame.rsp, frame.rbp, frame.rsi, frame.rdi,
             frame.r8, frame.r9, frame.r10, frame.r11, frame.r12, frame.r13, frame.r14, frame.r15,
         ],
         rip: frame.rip,
-        xmm: live.xmm,
+        // With the volatile ones, below.
+        xmm: [0; 10],
     };
     seh::set_regs(&mut c, &regs, false);
     for (x, [low, high]) in c.FltSave.XmmRegisters.iter_mut().zip(frame.xmm) {
@@ -508,7 +536,6 @@ fn resume_as(frame: &mut Frame, c: &Context) {
     for (slot, x) in frame.xmm.iter_mut().zip(&c.FltSave.XmmRegisters) {
         *slot = [x.Low, x.High.cast_unsigned()];
     }
-    seh::load_nonvolatile_vectors(c);
 }
 
 /// Hand the fault to the exception dispatcher as `code`. Returns if a
@@ -602,13 +629,62 @@ pub(crate) const fn simd_exception_code(mxcsr: u32) -> u32 {
     }
 }
 
-extern "C" fn trap_handler(frame: &mut Frame) -> u8 {
+/// Where the entry stubs come to: handle the trap and say how to leave it.
+///
+/// # Safety
+/// Called by the entry stub alone, with the frame it made on this stack and
+/// interrupts off.
+unsafe extern "C" fn trap_handler(frame: *mut Frame) -> u8 {
+    // SAFETY: `nk_trap_common` hands over the frame it made on this stack.
+    // The reference is gone before anything else may look at the frame.
+    let (vector, from_user) = unsafe {
+        let frame = &*frame;
+        ((frame.stub - stubs()) / STUB_SIZE, frame.cs & 3 == 3)
+    };
+    // The APC interrupt's vector is below 32, in the range of the
+    // processor's own exceptions, as on Windows: its IRQL is its upper
+    // four bits, 1. No exception uses it.
+    let interrupt = (vector >= 32 && !matches!(vector, FAST_FAIL | DEBUG_SERVICE))
+        || vector == u64::from(super::APC.0);
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "x86-64 IDT vectors are 0..256"
+    )]
+    let number = vector as u32;
+    if !from_user || matches!(vector, NMI | DOUBLE_FAULT | MACHINE_CHECK) {
+        if interrupt {
+            super::apic::interrupt(number);
+            return 0;
+        }
+        // SAFETY: the frame is this handler's alone: no one looks for a
+        // thread's user frame here.
+        return exception(unsafe { &mut *frame }, vector, from_user);
+    }
+    let outer = suspend::swap_user_frame(suspend::UserFrame::trap(frame));
+    let mut disposition = 0;
+    if interrupt {
+        super::apic::interrupt(number);
+    } else {
+        let hold = suspend::hold_frame();
+        // SAFETY: while the frame is held, only this handler touches it.
+        disposition = exception(unsafe { &mut *frame }, vector, true);
+        drop(hold);
+    }
+    if disposition == 0 && (interrupt || suspend::wants_stop()) {
+        // SAFETY: the frame is live, and interrupts are off.
+        disposition = unsafe { super::user::leave_user_trap(frame) };
+    }
+    suspend::swap_user_frame(outer);
+    disposition
+}
+
+/// Handle a processor exception, or a software interrupt that stands for
+/// one. Entered and left with interrupts off.
+fn exception(frame: &mut Frame, vector: u64, from_user: bool) -> u8 {
     use crate::kcore::seh::{
         ACCESS_EXECUTE, ACCESS_READ, ACCESS_WRITE, STATUS_ACCESS_VIOLATION, STATUS_BREAKPOINT,
         STATUS_ILLEGAL_INSTRUCTION, STATUS_IN_PAGE_ERROR, STATUS_INTEGER_DIVIDE_BY_ZERO,
     };
-    let vector = (frame.stub - stubs()) / STUB_SIZE;
-    let from_user = (frame.cs & 3) == 3;
     if vector == DOUBLE_FAULT && !from_user {
         // Ensure GS_BASE points at kernel PCR even if `#DF` hit in a swapgs edge.
         if (super::apic::rdmsr(0xC000_0101) >> 63) == 0 {
@@ -720,33 +796,6 @@ extern "C" fn trap_handler(frame: &mut Frame) -> u8 {
              rsp={:#018x} rflags={:#x} cs={:#x}",
             frame.error, frame.rip, frame.rsp, frame.rflags, frame.cs,
         ));
-    }
-    // The APC interrupt's vector is below 32, in the range of the
-    // processor's own exceptions, as on Windows: its IRQL is its upper
-    // four bits, 1. No exception uses it.
-    if (vector >= 32 && vector != FAST_FAIL) || vector == u64::from(super::APC.0) {
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "x86-64 IDT vectors are 0..256"
-        )]
-        let irq_vector = vector as u32;
-        super::apic::interrupt(irq_vector);
-        if from_user {
-            let me = crate::kcore::thread::CurrentThread::current();
-            if me.is_terminating() {
-                return super::user::finish_user_trap_exit(frame);
-            }
-            if crate::kcore::apc::user_pending() {
-                // SAFETY: returning to Ring 3 at PASSIVE_LEVEL to push user APC frame.
-                unsafe { super::enable_interrupts() };
-                let _ = super::user::deliver_user_apc_from_trap(frame);
-                if me.is_terminating() {
-                    return super::user::finish_user_trap_exit(frame);
-                }
-                super::disable_interrupts();
-            }
-        }
-        return 0;
     }
     let cr2: u64;
     // SAFETY: reading CR2 has no side effects.

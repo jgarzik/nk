@@ -141,8 +141,9 @@ pub(crate) use cpu::{
 };
 pub(crate) use smp::{finish as smp_finish, prepare as smp_prepare};
 pub(crate) use user::{
-    KeUserModeCallback, NtCallbackReturn, continue_with_context, enter_user_mode,
-    raise_exception_captured,
+    CONTEXT_PARTS, KeUserModeCallback, NtCallbackReturn, context_unsupported,
+    continue_with_context, enter_user_mode, initial_user_context, raise_exception_captured,
+    read_user_context, write_user_context,
 };
 #[cfg(feature = "selftest")]
 /// The hardware's own name for the processor running this code: its

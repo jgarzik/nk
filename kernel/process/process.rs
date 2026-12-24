@@ -680,6 +680,7 @@ crate::define_right!(Process =>
     pub(crate) struct ProcessCreateProcess = 0x0080;
     pub(crate) struct ProcessSetInformation = 0x0200;
     pub(crate) struct ProcessQueryInformation = 0x0400;
+    pub(crate) struct ProcessSuspendResume = 0x0800;
     pub(crate) struct ProcessAssignJob = 0x0100 | 0x0001;
     pub(crate) struct ProcessQueryAny = 0x0400 | 0x1000;
 );

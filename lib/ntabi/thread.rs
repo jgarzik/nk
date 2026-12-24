@@ -62,7 +62,7 @@ pub const COPY_TOKEN_ON_OPEN: u32 = 1 << 8;
 pub mod field {
     use super::ETHREAD;
     use crate::field::Field;
-    use crate::ke::{DISPATCHER_HEADER, KAPC_STATE, KTIMER, KWAIT_BLOCK, LIST_ENTRY};
+    use crate::ke::{DISPATCHER_HEADER, KAPC, KAPC_STATE, KEVENT, KTIMER, KWAIT_BLOCK, LIST_ENTRY};
     use crate::user::CLIENT_ID;
     use core::ffi::c_void;
     use core::sync::atomic::{
@@ -152,10 +152,19 @@ pub mod field {
     pub const SAVED_APC_STATE: Field<ETHREAD, KAPC_STATE> = Field::at(0x258);
     /// `KTHREAD.Saturation`: one signed byte (`1`, `0`, or `-1`).
     pub const SATURATION: Field<ETHREAD, i8> = Field::at(0x285);
+    /// `KTHREAD.QueueListEntry`: the thread's place among those of the `KQUEUE` it serves.
+    pub const QUEUE_LIST_ENTRY: Field<ETHREAD, LIST_ENTRY> = Field::at(0x208);
+    /// `KTHREAD.SchedulerApc`: the APC in which the thread waits while suspended. Its
+    /// last bytes, past `Inserted`, are other fields.
+    pub const SCHEDULER_APC: Field<ETHREAD, KAPC> = Field::at(0x288);
+    /// `KTHREAD.SuspendEvent`: what the suspended thread waits for.
+    pub const SUSPEND_EVENT: Field<ETHREAD, KEVENT> = Field::at(0x2E0);
     /// `KTHREAD.CallbackNestingLevel`: current `KeUserModeCallback` nesting depth.
     pub const CALLBACK_NESTING_LEVEL: Field<ETHREAD, u8> = Field::at(0x2DB);
     /// `KTHREAD.MutantListHead`: the mutexes the thread holds.
     pub const MUTANT_LIST_HEAD: Field<ETHREAD, LIST_ENTRY> = Field::at(0x308);
+    /// `ETHREAD.CreateTime`: when the thread was created, a `FILETIME`.
+    pub const CREATE_TIME: Field<ETHREAD, i64> = Field::at(0x430);
     /// `ETHREAD.StartAddress`: initial thread start address.
     pub const START_ADDRESS: Field<ETHREAD, u64> = Field::at(0x450);
     /// `ETHREAD.Cid`: `CLIENT_ID` (`UniqueProcess`, `UniqueThread`).
@@ -212,6 +221,14 @@ pub const SYSTEM_CALL_NUMBER: usize = field::SYSTEM_CALL_NUMBER.offset();
 pub const FIRST_ARGUMENT: usize = field::FIRST_ARGUMENT.offset();
 /// `KTHREAD.TrapFrame` byte offset.
 pub const TRAP_FRAME: usize = field::TRAP_FRAME.offset();
+/// `KTHREAD.QueueListEntry`.
+pub const QUEUE_LIST_ENTRY: usize = field::QUEUE_LIST_ENTRY.offset();
+/// `ETHREAD.CreateTime`.
+pub const CREATE_TIME: usize = field::CREATE_TIME.offset();
+/// `KTHREAD.SchedulerApc`.
+pub const SCHEDULER_APC: usize = field::SCHEDULER_APC.offset();
+/// `KTHREAD.SuspendEvent`.
+pub const SUSPEND_EVENT: usize = field::SUSPEND_EVENT.offset();
 /// `KTHREAD.Teb` byte offset.
 pub const TEB: usize = field::TEB.offset();
 /// `KTHREAD.Running` byte offset.
