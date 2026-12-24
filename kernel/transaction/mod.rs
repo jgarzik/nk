@@ -1008,7 +1008,7 @@ pub(crate) fn tx_err_status(err: TxError) -> NtError {
         TxError::AlreadyAborted => nk_ntabi::nt_err!(STATUS_TRANSACTION_ALREADY_ABORTED),
         TxError::NotActive => nk_ntabi::nt_err!(STATUS_TRANSACTION_NOT_ACTIVE),
         TxError::InvalidState | TxError::UnknownEnlistment => {
-            nk_ntabi::nt_err!(STATUS_TRANSACTION_INVALID_STATE)
+            nk_ntabi::nt_err!(STATUS_TRANSACTION_REQUEST_NOT_VALID)
         }
     }
 }
