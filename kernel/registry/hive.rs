@@ -12,10 +12,10 @@
 
 use super::{HIVE, key_of, now, status, try_wide, wide};
 use crate::executive::pushlock::PushLock;
-use crate::io::file::{Extra, IoError, KernelFile, OpenRequest};
+use crate::io::file::{IoError, KernelFile, OpenRequest};
 use crate::kcore::seh;
 use crate::memory::pool::PoolArc;
-use crate::object::{handle, object};
+use crate::object::{Whose, handle, object};
 use crate::syscall::capture::{CapturedObjectAttributes, Requestor};
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -37,11 +37,14 @@ const FILE_OPEN_IF: u32 = 3;
 const FILE_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 const FILE_END_OF_FILE_INFORMATION: u32 = 20;
 const FILE_BASIC_INFORMATION: u32 = 4;
+const FILE_ATTRIBUTE_READONLY: u32 = 0x1;
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 const FILE_STANDARD_INFORMATION: u32 = 5;
 const GENERIC_READ_SYNC: u32 = 0x8010_0000;
 const GENERIC_RW_SYNC: u32 = 0xC010_0000;
-const SHARE_RW: u32 = 0x3;
+/// `FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | SYNCHRONIZE`.
+const ATTRIBUTES_SYNC: u32 = 0x0010_0180;
+const SHARE_ALL: u32 = 0x7;
 const REG_SZ: u32 = 1;
 const REG_FORCE_UNLOAD: u32 = 1;
 const IO_CHUNK: usize = 64 * 1024;
@@ -52,14 +55,15 @@ const MAX_HIVE_BYTES: usize = log::MAX_HIVE_BYTES;
 struct MountId(u64);
 
 /// The files of a hive, opened once, when it is mounted, and until it is
-/// unloaded: a flush goes to them and looks no name up, and nobody can delete
-/// or rename them in the meantime.
+/// unloaded: a flush goes to them and looks no name up, and nobody else can
+/// open them in the meantime.
 struct HiveFiles {
     primary: KernelFile,
-    /// Why `primary` is open for reading only, if it is.
-    read_only: Option<NtError>,
-    /// `.LOG1` and `.LOG2`, as far as they are there.
-    logs: [Option<KernelFile>; 2],
+    /// `primary` is open to read only.
+    read_only: bool,
+    /// `.LOG1` and `.LOG2`, as far as they are open. One that is not is tried
+    /// again by the next flush.
+    logs: [nk_kcore::BootOnce<KernelFile>; 2],
     /// Where `primary` is, by its device.
     path: Vec<u16>,
 }
@@ -68,7 +72,7 @@ pub(super) struct MountedHive {
     mount_id: MountId,
     pub(super) root: KeyId,
     reg_path: String,
-    /// `None` if there was no file to open: the hive is in memory only.
+    /// `None` if there is no file to write to: the hive is in memory only.
     files: Option<PoolArc<HiveFiles>>,
     sequence: u32,
     next_log: LogSlot,
@@ -174,16 +178,20 @@ fn next_seq(cur: u32) -> u32 {
     if n == 0 { 1 } else { n }
 }
 
-/// Open the file `name` for synchronous I/O with `options` besides, checking
-/// access under `rq`, or as the kernel. The handle is the kernel's own, so no
-/// transient handle ever appears in the caller's table.
+/// Open the hive file or log `name` for synchronous I/O, with `options`
+/// besides, and for nobody else, as Windows does.
+///
+/// It is the kernel that opens it, and no access list is asked: on Windows
+/// whoever may load a hive (`SeRestorePrivilege`) may load any, and what
+/// changes in it is written, whatever the file's list denies the caller.
+/// `\??` in the name is `whose`.
 fn open_file(
     name: &[u16],
     desired_access: u32,
     share_access: u32,
     disposition: u32,
     options: u32,
-    rq: Option<&Requestor<'_>>,
+    whose: Whose,
 ) -> Result<KernelFile, NtError> {
     let default = OpenRequest::new("");
     let request = OpenRequest {
@@ -193,41 +201,87 @@ fn open_file(
         create_options: default.create_options | options,
         ..default
     };
-    match rq {
-        Some(rq) => KernelFile::open_wide(&request, name, &Extra::default(), rq),
-        None => KernelFile::open_kernel_wide(&request, name, Extra::default()),
-    }
-    .map(|(file, _)| file)
+    KernelFile::open_unchecked(&request, name, whose)
 }
 
-/// Open the log `name`, for nobody else: two names of one file cannot be both
-/// logs. A reparse point is refused before anything is done
-/// to it: what is there is another's file, or leads to one.
-fn open_log(
+/// The `FILE_ATTRIBUTE_*` of `file`.
+fn attributes_of(file: &KernelFile) -> Result<u32, NtError> {
+    // FILE_BASIC_INFORMATION: four times, then the attributes.
+    let mut basic = [0u8; 40];
+    let r = file
+        .query_information(FILE_BASIC_INFORMATION, &mut basic)
+        .map_err(IoError::status)?;
+    NtSuccess::from_status(r.status)?;
+    Ok(u32::from_le_bytes([
+        basic[32], basic[33], basic[34], basic[35],
+    ]))
+}
+
+/// Do `work` with `file` and close it, also if the file system raises.
+fn with_file<R>(
+    file: KernelFile,
+    work: impl FnOnce(&KernelFile) -> Result<R, NtError>,
+) -> Result<R, NtError> {
+    seh::drop_on_unwind(file, |file| work(file))
+}
+
+/// As [`open_file`], to read and write. A file that is refused for its
+/// read-only attribute loses that, as on Windows. (One that has no other
+/// attribute keeps it and stays refused, there as well: to set no attribute
+/// at all is to change none.)
+fn open_to_write(
     name: &[u16],
-    desired_access: u32,
     disposition: u32,
-    rq: Option<&Requestor<'_>>,
+    options: u32,
+    whose: Whose,
 ) -> Result<KernelFile, NtError> {
-    let log = open_file(
-        name,
-        desired_access,
-        0,
-        disposition,
-        FILE_OPEN_REPARSE_POINT,
-        rq,
-    )?;
-    seh::drop_on_unwind(RefCell::new(Some(log)), |held| {
-        // FILE_BASIC_INFORMATION: four times, then the attributes.
-        let mut basic = [0u8; 40];
-        if let Some(log) = &*held.borrow() {
-            let r = log
-                .query_information(FILE_BASIC_INFORMATION, &mut basic)
-                .map_err(IoError::status)?;
-            NtSuccess::from_status(r.status)?;
+    let open = || open_file(name, GENERIC_RW_SYNC, 0, disposition, options, whose);
+    let refused = match open() {
+        Err(why) if why == nk_ntabi::nt_err!(STATUS_ACCESS_DENIED) => why,
+        opened => return opened,
+    };
+    let file = open_file(name, ATTRIBUTES_SYNC, SHARE_ALL, FILE_OPEN, options, whose)
+        .map_err(|_| refused)?;
+    with_file(file, |file| {
+        let attributes = attributes_of(file)?;
+        if attributes & FILE_ATTRIBUTE_READONLY == 0
+            || (options & FILE_OPEN_REPARSE_POINT != 0
+                && attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0)
+        {
+            return Err(refused);
         }
-        let attributes = u32::from_le_bytes([basic[32], basic[33], basic[34], basic[35]]);
-        if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        let mut basic = [0u8; 40];
+        basic[32..36].copy_from_slice(&(attributes & !FILE_ATTRIBUTE_READONLY).to_le_bytes());
+        let r = file
+            .set_information(FILE_BASIC_INFORMATION, &basic)
+            .map_err(IoError::status)?;
+        NtSuccess::from_status(r.status)?;
+        Ok(())
+    })?;
+    open()
+}
+
+/// Open the log `name`, by its device. A reparse point is refused before
+/// anything is done to it: what is there is another's file, or leads to one.
+/// With `read_only`, for a hive that is, the log is there or is not opened.
+fn open_log(name: &[u16], disposition: u32, read_only: bool) -> Result<KernelFile, NtError> {
+    const OPTIONS: u32 = FILE_OPEN_REPARSE_POINT;
+    let log = if read_only {
+        open_file(
+            name,
+            GENERIC_READ_SYNC,
+            SHARE_ALL,
+            FILE_OPEN,
+            OPTIONS,
+            Whose::Kernel,
+        )?
+    } else {
+        open_to_write(name, disposition, OPTIONS, Whose::Kernel)?
+    };
+    seh::drop_on_unwind(RefCell::new(Some(log)), |held| {
+        if let Some(log) = &*held.borrow()
+            && attributes_of(log)? & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        {
             return Err(nk_ntabi::nt_err!(STATUS_ACCESS_DENIED));
         }
         held.take()
@@ -243,21 +297,21 @@ fn slot_index(slot: LogSlot) -> usize {
 }
 
 impl HiveFiles {
-    /// Open the hive file `name`, checking access under `rq`: to read only if
-    /// it may not be written.
-    fn open(name: &[u16], disposition: u32, rq: Option<&Requestor<'_>>) -> Result<Self, NtError> {
-        let (primary, read_only) =
-            match open_file(name, GENERIC_RW_SYNC, SHARE_RW, disposition, 0, rq) {
-                Ok(file) => (file, None),
-                Err(why)
-                    if why == nk_ntabi::nt_err!(STATUS_ACCESS_DENIED)
-                        || why == nk_ntabi::nt_err!(STATUS_MEDIA_WRITE_PROTECTED) =>
-                {
-                    let file = open_file(name, GENERIC_READ_SYNC, SHARE_RW, FILE_OPEN, 0, rq)?;
-                    (file, Some(why))
-                }
-                Err(error) => return Err(error),
-            };
+    /// Open the hive file `name`. The kernel's own hives, those of no
+    /// `caller`, may be on a medium that cannot be written: then to read only.
+    fn open(name: &[u16], disposition: u32, caller: Option<Whose>) -> Result<Self, NtError> {
+        let whose = caller.unwrap_or(Whose::Kernel);
+        let (primary, read_only) = match open_to_write(name, disposition, 0, whose) {
+            Err(why)
+                if caller.is_none()
+                    && (why == nk_ntabi::nt_err!(STATUS_ACCESS_DENIED)
+                        || why == nk_ntabi::nt_err!(STATUS_MEDIA_WRITE_PROTECTED)) =>
+            {
+                let file = open_file(name, GENERIC_READ_SYNC, SHARE_ALL, FILE_OPEN, 0, whose)?;
+                (file, true)
+            }
+            opened => (opened?, false),
+        };
         let path = primary
             .reference_file_object()?
             .query_name()
@@ -265,69 +319,50 @@ impl HiveFiles {
         Ok(Self {
             primary,
             read_only,
-            logs: [None, None],
+            logs: [const { nk_kcore::BootOnce::new() }; 2],
             path,
         })
     }
 
     fn log(&self, slot: LogSlot) -> Option<&KernelFile> {
-        self.logs[slot_index(slot)].as_ref()
+        self.logs[slot_index(slot)].try_get()
+    }
+
+    /// Open the logs beside the primary file that are not open yet: with
+    /// `FILE_OPEN` those that are there, with `FILE_OPEN_IF` both. One thread
+    /// at a time does this: whoever loads the hive, then whoever has
+    /// `FLUSH_LOCK`. Whoever calls keeps `self` if the file system raises.
+    fn open_logs(&self, disposition: u32) -> Result<(), NtError> {
+        for slot in [LogSlot::Log1, LogSlot::Log2] {
+            if self.log(slot).is_some() {
+                continue;
+            }
+            let mut name = crate::rt::try_clone_slice(&self.path)?;
+            crate::rt::try_extend_from_slice(&mut name, &try_wide(slot.suffix())?)?;
+            match seh::drop_on_unwind(name, |name| open_log(name, disposition, self.read_only)) {
+                Ok(log) => {
+                    self.logs[slot_index(slot)].try_init(log).ok();
+                }
+                // Neither is a log to recover from.
+                Err(error)
+                    if disposition == FILE_OPEN
+                        && (error == nk_ntabi::nt_err!(STATUS_OBJECT_NAME_NOT_FOUND)
+                            || error == nk_ntabi::nt_err!(STATUS_FILE_IS_A_DIRECTORY)) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
     }
 
     /// Do `work`, which may open and read files, and give `self` back with
     /// what it came to; close the files if a file system raises.
-    fn during<R>(
-        self,
-        work: impl FnOnce(&RefCell<Option<Self>>) -> R,
-    ) -> Result<(Self, R), NtError> {
+    fn during<R>(self, work: impl FnOnce(&Self) -> R) -> Result<(Self, R), NtError> {
+        const GONE: NtError = nk_ntabi::nt_err!(STATUS_REGISTRY_IO_FAILED);
         seh::drop_on_unwind(RefCell::new(Some(self)), |held| {
-            let done = work(held);
-            held.take()
-                .map(|files| (files, done))
-                .ok_or(nk_ntabi::nt_err!(STATUS_REGISTRY_IO_FAILED))
+            let done = work(held.borrow().as_ref().ok_or(GONE)?);
+            held.take().map(|files| (files, done)).ok_or(GONE)
         })
     }
-}
-
-/// Open the logs beside the primary file that are not open yet: with
-/// `FILE_OPEN` those that are there, with `FILE_OPEN_IF` both. A hive that
-/// cannot be written needs none but to be recovered from.
-fn open_logs(
-    held: &RefCell<Option<HiveFiles>>,
-    disposition: u32,
-    rq: Option<&Requestor<'_>>,
-) -> Result<(), NtError> {
-    const GONE: NtError = nk_ntabi::nt_err!(STATUS_REGISTRY_IO_FAILED);
-    for slot in [LogSlot::Log1, LogSlot::Log2] {
-        let (name, access) = {
-            let files = held.borrow();
-            let files = files.as_ref().ok_or(GONE)?;
-            if files.log(slot).is_some() {
-                continue;
-            }
-            let access = match files.read_only {
-                Some(_) if disposition != FILE_OPEN => return Ok(()),
-                Some(_) => GENERIC_READ_SYNC,
-                None => GENERIC_RW_SYNC,
-            };
-            let mut name = crate::rt::try_clone_slice(&files.path)?;
-            crate::rt::try_extend_from_slice(&mut name, &try_wide(slot.suffix())?)?;
-            (name, access)
-        };
-        let opened = seh::drop_on_unwind(name, |name| open_log(name, access, disposition, rq));
-        match opened {
-            Ok(log) => {
-                if let Some(files) = held.borrow_mut().as_mut() {
-                    files.logs[slot_index(slot)] = Some(log);
-                }
-            }
-            Err(error)
-                if disposition == FILE_OPEN
-                    && error == nk_ntabi::nt_err!(STATUS_OBJECT_NAME_NOT_FOUND) => {}
-            Err(error) => return Err(error),
-        }
-    }
-    Ok(())
 }
 
 /// Read all of `kf`, which is its caller's to close if the file system raises.
@@ -429,9 +464,7 @@ fn atomic_flush_hive(
     new_image: &[u8],
     log_committed: &Cell<bool>,
 ) -> Result<(), NtError> {
-    if let Some(why) = files.read_only {
-        return Err(why);
-    }
+    files.open_logs(FILE_OPEN_IF)?;
     let kf = &files.primary;
     let log = files
         .log(slot)
@@ -611,12 +644,9 @@ struct Recovered {
     active_slot: Option<LogSlot>,
 }
 
-/// Read a hive from its primary file and from the logs that are beside it,
-/// which this opens, replaying them if the primary is dirty.
-fn recover_hive(
-    held: &RefCell<Option<HiveFiles>>,
-    rq: Option<&Requestor<'_>>,
-) -> Result<Recovered, NtError> {
+/// Read a hive from its primary file, and, if that is dirty, replay the logs
+/// that are beside it, which this opens. A clean one needs none.
+fn recover_hive(files: &HiveFiles) -> Result<Recovered, NtError> {
     struct ReadState {
         primary: RefCell<Vec<u8>>,
         log1: RefCell<Option<Vec<u8>>>,
@@ -629,21 +659,22 @@ fn recover_hive(
             log2: RefCell::new(None),
         },
         |st| {
-            open_logs(held, FILE_OPEN, rq)?;
             {
-                let files = held.borrow();
-                let files = files
-                    .as_ref()
-                    .ok_or(nk_ntabi::nt_err!(STATUS_REGISTRY_IO_FAILED))?;
                 let primary = read_nt_file(&files.primary)?;
                 *st.primary.borrow_mut() = primary;
+            }
+            if log::is_dirty(&st.primary.borrow()) {
+                files.open_logs(FILE_OPEN)?;
                 // One that was made and never written to says nothing.
                 let read_log = |slot| {
-                    let log = read_nt_file(files.log(slot)?).ok()?;
-                    (!log.is_empty()).then_some(log)
+                    let Some(log) = files.log(slot) else {
+                        return Ok(None);
+                    };
+                    let log = read_nt_file(log)?;
+                    Ok::<_, NtError>((!log.is_empty()).then_some(log))
                 };
-                *st.log1.borrow_mut() = read_log(LogSlot::Log1);
-                *st.log2.borrow_mut() = read_log(LogSlot::Log2);
+                *st.log1.borrow_mut() = read_log(LogSlot::Log1)?;
+                *st.log2.borrow_mut() = read_log(LogSlot::Log2)?;
             }
             let mut primary = st.primary.take();
             let log1 = st.log1.take();
@@ -693,36 +724,44 @@ fn stage_regf_image(primary: &[u8]) -> Result<(nk_registry::Hive, KeyId), NtErro
 /// Load a hive from the file `file_path` onto `reg_path` (relative to `\Registry` or
 /// full `\Registry\...`), stage-validate it before touching live `HIVE`, graft
 /// its contents, and register it in `MOUNTS`. Serialized under `FLUSH_LOCK`
-/// against concurrent `NtFlushKey`.
+/// against concurrent `NtFlushKey`. `caller` is whose `\??` is in `file_path`,
+/// `None` for a hive the kernel loads for itself.
 fn load_hive_internal(
     reg_full: &str,
     file_path: &[u16],
-    rq: Option<&Requestor<'_>>,
+    caller: Option<Whose>,
 ) -> Result<KeyId, NtError> {
     let rel = strip_registry_root(reg_full)?;
     with_flush_lock(|| {
-        let (files, read) =
-            HiveFiles::open(file_path, FILE_OPEN, rq)?.during(|held| recover_hive(held, rq))?;
-        let Recovered {
-            image: primary,
-            sequence: seq,
-            replayed,
-            active_slot,
-        } = read?;
-        let (staged, staged_root) = stage_regf_image(&primary)?;
-        // It is a hive, and will be written to: as on Windows its logs are
-        // made now if they are not there.
-        let ((files, made), (primary, staged)) =
-            seh::drop_on_unwind(Cell::new(Some((primary, staged))), |kept| {
-                let done = files.during(|held| open_logs(held, FILE_OPEN_IF, rq))?;
-                let kept = kept
-                    .take()
-                    .ok_or(nk_ntabi::nt_err!(STATUS_REGISTRY_IO_FAILED))?;
-                Ok::<_, NtError>((done, kept))
-            })?;
-        made?;
+        let (files, read) = HiveFiles::open(file_path, FILE_OPEN, caller)?.during(|files| {
+            let read = recover_hive(files)?;
+            let staged = stage_regf_image(&read.image)?;
+            seh::drop_on_unwind(Cell::new(Some((read, staged))), |kept| {
+                // It will be written to: as on Windows its logs are made now
+                // if they are not there, and if one cannot be opened the hive
+                // is not loaded, clean or not.
+                if !files.read_only {
+                    files.open_logs(FILE_OPEN_IF)?;
+                }
+                kept.take()
+                    .ok_or(nk_ntabi::nt_err!(STATUS_REGISTRY_IO_FAILED))
+            })
+        })?;
+        let (
+            Recovered {
+                image: primary,
+                sequence: seq,
+                replayed,
+                active_slot,
+            },
+            (staged, staged_root),
+        ) = read?;
         let file_path = crate::rt::try_clone_slice(&files.path)?;
-        let files = PoolArc::try_new(TAG_HIVE_IMAGE, files)?;
+        let files = if files.read_only {
+            None
+        } else {
+            Some(PoolArc::try_new(TAG_HIVE_IMAGE, files)?)
+        };
 
         let mut parts_wide: Vec<Vec<u16>> = Vec::new();
         for part in rel.split('\\').filter(|p| !p.is_empty()) {
@@ -817,7 +856,7 @@ fn load_hive_internal(
                 mount_id: next_mount_id(),
                 root: cur,
                 reg_path: reg_path_for_mount,
-                files: Some(files),
+                files,
                 sequence: seq,
                 next_log,
                 dirty,
@@ -884,13 +923,13 @@ fn flush_mount_locked(key: KeyId) -> Result<u64, NtError> {
         if !m.dirty && m.last_flushed.is_some() && m.flushed_write_seq == cur_write_seq {
             return Ok(cur_write_seq);
         }
-        let files = m
-            .files
-            .clone()
-            .ok_or(nk_ntabi::nt_err!(STATUS_REGISTRY_IO_FAILED))?;
-        if files.read_only.is_some() && !m.dirty {
-            return Ok(cur_write_seq);
-        }
+        let Some(files) = m.files.clone() else {
+            return if m.dirty {
+                Err(nk_ntabi::nt_err!(STATUS_REGISTRY_IO_FAILED))
+            } else {
+                Ok(cur_write_seq)
+            };
+        };
         (
             m.mount_id,
             m.root,
@@ -1002,6 +1041,107 @@ pub(crate) fn load_drivers_hive() {
     }
 }
 
+/// Mount the key `reg_path`, which is there, on the hive file `name` of the
+/// kernel's own, and write it there: the boot loader brought what is in the
+/// key and may have changed it. If the file was dirty, what its logs have is
+/// put into the key first.
+///
+/// The file is written to only if it was read whole or holds no hive. If its
+/// logs cannot be opened now the next flush tries again; if they cannot be
+/// read, and the file needs them, the file is left as it is and the key is in
+/// memory only.
+pub(crate) fn bind_hive(reg_path: &str, name: &str) {
+    with_flush_lock(|| {
+        let root = {
+            let hive = HIVE.read();
+            let key = strip_registry_root(reg_path).map(wide);
+            hive.root_id()
+                .zip(key.ok())
+                .and_then(|(root, key)| hive.open(root, &key).ok())
+        };
+        let Some(root) = root else {
+            return;
+        };
+        let opened = HiveFiles::open(&wide(name), FILE_OPEN_IF, None)
+            .and_then(|files| files.during(recover_hive));
+        let (files, read) = match opened {
+            Ok((files, read)) => (Some(files), read),
+            Err(error) => (None, Err(error)),
+        };
+        let path = files
+            .as_ref()
+            .and_then(|files| crate::rt::try_clone_slice(&files.path).ok())
+            .unwrap_or_else(|| wide(name));
+        let (put, seq, next_log, last_flushed) = match read {
+            Ok(Recovered {
+                image,
+                sequence,
+                replayed,
+                active_slot,
+            }) => {
+                let next_log = active_slot.map_or(LogSlot::Log1, LogSlot::other);
+                if replayed > 0 {
+                    (graft_recovered(root, &image), sequence, next_log, None)
+                } else {
+                    let image = PoolArc::try_new(TAG_HIVE_IMAGE, image).ok();
+                    (Ok(()), sequence, next_log, image)
+                }
+            }
+            // There is no hive in it that could be lost.
+            Err(error) if error == nk_ntabi::nt_err!(STATUS_REGISTRY_CORRUPT) => {
+                (Ok(()), 1, LogSlot::Log1, None)
+            }
+            Err(error) => (Err(error), 1, LogSlot::Log1, None),
+        };
+        let files = match put {
+            Ok(()) => files
+                .filter(|files| !files.read_only)
+                .and_then(|files| PoolArc::try_new(TAG_HIVE_IMAGE, files).ok()),
+            Err(error) => {
+                kprintln!("cm: {name} is not written to: {:#x}", error.as_raw());
+                // Closing them goes to the file system.
+                drop(files);
+                None
+            }
+        };
+        if let Ok(reg_path) = try_string(reg_path) {
+            let mut mounts = MOUNTS.lock();
+            if !mounts.iter().any(|m| m.root == root) && mounts.try_reserve(1).is_ok() {
+                // Pin mounted root in `HIVE` (lock order `MOUNTS` -> `HIVE`).
+                HIVE.lock().opened(root);
+                mounts.push(MountedHive {
+                    mount_id: next_mount_id(),
+                    root,
+                    reg_path,
+                    files,
+                    sequence: seq,
+                    next_log,
+                    // Mark dirty so the first NtFlushKey persists boot/overlay state.
+                    dirty: true,
+                    generation: 1,
+                    flushed_write_seq: 0,
+                    last_flushed,
+                });
+            }
+        }
+        update_hivelist(reg_path, Some(&path));
+        // Flush immediately so boot/BootExecute mutations and `hivelist`
+        // updates reach disk + `.LOG1`.
+        if let Err(error) = flush_mount_locked(root) {
+            kprintln!("cm: {name} is not written yet: {:#x}", error.as_raw());
+        }
+    });
+}
+
+/// Put what was recovered of the hive mounted at `root`, `image`, into it.
+fn graft_recovered(root: KeyId, image: &[u8]) -> Result<(), NtError> {
+    let (staged, staged_root) = stage_regf_image(image)?;
+    let mut hive = HIVE.lock();
+    hive.graft(root, &staged, staged_root).map_err(status)?;
+    hive.bump_write_seq();
+    Ok(())
+}
+
 /// `NtInitializeRegistry`: bind boot-loaded `SYSTEM` hive to disk
 /// (`\SystemRoot\System32\Config\SYSTEM`), import crash-recovered `HvLE` state
 /// if replayed, load extra on-disk machine/default hives if present, and
@@ -1019,104 +1159,10 @@ pub(crate) fn initialize_registry(rq: &Requestor<'_>, _boot_condition: u16) -> N
     if has_sysroot {
         update_hivelist("\\REGISTRY\\MACHINE\\HARDWARE", Some(&[]));
         if !super::is_winpe() {
-            let sys_path = "\\SystemRoot\\System32\\Config\\SYSTEM";
-            with_flush_lock(|| {
-                let sys_key = {
-                    let hive = HIVE.read();
-                    hive.root_id()
-                        .and_then(|r| hive.open(r, &wide("MACHINE\\SYSTEM")).ok())
-                };
-                if let Some(root) = sys_key {
-                    // A file is made if there is none: the keys the boot
-                    // loader brought are in no other.
-                    let opened = HiveFiles::open(&wide(sys_path), FILE_OPEN_IF, None)
-                        .and_then(|files| files.during(|held| recover_hive(held, None)))
-                        .and_then(|(files, read)| {
-                            let (files, made) =
-                                files.during(|held| open_logs(held, FILE_OPEN_IF, None))?;
-                            Ok((made.map(|()| files)?, read))
-                        });
-                    let (files, read) = match opened {
-                        Ok((files, read)) => (Some(files), read),
-                        Err(error) => {
-                            kprintln!("cm: no files for the SYSTEM hive: {:#x}", error.as_raw());
-                            (None, Err(error))
-                        }
-                    };
-                    let path = files
-                        .as_ref()
-                        .and_then(|files| crate::rt::try_clone_slice(&files.path).ok());
-                    let files =
-                        files.and_then(|files| PoolArc::try_new(TAG_HIVE_IMAGE, files).ok());
-                    let (seq, next_log, last_flushed) = match read {
-                        Ok(Recovered {
-                            image: img,
-                            sequence: seq,
-                            replayed,
-                            active_slot,
-                        }) => {
-                            if replayed > 0 {
-                                // Crash recovery replayed `.LOG1`/`.LOG2` onto the
-                                // on-disk SYSTEM hive: stage-validate and import the
-                                // recovered state into the live SYSTEM key.
-                                match stage_regf_image(&img) {
-                                    Ok((staged, staged_root)) => {
-                                        let mut hive = HIVE.lock();
-                                        if let Err(e) = hive.graft(root, &staged, staged_root) {
-                                            kprintln!(
-                                                "cm: failed to graft recovered SYSTEM hive: {e:?}"
-                                            );
-                                        } else {
-                                            hive.bump_write_seq();
-                                        }
-                                    }
-                                    Err(st) => {
-                                        kprintln!(
-                                            "cm: failed to stage recovered SYSTEM hive: {:#x}",
-                                            st.as_raw()
-                                        );
-                                    }
-                                }
-                            }
-                            let nl = active_slot.map_or(LogSlot::Log1, LogSlot::other);
-                            let lf = if replayed > 0 {
-                                None
-                            } else {
-                                PoolArc::try_new(TAG_HIVE_IMAGE, img).ok()
-                            };
-                            (seq, nl, lf)
-                        }
-                        Err(_) => (1, LogSlot::Log1, None),
-                    };
-                    if let Ok(reg_path_owned) = try_string("\\REGISTRY\\MACHINE\\SYSTEM") {
-                        let mut mounts = MOUNTS.lock();
-                        if !mounts.iter().any(|m| m.root == root) && mounts.try_reserve(1).is_ok() {
-                            // Pin mounted root in `HIVE` (lock order `MOUNTS` -> `HIVE`).
-                            HIVE.lock().opened(root);
-                            mounts.push(MountedHive {
-                                mount_id: next_mount_id(),
-                                root,
-                                reg_path: reg_path_owned,
-                                files,
-                                sequence: seq,
-                                next_log,
-                                // Mark dirty so the first NtFlushKey persists boot/overlay state.
-                                dirty: true,
-                                generation: 1,
-                                flushed_write_seq: 0,
-                                last_flushed,
-                            });
-                        }
-                    }
-                    update_hivelist(
-                        "\\REGISTRY\\MACHINE\\SYSTEM",
-                        Some(path.as_deref().unwrap_or(&wide(sys_path))),
-                    );
-                    // Flush SYSTEM immediately once writable so boot/BootExecute
-                    // mutations and `hivelist` updates reach disk + `.LOG1`.
-                    flush_mount_locked(root).ok();
-                }
-            });
+            bind_hive(
+                "\\REGISTRY\\MACHINE\\SYSTEM",
+                "\\SystemRoot\\System32\\Config\\SYSTEM",
+            );
         }
 
         // Load additional standard hives if present on the boot volume.
@@ -1263,15 +1309,16 @@ pub(crate) fn save_key_ex(
 }
 
 /// Core of `NtLoadKey` / `NtLoadKey2` on already-captured object attributes.
-pub(super) fn load_key2_captured(
+pub(crate) fn load_key2_captured(
     rq: &Requestor<'_>,
     target_oa: &CapturedObjectAttributes,
     source_oa: &CapturedObjectAttributes,
 ) -> NtResult {
     let reg_path = resolve_captured_key_path(rq, target_oa)?;
     let file_path = resolve_captured_oa_path(rq, source_oa)?;
+    let whose = Whose::caller(source_oa.attributes());
     seh::drop_on_unwind((reg_path, file_path), |(reg_path, file_path)| {
-        load_hive_internal(reg_path, file_path, Some(rq))
+        load_hive_internal(reg_path, file_path, Some(whose))
     })?;
     Ok(NtSuccess::SUCCESS)
 }
@@ -1288,10 +1335,11 @@ pub(super) fn load_key_ex_captured(
 ) -> Result<Option<handle::PendingHandle>, NtError> {
     let reg_path = resolve_captured_key_path(rq, &target_oa)?;
     let file_path = resolve_captured_oa_path(rq, source_oa)?;
+    let whose = Whose::caller(source_oa.attributes());
     let target_oa = seh::drop_on_unwind(
         (Cell::new(Some(target_oa)), reg_path, file_path),
         |(oa_cell, reg_path, file_path)| {
-            load_hive_internal(reg_path, file_path, Some(rq))?;
+            load_hive_internal(reg_path, file_path, Some(whose))?;
             oa_cell
                 .take()
                 .ok_or(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER))
@@ -1338,18 +1386,28 @@ pub(super) fn unload_key2_captured(
         };
         drop(rel_wide);
 
-        // Flush before unloading; abort if flushing fails so dirty state is not
-        // lost. Hold `MOUNTS.lock()` -> `HIVE.lock()` for the final write_seq
-        // verification, subtree removal, and mount deregistration so `key`'s
-        // `KeyId` can never be freed and reused before its `MOUNTS` entry goes.
+        // Flush before unloading. If the files cannot be written the hive goes
+        // all the same, as on Windows, and what was not flushed is lost: it
+        // could never be unloaded otherwise. Only without memory is it kept,
+        // unless forced: that passes. Hold `MOUNTS.lock()` -> `HIVE.lock()`
+        // for the final write_seq verification, subtree removal, and mount
+        // deregistration so `key`'s `KeyId` can never be freed and reused
+        // before its `MOUNTS` entry goes.
         let force = (flags & REG_FORCE_UNLOAD) != 0;
         const MAX_UNLOAD_RETRIES: usize = 8;
         let mut removed: Option<MountedHive> = None;
+        let mut unwritten = None;
         for _ in 0..MAX_UNLOAD_RETRIES {
-            let flushed_seq = flush_mount_locked(key)?;
+            let flushed = flush_mount_locked(key);
+            if let Err(error) = flushed
+                && error == nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES)
+                && !force
+            {
+                return Err(error);
+            }
             let mut mounts = MOUNTS.lock();
             let mut hive = HIVE.lock();
-            if hive.write_seq() != flushed_seq {
+            if flushed.is_ok_and(|flushed| hive.write_seq() != flushed) {
                 continue;
             }
             let Some(pos) = mounts.iter().position(|m| m.root == key) else {
@@ -1371,6 +1429,7 @@ pub(super) fn unload_key2_captured(
             hive.bump_write_seq();
             drop(hive);
             removed = Some(mounts.remove(pos));
+            unwritten = flushed.err();
             break;
         }
         let Some(MountedHive {
@@ -1379,6 +1438,9 @@ pub(super) fn unload_key2_captured(
         else {
             return Err(nk_ntabi::nt_err!(STATUS_CANNOT_DELETE));
         };
+        if let Some(error) = unwritten {
+            kprintln!("cm: {reg_path} unloaded unwritten: {:#x}", error.as_raw());
+        }
         // Closing them goes to the file system, with no lock on the mounts.
         drop(files);
         update_hivelist(&reg_path, None);

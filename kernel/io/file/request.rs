@@ -1755,6 +1755,31 @@ mod selftest_ops {
         super::super::set_information_kernel(handle, class, input)
     }
 
+    /// Give the file the parts `information` of `descriptor`, which is
+    /// self-relative, by asking its file system (selftest helper).
+    pub(crate) fn set_security(
+        handle: u64,
+        information: u32,
+        descriptor: &[u8],
+    ) -> Result<IoResult, IoError> {
+        let parameters = [u64::from(information), descriptor.as_ptr() as u64, 0, 0];
+        super::super::with_kernel_rq(|rq| {
+            // SAFETY: the descriptor is borrowed until the request has been
+            // waited for, here.
+            unsafe {
+                send(
+                    handle,
+                    nk_ntabi::io::IRP_MJ_SET_SECURITY,
+                    |_| parameters,
+                    rq,
+                    Needs::All(0),
+                    |_, _, _| Ok(()),
+                )
+            }
+        })?
+        .wait()
+    }
+
     /// Query file information `class` into `output` (selftest helper).
     pub(crate) fn query_information(
         handle: u64,

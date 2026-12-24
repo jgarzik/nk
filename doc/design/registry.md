@@ -59,11 +59,24 @@ flush so recovery logs are never prematurely overwritten.
   `Key::security`, and every mutation path marks the owning hive dirty and
   notifies watches.
 - **A hive's files are opened once:** `NtLoadKey` opens the hive file by the
-  path the caller gives, as the caller sees it, and `.LOG1` and `.LOG2`
+  path the caller gives, with the caller's `\??`, and `.LOG1` and `.LOG2`
   beside the file that was opened, by its `\Device\...` path. The mount keeps
-  the three open until the hive is unloaded and every flush goes through
-  them: no name is looked up again. The hive file is not shared for deletion
-  and the logs are not shared. Logs that are missing are made at load.
+  the three open, for nobody else, until the hive is unloaded and every flush
+  goes through them: no name is looked up again. Logs that are missing are
+  made at load, and one that cannot be opened fails it.
+- **Who may load a hive:** `SeRestorePrivilege` is all that is asked, as on
+  Windows: the kernel opens the files, reads and writes them whatever their
+  access lists say. A read-only attribute is taken off (unless the file has no
+  other), and a medium that cannot be written refuses the load.
+- **The kernel's own hives:** The boot loader's `SYSTEM` is put on its file by
+  `hive::bind_hive`. A dirty file is replayed from its logs first; if they
+  cannot be read it is left alone and the key is in memory only. The file is
+  never written without a log: a flush opens the logs that are not open yet,
+  and fails until it can. One of these hives on a medium that cannot be
+  written is in memory only.
+- **Unloading:** A hive is flushed first, and goes if that fails, as on
+  Windows, with what was not written. Only a flush that had no memory keeps it,
+  unless the unload is forced.
 - **Key-change watches (`ZwNotifyChangeKey`):** Supports sync and async
   watches (async returns `STATUS_PENDING`, triggers once with
   `STATUS_NOTIFY_ENUM_DIR`, writes user IOSB via `DeferredUserOut`, and
@@ -83,6 +96,7 @@ flush so recovery logs are never prematurely overwritten.
 | Area | NK behavior vs. Windows 10 |
 | --- | --- |
 | `RTL_QUERY_REGISTRY_TYPECHECK` | Enforced when explicitly requested; no untrusted-hive distinction (`RtlQueryRegistryValues` and `Ex` share one path). |
+| Hive logs that are directories | `NtLoadKey` fails with `STATUS_FILE_IS_A_DIRECTORY`. Windows loads the hive and does with the other log, or with none. |
 | Hive logs that are reparse points | `NtLoadKey` refuses them with `STATUS_ACCESS_DENIED` before writing anything. Windows follows a symbolic link and writes the log to where it leads. Hard links are followed by both. |
 | `RTL_REGISTRY_USER` | Resolves to `\Registry\User\.Default` (single system user). |
 | Hardware description subkeys | Populates `ACPI BIOS`, `PCI`, and `CentralProcessor\<n>` only (no legacy ISA, BIOS, or video subkeys). |

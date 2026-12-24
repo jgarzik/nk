@@ -40,6 +40,7 @@ mod fbcon;
 mod fsd;
 mod hal;
 mod hardening;
+mod hives;
 mod interrupt;
 mod iommu;
 mod iosupport;

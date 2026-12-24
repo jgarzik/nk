@@ -966,6 +966,21 @@ impl KernelFile {
         super::with_kernel_rq(|rq| Self::open_wide(request, name, &extra, rq))
     }
 
+    /// As [`KernelFile::open_kernel_wide`], for a name that a caller gave: `\??`
+    /// is `whose`. Whether the caller may have the file is not asked; what
+    /// allows it is for the subsystem that opens it to check.
+    pub(crate) fn open_unchecked(
+        request: &OpenRequest<'_>,
+        name: &[u16],
+        whose: crate::object::Whose,
+    ) -> Result<Self, NtError> {
+        let extra = Extra {
+            dos_devices: whose,
+            ..Extra::default()
+        };
+        super::with_kernel_rq(|rq| Self::open_wide(request, name, &extra, rq)).map(|(file, _)| file)
+    }
+
     /// Open `request` under `rq` (enforcing `rq`'s mode for access checks) and
     /// install the resulting `FILE_OBJECT` in the private kernel handle table.
     pub(crate) fn open(

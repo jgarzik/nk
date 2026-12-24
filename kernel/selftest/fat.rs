@@ -450,17 +450,17 @@ fn hive() -> Result<(), &'static str> {
                 return Err("a mounted hive's file could be deleted");
             }
         }
-        let written = crate::io::file::read_kernel_file_bytes("\\??\\C:\\NKHIVEA\\NKHIVE.DAT")
-            .map_err(|_| "the hive's file could not be read")?;
-        if !written.windows(7).any(|bytes| bytes == b"NkValue") {
-            return Err("a hive was not flushed to the file it was loaded from");
-        }
         Ok(())
     })();
     // SAFETY: the attributes outlive the call.
     let unloaded = on(KEY, &mut |key| unsafe { nt::NtUnloadKey(key) });
     result?;
     expect("NtUnloadKey", unloaded, STATUS_SUCCESS)?;
+    let written = crate::io::file::read_kernel_file_bytes("\\??\\C:\\NKHIVEA\\NKHIVE.DAT")
+        .map_err(|_| "the hive's file could not be read")?;
+    if !written.windows(7).any(|bytes| bytes == b"NkValue") {
+        return Err("a hive was not flushed to the file it was loaded from");
+    }
     for name in ["", ".LOG1", ".LOG2"] {
         let name = alloc::format!("\\??\\C:\\NKHIVEA\\NKHIVE.DAT{name}");
         if there(&name).is_ok() {
