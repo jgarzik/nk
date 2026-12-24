@@ -462,6 +462,7 @@ pub(crate) unsafe extern "C" fn ObSetHandleAttributes(
         nk_object::handles::Attributes {
             inherit,
             protect_from_close,
+            audit_on_close: false,
         },
         &rq,
     )
@@ -1075,10 +1076,11 @@ pub(crate) unsafe extern "C" fn ObInsertObject(
             super::super::handle::is_kernel_handle_open_raw(probe_mode.is_kernel(), attributes);
         let opened = target_ref.open_handle_with_reason(
             granted,
-            nk_object::handles::Attributes {
-                inherit: attributes & OBJ_INHERIT != 0,
-                protect_from_close: false,
-            },
+            nk_object::handles::Attributes::inheritable(attributes & OBJ_INHERIT != 0)
+                // SAFETY: caller supplied null or a live `ACCESS_STATE`.
+                .with_audit_on_close(unsafe {
+                    super::super::handle::generates_on_close(access_state)
+                }),
             kernel_handle,
             u32::from(existed),
         );

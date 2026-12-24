@@ -1338,10 +1338,7 @@ fn open_pending_inner(
         .map_err(|_| nk_ntabi::nt_err!(STATUS_OBJECT_TYPE_MISMATCH))?;
     let kernel =
         force_kernel || extra.force_kernel_handle || (rq.is_kernel() && !extra.process_handle);
-    let attributes = nk_object::handles::Attributes {
-        inherit: extra.inherit,
-        protect_from_close: false,
-    };
+    let attributes = nk_object::handles::Attributes::inheritable(extra.inherit);
     let pending = PendingFileHandle::reserve(file_ob, granted, attributes, kernel)?;
     Ok((pending, granted, r))
 }

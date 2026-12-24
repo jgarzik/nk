@@ -326,10 +326,7 @@ fn write_recv_attrs(
                     if let Ok(pending) = handle::PendingHandle::reserve_untyped(
                         &ht.object,
                         access,
-                        Attributes {
-                            inherit: false,
-                            protect_from_close: false,
-                        },
+                        Attributes::default(),
                         kernel_handle,
                     ) {
                         pending_delivered.push((pending, ht.object_type, access));

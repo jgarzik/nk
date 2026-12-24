@@ -64,6 +64,12 @@ object::open_by_name(path, root_handle, access, mode)
   through `ObjectType::handle_access` (`ValidAccessMask |
   ACCESS_SYSTEM_SECURITY`). User-mode callers cannot reference kernel handles
   or close protected handles.
+- **Audit on close:** A handle opened with an `ACCESS_STATE` whose
+  `GenerateOnClose` is set carries `Attributes::audit_on_close` for life.
+  Duplicates and inherited copies carry it too, whatever attributes they are
+  given; it is bit 2 of `HandleAttributes` and what
+  `ObQueryObjectAuditingByHandle` reports. NK itself audits nothing, so only
+  a driver's access state sets it.
 - **Access checks, `NtDuplicateObject`, and `OBJ_EXCLUSIVE`:** User-mode and
   `OBJ_FORCE_ACCESS_CHECK` opens run `SeAccessCheck` (handing `UserMode` to
   typed internal parsers like `registry`). `SymbolicLinkAccessMask` caps

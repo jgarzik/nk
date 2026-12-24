@@ -197,10 +197,10 @@ pub(crate) unsafe extern "C" fn ObOpenObjectByName(
             let open_reason = u32::from(existing);
             match found.open_handle_with_reason(
                 granted,
-                nk_object::handles::Attributes {
-                    inherit: (oa_attrs & 0x2/* OBJ_INHERIT */) != 0,
-                    protect_from_close: false,
-                },
+                nk_object::handles::Attributes::inheritable((oa_attrs & 0x2/* OBJ_INHERIT */) != 0)
+                    // SAFETY: caller supplied null or a live `ACCESS_STATE`,
+                    // which a parse procedure may have written since.
+                    .with_audit_on_close(unsafe { handle::generates_on_close(access_state) }),
                 kernel_handle,
                 open_reason,
             ) {

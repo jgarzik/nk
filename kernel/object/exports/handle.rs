@@ -6,7 +6,6 @@ use super::super::handle::*;
 use super::super::object::{self, ObjectType};
 use crate::syscall::capture::Requestor;
 use core::ffi::c_void;
-use nk_ntabi::ob::{OBJ_INHERIT, OBJ_PROTECT_CLOSE};
 use nk_ntabi::ob::{kernel_handle, process_handle};
 use nk_ntabi::status::*;
 use nk_object::handles::Attributes;
@@ -142,10 +141,9 @@ pub(crate) unsafe extern "C" fn ObOpenObjectByPointer(
         }
         return STATUS_INVALID_PARAMETER;
     }
-    let attributes = Attributes {
-        inherit: handle_attributes & OBJ_INHERIT != 0,
-        protect_from_close: handle_attributes & OBJ_PROTECT_CLOSE != 0,
-    };
+    let attributes = Attributes::requested(handle_attributes)
+        // SAFETY: `access_state` is null or a live `ACCESS_STATE` per the contract.
+        .with_audit_on_close(unsafe { generates_on_close(access_state) });
     if !object_type.is_null() {
         // SAFETY: `object` is a live referenced OB object.
         let actual_type = unsafe { object::type_of(object.cast()) };
@@ -270,17 +268,10 @@ pub(crate) unsafe extern "C" fn ObFindHandleForObject(
         if h.object.0 != body {
             continue;
         }
-        if let Some([req_attrs, req_access]) = wanted_info {
-            let mut attrs = 0u32;
-            if h.attributes.inherit {
-                attrs |= OBJ_INHERIT;
-            }
-            if h.attributes.protect_from_close {
-                attrs |= OBJ_PROTECT_CLOSE;
-            }
-            if attrs != req_attrs || h.granted != req_access {
-                continue;
-            }
+        if let Some([req_attrs, req_access]) = wanted_info
+            && (h.attributes.bits() != req_attrs || h.granted != req_access)
+        {
+            continue;
         }
         if !handle_out.is_null() {
             let val = if is_system {
@@ -297,8 +288,9 @@ pub(crate) unsafe extern "C" fn ObFindHandleForObject(
 }
 
 /// [`ObQueryObjectAuditingByHandle`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-obqueryobjectauditingbyhandle):
-/// report whether closing `handle` should generate an audit alarm. Auditing is
-/// off in NK, so any valid handle reports `0` (`FALSE`).
+/// report whether closing `handle` should generate an audit alarm: whether
+/// the handle was made with `ACCESS_STATE.GenerateOnClose`, or is a copy of
+/// one that was.
 ///
 /// # Safety
 /// `generate_on_close` is writable.
@@ -313,9 +305,10 @@ pub(crate) unsafe extern "C" fn ObQueryObjectAuditingByHandle(
     // SAFETY: kernel DDI runs in kernel context.
     let rq = unsafe { Requestor::kernel() };
     match reference_for(handle.as_u64(), None, 0, &rq) {
-        Ok(_obj) => {
+        Ok((_object, information)) => {
+            let audited = u8::from(information.attributes.audit_on_close);
             // SAFETY: `generate_on_close` is non-null and writable by caller guarantee.
-            unsafe { generate_on_close.write_unaligned(0) };
+            unsafe { generate_on_close.write_unaligned(audited) };
             STATUS_SUCCESS
         }
         Err(st) => st.as_raw(),

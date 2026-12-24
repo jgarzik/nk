@@ -609,10 +609,7 @@ pub(super) fn open_session_core(
     let pending = crate::object::handle::PendingHandle::reserve_typed(
         &held,
         granted,
-        nk_object::handles::Attributes {
-            inherit: (oa_attrs & OBJ_INHERIT) != 0,
-            protect_from_close: false,
-        },
+        nk_object::handles::Attributes::inheritable((oa_attrs & OBJ_INHERIT) != 0),
         kernel_handle,
     )?;
     Ok((pending, held))

@@ -14,7 +14,7 @@ use nk_ntabi::ob::Handle;
 use nk_ntabi::status::*;
 use nk_object::handles::Attributes;
 
-use nk_ntabi::ob::{OBJ_EXCLUSIVE, OBJ_INHERIT, OBJ_OPENIF, OBJ_PROTECT_CLOSE};
+use nk_ntabi::ob::{OBJ_EXCLUSIVE, OBJ_INHERIT, OBJ_OPENIF};
 /// Object attributes (`wdm.h`).
 #[cfg(feature = "selftest")]
 use nk_ntabi::ob::{OBJ_OPENLINK, OBJ_PERMANENT};
@@ -133,10 +133,7 @@ pub(super) fn create_directory_object_core(
     let pending = handle::PendingHandle::reserve_typed(
         &held,
         granted,
-        Attributes {
-            inherit: attributes & OBJ_INHERIT != 0,
-            protect_from_close: false,
-        },
+        Attributes::inheritable(attributes & OBJ_INHERIT != 0),
         handle::is_kernel_handle_open(rq, attributes),
     );
     match pending {
@@ -218,6 +215,7 @@ pub(super) fn set_handle_flag_information(
         Attributes {
             inherit,
             protect_from_close,
+            audit_on_close: false,
         },
         rq,
     );
@@ -284,10 +282,7 @@ pub(super) fn open_directory_object_core(
     let pending = handle::PendingHandle::reserve_typed(
         &found,
         granted,
-        Attributes {
-            inherit: (oa_attrs & OBJ_INHERIT) != 0,
-            protect_from_close: false,
-        },
+        Attributes::inheritable((oa_attrs & OBJ_INHERIT) != 0),
         kernel_handle,
     )?;
     Ok(pending)
@@ -332,10 +327,7 @@ pub(super) fn open_symbolic_link_object_core(
     let pending = handle::PendingHandle::reserve_typed(
         &found,
         granted,
-        Attributes {
-            inherit: (oa_attrs & OBJ_INHERIT) != 0,
-            protect_from_close: false,
-        },
+        Attributes::inheritable((oa_attrs & OBJ_INHERIT) != 0),
         kernel_handle,
     )?;
     Ok(pending)
@@ -605,10 +597,7 @@ pub(super) fn create_symbolic_link_object_core(
     let pending = handle::PendingHandle::reserve_typed(
         &pending_name,
         granted,
-        Attributes {
-            inherit: oa.attributes() & OBJ_INHERIT != 0,
-            protect_from_close: false,
-        },
+        Attributes::inheritable(oa.attributes() & OBJ_INHERIT != 0),
         kernel_handle,
     )?;
     publish(pending)?;
@@ -660,10 +649,9 @@ pub(super) unsafe fn duplicate_object_in(
             if (handle_attributes & OBJ_EXCLUSIVE) != 0 {
                 return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
             }
-            Attributes {
-                inherit: (handle_attributes & OBJ_INHERIT) != 0,
-                protect_from_close: (handle_attributes & OBJ_PROTECT_CLOSE) != 0,
-            }
+            // A copy of an audited handle is audited, whatever is asked for.
+            Attributes::requested(handle_attributes)
+                .with_audit_on_close(info.attributes.audit_on_close)
         };
 
         let ty = obj.object_type();
@@ -907,13 +895,8 @@ pub(super) fn query_object_core(
             } else {
                 0
             };
-            let mut attributes = 0;
+            let mut attributes = info.attributes.bits();
             for (set, attribute) in [
-                (
-                    info.attributes.protect_from_close,
-                    query::ATTRIBUTE_PROTECT_CLOSE,
-                ),
-                (info.attributes.inherit, query::ATTRIBUTE_INHERIT),
                 (
                     flags & nk_ntabi::ob::OB_FLAG_PERMANENT_OBJECT != 0,
                     query::ATTRIBUTE_PERMANENT,
@@ -1035,10 +1018,7 @@ pub(super) fn allocate_reserve_object_core(
     unsafe { body.cast::<u32>().write_unaligned(reserve_type) };
     // SAFETY: `body` carries the creator's reference.
     let held = unsafe { object::ObRef::adopt(body) };
-    let handle_attrs = Attributes {
-        inherit: (attrs_bits & OBJ_INHERIT) != 0,
-        protect_from_close: false,
-    };
+    let handle_attrs = Attributes::inheritable((attrs_bits & OBJ_INHERIT) != 0);
     let kernel_handle = handle::is_kernel_handle_open(rq, attrs_bits);
     let pending =
         handle::PendingHandle::reserve_untyped(&held, 0x001F_0003, handle_attrs, kernel_handle)?;

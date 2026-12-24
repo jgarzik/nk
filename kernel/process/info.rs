@@ -786,10 +786,7 @@ pub(super) fn create_thread_ex_core(
     let pending = match handle::PendingHandle::reserve_typed(
         &th_ref,
         input.desired_access,
-        Attributes {
-            inherit: (attrs & OBJ_INHERIT) != 0,
-            protect_from_close: false,
-        },
+        Attributes::inheritable((attrs & OBJ_INHERIT) != 0),
         kernel_handle,
     ) {
         Ok(p) => p,

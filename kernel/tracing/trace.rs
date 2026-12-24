@@ -823,10 +823,7 @@ pub(super) fn handle_realtime_connect_captured(
     let pending = match handle::PendingHandle::reserve_typed(
         &obj_ref,
         object::ETW_CONSUMER_TYPE.generic_all(),
-        nk_object::handles::Attributes {
-            inherit: false,
-            protect_from_close: false,
-        },
+        nk_object::handles::Attributes::default(),
         kernel_handle,
     ) {
         Ok(p) => p,
@@ -1043,10 +1040,7 @@ pub(super) fn handle_register_um_guid_captured(
     let pending = handle::PendingHandle::reserve_typed(
         &obj_ref,
         object::ETW_REG_TYPE.generic_all(),
-        nk_object::handles::Attributes {
-            inherit: false,
-            protect_from_close: false,
-        },
+        nk_object::handles::Attributes::default(),
         kernel_handle,
     )?;
     let h = pending.handle().as_u64();

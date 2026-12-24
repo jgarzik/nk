@@ -1386,10 +1386,7 @@ pub(super) fn reserve_port_handle(
     handle::PendingHandle::reserve_typed(
         port,
         granted,
-        Attributes {
-            inherit: (attrs & OBJ_INHERIT) != 0,
-            protect_from_close: false,
-        },
+        Attributes::inheritable((attrs & OBJ_INHERIT) != 0),
         kernel_handle,
     )
 }

@@ -125,12 +125,6 @@ traversal).
 `NtCreateDirectoryObjectEx` ignores its shadow directory, which Windows
 falls through to for a name the directory lacks, and its flags.
 
-### Object-manager exports that do less than their contract
-
-`ObQueryObjectAuditingByHandle` reports no auditing for every handle,
-NK keeping no audit-on-close flag in a handle. No Microsoft binary in a
-boot scenario is known to depend on it. Start at `kernel/object/handle.rs`.
-
 ### Private namespaces: multi-error precedence not measured
 
 Where a boundary descriptor is wrong in two ways at once (a SID twice and

@@ -720,10 +720,7 @@ pub(in crate::io) unsafe fn create_stream_file_object(
     // SAFETY: `irp_list` points to `stream.IrpList` inside the freshly allocated `FILE_OBJECT`.
     unsafe { (*irp_list).Blink = irp_list };
     if !lite {
-        let attributes = nk_object::handles::Attributes {
-            inherit: false,
-            protect_from_close: false,
-        };
+        let attributes = nk_object::handles::Attributes::default();
         // SAFETY: `stream` is the live `FILE_TYPE` object allocated above with 1 creation ref.
         let file_ref = unsafe { object::ObRef::<FILE_OBJECT>::adopt_typed(stream) };
         match handle::KernelHandle::open(&file_ref, 0, attributes) {

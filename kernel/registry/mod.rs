@@ -1756,10 +1756,7 @@ pub(super) fn open_key_core(
         crate::object::ParseContext::Typed(&mut ctx),
     );
     let kernel_handle = handle::is_kernel_handle_open(rq, oa_attrs);
-    let attrs = nk_object::handles::Attributes {
-        inherit: oa_attrs & 0x2 != 0,
-        protect_from_close: false,
-    };
+    let attrs = nk_object::handles::Attributes::inheritable(oa_attrs & 0x2 != 0);
     let res = found.and_then(|(body, granted)| {
         handle::PendingHandle::reserve_untyped(&body, granted, attrs, kernel_handle)
     });
@@ -2102,10 +2099,7 @@ pub(super) fn create_key_core(
     )?;
     let new = ctx.is_new;
     let kernel_handle = handle::is_kernel_handle_open(rq, oa_attrs);
-    let attrs = nk_object::handles::Attributes {
-        inherit: oa_attrs & 0x2 != 0,
-        protect_from_close: false,
-    };
+    let attrs = nk_object::handles::Attributes::inheritable(oa_attrs & 0x2 != 0);
     let pending = handle::PendingHandle::reserve_untyped(&body, granted, attrs, kernel_handle)?;
     Ok((pending, if new { CREATED } else { OPENED }))
 }

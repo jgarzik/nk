@@ -105,10 +105,7 @@ pub(super) fn create_private_namespace_core(
     let pending = handle::PendingHandle::reserve_typed(
         &directory,
         object::DIRECTORY_TYPE.resolve_access(desired_access),
-        Attributes {
-            inherit: attributes & OBJ_INHERIT != 0,
-            protect_from_close: false,
-        },
+        Attributes::inheritable(attributes & OBJ_INHERIT != 0),
         handle::is_kernel_handle_open(rq, attributes),
     )?;
     super::register_private(key, &directory)?;
@@ -134,10 +131,7 @@ pub(super) fn open_private_namespace_core(
     let pending = handle::PendingHandle::reserve_typed(
         &directory,
         granted,
-        Attributes {
-            inherit: attributes & OBJ_INHERIT != 0,
-            protect_from_close: false,
-        },
+        Attributes::inheritable(attributes & OBJ_INHERIT != 0),
         handle::is_kernel_handle_open(rq, attributes),
     )?;
     Ok(pending)

@@ -1763,10 +1763,7 @@ pub(super) fn open_partition_core(
     crate::object::handle::PendingHandle::reserve_typed(
         &part,
         desired_access,
-        nk_object::handles::Attributes {
-            inherit: false,
-            protect_from_close: false,
-        },
+        nk_object::handles::Attributes::default(),
         crate::object::handle::is_kernel_handle_open(
             rq,
             if kernel_h {

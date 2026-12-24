@@ -509,10 +509,7 @@ pub(super) fn create_job_object_core(
     let pending = handle::PendingHandle::reserve_typed(
         &target_ref,
         access,
-        Attributes {
-            inherit: (attrs & OBJ_INHERIT) != 0,
-            protect_from_close: false,
-        },
+        Attributes::inheritable((attrs & OBJ_INHERIT) != 0),
         kernel_handle,
     )?;
     Ok((pending, target_ref, existed))
@@ -542,10 +539,7 @@ pub(super) fn open_job_object_core(
     handle::PendingHandle::reserve_typed(
         &found,
         granted,
-        Attributes {
-            inherit: (oa_attrs & OBJ_INHERIT) != 0,
-            protect_from_close: false,
-        },
+        Attributes::inheritable((oa_attrs & OBJ_INHERIT) != 0),
         kernel_handle,
     )
 }

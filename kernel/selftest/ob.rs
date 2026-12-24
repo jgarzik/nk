@@ -46,6 +46,7 @@ pub(super) static GROUP: Group = Group {
         "ob.private-namespace.deferred",
         "ob.close-pseudo",
         "ob.set-information",
+        "ob.audit-on-close",
         "ob.symlinks-and-attributes",
     ],
     run,
@@ -263,6 +264,7 @@ fn run(r: &mut Report, _: &BootInfo) {
     );
     r.check("ob.close-pseudo", handle_services::close_pseudo);
     r.check("ob.set-information", handle_services::set_information);
+    r.check("ob.audit-on-close", handle_services::audit_on_close);
     r.check(
         "ob.symlinks-and-attributes",
         symlinks_and_attributes::services,
@@ -2685,9 +2687,13 @@ mod private_namespace {
 /// `NtClose` of a pseudo-handle and `NtSetInformationObject`, against
 /// Windows 10 19045 (measured from user mode on the test oracle).
 mod handle_services {
-    use crate::object::exports::ObCloseHandle;
+    use crate::object::exports::{
+        ObCloseHandle, ObOpenObjectByPointer, ObQueryObjectAuditingByHandle,
+        ObReferenceObjectByHandle, ObfDereferenceObject,
+    };
     use crate::syscall::nt::{
-        NtClose, NtCreateDirectoryObject, NtCreateEvent, NtQueryObject, NtSetInformationObject,
+        NtClose, NtCreateDirectoryObject, NtCreateEvent, NtDuplicateObject, NtQueryObject,
+        NtSetInformationObject,
     };
     use core::ptr::null;
     use nk_ntabi::ob::Handle;
@@ -2821,6 +2827,132 @@ mod handle_services {
         let _ = set(event, FLAGS, &[0, 0], 2);
         let _ = NtClose(event);
         let _ = NtClose(directory);
+        verdict
+    }
+
+    /// `ObQueryObjectAuditingByHandle`'s answer, and the handle attributes
+    /// `ObReferenceObjectByHandle` and `NtQueryObject` give, which must be
+    /// the same.
+    fn audited(handle: Handle) -> Result<(u8, u32), &'static str> {
+        let (mut audit, mut object) = (0xEEu8, core::ptr::null_mut());
+        let (mut information, mut basic) = ([0u32; 2], [0u32; 14]);
+        // SAFETY: each out-parameter is on this stack and as long as said.
+        let answered = unsafe {
+            ObQueryObjectAuditingByHandle(handle, &raw mut audit) == STATUS_SUCCESS
+                && NtQueryObject(
+                    handle,
+                    0,
+                    basic.as_mut_ptr().cast(),
+                    56,
+                    core::ptr::null_mut(),
+                ) == STATUS_SUCCESS
+                && ObReferenceObjectByHandle(
+                    handle,
+                    0,
+                    null(),
+                    0,
+                    &raw mut object,
+                    &raw mut information,
+                ) == STATUS_SUCCESS
+        };
+        if !answered {
+            return Err("a handle was not described");
+        }
+        // SAFETY: the reference `ObReferenceObjectByHandle` just took.
+        unsafe { ObfDereferenceObject(object) };
+        if information[0] != basic[0] {
+            return Err("two descriptions of one handle differ");
+        }
+        Ok((audit, information[0]))
+    }
+
+    /// The handle an `ACCESS_STATE` with `GenerateOnClose` is opened with is
+    /// audited when it closes, and so is every copy of it, whatever is asked
+    /// of the copy; no other handle is. Windows shows the same as bit 2 of
+    /// the handle's attributes.
+    pub(super) fn audit_on_close() -> Result<(), &'static str> {
+        const SAME_ACCESS: u32 = 2;
+        const SAME_ACCESS_AND_ATTRIBUTES: u32 = 6;
+        let this_process = Handle::from_u64(u64::MAX);
+        let mut plain = Handle::NULL;
+        // SAFETY: the handle is written to this stack.
+        if unsafe { NtCreateEvent(&raw mut plain, 0x001F_0003, null(), 0, 0) } != STATUS_SUCCESS {
+            return Err("no event");
+        }
+        let mut opened = [plain, Handle::NULL, Handle::NULL, Handle::NULL];
+        let verdict = (|| {
+            if audited(plain)? != (0, 0) {
+                return Err("a plain handle is audited");
+            }
+            let mut object = core::ptr::null_mut();
+            // SAFETY: the object is written to this stack.
+            let status = unsafe {
+                ObReferenceObjectByHandle(
+                    plain,
+                    0,
+                    null(),
+                    0,
+                    &raw mut object,
+                    core::ptr::null_mut(),
+                )
+            };
+            expect("reference", status, STATUS_SUCCESS)?;
+            // SAFETY: an `ACCESS_STATE` is integers and pointers that may be null.
+            let mut state: nk_ntabi::se::ACCESS_STATE = unsafe { core::mem::zeroed() };
+            state.GenerateOnClose = 1;
+            // SAFETY: `object` is referenced; the rest is on this stack.
+            let status = unsafe {
+                ObOpenObjectByPointer(
+                    object,
+                    0,
+                    (&raw mut state).cast(),
+                    0x001F_0003,
+                    null(),
+                    0,
+                    &raw mut opened[1],
+                )
+            };
+            // SAFETY: the reference taken above.
+            unsafe { ObfDereferenceObject(object) };
+            expect("open with an access state", status, STATUS_SUCCESS)?;
+            if audited(opened[1])? != (1, 4) {
+                return Err("GenerateOnClose is not in the handle");
+            }
+            for (at, options) in [(2, SAME_ACCESS), (3, SAME_ACCESS_AND_ATTRIBUTES)] {
+                // SAFETY: the handle is written to this stack.
+                let status = unsafe {
+                    NtDuplicateObject(
+                        this_process,
+                        opened[1],
+                        this_process,
+                        &raw mut opened[at],
+                        0,
+                        0,
+                        options,
+                    )
+                };
+                expect("duplicate", status, STATUS_SUCCESS)?;
+                if audited(opened[at])? != (1, 4) {
+                    return Err("a copy of an audited handle is not audited");
+                }
+            }
+            for (wanted, seen) in [([1, 0], 6), ([0, 1], 5), ([0, 0], 4)] {
+                expect("flags", set(opened[1], FLAGS, &wanted, 2), STATUS_SUCCESS)?;
+                if audited(opened[1])? != (1, seen) {
+                    return Err("setting a handle's flags changed its audit");
+                }
+            }
+            let mut untouched = 0xEE;
+            // SAFETY: a byte on this stack.
+            let status = unsafe {
+                ObQueryObjectAuditingByHandle(Handle::from_u64(0x7_7774), &raw mut untouched)
+            };
+            expect("audit of no handle", status, STATUS_INVALID_HANDLE)
+        })();
+        let _ = set(opened[1], FLAGS, &[0, 0], 2);
+        for handle in opened.into_iter().filter(|handle| !handle.is_null()) {
+            let _ = NtClose(handle);
+        }
         verdict
     }
 }

@@ -1681,10 +1681,7 @@ mod embedded_tests {
                     p1.as_ptr(),
                     ev1.as_ptr().cast(),
                     0x3,
-                    Attributes {
-                        inherit: true,
-                        protect_from_close: false,
-                    },
+                    Attributes::inheritable(true),
                     false,
                     0,
                 )

@@ -2803,10 +2803,7 @@ nk_harden_ss_end:
                     parent,
                     body,
                     0x001F_0003,
-                    Attributes {
-                        inherit,
-                        protect_from_close: false,
-                    },
+                    Attributes::inheritable(inherit),
                     false,
                     0,
                 )
@@ -3679,10 +3676,7 @@ nk_harden_ss_end:
                     handle::open_with(
                         sec_obj.as_ptr().cast(),
                         0x0001,
-                        nk_object::handles::Attributes {
-                            inherit: false,
-                            protect_from_close: false,
-                        },
+                        nk_object::handles::Attributes::default(),
                         false,
                     )
                 }
@@ -3724,15 +3718,7 @@ nk_harden_ss_end:
                 )
                 .map_err(|_| "ref uport failed")?;
                 let no_access_port = uport_ob
-                    .open_handle_with_reason(
-                        0,
-                        nk_object::handles::Attributes {
-                            inherit: false,
-                            protect_from_close: false,
-                        },
-                        false,
-                        1,
-                    )
+                    .open_handle_with_reason(0, nk_object::handles::Attributes::default(), false, 1)
                     .map_err(|_| "open zero-access port handle failed")?;
                 let st_no_port = as_user_mode(|| {
                     crate::syscall::nt::NtAlpcDisconnectPort(
@@ -3776,10 +3762,7 @@ nk_harden_ss_end:
                 let ro_iocp = iocp_ob
                     .open_handle_with_reason(
                         crate::io::completion::IO_COMPLETION_QUERY_STATE,
-                        nk_object::handles::Attributes {
-                            inherit: false,
-                            protect_from_close: false,
-                        },
+                        nk_object::handles::Attributes::default(),
                         false,
                         1,
                     )
@@ -5987,10 +5970,7 @@ nk_harden_ss_end:
                 handle::open_with(
                     child_body,
                     0x0400, // PROCESS_QUERY_INFORMATION only
-                    nk_object::handles::Attributes {
-                        inherit: false,
-                        protect_from_close: false,
-                    },
+                    nk_object::handles::Attributes::default(),
                     false,
                 )
             }
@@ -6009,10 +5989,7 @@ nk_harden_ss_end:
                 handle::open_with(
                     child_body,
                     0x001F_FFFF,
-                    nk_object::handles::Attributes {
-                        inherit: false,
-                        protect_from_close: false,
-                    },
+                    nk_object::handles::Attributes::default(),
                     false,
                 )
             }
@@ -6058,10 +6035,7 @@ nk_harden_ss_end:
                 handle::open_with(
                     child_tok,
                     0x0008, // TOKEN_QUERY only (no TOKEN_ADJUST_SESSIONID)
-                    nk_object::handles::Attributes {
-                        inherit: false,
-                        protect_from_close: false,
-                    },
+                    nk_object::handles::Attributes::default(),
                     false,
                 )
             }
@@ -6071,10 +6045,7 @@ nk_harden_ss_end:
                 handle::open_with(
                     child_tok,
                     0x0108, // TOKEN_QUERY | TOKEN_ADJUST_SESSIONID
-                    nk_object::handles::Attributes {
-                        inherit: false,
-                        protect_from_close: false,
-                    },
+                    nk_object::handles::Attributes::default(),
                     false,
                 )
             }

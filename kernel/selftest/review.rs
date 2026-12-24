@@ -4060,15 +4060,9 @@ fn se_hardening_audit() -> Result<(), &'static str> {
     // Read-only non-kernel handle must fail TOKEN_INTEGRITY_LEVEL under UserMode.
     let low_ref = handle::reference(h_low.as_u64(), Some(&crate::object::object::TOKEN_TYPE))
         .map_err(|_| "failed to reference LowBox token")?;
-    if let Ok(h_ro) = low_ref.open_handle_with_reason(
-        0x0008,
-        nk_object::handles::Attributes {
-            inherit: false,
-            protect_from_close: false,
-        },
-        false,
-        1,
-    ) {
+    if let Ok(h_ro) =
+        low_ref.open_handle_with_reason(0x0008, nk_object::handles::Attributes::default(), false, 1)
+    {
         let st_denied = with_user_previous_mode(|| {
             // SAFETY: access check runs before probing pointer.
             unsafe {

@@ -282,10 +282,7 @@ pub(crate) unsafe fn create_system_thread_raw(
         }
         let open_res = th.open_handle_with_reason(
             desired_access,
-            nk_object::handles::Attributes {
-                inherit: (oa_attrs & 0x2) != 0,
-                protect_from_close: false,
-            },
+            nk_object::handles::Attributes::inheritable((oa_attrs & 0x2) != 0),
             kernel_handle,
             0,
         );
@@ -393,10 +390,7 @@ fn open_process_core(
     handle::PendingHandle::reserve_typed(
         &target,
         granted,
-        Attributes {
-            inherit: (oa_attrs & OBJ_INHERIT) != 0,
-            protect_from_close: false,
-        },
+        Attributes::inheritable((oa_attrs & OBJ_INHERIT) != 0),
         kernel_handle,
     )
 }
@@ -423,10 +417,7 @@ fn open_thread_core(
     handle::PendingHandle::reserve_typed(
         &target,
         granted,
-        Attributes {
-            inherit: (oa_attrs & OBJ_INHERIT) != 0,
-            protect_from_close: false,
-        },
+        Attributes::inheritable((oa_attrs & OBJ_INHERIT) != 0),
         kernel_handle,
     )
 }

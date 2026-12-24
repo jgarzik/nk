@@ -41,10 +41,7 @@ pub(super) fn reserve_created(
     handle::PendingHandle::reserve_typed(
         token,
         granted,
-        nk_object::handles::Attributes {
-            inherit: (attributes & nk_ntabi::ob::OBJ_INHERIT) != 0,
-            protect_from_close: (attributes & nk_ntabi::ob::OBJ_PROTECT_CLOSE) != 0,
-        },
+        nk_object::handles::Attributes::requested(attributes),
         kernel_handle,
     )
 }

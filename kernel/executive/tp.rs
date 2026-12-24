@@ -256,10 +256,7 @@ pub(super) fn create_wait_completion_packet_core(
     handle::PendingHandle::reserve_typed(
         &held,
         desired_access,
-        Attributes {
-            inherit: (attrs & OBJ_INHERIT) != 0,
-            protect_from_close: false,
-        },
+        Attributes::inheritable((attrs & OBJ_INHERIT) != 0),
         kernel_handle,
     )
 }
@@ -570,10 +567,7 @@ pub(super) fn create_timer2_core(
     handle::PendingHandle::reserve_typed(
         &held,
         desired_access,
-        Attributes {
-            inherit: (oa_attrs & OBJ_INHERIT) != 0,
-            protect_from_close: false,
-        },
+        Attributes::inheritable((oa_attrs & OBJ_INHERIT) != 0),
         kernel_handle,
     )
 }
@@ -774,10 +768,7 @@ pub(super) fn create_timer_core(
     let pending = handle::PendingHandle::reserve_typed(
         &final_obj,
         granted,
-        Attributes {
-            inherit: (attributes & OBJ_INHERIT) != 0,
-            protect_from_close: false,
-        },
+        Attributes::inheritable((attributes & OBJ_INHERIT) != 0),
         kernel_handle,
     )?;
     Ok((pending, final_obj, existed))
@@ -806,10 +797,7 @@ pub(super) fn open_timer_core(
     handle::PendingHandle::reserve_typed(
         &held,
         granted,
-        Attributes {
-            inherit: oa_attrs & OBJ_INHERIT != 0,
-            protect_from_close: false,
-        },
+        Attributes::inheritable(oa_attrs & OBJ_INHERIT != 0),
         kernel_handle,
     )
 }
@@ -1283,10 +1271,7 @@ pub(super) fn create_worker_factory_core(
     let pending = handle::PendingHandle::reserve_typed(
         &held,
         desired_access,
-        Attributes {
-            inherit: (attrs & OBJ_INHERIT) != 0,
-            protect_from_close: false,
-        },
+        Attributes::inheritable((attrs & OBJ_INHERIT) != 0),
         kernel_handle,
     )?;
     publish_handle(pending)?;

@@ -27,6 +27,7 @@ ob.private-namespace ok
 ob.private-namespace.deferred ok
 ob.close-pseudo ok
 ob.set-information ok
+ob.audit-on-close ok
 ob.symlinks-and-attributes ok
 ob.current-thread ok
 ob.handle.open-close-race ok

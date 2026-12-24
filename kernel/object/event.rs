@@ -139,10 +139,7 @@ fn create_event_core(
     let pending = handle::PendingHandle::reserve_typed(
         &held,
         granted,
-        Attributes {
-            inherit: attributes & OBJ_INHERIT != 0,
-            protect_from_close: false,
-        },
+        Attributes::inheritable(attributes & OBJ_INHERIT != 0),
         kernel_handle,
     );
     if pending.is_err() && !existed && !name.is_empty() {
@@ -190,10 +187,7 @@ pub(super) fn open_event_core(
     let pending = handle::PendingHandle::reserve_untyped(
         &held,
         granted,
-        Attributes {
-            inherit: given & OBJ_INHERIT != 0,
-            protect_from_close: false,
-        },
+        Attributes::inheritable(given & OBJ_INHERIT != 0),
         kernel_handle,
     )?;
     drop(held);
@@ -471,10 +465,7 @@ pub(super) fn create_mutant_core(
                     let pending = handle::PendingHandle::reserve_untyped(
                         &held,
                         granted,
-                        Attributes {
-                            inherit: attributes & OBJ_INHERIT != 0,
-                            protect_from_close: false,
-                        },
+                        Attributes::inheritable(attributes & OBJ_INHERIT != 0),
                         kernel_handle,
                     )?;
                     publish(pending)?;
@@ -577,10 +568,7 @@ pub(super) fn create_mutant_core(
     let pending = handle::PendingHandle::reserve_typed(
         &final_ob,
         granted,
-        Attributes {
-            inherit: attributes & OBJ_INHERIT != 0,
-            protect_from_close: false,
-        },
+        Attributes::inheritable(attributes & OBJ_INHERIT != 0),
         kernel_handle,
     );
     let publish_res = match pending {
@@ -645,10 +633,7 @@ pub(super) fn open_mutant_core(
     let pending = handle::PendingHandle::reserve_untyped(
         &held,
         granted,
-        Attributes {
-            inherit: oa_attrs & OBJ_INHERIT != 0,
-            protect_from_close: false,
-        },
+        Attributes::inheritable(oa_attrs & OBJ_INHERIT != 0),
         kernel_handle,
     )?;
     Ok(pending)
@@ -712,10 +697,7 @@ pub(super) fn create_semaphore_core(
                     let pending = handle::PendingHandle::reserve_untyped(
                         &held,
                         granted,
-                        Attributes {
-                            inherit: attributes & OBJ_INHERIT != 0,
-                            protect_from_close: false,
-                        },
+                        Attributes::inheritable(attributes & OBJ_INHERIT != 0),
                         kernel_handle,
                     )?;
                     publish(pending)?;
@@ -783,10 +765,7 @@ pub(super) fn create_semaphore_core(
     let pending = handle::PendingHandle::reserve_typed(
         &final_ob,
         granted,
-        Attributes {
-            inherit: attributes & OBJ_INHERIT != 0,
-            protect_from_close: false,
-        },
+        Attributes::inheritable(attributes & OBJ_INHERIT != 0),
         kernel_handle,
     )?;
     publish(pending)?;
@@ -836,10 +815,7 @@ pub(super) fn open_semaphore_core(
     let pending = handle::PendingHandle::reserve_untyped(
         &held,
         granted,
-        Attributes {
-            inherit: oa_attrs & OBJ_INHERIT != 0,
-            protect_from_close: false,
-        },
+        Attributes::inheritable(oa_attrs & OBJ_INHERIT != 0),
         kernel_handle,
     )?;
     Ok(pending)

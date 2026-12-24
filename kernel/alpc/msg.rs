@@ -715,10 +715,7 @@ pub(super) fn open_sender_process_core(
     let pending = handle::PendingHandle::reserve_typed(
         &held,
         granted,
-        Attributes {
-            inherit: (oa_attrs & OBJ_INHERIT) != 0,
-            protect_from_close: false,
-        },
+        Attributes::inheritable((oa_attrs & OBJ_INHERIT) != 0),
         kernel_handle,
     )?;
     Ok(pending)
@@ -742,10 +739,7 @@ pub(super) fn open_sender_thread_core(
     let pending = handle::PendingHandle::reserve_typed(
         &held,
         granted,
-        Attributes {
-            inherit: (oa_attrs & OBJ_INHERIT) != 0,
-            protect_from_close: false,
-        },
+        Attributes::inheritable((oa_attrs & OBJ_INHERIT) != 0),
         kernel_handle,
     )?;
     Ok(pending)
