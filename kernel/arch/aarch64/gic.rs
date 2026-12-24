@@ -383,14 +383,6 @@ pub(crate) fn disable_interrupts() {
     unsafe { asm!("msr daifset, #2", options(nostack)) };
 }
 
-/// Whether interrupts (IRQ) are enabled on this processor.
-pub(crate) fn interrupts_enabled() -> bool {
-    let daif: u64;
-    // SAFETY: reads the mask bits.
-    unsafe { asm!("mrs {}, daif", out(reg) daif, options(nomem, nostack)) };
-    daif & (1 << 7) == 0
-}
-
 /// Mask interrupts (IRQ and FIQ) on this processor and return the mask
 /// bits as they were, for `arch::interrupts_off`.
 pub(in crate::arch) fn interrupts_off_raw() -> u64 {

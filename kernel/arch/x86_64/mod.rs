@@ -131,7 +131,7 @@ pub(crate) use pci::{AML_FORBIDDEN_PORTS, PciPorts, port_read, port_write};
 
 pub(crate) use apic::{
     TEST_HIGH, TEST_LOW, TEST_STRAY, disable_interrupts, enable_interrupts,
-    init as interrupts_init, interrupt_enable, interrupts_enabled, self_interrupt,
+    init as interrupts_init, interrupt_enable, self_interrupt,
 };
 pub(super) use apic::{interrupts_off_raw, interrupts_restore_raw};
 

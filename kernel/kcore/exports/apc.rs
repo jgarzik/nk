@@ -4,7 +4,6 @@
 
 use super::super::apc::*;
 use super::super::{irql, thread};
-use crate::arch;
 use crate::syscall::capture::PreviousMode;
 use core::ffi::c_void;
 use core::sync::atomic::Ordering;
@@ -113,13 +112,9 @@ pub(crate) unsafe extern "C" fn KeRemoveQueueApc(apc: *mut KAPC) -> u8 {
 }
 
 /// [`KeAreAllApcsDisabled`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-keareallapcsdisabled):
-/// a guarded region, interrupts off, or an IRQL of `APC_LEVEL` or above.
+/// a guarded region, or an IRQL of `APC_LEVEL` or above.
 pub(crate) extern "C" fn KeAreAllApcsDisabled() -> u8 {
     // SAFETY: the running thread.
     let special = special_disable(unsafe { &*thread::current() }).load(Ordering::Relaxed);
-    u8::from(rules::all_disabled(
-        special,
-        arch::interrupts_enabled(),
-        irql::current(),
-    ))
+    u8::from(rules::all_disabled(special, irql::current()))
 }

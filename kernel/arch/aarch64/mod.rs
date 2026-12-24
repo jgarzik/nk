@@ -137,7 +137,7 @@ pub(crate) use user::{
 pub(crate) use gic::{TEST_HIGH, TEST_LOW, TEST_STRAY};
 pub(crate) use gic::{
     disable_interrupts, enable_interrupts, init as interrupts_init, interrupt_enable,
-    interrupts_enabled, self_interrupt, stop_others,
+    self_interrupt, stop_others,
 };
 pub(super) use gic::{interrupts_off_raw, interrupts_restore_raw};
 

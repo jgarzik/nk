@@ -1,7 +1,26 @@
-//! The rules of kernel APCs, as Windows' `KiSignalThreadForApc` and
-//! `KiDeliverApc` apply them: what queueing an APC does to its thread,
-//! and which queued APC may run next. The kernel (`kernel/ke/apc.rs`)
+//! The rules of kernel APCs: what queueing an APC does to its thread,
+//! and which queued APC may run next. The kernel (`kernel/kcore/apc.rs`)
 //! reads the thread's counters, asks, and acts.
+//!
+//! Documented:
+//!
+//! - A special kernel APC runs at `APC_LEVEL` and preempts normal ones,
+//!   which run at `PASSIVE_LEVEL` ([types]); so the special ones go first.
+//! - A critical region holds back normal kernel APCs, a guarded region
+//!   and an IRQL of `APC_LEVEL` or above all of them ([disabling]).
+//! - A waiting thread's wait is interrupted for a kernel APC it may
+//!   take, and goes on afterwards ([waits]).
+//!
+//! Not documented, and not measured (`doc/BUGS.md`): that APCs of one
+//! kind run in the order they were queued, and that a normal APC waits
+//! until the one in progress has returned. `KAPC_STATE.InProgressFlags`,
+//! with a bit for each kind, is a public symbol.
+//!
+//! How a thread learns of its APCs ([`signal`]) is NK's own.
+//!
+//! [types]: https://learn.microsoft.com/en-us/windows-hardware/drivers/kernel/types-of-apcs
+//! [disabling]: https://learn.microsoft.com/en-us/windows-hardware/drivers/kernel/disabling-apcs
+//! [waits]: https://learn.microsoft.com/en-us/windows-hardware/drivers/kernel/waits-and-apcs
 
 /// The counters of a thread that decide whether its kernel APCs run.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -93,9 +112,10 @@ pub fn step(d: Disables, head_is_special: bool) -> Step {
     }
 }
 
-/// `KeAreAllApcsDisabled`: no APC of any kind can run now.
-pub fn all_disabled(special_disable: i16, interrupts_enabled: bool, irql: u8) -> bool {
-    special_disable != 0 || !interrupts_enabled || irql >= 1
+/// [`KeAreAllApcsDisabled`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-keareallapcsdisabled):
+/// the thread is in a guarded region, or at `APC_LEVEL` or above.
+pub fn all_disabled(special_disable: i16, irql: u8) -> bool {
+    special_disable != 0 || irql >= 1
 }
 
 #[cfg(test)]
@@ -161,10 +181,9 @@ mod tests {
 
     #[test]
     fn all_apcs_disabled() {
-        assert!(!all_disabled(0, true, 0));
-        assert!(all_disabled(-1, true, 0));
-        assert!(all_disabled(0, false, 0));
-        assert!(all_disabled(0, true, 1));
-        assert!(all_disabled(0, true, 2));
+        assert!(!all_disabled(0, 0));
+        assert!(all_disabled(-1, 0));
+        assert!(all_disabled(0, 1));
+        assert!(all_disabled(0, 2));
     }
 }

@@ -39,7 +39,8 @@ const DIRECT_ACCESS: u32 =
 
 /// Whether an open is a direct device open, which mounts nothing: the
 /// device itself (no name after it, no related file) for nothing but
-/// [`DIRECT_ACCESS`].
+/// [`DIRECT_ACCESS`]. Asked for one right at a time, Windows 10 19045.2006
+/// mounts for each of the others, `MAXIMUM_ALLOWED` among them.
 pub(crate) fn direct_open(itself: bool, access: u32) -> bool {
     itself && access & !DIRECT_ACCESS == 0
 }

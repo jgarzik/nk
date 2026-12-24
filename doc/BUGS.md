@@ -173,3 +173,17 @@ Windows reads `IoStatus.Information` of a failed mount request. A test file
 system would register beside another, answer each mount request with a
 status and an information value it is told, and count the requests that
 reach the one behind it.
+
+### Kernel APCs: order within a kind, and what else is not documented
+
+That kernel APCs of one kind run in the order they were queued, that a
+normal one waits until the normal one in progress has returned, that a
+normal APC's kernel routine runs at `APC_LEVEL` before its normal routine,
+and that an ending thread runs its kernel APCs and calls the rundown
+routines of its user ones is not in Microsoft's pages (`lib/kcore/apc.rs`,
+`kernel/kcore/apc.rs`). What `KeAreAllApcsDisabled` says with interrupts
+off is not there either; NK answers by the documented conditions alone. A
+driver would queue special and normal APCs to a thread of its own, from
+inside and outside critical and guarded regions, inside a normal APC and in
+a wait, log the order and the IRQL of each routine, and end the thread with
+some still queued.
