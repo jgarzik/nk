@@ -19,7 +19,7 @@ const DIRECTORY_ALL: u32 = 0x000F_000F;
 const EVENT_ALL: u32 = 0x001F_0003;
 
 /// Handles closed, the last opened first, when it goes.
-struct Handles(Vec<Handle>);
+pub(super) struct Handles(pub(super) Vec<Handle>);
 
 impl Drop for Handles {
     fn drop(&mut self) {
@@ -30,7 +30,7 @@ impl Drop for Handles {
 }
 
 impl Handles {
-    fn keep(&mut self, made: Result<Handle, NTSTATUS>) -> Result<Handle, &'static str> {
+    pub(super) fn keep(&mut self, made: Result<Handle, NTSTATUS>) -> Result<Handle, &'static str> {
         let handle = made.map_err(|status| {
             kprintln!("selftest: refused with {status:#x}");
             "an object the test needs was refused"
@@ -42,7 +42,7 @@ impl Handles {
 
 /// Call `f` with attributes that name `path` relative to `root`, or with
 /// ones that name nothing if it is empty.
-fn named(
+pub(super) fn named(
     root: Handle,
     path: &str,
     attributes: u32,
@@ -108,7 +108,11 @@ fn opened(root: Handle, path: &str) -> NTSTATUS {
     }
 }
 
-fn expect(what: &'static str, got: NTSTATUS, want: NTSTATUS) -> Result<(), &'static str> {
+pub(super) fn expect(
+    what: &'static str,
+    got: NTSTATUS,
+    want: NTSTATUS,
+) -> Result<(), &'static str> {
     if got == want {
         return Ok(());
     }
@@ -189,7 +193,7 @@ pub(super) fn shadow_directories() -> Result<(), &'static str> {
     Ok(())
 }
 
-fn link(path: &str, target: &str) -> Result<Handle, NTSTATUS> {
+pub(super) fn link(path: &str, target: &str) -> Result<Handle, NTSTATUS> {
     let text: Vec<u16> = target.encode_utf16().collect();
     let bytes = u16::try_from(text.len() * 2).map_err(|_| STATUS_NAME_TOO_LONG)?;
     let target = UNICODE_STRING {

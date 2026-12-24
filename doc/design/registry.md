@@ -58,6 +58,12 @@ flush so recovery logs are never prematurely overwritten.
   `deletes_at_passive()`, routes `SecurityProcedure` to `HIVE`'s persisted
   `Key::security`, and every mutation path marks the owning hive dirty and
   notifies watches.
+- **A hive's files are found once:** The path a hive is loaded by is
+  followed when it is loaded, as the caller sees it. The mount keeps the
+  `\Device\...` path of the file that was opened, for the flushes, the logs
+  beside it and `Control\hivelist`, and keeps the file open, not shared for
+  deletion, until the hive is unloaded. No link, reparse point or `\??` that
+  changes afterwards sends a flush elsewhere.
 - **Key-change watches (`ZwNotifyChangeKey`):** Supports sync and async
   watches (async returns `STATUS_PENDING`, triggers once with
   `STATUS_NOTIFY_ENUM_DIR`, writes user IOSB via `DeferredUserOut`, and

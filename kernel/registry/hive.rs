@@ -34,6 +34,9 @@ const TAG_HIVE_IMAGE: u32 = u32::from_le_bytes(*b"CmHv");
 const FILE_OPEN: u32 = 1;
 const FILE_OPEN_IF: u32 = 3;
 const FILE_OVERWRITE_IF: u32 = 5;
+/// Open a reparse point itself and not what it leads to: the kernel writes to
+/// a hive's own files or not at all.
+const FILE_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 const FILE_END_OF_FILE_INFORMATION: u32 = 20;
 const FILE_STANDARD_INFORMATION: u32 = 5;
 const GENERIC_READ_SYNC: u32 = 0x8010_0000;
@@ -54,6 +57,10 @@ pub(super) struct MountedHive {
     pub(super) root: KeyId,
     reg_path: String,
     file_path: String,
+    /// The primary file, open as long as the hive is mounted, so that nobody
+    /// can delete or rename it or, on NTFS, a directory above it, and
+    /// `file_path` leads to it until then. `None` if there was none to open.
+    file: Option<KernelFile>,
     sequence: u32,
     next_log: LogSlot,
     dirty: bool,
@@ -158,12 +165,15 @@ fn next_seq(cur: u32) -> u32 {
     if n == 0 { 1 } else { n }
 }
 
-/// Read an entire NT file path into memory using `rq` for access
-/// validation on the open.
-fn read_nt_file_as(path: &str, rq: Option<&Requestor<'_>>) -> Result<Vec<u8>, NtError> {
+/// Open the NT file `path` to read it, using `rq` for access validation.
+fn open_to_read(
+    path: &str,
+    share_access: u32,
+    rq: Option<&Requestor<'_>>,
+) -> Result<KernelFile, NtError> {
     let req = OpenRequest {
         desired_access: GENERIC_READ_SYNC,
-        share_access: SHARE_RWD,
+        share_access,
         disposition: FILE_OPEN,
         ..OpenRequest::new(path)
     };
@@ -174,7 +184,22 @@ fn read_nt_file_as(path: &str, rq: Option<&Requestor<'_>>) -> Result<Vec<u8>, Nt
         Some(rq) => KernelFile::open(&req, rq)?,
         None => KernelFile::open_kernel(&req)?,
     };
-    seh::drop_on_unwind((kf, RefCell::new(Vec::<u8>::new())), |(kf, buf_cell)| {
+    Ok(kf)
+}
+
+/// Where the open file `file` is: its device and its path there, which say
+/// the same to everybody, whatever links led to it.
+fn device_path(file: &KernelFile) -> Result<String, NtError> {
+    let name = file
+        .reference_file_object()?
+        .query_name()
+        .ok_or(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES))?;
+    crate::rt::try_utf16_lossy(&name)
+}
+
+/// Read all of `kf`, which is its caller's to close if the file system raises.
+fn read_nt_file(kf: &KernelFile) -> Result<Vec<u8>, NtError> {
+    seh::drop_on_unwind(RefCell::new(Vec::<u8>::new()), |buf_cell| {
         let mut std_info = [0u8; 24];
         kf.query_information(FILE_STANDARD_INFORMATION, &mut std_info)
             .map_err(IoError::status)?;
@@ -249,6 +274,7 @@ fn write_new_file(path: &str, data: &[u8]) -> Result<(), NtError> {
         desired_access: GENERIC_RW_SYNC,
         share_access: SHARE_RW,
         disposition: FILE_OVERWRITE_IF,
+        create_options: OpenRequest::new(path).create_options | FILE_OPEN_REPARSE_POINT,
         ..OpenRequest::new(path)
     };
     let (kf, _) = KernelFile::open_kernel(&req)?;
@@ -298,6 +324,7 @@ fn atomic_flush_hive(
             desired_access: GENERIC_RW_SYNC,
             share_access: SHARE_RW,
             disposition: FILE_OPEN_IF,
+            create_options: OpenRequest::new(file_path).create_options | FILE_OPEN_REPARSE_POINT,
             ..OpenRequest::new(file_path)
         };
         let (kf, _) = KernelFile::open_kernel(&req)?;
@@ -448,16 +475,34 @@ fn strip_registry_root(path: &str) -> Result<&str, NtError> {
     Ok(rest)
 }
 
+/// A hive read from its file by [`read_and_recover_hive`].
+struct Recovered {
+    image: Vec<u8>,
+    sequence: u32,
+    /// How many log entries were replayed onto `image`.
+    replayed: usize,
+    active_slot: Option<LogSlot>,
+    file: KernelFile,
+    /// Where `file` is, by its device.
+    path: String,
+}
+
 /// Read a hive file from disk (validating access under `rq`),
 /// plus optional `.LOG1`/`.LOG2`, replaying `.LOG1`/`.LOG2` if dirty.
-/// Returns `(image, sequence, replayed_count, active_log_slot)`.
+///
+/// `file_path` is followed once: the logs are looked for beside the file it
+/// led to, and that is where the hive is flushed to.
 fn read_and_recover_hive(
     file_path: &str,
     rq: Option<&Requestor<'_>>,
-) -> Result<(Vec<u8>, u32, usize, Option<LogSlot>), NtError> {
-    let log1_path = try_concat_str(file_path, ".LOG1")?;
-    let log2_path = try_concat_str(file_path, ".LOG2")?;
+) -> Result<Recovered, NtError> {
+    let file = open_to_read(file_path, SHARE_RW, rq)?;
+    let path = device_path(&file)?;
+    let log1_path = try_concat_str(&path, ".LOG1")?;
+    let log2_path = try_concat_str(&path, ".LOG2")?;
     struct ReadState {
+        file: RefCell<Option<KernelFile>>,
+        path: RefCell<String>,
         log1_path: String,
         log2_path: String,
         primary: RefCell<Vec<u8>>,
@@ -466,6 +511,8 @@ fn read_and_recover_hive(
     }
     seh::drop_on_unwind(
         ReadState {
+            file: RefCell::new(Some(file)),
+            path: RefCell::new(path),
             log1_path,
             log2_path,
             primary: RefCell::new(Vec::new()),
@@ -473,10 +520,20 @@ fn read_and_recover_hive(
             log2: RefCell::new(None),
         },
         |st| {
-            let primary = read_nt_file_as(file_path, rq)?;
+            let primary = st
+                .file
+                .borrow()
+                .as_ref()
+                .map(read_nt_file)
+                .transpose()?
+                .unwrap_or_default();
             *st.primary.borrow_mut() = primary;
-            *st.log1.borrow_mut() = read_nt_file_as(&st.log1_path, rq).ok();
-            *st.log2.borrow_mut() = read_nt_file_as(&st.log2_path, rq).ok();
+            let read_log = |path: &str| {
+                let log = open_to_read(path, SHARE_RWD, rq).ok()?;
+                seh::drop_on_unwind(log, read_nt_file).ok()
+            };
+            *st.log1.borrow_mut() = read_log(&st.log1_path);
+            *st.log2.borrow_mut() = read_log(&st.log2_path);
             let mut primary = st.primary.take();
             let log1 = st.log1.take();
             let log2 = st.log2.take();
@@ -502,7 +559,17 @@ fn read_and_recover_hive(
             } else {
                 1
             };
-            Ok((primary, seq.max(1), replayed as usize, active_slot))
+            Ok(Recovered {
+                image: primary,
+                sequence: seq.max(1),
+                replayed: replayed as usize,
+                active_slot,
+                file: st
+                    .file
+                    .take()
+                    .ok_or(nk_ntabi::nt_err!(STATUS_REGISTRY_IO_FAILED))?,
+                path: st.path.take(),
+            })
         },
     )
 }
@@ -528,7 +595,14 @@ fn load_hive_internal(
 ) -> Result<KeyId, NtError> {
     let rel = strip_registry_root(reg_full)?;
     with_flush_lock(|| {
-        let (primary, seq, replayed, active_slot) = read_and_recover_hive(file_path, rq)?;
+        let Recovered {
+            image: primary,
+            sequence: seq,
+            replayed,
+            active_slot,
+            file,
+            path: file_path,
+        } = read_and_recover_hive(file_path, rq)?;
         let (staged, staged_root) = stage_regf_image(&primary)?;
 
         let mut parts_wide: Vec<Vec<u16>> = Vec::new();
@@ -541,7 +615,7 @@ fn load_hive_internal(
         let mut canonical_reg = try_concat_str("\\REGISTRY\\", rel)?;
         canonical_reg.make_ascii_uppercase();
         let reg_path_for_mount = try_string(&canonical_reg)?;
-        let file_path_owned = try_string(file_path)?;
+        let file_path_owned = try_string(&file_path)?;
         // When crash recovery replayed `.LOG1`/`.LOG2` in memory, the on-disk primary
         // file is still dirty: leave `last_flushed = None`, mark `dirty = true`, and
         // select the INACTIVE log slot for the next flush so we never overwrite the
@@ -626,6 +700,7 @@ fn load_hive_internal(
                 root: cur,
                 reg_path: reg_path_for_mount,
                 file_path: file_path_owned,
+                file: Some(file),
                 sequence: seq,
                 next_log,
                 dirty,
@@ -635,7 +710,7 @@ fn load_hive_internal(
             });
             cur
         };
-        update_hivelist(&canonical_reg, Some(file_path));
+        update_hivelist(&canonical_reg, Some(&file_path));
         Ok(target)
     })
 }
@@ -831,9 +906,17 @@ pub(crate) fn initialize_registry(rq: &Requestor<'_>, _boot_condition: u16) -> N
                         .and_then(|r| hive.open(r, &wide("MACHINE\\SYSTEM")).ok())
                 };
                 if let Some(root) = sys_key {
-                    let (seq, next_log, last_flushed) = match read_and_recover_hive(sys_path, None)
-                    {
-                        Ok((img, seq, replayed, active_slot)) => {
+                    let (seq, next_log, last_flushed, file, path) = match read_and_recover_hive(
+                        sys_path, None,
+                    ) {
+                        Ok(Recovered {
+                            image: img,
+                            sequence: seq,
+                            replayed,
+                            active_slot,
+                            file,
+                            path,
+                        }) => {
                             if replayed > 0 {
                                 // Crash recovery replayed `.LOG1`/`.LOG2` onto the
                                 // on-disk SYSTEM hive: stage-validate and import the
@@ -863,10 +946,11 @@ pub(crate) fn initialize_registry(rq: &Requestor<'_>, _boot_condition: u16) -> N
                             } else {
                                 PoolArc::try_new(TAG_HIVE_IMAGE, img).ok()
                             };
-                            (seq, nl, lf)
+                            (seq, nl, lf, Some(file), Some(path))
                         }
-                        Err(_) => (1, LogSlot::Log1, None),
+                        Err(_) => (1, LogSlot::Log1, None, None, None),
                     };
+                    let sys_path = path.as_deref().unwrap_or(sys_path);
                     if let (Ok(reg_path_owned), Ok(file_path_owned)) = (
                         try_string("\\REGISTRY\\MACHINE\\SYSTEM"),
                         try_string(sys_path),
@@ -880,6 +964,7 @@ pub(crate) fn initialize_registry(rq: &Requestor<'_>, _boot_condition: u16) -> N
                                 root,
                                 reg_path: reg_path_owned,
                                 file_path: file_path_owned,
+                                file,
                                 sequence: seq,
                                 next_log,
                                 // Mark dirty so the first NtFlushKey persists boot/overlay state.
@@ -1123,7 +1208,7 @@ pub(super) fn unload_key2_captured(
         // `KeyId` can never be freed and reused before its `MOUNTS` entry goes.
         let force = (flags & REG_FORCE_UNLOAD) != 0;
         const MAX_UNLOAD_RETRIES: usize = 8;
-        let mut removed_reg: Option<String> = None;
+        let mut removed: Option<MountedHive> = None;
         for _ in 0..MAX_UNLOAD_RETRIES {
             let flushed_seq = flush_mount_locked(key)?;
             let mut mounts = MOUNTS.lock();
@@ -1149,13 +1234,15 @@ pub(super) fn unload_key2_captured(
             }
             hive.bump_write_seq();
             drop(hive);
-            removed_reg = Some(mounts.remove(pos).reg_path);
+            removed = Some(mounts.remove(pos));
             break;
         }
-        let Some(reg) = removed_reg else {
+        let Some(MountedHive { reg_path, file, .. }) = removed else {
             return Err(nk_ntabi::nt_err!(STATUS_CANNOT_DELETE));
         };
-        update_hivelist(&reg, None);
+        // Closing it goes to the file system, with no lock on the mounts.
+        drop(file);
+        update_hivelist(&reg_path, None);
         Ok(NtSuccess::SUCCESS)
     })
 }
