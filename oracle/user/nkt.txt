@@ -11,6 +11,14 @@ NKT seh.veh: guard=1 av=1
 NKT ob.dir: open=0x00000000 link=1
 NKT proc.basic: status=0x00000000 peb_eq=1 pid_nz=1 len=48
 NKT heap.alloc: ok=1
+NKT info.system: class=21 0:0xc0000004/64/0 36:0xc0000004/64/0 63:0xc0000004/64/0 64:0x00000000/64/64 128:0x00000000/64/64
+NKT info.system: class=113 0:0xc00001a9/0/0 16:0xc00001a9/0/0
+NKT info.system: class=158 0:0xc0000004/1/0 1:0x00000000/1/1 16:0x00000000/1/1
+NKT info.system: class=185 0:0xc000000d/0/0 16:0xc000000d/0/0
+NKT info.system: class=221 0:0xc0000004/4/0 3:0xc0000004/4/0 4:0x00000000/4/4 5:0xc0000004/4/0
+NKT info.power: level=12 0+0:0xc000000d/0 0+3:0xc0000023/0 0+4:0xc0000023/0 0+15:0xc0000023/0 0+16:0x00000000/16 0+32:0x00000000/16 4+16:0xc0000061/0
+NKT info.power: level=16 0+0:0xc000000d/0 0+3:0xc0000023/0 0+4:0x00000000/4 0+15:0x00000000/4 0+16:0x00000000/4 0+32:0x00000000/4 4+16:0xc0000061/0
+NKT info.execution: set=0x00000000 seen=3 reset=0x00000000/0x80000003
 NKT alpc.lifecycle: create=0x00000000 conn=1 sync=1 cancel=1 disc=1
 NKT alpc.info: info=1 views=1
 NKT alpc.security: sec=1 ex_sd=1

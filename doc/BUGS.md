@@ -46,17 +46,15 @@ power-dependency callbacks it registers through are routines in
 violations is in `ntdll.dll` under the network location service's
 `IntranetTerminateAuthStateCache`. None is reduced to a cause.
 
-### A registry value that is not found is not named in the trace
-
-Under `trace=miss`, `NtQueryValueKey` returning
-`STATUS_OBJECT_NAME_NOT_FOUND` is written without the value's name, so
-the boot's most frequent miss cannot be read off the log.
-
 ### System calls the boot asks for and NK does not answer
 
-`NtQuerySystemInformation` classes 134, 21, 185, 221, 158 and 113;
-`NtGetContextThread`; `NtPowerInformation` levels 12 and 16. Each returns
+`NtQuerySystemInformation` class 134 and `NtGetContextThread`. Each returns
 its not-implemented status and is named in the boot's `trace=miss` output.
+
+### The file cache's peak size and fault count are not kept
+
+`NtQuerySystemInformation` class 21 reports the present size as the peak
+and no page faults, because NK does not count either.
 
 ## ALPC and LPC
 

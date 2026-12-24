@@ -23,6 +23,7 @@ use crate::memory::pool::PoolBox;
 use alloc::vec::Vec;
 use nk_ntabi::io::DEVICE_OBJECT;
 use nk_ntabi::status::{NTSTATUS, STATUS_ACCESS_DENIED, STATUS_INVALID_PARAMETER};
+use nk_power::execution::{Demands, ES_CONTINUOUS};
 use nk_power::logging::{Logged, Reasons};
 use nk_power::request::Turns;
 use nk_power::setting::Registrations;
@@ -73,6 +74,8 @@ struct Power {
     fx_working: bool,
     /// Why sleep states cannot be entered, as logged.
     sleep_disabled: Reasons,
+    /// The execution states threads hold.
+    demands: Demands,
 }
 
 static POWER: SpinLock<Power> = SpinLock::new(
@@ -87,6 +90,7 @@ static POWER: SpinLock<Power> = SpinLock::new(
         fx_work: Vec::new(),
         fx_working: false,
         sleep_disabled: Reasons::new(),
+        demands: Demands::new(),
     },
 );
 
@@ -171,6 +175,28 @@ pub(crate) unsafe fn run_down(device: *mut DEVICE_OBJECT) {
 pub(super) const SYSTEM_POWER_CAPABILITIES: i32 = 4;
 
 /// `POWER_INFORMATION_LEVEL` `SystemBatteryState` (5): a 32-byte
+/// `SystemPowerInformation`: how idle the system is (`SYSTEM_POWER_INFORMATION`).
+pub(super) const SYSTEM_POWER_INFORMATION: i32 = 12;
+/// `SystemExecutionState`: what the system's threads ask for, as a ULONG.
+pub(super) const SYSTEM_EXECUTION_STATE: i32 = 16;
+
+/// Give the running thread the execution state `new`; returns the one it had.
+pub(crate) fn set_execution_state(new: u32) -> u32 {
+    let old = crate::kcore::thread::swap_execution_state(new);
+    POWER.lock().demands.change(old, new);
+    old
+}
+
+/// The running thread is ending: drop what it asked for.
+pub(crate) fn on_thread_exit() {
+    set_execution_state(ES_CONTINUOUS);
+}
+
+/// The system's execution state.
+fn execution_state() -> u32 {
+    POWER.lock().demands.state()
+}
+
 /// `SYSTEM_BATTERY_STATE` structure (`AcOnLine = TRUE`, `BatteryPresent = FALSE`).
 pub(super) const SYSTEM_BATTERY_STATE: i32 = 5;
 

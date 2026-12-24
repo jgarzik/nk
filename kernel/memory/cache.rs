@@ -101,6 +101,20 @@ pub(super) fn entry_of(va: u64) -> &'static AtomicU64 {
     entry(va)
 }
 
+/// How many pages the cache's views hold valid.
+pub(crate) fn resident_pages() -> usize {
+    let slots = NEXT_SLOT.load(Ordering::Acquire).min(MAX_SLOTS);
+    let a = arch::pt_arch();
+    (0..slots)
+        .filter(|&slot| !OWNER[slot].peek_acquire().is_null())
+        .flat_map(|slot| {
+            let va = BASE + (slot * VIEW_BYTES) as u64;
+            (0..VIEW_BYTES / PAGE_SIZE).map(move |page| va + (page * PAGE_SIZE) as u64)
+        })
+        .filter(|&va| a.present(entry(va).load(Ordering::Acquire)))
+        .count()
+}
+
 /// The subsection a slot maps, and the index of `va`'s page in it.
 fn owner(va: u64) -> (*mut Subsection, usize) {
     (

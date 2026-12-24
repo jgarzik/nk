@@ -3650,6 +3650,7 @@ pub(crate) unsafe fn exit() -> ! {
         ));
     }
     crate::syscall::shadow::on_thread_exit();
+    crate::power::on_thread_exit();
     super::queue::thread_exit();
     // SAFETY: cancelling any IRPs queued to this exiting thread at PASSIVE_LEVEL.
     unsafe { crate::io::irp::cancel_thread_irps(current().cast()) };

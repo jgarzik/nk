@@ -55,6 +55,10 @@ Shutdown / power-off request (ZwInitiatePowerAction)
   helpers). Kernel-pointer levels reject `UserMode` with
   `STATUS_ACCESS_DENIED`; unhandled levels return `STATUS_NOT_IMPLEMENTED` to
   `UserMode` and bugcheck by name in `KernelMode`.
+- **Execution state (`NtSetThreadExecutionState`):** `power` counts the
+  threads that hold a continuous system or display request; a thread's own
+  ends with it. `SystemExecutionState` answers with what is held. It holds
+  nothing awake: the machine never idles off.
 
 ## Departures from Windows
 

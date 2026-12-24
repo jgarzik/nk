@@ -213,6 +213,7 @@ pub const STATUS_SHARING_VIOLATION: NTSTATUS = 0xC000_0043_u32 as NTSTATUS;
 /// Invalid client ID (PID/TID not found or mismatched).
 pub const STATUS_INVALID_CID: NTSTATUS = err(0xC000_000B);
 /// Attempt to operate on a process that is terminating.
+pub const STATUS_QUOTA_NOT_ENABLED: NTSTATUS = err(0xC000_01A9);
 pub const STATUS_PROCESS_IS_TERMINATING: NTSTATUS = err(0xC000_010A);
 /// Attempt to operate on a thread that is terminating.
 pub const STATUS_THREAD_IS_TERMINATING: NTSTATUS = err(0xC000_004B);

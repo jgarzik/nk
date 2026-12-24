@@ -11,6 +11,8 @@ pub const SYSTEM_BASIC_INFORMATION_CLASS: u32 = 0;
 pub const SYSTEM_MODULE_INFORMATION_CLASS: u32 = 11;
 /// `SystemPageFileInformation`: linked list of active paging files.
 pub const SYSTEM_PAGEFILE_INFORMATION_CLASS: u32 = 18;
+/// `SystemFileCacheInformation`: the size of the file cache.
+pub const SYSTEM_FILECACHE_INFORMATION_CLASS: u32 = 21;
 pub const SYSTEM_KERNEL_DEBUGGER_INFORMATION_CLASS: u32 = 35;
 /// `SystemRecommendedSharedDataAlignment`: a ULONG giving the preferred
 /// byte alignment for data shared by processors.
@@ -39,6 +41,44 @@ const _: () = {
     assert!(offset_of!(SYSTEM_PAGEFILE_INFORMATION, TotalInUse) == 0x08);
     assert!(offset_of!(SYSTEM_PAGEFILE_INFORMATION, PeakUsage) == 0x0C);
     assert!(offset_of!(SYSTEM_PAGEFILE_INFORMATION, PageFileName) == 0x10);
+};
+
+/// `SYSTEM_FILECACHE_INFORMATION` (`SystemFileCacheInformation`, class 21).
+/// The three sizes are in bytes; everything else that counts memory, in pages.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct SYSTEM_FILECACHE_INFORMATION {
+    pub CurrentSize: usize,
+    pub PeakSize: usize,
+    pub PageFaultCount: u32,
+    pub MinimumWorkingSet: usize,
+    pub MaximumWorkingSet: usize,
+    pub CurrentSizeIncludingTransitionInPages: usize,
+    pub PeakSizeIncludingTransitionInPages: usize,
+    pub TransitionRePurposeCount: u32,
+    pub Flags: u32,
+}
+
+const _: () = {
+    use core::mem::offset_of;
+    assert!(size_of::<SYSTEM_FILECACHE_INFORMATION>() == 0x40);
+    assert!(offset_of!(SYSTEM_FILECACHE_INFORMATION, PageFaultCount) == 0x10);
+    assert!(offset_of!(SYSTEM_FILECACHE_INFORMATION, MinimumWorkingSet) == 0x18);
+    assert!(offset_of!(SYSTEM_FILECACHE_INFORMATION, MaximumWorkingSet) == 0x20);
+    assert!(
+        offset_of!(
+            SYSTEM_FILECACHE_INFORMATION,
+            CurrentSizeIncludingTransitionInPages
+        ) == 0x28
+    );
+    assert!(
+        offset_of!(
+            SYSTEM_FILECACHE_INFORMATION,
+            PeakSizeIncludingTransitionInPages
+        ) == 0x30
+    );
+    assert!(offset_of!(SYSTEM_FILECACHE_INFORMATION, TransitionRePurposeCount) == 0x38);
+    assert!(offset_of!(SYSTEM_FILECACHE_INFORMATION, Flags) == 0x3C);
 };
 pub const SYSTEM_ISOLATED_USER_MODE_INFORMATION_CLASS: u32 = 165;
 /// `SystemHypervisorInformation`: 16 bytes of Hyper-V enlightenment flags

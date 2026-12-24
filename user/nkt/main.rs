@@ -11,6 +11,7 @@
 #![allow(clippy::multiple_unsafe_ops_per_block)]
 
 mod alpc;
+mod info;
 mod storm;
 
 use core::ffi::c_void;
@@ -393,14 +394,14 @@ unsafe extern "system" {
 /// Fixed-capacity ASCII transcript buffer written both to the optional output
 /// file and to `NtDisplayString`.
 struct Log {
-    buf: [u8; 8192],
+    buf: [u8; 16384],
     len: usize,
 }
 
 impl Log {
     const fn new() -> Self {
         Self {
-            buf: [0; 8192],
+            buf: [0; 16384],
             len: 0,
         }
     }
@@ -1647,6 +1648,7 @@ pub unsafe extern "C" fn NtProcessStartup(peb: *mut c_void) -> ! {
     run_veh_tests(&mut log);
     run_ob_dir_tests(&mut log);
     run_process_and_heap_tests(&mut log, peb);
+    info::run_info_tests(&mut log);
     let _ = alpc::run_alpc_tests(&mut log);
     writeln!(log, "NKT done").ok();
 

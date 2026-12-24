@@ -2223,13 +2223,16 @@ fn format_query_value_key(
     Ok(value_information(class, stored_name, kind, data, out))
 }
 
-/// Trace `NtQueryValueKey` result when registry tracing is enabled.
+/// Name the value a query asked for: every one under `trace=reg`, one that
+/// was not found under `trace=miss`.
 fn trace_query_value_key(name: &[u16], res: &NtResult) {
-    if crate::debug::trace_registry() {
-        let st = match res {
-            Ok(st) => st.as_raw(),
-            Err(e) => e.as_raw(),
-        };
+    let st = match res {
+        Ok(st) => st.as_raw(),
+        Err(e) => e.as_raw(),
+    };
+    if crate::debug::trace_registry()
+        || (st == STATUS_OBJECT_NAME_NOT_FOUND && crate::debug::trace_miss())
+    {
         kprintln!(
             "cm: query value {}: {:#x}",
             alloc::string::String::from_utf16_lossy(name),

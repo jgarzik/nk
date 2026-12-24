@@ -1100,6 +1100,47 @@ pub(super) fn query_system_information_core(
                 put_u32(out, 0, 0);
             })
         }
+        SYSTEM_FILECACHE_INFORMATION_CLASS => {
+            use nk_ntabi::sysinfo::SYSTEM_FILECACHE_INFORMATION as CacheInfo;
+            fixed(
+                staged,
+                Fixed::AtLeast(const { size_u32(size_of::<CacheInfo>()) }),
+                &|out| {
+                    // NK keeps no high-water marks and counts no cache
+                    // faults: the peaks are the sizes now.
+                    let resident = crate::memory::cache::resident_pages();
+                    let [_, standby, modified, no_write] = crate::memory::pfn::counts();
+                    let all = resident as u64 + standby + modified + no_write;
+                    out[..size_of::<CacheInfo>()].fill(0);
+                    let bytes = (resident * crate::memory::PAGE_SIZE) as u64;
+                    for (at, value) in [
+                        (offset_of!(CacheInfo, CurrentSize), bytes),
+                        (offset_of!(CacheInfo, PeakSize), bytes),
+                        // The limits Windows starts with; NK trims by need
+                        // and has none of its own.
+                        (offset_of!(CacheInfo, MinimumWorkingSet), 0x100),
+                        (offset_of!(CacheInfo, MaximumWorkingSet), 0x100_0000),
+                        (
+                            offset_of!(CacheInfo, CurrentSizeIncludingTransitionInPages),
+                            all,
+                        ),
+                        (
+                            offset_of!(CacheInfo, PeakSizeIncludingTransitionInPages),
+                            all,
+                        ),
+                    ] {
+                        put_u64(out, at, value);
+                    }
+                },
+            )
+        }
+        // Classes 113 and 185 answer the same whatever the buffer, 158 is one
+        // byte and 221 one ULONG: measured on a 19045 machine with none of
+        // the features they report.
+        113 => (STATUS_QUOTA_NOT_ENABLED, 0),
+        185 => (STATUS_INVALID_PARAMETER, 0),
+        158 => fixed(staged, Fixed::AtLeast(1), &|out| out[0] = 1),
+        221 => fixed(staged, Fixed::Exactly(4), &|out| put_u32(out, 0, 0)),
         // Set-only classes (`SystemRegisterFirmwareTableInformationHandler`,
         // `SystemErrorPortInformation`, `SystemSessionBigPoolInformation` /
         // class 93) have no query handler on Windows.

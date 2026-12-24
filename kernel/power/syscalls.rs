@@ -14,14 +14,15 @@ use super::{
     FIRMWARE_TABLE_INFORMATION_REGISTERED, INTERNAL, INTERNAL_DRIPS_CLEAR_DEVICE_FLAGS,
     INTERNAL_DRIPS_INPUT, INTERNAL_DRIPS_SET_DEVICE_FLAGS, INTERNAL_SLEEP_STUDY_ROUTINES,
     PDC_INVOCATION, PLATFORM_INFORMATION, POWER_SETTING_NOTIFICATION_NAME,
-    QUERY_POTENTIAL_DRIPS_CONSTRAINT, SYSTEM_BATTERY_STATE, SYSTEM_POWER_CAPABILITIES,
-    SYSTEM_POWER_LOGGING_ENTRY, action,
+    QUERY_POTENTIAL_DRIPS_CONSTRAINT, SYSTEM_BATTERY_STATE, SYSTEM_EXECUTION_STATE,
+    SYSTEM_POWER_CAPABILITIES, SYSTEM_POWER_INFORMATION, SYSTEM_POWER_LOGGING_ENTRY, action,
 };
 use crate::syscall::capture::{Requestor, UserInBuf, UserOut, UserOutBuf};
 use nk_ntabi::status::{
     NTSTATUS, NtResult, NtSuccess, STATUS_ACCESS_DENIED, STATUS_ACCESS_VIOLATION,
     STATUS_BUFFER_TOO_SMALL, STATUS_INSUFFICIENT_RESOURCES, STATUS_INVALID_PARAMETER,
-    STATUS_NOT_IMPLEMENTED, STATUS_NOT_SUPPORTED, STATUS_OBJECT_NAME_COLLISION, STATUS_SUCCESS,
+    STATUS_NOT_IMPLEMENTED, STATUS_NOT_SUPPORTED, STATUS_OBJECT_NAME_COLLISION,
+    STATUS_PRIVILEGE_NOT_HELD, STATUS_SUCCESS,
 };
 use nk_power::logging::Logged;
 
@@ -108,6 +109,36 @@ pub(crate) fn power_information(
                 *b = 1; // AcOnLine = TRUE, BatteryPresent = FALSE
             }
             output.copy_from_slice(&batt)?;
+            Ok(NtSuccess::SUCCESS)
+        }
+        // Read-only: both refuse input, and a caller that may not set power
+        // state for lack of the privilege first.
+        SYSTEM_POWER_INFORMATION | SYSTEM_EXECUTION_STATE => {
+            if input_length != 0
+                && !crate::security::access::check_privilege(
+                    rq,
+                    nk_security::token::SE_SHUTDOWN_PRIVILEGE,
+                )
+            {
+                return Err(nk_ntabi::nt_err!(STATUS_PRIVILEGE_NOT_HELD));
+            }
+            if input_length != 0 || output_length == 0 {
+                return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
+            }
+            if level == SYSTEM_EXECUTION_STATE {
+                if output_length < 4 {
+                    return Err(nk_ntabi::nt_err!(STATUS_BUFFER_TOO_SMALL));
+                }
+                output.write(super::execution_state())?;
+            } else {
+                if output_length < 16 {
+                    return Err(nk_ntabi::nt_err!(STATUS_BUFFER_TOO_SMALL));
+                }
+                // No idle timeout is set, so no idleness is measured and
+                // sleep is never due; active cooling.
+                let information: [u32; 4] = [0, 0, u32::MAX, 0];
+                output.write(information)?;
+            }
             Ok(NtSuccess::SUCCESS)
         }
         SYSTEM_POWER_LOGGING_ENTRY => {
@@ -277,7 +308,7 @@ pub(crate) fn set_thread_execution_state(
     new_flags: u32,
     previous_flags: UserOut<'_, u32>,
 ) -> NtResult {
-    let prev = crate::kcore::thread::swap_execution_state(new_flags);
+    let prev = super::set_execution_state(new_flags);
     previous_flags.write_opt(prev)?;
     Ok(NtSuccess::SUCCESS)
 }
