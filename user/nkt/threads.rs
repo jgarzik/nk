@@ -3,10 +3,11 @@
 //! that never ran.
 
 use super::{
-    CURRENT_PROCESS, CURRENT_THREAD, ExceptionPointers, Handle, Log, NtClose, NtCreateEvent,
-    NtCreateThreadEx, NtResumeThread, NtSetEvent, NtStatus, NtTerminateThread,
-    NtWaitForSingleObject, RtlAddVectoredExceptionHandler, RtlRemoveVectoredExceptionHandler,
-    THREAD_ALL_ACCESS,
+    CURRENT_PROCESS, CURRENT_THREAD, ExceptionPointers, Handle, Log, MEM_COMMIT, MEM_RELEASE,
+    MEM_RESERVE, NtAllocateVirtualMemory, NtClose, NtCreateEvent, NtCreateThreadEx,
+    NtFreeVirtualMemory, NtQueueApcThread, NtResumeThread, NtSetEvent, NtStatus, NtTerminateThread,
+    NtWaitForSingleObject, PAGE_READWRITE, RtlAddVectoredExceptionHandler,
+    RtlRemoveVectoredExceptionHandler, THREAD_ALL_ACCESS,
 };
 use core::ffi::c_void;
 use core::fmt::Write as _;
@@ -695,6 +696,147 @@ unsafe extern "system" fn sleeper(_: *mut c_void) -> u32 {
     0
 }
 
+/// What the threads of [`crossing`] share.
+static STOP: AtomicU32 = AtomicU32::new(0);
+static ASKED: AtomicU32 = AtomicU32::new(0);
+static ANSWERED: AtomicU32 = AtomicU32::new(0);
+static BUSY: AtomicU64 = AtomicU64::new(0);
+
+/// A user APC with nothing to do.
+///
+/// # Safety
+/// None: it touches nothing.
+unsafe extern "system" fn nothing(_: *mut c_void, _: *mut c_void, _: *mut c_void) {}
+
+/// Keep the kernel at work on this thread's user registers: user APCs change
+/// the frame of a system call, and page faults hold that of a trap.
+///
+/// # Safety
+/// None: it is a thread's start routine.
+unsafe extern "system" fn busy_with_apcs(_: *mut c_void) -> u32 {
+    let now = 0i64;
+    while STOP.load(Ordering::Acquire) == 0 {
+        // SAFETY: an APC for this thread itself, and an interval that
+        // outlives the call.
+        unsafe {
+            NtQueueApcThread(
+                CURRENT_THREAD,
+                nothing,
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+            );
+            NtDelayExecution(1, &raw const now);
+        }
+        let mut base: *mut c_void = core::ptr::null_mut();
+        let mut size = 64 * 0x1000;
+        // SAFETY: memory of this thread's own, touched within its bounds and
+        // freed.
+        unsafe {
+            if NtAllocateVirtualMemory(
+                CURRENT_PROCESS,
+                &raw mut base,
+                0,
+                &raw mut size,
+                MEM_RESERVE | MEM_COMMIT,
+                PAGE_READWRITE,
+            ) == 0
+            {
+                for page in 0..64 {
+                    base.cast::<u8>().add(page * 0x1000).write_volatile(1);
+                }
+                size = 0;
+                NtFreeVirtualMemory(CURRENT_PROCESS, &raw mut base, &raw mut size, MEM_RELEASE);
+            }
+        }
+    }
+    0
+}
+
+/// Ask for the context of the [`BUSY`] thread each time [`ASKED`] goes up.
+///
+/// # Safety
+/// None: it is a thread's start routine.
+unsafe extern "system" fn asker(_: *mut c_void) -> u32 {
+    let busy = core::ptr::with_exposed_provenance_mut(BUSY.load(Ordering::Acquire) as usize);
+    let mut done = 0;
+    while STOP.load(Ordering::Acquire) == 0 {
+        if ASKED.load(Ordering::Acquire) != done {
+            get(busy, ALL);
+            done += 1;
+            ANSWERED.store(done, Ordering::Release);
+        }
+        core::hint::spin_loop();
+    }
+    0
+}
+
+/// Suspend a thread while another asks for its context, and resume it only
+/// once that is answered: a suspended thread still answers.
+fn crossing(log: &mut Log) {
+    const ROUNDS: u32 = 20_000;
+    let make = |entry: unsafe extern "system" fn(*mut c_void) -> u32| {
+        let mut thread: Handle = core::ptr::null_mut();
+        // SAFETY: a thread of this test, joined and closed below.
+        unsafe {
+            NtCreateThreadEx(
+                &raw mut thread,
+                THREAD_ALL_ACCESS,
+                core::ptr::null(),
+                CURRENT_PROCESS,
+                entry as *const () as *mut c_void,
+                core::ptr::null_mut(),
+                0,
+                0,
+                0,
+                0,
+                core::ptr::null_mut(),
+            );
+        }
+        thread
+    };
+    let busy = make(busy_with_apcs);
+    BUSY.store(busy.expose_provenance() as u64, Ordering::Release);
+    let asks = make(asker);
+    let mut stuck = 0;
+    for round in 1..=ROUNDS {
+        ASKED.store(round, Ordering::Release);
+        // So that the suspension comes before, during and after the request.
+        for _ in 0..round % 256 {
+            core::hint::spin_loop();
+        }
+        suspend(busy);
+        let mut waits = 0;
+        while ANSWERED.load(Ordering::Acquire) != round {
+            waits += 1;
+            if waits > 100_000 {
+                sleep_ms(1);
+            }
+            if waits > 102_000 {
+                stuck = 1;
+                break;
+            }
+        }
+        resume(busy);
+        if stuck != 0 {
+            break;
+        }
+    }
+    STOP.store(1, Ordering::Release);
+    writeln!(
+        log,
+        "NKT context.crossing: stuck={stuck} ended={:#x}/{:#x}",
+        wait_ms(asks, 5000),
+        wait_ms(busy, 5000)
+    )
+    .ok();
+    // SAFETY: closing this test's handles.
+    unsafe {
+        NtClose(asks);
+        NtClose(busy);
+    }
+}
+
 fn alert_resume(log: &mut Log) {
     let mut thread: Handle = core::ptr::null_mut();
     // SAFETY: a thread of this test, joined and closed below.
@@ -741,4 +883,5 @@ pub(super) fn run_context_tests(log: &mut Log) {
     blocked(log);
     never_ran(log);
     alert_resume(log);
+    crossing(log);
 }

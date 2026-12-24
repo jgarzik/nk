@@ -110,8 +110,8 @@ fn apc_of(thread: *mut Thread) -> *mut KAPC {
 }
 
 /// `KTHREAD.SuspendEvent`. It is set each time the suspend count falls to
-/// zero; the suspended thread, the only one to wait on it, looks at the
-/// count again.
+/// zero, and when a wait on it is over; the suspended thread, the only one to
+/// wait on it, looks at the count again.
 fn resumed(thread: &Thread) -> core::pin::Pin<&wait::Event> {
     let event = thread::object_field!(
         core::ptr::from_ref(thread).cast_mut(),
@@ -216,6 +216,11 @@ fn stay_suspended() {
         // A user-mode wait is one that termination ends.
         resumed(me.thread()).wait_as(None, PreviousMode::User, false);
     }
+    // The suspend APC may have run this inside the wait of another call, on
+    // the way back to user mode, and taken the signal meant for both. Left
+    // set, the event has the outer one look at the count again; a later
+    // suspension only looks once more than it had to.
+    resumed(me.thread()).set();
 }
 
 /// Before the thread first enters user mode, with the context at `context`

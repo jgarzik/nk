@@ -38,6 +38,7 @@ NKT context.wild: 1000=0x0/c0000005/1000/8/1000 800000000000=0x0/c0000005/ffff80
 NKT context.wait: get=0x0 stub=1 r12=0x1212 xmm6=0x1212 xmm15=0x1515 taken=0x0 set=0x0/0x0 ended=0x0 r12=0xc0de xmm6=0x6666 rax=0x0
 NKT context.new: get=0x0 rcx=1 rdx=1 sp=8 ef=200 set=0x0 seen=1 ended=0x0 old=0 other=9
 NKT thread.alert: resume=0x0/1 ended=0x0 woken=0x101
+NKT context.crossing: stuck=0 ended=0x0/0x0
 NKT alpc.lifecycle: create=0x00000000 conn=1 sync=1 cancel=1 disc=1
 NKT alpc.info: info=1 views=1
 NKT alpc.security: sec=1 ex_sd=1
