@@ -3351,8 +3351,8 @@
  "services": {
   "note": "NT system service dispatch table (SSDT) entries registered in kernel/syscall/mod.rs",
   "total": 471,
-  "implemented": 275,
-  "partial": 92,
+  "implemented": 278,
+  "partial": 89,
   "traps": 0,
   "missing": 104,
   "registered": [
@@ -4344,7 +4344,7 @@
    {
     "number": 246,
     "name": "NtGetMUIRegistryInfo",
-    "state": "partial"
+    "state": "implemented"
    },
    {
     "number": 247,
@@ -4774,7 +4774,7 @@
    {
     "number": 359,
     "name": "NtRaiseHardError",
-    "state": "partial"
+    "state": "implemented"
    },
    {
     "number": 360,
@@ -4909,7 +4909,7 @@
    {
     "number": 397,
     "name": "NtSetDefaultHardErrorPort",
-    "state": "partial"
+    "state": "implemented"
    },
    {
     "number": 398,

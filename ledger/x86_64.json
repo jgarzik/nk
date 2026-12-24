@@ -49204,7 +49204,7 @@
     {
      "module": "ntoskrnl.exe",
      "name": "ExRaiseHardError",
-     "state": "partial"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
@@ -62151,8 +62151,8 @@
  "services": {
   "note": "NT system service dispatch table (SSDT) entries registered in kernel/syscall/mod.rs",
   "total": 471,
-  "implemented": 275,
-  "partial": 92,
+  "implemented": 278,
+  "partial": 89,
   "traps": 0,
   "missing": 104,
   "registered": [
@@ -63144,7 +63144,7 @@
    {
     "number": 246,
     "name": "NtGetMUIRegistryInfo",
-    "state": "partial"
+    "state": "implemented"
    },
    {
     "number": 247,
@@ -63574,7 +63574,7 @@
    {
     "number": 359,
     "name": "NtRaiseHardError",
-    "state": "partial"
+    "state": "implemented"
    },
    {
     "number": 360,
@@ -63709,7 +63709,7 @@
    {
     "number": 397,
     "name": "NtSetDefaultHardErrorPort",
-    "state": "partial"
+    "state": "implemented"
    },
    {
     "number": 398,
@@ -64007,8 +64007,8 @@
   "binaries": 60,
   "kernel_names": {
    "total": 1740,
-   "implemented": 1590,
-   "partial": 125,
+   "implemented": 1591,
+   "partial": 124,
    "traps": 1,
    "missing": 24
   },
@@ -65391,8 +65391,8 @@
     "version": "10.0.19041.2006",
     "kernel": {
      "total": 439,
-     "implemented": 400,
-     "partial": 39,
+     "implemented": 401,
+     "partial": 38,
      "traps": 0,
      "missing": 0
     },
