@@ -326,10 +326,7 @@ fn write_recv_attrs(
                     if let Ok(pending) = handle::PendingHandle::reserve_untyped(
                         &ht.object,
                         access,
-                        Attributes {
-                            inherit: false,
-                            protect_from_close: false,
-                        },
+                        Attributes::default(),
                         kernel_handle,
                     ) {
                         pending_delivered.push((pending, ht.object_type, access));
@@ -1066,7 +1063,7 @@ pub(crate) fn set_default_hard_error_port(
     rq: &Requestor<'_>,
     default_hard_error_port: Handle,
 ) -> NtResult {
-    port::set_default_hard_error_port(rq, default_hard_error_port)
+    super::harderror::set_default_port(rq, default_hard_error_port)
 }
 
 // ---- ALPC message transfer, cancel, query, impersonation ----------------
@@ -1890,7 +1887,7 @@ pub(crate) fn query_information_port(
 /// `NtQueryPortInformationProcess`: returns `1` when the current process has
 /// an exception port attached, `0` otherwise.
 pub(crate) fn query_port_information_process(_rq: &Requestor<'_>) -> NtResult {
-    if crate::process::process::current_has_exception_port() {
+    if crate::process::process::current_exception_port().is_some() {
         Ok(nk_ntabi::nt_ok!(1))
     } else {
         Ok(NtSuccess::SUCCESS)

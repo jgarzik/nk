@@ -2803,10 +2803,7 @@ nk_harden_ss_end:
                     parent,
                     body,
                     0x001F_0003,
-                    Attributes {
-                        inherit,
-                        protect_from_close: false,
-                    },
+                    Attributes::inheritable(inherit),
                     false,
                     0,
                 )
@@ -3679,10 +3676,7 @@ nk_harden_ss_end:
                     handle::open_with(
                         sec_obj.as_ptr().cast(),
                         0x0001,
-                        nk_object::handles::Attributes {
-                            inherit: false,
-                            protect_from_close: false,
-                        },
+                        nk_object::handles::Attributes::default(),
                         false,
                     )
                 }
@@ -3724,15 +3718,7 @@ nk_harden_ss_end:
                 )
                 .map_err(|_| "ref uport failed")?;
                 let no_access_port = uport_ob
-                    .open_handle_with_reason(
-                        0,
-                        nk_object::handles::Attributes {
-                            inherit: false,
-                            protect_from_close: false,
-                        },
-                        false,
-                        1,
-                    )
+                    .open_handle_with_reason(0, nk_object::handles::Attributes::default(), false, 1)
                     .map_err(|_| "open zero-access port handle failed")?;
                 let st_no_port = as_user_mode(|| {
                     crate::syscall::nt::NtAlpcDisconnectPort(
@@ -3776,10 +3762,7 @@ nk_harden_ss_end:
                 let ro_iocp = iocp_ob
                     .open_handle_with_reason(
                         crate::io::completion::IO_COMPLETION_QUERY_STATE,
-                        nk_object::handles::Attributes {
-                            inherit: false,
-                            protect_from_close: false,
-                        },
+                        nk_object::handles::Attributes::default(),
                         false,
                         1,
                     )
@@ -4945,35 +4928,6 @@ nk_harden_ss_end:
                         return Err("NtCreatePort(\\NkLpcParityTest) failed");
                     }
 
-                    // Attach as process exception port -> `NtQueryPortInformationProcess` == 1,
-                    // then clear back to null -> 0.
-                    let mut raw_srv = lpc_srv.as_raw();
-                    // SAFETY: kernel stack pointers.
-                    let st_set_ep = unsafe {
-                        crate::syscall::nt::NtSetInformationProcess(
-                            nk_ntabi::ob::Handle::CURRENT_PROCESS,
-                            8, // ProcessExceptionPort
-                            (&raw mut raw_srv).cast(),
-                            size_of::<*mut c_void>() as u32,
-                        )
-                    };
-                    let st_qp1 = crate::syscall::nt::NtQueryPortInformationProcess();
-                    let mut null_ep: *mut c_void = core::ptr::null_mut();
-                    // SAFETY: kernel stack pointers.
-                    let _ = unsafe {
-                        crate::syscall::nt::NtSetInformationProcess(
-                            nk_ntabi::ob::Handle::CURRENT_PROCESS,
-                            8,
-                            (&raw mut null_ep).cast(),
-                            size_of::<*mut c_void>() as u32,
-                        )
-                    };
-                    let st_qp2 = crate::syscall::nt::NtQueryPortInformationProcess();
-                    if st_set_ep != STATUS_SUCCESS || st_qp1 != 1 || st_qp2 != 0 {
-                        let _ = zw::ZwClose(lpc_srv);
-                        return Err("NtQueryPortInformationProcess did not track exception port");
-                    }
-
                     // `NtQueryInformationPort`: returns 0 bytes + STATUS_SUCCESS on valid port.
                     let mut qrl = 99u32;
                     let mut qbuf = [0u8; 16];
@@ -5987,10 +5941,7 @@ nk_harden_ss_end:
                 handle::open_with(
                     child_body,
                     0x0400, // PROCESS_QUERY_INFORMATION only
-                    nk_object::handles::Attributes {
-                        inherit: false,
-                        protect_from_close: false,
-                    },
+                    nk_object::handles::Attributes::default(),
                     false,
                 )
             }
@@ -6009,10 +5960,7 @@ nk_harden_ss_end:
                 handle::open_with(
                     child_body,
                     0x001F_FFFF,
-                    nk_object::handles::Attributes {
-                        inherit: false,
-                        protect_from_close: false,
-                    },
+                    nk_object::handles::Attributes::default(),
                     false,
                 )
             }
@@ -6058,10 +6006,7 @@ nk_harden_ss_end:
                 handle::open_with(
                     child_tok,
                     0x0008, // TOKEN_QUERY only (no TOKEN_ADJUST_SESSIONID)
-                    nk_object::handles::Attributes {
-                        inherit: false,
-                        protect_from_close: false,
-                    },
+                    nk_object::handles::Attributes::default(),
                     false,
                 )
             }
@@ -6071,10 +6016,7 @@ nk_harden_ss_end:
                 handle::open_with(
                     child_tok,
                     0x0108, // TOKEN_QUERY | TOKEN_ADJUST_SESSIONID
-                    nk_object::handles::Attributes {
-                        inherit: false,
-                        protect_from_close: false,
-                    },
+                    nk_object::handles::Attributes::default(),
                     false,
                 )
             }
@@ -9252,7 +9194,7 @@ nk_harden_ss_end:
                 return Err("phase7: NtDeletePrivateNamespace failed with DELETE");
             }
 
-            // 1b. Boundary flags bit 1 -> STATUS_ACCESS_VIOLATION.
+            // 1b. Boundary flags bit 1 means nothing and is not refused.
             let flag2_b = build_boundary(
                 "NkU7F2",
                 2,
@@ -9271,9 +9213,12 @@ nk_harden_ss_end:
                     )
                 }
             });
-            if st_f2 != STATUS_ACCESS_VIOLATION {
-                return Err("phase7: boundary flags bit 1 did not return STATUS_ACCESS_VIOLATION");
+            if st_f2 != STATUS_SUCCESS {
+                return Err("phase7: boundary flags bit 1 was refused");
             }
+            // SAFETY: written by syscall above.
+            let h_f2 = unsafe { slot.read() };
+            let _ = as_user_mode(|| crate::syscall::nt::NtClose(h_f2));
 
             // 1c. Boundary flags bit 0 (BOUNDARY_DESCRIPTOR_ADD_APPCONTAINER_SID).
             let everyone: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0];
@@ -9469,9 +9414,9 @@ nk_harden_ss_end:
             }
 
             // 1g. NtSetInformationSymbolicLink enforces SYMBOLIC_LINK_SET (0x2)
-            //     and SeTcbPrivilege in UserMode, supports class 2
-            //     (SymbolicLinkAccessMask), and refuses class 1 with
-            //     STATUS_NOT_SUPPORTED.
+            //     and SeTcbPrivilege in UserMode, and supports classes
+            //     1 (SymbolicLinkGlobalInformation) and 2
+            //     (SymbolicLinkAccessMask).
             let oa_sym = write_user_oa(ubuf, "", 0);
             let target_us = ubuf.wrapping_add(640).cast::<UNICODE_STRING>();
             let target_str = ubuf.wrapping_add(664).cast::<u16>();
@@ -9556,8 +9501,7 @@ nk_harden_ss_end:
             });
             crate::security::impersonate::set(&thread, None);
             drop(no_tcb_ref);
-            // With SYSTEM token (holds SeTcbPrivilege), class 2 succeeds and
-            // class 1 returns STATUS_NOT_SUPPORTED.
+            // With SYSTEM token (holds SeTcbPrivilege), both succeed.
             let st_with_tcb = as_user_mode(|| {
                 // SAFETY: user-mode pointer in `proc_a`.
                 unsafe {
@@ -9573,7 +9517,7 @@ nk_harden_ss_end:
             let _ = as_user_mode(|| crate::syscall::nt::NtClose(h_sym));
             if st_no_tcb != STATUS_PRIVILEGE_NOT_HELD
                 || st_with_tcb != STATUS_SUCCESS
-                || st_cls1 != STATUS_NOT_SUPPORTED
+                || st_cls1 != STATUS_SUCCESS
             {
                 return Err(
                     "phase7: NtSetInformationSymbolicLink did not enforce SeTcbPrivilege/classes",

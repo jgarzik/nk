@@ -108,7 +108,8 @@ and verifies driver install, DHCP, ICMP, RAM-disk writes, and guest power-off
 ### Hang detection and runtime tracing
 
 QEMU runs in its own session and is killed on every exit path. Failing runs
-keep `target/qemu/<scenario>/serial.log` (keep passing runs with `KEEP=1`)
+keep `target/qemu/<scenario>/serial.log` and `serial.times`, the arrival time
+in seconds of each of its lines (keep passing runs with `KEEP=1`),
 and on timeout dump every CPU's registers (`hang-registers.txt`) and inject
 an x86-64 NMI. A firmware hang before `nkload` prints retries once; any hang
 after `nkload` starts fails immediately.
@@ -139,6 +140,9 @@ Harness knobs: `BOOT_TEST_TIMEOUT`, `QEMU_SMP`, `QEMU_MEM`, `NO_KVM=1`,
 - **Windows oracle (`oracle/`):** Request scripts and conformance drivers
   replay identically on Windows 10 19045.2006 and NK, diffing status, byte
   counts, and `0xEE`-poisoned buffers ([oracle/README.md](../oracle/README.md)).
+  `oracle/user/*.txt` are the transcripts `nkt.exe` wrote on Windows, started
+  by `oracle/user/run-native.ps1`; the ones named for a mode (`--hard-error`, `--locale`)
+  were recorded as SYSTEM.
 - **Mutation testing (`tools/mutants/`):** `make mutants` applies one-line
   breaks in temporary git worktrees and requires each mutant's target test to
   fail.

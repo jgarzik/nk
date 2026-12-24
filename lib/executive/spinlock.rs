@@ -1,8 +1,8 @@
 //! The [reader/writer spin lock](https://learn.microsoft.com/en-us/windows-hardware/drivers/kernel/reader-writer-spin-locks)
 //! (`EX_SPIN_LOCK`): a `LONG` of the driver's memory.
 //!
-//! The word, read from the kernel NK follows (10.0.19041): bit 31 is the
-//! writer's, set from the moment one claims the lock; the low thirty
+//! A driver initialises the word to zero and hands it only to the
+//! routines, so what is in it is NK's to choose. Bit 31 is the writer's, set from the moment one claims the lock; the low thirty
 //! bits count the readers inside. A writer that has claimed the lock
 //! waits for the readers to leave, and new readers wait for the writer.
 //! Bit 30 is a note that somebody is spinning for the lock; a reader

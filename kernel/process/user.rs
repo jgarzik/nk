@@ -6,6 +6,7 @@
 
 use super::sysdll::{self, MappedSysDll};
 use crate::arch;
+use crate::arch::seh::Context;
 use crate::kcore::thread;
 use crate::memory::{self, PAGE_SIZE};
 use crate::object::object::ObRef;
@@ -19,7 +20,6 @@ use nk_memory::protect::{
 use nk_memory::vad::{ALLOC_GRANULARITY, USER_PROBE_VA};
 use nk_ntabi::mm::SECTION_IMAGE_INFORMATION;
 use nk_ntabi::process as proc_layout;
-use nk_ntabi::seh::x64::{CONTEXT, CONTEXT_CONTROL, CONTEXT_FULL, CONTEXT_SEGMENTS};
 use nk_ntabi::status::*;
 use nk_ntabi::thread as thread_layout;
 use nk_ntabi::user::{
@@ -761,6 +761,7 @@ fn user_thread_trampoline(slot: usize) {
     let start = take_user_start(slot)
         .expect("user_thread_trampoline started without pending UserThreadStart slot");
     let me = thread::CurrentThread::current();
+    crate::kcore::suspend::before_first_entry(start.ctx_va);
     // If terminated before ever entering Ring 3 (e.g. `CREATE_SUSPENDED` thread
     // killed by `NtTerminateProcess`), exit cleanly after freeing `start`.
     if me.is_terminating() {
@@ -895,7 +896,10 @@ pub(crate) fn create_thread(
                     teb.put_cid(core::mem::offset_of!(TEB, ClientId), pid, tid);
                     teb.put_cid(core::mem::offset_of!(TEB, RealClientId), pid, tid);
                     teb.put_u64(core::mem::offset_of!(TEB, ProcessEnvironmentBlock), peb_va);
-                    teb.put_u32(core::mem::offset_of!(TEB, CurrentLocale), 0x0409); // en-US
+                    teb.put_u32(
+                        core::mem::offset_of!(TEB, CurrentLocale),
+                        crate::executive::locale::user(),
+                    );
                     let act_va = teb_va + core::mem::offset_of!(TEB, ActivationStack) as u64;
                     let flc_va = act_va
                         + core::mem::offset_of!(
@@ -939,26 +943,14 @@ pub(crate) fn create_thread(
 
                     // 5. Place initial `CONTEXT` on the user stack for `LdrInitializeThunk`
                     //    to resume via `NtContinue(ctx_va, TRUE)` -> `RtlUserThreadStart(start, param)`.
-                    let ctx_va = (stack_top - 0x40 - size_of::<CONTEXT>() as u64) & !0xFu64;
-                    let target_rsp = stack_top - 0x28; // 16n + 8 at function entry
-                    let mut ctx: CONTEXT = nk_pod::zeroed();
-                    ctx.ContextFlags = CONTEXT_FULL | CONTEXT_CONTROL | CONTEXT_SEGMENTS;
-                    ctx.MxCsr = 0x1F80;
-                    ctx.SegCs = 0x33;
-                    ctx.SegDs = 0x2B;
-                    ctx.SegEs = 0x2B;
-                    ctx.SegFs = 0;
-                    ctx.SegGs = 0x2B;
-                    ctx.SegSs = 0x2B;
-                    ctx.EFlags = 0x202;
-                    ctx.Rip = sysdll.rtl_user_thread_start;
-                    ctx.Rsp = target_rsp;
-                    ctx.Rcx = start_address;
-                    ctx.Rdx = start_param;
-                    ctx.FltSave.ControlWord = 0x027F;
-                    ctx.FltSave.MxCsr = 0x1F80;
-                    ctx.FltSave.MxCsr_Mask = 0xFFFF;
-                    uh.user_out::<CONTEXT>(crate::rt::usize_from_u64(ctx_va))
+                    let ctx_va = (stack_top - 0x40 - size_of::<Context>() as u64) & !0xFu64;
+                    let ctx = arch::initial_user_context(
+                        sysdll.rtl_user_thread_start,
+                        stack_top,
+                        start_address,
+                        start_param,
+                    );
+                    uh.user_out::<Context>(crate::rt::usize_from_u64(ctx_va))
                         .write(ctx)?;
 
                     // Stack pointer when entering `LdrInitializeThunk(ctx_va, ntdll_base)`:
@@ -1018,15 +1010,15 @@ pub(crate) fn create_thread(
         process
             .active_threads_atomic()
             .fetch_add(1, Ordering::AcqRel);
+        // Before anyone else can suspend it as well.
+        if suspended {
+            th.mark_suspended();
+        }
         thread::Thread::publish_cid(&th);
 
         super::notify::dispatch_thread(pid, tid, true);
 
-        if suspended {
-            th.mark_suspended();
-        } else {
-            thread::Thread::begin(&th);
-        }
+        thread::Thread::begin(&th);
         Ok(th)
     })
 }
@@ -1207,15 +1199,16 @@ pub(crate) fn notify_thread_exit(exit_status: NTSTATUS) {
     // SAFETY: `me` is the exiting running thread (`SafeBody`).
     let me_ref = unsafe { &*me };
     super::win32::on_thread_exit(me_ref);
+    // SAFETY: `proc_ptr` is kept alive by `me`'s process reference (`SafeBody`).
+    let proc = unsafe { &*proc_ptr };
     crate::alpc::notify_thread_terminated(
         me.addr(),
         usize::try_from(pid).unwrap_or(0),
         usize::try_from(tid).unwrap_or(0),
         me_ref.create_time(),
+        proc.exception_port().as_ref(),
     );
     super::notify::dispatch_thread(pid, tid, false);
-    // SAFETY: `proc_ptr` is kept alive by `me`'s process reference (`SafeBody`).
-    let proc = unsafe { &*proc_ptr };
     let Some(state) = proc.user_state() else {
         return;
     };

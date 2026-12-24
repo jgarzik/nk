@@ -1470,6 +1470,80 @@ def handle_qmp_marker(session, line, errors, actions, directory=None, console_no
         errors.append(f"QMP action failed for {text!r}: {e}")
 
 
+FATAL_MARKERS = (b"BUGCHECK", b"NK-VERIFY", b"KERNEL PANIC")
+# A guest that prints nothing for this long before its timeout is waiting
+# for something; one that keeps printing is slow.
+STALL_SECONDS = 30.0
+
+
+class SerialTap:
+    """Copy a guest's serial output to `<directory>/serial.log` as it
+    arrives, and note in `serial.times` when each line did.
+
+    `serial.times` has one line for each line of the log: the seconds since
+    the tap started, by the host's clock. `observe` is called with each line,
+    as bytes, from the tap's own thread. `fatal` is set by a line that says
+    the kernel stopped."""
+
+    def __init__(self, proc, directory, observe=None):
+        self.path = directory / "serial.log"
+        self.times_path = directory / "serial.times"
+        self.fatal = threading.Event()
+        self._stream = proc.stdout
+        self._observe = observe
+        self._start = time.monotonic()
+        self._arrivals = []
+        self._thread = threading.Thread(target=self._pump, daemon=True)
+        self._thread.start()
+
+    def join(self, timeout=None):
+        self._thread.join(timeout)
+
+    def text(self):
+        return self.path.read_text(errors="replace") if self.path.exists() else ""
+
+    def pace(self):
+        """What the arrival times say about a boot that ran out of time."""
+        return describe_pace(list(self._arrivals), time.monotonic() - self._start)
+
+    def _line(self, raw, times):
+        now = time.monotonic() - self._start
+        self._arrivals.append(now)
+        times.write(f"{now:.3f}\n")
+        times.flush()
+        if any(marker in raw for marker in FATAL_MARKERS):
+            self.fatal.set()
+        if self._observe is not None:
+            self._observe(raw.rstrip(b"\r"))
+
+    def _pump(self):
+        # Unbuffered copy: a hung boot still leaves what it printed.
+        pending = b""
+        with open(self.path, "wb") as log, open(self.times_path, "w") as times:
+            for chunk in iter(lambda: self._stream.read1(4096), b""):
+                log.write(chunk)
+                log.flush()
+                *lines, pending = (pending + chunk).split(b"\n")
+                for raw in lines:
+                    self._line(raw, times)
+            if pending:
+                self._line(pending, times)
+
+
+def describe_pace(arrivals, elapsed):
+    """One sentence that tells a boot that waited from one that was slow."""
+    if not arrivals:
+        return f"no serial output in {elapsed:.0f} s"
+    quiet = elapsed - arrivals[-1]
+    if quiet >= STALL_SECONDS:
+        return (f"stalled: no serial output for the last {quiet:.0f} s, "
+                f"after line {len(arrivals)}")
+    gap, line = max(((later - earlier, index + 2) for index, (earlier, later)
+                     in enumerate(zip(arrivals, arrivals[1:]))), default=(0.0, 1))
+    return (f"still printing: {len(arrivals)} lines in {elapsed:.0f} s, "
+            f"longest gap {gap:.1f} s before line {line}")
+
+
 def boot(arch, smp, directory, interactive, disk=None, usb=None, usb_kbd=False,
          serial2=False, hotplug=False, nic=None, net_peer=None, memory=None,
          no_i8042=False, vga=None, console_nonce=None, tcg_no_smap=False,
@@ -1495,8 +1569,7 @@ def boot(arch, smp, directory, interactive, disk=None, usb=None, usb_kbd=False,
             proc = subprocess.Popen(cmd, cwd=directory)
             proc.wait()
             return 0, marks, host_errors
-        with open(directory / "serial.log", "wb") as log, \
-                open(directory / "qemu.err", "wb") as err:
+        with open(directory / "qemu.err", "wb") as err:
             proc = subprocess.Popen(
                 cmd, cwd=directory,
                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=err,
@@ -1558,32 +1631,25 @@ def boot(arch, smp, directory, interactive, disk=None, usb=None, usb_kbd=False,
                 qmp_thread = threading.Thread(target=qmp_worker, daemon=True)
                 qmp_thread.start()
 
-            def pump():
-                # Unbuffered copy: a hung boot still leaves what it printed.
+            def observe(line):
                 # Note when each clock mark arrives, by the host's clock.
-                tail = b""
-                for chunk in iter(lambda: proc.stdout.read1(4096), b""):
-                    log.write(chunk)
-                    log.flush()
-                    *lines, tail = (tail + chunk).split(b"\n")
-                    for l in lines:
-                        if b"NK-CLOCK-MARK" in l:
-                            marks.append(time.monotonic())
-                        if net_peer in ("tcpip-peer", "winsock-peer") and NET_TCP_READY_MARKER in l:
-                            net_ready_event.set()
-                        if net_peer == "winsock-peer" and NET_TCP6_READY_MARKER in l:
-                            net_ready6_event.set()
-                        if hotplug and b"NK-QMP-" in l:
-                            with qmp_cond:
-                                qmp_queue.append(l)
-                                qmp_cond.notify()
+                if b"NK-CLOCK-MARK" in line:
+                    marks.append(time.monotonic())
+                if net_peer in ("tcpip-peer", "winsock-peer") and NET_TCP_READY_MARKER in line:
+                    net_ready_event.set()
+                if net_peer == "winsock-peer" and NET_TCP6_READY_MARKER in line:
+                    net_ready6_event.set()
+                if hotplug and b"NK-QMP-" in line:
+                    with qmp_cond:
+                        qmp_queue.append(line)
+                        qmp_cond.notify()
 
-            reader = threading.Thread(target=pump, daemon=True)
-            reader.start()
+            tap = SerialTap(proc, directory, observe)
             try:
                 proc.wait(timeout=TIMEOUT)
             except subprocess.TimeoutExpired:
                 timed_out = TIMEOUT
+                print(f"  {directory.name}: {tap.pace()}")
                 # Release the live QMP worker's socket before hang_evidence
                 # connects to QEMU's single-client qmp.sock.
                 stop_event.set()
@@ -1597,7 +1663,7 @@ def boot(arch, smp, directory, interactive, disk=None, usb=None, usb_kbd=False,
                 with qmp_cond:
                     qmp_cond.notify_all()
                 kill(proc)
-                reader.join()
+                tap.join()
                 if peer_thread:
                     peer_thread.join(timeout=5)
                 if net_thread:
@@ -1721,9 +1787,7 @@ def run_winpe_flat_scenario(name, sc, directory, interactive=False):
             passed = True
             return 0
 
-        serial_path = directory / "serial.log"
         e1g_ready = threading.Event()
-        fatal_seen = threading.Event()
         stop_event = threading.Event()
         host_errors = []
 
@@ -1738,38 +1802,17 @@ def run_winpe_flat_scenario(name, sc, directory, interactive=False):
                 preexec_fn=die_with_parent,
             )
 
-        def reader_fn():
-            pending = b""
-            with open(serial_path, "wb") as sink:
-                while True:
-                    chunk = proc.stdout.read1(4096)
-                    if not chunk:
-                        break
-                    sink.write(chunk)
-                    sink.flush()
-                    pending += chunk
-                    while b"\n" in pending:
-                        raw_line, pending = pending.split(b"\n", 1)
-                        line = raw_line.decode("utf-8", errors="replace")
-                        if "started (E1G60)" in line:
-                            e1g_ready.set()
-                        if "BUGCHECK" in line or "NK-VERIFY" in line or "KERNEL PANIC" in line:
-                            fatal_seen.set()
-                if pending:
-                    line = pending.decode("utf-8", errors="replace")
-                    if "started (E1G60)" in line:
-                        e1g_ready.set()
-                    if "BUGCHECK" in line or "NK-VERIFY" in line or "KERNEL PANIC" in line:
-                        fatal_seen.set()
+        def observe(line):
+            if b"started (E1G60)" in line:
+                e1g_ready.set()
 
-        reader = threading.Thread(target=reader_fn, daemon=True)
-        reader.start()
+        tap = SerialTap(proc, directory, observe)
 
         tcg_scale = 1.0 if kvm_usable("x86_64") else 3.0
         boot_timeout = int(max(TIMEOUT, 150) * tcg_scale)
         deadline = time.monotonic() + boot_timeout
         timed_out = 0
-        while not e1g_ready.is_set() and not fatal_seen.is_set():
+        while not e1g_ready.is_set() and not tap.fatal.is_set():
             if proc.poll() is not None:
                 break
             if time.monotonic() >= deadline:
@@ -1779,9 +1822,9 @@ def run_winpe_flat_scenario(name, sc, directory, interactive=False):
 
         def sleep_while_alive(seconds):
             end = time.monotonic() + seconds * tcg_scale
-            while time.monotonic() < end and proc.poll() is None and not fatal_seen.is_set():
+            while time.monotonic() < end and proc.poll() is None and not tap.fatal.is_set():
                 time.sleep(min(0.25, max(0.0, end - time.monotonic())))
-            return proc.poll() is None and not fatal_seen.is_set()
+            return proc.poll() is None and not tap.fatal.is_set()
 
         nonce = secrets.token_hex(4).upper()
         frame_ppm = directory / "frame_winpe.ppm"
@@ -1820,6 +1863,8 @@ def run_winpe_flat_scenario(name, sc, directory, interactive=False):
             except Exception as exc:
                 host_errors.append(f"QMP WinPE interaction failed: {exc}")
 
+        # Before the evidence is taken: the NMI for it makes the guest print.
+        pace = tap.pace()
         if timed_out and proc.poll() is None:
             try:
                 hang_evidence("x86_64", directory)
@@ -1831,11 +1876,11 @@ def run_winpe_flat_scenario(name, sc, directory, interactive=False):
             kill(proc)
         else:
             proc.wait()
-        reader.join(timeout=5)
+        tap.join(timeout=5)
         if proc.stdout is not None:
             proc.stdout.close()
 
-        text = serial_path.read_text(errors="replace") if serial_path.exists() else ""
+        text = tap.text()
         net_text = _read_winpe_fat_file(winpe_img, "nk-net.txt")
         witness_text = _read_winpe_fat_file(winpe_img, "nk-witness.txt")
 
@@ -1847,7 +1892,7 @@ def run_winpe_flat_scenario(name, sc, directory, interactive=False):
                 screendump.write_png(shot_dir / "winpe.png", w, h, frame_rgb)
             except Exception as exc:
                 host_errors.append(f"screendump decode failed: {exc}")
-        elif not timed_out and not fatal_seen.is_set():
+        elif not timed_out and not tap.fatal.is_set():
             host_errors.append("missing WinPE screendump frame_winpe.ppm")
 
         problems = judge.judge_winpe_flat(
@@ -1863,11 +1908,13 @@ def run_winpe_flat_scenario(name, sc, directory, interactive=False):
             print(f"boot test {name}: FAILED")
             for p in problems:
                 print(f"  {p}")
+            if timed_out:
+                print(f"  {pace}")
             if net_text:
                 print("  X:\\nk-net.txt:")
                 for line in net_text.splitlines()[:20]:
                     print(f"    {line}")
-            print(f"  last serial lines ({serial_path}):")
+            print(f"  last serial lines ({tap.path}):")
             for line in judge.Log(text).tail():
                 print(f"    {line}")
             return 1
@@ -1926,11 +1973,9 @@ def run_winpe_wim_scenario(name, sc, directory, interactive=False):
             passed = True
             return 0
 
-        serial_path = directory / "serial.log"
         e1g_ready = threading.Event()
         setup_started = threading.Event()
         setup_prompt = threading.Event()
-        fatal_seen = threading.Event()
         stop_event = threading.Event()
         host_errors = []
 
@@ -1945,45 +1990,26 @@ def run_winpe_wim_scenario(name, sc, directory, interactive=False):
                 preexec_fn=die_with_parent,
             )
 
-        def reader_fn():
-            setup_pid = None
+        setup_pid = None
 
-            def observe(raw_line):
-                nonlocal setup_pid
-                line = raw_line.decode("utf-8", errors="replace").rstrip("\r")
-                if "started (E1G60)" in line:
-                    e1g_ready.set()
-                if "BUGCHECK" in line or "NK-VERIFY" in line or "KERNEL PANIC" in line:
-                    fatal_seen.set()
-                process = re.fullmatch(
-                    r'ps-new: pid=(\d+) caller=(\d+) image="([^"]+)"', line
-                )
-                if process:
-                    pid, caller, image = process.groups()
-                    name = image.rsplit("\\", 1)[-1].lower()
-                    if name == "setup.exe" and setup_pid is None:
-                        setup_pid = pid
-                        setup_started.set()
-                    elif name == "cmd.exe" and caller == setup_pid:
-                        setup_prompt.set()
+        def observe(raw_line):
+            nonlocal setup_pid
+            line = raw_line.decode("utf-8", errors="replace")
+            if "started (E1G60)" in line:
+                e1g_ready.set()
+            process = re.fullmatch(
+                r'ps-new: pid=(\d+) caller=(\d+) image="([^"]+)"', line
+            )
+            if process:
+                pid, caller, image = process.groups()
+                image_name = image.rsplit("\\", 1)[-1].lower()
+                if image_name == "setup.exe" and setup_pid is None:
+                    setup_pid = pid
+                    setup_started.set()
+                elif image_name == "cmd.exe" and caller == setup_pid:
+                    setup_prompt.set()
 
-            pending = b""
-            with open(serial_path, "wb") as sink:
-                while True:
-                    chunk = proc.stdout.read1(4096)
-                    if not chunk:
-                        break
-                    sink.write(chunk)
-                    sink.flush()
-                    pending += chunk
-                    while b"\n" in pending:
-                        raw_line, pending = pending.split(b"\n", 1)
-                        observe(raw_line)
-                if pending:
-                    observe(pending)
-
-        reader = threading.Thread(target=reader_fn, daemon=True)
-        reader.start()
+        tap = SerialTap(proc, directory, observe)
 
         tcg_scale = 1.0 if kvm_usable("x86_64") else 3.0
         boot_timeout = int(max(TIMEOUT, 150) * tcg_scale)
@@ -1991,7 +2017,7 @@ def run_winpe_wim_scenario(name, sc, directory, interactive=False):
         timed_out = 0
 
         def guest_alive():
-            return proc.poll() is None and not fatal_seen.is_set()
+            return proc.poll() is None and not tap.fatal.is_set()
 
         def sleep_while_alive(seconds):
             end = time.monotonic() + seconds * tcg_scale
@@ -2008,6 +2034,16 @@ def run_winpe_wim_scenario(name, sc, directory, interactive=False):
             try:
                 session = QmpSession(directory, stop_event=stop_event)
                 try:
+                    # Setup's window takes the keyboard when it opens, and
+                    # covers a prompt opened before it: let it open first.
+                    setup_ppm = directory / "frame_winpe_setup_window.ppm"
+                    while guest_alive() and time.monotonic() < deadline:
+                        session.execute("screendump", {"filename": str(setup_ppm.resolve())})
+                        if screendump.setup_window_visible(*screendump.read_ppm(setup_ppm)):
+                            break
+                        time.sleep(0.5)
+                    else:
+                        host_errors.append("Windows Setup did not show its first page")
                     while not setup_prompt.is_set() and guest_alive():
                         remaining = deadline - time.monotonic()
                         if remaining <= 0:
@@ -2088,6 +2124,8 @@ def run_winpe_wim_scenario(name, sc, directory, interactive=False):
             except Exception as exc:
                 host_errors.append(f"QMP WinPE WIM interaction failed: {exc}")
 
+        # Before the evidence is taken: the NMI for it makes the guest print.
+        pace = tap.pace()
         if timed_out and proc.poll() is None:
             try:
                 hang_evidence("x86_64", directory)
@@ -2099,11 +2137,11 @@ def run_winpe_wim_scenario(name, sc, directory, interactive=False):
             kill(proc)
         else:
             proc.wait()
-        reader.join(timeout=5)
+        tap.join(timeout=5)
         if proc.stdout is not None:
             proc.stdout.close()
 
-        text = serial_path.read_text(errors="replace") if serial_path.exists() else ""
+        text = tap.text()
         net_text = _read_winpe_fat_file(winpe_img, "nk-net.txt")
         witness_text = _read_winpe_fat_file(winpe_img, "nk-witness.txt")
 
@@ -2115,7 +2153,7 @@ def run_winpe_wim_scenario(name, sc, directory, interactive=False):
                 screendump.write_png(shot_dir / "winpe-wim.png", w, h, frame_rgb)
             except Exception as exc:
                 host_errors.append(f"screendump decode failed: {exc}")
-        elif not timed_out and not fatal_seen.is_set():
+        elif not timed_out and not tap.fatal.is_set():
             host_errors.append("missing WinPE WIM screendump frame_winpe_wim.ppm")
 
         problems = judge.judge_winpe_wim(
@@ -2131,11 +2169,13 @@ def run_winpe_wim_scenario(name, sc, directory, interactive=False):
             print(f"boot test {name}: FAILED")
             for p in problems:
                 print(f"  {p}")
+            if timed_out:
+                print(f"  {pace}")
             if net_text:
                 print("  C:\\nk-net.txt:")
                 for line in net_text.splitlines()[:20]:
                     print(f"    {line}")
-            print(f"  last serial lines ({serial_path}):")
+            print(f"  last serial lines ({tap.path}):")
             for line in judge.Log(text).tail():
                 print(f"    {line}")
             return 1
@@ -2220,9 +2260,7 @@ def run_win10_ntfs_scenario(name, sc, directory, interactive=False):
             passed = True
             return 0
 
-        serial_path = directory / "serial.log"
         checkpoint_ready = threading.Event()
-        fatal_seen = threading.Event()
         stop_event = threading.Event()
 
         with open(directory / "qemu.err", "wb") as err_file:
@@ -2236,34 +2274,14 @@ def run_win10_ntfs_scenario(name, sc, directory, interactive=False):
                 preexec_fn=die_with_parent,
             )
 
-        def reader_fn():
-            checkpoint = judge.Win10NtfsCheckpoint()
+        checkpoint = judge.Win10NtfsCheckpoint()
 
-            def observe(raw_line):
-                line = raw_line.decode("utf-8", errors="replace").strip()
-                if "BUGCHECK" in line or "NK-VERIFY" in line or "KERNEL PANIC" in line:
-                    fatal_seen.set()
-                checkpoint.observe(line)
-                if checkpoint.ready():
-                    checkpoint_ready.set()
+        def observe(line):
+            checkpoint.observe(line.decode("utf-8", errors="replace").strip())
+            if checkpoint.ready():
+                checkpoint_ready.set()
 
-            pending = b""
-            with open(serial_path, "wb") as sink:
-                while True:
-                    chunk = proc.stdout.read1(4096)
-                    if not chunk:
-                        break
-                    sink.write(chunk)
-                    sink.flush()
-                    pending += chunk
-                    while b"\n" in pending:
-                        raw_line, pending = pending.split(b"\n", 1)
-                        observe(raw_line)
-                if pending:
-                    observe(pending)
-
-        reader = threading.Thread(target=reader_fn, daemon=True)
-        reader.start()
+        tap = SerialTap(proc, directory, observe)
 
         tcg_scale = 1.0 if kvm_usable("x86_64") else 3.0
         boot_timeout = int(max(TIMEOUT, 240) * tcg_scale)
@@ -2271,7 +2289,7 @@ def run_win10_ntfs_scenario(name, sc, directory, interactive=False):
         timed_out = 0
         premature_exit = None
 
-        while not checkpoint_ready.is_set() and not fatal_seen.is_set():
+        while not checkpoint_ready.is_set() and not tap.fatal.is_set():
             rc = proc.poll()
             if rc is not None:
                 premature_exit = rc
@@ -2281,6 +2299,8 @@ def run_win10_ntfs_scenario(name, sc, directory, interactive=False):
                 break
             time.sleep(0.25)
 
+        # Before the evidence is taken: the NMI for it makes the guest print.
+        pace = tap.pace()
         if timed_out and proc.poll() is None:
             try:
                 hang_evidence("x86_64", directory)
@@ -2302,11 +2322,11 @@ def run_win10_ntfs_scenario(name, sc, directory, interactive=False):
             kill(proc)
         else:
             proc.wait()
-        reader.join(timeout=5)
+        tap.join(timeout=5)
         if proc.stdout is not None:
             proc.stdout.close()
 
-        text = serial_path.read_text(errors="replace") if serial_path.exists() else ""
+        text = tap.text()
         if checkpoint_ready.is_set():
             premature_exit = None
         problems = judge.judge_win10_ntfs(
@@ -2319,7 +2339,9 @@ def run_win10_ntfs_scenario(name, sc, directory, interactive=False):
             print(f"boot test {name}: FAILED")
             for p in problems:
                 print(f"  {p}")
-            print(f"  last serial lines ({serial_path}):")
+            if timed_out:
+                print(f"  {pace}")
+            print(f"  last serial lines ({tap.path}):")
             for line in judge.Log(text).tail():
                 print(f"    {line}")
             return 1

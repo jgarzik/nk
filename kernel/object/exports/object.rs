@@ -59,7 +59,7 @@ pub(crate) unsafe extern "C" fn ObCreateObjectType(
     let length = unsafe { (*name).Length };
     if length == 0
         || length % 2 != 0
-        || info.InvalidAttributes & 0xFFFE_E00D != 0
+        || info.InvalidAttributes & !nk_ntabi::ob::OBJ_VALID_ATTRIBUTES != 0
         || usize::from(info.Length) != size_of::<OBJECT_TYPE_INITIALIZER>()
         || info.ObjectTypeFlags >> 8 >= 2
     {
@@ -462,6 +462,7 @@ pub(crate) unsafe extern "C" fn ObSetHandleAttributes(
         nk_object::handles::Attributes {
             inherit,
             protect_from_close,
+            audit_on_close: false,
         },
         &rq,
     )
@@ -855,7 +856,7 @@ pub(crate) unsafe extern "C" fn ObInsertObject(
     new_object: *mut *mut c_void,
     handle: *mut nk_ntabi::ob::Handle,
 ) -> NTSTATUS {
-    use nk_ntabi::ob::{OBJ_EXCLUSIVE, OBJ_INHERIT, OBJ_OPENIF, OBJ_PERMANENT};
+    use nk_ntabi::ob::{OBJ_EXCLUSIVE, OBJ_INHERIT};
     if object.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
@@ -913,10 +914,10 @@ pub(crate) unsafe extern "C" fn ObInsertObject(
     }
     let ty = creator_ref.object_type();
     let is_dir = core::ptr::eq(ty, &raw const DIRECTORY_TYPE);
-    let parent = if path.is_empty() {
-        None
-    } else {
-        super::super::resolve_parent_dir_ref(start.as_ref(), &path)
+    let parent = super::super::resolve_parent_dir_ref(start.as_ref(), &path, attributes, ty);
+    let parent = match parent {
+        Ok(parent) => parent,
+        Err(st) => return st.as_raw(),
     };
     let mapping = ty.generic_mapping_copy();
     let sec_required = (ty.initializer().ObjectTypeFlags & SECURITY_REQUIRED) != 0;
@@ -1001,16 +1002,7 @@ pub(crate) unsafe extern "C" fn ObInsertObject(
         // SAFETY: `creator_ref` keeps `body` alive; keep any `OBJ_OPENIF` match
         // name-pinned through access checking and handle insertion.
         let inserted = unsafe {
-            super::super::insert_named_ref(
-                start.as_ref(),
-                &path,
-                body,
-                ty,
-                attributes & OBJ_PERMANENT != 0,
-                attributes & OBJ_OPENIF != 0,
-                super::super::is_case_insensitive(attributes, Some(ty)),
-                probe_mode,
-            )
+            super::super::insert_named_ref(start.as_ref(), &path, body, ty, attributes, probe_mode)
         };
         drop(start);
         match inserted {
@@ -1075,10 +1067,11 @@ pub(crate) unsafe extern "C" fn ObInsertObject(
             super::super::handle::is_kernel_handle_open_raw(probe_mode.is_kernel(), attributes);
         let opened = target_ref.open_handle_with_reason(
             granted,
-            nk_object::handles::Attributes {
-                inherit: attributes & OBJ_INHERIT != 0,
-                protect_from_close: false,
-            },
+            nk_object::handles::Attributes::inheritable(attributes & OBJ_INHERIT != 0)
+                // SAFETY: caller supplied null or a live `ACCESS_STATE`.
+                .with_audit_on_close(unsafe {
+                    super::super::handle::generates_on_close(access_state)
+                }),
             kernel_handle,
             u32::from(existed),
         );

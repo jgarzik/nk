@@ -18,12 +18,13 @@ tables, capture handles, and dispatch live in `kernel/syscall/` and
 ```text
 Ring 3: mov r10, rcx; mov eax, nr; syscall
   --> SWAPGS -> kernel RSP0 -> save KTRAP_FRAME + KEXCEPTION_FRAME
-      set PreviousMode = UserMode, enable IRQs
+      set PreviousMode = UserMode, record the frame, enable IRQs
   --> Dispatch by nr:
         0..471          : NT SSDT -> copy stack args -> Nt* handler
         0x1000..=0x1523 : Shadow SSDT -> ensure_gui_thread -> win32k
         otherwise       : STATUS_INVALID_SYSTEM_SERVICE
-  --> Check User APC -> restore PreviousMode & frame -> SWAPGS -> SYSRETQ
+  --> Suspend if put off, deliver a user APC (`suspend::before_user`)
+      disable IRQs -> restore PreviousMode & frame -> SWAPGS -> SYSRETQ
 ```
 
 arm64 (`kernel/arch/aarch64/user.rs`) follows the same dispatch path via EL0

@@ -87,6 +87,7 @@ pub(crate) fn create_file_captured(
         process_handle: attributes & OBJ_KERNEL_HANDLE == 0,
         force_kernel_handle: false,
         ea_buffer: ea_data,
+        dos_devices: crate::object::Whose::caller(attributes),
         qos,
         driver_ctx,
     };
@@ -284,6 +285,7 @@ pub(super) fn query_attributes_file_core(
         },
         inherit: false,
         process_handle: false,
+        dos_devices: crate::object::Whose::caller(oa_attrs),
         ..Extra::default()
     };
     let (ob, _, _) = file::open_object_as(&req, &name, &extra, rq)?;
@@ -877,6 +879,7 @@ pub(super) fn query_full_attributes_file_core(
         },
         inherit: false,
         process_handle: false,
+        dos_devices: crate::object::Whose::caller(oa_attrs),
         ..Extra::default()
     };
     let (ob, _, _) = file::open_object_as(&req, &name, &extra, rq)?;
@@ -919,6 +922,7 @@ pub(super) fn delete_file_core(rq: &Requestor<'_>, oa: CapturedObjectAttributes)
         },
         inherit: false,
         process_handle: false,
+        dos_devices: crate::object::Whose::caller(oa_attrs),
         ..Extra::default()
     };
     let (ob, _, _) = file::open_object_as(&req, &name, &extra, rq)?;
@@ -1021,6 +1025,7 @@ pub(super) fn create_named_pipe_file_core(
         ea_buffer: None,
         qos,
         driver_ctx: super::file::DriverCreateContext::EMPTY,
+        dos_devices: crate::object::Whose::caller(oa_attrs),
     };
     let (pending, result) = file::open_pending_as(&req, &name, &extra, rq)?;
     let iosb = IO_STATUS_BLOCK {

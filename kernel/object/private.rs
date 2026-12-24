@@ -9,9 +9,9 @@
 //! descriptor may hold). The list of namespaces is the namespace's, under
 //! its lock (`super::register_private`).
 //!
-//! Boundary descriptor flags: bit 1 returns `STATUS_ACCESS_VIOLATION`, and
-//! bit 0 (`BOUNDARY_DESCRIPTOR_ADD_APPCONTAINER_SID`) folds the caller's
-//! AppContainer package SID into the boundary's SID set when present.
+//! Boundary descriptor flags: bit 0 (`BOUNDARY_DESCRIPTOR_ADD_APPCONTAINER_SID`)
+//! folds the caller's AppContainer package SID into the boundary's SID set
+//! when present; the other bits mean nothing and are not refused.
 //! `OBJ_EXCLUSIVE` makes the directory exclusive to the creating process.
 
 #![deny(unsafe_code)]
@@ -36,7 +36,6 @@ fn key(bytes: &[u8], holder: bool) -> Result<Vec<u8>, NtError> {
         boundary::Error::DuplicateName => nk_ntabi::nt_err!(STATUS_DUPLICATE_NAME),
         boundary::Error::DuplicateLabel => nk_ntabi::nt_err!(STATUS_DUPLICATE_OBJECTID),
         boundary::Error::NoMemory => nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES),
-        boundary::Error::AccessViolation => nk_ntabi::nt_err!(STATUS_ACCESS_VIOLATION),
     })?;
     if holder || parsed.add_appcontainer_sid() {
         token_slot = crate::security::token::snapshot_current_effective();
@@ -97,6 +96,7 @@ pub(super) fn create_private_namespace_core(
         &[],
         attributes & !nk_ntabi::ob::OBJ_OPENIF,
         descriptor.as_deref(),
+        None,
         rq,
     )?;
     // The handle is claimed before the boundary names the directory, so
@@ -105,10 +105,7 @@ pub(super) fn create_private_namespace_core(
     let pending = handle::PendingHandle::reserve_typed(
         &directory,
         object::DIRECTORY_TYPE.resolve_access(desired_access),
-        Attributes {
-            inherit: attributes & OBJ_INHERIT != 0,
-            protect_from_close: false,
-        },
+        Attributes::inheritable(attributes & OBJ_INHERIT != 0),
         handle::is_kernel_handle_open(rq, attributes),
     )?;
     super::register_private(key, &directory)?;
@@ -134,10 +131,7 @@ pub(super) fn open_private_namespace_core(
     let pending = handle::PendingHandle::reserve_typed(
         &directory,
         granted,
-        Attributes {
-            inherit: attributes & OBJ_INHERIT != 0,
-            protect_from_close: false,
-        },
+        Attributes::inheritable(attributes & OBJ_INHERIT != 0),
         handle::is_kernel_handle_open(rq, attributes),
     )?;
     Ok(pending)

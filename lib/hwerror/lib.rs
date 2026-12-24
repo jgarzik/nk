@@ -5,9 +5,9 @@
 //! configured for each kind of source, and the error record made of a
 //! report.
 //!
-//! The numbers are those of the pinned Windows kernel's code
-//! (`WheaAddErrorSourceDeviceDriver`, `WheapInitializeErrorSource`,
-//! `WheapAddErrorSource`, `WheaRemoveErrorSource`).
+//! The structures, the error source types and the states are `ntddk.h`'s
+//! and the public symbols'. The default counts and sizes, and which state
+//! allows which call, are not measured (`doc/BUGS.md`).
 //!
 //! `lib/hwerror` contains pure record/source logic with `#![forbid(unsafe_code)]`
 //! for all production code.

@@ -14,14 +14,15 @@
 //!   control bit that describes it (defaulted, present, auto-inherited,
 //!   protected). An object with no descriptor yields an empty one.
 //! - Query: the parts are laid out owner, group, DACL, SACL: the order
-//!   Windows shows for the first three, and the pinned kernel's code
-//!   for the SACL.
+//!   Windows shows `nkc-se` (`oracle/nkc-se.txt`) for the first three;
+//!   `NtQuerySecurityObject` on Windows 10 19045.2006 puts the SACL last.
 //! - Set: a SACL named and not marked present leaves the object
 //!   without one. Its "present" and "defaulted" bits follow the new
 //!   list; "protected" and "auto-inherited" are left as they were.
 //!
-//! Set, as Windows shows a driver and the pinned kernel's code
-//! (`RtlpSetSecurityObject`) decides:
+//! Set, as Windows shows `nkc-se` (`oracle/nkc-se.txt`), but for what
+//! concerns the SACL and the "protected" and "auto-inherited" bits, which
+//! it does not ask about (`doc/BUGS.md`):
 //! - The descriptor that results must have an owner and a group, the
 //!   new one if it is named and else the object's: without the owner
 //!   `STATUS_INVALID_OWNER`, then without the group

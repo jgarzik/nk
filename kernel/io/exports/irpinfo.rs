@@ -477,19 +477,42 @@ pub(crate) unsafe extern "C" fn IoRaiseHardError(
 }
 
 /// [`IoRaiseInformationalHardError`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-ioraiseinformationalharderror):
-/// log an informational hard error and return `0` (FALSE: no interactive popup
-/// was queued).
+/// have a system thread tell the user, without waiting. False if nobody
+/// will be told.
 ///
 /// # Safety
-/// `string` is null or a valid `UNICODE_STRING`.
+/// `string` is null or a valid `UNICODE_STRING`; `thread` is null or a live
+/// thread object.
 pub(crate) unsafe extern "C" fn IoRaiseInformationalHardError(
     error_status: NTSTATUS,
-    _string: *const UNICODE_STRING,
-    _thread: *mut crate::kcore::thread::Thread,
+    string: *const UNICODE_STRING,
+    thread: *mut crate::kcore::thread::Thread,
 ) -> u8 {
-    kprintln!(
-        "io: IoRaiseInformationalHardError status={:#x}",
-        error_status.cast_unsigned()
-    );
-    0
+    let disabled = if thread.is_null() {
+        crate::process::thread_hard_errors_disabled(&crate::kcore::thread::CurrentThread::current())
+    } else {
+        // SAFETY: per the contract, a live thread object (`SafeBody`).
+        crate::process::thread_hard_errors_disabled(unsafe { &*thread })
+    };
+    if disabled {
+        return 0;
+    }
+    let text = if string.is_null() {
+        None
+    } else {
+        // SAFETY: per the contract, a valid string.
+        match unsafe {
+            crate::syscall::capture::ddi::capture_unicode_string(
+                string,
+                crate::syscall::capture::PreviousMode::Kernel,
+            )
+        } {
+            Ok(text) => Some(text),
+            Err(_) => return 0,
+        }
+    };
+    u8::from(crate::executive::harderror::inform(
+        error_status.cast_unsigned(),
+        text,
+    ))
 }

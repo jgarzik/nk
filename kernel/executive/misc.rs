@@ -1,5 +1,5 @@
-//! Executive miscellaneous kernel helpers: locale/UI language, NLS section
-//! mapping, boot serialization, hard-error logging, and system shutdown
+//! Executive miscellaneous kernel helpers: NLS section
+//! mapping, boot serialization, and system shutdown
 //! (`ARCH-C4`, relocated from `ps::info`).
 
 #![deny(unsafe_code)]
@@ -7,20 +7,6 @@
 
 use crate::syscall::capture::Requestor;
 use nk_ntabi::status::*;
-
-/// The UI language Windows was installed in, as NK answers it: en-US.
-pub(super) const INSTALL_UI_LANGUAGE: u16 = 0x0409;
-
-/// Core implementation of `NtFlushInstallUILanguage`.
-pub(super) fn flush_install_ui_language(rq: &Requestor<'_>, install_ui_language: u16) -> NtResult {
-    if !rq.has_privilege(nk_security::token::SE_TCB_PRIVILEGE) {
-        return Err(nk_ntabi::nt_err!(STATUS_ACCESS_DENIED));
-    }
-    if install_ui_language != INSTALL_UI_LANGUAGE {
-        return Err(nk_ntabi::nt_err!(STATUS_UNSUCCESSFUL));
-    }
-    Ok(NtSuccess::SUCCESS)
-}
 
 /// Core implementation of `NtInitializeNlsFiles`: map `locale.nls` into the
 /// calling process, returning `(base, size)`.
@@ -63,23 +49,4 @@ pub(super) fn shutdown_system(rq: &Requestor<'_>, action: u32) -> NtResult {
         }
     }
     Ok(NtSuccess::SUCCESS)
-}
-
-/// Log a captured `NtRaiseHardError` notification.
-pub(super) fn log_hard_error(
-    error_status: NTSTATUS,
-    number_of_parameters: u32,
-    ps: [usize; 4],
-    msg: Option<&str>,
-) {
-    kprintln!(
-        "ex: NtRaiseHardError status={:#010x} nparams={} p0={:#x} p1={:#x} p2={:#x} p3={:#x} msg={:?}",
-        error_status.cast_unsigned(),
-        number_of_parameters,
-        ps[0],
-        ps[1],
-        ps[2],
-        ps[3],
-        msg.unwrap_or("")
-    );
 }

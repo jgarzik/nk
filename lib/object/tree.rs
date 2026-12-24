@@ -28,6 +28,7 @@
 //! | `\` | the root directory |
 //! | relative, empty | the starting directory |
 //! | an empty component: `\\A`, `\A\\B`, `\A\` below a directory | `NameInvalid` |
+//! | a second `\` after `\??` | nothing: `\??\\C:` is `\??\C:` |
 //! | a component before the last is missing | `PathNotFound` |
 //! | the last component is missing | `NameNotFound` |
 //! | an object with components after it | that object and the remainder |
@@ -48,16 +49,42 @@
 //! A link as the last component is followed too, unless the caller asks
 //! for the link itself ([`Options::open_link`]).
 //!
+//! # Shadow directories
+//!
+//! A directory may have a shadow ([`Tree::set_shadow`]): a name the
+//! directory lacks is then looked for in the shadow, in the shadow's own,
+//! and so on. That is for finding only. A new entry goes into the
+//! directory the path names ([`Options::own_entries`]), even if the shadow
+//! has the name; every directory on the way to it must be found without a
+//! shadow; and an enumeration shows a directory's own entries. A
+//! subdirectory that both have is the directory's own, and hides all that
+//! is below the shadow's.
+//!
+//! A shadow is older than the directory it is behind, so shadows never lead
+//! round in a ring. How many are behind one another has no limit, as on
+//! Windows, but one look-up looks in [`MAX_SHADOW_STEPS`] of them at most.
+//!
+//! The directories a look-up reports having searched, for the caller to
+//! check `DIRECTORY_TRAVERSE` on, are those the path goes through and not
+//! their shadows. Windows does not check a shadow either: whoever put it
+//! there had a handle with that access, and all who may search the
+//! directory see through it.
+//!
 //! # `\??`, `\GLOBAL??` and `\DosDevices`
 //!
 //! On Windows `\??` is not an entry of the root: it names the calling
 //! process's DOS-devices directory, and the system-wide one is
 //! `\GLOBAL??`. Here, an absolute path whose first component is `??`
-//! continues in [`Options::dos_devices`] or, when that is `None`, in the
-//! directory called `GLOBAL??` in the root. With neither, `??` is an
-//! ordinary name. A relative path gets no such treatment. `\DosDevices`
-//! is an ordinary symbolic link to `\??` that the kernel creates at
-//! boot, as it creates `\GLOBAL??`.
+//! continues in the directory [`Options::dos_devices`] says, the
+//! caller's own or the one called `GLOBAL??` in the root. Without that,
+//! `??` is an ordinary name. A relative path gets no such treatment.
+//! `\DosDevices` is an ordinary symbolic link to `\??` that the kernel
+//! creates at boot, as it creates `\GLOBAL??`.
+//!
+//! A caller's own directory is a shadow of `\GLOBAL??`'s. Which it is
+//! takes finding out, and most paths never come to `\??`, by themselves or
+//! through a link; so a path may be read without saying
+//! ([`DosDevices::Unsaid`]), and again if it turns out to matter.
 
 use crate::MAX_LINK_DEPTH;
 use alloc::vec::Vec;
@@ -67,6 +94,11 @@ const SEPARATOR: u16 = 0x5C;
 const DOS_DEVICES: [u16; 2] = [0x3F; 2];
 /// `GLOBAL??`.
 const GLOBAL_DOS_DEVICES: [u16; 8] = [0x47, 0x4C, 0x4F, 0x42, 0x41, 0x4C, 0x3F, 0x3F];
+
+/// How many shadows one look-up looks in, over all the components of its
+/// path and of the links it follows. Anybody can put directories behind one
+/// another without end, and the look-up has the namespace locked.
+pub const MAX_SHADOW_STEPS: usize = 4096;
 
 /// Why a path did not do what was asked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -92,6 +124,9 @@ pub enum Error {
     /// More than [`MAX_LINK_DEPTH`] symbolic links: a ring, or a chain
     /// too long (`STATUS_OBJECT_NAME_NOT_FOUND`).
     TooManyLinks,
+    /// More than [`MAX_SHADOW_STEPS`] shadows looked in along one path
+    /// (`STATUS_INSUFFICIENT_RESOURCES`).
+    TooManyShadows,
     /// The directory still has entries, or is still an entry itself
     /// (`STATUS_DIRECTORY_NOT_EMPTY`). No driver sees this: a Windows
     /// directory lives as long as its entries do, and so does the
@@ -99,6 +134,9 @@ pub enum Error {
     NotEmpty,
     /// No memory; nothing was changed (`STATUS_INSUFFICIENT_RESOURCES`).
     NoMemory,
+    /// The path came to `\??`, and the caller had not said what that is
+    /// ([`DosDevices::Unsaid`]). Nothing was changed.
+    DosDevicesUnsaid,
 }
 
 /// Names a directory of one tree. It stops naming anything when the
@@ -117,6 +155,18 @@ impl DirId {
     };
 }
 
+/// What `\??` is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DosDevices {
+    /// `\GLOBAL??`.
+    Global,
+    /// This directory.
+    At(DirId),
+    /// Not known: a path that comes to `\??` is refused with
+    /// [`Error::DosDevicesUnsaid`].
+    Unsaid,
+}
+
 /// How to read a path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Options {
@@ -129,8 +179,10 @@ pub struct Options {
     /// of following it: what `ZwOpenSymbolicLinkObject` needs, and
     /// `OBJ_OPENLINK`.
     pub open_link: bool,
-    /// The directory `\??` names; `None` for `\GLOBAL??`.
-    pub dos_devices: Option<DirId>,
+    /// What `\??` is.
+    pub dos_devices: DosDevices,
+    /// Look in no directory's shadow, as whatever adds an entry does.
+    pub own_entries: bool,
 }
 
 impl Options {
@@ -139,7 +191,8 @@ impl Options {
         Self {
             case_insensitive,
             open_link: false,
-            dos_devices: None,
+            dos_devices: DosDevices::Global,
+            own_entries: false,
         }
     }
 }
@@ -208,6 +261,8 @@ struct Entry<T> {
 struct Directory<T> {
     serial: u64,
     entries: Vec<Entry<T>>,
+    /// Where a name that is not in `entries` is looked for next.
+    shadow: Option<DirId>,
 }
 
 /// Where one pass over a path ended.
@@ -227,6 +282,16 @@ enum Stop {
         begin: usize,
         end: usize,
     },
+}
+
+/// What one look-up keeps count of, over all the paths it reads.
+struct Trail<'v> {
+    /// Every directory a path goes through is pushed here, if anywhere, so
+    /// callers can enforce `DIRECTORY_TRAVERSE`; a shadow that is looked in
+    /// is not, since nobody is refused for want of access to one.
+    visited: Option<&'v mut Vec<DirId>>,
+    /// How many shadows may still be looked in.
+    steps: usize,
 }
 
 enum Step {
@@ -304,22 +369,81 @@ impl<T> Tree<T> {
     }
 
     /// The directory `\??` names, if there is one.
-    fn dos_devices(&self, options: Options) -> Option<DirId> {
-        match options.dos_devices {
-            Some(dir) => self.entries_of(dir).map(|_| dir),
-            None => self.root.iter().find_map(|e| match e.node {
+    fn dos_devices(&self, options: Options) -> Result<Option<DirId>, Error> {
+        Ok(match options.dos_devices {
+            DosDevices::Unsaid => return Err(Error::DosDevicesUnsaid),
+            DosDevices::At(dir) => self.entries_of(dir).map(|_| dir),
+            DosDevices::Global => self.root.iter().find_map(|e| match e.node {
                 Node::Directory(dir) if nk_rtl::names_equal(&e.name, &GLOBAL_DOS_DEVICES) => {
                     Some(dir)
                 }
                 _ => None,
             }),
+        })
+    }
+
+    /// The directory `dir` falls back on, if it has one still in the tree.
+    fn shadow_of(&self, dir: DirId) -> Option<DirId> {
+        // The root's index is past the end of any table.
+        let directory = self.directories.get(dir.index)?.as_ref()?;
+        let shadow = directory
+            .shadow
+            .filter(|_| directory.serial == dir.serial)?;
+        self.entries_of(shadow).map(|_| shadow)
+    }
+
+    /// The entry of `dir` called `name`, and the directory it is in: `dir`,
+    /// or the first of its shadows that has the name. Each shadow looked in
+    /// takes one of `steps`.
+    fn find_entry(
+        &self,
+        mut dir: DirId,
+        name: &[u16],
+        options: Options,
+        steps: &mut usize,
+    ) -> Result<Option<(DirId, usize)>, Error> {
+        loop {
+            let Some(entries) = self.entries_of(dir) else {
+                return Ok(None);
+            };
+            if let Some(index) = find(entries, name, options.case_insensitive) {
+                return Ok(Some((dir, index)));
+            }
+            let Some(shadow) = self.shadow_of(dir).filter(|_| !options.own_entries) else {
+                return Ok(None);
+            };
+            *steps = steps.checked_sub(1).ok_or(Error::TooManyShadows)?;
+            dir = shadow;
         }
+    }
+
+    /// From now on a name `dir` lacks is looked for in `shadow`, or
+    /// nowhere. `PathNotFound` if either is not in the tree, and
+    /// `NameInvalid` for a shadow of the root, or one that is not older
+    /// than `dir`, which its own shadows might lead back to.
+    pub fn set_shadow(&mut self, dir: DirId, shadow: Option<DirId>) -> Result<(), Error> {
+        if dir == DirId::ROOT {
+            return Err(Error::NameInvalid);
+        }
+        if self.entries_of(dir).is_none() {
+            return Err(Error::PathNotFound);
+        }
+        if let Some(shadow) = shadow {
+            if self.entries_of(shadow).is_none() {
+                return Err(Error::PathNotFound);
+            }
+            if shadow.serial >= dir.serial {
+                return Err(Error::NameInvalid);
+            }
+        }
+        if let Some(Some(directory)) = self.directories.get_mut(dir.index) {
+            directory.shadow = shadow;
+        }
+        Ok(())
     }
 
     /// Walk `path` once, as far as its end, an object or a link to
     /// follow. `reparsed`: the path came from a symbolic link.
-    /// Every directory whose entries are searched is pushed to `visited`
-    /// (when `Some`) so callers can enforce `DIRECTORY_TRAVERSE`.
     fn walk_once(
         &self,
         start: Option<DirId>,
@@ -327,7 +451,7 @@ impl<T> Tree<T> {
         options: Options,
         follow_last: bool,
         reparsed: bool,
-        mut visited: Option<&mut Vec<DirId>>,
+        trail: &mut Trail<'_>,
     ) -> Result<Step, Error> {
         let absolute = start.is_none();
         let leading = path.first() == Some(&SEPARATOR);
@@ -360,12 +484,12 @@ impl<T> Tree<T> {
             }
             let name = &path[begin..end];
             let last = end == path.len();
-            if let Some(ref mut list) = visited {
+            if let Some(list) = &mut trail.visited {
                 list.try_reserve(1).map_err(|_| Error::NoMemory)?;
                 list.push(dir);
             }
             let alias = if absolute && at == 0 && name == DOS_DEVICES {
-                self.dos_devices(options)
+                self.dos_devices(options)?
             } else {
                 None
             };
@@ -374,17 +498,21 @@ impl<T> Tree<T> {
                     return Ok(Step::Stop(Stop::Directory(dos_devices)));
                 }
                 dir = dos_devices;
-                at = end;
+                // Windows makes nothing of a second backslash here, and
+                // here alone.
+                at = end + usize::from(path.get(end + 1) == Some(&SEPARATOR));
                 continue;
             }
-            let entries = self.entries_of(dir).ok_or(Error::PathNotFound)?;
-            let Some(index) = find(entries, name, options.case_insensitive) else {
+            let Some((dir_found, index)) = self.find_entry(dir, name, options, &mut trail.steps)?
+            else {
                 return if last {
                     Ok(Step::Stop(Stop::Missing { dir, begin, end }))
                 } else {
                     Err(Error::PathNotFound)
                 };
             };
+            dir = dir_found;
+            let entries = self.entries_of(dir).ok_or(Error::PathNotFound)?;
             match &entries[index].node {
                 Node::Directory(below) if !last => {
                     dir = *below;
@@ -424,22 +552,19 @@ impl<T> Tree<T> {
         path: &[u16],
         options: Options,
         follow_last: bool,
-        mut visited: Option<&mut Vec<DirId>>,
+        visited: Option<&mut Vec<DirId>>,
         mut links: Option<&mut Vec<&'a T>>,
     ) -> Result<(Option<Vec<u16>>, Stop), Error> {
         let mut start = start;
         let mut replaced: Option<Vec<u16>> = None;
+        let mut trail = Trail {
+            visited,
+            steps: MAX_SHADOW_STEPS,
+        };
         for _ in 0..=MAX_LINK_DEPTH {
             let reparsed = replaced.is_some();
             let current = replaced.as_deref().unwrap_or(path);
-            match self.walk_once(
-                start,
-                current,
-                options,
-                follow_last,
-                reparsed,
-                visited.as_deref_mut(),
-            )? {
+            match self.walk_once(start, current, options, follow_last, reparsed, &mut trail)? {
                 Step::Stop(stop) => return Ok((replaced, stop)),
                 Step::Link { to, dir, index } => {
                     if let Some(ref mut link_list) = links
@@ -469,9 +594,10 @@ impl<T> Tree<T> {
         self.lookup_recording(start, path, options, None, None)
     }
 
-    /// Like [`lookup`], recording every intermediate directory searched along
-    /// the way in `visited` (even if the final component is not found) so the
-    /// kernel can enforce `DIRECTORY_TRAVERSE`.
+    /// Like [`lookup`], recording every directory the path goes through in
+    /// `visited` (even if the final component is not found) so the kernel can
+    /// enforce `DIRECTORY_TRAVERSE`. Shadows looked in are not among them:
+    /// Windows checks nothing on one but the handle that put it there.
     pub fn lookup_with_visited(
         &self,
         start: Option<DirId>,
@@ -533,6 +659,10 @@ impl<T> Tree<T> {
         path: &[u16],
         options: Options,
     ) -> Result<(DirId, Vec<u16>), Error> {
+        let options = Options {
+            own_entries: true,
+            ..options
+        };
         let (replaced, stop) = self.walk(start, path, options, false)?;
         let path = replaced.as_deref().unwrap_or(path);
         match stop {
@@ -587,6 +717,7 @@ impl<T> Tree<T> {
         self.directories[index] = Some(Directory {
             serial,
             entries: Vec::new(),
+            shadow: None,
         });
         Ok(DirId { index, serial })
     }
@@ -927,7 +1058,7 @@ mod tests {
             ("\\BaseNamedObjects\\Ev", ok("obj:3", "")),
         ];
         let any_case = Options::new(true);
-        assert!(!any_case.open_link && any_case.dos_devices.is_none());
+        assert!(!any_case.open_link && any_case.dos_devices == DosDevices::Global);
         check(&booted(), any_case, &cases);
     }
 
@@ -956,6 +1087,8 @@ mod tests {
             ("\\Device\\", Err(Error::NameInvalid)),
             ("\\Device\\\\Null", Err(Error::NameInvalid)),
             ("\\??\\", Err(Error::NameInvalid)),
+            ("\\??\\\\", Err(Error::NameInvalid)),
+            ("\\??\\\\\\C:", Err(Error::NameInvalid)),
         ];
         check(&booted(), ANY_CASE, &cases);
     }
@@ -1020,6 +1153,7 @@ mod tests {
             ("\\??\\NUL", ok("obj:1", "")),
             ("\\DosDevices\\NUL", ok("obj:1", "")),
             ("\\dosdevices\\nul", ok("obj:1", "")),
+            ("\\??\\\\NUL", ok("obj:1", "")),
             ("\\??\\nul\\a", ok("obj:1", "\\a")),
             ("\\DosDevices\\PIPE\\srvsvc", ok("obj:2", "\\srvsvc")),
             ("\\??\\Global\\PIPE", ok("obj:2", "")),
@@ -1038,7 +1172,7 @@ mod tests {
         let local = dir(&mut tree, "\\Local");
         object(&mut tree, "\\Local\\NUL", 9);
         let options = Options {
-            dos_devices: Some(local),
+            dos_devices: DosDevices::At(local),
             ..ANY_CASE
         };
         let cases = [
@@ -1328,7 +1462,7 @@ mod tests {
         link(&mut tree, "\\??\\Global\\LPT1", "\\Device\\Null");
         let sub = dir(&mut tree, "\\DosDevices\\Sub");
         let names: Vec<String> = tree
-            .entries(tree.dos_devices(ANY_CASE).unwrap())
+            .entries(tree.dos_devices(ANY_CASE).unwrap().unwrap())
             .unwrap()
             .map(|(name, _)| s(name))
             .collect();
@@ -1589,7 +1723,7 @@ mod tests {
         let target = w("\\Device\\Null");
         // The new name goes where the links on its path lead, and the
         // tree says where that is.
-        let global = tree.dos_devices(ANY_CASE).unwrap();
+        let global = tree.dos_devices(ANY_CASE).unwrap().unwrap();
         assert_eq!(
             tree.insert_link(None, &at, ANY_CASE, &target, 77),
             Ok(global)
@@ -1831,5 +1965,227 @@ mod tests {
         );
         assert_eq!(look(&tree, "\\Device\\SameId", ANY_CASE), ok("obj:42", ""));
         assert_eq!(tree.remove_link_object(&42), 0);
+    }
+
+    /// `\Shadow` with `a`, `b`, `sub\x`, `only\y` and the link `lk`, and
+    /// `\Over`, whose shadow it is, with `b`, `c` and `sub\z`.
+    fn shadowed() -> (Tree<u32>, DirId, DirId) {
+        let mut tree = booted();
+        let shadow = dir(&mut tree, "\\Shadow");
+        dir(&mut tree, "\\Shadow\\sub");
+        dir(&mut tree, "\\Shadow\\only");
+        for (path, id) in [("a", 1), ("b", 2), ("sub\\x", 3), ("only\\y", 4)] {
+            object(&mut tree, &format!("\\Shadow\\{path}"), id);
+        }
+        link(&mut tree, "\\Shadow\\lk", "\\Shadow\\a");
+        let over = dir(&mut tree, "\\Over");
+        dir(&mut tree, "\\Over\\sub");
+        for (path, id) in [("b", 12), ("c", 13), ("sub\\z", 15)] {
+            object(&mut tree, &format!("\\Over\\{path}"), id);
+        }
+        tree.set_shadow(over, Some(shadow)).unwrap();
+        (tree, shadow, over)
+    }
+
+    /// What Windows 10 answered to these paths, from the root and from a
+    /// handle to `\Over` alike.
+    #[test]
+    fn a_name_a_directory_lacks_is_looked_for_in_its_shadow() {
+        let (tree, _, over) = shadowed();
+        for (path, want) in [
+            ("a", ok("obj:1", "")),
+            ("A", ok("obj:1", "")),
+            ("b", ok("obj:12", "")),
+            ("c", ok("obj:13", "")),
+            ("sub\\x", Err(Error::NameNotFound)),
+            ("sub\\z", ok("obj:15", "")),
+            ("only\\y", ok("obj:4", "")),
+            ("none", Err(Error::NameNotFound)),
+            ("none\\y", Err(Error::PathNotFound)),
+            ("lk", ok("obj:1", "")),
+            ("a\\q", ok("obj:1", "\\q")),
+        ] {
+            assert_eq!(look_from(&tree, over, path), want, "{path}");
+            assert_eq!(look(&tree, &format!("\\Over\\{path}"), ANY_CASE), want);
+        }
+        assert_eq!(look(&tree, "\\Over\\A", EXACT), Err(Error::NameNotFound));
+        assert_eq!(
+            look(&tree, "\\Over\\lk", THE_LINK),
+            ok("link:\\Shadow\\a", "")
+        );
+        let own = Options {
+            own_entries: true,
+            ..ANY_CASE
+        };
+        assert_eq!(look(&tree, "\\Over\\a", own), Err(Error::NameNotFound));
+        let names: Vec<String> = tree.entries(over).unwrap().map(|(n, _)| s(n)).collect();
+        assert_eq!(names, ["sub", "b", "c"]);
+    }
+
+    #[test]
+    fn a_new_entry_never_goes_into_a_shadow() {
+        let (mut tree, shadow, over) = shadowed();
+        let put = |tree: &mut Tree<u32>, path: &str, id| {
+            tree.insert_object(Some(over), &w(path), ANY_CASE, id)
+        };
+        // The shadow's name is free here; its directories are not on the way.
+        assert_eq!(put(&mut tree, "a", 21), Ok(over));
+        assert_eq!(look(&tree, "\\Over\\a", ANY_CASE), ok("obj:21", ""));
+        assert_eq!(look(&tree, "\\Shadow\\a", ANY_CASE), ok("obj:1", ""));
+        assert_eq!(put(&mut tree, "only\\new", 22), Err(Error::PathNotFound));
+        assert_eq!(put(&mut tree, "b", 23), Err(Error::Collision));
+        assert_eq!(tree.entries(shadow).unwrap().count(), 5);
+        // Taking a name away finds it as a look-up does, and uncovers the
+        // shadow's.
+        assert!(tree.remove(Some(over), &w("a"), ANY_CASE).is_ok());
+        assert_eq!(look(&tree, "\\Over\\a", ANY_CASE), ok("obj:1", ""));
+        assert!(tree.remove(Some(over), &w("a"), ANY_CASE).is_ok());
+        assert_eq!(
+            look(&tree, "\\Shadow\\a", ANY_CASE),
+            Err(Error::NameNotFound)
+        );
+    }
+
+    #[test]
+    fn a_shadow_may_have_a_shadow_but_no_ring() {
+        let (mut tree, shadow, over) = shadowed();
+        let top = tree.new_directory().unwrap();
+        tree.set_shadow(top, Some(over)).unwrap();
+        assert_eq!(look_from(&tree, top, "c"), ok("obj:13", ""));
+        assert_eq!(look_from(&tree, top, "a"), ok("obj:1", ""));
+        for (of, to) in [(shadow, top), (over, top), (over, over)] {
+            assert_eq!(tree.set_shadow(of, Some(to)), Err(Error::NameInvalid));
+        }
+        assert_eq!(
+            tree.set_shadow(DirId::ROOT, Some(over)),
+            Err(Error::NameInvalid)
+        );
+        // Without one, and with one that is no longer in the tree.
+        tree.set_shadow(top, None).unwrap();
+        assert_eq!(look_from(&tree, top, "a"), Err(Error::NameNotFound));
+        let gone = tree.new_directory().unwrap();
+        let late = tree.new_directory().unwrap();
+        tree.set_shadow(late, Some(gone)).unwrap();
+        tree.release(gone).unwrap();
+        assert_eq!(look_from(&tree, late, "a"), Err(Error::NameNotFound));
+        assert_eq!(tree.set_shadow(late, Some(gone)), Err(Error::PathNotFound));
+        assert_eq!(tree.set_shadow(gone, None), Err(Error::PathNotFound));
+    }
+
+    /// Windows 10 refuses a caller without `SeChangeNotifyPrivilege` a path
+    /// through a directory that denies it `DIRECTORY_TRAVERSE`, but not one
+    /// that finds a name in a shadow that does.
+    #[test]
+    fn a_shadow_is_not_among_the_directories_a_path_goes_through() {
+        let (tree, shadow, over) = shadowed();
+        let through = |path: &str| {
+            let mut visited = Vec::new();
+            let found = tree
+                .lookup_with_visited(Some(over), &w(path), ANY_CASE, &mut visited)
+                .is_ok();
+            (found, visited)
+        };
+        assert_eq!(through("b"), (true, vec![over]));
+        assert_eq!(through("a"), (true, vec![over]));
+        assert_eq!(through("none"), (false, vec![over]));
+        // What is below a shadow is a directory like any other.
+        let (found, visited) = through("only\\y");
+        assert!(found && visited.len() == 2 && !visited.contains(&shadow));
+    }
+
+    /// Windows 10 puts any number of shadows behind one another, each a cost
+    /// to every look-up; here a look-up gives up at some point.
+    #[test]
+    fn one_look_up_looks_in_so_many_shadows() {
+        let mut tree = booted();
+        let deepest = tree.new_directory().unwrap();
+        assert!(
+            tree.insert_object(Some(deepest), &w("deep"), ANY_CASE, 1)
+                .is_ok()
+        );
+        let sub = tree
+            .create_directory(Some(deepest), &w("sub"), ANY_CASE)
+            .unwrap();
+        let mut top = deepest;
+        let mut half = deepest;
+        for depth in 1..=MAX_SHADOW_STEPS {
+            let over = tree.new_directory().unwrap();
+            tree.set_shadow(over, Some(top)).unwrap();
+            top = over;
+            if depth == MAX_SHADOW_STEPS / 2 + 1 {
+                half = over;
+            }
+        }
+        assert_eq!(look_from(&tree, top, "deep"), ok("obj:1", ""));
+        assert_eq!(look_from(&tree, top, "none"), Err(Error::NameNotFound));
+        let over = tree.new_directory().unwrap();
+        tree.set_shadow(over, Some(top)).unwrap();
+        for path in ["deep", "none"] {
+            assert_eq!(look_from(&tree, over, path), Err(Error::TooManyShadows));
+        }
+        // It is the look-up that has so many, and not each of the paths it
+        // reads: here two of a little over half of them.
+        assert!(tree.insert_object(Some(sub), &w("x"), ANY_CASE, 2).is_ok());
+        assert_eq!(look_from(&tree, half, "sub\\x"), ok("obj:2", ""));
+        link(&mut tree, "\\Again", "\\Half\\deep");
+        let named = dir(&mut tree, "\\Half");
+        tree.set_shadow(named, Some(half)).unwrap();
+        assert_eq!(look(&tree, "\\Again", ANY_CASE), ok("obj:1", ""));
+        assert!(
+            tree.insert_link(Some(deepest), &w("lk"), ANY_CASE, &w("\\Half\\deep"), 3)
+                .is_ok()
+        );
+        assert_eq!(look_from(&tree, half, "lk"), Err(Error::TooManyShadows));
+    }
+
+    /// A logon session's `\??` is a directory whose shadow is `\GLOBAL??`:
+    /// what it holds hides the global name, and what is made in `\??` is
+    /// made there.
+    #[test]
+    fn a_dos_device_map_is_a_shadow_of_the_global_one() {
+        let mut tree = booted();
+        let Ok(Outcome {
+            found: Found::Directory(global),
+            ..
+        }) = tree.lookup(None, &w("\\GLOBAL??"), ANY_CASE)
+        else {
+            panic!("no \\GLOBAL??");
+        };
+        let map = dir(&mut tree, "\\Map");
+        tree.set_shadow(map, Some(global)).unwrap();
+        object(&mut tree, "\\GLOBAL??\\NkB", 31);
+        link(&mut tree, "\\GLOBAL??\\GLOBALROOT", "");
+        link(&mut tree, "\\Map\\Global", "\\Global??");
+        let mine = Options {
+            dos_devices: DosDevices::At(map),
+            ..ANY_CASE
+        };
+        for path in ["\\??\\NkB", "\\DosDevices\\NkB", "\\??\\Global\\NkB"] {
+            assert_eq!(look(&tree, path, mine), ok("obj:31", ""), "{path}");
+        }
+        assert_eq!(look(&tree, "\\??", mine), ok("dir:\\Map", ""));
+        assert_eq!(
+            look(&tree, "\\??\\GLOBALROOT\\??", mine),
+            ok("dir:\\Map", "")
+        );
+        assert_eq!(
+            look(&tree, "\\??\\GLOBALROOT", mine),
+            Err(Error::NameInvalid)
+        );
+        tree.insert_object(None, &w("\\??\\NkB"), mine, 32).unwrap();
+        assert_eq!(look(&tree, "\\??\\NkB", mine), ok("obj:32", ""));
+        assert_eq!(look(&tree, "\\??\\Global\\NkB", mine), ok("obj:31", ""));
+        assert_eq!(look(&tree, "\\??\\NkB", ANY_CASE), ok("obj:31", ""));
+        // Not having said is no matter, until a path comes to `\??`.
+        let unsaid = Options {
+            dos_devices: DosDevices::Unsaid,
+            ..ANY_CASE
+        };
+        assert_eq!(look(&tree, "\\GLOBAL??\\NkB", unsaid), ok("obj:31", ""));
+        for path in ["\\??", "\\??\\NkB", "\\DosDevices\\NkB"] {
+            assert_eq!(look(&tree, path, unsaid), Err(Error::DosDevicesUnsaid));
+        }
+        let made = tree.insert_object(None, &w("\\??\\NkC"), unsaid, 33);
+        assert_eq!(made, Err(Error::DosDevicesUnsaid));
     }
 }

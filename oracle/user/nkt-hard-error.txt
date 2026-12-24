@@ -1,0 +1,54 @@
+NKT hard-error start
+NKT he.no-tcb set=0xc0000061 default=0xc0000061
+NKT he.set null=0xc0000008 bad=0xc0000008 thread=0xc0000024 good=0x0
+NKT he.has-port 0x1
+NKT he.count-5 asked=0xc0000005 ret=0x0 resp=0x6
+NKT he.count-6 asked=0x0 ret=0xc00000f0 resp=0xeeeeeeee
+NKT he.no-array asked=0x0 ret=0xc00000f0 resp=0xeeeeeeee
+NKT he.no-count asked=0x0 ret=0xc00000f0 resp=0xeeeeeeee
+NKT he.array-bad asked=0x0 ret=0xc0000005 resp=0xeeeeeeee
+NKT he.array-kernel asked=0x0 ret=0xc0000005 resp=0xeeeeeeee
+NKT he.array-odd asked=0x0 ret=0x80000002 resp=0xeeeeeeee
+NKT he.mask-past asked=0xc0000005 ret=0x0 resp=0x6
+NKT he.string-odd asked=0x0 ret=0x80000002 resp=0xeeeeeeee
+NKT he.string-null asked=0x0 ret=0xc0000005 resp=0xeeeeeeee
+NKT he.text-kernel asked=0x0 ret=0xc0000005 resp=0xeeeeeeee
+NKT he.text-unmapped asked=0xc0000005 ret=0x0 resp=0x6
+NKT he.string asked=0xc0000005 ret=0x0 resp=0x6
+NKT he.option-8 asked=0xc0000005 ret=0x0 resp=0x6
+NKT he.option-9 asked=0x0 ret=0xc00000f2 resp=0xeeeeeeee
+NKT he.option-7 asked=0xc0000005 ret=0x0 resp=0x6
+NKT he.response-null asked=0x0 ret=0xc0000005 resp=0xeeeeeeee
+NKT he.response-kernel asked=0x0 ret=0xc0000005 resp=0xeeeeeeee
+NKT he.option-first asked=0x0 ret=0xc00000f2 resp=0xeeeeeeee
+NKT he.shutdown-refused asked=0x0 ret=0xc0000061 resp=0x0
+NKT he.shutdown-warning asked=0x80000005 ret=0x0 resp=0x6
+NKT he.mode-0 asked=0x0 ret=0x0 resp=0x0
+NKT he.mode-0-insist asked=0xc0000005 ret=0x0 resp=0x6
+NKT he.mode-8000 asked=0x0 ret=0x0 resp=0x0
+NKT he.mode-1 asked=0xc0000005 ret=0x0 resp=0x6
+NKT he.mode-1-insist asked=0xc0000005 ret=0x0 resp=0x6
+NKT he.thread-10 asked=0x0 ret=0x0 resp=0x0
+NKT he.thread-10-insist asked=0x0 ret=0x0 resp=0x0
+NKT he.thread-60 asked=0xc0000005 ret=0x0 resp=0x6
+NKT he.mode-0-option-9 asked=0x0 ret=0xc00000f2 resp=0xeeeeeeee
+NKT he.message type=0x2009 data=72 total=112 mine=true thread=true id=true
+NKT he.message status=0xc0000005 timed=true options=4 response=0 count=2 mask=0x3 same=true rest=0x0,0x0,0x0
+NKT he.message ret=0x0 resp=8
+NKT he.reply-none sent=0x0 ret=0x0 resp=0
+NKT he.reply-short sent=0x0 ret=0x0 resp=0
+NKT he.reply-enough sent=0x0 ret=0x0 resp=6
+NKT he.reply-long sent=0x0 ret=0x0 resp=6
+NKT he.reply-ten sent=0x0 ret=0x0 resp=10
+NKT he.reply-eleven sent=0x0 ret=0x0 resp=0
+NKT he.reply-huge sent=0x0 ret=0x0 resp=0
+NKT he.alert alerted=0x0 wait=0x102 ret=0x0 resp=6
+NKT he.killed end=0x0 wait=0x0 reply=0xc0000703 ret=0xeeeeeeee resp=0x0
+NKT he.canceled cancel=0x103 ret=0xc0000253 resp=0
+NKT he.thread-end type=0x6 data=8 mine=true time=true
+NKT he.replaced set=0x0 type=0xd data=8 pid=true
+NKT he.second asked=0xc0000005 ret=0x0 resp=0x6
+NKT he.closed-waiting ret=0xc0000253 resp=0
+NKT he.closed ret=0xc0000037 resp=0
+NKT he.closed-option-9 ret=0xc00000f2 resp=0xeeeeeeee
+NKT hard-error done

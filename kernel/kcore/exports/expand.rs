@@ -12,7 +12,7 @@ use nk_ntabi::status::{
     NTSTATUS, STATUS_INSUFFICIENT_RESOURCES, STATUS_INVALID_PARAMETER, STATUS_SUCCESS,
 };
 
-/// [`KeExpandKernelStackAndCalloutEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-keexpandkernelstackandcalloutex):
+/// [`KeExpandKernelStackAndCalloutEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-keexpandkernelstackandcalloutex):
 /// call `routine(parameter)` with at least `size` bytes of stack.
 ///
 /// # Safety
@@ -33,6 +33,7 @@ pub(crate) unsafe extern "C" fn KeExpandKernelStackAndCalloutEx(
 
 /// `KeAllocateCalloutStack`: pre-allocate a kernel callout stack segment for
 /// later use with `KeExpandKernelStackAndCalloutEx` / [`KeFreeCalloutStack`].
+/// Undocumented: `doc/BUGS.md`.
 pub(crate) extern "C" fn KeAllocateCalloutStack(large_stack: u8) -> *mut c_void {
     let bytes = if large_stack != 0 {
         LARGE_CALLOUT_STACK_BYTES
@@ -49,8 +50,8 @@ pub(crate) extern "C" fn KeAllocateCalloutStack(large_stack: u8) -> *mut c_void 
 }
 
 /// `KeAllocateCalloutStackEx`: pre-allocate `stack_count` kernel callout stack
-/// segments (regular or large) and write the opaque pool handle to `*stack_context`
-/// (ABI verified against Win10 `ntoskrnl.exe` / `ntfs.sys`).
+/// segments (regular or large) and write the opaque pool handle to `*stack_context`.
+/// Undocumented: `doc/BUGS.md`.
 ///
 /// # Safety
 /// `stack_context` must be a valid writable pointer.

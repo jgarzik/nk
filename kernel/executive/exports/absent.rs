@@ -129,26 +129,6 @@ pub(crate) extern "C" fn DbgkLkmdRegisterCallback(
     nk_ntabi::status::STATUS_SUCCESS
 }
 
-/// `ExRaiseHardError`: raise a hard error dialog (non-interactive kernel returns
-/// `ResponseNotHandled = 0` and `STATUS_SUCCESS`).
-///
-/// # Safety
-/// `response` is null or writable.
-pub(crate) unsafe extern "C" fn ExRaiseHardError(
-    _error_status: NTSTATUS,
-    _number_of_parameters: u32,
-    _unicode_string_parameter_mask: u32,
-    _parameters: *const usize,
-    _valid_response_options: u32,
-    response: *mut u32,
-) -> NTSTATUS {
-    if !response.is_null() {
-        // SAFETY: per the contract.
-        unsafe { response.write_unaligned(0) };
-    }
-    nk_ntabi::status::STATUS_SUCCESS
-}
-
 /// `HviGetHypervisorFeatures` (undocumented): the feature words of a
 /// hypervisor that offers Microsoft's interface, zeros under any other
 /// and under none.

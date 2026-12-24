@@ -467,7 +467,7 @@ pub(crate) unsafe extern "C" fn RtlGUIDFromString(
 /// `time` is readable and `fields` writable.
 pub(crate) unsafe extern "C" fn RtlTimeToTimeFields(time: *const i64, fields: *mut TIME_FIELDS) {
     // SAFETY: caller guarantees `time` is readable.
-    let raw_time = unsafe { time.read_unaligned() }.cast_unsigned();
+    let raw_time = unsafe { time.read_unaligned() };
     let [
         year,
         month,

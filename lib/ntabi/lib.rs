@@ -32,6 +32,7 @@ pub mod field;
 pub use field::{Field, Prefix};
 pub mod fsrtl;
 pub mod hal;
+pub mod harderror;
 pub mod interrupt;
 pub mod io;
 pub mod ke;

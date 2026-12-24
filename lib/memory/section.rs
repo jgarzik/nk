@@ -1,7 +1,15 @@
 //! The decisions about a file's data section that need no memory: where
 //! a file offset's page lives, whether the file can be truncated or its
-//! pages purged, and how a failed write is treated. Each is the pinned
-//! Windows kernel's rule, read from its code.
+//! pages purged, and how a failed write is treated.
+//!
+//! [`MmCanFileBeTruncated`] states what keeps a file from being truncated:
+//! an image section, outstanding write probes, a view of what would go,
+//! and references by users to a section no smaller than the new size.
+//! Where [`can_truncate`] is more exact than that page, and the statuses
+//! after which a write is tried again or given up, are not measured
+//! (`doc/BUGS.md`).
+//!
+//! [`MmCanFileBeTruncated`]: https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-mmcanfilebetruncated
 
 use crate::{PAGE_SIZE, Pfn};
 

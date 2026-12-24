@@ -367,9 +367,9 @@ pub(crate) unsafe extern "C" fn SeFreePrivileges(privileges: *mut PRIVILEGE_SET)
     pool::PoolBlock::free_or_bugcheck(unsafe { pool::PoolBlock::adopt(privileges.cast()) });
 }
 
-/// [`SeAccessCheckWithHint`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-seaccesscheckwithhint):
-/// `SeAccessCheck` with an extra `desired_access_hint` argument between
-/// `security_descriptor` and `subject_context` (verified against `ntoskrnl`).
+/// `SeAccessCheckWithHint` (exported, not documented; `ntfs.sys` calls it):
+/// `SeAccessCheck` with an extra argument after `security_descriptor`, which
+/// NK ignores. What Windows does with it is not measured (`doc/BUGS.md`).
 ///
 /// # Safety
 /// Same as [`SeAccessCheck`].

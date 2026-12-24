@@ -37,7 +37,12 @@ pub(super) static READ: Group = Group {
 };
 
 pub(super) static WRITE: Group = Group {
-    names: &["ntfs.write"],
+    names: &[
+        "ntfs.hive",
+        "ntfs.hive.access",
+        "ntfs.hive.bind",
+        "ntfs.write",
+    ],
     run: run_write,
     manual: true,
 };
@@ -918,6 +923,9 @@ fn run_write(r: &mut Report, _: &BootInfo) {
         r.fail("ntfs.write", format_args!("{why}"));
         return;
     }
+    r.check("ntfs.hive", super::hives::files);
+    r.check("ntfs.hive.access", super::hives::access);
+    r.check("ntfs.hive.bind", super::hives::bind);
     r.check("ntfs.write", write_proof);
 }
 

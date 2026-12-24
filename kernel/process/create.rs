@@ -349,19 +349,13 @@ pub(super) fn create_user_process_core(
         let ph = handle::PendingHandle::reserve_typed(
             &proc_ref,
             p_acc,
-            Attributes {
-                inherit: (proc_oa_attrs & OBJ_INHERIT) != 0,
-                protect_from_close: false,
-            },
+            Attributes::inheritable((proc_oa_attrs & OBJ_INHERIT) != 0),
             p_kh,
         )?;
         let th = handle::PendingHandle::reserve_typed(
             &th_ref,
             t_acc,
-            Attributes {
-                inherit: (thr_oa_attrs & OBJ_INHERIT) != 0,
-                protect_from_close: false,
-            },
+            Attributes::inheritable((thr_oa_attrs & OBJ_INHERIT) != 0),
             t_kh,
         )?;
         write_outputs(CreateUserProcessOutputs {

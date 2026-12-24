@@ -1,11 +1,13 @@
 # Launch a /subsystem:native PE executable on reference Windows via
 # ntdll!RtlCreateUserProcess, wait for it to exit, and print its transcript.
 #
-#   powershell -ExecutionPolicy Bypass -File run-native.ps1 <exePath> <outFile>
+#   powershell -ExecutionPolicy Bypass -File run-native.ps1 <exePath> <outFile> [mode]
 
 param(
     [Parameter(Mandatory=$true)][string]$ExePath,
-    [Parameter(Mandatory=$true)][string]$OutFile
+    [Parameter(Mandatory=$true)][string]$OutFile,
+    # A suite of its own (nkt.exe --<mode>); hard-error wants to run as SYSTEM.
+    [string]$Mode = ""
 )
 
 Add-Type -TypeDefinition @"
@@ -127,7 +129,7 @@ public static class NativeRunner {
 
 $ntExe = "\??\$ExePath"
 $ntOut = "\??\$OutFile"
-$cmdLine = "`"$ExePath`" $ntOut"
+$cmdLine = "`"$ExePath`" $(if ($Mode) { "--$Mode " })$ntOut"
 $st = [NativeRunner]::Run($ntExe, $cmdLine)
 if ($st -ne 0) {
     Write-Output ("NATIVE-RUNNER-ERROR: 0x{0:x8}" -f $st)

@@ -30,7 +30,7 @@ pub mod completion_list;
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 use nk_ntabi::alpc::{
-    ALPC_PORFLG_ALLOW_IMPERSONATION, ALPC_PORFLG_ALLOW_LPC_REQUESTS, LPC_CANCELED, LPC_CLIENT_DIED,
+    ALPC_PORFLG_ALLOW_IMPERSONATION, ALPC_PORFLG_ALLOW_LPC_REQUESTS, LPC_CANCELED,
     LPC_CONNECTION_REPLY, LPC_CONNECTION_REQUEST, LPC_CONTINUATION_REQUIRED, LPC_DATAGRAM,
     LPC_KERNELMODE_MESSAGE, LPC_PORT_CLOSED, LPC_REPLY, LPC_REQUEST,
 };
@@ -2150,15 +2150,18 @@ impl<P: Default, S: Default, W, H, I: Clone, C: Clone> Engine<P, S, W, H, I, C> 
         }
     }
 
-    /// Queue an `LPC_CLIENT_DIED` (`0x0006`) notice with the exiting thread's
-    /// 8-byte creation time onto the server of `registered_port`
-    /// (`NtRegisterThreadTerminatePort`).
-    pub fn notify_client_died(
+    /// Queue a notice about thread `tid` of process `pid` onto the server of
+    /// `registered_port`: `LPC_CLIENT_DIED` with the exiting thread's
+    /// creation time, for a terminate port (`NtRegisterThreadTerminatePort`)
+    /// or a process's exception port, or `LPC_UNREGISTER_PROCESS` with the
+    /// process's id. Nobody answers a notice.
+    pub fn notify(
         &mut self,
         registered_port: PortId,
+        msg_type: u16,
         pid: usize,
         tid: usize,
-        thread_create_time: i64,
+        value: u64,
     ) -> Option<Wake<W, I, C>> {
         let (dest_port, port_context) = {
             let p = self.port(registered_port)?;
@@ -2192,7 +2195,7 @@ impl<P: Default, S: Default, W, H, I: Clone, C: Clone> Engine<P, S, W, H, I, C> 
         if payload.try_reserve_exact(8).is_err() {
             return None;
         }
-        payload.extend_from_slice(&thread_create_time.to_le_bytes());
+        payload.extend_from_slice(&value.to_le_bytes());
         d.sequence_no = d.sequence_no.wrapping_add(1);
         let seq = d.sequence_no;
         d.queued_bytes = d.queued_bytes.saturating_add(payload.len());
@@ -2200,7 +2203,7 @@ impl<P: Default, S: Default, W, H, I: Clone, C: Clone> Engine<P, S, W, H, I, C> 
         let cb = d.callback.clone();
         d.inbox.push_back(Message {
             id: msg_id,
-            msg_type: LPC_CLIENT_DIED,
+            msg_type,
             data_info_offset: 0,
             client_pid: pid,
             client_tid: tid,
@@ -4870,6 +4873,7 @@ mod tests {
 
     #[test]
     fn ownership_continuation_cancel_and_lpc_kind_semantics() {
+        use nk_ntabi::alpc::LPC_CLIENT_DIED;
         let mut eng = TestEngine::new();
         // Legacy LPC port uses 0x000a / 0x0001 (no LPC_CONTINUATION_REQUIRED).
         let lpc_conn = eng
@@ -5285,9 +5289,11 @@ mod tests {
         assert_eq!((q_canc.client_pid, q_canc.client_tid), (20, 21));
         assert!(q_canc.payload.is_empty());
 
-        // `notify_client_died` queues `LPC_CLIENT_DIED` with 8-byte thread creation time.
+        // `notify` queues `LPC_CLIENT_DIED` with 8-byte thread creation time.
         let died_time = 0x01DB_AABB_CCDD_EEFFu64 as i64;
-        let w_died = eng.notify_client_died(cli, 20, 21, died_time).unwrap();
+        let w_died = eng
+            .notify(cli, LPC_CLIENT_DIED, 20, 21, died_time.cast_unsigned())
+            .unwrap();
         assert_eq!(w_died.port, Some(conn));
         let died_msg = eng.try_receive(conn).unwrap().unwrap();
         assert_eq!(died_msg.msg_type, LPC_CLIENT_DIED);

@@ -18,11 +18,11 @@
 //! Windows keeps ranges that overlap inside a *merged* range, a private
 //! container, and the ranges and containers of a list in order of
 //! where they start. NK keeps no containers: one chain, in order of
-//! start, a new range after those that start where it does. Read from
-//! the kernel NK follows (10.0.19041), that is the order Windows' two
-//! levels are walked in, since a container's ranges are kept the same
-//! way and containers do not overlap. The rest of what a caller can
-//! observe is read from there too:
+//! start, a new range after those that start where it does.
+//!
+//! The flags and what each asks for are the Windows 2000 DDK's. The
+//! particulars below, and the order ranges that start together are walked
+//! in, are not measured (`doc/BUGS.md`):
 //!
 //! - A range has the conflict flag exactly when it overlaps another
 //!   range and the two are not both shared. Windows sets it on both

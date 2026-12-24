@@ -382,7 +382,8 @@ pub(crate) unsafe extern "C" fn RtlAppendStringToString(
 }
 
 /// [`RtlFormatCurrentUserKeyPath`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-rtlformatcurrentuserkeypath):
-/// allocate `\Registry\User\.DEFAULT` in pool into `current_user_key_path`.
+/// put the path of the calling user's registry key, in pool, into
+/// `current_user_key_path`.
 ///
 /// # Safety
 /// `current_user_key_path` is writable.
@@ -392,8 +393,11 @@ pub(crate) unsafe extern "C" fn RtlFormatCurrentUserKeyPath(
     if current_user_key_path.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    const PATH: &str = "\\Registry\\User\\.DEFAULT";
-    let units: alloc::vec::Vec<u16> = PATH.encode_utf16().collect();
+    let path = crate::registry::current_user_path();
+    let units: alloc::vec::Vec<u16> = "\\Registry\\"
+        .encode_utf16()
+        .chain(path.encode_utf16())
+        .collect();
     let byte_len = units.len() * 2;
     let alloc_len = byte_len + 2;
     let Ok(buf_block) =
@@ -404,7 +408,7 @@ pub(crate) unsafe extern "C" fn RtlFormatCurrentUserKeyPath(
     let buf = buf_block.into_raw().cast::<u16>();
     #[expect(
         clippy::cast_possible_truncation,
-        reason = "fixed registry path length is 48 bytes"
+        reason = "a SID in text form is under 200 characters long"
     )]
     let (length, max_length) = (byte_len as u16, alloc_len as u16);
     // SAFETY: freshly allocated pool block of `alloc_len = (units.len() + 1) * 2` bytes.
@@ -659,7 +663,8 @@ pub(crate) unsafe extern "C" fn RtlQueryElevationFlags(flags: *mut u32) -> NTSTA
     STATUS_SUCCESS
 }
 
-/// `RtlGetThreadLangIdByIndex`: return the thread's UI language (`0x0409` en-US).
+/// `RtlGetThreadLangIdByIndex`: return the thread's UI language, for
+/// which NK takes the system's.
 ///
 /// # Safety
 /// `lang_id` is writable when non-null.
@@ -674,7 +679,7 @@ pub(crate) unsafe extern "C" fn RtlGetThreadLangIdByIndex(
     }
     if !lang_id.is_null() {
         // SAFETY: per the contract.
-        unsafe { lang_id.write_unaligned(0x0409) };
+        unsafe { lang_id.write_unaligned(crate::executive::locale::interface_language()) };
     }
     STATUS_SUCCESS
 }
@@ -931,15 +936,17 @@ pub(crate) unsafe extern "C" fn RtlFormatMessage(
     STATUS_SUCCESS
 }
 
-/// [`RtlIsNonEmptyDirectoryReparsePointAllowed`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-rtlisnonemptydirectoryreparsepointallowed):
-/// whether a non-empty directory may carry `reparse_tag` (bit 28 set or
-/// `IO_REPARSE_TAG_WOF` / `0x80000018`, verified against Windows 10 `ntoskrnl`).
+/// `RtlIsNonEmptyDirectoryReparsePointAllowed` (`ntifs.h`): whether a
+/// non-empty directory may carry `reparse_tag`.
 pub(crate) extern "C" fn RtlIsNonEmptyDirectoryReparsePointAllowed(reparse_tag: u32) -> u8 {
-    u8::from((reparse_tag & (1u32 << 28)) != 0 || reparse_tag == 0x8000_0018)
+    u8::from(nk_rtl::tag_allowed_when_not_empty(reparse_tag))
 }
 
 /// [`RtlGetNonVolatileToken`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-rtlgetnonvolatiletoken):
-/// issue a non-volatile memory flush token (bit 0 = valid, matching `ntoskrnl`).
+/// issue a non-volatile memory flush token. `ntdll.dll` of Windows 10
+/// 19045.2006, which exports the same routines, takes a token exactly when its
+/// bit 0 is set. It refuses to issue one for ordinary memory; whether the
+/// kernel's routine does is not measured (`doc/BUGS.md`).
 ///
 /// # Safety
 /// `nv_token` is writable.

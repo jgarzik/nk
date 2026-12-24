@@ -131,7 +131,7 @@ pub(crate) fn create_key_transacted(
     transaction_handle: Handle,
     disposition: UserOut<'_, u32>,
 ) -> NtResult {
-    super::validate_transaction(rq, transaction_handle)?;
+    super::transaction::validate(rq, transaction_handle)?;
     create_key(
         rq,
         key_handle,
@@ -178,7 +178,7 @@ pub(crate) fn open_key_transacted(
     attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
     transaction_handle: Handle,
 ) -> NtResult {
-    super::validate_transaction(rq, transaction_handle)?;
+    super::transaction::validate(rq, transaction_handle)?;
     open_key(rq, key_handle, desired_access, attributes)
 }
 
@@ -191,7 +191,7 @@ pub(crate) fn open_key_transacted_ex(
     open_options: u32,
     transaction_handle: Handle,
 ) -> NtResult {
-    super::validate_transaction(rq, transaction_handle)?;
+    super::transaction::validate(rq, transaction_handle)?;
     open_key_ex(rq, key_handle, desired_access, attributes, open_options)
 }
 
@@ -585,4 +585,52 @@ pub(crate) fn notify_change_key(
         .as_kernel_ptr()
         .map_or(0, |p| p.expose_provenance());
     notify::run_notify_async(prepared, watch_tree != 0, async_work_item, queue, user_iosb)
+}
+
+// ---- Registry transactions ----------------------------------------------
+
+/// `NtCreateRegistryTransaction`.
+pub(crate) fn create_registry_transaction(
+    rq: &Requestor<'_>,
+    transaction_handle: UserOut<'_, Handle>,
+    desired_access: u32,
+    object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
+    create_options: u32,
+) -> NtResult {
+    let oa = object_attributes.capture_oa()?;
+    super::transaction::create(rq, desired_access, oa, create_options, |pending| {
+        pending.publish_to(transaction_handle)
+    })
+}
+
+/// `NtOpenRegistryTransaction`.
+pub(crate) fn open_registry_transaction(
+    rq: &Requestor<'_>,
+    transaction_handle: UserOut<'_, Handle>,
+    desired_access: u32,
+    object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
+) -> NtResult {
+    let oa = object_attributes
+        .capture_oa()?
+        .ok_or(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER))?;
+    super::transaction::open(rq, desired_access, oa)?.publish_to(transaction_handle)?;
+    Ok(NtSuccess::SUCCESS)
+}
+
+/// `NtCommitRegistryTransaction`.
+pub(crate) fn commit_registry_transaction(
+    rq: &Requestor<'_>,
+    transaction_handle: Handle,
+    flags: u32,
+) -> NtResult {
+    super::transaction::commit(rq, transaction_handle, flags)
+}
+
+/// `NtRollbackRegistryTransaction`.
+pub(crate) fn rollback_registry_transaction(
+    rq: &Requestor<'_>,
+    transaction_handle: Handle,
+    flags: u32,
+) -> NtResult {
+    super::transaction::rollback(rq, transaction_handle, flags)
 }

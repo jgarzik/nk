@@ -19,7 +19,7 @@ pub(super) static GROUP: Group = Group {
 /// Writing, a scenario of its own: the read-only one proves a mount
 /// changes nothing.
 pub(super) static WRITE: Group = Group {
-    names: &["fat.write"],
+    names: &["fat.write", "fat.hive"],
     run: run_write,
     manual: true,
 };
@@ -208,6 +208,7 @@ fn run_write(r: &mut Report, _: &BootInfo) {
         return;
     }
     r.check("fat.write", write);
+    r.check("fat.hive", hive);
 }
 
 /// `FILE_CREATE`.
@@ -336,6 +337,139 @@ pub(super) fn write() -> Result<(), &'static str> {
 /// What `fat.lazy` leaves: `LAZY.BIN`, `LAZY_LENGTH` bytes of
 /// [`written`]'s pattern, never flushed by the test.
 const LAZY_LENGTH: usize = 100 * 1024;
+
+/// A hive loaded by way of a link stays with the file the link led to: what
+/// is flushed goes there although the link leads elsewhere by then, and
+/// nobody can take the file away from under it.
+fn hive() -> Result<(), &'static str> {
+    use super::dos_devices::{Handles, expect, link, named};
+    use crate::syscall::nt;
+    use nk_ntabi::ob::{Handle, OBJ_CASE_INSENSITIVE};
+    const KEY: &str = "\\Registry\\Machine\\NkHive";
+    const FILE: &str = "\\??\\NkHive\\NKHIVE.DAT";
+    // FILE_DIRECTORY_FILE and FILE_NON_DIRECTORY_FILE, for synchronous I/O.
+    const DIRECTORY: u32 = 0x21;
+    const FILE_NON_DIRECTORY: u32 = 0x60;
+    let wide = |text: &str| -> alloc::vec::Vec<u16> { text.encode_utf16().collect() };
+    let image = {
+        let mut hive = nk_registry::Hive::new();
+        let root = hive.root().map_err(|_| "no hive")?;
+        nk_registry::save::save(&hive, root, 1).map_err(|_| "a hive could not be written")?
+    };
+    let directory = |name: &str| {
+        let request = OpenRequest {
+            desired_access: READ_WRITE_DELETE,
+            share_access: SHARE_READ_WRITE,
+            disposition: FILE_CREATE,
+            create_options: DIRECTORY,
+            ..OpenRequest::new(name)
+        };
+        file::open(&request)
+            .map(|(handle, _)| file::close(handle))
+            .map_err(|_| "a directory on C: could not be made")
+    };
+    let delete = |name: &str, create_options: u32| {
+        let request = OpenRequest {
+            create_options,
+            desired_access: READ_WRITE_DELETE,
+            share_access: SHARE_READ_WRITE,
+            ..OpenRequest::new(name)
+        };
+        let (handle, _) = file::open(&request).map_err(|status| {
+            kprintln!("fat: deleting {name}: {status:#x}");
+            "a file on C: could not be deleted"
+        })?;
+        let deleted = must(
+            "delete",
+            file::set_information(handle, FILE_DISPOSITION_INFORMATION, &[1]),
+        );
+        file::close(handle);
+        deleted
+    };
+    let there =
+        |name: &str| file::open(&OpenRequest::new(name)).map(|(handle, _)| file::close(handle));
+    let on = |name: &str, f: &mut dyn FnMut(*const nk_ntabi::ob::OBJECT_ATTRIBUTES) -> NTSTATUS| {
+        named(Handle::NULL, name, OBJ_CASE_INSENSITIVE, |_, oa| f(oa))
+            .err()
+            .unwrap_or(STATUS_SUCCESS)
+    };
+
+    directory("\\??\\C:\\NKHIVEA")?;
+    directory("\\??\\C:\\NKHIVEB")?;
+    let file = open_rw("\\??\\C:\\NKHIVEA\\NKHIVE.DAT", FILE_CREATE)?;
+    let made = must("write", file::write_at(file, 0, &image));
+    file::close(file);
+    made?;
+
+    let mut held = Handles(alloc::vec::Vec::new());
+    held.keep(link("\\??\\NkHive", "\\GLOBAL??\\C:\\NKHIVEA"))?;
+    let loaded = on(KEY, &mut |key| {
+        // SAFETY: the attributes outlive the calls.
+        on(FILE, &mut |file| unsafe { nt::NtLoadKey(key, file) })
+    });
+    expect("NtLoadKey", loaded, STATUS_SUCCESS)?;
+    drop(held);
+    let result = (|| {
+        let mut held = Handles(alloc::vec::Vec::new());
+        held.keep(link("\\??\\NkHive", "\\GLOBAL??\\C:\\NKHIVEB"))?;
+        let key = held.keep(named(
+            Handle::NULL,
+            KEY,
+            OBJ_CASE_INSENSITIVE,
+            // SAFETY: the handle and the attributes outlive the call.
+            |handle, oa| unsafe { nt::NtOpenKey(handle, 0x000F_003F, oa) },
+        ))?;
+        let mut text = wide("NkValue");
+        let name = nk_ntabi::io::UNICODE_STRING {
+            Length: 14,
+            MaximumLength: 14,
+            Buffer: text.as_mut_ptr(),
+        };
+        let value = 7u32;
+        // SAFETY: the name and the value outlive the call.
+        let set =
+            unsafe { nt::NtSetValueKey(key, &raw const name, 0, 4, (&raw const value).cast(), 4) };
+        expect("NtSetValueKey", set, STATUS_SUCCESS)?;
+        expect("NtFlushKey", nt::NtFlushKey(key), STATUS_SUCCESS)?;
+        if there(FILE).is_ok() || there("\\??\\C:\\NKHIVEB\\NKHIVE.DAT.LOG1").is_ok() {
+            return Err("a hive was flushed to where a link leads now");
+        }
+        let taken = file::open(&OpenRequest {
+            desired_access: READ_WRITE_DELETE,
+            share_access: SHARE_READ_WRITE,
+            ..OpenRequest::new("\\??\\C:\\NKHIVEA\\NKHIVE.DAT")
+        });
+        match taken {
+            Err(status) if status.as_raw() == STATUS_SHARING_VIOLATION => {}
+            Err(status) => {
+                kprintln!("fat: a mounted hive's file: {status:#x}");
+                return Err("a mounted hive's file was refused for another reason");
+            }
+            Ok((handle, _)) => {
+                file::close(handle);
+                return Err("a mounted hive's file could be deleted");
+            }
+        }
+        Ok(())
+    })();
+    // SAFETY: the attributes outlive the call.
+    let unloaded = on(KEY, &mut |key| unsafe { nt::NtUnloadKey(key) });
+    result?;
+    expect("NtUnloadKey", unloaded, STATUS_SUCCESS)?;
+    let written = crate::io::file::read_kernel_file_bytes("\\??\\C:\\NKHIVEA\\NKHIVE.DAT")
+        .map_err(|_| "the hive's file could not be read")?;
+    if !written.windows(7).any(|bytes| bytes == b"NkValue") {
+        return Err("a hive was not flushed to the file it was loaded from");
+    }
+    for name in ["", ".LOG1", ".LOG2"] {
+        let name = alloc::format!("\\??\\C:\\NKHIVEA\\NKHIVE.DAT{name}");
+        if there(&name).is_ok() {
+            delete(&name, FILE_NON_DIRECTORY)?;
+        }
+    }
+    delete("\\??\\C:\\NKHIVEA", DIRECTORY)?;
+    delete("\\??\\C:\\NKHIVEB", DIRECTORY)
+}
 
 fn run_lazy(r: &mut Report, _: &BootInfo) {
     crate::test::keeps_what_it_started();

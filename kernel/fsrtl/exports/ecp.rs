@@ -118,7 +118,7 @@ pub(crate) unsafe extern "C" fn FsRtlAllocateExtraCreateParameter(
 }
 
 /// `FsRtlInitializeExtraCreateParameterList`: initialize caller-allocated
-/// `ECP_LIST` storage (ABI verified against Win10 `ntoskrnl.exe`).
+/// `ECP_LIST` storage, which the public symbols describe.
 ///
 /// # Safety
 /// `ecp_list` is null or writable `ECP_LIST` storage.
@@ -147,8 +147,9 @@ pub(crate) unsafe extern "C" fn FsRtlInitializeExtraCreateParameterList(
 }
 
 /// `FsRtlInitializeExtraCreateParameter`: initialize a caller-allocated
-/// `0x48`-byte `ECP_HEADER` immediately preceding a caller's ECP context
-/// (ABI verified against Win10 `ntoskrnl.exe`, used by `clfs.sys`).
+/// `0x48`-byte `ECP_HEADER` immediately preceding a caller's ECP context.
+/// No header or public symbol describes it; `clfs.sys` hands one in, and
+/// its size and fields are not measured (`doc/BUGS.md`).
 ///
 /// # Safety
 /// `ecp` points to writable `0x48`-byte `EcpHeader` storage; `ecp_type` is readable.

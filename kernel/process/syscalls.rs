@@ -16,9 +16,12 @@
 #![allow(non_snake_case)]
 
 use super::{ThreadSetInput, create, info, job, session};
+use crate::arch::seh::Context;
+use crate::kcore::thread::{self, Thread};
+use crate::object::handle;
 use crate::syscall::capture::{
     CapturedPsAttr, ProcessParamsSpec, PsAttrListSpec, Requestor, UserCounted, UserIn, UserInBuf,
-    UserInOutBuf, UserOut, UserOutBuf, UserVa,
+    UserInOut, UserInOutBuf, UserOut, UserOutBuf, UserVa,
 };
 use crate::syscall::pod::IntoBytes;
 use alloc::string::String;
@@ -394,6 +397,18 @@ pub(crate) fn set_information_process(
         return Err(nk_ntabi::nt_err!(STATUS_NOT_IMPLEMENTED));
     };
     let cmd = match set_class {
+        nk_process::info::ProcessSet::DeviceMap => {
+            // The query's form of the structure is longer; its first member
+            // here is a handle, and is all there is.
+            if length != 8 {
+                return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
+            }
+            let directory = super::handle::lookup::<
+                super::object::DirectoryBody,
+                super::object::DirectoryTraverse,
+            >(information.read::<Handle>()?, rq)?;
+            info::ProcSetCommand::DeviceMap(super::object::ObRef::clone(&directory))
+        }
         nk_process::info::ProcessSet::DefaultHardErrorMode => {
             if length != 4 {
                 return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
@@ -470,7 +485,7 @@ pub(crate) fn set_information_process(
             if length as usize != PTR_SZ && length as usize != DOUBLE_PTR_SZ {
                 return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
             }
-            info::ProcSetCommand::ExceptionPort(information.read::<*mut c_void>()?)
+            info::ProcSetCommand::ExceptionPort(information.read::<nk_ntabi::ob::Handle>()?)
         }
         nk_process::info::ProcessSet::PriorityBoost => {
             if length < 1 {
@@ -663,12 +678,100 @@ pub(crate) fn resume_thread(
 
 /// `NtSuspendThread`.
 pub(crate) fn suspend_thread(
-    _rq: &Requestor<'_>,
-    _thread_handle: Handle,
+    rq: &Requestor<'_>,
+    thread_handle: Handle,
     previous_suspend_count: UserOut<'_, u32>,
 ) -> NtResult {
-    previous_suspend_count.ignore("NtSuspendThread always returns STATUS_NOT_IMPLEMENTED");
-    Err(nk_ntabi::nt_err!(STATUS_NOT_IMPLEMENTED))
+    let target = handle::lookup::<Thread, thread::ThreadSuspendResume>(thread_handle, rq)?;
+    let previous = target.suspend();
+    // A refusal is reported with a count of zero.
+    previous_suspend_count.write_opt(previous.unwrap_or(0))?;
+    previous?;
+    Ok(NtSuccess::SUCCESS)
+}
+
+/// `NtAlertResumeThread`: alert the thread as `NtAlertThread` does, then
+/// resume it as `NtResumeThread` does.
+pub(crate) fn alert_resume_thread(
+    rq: &Requestor<'_>,
+    thread_handle: Handle,
+    previous_suspend_count: UserOut<'_, u32>,
+) -> NtResult {
+    let target = handle::lookup::<Thread, thread::ThreadSuspendResume>(thread_handle, rq)?;
+    super::alert(&target, rq);
+    previous_suspend_count.write_opt(target.resume())?;
+    Ok(NtSuccess::SUCCESS)
+}
+
+/// `NtSuspendProcess`: suspend every thread of the process once more.
+pub(crate) fn suspend_process(rq: &Requestor<'_>, process_handle: Handle) -> NtResult {
+    each_thread(rq, process_handle, |thread| {
+        // One that is ending, or suspended as often as can be, is passed over.
+        thread.suspend().ok();
+    })
+}
+
+/// `NtResumeProcess`: resume every thread of the process once.
+pub(crate) fn resume_process(rq: &Requestor<'_>, process_handle: Handle) -> NtResult {
+    each_thread(rq, process_handle, |thread| {
+        thread.resume();
+    })
+}
+
+/// Call `f` for each thread of a process, the caller's own last: suspended,
+/// it does not come back until it is resumed.
+fn each_thread(rq: &Requestor<'_>, process_handle: Handle, f: impl Fn(&Thread)) -> NtResult {
+    let process = handle::lookup::<super::process::Process, super::process::ProcessSuspendResume>(
+        process_handle,
+        rq,
+    )?;
+    if process.is_terminating() {
+        return Err(nk_ntabi::nt_err!(STATUS_PROCESS_IS_TERMINATING));
+    }
+    let me = thread::current_id();
+    let threads = super::cid::snapshot_process_threads(process.pid());
+    let (own, others): (Vec<_>, Vec<_>) = threads.iter().partition(|t| t.as_ptr().addr() == me);
+    for thread in others.into_iter().chain(own) {
+        f(thread);
+    }
+    Ok(NtSuccess::SUCCESS)
+}
+
+/// [`NtGetContextThread`](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-getthreadcontext).
+pub(crate) fn get_context_thread(
+    rq: &Requestor<'_>,
+    thread_handle: Handle,
+    thread_context: UserInOut<'_, Context>,
+) -> NtResult {
+    let (mut context, out) = thread_context.read_for_write()?;
+    let target = handle::lookup::<Thread, thread::ThreadGetContext>(thread_handle, rq)?;
+    check_context_parts(&context)?;
+    crate::kcore::suspend::get_context(&target, &mut context)?;
+    out.write(context)?;
+    Ok(NtSuccess::SUCCESS)
+}
+
+/// [`NtSetContextThread`](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-setthreadcontext).
+pub(crate) fn set_context_thread(
+    rq: &Requestor<'_>,
+    thread_handle: Handle,
+    thread_context: UserIn<'_, Context>,
+) -> NtResult {
+    let mut context = thread_context.read()?;
+    let target = handle::lookup::<Thread, thread::ThreadSetContext>(thread_handle, rq)?;
+    check_context_parts(&context)?;
+    if crate::arch::context_unsupported(&context) {
+        return Err(nk_ntabi::nt_err!(STATUS_NOT_SUPPORTED));
+    }
+    crate::kcore::suspend::set_context(&target, &mut context)
+}
+
+/// Refuse a context that names a part which needs more than a `CONTEXT`.
+fn check_context_parts(context: &Context) -> Result<(), NtError> {
+    if context.ContextFlags & 0xFF & !crate::arch::CONTEXT_PARTS != 0 {
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
+    }
+    Ok(())
 }
 
 /// `NtCreateUserProcess`.
@@ -992,4 +1095,51 @@ pub(crate) fn notify_change_session(
         event,
         new_state,
     )
+}
+
+/// `NtCreateDebugObject`.
+pub(crate) fn create_debug_object(
+    rq: &Requestor<'_>,
+    debug_handle: UserOut<'_, Handle>,
+    desired_access: u32,
+    object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
+    flags: u32,
+) -> NtResult {
+    let oa = object_attributes.capture_oa()?;
+    super::debug::create(rq, desired_access, oa, flags, |pending| {
+        pending.publish_to(debug_handle)
+    })
+}
+
+/// `NtSetInformationDebugObject`.
+pub(crate) fn set_information_debug_object(
+    rq: &Requestor<'_>,
+    debug_handle: Handle,
+    class: u32,
+    information: UserInBuf<'_>,
+    length: u32,
+    return_length: UserOut<'_, u32>,
+) -> NtResult {
+    if class != super::debug::DEBUG_OBJECT_FLAGS {
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
+    }
+    if length != 4 {
+        return_length.write_opt(4)?;
+        return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
+    }
+    super::debug::set_flags(rq, debug_handle, information.read()?)
+}
+
+/// `NtWaitForDebugEvent`: `state_change` is checked, and never written, since
+/// there is no event.
+pub(crate) fn wait_for_debug_event(
+    rq: &Requestor<'_>,
+    debug_handle: Handle,
+    alertable: u8,
+    timeout: UserIn<'_, i64>,
+    state_change: UserOutBuf<'_>,
+) -> NtResult {
+    let timeout = timeout.read_opt()?;
+    state_change.probe_write(super::debug::STATE_CHANGE_SIZE, 8)?;
+    super::debug::wait(rq, debug_handle, alertable != 0, timeout)
 }

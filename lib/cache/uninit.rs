@@ -1,7 +1,14 @@
-//! `CcUninitializeCacheMap`'s decision, read from the pinned kernel:
-//! once a file object's private cache map is gone, is the file's shared
-//! cache map deleted now, or left for the lazy writer to flush and
-//! delete (lazy close)? And when is the caller's event signalled?
+//! [`CcUninitializeCacheMap`]'s decision: once a file object's private
+//! cache map is gone, is the file's shared cache map deleted now, or left
+//! for the lazy writer to flush and delete (lazy close)? And when is the
+//! caller's event signalled?
+//!
+//! Its page says that `TRUE` means caching stopped and that the event is
+//! set once the cached data is on disk. When a file with nothing left to
+//! write is deleted at once is not stated and not measured
+//! (`doc/BUGS.md`).
+//!
+//! [`CcUninitializeCacheMap`]: https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ccuninitializecachemap
 
 /// What the decision looks at, after the private cache map is unlinked
 /// and the open count dropped.

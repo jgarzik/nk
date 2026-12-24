@@ -479,6 +479,12 @@ pub fn replay_with_slot(
     replay_with_slot_capped(primary, log1, log2, MAX_HIVE_BYTES)
 }
 
+/// Whether `primary` is a hive that was being written when that stopped: it
+/// has to be replayed onto from its logs. What is no hive is not dirty.
+pub fn is_dirty(primary: &[u8]) -> bool {
+    primary.starts_with(b"regf") && read_u32_le(primary, 0x04) != read_u32_le(primary, 0x08)
+}
+
 /// Like [`replay_with_slot`], rejecting any `HvLE` entry whose `HiveBinsDataSize`
 /// would expand `primary` beyond `max_hive_bytes`.
 pub fn replay_with_slot_capped(
@@ -626,6 +632,19 @@ mod tests {
         assert_ne!(a, c);
         // Empty input produces a non-zero mixed value.
         assert_ne!(marvin32(b"", MARVIN32_SEED), 0);
+    }
+
+    #[test]
+    fn only_a_hive_can_be_dirty() {
+        let mut image = [0u8; 16];
+        image[4] = 2;
+        image[8] = 1;
+        assert!(!is_dirty(&image));
+        image[..4].copy_from_slice(b"regf");
+        assert!(is_dirty(&image));
+        image[8] = 2;
+        assert!(!is_dirty(&image));
+        assert!(!is_dirty(b""));
     }
 
     #[test]

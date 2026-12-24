@@ -9,16 +9,15 @@ pub(super) use crate::kcore::spinlock::{Rank, SpinLock};
 pub(super) use crate::kcore::wait;
 use crate::memory::pool::PoolArc;
 pub(super) use crate::object::{handle, object};
-pub(super) use crate::syscall::capture::{CapturedObjectAttributes, Requestor, UserVa};
+pub(super) use crate::syscall::capture::{Requestor, UserVa};
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 pub(super) use core::ffi::c_void;
 use core::pin::Pin;
 pub(super) use nk_ntabi::ke::KEVENT;
-pub(super) use nk_ntabi::ob::{Handle, OBJ_INHERIT};
+pub(super) use nk_ntabi::ob::Handle;
 pub(super) use nk_ntabi::status::*;
-use nk_object::handles::Attributes;
 
 pub(crate) const IO_COMPLETION_QUERY_STATE: u32 = 0x0001;
 pub(crate) const IO_COMPLETION_MODIFY_STATE: u32 = 0x0002;
@@ -193,7 +192,7 @@ pub(crate) unsafe extern "C" fn deleted(body: *mut c_void) {
 
 impl IoCompletion {
     /// Allocate and initialize a new `IoCompletion` body (named or unnamed).
-    fn create(name: &[u16], concurrency: u32) -> Option<object::ObRef<Self>> {
+    pub(super) fn create(name: Option<&[u16]>, concurrency: u32) -> Option<object::ObRef<Self>> {
         let init = object::InitPinned::infallible(
             Self {
                 ready: object::Opaque::zeroed(),
@@ -214,10 +213,9 @@ impl IoCompletion {
                 Ok(())
             },
         );
-        if name.is_empty() {
-            object::create_in_place(init)
-        } else {
-            object::create_named_in_place(crate::object::leaf(name), init)
+        match name {
+            Some(name) => object::create_named_in_place(name, init),
+            None => object::create_in_place(init),
         }
     }
 
@@ -543,101 +541,6 @@ pub(crate) enum Removed {
     /// wait. The service returns this status, which is not an error:
     /// `GetQueuedCompletionStatusEx` tells a time-out from a failure by it.
     Unsatisfied(NtSuccess),
-}
-
-/// Core implementation of `NtCreateIoCompletion`.
-pub(super) fn create_io_completion_core(
-    rq: &Requestor<'_>,
-    desired_access: u32,
-    oa: Option<CapturedObjectAttributes>,
-    number_of_concurrent_threads: u32,
-) -> Result<
-    (
-        handle::PendingHandle,
-        crate::object::PendingName<IoCompletion>,
-        bool,
-    ),
-    NtError,
-> {
-    let (root, name, attrs) = match oa.as_ref() {
-        Some(a) => {
-            a.validate_for(&object::IO_COMPLETION_TYPE)?;
-            (
-                a.root(),
-                a.name().map(|n| n.to_vec()).unwrap_or_default(),
-                a.attributes(),
-            )
-        }
-        None => (core::ptr::null_mut(), alloc::vec::Vec::new(), 0),
-    };
-    rq.check_desired_access(desired_access)?;
-    let sd = crate::security::assign_created_sd_for_type(
-        oa.as_ref(),
-        &object::IO_COMPLETION_TYPE,
-        false,
-        rq,
-    )?;
-    let held = IoCompletion::create(&name, number_of_concurrent_threads)
-        .ok_or(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES))?;
-    if let Some(ref sd_bytes) = sd
-        && !crate::object::security::set_typed(&held, sd_bytes)
-    {
-        return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
-    }
-
-    let inserted = if !name.is_empty() {
-        let start =
-            crate::object::resolve_namespace_root(nk_ntabi::ob::Handle::from_raw(root), false, rq)?;
-        crate::object::insert_named_typed(start.as_ref(), &name, held, attrs, rq)?
-    } else {
-        crate::object::Inserted::unnamed(held)
-    };
-
-    let (target_ref, granted, existed) =
-        inserted.authorize_or_resolve(desired_access, attrs, rq)?;
-    let kernel_handle = handle::is_kernel_handle_open(rq, attrs);
-    let pending = handle::PendingHandle::reserve_typed(
-        &target_ref,
-        granted,
-        Attributes {
-            inherit: (attrs & OBJ_INHERIT) != 0,
-            protect_from_close: false,
-        },
-        kernel_handle,
-    )?;
-    Ok((pending, target_ref, existed))
-}
-
-/// Core implementation of `NtOpenIoCompletion`.
-pub(super) fn open_io_completion_core(
-    rq: &Requestor<'_>,
-    desired_access: u32,
-    oa: CapturedObjectAttributes,
-) -> Result<handle::PendingHandle, NtError> {
-    oa.validate_for(&object::IO_COMPLETION_TYPE)?;
-    let root = oa.root();
-    let oa_attrs = oa.attributes();
-    let name = oa.into_name().unwrap_or_default();
-    if name.is_empty() {
-        return Err(nk_ntabi::nt_err!(STATUS_OBJECT_NAME_INVALID));
-    }
-    let (found, granted) = crate::object::open_by_name_typed::<IoCompletion>(
-        nk_ntabi::ob::Handle::from_raw(root),
-        &name,
-        oa_attrs,
-        desired_access,
-        rq,
-    )?;
-    let kernel_handle = handle::is_kernel_handle_open(rq, oa_attrs);
-    handle::PendingHandle::reserve_typed(
-        &found,
-        granted,
-        Attributes {
-            inherit: (oa_attrs & OBJ_INHERIT) != 0,
-            protect_from_close: false,
-        },
-        kernel_handle,
-    )
 }
 
 /// `NtSetIoCompletion`: post a completion packet to `io_completion_handle`.

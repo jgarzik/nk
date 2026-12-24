@@ -138,6 +138,19 @@ impl Hive {
         Ok(&self.keys[self.live(key)?].security)
     }
 
+    /// The security descriptor that guards `key`: its own, or that of the
+    /// nearest key above it that has one. Empty if none has.
+    pub fn guard(&self, key: KeyId) -> Result<&[u8], Error> {
+        let mut at = key;
+        loop {
+            let own = self.security(at)?;
+            match self.parent(at) {
+                Ok(parent) if own.is_empty() && parent != at => at = parent,
+                _ => return Ok(own),
+            }
+        }
+    }
+
     /// Whether `key` is volatile: kept in memory only.
     pub fn is_volatile(&self, key: KeyId) -> Result<bool, Error> {
         Ok(self.keys[self.live(key)?].volatile)
@@ -526,17 +539,21 @@ mod tests {
             }
         );
         assert_eq!(hive.security(key), Ok(&[][..]));
+        assert_eq!(hive.guard(key), Ok(&[][..]));
         assert_eq!(hive.is_link(key), Ok(false));
         hive.set_class(key, &[1, 2, 3, 4]).unwrap();
         hive.set_security(key, &[5; 20]).unwrap();
         hive.set_last_write(key, 0x0123_4567_89AB_CDEF).unwrap();
         hive.set_link(key, true).unwrap();
         assert_eq!(hive.security(key), Ok(&[5; 20][..]));
+        assert_eq!(hive.guard(key), Ok(&[5; 20][..]));
         assert_eq!(hive.is_link(key), Ok(true));
         // Two blocks more, of 4 and 20 bytes.
         assert_eq!(hive.storage(), (bare.0 + 2, bare.1 + 24));
         // The counts and the longest of each kind, in bytes.
         let (long, _) = hive.create(key, &w("Longer")).unwrap();
+        assert_eq!(hive.security(long), Ok(&[][..]));
+        assert_eq!(hive.guard(long), Ok(&[5; 20][..]));
         hive.create(key, &w("S")).unwrap();
         hive.set_class(long, &[0; 6]).unwrap();
         hive.set_value(key, &w("Name"), 1, &[0; 10]).unwrap();

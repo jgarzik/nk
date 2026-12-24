@@ -328,14 +328,6 @@ pub(crate) fn disable_interrupts() {
     unsafe { core::arch::asm!("cli", options(nostack)) };
 }
 
-/// Whether interrupts are enabled on this processor.
-pub(crate) fn interrupts_enabled() -> bool {
-    let flags: u64;
-    // SAFETY: reads RFLAGS through the stack.
-    unsafe { core::arch::asm!("pushfq", "pop {}", out(reg) flags, options(nomem)) };
-    flags & (1 << 9) != 0
-}
-
 /// Mask interrupts on this processor and return whether they were on,
 /// for `arch::interrupts_off`.
 pub(in crate::arch) fn interrupts_off_raw() -> bool {

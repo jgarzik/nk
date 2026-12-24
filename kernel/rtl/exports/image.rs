@@ -3,6 +3,7 @@
 #![allow(non_snake_case)]
 
 use super::super::image::*;
+use crate::executive::locale::{interface_language, system_language};
 use crate::loader;
 use core::ffi::c_void;
 use nk_ntabi::io::UNICODE_STRING;
@@ -53,8 +54,12 @@ pub(crate) unsafe extern "C" fn RtlFindMessage(
             reason = "LANGID occupies the low 16 bits of message_language_id"
         )]
         let lang_id = message_language_id as u16;
-        let languages =
-            resources::languages(lang_id, SYSTEM_LANGUAGE, SYSTEM_LANGUAGE, SYSTEM_LANGUAGE);
+        let languages = resources::languages(
+            lang_id,
+            interface_language(),
+            interface_language(),
+            system_language(),
+        );
         let data = match resources::find(
             image,
             headers.dir(resources::DIR_RESOURCE),
@@ -166,8 +171,12 @@ pub(crate) unsafe extern "C" fn LdrResFindResource(
         let Ok(headers) = nk_pe::image_headers(image) else {
             return Err(STATUS_RESOURCE_DATA_NOT_FOUND);
         };
-        let languages =
-            resources::languages(lang_id, SYSTEM_LANGUAGE, SYSTEM_LANGUAGE, SYSTEM_LANGUAGE);
+        let languages = resources::languages(
+            lang_id,
+            interface_language(),
+            interface_language(),
+            system_language(),
+        );
         match resources::find(
             image,
             headers.dir(resources::DIR_RESOURCE),

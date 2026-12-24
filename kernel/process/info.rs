@@ -9,7 +9,6 @@ use crate::object::object::ObRef;
 use crate::object::{handle, object};
 use crate::syscall::capture;
 use alloc::vec::Vec;
-use core::ffi::c_void;
 use core::mem::size_of;
 use nk_ntabi::ob::OBJ_INHERIT;
 use nk_ntabi::process as proc_layout;
@@ -240,13 +239,17 @@ pub(super) fn query_information_process_core(
         }
         nk_process::info::ProcessQuery::SubsystemInformation => Ok(inline(&0u32.to_le_bytes())),
         nk_process::info::ProcessQuery::DeviceMap => {
-            let (drive_map, drive_type) = crate::object::query_dos_device_map();
+            // Windows tells a process of no drives but its own.
+            if !process::CurrentProcess::get().is_some_and(|own| own.ptr_eq(&target)) {
+                return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
+            }
+            let (drive_map, drive_type) = crate::object::dos_devices::drives()?;
             let mut dm = [0u8; size_of::<proc_layout::PROCESS_DEVICEMAP_INFORMATION_QUERY>()];
             dm[0..4].copy_from_slice(&drive_map.to_le_bytes());
             dm[4..36].copy_from_slice(&drive_type);
             Ok(inline(&dm))
         }
-        nk_process::info::ProcessQuery::LuidDeviceMapsEnabled => Ok(inline(&0u32.to_le_bytes())),
+        nk_process::info::ProcessQuery::LuidDeviceMapsEnabled => Ok(inline(&1u32.to_le_bytes())),
         nk_process::info::ProcessQuery::ExecuteFlags => {
             Ok(inline(&lock_cfg().execute_flags.to_le_bytes()))
         }
@@ -358,6 +361,7 @@ pub(super) fn lookup_process_set(
 
 /// Owned command captured for `NtSetInformationProcess`.
 pub(super) enum ProcSetCommand {
+    DeviceMap(object::ObRef<object::DirectoryBody>),
     DefaultHardErrorMode(u32),
     PriorityClass([u8; 2]),
     BreakOnTermination(u32),
@@ -365,7 +369,7 @@ pub(super) enum ProcSetCommand {
     ExecuteFlags(u32),
     MitigationPolicy { policy: usize, new_val: u64 },
     BasePriority(i32),
-    ExceptionPort(*mut c_void),
+    ExceptionPort(nk_ntabi::ob::Handle),
     ConsoleHostProcess(u64),
     RaiseOnInvalidHandleClose(u32),
     NoOp,
@@ -379,6 +383,10 @@ pub(super) fn apply_process_set(
 ) -> NtResult {
     let lock_cfg = || target.lock_config();
     match cmd {
+        ProcSetCommand::DeviceMap(directory) => {
+            crate::object::dos_devices::set_for_process(target, directory)?;
+            Ok(NtSuccess::SUCCESS)
+        }
         ProcSetCommand::DefaultHardErrorMode(val) => {
             lock_cfg().default_hard_error_mode = val;
             Ok(NtSuccess::SUCCESS)
@@ -448,10 +456,11 @@ pub(super) fn apply_process_set(
             Ok(NtSuccess::SUCCESS)
         }
         ProcSetCommand::ExceptionPort(port_h) => {
-            if !port_h.is_null() {
-                let _ = handle::reference_for(port_h as u64, Some(&object::ALPC_PORT_TYPE), 0, rq)?;
+            rq.require_privilege(nk_security::token::SE_TCB_PRIVILEGE)?;
+            let port = crate::alpc::harderror::reference_port(rq, port_h)?;
+            if let Some(before) = target.set_exception_port(port) {
+                crate::alpc::harderror::unregistered(&before, target.pid());
             }
-            lock_cfg().has_exception_port = !port_h.is_null();
             Ok(NtSuccess::SUCCESS)
         }
         ProcSetCommand::ConsoleHostProcess(val) => {
@@ -786,10 +795,7 @@ pub(super) fn create_thread_ex_core(
     let pending = match handle::PendingHandle::reserve_typed(
         &th_ref,
         input.desired_access,
-        Attributes {
-            inherit: (attrs & OBJ_INHERIT) != 0,
-            protect_from_close: false,
-        },
+        Attributes::inheritable((attrs & OBJ_INHERIT) != 0),
         kernel_handle,
     ) {
         Ok(p) => p,
@@ -813,6 +819,6 @@ pub(super) fn resume_thread_core(
     rq: &capture::Requestor<'_>,
     thread_handle: nk_ntabi::ob::Handle,
 ) -> Result<u32, NtError> {
-    let target = handle::lookup::<thread::Thread, thread::ThreadSuspendResume>(thread_handle, rq)?;
+    let target = handle::lookup_any::<thread::Thread, thread::ThreadResumeAny>(thread_handle, rq)?;
     Ok(target.resume())
 }

@@ -26,10 +26,10 @@ pub(crate) unsafe extern "C" fn ExQueueWorkItem(item: *mut WORK_QUEUE_ITEM, queu
 /// that says whether the item was queued. `TRUE` always: an item NK is
 /// handed is on its queue when this returns.
 ///
-/// INFERRED: that Windows returns `FALSE` only when it cannot hand the
-/// item to a worker at that moment. Read from the kernel NK follows, an
-/// item already queued or a queue that does not exist stops the system
-/// here as in `ExQueueWorkItem`.
+/// An item already queued, or a queue that does not exist, stops the
+/// system as in `ExQueueWorkItem`. That, and that Windows returns `FALSE`
+/// only when it cannot hand the item to a worker at that moment, is not
+/// measured (`doc/BUGS.md`).
 ///
 /// # Safety
 /// As [`ExQueueWorkItem`].

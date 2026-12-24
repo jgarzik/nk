@@ -167,9 +167,8 @@ pub(crate) fn volume_device_guid_path(vol: &DevPtr<'_>) -> Result<Vec<u16>, NTST
 pub(crate) fn volume_device_to_guid(vol: &DevPtr<'_>) -> Result<nk_ntabi::ex::GUID, NTSTATUS> {
     let link = volume_device_guid_path(vol)?;
     // The braces and what is between them, after `\??\Volume`.
-    let skip = 10usize.min(link.len());
     let Some((data1, data2, data3, data4)) =
-        nk_rtl::convert::guid_from_text(link[skip..].iter().copied())
+        nk_rtl::convert::guid_from_text(link.iter().copied().skip(10).take(38))
     else {
         return Err(STATUS_INVALID_PARAMETER);
     };

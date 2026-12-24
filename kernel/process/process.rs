@@ -39,12 +39,17 @@ pub(crate) const IO_PRIORITY_NORMAL: u32 = 2;
 /// `MEMORY_PRIORITY_NORMAL`, the page priority of a normal thread.
 pub(crate) const MEMORY_PRIORITY_NORMAL: u32 = 5;
 
+/// The System process's `ProcessDefaultHardErrorMode`, which the first
+/// session manager inherits.
+const SYSTEM_HARD_ERROR_MODE: u32 = 5;
+
 /// Mutable per-process configuration queried and updated by
 /// `Nt{Query,Set}InformationProcess` and `Ps{Get,Set}ProcessPriorityClass`.
 pub(crate) struct ProcessConfig {
     /// `ProcessPriorityClass`: low byte = Foreground (`0`/`1`), high byte = PriorityClass (`1..=6`, default `2`).
     pub priority_class: u16,
-    /// `ProcessDefaultHardErrorMode` (class 12).
+    /// `ProcessDefaultHardErrorMode` (class 12); a child starts with its
+    /// parent's. `nk_executive::harderror` says which bits matter.
     pub default_hard_error_mode: u32,
     /// `ProcessBreakOnTermination` (class 29).
     pub break_on_termination: u32,
@@ -54,23 +59,24 @@ pub(crate) struct ProcessConfig {
     pub console_host_process: u64,
     /// `ProcessRaiseUMExceptionOnInvalidHandleClose` (class 71).
     pub raise_on_invalid_handle_close: u32,
-    /// True once `NtSetInformationProcess(ProcessExceptionPort)` attached an
-    /// exception port (`NtQueryPortInformationProcess` returns 1).
-    pub has_exception_port: bool,
+    /// The port asked about the process's hard errors and told of its
+    /// threads' ends (`ProcessExceptionPort`), if it has one of its own. A
+    /// child does not inherit it.
+    exception_port: Option<object::ObRef<crate::alpc::AlpcPort>>,
     /// `ProcessMitigationPolicy` (class 52): stored flags payload per policy enum.
     pub mitigation_policies: [u64; super::user::MAX_MITIGATION_POLICIES],
 }
 
 impl ProcessConfig {
-    const fn new(console_host_process: u64) -> Self {
+    const fn new(console_host_process: u64, default_hard_error_mode: u32) -> Self {
         Self {
             priority_class: 2u16 << 8,
-            default_hard_error_mode: 0,
+            default_hard_error_mode,
             break_on_termination: 0,
             execute_flags: 0x0A,
             console_host_process,
             raise_on_invalid_handle_close: 0,
-            has_exception_port: false,
+            exception_port: None,
             mitigation_policies: [0; super::user::MAX_MITIGATION_POLICIES],
         }
     }
@@ -112,6 +118,9 @@ pub(crate) struct Process {
     pub(super) exit_rundown: crate::executive::rundown::Rundown,
     /// Mutable per-process flags, priority class, and mitigation policies.
     pub(super) config: crate::kcore::SpinLock<ProcessConfig>,
+    /// The directory `\??` is to the process, if it was given one in place of
+    /// its logon session's (`object::dos_devices`).
+    device_map: crate::kcore::SpinLock<Option<crate::object::dos_devices::ProcessMap>>,
 }
 
 // SAFETY: `PROCESS_TYPE` is registered through `Kind<Process>` and constructed
@@ -209,6 +218,21 @@ impl Process {
         // SAFETY: `f` is naturally aligned inside the 16-byte-aligned `Opaque`
         // `EPROCESS` prefix and accessed atomically at every site.
         unsafe { &*self.field_ptr(f) }
+    }
+
+    /// The DOS device directory the process was given, if it was.
+    pub(crate) fn device_map(&self) -> Option<object::ObRef<object::DirectoryBody>> {
+        let map = self.device_map.lock();
+        map.as_ref().map(|map| map.directory().clone())
+    }
+
+    /// Give the process the DOS device directory `new`; returns the one it
+    /// had been given.
+    pub(crate) fn set_device_map(
+        &self,
+        new: crate::object::dos_devices::ProcessMap,
+    ) -> Option<crate::object::dos_devices::ProcessMap> {
+        self.device_map.lock().replace(new)
     }
 
     /// Monotonic never-reused process sequence number.
@@ -680,6 +704,7 @@ crate::define_right!(Process =>
     pub(crate) struct ProcessCreateProcess = 0x0080;
     pub(crate) struct ProcessSetInformation = 0x0200;
     pub(crate) struct ProcessQueryInformation = 0x0400;
+    pub(crate) struct ProcessSuspendResume = 0x0800;
     pub(crate) struct ProcessAssignJob = 0x0100 | 0x0001;
     pub(crate) struct ProcessQueryAny = 0x0400 | 0x1000;
 );
@@ -801,8 +826,9 @@ pub(crate) fn init(time: u64, winpe: bool) -> Result<(), &'static str> {
             exit_rundown: crate::executive::rundown::Rundown::new(),
             config: crate::kcore::SpinLock::new(
                 crate::kcore::Rank::TableLeaf,
-                ProcessConfig::new(0),
+                ProcessConfig::new(0, SYSTEM_HARD_ERROR_MODE),
             ),
+            device_map: crate::kcore::SpinLock::new(crate::kcore::Rank::TableLeaf, None),
         },
         |placed| {
             init_eprocess_prefix(
@@ -881,6 +907,7 @@ pub(crate) fn create_minimal_unpublished(
         }
     };
     let parent_pid = parent.pid();
+    let hard_error_mode = parent.default_hard_error_mode();
     let pid = new_id();
     let now = crate::kcore::time::system_time();
     let seq = NEXT_PROCESS_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -898,8 +925,11 @@ pub(crate) fn create_minimal_unpublished(
             exit_rundown: crate::executive::rundown::Rundown::new(),
             config: crate::kcore::SpinLock::new(
                 crate::kcore::Rank::TableLeaf,
-                ProcessConfig::new(0),
+                ProcessConfig::new(0, hard_error_mode),
             ),
+            // A map the parent was given is not inherited, as measured on
+            // Windows: the child has that of its token's logon session.
+            device_map: crate::kcore::SpinLock::new(crate::kcore::Rank::TableLeaf, None),
         },
         |placed| {
             init_eprocess_prefix(
@@ -1480,10 +1510,9 @@ pub(crate) fn current_session_id() -> u32 {
     with_active_address_space(|p| p.session_id_opt().unwrap_or(0)).unwrap_or(0)
 }
 
-/// Whether the current process has an exception port attached
-/// (`NtQueryPortInformationProcess`).
-pub(crate) fn current_has_exception_port() -> bool {
-    with_active_address_space(|p| p.config.lock().has_exception_port).unwrap_or(false)
+/// The current process's own exception port, if it has one.
+pub(crate) fn current_exception_port() -> Option<object::ObRef<crate::alpc::AlpcPort>> {
+    with_active_address_space(Process::exception_port).flatten()
 }
 
 /// `IoIsProcessAntiMalware` (not exported; slot 2 of the I/O rate
@@ -1543,6 +1572,26 @@ impl Process {
     #[inline]
     pub(super) fn lock_config(&self) -> crate::kcore::spinlock::Guard<'_, ProcessConfig> {
         self.config.lock()
+    }
+
+    /// This process's own exception port, if it has one.
+    pub(crate) fn exception_port(&self) -> Option<object::ObRef<crate::alpc::AlpcPort>> {
+        self.lock_config().exception_port.clone()
+    }
+
+    /// Make `port` this process's exception port and return the one it
+    /// replaces, for the caller to tell and let go of with no lock held.
+    #[must_use]
+    pub(super) fn set_exception_port(
+        &self,
+        port: object::ObRef<crate::alpc::AlpcPort>,
+    ) -> Option<object::ObRef<crate::alpc::AlpcPort>> {
+        self.lock_config().exception_port.replace(port)
+    }
+
+    /// `ProcessDefaultHardErrorMode`.
+    pub(crate) fn default_hard_error_mode(&self) -> u32 {
+        self.lock_config().default_hard_error_mode
     }
 }
 
@@ -1680,10 +1729,7 @@ mod embedded_tests {
                     p1.as_ptr(),
                     ev1.as_ptr().cast(),
                     0x3,
-                    Attributes {
-                        inherit: true,
-                        protect_from_close: false,
-                    },
+                    Attributes::inheritable(true),
                     false,
                     0,
                 )

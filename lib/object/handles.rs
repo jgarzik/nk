@@ -31,6 +31,62 @@ pub struct Attributes {
     pub inherit: bool,
     /// The handle cannot be closed (`OBJ_PROTECT_CLOSE`).
     pub protect_from_close: bool,
+    /// Closing the handle is to be audited: its opening was, or the
+    /// `ACCESS_STATE` it was opened with asked for it
+    /// (`GenerateOnClose`). A handle keeps this for life and gives it to
+    /// every copy made of it; no caller can set or clear it.
+    pub audit_on_close: bool,
+}
+
+impl Attributes {
+    /// [`bits`](Self::bits) of `protect_from_close` (`OBJ_PROTECT_CLOSE`).
+    pub const PROTECT_CLOSE: u32 = 0x1;
+    /// [`bits`](Self::bits) of `inherit` (`OBJ_INHERIT`).
+    pub const INHERIT: u32 = 0x2;
+    /// [`bits`](Self::bits) of `audit_on_close`.
+    pub const AUDIT_ON_CLOSE: u32 = 0x4;
+
+    /// What a handle opened with these `OBJ_*` attributes is. The other
+    /// bits are about the open or the object, not the handle.
+    pub const fn requested(object_attributes: u32) -> Self {
+        Self {
+            inherit: object_attributes & Self::INHERIT != 0,
+            protect_from_close: object_attributes & Self::PROTECT_CLOSE != 0,
+            audit_on_close: false,
+        }
+    }
+
+    /// A handle that children inherit or not, and nothing else.
+    pub const fn inheritable(inherit: bool) -> Self {
+        Self {
+            inherit,
+            protect_from_close: false,
+            audit_on_close: false,
+        }
+    }
+
+    /// The same, audited on close or not.
+    pub const fn with_audit_on_close(self, audit_on_close: bool) -> Self {
+        Self {
+            audit_on_close,
+            ..self
+        }
+    }
+
+    /// `HandleAttributes` as `OBJECT_HANDLE_INFORMATION`,
+    /// `OBJECT_BASIC_INFORMATION` and the system handle lists give it.
+    pub const fn bits(self) -> u32 {
+        (if self.protect_from_close {
+            Self::PROTECT_CLOSE
+        } else {
+            0
+        }) | (if self.inherit { Self::INHERIT } else { 0 })
+            | (if self.audit_on_close {
+                Self::AUDIT_ON_CLOSE
+            } else {
+                0
+            })
+    }
 }
 
 /// Why a handle could not be used.
@@ -333,6 +389,7 @@ impl<T> Handles<T> {
     }
 
     /// Update `index`'s `inherit` and `protect_from_close` attributes.
+    /// `audit_on_close` stays what it was.
     pub fn set_attributes(
         &mut self,
         index: usize,
@@ -341,7 +398,7 @@ impl<T> Handles<T> {
         let Some(Entry::Occupied(slot)) = self.slots.get_mut(index) else {
             return Err(HandleError::Invalid);
         };
-        slot.attributes = attributes;
+        slot.attributes = attributes.with_audit_on_close(slot.attributes.audit_on_close);
         Ok(())
     }
 
@@ -396,22 +453,33 @@ impl<T> Handles<T> {
 mod tests {
     use super::*;
 
-    const PLAIN: Attributes = Attributes {
-        inherit: false,
-        protect_from_close: false,
-    };
-    const INHERIT: Attributes = Attributes {
-        inherit: true,
-        protect_from_close: false,
-    };
-    const PROTECTED: Attributes = Attributes {
-        inherit: false,
-        protect_from_close: true,
-    };
+    const PLAIN: Attributes = Attributes::inheritable(false);
+    const INHERIT: Attributes = Attributes::inheritable(true);
+    const PROTECTED: Attributes = Attributes::requested(Attributes::PROTECT_CLOSE);
 
     const READ: u32 = 0x1;
     const WRITE: u32 = 0x2;
     const SYNCHRONIZE: u32 = 0x0010_0000;
+
+    /// The bits are Windows' (`NtQueryObject` of an audited event: 4; then
+    /// 6 made inheritable, 5 made protected), and nothing done to the
+    /// handle clears the audit.
+    #[test]
+    fn audit_on_close_is_for_the_life_of_the_handle() {
+        let audited = INHERIT.with_audit_on_close(true);
+        assert_eq!((PLAIN.bits(), INHERIT.bits(), PROTECTED.bits()), (0, 2, 1));
+        assert_eq!(audited.bits(), 6);
+        assert_eq!(Attributes::requested(!0).bits(), 3);
+        let mut handles = Handles::new();
+        let h = handles.insert('a', READ, audited).unwrap();
+        for (given, seen) in [(PROTECTED, 5), (PLAIN, 4), (INHERIT, 6)] {
+            handles.set_attributes(h, given).unwrap();
+            assert_eq!(handles.get(h).unwrap().attributes.bits(), seen);
+        }
+        let plain = handles.insert('b', READ, PLAIN).unwrap();
+        handles.set_attributes(plain, audited).unwrap();
+        assert_eq!(handles.get(plain).unwrap().attributes.bits(), 2);
+    }
 
     #[test]
     fn handle_slots_reuse_in_fifo_order() {

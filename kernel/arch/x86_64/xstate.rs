@@ -459,6 +459,38 @@ unsafe fn restore_mask_raw(area: *mut u8, mask: u64) {
     }
 }
 
+/// Read the x87 state of the running thread's user mode into the x87 part of
+/// `image`. The kernel does not use the x87 registers, so they still hold it.
+pub(super) fn read_x87(image: &mut nk_ntabi::seh::x64::XSAVE_FORMAT) {
+    // SAFETY: the image is 512 bytes and aligned to 16.
+    unsafe {
+        core::arch::asm!(
+            "fxsave64 [{p}]",
+            p = in(reg) core::ptr::from_mut(image),
+            options(nostack),
+        );
+    }
+}
+
+/// Make the x87 part of `image` the running thread's x87 state.
+pub(super) fn write_x87(image: &nk_ntabi::seh::x64::XSAVE_FORMAT) {
+    // Everything but the x87 part stays as the kernel has it now.
+    let mut now: nk_ntabi::seh::x64::XSAVE_FORMAT = nk_pod::zeroed();
+    read_x87(&mut now);
+    let (mxcsr, mask, xmm) = (now.MxCsr, now.MxCsr_Mask, now.XmmRegisters);
+    now = *image;
+    (now.MxCsr, now.MxCsr_Mask, now.XmmRegisters) = (mxcsr, mask, xmm);
+    // SAFETY: the image is 512 bytes and aligned to 16, and its MXCSR is the
+    // one in force, so no reserved bit of it is set.
+    unsafe {
+        core::arch::asm!(
+            "fxrstor64 [{p}]",
+            p = in(reg) &raw const now,
+            options(nostack),
+        );
+    }
+}
+
 /// Populate `KUSER_SHARED_DATA.ProcessorFeatures` from detected CPUID features.
 pub(crate) fn write_kusd_features(kusd: crate::kcore::kuser::KuserShared) {
     let mask = caps().pf_mask;

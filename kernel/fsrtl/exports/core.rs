@@ -345,7 +345,7 @@ pub(crate) extern "C" fn FsRtlIsMobileOS() -> u8 {
 
 /// [`FsRtlIsNonEmptyDirectoryReparsePointAllowed`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtlisnonemptydirectoryreparsepointallowed).
 pub(crate) extern "C" fn FsRtlIsNonEmptyDirectoryReparsePointAllowed(reparse_tag: u32) -> u8 {
-    u8::from((reparse_tag & (1 << 28)) != 0 || reparse_tag == 0x8000_0018)
+    u8::from(nk_rtl::tag_allowed_when_not_empty(reparse_tag))
 }
 
 /// `FsRtlSetDriverBacking`: report driver backing flags accepted.

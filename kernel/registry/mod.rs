@@ -25,6 +25,7 @@ pub(crate) mod hive;
 pub(crate) mod notify;
 pub(crate) mod syscalls;
 mod table;
+pub(crate) mod transaction;
 
 use crate::executive::pushlock::PushLock;
 use crate::object::object::ObRef;
@@ -45,6 +46,7 @@ use nk_registry::{Error, Fit, Hive, ImportError, KeyId};
 /// Register `KEY_TYPE`'s delete, parse, query-name, and security procedures
 /// with the object manager.
 pub(crate) fn register_object_types() {
+    transaction::register_object_type();
     // SAFETY: called once during single-threaded early boot before concurrent key creation.
     unsafe {
         object::Kind::<KeyBody>::new().register(object::TypeProcedures {
@@ -181,7 +183,7 @@ unsafe extern "C" fn key_security_procedure(
                 Err(st) => return st,
             };
             match commit_hive(|hive| {
-                let old_slice = hive.security(key).map_err(status)?;
+                let old_slice = hive.guard(key).map_err(status)?;
                 let old = if old_slice.is_empty() {
                     crate::security::Copies::empty()
                 } else {
@@ -209,7 +211,7 @@ unsafe extern "C" fn key_security_procedure(
             }
             let copy = {
                 let hive = HIVE.read();
-                let sd_slice = match hive.security(key) {
+                let sd_slice = match hive.guard(key) {
                     Ok(s) => s,
                     Err(e) => return status(e).as_raw(),
                 };
@@ -580,13 +582,15 @@ fn refusal(error: ImportError) -> &'static str {
     }
 }
 
-/// Security descriptor Windows 10 19045 puts on `\Registry\Machine\HARDWARE`
-/// and its volatile subkeys (`CmpHiveRootSecurityDescriptor`, verified on the
+/// Security descriptor of `\Registry`, which guards every key below it that
+/// has none of its own: the keys NK makes, since those of a hive have theirs.
+/// It is the one Windows 10 19045 puts on `\Registry\Machine\HARDWARE` and
+/// its volatile subkeys (`CmpHiveRootSecurityDescriptor`, verified on the
 /// reference Windows 10 oracle): `SYSTEM` and `Administrators` get full key
 /// access (`KA`), while `Everyone` (`WD`), `RESTRICTED` (`RC`), `ALL
 /// APPLICATION PACKAGES` (`AC`), and the `lpacRegistryRead` capability SID
 /// inherit `KEY_READ` (`KR`).
-const HARDWARE_ROOT_SDDL: &str = "O:SYG:SYD:(A;CI;KA;;;SY)(A;CI;KA;;;BA)(A;CI;KR;;;WD)\
+const ROOT_SDDL: &str = "O:SYG:SYD:(A;CI;KA;;;SY)(A;CI;KA;;;BA)(A;CI;KR;;;WD)\
     (A;CI;KR;;;RC)(A;CI;KR;;;AC)\
     (A;CI;KR;;;S-1-15-3-1024-1065365936-1281604716-3511738428-1654721687-432734479-3232135806-4053264122-3456934681)";
 
@@ -604,8 +608,8 @@ fn build(
 ) -> Result<KeyId, &'static str> {
     const NO_MEMORY: &str = "no memory for the registry";
     let now = now();
-    let hardware_sd = nk_security::sddl::parse(HARDWARE_ROOT_SDDL)
-        .map_err(|_| "invalid HARDWARE registry security descriptor")?;
+    let root_sd =
+        nk_security::sddl::parse(ROOT_SDDL).map_err(|_| "invalid registry security descriptor")?;
     // Make a key if it is not there, stamped as made now.
     let make = |hive: &mut Hive, from: KeyId, path: &str| {
         let (key, new) = hive.create(from, &wide(path))?;
@@ -615,12 +619,9 @@ fn build(
         Ok::<KeyId, Error>(key)
     };
     let root = hive.root().map_err(|_| NO_MEMORY)?;
+    hive.set_security(root, &root_sd).map_err(|_| NO_MEMORY)?;
     for path in SKELETON {
-        let key = make(hive, root, path).map_err(|_| NO_MEMORY)?;
-        if path.starts_with("MACHINE\\HARDWARE") {
-            hive.set_security(key, &hardware_sd)
-                .map_err(|_| NO_MEMORY)?;
-        }
+        make(hive, root, path).map_err(|_| NO_MEMORY)?;
     }
     let cur_ver = hive
         .open(
@@ -914,6 +915,7 @@ fn status(error: Error) -> NtError {
         Error::Deleted => nk_ntabi::nt_err!(STATUS_KEY_DELETED),
         Error::HasSubkeys => nk_ntabi::nt_err!(STATUS_CANNOT_DELETE),
         Error::QuotaExceeded => nk_ntabi::nt_err!(STATUS_REGISTRY_QUOTA_LIMIT),
+        Error::LinkLeavesUsers => nk_ntabi::nt_err!(STATUS_ACCESS_DENIED),
         Error::ChildMustBeVolatile => nk_ntabi::nt_err!(STATUS_CHILD_MUST_BE_VOLATILE),
     }
 }
@@ -992,8 +994,8 @@ impl Held {
 }
 
 /// Registry key access rights (`winnt.h`).
-const KEY_QUERY_VALUE: u32 = 0x0001;
-const KEY_SET_VALUE: u32 = 0x0002;
+pub(crate) const KEY_QUERY_VALUE: u32 = 0x0001;
+pub(crate) const KEY_SET_VALUE: u32 = 0x0002;
 const KEY_CREATE_SUB_KEY: u32 = 0x0004;
 const KEY_CREATE_LINK: u32 = 0x0020;
 const KEY_ENUMERATE_SUB_KEYS: u32 = 0x0008;
@@ -1032,7 +1034,7 @@ fn key_object(body: ObRef) -> Result<Held, NtError> {
 /// lead to a key, the registry's root, with the rest of the path left
 /// over.
 fn absolute(path: &[u16]) -> Result<(Held, Vec<u16>), NtError> {
-    let (body, rest) = crate::object::lookup(None, path)?;
+    let (body, rest) = crate::object::lookup_for_caller(None, path)?;
     Ok((key_object(body)?, rest))
 }
 
@@ -1402,6 +1404,73 @@ pub(crate) fn read(path: &str, name: &str) -> Result<(u32, Vec<u8>), NtError> {
     Ok((kind, copy))
 }
 
+/// A key opened with the rights of the calling thread's token, whatever its
+/// mode, and held by its object. What was allowed is this key: a path a user
+/// may change can lead somewhere else by the time it is followed again.
+pub(crate) struct CallerKey(Held);
+
+impl CallerKey {
+    /// Open the key at `path` below the registry's root, or with `create`
+    /// make it if it is not there, for `access`.
+    pub(crate) fn open(path: &str, access: u32, create: bool) -> Result<Self, NtError> {
+        let token = crate::security::token::snapshot_current_effective();
+        let mut context = KeyParseContext {
+            create,
+            open_link: false,
+            options: 0,
+            class: &[],
+            explicit_sd: Ok(None),
+            caller_token: token.as_ref(),
+            is_new: false,
+            asked: None,
+        };
+        let mut full = try_wide("\\Registry\\")?;
+        crate::rt::try_extend_from_slice(&mut full, &try_wide(path)?)?;
+        let (body, _) = crate::object::open_by_name(
+            Handle::NULL,
+            &full,
+            nk_ntabi::ob::OBJ_CASE_INSENSITIVE,
+            Some(&object::KEY_TYPE),
+            access,
+            &Requestor::user(),
+            crate::object::ParseContext::Typed(&mut context),
+        )?;
+        key_object(body).map(Self)
+    }
+
+    /// The type and the data of the value `name`.
+    pub(crate) fn read(&self, name: &str) -> Result<(u32, Vec<u8>), NtError> {
+        let name = try_wide(name)?;
+        let hive = HIVE.read();
+        let (_, kind, data) = hive.value(self.0.key(), &name).map_err(status)?;
+        Ok((kind, crate::rt::try_clone_slice(data)?))
+    }
+
+    pub(crate) fn write(&self, name: &str, kind: u32, data: &[u8]) -> NtResult {
+        set_value_on_handle(&self.0, &try_wide(name)?, kind, data)
+    }
+
+    pub(crate) fn delete_value(&self, name: &str) -> NtResult {
+        delete_value_on_handle(&self.0, &try_wide(name)?)
+    }
+}
+
+/// The key of the calling thread's user, from the registry's root: `User\`
+/// and the user's SID. SYSTEM's own is `User\.DEFAULT`, which Windows also
+/// reaches by the SID.
+pub(crate) fn current_user_path() -> String {
+    const SYSTEM: &str = "S-1-5-18";
+    let mut path = String::from("User\\");
+    let user = crate::kcore::thread::CurrentThread::current()
+        .effective_token()
+        .and_then(|(token, _)| nk_security::sddl::sid_string(token.token().user.sid.as_slice()));
+    path.push_str(match &user {
+        Some(sid) if sid != SYSTEM => sid,
+        _ => ".DEFAULT",
+    });
+    path
+}
+
 /// Open (or create when `create` is true) a registry key at full NT path
 /// `full_path` (e.g. `\Registry\Machine\...`) and return a handle in the
 /// caller's handle table using the current thread's `PreviousMode`.
@@ -1697,12 +1766,6 @@ pub(crate) fn delete_key(rq: &Requestor<'_>, key_handle: Handle) -> NtResult {
     Ok(NtSuccess::SUCCESS)
 }
 
-/// Validate a transaction handle against `TX_TYPE` for transacted key calls.
-pub(super) fn validate_transaction(rq: &Requestor<'_>, transaction_handle: Handle) -> NtResult {
-    handle::lookup::<crate::transaction::Transaction, handle::NoAccess>(transaction_handle, rq)?;
-    Ok(NtSuccess::SUCCESS)
-}
-
 /// Registry view selector flags (`KEY_WOW64_64KEY | KEY_WOW64_32KEY`), stripped
 /// from `DesiredAccess` before object access checks as Windows' `CmOpenKey` does.
 const KEY_WOW64_RES: u32 = 0x0300;
@@ -1756,10 +1819,7 @@ pub(super) fn open_key_core(
         crate::object::ParseContext::Typed(&mut ctx),
     );
     let kernel_handle = handle::is_kernel_handle_open(rq, oa_attrs);
-    let attrs = nk_object::handles::Attributes {
-        inherit: oa_attrs & 0x2 != 0,
-        protect_from_close: false,
-    };
+    let attrs = nk_object::handles::Attributes::inheritable(oa_attrs & 0x2 != 0);
     let res = found.and_then(|(body, granted)| {
         handle::PendingHandle::reserve_untyped(&body, granted, attrs, kernel_handle)
     });
@@ -1898,22 +1958,9 @@ fn create_below_id(
         return Err(nk_ntabi::nt_err!(STATUS_ACCESS_DENIED));
     }
     let assigned_bytes = if let Some(tok) = caller_token {
-        // Walk up ancestors from `parent_key` to inherit the nearest persisted
-        // key SD, as Windows' `CmpAssignSecurityToKcb` does via `SeAssignSecurity`.
-        let mut parent_sd_slice: Option<&[u8]> = None;
-        let mut cur = parent_key;
-        loop {
-            if let Ok(sec) = hive.security(cur)
-                && !sec.is_empty()
-            {
-                parent_sd_slice = Some(sec);
-                break;
-            }
-            match hive.parent(cur) {
-                Ok(parent) if parent != cur => cur = parent,
-                _ => break,
-            }
-        }
+        // Inherit from the parent's descriptor or the nearest one above it, as
+        // Windows' `CmpAssignSecurityToKcb` does via `SeAssignSecurity`.
+        let parent_sd_slice = hive.guard(parent_key).ok().filter(|sd| !sd.is_empty());
         let parent_parts = match parent_sd_slice {
             None => None,
             Some(raw) => match nk_security::parse_relative(raw) {
@@ -2102,10 +2149,7 @@ pub(super) fn create_key_core(
     )?;
     let new = ctx.is_new;
     let kernel_handle = handle::is_kernel_handle_open(rq, oa_attrs);
-    let attrs = nk_object::handles::Attributes {
-        inherit: oa_attrs & 0x2 != 0,
-        protect_from_close: false,
-    };
+    let attrs = nk_object::handles::Attributes::inheritable(oa_attrs & 0x2 != 0);
     let pending = handle::PendingHandle::reserve_untyped(&body, granted, attrs, kernel_handle)?;
     Ok((pending, if new { CREATED } else { OPENED }))
 }
@@ -2223,13 +2267,16 @@ fn format_query_value_key(
     Ok(value_information(class, stored_name, kind, data, out))
 }
 
-/// Trace `NtQueryValueKey` result when registry tracing is enabled.
+/// Name the value a query asked for: every one under `trace=reg`, one that
+/// was not found under `trace=miss`.
 fn trace_query_value_key(name: &[u16], res: &NtResult) {
-    if crate::debug::trace_registry() {
-        let st = match res {
-            Ok(st) => st.as_raw(),
-            Err(e) => e.as_raw(),
-        };
+    let st = match res {
+        Ok(st) => st.as_raw(),
+        Err(e) => e.as_raw(),
+    };
+    if crate::debug::trace_registry()
+        || (st == STATUS_OBJECT_NAME_NOT_FOUND && crate::debug::trace_miss())
+    {
         kprintln!(
             "cm: query value {}: {:#x}",
             alloc::string::String::from_utf16_lossy(name),

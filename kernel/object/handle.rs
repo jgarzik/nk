@@ -42,9 +42,6 @@ const ALL_ACCESS: u32 = 0x001F_FFFF;
 
 /// `OBJ_KERNEL_HANDLE`: the opener wants the kernel handle.
 pub(crate) use nk_ntabi::ob::OBJ_KERNEL_HANDLE;
-/// Handle attributes as `OBJECT_ATTRIBUTES` and
-/// `OBJECT_HANDLE_INFORMATION` spell them.
-pub(super) use nk_ntabi::ob::{OBJ_INHERIT, OBJ_PROTECT_CLOSE};
 
 /// An object in a handle table.
 pub(super) struct Entry(pub(super) *mut u8);
@@ -930,10 +927,7 @@ impl PendingHandle {
         desired_access: u32,
         rq: &Requestor<'_>,
     ) -> Result<Self, NtError> {
-        let attributes = Attributes {
-            inherit: handle_attributes & OBJ_INHERIT != 0,
-            protect_from_close: handle_attributes & OBJ_PROTECT_CLOSE != 0,
-        };
+        let attributes = Attributes::requested(handle_attributes);
         // SAFETY: `obj` owns a live `T::TYPE` object reference.
         let granted = unsafe {
             super::check_access_for_open(
@@ -1694,14 +1688,24 @@ pub(super) fn reference_by_handle_inner(
             rq,
         )
     }?;
-    let mut attributes = 0;
-    if information.attributes.inherit {
-        attributes |= OBJ_INHERIT;
-    }
-    if information.attributes.protect_from_close {
-        attributes |= OBJ_PROTECT_CLOSE;
-    }
-    Ok((body, [attributes, information.granted]))
+    Ok((body, [information.attributes.bits(), information.granted]))
+}
+
+/// Whether the handle an open in progress ends in is to be audited when it
+/// is closed (`ACCESS_STATE.GenerateOnClose`). An open without an access
+/// state is not.
+///
+/// # Safety
+/// `access_state` is null or points to a live `ACCESS_STATE`.
+pub(super) unsafe fn generates_on_close(access_state: *const core::ffi::c_void) -> bool {
+    let flag = access_state
+        .cast::<u8>()
+        .wrapping_add(core::mem::offset_of!(
+            nk_ntabi::se::ACCESS_STATE,
+            GenerateOnClose
+        ));
+    // SAFETY: per the contract, a non-null `access_state` is live.
+    !access_state.is_null() && unsafe { flag.read() } != 0
 }
 
 /// Open a kernel handle (`OBJ_KERNEL_HANDLE`, `KernelMode`) for a referenced
@@ -1713,10 +1717,7 @@ pub(crate) fn open_kernel_handle<T: object::SafeBody>(
     let granted = T::TYPE.resolve_access(desired_access);
     let opened = obj.open_handle_with_reason(
         granted,
-        Attributes {
-            inherit: false,
-            protect_from_close: false,
-        },
+        Attributes::default(),
         true,
         1, /* ObOpenHandle */
     )?;
@@ -1734,6 +1735,7 @@ mod embedded_tests {
     use crate::memory::pool;
     use core::sync::atomic::Ordering;
     use nk_ntabi::ke::KEVENT;
+    use nk_ntabi::ob::{OBJ_INHERIT, OBJ_PROTECT_CLOSE};
 
     /// Pool blocks in use, the table's own storage aside.
     fn blocks() -> usize {
@@ -2207,10 +2209,7 @@ mod embedded_tests {
             ) || close_for(reserved_h, &user_rq) != STATUS_INVALID_HANDLE
                 || set_attributes(
                     reserved_h,
-                    Attributes {
-                        inherit: false,
-                        protect_from_close: true,
-                    },
+                    Attributes::requested(Attributes::PROTECT_CLOSE),
                     &user_rq,
                 ) != STATUS_INVALID_HANDLE
             {

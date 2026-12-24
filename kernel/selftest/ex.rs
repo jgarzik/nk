@@ -198,8 +198,8 @@ fn install_ui_language() -> Result<(), &'static str> {
     if unsafe { NtQueryInstallUILanguage(&raw mut installed) } != STATUS_SUCCESS {
         return Err("no install UI language");
     }
-    if NtFlushInstallUILanguage(installed, 0) != STATUS_SUCCESS
-        || NtFlushInstallUILanguage(installed, 1) != STATUS_SUCCESS
+    if NtFlushInstallUILanguage(installed.into(), 0) != STATUS_SUCCESS
+        || NtFlushInstallUILanguage(installed.into(), 1) != STATUS_SUCCESS
     {
         return Err("the install UI language was not confirmed");
     }

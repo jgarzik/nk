@@ -213,6 +213,7 @@ pub enum ProcessSet {
     ExceptionPort,
     DefaultHardErrorMode,
     PriorityClass,
+    DeviceMap,
     SessionInformation,
     PriorityBoost,
     BreakOnTermination,
@@ -233,6 +234,7 @@ impl ProcessSet {
             8 => Some(Self::ExceptionPort),
             12 => Some(Self::DefaultHardErrorMode),
             18 => Some(Self::PriorityClass),
+            23 => Some(Self::DeviceMap),
             24 => Some(Self::SessionInformation),
             25 => Some(Self::PriorityBoost),
             29 => Some(Self::BreakOnTermination),
@@ -419,6 +421,7 @@ mod tests {
         assert_eq!(ProcessQuery::from_raw(999), None);
 
         assert_eq!(ProcessSet::from_raw(5), Some(ProcessSet::BasePriority));
+        assert_eq!(ProcessSet::from_raw(23), Some(ProcessSet::DeviceMap));
         assert_eq!(ProcessSet::from_raw(35), Some(ProcessSet::TlsInformation));
         assert_eq!(
             ProcessSet::from_raw(71),

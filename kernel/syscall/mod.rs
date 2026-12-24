@@ -308,6 +308,7 @@ impl_direct_out_slot!(
     ALPC_SECURITY_ATTR,
     ALPC_CONTEXT_ATTR,
     crate::process::create::PsCreateInfo,
+    crate::arch::seh::Context,
 );
 
 impl OutSlot for UserVa {
@@ -1740,6 +1741,48 @@ register_services! {
         alertable: u8,
         delay_interval: UserIn<'_, i64>,
     );
+    typed Implemented, NtCreateKeyedEvent => crate::object::syscalls::create_keyed_event, ZwCreateKeyedEvent(
+        event_handle: UserOut<'_, Handle>,
+        desired_access: u32,
+        object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
+        flags: u32,
+    );
+    typed Implemented, NtOpenKeyedEvent => crate::object::syscalls::open_keyed_event, ZwOpenKeyedEvent(
+        event_handle: UserOut<'_, Handle>,
+        desired_access: u32,
+        object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
+    );
+    typed Implemented, NtWaitForKeyedEvent => crate::object::syscalls::wait_for_keyed_event, ZwWaitForKeyedEvent(
+        event_handle: Handle,
+        key: UserVa,
+        alertable: u8,
+        timeout: UserIn<'_, i64>,
+    );
+    typed Implemented, NtReleaseKeyedEvent => crate::object::syscalls::release_keyed_event, ZwReleaseKeyedEvent(
+        event_handle: Handle,
+        key: UserVa,
+        alertable: u8,
+        timeout: UserIn<'_, i64>,
+    );
+    typed Implemented, NtCreateDebugObject => crate::process::syscalls::create_debug_object, ZwCreateDebugObject(
+        debug_handle: UserOut<'_, Handle>,
+        desired_access: u32,
+        object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
+        flags: u32,
+    );
+    typed Implemented, NtSetInformationDebugObject => crate::process::syscalls::set_information_debug_object, ZwSetInformationDebugObject(
+        debug_handle: Handle,
+        class: u32,
+        information: UserInBuf<'_>[length as usize],
+        length: u32,
+        return_length: UserOut<'_, u32>,
+    );
+    typed Partial, NtWaitForDebugEvent => crate::process::syscalls::wait_for_debug_event, ZwWaitForDebugEvent(
+        debug_handle: Handle,
+        alertable: u8,
+        timeout: UserIn<'_, i64>,
+        state_change: UserOutBuf<'_>[crate::process::debug::STATE_CHANGE_SIZE],
+    );
     typed Implemented, NtDisplayString => crate::debug::syscalls::display_string, ZwDisplayString(
         string: UserIn<'_, UNICODE_STRING>,
     );
@@ -1820,9 +1863,27 @@ register_services! {
         information: UserInBuf<'_>[length as usize],
         length: u32,
     );
-    typed Partial, NtSuspendThread => crate::process::syscalls::suspend_thread, ZwSuspendThread(
+    typed Implemented, NtSuspendThread => crate::process::syscalls::suspend_thread, ZwSuspendThread(
         thread_handle: nk_ntabi::ob::Handle,
         previous_suspend_count: UserOut<'_, u32>,
+    );
+    typed Implemented, NtAlertResumeThread => crate::process::syscalls::alert_resume_thread, ZwAlertResumeThread(
+        thread_handle: nk_ntabi::ob::Handle,
+        previous_suspend_count: UserOut<'_, u32>,
+    );
+    typed Implemented, NtSuspendProcess => crate::process::syscalls::suspend_process, ZwSuspendProcess(
+        process_handle: nk_ntabi::ob::Handle,
+    );
+    typed Implemented, NtResumeProcess => crate::process::syscalls::resume_process, ZwResumeProcess(
+        process_handle: nk_ntabi::ob::Handle,
+    );
+    typed Implemented, NtGetContextThread => crate::process::syscalls::get_context_thread, ZwGetContextThread(
+        thread_handle: nk_ntabi::ob::Handle,
+        thread_context: UserInOut<'_, crate::arch::seh::Context>,
+    );
+    typed Partial, NtSetContextThread => crate::process::syscalls::set_context_thread, ZwSetContextThread(
+        thread_handle: nk_ntabi::ob::Handle,
+        thread_context: UserIn<'_, crate::arch::seh::Context>,
     );
     safe Partial, NtTerminateProcess => crate::process::syscalls::terminate_process, ZwTerminateProcess(
         process_handle: nk_ntabi::ob::Handle,
@@ -1860,7 +1921,7 @@ register_services! {
         language_id: u16,
     );
     safe Implemented, NtFlushInstallUILanguage => crate::executive::syscalls::flush_install_ui_language, ZwFlushInstallUILanguage(
-        install_ui_language: u16,
+        install_ui_language: u32,
         set_comitted_flag: u32,
     );
     typed Implemented, NtAllocateReserveObject => crate::object::syscalls::allocate_reserve_object, ZwAllocateReserveObject(
@@ -1882,7 +1943,7 @@ register_services! {
     typed Implemented, NtQueryInstallUILanguage => crate::executive::syscalls::query_install_ui_language, ZwQueryInstallUILanguage(
         language_id: UserOut<'_, u16>,
     );
-    typed Partial, NtGetMUIRegistryInfo => crate::executive::syscalls::get_mui_registry_info, ZwGetMUIRegistryInfo(
+    typed Implemented, NtGetMUIRegistryInfo => crate::executive::syscalls::get_mui_registry_info, ZwGetMUIRegistryInfo(
         flags: u32,
         data_size: UserOut<'_, u32>,
         data: UserOutBuf<'_>[DynLen::U32(data_size)],
@@ -2220,7 +2281,7 @@ register_services! {
     typed Implemented, NtAllocateLocallyUniqueId => crate::executive::syscalls::allocate_locally_unique_id, ZwAllocateLocallyUniqueId(
         luid: UserOut<'_, u64>,
     );
-    typed Partial, NtRaiseHardError => crate::executive::syscalls::raise_hard_error, ZwRaiseHardError(
+    typed Implemented, NtRaiseHardError => crate::executive::syscalls::raise_hard_error, ZwRaiseHardError(
         error_status: NTSTATUS,
         number_of_parameters: u32,
         unicode_string_parameter_mask: u32,
@@ -2298,7 +2359,7 @@ register_services! {
     safe Partial, NtRegisterThreadTerminatePort => crate::alpc::syscalls::register_thread_terminate_port, ZwRegisterThreadTerminatePort(
         port_handle: Handle,
     );
-    safe Partial, NtSetDefaultHardErrorPort => crate::alpc::syscalls::set_default_hard_error_port, ZwSetDefaultHardErrorPort(
+    safe Implemented, NtSetDefaultHardErrorPort => crate::alpc::syscalls::set_default_hard_error_port, ZwSetDefaultHardErrorPort(
         default_hard_error_port: Handle,
     );
     typed Implemented, NtCreateTimer => crate::executive::syscalls::create_timer, ZwCreateTimer(
@@ -2912,22 +2973,22 @@ register_services! {
         tx_handle: nk_ntabi::ob::Handle,
         wait: u8,
     );
-    typed Partial, NtCreateRegistryTransaction => crate::transaction::syscalls::create_registry_transaction, ZwCreateRegistryTransaction(
+    typed Partial, NtCreateRegistryTransaction => crate::registry::syscalls::create_registry_transaction, ZwCreateRegistryTransaction(
         tx_handle: UserOut<'_, Handle>,
         desired_access: u32,
         object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
         create_options: u32,
     );
-    typed Partial, NtOpenRegistryTransaction => crate::transaction::syscalls::open_registry_transaction, ZwOpenRegistryTransaction(
+    typed Partial, NtOpenRegistryTransaction => crate::registry::syscalls::open_registry_transaction, ZwOpenRegistryTransaction(
         tx_handle: UserOut<'_, Handle>,
         desired_access: u32,
         object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
     );
-    safe Partial, NtCommitRegistryTransaction => crate::transaction::syscalls::commit_registry_transaction, ZwCommitRegistryTransaction(
+    safe Partial, NtCommitRegistryTransaction => crate::registry::syscalls::commit_registry_transaction, ZwCommitRegistryTransaction(
         tx_handle: nk_ntabi::ob::Handle,
         flags: u32,
     );
-    safe Partial, NtRollbackRegistryTransaction => crate::transaction::syscalls::rollback_registry_transaction, ZwRollbackRegistryTransaction(
+    safe Partial, NtRollbackRegistryTransaction => crate::registry::syscalls::rollback_registry_transaction, ZwRollbackRegistryTransaction(
         tx_handle: nk_ntabi::ob::Handle,
         flags: u32,
     );

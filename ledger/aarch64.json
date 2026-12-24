@@ -3351,10 +3351,10 @@
  "services": {
   "note": "NT system service dispatch table (SSDT) entries registered in kernel/syscall/mod.rs",
   "total": 471,
-  "implemented": 264,
-  "partial": 91,
+  "implemented": 278,
+  "partial": 89,
   "traps": 0,
-  "missing": 116,
+  "missing": 104,
   "registered": [
    {
     "number": 0,
@@ -3832,6 +3832,11 @@
     "state": "partial"
    },
    {
+    "number": 110,
+    "name": "NtAlertResumeThread",
+    "state": "implemented"
+   },
+   {
     "number": 111,
     "name": "NtAlertThread",
     "state": "implemented"
@@ -4062,6 +4067,11 @@
     "state": "implemented"
    },
    {
+    "number": 165,
+    "name": "NtCreateDebugObject",
+    "state": "implemented"
+   },
+   {
     "number": 166,
     "name": "NtCreateDirectoryObject",
     "state": "partial"
@@ -4095,6 +4105,11 @@
     "number": 175,
     "name": "NtCreateKeyTransacted",
     "state": "partial"
+   },
+   {
+    "number": 176,
+    "name": "NtCreateKeyedEvent",
+    "state": "implemented"
    },
    {
     "number": 177,
@@ -4322,9 +4337,14 @@
     "state": "partial"
    },
    {
+    "number": 242,
+    "name": "NtGetContextThread",
+    "state": "implemented"
+   },
+   {
     "number": 246,
     "name": "NtGetMUIRegistryInfo",
-    "state": "partial"
+    "state": "implemented"
    },
    {
     "number": 247,
@@ -4485,6 +4505,11 @@
     "number": 290,
     "name": "NtOpenKeyTransactedEx",
     "state": "partial"
+   },
+   {
+    "number": 291,
+    "name": "NtOpenKeyedEvent",
+    "state": "implemented"
    },
    {
     "number": 292,
@@ -4749,7 +4774,7 @@
    {
     "number": 359,
     "name": "NtRaiseHardError",
-    "state": "partial"
+    "state": "implemented"
    },
    {
     "number": 360,
@@ -4775,6 +4800,11 @@
     "number": 365,
     "name": "NtRegisterThreadTerminatePort",
     "state": "partial"
+   },
+   {
+    "number": 366,
+    "name": "NtReleaseKeyedEvent",
+    "state": "implemented"
    },
    {
     "number": 367,
@@ -4809,6 +4839,11 @@
    {
     "number": 377,
     "name": "NtResetWriteWatch",
+    "state": "implemented"
+   },
+   {
+    "number": 379,
+    "name": "NtResumeProcess",
     "state": "implemented"
    },
    {
@@ -4862,6 +4897,11 @@
     "state": "partial"
    },
    {
+    "number": 395,
+    "name": "NtSetContextThread",
+    "state": "partial"
+   },
+   {
     "number": 396,
     "name": "NtSetDebugFilterState",
     "state": "implemented"
@@ -4869,7 +4909,7 @@
    {
     "number": 397,
     "name": "NtSetDefaultHardErrorPort",
-    "state": "partial"
+    "state": "implemented"
    },
    {
     "number": 398,
@@ -4889,6 +4929,11 @@
    {
     "number": 404,
     "name": "NtSetIRTimer",
+    "state": "implemented"
+   },
+   {
+    "number": 405,
+    "name": "NtSetInformationDebugObject",
     "state": "implemented"
    },
    {
@@ -5037,9 +5082,14 @@
     "state": "partial"
    },
    {
+    "number": 443,
+    "name": "NtSuspendProcess",
+    "state": "implemented"
+   },
+   {
     "number": 444,
     "name": "NtSuspendThread",
-    "state": "partial"
+    "state": "implemented"
    },
    {
     "number": 445,
@@ -5119,6 +5169,16 @@
    {
     "number": 464,
     "name": "NtWaitForAlertByThreadId",
+    "state": "implemented"
+   },
+   {
+    "number": 465,
+    "name": "NtWaitForDebugEvent",
+    "state": "partial"
+   },
+   {
+    "number": 466,
+    "name": "NtWaitForKeyedEvent",
     "state": "implemented"
    },
    {

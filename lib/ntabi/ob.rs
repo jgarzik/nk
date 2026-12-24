@@ -179,8 +179,12 @@ pub const OBJ_OPENIF: u32 = 0x0000_0080;
 pub const OBJ_OPENLINK: u32 = 0x0000_0100;
 pub const OBJ_KERNEL_HANDLE: u32 = 0x0000_0200;
 pub const OBJ_FORCE_ACCESS_CHECK: u32 = 0x0000_0400;
-/// `OBJ_VALID_ATTRIBUTES` (`wdm.h` + Windows 10 `OBJ_KERNEL_EXCLUSIVE = 0x10000`,
-/// verified in `ntoskrnl!ObpCaptureObjectCreateInformation` `~0xFFFEE00D`).
+pub const OBJ_IGNORE_IMPERSONATED_DEVICEMAP: u32 = 0x0000_0800;
+/// The attributes a caller may set: `OBJ_VALID_ATTRIBUTES` of `wdm.h`,
+/// 0x1FF2, and 0x10000, which has no public name. Of the 32 bits, one at a
+/// time, Windows 10 19045.2006 refuses every other for every type of
+/// object asked for (`ob.attr` in `oracle/user/nkt.txt`), and refuses some
+/// of these for one type or another (`InvalidAttributes`).
 pub const OBJ_VALID_ATTRIBUTES: u32 = 0x0001_1FF2;
 
 /// [`OBJECT_ATTRIBUTES`](https://learn.microsoft.com/en-us/windows/win32/api/ntdef/ns-ntdef-_object_attributes):

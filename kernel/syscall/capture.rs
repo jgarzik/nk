@@ -2114,6 +2114,65 @@ impl<'s> UserInBuf<'s> {
         }
     }
 
+    /// Consuming capture of `NtRaiseHardError`'s parameters, the first
+    /// `count` of them, and of the `UNICODE_STRING`s whose addresses are
+    /// among them, as `error` says. The characters of a user-mode caller's
+    /// string are only checked to lie in user memory, whether they can be
+    /// read or not: whoever is told of the error reads them.
+    pub(crate) fn capture_hard_error(
+        self,
+        error: &mut nk_executive::harderror::HardError,
+    ) -> Result<HardErrorStrings, NtError> {
+        let rq = self.rq;
+        let mut strings = HardErrorStrings::default();
+        let count = error.count as usize;
+        self.probe_read(
+            count.saturating_mul(size_of::<usize>()),
+            align_of::<usize>(),
+        )?;
+        for (slot, value) in error
+            .parameters
+            .iter_mut()
+            .zip(self.capture_array::<usize>(count)?)
+        {
+            *slot = value.into_inner();
+        }
+        for ((index, string), address) in strings.iter_mut().enumerate().zip(error.parameters) {
+            if !error.is_string(index) {
+                continue;
+            }
+            let at = UserInBuf {
+                ptr: UserHalf::va_mut::<u8>(address).cast_const(),
+                len: Ok(size_of::<UNICODE_STRING>()),
+                rq,
+            };
+            at.probe_read(size_of::<UNICODE_STRING>(), align_of::<UNICODE_STRING>())?;
+            let found = at.read::<UNICODE_STRING>()?;
+            let characters = UserInBuf {
+                ptr: found.Buffer.cast::<u8>().cast_const(),
+                len: Ok(usize::from(found.Length)),
+                rq,
+            };
+            if found.Length != 0 {
+                characters.check_user_range(usize::from(found.Length))?;
+            }
+            // Characters that cannot be read make an empty text.
+            let mut text = Vec::new();
+            if let Ok(bytes) = characters.capture_all() {
+                text = crate::rt::try_vec_with_capacity(bytes.len() / 2)?;
+                text.extend(
+                    bytes
+                        .as_chunks()
+                        .0
+                        .iter()
+                        .map(|unit| u16::from_le_bytes(*unit)),
+                );
+            }
+            *string = Some(text);
+        }
+        Ok(strings)
+    }
+
     /// Consuming single-shot copy of `len` bytes into a [`CapturedBuf<'s>`]
     /// bound to the original [`Requestor<'s>`] and caller base address.
     #[inline]
@@ -2367,6 +2426,25 @@ impl IoBuffer {
     }
 }
 
+/// The text of each of a hard error's parameters that is a string.
+pub(crate) type HardErrorStrings =
+    [Option<Vec<u16>>; nk_ntabi::harderror::MAXIMUM_HARDERROR_PARAMETERS];
+
+/// `TEB.HardErrorMode` of the calling thread (`RtlSetThreadErrorMode`), or 0
+/// for a thread that has no TEB or whose TEB cannot be read.
+pub(crate) fn current_thread_error_mode() -> u32 {
+    let thread = crate::kcore::thread::CurrentThread::current();
+    let teb = crate::process::process::thread_teb(&thread).addr();
+    if teb == 0 {
+        return 0;
+    }
+    let mode = core::mem::offset_of!(nk_ntabi::user::TEB, HardErrorMode);
+    UserHalf::new()
+        .user_in::<u32>(teb.wrapping_add(mode))
+        .read()
+        .unwrap_or(0)
+}
+
 /// Single-fetched caller byte buffer bound to its originating [`Requestor<'s>`]
 /// and caller base address, enabling safe nested-pointer decoding for
 /// variable-layout Windows syscall buffers without exposing raw `User*::new`
@@ -2537,74 +2615,6 @@ impl<'s> CapturedBuf<'s> {
             }
         }
         Ok(payload)
-    }
-
-    /// Decode `NtRaiseHardError` parameters (`[usize; 4]`) and optional
-    /// parameter-0 `UNICODE_STRING` / `STATUS_SYSTEM_PROCESS_TERMINATED`
-    /// `ANSI_STRING` message.
-    pub(crate) fn capture_hard_error_params(
-        &self,
-        number_of_parameters: u32,
-        unicode_mask: u32,
-        error_status: NTSTATUS,
-    ) -> ([usize; 4], Option<alloc::string::String>) {
-        let mut ps = [0usize; 4];
-        let count = (number_of_parameters as usize).min(4);
-        for (slot, chunk) in ps
-            .iter_mut()
-            .take(count)
-            .zip(self.bytes.as_chunks::<{ size_of::<usize>() }>().0)
-        {
-            *slot = usize::from_ne_bytes(*chunk);
-        }
-        let p0 = ps[0];
-        let msg = if (unicode_mask & 1) != 0 && p0 != 0 {
-            UserIn::<UNICODE_STRING> {
-                ptr: UserHalf::va_mut::<UNICODE_STRING>(p0).cast_const(),
-                rq: self.rq,
-            }
-            .capture_unicode_string()
-            .ok()
-            .and_then(|u| {
-                let capped = u.get(..u.len().min(256)).unwrap_or(&[]);
-                crate::rt::try_utf16_lossy(capped).ok()
-            })
-        } else if p0 != 0 && error_status.cast_unsigned() == 0xC000_021A {
-            #[repr(C)]
-            #[derive(Clone, Copy)]
-            struct AnsiStr {
-                length: u16,
-                max_length: u16,
-                _pad: u32,
-                buffer: *const u8,
-            }
-            crate::impl_from_bytes_struct!(AnsiStr {
-                length: u16,
-                max_length: u16,
-                _pad: u32,
-                buffer: *const u8,
-            });
-            UserIn::<AnsiStr> {
-                ptr: UserHalf::va_mut::<AnsiStr>(p0).cast_const(),
-                rq: self.rq,
-            }
-            .read()
-            .ok()
-            .and_then(|s| {
-                let n = usize::from(s.length).min(256);
-                UserInBuf {
-                    ptr: s.buffer,
-                    len: Ok(n),
-                    rq: self.rq,
-                }
-                .capture_all()
-                .ok()
-                .map(|b| alloc::string::String::from_utf8_lossy(&b).into_owned())
-            })
-        } else {
-            None
-        };
-        (ps, msg)
     }
 
     /// Decode an active `WORKER_FACTORY_DEFERRED_WORK` ALPC send request

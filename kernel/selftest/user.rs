@@ -39,7 +39,7 @@ pub(super) static GROUP: Group = Group {
 };
 
 pub(super) static NKT: Group = Group {
-    names: &["user.nkt"],
+    names: &["user.nkt", "user.nkt-hard-error", "user.nkt-locale"],
     run: run_nkt,
     manual: true,
 };
@@ -139,6 +139,8 @@ fn run(r: &mut Report, _info: &BootInfo) {
 #[cfg(not(target_arch = "x86_64"))]
 fn run_nkt(r: &mut Report, _info: &BootInfo) {
     r.skip("user.nkt", format_args!("x86-64 only"));
+    r.skip("user.nkt-hard-error", format_args!("x86-64 only"));
+    r.skip("user.nkt-locale", format_args!("x86-64 only"));
 }
 
 #[cfg(not(target_arch = "x86_64"))]
@@ -4102,9 +4104,6 @@ fn run_nkt_process(
 
 #[cfg(target_arch = "x86_64")]
 fn run_nkt(r: &mut Report, info: &BootInfo) {
-    const EXPECTED: &[u8] = include_str!("../../oracle/user/nkt.txt").as_bytes();
-    const OUT_PATH: &str = "\\Device\\BootDevice\\nkt.txt";
-
     // First user process permanently caches `ntdll.dll`/NLS/API-Set sections,
     // mounts the FAT32 system volume, and registers `\Device\BootDevice` + `\SystemRoot`.
     // In standalone `user.nkt` (without `smss.exe`), seed `\KnownDlls\KnownDllPath`
@@ -4119,6 +4118,7 @@ fn run_nkt(r: &mut Report, info: &BootInfo) {
                 | nk_ntabi::ob::OBJ_OPENIF
                 | nk_ntabi::ob::OBJ_CASE_INSENSITIVE,
             None,
+            None,
             krq,
         )
     })
@@ -4126,48 +4126,75 @@ fn run_nkt(r: &mut Report, info: &BootInfo) {
     let kd_link: alloc::vec::Vec<u16> = "\\KnownDlls\\KnownDllPath".encode_utf16().collect();
     let kd_target: alloc::vec::Vec<u16> = "C:\\Windows\\System32".encode_utf16().collect();
     let _ = crate::object::insert_link(&kd_link, &kd_target);
-    let Some(exit_status) = run_nkt_process(
+    run_nkt_suite(
         r,
         info,
         "user.nkt",
         "\\SystemRoot\\System32\\nkt.exe \\Device\\BootDevice\\nkt.txt",
-    ) else {
+        include_str!("../../oracle/user/nkt.txt"),
+    );
+    run_nkt_suite(
+        r,
+        info,
+        "user.nkt-hard-error",
+        "\\SystemRoot\\System32\\nkt.exe --hard-error \\Device\\BootDevice\\nkt-he.txt",
+        include_str!("../../oracle/user/nkt-hard-error.txt"),
+    );
+    run_nkt_suite(
+        r,
+        info,
+        "user.nkt-locale",
+        "\\SystemRoot\\System32\\nkt.exe --locale \\Device\\BootDevice\\nkt-lc.txt",
+        include_str!("../../oracle/user/nkt-locale.txt"),
+    );
+}
+
+/// Run `nkt.exe` with `cmdline`, whose last word is the file it writes its
+/// transcript to, and compare that with `expected`, the one it wrote on
+/// Windows.
+#[cfg(target_arch = "x86_64")]
+fn run_nkt_suite(r: &mut Report, info: &BootInfo, test_name: &str, cmdline: &str, expected: &str) {
+    let Some(exit_status) = run_nkt_process(r, info, test_name, cmdline) else {
         return;
     };
     if exit_status != 0 {
         r.fail(
-            "user.nkt",
+            test_name,
             format_args!("nkt.exe exited with status {exit_status:#010x}"),
         );
         return;
     }
-    let got = match read_test_file_bytes(OUT_PATH) {
+    let path = cmdline.rsplit(' ').next().unwrap_or_default();
+    let got = match read_test_file_bytes(path) {
         Ok(bytes) => bytes,
         Err(st) => {
-            r.fail(
-                "user.nkt",
-                format_args!("reading {OUT_PATH} failed: {st:#010x}"),
-            );
+            r.fail(test_name, format_args!("reading {path} failed: {st:#010x}"));
             return;
         }
     };
-    if got != EXPECTED {
+    if got != expected.as_bytes() {
+        let got = core::str::from_utf8(&got).unwrap_or("(not text)");
+        let mut lines = got.lines();
+        for want in expected.lines() {
+            let line = lines.next().unwrap_or("(no more lines)");
+            if line != want {
+                kprintln!("{test_name}: got  {line}");
+                kprintln!("{test_name}: want {want}");
+            }
+        }
         r.fail(
-            "user.nkt",
+            test_name,
             format_args!(
-                "transcript mismatch vs oracle/user/nkt.txt (got {}B, expected {}B)",
+                "transcript differs from the one of Windows (got {}B, expected {}B)",
                 got.len(),
-                EXPECTED.len()
+                expected.len()
             ),
         );
         return;
     }
     r.ok_with(
-        "user.nkt",
-        format_args!(
-            "ntdll.dll + nkt.exe exited 0 and matched oracle/user/nkt.txt ({} bytes)",
-            got.len()
-        ),
+        test_name,
+        format_args!("the transcript is that of Windows ({} bytes)", got.len()),
     );
 }
 
@@ -4516,6 +4543,75 @@ fn run_win32_cmd(r: &mut Report, info: &BootInfo) {
     );
 }
 
+/// `ExRaiseHardError` in the System process, answered by `csrss.exe` as on
+/// Windows, where the System process's errors get `ResponseOk` if nobody is
+/// to be waited for and `ResponseNotHandled` otherwise. Then
+/// `IoRaiseInformationalHardError`, which a system worker raises there.
+#[cfg(target_arch = "x86_64")]
+fn ask_csrss() -> Result<(), alloc::string::String> {
+    use crate::executive::exports::ExRaiseHardError;
+    use nk_ntabi::status::{STATUS_ACCESS_VIOLATION, STATUS_SUCCESS};
+    let text: [u16; 5] = [0x4B, 0x65, 0x72, 0x6E, 0x31];
+    let string = nk_ntabi::io::UNICODE_STRING {
+        Length: 10,
+        MaximumLength: 10,
+        Buffer: text.as_ptr().cast_mut(),
+    };
+    let strings = [(&raw const string).expose_provenance(); 2];
+    let me = crate::kcore::thread::CurrentThread::current();
+    for (enabled, options, count, expected) in [
+        (true, 7, 0, 6),
+        (true, 1, 0, 1),
+        (true, 1, 2, 1),
+        (false, 1, 0, 0),
+    ] {
+        let mut answer = u32::MAX;
+        crate::process::set_thread_hard_errors_disabled(&me, !enabled);
+        // SAFETY: the parameters and the answer are live, and the two
+        // parameters are the addresses of a valid string.
+        let status = unsafe {
+            ExRaiseHardError(
+                STATUS_ACCESS_VIOLATION,
+                count,
+                (1 << count) - 1,
+                strings.as_ptr(),
+                options,
+                &raw mut answer,
+            )
+        };
+        crate::process::set_thread_hard_errors_disabled(&me, false);
+        if status != STATUS_SUCCESS || answer != expected {
+            return Err(alloc::format!(
+                "options {options}, {count} strings: {status:#x}, answer {answer}, not {expected}"
+            ));
+        }
+    }
+    let inform = || {
+        // SAFETY: a live string, and no thread but this one.
+        unsafe {
+            crate::io::exports::IoRaiseInformationalHardError(
+                STATUS_ACCESS_VIOLATION,
+                &raw const string,
+                core::ptr::null_mut(),
+            )
+        }
+    };
+    crate::process::set_thread_hard_errors_disabled(&me, true);
+    let disabled = inform();
+    crate::process::set_thread_hard_errors_disabled(&me, false);
+    let enabled = inform();
+    if (disabled, enabled) != (0, 1) {
+        return Err(alloc::format!("informational: {disabled}, {enabled}"));
+    }
+    for _ in 0..500 {
+        if crate::testhooks::hard_errors_told() {
+            return Ok(());
+        }
+        crate::kcore::wait::delay(-100_000);
+    }
+    Err("the informational error is still waiting".into())
+}
+
 #[cfg(target_arch = "x86_64")]
 fn run_win32_gui(r: &mut Report, info: &BootInfo) {
     use crate::kcore::wait;
@@ -4633,8 +4729,16 @@ fn run_win32_gui(r: &mut Report, info: &BootInfo) {
         object::object::dereference(done_ev);
     }
 
+    // While csrss.exe, the owner of the default hard-error port, still runs.
+    let hard_error = ask_csrss();
+
     crate::cache::lazy::shutdown_flush();
     crate::process::user::mark_process_terminated(&smss_proc, STATUS_SUCCESS);
+
+    if let Err(what) = hard_error {
+        r.fail("user.win32.gui", format_args!("ExRaiseHardError: {what}"));
+        return;
+    }
 
     let w32k = loader::module_named("win32k.sys").is_some()
         && loader::module_named("win32kbase.sys").is_some()

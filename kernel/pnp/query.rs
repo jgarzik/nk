@@ -24,10 +24,6 @@ use nk_pnp::resources::{Requirements, ResourceList};
 /// any device answers.
 const LONGEST: usize = 1 << 20;
 
-/// The locale device text is asked for in: US English, the system
-/// default of the reference Windows.
-const LOCALE: u32 = 0x409;
-
 /// Send a Plug and Play request with caller-supplied raw `parameters` to the
 /// stack of `pdo`.
 ///
@@ -126,7 +122,7 @@ pub(crate) fn id(pdo: &Pdo, kind: u32) -> Result<Vec<String>, NTSTATUS> {
 
 /// What the stack answers `IRP_MN_QUERY_DEVICE_TEXT` with, if anything.
 pub(crate) fn text(pdo: &Pdo, kind: u32) -> Option<String> {
-    let parameters = query_device_text_parameters(kind, LOCALE);
+    let parameters = query_device_text_parameters(kind, crate::executive::locale::system());
     let (status, information) = pnp_scalar(pdo, IRP_MN_QUERY_DEVICE_TEXT, parameters);
     if !nt_success(status) || information == 0 {
         return None;

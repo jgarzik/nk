@@ -7,9 +7,8 @@
 //! `doc/LOCKING.md`), and keeps no reference to it once it has run or
 //! been removed.
 //!
-//! Windows' rules, read in its `KeInsertQueueApc`, `KiInsertQueueApc`,
-//! `KiSignalThreadForApc` and `KiDeliverApc` (the decisions themselves
-//! are `nk_kcore::apc`, where the host tests them):
+//! The rules (the decisions themselves, and where each comes from, are
+//! `nk_kcore::apc`, where the host tests them):
 //!
 //! - A special kernel APC (no normal routine) is queued after the last
 //!   special one, ahead of every normal one; a normal APC at the tail.
@@ -510,7 +509,8 @@ pub(crate) unsafe fn initialize_apc(
     unsafe { inserted_slot.write(0) };
 }
 
-/// Link `apc` into its thread's queue, as `KiInsertQueueApc` does.
+/// Link `apc` into its thread's queue: a special kernel APC after the
+/// last special one, any other at the tail.
 ///
 /// # Safety
 /// The thread's APC lock is held; `apc` is initialised and not queued.
@@ -736,9 +736,8 @@ pub(crate) unsafe fn insert_queue_apc(
     true
 }
 
-/// `KiDeliverApc` for kernel mode: run the running thread's kernel APCs
-/// that the rules allow now, special before normal. Called at
-/// `APC_LEVEL`, and returns there.
+/// Run the running thread's kernel APCs that the rules allow now, special
+/// before normal. Called at `APC_LEVEL`, and returns there.
 pub(crate) fn deliver() {
     let me = thread::current();
     // SAFETY: `me` is the live running thread.
@@ -839,9 +838,8 @@ pub(crate) fn deliver() {
     }
 }
 
-/// `KiCheckForKernelApcDelivery`: the thread has left the region that
-/// held its kernel APCs back. At `PASSIVE_LEVEL` they run now; above,
-/// when the IRQL falls.
+/// The thread has left the region that held its kernel APCs back. At
+/// `PASSIVE_LEVEL` they run now; above, when the IRQL falls.
 fn check_delivery(me: &thread::Thread) {
     if irql::current() == irql::PASSIVE_LEVEL {
         irql::raise(APC_LEVEL);
@@ -948,9 +946,10 @@ pub(crate) fn switched_in() {
 
 /// The running thread is ending, at `PASSIVE_LEVEL`: take no more APCs,
 /// run the kernel APCs still queued, and run down the user APCs (their
-/// rundown routine, or the pool block freed), as Windows'
-/// `KeRundownApcQueues` does. A kernel APC that still cannot run stops
-/// the system, as there.
+/// rundown routine, or the pool block freed). A kernel APC that still
+/// cannot run stops the system with [`KERNEL_APC_PENDING_DURING_EXIT`].
+///
+/// [`KERNEL_APC_PENDING_DURING_EXIT`]: https://learn.microsoft.com/en-us/windows-hardware/drivers/debugger/bug-check-0x20--kernel-apc-pending-during-exit
 pub(crate) fn rundown() {
     let me = thread::current();
     // SAFETY: `me` is the live running thread.
@@ -1547,11 +1546,7 @@ mod embedded_tests {
         let guarded = crate::kcore::exports::KeAreAllApcsDisabled();
         leave_guarded_region();
         let raised = irql::at(APC_LEVEL, || crate::kcore::exports::KeAreAllApcsDisabled());
-        let off = {
-            let _irq = arch::InterruptsOff::new();
-            crate::kcore::exports::KeAreAllApcsDisabled()
-        };
-        if (free, critical, guarded, raised, off) != (0, 0, 1, 1, 1) {
+        if (free, critical, guarded, raised) != (0, 0, 1, 1) {
             return Err("KeAreAllApcsDisabled's answers are wrong");
         }
         Ok(())

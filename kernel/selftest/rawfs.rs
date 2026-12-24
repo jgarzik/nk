@@ -60,27 +60,24 @@ fn direct() -> Result<(), &'static str> {
     }
 }
 
-/// An open of a name on the disk, whose block does not allow a raw
-/// mount, is offered to RAW all the same when RAW is the only file
-/// system on the disk queue, as Windows' `IopMountVolume` offers it:
-/// RAW mounts the disk and refuses the name, as Windows' RAW does.
+/// An open of a name on a disk no file system claims does not mount RAW:
+/// it fails with `STATUS_UNRECOGNIZED_VOLUME`, as on Windows 10
+/// 19045.2006.
 fn named() -> Result<(), &'static str> {
     let name = alloc::format!("{}\\FILE.TXT", testdisk::NAME);
     match open(&name, 0xC010_0000) {
-        Err(STATUS_INVALID_PARAMETER) => {}
+        Err(STATUS_UNRECOGNIZED_VOLUME) => {}
         Ok(handle) => {
             file::close(handle);
             return Err("a name on a raw disk was opened");
         }
         Err(_) => {
-            return Err(
-                "a name on a disk with RAW alone registered was not refused as RAW refuses it",
-            );
+            return Err("a name on an unclaimed disk did not fail with STATUS_UNRECOGNIZED_VOLUME");
         }
     }
     match block() {
-        Some((_, flags, _)) if flags & VPB_MOUNTED != 0 => Ok(()),
-        _ => Err("RAW, the only file system, was not mounted for a name on the disk"),
+        Some((_, flags, _)) if flags & VPB_MOUNTED == 0 => Ok(()),
+        _ => Err("an open of a name on the disk mounted RAW"),
     }
 }
 

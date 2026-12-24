@@ -65,22 +65,22 @@ const THREAD_IMPERSONATION_TOKEN: u32 = 5;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
-struct ClientId {
-    unique_process: usize,
-    unique_thread: usize,
+pub(super) struct ClientId {
+    pub(super) unique_process: usize,
+    pub(super) unique_thread: usize,
 }
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
-struct PortMessage {
-    data_length: u16,
-    total_length: u16,
-    msg_type: u16,
-    data_info_offset: u16,
-    client_id: ClientId,
-    message_id: u32,
+pub(super) struct PortMessage {
+    pub(super) data_length: u16,
+    pub(super) total_length: u16,
+    pub(super) msg_type: u16,
+    pub(super) data_info_offset: u16,
+    pub(super) client_id: ClientId,
+    pub(super) message_id: u32,
     _pad: u32,
-    client_view_size_or_callback_id: usize,
+    pub(super) client_view_size_or_callback_id: usize,
 }
 
 #[repr(C)]
@@ -127,7 +127,7 @@ struct SecurityQualityOfService {
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
-struct AlpcPortAttributes {
+pub(super) struct AlpcPortAttributes {
     flags: u32,
     security_qos: SecurityQualityOfService,
     max_message_length: usize,
@@ -142,7 +142,7 @@ struct AlpcPortAttributes {
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
-struct AlpcMessageAttributes {
+pub(super) struct AlpcMessageAttributes {
     allocated_attributes: u32,
     valid_attributes: u32,
 }
@@ -168,12 +168,12 @@ struct AlpcDataViewAttr {
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
-struct AlpcContextAttr {
+pub(super) struct AlpcContextAttr {
     port_context: *mut c_void,
     message_context: *mut c_void,
     sequence: u32,
-    message_id: u32,
-    callback_id: u32,
+    pub(super) message_id: u32,
+    pub(super) callback_id: u32,
     _pad: u32,
 }
 
@@ -257,7 +257,7 @@ const _: () = {
 
 #[link(name = "ntdll", kind = "raw-dylib")]
 unsafe extern "system" {
-    fn NtAlpcCreatePort(
+    pub(super) fn NtAlpcCreatePort(
         port_handle: *mut Handle,
         object_attributes: *const ObjectAttributes,
         port_attributes: *const AlpcPortAttributes,
@@ -299,7 +299,7 @@ unsafe extern "system" {
         connection_message_attributes: *mut AlpcMessageAttributes,
         accept_connection: u8,
     ) -> NtStatus;
-    fn NtAlpcSendWaitReceivePort(
+    pub(super) fn NtAlpcSendWaitReceivePort(
         port_handle: Handle,
         flags: u32,
         send_message: *const PortMessage,
@@ -309,7 +309,7 @@ unsafe extern "system" {
         receive_message_attributes: *mut AlpcMessageAttributes,
         timeout: *const i64,
     ) -> NtStatus;
-    fn NtAlpcCancelMessage(
+    pub(super) fn NtAlpcCancelMessage(
         port_handle: Handle,
         flags: u32,
         message_context: *const AlpcContextAttr,
@@ -432,7 +432,7 @@ unsafe extern "system" {
         length: u32,
         return_length: *mut u32,
     ) -> NtStatus;
-    fn NtQueryPortInformationProcess() -> NtStatus;
+    pub(super) fn NtQueryPortInformationProcess() -> NtStatus;
     fn NtSetInformationThread(
         thread_handle: Handle,
         info_class: u32,
@@ -462,7 +462,10 @@ fn default_port_attr(flags: u32) -> AlpcPortAttributes {
     }
 }
 
-fn spawn_and_run(entry: unsafe extern "system" fn(*mut c_void) -> u32, arg: usize) -> Handle {
+pub(super) fn spawn_and_run(
+    entry: unsafe extern "system" fn(*mut c_void) -> u32,
+    arg: usize,
+) -> Handle {
     let mut th: Handle = core::ptr::null_mut();
     // SAFETY: creating and resuming a worker thread in the current process.
     unsafe {

@@ -207,6 +207,7 @@ extern "C" fn on_kernel_stack(info: &'static BootInfo) -> ! {
     object::object::init(executive::entropy::random_u64());
     kcore::thread::register_object_types();
     process::register_object_types();
+    object::keyed_event::register_object_type();
     security::token::register_object_types();
     io::register_object_types();
     registry::register_object_types();
@@ -294,6 +295,7 @@ fn system_thread(_: usize) {
         test::abort("cm", format_args!("{why}"));
     }
     executive::license::init();
+    executive::locale::init();
     fsrtl::init();
     if let Err(why) = fsrtl::device::init_smss_event() {
         test::abort("fsrtl.smss-event", format_args!("{why:#x}"));

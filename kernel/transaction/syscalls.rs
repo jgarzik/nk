@@ -94,10 +94,8 @@ fn reserve_ktm_handle<T: object::TypedBody>(
     oa_attrs: u32,
 ) -> Result<handle::PendingHandle, NtError> {
     let kernel_handle = handle::is_kernel_handle_open(rq, oa_attrs);
-    let h_attrs = nk_object::handles::Attributes {
-        inherit: (oa_attrs & nk_ntabi::ob::OBJ_INHERIT) != 0,
-        protect_from_close: false,
-    };
+    let h_attrs =
+        nk_object::handles::Attributes::inheritable((oa_attrs & nk_ntabi::ob::OBJ_INHERIT) != 0);
     let access = T::TYPE.resolve_access(desired_access);
     handle::PendingHandle::reserve_typed(ob, access, h_attrs, kernel_handle)
         .map_err(|_| nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES))
@@ -602,74 +600,6 @@ pub(crate) fn rollback_transaction(rq: &Requestor<'_>, tx_handle: Handle, wait: 
         }),
         Err(e) => Err(tx_err_status(e)),
     }
-}
-
-/// `NtCreateRegistryTransaction` (slot 188): create a lightweight registry
-/// transaction backed by a KTM `Transaction` object (`NetSetupSvc.dll`).
-pub(crate) fn create_registry_transaction<'s>(
-    rq: &'s Requestor<'s>,
-    tx_handle: UserOut<'s, Handle>,
-    desired_access: u32,
-    object_attributes: UserIn<'s, OBJECT_ATTRIBUTES>,
-    create_options: u32,
-) -> NtResult {
-    let eff_access = if desired_access == 0 {
-        use crate::object::handle::Right;
-        TxCommit::MASK | TxRollback::MASK | TxQueryInfo::MASK
-    } else {
-        desired_access
-    };
-    create_transaction(
-        rq,
-        tx_handle,
-        eff_access,
-        object_attributes,
-        UserIn::null(rq),
-        Handle::NULL,
-        create_options,
-        0,
-        0,
-        UserIn::null(rq),
-        UserIn::null(rq),
-    )
-}
-
-/// `NtOpenRegistryTransaction` (slot 297): open a named lightweight registry
-/// transaction.
-pub(crate) fn open_registry_transaction<'s>(
-    rq: &'s Requestor<'s>,
-    tx_handle: UserOut<'s, Handle>,
-    desired_access: u32,
-    object_attributes: UserIn<'s, OBJECT_ATTRIBUTES>,
-) -> NtResult {
-    open_transaction(
-        rq,
-        tx_handle,
-        desired_access,
-        object_attributes,
-        UserIn::null(rq),
-        Handle::NULL,
-    )
-}
-
-/// `NtCommitRegistryTransaction` (slot 152): commit a lightweight registry
-/// transaction synchronously.
-pub(crate) fn commit_registry_transaction(
-    rq: &Requestor<'_>,
-    tx_handle: Handle,
-    _flags: u32,
-) -> NtResult {
-    commit_transaction(rq, tx_handle, 1)
-}
-
-/// `NtRollbackRegistryTransaction` (slot 383): roll back a lightweight
-/// registry transaction synchronously.
-pub(crate) fn rollback_registry_transaction(
-    rq: &Requestor<'_>,
-    tx_handle: Handle,
-    _flags: u32,
-) -> NtResult {
-    rollback_transaction(rq, tx_handle, 1)
 }
 
 /// `NtQueryInformationTransaction` (slot 333).

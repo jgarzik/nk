@@ -128,15 +128,16 @@ pub(crate) fn iommu_ir_find_unused_handle(_hw: &iommu::HwIommu) -> Option<u16> {
 }
 pub(crate) use pci::{AML_FORBIDDEN_PORTS, PciPorts, port_read, port_write};
 pub(crate) use user::{
-    KeUserModeCallback, NtCallbackReturn, continue_with_context, enter_user_mode,
-    raise_exception_captured,
+    CONTEXT_PARTS, KeUserModeCallback, NtCallbackReturn, context_unsupported,
+    continue_with_context, enter_user_mode, initial_user_context, raise_exception_captured,
+    read_user_context, write_user_context,
 };
 
 #[cfg(feature = "selftest")]
 pub(crate) use gic::{TEST_HIGH, TEST_LOW, TEST_STRAY};
 pub(crate) use gic::{
     disable_interrupts, enable_interrupts, init as interrupts_init, interrupt_enable,
-    interrupts_enabled, self_interrupt, stop_others,
+    self_interrupt, stop_others,
 };
 pub(super) use gic::{interrupts_off_raw, interrupts_restore_raw};
 

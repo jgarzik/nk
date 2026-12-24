@@ -720,10 +720,7 @@ pub(in crate::io) unsafe fn create_stream_file_object(
     // SAFETY: `irp_list` points to `stream.IrpList` inside the freshly allocated `FILE_OBJECT`.
     unsafe { (*irp_list).Blink = irp_list };
     if !lite {
-        let attributes = nk_object::handles::Attributes {
-            inherit: false,
-            protect_from_close: false,
-        };
+        let attributes = nk_object::handles::Attributes::default();
         // SAFETY: `stream` is the live `FILE_TYPE` object allocated above with 1 creation ref.
         let file_ref = unsafe { object::ObRef::<FILE_OBJECT>::adopt_typed(stream) };
         match handle::KernelHandle::open(&file_ref, 0, attributes) {
@@ -771,21 +768,28 @@ pub(in crate::io::file) fn with_kernel_rq<R>(f: impl FnOnce(&Requestor<'_>) -> R
 /// Read an entire file from the NT namespace under `KernelMode` (for kernel
 /// image/driver loading and system file reads).
 pub(crate) fn read_kernel_file_bytes(path: &str) -> Result<Vec<u8>, NtError> {
-    with_kernel_rq(|rq| read_file_bytes_as(path, rq))
+    read_whole_file(&KernelFile::open_kernel(&whole_file(path))?.0)
+}
+
+/// The request that opens the file `path` to read all of it.
+fn whole_file(path: &str) -> OpenRequest<'_> {
+    const GENERIC_READ_SYNC: u32 = 0x8010_0000;
+    const SHARE_READ_WRITE: u32 = 0x3;
+    OpenRequest {
+        desired_access: GENERIC_READ_SYNC,
+        share_access: SHARE_READ_WRITE,
+        ..OpenRequest::new(path)
+    }
 }
 
 /// Read an entire file from the NT namespace using `rq` for object
 /// namespace and file-system/device DACL enforcement, keeping the
 /// internal handle strictly kernel-only so user mode cannot close or hijack it.
 pub(crate) fn read_file_bytes_as(path: &str, rq: &Requestor<'_>) -> Result<Vec<u8>, NtError> {
-    const GENERIC_READ_SYNC: u32 = 0x8010_0000;
-    const SHARE_READ_WRITE: u32 = 0x3;
-    let req = OpenRequest {
-        desired_access: GENERIC_READ_SYNC,
-        share_access: SHARE_READ_WRITE,
-        ..OpenRequest::new(path)
-    };
-    let (kf, _) = KernelFile::open(&req, rq)?;
+    read_whole_file(&KernelFile::open(&whole_file(path), rq)?.0)
+}
+
+fn read_whole_file(kf: &KernelFile) -> Result<Vec<u8>, NtError> {
     let mut std_info = [0u8; 24];
     kf.query_information(5, &mut std_info)
         .map_err(IoError::status)?;

@@ -13,9 +13,11 @@ an external C compiler or cross-linker.
 - **Soft-float on `x86_64-unknown-uefi`:** Rust's UEFI target disables SSE in
   NK itself while Microsoft drivers use XMM freely. Because x64 passes floats
   in `XMM0..XMM3`, kernel signatures use integer/pointer arguments only.
-- **XMM preservation across traps:** On interrupts, exceptions, and syscalls,
-  x86-64 traps save volatile `XMM0..XMM5` (and full `XSAVE`/`FXSAVE` state on
-  context switch and user traps) while callee-saved `XMM6..XMM15` follow ABI.
+- **XMM preservation across traps:** x86-64 interrupt, exception and system
+  call entries save `XMM0..XMM15`: the volatile ones because kernel code may
+  use them, the callee-saved ones so that a thread's user-mode context can be
+  read and changed while it is in the kernel. A context switch saves the whole
+  `XSAVE`/`FXSAVE` state.
 - **Variadic exports:** Stable Rust cannot define C variadics; thin assembly
   thunks in `kernel/arch/{x86_64,aarch64}/` spill register arguments into a
   contiguous `va_list` and forward to Rust.

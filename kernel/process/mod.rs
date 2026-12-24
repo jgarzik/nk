@@ -7,6 +7,7 @@
 
 pub(crate) mod cid;
 pub(crate) mod create;
+pub(crate) mod debug;
 pub(crate) mod exports;
 pub(crate) mod info;
 pub(crate) mod job;
@@ -36,6 +37,7 @@ use nk_object::handles::Attributes;
 /// Register process, silo-context, job, and Win32k object-type procedures
 /// with the object manager during early boot.
 pub(crate) fn register_object_types() {
+    debug::register_object_type();
     use object::TypeProcedures;
     // SAFETY: called once during single-threaded early boot before concurrent object creation.
     unsafe {
@@ -282,10 +284,7 @@ pub(crate) unsafe fn create_system_thread_raw(
         }
         let open_res = th.open_handle_with_reason(
             desired_access,
-            nk_object::handles::Attributes {
-                inherit: (oa_attrs & 0x2) != 0,
-                protect_from_close: false,
-            },
+            nk_object::handles::Attributes::inheritable((oa_attrs & 0x2) != 0),
             kernel_handle,
             0,
         );
@@ -393,10 +392,7 @@ fn open_process_core(
     handle::PendingHandle::reserve_typed(
         &target,
         granted,
-        Attributes {
-            inherit: (oa_attrs & OBJ_INHERIT) != 0,
-            protect_from_close: false,
-        },
+        Attributes::inheritable((oa_attrs & OBJ_INHERIT) != 0),
         kernel_handle,
     )
 }
@@ -423,10 +419,7 @@ fn open_thread_core(
     handle::PendingHandle::reserve_typed(
         &target,
         granted,
-        Attributes {
-            inherit: (oa_attrs & OBJ_INHERIT) != 0,
-            protect_from_close: false,
-        },
+        Attributes::inheritable((oa_attrs & OBJ_INHERIT) != 0),
         kernel_handle,
     )
 }
@@ -443,9 +436,14 @@ pub(crate) fn alert_thread(
     thread_handle: nk_ntabi::ob::Handle,
 ) -> NtResult {
     let thread = handle::lookup::<thread::Thread, thread::ThreadAlert>(thread_handle, rq)?;
-    // SAFETY: a thread, referenced by the look-up until the alert is made.
-    unsafe { crate::kcore::wait::alert(thread.as_ptr(), rq.mode()) };
+    alert(&thread, rq);
     Ok(NtSuccess::SUCCESS)
+}
+
+/// Alert `thread`, in the mode of the caller.
+pub(super) fn alert(thread: &object::ObRef<thread::Thread>, rq: &capture::Requestor<'_>) {
+    // SAFETY: a thread, referenced for the call.
+    unsafe { crate::kcore::wait::alert(thread.as_ptr(), rq.mode()) };
 }
 
 /// Run `set` on the thread `thread_handle` names, referenced meanwhile,

@@ -539,7 +539,7 @@ fn trace_refused(tok: &nk_security::token::Token, desc: &nk_security::Parts<'_>)
 /// Snapshot the calling thread's impersonation token for
 /// `NtAccessCheckAndAuditAlarm` / `NtAccessCheckByTypeAndAuditAlarm`.
 pub(super) fn snapshot_impersonation_for_audit() -> Result<nk_security::token::Token, NtError> {
-    const STATUS_NO_IMPERSONATION_TOKEN: NTSTATUS = 0xC000_005Bu32 as NTSTATUS;
+    use nk_ntabi::status::STATUS_NO_IMPERSONATION_TOKEN;
     let (imp_tok, imp_level) = crate::kcore::thread::CurrentThread::get()
         .and_then(|t| t.impersonation_token())
         .ok_or(nk_ntabi::nt_err!(STATUS_NO_IMPERSONATION_TOKEN))?;

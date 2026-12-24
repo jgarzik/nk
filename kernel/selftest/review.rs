@@ -3855,7 +3855,7 @@ fn ke_sync_audit() -> Result<(), &'static str> {
 /// - `with_kernel_previous_mode` restores `PreviousMode` across SEH unwind;
 /// - `NtSetInformationToken` enforces `TOKEN_ADJUST_DEFAULT` and persists
 ///   `TokenIntegrityLevel` / `TokenOwner` / `TokenDefaultDacl`;
-/// - `NtAccessCheck` returns `STATUS_NO_IMPERSONATION_TOKEN` (`0xC000005B`)
+/// - `NtAccessCheck` returns `STATUS_NO_IMPERSONATION_TOKEN` (`0xC000005C`)
 ///   for a Primary token.
 fn se_hardening_audit() -> Result<(), &'static str> {
     use crate::kcore::thread::{previous_mode, with_kernel_previous_mode};
@@ -3888,7 +3888,7 @@ fn se_hardening_audit() -> Result<(), &'static str> {
         return Err("NtOpenProcessTokenEx failed");
     }
 
-    // 1. NtAccessCheck on Primary token must return STATUS_NO_IMPERSONATION_TOKEN (0xC000005B).
+    // 1. NtAccessCheck on Primary token must return STATUS_NO_IMPERSONATION_TOKEN (0xC000005C).
     let gm = GENERIC_MAPPING {
         GenericRead: 1,
         GenericWrite: 2,
@@ -3938,7 +3938,7 @@ fn se_hardening_audit() -> Result<(), &'static str> {
     };
     if st_ac != STATUS_NO_IMPERSONATION_TOKEN {
         let _ = handle::close(h_tok.as_u64());
-        return Err("NtAccessCheck did not return STATUS_NO_IMPERSONATION_TOKEN (0xC000005B)");
+        return Err("NtAccessCheck did not return STATUS_NO_IMPERSONATION_TOKEN (0xC000005C)");
     }
 
     // 2. NtCreateLowBoxToken must reject S-1-5-18 and S-1-5-32-544, and
@@ -4060,15 +4060,9 @@ fn se_hardening_audit() -> Result<(), &'static str> {
     // Read-only non-kernel handle must fail TOKEN_INTEGRITY_LEVEL under UserMode.
     let low_ref = handle::reference(h_low.as_u64(), Some(&crate::object::object::TOKEN_TYPE))
         .map_err(|_| "failed to reference LowBox token")?;
-    if let Ok(h_ro) = low_ref.open_handle_with_reason(
-        0x0008,
-        nk_object::handles::Attributes {
-            inherit: false,
-            protect_from_close: false,
-        },
-        false,
-        1,
-    ) {
+    if let Ok(h_ro) =
+        low_ref.open_handle_with_reason(0x0008, nk_object::handles::Attributes::default(), false, 1)
+    {
         let st_denied = with_user_previous_mode(|| {
             // SAFETY: access check runs before probing pointer.
             unsafe {

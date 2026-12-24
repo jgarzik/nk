@@ -6,11 +6,12 @@
 //! [`RtlDuplicateUnicodeString`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-rtlduplicateunicodestring).
 //! Lengths are in bytes. The kernel moves the characters.
 //!
-//! Where Microsoft's pages stop, the rules are read from the kernel NK
-//! follows (10.0.19041): what `RtlInitString` makes of a string too
-//! long to count, when a terminator is written after an append or a
-//! copy (when two bytes are free for it), and which flags and strings
-//! `RtlDuplicateUnicodeString` refuses.
+//! Where Microsoft's pages stop, the rules are what `ntdll.dll` of Windows
+//! 10 19045.2006, which exports the same routines, answered
+//! (`oracle/user/rtl.txt`, to which `oracle_tests` holds NK): what
+//! `RtlInitString` makes of a string too long to count, when a terminator
+//! is written after an append or a copy (when two bytes are free for it),
+//! and which flags and strings `RtlDuplicateUnicodeString` refuses.
 
 /// How far `RtlInitString` need scan for a terminator: a string this
 /// long or longer gets the same lengths.

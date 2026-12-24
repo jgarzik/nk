@@ -77,13 +77,28 @@ Waiter thread                         Waker (signal / timer / alert / APC)
   routine at `APC_LEVEL` and normal routine at `PASSIVE_LEVEL` unless in a
   critical region. Cross-CPU delivery uses symmetric `SeqCst` fences
   ([LOCKING.md](../LOCKING.md)).
+- **Suspension and user contexts (`kernel/kcore/suspend.rs`):** Both are done
+  by the thread concerned. A suspended thread waits in a normal kernel APC
+  (`KTHREAD.SchedulerApc`) for `KTHREAD.SuspendEvent`; `NtGetContextThread`
+  and `NtSetContextThread` send it a special kernel APC, which it runs even
+  while suspended, that works on the frame it entered the kernel with: its
+  system call's, a trap's, or the context it will start with if it has not
+  been in user mode. While the frame is being rewritten (`FrameHold`) a
+  request waits until the thread lets it go, and a suspension until the
+  thread is about to return to user mode. A thread that holds one of NK's
+  passive locks is in a critical or guarded region, so it stops once it has
+  left that. `KeUserModeCallback` records an entry of its own with interrupts
+  off, so that a context set during a callback is the callback's, and the
+  outer system call gets its own registers back. A thread made suspended runs
+  up to its first entry to user mode and waits there. Ending a thread ends
+  its suspension.
 - **DPCs and timers:** Per-CPU DPC queues drain on a dedicated DPC stack
   whenever IRQL drops below `DISPATCH_LEVEL`. Per-CPU timer tables unlink
   expired timers under the table lock, drop it, and signal under `ObjectLock`.
 - **Dynamic stack expansion and callout pools:**
   `KeExpandKernelStackAndCalloutEx` switches onto guarded stack segments up to
   `0x11800` bytes with full `.pdata` unwind links back to the parent stack.
-  Pre-allocated 64 KiB callout pools work at `DISPATCH_LEVEL` and recycle on
+  Pre-allocated callout pools work at `DISPATCH_LEVEL` and recycle on
   normal return, freeing only on exception unwind.
 - **Executive work queues:** `Delayed`, `Critical`, and `HyperCritical` pools
   grow dynamically up to a cap so work items never deadlock on a single worker.
@@ -95,4 +110,5 @@ Waiter thread                         Waker (signal / timer / alert / APC)
 | Priority boosts and quantum decay | Fixed priorities without dynamic starvation boosts beyond explicit `IofCompleteRequest` boosts; no foreground/background quantum scaling. |
 | Semaphore overflow / unowned mutant release | Bugchecks directly instead of raising a catchable kernel exception. |
 | Stack expansion depth | At most 6 nested expanded segments per thread (`STATUS_NO_MEMORY` beyond). |
+| Hardware breakpoints in a context | `NtSetContextThread` refuses debug registers that enable one (`STATUS_NOT_SUPPORTED`); reading them gives zeros. |
 | Kernel stack size | 32 KiB per thread (64 KiB aligned with guard page) vs. Windows x64's 24 KiB. |

@@ -48,6 +48,34 @@ license-policy rules live in `lib/executive/`; kernel glue lives in
   host 6). Host 1 backs `Pcw*` exports; host 6 receives `IopIoRateHostTable`
   with active routines implemented and unused slots trapped. Unknown defined
   hosts bugcheck by name; nonexistent hosts return `STATUS_NOT_FOUND`.
+- **Locales and UI languages:** `lib/executive/locale.rs` reads locale values
+  and lays out what `NtGetMUIRegistryInfo` returns;
+  `kernel/executive/locale.rs` holds the state. The registry is their home:
+  `Control\Nls\Language` (`Default`, `InstallLanguage`) and
+  `Control\MUI\UILanguages` for the machine, `Control Panel\International`
+  and `Control Panel\Desktop` for the user. `NtSetDefaultLocale` writes there
+  what it is given and with 0 reads it again; the system locale is one for the
+  machine, the user's one for each session, and a new thread's
+  `TEB.CurrentLocale` is the user's. The UI language is the one Windows was
+  installed in, or en-US if that is not among the installed ones:
+  `NtSetDefaultUILanguage` takes a language without effect, as Windows 10
+  does, and 0 puts the user's pending choice in place.
+- **Hard errors (`NtRaiseHardError`):** `lib/executive/harderror.rs` holds
+  the rules, `kernel/executive/harderror.rs` applies them, and
+  `kernel/alpc/harderror.rs` asks the port. The arguments are checked in
+  full even when nobody will be told. An error of error severity raised with
+  `OptionShutdownSystem` (which takes `SeShutdownPrivilege`) stops the system
+  at once. Any other goes to the raising process's exception port, or else to
+  the default port (`csrss.exe`'s), if the process's error mode or the
+  status's override bit asks for it and the thread's `TEB.HardErrorMode` does
+  not forbid it; otherwise the call succeeds with response 0. The raising
+  thread waits without a time limit for the answer. The string parameters
+  stay the caller's own pointers, which the port's owner reads out of the
+  raising process. `ExRaiseHardError` follows the same rules, except that it
+  does not check the options; it lends the current process copies of its
+  strings until the answer is in. `IoRaiseInformationalHardError` leaves the
+  error to a system worker, which raises such errors one at a time in the
+  System process.
 - **Minor services:**
 
 | Service | NK design decision |

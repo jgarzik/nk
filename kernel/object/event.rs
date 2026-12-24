@@ -27,7 +27,7 @@ use nk_object::handles::Attributes;
 const SYNCHRONIZE: u32 = 0x0010_0000;
 #[cfg(feature = "selftest")]
 pub(super) use nk_ntabi::ob::OBJ_OPENLINK;
-pub(super) use nk_ntabi::ob::{OBJ_EXCLUSIVE, OBJ_INHERIT, OBJ_OPENIF, OBJ_PERMANENT};
+pub(super) use nk_ntabi::ob::{OBJ_EXCLUSIVE, OBJ_INHERIT, OBJ_OPENIF};
 
 /// Core of `NtCreateEvent` on already-captured object attributes.
 /// Calls `publish` to hand out the reserved handle; rolls back any newly
@@ -139,10 +139,7 @@ fn create_event_core(
     let pending = handle::PendingHandle::reserve_typed(
         &held,
         granted,
-        Attributes {
-            inherit: attributes & OBJ_INHERIT != 0,
-            protect_from_close: false,
-        },
+        Attributes::inheritable(attributes & OBJ_INHERIT != 0),
         kernel_handle,
     );
     if pending.is_err() && !existed && !name.is_empty() {
@@ -190,10 +187,7 @@ pub(super) fn open_event_core(
     let pending = handle::PendingHandle::reserve_untyped(
         &held,
         granted,
-        Attributes {
-            inherit: given & OBJ_INHERIT != 0,
-            protect_from_close: false,
-        },
+        Attributes::inheritable(given & OBJ_INHERIT != 0),
         kernel_handle,
     )?;
     drop(held);
@@ -212,11 +206,12 @@ static DEFAULT_OBJECT: crate::kcore::StaticEvent = crate::kcore::StaticEvent::ne
 /// its embedded `FILE_OBJECT.Event` (matching Windows `IoFileObjectType.DefaultObject`).
 /// A completion port begins with the event that is signaled while a packet
 /// is queued: a wait on its handle is satisfied then and takes no packet.
-/// A transaction begins with the event its outcome sets. A section, a
-/// wait completion packet, a token, a registry key and a memory
-/// partition, which have no wait state, are waited on by
-/// [`DEFAULT_OBJECT`], as measured on Windows 10; a type Windows was not
-/// seen to wait on has no answer here.
+/// A transaction begins with the event its outcome sets, and a debug object
+/// with the one that says there is something to report. The types that are
+/// waited on by [`DEFAULT_OBJECT`] are those Windows 10 was measured to wait
+/// on so, some of them for a kernel-mode caller alone, since no handle of a
+/// program's to one carries `SYNCHRONIZE`; a type Windows was not seen to
+/// wait on has no answer here.
 ///
 /// # Safety
 /// `body` must point to a live object of type `ty`.
@@ -233,6 +228,13 @@ pub(super) unsafe fn waitable_dispatcher(body: *mut u8, ty: &ObjectType) -> Opti
         &raw const object::TOKEN_TYPE,
         &raw const object::KEY_TYPE,
         &raw const object::PARTITION_TYPE,
+        &raw const object::KEYED_EVENT_TYPE,
+        &raw const object::REGISTRY_TRANSACTION_TYPE,
+        &raw const object::DIRECTORY_TYPE,
+        &raw const object::SYMBOLIC_LINK_TYPE,
+        &raw const object::SESSION_TYPE,
+        &raw const object::DRIVER_TYPE,
+        &raw const object::DEVICE_TYPE,
     ]
     .iter()
     .any(|&shared| core::ptr::eq(ty, shared))
@@ -252,6 +254,7 @@ pub(super) unsafe fn waitable_dispatcher(body: *mut u8, ty: &ObjectType) -> Opti
         &raw const object::JOB_TYPE,
         &raw const object::IO_COMPLETION_TYPE,
         &raw const object::TX_TYPE,
+        &raw const object::DEBUG_OBJECT_TYPE,
     ]
     .iter()
     .any(|&known| core::ptr::eq(ty, known))
@@ -471,10 +474,7 @@ pub(super) fn create_mutant_core(
                     let pending = handle::PendingHandle::reserve_untyped(
                         &held,
                         granted,
-                        Attributes {
-                            inherit: attributes & OBJ_INHERIT != 0,
-                            protect_from_close: false,
-                        },
+                        Attributes::inheritable(attributes & OBJ_INHERIT != 0),
                         kernel_handle,
                     )?;
                     publish(pending)?;
@@ -537,9 +537,7 @@ pub(super) fn create_mutant_core(
                 &name,
                 created.as_ptr().cast(),
                 &object::MUTANT_TYPE,
-                attributes & OBJ_PERMANENT != 0,
-                attributes & OBJ_OPENIF != 0,
-                super::is_case_insensitive(attributes, Some(&object::MUTANT_TYPE)),
+                attributes,
                 rq.mode(),
             )
         } {
@@ -577,10 +575,7 @@ pub(super) fn create_mutant_core(
     let pending = handle::PendingHandle::reserve_typed(
         &final_ob,
         granted,
-        Attributes {
-            inherit: attributes & OBJ_INHERIT != 0,
-            protect_from_close: false,
-        },
+        Attributes::inheritable(attributes & OBJ_INHERIT != 0),
         kernel_handle,
     );
     let publish_res = match pending {
@@ -645,10 +640,7 @@ pub(super) fn open_mutant_core(
     let pending = handle::PendingHandle::reserve_untyped(
         &held,
         granted,
-        Attributes {
-            inherit: oa_attrs & OBJ_INHERIT != 0,
-            protect_from_close: false,
-        },
+        Attributes::inheritable(oa_attrs & OBJ_INHERIT != 0),
         kernel_handle,
     )?;
     Ok(pending)
@@ -712,10 +704,7 @@ pub(super) fn create_semaphore_core(
                     let pending = handle::PendingHandle::reserve_untyped(
                         &held,
                         granted,
-                        Attributes {
-                            inherit: attributes & OBJ_INHERIT != 0,
-                            protect_from_close: false,
-                        },
+                        Attributes::inheritable(attributes & OBJ_INHERIT != 0),
                         kernel_handle,
                     )?;
                     publish(pending)?;
@@ -783,10 +772,7 @@ pub(super) fn create_semaphore_core(
     let pending = handle::PendingHandle::reserve_typed(
         &final_ob,
         granted,
-        Attributes {
-            inherit: attributes & OBJ_INHERIT != 0,
-            protect_from_close: false,
-        },
+        Attributes::inheritable(attributes & OBJ_INHERIT != 0),
         kernel_handle,
     )?;
     publish(pending)?;
@@ -836,10 +822,7 @@ pub(super) fn open_semaphore_core(
     let pending = handle::PendingHandle::reserve_untyped(
         &held,
         granted,
-        Attributes {
-            inherit: oa_attrs & OBJ_INHERIT != 0,
-            protect_from_close: false,
-        },
+        Attributes::inheritable(oa_attrs & OBJ_INHERIT != 0),
         kernel_handle,
     )?;
     Ok(pending)
@@ -1004,7 +987,9 @@ pub(super) fn create_io_event(
     name: &[u16],
     event_type: u32,
 ) -> Option<(Handle, *mut nk_ntabi::ke::KEVENT)> {
-    let parent_dir = super::resolve_parent_dir_ref(None, name);
+    let attributes = OBJ_OPENIF | nk_ntabi::ob::OBJ_CASE_INSENSITIVE;
+    let parent_dir =
+        super::resolve_parent_dir_ref(None, name, attributes, &object::EVENT_TYPE).ok()?;
     let sd_bytes = crate::security::assign_created_sd_kernel(
         parent_dir.as_ref(),
         false,
@@ -1014,10 +999,7 @@ pub(super) fn create_io_event(
     let (obj_ref, existed) = super::create_event_with_sd_inner(
         None,
         name,
-        false,
-        false,
-        true,
-        true,
+        attributes,
         event_type,
         1,
         sd_bytes.as_deref(),
@@ -1181,7 +1163,11 @@ mod embedded_tests {
             return Err("a temporary named event did not follow Windows' rules");
         }
         // Permanent: outlives its handle until ZwMakeTemporaryObject.
-        let (status, perm) = create(Some(&with_name(OBJ_KERNEL_HANDLE | OBJ_PERMANENT)), 0, 0);
+        let (status, perm) = create(
+            Some(&with_name(OBJ_KERNEL_HANDLE | nk_ntabi::ob::OBJ_PERMANENT)),
+            0,
+            0,
+        );
         if status != STATUS_SUCCESS {
             return Err("a permanent named event could not be created");
         }

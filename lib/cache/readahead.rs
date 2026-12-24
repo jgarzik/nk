@@ -1,8 +1,11 @@
 //! Read-ahead: what a file object's last reads say about the next one.
 //!
 //! A private cache map keeps the last two reads (`FileOffset1`,
-//! `BeyondLastByte1`, `FileOffset2`, `BeyondLastByte2`). The pattern is
-//! `CcDetermineReadPattern`'s, read from the pinned kernel:
+//! `BeyondLastByte1`, `FileOffset2`, `BeyondLastByte2`, by the public
+//! symbols). What is made of them only decides which pages are read
+//! before they are asked for; a file system sees it in its paging reads,
+//! and nobody has measured there what Windows makes of them
+//! (`doc/BUGS.md`):
 //!
 //! - a file object opened for sequential access only is sequential, one
 //!   opened for random access has no pattern;
@@ -13,8 +16,8 @@
 //!   strided;
 //! - anything else has no pattern.
 //!
-//! "Roughly" is `CcAreOffsetsRoughlyEqual`: the same high 32 bits and
-//! low halves at most 512 bytes apart.
+//! "Roughly" is the same high 32 bits and low halves at most 512 bytes
+//! apart.
 //!
 //! What is read ahead follows the pattern: for a sequential read, the
 //! read's length rounded up to the read-ahead granularity, from the page

@@ -14,7 +14,7 @@ use nk_ntabi::ob::Handle;
 use nk_ntabi::status::*;
 use nk_object::handles::Attributes;
 
-use nk_ntabi::ob::{OBJ_EXCLUSIVE, OBJ_INHERIT, OBJ_OPENIF, OBJ_PROTECT_CLOSE};
+use nk_ntabi::ob::{OBJ_EXCLUSIVE, OBJ_INHERIT, OBJ_OPENIF};
 /// Object attributes (`wdm.h`).
 #[cfg(feature = "selftest")]
 use nk_ntabi::ob::{OBJ_OPENLINK, OBJ_PERMANENT};
@@ -30,13 +30,15 @@ pub(super) unsafe fn is(body: *mut u8, ty: &'static object::ObjectType) -> bool 
 }
 
 /// Core of `NtCreateDirectoryObject` / `NtCreateDirectoryObjectEx` on
-/// already-captured object attributes. `publish_or_clear` is invoked at most
-/// once: `Some(pending)` to publish the reserved handle, or `None` to write
+/// already-captured object attributes. A new directory's shadow is `shadow`;
+/// one that `OBJ_OPENIF` finds keeps its own. `publish_or_clear` is invoked
+/// at most once: `Some(pending)` to publish the reserved handle, or `None` to write
 /// `Handle::NULL` to the caller's out-slot on post-validation failure.
 pub(super) fn create_directory_object_core(
     rq: &Requestor<'_>,
     desired_access: u32,
     oa: Option<CapturedObjectAttributes>,
+    shadow: Option<&ObRef<object::DirectoryBody>>,
     publish_or_clear: impl FnOnce(Option<handle::PendingHandle>) -> Result<(), NtError>,
 ) -> NtResult {
     let (root, name, attributes) = match oa.as_ref() {
@@ -71,6 +73,7 @@ pub(super) fn create_directory_object_core(
                 name,
                 attributes,
                 sd_bytes.as_deref(),
+                shadow,
                 rq,
             );
             drop(start);
@@ -133,10 +136,7 @@ pub(super) fn create_directory_object_core(
     let pending = handle::PendingHandle::reserve_typed(
         &held,
         granted,
-        Attributes {
-            inherit: attributes & OBJ_INHERIT != 0,
-            protect_from_close: false,
-        },
+        Attributes::inheritable(attributes & OBJ_INHERIT != 0),
         handle::is_kernel_handle_open(rq, attributes),
     );
     match pending {
@@ -218,6 +218,7 @@ pub(super) fn set_handle_flag_information(
         Attributes {
             inherit,
             protect_from_close,
+            audit_on_close: false,
         },
         rq,
     );
@@ -284,10 +285,7 @@ pub(super) fn open_directory_object_core(
     let pending = handle::PendingHandle::reserve_typed(
         &found,
         granted,
-        Attributes {
-            inherit: (oa_attrs & OBJ_INHERIT) != 0,
-            protect_from_close: false,
-        },
+        Attributes::inheritable((oa_attrs & OBJ_INHERIT) != 0),
         kernel_handle,
     )?;
     Ok(pending)
@@ -332,10 +330,7 @@ pub(super) fn open_symbolic_link_object_core(
     let pending = handle::PendingHandle::reserve_typed(
         &found,
         granted,
-        Attributes {
-            inherit: (oa_attrs & OBJ_INHERIT) != 0,
-            protect_from_close: false,
-        },
+        Attributes::inheritable((oa_attrs & OBJ_INHERIT) != 0),
         kernel_handle,
     )?;
     Ok(pending)
@@ -391,8 +386,9 @@ pub(super) unsafe fn symlink_access_mask(link_body: *mut u8) -> u32 {
 ///
 /// - Class 2 (`SymbolicLinkAccessMask`): stores the access-mask cap enforced
 ///   when opens traverse this link.
-/// - Class 1 (`SymbolicLinkGlobalInformation`): returns `STATUS_NOT_SUPPORTED`
-///   because per-LUID DOS device maps are not yet implemented (`doc/BUGS.md`).
+/// - Class 1 (`SymbolicLinkGlobalInformation`): accepted with any value, as on
+///   Windows, where no way of following a link was seen to differ by it, and
+///   there is no telling from outside what it was set to.
 pub(super) fn set_information_symbolic_link_core(
     rq: &Requestor<'_>,
     link_handle: Handle,
@@ -408,7 +404,7 @@ pub(super) fn set_information_symbolic_link_core(
     rq.require_privilege(nk_security::token::SE_TCB_PRIVILEGE)?;
     let sl = held.as_ptr();
     match link_information_class {
-        SYMBOLIC_LINK_GLOBAL_INFORMATION => Err(nk_ntabi::nt_err!(STATUS_NOT_SUPPORTED)),
+        SYMBOLIC_LINK_GLOBAL_INFORMATION => Ok(NtSuccess::SUCCESS),
         SYMBOLIC_LINK_ACCESS_MASK => {
             let _guard = SYMLINK_INFO_LOCK.lock();
             let mask_ptr = sl
@@ -561,7 +557,7 @@ pub(super) fn create_symbolic_link_object_core(
         target_max_len,
         oa.attributes(),
         sd.as_deref(),
-        rq,
+        rq.mode(),
     ) {
         Ok(link) => (
             if name.is_empty() {
@@ -605,10 +601,7 @@ pub(super) fn create_symbolic_link_object_core(
     let pending = handle::PendingHandle::reserve_typed(
         &pending_name,
         granted,
-        Attributes {
-            inherit: oa.attributes() & OBJ_INHERIT != 0,
-            protect_from_close: false,
-        },
+        Attributes::inheritable(oa.attributes() & OBJ_INHERIT != 0),
         kernel_handle,
     )?;
     publish(pending)?;
@@ -660,10 +653,9 @@ pub(super) unsafe fn duplicate_object_in(
             if (handle_attributes & OBJ_EXCLUSIVE) != 0 {
                 return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
             }
-            Attributes {
-                inherit: (handle_attributes & OBJ_INHERIT) != 0,
-                protect_from_close: (handle_attributes & OBJ_PROTECT_CLOSE) != 0,
-            }
+            // A copy of an audited handle is audited, whatever is asked for.
+            Attributes::requested(handle_attributes)
+                .with_audit_on_close(info.attributes.audit_on_close)
         };
 
         let ty = obj.object_type();
@@ -907,13 +899,8 @@ pub(super) fn query_object_core(
             } else {
                 0
             };
-            let mut attributes = 0;
+            let mut attributes = info.attributes.bits();
             for (set, attribute) in [
-                (
-                    info.attributes.protect_from_close,
-                    query::ATTRIBUTE_PROTECT_CLOSE,
-                ),
-                (info.attributes.inherit, query::ATTRIBUTE_INHERIT),
                 (
                     flags & nk_ntabi::ob::OB_FLAG_PERMANENT_OBJECT != 0,
                     query::ATTRIBUTE_PERMANENT,
@@ -1035,10 +1022,7 @@ pub(super) fn allocate_reserve_object_core(
     unsafe { body.cast::<u32>().write_unaligned(reserve_type) };
     // SAFETY: `body` carries the creator's reference.
     let held = unsafe { object::ObRef::adopt(body) };
-    let handle_attrs = Attributes {
-        inherit: (attrs_bits & OBJ_INHERIT) != 0,
-        protect_from_close: false,
-    };
+    let handle_attrs = Attributes::inheritable((attrs_bits & OBJ_INHERIT) != 0);
     let kernel_handle = handle::is_kernel_handle_open(rq, attrs_bits);
     let pending =
         handle::PendingHandle::reserve_untyped(&held, 0x001F_0003, handle_attrs, kernel_handle)?;

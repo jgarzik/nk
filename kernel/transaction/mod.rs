@@ -1008,7 +1008,7 @@ pub(crate) fn tx_err_status(err: TxError) -> NtError {
         TxError::AlreadyAborted => nk_ntabi::nt_err!(STATUS_TRANSACTION_ALREADY_ABORTED),
         TxError::NotActive => nk_ntabi::nt_err!(STATUS_TRANSACTION_NOT_ACTIVE),
         TxError::InvalidState | TxError::UnknownEnlistment => {
-            nk_ntabi::nt_err!(STATUS_TRANSACTION_INVALID_STATE)
+            nk_ntabi::nt_err!(STATUS_TRANSACTION_REQUEST_NOT_VALID)
         }
     }
 }
@@ -2382,10 +2382,9 @@ fn create_enlistment_inner(
                     }
                 }
                 let kernel_handle = handle::is_kernel_handle_open(rq, attrs);
-                let h_attrs = nk_object::handles::Attributes {
-                    inherit: (attrs & nk_ntabi::ob::OBJ_INHERIT) != 0,
-                    protect_from_close: false,
-                };
+                let h_attrs = nk_object::handles::Attributes::inheritable(
+                    (attrs & nk_ntabi::ob::OBJ_INHERIT) != 0,
+                );
                 let access = object::EN_TYPE.resolve_access(desired_access);
                 handle::PendingHandle::reserve_typed(en_ref, access, h_attrs, kernel_handle)
                     .map_err(|_| nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES))

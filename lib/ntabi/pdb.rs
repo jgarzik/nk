@@ -813,6 +813,24 @@ fn thread_matches_the_kernel() {
     check(
         &kthread,
         "_KTHREAD",
+        "QueueListEntry",
+        pair(field::QUEUE_LIST_ENTRY),
+    );
+    check(
+        &kthread,
+        "_KTHREAD",
+        "SchedulerApc",
+        pair(field::SCHEDULER_APC),
+    );
+    check(
+        &kthread,
+        "_KTHREAD",
+        "SuspendEvent",
+        pair(field::SUSPEND_EVENT),
+    );
+    check(
+        &kthread,
+        "_KTHREAD",
         "CallbackNestingLevel",
         pair(field::CALLBACK_NESTING_LEVEL),
     );
@@ -860,6 +878,7 @@ fn thread_matches_the_kernel() {
         alertable.bits,
         Some((MISC_FLAG_ALERTABLE.trailing_zeros() as u8, 1))
     );
+    check(&ethread, "_ETHREAD", "CreateTime", pair(field::CREATE_TIME));
     check(
         &ethread,
         "_ETHREAD",

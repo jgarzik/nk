@@ -12,8 +12,9 @@
 //! three flags says whether the 32 bits count units of 2^8, 2^16 or
 //! 2^32 bytes.
 //!
-//! The rules here are read from the kernel NK follows (10.0.19041)
-//! where Microsoft's pages stop: which statuses refuse what, that a
+//! Where Microsoft's pages stop the rules are what `ntdll.dll` of Windows
+//! 10 19045.2006, which exports the same routines, answered
+//! (`oracle/user/rtl.txt`, to which `oracle_tests` holds NK): which statuses refuse what, that a
 //! failed encoding has already cleared the descriptor's large-memory
 //! flags, that decoding goes by the flags alone when the type is
 //! neither port nor memory, and that an alignment that is not a whole

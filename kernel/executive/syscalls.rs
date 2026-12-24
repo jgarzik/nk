@@ -15,6 +15,7 @@
 )]
 #![allow(non_snake_case)]
 
+use super::locale;
 use super::{firmware, license, misc, sysinfo, sysinfo_ex, tp, uuid, wnf};
 use crate::io::completion::FileIoCompletionInformation;
 use crate::syscall::capture::{
@@ -323,16 +324,20 @@ pub(crate) fn query_system_information_ex(
         }
         121 => {
             if input_length < 2 {
-                return fail_sysinfo_ex(return_length, STATUS_INFO_LENGTH_MISMATCH, Some(2));
+                return fail_sysinfo_ex(return_length, STATUS_INVALID_PARAMETER, None);
             }
             let node = input.read::<u16>()?;
             sysinfo_ex::query_node_distance(node, output_length)?
         }
         181 => {
-            if input_length < 8 {
-                return fail_sysinfo_ex(return_length, STATUS_INFO_LENGTH_MISMATCH, Some(8));
+            if input_length != 8 {
+                return fail_sysinfo_ex(return_length, STATUS_INVALID_PARAMETER, None);
             }
-            sysinfo_ex::query_supported_architectures(output_length)
+            let process = input.read::<Handle>()?;
+            sysinfo_ex::query_supported_architectures(process, output_length)
+        }
+        SYSTEM_INTERRUPT_STEERING_INFORMATION_CLASS if rq.is_user() => {
+            return fail_sysinfo_ex(return_length, STATUS_ACCESS_DENIED, None);
         }
         SYSTEM_INTERRUPT_STEERING_INFORMATION_CLASS => {
             let whole =
@@ -378,10 +383,15 @@ pub(crate) fn query_system_information_ex(
 /// `NtQueryDefaultLocale`.
 pub(crate) fn query_default_locale(
     _rq: &Requestor<'_>,
-    _user_profile: u8,
+    user_profile: u8,
     default_locale_id: UserOut<'_, u32>,
 ) -> NtResult {
-    default_locale_id.write(0x0409u32)?;
+    let locale = if user_profile != 0 {
+        locale::user()
+    } else {
+        locale::system()
+    };
+    default_locale_id.write(locale)?;
     Ok(NtSuccess::SUCCESS)
 }
 
@@ -390,22 +400,22 @@ pub(crate) fn query_default_ui_language(
     _rq: &Requestor<'_>,
     language_id: UserOut<'_, u16>,
 ) -> NtResult {
-    language_id.write(0x0409u16)?;
+    language_id.write(locale::interface_language())?;
     Ok(NtSuccess::SUCCESS)
 }
 
 /// `NtSetDefaultLocale`.
 pub(crate) fn set_default_locale(
     _rq: &Requestor<'_>,
-    _user_profile: u8,
-    _default_locale_id: u32,
+    user_profile: u8,
+    default_locale_id: u32,
 ) -> NtResult {
-    Ok(NtSuccess::SUCCESS)
+    locale::set(user_profile != 0, default_locale_id)
 }
 
 /// `NtSetDefaultUILanguage`.
-pub(crate) fn set_default_ui_language(_rq: &Requestor<'_>, _language_id: u16) -> NtResult {
-    Ok(NtSuccess::SUCCESS)
+pub(crate) fn set_default_ui_language(_rq: &Requestor<'_>, language_id: u16) -> NtResult {
+    locale::set_ui_language(language_id)
 }
 
 /// `NtQueryInstallUILanguage`.
@@ -413,31 +423,54 @@ pub(crate) fn query_install_ui_language(
     _rq: &Requestor<'_>,
     language_id: UserOut<'_, u16>,
 ) -> NtResult {
-    language_id.write(misc::INSTALL_UI_LANGUAGE)?;
+    language_id.write(locale::interface_language())?;
     Ok(NtSuccess::SUCCESS)
 }
 
 /// `NtFlushInstallUILanguage`.
 pub(crate) fn flush_install_ui_language(
     rq: &Requestor<'_>,
-    install_ui_language: u16,
+    install_ui_language: u32,
     _set_comitted_flag: u32,
 ) -> NtResult {
-    misc::flush_install_ui_language(rq, install_ui_language)
+    locale::confirm(rq, install_ui_language)
 }
 
-/// `NtGetMUIRegistryInfo`.
+/// `NtGetMUIRegistryInfo`. A call that only names `REFRESH` or
+/// `OUT_OF_DATE` returns nothing.
 pub(crate) fn get_mui_registry_info(
     _rq: &Requestor<'_>,
-    _flags: u32,
+    flags: u32,
     data_size: UserOut<'_, u32>,
-    data: UserOutBuf<'_>,
+    mut data: UserOutBuf<'_>,
 ) -> NtResult {
-    if !data_size.is_null() {
-        let _initial_len = data.len_checked()?;
+    /// Return the information, which is also what no flag means.
+    const RETURN: u32 = 1;
+    /// Read the registry again.
+    const REFRESH: u32 = 2;
+    /// Let processes know that theirs is out of date.
+    const OUT_OF_DATE: u32 = 8;
+    if flags & !(RETURN | REFRESH | OUT_OF_DATE) != 0 || data_size.is_null() {
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     }
-    data_size.write_opt(0u32).ok();
-    Err(nk_ntabi::nt_err!(STATUS_OBJECT_NAME_NOT_FOUND))
+    let room = data.len_checked()?;
+    if flags & RETURN == 0 && flags != 0 {
+        locale::refresh(flags & OUT_OF_DATE != 0)?;
+        return Ok(NtSuccess::SUCCESS);
+    }
+    if (room == 0) != data.is_null() {
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
+    }
+    let info = locale::information()?;
+    data_size.write(u32::try_from(info.len()).unwrap_or(u32::MAX))?;
+    if room == 0 {
+        return Ok(NtSuccess::SUCCESS);
+    }
+    if room < info.len() {
+        return Err(nk_ntabi::nt_err!(STATUS_BUFFER_TOO_SMALL));
+    }
+    data.copy_from_slice(&info)?;
+    Ok(NtSuccess::SUCCESS)
 }
 
 /// `NtIsUILanguageComitted`.
@@ -452,7 +485,7 @@ pub(crate) fn initialize_nls_files(
     default_locale_id: UserOut<'_, u32>,
     default_casing_table_size: UserOut<'_, i64>,
 ) -> NtResult {
-    default_locale_id.write_opt(0x0409u32)?;
+    default_locale_id.write_opt(locale::system())?;
     let (base, size) = misc::initialize_nls_files_core()?;
     base_address.write_opt(UserVa::from_u64(base))?;
     default_casing_table_size.write_opt(size as i64)?;
@@ -515,32 +548,26 @@ pub(crate) fn shutdown_system(rq: &Requestor<'_>, action: u32) -> NtResult {
 /// `NtRaiseHardError`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn raise_hard_error<'s>(
-    _rq: &'s Requestor<'s>,
+    rq: &'s Requestor<'s>,
     error_status: NTSTATUS,
     number_of_parameters: u32,
     unicode_string_parameter_mask: u32,
     parameters: UserInBuf<'s>,
-    _valid_response_options: u32,
+    valid_response_options: u32,
     response: UserOut<'s, u32>,
 ) -> NtResult {
-    const RESPONSE_NOT_HANDLED: u32 = 6;
-    let count = (number_of_parameters as usize).min(4);
-    let (ps, msg_str) = if count > 0 && !parameters.is_null() {
-        let byte_len = count.saturating_mul(size_of::<usize>());
-        match parameters.capture_buf_bytes(byte_len) {
-            Ok(cap) => cap.capture_hard_error_params(
-                number_of_parameters,
-                unicode_string_parameter_mask,
-                error_status,
-            ),
-            Err(_) => ([0usize; 4], None),
-        }
-    } else {
-        ([0usize; 4], None)
-    };
-    misc::log_hard_error(error_status, number_of_parameters, ps, msg_str.as_deref());
-    response.write_opt(RESPONSE_NOT_HANDLED)?;
-    Ok(NtSuccess::SUCCESS)
+    let mut error = super::harderror::judge(
+        error_status,
+        number_of_parameters,
+        unicode_string_parameter_mask,
+        !parameters.is_null(),
+        valid_response_options,
+    )?;
+    response.probe_write(1)?;
+    let strings = parameters.capture_hard_error(&mut error)?;
+    let (outcome, answer) = super::harderror::raise(rq, &error, &strings);
+    response.write(answer)?;
+    outcome
 }
 
 // ============================================================================

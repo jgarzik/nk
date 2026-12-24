@@ -3,8 +3,10 @@
 //!
 //! Blocks carry a 16-byte header and sit back to back, so the arena can be
 //! walked from either end of a block (boundary tags). Free neighbours are
-//! merged on free. Allocation is first-fit by walking the arena, which is
-//! slow for a big heap and fine for boot-time driver bring-up.
+//! merged on free. Free blocks are linked into bins by size, and a bitmap
+//! says which bins hold any, so the cost of an allocation or a free does not
+//! depend on how many blocks there are. The links are in the free block's
+//! header, never in its payload, where a driver may still write.
 //!
 //! Built to catch driver bugs rather than hide them:
 //! - every block ends in at least 8 guard bytes, checked on free, so a
@@ -49,7 +51,9 @@ pub struct Usage {
 }
 
 /// Header fields, all `u32`: block size and previous block's size in
-/// `ALIGN` units, the caller's tag, and the requested size with `USED`.
+/// `ALIGN` units, the caller's tag, and the requested size with `USED`. In a
+/// free block the last two are links: the next and the previous block of its
+/// bin, as [`link_to`] encodes them.
 struct Block {
     units: u32,
     prev_units: u32,
@@ -57,7 +61,35 @@ struct Block {
     req: u32,
 }
 
-/// Coalescing first-fit pool arena over a contiguous caller-supplied memory
+/// Bins of free blocks: one for each size below `EXACT` units, then eight
+/// for each doubling. The last also takes everything bigger.
+const BINS: usize = u128::BITS as usize;
+const EXACT: usize = 32;
+/// The longest arena: a link must leave the `USED` bit clear.
+const MAX_LEN: usize = 1 << 30;
+/// How many blocks of one bin are tried. Only in the bins up to twice the
+/// size asked for can a block fail to fit, for its page boundary or for a few
+/// units; any block of a bin beyond them fits.
+const PROBES: usize = 4;
+/// How many blocks are tried in all before only bins that must fit are used.
+const ALL_PROBES: usize = 8;
+
+/// The bin of a free block of `units`.
+fn bin_of(units: usize) -> usize {
+    if units < EXACT {
+        return units;
+    }
+    let log = units.ilog2() as usize;
+    let eighth = (units >> (log - 3)) & 7;
+    (EXACT + (log - EXACT.ilog2() as usize) * 8 + eighth).min(BINS - 1)
+}
+
+/// The link to the block at `off`; zero links to none.
+fn link_to(off: usize) -> u32 {
+    (off / ALIGN) as u32 + 1
+}
+
+/// Coalescing binned pool arena over a contiguous caller-supplied memory
 /// backing.
 ///
 /// # Invariants
@@ -65,10 +97,18 @@ struct Block {
 ///   memory for the lifetime of the `Arena` (or `len == 0` for an empty arena).
 /// - Every `Block` header in the arena forms a valid contiguous chain whose
 ///   unit sizes sum to `len / ALIGN`, with `usage` matching allocated blocks.
+/// - Every free block is on the list of its bin, `free_blocks` counts them,
+///   and bit `n` of `filled` is set exactly when `bins[n]` is not zero.
 pub struct Arena {
     base: *mut u8,
     len: usize,
     usage: Usage,
+    bins: [u32; BINS],
+    filled: u128,
+    free_blocks: usize,
+    /// Headers read, for the tests that bound the cost of an operation.
+    #[cfg(test)]
+    reads: core::cell::Cell<usize>,
 }
 
 // SAFETY: `Arena` owns the block metadata inside `[base, base + len)` and is
@@ -90,20 +130,19 @@ impl Arena {
     ///   [`alloc`](Self::alloc) until they pass that offset to
     ///   [`free`](Self::free); `Arena` never dereferences live payload bytes.
     pub unsafe fn from_raw_parts(base: *mut u8, len: usize) -> Self {
-        let len = len & !(ALIGN - 1);
+        let len = len.min(MAX_LEN) & !(ALIGN - 1);
         let mut a = Self {
             base,
             len,
             usage: Usage::default(),
+            bins: [0; BINS],
+            filled: 0,
+            free_blocks: 0,
+            #[cfg(test)]
+            reads: core::cell::Cell::new(0),
         };
         if len >= HEADER {
-            let whole = Block {
-                units: (len / ALIGN) as u32,
-                prev_units: 0,
-                tag: 0,
-                req: 0,
-            };
-            a.put(0, &whole);
+            a.link(0, (len / ALIGN) as u32, 0);
         }
         a
     }
@@ -128,6 +167,8 @@ impl Arena {
     /// little-endian words without forming a slice over the arena.
     fn get(&self, off: usize) -> Block {
         assert!(off.checked_add(HEADER).is_some_and(|e| e <= self.len));
+        #[cfg(test)]
+        self.reads.set(self.reads.get() + 1);
         let mut h = [0u8; HEADER];
         let src = self.base.wrapping_add(off);
         // SAFETY: `off + HEADER <= self.len` was asserted above, `src` is inside
@@ -195,84 +236,182 @@ impl Arena {
         b.units != 0 && off + b.units as usize * ALIGN <= self.len
     }
 
+    /// Write the header of a free block and put it first in its bin.
+    fn link(&mut self, off: usize, units: u32, prev_units: u32) {
+        let bin = bin_of(units as usize);
+        let next = self.bins[bin];
+        self.put(
+            off,
+            &Block {
+                units,
+                prev_units,
+                tag: next,
+                req: 0,
+            },
+        );
+        if let Some((next_off, mut b)) = self.linked(next) {
+            b.req = link_to(off);
+            self.put(next_off, &b);
+        }
+        self.bins[bin] = link_to(off);
+        self.filled |= 1 << bin;
+        self.free_blocks += 1;
+    }
+
+    /// The free block `link` leads to, if it leads to one.
+    fn linked(&self, link: u32) -> Option<(usize, Block)> {
+        let off = (link as usize).checked_sub(1)? * ALIGN;
+        if off + HEADER > self.len {
+            return None;
+        }
+        let b = self.get(off);
+        (b.req & USED == 0 && self.sane(off, &b)).then_some((off, b))
+    }
+
+    /// Take the free block `b` at `off` out of its bin. False, with nothing
+    /// changed, unless its bin and the blocks its links lead to agree.
+    fn unlink(&mut self, off: usize, b: &Block) -> bool {
+        if b.units == 0 {
+            return false;
+        }
+        let (me, bin) = (link_to(off), bin_of(b.units as usize));
+        let next = match b.tag {
+            0 => None,
+            link => match self.linked(link) {
+                Some(n) if n.1.req == me => Some(n),
+                _ => return false,
+            },
+        };
+        match b.req {
+            0 if self.bins[bin] == me => {
+                self.bins[bin] = b.tag;
+                if b.tag == 0 {
+                    self.filled &= !(1 << bin);
+                }
+            }
+            0 => return false,
+            link => match self.linked(link) {
+                Some((prev_off, mut p)) if p.tag == me => {
+                    p.tag = b.tag;
+                    self.put(prev_off, &p);
+                }
+                _ => return false,
+            },
+        }
+        if let Some((next_off, mut n)) = next {
+            n.req = b.req;
+            self.put(next_off, &n);
+        }
+        self.free_blocks -= 1;
+        true
+    }
+
+    /// Whether the blocks either side of `b` at `off` agree about its size.
+    fn neighbours_agree(&self, off: usize, b: &Block) -> bool {
+        let end = off + b.units as usize * ALIGN;
+        if end < self.len && self.get(end).prev_units != b.units {
+            return false;
+        }
+        if off == 0 {
+            return b.prev_units == 0;
+        }
+        let prev = b.prev_units as usize * ALIGN;
+        prev != 0 && prev <= off && self.get(off - prev).units == b.prev_units
+    }
+
+    /// How far into the free block of `total` bytes at `off` an allocation of
+    /// `need` bytes starts: a small one never crosses a page boundary. None
+    /// when it does not fit.
+    fn skip_in(off: usize, total: usize, need: usize) -> Option<usize> {
+        let page_rem = PAGE_SIZE - (off & (PAGE_SIZE - 1));
+        let skip = if need <= PAGE_SIZE && need > page_rem {
+            page_rem
+        } else {
+            0
+        };
+        (total >= skip + need).then_some(skip)
+    }
+
+    /// A free block with room for `need` bytes, and where in it they go. None
+    /// when there is none, or when a block looked at is corrupt.
+    fn find(&self, need: usize) -> Option<(usize, Block, usize)> {
+        let mut filled = self.filled & (u128::MAX << bin_of(need / ALIGN));
+        let mut left = ALL_PROBES;
+        while filled != 0 {
+            let bin = filled.trailing_zeros() as usize;
+            filled &= filled - 1;
+            let mut link = self.bins[bin];
+            for _ in 0..PROBES.min(left) {
+                if link == 0 {
+                    break;
+                }
+                let (off, b) = self.linked(link)?;
+                if let Some(skip) = Self::skip_in(off, b.units as usize * ALIGN, need) {
+                    return Some((off, b, skip));
+                }
+                link = b.tag;
+                left -= 1;
+            }
+            if left == 0 {
+                // Twice the size holds the block whichever way pages fall.
+                filled &= u128::MAX << (bin_of(2 * need / ALIGN) + 1).min(BINS - 1);
+                left = PROBES;
+            }
+        }
+        None
+    }
+
     /// Allocate `size` bytes labelled `tag`. Returns the payload offset,
-    /// which is a multiple of `ALIGN` plus `HEADER`.
+    /// which is a multiple of `ALIGN` plus `HEADER`. None when there is no
+    /// room, or none was found among the blocks tried, or the arena is
+    /// corrupt.
     pub fn alloc(&mut self, size: usize, tag: u32) -> Option<usize> {
-        if size >= USED as usize {
+        if size >= self.len {
             return None;
         }
         let need = (HEADER + size + GUARD).next_multiple_of(ALIGN);
-        let stay_in_page = need <= PAGE_SIZE;
-        let mut off = 0;
-        while off + HEADER <= self.len {
-            let b = self.get(off);
-            if !self.sane(off, &b) {
-                return None; // corrupt arena: refuse rather than guess
-            }
-            let total = b.units as usize * ALIGN;
-            if b.req & USED == 0 && total >= need {
-                let skip = if stay_in_page {
-                    let page_rem = PAGE_SIZE - (off & (PAGE_SIZE - 1));
-                    if need <= page_rem { 0 } else { page_rem }
-                } else {
-                    0
-                };
-                if total >= skip + need {
-                    let mut prev_units = b.prev_units;
-                    if skip > 0 {
-                        let prefix = Block {
-                            units: (skip / ALIGN) as u32,
-                            prev_units,
-                            tag: 0,
-                            req: 0,
-                        };
-                        self.put(off, &prefix);
-                        prev_units = prefix.units;
-                        off += skip;
-                    }
-                    let rem = total - skip;
-                    // Split unless the remainder could not hold a block.
-                    let take = if rem - need >= HEADER + GUARD {
-                        need
-                    } else {
-                        rem
-                    };
-                    if take < rem {
-                        let rest = Block {
-                            units: ((rem - take) / ALIGN) as u32,
-                            prev_units: (take / ALIGN) as u32,
-                            tag: 0,
-                            req: 0,
-                        };
-                        self.put(off + take, &rest);
-                        if off + rem < self.len {
-                            let mut next = self.get(off + rem);
-                            next.prev_units = rest.units;
-                            self.put(off + rem, &next);
-                        }
-                    } else if skip > 0 && off + rem < self.len {
-                        let mut next = self.get(off + rem);
-                        next.prev_units = (take / ALIGN) as u32;
-                        self.put(off + rem, &next);
-                    }
-                    self.put(
-                        off,
-                        &Block {
-                            units: (take / ALIGN) as u32,
-                            prev_units,
-                            tag,
-                            req: size as u32 | USED,
-                        },
-                    );
-                    self.fill_guard(off + HEADER + size, take - HEADER - size);
-                    self.usage.blocks += 1;
-                    self.usage.bytes += size;
-                    return Some(off + HEADER);
-                }
-            }
-            off += total;
+        let (mut off, b, skip) = self.find(need)?;
+        // A corrupt arena: refuse rather than guess.
+        if !self.neighbours_agree(off, &b) || !self.unlink(off, &b) {
+            return None;
         }
-        None
+        let end = off + b.units as usize * ALIGN;
+        let mut prev_units = b.prev_units;
+        if skip > 0 {
+            self.link(off, (skip / ALIGN) as u32, prev_units);
+            prev_units = (skip / ALIGN) as u32;
+            off += skip;
+        }
+        // Split unless the remainder could not hold a block.
+        let take = if end - off - need >= HEADER + GUARD {
+            need
+        } else {
+            end - off
+        };
+        let mut last_units = (take / ALIGN) as u32;
+        if off + take < end {
+            let rest = ((end - off - take) / ALIGN) as u32;
+            self.link(off + take, rest, last_units);
+            last_units = rest;
+        }
+        if end < self.len {
+            let mut next = self.get(end);
+            next.prev_units = last_units;
+            self.put(end, &next);
+        }
+        self.put(
+            off,
+            &Block {
+                units: (take / ALIGN) as u32,
+                prev_units,
+                tag,
+                req: size as u32 | USED,
+            },
+        );
+        self.fill_guard(off + HEADER + size, take - HEADER - size);
+        self.usage.blocks += 1;
+        self.usage.bytes += size;
+        Some(off + HEADER)
     }
 
     /// Validate that `payload` is a live block; return its header offset.
@@ -291,15 +430,7 @@ impl Arena {
             return Err(HeapError::NotAllocated);
         }
         // The neighbours must agree about this block, or it is not one.
-        if off + total < self.len && self.get(off + total).prev_units != b.units {
-            return Err(HeapError::NotAllocated);
-        }
-        if off > 0 {
-            let prev = b.prev_units as usize * ALIGN;
-            if prev == 0 || prev > off || self.get(off - prev).units != b.prev_units {
-                return Err(HeapError::NotAllocated);
-            }
-        } else if b.prev_units != 0 {
+        if !self.neighbours_agree(off, &b) {
             return Err(HeapError::NotAllocated);
         }
         Ok((off, b))
@@ -312,20 +443,23 @@ impl Arena {
     }
 
     /// Free the allocation at `payload`. On `Overrun` the block is still
-    /// freed; the error reports the damage. Returns the size and tag.
+    /// freed; the error reports the damage. On `Corrupt` a free neighbour's
+    /// links are damaged and the block stays allocated. Returns the size and
+    /// tag.
     pub fn free(&mut self, payload: usize) -> Result<(usize, u32), HeapError> {
         let (mut off, b) = self.live(payload)?;
         let size = (b.req & !USED) as usize;
         let mut total = b.units as usize * ALIGN;
         let intact = self.guard_intact(off + HEADER + size, total - HEADER - size);
-        self.usage.blocks -= 1;
-        self.usage.bytes -= size;
 
         let mut prev_units = b.prev_units;
         // Merge with a free successor, then a free predecessor.
         if off + total < self.len {
             let next = self.get(off + total);
             if next.req & USED == 0 {
+                if !self.sane(off + total, &next) || !self.unlink(off + total, &next) {
+                    return Err(HeapError::Corrupt);
+                }
                 total += next.units as usize * ALIGN;
             }
         }
@@ -333,20 +467,17 @@ impl Arena {
             let prev_off = off - b.prev_units as usize * ALIGN;
             let prev = self.get(prev_off);
             if prev.req & USED == 0 {
+                if !self.unlink(prev_off, &prev) {
+                    return Err(HeapError::Corrupt);
+                }
                 total += off - prev_off;
                 off = prev_off;
                 prev_units = prev.prev_units;
             }
         }
-        self.put(
-            off,
-            &Block {
-                units: (total / ALIGN) as u32,
-                prev_units,
-                tag: 0,
-                req: 0,
-            },
-        );
+        self.usage.blocks -= 1;
+        self.usage.bytes -= size;
+        self.link(off, (total / ALIGN) as u32, prev_units);
         if off + total < self.len {
             let mut next = self.get(off + total);
             next.prev_units = (total / ALIGN) as u32;
@@ -363,6 +494,7 @@ impl Arena {
     /// `each(tag, size)` for every live allocation.
     pub fn walk(&self, mut each: impl FnMut(u32, usize)) -> Result<(), HeapError> {
         let (mut off, mut prev_units, mut seen) = (0, 0, Usage::default());
+        let mut free_blocks = 0;
         while off < self.len {
             let b = self.get(off);
             if !self.sane(off, &b) || b.prev_units != prev_units {
@@ -380,11 +512,13 @@ impl Arena {
                 seen.blocks += 1;
                 seen.bytes += size;
                 each(b.tag, size);
+            } else {
+                free_blocks += 1;
             }
             prev_units = b.units;
             off += total;
         }
-        if seen == self.usage {
+        if seen == self.usage && free_blocks == self.free_blocks {
             Ok(())
         } else {
             Err(HeapError::Corrupt)
@@ -754,5 +888,71 @@ mod tests {
         }
         assert_eq!(a.usage(), Usage::default());
         assert_eq!(a.walk(|_, _| {}), Ok(()));
+    }
+
+    /// Headers `op` reads.
+    fn cost<R>(a: &mut Arena, op: impl FnOnce(&mut Arena) -> R) -> (R, usize) {
+        let before = a.reads.get();
+        let r = op(a);
+        (r, a.reads.get() - before)
+    }
+
+    /// The cost of an operation does not grow with the number of blocks: not
+    /// when the arena has no room, and not when its room lies past thousands
+    /// of live blocks.
+    #[test]
+    fn cost_does_not_grow_with_the_number_of_blocks() {
+        const MOST: usize = 16;
+        let mut mem = vec![0u8; 1 << 20];
+        let mut a = arena_over(&mut mem);
+        let mut live = Vec::new();
+        loop {
+            let (p, reads) = cost(&mut a, |a| a.alloc(16, TAG));
+            assert!(reads <= MOST, "{reads} reads after {} blocks", live.len());
+            let Some(p) = p else { break };
+            live.push(p);
+        }
+        assert!(live.len() > 20_000, "the arena was full");
+        let last = live.pop().unwrap();
+        let (freed, reads) = cost(&mut a, |a| a.free(last));
+        assert_eq!(freed, Ok((16, TAG)));
+        assert!(reads <= MOST, "{reads} reads to free");
+        let (again, reads) = cost(&mut a, |a| a.alloc(16, TAG));
+        assert_eq!(again, Some(last));
+        assert!(reads <= MOST, "{reads} reads to find the one free block");
+        // Thousands of free blocks, each too small.
+        for p in live.iter().step_by(2) {
+            a.free(*p).unwrap();
+        }
+        let (none, reads) = cost(&mut a, |a| a.alloc(200, TAG));
+        assert_eq!(none, None);
+        assert!(reads <= MOST, "{reads} reads to refuse");
+        assert_eq!(a.walk(|_, _| {}), Ok(()));
+    }
+
+    /// A write through a dangling pointer can land on a free block's header.
+    /// The links there are checked, not followed.
+    #[test]
+    fn a_free_block_whose_links_were_overwritten_is_not_followed() {
+        const NEXT: usize = 2;
+        for (field, value) in [
+            (NEXT, 1),
+            (NEXT, u32::MAX),
+            (REQ, 1),
+            (REQ, USED - 1),
+            (REQ, 9),
+        ] {
+            let mut mem = vec![0u8; 1024];
+            let mut a = arena_over(&mut mem);
+            let blocks: Vec<usize> = (0..3).map(|_| a.alloc(64, TAG).unwrap()).collect();
+            a.free(blocks[1]).unwrap();
+            smash(&mut a, blocks[1], field, value);
+            let case = format!("field {field} = {value:#x}");
+            // Taking it, or merging it with a neighbour, is refused.
+            assert_eq!(a.alloc(64, TAG), None, "{case}");
+            assert_eq!(a.free(blocks[0]), Err(HeapError::Corrupt), "{case}");
+            assert_eq!(a.free(blocks[2]), Err(HeapError::Corrupt), "{case}");
+            assert_eq!(a.usage().blocks, 2, "{case}");
+        }
     }
 }

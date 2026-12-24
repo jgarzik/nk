@@ -11,7 +11,11 @@
 #![allow(clippy::multiple_unsafe_ops_per_block)]
 
 mod alpc;
+mod harderror;
+mod info;
+mod locale;
 mod storm;
+mod threads;
 
 use core::ffi::c_void;
 use core::fmt::{self, Write as _};
@@ -30,6 +34,7 @@ const STATUS_GUARD_PAGE_VIOLATION: u32 = 0x8000_0001;
 const STATUS_ACCESS_VIOLATION: u32 = 0xC000_0005;
 const STATUS_INVALID_HANDLE: NtStatus = 0xC000_0008u32 as NtStatus;
 const STATUS_MUTANT_NOT_OWNED: NtStatus = 0xC000_0046u32 as NtStatus;
+const STATUS_INVALID_PARAMETER: NtStatus = 0xC000_000Du32 as NtStatus;
 const STATUS_SEMAPHORE_LIMIT_EXCEEDED: NtStatus = 0xC000_0047u32 as NtStatus;
 
 const MEM_COMMIT: u32 = 0x0000_1000;
@@ -55,6 +60,7 @@ const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
 
 const NOTIFICATION_EVENT: u32 = 0;
 const EVENT_ALL_ACCESS: u32 = 0x001F_0003;
+const KEY_READ: u32 = 0x0002_0019;
 const MUTANT_ALL_ACCESS: u32 = 0x001F_0001;
 const SEMAPHORE_ALL_ACCESS: u32 = 0x001F_0003;
 const IO_COMPLETION_ALL_ACCESS: u32 = 0x001F_0003;
@@ -378,6 +384,34 @@ unsafe extern "system" {
         length: u32,
         return_length: *mut u32,
     ) -> NtStatus;
+    fn NtQuerySystemInformation(
+        class: u32,
+        information: *mut c_void,
+        length: u32,
+        return_length: *mut u32,
+    ) -> NtStatus;
+    fn NtQuerySystemInformationEx(
+        class: u32,
+        input: *const c_void,
+        input_length: u32,
+        information: *mut c_void,
+        length: u32,
+        return_length: *mut u32,
+    ) -> NtStatus;
+    fn NtOpenProcess(
+        process: *mut Handle,
+        access: u32,
+        attributes: *const ObjectAttributes,
+        client: *const alpc::ClientId,
+    ) -> NtStatus;
+    fn NtGetNextThread(
+        process: Handle,
+        after: Handle,
+        access: u32,
+        attributes: u32,
+        flags: u32,
+        thread: *mut Handle,
+    ) -> NtStatus;
     fn NtDisplayString(string: *const UnicodeString) -> NtStatus;
     fn NtTerminateThread(thread: Handle, exit_status: NtStatus) -> NtStatus;
     fn NtTerminateProcess(process: Handle, exit_status: NtStatus) -> NtStatus;
@@ -393,14 +427,14 @@ unsafe extern "system" {
 /// Fixed-capacity ASCII transcript buffer written both to the optional output
 /// file and to `NtDisplayString`.
 struct Log {
-    buf: [u8; 8192],
+    buf: [u8; 32768],
     len: usize,
 }
 
 impl Log {
     const fn new() -> Self {
         Self {
-            buf: [0; 8192],
+            buf: [0; 32768],
             len: 0,
         }
     }
@@ -440,12 +474,13 @@ fn display_ascii(bytes: &[u8]) {
     }
 }
 
-/// Extract the second whitespace-separated token from `PEB.ProcessParameters.CommandLine`
-/// as an NT path for the output transcript file, if present.
+/// Extract everything after the program's name from
+/// `PEB.ProcessParameters.CommandLine`: a mode, an NT path for the output
+/// transcript file, or a mode and a path.
 ///
 /// # Safety
 /// `peb` is the process's live `PEB`.
-unsafe fn output_path_from_peb(peb: *mut c_void, out: &mut [u16; 256]) -> usize {
+unsafe fn arguments_from_peb(peb: *mut c_void, out: &mut [u16; 256]) -> usize {
     if peb.is_null() {
         return 0;
     }
@@ -490,12 +525,83 @@ unsafe fn output_path_from_peb(peb: *mut c_void, out: &mut [u16; 256]) -> usize 
         i += 1;
     }
     let start = i;
-    while i < slice.len() && slice[i] != u16::from(b' ') && slice[i] != 0 {
+    while i < slice.len() && slice[i] != 0 {
         i += 1;
     }
     let len = (i - start).min(out.len());
     out[..len].copy_from_slice(&slice[start..start + len]);
     len
+}
+
+/// End the main thread of `smss.exe`, this process's parent, before the
+/// connection it waits for. This program can stand in for `csrss.exe` only
+/// that far: what `smss.exe` does next takes a real subsystem, and without
+/// one it stops the system with a hard error. Another thread of it serves
+/// `\SmApiPort`.
+fn hold_session_manager() -> NtStatus {
+    const PROCESS_QUERY_INFORMATION: u32 = 0x400;
+    const THREAD_TERMINATE: u32 = 1;
+    let mut info = core::mem::MaybeUninit::<ProcessBasicInformation>::zeroed();
+    // SAFETY: `ProcessBasicInformation` (0) into a buffer of its size.
+    let status = unsafe {
+        NtQueryInformationProcess(
+            CURRENT_PROCESS,
+            0,
+            info.as_mut_ptr().cast(),
+            size_of::<ProcessBasicInformation>() as u32,
+            core::ptr::null_mut(),
+        )
+    };
+    if status != STATUS_SUCCESS {
+        return status;
+    }
+    let client = alpc::ClientId {
+        // SAFETY: zeroed, then filled in by the service.
+        unique_process: unsafe { info.assume_init() }.inherited_from_unique_process_id,
+        unique_thread: 0,
+    };
+    let attributes = ObjectAttributes {
+        length: size_of::<ObjectAttributes>() as u32,
+        root_directory: core::ptr::null_mut(),
+        object_name: core::ptr::null(),
+        attributes: 0,
+        security_descriptor: core::ptr::null_mut(),
+        security_qos: core::ptr::null_mut(),
+    };
+    let (mut parent, mut thread): (Handle, Handle) = (core::ptr::null_mut(), core::ptr::null_mut());
+    // SAFETY: every argument is live; the first thread is the main one.
+    unsafe {
+        let mut status = NtOpenProcess(
+            &raw mut parent,
+            PROCESS_QUERY_INFORMATION,
+            &raw const attributes,
+            &raw const client,
+        );
+        if status == STATUS_SUCCESS {
+            status = NtGetNextThread(
+                parent,
+                core::ptr::null_mut(),
+                THREAD_TERMINATE,
+                0,
+                0,
+                &raw mut thread,
+            );
+        }
+        if status == STATUS_SUCCESS {
+            status = NtTerminateThread(thread, STATUS_SUCCESS);
+        }
+        status
+    }
+}
+
+/// Wait for ever, as the processes `smss.exe` starts must: it stops the
+/// system when one of them ends.
+fn stay() -> ! {
+    loop {
+        // SAFETY: this process's own pseudo-handle; it is not signalled
+        // before the process has ended.
+        let _ = unsafe { NtWaitForSingleObject(CURRENT_PROCESS, 0, core::ptr::null()) };
+    }
 }
 
 fn write_transcript_file(path: &[u16], data: &[u8]) {
@@ -1264,6 +1370,172 @@ fn run_ob_dir_tests(log: &mut Log) {
     .ok();
 }
 
+/// The routines [`run_ob_attribute_tests`] hands an attribute mask to.
+#[derive(Clone, Copy)]
+enum Opener {
+    Event,
+    Directory,
+    Key,
+    Link,
+}
+
+/// Make an unnamed event, or open an object every system has, with
+/// `attributes`, close it, and return the status.
+fn status_with_attributes(opener: Opener, attributes: u32) -> NtStatus {
+    let (name, chars) = wide_buf::<32>(match opener {
+        Opener::Event => "",
+        Opener::Directory => "\\KnownDlls",
+        Opener::Key => "\\REGISTRY\\MACHINE",
+        Opener::Link => "\\KnownDlls\\KnownDllPath",
+    });
+    let name = UnicodeString {
+        length: (chars * 2) as u16,
+        maximum_length: (chars * 2) as u16,
+        buffer: name.as_ptr().cast_mut(),
+    };
+    let oa = ObjectAttributes {
+        length: size_of::<ObjectAttributes>() as u32,
+        root_directory: core::ptr::null_mut(),
+        object_name: if chars == 0 {
+            core::ptr::null()
+        } else {
+            &raw const name
+        },
+        attributes,
+        security_descriptor: core::ptr::null_mut(),
+        security_qos: core::ptr::null_mut(),
+    };
+    let mut handle: Handle = core::ptr::null_mut();
+    // SAFETY: `handle` and `oa` (with `name`) are live locals.
+    let status = unsafe {
+        match opener {
+            Opener::Event => NtCreateEvent(&raw mut handle, EVENT_ALL_ACCESS, &raw const oa, 0, 0),
+            Opener::Directory => {
+                NtOpenDirectoryObject(&raw mut handle, DIRECTORY_QUERY_TRAVERSE, &raw const oa)
+            }
+            Opener::Key => NtOpenKey(&raw mut handle, KEY_READ, &raw const oa),
+            Opener::Link => {
+                NtOpenSymbolicLinkObject(&raw mut handle, SYMBOLIC_LINK_QUERY, &raw const oa)
+            }
+        }
+    };
+    if status == STATUS_SUCCESS {
+        // SAFETY: a handle this function opened.
+        let _ = unsafe { NtClose(handle) };
+    }
+    status
+}
+
+/// Bytes of the buffer [`run_system_information_tests`] asks with: more
+/// than any of its classes needs.
+const INFORMATION_ROOM: usize = 0x200;
+
+/// For classes of `NtQuerySystemInformation` with an answer of fixed size:
+/// the runs of buffer lengths up to [`INFORMATION_ROOM`] that succeed, and
+/// after the slash the lengths reported at the ends of the last run; or
+/// the status when none does. Then what
+/// `NtQuerySystemInformationEx` makes of inputs it cannot use, and the
+/// distance of node 0 from itself.
+fn run_system_information_tests(log: &mut Log) {
+    #[repr(C, align(16))]
+    struct Room([u8; INFORMATION_ROOM]);
+    let mut room = Room([0; INFORMATION_ROOM]);
+    let mut ask = |class: u32, length: u32| {
+        let mut reported = 0u32;
+        // SAFETY: `room` is live and holds `length` bytes; `reported` is a
+        // live local.
+        let status = unsafe {
+            NtQuerySystemInformation(class, room.0.as_mut_ptr().cast(), length, &raw mut reported)
+        };
+        (status, reported)
+    };
+    for classes in [
+        &[0u32, 1, 2, 3, 9, 28, 34, 35, 44, 50, 58, 62, 63][..],
+        &[70, 80, 90, 115, 123, 145, 149, 151, 154, 157, 165],
+        &[182, 184, 192, 196, 201, 206, 207, 208, 227],
+    ] {
+        write!(log, "NKT sys.length:").ok();
+        for &class in classes {
+            write!(log, " {class}=").ok();
+            let mut run = None;
+            let mut runs = 0;
+            for length in 0..=INFORMATION_ROOM as u32 + 1 {
+                let fits =
+                    length <= INFORMATION_ROOM as u32 && ask(class, length).0 == STATUS_SUCCESS;
+                match run {
+                    None if fits => run = Some(length),
+                    Some(first) if !fits => {
+                        let last = length - 1;
+                        let comma = if runs == 0 { "" } else { "," };
+                        let (least, most) = (ask(class, first).1, ask(class, last).1);
+                        write!(log, "{comma}{first:x}-{last:x}/{least:x}-{most:x}").ok();
+                        runs += 1;
+                        run = None;
+                    }
+                    _ => {}
+                }
+            }
+            if runs == 0 {
+                write!(log, "{:08x}", ask(class, INFORMATION_ROOM as u32).0 as u32).ok();
+            }
+        }
+        writeln!(log).ok();
+    }
+
+    let mut ask = |class: u32, input: [u32; 2], input_length: u32| {
+        // SAFETY: `input` is a live local of at least `input_length` bytes,
+        // and `room` is live and holds the length given.
+        let status = unsafe {
+            NtQuerySystemInformationEx(
+                class,
+                input.as_ptr().cast(),
+                input_length,
+                room.0.as_mut_ptr().cast(),
+                INFORMATION_ROOM as u32,
+                core::ptr::null_mut(),
+            )
+        } as u32;
+        let [a, b, c, d, ..] = room.0;
+        (status, u32::from_le_bytes([a, b, c, d]))
+    };
+    let groups = [ask(107, [1, 0], 0).0, ask(107, [1, 0], 3).0];
+    let relation = ask(107, [5, 0], 4).0;
+    let node = [ask(121, [0, 0], 1).0, ask(121, [1, 0], 2).0];
+    let (near, distance) = ask(121, [0, 0], 2);
+    let steering = ask(180, [0, 0], 4).0;
+    let machines = ask(181, [0, 0], 4).0;
+    let (native, machine) = ask(181, [0, 0], 8);
+    let own = ask(181, [u32::MAX, u32::MAX], 8).1;
+    writeln!(
+        log,
+        "NKT sys.ex: groups={:08x}/{:08x} relation={relation:08x} node={:08x}/{:08x} distance={near:08x}/{distance:x} steering={steering:08x} machines={machines:08x}/{native:08x}/{machine:x}/{own:x}",
+        groups[0], groups[1], node[0], node[1],
+    )
+    .ok();
+}
+
+/// Which `OBJECT_ATTRIBUTES.Attributes` bits each routine refuses with
+/// `STATUS_INVALID_PARAMETER` when they are the only ones set, and what
+/// "inherit" and "exclusive" give together.
+fn run_ob_attribute_tests(log: &mut Log) {
+    let refused = |opener| {
+        (0..32)
+            .map(|bit| 1u32 << bit)
+            .filter(|&bit| status_with_attributes(opener, bit) == STATUS_INVALID_PARAMETER)
+            .fold(0, |mask, bit| mask | bit)
+    };
+    writeln!(
+        log,
+        "NKT ob.attr: event={:#x} dir={:#x} key={:#x} link={:#x} inherit_exclusive={:#010x}",
+        refused(Opener::Event),
+        refused(Opener::Directory),
+        refused(Opener::Key),
+        refused(Opener::Link),
+        status_with_attributes(Opener::Event, 0x22) as u32,
+    )
+    .ok();
+}
+
 fn run_process_and_heap_tests(log: &mut Log, peb: *mut c_void) {
     let mut pbi = ProcessBasicInformation::default();
     let mut ret_len = 0u32;
@@ -1441,7 +1713,7 @@ unsafe fn env_contains(peb: *mut c_void, needle: &str) -> bool {
 ///
 /// # Safety
 /// `peb` is the process's live `PEB`.
-unsafe fn run_smss_subsys(peb: *mut c_void) -> NtStatus {
+unsafe fn run_smss_subsys(peb: *mut c_void) {
     let mut log = Log::new();
     let session_id = if peb.is_null() {
         0u32
@@ -1477,6 +1749,8 @@ unsafe fn run_smss_subsys(peb: *mut c_void) -> NtStatus {
             let _ = NtClose(lh);
         }
     }
+
+    let st_hold = hold_session_manager();
 
     // Complete a live ALPC connection handshake to `smss.exe`'s `\SmApiPort`.
     let (pbuf, plen) = wide_buf::<32>("\\SmApiPort");
@@ -1516,14 +1790,15 @@ unsafe fn run_smss_subsys(peb: *mut c_void) -> NtStatus {
 
     writeln!(
         log,
-        "NKT-SMSS subsys session={} env_ok={} dos={:#x} sm_connect={:#x}",
+        "NKT-SMSS subsys session={} env_ok={} dos={:#x} hold={:#x} sm_connect={:#x}",
         session_id,
         u8::from(env_ok),
         st_dos as u32,
+        st_hold as u32,
         st_sm as u32
     )
     .ok();
-    if env_ok && st_dos == STATUS_SUCCESS && st_sm == STATUS_SUCCESS {
+    if env_ok && st_dos == STATUS_SUCCESS && st_hold == STATUS_SUCCESS && st_sm == STATUS_SUCCESS {
         writeln!(log, "SUBSYS-OK").ok();
     }
     display_ascii(log.as_bytes());
@@ -1554,15 +1829,19 @@ unsafe fn run_smss_subsys(peb: *mut c_void) -> NtStatus {
             let _ = NtSetEvent(eh, core::ptr::null_mut());
             let _ = NtClose(eh);
         }
-    } else if env_ok && st_dos == STATUS_SUCCESS && st_sm == STATUS_SUCCESS {
+    } else if env_ok
+        && st_dos == STATUS_SUCCESS
+        && st_hold == STATUS_SUCCESS
+        && st_sm == STATUS_SUCCESS
+    {
         // Running under self-test-free OS boot mode (no selftest harness event):
         // request clean system power-off once SMSS + subsystem init succeeded.
+        harderror::privilege(harderror::SE_SHUTDOWN, true);
         // SAFETY: native syscall to `ntdll!NtShutdownSystem(ShutdownPowerOff)`.
         unsafe {
             let _ = NtShutdownSystem(2);
         }
     }
-    STATUS_SUCCESS
 }
 
 /// Native process entry point invoked by `ntdll!LdrInitializeThunk`.
@@ -1573,8 +1852,11 @@ unsafe fn run_smss_subsys(peb: *mut c_void) -> NtStatus {
 pub unsafe extern "C" fn NtProcessStartup(peb: *mut c_void) -> ! {
     let mut arg_buf = [0u16; 256];
     // SAFETY: `peb` is our process's PEB.
-    let arg_len = unsafe { output_path_from_peb(peb, &mut arg_buf) };
-    let arg = &arg_buf[..arg_len];
+    let arg_len = unsafe { arguments_from_peb(peb, &mut arg_buf) };
+    let args = &arg_buf[..arg_len];
+    let space = args.iter().position(|&unit| unit == u16::from(b' '));
+    let arg = &args[..space.unwrap_or(arg_len)];
+    let second = space.map_or(&args[..0], |at| &args[at + 1..]);
 
     if eq_wide_ascii(arg, "--syscall-storm") {
         let st = storm::run_syscall_storm();
@@ -1598,14 +1880,8 @@ pub unsafe extern "C" fn NtProcessStartup(peb: *mut c_void) -> ! {
     }
     if eq_wide_ascii(arg, "--sm-subsys") {
         // SAFETY: `peb` is live.
-        let st = unsafe { run_smss_subsys(peb) };
-        // SAFETY: terminates this process cleanly.
-        unsafe {
-            let _ = NtTerminateProcess(CURRENT_PROCESS, st);
-        }
-        loop {
-            core::hint::spin_loop();
-        }
+        unsafe { run_smss_subsys(peb) };
+        stay();
     }
     if eq_wide_ascii(arg, "--alpc") {
         let mut log = Log::new();
@@ -1621,6 +1897,27 @@ pub unsafe extern "C" fn NtProcessStartup(peb: *mut c_void) -> ! {
         // SAFETY: terminates this process cleanly.
         unsafe {
             let _ = NtTerminateProcess(CURRENT_PROCESS, st);
+        }
+        loop {
+            core::hint::spin_loop();
+        }
+    }
+    for (mode, name, run) in [
+        ("--hard-error", "hard-error", harderror::run as fn(&mut Log)),
+        ("--locale", "locale", locale::run),
+    ] {
+        if !eq_wide_ascii(arg, mode) {
+            continue;
+        }
+        let mut log = Log::new();
+        writeln!(log, "NKT {name} start").ok();
+        run(&mut log);
+        writeln!(log, "NKT {name} done").ok();
+        display_ascii(log.as_bytes());
+        write_transcript_file(second, log.as_bytes());
+        // SAFETY: terminates this process cleanly.
+        unsafe {
+            let _ = NtTerminateProcess(CURRENT_PROCESS, STATUS_SUCCESS);
         }
         loop {
             core::hint::spin_loop();
@@ -1646,7 +1943,11 @@ pub unsafe extern "C" fn NtProcessStartup(peb: *mut c_void) -> ! {
     run_thread_and_apc_tests(&mut log);
     run_veh_tests(&mut log);
     run_ob_dir_tests(&mut log);
+    run_ob_attribute_tests(&mut log);
+    run_system_information_tests(&mut log);
     run_process_and_heap_tests(&mut log, peb);
+    info::run_info_tests(&mut log);
+    threads::run_context_tests(&mut log);
     let _ = alpc::run_alpc_tests(&mut log);
     writeln!(log, "NKT done").ok();
 

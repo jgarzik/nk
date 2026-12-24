@@ -131,7 +131,7 @@ pub(crate) use pci::{AML_FORBIDDEN_PORTS, PciPorts, port_read, port_write};
 
 pub(crate) use apic::{
     TEST_HIGH, TEST_LOW, TEST_STRAY, disable_interrupts, enable_interrupts,
-    init as interrupts_init, interrupt_enable, interrupts_enabled, self_interrupt,
+    init as interrupts_init, interrupt_enable, self_interrupt,
 };
 pub(super) use apic::{interrupts_off_raw, interrupts_restore_raw};
 
@@ -141,8 +141,9 @@ pub(crate) use cpu::{
 };
 pub(crate) use smp::{finish as smp_finish, prepare as smp_prepare};
 pub(crate) use user::{
-    KeUserModeCallback, NtCallbackReturn, continue_with_context, enter_user_mode,
-    raise_exception_captured,
+    CONTEXT_PARTS, KeUserModeCallback, NtCallbackReturn, context_unsupported,
+    continue_with_context, enter_user_mode, initial_user_context, raise_exception_captured,
+    read_user_context, write_user_context,
 };
 #[cfg(feature = "selftest")]
 /// The hardware's own name for the processor running this code: its

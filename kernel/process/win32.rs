@@ -6,7 +6,12 @@
 //! unified dispatch function:
 //! `NTSTATUS fn(PVOID Context, ULONG CalloutType, PVOID Params)`.
 //!
-//! Callout numbers verified from `win32k!W32CalloutDispatchThunk`:
+//! No header and no public symbol gives the callouts' numbers or parameters.
+//! In the window-system scenarios Microsoft's `win32k.sys` takes 0 to 2, 8
+//! to 0x0A, 0x0C, 0x0D, 0x0F, 0x10 and 0x1B to 0x1D as NK sends them, and its
+//! window stations, desktops and GUI threads work; most others are not
+//! exercised (`doc/BUGS.md`). Callout 6 is as seen at the calls Windows'
+//! kernel makes when a job is restricted, joined and deleted. The first two:
 //! - `0`: Process callout (`WIN32_PROCESS_CALLOUT_PARAMS { process, initialize }`)
 //! - `1`: Thread callout  (`WIN32_THREAD_CALLOUT_PARAMS  { thread, callout_type }`)
 //!   where `callout_type == 0` initializes and `1` exits.
@@ -24,6 +29,8 @@ pub(crate) const CALLOUT_THREAD: u32 = 1;
 /// Callout 2 (`PsW32CalloutGlobalAtomTable`): query the current window
 /// station's `RTL_ATOM_TABLE` handle (`params: *mut *mut c_void`).
 pub(crate) const CALLOUT_GLOBAL_ATOM_TABLE: u32 = 2;
+/// Callout 6: what becomes of a job with user-interface limits.
+const CALLOUT_JOB: u32 = 6;
 /// Callout `0x20`: error reporting starts for a
 /// process; the parameter is the `EPROCESS` itself.
 const CALLOUT_WER_START: u32 = 0x20;
@@ -43,6 +50,31 @@ pub(crate) struct Win32ThreadCalloutParams {
     /// `0` = `PsW32ThreadCalloutInitialize`, `1` = `PsW32ThreadCalloutExit`.
     pub callout_type: u32,
     pub _pad: u32,
+}
+
+/// Parameter block for [`CALLOUT_JOB`].
+#[repr(C)]
+struct Win32JobCalloutParams {
+    job: *mut c_void,
+    kind: u32,
+    _pad: u32,
+    /// The limits (`JOB_OBJECT_UILIMIT_*`), or the `EPROCESS`.
+    data: usize,
+}
+
+const _: () = {
+    assert!(core::mem::offset_of!(Win32JobCalloutParams, kind) == 0x8);
+    assert!(core::mem::offset_of!(Win32JobCalloutParams, data) == 0x10);
+};
+
+/// What [`job_changed`] tells of a job.
+pub(super) enum JobChange<'a> {
+    /// Its user-interface limits are set, or lifted with 0.
+    Limits(u32),
+    /// A process with a Win32 part joins it.
+    Joined(&'a super::process::Process),
+    /// It is deleted.
+    Deleted,
 }
 
 /// Global (non-session / System process) Win32k callout routine used only by
@@ -163,6 +195,49 @@ pub(crate) fn wer_start(process: &super::process::Process) -> NTSTATUS {
     unsafe { try_invoke_callout(CALLOUT_WER_START, target) }.unwrap_or(STATUS_INVALID_PARAMETER)
 }
 
+/// Tell the Win32 subsystem of `session` what becomes of `job`. It keeps its
+/// own record of each job with user-interface limits, from the first
+/// [`JobChange::Limits`] to [`JobChange::Deleted`], and refuses to convert a
+/// process in a limited job it has no record of.
+pub(super) fn job_changed(
+    job: *mut super::job::Job,
+    session: Option<u32>,
+    change: &JobChange<'_>,
+) -> NTSTATUS {
+    let (kind, data) = match change {
+        JobChange::Limits(limits) => (0, *limits as usize),
+        JobChange::Joined(process) => (1, core::ptr::from_ref(*process).addr()),
+        JobChange::Deleted => (2, 0),
+    };
+    let tell = || {
+        let mut params = Win32JobCalloutParams {
+            job: job.cast(),
+            kind,
+            _pad: 0,
+            data,
+        };
+        // SAFETY: `params` matches `CALLOUT_JOB`.
+        unsafe { invoke_callout(CALLOUT_JOB, (&raw mut params).cast()) }
+    };
+    if super::session::current_session_id() == session {
+        return tell();
+    }
+    // Session space is that of the process attached to. A session with no
+    // process left has no Win32 subsystem to tell.
+    let mut member = None;
+    super::cid::for_each_user_process(|process| {
+        if process.session_id_opt() == session {
+            member = Some(process.clone_ref());
+        }
+        member.is_none()
+    });
+    member.map_or(STATUS_SUCCESS, |member| {
+        crate::kcore::seh::drop_on_unwind(member, |member| {
+            super::process::with_attached_process(member, |_| tell())
+        })
+    })
+}
+
 /// Convert the current thread (and its owning process, if not yet converted)
 /// to a GUI thread on its first Win32k shadow system call (`PsConvertToGuiThread`).
 pub(crate) fn ensure_gui_thread() -> NTSTATUS {
@@ -258,8 +333,8 @@ pub(crate) fn query_global_atom_table() -> *mut c_void {
         }
     }
     let mut table: *mut c_void = core::ptr::null_mut();
-    // SAFETY: `CALLOUT_GLOBAL_ATOM_TABLE` takes `*mut *mut c_void` (verified
-    // from `win32kbase!W32CalloutDispatch` case 2).
+    // SAFETY: `CALLOUT_GLOBAL_ATOM_TABLE` takes `*mut *mut c_void`: win32k
+    // stores the window station's atom table there.
     let st = unsafe { invoke_callout(CALLOUT_GLOBAL_ATOM_TABLE, (&raw mut table).cast()) };
     if nt_success(st) {
         table
@@ -498,7 +573,8 @@ macro_rules! win32_ob_procs {
     };
 }
 
-// Callout numbers verified from Windows 10 19045.2006 `ntoskrnl!ExpWin32*Procedure`.
+// Open, okay-to-close, close and delete of each type; the module header
+// says which of the numbers are exercised.
 win32_ob_procs!(winsta, 0x10, 0x0C, 0x0D, 0x0E);
 win32_ob_procs!(desktop, 0x08, 0x09, 0x0A, 0x0B);
 win32_ob_procs!(composition, 0x12, 0x13, 0x14, 0x15);

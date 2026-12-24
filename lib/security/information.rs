@@ -18,8 +18,8 @@
 //! Which classes are values, that `TokenIsAppContainer` is one of them,
 //! that a block is exactly as long as its parts, and that
 //! `TokenImpersonationLevel` of a primary token fails with
-//! `STATUS_INVALID_INFO_CLASS` are the pinned kernel's, read from its
-//! code.
+//! `STATUS_INVALID_INFO_CLASS` are what Windows 10 19045.2006 showed the
+//! conformance driver `nkc-se` (`oracle/nkc-se.txt`).
 //!
 //! INFERRED, for the conformance drivers: the variable parts follow the
 //! fixed part in the order of the array; a token without a default

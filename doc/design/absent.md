@@ -30,6 +30,7 @@ returns that exact answer instead of pretending the service exists:
 | Feature configuration | Every feature reports unconfigured; change notifications register and never fire. |
 | Application shim engine | Registration fails as when Windows' shim engine is stopped. |
 | Errata manager (`errata.inf`) | Accepts provider registrations (`pci.sys`), logs each queried rule once, and reports rule-does-not-apply (`false`); callbacks never run. |
+| Debugging a process | Debug objects exist, and a wait for a debug event times out: no debugger can be attached (`NtDebugActiveProcess`, `NtDebugContinue` and `NtRemoveProcessDebug` return `STATUS_NOT_IMPLEMENTED`). |
 | Driver Verifier | Reports nothing verifying (`MmIsDriverVerifying = false`); verifier reports are no-ops. |
 | Headless terminal | Cannot be enabled; queries return zeros; output succeeds silently. |
 | Secure Kernel / VSL | `SkIsSecureKernel` returns `STATUS_NOT_IMPLEMENTED`; other `Sk*` bugcheck `0x123`; `VslExchangeEntropy` returns `STATUS_DEVICE_NOT_CONNECTED`. |

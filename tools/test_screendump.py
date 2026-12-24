@@ -61,7 +61,20 @@ def _make_console_ppm(
     path.write_bytes(header + bytes(buf))
 
 
+def _frame_with_white(count: int) -> tuple[int, int, bytes]:
+    """A 1280x800 frame in Setup's desktop colour, `count` pixels of it white."""
+    desktop = b"\x18\x00\x52"
+    return 1280, 800, b"\xff" * (3 * count) + desktop * (1280 * 800 - count)
+
+
 class ScreendumpTest(unittest.TestCase):
+    def test_setup_window_is_told_from_what_comes_before_it(self):
+        # What the page and a lone console window hold in a real boot.
+        self.assertTrue(screendump.setup_window_visible(*_frame_with_white(15_292)))
+        self.assertFalse(screendump.setup_window_visible(*_frame_with_white(2_005)))
+        self.assertFalse(screendump.setup_window_visible(*_frame_with_white(0)))
+        self.assertFalse(screendump.setup_window_visible(*_frame_with_white(1280 * 800)))
+
     def test_ascii_to_qcodes(self):
         self.assertEqual(
             screendump.ascii_to_qcodes("echo NKVID_A1>p.txt\n"),

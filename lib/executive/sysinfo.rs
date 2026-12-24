@@ -2,9 +2,12 @@
 //! `RtlQueryModuleInformation`, and the path a loaded module is
 //! reported under.
 //!
-//! The rules are those of the pinned kernel's code, class by class:
-//! what length a class accepts, what it reports as the length needed,
-//! and how much of a list that does not fit is still written.
+//! What length a class accepts, what it reports as the length needed, and
+//! how much of a list that does not fit is still written are what Windows
+//! 10 19045.2006 answers a program: class by class in the `sys.length`
+//! lines of `oracle/user/nkt.txt`, which `nkt.exe` prints on Windows and on
+//! NK alike. The module list of class 11 was asked for with buffers that
+//! end inside its header, inside and between its entries and past its end.
 
 /// Bytes of one module in the list of class 11
 /// (`RTL_PROCESS_MODULE_INFORMATION`), and of the count before them.
@@ -21,6 +24,9 @@ pub enum Fixed {
     Exactly(u32),
     /// The length must be at least the structure's size.
     AtLeast(u32),
+    /// The structure has grown: any length from the size it first had is
+    /// taken, and as much of it as fits is written.
+    Grown { least: u32, whole: u32 },
 }
 
 /// What a query of such a class does.
@@ -38,6 +44,8 @@ impl Fixed {
         let (fits, length) = match self {
             Fixed::Exactly(size) => (given == size, size),
             Fixed::AtLeast(size) => (given >= size, size),
+            Fixed::Grown { least, whole } if given >= least => (true, given.min(whole)),
+            Fixed::Grown { whole, .. } => (false, whole),
         };
         FixedAnswer { fits, length }
     }
@@ -183,6 +191,21 @@ mod tests {
                     length: 2
                 }
             );
+        }
+    }
+
+    #[test]
+    fn a_structure_that_has_grown_is_cut_to_the_buffer() {
+        let class = Fixed::Grown { least: 4, whole: 8 };
+        for (given, fits, length) in [
+            (0, false, 8),
+            (3, false, 8),
+            (4, true, 4),
+            (5, true, 5),
+            (8, true, 8),
+            (0x100, true, 8),
+        ] {
+            assert_eq!(class.answer(given), FixedAnswer { fits, length });
         }
     }
 

@@ -13,9 +13,9 @@
     clippy::arithmetic_side_effects
 )]
 
-use super::{directory, event, object, private};
+use super::{directory, event, keyed_event, object, private};
 use crate::syscall::capture::{
-    BoundarySpec, Requestor, UserCounted, UserIn, UserInBuf, UserInOut, UserOut, UserOutBuf,
+    BoundarySpec, Requestor, UserCounted, UserIn, UserInBuf, UserInOut, UserOut, UserOutBuf, UserVa,
 };
 use nk_ntabi::io::UNICODE_STRING;
 use nk_ntabi::ob::{Handle, OBJECT_ATTRIBUTES};
@@ -315,16 +315,36 @@ pub(crate) fn query_mutant(
 
 // ---- Directories, symbolic links, generic handle/object queries ---------
 
-/// `NtCreateDirectoryObjectEx`.
+/// `NtCreateDirectoryObjectEx`: a directory in which a name it lacks is
+/// looked for in the directory `shadow_directory_handle` is a handle to
+/// (`nk_object::tree`). Bit 0 of `flags` is accepted, and nothing was seen to
+/// differ with it on Windows.
 pub(crate) fn create_directory_object_ex(
     rq: &Requestor<'_>,
     directory_handle: UserOut<'_, Handle>,
     desired_access: u32,
     object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
-    _shadow_directory_handle: Handle,
-    _flags: u32,
+    shadow_directory_handle: Handle,
+    flags: u32,
 ) -> NtResult {
-    create_directory_object(rq, directory_handle, desired_access, object_attributes)
+    if flags & !1 != 0 {
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER_5));
+    }
+    let shadow = if shadow_directory_handle.is_null() {
+        None
+    } else {
+        Some(super::handle::lookup::<
+            super::object::DirectoryBody,
+            super::object::DirectorySearch,
+        >(shadow_directory_handle, rq)?)
+    };
+    let oa = object_attributes.capture_oa()?;
+    directory::create_directory_object_core(rq, desired_access, oa, shadow.as_deref(), |pending| {
+        match pending {
+            Some(p) => p.publish_to(directory_handle),
+            None => directory_handle.write(Handle::NULL),
+        }
+    })
 }
 
 /// `NtCreateDirectoryObject`.
@@ -334,11 +354,14 @@ pub(crate) fn create_directory_object(
     desired_access: u32,
     object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
 ) -> NtResult {
-    let oa = object_attributes.capture_oa()?;
-    directory::create_directory_object_core(rq, desired_access, oa, |pending| match pending {
-        Some(p) => p.publish_to(directory_handle),
-        None => directory_handle.write(Handle::NULL),
-    })
+    create_directory_object_ex(
+        rq,
+        directory_handle,
+        desired_access,
+        object_attributes,
+        Handle::NULL,
+        0,
+    )
 }
 
 /// `NtOpenDirectoryObject`.
@@ -668,4 +691,68 @@ pub(crate) fn open_private_namespace(
 /// `NtDeletePrivateNamespace`.
 pub(crate) fn delete_private_namespace(rq: &Requestor<'_>, namespace_handle: Handle) -> NtResult {
     private::delete_private_namespace(rq, namespace_handle)
+}
+
+/// `NtCreateKeyedEvent`.
+pub(crate) fn create_keyed_event(
+    rq: &Requestor<'_>,
+    event_handle: UserOut<'_, Handle>,
+    desired_access: u32,
+    object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
+    flags: u32,
+) -> NtResult {
+    let oa = object_attributes.capture_oa()?;
+    keyed_event::create(rq, desired_access, oa, flags, |pending| {
+        pending.publish_to(event_handle)
+    })
+}
+
+/// `NtOpenKeyedEvent`.
+pub(crate) fn open_keyed_event(
+    rq: &Requestor<'_>,
+    event_handle: UserOut<'_, Handle>,
+    desired_access: u32,
+    object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
+) -> NtResult {
+    let oa = object_attributes
+        .capture_oa()?
+        .ok_or(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER))?;
+    keyed_event::open(rq, desired_access, oa)?.publish_to(event_handle)?;
+    Ok(NtSuccess::SUCCESS)
+}
+
+/// `NtWaitForKeyedEvent`.
+pub(crate) fn wait_for_keyed_event(
+    rq: &Requestor<'_>,
+    event_handle: Handle,
+    key: UserVa,
+    alertable: u8,
+    timeout: UserIn<'_, i64>,
+) -> NtResult {
+    keyed_event::meet(
+        rq,
+        event_handle,
+        nk_object::keyed::Side::Waits,
+        key.addr(),
+        alertable != 0,
+        || timeout.read_opt(),
+    )
+}
+
+/// `NtReleaseKeyedEvent`.
+pub(crate) fn release_keyed_event(
+    rq: &Requestor<'_>,
+    event_handle: Handle,
+    key: UserVa,
+    alertable: u8,
+    timeout: UserIn<'_, i64>,
+) -> NtResult {
+    keyed_event::meet(
+        rq,
+        event_handle,
+        nk_object::keyed::Side::Releases,
+        key.addr(),
+        alertable != 0,
+        || timeout.read_opt(),
+    )
 }

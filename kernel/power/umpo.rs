@@ -1,7 +1,8 @@
 //! User-Mode Power Service (`umpo.dll`) kernel ALPC channel (`\PowerPort`).
 //!
-//! On Windows 10, `ntoskrnl!PopUmpoInitializeChannel` creates the permanent
-//! `\PowerPort` ALPC connection port before user mode boots. When `svchost -k
+//! On Windows 10 19045.2006 `\PowerPort` is an object of type `ALPC Port`,
+//! and the public symbols name a `PopUmpoInitializeChannel`; NK creates it
+//! before user mode boots. When `svchost -k
 //! DcomLaunch` starts the `Power` service (`umpo.dll`), it connects to
 //! `\PowerPort` to exchange power-setting and policy notifications with the
 //! kernel power manager.
@@ -15,6 +16,7 @@ use nk_ntabi::alpc::{LPC_CONNECTION_REQUEST, LPC_PORT_CLOSED, LPC_REQUEST, PORT_
 use nk_ntabi::ob::{OBJ_CASE_INSENSITIVE, OBJ_KERNEL_HANDLE, OBJ_PERMANENT};
 use nk_ntabi::status::*;
 
+/// The greatest payload of a message: NK's choice (`doc/BUGS.md`).
 const UMPO_BUF_PAYLOAD: usize = 1024;
 const UMPO_MAX_MESSAGE_LENGTH: usize = size_of::<PORT_MESSAGE>() + UMPO_BUF_PAYLOAD;
 
