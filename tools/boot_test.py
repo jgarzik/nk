@@ -1863,13 +1863,14 @@ def run_winpe_flat_scenario(name, sc, directory, interactive=False):
             except Exception as exc:
                 host_errors.append(f"QMP WinPE interaction failed: {exc}")
 
+        # Before the evidence is taken: the NMI for it makes the guest print.
+        pace = tap.pace()
         if timed_out and proc.poll() is None:
             try:
                 hang_evidence("x86_64", directory)
             except Exception:
                 pass
 
-        pace = tap.pace()
         stop_event.set()
         if proc.poll() is None:
             kill(proc)
@@ -2123,13 +2124,14 @@ def run_winpe_wim_scenario(name, sc, directory, interactive=False):
             except Exception as exc:
                 host_errors.append(f"QMP WinPE WIM interaction failed: {exc}")
 
+        # Before the evidence is taken: the NMI for it makes the guest print.
+        pace = tap.pace()
         if timed_out and proc.poll() is None:
             try:
                 hang_evidence("x86_64", directory)
             except Exception:
                 pass
 
-        pace = tap.pace()
         stop_event.set()
         if proc.poll() is None:
             kill(proc)
@@ -2297,6 +2299,8 @@ def run_win10_ntfs_scenario(name, sc, directory, interactive=False):
                 break
             time.sleep(0.25)
 
+        # Before the evidence is taken: the NMI for it makes the guest print.
+        pace = tap.pace()
         if timed_out and proc.poll() is None:
             try:
                 hang_evidence("x86_64", directory)
@@ -2313,7 +2317,6 @@ def run_win10_ntfs_scenario(name, sc, directory, interactive=False):
             except Exception:
                 pass
 
-        pace = tap.pace()
         stop_event.set()
         if proc.poll() is None:
             kill(proc)
