@@ -735,6 +735,7 @@ def verify(path, expect, console_nonce=None):
         for needle in (
             b"WIN32-GUI-SESSION=1",
             b"WIN32-GUI-WNDPROC=OK",
+            b"WIN32-GUI-NEST=OK",
             b"WIN32-GUI-ACTCTX-V6=OK",
             b"WIN32-GUI-ACTCTX-NEG=OK",
             b"WIN32-GUI-OK",

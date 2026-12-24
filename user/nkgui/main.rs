@@ -9,7 +9,8 @@
 //!   `fontdrvhost.exe`, proving:
 //!   1. Session 1 + `WinSta0\Default` desktop + running `winlogon`/`dwm`/`fontdrvhost`.
 //!   2. Real `win32k` `CreateWindowExW` / `ShowWindow` / `SendMessageW`
-//!      `KeUserModeCallback` round-trip with a nested syscall inside `WndProc`.
+//!      `KeUserModeCallback` round-trip with a nested syscall inside `WndProc`,
+//!      and callbacks nested as deep as Windows lets them be.
 //!   3. Real WinSxS ComCtl v6 activation context (`CreateActCtxW` +
 //!      `ActivateActCtx` + `QueryActCtxW` + v6 `comctl32.dll` load +
 //!      `InitCommonControlsEx` + `BUTTON` control creation) plus negative
@@ -226,10 +227,26 @@ unsafe extern "system" {
     fn SetWindowLongPtrW(hwnd: Hwnd, n_index: i32, dw_new_long: isize) -> isize;
     fn GetWindowLongPtrW(hwnd: Hwnd, n_index: i32) -> isize;
     fn DestroyWindow(hwnd: Hwnd) -> Bool;
+    fn EnumDisplayMonitors(
+        hdc: Handle,
+        clip: *const c_void,
+        callback: unsafe extern "system" fn(Handle, Handle, *mut c_void, isize) -> Bool,
+        data: isize,
+    ) -> Bool;
 }
 
 static CREATE_SEEN: AtomicU32 = AtomicU32::new(0);
 static NESTED_USERDATA: AtomicIsize = AtomicIsize::new(0);
+/// How many monitor callbacks are running, one inside the other, and the
+/// most there have been.
+static MONITOR_DEPTH: AtomicU32 = AtomicU32::new(0);
+static MONITOR_DEEPEST: AtomicU32 = AtomicU32::new(0);
+
+/// How deep Windows 10 19045.2006 lets kernel-to-user callbacks nest:
+/// the same program there, and one that makes a window in each window's
+/// `WM_CREATE`, get 31 levels, and the call that would make the next one
+/// fails.
+const CALLBACK_LEVELS: u32 = 31;
 
 struct LogBuf {
     buf: [u8; 4096],
@@ -477,6 +494,27 @@ unsafe extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, wparam: usize, lparam: 
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
 
+/// Ask for the monitors again from inside the callback, until win32k is
+/// refused another callback.
+///
+/// # Safety
+/// Invoked by `user32.dll` through `KeUserModeCallback`.
+unsafe extern "system" fn nest_monitors(_: Handle, _: Handle, _: *mut c_void, _: isize) -> Bool {
+    let depth = MONITOR_DEPTH.fetch_add(1, Ordering::AcqRel) + 1;
+    // Only a level not seen before goes deeper: more than one monitor
+    // must not make this exponential.
+    if depth > MONITOR_DEEPEST.fetch_max(depth, Ordering::AcqRel) && depth < 100 {
+        enum_monitors_nested();
+    }
+    MONITOR_DEPTH.fetch_sub(1, Ordering::AcqRel);
+    1
+}
+
+fn enum_monitors_nested() {
+    // SAFETY: no device context, no clipping, a callback of this image.
+    unsafe { EnumDisplayMonitors(core::ptr::null_mut(), core::ptr::null(), nest_monitors, 0) };
+}
+
 fn contains_ascii_ci(hay: &[u16], needle: &str) -> bool {
     let nb = needle.as_bytes();
     if nb.is_empty() || hay.len() < nb.len() {
@@ -660,6 +698,20 @@ pub extern "C" fn mainCRTStartup() -> ! {
     } else {
         "nkgui(S1): WndProc KeUserModeCallback FAILED\r\n"
     });
+
+    // Callbacks nest as deep as on Windows and no deeper.
+    enum_monitors_nested();
+    let deepest = MONITOR_DEEPEST.load(Ordering::Acquire);
+    let nest_ok = deepest == CALLBACK_LEVELS;
+    writeln!(
+        log,
+        "WIN32-GUI-NEST={} depth={deepest}",
+        if nest_ok { "OK" } else { "FAIL" }
+    )
+    .ok();
+    if !nest_ok {
+        all_ok = false;
+    }
 
     // 3. WinSxS ComCtl v6 activation context (positive + negative).
     let mut v6_ok = false;

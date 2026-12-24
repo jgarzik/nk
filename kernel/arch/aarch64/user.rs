@@ -24,9 +24,6 @@ use nk_ntabi::thread as thread_layout;
 /// SPSR_EL1 NZCV condition flags (the only bits user mode may alter via `NtContinue`).
 const SPSR_NZCV: u64 = 0xF000_0000;
 
-/// Maximum nested `KeUserModeCallback` depth (matches Windows 10).
-const MAX_CALLBACK_NESTING: u8 = 32;
-
 use nk_ntabi::user::{KCONTINUE_APC, KCONTINUE_ARGUMENT, KCONTINUE_FLAG_TEST_ALERT};
 
 global_asm!(
@@ -809,7 +806,7 @@ pub(crate) unsafe extern "C" fn KeUserModeCallback(
     if apc_disable != 0 || tf_ptr == 0 {
         return STATUS_INVALID_PARAMETER;
     }
-    if nesting >= MAX_CALLBACK_NESTING {
+    if nesting >= thread::MAX_CALLBACK_NESTING {
         return STATUS_STACK_OVERFLOW;
     }
 

@@ -45,6 +45,8 @@
 //!   that a thread has ended finds it buried. The block itself lives
 //!   until the last reference goes.
 
+use alloc::vec::Vec;
+
 pub(super) use super::{Rank, SpinLock, irql, pcr};
 pub(super) use crate::arch;
 pub(super) use crate::memory::{
@@ -146,24 +148,42 @@ impl ThreadObjectState {
     }
 }
 
-/// Expanded kernel-stack segment arrays owned strictly by the running
+/// Expanded kernel-stack segments, owned strictly by the running
 /// thread (and read once by `after_switch` when burying a terminated thread).
 /// Counts (`segments_in_use`, `stranded_count`) live as separate `OwnerCell<u8>`
 /// fields on [`Thread`] so the common `segments_in_use == 0` context-switch
-/// fast path never copies these arrays and `StackSegments` carries zero tail padding.
+/// fast path never takes the lists out of their cell.
+///
+/// [`push_segment`] makes room for a segment, and for its being left by an
+/// unwind, before it takes one: nothing else here allocates.
 struct StackSegments {
-    segments: [Option<KernelStack>; MAX_SEGMENTS],
-    entered_from: [u64; MAX_SEGMENTS],
-    stranded: [Option<KernelStack>; MAX_STRANDED],
+    segments: Vec<Segment>,
+    stranded: Vec<KernelStack>,
+}
+
+/// A stack segment in use.
+struct Segment {
+    stack: KernelStack,
+    /// The stack pointer it was switched to from.
+    entered_from: u64,
 }
 
 impl StackSegments {
     const fn new() -> Self {
         Self {
-            segments: [const { None }; MAX_SEGMENTS],
-            entered_from: [0; MAX_SEGMENTS],
-            stranded: [const { None }; MAX_STRANDED],
+            segments: Vec::new(),
+            stranded: Vec::new(),
         }
+    }
+
+    /// The segments in use; [`MAX_SEGMENTS`] fits.
+    fn in_use(&self) -> u8 {
+        u8::try_from(self.segments.len()).unwrap_or(u8::MAX)
+    }
+
+    /// The segments left by unwinds; [`MAX_STRANDED`] fits.
+    fn stranded_count(&self) -> u8 {
+        u8::try_from(self.stranded.len()).unwrap_or(u8::MAX)
     }
 }
 
@@ -1148,9 +1168,16 @@ const _: () = {
 /// use was switched to from.
 const MAX_STRANDED: usize = MAX_SEGMENTS + 1;
 
+/// How many `KeUserModeCallback` calls a thread can be in at once. On
+/// Windows 10 19045.2006 a program that asks for its monitors from inside
+/// the monitor callback, and one that makes a window in each window's
+/// `WM_CREATE`, get 31 levels deep and no deeper; `user/nkgui` checks the
+/// first.
+pub(crate) const MAX_CALLBACK_NESTING: u8 = 31;
+
 /// The most stack segments a thread runs on at once, beyond its own
-/// stack.
-pub(crate) const MAX_SEGMENTS: usize = 8;
+/// stack: one for each callback, and eight for `kcore::expand`.
+pub(crate) const MAX_SEGMENTS: usize = MAX_CALLBACK_NESTING as usize + 8;
 
 /// Clock ticks between anti-starvation aging scans (~312 ms at 15.625 ms/tick).
 const AGE_SCAN_TICKS: u32 = 20;
@@ -1583,9 +1610,7 @@ fn active_stack(thread: &Thread) -> StackBounds {
         0 => own_stack_bounds(thread),
         n => {
             let segs = thread.segments_state.replace(&irq, StackSegments::new());
-            let bounds = segs.segments[usize::from(n) - 1]
-                .as_ref()
-                .map_or(StackBounds::EMPTY, KernelStack::bounds);
+            let bounds = segs.segments[usize::from(n) - 1].stack.bounds();
             thread.segments_state.set(&irq, segs);
             bounds
         }
@@ -1607,19 +1632,11 @@ pub(crate) fn current_stacks() -> impl Iterator<Item = StackBounds> {
     let mut stranded_bounds = [StackBounds::EMPTY; MAX_STRANDED];
     if in_use != 0 || left != 0 {
         let segs = thread.segments_state.replace(&irq, StackSegments::new());
-        for (dst, src) in seg_bounds.iter_mut().zip(segs.segments.iter()).take(in_use) {
-            if let Some(s) = src {
-                *dst = s.bounds();
-            }
+        for (dst, segment) in seg_bounds.iter_mut().zip(&segs.segments) {
+            *dst = segment.stack.bounds();
         }
-        for (dst, src) in stranded_bounds
-            .iter_mut()
-            .zip(segs.stranded.iter())
-            .take(left)
-        {
-            if let Some(s) = src {
-                *dst = s.bounds();
-            }
+        for (dst, stack) in stranded_bounds.iter_mut().zip(&segs.stranded) {
+            *dst = stack.bounds();
         }
         thread.segments_state.set(&irq, segs);
     }
@@ -1638,8 +1655,10 @@ fn stack_pointer() -> u64 {
 /// Run the running thread on `fresh`, a stack from `mm::stack`, as one
 /// more segment from now on, and say so where drivers and the overflow
 /// check look. Gives `fresh` back if the thread runs on as many as it
-/// may. The counts are read and changed at `DISPATCH_LEVEL`, so an APC
-/// that expands the stack in between finds them whole.
+/// may, or there is no memory to note one more. The counts are read and
+/// changed at `DISPATCH_LEVEL`, so an APC that expands the stack in
+/// between finds them whole.
+///
 /// # Safety
 /// `fresh` must be a valid kernel stack allocated by `mm::stack::alloc` and
 /// exclusively owned by the calling thread until popped via
@@ -1651,17 +1670,20 @@ pub(crate) unsafe fn push_segment(fresh: KernelStack) -> Result<(), KernelStack>
         let _irql = irql::raise_to(irql::DISPATCH_LEVEL);
         // SAFETY: `me` is the live running thread; at `DISPATCH_LEVEL` nothing else runs on it.
         let thread = unsafe { &*me };
+        if !reserve_segment(thread) {
+            return Err(fresh);
+        }
         let irq = arch::InterruptsOff::new();
         let mut segs = thread.segments_state.replace(&irq, StackSegments::new());
-        let mut in_use = thread.segments_in_use.get(&irq);
-        let mut stranded_count = thread.stranded_count.get(&irq);
-        let dead = reap_stranded(&mut segs, in_use, &mut stranded_count, sp);
-        let idx = usize::from(in_use);
-        let rejected = if idx < MAX_SEGMENTS {
+        let dead = reap_stranded(&mut segs, sp);
+        let stranded_count = segs.stranded_count();
+        let rejected = if segs.segments.len() < MAX_SEGMENTS {
             let bounds = fresh.bounds();
-            segs.segments[idx] = Some(fresh);
-            segs.entered_from[idx] = sp;
-            in_use += 1;
+            segs.segments.push(Segment {
+                stack: fresh,
+                entered_from: sp,
+            });
+            let in_use = segs.in_use();
             thread.segments_state.set(&irq, segs);
             thread.segments_in_use.set(&irq, in_use);
             thread.stranded_count.set(&irq, stranded_count);
@@ -1683,6 +1705,44 @@ pub(crate) unsafe fn push_segment(fresh: KernelStack) -> Result<(), KernelStack>
     }
 }
 
+/// Make room to note one more segment of the running `thread`, unless it
+/// has all it may have; false if there is no memory for it. The room is
+/// allocated with interrupts on.
+fn reserve_segment(thread: &Thread) -> bool {
+    let full = {
+        let irq = arch::InterruptsOff::new();
+        let segs = thread.segments_state.replace(&irq, StackSegments::new());
+        let (held, room) = (segs.segments.len(), segs.segments.capacity());
+        thread.segments_state.set(&irq, segs);
+        held == room && held < MAX_SEGMENTS
+    };
+    if !full {
+        return true;
+    }
+    let room = {
+        let irq = arch::InterruptsOff::new();
+        (usize::from(thread.segments_in_use.get(&irq)) * 2).clamp(4, MAX_SEGMENTS)
+    };
+    let (Ok(segments), Ok(stranded)) = (
+        crate::rt::try_vec_with_capacity(room),
+        // `MAX_STRANDED` for this many.
+        crate::rt::try_vec_with_capacity(room + 1),
+    ) else {
+        return false;
+    };
+    let mut larger = StackSegments { segments, stranded };
+    let emptied = {
+        let irq = arch::InterruptsOff::new();
+        let mut segs = thread.segments_state.replace(&irq, StackSegments::new());
+        larger.segments.append(&mut segs.segments);
+        larger.stranded.append(&mut segs.stranded);
+        thread.segments_state.set(&irq, larger);
+        segs
+    };
+    drop(emptied);
+    true
+}
+
 /// The running thread is back on the stack it ran on before its last
 /// segment. Unless `unwinding`, it is running there already and the
 /// segment is freed. An unwind out of a segment still runs on it: the
@@ -1699,41 +1759,45 @@ pub(crate) unsafe fn push_segment(fresh: KernelStack) -> Result<(), KernelStack>
 pub(crate) unsafe fn pop_segment_returning(unwinding: bool) -> Option<KernelStack> {
     let me = current();
     let sp = stack_pointer();
-    let (returned, dead) = {
+    let (returned, dead, emptied) = {
         let _irql = irql::raise_to(irql::DISPATCH_LEVEL);
         // SAFETY: `me` is the live running thread.
         let thread = unsafe { &*me };
         let irq = arch::InterruptsOff::new();
         let mut segs = thread.segments_state.replace(&irq, StackSegments::new());
-        let in_use = thread.segments_in_use.get(&irq) - 1;
-        let mut stranded_count = thread.stranded_count.get(&irq);
-        let segment = segs.segments[usize::from(in_use)]
-            .take()
-            .expect("pop_segment_returning with empty segment slot");
-        let next_active = match in_use {
-            0 => own_stack_bounds(thread),
-            n => segs.segments[usize::from(n) - 1]
-                .as_ref()
-                .map_or(StackBounds::EMPTY, KernelStack::bounds),
-        };
-        let dead = reap_stranded(&mut segs, in_use, &mut stranded_count, sp);
+        let segment = segs
+            .segments
+            .pop()
+            .expect("pop_segment_returning without a segment")
+            .stack;
+        let next_active = segs
+            .segments
+            .last()
+            .map_or_else(|| own_stack_bounds(thread), |under| under.stack.bounds());
+        let dead = reap_stranded(&mut segs, sp);
         let returned = if unwinding {
-            let left = usize::from(stranded_count);
-            segs.stranded[left] = Some(segment);
-            stranded_count += 1;
+            segs.stranded.push(segment);
             None
         } else {
             Some(segment)
         };
-        thread.segments_state.set(&irq, segs);
+        let (in_use, stranded_count) = (segs.in_use(), segs.stranded_count());
+        // With the last segment the lists go too.
+        let emptied = if in_use == 0 && stranded_count == 0 {
+            Some(segs)
+        } else {
+            thread.segments_state.set(&irq, segs);
+            None
+        };
         thread.segments_in_use.set(&irq, in_use);
         thread.stranded_count.set(&irq, stranded_count);
         drop(irq);
         // SAFETY: `me` is the running thread at `DISPATCH_LEVEL`.
         unsafe { publish_stack(me, next_active) };
-        (returned, dead)
+        (returned, dead, emptied)
     };
     dead.free();
+    drop(emptied);
     returned
 }
 
@@ -1769,37 +1833,26 @@ impl Dead {
 /// Take off `segs`'s stranded segments those no frame can be on: neither
 /// the stack pointer `sp` nor the place any segment in use was switched
 /// to from is on them.
-fn reap_stranded(
-    segs: &mut StackSegments,
-    segments_in_use: u8,
-    stranded_count: &mut u8,
-    sp: u64,
-) -> Dead {
+fn reap_stranded(segs: &mut StackSegments, sp: u64) -> Dead {
     let mut dead = Dead {
         stacks: [const { None }; MAX_STRANDED],
         count: 0,
     };
-    let in_use = usize::from(segments_in_use);
-    let entered = segs.entered_from;
+    let StackSegments { segments, stranded } = segs;
     let live = |stack: &KernelStack| {
         core::iter::once(sp)
-            .chain(entered[..in_use].iter().copied())
+            .chain(segments.iter().map(|segment| segment.entered_from))
             .any(|at| (stack.base()..stack.top()).contains(&at))
     };
-    let mut kept = 0;
-    for index in 0..usize::from(*stranded_count) {
-        let Some(stack) = segs.stranded[index].take() else {
-            continue;
-        };
-        if live(&stack) {
-            segs.stranded[kept] = Some(stack);
-            kept += 1;
+    let mut index = 0;
+    while let Some(stack) = stranded.get(index) {
+        if live(stack) {
+            index += 1;
         } else {
-            dead.stacks[dead.count] = Some(stack);
+            dead.stacks[dead.count] = Some(stranded.remove(index));
             dead.count += 1;
         }
     }
-    *stranded_count = u8::try_from(kept).unwrap_or(u8::MAX);
     dead
 }
 
@@ -3338,15 +3391,10 @@ fn after_switch() {
         crate::testhooks::note_thread_stack_freed(counted, false);
         let segs = {
             let irq = arch::InterruptsOff::new();
-            let in_use = usize::from(prev_ref.segments_in_use.get(&irq));
-            let left = usize::from(prev_ref.stranded_count.get(&irq));
-            if in_use == 0 && left == 0 {
-                StackSegments::new()
-            } else {
-                prev_ref.segments_state.replace(&irq, StackSegments::new())
-            }
+            prev_ref.segments_state.replace(&irq, StackSegments::new())
         };
-        for segment in segs.segments.into_iter().chain(segs.stranded).flatten() {
+        let in_use = segs.segments.into_iter().map(|segment| segment.stack);
+        for segment in in_use.chain(segs.stranded) {
             // SAFETY: `previous` has exited and no frame runs on `segment`.
             unsafe { memory::stack::free(segment) };
         }

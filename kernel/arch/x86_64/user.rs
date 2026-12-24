@@ -313,7 +313,7 @@ nk_enter_user_iret:
 // Suspends this kernel call stack and transitions to Ring 3 via `swapgs; iretq`.
 // The caller has already pushed a fresh kernel stack segment via
 // `thread::push_segment`, so `TSS.RSP0` / `GS_KERNEL_RSP0` point to the top of
-// the new 32 KiB segment while this suspended stack stays untouched. Resumed
+// the new segment while this suspended stack stays untouched. Resumed
 // when `NtCallbackReturn` invokes `nk_callback_return(saved_rsp, status)`.
 nk_call_user_mode:
     .seh_proc nk_call_user_mode
@@ -1126,9 +1126,6 @@ pub(crate) fn raise_exception_captured(
     Ok(NtSuccess::SUCCESS)
 }
 
-/// Maximum nested `KeUserModeCallback` depth (matches Windows 10's `cmp al, 0x1f; ja`).
-const MAX_CALLBACK_NESTING: u8 = 32;
-
 /// Chained kernel callback frame living on the thread's kernel stack during an
 /// active `KeUserModeCallback`.
 #[repr(C)]
@@ -1224,7 +1221,7 @@ pub(crate) unsafe extern "C" fn KeUserModeCallback(
     if apc_disable != 0 || tf_ptr == 0 {
         return STATUS_INVALID_PARAMETER;
     }
-    if nesting >= MAX_CALLBACK_NESTING {
+    if nesting >= thread::MAX_CALLBACK_NESTING {
         return STATUS_STACK_OVERFLOW;
     }
 
@@ -1307,7 +1304,7 @@ pub(crate) unsafe extern "C" fn KeUserModeCallback(
         _pad2: 0,
     };
 
-    // Push a fresh 32 KiB kernel stack segment so nested syscalls/traps during
+    // Push a fresh kernel stack segment so nested syscalls/traps during
     // this callback run with a full kernel stack and guard page, then publish
     // the new user RSP on the outer trap frame and link `kframe`.
     // SAFETY: `cb_stack` is freshly allocated and exclusively owned by `me`.
