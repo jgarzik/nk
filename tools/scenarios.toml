@@ -1014,6 +1014,24 @@ cmdline = "test=neg.protected-close"
 expect = "bugcheck"
 match = "BUGCHECK: 0x00000093 INVALID_KERNEL_HANDLE"
 
+# A hard error raised to shut the system down stops it, with the error's
+# status and parameters.
+
+[x86_64-neg-hard-error]
+arch = "x86_64"
+tier = "gate"
+paths = ["kernel/executive/harderror.rs", "lib/executive/harderror.rs", "kernel/selftest/neg.rs"]
+cmdline = "test=neg.hard-error"
+expect = "bugcheck"
+match = 'BUGCHECK: 0xE0000001 .*\(0x1234, 0x[0-9a-f]{9,}, 0x0, 0x0\) "NK"'
+
+[aarch64-neg-hard-error]
+arch = "aarch64"
+tier = "gate"
+cmdline = "test=neg.hard-error"
+expect = "bugcheck"
+match = 'BUGCHECK: 0xE0000001 .*\(0x1234, 0x[0-9a-f]{9,}, 0x0, 0x0\) "NK"'
+
 # A routine exported as a trap (trap_list! in kernel/export/mod.rs) stops the system
 # naming itself when called through the address an import of it binds to.
 

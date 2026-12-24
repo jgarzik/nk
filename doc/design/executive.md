@@ -48,6 +48,18 @@ license-policy rules live in `lib/executive/`; kernel glue lives in
   host 6). Host 1 backs `Pcw*` exports; host 6 receives `IopIoRateHostTable`
   with active routines implemented and unused slots trapped. Unknown defined
   hosts bugcheck by name; nonexistent hosts return `STATUS_NOT_FOUND`.
+- **Hard errors (`NtRaiseHardError`):** `lib/executive/harderror.rs` holds
+  the rules, `kernel/executive/harderror.rs` applies them, and
+  `kernel/alpc/harderror.rs` asks the port. The arguments are checked in
+  full even when nobody will be told. An error of error severity raised with
+  `OptionShutdownSystem` (which takes `SeShutdownPrivilege`) stops the system
+  at once. Any other goes to the raising process's exception port, or else to
+  the default port (`csrss.exe`'s), if the process's error mode or the
+  status's override bit asks for it and the thread's `TEB.HardErrorMode` does
+  not forbid it; otherwise the call succeeds with response 0. The raising
+  thread waits without a time limit for the answer. The string parameters
+  stay the caller's own pointers, which the port's owner reads out of the
+  raising process.
 - **Minor services:**
 
 | Service | NK design decision |

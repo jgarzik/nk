@@ -298,6 +298,44 @@ fn protected_close(r: &mut Report, _: &BootInfo) {
     r.fail("neg.protected-close", format_args!("{why}"));
 }
 
+/// An error raised with `OptionShutdownSystem` must stop the system with
+/// the error's status and parameters, before any port is asked: Windows
+/// 10 19045 was measured to, whatever the process's error mode is.
+pub(super) static HARD_ERROR: Group = Group {
+    names: &["neg.hard-error"],
+    run: hard_error,
+    manual: true,
+};
+
+fn hard_error(r: &mut Report, _: &BootInfo) {
+    use nk_ntabi::harderror::OPTION_SHUTDOWN_SYSTEM;
+    use nk_ntabi::io::UNICODE_STRING;
+    let text = [0x4Eu16, 0x4B];
+    let string = UNICODE_STRING {
+        Length: 4,
+        MaximumLength: 4,
+        Buffer: text.as_ptr().cast_mut(),
+    };
+    let parameters = [0x1234, (&raw const string).expose_provenance()];
+    let mut response = 0u32;
+    kprintln!("NK-NEG-ARMED neg.hard-error");
+    // SAFETY: the parameters, the string and the response are this frame's.
+    let status = unsafe {
+        crate::syscall::nt::NtRaiseHardError(
+            0xE000_0001u32.cast_signed(),
+            2,
+            0b10,
+            parameters.as_ptr().cast(),
+            OPTION_SHUTDOWN_SYSTEM,
+            &raw mut response,
+        )
+    };
+    r.fail(
+        "neg.hard-error",
+        format_args!("the call returned {status:#010x}"),
+    );
+}
+
 /// A routine NK exports as a trap must stop the system naming itself
 /// when a driver calls it: a driver that reaches one is not let go on
 /// with an answer NK never worked out.
@@ -558,5 +596,6 @@ pub(super) static GROUPS: &[&Group] = &[
     &META_FAIL,
     &BREAKPOINT,
     &PROTECTED_CLOSE,
+    &HARD_ERROR,
     &TRAP,
 ];

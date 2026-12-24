@@ -584,7 +584,7 @@ pub(super) fn send_wait_receive_core(
     let cap = delivered.sender.take();
     if !matches!(
         delivered.msg_type & 0xFF,
-        LPC_CANCELED | LPC_PORT_CLOSED | LPC_CLIENT_DIED | LPC_LOST_REPLY
+        LPC_CANCELED | LPC_PORT_CLOSED | LPC_CLIENT_DIED | LPC_LOST_REPLY | LPC_UNREGISTER_PROCESS
     ) {
         record_delivered_sender(
             port_id,

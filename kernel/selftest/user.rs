@@ -39,7 +39,7 @@ pub(super) static GROUP: Group = Group {
 };
 
 pub(super) static NKT: Group = Group {
-    names: &["user.nkt"],
+    names: &["user.nkt", "user.nkt-hard-error"],
     run: run_nkt,
     manual: true,
 };
@@ -139,6 +139,7 @@ fn run(r: &mut Report, _info: &BootInfo) {
 #[cfg(not(target_arch = "x86_64"))]
 fn run_nkt(r: &mut Report, _info: &BootInfo) {
     r.skip("user.nkt", format_args!("x86-64 only"));
+    r.skip("user.nkt-hard-error", format_args!("x86-64 only"));
 }
 
 #[cfg(not(target_arch = "x86_64"))]
@@ -4102,9 +4103,6 @@ fn run_nkt_process(
 
 #[cfg(target_arch = "x86_64")]
 fn run_nkt(r: &mut Report, info: &BootInfo) {
-    const EXPECTED: &[u8] = include_str!("../../oracle/user/nkt.txt").as_bytes();
-    const OUT_PATH: &str = "\\Device\\BootDevice\\nkt.txt";
-
     // First user process permanently caches `ntdll.dll`/NLS/API-Set sections,
     // mounts the FAT32 system volume, and registers `\Device\BootDevice` + `\SystemRoot`.
     // In standalone `user.nkt` (without `smss.exe`), seed `\KnownDlls\KnownDllPath`
@@ -4127,48 +4125,68 @@ fn run_nkt(r: &mut Report, info: &BootInfo) {
     let kd_link: alloc::vec::Vec<u16> = "\\KnownDlls\\KnownDllPath".encode_utf16().collect();
     let kd_target: alloc::vec::Vec<u16> = "C:\\Windows\\System32".encode_utf16().collect();
     let _ = crate::object::insert_link(&kd_link, &kd_target);
-    let Some(exit_status) = run_nkt_process(
+    run_nkt_suite(
         r,
         info,
         "user.nkt",
         "\\SystemRoot\\System32\\nkt.exe \\Device\\BootDevice\\nkt.txt",
-    ) else {
+        include_str!("../../oracle/user/nkt.txt"),
+    );
+    run_nkt_suite(
+        r,
+        info,
+        "user.nkt-hard-error",
+        "\\SystemRoot\\System32\\nkt.exe --hard-error \\Device\\BootDevice\\nkt-he.txt",
+        include_str!("../../oracle/user/nkt-hard-error.txt"),
+    );
+}
+
+/// Run `nkt.exe` with `cmdline`, whose last word is the file it writes its
+/// transcript to, and compare that with `expected`, the one it wrote on
+/// Windows.
+#[cfg(target_arch = "x86_64")]
+fn run_nkt_suite(r: &mut Report, info: &BootInfo, test_name: &str, cmdline: &str, expected: &str) {
+    let Some(exit_status) = run_nkt_process(r, info, test_name, cmdline) else {
         return;
     };
     if exit_status != 0 {
         r.fail(
-            "user.nkt",
+            test_name,
             format_args!("nkt.exe exited with status {exit_status:#010x}"),
         );
         return;
     }
-    let got = match read_test_file_bytes(OUT_PATH) {
+    let path = cmdline.rsplit(' ').next().unwrap_or_default();
+    let got = match read_test_file_bytes(path) {
         Ok(bytes) => bytes,
         Err(st) => {
-            r.fail(
-                "user.nkt",
-                format_args!("reading {OUT_PATH} failed: {st:#010x}"),
-            );
+            r.fail(test_name, format_args!("reading {path} failed: {st:#010x}"));
             return;
         }
     };
-    if got != EXPECTED {
+    if got != expected.as_bytes() {
+        let got = core::str::from_utf8(&got).unwrap_or("(not text)");
+        let mut lines = got.lines();
+        for want in expected.lines() {
+            let line = lines.next().unwrap_or("(no more lines)");
+            if line != want {
+                kprintln!("{test_name}: got  {line}");
+                kprintln!("{test_name}: want {want}");
+            }
+        }
         r.fail(
-            "user.nkt",
+            test_name,
             format_args!(
-                "transcript mismatch vs oracle/user/nkt.txt (got {}B, expected {}B)",
+                "transcript differs from the one of Windows (got {}B, expected {}B)",
                 got.len(),
-                EXPECTED.len()
+                expected.len()
             ),
         );
         return;
     }
     r.ok_with(
-        "user.nkt",
-        format_args!(
-            "ntdll.dll + nkt.exe exited 0 and matched oracle/user/nkt.txt ({} bytes)",
-            got.len()
-        ),
+        test_name,
+        format_args!("the transcript is that of Windows ({} bytes)", got.len()),
     );
 }
 

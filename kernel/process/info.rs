@@ -9,7 +9,6 @@ use crate::object::object::ObRef;
 use crate::object::{handle, object};
 use crate::syscall::capture;
 use alloc::vec::Vec;
-use core::ffi::c_void;
 use core::mem::size_of;
 use nk_ntabi::ob::OBJ_INHERIT;
 use nk_ntabi::process as proc_layout;
@@ -370,7 +369,7 @@ pub(super) enum ProcSetCommand {
     ExecuteFlags(u32),
     MitigationPolicy { policy: usize, new_val: u64 },
     BasePriority(i32),
-    ExceptionPort(*mut c_void),
+    ExceptionPort(nk_ntabi::ob::Handle),
     ConsoleHostProcess(u64),
     RaiseOnInvalidHandleClose(u32),
     NoOp,
@@ -457,10 +456,11 @@ pub(super) fn apply_process_set(
             Ok(NtSuccess::SUCCESS)
         }
         ProcSetCommand::ExceptionPort(port_h) => {
-            if !port_h.is_null() {
-                let _ = handle::reference_for(port_h as u64, Some(&object::ALPC_PORT_TYPE), 0, rq)?;
+            rq.require_privilege(nk_security::token::SE_TCB_PRIVILEGE)?;
+            let port = crate::alpc::harderror::reference_port(rq, port_h)?;
+            if let Some(before) = target.set_exception_port(port) {
+                crate::alpc::harderror::unregistered(&before, target.pid());
             }
-            lock_cfg().has_exception_port = !port_h.is_null();
             Ok(NtSuccess::SUCCESS)
         }
         ProcSetCommand::ConsoleHostProcess(val) => {

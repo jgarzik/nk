@@ -158,6 +158,15 @@ Server (smss / csrss)                      Client (kernel32 / wininit)
   reserves, and security contexts before returning `STATUS_ACCESS_VIOLATION`.
   Port teardown drops `STATE` before signaling waiters, IOCPs, or driver
   callbacks, guarded by `#[must_use]` `ReadyWake` across SEH unwinds.
+- **Hard-error ports:** `NtSetDefaultHardErrorPort` (SeTcbPrivilege) takes
+  one port per boot, and `ProcessExceptionPort` (SeTcbPrivilege) gives a
+  process one of its own, which its children do not inherit. A hard error is
+  an `LPC_ERROR_EVENT` request queued on the port itself. A reply returns its
+  `Response`; a port closed or a message canceled while the raiser waits is
+  `STATUS_LPC_REPLY_LOST`, and a port closed before that
+  `STATUS_PORT_DISCONNECTED`. An exception port also receives
+  `LPC_CLIENT_DIED` for each of the process's threads that ends and
+  `LPC_UNREGISTER_PROCESS` when another port replaces it.
 
 ## Departures from Windows
 

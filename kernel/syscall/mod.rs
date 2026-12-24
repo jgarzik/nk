@@ -2281,7 +2281,7 @@ register_services! {
     typed Implemented, NtAllocateLocallyUniqueId => crate::executive::syscalls::allocate_locally_unique_id, ZwAllocateLocallyUniqueId(
         luid: UserOut<'_, u64>,
     );
-    typed Partial, NtRaiseHardError => crate::executive::syscalls::raise_hard_error, ZwRaiseHardError(
+    typed Implemented, NtRaiseHardError => crate::executive::syscalls::raise_hard_error, ZwRaiseHardError(
         error_status: NTSTATUS,
         number_of_parameters: u32,
         unicode_string_parameter_mask: u32,
@@ -2359,7 +2359,7 @@ register_services! {
     safe Partial, NtRegisterThreadTerminatePort => crate::alpc::syscalls::register_thread_terminate_port, ZwRegisterThreadTerminatePort(
         port_handle: Handle,
     );
-    safe Partial, NtSetDefaultHardErrorPort => crate::alpc::syscalls::set_default_hard_error_port, ZwSetDefaultHardErrorPort(
+    safe Implemented, NtSetDefaultHardErrorPort => crate::alpc::syscalls::set_default_hard_error_port, ZwSetDefaultHardErrorPort(
         default_hard_error_port: Handle,
     );
     typed Implemented, NtCreateTimer => crate::executive::syscalls::create_timer, ZwCreateTimer(

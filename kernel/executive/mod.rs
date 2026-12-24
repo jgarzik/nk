@@ -7,6 +7,7 @@ pub(crate) mod entropy;
 pub(crate) mod exports;
 pub(crate) mod extension;
 pub(crate) mod firmware;
+pub(crate) mod harderror;
 pub(crate) mod license;
 pub(crate) mod lookaside;
 pub(crate) use spinlock::list;

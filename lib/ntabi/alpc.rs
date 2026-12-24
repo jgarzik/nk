@@ -51,7 +51,9 @@ pub const LPC_ERROR_EVENT: u16 = 9;
 pub const LPC_CONNECTION_REQUEST: u16 = 10;
 pub const LPC_CONNECTION_REPLY: u16 = 11;
 pub const LPC_CANCELED: u16 = 12;
-pub const LPC_UNCONTINUABLE_REPLY: u16 = 13;
+/// To a port that was a process's exception port and no longer is, with the
+/// process's id.
+pub const LPC_UNREGISTER_PROCESS: u16 = 13;
 
 // High-byte flags of `PORT_MESSAGE.Type`.
 pub const LPC_CONTINUATION_REQUIRED: u16 = 0x2000;

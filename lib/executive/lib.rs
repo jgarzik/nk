@@ -14,7 +14,8 @@
 //! [`sysinfo`] is the length rules of `ZwQuerySystemInformation` and the
 //! list of loaded modules it and `RtlQueryModuleInformation` report;
 //! [`sysinfo_ex`] is the classes that take an input. [`wnf`] reads
-//! the state names of the notification facility.
+//! the state names of the notification facility. [`harderror`] is the
+//! rules of `NtRaiseHardError` and the message it sends.
 //!
 //! [`rundown`] is `EX_RUNDOWN_REF` and its cache-aware kind;
 //! [`spinlock`] is `EX_SPIN_LOCK`.
@@ -36,6 +37,7 @@
 
 pub mod em;
 pub mod firmware;
+pub mod harderror;
 pub mod headless;
 pub mod license;
 pub mod lookaside;

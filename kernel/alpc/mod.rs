@@ -12,12 +12,14 @@
 //! - [`msg`]: send/wait/receive core, cancel, message queries, impersonation.
 //! - [`attr`]: message attributes, port sections, reserves, security contexts.
 //! - [`lpc`]: legacy LPC wrappers delegated onto the shared ALPC cores.
+//! - [`harderror`]: the default hard-error port and processes' exception ports.
 
 #![allow(non_snake_case)]
 
 mod attr;
 mod clist;
 pub(crate) mod exports;
+pub(crate) mod harderror;
 mod lpc;
 mod msg;
 mod port;
@@ -869,8 +871,10 @@ pub(super) struct AlpcState {
     pub(super) next_sec_id: usize,
     /// Per-thread terminate notification ports (`NtRegisterThreadTerminatePort`).
     pub(super) terminate_ports: Vec<(usize, PortId)>,
-    /// System default hard-error port (`NtSetDefaultHardErrorPort`).
-    pub(super) hard_error_port: Option<PortId>,
+    /// The port asked about a hard error of a process without an exception
+    /// port. Registered once and never given up, even when its owner closes
+    /// it: a closed port answers `STATUS_PORT_DISCONNECTED`.
+    hard_error_port: Option<ObRef<AlpcPort>>,
 }
 
 impl AlpcState {
@@ -1022,6 +1026,7 @@ impl ReadyWake {
                             | nk_ntabi::alpc::LPC_PORT_CLOSED
                             | nk_ntabi::alpc::LPC_CLIENT_DIED
                             | nk_ntabi::alpc::LPC_LOST_REPLY
+                            | nk_ntabi::alpc::LPC_UNREGISTER_PROCESS
                     );
                     let mut installed_sender = false;
                     let mut unused_cap = None;
@@ -1318,9 +1323,6 @@ pub(crate) unsafe extern "C" fn deleted(body: *mut c_void) {
         st.terminate_ports.retain(|&(_, pid)| pid != id);
         if st.terminate_ports.is_empty() {
             st.terminate_ports.shrink_to_fit();
-        }
-        if st.hard_error_port == Some(id) {
-            st.hard_error_port = None;
         }
         let mut rem = st.engine.remove_port(id);
         let wakes = core::mem::take(&mut rem.wakes);

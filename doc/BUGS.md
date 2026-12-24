@@ -77,11 +77,18 @@ and no page faults, because NK does not count either.
 What Windows does below was measured on Windows 10 19045 from user mode
 with `tools/oracle.py`.
 
-### Hard errors are not forwarded to the default hard-error port
+### Kernel-mode hard errors are not raised
 
-`NtSetDefaultHardErrorPort` records the system hard-error port, but
-`NtRaiseHardError` does not yet enqueue an `LPC_ERROR_EVENT` message to
-that port.
+`ExRaiseHardError` and `IoRaiseInformationalHardError` tell nobody, where
+Windows asks the same ports as `NtRaiseHardError` does.
+`IoRaiseHardError` completes the request without asking whether to retry
+it. Start at `kernel/executive/harderror.rs`.
+
+### Unhandled exceptions are not told to the exception port
+
+A process's exception port is asked about its hard errors and told of its
+threads' ends, but no `LPC_EXCEPTION` message goes to it when a thread
+faults. What Windows sends, and when, was not measured.
 
 ## Threads
 

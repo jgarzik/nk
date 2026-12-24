@@ -1,6 +1,6 @@
 //! ALPC port lifecycle: creation, connection (shared by `NtAlpcConnectPort*`
 //! and legacy `NtConnectPort`), acceptance, disconnect, query/set information,
-//! thread-terminate ports, and hard-error port registration.
+//! and thread-terminate ports.
 
 #![deny(unsafe_code)]
 
@@ -923,34 +923,40 @@ pub(super) fn register_thread_terminate_port(rq: &Requestor<'_>, port_handle: Ha
 
 /// Deliver `LPC_CLIENT_DIED` (carrying the exiting thread's 8-byte creation
 /// time) to every port registered by `thread_addr` via
-/// `NtRegisterThreadTerminatePort`, and wake those servers outside `STATE`.
+/// `NtRegisterThreadTerminatePort` and to the process's exception port, and
+/// wake those servers outside `STATE`.
 pub(crate) fn notify_thread_terminated(
     thread_addr: usize,
     pid: usize,
     tid: usize,
     create_time: i64,
+    exception_port: Option<&ObRef<AlpcPort>>,
 ) {
     let wakes = {
         let mut st = STATE.lock();
         let mut matched = Vec::new();
-        let mut i = 0;
-        while i < st.terminate_ports.len() {
-            if st.terminate_ports[i].0 == thread_addr {
-                let (_, port_id) = st.terminate_ports.swap_remove(i);
-                if matched.try_reserve(1).is_ok() {
-                    matched.push(port_id);
-                }
-            } else {
-                i += 1;
+        st.terminate_ports.retain(|&(thread, port_id)| {
+            let ours = thread == thread_addr;
+            if ours && matched.try_reserve(1).is_ok() {
+                matched.push(port_id);
             }
-        }
+            !ours
+        });
         if st.terminate_ports.is_empty() {
             st.terminate_ports.shrink_to_fit();
         }
         let mut ready = Vec::new();
-        for port_id in matched {
-            if let Some(wake) = st.engine.notify_client_died(port_id, pid, tid, create_time)
-                && ready.try_reserve(1).is_ok()
+        for port_id in matched
+            .into_iter()
+            .chain(exception_port.map(|port| port.id))
+        {
+            if let Some(wake) = st.engine.notify(
+                port_id,
+                LPC_CLIENT_DIED,
+                pid,
+                tid,
+                create_time.cast_unsigned(),
+            ) && ready.try_reserve(1).is_ok()
             {
                 ready.push(ReadyWake::prepare(&mut st, wake));
             }
@@ -960,16 +966,4 @@ pub(crate) fn notify_thread_terminated(
     for rw in wakes {
         rw.fire();
     }
-}
-
-/// `NtSetDefaultHardErrorPort`: register the system default hard-error port
-/// (called by `csrss.exe` during initialization).
-pub(super) fn set_default_hard_error_port(
-    rq: &Requestor<'_>,
-    default_hard_error_port: Handle,
-) -> NtResult {
-    let (_port_obj, port_id) = ref_port(rq, default_hard_error_port)?;
-    let mut st = STATE.lock();
-    st.hard_error_port = Some(port_id);
-    Ok(NtSuccess::SUCCESS)
 }

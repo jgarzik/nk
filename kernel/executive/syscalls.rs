@@ -519,32 +519,26 @@ pub(crate) fn shutdown_system(rq: &Requestor<'_>, action: u32) -> NtResult {
 /// `NtRaiseHardError`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn raise_hard_error<'s>(
-    _rq: &'s Requestor<'s>,
+    rq: &'s Requestor<'s>,
     error_status: NTSTATUS,
     number_of_parameters: u32,
     unicode_string_parameter_mask: u32,
     parameters: UserInBuf<'s>,
-    _valid_response_options: u32,
+    valid_response_options: u32,
     response: UserOut<'s, u32>,
 ) -> NtResult {
-    const RESPONSE_NOT_HANDLED: u32 = 6;
-    let count = (number_of_parameters as usize).min(4);
-    let (ps, msg_str) = if count > 0 && !parameters.is_null() {
-        let byte_len = count.saturating_mul(size_of::<usize>());
-        match parameters.capture_buf_bytes(byte_len) {
-            Ok(cap) => cap.capture_hard_error_params(
-                number_of_parameters,
-                unicode_string_parameter_mask,
-                error_status,
-            ),
-            Err(_) => ([0usize; 4], None),
-        }
-    } else {
-        ([0usize; 4], None)
-    };
-    misc::log_hard_error(error_status, number_of_parameters, ps, msg_str.as_deref());
-    response.write_opt(RESPONSE_NOT_HANDLED)?;
-    Ok(NtSuccess::SUCCESS)
+    let mut error = super::harderror::judge(
+        error_status,
+        number_of_parameters,
+        unicode_string_parameter_mask,
+        !parameters.is_null(),
+        valid_response_options,
+    )?;
+    response.probe_write(1)?;
+    let strings = parameters.capture_hard_error(&mut error)?;
+    let (outcome, answer) = super::harderror::raise(rq, &error, &strings);
+    response.write(answer)?;
+    outcome
 }
 
 // ============================================================================

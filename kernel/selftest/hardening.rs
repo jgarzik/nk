@@ -4928,35 +4928,6 @@ nk_harden_ss_end:
                         return Err("NtCreatePort(\\NkLpcParityTest) failed");
                     }
 
-                    // Attach as process exception port -> `NtQueryPortInformationProcess` == 1,
-                    // then clear back to null -> 0.
-                    let mut raw_srv = lpc_srv.as_raw();
-                    // SAFETY: kernel stack pointers.
-                    let st_set_ep = unsafe {
-                        crate::syscall::nt::NtSetInformationProcess(
-                            nk_ntabi::ob::Handle::CURRENT_PROCESS,
-                            8, // ProcessExceptionPort
-                            (&raw mut raw_srv).cast(),
-                            size_of::<*mut c_void>() as u32,
-                        )
-                    };
-                    let st_qp1 = crate::syscall::nt::NtQueryPortInformationProcess();
-                    let mut null_ep: *mut c_void = core::ptr::null_mut();
-                    // SAFETY: kernel stack pointers.
-                    let _ = unsafe {
-                        crate::syscall::nt::NtSetInformationProcess(
-                            nk_ntabi::ob::Handle::CURRENT_PROCESS,
-                            8,
-                            (&raw mut null_ep).cast(),
-                            size_of::<*mut c_void>() as u32,
-                        )
-                    };
-                    let st_qp2 = crate::syscall::nt::NtQueryPortInformationProcess();
-                    if st_set_ep != STATUS_SUCCESS || st_qp1 != 1 || st_qp2 != 0 {
-                        let _ = zw::ZwClose(lpc_srv);
-                        return Err("NtQueryPortInformationProcess did not track exception port");
-                    }
-
                     // `NtQueryInformationPort`: returns 0 bytes + STATUS_SUCCESS on valid port.
                     let mut qrl = 99u32;
                     let mut qbuf = [0u8; 16];

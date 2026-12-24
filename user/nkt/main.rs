@@ -11,6 +11,7 @@
 #![allow(clippy::multiple_unsafe_ops_per_block)]
 
 mod alpc;
+mod harderror;
 mod info;
 mod storm;
 mod threads;
@@ -396,6 +397,20 @@ unsafe extern "system" {
         length: u32,
         return_length: *mut u32,
     ) -> NtStatus;
+    fn NtOpenProcess(
+        process: *mut Handle,
+        access: u32,
+        attributes: *const ObjectAttributes,
+        client: *const alpc::ClientId,
+    ) -> NtStatus;
+    fn NtGetNextThread(
+        process: Handle,
+        after: Handle,
+        access: u32,
+        attributes: u32,
+        flags: u32,
+        thread: *mut Handle,
+    ) -> NtStatus;
     fn NtDisplayString(string: *const UnicodeString) -> NtStatus;
     fn NtTerminateThread(thread: Handle, exit_status: NtStatus) -> NtStatus;
     fn NtTerminateProcess(process: Handle, exit_status: NtStatus) -> NtStatus;
@@ -458,12 +473,13 @@ fn display_ascii(bytes: &[u8]) {
     }
 }
 
-/// Extract the second whitespace-separated token from `PEB.ProcessParameters.CommandLine`
-/// as an NT path for the output transcript file, if present.
+/// Extract everything after the program's name from
+/// `PEB.ProcessParameters.CommandLine`: a mode, an NT path for the output
+/// transcript file, or a mode and a path.
 ///
 /// # Safety
 /// `peb` is the process's live `PEB`.
-unsafe fn output_path_from_peb(peb: *mut c_void, out: &mut [u16; 256]) -> usize {
+unsafe fn arguments_from_peb(peb: *mut c_void, out: &mut [u16; 256]) -> usize {
     if peb.is_null() {
         return 0;
     }
@@ -508,12 +524,83 @@ unsafe fn output_path_from_peb(peb: *mut c_void, out: &mut [u16; 256]) -> usize 
         i += 1;
     }
     let start = i;
-    while i < slice.len() && slice[i] != u16::from(b' ') && slice[i] != 0 {
+    while i < slice.len() && slice[i] != 0 {
         i += 1;
     }
     let len = (i - start).min(out.len());
     out[..len].copy_from_slice(&slice[start..start + len]);
     len
+}
+
+/// End the main thread of `smss.exe`, this process's parent, before the
+/// connection it waits for. This program can stand in for `csrss.exe` only
+/// that far: what `smss.exe` does next takes a real subsystem, and without
+/// one it stops the system with a hard error. Another thread of it serves
+/// `\SmApiPort`.
+fn hold_session_manager() -> NtStatus {
+    const PROCESS_QUERY_INFORMATION: u32 = 0x400;
+    const THREAD_TERMINATE: u32 = 1;
+    let mut info = core::mem::MaybeUninit::<ProcessBasicInformation>::zeroed();
+    // SAFETY: `ProcessBasicInformation` (0) into a buffer of its size.
+    let status = unsafe {
+        NtQueryInformationProcess(
+            CURRENT_PROCESS,
+            0,
+            info.as_mut_ptr().cast(),
+            size_of::<ProcessBasicInformation>() as u32,
+            core::ptr::null_mut(),
+        )
+    };
+    if status != STATUS_SUCCESS {
+        return status;
+    }
+    let client = alpc::ClientId {
+        // SAFETY: zeroed, then filled in by the service.
+        unique_process: unsafe { info.assume_init() }.inherited_from_unique_process_id,
+        unique_thread: 0,
+    };
+    let attributes = ObjectAttributes {
+        length: size_of::<ObjectAttributes>() as u32,
+        root_directory: core::ptr::null_mut(),
+        object_name: core::ptr::null(),
+        attributes: 0,
+        security_descriptor: core::ptr::null_mut(),
+        security_qos: core::ptr::null_mut(),
+    };
+    let (mut parent, mut thread): (Handle, Handle) = (core::ptr::null_mut(), core::ptr::null_mut());
+    // SAFETY: every argument is live; the first thread is the main one.
+    unsafe {
+        let mut status = NtOpenProcess(
+            &raw mut parent,
+            PROCESS_QUERY_INFORMATION,
+            &raw const attributes,
+            &raw const client,
+        );
+        if status == STATUS_SUCCESS {
+            status = NtGetNextThread(
+                parent,
+                core::ptr::null_mut(),
+                THREAD_TERMINATE,
+                0,
+                0,
+                &raw mut thread,
+            );
+        }
+        if status == STATUS_SUCCESS {
+            status = NtTerminateThread(thread, STATUS_SUCCESS);
+        }
+        status
+    }
+}
+
+/// Wait for ever, as the processes `smss.exe` starts must: it stops the
+/// system when one of them ends.
+fn stay() -> ! {
+    loop {
+        // SAFETY: this process's own pseudo-handle; it is not signalled
+        // before the process has ended.
+        let _ = unsafe { NtWaitForSingleObject(CURRENT_PROCESS, 0, core::ptr::null()) };
+    }
 }
 
 fn write_transcript_file(path: &[u16], data: &[u8]) {
@@ -1625,7 +1712,7 @@ unsafe fn env_contains(peb: *mut c_void, needle: &str) -> bool {
 ///
 /// # Safety
 /// `peb` is the process's live `PEB`.
-unsafe fn run_smss_subsys(peb: *mut c_void) -> NtStatus {
+unsafe fn run_smss_subsys(peb: *mut c_void) {
     let mut log = Log::new();
     let session_id = if peb.is_null() {
         0u32
@@ -1661,6 +1748,8 @@ unsafe fn run_smss_subsys(peb: *mut c_void) -> NtStatus {
             let _ = NtClose(lh);
         }
     }
+
+    let st_hold = hold_session_manager();
 
     // Complete a live ALPC connection handshake to `smss.exe`'s `\SmApiPort`.
     let (pbuf, plen) = wide_buf::<32>("\\SmApiPort");
@@ -1700,14 +1789,15 @@ unsafe fn run_smss_subsys(peb: *mut c_void) -> NtStatus {
 
     writeln!(
         log,
-        "NKT-SMSS subsys session={} env_ok={} dos={:#x} sm_connect={:#x}",
+        "NKT-SMSS subsys session={} env_ok={} dos={:#x} hold={:#x} sm_connect={:#x}",
         session_id,
         u8::from(env_ok),
         st_dos as u32,
+        st_hold as u32,
         st_sm as u32
     )
     .ok();
-    if env_ok && st_dos == STATUS_SUCCESS && st_sm == STATUS_SUCCESS {
+    if env_ok && st_dos == STATUS_SUCCESS && st_hold == STATUS_SUCCESS && st_sm == STATUS_SUCCESS {
         writeln!(log, "SUBSYS-OK").ok();
     }
     display_ascii(log.as_bytes());
@@ -1738,15 +1828,19 @@ unsafe fn run_smss_subsys(peb: *mut c_void) -> NtStatus {
             let _ = NtSetEvent(eh, core::ptr::null_mut());
             let _ = NtClose(eh);
         }
-    } else if env_ok && st_dos == STATUS_SUCCESS && st_sm == STATUS_SUCCESS {
+    } else if env_ok
+        && st_dos == STATUS_SUCCESS
+        && st_hold == STATUS_SUCCESS
+        && st_sm == STATUS_SUCCESS
+    {
         // Running under self-test-free OS boot mode (no selftest harness event):
         // request clean system power-off once SMSS + subsystem init succeeded.
+        harderror::privilege(harderror::SE_SHUTDOWN, true);
         // SAFETY: native syscall to `ntdll!NtShutdownSystem(ShutdownPowerOff)`.
         unsafe {
             let _ = NtShutdownSystem(2);
         }
     }
-    STATUS_SUCCESS
 }
 
 /// Native process entry point invoked by `ntdll!LdrInitializeThunk`.
@@ -1757,8 +1851,11 @@ unsafe fn run_smss_subsys(peb: *mut c_void) -> NtStatus {
 pub unsafe extern "C" fn NtProcessStartup(peb: *mut c_void) -> ! {
     let mut arg_buf = [0u16; 256];
     // SAFETY: `peb` is our process's PEB.
-    let arg_len = unsafe { output_path_from_peb(peb, &mut arg_buf) };
-    let arg = &arg_buf[..arg_len];
+    let arg_len = unsafe { arguments_from_peb(peb, &mut arg_buf) };
+    let args = &arg_buf[..arg_len];
+    let space = args.iter().position(|&unit| unit == u16::from(b' '));
+    let arg = &args[..space.unwrap_or(arg_len)];
+    let second = space.map_or(&args[..0], |at| &args[at + 1..]);
 
     if eq_wide_ascii(arg, "--syscall-storm") {
         let st = storm::run_syscall_storm();
@@ -1782,14 +1879,8 @@ pub unsafe extern "C" fn NtProcessStartup(peb: *mut c_void) -> ! {
     }
     if eq_wide_ascii(arg, "--sm-subsys") {
         // SAFETY: `peb` is live.
-        let st = unsafe { run_smss_subsys(peb) };
-        // SAFETY: terminates this process cleanly.
-        unsafe {
-            let _ = NtTerminateProcess(CURRENT_PROCESS, st);
-        }
-        loop {
-            core::hint::spin_loop();
-        }
+        unsafe { run_smss_subsys(peb) };
+        stay();
     }
     if eq_wide_ascii(arg, "--alpc") {
         let mut log = Log::new();
@@ -1805,6 +1896,21 @@ pub unsafe extern "C" fn NtProcessStartup(peb: *mut c_void) -> ! {
         // SAFETY: terminates this process cleanly.
         unsafe {
             let _ = NtTerminateProcess(CURRENT_PROCESS, st);
+        }
+        loop {
+            core::hint::spin_loop();
+        }
+    }
+    if eq_wide_ascii(arg, "--hard-error") {
+        let mut log = Log::new();
+        writeln!(log, "NKT hard-error start").ok();
+        harderror::run(&mut log);
+        writeln!(log, "NKT hard-error done").ok();
+        display_ascii(log.as_bytes());
+        write_transcript_file(second, log.as_bytes());
+        // SAFETY: terminates this process cleanly.
+        unsafe {
+            let _ = NtTerminateProcess(CURRENT_PROCESS, STATUS_SUCCESS);
         }
         loop {
             core::hint::spin_loop();

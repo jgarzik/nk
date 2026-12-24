@@ -485,7 +485,7 @@ pub(crate) fn set_information_process(
             if length as usize != PTR_SZ && length as usize != DOUBLE_PTR_SZ {
                 return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
             }
-            info::ProcSetCommand::ExceptionPort(information.read::<*mut c_void>()?)
+            info::ProcSetCommand::ExceptionPort(information.read::<nk_ntabi::ob::Handle>()?)
         }
         nk_process::info::ProcessSet::PriorityBoost => {
             if length < 1 {
