@@ -81,7 +81,12 @@ pub(crate) fn create_kernel_port(
     flags: u32,
     max_len: usize,
 ) -> Result<super::KernelPort, NtError> {
-    let parent_dir = crate::object::resolve_parent_dir_ref(None, name);
+    let parent_dir = crate::object::resolve_parent_dir_ref(
+        None,
+        name,
+        nk_ntabi::ob::OBJ_CASE_INSENSITIVE,
+        &object::ALPC_PORT_TYPE,
+    )?;
     let sd = crate::security::assign_created_sd_kernel(
         parent_dir.as_ref(),
         false,
@@ -266,7 +271,12 @@ pub(super) fn create_port_core(
         name.is_empty(),
         rq,
     )?;
-    let parent_dir = crate::object::resolve_parent_dir_ref(start.as_ref(), &name);
+    let parent_dir = crate::object::resolve_parent_dir_ref(
+        start.as_ref(),
+        &name,
+        attrs,
+        &object::ALPC_PORT_TYPE,
+    )?;
     let explicit_copies = match explicit_sd.as_ref() {
         Some(o) => o.security_descriptor()?,
         None => None,

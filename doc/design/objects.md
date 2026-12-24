@@ -112,7 +112,8 @@ object::open_by_name(path, root_handle, access, mode)
   first comes to `\??`, and goes with the logon session. A session the
   reference monitor was not told of has none and sees `\GLOBAL??`.
   `ProcessDeviceMap` gives a process another directory instead, and that one
-  `\GLOBAL??` as its shadow; a directory made with a shadow is refused. A thread
+  `\GLOBAL??` as its shadow; a directory made with a shadow is refused. The
+  processes it makes do not inherit it, as on Windows. A thread
   that impersonates uses its token's session, unless
   `OBJ_IGNORE_IMPERSONATED_DEVICEMAP` is given; a token worn at a lower level
   than impersonation is refused. The namespace reads a path without knowing

@@ -914,10 +914,10 @@ pub(crate) unsafe extern "C" fn ObInsertObject(
     }
     let ty = creator_ref.object_type();
     let is_dir = core::ptr::eq(ty, &raw const DIRECTORY_TYPE);
-    let parent = if path.is_empty() {
-        None
-    } else {
-        super::super::resolve_parent_dir_ref(start.as_ref(), &path)
+    let parent = super::super::resolve_parent_dir_ref(start.as_ref(), &path, attributes, ty);
+    let parent = match parent {
+        Ok(parent) => parent,
+        Err(st) => return st.as_raw(),
     };
     let mapping = ty.generic_mapping_copy();
     let sec_required = (ty.initializer().ObjectTypeFlags & SECURITY_REQUIRED) != 0;

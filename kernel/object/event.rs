@@ -987,7 +987,9 @@ pub(super) fn create_io_event(
     name: &[u16],
     event_type: u32,
 ) -> Option<(Handle, *mut nk_ntabi::ke::KEVENT)> {
-    let parent_dir = super::resolve_parent_dir_ref(None, name);
+    let attributes = OBJ_OPENIF | nk_ntabi::ob::OBJ_CASE_INSENSITIVE;
+    let parent_dir =
+        super::resolve_parent_dir_ref(None, name, attributes, &object::EVENT_TYPE).ok()?;
     let sd_bytes = crate::security::assign_created_sd_kernel(
         parent_dir.as_ref(),
         false,
@@ -997,7 +999,7 @@ pub(super) fn create_io_event(
     let (obj_ref, existed) = super::create_event_with_sd_inner(
         None,
         name,
-        OBJ_OPENIF | nk_ntabi::ob::OBJ_CASE_INSENSITIVE,
+        attributes,
         event_type,
         1,
         sd_bytes.as_deref(),

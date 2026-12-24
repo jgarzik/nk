@@ -242,6 +242,46 @@ fn as_session<R>(session: u32, level: u32, f: impl FnOnce() -> R) -> Result<R, &
     Ok(answer)
 }
 
+/// What a port made below `\??` inherits is of the directory it is made in, the
+/// session's or, with the token's map ignored, the process's. Only the
+/// session's has something to inherit, an entry for guests.
+fn inherited() -> Result<(), &'static str> {
+    const GUESTS: [u8; 16] = [1, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 0x22, 2, 0, 0];
+    let (directory, _) =
+        crate::object::lookup_for_caller(None, &"\\??".encode_utf16().collect::<Vec<u16>>())
+            .map_err(|_| "no directory of the session's")?;
+    let before = directory.security_descriptor();
+    let sddl = "O:SYG:SYD:(A;;0xF000F;;;SY)(A;OICIIO;0x1;;;BG)";
+    let access = nk_security::sddl::parse(sddl).map_err(|_| "a bad descriptor")?;
+    if !directory.set_security(&access) {
+        return Err("no memory for a descriptor");
+    }
+    let has_it = |attributes: u32| {
+        let mut made = Handles(Vec::new());
+        let port = made.keep(named(NONE, "\\??\\NkPort", attributes, |handle, oa| {
+            // SAFETY: the handle and the attributes outlive the call.
+            unsafe { crate::syscall::nt::NtAlpcCreatePort(handle, oa, core::ptr::null()) }
+        }))?;
+        // SAFETY: the test runs in kernel mode, and made the handle.
+        let rq = unsafe { crate::syscall::capture::Requestor::kernel() };
+        let (port, _) = crate::object::handle::reference_for(port.as_u64(), None, 0, &rq)
+            .map_err(|_| "no port at its handle")?;
+        let access = port.security_descriptor().ok_or("a port without access")?;
+        Ok::<_, &'static str>(access.bytes().windows(16).any(|sid| sid == GUESTS))
+    };
+    let answers = (has_it(0), has_it(OBJ_IGNORE_IMPERSONATED_DEVICEMAP));
+    if !before.is_some_and(|before| directory.set_security(before.bytes())) {
+        return Err("the directory's access could not be put back");
+    }
+    if !answers.0? {
+        return Err("a port inherits nothing of its directory");
+    }
+    if answers.1? {
+        return Err("a port inherits of a directory it is not in");
+    }
+    Ok(())
+}
+
 /// The process the test runs in.
 fn myself() -> Handle {
     Handle::from_raw(core::ptr::without_provenance_mut(usize::MAX))
@@ -375,6 +415,7 @@ pub(super) fn device_maps() -> Result<(), &'static str> {
                 .unwrap_or(STATUS_SUCCESS),
                 STATUS_OBJECT_NAME_NOT_FOUND,
             )?;
+            inherited()?;
             mine.keep(link("\\??\\NkImage", "\\Device\\NkNoSuch"))?;
             whose_file()?;
             mine.keep(link("\\??\\G:", "\\Device\\NkNoSuch"))?;
@@ -505,6 +546,12 @@ fn map_of_a_process() -> Result<(), &'static str> {
     ] {
         expect(what, set(other, handle, length), want)?;
     }
+    // A process made by one that was given a map has its session's.
+    let child = process::create_minimal(b"dosdev2.exe", &target, false).map_err(|_| "no child")?;
+    if target.device_map().is_none() || child.device_map().is_some() {
+        return Err("a process has the map its parent was given");
+    }
+    drop(child);
     // The global names are behind it, by any way that leads there.
     expect(
         "the global directory's names",

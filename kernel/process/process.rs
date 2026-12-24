@@ -920,6 +920,8 @@ pub(crate) fn create_minimal_unpublished(
                 crate::kcore::Rank::TableLeaf,
                 ProcessConfig::new(0),
             ),
+            // A map the parent was given is not inherited, as measured on
+            // Windows: the child has that of its token's logon session.
             device_map: crate::kcore::SpinLock::new(crate::kcore::Rank::TableLeaf, None),
         },
         |placed| {

@@ -195,26 +195,31 @@ pub(crate) fn leaf(path: &[u16]) -> &[u16] {
     &path[start..]
 }
 
-/// Look up the parent object directory for a new object named `path` relative
-/// to `start`, for inheriting security descriptor ACEs at creation time.
+/// The directory that a new object of type `ty` made as `path` goes into, for
+/// what it inherits of that one's security. The path is read as
+/// [`insert_named_ref`] reads it with the same `attributes`, so that both come
+/// to one directory. An object without a name has none. A path that leads
+/// nowhere is refused here as it would be there.
 pub(crate) fn resolve_parent_dir_ref(
     start: Option<&ObRef<object::DirectoryBody>>,
     path: &[u16],
-) -> Option<ObRef> {
+    attributes: u32,
+    ty: &object::ObjectType,
+) -> Result<Option<ObRef>, NtError> {
     if path.is_empty() {
-        return None;
+        return Ok(None);
     }
-    match path.iter().rposition(|&c| c == u16::from(b'\\')) {
-        None => start.map(|s| s.clone().into_untyped()),
-        Some(0) => {
-            let (dir, rest) = lookup_for_caller(start, &[u16::from(b'\\')]).ok()?;
-            rest.is_empty().then_some(dir)
+    let options = tree_options(is_case_insensitive(attributes, Some(ty)), false);
+    with_dos_devices(Whose::caller(attributes), |dos| {
+        let ns = NAMESPACE.read();
+        let options = dos.options(&ns, options);
+        let to = destination(&ns, start_of(&ns, start)?, path, options)?;
+        if let Some(error) = to.nowhere {
+            return Err(error.into());
         }
-        Some(pos) => {
-            let (dir, rest) = lookup_for_caller(start, &path[..pos]).ok()?;
-            rest.is_empty().then_some(dir)
-        }
-    }
+        // SAFETY: a directory of the tree is live while the lock is held.
+        Ok(Some(unsafe { ObRef::new(directory(&ns, to.parent)) }))
+    })
 }
 
 /// The object of directory `dir`.
@@ -1777,6 +1782,8 @@ struct Destination {
     through: Vec<DirId>,
     parent: DirId,
     exists: bool,
+    /// Why there is no such place, if there is none.
+    nowhere: Option<Error>,
 }
 
 /// `start` as a directory of the tree.
@@ -1806,6 +1813,7 @@ fn destination(
     }
     Ok(Destination {
         exists: matches!(&outcome, Ok(found) if found.remainder.is_empty()),
+        nowhere: outcome.err().filter(|&error| error != Error::NameNotFound),
         parent: through.last().copied().or(start).unwrap_or(DirId::ROOT),
         through,
     })
