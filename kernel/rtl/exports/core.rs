@@ -931,11 +931,10 @@ pub(crate) unsafe extern "C" fn RtlFormatMessage(
     STATUS_SUCCESS
 }
 
-/// [`RtlIsNonEmptyDirectoryReparsePointAllowed`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-rtlisnonemptydirectoryreparsepointallowed):
-/// whether a non-empty directory may carry `reparse_tag` (bit 28 set or
-/// `IO_REPARSE_TAG_WOF` / `0x80000018`, verified against Windows 10 `ntoskrnl`).
+/// `RtlIsNonEmptyDirectoryReparsePointAllowed` (`ntifs.h`): whether a
+/// non-empty directory may carry `reparse_tag`.
 pub(crate) extern "C" fn RtlIsNonEmptyDirectoryReparsePointAllowed(reparse_tag: u32) -> u8 {
-    u8::from((reparse_tag & (1u32 << 28)) != 0 || reparse_tag == 0x8000_0018)
+    u8::from(nk_rtl::tag_allowed_when_not_empty(reparse_tag))
 }
 
 /// [`RtlGetNonVolatileToken`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-rtlgetnonvolatiletoken):

@@ -35,6 +35,8 @@ pub mod ip;
 pub mod legal;
 pub mod message;
 pub mod once;
+#[cfg(test)]
+mod oracle_tests;
 pub mod prefix;
 pub mod range;
 pub mod rb;
@@ -47,6 +49,14 @@ pub mod version;
 pub mod wildcard;
 
 pub use upcase::upcase_char;
+
+/// `RtlIsNonEmptyDirectoryReparsePointAllowed`: whether a directory that is
+/// not empty may carry reparse tag `tag`: one with the "directory" bit of
+/// `ntifs.h`, bit 28, or 0x80000018. `ntdll.dll` of Windows 10 19045.2006,
+/// which exports the same routine, answers so (`oracle/user/rtl.txt`).
+pub fn tag_allowed_when_not_empty(tag: u32) -> bool {
+    tag & 1 << 28 != 0 || tag == 0x8000_0018
+}
 
 /// Windows' tables, as the conformance driver `nkc-rtl` returned them
 /// on Windows 10 (`oracle/nkc-rtl-tables.txt`): the tables here are

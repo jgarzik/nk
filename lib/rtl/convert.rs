@@ -8,22 +8,24 @@
 //!
 //! # Where Microsoft's documentation stops
 //!
-//! Read from the kernel NK follows (10.0.19041), for
-//! `RtlUnicodeStringToInteger`: an empty string, or one of an odd
-//! number of bytes, is `STATUS_INVALID_PARAMETER` and stores zero; the
-//! prefixes that choose a base are lower-case `0x`, `0o` and `0b` and
-//! no others; a NUL ends the number; too large a number wraps; and a
-//! string with no digit in it is zero and a success.
+//! The rules are what `ntdll.dll` of Windows 10 19045.2006, which exports
+//! the same routines, answered (`oracle/user/rtl.txt`, to which
+//! `oracle_tests` holds NK):
 //!
-//! # INFERRED
-//!
+//! - `RtlUnicodeStringToInteger`: an empty string, or one of an odd
+//!   number of bytes, is `STATUS_INVALID_PARAMETER` and stores zero; the
+//!   prefixes that choose a base are lower-case `0x`, `0o` and `0b` and
+//!   no others; a NUL ends the number; too large a number wraps; and a
+//!   string with no digit in it is zero and a success.
 //! - `RtlGUIDFromString` wants the braces, the hyphens and exactly the
-//!   digits of each field, in either case, and does not look at what
-//!   follows the closing brace.
+//!   digits of each field, in either case, and nothing after the closing
+//!   brace.
 //! - `RtlComputeCrc32` inverts the partial sum on the way in and the
 //!   result on the way out, so that sums chain and the sum of
 //!   `123456789` from zero is 0xCBF43926.
-//! - `RtlTimeToTimeFields` reads the time as unsigned.
+//! - `RtlTimeToTimeFields` reads the time as signed, and one tick before
+//!   1601 as the start of it. For times further back Windows stores fields
+//!   that are no date; NK stores the start of 1601 for every one.
 
 /// `RtlUnicodeStringToInteger`: the number in a counted string of
 /// `length` bytes whose units are `units`. `None` is
@@ -242,19 +244,22 @@ pub fn guid_from_text(mut units: impl Iterator<Item = u16>) -> Option<(u32, u16,
         *byte = hex(units, 2)? as u8;
     }
     literal(units, b'}')?;
+    if units.next().is_some() {
+        return None;
+    }
     Some((data1, data2, data3, data4))
 }
 
 /// `RtlTimeToTimeFields`: the fields of a time counted in 100 ns since
 /// the start of 1601, in the order of `TIME_FIELDS`: year, month (from
 /// 1), day (from 1), hour, minute, second, milliseconds, weekday (0 is
-/// Sunday).
-pub fn time_fields(time: u64) -> [i16; 8] {
+/// Sunday). A negative time is the start of 1601.
+pub fn time_fields(time: i64) -> [i16; 8] {
     const PER_MILLISECOND: u64 = 10_000;
     const MILLISECONDS_PER_DAY: u64 = 86_400_000;
     /// Days from 0000-03-01 of the Gregorian calendar to 1601-01-01.
     const DAYS_TO_1601: u64 = 584_694;
-    let milliseconds = time / PER_MILLISECOND;
+    let milliseconds = time.max(0).cast_unsigned() / PER_MILLISECOND;
     let (days, in_day) = (
         milliseconds / MILLISECONDS_PER_DAY,
         milliseconds % MILLISECONDS_PER_DAY,
@@ -369,14 +374,18 @@ mod tests {
     #[test]
     fn time_fields_round_trip_and_refuse_what_windows_refuses() {
         for time in [
-            0u64,
+            0i64,
             1,
             116_444_736_000_000_000,
             132_000_000_123_450_000,
             9_000_000_000_000_000_000,
         ] {
             let fields = time_fields(time);
-            assert_eq!(fields_time(fields), Some(time - time % 10_000), "{time}");
+            assert_eq!(
+                fields_time(fields),
+                Some((time - time % 10_000).cast_unsigned()),
+                "{time}"
+            );
         }
         let ok = [2024, 2, 29, 23, 59, 59, 999, 0];
         assert!(fields_time(ok).is_some());
@@ -535,11 +544,6 @@ mod tests {
             guid("{ffffffff-ffff-ffff-ffff-ffffffffffff}"),
             Some((u32::MAX, u16::MAX, u16::MAX, [0xFF; 8]))
         );
-        // What follows the closing brace is not looked at.
-        assert_eq!(
-            guid("{01234567-89ab-cdef-0123-456789abcdef}\\rest"),
-            Some(expected)
-        );
         // What `guid_text` prints reads back.
         let text = crate::string::guid_text(expected.0, expected.1, expected.2, &expected.3);
         assert_eq!(guid_from_text(text.into_iter()), Some(expected));
@@ -550,6 +554,8 @@ mod tests {
         for text in [
             "",
             "{",
+            "{01234567-89ab-cdef-0123-456789abcdef}\\rest",
+            "{01234567-89ab-cdef-0123-456789abcdef}0",
             "01234567-89ab-cdef-0123-456789abcdef",
             "{01234567-89ab-cdef-0123-456789abcdef",
             "{01234567-89ab-cdef-0123-456789abcde}",
@@ -602,12 +608,12 @@ mod tests {
         // 2000-02-29 12:34:56.789, a Tuesday.
         let in_day = ((12 * 60 + 34) * 60 + 56) * 10_000_000 + 789 * 10_000;
         assert_eq!(
-            time_fields(time_of(2000, 2, 29, in_day).0),
+            time_fields(time_of(2000, 2, 29, in_day).0.cast_signed()),
             [2000, 2, 29, 12, 34, 56, 789, 2]
         );
         // 2026-11-26, a Thursday.
         assert_eq!(
-            time_fields(time_of(2026, 11, 26, 0).0),
+            time_fields(time_of(2026, 11, 26, 0).0.cast_signed()),
             [2026, 11, 26, 0, 0, 0, 0, 4]
         );
     }
@@ -625,7 +631,7 @@ mod tests {
                 };
                 for day in [1, last] {
                     let (time, days) = time_of(year, month, day, 0);
-                    let fields = time_fields(time);
+                    let fields = time_fields(time.cast_signed());
                     assert_eq!(
                         fields[..3],
                         [year as i16, month as i16, day as i16],

@@ -14,7 +14,9 @@
 //!
 //! # Where Microsoft's documentation stops
 //!
-//! Read from the kernel NK follows (10.0.19041):
+//! The rules are what `ntdll.dll` of Windows 10 19045.2006, which exports
+//! the same routines, answered (`oracle/user/rtl.txt`, to which
+//! `oracle_tests` holds NK):
 //!
 //! - `RtlFindSetBits` starts at the hint itself, not at its byte; a hint
 //!   at or past the size is zero; a search that fails above the hint
@@ -29,11 +31,12 @@
 //!   stores zero. All of them return a length of zero then.
 //! - `RtlCopyBitMap` copies as many bits as the source has and the
 //!   target has room for after the target bit.
-//! - `RtlInterlockedSetClearRun` takes a run only if every bit of it is
-//!   clear, and gives back the part it took when it meets a set bit.
+//! - Of several clear runs of the greatest length,
+//!   `RtlFindLongestRunClear` answers the first.
 //!
-//! INFERRED: of several clear runs of the greatest length,
-//! `RtlFindLongestRunClear` answers the first.
+//! `RtlInterlockedSetClearRun` (`wdm.h`), which `ntdll.dll` does not
+//! export, sets a run of bits if all of them are clear, and says whether
+//! it did; when it meets a set bit it gives back the part it took.
 
 /// A bitmap's buffer, where it lies.
 pub trait Bits {
@@ -271,8 +274,7 @@ pub fn find_set<B: Bits + ?Sized>(bits: &B, size: u32, count: u32, hint: u32) ->
     find(bits, size, count, hint, true)
 }
 
-/// `RtlFindClearBits`: [`find_set`] for clear bits, the same search in
-/// the pinned kernel.
+/// `RtlFindClearBits`: [`find_set`] for clear bits.
 pub fn find_clear<B: Bits + ?Sized>(bits: &B, size: u32, count: u32, hint: u32) -> Option<u32> {
     find(bits, size, count, hint, false)
 }
