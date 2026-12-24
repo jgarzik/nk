@@ -62151,10 +62151,10 @@
  "services": {
   "note": "NT system service dispatch table (SSDT) entries registered in kernel/syscall/mod.rs",
   "total": 471,
-  "implemented": 269,
-  "partial": 91,
+  "implemented": 275,
+  "partial": 92,
   "traps": 0,
-  "missing": 111,
+  "missing": 104,
   "registered": [
    {
     "number": 0,
@@ -62867,6 +62867,11 @@
     "state": "implemented"
    },
    {
+    "number": 165,
+    "name": "NtCreateDebugObject",
+    "state": "implemented"
+   },
+   {
     "number": 166,
     "name": "NtCreateDirectoryObject",
     "state": "partial"
@@ -62900,6 +62905,11 @@
     "number": 175,
     "name": "NtCreateKeyTransacted",
     "state": "partial"
+   },
+   {
+    "number": 176,
+    "name": "NtCreateKeyedEvent",
+    "state": "implemented"
    },
    {
     "number": 177,
@@ -63297,6 +63307,11 @@
     "state": "partial"
    },
    {
+    "number": 291,
+    "name": "NtOpenKeyedEvent",
+    "state": "implemented"
+   },
+   {
     "number": 292,
     "name": "NtOpenMutant",
     "state": "implemented"
@@ -63587,6 +63602,11 @@
     "state": "partial"
    },
    {
+    "number": 366,
+    "name": "NtReleaseKeyedEvent",
+    "state": "implemented"
+   },
+   {
     "number": 367,
     "name": "NtReleaseWorkerFactoryWorker",
     "state": "partial"
@@ -63709,6 +63729,11 @@
    {
     "number": 404,
     "name": "NtSetIRTimer",
+    "state": "implemented"
+   },
+   {
+    "number": 405,
+    "name": "NtSetInformationDebugObject",
     "state": "implemented"
    },
    {
@@ -63944,6 +63969,16 @@
    {
     "number": 464,
     "name": "NtWaitForAlertByThreadId",
+    "state": "implemented"
+   },
+   {
+    "number": 465,
+    "name": "NtWaitForDebugEvent",
+    "state": "partial"
+   },
+   {
+    "number": 466,
+    "name": "NtWaitForKeyedEvent",
     "state": "implemented"
    },
    {
