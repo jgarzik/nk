@@ -58,12 +58,12 @@ flush so recovery logs are never prematurely overwritten.
   `deletes_at_passive()`, routes `SecurityProcedure` to `HIVE`'s persisted
   `Key::security`, and every mutation path marks the owning hive dirty and
   notifies watches.
-- **A hive's files are found once:** The path a hive is loaded by is
-  followed when it is loaded, as the caller sees it. The mount keeps the
-  `\Device\...` path of the file that was opened, for the flushes, the logs
-  beside it and `Control\hivelist`, and keeps the file open, not shared for
-  deletion, until the hive is unloaded. No link, reparse point or `\??` that
-  changes afterwards sends a flush elsewhere.
+- **A hive's files are opened once:** `NtLoadKey` opens the hive file by the
+  path the caller gives, as the caller sees it, and `.LOG1` and `.LOG2`
+  beside the file that was opened, by its `\Device\...` path. The mount keeps
+  the three open until the hive is unloaded and every flush goes through
+  them: no name is looked up again. The hive file is not shared for deletion
+  and the logs are not shared. Logs that are missing are made at load.
 - **Key-change watches (`ZwNotifyChangeKey`):** Supports sync and async
   watches (async returns `STATUS_PENDING`, triggers once with
   `STATUS_NOTIFY_ENUM_DIR`, writes user IOSB via `DeferredUserOut`, and
@@ -83,5 +83,6 @@ flush so recovery logs are never prematurely overwritten.
 | Area | NK behavior vs. Windows 10 |
 | --- | --- |
 | `RTL_QUERY_REGISTRY_TYPECHECK` | Enforced when explicitly requested; no untrusted-hive distinction (`RtlQueryRegistryValues` and `Ex` share one path). |
+| Hive logs that are reparse points | `NtLoadKey` refuses them with `STATUS_ACCESS_DENIED` before writing anything. Windows follows a symbolic link and writes the log to where it leads. Hard links are followed by both. |
 | `RTL_REGISTRY_USER` | Resolves to `\Registry\User\.Default` (single system user). |
 | Hardware description subkeys | Populates `ACPI BIOS`, `PCI`, and `CentralProcessor\<n>` only (no legacy ISA, BIOS, or video subkeys). |

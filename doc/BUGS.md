@@ -119,6 +119,13 @@ the key is seen by everybody before the transaction is committed, and
 stays when it is rolled back, although `NtRollbackRegistryTransaction` and
 `NtRollbackTransaction` succeed.
 
+### A hive whose file is marked read-only is not written
+
+`NtLoadKey` of a file with the read-only attribute succeeds, and every flush
+of the hive fails with `STATUS_ACCESS_DENIED`: the file system refuses the
+open for writing and the mount goes on with one for reading. Windows loads
+such a hive, and a value set in it is there when it is loaded again.
+
 ### UI-language services answer for one fixed language
 
 `NtQueryDefaultUILanguage`, `NtQueryInstallUILanguage` and

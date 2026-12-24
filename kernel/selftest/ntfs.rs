@@ -37,7 +37,7 @@ pub(super) static READ: Group = Group {
 };
 
 pub(super) static WRITE: Group = Group {
-    names: &["ntfs.write"],
+    names: &["ntfs.hive", "ntfs.write"],
     run: run_write,
     manual: true,
 };
@@ -616,6 +616,199 @@ impl Drop for SubdirWatch {
 
 /// The creation time of `path`, opened with `disposition`; a file this
 /// makes is deleted again when the handle closes.
+/// The files of a hive that a user puts beside one another and names as they
+/// like. A log that is a reparse point is refused and neither it nor what it
+/// leads to is touched; a name that is no text is that file and no other.
+fn hive_files() -> Result<(), &'static str> {
+    use super::dos_devices::expect;
+    use crate::io::file::{Extra, KernelFile};
+    use crate::syscall::nt;
+    use nk_ntabi::io::UNICODE_STRING;
+    use nk_ntabi::ob::{Handle, OBJ_CASE_INSENSITIVE, OBJECT_ATTRIBUTES};
+    const FSCTL_SET_REPARSE_POINT: u32 = 0x0009_00A4;
+    const FSCTL_DELETE_REPARSE_POINT: u32 = 0x0009_00AC;
+    const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
+    const FILE_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const VICTIM: &[u8] = b"not a log";
+    const OLD_LOG: usize = 1 << 20;
+    let wide = |text: &str| -> Vec<u16> { text.encode_utf16().collect() };
+    let joined =
+        |a: &[u16], b: &str| -> Vec<u16> { a.iter().copied().chain(b.encode_utf16()).collect() };
+    let open = |name: &[u16], disposition: u32| {
+        let request = OpenRequest {
+            desired_access: GENERIC_READ | GENERIC_WRITE | DELETE_ACCESS | SYNCHRONIZE,
+            share_access: SHARE_ALL,
+            disposition,
+            create_options: OpenRequest::new("").create_options | FILE_OPEN_REPARSE_POINT,
+            ..OpenRequest::new("")
+        };
+        KernelFile::open_kernel_wide(&request, name, Extra::default()).map(|(file, _)| file)
+    };
+    let make = |name: &[u16], bytes: &[u8]| {
+        let file = open(name, FILE_CREATE).map_err(|_| "a file could not be made")?;
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        file.write_at(0, bytes)
+            .map(|_| ())
+            .map_err(|_| "a file could not be written")
+    };
+    // Up to `N` bytes of what the file has.
+    let first = |name: &[u16]| -> Result<Vec<u8>, &'static str> {
+        let file = open(name, FILE_OPEN).map_err(|_| "a file is not there")?;
+        let mut bytes = vec![0u8; 16 * 1024];
+        let read = file
+            .read_at(0, &mut bytes)
+            .map_err(|_| "a file could not be read")?;
+        bytes.truncate(read.information);
+        Ok(bytes)
+    };
+    let delete = |name: &[u16]| {
+        open(name, FILE_OPEN)
+            .map_err(|_| "a file to delete is not there")?
+            .set_information(FILE_DISPOSITION_INFORMATION, &[1])
+            .map(|_| ())
+            .map_err(|_| "a file could not be deleted")
+    };
+    fn with<R>(name: &[u16], f: impl FnOnce(*const OBJECT_ATTRIBUTES) -> R) -> R {
+        let bytes = (name.len() * 2) as u16;
+        let name = UNICODE_STRING {
+            Length: bytes,
+            MaximumLength: bytes,
+            Buffer: name.as_ptr().cast_mut(),
+        };
+        f(&OBJECT_ATTRIBUTES {
+            Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+            RootDirectory: Handle::NULL.as_raw(),
+            ObjectName: &raw const name,
+            Attributes: OBJ_CASE_INSENSITIVE,
+            SecurityDescriptor: core::ptr::null_mut(),
+            SecurityQualityOfService: core::ptr::null_mut(),
+        })
+    }
+    let key_name = wide("\\Registry\\Machine\\NkHive");
+    let load = |file: &[u16]| {
+        with(&key_name, |key| {
+            // SAFETY: the attributes and the names outlive the call.
+            with(file, |file| unsafe { nt::NtLoadKey(key, file) })
+        })
+    };
+    // SAFETY: the attributes and the name outlive the call.
+    let unload = || with(&key_name, |key| unsafe { nt::NtUnloadKey(key) });
+    let image = {
+        let mut hive = nk_registry::Hive::new();
+        let root = hive.root().map_err(|_| "no hive")?;
+        nk_registry::save::save(&hive, root, 1).map_err(|_| "a hive could not be written")?
+    };
+
+    // A log that is a symbolic link to another file.
+    let hive = wide("\\??\\C:\\NKLINK.DAT");
+    let log = joined(&hive, ".LOG1");
+    let victim = wide("\\??\\C:\\VICTIM.DAT");
+    make(&hive, &image)?;
+    make(&victim, VICTIM)?;
+    make(&log, &[])?;
+    // REPARSE_DATA_BUFFER: the name to follow, then the one to show.
+    let target: Vec<u8> = victim.iter().flat_map(|unit| unit.to_le_bytes()).collect();
+    let length = target.len() as u16;
+    let mut data = Vec::new();
+    data.extend_from_slice(&IO_REPARSE_TAG_SYMLINK.to_le_bytes());
+    data.extend_from_slice(&(12 + 2 * length).to_le_bytes());
+    data.extend_from_slice(&[0; 2]);
+    for field in [0, length, length, length, 0, 0] {
+        data.extend_from_slice(&field.to_le_bytes());
+    }
+    data.extend_from_slice(&target);
+    data.extend_from_slice(&target);
+    let control = |code: u32, data: &[u8]| {
+        let (file, _) = file::open(&OpenRequest {
+            create_options: OpenRequest::new("").create_options | FILE_OPEN_REPARSE_POINT,
+            ..OpenRequest::new("\\??\\C:\\NKLINK.DAT.LOG1")
+        })
+        .map_err(|_| "the log is not there")?;
+        let done = file::fs_control(file, code, data, &mut []);
+        file::close(file);
+        let status = done.map_or_else(|error| error.status().as_raw(), |done| done.status);
+        expect("a reparse point set or deleted", status, STATUS_SUCCESS)
+    };
+    control(FSCTL_SET_REPARSE_POINT, &data)?;
+    let loaded = load(&hive);
+    if loaded == STATUS_SUCCESS {
+        unload();
+    }
+    expect("NtLoadKey with a linked log", loaded, STATUS_ACCESS_DENIED)?;
+    control(
+        FSCTL_DELETE_REPARSE_POINT,
+        &[&IO_REPARSE_TAG_SYMLINK.to_le_bytes()[..], &[0; 4]].concat(),
+    )?;
+    if first(&victim)? != VICTIM {
+        return Err("a refused log was written to");
+    }
+    for name in [&hive, &log, &victim] {
+        delete(name)?;
+    }
+
+    // An unpaired surrogate, a log longer than what a flush puts there, and
+    // the file that a careless conversion of the name leads to.
+    let mut hive = wide("\\??\\C:\\NK");
+    let mut other = hive.clone();
+    hive.push(0xD800);
+    other.push(0xFFFD);
+    let log = joined(&hive, ".LOG1");
+    make(&hive, &image)?;
+    make(&log, &vec![0u8; OLD_LOG])?;
+    make(&other, VICTIM)?;
+    expect("NtLoadKey", load(&hive), STATUS_SUCCESS)?;
+    let flushed = (|| {
+        let mut key = Handle::NULL;
+        let opened = with(&key_name, |oa| {
+            // SAFETY: the handle and the attributes outlive the call.
+            unsafe { nt::NtOpenKey(&raw mut key, 0x000F_003F, oa) }
+        });
+        expect("NtOpenKey", opened, STATUS_SUCCESS)?;
+        let mut text = wide("NkValue");
+        let name = UNICODE_STRING {
+            Length: 14,
+            MaximumLength: 14,
+            Buffer: text.as_mut_ptr(),
+        };
+        let value = 7u32;
+        // SAFETY: the name and the value outlive the call.
+        let set =
+            unsafe { nt::NtSetValueKey(key, &raw const name, 0, 4, (&raw const value).cast(), 4) };
+        let flushed = nt::NtFlushKey(key);
+        nt::NtClose(key);
+        expect("NtSetValueKey", set, STATUS_SUCCESS)?;
+        expect("NtFlushKey", flushed, STATUS_SUCCESS)?;
+        if open(&log, FILE_OPEN).is_ok() {
+            return Err("a mounted hive's log could be opened");
+        }
+        Ok(())
+    })();
+    expect("NtUnloadKey", unload(), STATUS_SUCCESS)?;
+    flushed?;
+    if !first(&hive)?.windows(7).any(|bytes| bytes == b"NkValue") {
+        return Err("a hive was not flushed to the file it was loaded from");
+    }
+    if first(&other)? != VICTIM {
+        return Err("a hive was flushed to a file of another name");
+    }
+    let log_size = {
+        let file = open(&log, FILE_OPEN).map_err(|_| "the log is not there")?;
+        let mut standard = [0u8; 24];
+        file.query_information(5, &mut standard)
+            .map_err(|_| "the log has no size")?;
+        u64::from_le_bytes(standard[8..16].try_into().map_err(|_| "a size")?)
+    };
+    if !first(&log)?.starts_with(b"regf") || log_size >= OLD_LOG as u64 {
+        return Err("a log is not what the last flush put there");
+    }
+    for name in [&hive, &log, &other, &joined(&hive, ".LOG2")] {
+        delete(name)?;
+    }
+    Ok(())
+}
+
 fn creation_time(path: &str, disposition: u32) -> Result<u64, &'static str> {
     let req = OpenRequest {
         desired_access: FILE_READ_ATTRIBUTES | DELETE_ACCESS | SYNCHRONIZE,
@@ -918,6 +1111,7 @@ fn run_write(r: &mut Report, _: &BootInfo) {
         r.fail("ntfs.write", format_args!("{why}"));
         return;
     }
+    r.check("ntfs.hive", hive_files);
     r.check("ntfs.write", write_proof);
 }
 
