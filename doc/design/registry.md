@@ -77,6 +77,10 @@ flush so recovery logs are never prematurely overwritten.
 - **Unloading:** A hive is flushed first, and goes if that fails, as on
   Windows, with what was not written. Only a flush that had no memory keeps it,
   unless the unload is forced.
+- **Key security:** A key without a descriptor of its own is guarded by that
+  of the nearest key above it (`Hive::guard`); `\Registry` carries the one
+  Windows puts on its volatile keys, so every key NK makes itself is
+  read-only to all but SYSTEM and administrators.
 - **Key-change watches (`ZwNotifyChangeKey`):** Supports sync and async
   watches (async returns `STATUS_PENDING`, triggers once with
   `STATUS_NOTIFY_ENUM_DIR`, writes user IOSB via `DeferredUserOut`, and

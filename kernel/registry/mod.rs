@@ -183,7 +183,7 @@ unsafe extern "C" fn key_security_procedure(
                 Err(st) => return st,
             };
             match commit_hive(|hive| {
-                let old_slice = hive.security(key).map_err(status)?;
+                let old_slice = hive.guard(key).map_err(status)?;
                 let old = if old_slice.is_empty() {
                     crate::security::Copies::empty()
                 } else {
@@ -211,7 +211,7 @@ unsafe extern "C" fn key_security_procedure(
             }
             let copy = {
                 let hive = HIVE.read();
-                let sd_slice = match hive.security(key) {
+                let sd_slice = match hive.guard(key) {
                     Ok(s) => s,
                     Err(e) => return status(e).as_raw(),
                 };
@@ -582,13 +582,15 @@ fn refusal(error: ImportError) -> &'static str {
     }
 }
 
-/// Security descriptor Windows 10 19045 puts on `\Registry\Machine\HARDWARE`
-/// and its volatile subkeys (`CmpHiveRootSecurityDescriptor`, verified on the
+/// Security descriptor of `\Registry`, which guards every key below it that
+/// has none of its own: the keys NK makes, since those of a hive have theirs.
+/// It is the one Windows 10 19045 puts on `\Registry\Machine\HARDWARE` and
+/// its volatile subkeys (`CmpHiveRootSecurityDescriptor`, verified on the
 /// reference Windows 10 oracle): `SYSTEM` and `Administrators` get full key
 /// access (`KA`), while `Everyone` (`WD`), `RESTRICTED` (`RC`), `ALL
 /// APPLICATION PACKAGES` (`AC`), and the `lpacRegistryRead` capability SID
 /// inherit `KEY_READ` (`KR`).
-const HARDWARE_ROOT_SDDL: &str = "O:SYG:SYD:(A;CI;KA;;;SY)(A;CI;KA;;;BA)(A;CI;KR;;;WD)\
+const ROOT_SDDL: &str = "O:SYG:SYD:(A;CI;KA;;;SY)(A;CI;KA;;;BA)(A;CI;KR;;;WD)\
     (A;CI;KR;;;RC)(A;CI;KR;;;AC)\
     (A;CI;KR;;;S-1-15-3-1024-1065365936-1281604716-3511738428-1654721687-432734479-3232135806-4053264122-3456934681)";
 
@@ -606,8 +608,8 @@ fn build(
 ) -> Result<KeyId, &'static str> {
     const NO_MEMORY: &str = "no memory for the registry";
     let now = now();
-    let hardware_sd = nk_security::sddl::parse(HARDWARE_ROOT_SDDL)
-        .map_err(|_| "invalid HARDWARE registry security descriptor")?;
+    let root_sd =
+        nk_security::sddl::parse(ROOT_SDDL).map_err(|_| "invalid registry security descriptor")?;
     // Make a key if it is not there, stamped as made now.
     let make = |hive: &mut Hive, from: KeyId, path: &str| {
         let (key, new) = hive.create(from, &wide(path))?;
@@ -617,12 +619,9 @@ fn build(
         Ok::<KeyId, Error>(key)
     };
     let root = hive.root().map_err(|_| NO_MEMORY)?;
+    hive.set_security(root, &root_sd).map_err(|_| NO_MEMORY)?;
     for path in SKELETON {
-        let key = make(hive, root, path).map_err(|_| NO_MEMORY)?;
-        if path.starts_with("MACHINE\\HARDWARE") {
-            hive.set_security(key, &hardware_sd)
-                .map_err(|_| NO_MEMORY)?;
-        }
+        make(hive, root, path).map_err(|_| NO_MEMORY)?;
     }
     let cur_ver = hive
         .open(
@@ -1891,22 +1890,9 @@ fn create_below_id(
         return Err(nk_ntabi::nt_err!(STATUS_ACCESS_DENIED));
     }
     let assigned_bytes = if let Some(tok) = caller_token {
-        // Walk up ancestors from `parent_key` to inherit the nearest persisted
-        // key SD, as Windows' `CmpAssignSecurityToKcb` does via `SeAssignSecurity`.
-        let mut parent_sd_slice: Option<&[u8]> = None;
-        let mut cur = parent_key;
-        loop {
-            if let Ok(sec) = hive.security(cur)
-                && !sec.is_empty()
-            {
-                parent_sd_slice = Some(sec);
-                break;
-            }
-            match hive.parent(cur) {
-                Ok(parent) if parent != cur => cur = parent,
-                _ => break,
-            }
-        }
+        // Inherit from the parent's descriptor or the nearest one above it, as
+        // Windows' `CmpAssignSecurityToKcb` does via `SeAssignSecurity`.
+        let parent_sd_slice = hive.guard(parent_key).ok().filter(|sd| !sd.is_empty());
         let parent_parts = match parent_sd_slice {
             None => None,
             Some(raw) => match nk_security::parse_relative(raw) {

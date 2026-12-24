@@ -2742,8 +2742,9 @@ fn acl_enforcement_on_thread() -> Result<(), &'static str> {
         ZwClose(key_reused_h);
         // With default SDs, a key recreated as SYSTEM with a null SD
         // receives SYSTEM's default DACL (denying non-admin `KEY_SET_VALUE`),
-        // whereas recreating it while impersonating `user_tok` (no default
-        // DACL) succeeds without inheriting the deleted slot's stale DACL.
+        // whereas one recreated while impersonating `user_tok` (no default
+        // DACL) inherits that of the keys above, which lets everyone read;
+        // the deleted slot's stale DACL would let only SYSTEM.
         if st_reused_open != STATUS_ACCESS_DENIED {
             return Err("se.acl: SYSTEM-recreated key with null SD did not enforce default DACL");
         }
@@ -2764,7 +2765,7 @@ fn acl_enforcement_on_thread() -> Result<(), &'static str> {
         let mut kreused_u2 = nk_ntabi::ob::Handle::NULL;
         let st_reused_open_u = if st_recreate_u == STATUS_SUCCESS {
             // SAFETY: valid kernel pointers.
-            unsafe { ZwOpenKey(&raw mut kreused_u2, KEY_SET_VALUE, &raw const key_open_oa) }
+            unsafe { ZwOpenKey(&raw mut kreused_u2, KEY_QUERY_VALUE, &raw const key_open_oa) }
         } else {
             st_recreate_u
         };
