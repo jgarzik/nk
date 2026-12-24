@@ -113,6 +113,12 @@ object::open_by_name(path, root_handle, access, mode)
   whose `\??` it is, and again if it comes there, so that finding out costs
   the other paths nothing. Device interface links are made in `\GLOBAL??`
   whoever enables the interface.
+- **Creation by a caller** (`object::Creation`): the access checks of the
+  directories a new name's path leads through cannot be made with the
+  namespace locked, and a link or a device map on the way can change before
+  the insertion. The insertion, under the exclusive lock, goes ahead only if
+  the path leads through the directories that were checked, and has them
+  checked anew otherwise.
 - **Whose `\??`** (`dos_devices::Whose`): what the kernel opens for itself
   (driver and system images, a paging file, its registry hives) is looked for
   in `\GLOBAL??`, whichever thread it runs on, so that no caller leads it to a

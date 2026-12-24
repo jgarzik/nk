@@ -746,7 +746,7 @@ pub(super) fn create_link_as(
     let permanent = (attributes & nk_ntabi::ob::OBJ_PERMANENT) != 0;
     let exclusive = (attributes & nk_ntabi::ob::OBJ_EXCLUSIVE) != 0;
     let case_insensitive = is_case_insensitive(attributes, Some(&object::SYMBOLIC_LINK_TYPE));
-    check_namespace_create(
+    let creation = Creation::check(
         start,
         path,
         false,
@@ -781,21 +781,13 @@ pub(super) fn create_link_as(
         }
         return Ok(link);
     }
-    with_dos_devices(Whose::caller(attributes), |dos| {
-        let mut ns = NAMESPACE.lock();
-        let start_dir = match start {
-            Some(dir) => Some(
-                dir_of(&ns, dir.as_ptr().addr()).ok_or(nk_ntabi::nt_err!(STATUS_INVALID_HANDLE))?,
-            ),
-            None => None,
-        };
-        let options = dos.options(&ns, tree_options(case_insensitive, false));
+    creation.insert(|ns, start, options| {
         let dir = ns
             .tree
-            .insert_link(start_dir, path, options, target, Entry(link_raw, true))?;
+            .insert_link(start, path, options, target, Entry(link_raw, true))?;
         // SAFETY: `link_raw` is a newly created named symbolic link object.
         unsafe { object::set_permanent(link_raw, permanent) };
-        let parent = directory(&ns, dir);
+        let parent = directory(ns, dir);
         // SAFETY: `link_raw` is a named symbolic link just inserted into `parent`.
         unsafe { object::entered(link_raw, parent) };
         let _ns_ref = link.clone().into_typed_raw();
@@ -1745,104 +1737,206 @@ pub(crate) unsafe fn open_by_name_with_state(
     ))
 }
 
-/// Make a directory object: called `path` (absolute, or relative to
-/// the directory object `start`), or without a name if `path` is
-/// empty. `permanent` is `OBJ_PERMANENT`. If the name is taken the
-/// creation fails, unless `open_if` (`OBJ_OPENIF`) and a directory
-/// has it: that directory is then the result. Attaches an optional
-/// self-relative security descriptor `sd` before inserting into the
-/// namespace. Returns the directory with a reference for the caller,
-/// and whether it existed already.
-/// Enforce `OBJ_PERMANENT` (`SeCreatePermanentPrivilege`), intermediate
-/// `DIRECTORY_TRAVERSE`, and parent `DIRECTORY_CREATE_OBJECT` /
-/// `DIRECTORY_CREATE_SUBDIRECTORY` checks for `UserMode` namespace insertions.
-fn check_namespace_create(
-    start: Option<&ObRef<object::DirectoryBody>>,
-    path: &[u16],
+/// An entry about to be made in the namespace, which the caller has been
+/// allowed to make.
+///
+/// Where a path leads can change between the access checks, which may not be
+/// made under the namespace's lock, and the insertion: another thread can
+/// give a symbolic link on the way or the process's DOS device map to another
+/// directory. So [`Creation::insert`] goes by the directories that were
+/// checked, and has the checks made anew for a path that leads elsewhere by
+/// then.
+struct Creation<'a> {
+    start: Option<&'a ObRef<object::DirectoryBody>>,
+    path: &'a [u16],
     is_directory: bool,
     attributes: u32,
     case_insensitive: bool,
     mode: crate::syscall::capture::PreviousMode,
-) -> Result<(), NtError> {
-    const DIRECTORY_TRAVERSE: u32 = 0x0002;
-    const DIRECTORY_CREATE_OBJECT: u32 = 0x0004;
-    const DIRECTORY_CREATE_SUBDIRECTORY: u32 = 0x0008;
-    if !mode.is_user() {
-        return Ok(());
+    /// `None` if there was nothing to check.
+    allowed: Option<Allowed>,
+}
+
+/// Where a path led when its creation was allowed. The references keep the
+/// directories' addresses theirs.
+struct Allowed {
+    /// The directories that `DIRECTORY_TRAVERSE` was checked on, if it was.
+    through: Option<Vec<ObRef>>,
+    /// The one the new entry goes into.
+    parent: ObRef,
+    /// Whether an entry may be made there. If not, the name was taken, and
+    /// what has it may be opened.
+    create: bool,
+}
+
+/// Where a path to be created leads.
+struct Destination {
+    through: Vec<DirId>,
+    parent: DirId,
+    exists: bool,
+}
+
+/// `start` as a directory of the tree.
+fn start_of(
+    ns: &Namespace,
+    start: Option<&ObRef<object::DirectoryBody>>,
+) -> Result<Option<DirId>, NtError> {
+    start
+        .map(|dir| {
+            dir_of(ns, dir.as_ptr().addr()).ok_or(nk_ntabi::nt_err!(STATUS_OBJECT_TYPE_MISMATCH))
+        })
+        .transpose()
+}
+
+fn destination(
+    ns: &Namespace,
+    start: Option<DirId>,
+    path: &[u16],
+    options: Options,
+) -> Result<Destination, Refused> {
+    let mut through = Vec::new();
+    let outcome = ns
+        .tree
+        .lookup_with_visited(start, path, own(options), &mut through);
+    if matches!(outcome, Err(Error::DosDevicesUnsaid)) {
+        return Err(Refused::DosDevicesUnsaid);
     }
-    if attributes & nk_ntabi::ob::OBJ_PERMANENT != 0
-        && !crate::security::access::single_privilege_check(
-            nk_ntabi::se::LUID {
-                LowPart: u32::try_from(nk_security::token::SE_CREATE_PERMANENT_PRIVILEGE)
-                    .unwrap_or(u32::MAX),
-                HighPart: 0,
-            },
+    Ok(Destination {
+        exists: matches!(&outcome, Ok(found) if found.remainder.is_empty()),
+        parent: through.last().copied().or(start).unwrap_or(DirId::ROOT),
+        through,
+    })
+}
+
+impl Allowed {
+    /// Whether `to` is what was allowed.
+    fn covers(&self, ns: &Namespace, to: &Destination) -> bool {
+        let same = |held: &ObRef, dir: DirId| held.raw_body() == directory(ns, dir);
+        same(&self.parent, to.parent)
+            && self.through.as_ref().is_none_or(|held| {
+                held.len() == to.through.len()
+                    && held
+                        .iter()
+                        .zip(&to.through)
+                        .all(|(held, &dir)| same(held, dir))
+            })
+            && (to.exists || self.create)
+    }
+}
+
+/// How many times the checks of one creation are made before a path that
+/// leads elsewhere each time is refused.
+const CREATE_TRIES: usize = 16;
+
+impl<'a> Creation<'a> {
+    /// Enforce `OBJ_PERMANENT` (`SeCreatePermanentPrivilege`), intermediate
+    /// `DIRECTORY_TRAVERSE`, and parent `DIRECTORY_CREATE_OBJECT` /
+    /// `DIRECTORY_CREATE_SUBDIRECTORY` rights for a `UserMode` caller.
+    fn check(
+        start: Option<&'a ObRef<object::DirectoryBody>>,
+        path: &'a [u16],
+        is_directory: bool,
+        attributes: u32,
+        case_insensitive: bool,
+        mode: crate::syscall::capture::PreviousMode,
+    ) -> Result<Self, NtError> {
+        if mode.is_user()
+            && attributes & nk_ntabi::ob::OBJ_PERMANENT != 0
+            && !crate::security::access::single_privilege_check(
+                nk_ntabi::se::LUID {
+                    LowPart: u32::try_from(nk_security::token::SE_CREATE_PERMANENT_PRIVILEGE)
+                        .unwrap_or(u32::MAX),
+                    HighPart: 0,
+                },
+                mode,
+            )
+        {
+            return Err(nk_ntabi::nt_err!(STATUS_PRIVILEGE_NOT_HELD));
+        }
+        let mut creation = Self {
+            start,
+            path,
+            is_directory,
+            attributes,
+            case_insensitive,
             mode,
-        )
-    {
-        return Err(nk_ntabi::nt_err!(STATUS_PRIVILEGE_NOT_HELD));
-    }
-    if path.is_empty() {
-        return Ok(());
-    }
-    let need_traverse = !crate::security::subject_has_traverse_privilege();
-    let options = own(tree_options(case_insensitive, false));
-    let (visited_refs, parent_ref, already_exists) =
-        with_dos_devices(Whose::caller(attributes), |dos| {
-            let ns = NAMESPACE.read();
-            let start_id = match start {
-                None => None,
-                Some(dir) => Some(
-                    dir_of(&ns, dir.as_ptr().addr())
-                        .ok_or(nk_ntabi::nt_err!(STATUS_OBJECT_TYPE_MISMATCH))?,
-                ),
-            };
-            let mut visited_ids = Vec::new();
-            let outcome = ns.tree.lookup_with_visited(
-                start_id,
-                path,
-                dos.options(&ns, options),
-                &mut visited_ids,
-            );
-            if matches!(outcome, Err(Error::DosDevicesUnsaid)) {
-                return Err(Refused::DosDevicesUnsaid);
-            }
-            let mut visited_refs = Vec::new();
-            if need_traverse {
-                if visited_refs.try_reserve(visited_ids.len()).is_err() {
-                    return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES).into());
-                }
-                for dir_id in &visited_ids {
-                    let dir_body = directory(&ns, *dir_id);
-                    // SAFETY: directory is live while `ns` read lock is held.
-                    visited_refs.push(unsafe { ObRef::new(dir_body) });
-                }
-            }
-            let exists = matches!(&outcome, Ok(o) if o.remainder.is_empty());
-            let parent_ref = if let Some(&id) = visited_ids.last() {
-                let parent_body = directory(&ns, id);
-                // SAFETY: directory is live while `ns` read lock is held.
-                unsafe { ObRef::new(parent_body) }
-            } else if let Some(dir) = start {
-                dir.clone().into_untyped()
-            } else {
-                // SAFETY: root directory is live while `ns` read lock is held.
-                unsafe { ObRef::new(ns.root.0) }
-            };
-            Ok((visited_refs, parent_ref, exists))
-        })?;
-    for dir_ref in &visited_refs {
-        dir_ref.check_access(DIRECTORY_TRAVERSE, mode, false)?;
-    }
-    if attributes & nk_ntabi::ob::OBJ_OPENIF == 0 || !already_exists {
-        let create_right = if is_directory {
-            DIRECTORY_CREATE_SUBDIRECTORY
-        } else {
-            DIRECTORY_CREATE_OBJECT
+            allowed: None,
         };
-        parent_ref.check_access(create_right, mode, false)?;
+        creation.allow()?;
+        Ok(creation)
     }
-    Ok(())
+
+    /// Check the directories the path leads through now.
+    fn allow(&mut self) -> Result<(), NtError> {
+        const DIRECTORY_TRAVERSE: u32 = 0x0002;
+        const DIRECTORY_CREATE_OBJECT: u32 = 0x0004;
+        const DIRECTORY_CREATE_SUBDIRECTORY: u32 = 0x0008;
+        if !self.mode.is_user() || self.path.is_empty() {
+            return Ok(());
+        }
+        let need_traverse = !crate::security::subject_has_traverse_privilege();
+        let allowed = with_dos_devices(Whose::caller(self.attributes), |dos| {
+            let ns = NAMESPACE.read();
+            let options = dos.options(&ns, tree_options(self.case_insensitive, false));
+            let to = destination(&ns, start_of(&ns, self.start)?, self.path, options)?;
+            // SAFETY: a directory of the tree is live while the lock is held.
+            let hold = |dir: DirId| unsafe { ObRef::new(directory(&ns, dir)) };
+            let through = if need_traverse {
+                let mut held = Vec::new();
+                held.try_reserve_exact(to.through.len())
+                    .map_err(|_| nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES))?;
+                held.extend(to.through.iter().copied().map(hold));
+                Some(held)
+            } else {
+                None
+            };
+            Ok(Allowed {
+                through,
+                parent: hold(to.parent),
+                create: self.attributes & nk_ntabi::ob::OBJ_OPENIF == 0 || !to.exists,
+            })
+        })?;
+        for dir in allowed.through.iter().flatten() {
+            dir.check_access(DIRECTORY_TRAVERSE, self.mode, false)?;
+        }
+        if allowed.create {
+            let right = if self.is_directory {
+                DIRECTORY_CREATE_SUBDIRECTORY
+            } else {
+                DIRECTORY_CREATE_OBJECT
+            };
+            allowed.parent.check_access(right, self.mode, false)?;
+        }
+        self.allowed = Some(allowed);
+        Ok(())
+    }
+
+    /// Do `insert` with the namespace locked, given the directory the path is
+    /// relative to and how to read it, once the path leads to where the
+    /// checks were made.
+    fn insert<R>(
+        mut self,
+        mut insert: impl FnMut(&mut Namespace, Option<DirId>, Options) -> Result<R, Refused>,
+    ) -> Result<R, NtError> {
+        for _ in 0..CREATE_TRIES {
+            let done = with_dos_devices(Whose::caller(self.attributes), |dos| {
+                let mut ns = NAMESPACE.lock();
+                let start = start_of(&ns, self.start)?;
+                let options = dos.options(&ns, tree_options(self.case_insensitive, false));
+                if let Some(allowed) = &self.allowed
+                    && !allowed.covers(&ns, &destination(&ns, start, self.path, options)?)
+                {
+                    return Ok(None);
+                }
+                insert(&mut ns, start, options).map(Some)
+            })?;
+            if let Some(done) = done {
+                return Ok(done);
+            }
+            self.allow()?;
+        }
+        Err(nk_ntabi::nt_err!(STATUS_ACCESS_DENIED))
+    }
 }
 
 /// Create a directory object and return a typed [`ObRef`] (name-pinned when
@@ -1902,6 +1996,12 @@ pub(crate) fn create_kernel_directory(
     .map(drop)
 }
 
+/// Make a directory called `path` (absolute, or relative to `start`), or one
+/// without a name if `path` is empty, with the self-relative security
+/// descriptor `sd` before anybody can find it. If the name is taken the
+/// creation fails, unless `attributes` have `OBJ_OPENIF` and a directory has
+/// it: that directory is then the result. Returns the directory with a
+/// reference for the caller, and whether it existed already.
 fn create_directory_with_sd_inner(
     start: Option<&ObRef<object::DirectoryBody>>,
     path: &[u16],
@@ -1912,7 +2012,7 @@ fn create_directory_with_sd_inner(
 ) -> Result<(ObRef<object::DirectoryBody>, bool), NtError> {
     let permanent = attributes & OBJ_PERMANENT != 0;
     let case_insensitive = is_case_insensitive(attributes, Some(&object::DIRECTORY_TYPE));
-    check_namespace_create(start, path, true, attributes, case_insensitive, mode)?;
+    let creation = Creation::check(start, path, true, attributes, case_insensitive, mode)?;
     // A directory made with no name has the room for one all the same,
     // with no name in it. The check its last handle's close asks for,
     // which ends a private namespace, waits in that room for a worker
@@ -1946,19 +2046,10 @@ fn create_directory_with_sd_inner(
         unsafe { object::set_permanent(body, permanent) };
         return Ok((created, false));
     }
-    let existing = with_dos_devices(Whose::caller(attributes), |dos| {
-        let mut ns = NAMESPACE.lock();
-        let start = match start {
-            None => None,
-            Some(dir) => Some(
-                dir_of(&ns, dir.as_ptr().addr())
-                    .ok_or(nk_ntabi::nt_err!(STATUS_OBJECT_TYPE_MISMATCH))?,
-            ),
-        };
-        let options = dos.options(&ns, tree_options(case_insensitive, false));
+    let existing = creation.insert(|ns, start, options| {
         match ns.tree.create_directory(start, path, options) {
             Ok(dir) => {
-                if let Err(status) = record(&mut ns, dir, body, shadow) {
+                if let Err(status) = record(ns, dir, body, shadow) {
                     ns.tree.detach(dir);
                     ns.tree.release(dir).ok();
                     return Err(status.into());
@@ -1966,7 +2057,7 @@ fn create_directory_with_sd_inner(
                 let parent = ns
                     .tree
                     .parent(dir)
-                    .map_or(core::ptr::null_mut(), |parent| directory(&ns, parent));
+                    .map_or(core::ptr::null_mut(), |parent| directory(ns, parent));
                 // SAFETY: `body` is the live named directory object created above.
                 unsafe { object::set_permanent(body, permanent) };
                 // SAFETY: the namespace takes its own reference on `body`.
@@ -1982,7 +2073,7 @@ fn create_directory_with_sd_inner(
                         // SAFETY: a directory in the namespace is live under
                         // `NAMESPACE.lock()`; pin its name until the caller opens a
                         // handle or drops the reference.
-                        Ok(Some(unsafe { ObRef::new_name_pinned(directory(&ns, dir)) }))
+                        Ok(Some(unsafe { ObRef::new_name_pinned(directory(ns, dir)) }))
                     }
                     _ => Err(nk_ntabi::nt_err!(STATUS_OBJECT_TYPE_MISMATCH).into()),
                 }
@@ -2197,23 +2288,14 @@ pub(super) unsafe fn insert_named_ref(
         return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     }
     let case_insensitive = is_case_insensitive(attributes, Some(ty));
-    check_namespace_create(start, path, false, attributes, case_insensitive, mode)?;
-    with_dos_devices(Whose::caller(attributes), |dos| {
-        let mut ns = NAMESPACE.lock();
-        let start = match start {
-            None => None,
-            Some(dir) => Some(
-                dir_of(&ns, dir.as_ptr().addr())
-                    .ok_or(nk_ntabi::nt_err!(STATUS_OBJECT_TYPE_MISMATCH))?,
-            ),
-        };
-        let options = dos.options(&ns, tree_options(case_insensitive, false));
+    let creation = Creation::check(start, path, false, attributes, case_insensitive, mode)?;
+    creation.insert(|ns, start, options| {
         match ns
             .tree
             .insert_object(start, path, options, Entry(body, true))
         {
             Ok(dir) => {
-                let parent = directory(&ns, dir);
+                let parent = directory(ns, dir);
                 // SAFETY: `body` is a live named object.
                 unsafe { object::set_permanent(body, attributes & OBJ_PERMANENT != 0) };
                 // SAFETY: the namespace takes its own reference on `body`.
@@ -2786,6 +2868,99 @@ pub(crate) fn count() -> usize {
 #[cfg(feature = "selftest")]
 mod embedded_tests {
     use super::*;
+
+    /// A path that leads elsewhere once its creation has been allowed is
+    /// checked anew, and nothing is made in a directory that denies it.
+    pub(crate) fn creation_test() -> Result<(), &'static str> {
+        const WAY: &str = "\\NkCreation\\Way";
+        const USER: crate::syscall::capture::PreviousMode =
+            crate::syscall::capture::PreviousMode::User;
+        let lead_to = |target: &str| {
+            let _ = remove_link(&wide(WAY));
+            if insert_link(&wide(WAY), &wide(target)) == STATUS_SUCCESS {
+                Ok(())
+            } else {
+                Err("a link could not be made")
+            }
+        };
+        let mut handles: Vec<_> = ["", "\\Open", "\\Other", "\\Closed", "\\Closed\\There"]
+            .map(|name| {
+                let access = if name == "\\Closed" {
+                    "D:P(A;;0x3;;;WD)"
+                } else {
+                    "D:P(A;;0xF000F;;;WD)"
+                };
+                let access = nk_security::sddl::parse(access).ok()?;
+                let path = wide(&alloc::format!("\\NkCreation{name}"));
+                let (made, _) =
+                    create_kernel_directory_with_sd_ref(None, &path, false, false, Some(&access))
+                        .ok()?;
+                handle::KernelHandle::open(&made, 0x000F_000F, Default::default()).ok()
+            })
+            .into_iter()
+            .collect();
+        let result = (|handles: &mut Vec<Option<handle::KernelHandle>>| {
+            if handles.iter().any(Option::is_none) {
+                return Err("the directories could not be made");
+            }
+            let path = wide("\\NkCreation\\Way\\There");
+            // Where the creation went: the parent and whether the name was
+            // there.
+            let went = |attributes, between: &str| {
+                let creation = Creation::check(None, &path, true, attributes, true, USER)
+                    .map_err(|_| "a creation was refused at once")?;
+                lead_to(between)?;
+                Ok::<_, &'static str>(creation.insert(|ns, start, options| {
+                    let to = destination(ns, start, &path, options)?;
+                    Ok((directory(ns, to.parent).addr(), to.exists))
+                }))
+            };
+            let at = |name: &str| {
+                lookup(None, &wide(name))
+                    .map(|(found, _)| found.raw_body().addr())
+                    .map_err(|_| "a directory is gone")
+            };
+            const DENIED: NtError = nk_ntabi::nt_err!(STATUS_ACCESS_DENIED);
+            for (from, to, attributes, want) in [
+                ("Open", "Open", 0, Ok(("Open", false))),
+                ("Open", "Other", 0, Ok(("Other", false))),
+                ("Open", "Closed", 0, Err(DENIED)),
+                // What is there may be opened, but nothing made in its place.
+                ("Closed", "Closed", OBJ_OPENIF, Ok(("Closed", true))),
+                ("Open", "Closed", OBJ_OPENIF, Ok(("Closed", true))),
+            ] {
+                lead_to(&alloc::format!("\\NkCreation\\{from}"))?;
+                let got = went(attributes, &alloc::format!("\\NkCreation\\{to}"))?;
+                let want = match want {
+                    Ok((name, exists)) => {
+                        Ok((at(&alloc::format!("\\NkCreation\\{name}"))?, exists))
+                    }
+                    Err(error) => Err(error),
+                };
+                if got != want {
+                    kprintln!("selftest: {from}, then {to}: {got:x?}, not {want:x?}");
+                    return Err("a creation went where it was not allowed");
+                }
+            }
+            // The name goes after the check that found it.
+            lead_to("\\NkCreation\\Closed")?;
+            let creation = Creation::check(None, &path, true, OBJ_OPENIF, true, USER)
+                .map_err(|_| "a name that is there was refused")?;
+            // Its last handle: it is temporary.
+            drop(handles.pop());
+            let made = creation.insert(|_, _, _| Ok(()));
+            if made != Err(DENIED) {
+                return Err("a creation was allowed because of a name that has gone");
+            }
+            Ok(())
+        })(&mut handles);
+        let _ = remove_link(&wide(WAY));
+        // What is below goes before what it is in.
+        while let Some(handle) = handles.pop() {
+            drop(handle);
+        }
+        result
+    }
 
     use crate::memory::pool;
     use nk_ntabi::ke::KEVENT;

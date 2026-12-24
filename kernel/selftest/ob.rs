@@ -50,6 +50,7 @@ pub(super) static GROUP: Group = Group {
         "ob.symlinks-and-attributes",
         "ob.shadow-directories",
         "ob.dos-devices",
+        "ob.creation",
     ],
     run,
     manual: false,
@@ -276,6 +277,7 @@ fn run(r: &mut Report, _: &BootInfo) {
         super::dos_devices::shadow_directories,
     );
     r.check("ob.dos-devices", super::dos_devices::device_maps);
+    r.check("ob.creation", crate::object::creation_test);
 }
 
 /// Regression test, and
