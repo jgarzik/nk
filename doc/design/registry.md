@@ -64,6 +64,8 @@ flush so recovery logs are never prematurely overwritten.
   the three open, for nobody else, until the hive is unloaded and every flush
   goes through them: no name is looked up again. Logs that are missing are
   made at load, and one that cannot be opened fails it.
+  A log that is a hard link to another file is written over, as on Windows;
+  only a reparse point is refused.
 - **Who may load a hive:** `SeRestorePrivilege` is all that is asked, as on
   Windows: the kernel opens the files, reads and writes them whatever their
   access lists say. A read-only attribute is taken off (unless the file has no

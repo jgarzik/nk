@@ -66,6 +66,45 @@ Others exit with `0xc0000409`, `0xc000003a` and `0xc0000034`; `MsMpEng.exe`
 with `0x80000003`, `Upfc.exe` with `0x80070005`, `MpCmdRun.exe` with
 `0xc0000142`. None of these is reduced to a cause.
 
+### The user's locale can be fixed to en-US for a whole session
+
+`user()` in `kernel/executive/locale.rs` keeps its first answer for the
+session. In session 0 `smss.exe` asks before `NtInitializeRegistry` loads
+the DEFAULT hive, so another locale in that hive is not seen. A failed read
+is kept as en-US too, and the key read is that of the token the asking
+thread impersonates. Keep only a value that was read, with the process's own
+token, once the hives are loaded.
+
+### A hard error of the default port's owner can wait for itself
+
+`raise` in `kernel/executive/harderror.rs` sends an error of `csrss.exe` to
+the port `csrss.exe` serves and waits without limit. If the serving thread
+raises it, that thread and every later hard error hang. What Windows does
+there was not measured.
+
+### Hard errors and locale services stop the system without memory
+
+`ask` in `kernel/alpc/harderror.rs` makes its wait event with
+`WaiterEvent::new`, which panics when the pool is empty; so do ALPC's
+synchronous sends and connects. `user_key` and `with_installed` in
+`kernel/executive/locale.rs`, and `nk_executive::locale::registry_info`,
+allocate the same way. They should fail with
+`STATUS_INSUFFICIENT_RESOURCES`.
+
+### A hard error's strings reach the console unescaped
+
+`texts` in `kernel/executive/harderror.rs` prints a program's strings with
+their control characters, so any program can write lines to the serial log
+that look like the kernel's own, a bugcheck's among them.
+
+### An object without references is used when `dwm.exe` ends
+
+Seen in one of seven long boots of an installed Windows 10, 193 seconds in:
+bug check 0x18 in a thread of `dwm.exe`, just after the process ended. The
+stack holds the delete procedure of a composition object
+(`kernel/process/win32.rs`) and `ObReferenceObjectByPointer`. The type of
+the object is not known; have the bug check name it.
+
 ### System calls the boot asks for and NK does not answer
 
 `NtQuerySystemInformation` class 134. It returns its not-implemented status
