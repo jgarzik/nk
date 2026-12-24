@@ -2404,11 +2404,15 @@ mod private_namespace {
             let same = NtCompareObjects(first, second);
             let _ = NtClose(second);
             expect("the opened one is the made one", same, STATUS_SUCCESS)?;
-            expect(
-                "open by flags 1",
-                opens(&boundary("NkBoundary", 1, &[&EVERYONE])),
-                STATUS_SUCCESS,
-            )?;
+            for flags in [1, 2, 0x82, u32::MAX] {
+                let flagged = boundary("NkBoundary", flags, &[&EVERYONE]);
+                expect("open by flags", opens(&flagged), STATUS_SUCCESS)?;
+                expect(
+                    "create by flags",
+                    creates(&flagged),
+                    STATUS_OBJECT_NAME_COLLISION,
+                )?;
+            }
             for other in [
                 boundary("NkBoundary", 0, &[]),
                 boundary("NkOther", 0, &[&EVERYONE]),
@@ -2505,17 +2509,6 @@ mod private_namespace {
                 expect("a name or a root", status, STATUS_OBJECT_NAME_INVALID)?;
             }
 
-            // Flags bit 1 returns STATUS_ACCESS_VIOLATION on create and open.
-            expect(
-                "create with flags 2",
-                creates(&boundary("NkFlags2", 2, &[&EVERYONE])),
-                STATUS_ACCESS_VIOLATION,
-            )?;
-            expect(
-                "open with flags 2",
-                opens(&boundary("NkBoundary", 2, &[&EVERYONE])),
-                STATUS_ACCESS_VIOLATION,
-            )?;
             // OBJ_EXCLUSIVE creates an exclusive private namespace directory.
             {
                 let excl_b = boundary("NkExclPns", 0, &[&EVERYONE]);

@@ -125,13 +125,6 @@ traversal).
 `NtCreateDirectoryObjectEx` ignores its shadow directory, which Windows
 falls through to for a name the directory lacks, and its flags.
 
-### Private namespaces: multi-error precedence not measured
-
-Where a boundary descriptor is wrong in two ways at once (a SID twice and
-two names, say), NK reports the first in the order of the items, and a
-SID twice after everything else; which Windows reports was not measured.
-Start at `lib/object/boundary.rs`.
-
 ### UI-language services answer for one fixed language
 
 `NtQueryDefaultUILanguage`, `NtQueryInstallUILanguage` and

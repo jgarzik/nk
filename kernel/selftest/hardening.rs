@@ -9223,7 +9223,7 @@ nk_harden_ss_end:
                 return Err("phase7: NtDeletePrivateNamespace failed with DELETE");
             }
 
-            // 1b. Boundary flags bit 1 -> STATUS_ACCESS_VIOLATION.
+            // 1b. Boundary flags bit 1 means nothing and is not refused.
             let flag2_b = build_boundary(
                 "NkU7F2",
                 2,
@@ -9242,9 +9242,12 @@ nk_harden_ss_end:
                     )
                 }
             });
-            if st_f2 != STATUS_ACCESS_VIOLATION {
-                return Err("phase7: boundary flags bit 1 did not return STATUS_ACCESS_VIOLATION");
+            if st_f2 != STATUS_SUCCESS {
+                return Err("phase7: boundary flags bit 1 was refused");
             }
+            // SAFETY: written by syscall above.
+            let h_f2 = unsafe { slot.read() };
+            let _ = as_user_mode(|| crate::syscall::nt::NtClose(h_f2));
 
             // 1c. Boundary flags bit 0 (BOUNDARY_DESCRIPTOR_ADD_APPCONTAINER_SID).
             let everyone: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0];

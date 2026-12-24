@@ -14,7 +14,14 @@
 //! may be longer than its SID.
 //!
 //! A descriptor holds at most one name and one label, and no SID twice,
-//! and is less than 32768 bytes.
+//! and is less than 32768 bytes. Eight bytes or fewer after an item are
+//! padding, not an item, even if the header counts one there: that is why
+//! a name of no characters is nowhere valid as the last item.
+//!
+//! One that is wrong in several ways is refused for the first of these, in
+//! the order Windows was seen to look: the header; then item by item,
+//! that it is one, a second name, a second label, and what is wrong with
+//! its SID; then the number of items; then a SID that is there twice.
 //!
 //! Two descriptors name the same namespace when their items are the
 //! same, in whatever order: the same name to the letter and its case,
@@ -47,8 +54,6 @@ pub enum Error {
     DuplicateLabel,
     /// No memory to list its SIDs: `STATUS_INSUFFICIENT_RESOURCES`.
     NoMemory,
-    /// Flags bit 1 is set: `STATUS_ACCESS_VIOLATION` on Windows.
-    AccessViolation,
 }
 
 /// What an item is.
@@ -102,25 +107,21 @@ std::thread_local! {
     static ITEMS_READ: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
 }
 
-/// The item at the start of `bytes`, and how many bytes it takes up to
-/// the next one (which starts at a multiple of eight) or to the end.
-fn read_item(bytes: &[u8]) -> Option<(Item<'_>, usize)> {
+/// The type and all the data of the item at the start of `bytes`, and how
+/// many bytes it takes up to the next one (which starts at a multiple of
+/// eight) or to the end. Whether the data is a SID is not looked at.
+fn read_item(bytes: &[u8]) -> Option<(Kind, &[u8], usize)> {
     #[cfg(test)]
     ITEMS_READ.with(|read| read.set(read.get() + 1));
-    let size = usize::try_from(word(bytes, 4)?).ok()?;
-    let data = bytes.get(ITEM_HEADER..size)?;
-    let item = match word(bytes, 0)? {
-        1 => Item {
-            kind: Kind::Name,
-            data,
-        },
-        kind @ (2 | 3) => Item {
-            kind: if kind == 2 { Kind::Sid } else { Kind::Label },
-            data: &data[..sid_length(data)?],
-        },
+    let kind = match word(bytes, 0)? {
+        1 => Kind::Name,
+        2 => Kind::Sid,
+        3 => Kind::Label,
         _ => return None,
     };
-    Some((item, size.next_multiple_of(8).min(bytes.len())))
+    let size = usize::try_from(word(bytes, 4)?).ok()?;
+    let data = bytes.get(ITEM_HEADER..size)?;
+    Some((kind, data, size.next_multiple_of(8).min(bytes.len())))
 }
 
 /// The descriptor in `bytes`, which is as long as the descriptor's own
@@ -130,11 +131,8 @@ pub fn parse(bytes: &[u8]) -> Result<Boundary<'_>, Error> {
     let (Some(1), Some(count), Some(flags)) = (version, count, flags) else {
         return Err(Error::Invalid);
     };
-    if count == 0 || total_size(bytes) != Some(bytes.len()) {
+    if total_size(bytes) != Some(bytes.len()) {
         return Err(Error::Invalid);
-    }
-    if flags & 2 != 0 {
-        return Err(Error::AccessViolation);
     }
     let mut rest = &bytes[HEADER..];
     let mut boundary = Boundary {
@@ -143,34 +141,28 @@ pub fn parse(bytes: &[u8]) -> Result<Boundary<'_>, Error> {
         sids: Vec::new(),
         label: None,
     };
-    for _ in 0..count {
-        let (item, step) = read_item(rest).ok_or(Error::Invalid)?;
-        match item.kind {
-            Kind::Name => {
-                if boundary.name.replace(item.data).is_some() {
-                    return Err(Error::DuplicateName);
-                }
-            }
-            Kind::Label => {
-                if boundary.label.replace(item.data).is_some() {
-                    return Err(Error::DuplicateLabel);
-                }
-            }
+    let mut found = 0;
+    while rest.len() > ITEM_HEADER {
+        let (kind, data, step) = read_item(rest).ok_or(Error::Invalid)?;
+        let sid = || {
+            sid_length(data)
+                .map(|length| &data[..length])
+                .ok_or(Error::Invalid)
+        };
+        match kind {
+            Kind::Name if boundary.name.is_some() => return Err(Error::DuplicateName),
+            Kind::Name => boundary.name = Some(data),
+            Kind::Label if boundary.label.is_some() => return Err(Error::DuplicateLabel),
+            Kind::Label => boundary.label = Some(sid()?),
             Kind::Sid => {
                 boundary.sids.try_reserve(1).map_err(|_| Error::NoMemory)?;
-                boundary.sids.push(item.data);
+                boundary.sids.push(sid()?);
             }
         }
         rest = &rest[step..];
+        found += 1;
     }
-    // Windows takes a descriptor with eight bytes after its last item and
-    // refuses one with another item there.
-    if rest.len() > ITEM_HEADER {
-        return Err(Error::Invalid);
-    }
-    // Windows refuses a name of no characters that is all the
-    // descriptor holds, and takes one beside a SID.
-    if boundary.name == Some(&[]) && boundary.sids.is_empty() && boundary.label.is_none() {
+    if found != count {
         return Err(Error::Invalid);
     }
     // Sorted, a SID that is there twice is next to itself.
@@ -374,13 +366,18 @@ mod tests {
         assert_eq!(broken(&|b| set(b, 16, 2)), Err(Error::Invalid));
         assert_eq!(broken(&|b| set(b, 20, 4)), Err(Error::Invalid));
         assert_eq!(broken(&|b| set(b, 20, 0x7FFF_FFF0)), Err(Error::Invalid));
-        // Flags bit 1 is refused with AccessViolation; bit 0 and other
-        // bits (and eight bytes after the last item) are accepted.
-        assert_eq!(broken(&|b| set(b, 12, 2)), Err(Error::AccessViolation));
-        assert_eq!(broken(&|b| set(b, 12, 3)), Err(Error::AccessViolation));
-        assert_eq!(broken(&|b| set(b, 12, 0x82)), Err(Error::AccessViolation));
-        assert_eq!(broken(&|b| set(b, 12, 0x80)), Ok(()));
-        assert_eq!(broken(&|b| set(b, 12, 1)), Ok(()));
+        // Any flags are accepted, and eight bytes after the last item.
+        for flags in [1, 2, 3, 4, 0x80, 0x82, 0x8000_0000, u32::MAX] {
+            assert_eq!(broken(&|b| set(b, 12, flags)), Ok(()));
+        }
+        // So is a descriptor of no items that says it has none.
+        for (count, want) in [(0, Ok(())), (1, Err(Error::Invalid))] {
+            let mut empty = alloc::vec![0u8; HEADER];
+            set(&mut empty, 0, 1);
+            set(&mut empty, 4, count);
+            set(&mut empty, 8, HEADER as u32);
+            assert_eq!(parse(&empty).map(|_| ()), want);
+        }
         let mut with_flag1 = made("NkBoundary", &[(2, &EVERYONE)]);
         set(&mut with_flag1, 12, 1);
         let mut parsed_flag1 = parse(&with_flag1).unwrap();
@@ -645,5 +642,125 @@ mod tests {
         // 12288.
         assert_eq!(level(&[1, 1, 0, 0, 0, 0, 0, 5, 0x20, 0x4E, 0, 0]), None);
         assert_eq!(level(&[1, 1, 0, 0, 0, 0, 0, 1, 0x20, 0x4E, 0, 0]), None);
+    }
+
+    /// The bytes of one item of the table below, by its letter.
+    fn lettered(letter: u8) -> Vec<u8> {
+        let mut data: Vec<u8> = Vec::new();
+        let kind = match letter {
+            b'N' | b'M' => {
+                data.extend([b'N', 0, b'k', 0, b'B', 0, letter, 0]);
+                1u32
+            }
+            b'E' => 1,
+            b'S' | b'I' => {
+                data.extend(EVERYONE);
+                2
+            }
+            b'T' => {
+                data.extend(ADMINISTRATORS);
+                2
+            }
+            b'L' | b'K' | b'J' => {
+                data.extend([1, 1, 0, 0, 0, 0, 0, 16, 0, letter, 0, 0]);
+                3
+            }
+            b'B' => {
+                data.extend([0; 8]);
+                9
+            }
+            b'Z' | b'Y' => 2,
+            _ => panic!("no item {letter}"),
+        };
+        if matches!(letter, b'I' | b'J') {
+            data[0] = 7;
+        }
+        let size = match letter {
+            b'Z' => 4,
+            b'Y' => 0x1000,
+            _ => 8 + data.len() as u32,
+        };
+        if letter == b'Y' {
+            data.extend([0; 16]);
+        }
+        let mut item = kind.to_le_bytes().to_vec();
+        item.extend(size.to_le_bytes());
+        item.extend(data);
+        item.resize(item.len().next_multiple_of(8), 0);
+        item
+    }
+
+    /// What Windows 10 19045 answered to every run of some items: `N`, `M`
+    /// two names, `E` a name of no characters, `S`, `T` two SIDs, `L`, `K`
+    /// two labels, `B` no known type, `I` a SID and `J` a label of
+    /// another revision, `Z` a size of 4, `Y` one past the end. The
+    /// answers go through the runs in order, the last item changing
+    /// fastest: `o` a descriptor, `p` STATUS_INVALID_PARAMETER, `n`
+    /// STATUS_DUPLICATE_NAME, `d` STATUS_DUPLICATE_OBJECTID. The numbers
+    /// are the items in a run, how many more the header counts, and how
+    /// many zero bytes follow the last.
+    #[test]
+    fn a_descriptor_wrong_in_several_ways_is_refused_for_what_windows_sees_first() {
+        let measured: [(&str, u32, i32, usize, &str); 7] = [
+            (
+                "NSTLBI",
+                3,
+                0,
+                0,
+                "nnnnnnnpooppnopoppnoodppppppppppppppnpooppppppppoppoppopodpp\
+                 ppppppppppppnopoppoppoppppppppoopdppppppppppppppnoodppopodpp\
+                 oopdppddddddpppppppppppppppppppppppppppppppppppppppppppppppp\
+                 pppppppppppppppppppppppppppppppppppp",
+            ),
+            (
+                "NMEKLJSZY",
+                2,
+                0,
+                0,
+                "nnpoopoppnnpoopoppnnpoopoppoopdddoppoopdddopppppppppppoopoop\
+                 ppppppppppppppppppppp",
+            ),
+            (
+                "NSL",
+                4,
+                0,
+                0,
+                "nnnnnnnnnnnnnppnpdnnnnpddddnnnnppnpdnpppppppdnpdppddddnnnnpd\
+                 dddnpdppddddddddddddd",
+            ),
+            ("NSLBI", 2, -1, 0, "npppppppppppdpppppppppppp"),
+            ("NSLBI", 2, 1, 0, "npppppppppppdpppppppppppp"),
+            ("NSLBI", 2, 0, 8, "nooppopoppoodpppppppppppp"),
+            ("NSLBI", 2, 0, 16, "npppppppppppdpppppppppppp"),
+        ];
+        for (letters, length, more, after, answers) in measured {
+            let letters = letters.as_bytes();
+            let runs = letters.len().pow(length);
+            assert_eq!(answers.len(), runs);
+            for (run, want) in answers.bytes().enumerate() {
+                let items: Vec<u8> = (0..length)
+                    .rev()
+                    .map(|place| letters[run / letters.len().pow(place) % letters.len()])
+                    .collect();
+                let mut bytes = alloc::vec![0u8; HEADER];
+                for &letter in &items {
+                    bytes.extend(lettered(letter));
+                }
+                bytes.resize(bytes.len() + after, 0);
+                let size = bytes.len() as u32;
+                set(&mut bytes, 0, 1);
+                set(&mut bytes, 4, length.wrapping_add_signed(more));
+                set(&mut bytes, 8, size);
+                let got = match parse(&bytes) {
+                    Ok(_) => b'o',
+                    Err(Error::Invalid) => b'p',
+                    Err(Error::DuplicateName) => b'n',
+                    Err(Error::DuplicateLabel) => b'd',
+                    Err(other) => panic!("{other:?}"),
+                };
+                let items = core::str::from_utf8(&items).unwrap();
+                assert_eq!(got, want, "{items} {more} {after}");
+            }
+        }
     }
 }
