@@ -16,6 +16,19 @@ reading the log (`Unit::drain_events` in `kernel/arch/x86_64/amdvi.rs`)
 runs against an empty log, and the event decoder has host tests alone.
 Closing this needs hardware or an emulator that logs.
 
+## WinPE
+
+### `x86_64-winpe-flat` can stall before its network card starts
+
+Twice in seven boots the guest went idle, every processor halted, after
+`DISPLAY\Default_Monitor` started and before `E1G60` did, and the scenario
+ran out of its 150 s. No hard error had been raised and nothing is typed
+that early, so something in the guest waited for a wakeup that did not come.
+Sixteen boots of a kernel with the size-binned pool allocator did not show
+it, which may only be other timing. If it returns, `serial.times` says where
+it stopped; the wait reasons of the threads of `wpeinit.exe` and the plug
+and play service are the next thing to look at.
+
 ## Installed Windows 10 boot (`x86_64-win10-ntfs`)
 
 Seen while booting the installed image towards logon (ROADMAP phase 13).
