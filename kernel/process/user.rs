@@ -1007,13 +1007,14 @@ pub(crate) fn create_thread(
         process
             .active_threads_atomic()
             .fetch_add(1, Ordering::AcqRel);
+        // Before anyone else can suspend it as well.
+        if suspended {
+            th.mark_suspended();
+        }
         thread::Thread::publish_cid(&th);
 
         super::notify::dispatch_thread(pid, tid, true);
 
-        if suspended {
-            th.mark_suspended();
-        }
         thread::Thread::begin(&th);
         Ok(th)
     })
