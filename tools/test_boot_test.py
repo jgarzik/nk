@@ -4,9 +4,13 @@
 import json
 import socket
 import struct
+import subprocess
+import sys
+import tempfile
 import threading
 import time
 import unittest
+from pathlib import Path
 
 import boot_test
 
@@ -30,6 +34,35 @@ boot test aarch64-neg-panic: PASSED (expected bugcheck)
 tier gate: FAILED 2 of 6 boots (aarch64, aarch64-smp1)
 make: *** [Makefile:66: boot-gate] Error 1
 """
+
+
+class Pace(unittest.TestCase):
+    def test_a_guest_that_went_quiet_is_stalled(self):
+        said = boot_test.describe_pace([1.0, 2.0, 3.0], 150.0)
+        self.assertEqual(said, "stalled: no serial output for the last 147 s, after line 3")
+
+    def test_a_guest_that_keeps_printing_is_slow(self):
+        said = boot_test.describe_pace([1.0, 2.0, 14.5, 149.0 - 10.0, 149.0], 150.0)
+        self.assertIn("still printing: 5 lines in 150 s", said)
+        self.assertIn("longest gap 124.5 s before line 4", said)
+
+    def test_a_guest_that_said_nothing(self):
+        self.assertEqual(boot_test.describe_pace([], 9.0), "no serial output in 9 s")
+
+    def test_the_tap_times_every_line_and_sees_a_stop(self):
+        seen = []
+        script = "import sys; sys.stdout.write('one\\r\\nBUGCHECK: x\\nlast')"
+        with tempfile.TemporaryDirectory() as name:
+            directory = Path(name)
+            proc = subprocess.Popen([sys.executable, "-c", script], stdout=subprocess.PIPE)
+            tap = boot_test.SerialTap(proc, directory, seen.append)
+            proc.wait()
+            tap.join()
+            proc.stdout.close()
+            self.assertEqual(seen, [b"one", b"BUGCHECK: x", b"last"])
+            self.assertTrue(tap.fatal.is_set())
+            self.assertEqual(tap.path.read_bytes(), b"one\r\nBUGCHECK: x\nlast")
+            self.assertEqual(len(tap.times_path.read_text().splitlines()), 3)
 
 
 class Failures(unittest.TestCase):

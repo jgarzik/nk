@@ -108,7 +108,8 @@ and verifies driver install, DHCP, ICMP, RAM-disk writes, and guest power-off
 ### Hang detection and runtime tracing
 
 QEMU runs in its own session and is killed on every exit path. Failing runs
-keep `target/qemu/<scenario>/serial.log` (keep passing runs with `KEEP=1`)
+keep `target/qemu/<scenario>/serial.log` and `serial.times`, the arrival time
+in seconds of each of its lines (keep passing runs with `KEEP=1`),
 and on timeout dump every CPU's registers (`hang-registers.txt`) and inject
 an x86-64 NMI. A firmware hang before `nkload` prints retries once; any hang
 after `nkload` starts fails immediately.

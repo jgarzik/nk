@@ -18,12 +18,13 @@ halted when the harness sampled it. Later boots of the same kernel passed
 at the usual pace.
 
 Not known: whether the guest waits on something that only a timeout ends
-(a lost interrupt or wakeup), or the host was slow. The harness records no
-time per serial line, which is what would tell the two apart.
+(a lost interrupt or wakeup), or the host was slow. `serial.times` in the
+scenario's directory gives each serial line's arrival time, and a boot that
+runs out of time reports whether it stalled or was still printing.
 
 Start: `tools/boot_test.py` (`run_winpe_wim_scenario`), repeat the scenario with
-`KEEP=1` and compare `target/qemu/x86_64-winpe-wim/serial.log` of a slow
-boot with a fast one.
+`KEEP=1` and compare `serial.log` and `serial.times` in
+`target/qemu/x86_64-winpe-wim/` of a slow boot with a fast one.
 
 ## IOMMU
 
