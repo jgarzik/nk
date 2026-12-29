@@ -13,7 +13,7 @@ use core::ffi::c_void;
 use core::mem::{offset_of, size_of};
 use nk_ntabi::seh::x64::{
     CONTEXT, CONTEXT_AMD64, CONTEXT_CONTROL, CONTEXT_DEBUG_REGISTERS, CONTEXT_FLOATING_POINT,
-    CONTEXT_FULL, CONTEXT_INTEGER, CONTEXT_SEGMENTS, KEXCEPTION_FRAME, KTRAP_FRAME,
+    CONTEXT_FULL, CONTEXT_INTEGER, CONTEXT_SEGMENTS, CONTEXT_XSTATE, KEXCEPTION_FRAME, KTRAP_FRAME,
 };
 use nk_ntabi::seh::{EXCEPTION_RECORD, USER_EXCEPTION_RECORD};
 use nk_ntabi::status::{
@@ -494,6 +494,121 @@ pub(crate) fn cstar_entry_addr() -> u64 {
     nk_cstar_entry as *const () as usize as u64
 }
 
+/// Per-thread x86-64 user-mode hardware debug registers (`Dr0..Dr3`, `Dr6`, `Dr7`).
+///
+/// Hardware `DR7` is armed lazily on Ring-0 -> Ring-3 transitions only when
+/// [`Self::is_active`] is true, and disarmed (`DR7 = 0`) on Ring-3 -> Ring-0
+/// entry so kernel user-copy operations never trigger user data watchpoints
+/// and context switches incur zero `mov dr*` overhead.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct DebugRegs {
+    pub(crate) dr: [u64; 4],
+    pub(crate) dr6: u64,
+    pub(crate) dr7: u64,
+}
+
+/// Windows 10 19045.2006 `DR7` sanitization mask (measured on Win10 oracle):
+/// keeps local enables `L0..L3` (`0x55`), `LE`/`GE` (`0x300`), and `R/W`+`LEN`
+/// fields for DR0..DR3 (`0xFFFF_0000`); clears `G0..G3`, `GD`, reserved bits,
+/// and bits 32..63.
+const DR7_USER_MASK: u64 = 0xFFFF_0355;
+
+/// Local breakpoint enable bits `L0..L3` in `DR7`.
+const DR7_LOCAL_ENABLE_MASK: u64 = 0x55;
+
+impl DebugRegs {
+    /// Zero-initialized debug registers (no breakpoints active).
+    pub(crate) const fn empty() -> Self {
+        Self {
+            dr: [0; 4],
+            dr6: 0,
+            dr7: 0,
+        }
+    }
+
+    /// Whether any local hardware breakpoint/watchpoint is enabled (`L0..L3`).
+    #[inline]
+    pub(crate) const fn is_active(self) -> bool {
+        (self.dr7 & DR7_LOCAL_ENABLE_MASK) != 0
+    }
+
+    /// Sanitize user-supplied `Dr0..Dr3` and `Dr7` per Windows 10 19045.2006:
+    /// addresses at or above `USER_PROBE_ADDRESS` are zeroed, `Dr6` is cleared,
+    /// and `Dr7` is masked with [`DR7_USER_MASK`].
+    pub(crate) const fn sanitized(dr: [u64; 4], dr7: u64) -> Self {
+        const fn clamp(addr: u64) -> u64 {
+            if addr < crate::memory::user::USER_PROBE_ADDRESS {
+                addr
+            } else {
+                0
+            }
+        }
+        Self {
+            dr: [clamp(dr[0]), clamp(dr[1]), clamp(dr[2]), clamp(dr[3])],
+            dr6: 0,
+            dr7: dr7 & DR7_USER_MASK,
+        }
+    }
+}
+
+/// Capture hardware `DR6` into the running thread's saved `DebugRegs` and clear
+/// hardware `DR6 = 0` on Ring-3 `#DB` entry. Must be called with interrupts off.
+pub(super) fn capture_debug_status() {
+    let dr6: u64;
+    // SAFETY: Ring 0 read of architectural `DR6` with interrupts disabled.
+    unsafe { core::arch::asm!("mov {}, dr6", out(reg) dr6, options(nomem, nostack)) };
+    let zero = 0u64;
+    // SAFETY: Ring 0 clear of architectural `DR6` with interrupts disabled.
+    unsafe { core::arch::asm!("mov dr6, {}", in(reg) zero, options(nomem, nostack)) };
+    let mut regs = thread::debug_regs();
+    regs.dr6 = dr6;
+    thread::set_debug_regs(regs);
+}
+
+/// Clear hardware `DR7 = 0` on Ring-3 -> Ring-0 entry whenever the running
+/// thread had active breakpoints, preventing Ring-0 user-copy accesses from
+/// firing user data watchpoints or leaking `DR7` across context switches.
+/// Must be called with interrupts disabled.
+#[inline]
+pub(super) fn disarm_debug_regs() {
+    if thread::debug_regs().is_active() {
+        let zero = 0u64;
+        // SAFETY: Ring 0 write of `DR7 = 0` with interrupts disabled.
+        unsafe { core::arch::asm!("mov dr7, {}", in(reg) zero, options(nomem, nostack)) };
+    }
+}
+
+/// Load hardware `DR0..DR3`, clear `DR6 = 0`, and write `DR7` on Ring-0 -> Ring-3
+/// exit whenever the running thread has active sanitized breakpoints.
+/// Must be called with interrupts disabled.
+#[inline]
+pub(super) fn arm_debug_regs() {
+    let regs = thread::debug_regs();
+    if regs.is_active() {
+        let zero = 0u64;
+        // SAFETY: Ring 0 load of sanitized user-space `DR0..DR3`, `DR6 = 0`,
+        // and masked `DR7` with interrupts disabled right before Ring 3 exit.
+        unsafe {
+            core::arch::asm!(
+                "mov dr7, {zero}",
+                "mov dr0, {d0}",
+                "mov dr1, {d1}",
+                "mov dr2, {d2}",
+                "mov dr3, {d3}",
+                "mov dr6, {zero}",
+                "mov dr7, {d7}",
+                zero = in(reg) zero,
+                d0 = in(reg) regs.dr[0],
+                d1 = in(reg) regs.dr[1],
+                d2 = in(reg) regs.dr[2],
+                d3 = in(reg) regs.dr[3],
+                d7 = in(reg) regs.dr7,
+                options(nomem, nostack),
+            );
+        }
+    }
+}
+
 /// Transition the current thread into Ring 3 at `(rip, rsp)` with `arg0` in `rcx`
 /// and `arg1` in `rdx`.
 ///
@@ -502,6 +617,8 @@ pub(crate) fn cstar_entry_addr() -> u64 {
 /// mappings at `rip` (executable) and `rsp` (writable stack), at `PASSIVE_LEVEL`
 /// with no locks held.
 pub(crate) unsafe fn enter_user_mode(rip: u64, rsp: u64, arg0: u64, arg1: u64) -> ! {
+    super::disable_interrupts();
+    arm_debug_regs();
     // SAFETY: per the contract.
     unsafe { nk_enter_user_mode(rip, rsp, arg0, arg1) }
 }
@@ -560,16 +677,23 @@ fn context_from_trap(tf: &KTRAP_FRAME, ef: &KEXCEPTION_FRAME) -> CONTEXT {
     c.FltSave.XmmRegisters[13] = ef.Xmm13;
     c.FltSave.XmmRegisters[14] = ef.Xmm14;
     c.FltSave.XmmRegisters[15] = ef.Xmm15;
+    let dbg = thread::debug_regs();
+    (c.Dr0, c.Dr1, c.Dr2, c.Dr3) = (dbg.dr[0], dbg.dr[1], dbg.dr[2], dbg.dr[3]);
+    (c.Dr6, c.Dr7) = (dbg.dr6, dbg.dr7);
     c
 }
 
 /// The registers a trap from user mode saved, as a `CONTEXT`.
 fn context_from_user_trap(frame: &Frame) -> CONTEXT {
     let mut c = trap::context_of(frame);
+    c.ContextFlags |= CONTEXT_DEBUG_REGISTERS;
     c.SegFs = USER_TEB;
     c.SegGs = USER_DATA;
     c.FltSave.ControlWord = 0x027F;
     c.FltSave.MxCsr_Mask = 0xFFFF;
+    let dbg = thread::debug_regs();
+    (c.Dr0, c.Dr1, c.Dr2, c.Dr3) = (dbg.dr[0], dbg.dr[1], dbg.dr[2], dbg.dr[3]);
+    (c.Dr6, c.Dr7) = (dbg.dr6, dbg.dr7);
     c
 }
 
@@ -607,8 +731,13 @@ pub(crate) fn initial_user_context(
     c
 }
 
-/// The parts of a context [`read_user_context`] knows.
-pub(crate) const CONTEXT_PARTS: u32 = 0x1F;
+/// The parts of a context [`read_user_context`] knows (`0x1F` standard + `0x40` `CONTEXT_XSTATE`).
+pub(crate) const CONTEXT_PARTS: u32 = 0x5F;
+
+/// Whether `context` requests `CONTEXT_XSTATE` (`CONTEXT_EX` immediately after `CONTEXT`).
+pub(crate) const fn context_wants_xstate(context: &CONTEXT) -> bool {
+    (context.ContextFlags & (CONTEXT_XSTATE & 0xFF)) != 0
+}
 
 /// Copy the parts of `from` that `parts` names to `into`.
 fn copy_context(into: &mut CONTEXT, from: &CONTEXT, parts: u32) {
@@ -635,10 +764,9 @@ fn copy_context(into: &mut CONTEXT, from: &CONTEXT, parts: u32) {
     }
 }
 
-/// Whether `context` asks for what NK does not keep per thread: a hardware
-/// breakpoint.
-pub(crate) fn context_unsupported(context: &CONTEXT) -> bool {
-    context.ContextFlags & CONTEXT_DEBUG_REGISTERS & 0xFF != 0 && context.Dr7 & 0xFF != 0
+/// Whether `context` asks for a feature NK does not keep per thread.
+pub(crate) fn context_unsupported(_context: &CONTEXT) -> bool {
+    false
 }
 
 /// `address` with its upper 16 bits made copies of bit 47, as Windows does
@@ -686,7 +814,10 @@ fn own_frame() -> Option<OwnFrame> {
 /// Read the parts of the running thread's user-mode registers that
 /// `into.ContextFlags` names. False if it has none to read. The caller sees
 /// to it that nothing else touches the frame (`kcore::suspend`).
-pub(crate) fn read_user_context(into: &mut CONTEXT) -> bool {
+pub(crate) fn read_user_context(
+    into: &mut CONTEXT,
+    xstate: Option<&mut super::xstate::ContextXState>,
+) -> bool {
     let mut now = match own_frame() {
         // SAFETY: the frame is live on this thread's stack, and per the
         // contract no reference to it is.
@@ -705,6 +836,11 @@ pub(crate) fn read_user_context(into: &mut CONTEXT) -> bool {
         (now.FltSave.MxCsr, now.FltSave.MxCsr_Mask) = (mxcsr, mask);
         now.FltSave.XmmRegisters = xmm;
     }
+    if into.ContextFlags & CONTEXT_XSTATE & 0xFF != 0
+        && let Some(xs) = xstate
+    {
+        super::xstate::read_avx_ymmh(xs);
+    }
     copy_context(into, &now, into.ContextFlags);
     into.ContextFlags |= CONTEXT_AMD64;
     true
@@ -712,7 +848,10 @@ pub(crate) fn read_user_context(into: &mut CONTEXT) -> bool {
 
 /// Change the running thread's user-mode registers as `from` says, made safe
 /// for user mode. As for [`read_user_context`].
-pub(crate) fn write_user_context(from: &CONTEXT) -> bool {
+pub(crate) fn write_user_context(
+    from: &CONTEXT,
+    xstate: Option<&super::xstate::ContextXState>,
+) -> bool {
     let from = &CONTEXT {
         Rip: canonical(from.Rip),
         ..*from
@@ -758,12 +897,30 @@ pub(crate) fn write_user_context(from: &CONTEXT) -> bool {
             if control {
                 start.EFlags = flags;
             }
+            if from.ContextFlags & CONTEXT_DEBUG_REGISTERS & 0xFF != 0 {
+                let dbg = DebugRegs::sanitized([from.Dr0, from.Dr1, from.Dr2, from.Dr3], from.Dr7);
+                thread::set_debug_regs(dbg);
+                (start.Dr0, start.Dr1, start.Dr2, start.Dr3) =
+                    (dbg.dr[0], dbg.dr[1], dbg.dr[2], dbg.dr[3]);
+                (start.Dr6, start.Dr7) = (dbg.dr6, dbg.dr7);
+                start.ContextFlags |= CONTEXT_DEBUG_REGISTERS;
+            }
+            if from.ContextFlags & CONTEXT_XSTATE & 0xFF != 0
+                && let Some(xs) = xstate
+            {
+                super::xstate::write_avx_ymmh(xs);
+            }
             return crate::memory::user::write_pod_user(context, &start).is_ok();
         }
         None => return false,
     }
     if from.ContextFlags & CONTEXT_FLOATING_POINT & 0xFF != 0 {
         super::xstate::write_x87(&from.FltSave);
+    }
+    if from.ContextFlags & CONTEXT_XSTATE & 0xFF != 0
+        && let Some(xs) = xstate
+    {
+        super::xstate::write_avx_ymmh(xs);
     }
     true
 }
@@ -882,9 +1039,12 @@ impl<'a> UserFrame<'a> {
     }
 
     /// Apply a user-supplied `CONTEXT` to the frame, sanitizing control
-    /// registers and `MXCSR`.
+    /// registers, debug registers, and `MXCSR`.
     fn apply_context(&mut self, c: &CONTEXT) {
         let flags = c.ContextFlags;
+        if (flags & (CONTEXT_DEBUG_REGISTERS & 0xFF)) != 0 {
+            thread::set_debug_regs(DebugRegs::sanitized([c.Dr0, c.Dr1, c.Dr2, c.Dr3], c.Dr7));
+        }
         if (flags & (CONTEXT_CONTROL & 0xFF)) != 0 {
             self.set_pc(c.Rip);
             self.set_sp(c.Rsp);
@@ -1329,6 +1489,7 @@ pub(crate) unsafe extern "C" fn KeUserModeCallback(
 
     // Suspend this kernel frame and jump to Ring 3 `KiUserCallbackDispatcher`.
     // Resumes right here on our outer stack when Ring 3 invokes `NtCallbackReturn`.
+    arm_debug_regs();
     // SAFETY: `kframe` is pinned on our stack; `dispatcher` and `new_rsp` are validated user VAs.
     let status = unsafe { nk_call_user_mode(&raw mut kframe, dispatcher, new_rsp) };
 
@@ -1492,6 +1653,7 @@ unsafe extern "C" fn syscall_dispatch(tf: *mut KTRAP_FRAME, ef: *mut KEXCEPTION_
     let old_ef = unsafe { thread::swap_active_ef(ef.expose_provenance() as u64) };
     let old_frame =
         crate::kcore::suspend::enter_kernel(crate::kcore::suspend::UserFrame::SYSTEM_CALL);
+    disarm_debug_regs();
     // Not sooner: a kernel APC may want the user frame.
     // SAFETY: a system call begins at PASSIVE_LEVEL with nothing held.
     unsafe { super::enable_interrupts() };
@@ -1711,6 +1873,7 @@ unsafe extern "C" fn syscall_dispatch(tf: *mut KTRAP_FRAME, ef: *mut KEXCEPTION_
     let tf_slot = thread::object_field!(me, thread_layout::TRAP_FRAME, u64);
     // SAFETY: restore prior trap frame pointer verbatim.
     unsafe { tf_slot.write(old_tf) };
+    arm_debug_regs();
     u8::from(force_iret)
 }
 

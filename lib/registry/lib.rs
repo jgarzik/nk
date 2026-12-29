@@ -721,7 +721,7 @@ impl Hive {
         if !same(&path[first..end], ROOT) {
             return Err(Error::NotFound);
         }
-        let path = path.split_off(end);
+        path.drain(..end);
         if self.in_user_hive(key)
             && !components(&path)
                 .next()

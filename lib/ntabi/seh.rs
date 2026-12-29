@@ -190,6 +190,25 @@ pub mod x64 {
         pub LastExceptionFromRip: u64,
     }
 
+    /// `CONTEXT_CHUNK`: relative byte offset and length of a sub-region in a
+    /// `CONTEXT_EX` extended context buffer (`winnt.h`).
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct CONTEXT_CHUNK {
+        pub Offset: i32,
+        pub Length: u32,
+    }
+
+    /// `CONTEXT_EX`: extended-context descriptor placed immediately after
+    /// `CONTEXT` (`+0x4D0`) when `CONTEXT_XSTATE` is requested (`winnt.h`).
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct CONTEXT_EX {
+        pub All: CONTEXT_CHUNK,
+        pub Legacy: CONTEXT_CHUNK,
+        pub XState: CONTEXT_CHUNK,
+    }
+
     /// `RUNTIME_FUNCTION`: one entry of an image's function table.
     #[repr(C)]
     #[derive(Clone, Copy)]
@@ -379,6 +398,9 @@ pub mod x64 {
         assert!(size_of::<XSAVE_FORMAT>() == 0x200);
         assert!(offset_of!(XSAVE_FORMAT, MxCsr) == 0x18);
         assert!(offset_of!(XSAVE_FORMAT, XmmRegisters) == 0xA0);
+        assert!(size_of::<CONTEXT_CHUNK>() == 8);
+        assert!(size_of::<CONTEXT_EX>() == 24);
+        assert!(size_of::<XSAVE_AREA_HEADER>() == 64);
         assert!(size_of::<CONTEXT>() == 0x4D0);
         assert!(offset_of!(CONTEXT, ContextFlags) == 0x30);
         assert!(offset_of!(CONTEXT, SegCs) == 0x38);

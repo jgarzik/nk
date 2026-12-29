@@ -485,12 +485,18 @@ pub(crate) fn map_into_process(process: &super::process::Process) -> Result<Mapp
     })
 }
 
+/// Hook invoked on freshly read NLS bytes before the section is cached.
+type NlsLoadHook = fn(&[u8]) -> Result<(), NtError>;
+
 /// Load a read-only NLS file section into `cache` (if not already loaded) and
-/// map a read-only view into `process`.
+/// map a read-only view into `process`. If `on_load` is provided, it runs on
+/// the freshly read bytes before the section is cached so a transient OOM
+/// retries on the next open rather than pinning the cache without side effects.
 fn map_cached_nls_file(
     process: &super::process::Process,
     cache: &PushLock<Option<CachedNlsBlob>>,
     paths: &[&str],
+    on_load: Option<NlsLoadHook>,
 ) -> Result<(u64, usize), NtError> {
     let space = process
         .space()
@@ -508,6 +514,9 @@ fn map_cached_nls_file(
         let Some(bytes) = loaded else {
             return Err(nk_ntabi::nt_err!(STATUS_OBJECT_NAME_NOT_FOUND));
         };
+        if let Some(hook) = on_load {
+            hook(&bytes)?;
+        }
         let size = bytes.len();
         let section = memory::view::create_pagefile_section_from_bytes(&bytes, PAGE_READONLY)?;
         let mut guard = cache.lock();
@@ -543,6 +552,7 @@ pub(crate) fn map_locale_nls_into(
         process,
         &LOCALE_NLS,
         &["\\SystemRoot\\System32\\locale.nls"],
+        Some(crate::executive::locale::register_nls),
     )
 }
 
@@ -604,6 +614,7 @@ pub(crate) fn map_nls_section_into(
                     "\\SystemRoot\\Globalization\\Sorting\\SortDefault.nls",
                     "\\SystemRoot\\System32\\SortDefault.nls",
                 ],
+                None,
             )?;
             let size_u32 = u32::try_from(size)
                 .map_err(|_| nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES))?;

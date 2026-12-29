@@ -15,6 +15,25 @@ pub(crate) fn hard_errors_told() -> bool {
     !crate::executive::harderror::NOTICES.lock().telling
 }
 
+/// Pool `(blocks, bytes)` held by the cached `NtGetMUIRegistryInfo` table and
+/// `locale.nls` lookup index, which live for the boot once populated.
+pub(crate) fn locale_storage() -> (usize, usize) {
+    let locales = crate::executive::locale::LOCALES.lock();
+    let mut blocks = 0usize;
+    let mut bytes = 0usize;
+    if let Some(info) = &locales.info {
+        let cap = info.capacity();
+        blocks += 1 + usize::from(cap != 0);
+        bytes += crate::rt::TryArc::<alloc::vec::Vec<u8>>::inner_size() + cap;
+    }
+    if let Some(nls) = &locales.nls {
+        let (nb, nbytes) = nls.storage();
+        blocks += 1 + nb;
+        bytes += crate::rt::TryArc::<nk_executive::locale::NlsIndex>::inner_size() + nbytes;
+    }
+    (blocks, bytes)
+}
+
 /// Run `f` with `KTHREAD.PreviousMode` lowered to `USER_MODE`, unconditionally
 /// restoring the prior mode on return or SEH unwind via `ke::seh::drop_on_unwind`.
 ///

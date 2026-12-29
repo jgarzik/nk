@@ -446,3 +446,345 @@ pub(super) unsafe fn block_guid(data_block_object: *mut WmiGuidBlock) -> Option<
     // SAFETY: `data_block_object` is a live `WmiGuidBlock`.
     Some(unsafe { (*data_block_object).guid })
 }
+
+/// Windows 10 19045.2006 SDDL measured on `\Device\WMIDataDevice`.
+const WMI_DATA_DEVICE_SDDL: &str =
+    "O:BAG:SYD:(A;;0x1201bf;;;WD)(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x1200a9;;;RC)";
+
+/// Windows 10 19045.2006 default SDDL measured on `WmiGuid` objects:
+/// SYSTEM, Administrators, LOCAL SERVICE, and NETWORK SERVICE get `0x121FFF`
+/// (`GENERIC_ALL` for `WmiGuid`); Built-in Users get only `0x800`
+/// (`TRACELOG_REGISTER_GUIDS`).
+const WMI_GUID_DEFAULT_SDDL: &str = "O:BAG:BAD:(A;;0x121fff;;;SY)(A;;0x800;;;BU)(A;;0x121fff;;;BA)(A;;0x121fff;;;LS)(A;;0x121fff;;;NS)";
+
+/// Cached self-relative default security descriptor for `WmiGuid` objects.
+static WMI_GUID_DEFAULT_SD: nk_kcore::BootOnce<Vec<u8>> = nk_kcore::BootOnce::new();
+
+/// Create the kernel's built-in `\Driver\WMIxWDM`, `\Device\WMIDataDevice`,
+/// and `\GLOBAL??\WMIDataDevice` symbolic link, matching Windows 10 19045.2006.
+pub(crate) fn init_data_device() -> Result<(), &'static str> {
+    const FILE_DEVICE_UNKNOWN: u32 = 0x22;
+    const FILE_DEVICE_SECURE_OPEN: u32 = 0x100;
+    const OWNER_GROUP_DACL: u32 = 0x7;
+
+    let guid_sd = nk_security::sddl::parse(WMI_GUID_DEFAULT_SDDL)
+        .map_err(|_| "WMI_GUID_DEFAULT_SDDL failed to parse")?;
+    let _ = WMI_GUID_DEFAULT_SD.init(guid_sd);
+
+    let drv = super::driver::builtin_in("\\Driver\\", "WMIxWDM", |obj| {
+        obj.set_dispatch(IRP_MJ_CREATE, wmi_data_success);
+        obj.set_dispatch(IRP_MJ_CLEANUP, wmi_data_success);
+        obj.set_dispatch(IRP_MJ_CLOSE, wmi_data_success);
+        obj.set_dispatch(IRP_MJ_DEVICE_CONTROL, wmi_data_ioctl);
+    })
+    .map_err(|_| "WMIxWDM driver object could not be made")?;
+
+    let dev_name: Vec<u16> = "\\Device\\WMIDataDevice".encode_utf16().collect();
+    // SAFETY: `drv` is the live built-in `WMIxWDM` driver object.
+    let dev = unsafe {
+        device::create_device(
+            drv,
+            0,
+            &dev_name,
+            FILE_DEVICE_UNKNOWN,
+            FILE_DEVICE_SECURE_OPEN,
+            false,
+        )
+    }
+    .map_err(|_| "\\Device\\WMIDataDevice could not be made")?;
+
+    let sd = nk_security::sddl::parse(WMI_DATA_DEVICE_SDDL)
+        .map_err(|_| "WMI_DATA_DEVICE_SDDL failed to parse")?;
+    // SAFETY: `dev` is live and `sd` is a valid self-relative security descriptor.
+    let st = unsafe {
+        crate::security::set_object_security_by_pointer(
+            dev.cast(),
+            OWNER_GROUP_DACL,
+            sd.as_ptr().cast(),
+        )
+    };
+    if !nt_success(st) {
+        return Err("\\Device\\WMIDataDevice security descriptor could not be set");
+    }
+    // SAFETY: `dev` was just created above.
+    let dev_ptr = unsafe { device::DevPtr::from_raw(dev) };
+    dev_ptr.clear_flags(DO_DEVICE_INITIALIZING);
+
+    let link_name: Vec<u16> = "\\GLOBAL??\\WMIDataDevice".encode_utf16().collect();
+    if !nt_success(object::insert_link(&link_name, &dev_name)) {
+        return Err("\\GLOBAL??\\WMIDataDevice link could not be made");
+    }
+    Ok(())
+}
+
+fn complete_wmi_irp(req: &irp::DrvIrp<'_>, status: NTSTATUS, information: usize) -> NTSTATUS {
+    req.set_status(status);
+    req.set_information(information);
+    // SAFETY: `req` is owned by our dispatch routine to complete.
+    unsafe { irp::complete(req.as_ptr(), 0) };
+    status
+}
+
+/// `IRP_MJ_CREATE` / `IRP_MJ_CLEANUP` / `IRP_MJ_CLOSE` for `\Device\WMIDataDevice`.
+///
+/// # Safety
+/// Called by the I/O manager with live `device` and `request`.
+unsafe extern "C" fn wmi_data_success(_device: *mut DEVICE_OBJECT, request: *mut IRP) -> NTSTATUS {
+    // SAFETY: `request` is a live `IRP` per the dispatch contract.
+    let req = unsafe { irp::DrvIrp::from_driver(request) };
+    complete_wmi_irp(&req, STATUS_SUCCESS, 0)
+}
+
+/// WMI user-mode IOCTL codes on `\Device\WMIDataDevice` (`wmiumkm.h`).
+const IOCTL_WMI_OPEN_GUID: u32 = 0x0022_4108;
+const IOCTL_WMI_OPEN_GUID_FOR_QUERYSET: u32 = 0x0022_413C;
+const IOCTL_WMI_OPEN_GUID_FOR_EVENTS: u32 = 0x0022_4140;
+
+/// Parse a `\WmiGuid\<GUID>` object name (with or without `{}`) into raw GUID bytes.
+fn parse_wmi_guid_name(name: &[u16]) -> Option<[u8; 16]> {
+    const PREFIX: &[u8] = b"\\wmiguid\\";
+    if name.len() < PREFIX.len() + 36 {
+        return None;
+    }
+    for (&u, &b) in name[..PREFIX.len()].iter().zip(PREFIX) {
+        if u8::try_from(u).ok()?.to_ascii_lowercase() != b {
+            return None;
+        }
+    }
+    let tail = &name[PREFIX.len()..];
+    let parsed = if tail.len() == 36 {
+        nk_rtl::convert::guid_from_text(
+            core::iter::once(u16::from(b'{'))
+                .chain(tail.iter().copied())
+                .chain(core::iter::once(u16::from(b'}'))),
+        )?
+    } else if tail.len() == 38 {
+        nk_rtl::convert::guid_from_text(tail.iter().copied())?
+    } else {
+        return None;
+    };
+    let mut bytes = [0u8; 16];
+    bytes[0..4].copy_from_slice(&parsed.0.to_le_bytes());
+    bytes[4..6].copy_from_slice(&parsed.1.to_le_bytes());
+    bytes[6..8].copy_from_slice(&parsed.2.to_le_bytes());
+    bytes[8..16].copy_from_slice(&parsed.3);
+    Some(bytes)
+}
+
+/// Format a raw 16-byte GUID into the lowercase `xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`
+/// value name used under `HKLM\SYSTEM\CurrentControlSet\Control\WMI\Security`.
+fn format_guid_ascii(guid: &[u8; 16]) -> [u8; 36] {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = [b'-'; 36];
+    let mut put = |pos: usize, b: u8| {
+        out[pos] = HEX[usize::from(b >> 4)];
+        out[pos + 1] = HEX[usize::from(b & 0xF)];
+    };
+    // Data1 (little-endian u32 -> 8 hex chars at 0..8)
+    put(0, guid[3]);
+    put(2, guid[2]);
+    put(4, guid[1]);
+    put(6, guid[0]);
+    // Data2 (little-endian u16 -> 4 hex chars at 9..13)
+    put(9, guid[5]);
+    put(11, guid[4]);
+    // Data3 (little-endian u16 -> 4 hex chars at 14..18)
+    put(14, guid[7]);
+    put(16, guid[6]);
+    // Data4[0..2] (big-endian -> 4 hex chars at 19..23)
+    put(19, guid[8]);
+    put(21, guid[9]);
+    // Data4[2..8] (big-endian -> 12 hex chars at 24..36)
+    for i in 0..6 {
+        put(24 + i * 2, guid[10 + i]);
+    }
+    out
+}
+
+/// Look up an optional per-GUID security descriptor in
+/// `HKLM\SYSTEM\CurrentControlSet\Control\WMI\Security`.
+///
+/// Matches Windows 10 19045.2006 (verified via black-box oracle): a valid
+/// `REG_BINARY` self-relative descriptor overrides the default, while an
+/// absent key/value or a malformed/non-`REG_BINARY` value returns `Ok(None)`
+/// so the caller falls back to `WMI_GUID_DEFAULT_SD`. Transient registry read
+/// errors (e.g. `STATUS_INSUFFICIENT_RESOURCES`) propagate so callers fail
+/// closed instead of bypassing a valid override under low memory.
+fn registry_guid_sd(guid: &[u8; 16]) -> Result<Option<Vec<u8>>, NtError> {
+    const WMI_SECURITY_KEY: &str = "Machine\\System\\CurrentControlSet\\Control\\WMI\\Security";
+    const REG_BINARY: u32 = 3;
+    let ascii = format_guid_ascii(guid);
+    let Ok(name) = core::str::from_utf8(&ascii) else {
+        return Ok(None);
+    };
+    match crate::registry::read(WMI_SECURITY_KEY, name) {
+        Ok((kind, bytes)) => Ok((kind == REG_BINARY
+            && nk_security::parse_relative(&bytes).is_some())
+        .then_some(bytes)),
+        Err(err)
+            if err == nk_ntabi::nt_err!(STATUS_OBJECT_NAME_NOT_FOUND)
+                || err == nk_ntabi::nt_err!(STATUS_OBJECT_PATH_NOT_FOUND) =>
+        {
+            Ok(None)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// Handle `IOCTL_WMI_OPEN_GUID{,_FOR_QUERYSET,_FOR_EVENTS}` (`WMIOPENGUIDBLOCK`):
+/// `{ POBJECT_ATTRIBUTES ObjectAttributes; ACCESS_MASK DesiredAccess; HANDLE Handle; }`.
+fn open_guid_ioctl(
+    req: &irp::DrvIrp<'_>,
+    code: u32,
+    in_len: u32,
+    out_len: u32,
+) -> (NTSTATUS, usize) {
+    const OWNER_GROUP_DACL: u32 = 0x7;
+    const SACL_SECURITY_INFORMATION: u32 = 0x8;
+    let sysbuf = req.system_buffer();
+    if sysbuf.is_null() || in_len < 24 || out_len < 24 {
+        return (STATUS_INVALID_PARAMETER, 0);
+    }
+    let base = sysbuf.cast::<u8>();
+    // SAFETY: `METHOD_BUFFERED` guarantees `SystemBuffer` holds at least `in_len` (24) bytes.
+    let oa_raw = unsafe { base.cast::<u64>().read_unaligned() };
+    // SAFETY: offset 8..12 is within the 24-byte buffered `WMIOPENGUIDBLOCK`.
+    let desired_access = unsafe { base.wrapping_add(8).cast::<u32>().read_unaligned() };
+    let oa_addr = crate::rt::usize_from_u64(oa_raw);
+    // SAFETY: `req.as_ptr()` is a live IRP.
+    let mode = unsafe { irp::requestor_mode(req.as_ptr()) };
+    // SAFETY: for `KernelMode`, the IRP issuer guarantees `WMIOPENGUIDBLOCK.ObjectAttributes`
+    // is null or a valid kernel `OBJECT_ATTRIBUTES`; for `UserMode`, `capture_irp_object_attributes`
+    // probes and fault-copies all user pointers.
+    let captured =
+        match unsafe { crate::syscall::capture::capture_irp_object_attributes(oa_addr, mode) } {
+            Ok(Some(oa)) => oa,
+            Ok(None) => return (STATUS_INVALID_PARAMETER, 0),
+            Err(e) => return (e.as_raw(), 0),
+        };
+    if let Err(e) = captured.validate_for(&object::object::WMI_GUID_TYPE) {
+        return (e.as_raw(), 0);
+    }
+    let Some(name) = captured.name() else {
+        return (STATUS_INVALID_PARAMETER, 0);
+    };
+    let Some(guid) = parse_wmi_guid_name(name) else {
+        return (STATUS_OBJECT_NAME_INVALID, 0);
+    };
+    // Windows 10 19045.2006 requires a registered provider for query/set opens
+    // (`IOCTL_WMI_OPEN_GUID_FOR_QUERYSET`, `0x22413C`), while allowing event
+    // (`0x224140`) and generic (`0x224108`) opens before a provider registers.
+    if code == IOCTL_WMI_OPEN_GUID_FOR_QUERYSET && !WMI.lock().registry.registers(&guid) {
+        return (STATUS_WMI_GUID_NOT_FOUND, 0);
+    }
+    let custom_sd = match registry_guid_sd(&guid) {
+        Ok(sd) => sd,
+        Err(e) => return (e.as_raw(), 0),
+    };
+    let Some(sd_bytes) = custom_sd
+        .as_deref()
+        .or_else(|| WMI_GUID_DEFAULT_SD.try_get().map(Vec::as_slice))
+    else {
+        return (STATUS_ACCESS_DENIED, 0);
+    };
+    let force_access_check = (captured.attributes() & nk_ntabi::ob::OBJ_FORCE_ACCESS_CHECK) != 0;
+    let granted = match crate::security::access::check_current_subject_with_prev(
+        Some(sd_bytes),
+        object::object::WMI_GUID_TYPE.generic_mapping_copy(),
+        desired_access,
+        0,
+        mode,
+        force_access_check,
+    ) {
+        Ok(access) => object::object::WMI_GUID_TYPE.handle_access(access),
+        Err(e) => return (e.as_raw(), 0),
+    };
+    let Some(obj) =
+        object::object::create_in_place(object::object::InitValue(WmiGuidBlock::new(guid)))
+    else {
+        return (STATUS_INSUFFICIENT_RESOURCES, 0);
+    };
+    let has_sacl = nk_security::parse_relative(sd_bytes).is_some_and(|d| d.sacl().is_some());
+    let sd_info = OWNER_GROUP_DACL
+        | if has_sacl {
+            SACL_SECURITY_INFORMATION
+        } else {
+            0
+        };
+    // SAFETY: `obj` is a freshly created `WMI_GUID_TYPE` object and `sd_bytes`
+    // is a validated self-relative security descriptor.
+    let sd_st = unsafe {
+        crate::security::set_object_security_by_pointer(
+            obj.as_ptr().cast(),
+            sd_info,
+            sd_bytes.as_ptr().cast(),
+        )
+    };
+    if !nt_success(sd_st) {
+        return (sd_st, 0);
+    }
+    if (captured.attributes() & nk_ntabi::ob::OBJ_EXCLUSIVE) != 0 {
+        // SAFETY: `obj` is a freshly created `WMI_GUID_TYPE` object not yet published.
+        unsafe {
+            object::object::set_exclusive(
+                obj.as_ptr().cast(),
+                crate::process::process::current_process_seq(),
+            )
+        };
+    }
+    let attrs = nk_object::handles::Attributes::requested(captured.attributes());
+    let kernel_handle =
+        !mode.is_user() && (captured.attributes() & nk_ntabi::ob::OBJ_KERNEL_HANDLE != 0);
+    let pending =
+        match object::handle::PendingHandle::reserve_typed(&obj, granted, attrs, kernel_handle) {
+            Ok(p) => p,
+            Err(e) => return (e.as_raw(), 0),
+        };
+    let handle = match pending.publish() {
+        Ok(h) => h,
+        Err(e) => return (e.as_raw(), 0),
+    };
+    // SAFETY: offset 16..24 is within the 24-byte buffered `WMIOPENGUIDBLOCK`.
+    unsafe {
+        base.wrapping_add(16)
+            .cast::<u64>()
+            .write_unaligned(handle.as_u64())
+    };
+    (STATUS_SUCCESS, 24)
+}
+
+/// `IRP_MJ_DEVICE_CONTROL` for `\Device\WMIDataDevice`.
+///
+/// # Safety
+/// Called by the I/O manager with live `device` and `request`.
+unsafe extern "C" fn wmi_data_ioctl(_device: *mut DEVICE_OBJECT, request: *mut IRP) -> NTSTATUS {
+    // SAFETY: `request` is a live `IRP` per the dispatch contract.
+    let req = unsafe { irp::DrvIrp::from_driver(request) };
+    let Some(loc) = req.current_location() else {
+        return complete_wmi_irp(&req, STATUS_INVALID_DEVICE_REQUEST, 0);
+    };
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "IOCTL parameters occupy the low 32 bits of IO_STACK_LOCATION slots"
+    )]
+    let (out_len, in_len, code) = (
+        loc.param(0) as u32,
+        loc.param(1) as u32,
+        loc.param(2) as u32,
+    );
+    let (status, info) = match code {
+        IOCTL_WMI_OPEN_GUID | IOCTL_WMI_OPEN_GUID_FOR_QUERYSET | IOCTL_WMI_OPEN_GUID_FOR_EVENTS => {
+            open_guid_ioctl(&req, code, in_len, out_len)
+        }
+        _ => {
+            if crate::debug::trace_miss() {
+                kprintln!(
+                    "wmi: WMIDataDevice ioctl={code:#x} in={in_len} out={out_len} pid={}",
+                    crate::process::process::current_pid()
+                );
+            }
+            (STATUS_INVALID_DEVICE_REQUEST, 0)
+        }
+    };
+    complete_wmi_irp(&req, status, info)
+}

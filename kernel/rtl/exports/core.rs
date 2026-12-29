@@ -393,11 +393,20 @@ pub(crate) unsafe extern "C" fn RtlFormatCurrentUserKeyPath(
     if current_user_key_path.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    let path = crate::registry::current_user_path();
-    let units: alloc::vec::Vec<u16> = "\\Registry\\"
-        .encode_utf16()
-        .chain(path.encode_utf16())
-        .collect();
+    let path = match crate::registry::try_current_user_path() {
+        Ok(path) => path,
+        Err(err) => return err.as_raw(),
+    };
+    const PREFIX: &str = "\\Registry\\";
+    let mut units = match crate::rt::try_vec_with_capacity::<u16>(PREFIX.len() + path.len()) {
+        Ok(v) => v,
+        Err(err) => return err.as_raw(),
+    };
+    for unit in PREFIX.encode_utf16().chain(path.encode_utf16()) {
+        if let Err(err) = crate::rt::try_push(&mut units, unit) {
+            return err.as_raw();
+        }
+    }
     let byte_len = units.len() * 2;
     let alloc_len = byte_len + 2;
     let Ok(buf_block) =

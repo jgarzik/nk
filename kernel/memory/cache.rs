@@ -69,6 +69,14 @@ pub(crate) enum Resident {
 
 // ATOMIC(protocol(Lock-Free Publication and Claims)): monotonic cache-slot allocator cursor
 static NEXT_SLOT: AtomicUsize = AtomicUsize::new(0);
+// ATOMIC(stat): live count of valid PTEs currently mapped in system cache views
+static RESIDENT_PAGES: AtomicUsize = AtomicUsize::new(0);
+// ATOMIC(stat): high-water mark of resident system cache view pages
+static PEAK_RESIDENT_PAGES: AtomicUsize = AtomicUsize::new(0);
+// ATOMIC(stat): high-water mark of resident + transition file-cache pages
+static PEAK_TOTAL_PAGES: AtomicU64 = AtomicU64::new(0);
+// ATOMIC(stat): cumulative system cache view page-fault count
+static CACHE_FAULTS: AtomicUsize = AtomicUsize::new(0);
 /// The physical address of each table of entries made for the region.
 // ATOMIC(protocol(Lock-Free Publication and Claims)): cache page-table physical addresses published via CAS
 static TABLES: [AtomicU64; MAX_SLOTS / SLOTS_PER_TABLE] =
@@ -101,18 +109,56 @@ pub(super) fn entry_of(va: u64) -> &'static AtomicU64 {
     entry(va)
 }
 
-/// How many pages the cache's views hold valid.
-pub(crate) fn resident_pages() -> usize {
-    let slots = NEXT_SLOT.load(Ordering::Acquire).min(MAX_SLOTS);
-    let a = arch::pt_arch();
-    (0..slots)
-        .filter(|&slot| !OWNER[slot].peek_acquire().is_null())
-        .flat_map(|slot| {
-            let va = BASE + (slot * VIEW_BYTES) as u64;
-            (0..VIEW_BYTES / PAGE_SIZE).map(move |page| va + (page * PAGE_SIZE) as u64)
-        })
-        .filter(|&va| a.present(entry(va).load(Ordering::Acquire)))
-        .count()
+/// Snapshot of system file-cache sizes, high-water marks, and fault count for
+/// `NtQuerySystemInformation(SystemFileCacheInformation)`.
+pub(crate) struct CacheStats {
+    pub(crate) current_pages: usize,
+    pub(crate) peak_pages: usize,
+    pub(crate) page_faults: usize,
+    pub(crate) current_including_transition: u64,
+    pub(crate) peak_including_transition: u64,
+}
+
+/// Record a system-cache view PTE becoming valid (from a cache fault or zero-fill).
+pub(super) fn note_page_mapped(g: &mut Guard, was_present: bool) {
+    CACHE_FAULTS.fetch_add(1, Ordering::Relaxed);
+    let cur = if was_present {
+        RESIDENT_PAGES.load(Ordering::Relaxed)
+    } else {
+        let next = RESIDENT_PAGES.fetch_add(1, Ordering::Relaxed) + 1;
+        PEAK_RESIDENT_PAGES.fetch_max(next, Ordering::Relaxed);
+        next
+    };
+    let [_, standby, modified, no_write] = pfn::counts_locked(g);
+    let total = cur as u64 + standby + modified + no_write;
+    PEAK_TOTAL_PAGES.fetch_max(total, Ordering::Relaxed);
+}
+
+/// Record `count` valid system-cache view PTEs being cleared (unmap or purge).
+pub(super) fn note_pages_unmapped(count: usize) {
+    if count != 0 {
+        RESIDENT_PAGES.fetch_sub(count, Ordering::Relaxed);
+    }
+}
+
+/// Return current and peak file-cache statistics.
+pub(crate) fn stats() -> CacheStats {
+    let current_pages = RESIDENT_PAGES.load(Ordering::Relaxed);
+    let peak_pages = PEAK_RESIDENT_PAGES
+        .fetch_max(current_pages, Ordering::Relaxed)
+        .max(current_pages);
+    let [_, standby, modified, no_write] = pfn::counts();
+    let current_including_transition = current_pages as u64 + standby + modified + no_write;
+    let peak_including_transition = PEAK_TOTAL_PAGES
+        .fetch_max(current_including_transition, Ordering::Relaxed)
+        .max(current_including_transition);
+    CacheStats {
+        current_pages,
+        peak_pages,
+        page_faults: CACHE_FAULTS.load(Ordering::Relaxed),
+        current_including_transition,
+        peak_including_transition,
+    }
 }
 
 /// The subsection a slot maps, and the index of `va`'s page in it.
@@ -256,10 +302,12 @@ pub(crate) fn unmap_cache_view(s: &SectionRef, slot: &mut CacheSlot, front_of_li
         // `ref_count > 1` so it cannot free/unshare frames mid-shootdown.
         ss_ref.view_va.set(&mut g, 0);
         let db = &mut pfn::frames(&mut g).db;
+        let mut unmapped = 0usize;
         for (i, slot_entry) in old.iter_mut().enumerate() {
             let e = entry(va + (i * PAGE_SIZE) as u64).swap(0, Ordering::AcqRel);
             *slot_entry = e;
             if a.present(e) {
+                unmapped += 1;
                 let frame = a.addr(e).pfn();
                 if a.dirty(e) {
                     db.mark_modified(frame);
@@ -273,6 +321,7 @@ pub(crate) fn unmap_cache_view(s: &SectionRef, slot: &mut CacheSlot, front_of_li
                 }
             }
         }
+        note_pages_unmapped(unmapped);
         (ss, ca)
     };
     // Perform cross-CPU TLB shootdown outside `pfn::lock()` (`M-13`).

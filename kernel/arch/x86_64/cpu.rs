@@ -33,6 +33,10 @@ pub(super) const FAULT_IST: u8 = 1;
 pub(super) const NMI_IST: u8 = 2;
 /// Separate interrupt-stack-table slot for `#MC` (vector 18).
 pub(super) const MC_IST: u8 = 3;
+/// Separate interrupt-stack-table slot for `#DB` (vector 1) so a deferred Ring 3
+/// watchpoint or single-step (`mov ss; syscall`, CVE-2018-8897) never runs on
+/// the user stack.
+pub(super) const DB_IST: u8 = 4;
 const FAULT_STACK_SIZE: usize = 0x4000;
 const MSR_SYSENTER_CS: u32 = 0x0000_0174;
 const MSR_PAT: u32 = 0x0000_0277;
@@ -81,6 +85,7 @@ struct CpuArea {
     fault_stack: [u8; FAULT_STACK_SIZE],
     nmi_stack: [u8; FAULT_STACK_SIZE],
     mc_stack: [u8; FAULT_STACK_SIZE],
+    db_stack: [u8; FAULT_STACK_SIZE],
     gdt: [u64; 12],
     tss: Tss,
 }
@@ -150,6 +155,7 @@ static BOOT_CPU: Shared = Shared(UnsafeCell::new(CpuArea {
     fault_stack: [0; FAULT_STACK_SIZE],
     nmi_stack: [0; FAULT_STACK_SIZE],
     mc_stack: [0; FAULT_STACK_SIZE],
+    db_stack: [0; FAULT_STACK_SIZE],
     gdt: [0; 12],
     tss: Tss {
         reserved0: 0,
@@ -231,6 +237,8 @@ pub(super) fn init(number: u32) {
         area.wrapping_byte_add(offset_of!(CpuArea, nmi_stack)) as u64 + FAULT_STACK_SIZE as u64;
     let mc_top =
         area.wrapping_byte_add(offset_of!(CpuArea, mc_stack)) as u64 + FAULT_STACK_SIZE as u64;
+    let db_top =
+        area.wrapping_byte_add(offset_of!(CpuArea, db_stack)) as u64 + FAULT_STACK_SIZE as u64;
     // SAFETY: only this processor writes its own `CpuArea` during bring-up;
     // the area is never freed so the IST stack pointers stay valid forever.
     unsafe {
@@ -243,6 +251,10 @@ pub(super) fn init(number: u32) {
     // SAFETY: only this processor writes its own TSS IST entries during bring-up.
     unsafe {
         (*tss).ist[usize::from(MC_IST) - 1] = mc_top;
+    }
+    // SAFETY: only this processor writes its own TSS IST entries during bring-up.
+    unsafe {
+        (*tss).ist[usize::from(DB_IST) - 1] = db_top;
     }
 
     let tss_base = tss as u64;

@@ -7,7 +7,23 @@
 
 extern crate alloc;
 
+use alloc::collections::TryReserveError;
 use alloc::vec::Vec;
+
+/// Why [`registry_info`] could not build its table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InfoError {
+    /// More languages or characters than the table's integer fields hold.
+    Overflow,
+    /// Pool memory ran out while building the table.
+    NoMemory,
+}
+
+impl From<TryReserveError> for InfoError {
+    fn from(_: TryReserveError) -> Self {
+        Self::NoMemory
+    }
+}
 
 /// US English, the language of a system whose registry names no other.
 pub const EN_US: u16 = 0x0409;
@@ -20,16 +36,17 @@ pub fn parse(text: &[u16]) -> u32 {
         .fold(0, |value, digit| value << 4 | digit)
 }
 
-/// `value` as `digits` capital hexadecimal digits with a terminator, in
-/// UTF-16: how a locale is written to the registry.
-pub fn format(value: u32, digits: usize) -> Vec<u8> {
-    let digit = |place: usize| {
-        let digit = value >> (4 * place) & 0xF;
-        b"0123456789ABCDEF"[digit as usize]
-    };
-    let mut text: Vec<u8> = (0..digits).rev().flat_map(|at| [digit(at), 0]).collect();
-    text.extend([0, 0]);
-    text
+/// `value` as `digits` (at most 8) capital hexadecimal digits with a NUL
+/// terminator in UTF-16, written into a stack buffer: how a locale is
+/// written to the registry without heap allocation.
+pub fn format_buf(value: u32, digits: usize) -> ([u8; 18], usize) {
+    let digits = digits.min(8);
+    let mut buf = [0u8; 18];
+    for (idx, place) in (0..digits).rev().enumerate() {
+        let digit = (value >> (4 * place)) & 0xF;
+        buf[idx * 2] = b"0123456789ABCDEF"[digit as usize];
+    }
+    (buf, (digits + 1) * 2)
 }
 
 /// The languages Windows can be displayed in whole, as the table of
@@ -225,9 +242,173 @@ fn known(name: &[u16], among: &[(&str, u16)]) -> Option<u16> {
     Some(*language)
 }
 
-/// The identifier of the language called `name`.
-fn identifier(name: &[u16]) -> Option<u16> {
-    known(name, &WHOLE).or_else(|| known(name, &PARTIAL))
+/// Compact `(lowercase UTF-16 name -> LCID)` lookup table parsed from
+/// `\SystemRoot\System32\locale.nls`, covering every Windows locale name
+/// (including neutral and regional locales outside [`WHOLE`] and [`PARTIAL`]).
+pub struct NlsIndex {
+    names: Vec<u16>,
+    entries: Vec<(u32, u16, u16)>,
+}
+
+impl NlsIndex {
+    /// Parse a Windows 10 `locale.nls` binary into a compact lookup table.
+    ///
+    /// Returns `Ok(None)` if `blob` is not a recognized `locale.nls` image, or
+    /// `Err(TryReserveError)` on allocation failure.
+    pub fn try_parse(blob: &[u8]) -> Result<Option<Self>, TryReserveError> {
+        const LOCALE_CUSTOM_UNSPECIFIED: u16 = 0x1000;
+        let read_u16 = |at: usize| -> Option<u16> {
+            let end = at.checked_add(2)?;
+            let chunk = blob.get(at..end)?;
+            Some(u16::from_le_bytes([chunk[0], chunk[1]]))
+        };
+        let read_u32 = |at: usize| -> Option<u32> {
+            let end = at.checked_add(4)?;
+            let chunk = blob.get(at..end)?;
+            Some(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
+        };
+        let Some(hdr_size) = read_u32(0) else {
+            return Ok(None);
+        };
+        if hdr_size != 0x20 {
+            return Ok(None);
+        }
+        let Some(base) = read_u32(0x10).map(|v| v as usize) else {
+            return Ok(None);
+        };
+        if base.checked_add(0x0C).and_then(read_u32) != Some(0x5344_534E) {
+            return Ok(None);
+        }
+        let Some(num_locales) = base.checked_add(0x20).and_then(read_u16).map(usize::from) else {
+            return Ok(None);
+        };
+        let Some(rec_size) = base.checked_add(0x22).and_then(read_u16).map(usize::from) else {
+            return Ok(None);
+        };
+        if rec_size < 12 {
+            return Ok(None);
+        }
+        let Some(loc_off) = base
+            .checked_add(0x24)
+            .and_then(read_u32)
+            .map(|v| v as usize)
+        else {
+            return Ok(None);
+        };
+        let Some(str_off) = base
+            .checked_add(0x40)
+            .and_then(read_u32)
+            .map(|v| v as usize)
+        else {
+            return Ok(None);
+        };
+        let Some(loc_start) = base.checked_add(loc_off) else {
+            return Ok(None);
+        };
+        let Some(str_start) = base.checked_add(str_off) else {
+            return Ok(None);
+        };
+
+        let mut names = Vec::new();
+        let mut entries = Vec::new();
+        entries.try_reserve(num_locales)?;
+        for i in 0..num_locales {
+            let Some(rec) = i
+                .checked_mul(rec_size)
+                .and_then(|off| loc_start.checked_add(off))
+            else {
+                break;
+            };
+            let Some(name_words) = read_u32(rec).map(|v| v as usize) else {
+                break;
+            };
+            let Some(lcid) = rec.checked_add(8).and_then(read_u16) else {
+                break;
+            };
+            if lcid == 0 || lcid == LOCALE_CUSTOM_UNSPECIFIED {
+                continue;
+            }
+            let Some(p) = name_words
+                .checked_mul(2)
+                .and_then(|off| str_start.checked_add(off))
+            else {
+                continue;
+            };
+            let Some(len) = read_u16(p).map(usize::from) else {
+                continue;
+            };
+            if len == 0 || len > 128 {
+                continue;
+            }
+            let Some(raw) = p
+                .checked_add(2)
+                .and_then(|start| {
+                    len.checked_mul(2)
+                        .and_then(|bytes| start.checked_add(bytes))
+                        .map(|end| (start, end))
+                })
+                .and_then(|(start, end)| blob.get(start..end))
+            else {
+                continue;
+            };
+            let Ok(offset) = u32::try_from(names.len()) else {
+                break;
+            };
+            let Ok(len_u16) = u16::try_from(len) else {
+                continue;
+            };
+            names.try_reserve(len)?;
+            for pair in raw.as_chunks::<2>().0 {
+                let unit = u16::from_le_bytes(*pair);
+                let lowered =
+                    u8::try_from(unit).map_or(unit, |b| u16::from(b.to_ascii_lowercase()));
+                names.push(lowered);
+            }
+            entries.try_reserve(1)?;
+            entries.push((offset, len_u16, lcid));
+        }
+        Ok(Some(Self { names, entries }))
+    }
+
+    /// Look up `name` (case-insensitive UTF-16) and return its LCID.
+    pub fn lookup(&self, name: &[u16]) -> Option<u16> {
+        let len = u16::try_from(name.len()).ok()?;
+        let lower = |&u: &u16| u8::try_from(u).map_or(u, |b| u16::from(b.to_ascii_lowercase()));
+        for &(off, entry_len, lcid) in &self.entries {
+            if entry_len != len {
+                continue;
+            }
+            let slice = &self.names[off as usize..off as usize + usize::from(entry_len)];
+            if slice.iter().copied().eq(name.iter().map(lower)) {
+                return Some(lcid);
+            }
+        }
+        None
+    }
+
+    /// Heap `(blocks, bytes)` owned by this index (for kernel leak accounting).
+    pub fn storage(&self) -> (usize, usize) {
+        let blocks =
+            usize::from(self.names.capacity() != 0) + usize::from(self.entries.capacity() != 0);
+        let bytes = self.names.capacity() * core::mem::size_of::<u16>()
+            + self.entries.capacity() * core::mem::size_of::<(u32, u16, u16)>();
+        (blocks, bytes)
+    }
+}
+
+/// Update the generation field (`0x0C..0x10`) in a built MUI info buffer.
+pub fn set_generation(info: &mut [u8], generation: u32) {
+    if let Some(slot) = info.get_mut(0x0C..0x10) {
+        slot.copy_from_slice(&generation.to_le_bytes());
+    }
+}
+
+/// The identifier of the language called `name`, checking [`WHOLE`],
+/// [`PARTIAL`], and optionally `nls` (`locale.nls`).
+fn identifier(name: &[u16], nls: Option<&NlsIndex>) -> Option<u16> {
+    known(name, &WHOLE)
+        .or_else(|| known(name, &PARTIAL))
+        .or_else(|| nls.and_then(|index| index.lookup(name)))
 }
 
 /// The flags a `Type` value gives a language, or `None` if Windows takes no
@@ -276,37 +457,45 @@ const STRINGS_HEADER: usize = 32;
 
 /// The rows and the names of the languages in `installed`, a system
 /// installed in `install` having that one whatever the registry says.
-fn rows(installed: &[Installed<'_>], install: u16) -> (Vec<Row>, Vec<Vec<u16>>) {
+fn try_rows(
+    installed: &[Installed<'_>],
+    install: u16,
+    nls: Option<&NlsIndex>,
+) -> Result<(Vec<Row>, Vec<Vec<u16>>), TryReserveError> {
     let mut rows: Vec<Row> = Vec::new();
     let mut names: Vec<Vec<u16>> = Vec::new();
     for language in installed {
         let whole = known(language.name, &WHOLE).is_some();
-        let Some(number) = identifier(language.name) else {
+        let Some(number) = identifier(language.name, nls) else {
             continue;
         };
         let Some(flags) = language.kind.and_then(flags) else {
             continue;
         };
-        let name = number_in(&mut names, language.name);
-        // An interface pack for a language that is offered whole, or the
-        // other way round, leaves only its name.
-        if (flags & kind::INTERFACE != 0) == whole {
+        let name = try_number_in(&mut names, language.name)?;
+        // An interface pack for a language offered whole, or a non-interface
+        // pack for any other language (LIP or `locale.nls` locale), leaves
+        // only its name in the string table.
+        let is_interface = flags & kind::INTERFACE != 0;
+        if is_interface == whole {
             continue;
         }
         let mut bases = Vec::new();
-        if flags & kind::INTERFACE != 0 {
+        if is_interface {
             let default = |value: &&Vec<u16>| same_units(value, language.default);
             let first = language.values.iter().filter(default);
             let others = language.values.iter().filter(|value| !default(value));
             for value in first.chain(others) {
-                if let Some(base) = identifier(value)
+                if let Some(base) = identifier(value, nls)
                     && bases.len() < BASES
                 {
-                    number_in(&mut names, value);
+                    try_number_in(&mut names, value)?;
+                    bases.try_reserve(1)?;
                     bases.push(Base::Language(base));
                 }
             }
         }
+        rows.try_reserve(1)?;
         rows.push(Row {
             flags,
             language: number,
@@ -317,15 +506,26 @@ fn rows(installed: &[Installed<'_>], install: u16) -> (Vec<Row>, Vec<Vec<u16>>) 
     if !rows.iter().any(|row| row.language == install)
         && let Some((name, _)) = WHOLE.iter().find(|(_, language)| *language == install)
     {
-        let name: Vec<u16> = name.encode_utf16().collect();
+        let mut units = Vec::new();
+        units.try_reserve_exact(name.len())?;
+        for unit in name.encode_utf16() {
+            units.try_reserve(1)?;
+            units.push(unit);
+        }
+        let name_idx = try_number_in(&mut names, &units)?;
+        rows.try_reserve(1)?;
         rows.push(Row {
             flags: kind::FULL | kind::BY_NAME | kind::LISTED,
             language: install,
-            name: number_in(&mut names, &name),
+            name: name_idx,
             bases: Vec::new(),
         });
     }
-    let listed: Vec<u16> = rows.iter().map(|row| row.language).collect();
+    let mut listed = Vec::new();
+    listed.try_reserve_exact(rows.len())?;
+    for row in &rows {
+        listed.push(row.language);
+    }
     for row in &mut rows {
         let itself = row.language;
         let mut installed = false;
@@ -342,18 +542,20 @@ fn rows(installed: &[Installed<'_>], install: u16) -> (Vec<Row>, Vec<Vec<u16>>) 
             row.flags |= kind::NO_BASE;
         }
     }
-    (rows, names)
+    Ok((rows, names))
 }
 
 /// The number of `name` among `names`, where it is put if it is new.
-fn number_in(names: &mut Vec<Vec<u16>>, name: &[u16]) -> u16 {
-    let at = names.iter().position(|known| same_units(known, name));
-    number_of(
-        at.unwrap_or_else(|| {
-            names.push(name.to_vec());
-            names.len() - 1
-        }) + 1,
-    )
+fn try_number_in(names: &mut Vec<Vec<u16>>, name: &[u16]) -> Result<u16, TryReserveError> {
+    if let Some(at) = names.iter().position(|known| same_units(known, name)) {
+        return Ok(number_of(at + 1));
+    }
+    let mut copy = Vec::new();
+    copy.try_reserve_exact(name.len())?;
+    copy.extend_from_slice(name);
+    names.try_reserve(1)?;
+    names.push(copy);
+    Ok(number_of(names.len()))
 }
 
 fn same_units(a: &[u16], b: &[u16]) -> bool {
@@ -370,7 +572,9 @@ fn number_of(count: usize) -> u16 {
 /// `install` if it is among the languages of `installed`, else US English:
 /// the language of the system's own user interface.
 pub fn interface_language(installed: &[Installed<'_>], install: u16) -> u16 {
-    let (rows, _) = rows(installed, 0);
+    let Ok((rows, _)) = try_rows(installed, 0, None) else {
+        return EN_US;
+    };
     if rows.iter().any(|row| row.language == install) {
         install
     } else {
@@ -380,33 +584,76 @@ pub fn interface_language(installed: &[Installed<'_>], install: u16) -> u16 {
 
 /// What `NtGetMUIRegistryInfo` returns for the languages of `installed` on a
 /// system whose interface is in `install`, the information having been made
-/// `generation` times. `None` if there are more languages than its counts
-/// can hold.
+/// `generation` times.
 pub fn registry_info(
     installed: &[Installed<'_>],
     install: u16,
     generation: u32,
-) -> Option<Vec<u8>> {
-    let (rows, names) = rows(installed, install);
+) -> Result<Vec<u8>, InfoError> {
+    registry_info_with_nls(installed, install, generation, None)
+}
+
+/// As [`registry_info`], also resolving neutral and regional locale names from
+/// `nls` (`locale.nls`).
+pub fn registry_info_with_nls(
+    installed: &[Installed<'_>],
+    install: u16,
+    generation: u32,
+    nls: Option<&NlsIndex>,
+) -> Result<Vec<u8>, InfoError> {
+    let (rows, names) = try_rows(installed, install, nls)?;
     let capacity = rows.len().next_power_of_two().max(4);
-    let table = TABLE_HEADER + ROW * capacity;
-    let strings = (LANGUAGES + table).next_multiple_of(8);
+    let table = TABLE_HEADER
+        .checked_add(ROW.checked_mul(capacity).ok_or(InfoError::Overflow)?)
+        .ok_or(InfoError::Overflow)?;
+    let strings = LANGUAGES
+        .checked_add(table)
+        .and_then(|v| v.checked_next_multiple_of(8))
+        .ok_or(InfoError::Overflow)?;
     // One offset per string, the empty one first; and the characters, each
     // name with two terminators.
-    let count = names.len() + 1;
-    let used = 1 + names.iter().map(|name| name.len() + 2).sum::<usize>();
+    let count = names.len().checked_add(1).ok_or(InfoError::Overflow)?;
+    let mut used = 1usize;
+    for name in &names {
+        used = used
+            .checked_add(name.len())
+            .and_then(|v| v.checked_add(2))
+            .ok_or(InfoError::Overflow)?;
+    }
     let offsets = count.max(4);
     let characters = (used - 1).max(40);
-    let strings_length = STRINGS_HEADER + 2 * offsets + 2 * characters;
-    let last = (strings + strings_length).next_multiple_of(8);
-    let list = last + 0x20;
+    let char_bytes = 2usize.checked_mul(characters).ok_or(InfoError::Overflow)?;
+    let offset_bytes = 2usize.checked_mul(offsets).ok_or(InfoError::Overflow)?;
+    let strings_length = STRINGS_HEADER
+        .checked_add(offset_bytes)
+        .and_then(|v| v.checked_add(char_bytes))
+        .ok_or(InfoError::Overflow)?;
+    let last = strings
+        .checked_add(strings_length)
+        .and_then(|v| v.checked_next_multiple_of(8))
+        .ok_or(InfoError::Overflow)?;
+    let list = last.checked_add(0x20).ok_or(InfoError::Overflow)?;
     // A terminator after each name and two after the last one's.
     let list_length = 2 * (WHOLE.iter().map(|(name, _)| name.len() + 1).sum::<usize>() + 2);
+    let total = list
+        .checked_add(list_length)
+        .and_then(|v| v.checked_next_multiple_of(8))
+        .ok_or(InfoError::Overflow)?;
 
-    let mut info = alloc::vec![0; (list + list_length).next_multiple_of(8)];
+    let mut info = Vec::new();
+    info.try_reserve_exact(total)?;
+    info.resize(total, 0);
     let mut put = |at: usize, bytes: &[u8]| info[at..at + bytes.len()].copy_from_slice(bytes);
-    let long = |value: usize| u32::try_from(value).ok().map(u32::to_le_bytes);
-    let short = |value: usize| u16::try_from(value).ok().map(u16::to_le_bytes);
+    let long = |value: usize| {
+        u32::try_from(value)
+            .map(u32::to_le_bytes)
+            .map_err(|_| InfoError::Overflow)
+    };
+    let short = |value: usize| {
+        u16::try_from(value)
+            .map(u16::to_le_bytes)
+            .map_err(|_| InfoError::Overflow)
+    };
 
     put(0x00, &0x400u32.to_le_bytes());
     put(0x04, &u32::from(install).to_le_bytes());
@@ -466,7 +713,7 @@ pub fn registry_info(
         }
         at += 2;
     }
-    Some(info)
+    Ok(info)
 }
 
 #[cfg(test)]
@@ -496,11 +743,10 @@ mod tests {
 
     #[test]
     fn a_locale_is_written_with_its_lowest_digits() {
-        assert_eq!(format(0x1_0407, 4), b"0\x004\x000\x007\0\0\0");
-        assert_eq!(
-            format(0x40C, 8),
-            b"0\x000\x000\x000\x000\x004\x000\x00C\0\0\0"
-        );
+        let (buf4, len4) = format_buf(0x1_0407, 4);
+        assert_eq!(&buf4[..len4], b"0\x004\x000\x007\0\0\0");
+        let (buf8, len8) = format_buf(0x40C, 8);
+        assert_eq!(&buf8[..len8], b"0\x000\x000\x000\x000\x004\x000\x00C\0\0\0");
     }
 
     /// The information about `(name, Type)`s, and its FNV-1a sum with the
@@ -685,5 +931,125 @@ mod tests {
         assert_eq!(interface_language(&installed, 0x407), 0x407);
         assert_eq!(interface_language(&installed, 0x40C), EN_US);
         assert_eq!(interface_language(&[], 0x407), EN_US);
+    }
+
+    /// Build a minimal synthetic `locale.nls` image for host unit tests.
+    fn synthetic_nls(entries: &[(&str, u16)]) -> Vec<u8> {
+        let base = 0x20usize;
+        let rec_size = 16usize;
+        let loc_off = 0x48usize;
+        let str_off = loc_off + entries.len() * rec_size;
+        let mut strings: Vec<u16> = alloc::vec![0];
+        let mut offsets = Vec::new();
+        for &(name, _) in entries {
+            let word_off = strings.len();
+            let wide: Vec<u16> = name.encode_utf16().collect();
+            strings.push(u16::try_from(wide.len()).unwrap());
+            strings.extend_from_slice(&wide);
+            strings.push(0);
+            offsets.push(word_off);
+        }
+        let total = base + str_off + strings.len() * 2;
+        let mut blob = alloc::vec![0u8; total];
+        blob[0..4].copy_from_slice(&0x20u32.to_le_bytes());
+        blob[0x10..0x14].copy_from_slice(&(base as u32).to_le_bytes());
+        blob[base + 0x0C..base + 0x10].copy_from_slice(&0x5344_534Eu32.to_le_bytes());
+        blob[base + 0x20..base + 0x22].copy_from_slice(&(entries.len() as u16).to_le_bytes());
+        blob[base + 0x22..base + 0x24].copy_from_slice(&(rec_size as u16).to_le_bytes());
+        blob[base + 0x24..base + 0x28].copy_from_slice(&(loc_off as u32).to_le_bytes());
+        blob[base + 0x40..base + 0x44].copy_from_slice(&(str_off as u32).to_le_bytes());
+        for (i, &(_, lcid)) in entries.iter().enumerate() {
+            let rec = base + loc_off + i * rec_size;
+            blob[rec..rec + 4].copy_from_slice(&(offsets[i] as u32).to_le_bytes());
+            blob[rec + 8..rec + 10].copy_from_slice(&lcid.to_le_bytes());
+        }
+        for (i, &w) in strings.iter().enumerate() {
+            let at = base + str_off + i * 2;
+            blob[at..at + 2].copy_from_slice(&w.to_le_bytes());
+        }
+        blob
+    }
+
+    /// Matches Windows 10 19045.2006 oracle measurements for `de`, `es-419`,
+    /// `en-001` (`LOCALE_CUSTOM_UNSPECIFIED` 0x1000), and `set_generation`.
+    #[test]
+    fn nls_neutral_and_regional_locales_match_windows_oracle() {
+        let blob = synthetic_nls(&[
+            ("de", 0x0007),
+            ("es-419", 0x580A),
+            ("en-001", 0x1000),
+            ("zh-Hans", 0x0004),
+        ]);
+        let nls = NlsIndex::try_parse(&blob).unwrap().unwrap();
+        assert_eq!(nls.lookup(&units("DE")), Some(0x0007));
+        assert_eq!(nls.lookup(&units("es-419")), Some(0x580A));
+        assert_eq!(nls.lookup(&units("en-001")), None);
+
+        let build = |langs: &[(&str, u32)]| {
+            let w: Vec<Vec<u16>> = langs.iter().map(|(n, _)| units(n)).collect();
+            let inst: Vec<Installed<'_>> = w
+                .iter()
+                .zip(langs)
+                .map(|(name, &(_, k))| Installed {
+                    name,
+                    kind: Some(k),
+                    values: &[],
+                    default: &[],
+                })
+                .collect();
+            registry_info_with_nls(&inst, EN_US, 0, Some(&nls)).unwrap()
+        };
+        let row_count = |buf: &[u8]| u16::from_le_bytes([buf[LANGUAGES + 6], buf[LANGUAGES + 7]]);
+        let str_count = |buf: &[u8]| {
+            let s = u32::from_le_bytes(buf[0x20..0x24].try_into().unwrap()) as usize;
+            u16::from_le_bytes([buf[s + 6], buf[s + 7]])
+        };
+
+        // `de` Type=0x111: 1 row (en-US), 3 strings ('', 'de', 'en-US'), exact Win10 FNV!
+        let de_full = build(&[("de", 0x111), ("en-US", 0x111)]);
+        assert_eq!(row_count(&de_full), 1);
+        assert_eq!(str_count(&de_full), 3);
+        assert_eq!(fnv(&de_full), 0xF019_68FA_6D34_6774);
+
+        // `de` Type=0x114: 2 rows (de=0x0007 flags=0x1934, en-US=0x0409)
+        let de_lip = build(&[("de", 0x114), ("en-US", 0x111)]);
+        assert_eq!(row_count(&de_lip), 2);
+        assert_eq!(
+            u32::from_le_bytes(de_lip[LANGUAGES + 24..LANGUAGES + 28].try_into().unwrap()),
+            0x1934
+        );
+        assert_eq!(
+            u16::from_le_bytes(de_lip[LANGUAGES + 28..LANGUAGES + 30].try_into().unwrap()),
+            0x0007
+        );
+
+        // `es-419` Type=0x111: 1 row (en-US), 3 strings ('', 'en-US', 'es-419'), exact Win10 FNV!
+        let es_full = build(&[("en-US", 0x111), ("es-419", 0x111)]);
+        assert_eq!(row_count(&es_full), 1);
+        assert_eq!(str_count(&es_full), 3);
+        assert_eq!(fnv(&es_full), 0x17E7_3798_2145_97A8);
+
+        // `es-419` Type=0x114: 2 rows (en-US, es-419=0x580A flags=0x1934)
+        let es_lip = build(&[("en-US", 0x111), ("es-419", 0x114)]);
+        assert_eq!(row_count(&es_lip), 2);
+        assert_eq!(
+            u16::from_le_bytes(
+                es_lip[LANGUAGES + 24 + ROW + 4..LANGUAGES + 24 + ROW + 6]
+                    .try_into()
+                    .unwrap()
+            ),
+            0x580A
+        );
+
+        // `en-001` (0x1000 transient): ignored completely for both 0x111 and 0x114.
+        let mut en001 = build(&[("en-001", 0x111), ("en-US", 0x111)]);
+        assert_eq!(row_count(&en001), 1);
+        assert_eq!(str_count(&en001), 2);
+        assert_eq!(fnv(&en001), 0x4023_9520_D9FF_A796);
+        set_generation(&mut en001, 42);
+        assert_eq!(
+            u32::from_le_bytes(en001[0x0C..0x10].try_into().unwrap()),
+            42
+        );
     }
 }

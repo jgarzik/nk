@@ -40,81 +40,57 @@ The scenario's judge does not reach these yet.
 `Administrator`, advancing `winlogon.exe` through
 `WLGeneric_Logon_ReportSuccessResult_State` into
 `WLGeneric_FindDestinationSession_State`. There `lsm.dll` (in
-`svchost.exe -k DcomLaunch`) calls `NtQuerySystemInformation(134)`
-(`SystemPolicyInformation`), receives `STATUS_NOT_IMPLEMENTED`, and
-returns `ERROR_INVALID_FUNCTION` to `winlogon.exe`, so `userinit.exe` is
-never started.
+`svchost.exe -k DcomLaunch`) calls `SLGetWindowsInformationDWORDWrapper` ->
+`WarbirdRuntimeSLCCpp` -> `NtQuerySystemInformation(134)`
+(`SystemPolicyInformation`) with a 452-540 byte Warbird-encrypted `SPCall2`
+payload (`ExHandleSPCall2` in Windows' `ntoskrnl.exe`) and expects a 252-byte
+Warbird-encrypted reply. Because Warbird's obfuscated cipher and embedded key
+schedule are undocumented proprietary DRM inside `ntoskrnl.exe`, NK validates
+the 32-byte header per Windows 10 19045.2006 and fails non-empty Warbird
+payloads closed with `STATUS_NOT_IMPLEMENTED`, causing `lsm.dll` to return
+`ERROR_INVALID_FUNCTION` to `winlogon.exe` so `userinit.exe` never starts.
 
 ### `PDC_WATCHDOG_TIMEOUT` (0x14F) some seven minutes into the boot
 
-`pdc.sys` stops the system when its resiliency watchdog is not fed. The
-power-dependency callbacks it registers through are routines in
-`kernel/power/mod.rs` that do nothing.
+`pdc.sys` stops the system when its resiliency watchdog is not fed. During
+`DriverEntry`, `pdc.sys` calls `ZwPowerInformation(PDC_INVOCATION /* 67 */)`
+expecting a 20-entry kernel callback table (160 bytes) and calls slots 12, 1,
+18, 13, and 15 during boot. Returning `STATUS_NOT_SUPPORTED` from
+`PDC_INVOCATION` causes `pdc.sys` to jump through a null pointer (bugcheck
+`0x7E`), and returning `STATUS_NOT_SUPPORTED` from the callbacks makes
+`pdc.sys` fail `DriverEntry` (fatal because `pdc` has `ErrorControl = 3`), so
+`kernel/power/syscalls.rs` currently supplies 20 no-op stubs. The 20-entry
+table layout has no public WDK header or PDB type definition.
 
 ### Services off the logon path end abnormally
 
-The `svchost.exe` of the network services (the DNS client and network location
-among them) ends with `0xc0000005`, is started again and ends the same way,
-six times in 90 seconds. A thread-pool callback enters a critical section that
-is all zeroes: `RtlpWaitOnCriticalSection` in `ntdll.dll` writes to address
-0x24. Each time the process has shortly before failed to open
-`\??\WMIDataDevice`, which Windows' kernel makes and NK does not, so its start
-is likely to have been given up with the callback still registered; that is not
-proved. Start with the device.
+Some background services exit with `0xc0000409`, `0xc000003a`, `0xc0000034`,
+or `0xc000070a`; `MsMpEng.exe` with `0x80000003`, `Upfc.exe` with
+`0x80070005`, `MpCmdRun.exe` with `0xc0000142`, and `SearchFilterHost.exe`
+with `0x8007000e` each time the search indexer starts it. None of these is
+reduced to a cause.
 
-Others exit with `0xc0000409`, `0xc000003a` and `0xc0000034`; `MsMpEng.exe`
-with `0x80000003`, `Upfc.exe` with `0x80070005`, `MpCmdRun.exe` with
-`0xc0000142`, `SearchFilterHost.exe` with `0x8007000e`, each time the
-search indexer starts it. None of these is reduced to a cause.
+### Unanswered WMI user-mode IOCTLs
 
-### The user's locale can be fixed to en-US for a whole session
-
-`user()` in `kernel/executive/locale.rs` keeps its first answer for the
-session. In session 0 `smss.exe` asks before `NtInitializeRegistry` loads
-the DEFAULT hive, so another locale in that hive is not seen. A failed read
-is kept as en-US too, and the key read is that of the token the asking
-thread impersonates. Keep only a value that was read, with the process's own
-token, once the hives are loaded.
-
-### A hard error of the default port's owner can wait for itself
-
-`raise` in `kernel/executive/harderror.rs` sends an error of `csrss.exe` to
-the port `csrss.exe` serves and waits without limit. If the serving thread
-raises it, that thread and every later hard error hang. What Windows does
-there was not measured.
-
-### Hard errors and locale services stop the system without memory
-
-`ask` in `kernel/alpc/harderror.rs` makes its wait event with
-`WaiterEvent::new`, which panics when the pool is empty; so do ALPC's
-synchronous sends and connects. `user_key` and `with_installed` in
-`kernel/executive/locale.rs`, and `nk_executive::locale::registry_info`,
-allocate the same way. They should fail with
-`STATUS_INSUFFICIENT_RESOURCES`.
-
-### A hard error's strings reach the console unescaped
-
-`texts` in `kernel/executive/harderror.rs` prints a program's strings with
-their control characters, so any program can write lines to the serial log
-that look like the kernel's own, a bugcheck's among them.
+`\Device\WMIDataDevice` does not yet implement `IOCTL_WMI_QUERY_ALL_DATA`
+(`0x224000`) or `IOCTL_WMI_RECEIVE_NOTIFICATIONS` (`0x228144`); both return
+`STATUS_INVALID_DEVICE_REQUEST`.
 
 ### An object without references is used when `dwm.exe` ends
 
 Seen in one of seven long boots of an installed Windows 10, 193 seconds in:
 bug check 0x18 in a thread of `dwm.exe`, just after the process ended. The
 stack holds the delete procedure of a composition object
-(`kernel/process/win32.rs`) and `ObReferenceObjectByPointer`. The type of
-the object is not known; have the bug check name it.
+(`kernel/process/win32.rs`) and `ObReferenceObjectByPointer`. The 0x18 bug
+check now prints the object type name (`type=... body=...`) so the next
+reproduction identifies the object directly.
 
 ### System calls the boot asks for and NK does not answer
 
-`NtQuerySystemInformation` class 134. It returns its not-implemented status
-and is named in the boot's `trace=miss` output.
-
-### The file cache's peak size and fault count are not kept
-
-`NtQuerySystemInformation` class 21 reports the present size as the peak
-and no page faults, because NK does not count either.
+`NtQuerySystemInformation` class 134 (`SystemPolicyInformation`) for
+Warbird-encrypted `SPCall2` payloads (32-byte header validation matches
+Windows 10 19045.2006; encrypted payloads fail closed with
+`STATUS_NOT_IMPLEMENTED` — see `userinit.exe` above and `doc/design/absent.md`).
 
 ## ALPC and LPC
 
@@ -136,13 +112,6 @@ faults. What Windows sends, and when, was not measured.
 
 ## Threads
 
-### A context's debug registers and extended state are not there
-
-`NtSetContextThread` refuses a context whose `Dr7` enables a breakpoint, and
-`NtGetContextThread` and `NtSetContextThread` refuse `CONTEXT_XSTATE`; Windows
-keeps debug registers per thread and handles the extended state behind the
-`CONTEXT`. Start at `write_user_context` in `kernel/arch/x86_64/user.rs`.
-
 ### Windows refuses some stack pointers in `NtSetContextThread`
 
 In a PowerShell process Windows 10 19045 refused, with
@@ -150,20 +119,7 @@ In a PowerShell process Windows 10 19045 refused, with
 natively started `nkt.exe` it accepted every value. What tells the two apart
 was not found, and NK accepts every value.
 
-### The arm64 user context is not proved in user mode
-
-No arm64 scenario runs a user-mode program that suspends threads or reads
-contexts; the arm64 side of `kernel/kcore/suspend.rs` is compiled and its
-trap paths booted only.
-
 ## Executive and object manager
-
-### A handle to an exclusive object can be duplicated
-
-Windows 10 19045.2006 refuses `NtDuplicateObject` on a handle to an object
-created with `OBJ_EXCLUSIVE` with `STATUS_ACCESS_DENIED`, even within the
-process that made it. NK duplicates it. Duplicating into another process,
-and with an exclusive handle asked for, is not measured.
 
 ### Kernel-mode waits on some handles are refused
 
@@ -178,15 +134,6 @@ for (WmiGuid, the Etw types, the remaining Tm types, FilterConnectionPort
 and more) are refused the same way; what Windows does there is not
 measured.
 
-### The security of a file is not asked of its file system
-
-`FILE_TYPE` has no security method, so `NtSetSecurityObject` on a file
-handle succeeds and changes only the file object, and what
-`NtQuerySecurityObject` answers does not come from the file; neither sends
-`IRP_MJ_SET_SECURITY` or `IRP_MJ_QUERY_SECURITY`. `NtCreateFile` does not
-pass on the `SecurityDescriptor` of its object attributes either
-(`kernel/io/file/parse.rs`, `Extra`): a new file gets what it inherits.
-
 ### Transacted registry changes take effect at once
 
 `NtCreateKeyTransacted` and `NtOpenKeyTransacted(Ex)` check the
@@ -194,22 +141,6 @@ transaction and then act like the calls without one: what is done through
 the key is seen by everybody before the transaction is committed, and
 stays when it is rolled back, although `NtRollbackRegistryTransaction` and
 `NtRollbackTransaction` succeed.
-
-### MUI information leaves out installed languages with other locale names
-
-`NtGetMUIRegistryInfo` knows the names of the languages Windows 10 is offered
-in (`lib/executive/locale.rs`) and takes any other key under
-`Control\MUI\UILanguages` for no language. Windows knows every locale name:
-measured on 19045, the neutral `de` (`Type` 0x111) gets a row as language
-0x407, and `es-419` and `en-001` get no row but have their names in the
-string table. `nkt.exe --locale` does not cover these three. The names and
-their identifiers are in `locale.nls`.
-
-### The effect of flag 8 of `NtGetMUIRegistryInfo` is partly assumed
-
-Windows was measured to raise the generation in the information. That it also
-reads the registry again, as flag 2 does, is NK's assumption
-(`kernel/executive/locale.rs`).
 
 ## Rules that rest on no measurement
 

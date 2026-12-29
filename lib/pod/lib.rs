@@ -885,6 +885,23 @@ impl_pod_struct!(nk_ntabi::seh::x64::XSTATE_FEATURE {
     Size: u32,
 });
 
+impl_pod_struct!(nk_ntabi::seh::x64::CONTEXT_CHUNK {
+    Offset: i32,
+    Length: u32,
+});
+
+impl_pod_struct!(nk_ntabi::seh::x64::CONTEXT_EX {
+    All: nk_ntabi::seh::x64::CONTEXT_CHUNK,
+    Legacy: nk_ntabi::seh::x64::CONTEXT_CHUNK,
+    XState: nk_ntabi::seh::x64::CONTEXT_CHUNK,
+});
+
+impl_pod_struct!(nk_ntabi::seh::x64::XSAVE_AREA_HEADER {
+    Mask: u64,
+    CompactionMask: u64,
+    Reserved2: [u64; 6],
+});
+
 impl_pod_struct!(nk_ntabi::seh::x64::XSTATE_CONFIGURATION {
     EnabledFeatures: u64,
     EnabledVolatileFeatures: u64,

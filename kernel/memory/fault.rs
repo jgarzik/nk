@@ -33,6 +33,7 @@ use core::ptr::NonNull;
 use core::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering};
 use nk_kcore::LockedCell;
 use nk_memory::pfn::flag;
+use nk_memory::pt::Arch as _;
 use nk_memory::pte::Proto;
 use nk_memory::section::SUBSECTION_PAGES;
 use nk_ntabi::io::{
@@ -495,7 +496,8 @@ fn share_only(g: &mut Guard, frame: Pfn, proto: &LockedCell<ProtoPte, PfnLock>) 
 /// valid mapping, a soft fault if it was on a list.
 fn map(g: &mut Guard, frame: Pfn, proto: &LockedCell<ProtoPte, PfnLock>, v: &AtomicU64) {
     share_only(g, frame, proto);
-    v.store(valid_entry(frame), Ordering::Release);
+    let old = v.swap(valid_entry(frame), Ordering::AcqRel);
+    super::cache::note_page_mapped(g, crate::arch::pt_arch().present(old));
     crate::arch::mapping_sync();
 }
 
@@ -543,7 +545,8 @@ fn zero_fill(
     };
     pfn::frames(g).db.allocate(frame, backing, false);
     proto.set(g, Proto::Valid(frame).encode());
-    view.store(valid_entry(frame), Ordering::Release);
+    let old = view.swap(valid_entry(frame), Ordering::AcqRel);
+    super::cache::note_page_mapped(g, crate::arch::pt_arch().present(old));
     crate::arch::mapping_sync();
     page_entered(g, ss, 1);
     Ok(Got::Resident)

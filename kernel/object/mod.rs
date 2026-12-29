@@ -1224,6 +1224,12 @@ pub(crate) unsafe fn check_access_with_prev(
     if mode.is_kernel() && !force_access_check {
         return Ok(ty.resolve_access(desired) | previously_granted);
     }
+    // When a `ParseProcedure` (such as `IopParseDevice`) has already evaluated
+    // access and granted every requested right (`desired == 0` with non-zero
+    // `previously_granted`), no additional security-descriptor query is needed.
+    if desired == 0 && previously_granted != 0 {
+        return Ok(previously_granted);
+    }
     // SAFETY: per the contract.
     unsafe {
         security::with_object_sd(body, |sd| {

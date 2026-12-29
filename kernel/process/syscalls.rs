@@ -743,11 +743,11 @@ pub(crate) fn get_context_thread(
     thread_handle: Handle,
     thread_context: UserInOut<'_, Context>,
 ) -> NtResult {
-    let (mut context, out) = thread_context.read_for_write()?;
+    let (mut context, mut xstate, out) = thread_context.capture_context_ex()?;
     let target = handle::lookup::<Thread, thread::ThreadGetContext>(thread_handle, rq)?;
     check_context_parts(&context)?;
-    crate::kcore::suspend::get_context(&target, &mut context)?;
-    out.write(context)?;
+    crate::kcore::suspend::get_context(&target, &mut context, xstate.as_mut())?;
+    out.write(context, xstate.as_ref())?;
     Ok(NtSuccess::SUCCESS)
 }
 
@@ -757,13 +757,13 @@ pub(crate) fn set_context_thread(
     thread_handle: Handle,
     thread_context: UserIn<'_, Context>,
 ) -> NtResult {
-    let mut context = thread_context.read()?;
+    let (mut context, xstate) = thread_context.capture_context_ex()?;
     let target = handle::lookup::<Thread, thread::ThreadSetContext>(thread_handle, rq)?;
     check_context_parts(&context)?;
     if crate::arch::context_unsupported(&context) {
         return Err(nk_ntabi::nt_err!(STATUS_NOT_SUPPORTED));
     }
-    crate::kcore::suspend::set_context(&target, &mut context)
+    crate::kcore::suspend::set_context(&target, &mut context, xstate.as_ref())
 }
 
 /// Refuse a context that names a part which needs more than a `CONTEXT`.

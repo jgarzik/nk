@@ -306,6 +306,12 @@ pub(crate) struct Thread {
     /// Set by `NtContinue`/`NtRaiseException` so `syscall_dispatch` returns
     /// via full `iretq` without overwriting `tf.Rax`.
     force_iret: nk_kcore::OwnerCell<bool, CurrentThread>,
+    /// Per-thread sanitized user-mode hardware debug registers (`Dr0..Dr3`,
+    /// `Dr6`, `Dr7` on x86-64; zero-sized on arm64).
+    debug_regs: nk_kcore::OwnerCell<arch::DebugRegs, CurrentThread>,
+    /// Intrusive per-thread LIFO head of active `KeSaveExtendedProcessorState`
+    /// `XSTATE_SAVE` records (linked via `XSTATE_SAVE.Prev`), or null.
+    xstate_save_head: nk_kcore::OwnerCell<*mut nk_ntabi::seh::x64::XSTATE_SAVE, CurrentThread>,
     /// Set by `NtTerminateProcess` / `NtTerminateThread` so this thread exits
     /// cleanly at its next syscall/interrupt boundary without leaking kernel state.
     // ATOMIC(protocol(Lock-Free Context Switch)): cross-CPU termination latch checked on trap/wait boundaries
@@ -1944,6 +1950,8 @@ fn allocate(
             segments_in_use: nk_kcore::OwnerCell::new(0),
             stranded_count: nk_kcore::OwnerCell::new(0),
             force_iret: nk_kcore::OwnerCell::new(false),
+            debug_regs: nk_kcore::OwnerCell::new(arch::DebugRegs::empty()),
+            xstate_save_head: nk_kcore::OwnerCell::new(core::ptr::null_mut()),
             terminating: AtomicBool::new(false),
             apc_irql_stack: core::cell::UnsafeCell::new(nk_kcore::IrqlStack::new()),
         },
@@ -2325,6 +2333,47 @@ pub(crate) fn take_force_iret() -> bool {
     };
     let irq = arch::InterruptsOff::new();
     me.thread().force_iret.replace(&irq, false)
+}
+
+/// Read the running thread's saved user-mode debug registers.
+#[allow(dead_code)]
+pub(crate) fn debug_regs() -> arch::DebugRegs {
+    let Some(me) = CurrentThread::get() else {
+        return arch::DebugRegs::empty();
+    };
+    let irq = arch::InterruptsOff::new();
+    me.thread().debug_regs.get(&irq)
+}
+
+/// Update the running thread's saved user-mode debug registers.
+#[allow(dead_code)]
+pub(crate) fn set_debug_regs(regs: arch::DebugRegs) {
+    if let Some(me) = CurrentThread::get() {
+        let irq = arch::InterruptsOff::new();
+        me.thread().debug_regs.set(&irq, regs);
+    }
+}
+
+/// Read the head of the running thread's active `KeSaveExtendedProcessorState`
+/// chain (`XSTATE_SAVE.Prev` linked list).
+pub(crate) fn xstate_save_head() -> *mut nk_ntabi::seh::x64::XSTATE_SAVE {
+    let Some(me) = CurrentThread::get() else {
+        return core::ptr::null_mut();
+    };
+    let irq = arch::InterruptsOff::new();
+    me.thread().xstate_save_head.get(&irq)
+}
+
+/// Replace the head of the running thread's active `KeSaveExtendedProcessorState`
+/// chain and return the previous head.
+pub(crate) fn replace_xstate_save_head(
+    next: *mut nk_ntabi::seh::x64::XSTATE_SAVE,
+) -> *mut nk_ntabi::seh::x64::XSTATE_SAVE {
+    let Some(me) = CurrentThread::get() else {
+        return core::ptr::null_mut();
+    };
+    let irq = arch::InterruptsOff::new();
+    me.thread().xstate_save_head.replace(&irq, next)
 }
 
 /// Read the active `KeUserModeCallback` frame pointer on the running thread.

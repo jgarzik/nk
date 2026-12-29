@@ -47,6 +47,7 @@ returns that exact answer instead of pretending the service exists:
 | ACPI HAL power-management dispatch | `HalInitPowerManagement` accepts `acpi.sys`'s table; NK stays in `S0`/`D0`, so sleep/idle hooks never fire. |
 | Parallel cache flush hint | `CcSetParallelFlushFile` accepts and ignores; NK flushes sequentially. |
 | Token session reference & session notify | Validates privilege, buffers, and handles and updates `active_console_id` on connect; unqueried state/sequence values are not stored. |
+| Warbird `SPCall2` licensing (`SystemPolicyInformation`, class 134) | Validates the 32-byte `SYSTEM_POLICY_INFORMATION` header (`STATUS_INFO_LENGTH_MISMATCH` / `STATUS_BUFFER_TOO_SMALL` per Windows 10 19045.2006); non-empty Warbird-encrypted payloads fail closed with `STATUS_NOT_IMPLEMENTED` because the obfuscated cipher/key schedule is proprietary DRM inside `ntoskrnl.exe`. |
 
 ## Named traps (`kernel/export/defs/trap_io.exp`)
 

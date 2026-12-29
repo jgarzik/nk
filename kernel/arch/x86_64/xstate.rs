@@ -459,6 +459,195 @@ unsafe fn restore_mask_raw(area: *mut u8, mask: u64) {
     }
 }
 
+/// Captured/returned extended XState payload carried alongside `CONTEXT` when
+/// `CONTEXT_XSTATE` is requested in `NtGetContextThread`/`NtSetContextThread`.
+#[derive(Clone, Copy)]
+pub(crate) struct ContextXState {
+    mask: u64,
+    avx: [u8; 256],
+    has_avx_room: bool,
+}
+
+impl Default for ContextXState {
+    fn default() -> Self {
+        Self {
+            mask: 0,
+            avx: [0u8; 256],
+            has_avx_room: false,
+        }
+    }
+}
+
+impl ContextXState {
+    pub(crate) const fn new(mask: u64, has_avx_room: bool) -> Self {
+        Self {
+            mask,
+            avx: [0u8; 256],
+            has_avx_room,
+        }
+    }
+
+    pub(crate) const fn mask(&self) -> u64 {
+        self.mask
+    }
+
+    pub(crate) fn avx_bytes(&self) -> &[u8] {
+        &self.avx
+    }
+
+    pub(crate) fn avx_bytes_mut(&mut self) -> &mut [u8] {
+        &mut self.avx
+    }
+}
+
+/// Offset (relative to the start of the `CONTEXT_EX.XState` chunk, i.e.
+/// `XSAVE_AREA_HEADER` at XSAVE offset 512) and byte size of the AVX `YMMH`
+/// feature area when AVX is enabled on this CPU.
+pub(crate) fn avx_chunk_bounds() -> Option<(usize, usize)> {
+    let c = caps();
+    if (c.enabled_mask & XSTATE_MASK_AVX) == 0 {
+        return None;
+    }
+    let off = c.avx_offset as usize;
+    let sz = c.avx_size as usize;
+    if off < 576 || sz != 256 || off.saturating_add(sz) > MAX_AREA_SIZE {
+        return None;
+    }
+    Some((off - 512, sz))
+}
+
+/// Return the oldest active `KeSaveExtendedProcessorState` save buffer on the
+/// running thread that covers AVX (`XSTATE_MASK_AVX`), if any.
+///
+/// Must be called with interrupts disabled so no `KeRestoreExtendedProcessorState`
+/// or APC can unlink or free the save area while it is inspected.
+fn oldest_avx_save_area() -> Option<*mut XSaveArea> {
+    let mut cur = crate::kcore::thread::xstate_save_head();
+    let mut oldest: Option<*mut XSaveArea> = None;
+    for _ in 0..64 {
+        if cur.is_null() {
+            break;
+        }
+        // SAFETY: `cur` is a live `XSTATE_SAVE` node on this thread's active chain
+        // and interrupts are disabled.
+        let node = unsafe { &*cur };
+        let (prev, mask, buf) = (
+            node.Prev,
+            node.XStateContext.Mask,
+            node.XStateContext.Buffer,
+        );
+        if (mask & XSTATE_MASK_AVX) != 0 && !buf.is_null() {
+            oldest = Some(buf.cast::<XSaveArea>());
+        }
+        cur = prev;
+    }
+    oldest
+}
+
+/// Read the running thread's user-mode AVX `YMM0H..YMM15H` state into `out`.
+///
+/// When a driver has an active `KeSaveExtendedProcessorState(AVX)` save record
+/// on this thread, reads from the oldest active AVX save area so the driver's
+/// live YMM registers are never exposed as the thread's user-mode context.
+pub(super) fn read_avx_ymmh(out: &mut ContextXState) {
+    let wanted = out.mask & (enabled_mask() & !XSTATE_MASK_LEGACY);
+    let Some((rel_off, sz)) = avx_chunk_bounds() else {
+        out.mask = 0;
+        out.avx = [0; 256];
+        return;
+    };
+    if (wanted & XSTATE_MASK_AVX) == 0 || !out.has_avx_room {
+        out.mask = 0;
+        out.avx = [0; 256];
+        return;
+    }
+    let _irq = crate::arch::InterruptsOff::new();
+    let mut scratch = XSaveArea::zeroed();
+    let area: &XSaveArea = if let Some(saved) = oldest_avx_save_area() {
+        // SAFETY: `saved` is a live `XSaveArea` on this thread's active
+        // `XSTATE_SAVE` chain and interrupts are disabled.
+        unsafe { &*saved }
+    } else {
+        scratch.save_mask(XSTATE_MASK_AVX);
+        &scratch
+    };
+    let xstate_bv = u64::from_le_bytes([
+        area.bytes[512],
+        area.bytes[513],
+        area.bytes[514],
+        area.bytes[515],
+        area.bytes[516],
+        area.bytes[517],
+        area.bytes[518],
+        area.bytes[519],
+    ]);
+    if (xstate_bv & XSTATE_MASK_AVX) != 0 {
+        let start = 512 + rel_off;
+        out.avx.copy_from_slice(&area.bytes[start..start + sz]);
+        out.mask = XSTATE_MASK_AVX;
+    } else {
+        out.mask = 0;
+        out.avx = [0; 256];
+    }
+}
+
+/// Update the running thread's user-mode AVX `YMM0H..YMM15H` state from `from`
+/// without altering x87, `MXCSR`, `XMM0..15`, or a driver's live AVX state.
+pub(super) fn write_avx_ymmh(from: &ContextXState) {
+    let Some((rel_off, sz)) = avx_chunk_bounds() else {
+        return;
+    };
+    if !from.has_avx_room {
+        return;
+    }
+    let _irq = crate::arch::InterruptsOff::new();
+    if let Some(saved) = oldest_avx_save_area() {
+        // SAFETY: `saved` is a live `XSaveArea` on this thread's active
+        // `XSTATE_SAVE` chain and interrupts are disabled.
+        let area = unsafe { &mut *saved };
+        let mut xstate_bv = u64::from_le_bytes([
+            area.bytes[512],
+            area.bytes[513],
+            area.bytes[514],
+            area.bytes[515],
+            area.bytes[516],
+            area.bytes[517],
+            area.bytes[518],
+            area.bytes[519],
+        ]);
+        let start = 512 + rel_off;
+        if (from.mask & XSTATE_MASK_AVX) != 0 {
+            xstate_bv |= XSTATE_MASK_AVX;
+            area.bytes[start..start + sz].copy_from_slice(&from.avx);
+        } else {
+            xstate_bv &= !XSTATE_MASK_AVX;
+            area.bytes[start..start + sz].fill(0);
+        }
+        area.bytes[512..520].copy_from_slice(&xstate_bv.to_le_bytes());
+        return;
+    }
+    let mut area = XSaveArea::zeroed();
+    // Standard `XRSTOR` loads `MXCSR` from legacy offset `+0x18` whenever
+    // `RFBM` includes SSE (bit 1) or AVX (bit 2) (Intel SDM Vol. 1 §13.8.2).
+    // Seed `+0x18` with the live `MXCSR` so restoring AVX never zeroes it.
+    let mut live_mxcsr = 0u32;
+    // SAFETY: `stmxcsr` stores the current 32-bit `MXCSR` into `live_mxcsr`.
+    unsafe {
+        core::arch::asm!(
+            "stmxcsr dword ptr [{p}]",
+            p = in(reg) &raw mut live_mxcsr,
+            options(nostack),
+        );
+    }
+    area.bytes[0x18..0x1C].copy_from_slice(&live_mxcsr.to_le_bytes());
+    if (from.mask & XSTATE_MASK_AVX) != 0 {
+        area.bytes[512..520].copy_from_slice(&XSTATE_MASK_AVX.to_le_bytes());
+        let start = 512 + rel_off;
+        area.bytes[start..start + sz].copy_from_slice(&from.avx);
+    }
+    area.restore_mask(XSTATE_MASK_AVX);
+}
+
 /// Read the x87 state of the running thread's user mode into the x87 part of
 /// `image`. The kernel does not use the x87 registers, so they still hold it.
 pub(super) fn read_x87(image: &mut nk_ntabi::seh::x64::XSAVE_FORMAT) {
@@ -655,6 +844,171 @@ pub(crate) fn self_test() -> Result<(), &'static str> {
         }
         if after_switch != pattern {
             return Err("YMM6 did not survive context switch");
+        }
+
+        // Verify `write_avx_ymmh` preserves live `MXCSR` (both set and clear)
+        // instead of letting `XRSTOR` zero it from an empty legacy header.
+        let mut mxcsr_before = 0u32;
+        // SAFETY: `stmxcsr` reads live `MXCSR`.
+        unsafe {
+            core::arch::asm!(
+                "stmxcsr dword ptr [{p}]",
+                p = in(reg) &raw mut mxcsr_before,
+                options(nostack),
+            );
+        }
+        let mut set_xs = ContextXState::new(XSTATE_MASK_AVX, true);
+        set_xs.avx[96..104].copy_from_slice(&0x1234_5678_9ABC_DEF0u64.to_le_bytes());
+        set_xs.avx[104..112].copy_from_slice(&0x0FED_CBA9_8765_4321u64.to_le_bytes());
+        write_avx_ymmh(&set_xs);
+        let mut mxcsr_after_set = 0u32;
+        // SAFETY: `stmxcsr` reads live `MXCSR`.
+        unsafe {
+            core::arch::asm!(
+                "stmxcsr dword ptr [{p}]",
+                p = in(reg) &raw mut mxcsr_after_set,
+                options(nostack),
+            );
+        }
+        let clear_xs = ContextXState::new(0, true);
+        write_avx_ymmh(&clear_xs);
+        let mut mxcsr_after_clear = 0u32;
+        // SAFETY: `stmxcsr` reads live `MXCSR`.
+        unsafe {
+            core::arch::asm!(
+                "stmxcsr dword ptr [{p}]",
+                p = in(reg) &raw mut mxcsr_after_clear,
+                options(nostack),
+            );
+        }
+        if mxcsr_after_set != mxcsr_before || mxcsr_after_clear != mxcsr_before {
+            return Err("write_avx_ymmh altered live MXCSR");
+        }
+
+        // Verify `read_avx_ymmh` / `write_avx_ymmh` operate on the oldest
+        // active `KeSaveExtendedProcessorState(AVX)` save record rather than
+        // touching a driver's live YMM registers (including nested saves).
+        let drv1_pat: [u64; 4] = [0xAAAA_AAAA_AAAA_AAAA; 4];
+        let drv2_pat: [u64; 4] = [0xBBBB_BBBB_BBBB_BBBB; 4];
+        let updated_hi: [u64; 2] = [0xCAFE_1111_2222_3333, 0xBABE_4444_5555_6666];
+        let empty_save = || nk_ntabi::seh::x64::XSTATE_SAVE {
+            Prev: core::ptr::null_mut(),
+            Thread: core::ptr::null_mut(),
+            Level: 0,
+            _pad: [0; 7],
+            XStateContext: nk_ntabi::seh::x64::XSTATE_CONTEXT {
+                Mask: 0,
+                Length: 0,
+                Reserved1: 0,
+                Area: core::ptr::null_mut(),
+                Buffer: core::ptr::null_mut(),
+            },
+        };
+        let mut outer_save = empty_save();
+        let mut inner_save = empty_save();
+        let mut live_during = [0u64; 4];
+        let mut after_inner = [0u64; 4];
+        let mut after_outer = [0u64; 4];
+        // SAFETY: AVX is enabled in XCR0; load initial "user" pattern into `ymm6`.
+        unsafe {
+            core::arch::asm!(
+                "vmovdqu ymm6, [{p}]",
+                p = in(reg) pattern.as_ptr(),
+                options(readonly, nostack),
+            );
+        }
+        // SAFETY: `outer_save` is a valid stack-allocated `XSTATE_SAVE`.
+        if unsafe {
+            crate::kcore::exports::KeSaveExtendedProcessorState(
+                XSTATE_MASK_AVX,
+                &raw mut outer_save,
+            )
+        } != nk_ntabi::status::STATUS_SUCCESS
+        {
+            // SAFETY: AVX is enabled in XCR0.
+            unsafe { core::arch::asm!("vzeroupper", options(nomem, nostack)) };
+            return Err("outer KeSaveExtendedProcessorState(AVX) failed");
+        }
+        // SAFETY: driver 1 loads its own live `ymm6`.
+        unsafe {
+            core::arch::asm!(
+                "vmovdqu ymm6, [{p}]",
+                p = in(reg) drv1_pat.as_ptr(),
+                options(readonly, nostack),
+            );
+        }
+        // SAFETY: `inner_save` is a valid stack-allocated `XSTATE_SAVE`.
+        if unsafe {
+            crate::kcore::exports::KeSaveExtendedProcessorState(
+                XSTATE_MASK_AVX,
+                &raw mut inner_save,
+            )
+        } != nk_ntabi::status::STATUS_SUCCESS
+        {
+            // SAFETY: matching restore for `outer_save`.
+            unsafe { crate::kcore::exports::KeRestoreExtendedProcessorState(&raw mut outer_save) };
+            // SAFETY: AVX is enabled in XCR0.
+            unsafe { core::arch::asm!("vzeroupper", options(nomem, nostack)) };
+            return Err("inner KeSaveExtendedProcessorState(AVX) failed");
+        }
+        // SAFETY: nested driver 2 loads its own live `ymm6`.
+        unsafe {
+            core::arch::asm!(
+                "vmovdqu ymm6, [{p}]",
+                p = in(reg) drv2_pat.as_ptr(),
+                options(readonly, nostack),
+            );
+        }
+        let mut read_xs = ContextXState::new(XSTATE_MASK_AVX, true);
+        read_avx_ymmh(&mut read_xs);
+        let read_hi = [
+            u64::from_le_bytes(read_xs.avx[96..104].try_into().expect("8-byte YMM6H low")),
+            u64::from_le_bytes(read_xs.avx[104..112].try_into().expect("8-byte YMM6H high")),
+        ];
+        let mut write_xs = ContextXState::new(XSTATE_MASK_AVX, true);
+        write_xs.avx[96..104].copy_from_slice(&updated_hi[0].to_le_bytes());
+        write_xs.avx[104..112].copy_from_slice(&updated_hi[1].to_le_bytes());
+        write_avx_ymmh(&write_xs);
+        // SAFETY: AVX is enabled in XCR0; verify driver 2's live `ymm6` was untouched.
+        unsafe {
+            core::arch::asm!(
+                "vmovdqu [{p}], ymm6",
+                p = in(reg) live_during.as_mut_ptr(),
+                options(nostack),
+            );
+        }
+        // SAFETY: matching restore for `inner_save` (must restore driver 1's `ymm6`).
+        unsafe { crate::kcore::exports::KeRestoreExtendedProcessorState(&raw mut inner_save) };
+        // SAFETY: AVX is enabled in XCR0.
+        unsafe {
+            core::arch::asm!(
+                "vmovdqu [{p}], ymm6",
+                p = in(reg) after_inner.as_mut_ptr(),
+                options(nostack),
+            );
+        }
+        // SAFETY: matching restore for `outer_save` (must restore updated user `YMM6H`).
+        unsafe { crate::kcore::exports::KeRestoreExtendedProcessorState(&raw mut outer_save) };
+        // SAFETY: AVX is enabled in XCR0; read back `ymm6` then clear upper lanes.
+        unsafe {
+            core::arch::asm!(
+                "vmovdqu [{p}], ymm6",
+                "vzeroupper",
+                p = in(reg) after_outer.as_mut_ptr(),
+                options(nostack),
+            );
+        }
+        if read_xs.mask != XSTATE_MASK_AVX || read_hi != [pattern[2], pattern[3]] {
+            return Err("read_avx_ymmh did not read oldest active XSTATE_SAVE record");
+        }
+        if live_during != drv2_pat {
+            return Err("write_avx_ymmh clobbered driver's live YMM6");
+        }
+        if after_inner[2..4] != drv1_pat[2..4] {
+            return Err("write_avx_ymmh corrupted inner driver's saved YMM6H");
+        }
+        if after_outer[2..4] != updated_hi {
+            return Err("KeRestoreExtendedProcessorState did not restore updated user YMM6H");
         }
     } else {
         // Legacy SSE-only fallback: verify save/restore preserves XMM6.

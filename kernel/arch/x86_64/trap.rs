@@ -239,12 +239,16 @@ nk_trap_common:
     lea rcx, [rip + nk_call_user_mode_iret]
     cmp rax, rcx
     je 1f
-    // For NMI (vector 2) or `#DF` (vector 8), also check `IA32_GS_BASE` bit 63
-    // directly so any Ring 0 `swapgs` window enters with kernel GS.
+    // For `#DB` (vector 1), NMI (vector 2), or `#DF` (vector 8), also check
+    // `IA32_GS_BASE` bit 63 directly so any Ring 0 `swapgs` window (including
+    // `mov ss; int3` firing `#DB` at a trap stub before `swapgs`) enters with
+    // kernel GS.
     mov rax, [rbp + {stub_off}]
     lea rcx, [rip + nk_trap_stubs]
     sub rax, rcx
     shr rax, 3
+    cmp rax, 1
+    je 6f
     cmp rax, 2
     je 6f
     cmp rax, 8
@@ -257,6 +261,26 @@ nk_trap_common:
 1:
     swapgs
     mov r12d, 1
+    // Vector 1 (`#DB`) enters on per-CPU `DB_IST`. For a Ring 3 `#DB`, copy
+    // `Frame` onto the thread's kernel stack (`gs:[kernel_rsp0]`) before
+    // calling `trap_handler` so user exception delivery can enable interrupts,
+    // fault, or preempt without ever touching or sharing the IST stack.
+    test byte ptr [rbp + {cs_off}], 3
+    jz 2f
+    mov rax, [rbp + {stub_off}]
+    lea rcx, [rip + nk_trap_stubs]
+    sub rax, rcx
+    shr rax, 3
+    cmp rax, 1
+    jne 2f
+    mov rdi, gs:[{kernel_rsp0}]
+    sub rdi, {frame_size}
+    mov rsi, rbp
+    mov rbp, rdi
+    mov rsp, rdi
+    mov ecx, {frame_qwords}
+    cld
+    rep movsq
 2:
     mov rcx, rsp
     and rsp, -16
@@ -397,7 +421,12 @@ nk_fp_clobber:
     stub_off = const core::mem::offset_of!(Frame, stub),
     rcx_off = const core::mem::offset_of!(Frame, rcx),
     rdx_off = const core::mem::offset_of!(Frame, rdx),
+    kernel_rsp0 = const super::cpu::GS_KERNEL_RSP0,
+    frame_size = const core::mem::size_of::<Frame>(),
+    frame_qwords = const (core::mem::size_of::<Frame>() / 8),
 );
+
+const _: () = assert!(core::mem::size_of::<Frame>().is_multiple_of(16));
 
 /// Bytes from one vector's entry stub to the next.
 const STUB_SIZE: u64 = 8;
@@ -474,6 +503,8 @@ const EDITABLE_FLAGS: u64 = 0xDD5;
 const FLAG_TF: u64 = 0x100;
 /// RFLAGS: interrupts enabled.
 const FLAG_IF: u64 = 0x200;
+/// RFLAGS: resume flag (suppresses instruction breakpoint on the resumed instruction).
+const FLAG_RF: u64 = 1 << 16;
 /// Page-fault error code: the access was a write; an instruction fetch.
 const PF_WRITE: u64 = 2;
 const PF_FETCH: u64 = 0x10;
@@ -661,6 +692,10 @@ unsafe extern "C" fn trap_handler(frame: *mut Frame) -> u8 {
         return exception(unsafe { &mut *frame }, vector, from_user);
     }
     let outer = suspend::enter_kernel(suspend::UserFrame::trap(frame));
+    if vector == DEBUG {
+        super::user::capture_debug_status();
+    }
+    super::user::disarm_debug_regs();
     let mut disposition = 0;
     if interrupt {
         super::apic::interrupt(number);
@@ -681,6 +716,9 @@ unsafe extern "C" fn trap_handler(frame: *mut Frame) -> u8 {
         disposition = unsafe { super::user::leave_user_trap(frame) };
     }
     suspend::leave_kernel(outer);
+    if disposition == 0 {
+        super::user::arm_debug_regs();
+    }
     disposition
 }
 
@@ -696,6 +734,35 @@ fn exception(frame: &mut Frame, vector: u64, from_user: bool) -> u8 {
         if (super::apic::rdmsr(0xC000_0101) >> 63) == 0 {
             // SAFETY: `#DF` entered with user GS_BASE still active; swap to kernel PCR.
             unsafe { core::arch::asm!("swapgs", options(nomem, nostack)) };
+        }
+    }
+    if vector == DEBUG && !from_user {
+        // A deferred Ring 3 `#DB` (via `mov ss` / `pop ss` shadow, CVE-2018-8897)
+        // can fire in Ring 0 on the first instruction of `nk_syscall_entry`,
+        // `nk_cstar_entry`, or any IDT entry stub while user `DR7` is still
+        // armed (and on `syscall`, while RSP still holds the user stack).
+        // Running on `DB_IST` with interrupts off, disarm hardware debug state,
+        // set `RFLAGS.RF` so `iretq` makes forward progress, and resume.
+        let stub_base = stubs();
+        let stub_end = stub_base + 256 * STUB_SIZE;
+        let is_user_entry = frame.rip == super::user::syscall_entry_addr()
+            || frame.rip == super::user::cstar_entry_addr()
+            || (frame.rip >= stub_base && frame.rip < stub_end);
+        if is_user_entry {
+            let zero = 0u64;
+            // SAFETY: Ring 0 `#DB` runs on `DB_IST` with interrupts disabled;
+            // clearing `DR7` and `DR6` disarms any pending user watchpoint.
+            unsafe {
+                core::arch::asm!(
+                    "mov dr7, {z}",
+                    "mov dr6, {z}",
+                    z = in(reg) zero,
+                    options(nomem, nostack),
+                );
+            }
+            frame.rflags &= !FLAG_TF;
+            frame.rflags |= FLAG_RF;
+            return 0;
         }
     }
     if vector == BREAKPOINT {
@@ -1050,9 +1117,10 @@ const IDT_LIMIT: u16 = {
 };
 
 /// Build and load the IDT. `code_selector` is the kernel code segment;
-/// `df_ist`, `nmi_ist`, and `mc_ist` are separate interrupt-stack indices for
-/// double fault (vector 8), NMI (vector 2), and machine check (vector 18).
-pub(super) fn init(code_selector: u16, df_ist: u8, nmi_ist: u8, mc_ist: u8) {
+/// `db_ist`, `df_ist`, `nmi_ist`, and `mc_ist` are separate interrupt-stack
+/// indices for debug (vector 1), double fault (vector 8), NMI (vector 2), and
+/// machine check (vector 18).
+pub(super) fn init(code_selector: u16, db_ist: u8, df_ist: u8, nmi_ist: u8, mc_ist: u8) {
     // SAFETY: single-threaded early boot; nothing else references the IDT.
     let idt = unsafe { &mut *IDT.0.get() };
     for (vector, gate) in idt.iter_mut().enumerate() {
@@ -1066,6 +1134,7 @@ pub(super) fn init(code_selector: u16, df_ist: u8, nmi_ist: u8, mc_ist: u8) {
             offset_low,
             selector: code_selector,
             ist: match vector {
+                1 => db_ist,
                 2 => nmi_ist,
                 8 => df_ist,
                 18 => mc_ist,

@@ -925,10 +925,11 @@ fn copies(volume: &Volume, verdicts: &mut Verdicts) -> Result<(), &'static str> 
         let mut done_ctx = AsyncDoneCtx {
             calls: core::sync::atomic::AtomicU32::new(0),
             worker_tid: core::sync::atomic::AtomicUsize::new(0),
-            done: crate::kcore::wait::Event::boxed(
+            done: crate::kcore::wait::Event::try_boxed(
                 crate::kcore::wait::EventKind::Notification,
                 false,
-            ),
+            )
+            .expect("nkfs_cc test event alloc"),
         };
         let mut buffer = [0u8; 0x1800];
         let offset: i64 = 0x2A0080;

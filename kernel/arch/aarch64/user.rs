@@ -21,6 +21,52 @@ use nk_ntabi::status::{
 };
 use nk_ntabi::thread as thread_layout;
 
+/// Placeholder per-thread debug-register storage on aarch64 (zero-sized).
+#[derive(Clone, Copy, Default)]
+pub(crate) struct DebugRegs;
+
+impl DebugRegs {
+    pub(crate) const fn empty() -> Self {
+        Self
+    }
+}
+
+/// Placeholder extended-state context payload on aarch64 (zero-sized).
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ContextXState;
+
+impl ContextXState {
+    #[allow(dead_code)]
+    pub(crate) const fn new(_mask: u64, _has_avx_room: bool) -> Self {
+        Self
+    }
+
+    #[allow(dead_code)]
+    pub(crate) const fn mask(&self) -> u64 {
+        0
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn avx_bytes(&self) -> &[u8] {
+        &[]
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn avx_bytes_mut(&mut self) -> &mut [u8] {
+        &mut []
+    }
+}
+
+/// Whether `context` requests `CONTEXT_XSTATE` (always false on aarch64).
+pub(crate) const fn context_wants_xstate(_context: &CONTEXT) -> bool {
+    false
+}
+
+/// AVX chunk bounds inside `CONTEXT_EX.XState` (unavailable on aarch64).
+pub(crate) const fn xstate_avx_chunk_bounds() -> Option<(usize, usize)> {
+    None
+}
+
 /// SPSR_EL1 NZCV condition flags (the only bits user mode may alter via `NtContinue`).
 const SPSR_NZCV: u64 = 0xF000_0000;
 
@@ -402,7 +448,7 @@ fn own_frame() -> Option<OwnFrame> {
 /// Read the parts of the running thread's user-mode registers that
 /// `into.ContextFlags` names. False if it has none to read. The caller sees
 /// to it that nothing else touches the frame (`kcore::suspend`).
-pub(crate) fn read_user_context(into: &mut CONTEXT) -> bool {
+pub(crate) fn read_user_context(into: &mut CONTEXT, _xstate: Option<&mut ContextXState>) -> bool {
     let now = match own_frame() {
         // SAFETY: the frame is live on this thread's stack, and per the
         // contract no reference to it is.
@@ -420,7 +466,7 @@ pub(crate) fn read_user_context(into: &mut CONTEXT) -> bool {
 
 /// Change the running thread's user-mode registers as `from` says, made safe
 /// for user mode. As for [`read_user_context`].
-pub(crate) fn write_user_context(from: &CONTEXT) -> bool {
+pub(crate) fn write_user_context(from: &CONTEXT, _xstate: Option<&ContextXState>) -> bool {
     match own_frame() {
         Some(OwnFrame::Trap(frame)) => {
             // SAFETY: the frame is live on this thread's stack, and per the

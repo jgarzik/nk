@@ -75,8 +75,14 @@ pub(super) fn raise(
     if !reported {
         return unanswered(Ok(NtSuccess::SUCCESS));
     }
-    let Some(port) = process::current_exception_port().or_else(ports::default_port) else {
-        return unanswered(Ok(NtSuccess::SUCCESS));
+    let port = match process::current_exception_port() {
+        Some(port) => port,
+        None => match ports::default_port() {
+            // Do not send the default hard-error port owner's own error back
+            // to the port it serves, which would deadlock its server thread.
+            Some(port) if !ports::is_owner(&port, process::current_pid()) => port,
+            _ => return unanswered(Ok(NtSuccess::SUCCESS)),
+        },
     };
     let mut told = *error;
     let copies = match rq.mode() {
@@ -142,17 +148,14 @@ fn log(error: &HardError, strings: &HardErrorStrings, reported: bool) {
     );
 }
 
-/// The strings among the parameters, for people.
+/// The strings among the parameters, for people, with control characters
+/// escaped so a program cannot forge console or bugcheck lines.
 fn texts(strings: &HardErrorStrings) -> String {
     let mut all = String::new();
     for text in strings.iter().flatten() {
         let head = &text[..text.len().min(256)];
-        if let Ok(head) = crate::rt::try_utf16_lossy(head)
-            && all.try_reserve(head.len() + 3).is_ok()
-        {
-            all.push('"');
-            all.push_str(&head);
-            all.push_str("\" ");
+        if nk_executive::harderror::append_escaped_log(head, &mut all).is_err() {
+            break;
         }
     }
     all

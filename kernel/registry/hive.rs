@@ -152,7 +152,13 @@ static MOUNTS: PushLock<Vec<MountedHive>> = PushLock::ranked(
 );
 // ATOMIC(stat): monotonic mount ID generator
 static NEXT_MOUNT_ID: AtomicU64 = AtomicU64::new(1);
-static REGISTRY_INITIALIZED: nk_kcore::BootOnce<()> = nk_kcore::BootOnce::new();
+static REGISTRY_INIT_STARTED: nk_kcore::BootOnce<()> = nk_kcore::BootOnce::new();
+static REGISTRY_HIVES_LOADED: nk_kcore::BootOnce<()> = nk_kcore::BootOnce::new();
+
+/// Whether `NtInitializeRegistry` has finished loading the boot/default hives.
+pub(crate) fn is_initialized() -> bool {
+    REGISTRY_HIVES_LOADED.is_initialized()
+}
 
 fn next_mount_id() -> MountId {
     MountId(NEXT_MOUNT_ID.fetch_add(1, Ordering::Relaxed))
@@ -1148,7 +1154,7 @@ fn graft_recovered(root: KeyId, image: &[u8]) -> Result<(), NtError> {
 /// populate `Control\hivelist`.
 pub(crate) fn initialize_registry(rq: &Requestor<'_>, _boot_condition: u16) -> NtResult {
     rq.require_privilege(SE_TCB_PRIVILEGE)?;
-    if REGISTRY_INITIALIZED.try_init(()).is_err() {
+    if REGISTRY_INIT_STARTED.try_init(()).is_err() {
         return Ok(NtSuccess::SUCCESS);
     }
 
@@ -1204,6 +1210,7 @@ pub(crate) fn initialize_registry(rq: &Requestor<'_>, _boot_condition: u16) -> N
         link_key_to_hive("User\\S-1-5-18", "\\Registry\\User\\.Default");
     }
 
+    REGISTRY_HIVES_LOADED.init(());
     Ok(NtSuccess::SUCCESS)
 }
 

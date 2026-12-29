@@ -1545,6 +1545,7 @@ mod embedded_tests {
         enter_guarded_region();
         let guarded = crate::kcore::exports::KeAreAllApcsDisabled();
         leave_guarded_region();
+        #[allow(clippy::redundant_closure)]
         let raised = irql::at(APC_LEVEL, || crate::kcore::exports::KeAreAllApcsDisabled());
         if (free, critical, guarded, raised) != (0, 0, 1, 1) {
             return Err("KeAreAllApcsDisabled's answers are wrong");

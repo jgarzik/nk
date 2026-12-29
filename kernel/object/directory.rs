@@ -647,12 +647,31 @@ pub(super) unsafe fn duplicate_object_in(
     }
 
     let dup_result = (|| -> Result<Option<Handle>, NtError> {
-        let attrs = if (options & DUPLICATE_SAME_ATTRIBUTES) != 0 {
-            info.attributes
-        } else {
-            if (handle_attributes & OBJ_EXCLUSIVE) != 0 {
+        let same_attrs = (options & DUPLICATE_SAME_ATTRIBUTES) != 0;
+        let asks_exclusive = !same_attrs && (handle_attributes & OBJ_EXCLUSIVE) != 0;
+        let asks_inherit = !same_attrs && (handle_attributes & OBJ_INHERIT) != 0;
+        let is_excl = obj.is_exclusive();
+        if asks_inherit && (asks_exclusive || is_excl) {
+            return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
+        }
+        if !is_excl {
+            if asks_exclusive {
                 return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
             }
+        } else if rq.is_user() {
+            // Windows 10 19045.2006: duplicating an `OBJ_EXCLUSIVE` handle in
+            // user mode requires explicit `OBJ_EXCLUSIVE` in `handle_attributes`
+            // (never `DUPLICATE_SAME_ATTRIBUTES`) AND the target process must
+            // be the object's creating process.
+            // SAFETY: `dst_proc` is a live non-null `EPROCESS` per caller contract.
+            let dst_seq = unsafe { &*dst_proc }.seq();
+            if !asks_exclusive || obj.exclusive_owner_seq() != Some(dst_seq) {
+                return Err(nk_ntabi::nt_err!(STATUS_ACCESS_DENIED));
+            }
+        }
+        let attrs = if same_attrs {
+            info.attributes
+        } else {
             // A copy of an audited handle is audited, whatever is asked for.
             Attributes::requested(handle_attributes)
                 .with_audit_on_close(info.attributes.audit_on_close)

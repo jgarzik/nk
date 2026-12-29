@@ -501,7 +501,7 @@ fn connect_core_inner(
     let (pid, tid) = current_ids();
     let owner_create_time = crate::process::process::CurrentProcess::get()
         .map_or(0, |p| p.with(crate::process::process::Process::create_time));
-    let waiter = (!is_async).then(WaiterEvent::new);
+    let waiter = (!is_async).then(WaiterEvent::try_new).transpose()?;
     let mut waiter_slot = waiter.clone();
     let sender_snap = capture_current_sender();
     // Clamp requested QoS impersonation level to caller's effective level.
