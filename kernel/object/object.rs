@@ -2067,6 +2067,25 @@ pub(crate) unsafe fn set_exclusive(body: *mut u8, owner_seq: u64) {
         .insert(body as usize, owner_seq);
 }
 
+/// Whether `body` was created with `OBJ_EXCLUSIVE`.
+///
+/// # Safety
+/// `body` is a live object from [`create`].
+pub(crate) unsafe fn is_exclusive(body: *mut u8) -> bool {
+    // SAFETY: per the contract.
+    unsafe {
+        (*header!(body)).Flags.load(Ordering::Acquire) & nk_ntabi::ob::OB_FLAG_EXCLUSIVE_OBJECT != 0
+    }
+}
+
+/// Owning process sequence number of an `OBJ_EXCLUSIVE` object, if recorded.
+pub(crate) fn exclusive_owner_seq(body: *mut u8) -> Option<u64> {
+    EXCLUSIVE_OWNERS
+        .lock()
+        .as_ref()
+        .and_then(|m| m.get(&(body as usize)).copied())
+}
+
 /// Enforce `OBJ_EXCLUSIVE`: if `body` is exclusive and `mode` is user mode,
 /// require both `(attributes & OBJ_EXCLUSIVE) != 0` and the calling process to
 /// match the creating process's sequence number (matching Windows, which
@@ -2973,6 +2992,17 @@ impl<T> ObRef<T> {
         let ty = self.object_type();
         // SAFETY: `self` owns a live OB reference of `ty`.
         unsafe { super::event::waitable_dispatcher(self.body, ty) }
+    }
+
+    /// Whether this object was created with `OBJ_EXCLUSIVE`.
+    pub(crate) fn is_exclusive(&self) -> bool {
+        // SAFETY: `self` owns a live OB reference to `self.body`.
+        unsafe { is_exclusive(self.body) }
+    }
+
+    /// Owning process sequence number if this object was created with `OBJ_EXCLUSIVE`.
+    pub(crate) fn exclusive_owner_seq(&self) -> Option<u64> {
+        exclusive_owner_seq(self.body)
     }
 
     /// Borrow a counted reference to this object's security descriptor, if set.

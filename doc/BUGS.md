@@ -52,9 +52,15 @@ payloads closed with `STATUS_NOT_IMPLEMENTED`, causing `lsm.dll` to return
 
 ### `PDC_WATCHDOG_TIMEOUT` (0x14F) some seven minutes into the boot
 
-`pdc.sys` stops the system when its resiliency watchdog is not fed. The
-power-dependency callbacks it registers through are routines in
-`kernel/power/mod.rs` that do nothing.
+`pdc.sys` stops the system when its resiliency watchdog is not fed. During
+`DriverEntry`, `pdc.sys` calls `ZwPowerInformation(PDC_INVOCATION /* 67 */)`
+expecting a 20-entry kernel callback table (160 bytes) and calls slots 12, 1,
+18, 13, and 15 during boot. Returning `STATUS_NOT_SUPPORTED` from
+`PDC_INVOCATION` causes `pdc.sys` to jump through a null pointer (bugcheck
+`0x7E`), and returning `STATUS_NOT_SUPPORTED` from the callbacks makes
+`pdc.sys` fail `DriverEntry` (fatal because `pdc` has `ErrorControl = 3`), so
+`kernel/power/syscalls.rs` currently supplies 20 no-op stubs. The 20-entry
+table layout has no public WDK header or PDB type definition.
 
 ### Services off the logon path end abnormally
 
@@ -125,13 +131,6 @@ contexts; the arm64 side of `kernel/kcore/suspend.rs` is compiled and its
 trap paths booted only.
 
 ## Executive and object manager
-
-### A handle to an exclusive object can be duplicated
-
-Windows 10 19045.2006 refuses `NtDuplicateObject` on a handle to an object
-created with `OBJ_EXCLUSIVE` with `STATUS_ACCESS_DENIED`, even within the
-process that made it. NK duplicates it. Duplicating into another process,
-and with an exclusive handle asked for, is not measured.
 
 ### Kernel-mode waits on some handles are refused
 

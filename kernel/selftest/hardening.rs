@@ -9818,9 +9818,58 @@ nk_harden_ss_end:
                     "phase7: owner could not re-open OBJ_EXCLUSIVE event with OBJ_EXCLUSIVE",
                 );
             }
-            // SAFETY: written by syscall above; read outside `as_user_mode` while SMAP is disarmed.
+            // SAFETY: written by syscall above.
             let h_re_ev = unsafe { slot.read() };
             let _ = as_user_mode(|| crate::syscall::nt::NtClose(h_re_ev));
+
+            // NtDuplicateObject on an OBJ_EXCLUSIVE handle (Windows 10 19045.2006):
+            // - same-process without OBJ_EXCLUSIVE -> STATUS_ACCESS_DENIED
+            // - same-process with DUPLICATE_SAME_ATTRIBUTES (even + OBJ_EXCLUSIVE) -> STATUS_ACCESS_DENIED
+            // - same-process with explicit OBJ_EXCLUSIVE -> STATUS_SUCCESS
+            let cur_proc = Handle::from_u64(u64::MAX);
+            for (attr, opts, expect, msg) in [
+                (
+                    0,
+                    2, /* SAME_ACCESS */
+                    STATUS_ACCESS_DENIED,
+                    "phase7: dup exclusive without OBJ_EXCLUSIVE succeeded",
+                ),
+                (
+                    0,
+                    4, /* SAME_ATTRS */
+                    STATUS_ACCESS_DENIED,
+                    "phase7: dup exclusive with SAME_ATTRS succeeded",
+                ),
+                (
+                    OBJ_EXCLUSIVE,
+                    4, /* SAME_ATTRS */
+                    STATUS_ACCESS_DENIED,
+                    "phase7: dup exclusive with SAME_ATTRS+OBJ_EXCLUSIVE succeeded",
+                ),
+                (
+                    OBJ_EXCLUSIVE,
+                    2, /* SAME_ACCESS */
+                    STATUS_SUCCESS,
+                    "phase7: owner dup exclusive with OBJ_EXCLUSIVE failed",
+                ),
+            ] {
+                let st_dup = as_user_mode(|| {
+                    // SAFETY: `slot` is a writable user slot in `proc_a`.
+                    unsafe {
+                        crate::syscall::nt::NtDuplicateObject(
+                            cur_proc, hold_ev, cur_proc, slot, EVENT_ALL, attr, opts,
+                        )
+                    }
+                });
+                if st_dup != expect {
+                    return Err(msg);
+                }
+                if st_dup == STATUS_SUCCESS {
+                    // SAFETY: handle written by successful duplicate above.
+                    let dup_h = unsafe { slot.read() };
+                    let _ = as_user_mode(|| crate::syscall::nt::NtClose(dup_h));
+                }
+            }
 
             // OBJ_EXCLUSIVE private namespace.
             // SAFETY: `bbuf` has room for `excl_pns_bytes`.
