@@ -1509,13 +1509,6 @@ pub(crate) fn try_current_user_path() -> Result<String, NtError> {
     crate::rt::try_join_str("User", "\\", tail)
 }
 
-/// The key of the calling thread's user, from the registry's root: `User\`
-/// and the user's SID. SYSTEM's own is `User\.DEFAULT`, which Windows also
-/// reaches by the SID.
-pub(crate) fn current_user_path() -> String {
-    try_current_user_path().unwrap_or_else(|_| String::from("User\\.DEFAULT"))
-}
-
 /// Open (or create when `create` is true) a registry key at full NT path
 /// `full_path` (e.g. `\Registry\Machine\...`) and return a handle in the
 /// caller's handle table using the current thread's `PreviousMode`.

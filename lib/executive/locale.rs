@@ -49,18 +49,6 @@ pub fn format_buf(value: u32, digits: usize) -> ([u8; 18], usize) {
     (buf, (digits + 1) * 2)
 }
 
-/// `value` as `digits` capital hexadecimal digits with a terminator, in
-/// UTF-16: how a locale is written to the registry.
-pub fn format(value: u32, digits: usize) -> Vec<u8> {
-    let digit = |place: usize| {
-        let digit = value >> (4 * place) & 0xF;
-        b"0123456789ABCDEF"[digit as usize]
-    };
-    let mut text: Vec<u8> = (0..digits).rev().flat_map(|at| [digit(at), 0]).collect();
-    text.extend([0, 0]);
-    text
-}
-
 /// The languages Windows can be displayed in whole, as the table of
 /// `NtGetMUIRegistryInfo` lists them, whatever is installed.
 const WHOLE: [(&str, u16); 60] = [
@@ -755,11 +743,6 @@ mod tests {
 
     #[test]
     fn a_locale_is_written_with_its_lowest_digits() {
-        assert_eq!(format(0x1_0407, 4), b"0\x004\x000\x007\0\0\0");
-        assert_eq!(
-            format(0x40C, 8),
-            b"0\x000\x000\x000\x000\x004\x000\x00C\0\0\0"
-        );
         let (buf4, len4) = format_buf(0x1_0407, 4);
         assert_eq!(&buf4[..len4], b"0\x004\x000\x007\0\0\0");
         let (buf8, len8) = format_buf(0x40C, 8);

@@ -68,11 +68,13 @@ Some background services exit with `0xc0000409`, `0xc000003a`, `0xc0000034`,
 or `0xc000070a`; `MsMpEng.exe` with `0x80000003`, `Upfc.exe` with
 `0x80070005`, `MpCmdRun.exe` with `0xc0000142`, and `SearchFilterHost.exe`
 with `0x8007000e` each time the search indexer starts it. None of these is
-reduced to a cause. (`\Device\WMIDataDevice` / `\??\WMIDataDevice` and
-`IOCTL_WMI_OPEN_GUID*` eliminated the repeated `0xc0000005` crashes of the
-network-services `svchost.exe`; `IOCTL_WMI_QUERY_ALL_DATA` `0x224000` and
-`IOCTL_WMI_RECEIVE_NOTIFICATIONS` `0x228144` still return
-`STATUS_INVALID_DEVICE_REQUEST`.)
+reduced to a cause.
+
+### Unanswered WMI user-mode IOCTLs
+
+`\Device\WMIDataDevice` does not yet implement `IOCTL_WMI_QUERY_ALL_DATA`
+(`0x224000`) or `IOCTL_WMI_RECEIVE_NOTIFICATIONS` (`0x228144`); both return
+`STATUS_INVALID_DEVICE_REQUEST`.
 
 ### An object without references is used when `dwm.exe` ends
 

@@ -161,12 +161,6 @@ pub(crate) fn stats() -> CacheStats {
     }
 }
 
-/// How many pages the cache's views hold valid.
-#[allow(dead_code)] // Kept for diagnostic parity alongside `stats()`.
-pub(crate) fn resident_pages() -> usize {
-    RESIDENT_PAGES.load(Ordering::Relaxed)
-}
-
 /// The subsection a slot maps, and the index of `va`'s page in it.
 fn owner(va: u64) -> (*mut Subsection, usize) {
     (

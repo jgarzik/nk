@@ -259,6 +259,21 @@ impl<T> TryArc<T> {
             _marker: core::marker::PhantomData,
         })
     }
+
+    /// Return a mutable reference to the inner value if this is the unique handle.
+    pub(crate) fn get_mut(this: &mut Self) -> Option<&mut T> {
+        // SAFETY: `this.ptr` is live while `&mut self` is held.
+        if unsafe { this.ptr.as_ref() }
+            .refs
+            .load(AtomicOrdering::Acquire)
+            != 1
+        {
+            return None;
+        }
+        // SAFETY: refcount == 1 with Acquire synchronization guarantees
+        // unique ownership of `TryArcInner.value`.
+        Some(unsafe { &mut this.ptr.as_mut().value })
+    }
 }
 
 impl<T> Deref for TryArc<T> {
