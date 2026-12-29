@@ -604,9 +604,12 @@ fn format_guid_ascii(guid: &[u8; 16]) -> [u8; 36] {
 /// Look up an optional per-GUID security descriptor in
 /// `HKLM\SYSTEM\CurrentControlSet\Control\WMI\Security`.
 ///
-/// Maps absent key/value (`STATUS_OBJECT_{NAME,PATH}_NOT_FOUND`) to `Ok(None)`
-/// and propagates OOM or other errors so callers fail closed instead of
-/// falling back to a more permissive default descriptor.
+/// Matches Windows 10 19045.2006 (verified via black-box oracle): a valid
+/// `REG_BINARY` self-relative descriptor overrides the default, while an
+/// absent key/value or a malformed/non-`REG_BINARY` value returns `Ok(None)`
+/// so the caller falls back to `WMI_GUID_DEFAULT_SD`. Transient registry read
+/// errors (e.g. `STATUS_INSUFFICIENT_RESOURCES`) propagate so callers fail
+/// closed instead of bypassing a valid override under low memory.
 fn registry_guid_sd(guid: &[u8; 16]) -> Result<Option<Vec<u8>>, NtError> {
     const WMI_SECURITY_KEY: &str = "Machine\\System\\CurrentControlSet\\Control\\WMI\\Security";
     const REG_BINARY: u32 = 3;

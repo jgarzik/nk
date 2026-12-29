@@ -311,6 +311,45 @@ pub(super) fn write() -> Result<(), &'static str> {
     })();
     file::close(handle);
     result?;
+    // Non-ACL filesystems (`fastfat.sys`) return `STATUS_SUCCESS` for both
+    // `NtQuerySecurityObject` and `NtSetSecurityObject` on Windows 10 19045.2006.
+    {
+        const DACL_SECURITY_INFORMATION: u32 = 4;
+        let (sd_h, _) = file::open(&OpenRequest {
+            desired_access: 0x0016_0000, // SYNCHRONIZE | READ_CONTROL | WRITE_DAC
+            share_access: SHARE_READ_WRITE,
+            disposition: 1, // FILE_OPEN
+            ..OpenRequest::new("\\??\\C:\\NKWRITE.BIN")
+        })
+        .map_err(|_| "opening NKWRITE.BIN for security check failed")?;
+        let mut sd_buf = [0u8; 256];
+        let mut sd_need = 0u32;
+        // SAFETY: `sd_h` is a live kernel handle and stack buffers are writable.
+        let qst = unsafe {
+            crate::syscall::nt::NtQuerySecurityObject(
+                nk_ntabi::ob::Handle::from_u64(sd_h),
+                DACL_SECURITY_INFORMATION,
+                sd_buf.as_mut_ptr().cast(),
+                sd_buf.len() as u32,
+                &raw mut sd_need,
+            )
+        };
+        let dacl = nk_security::sddl::parse("D:P(A;;FA;;;WD)")
+            .map_err(|_| "failed to parse test DACL SDDL")?;
+        // SAFETY: `sd_h` is a live kernel handle and `dacl` is a valid self-relative SD.
+        let sst = unsafe {
+            crate::syscall::nt::NtSetSecurityObject(
+                nk_ntabi::ob::Handle::from_u64(sd_h),
+                DACL_SECURITY_INFORMATION,
+                dacl.as_ptr().cast_mut().cast(),
+            )
+        };
+        file::close(sd_h);
+        if qst != STATUS_SUCCESS || sst != STATUS_SUCCESS {
+            kprintln!("fat: security on NKWRITE.BIN: query={qst:#x} set={sst:#x}");
+            return Err("Nt{Query,Set}SecurityObject on FAT file did not succeed");
+        }
+    }
     // Rename within the directory: the new name, no target directory.
     let renamed = open_rw("\\??\\C:\\EMPTY.TXT", 1)?;
     let name: alloc::vec::Vec<u16> = "RENAMED.TXT".encode_utf16().collect();

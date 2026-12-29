@@ -42,10 +42,15 @@ pub(crate) struct Locales {
     pub(crate) nls: Option<TryArc<NlsIndex>>,
     /// The times the information was called out of date.
     generation: u32,
-    /// Monotonic counter bumped whenever cached content inputs (`nls` or a
-    /// registry `refresh` store) change, separating content freshness from
-    /// flag-8 generation bumps.
-    content_epoch: u64,
+    /// Monotonic ticket assigned when a `refresh` begins reading the registry,
+    /// so overlapping refreshes publish in start order and an older slow
+    /// refresh cannot block a newer one.
+    next_refresh_ticket: u64,
+    /// Ticket of the `refresh` whose buffer is currently cached.
+    published_ticket: u64,
+    /// Monotonic counter bumped whenever `nls` is installed (`register_nls`),
+    /// so an in-flight pre-NLS refresh cannot overwrite the post-NLS cache.
+    nls_epoch: u64,
 }
 
 pub(crate) static LOCALES: SpinLock<Locales> = SpinLock::new(
@@ -56,7 +61,9 @@ pub(crate) static LOCALES: SpinLock<Locales> = SpinLock::new(
         info: None,
         nls: None,
         generation: 1,
-        content_epoch: 1,
+        next_refresh_ticket: 0,
+        published_ticket: 0,
+        nls_epoch: 1,
     },
 );
 
@@ -79,7 +86,7 @@ pub(crate) fn register_nls(blob: &[u8]) -> Result<(), NtError> {
         let mut locales = LOCALES.lock();
         if locales.nls.is_none() {
             locales.nls = Some(shared);
-            locales.content_epoch = locales.content_epoch.wrapping_add(1);
+            locales.nls_epoch = locales.nls_epoch.wrapping_add(1);
             locales.info.take()
         } else {
             None
@@ -322,13 +329,14 @@ fn with_installed<R>(f: impl FnOnce(&[Installed<'_>]) -> Result<R, NtError>) -> 
 /// Advance the MUI generation (`NtGetMUIRegistryInfo` flag 8 without flag 2)
 /// without re-reading the registry, matching Windows 10 19045.2006.
 pub(super) fn mark_out_of_date() -> NtResult {
-    let (existing, generation, epoch) = {
+    let (existing, generation, snap_ticket, snap_nls) = {
         let mut locales = LOCALES.lock();
         locales.generation = locales.generation.wrapping_add(1);
         (
             locales.info.clone(),
             locales.generation,
-            locales.content_epoch,
+            locales.published_ticket,
+            locales.nls_epoch,
         )
     };
     if let Some(existing) = existing {
@@ -340,7 +348,10 @@ pub(super) fn mark_out_of_date() -> NtResult {
             Ok(updated) => {
                 let old = {
                     let mut locales = LOCALES.lock();
-                    if locales.generation == generation && locales.content_epoch == epoch {
+                    if locales.generation == generation
+                        && locales.published_ticket == snap_ticket
+                        && locales.nls_epoch == snap_nls
+                    {
                         locales.info.replace(updated)
                     } else {
                         None
@@ -353,7 +364,10 @@ pub(super) fn mark_out_of_date() -> NtResult {
                 // calls rebuild with the new generation instead of serving the old one.
                 let stale = {
                     let mut locales = LOCALES.lock();
-                    if locales.generation == generation && locales.content_epoch == epoch {
+                    if locales.generation == generation
+                        && locales.published_ticket == snap_ticket
+                        && locales.nls_epoch == snap_nls
+                    {
                         locales.info.take()
                     } else {
                         None
@@ -370,14 +384,16 @@ pub(super) fn mark_out_of_date() -> NtResult {
 /// Read the installed languages from the registry again. With `out_of_date`
 /// the information also tells processes that what they have of it is old.
 pub(super) fn refresh(out_of_date: bool) -> Result<TryArc<Vec<u8>>, NtError> {
-    let (interface, generation, nls, epoch) = {
+    let (interface, generation, nls, ticket, nls_epoch) = {
         let mut locales = LOCALES.lock();
         locales.generation = locales.generation.wrapping_add(out_of_date.into());
+        locales.next_refresh_ticket = locales.next_refresh_ticket.wrapping_add(1);
         (
             locales.interface,
             locales.generation,
             locales.nls.clone(),
-            locales.content_epoch,
+            locales.next_refresh_ticket,
+            locales.nls_epoch,
         )
     };
     let info = with_installed(|installed| {
@@ -390,17 +406,17 @@ pub(super) fn refresh(out_of_date: bool) -> Result<TryArc<Vec<u8>>, NtError> {
     })?;
     let mut info = TryArc::try_new(info)?;
     let mut locales = LOCALES.lock();
-    // Only discard if another content update (`register_nls` or a newer
-    // `refresh`) completed since we snapshotted `epoch`; if only a concurrent
-    // flag-8 `mark_out_of_date` advanced `generation`, stamp the latest
-    // generation into our freshly read buffer and publish it.
-    let old = if locales.content_epoch == epoch {
+    // Publish only if the NLS index has not changed since we started reading
+    // and no refresh that started after us has already published. If a
+    // concurrent flag-8 `mark_out_of_date` advanced `generation` in the
+    // meantime, stamp the latest generation into our buffer before publishing.
+    let old = if locales.nls_epoch == nls_epoch && ticket > locales.published_ticket {
         if locales.generation != generation
             && let Some(buf) = TryArc::get_mut(&mut info)
         {
             locale::set_generation(buf, locales.generation);
         }
-        locales.content_epoch = locales.content_epoch.wrapping_add(1);
+        locales.published_ticket = ticket;
         locales.info.replace(info.clone())
     } else {
         None

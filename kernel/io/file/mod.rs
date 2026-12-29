@@ -161,6 +161,12 @@ pub(crate) unsafe extern "C" fn security_procedure(
                 Ok(r) => r,
                 Err(e) => return e.status().as_raw(),
             };
+            if res.status == STATUS_INVALID_DEVICE_REQUEST {
+                // Non-ACL filesystems (e.g. FAT32 / `fastfat.sys`) do not
+                // implement `IRP_MJ_SET_SECURITY`; Windows 10 19045.2006
+                // completes `NtSetSecurityObject` with `STATUS_SUCCESS`.
+                return STATUS_SUCCESS;
+            }
             res.status
         }
         _ => STATUS_INVALID_PARAMETER,
