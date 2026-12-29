@@ -661,7 +661,7 @@ mod tests {
                 data.extend(ADMINISTRATORS);
                 2
             }
-            b'L' | b'K' | b'J' => {
+            b'J'..=b'L' => {
                 data.extend([1, 1, 0, 0, 0, 0, 0, 16, 0, letter, 0, 0]);
                 3
             }

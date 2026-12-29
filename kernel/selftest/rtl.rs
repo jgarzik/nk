@@ -397,6 +397,7 @@ fn upcase() -> Result<(), &'static str> {
     use crate::rtl::exports::{RtlUpcaseUnicodeChar, RtlUpcaseUnicodeString};
     // By Windows' table, which leaves the micro sign and the dotless i
     // as they are.
+    #[allow(clippy::redundant_closure)]
     let capitals = [
         0x61, 0x7A, 0x7B, 0xB5, 0xE9, 0xF7, 0xFF, 0x131, 0x3B1, 0xFF41, 0xFFFF,
     ]

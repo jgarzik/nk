@@ -5765,6 +5765,7 @@ nk_harden_ss_end:
                         )
                     }
                 });
+                #[allow(clippy::redundant_closure)]
                 let st_thaw = as_user_mode(|| crate::syscall::nt::NtThawTransactions());
                 if st_freeze != STATUS_PRIVILEGE_NOT_HELD || st_thaw != STATUS_PRIVILEGE_NOT_HELD {
                     return Err("UserMode NtFreeze/ThawTransactions bypassed SeBackupPrivilege");
