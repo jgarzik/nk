@@ -122,6 +122,9 @@ unsafe fn purge(g: &mut Guard, ca_ptr: *mut ControlArea, range: Option<(u64, u32
                             pte::prototype_pointer(core::ptr::from_ref(proto).addr() as u64),
                             Ordering::AcqRel,
                         );
+                        if a.present(old) {
+                            super::cache::note_pages_unmapped(1);
+                        }
                         arch::flush_tlb_page(va);
                         let db = &mut pfn::frames(g).db;
                         if a.present(old) && a.dirty(old) {

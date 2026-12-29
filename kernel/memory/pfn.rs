@@ -171,15 +171,21 @@ pub(crate) fn modified_count() -> u64 {
 
 /// How many frames are free, and on standby, modified and
 /// modified-no-write.
-pub(crate) fn counts() -> [u64; 4] {
-    let mut guard = lock();
-    let f = frames(&mut guard);
+/// Read `[free, standby, modified, modified_no_write]` frame counts while
+/// holding the PFN lock.
+pub(crate) fn counts_locked(guard: &mut Guard) -> [u64; 4] {
+    let f = frames(guard);
     [
         f.bitmap.free_frames().raw(),
         f.db.count(Location::Standby).raw(),
         f.db.count(Location::Modified).raw(),
         f.db.count(Location::ModifiedNoWrite).raw(),
     ]
+}
+
+pub(crate) fn counts() -> [u64; 4] {
+    let mut guard = lock();
+    counts_locked(&mut guard)
 }
 
 /// Give back frames [`take`] handed out. A double free is a kernel bug.

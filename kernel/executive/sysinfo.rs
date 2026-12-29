@@ -1126,33 +1126,63 @@ pub(super) fn query_system_information_core(
                 staged,
                 Fixed::AtLeast(const { size_u32(size_of::<CacheInfo>()) }),
                 &|out| {
-                    // NK keeps no high-water marks and counts no cache
-                    // faults: the peaks are the sizes now.
-                    let resident = crate::memory::cache::resident_pages();
-                    let [_, standby, modified, no_write] = crate::memory::pfn::counts();
-                    let all = resident as u64 + standby + modified + no_write;
+                    let s = crate::memory::cache::stats();
                     out[..size_of::<CacheInfo>()].fill(0);
-                    let bytes = (resident * crate::memory::PAGE_SIZE) as u64;
+                    let cur_bytes = (s.current_pages * crate::memory::PAGE_SIZE) as u64;
+                    let peak_bytes = (s.peak_pages * crate::memory::PAGE_SIZE) as u64;
                     for (at, value) in [
-                        (offset_of!(CacheInfo, CurrentSize), bytes),
-                        (offset_of!(CacheInfo, PeakSize), bytes),
+                        (offset_of!(CacheInfo, CurrentSize), cur_bytes),
+                        (offset_of!(CacheInfo, PeakSize), peak_bytes),
+                        (offset_of!(CacheInfo, PageFaultCount), s.page_faults as u64),
                         // The limits Windows starts with; NK trims by need
                         // and has none of its own.
                         (offset_of!(CacheInfo, MinimumWorkingSet), 0x100),
                         (offset_of!(CacheInfo, MaximumWorkingSet), 0x100_0000),
                         (
                             offset_of!(CacheInfo, CurrentSizeIncludingTransitionInPages),
-                            all,
+                            s.current_including_transition,
                         ),
                         (
                             offset_of!(CacheInfo, PeakSizeIncludingTransitionInPages),
-                            all,
+                            s.peak_including_transition,
                         ),
                     ] {
                         put_u64(out, at, value);
                     }
                 },
             )
+        }
+        // `SystemPolicyInformation` (134): `SYSTEM_POLICY_INFORMATION` (32 B).
+        // Measured on Windows 10 19045.2006: any length != 32 fails with
+        // `STATUS_INFO_LENGTH_MISMATCH` (`ReturnLength = 32`); a 32-byte header
+        // with null/empty `InputData` fails with `STATUS_BUFFER_TOO_SMALL`
+        // (`ReturnLength = 32`). Non-empty requests carry Warbird-encrypted
+        // `ExHandleSPCall2` licensing payloads that a clean-room kernel cannot
+        // decrypt, so they fail closed with `STATUS_NOT_IMPLEMENTED`.
+        134 => {
+            if length != 32 {
+                (STATUS_INFO_LENGTH_MISMATCH, 32)
+            } else {
+                let in_addr = staged
+                    .get(0..8)
+                    .and_then(|b| <[u8; 8]>::try_from(b).ok())
+                    .map_or(0, u64::from_le_bytes);
+                let in_size = staged
+                    .get(16..20)
+                    .and_then(|b| <[u8; 4]>::try_from(b).ok())
+                    .map_or(0, u32::from_le_bytes);
+                if in_addr == 0 || in_size == 0 {
+                    (STATUS_BUFFER_TOO_SMALL, 32)
+                } else {
+                    if debug::trace_miss() {
+                        let pid = crate::process::process::current_pid();
+                        debug::print(format_args!(
+                            "ex: NtQuerySystemInformation(134) Warbird SPCall2 payload (in={in_size}) unsupported for pid={pid}\n"
+                        ));
+                    }
+                    (STATUS_NOT_IMPLEMENTED, 0)
+                }
+            }
         }
         // Classes 113 and 185 answer the same whatever the buffer, 158 is one
         // byte and 221 one ULONG: measured on a 19045 machine with none of
@@ -1234,6 +1264,62 @@ pub(crate) fn answers_test() -> Result<(), &'static str> {
         || super::exports::MmIsAddressValid(hole) != 0
     {
         return Err("MmIsAddressValid says an address nothing maps is valid");
+    }
+    // `SystemPolicyInformation` (134) ABI validation (Windows 10 19045.2006).
+    let mut ret = 0u32;
+    let mut small = [0u8; 16];
+    // SAFETY: local buffers of stated sizes.
+    let st_len = unsafe {
+        crate::syscall::zw::ZwQuerySystemInformation(
+            134,
+            small.as_mut_ptr().cast(),
+            16,
+            &raw mut ret,
+        )
+    };
+    if st_len != STATUS_INFO_LENGTH_MISMATCH || ret != 32 {
+        return Err("SystemPolicyInformation(len=16) did not report INFO_LENGTH_MISMATCH/32");
+    }
+    let mut spi = [0u8; 32];
+    ret = 0;
+    // SAFETY: local 32-byte zeroed SYSTEM_POLICY_INFORMATION buffer.
+    let st_empty = unsafe {
+        crate::syscall::zw::ZwQuerySystemInformation(134, spi.as_mut_ptr().cast(), 32, &raw mut ret)
+    };
+    if st_empty != STATUS_BUFFER_TOO_SMALL || ret != 32 {
+        return Err("SystemPolicyInformation(empty input) did not report BUFFER_TOO_SMALL/32");
+    }
+    // `SystemFileCacheInformation` (21) peak >= current invariant.
+    let mut fc = [0u8; size_of::<nk_ntabi::sysinfo::SYSTEM_FILECACHE_INFORMATION>()];
+    ret = 0;
+    // SAFETY: local SYSTEM_FILECACHE_INFORMATION buffer.
+    let st_fc = unsafe {
+        crate::syscall::zw::ZwQuerySystemInformation(
+            SYSTEM_FILECACHE_INFORMATION_CLASS,
+            fc.as_mut_ptr().cast(),
+            size_u32(fc.len()),
+            &raw mut ret,
+        )
+    };
+    let read_u64 = |off: usize| u64::from_le_bytes(fc[off..off + 8].try_into().unwrap_or([0; 8]));
+    let cur = read_u64(offset_of!(
+        nk_ntabi::sysinfo::SYSTEM_FILECACHE_INFORMATION,
+        CurrentSize
+    ));
+    let peak = read_u64(offset_of!(
+        nk_ntabi::sysinfo::SYSTEM_FILECACHE_INFORMATION,
+        PeakSize
+    ));
+    let cur_all = read_u64(offset_of!(
+        nk_ntabi::sysinfo::SYSTEM_FILECACHE_INFORMATION,
+        CurrentSizeIncludingTransitionInPages
+    ));
+    let peak_all = read_u64(offset_of!(
+        nk_ntabi::sysinfo::SYSTEM_FILECACHE_INFORMATION,
+        PeakSizeIncludingTransitionInPages
+    ));
+    if st_fc != STATUS_SUCCESS || peak < cur || peak_all < cur_all {
+        return Err("SystemFileCacheInformation peaks fell below current sizes");
     }
     crate::syscall::self_test()?;
     Ok(())

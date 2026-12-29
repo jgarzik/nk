@@ -40,10 +40,15 @@ The scenario's judge does not reach these yet.
 `Administrator`, advancing `winlogon.exe` through
 `WLGeneric_Logon_ReportSuccessResult_State` into
 `WLGeneric_FindDestinationSession_State`. There `lsm.dll` (in
-`svchost.exe -k DcomLaunch`) calls `NtQuerySystemInformation(134)`
-(`SystemPolicyInformation`), receives `STATUS_NOT_IMPLEMENTED`, and
-returns `ERROR_INVALID_FUNCTION` to `winlogon.exe`, so `userinit.exe` is
-never started.
+`svchost.exe -k DcomLaunch`) calls `SLGetWindowsInformationDWORDWrapper` ->
+`WarbirdRuntimeSLCCpp` -> `NtQuerySystemInformation(134)`
+(`SystemPolicyInformation`) with a 452-540 byte Warbird-encrypted `SPCall2`
+payload (`ExHandleSPCall2` in Windows' `ntoskrnl.exe`) and expects a 252-byte
+Warbird-encrypted reply. Because Warbird's obfuscated cipher and embedded key
+schedule are undocumented proprietary DRM inside `ntoskrnl.exe`, NK validates
+the 32-byte header per Windows 10 19045.2006 and fails non-empty Warbird
+payloads closed with `STATUS_NOT_IMPLEMENTED`, causing `lsm.dll` to return
+`ERROR_INVALID_FUNCTION` to `winlogon.exe` so `userinit.exe` never starts.
 
 ### `PDC_WATCHDOG_TIMEOUT` (0x14F) some seven minutes into the boot
 
@@ -78,13 +83,10 @@ reproduction identifies the object directly.
 
 ### System calls the boot asks for and NK does not answer
 
-`NtQuerySystemInformation` class 134. It returns its not-implemented status
-and is named in the boot's `trace=miss` output.
-
-### The file cache's peak size and fault count are not kept
-
-`NtQuerySystemInformation` class 21 reports the present size as the peak
-and no page faults, because NK does not count either.
+`NtQuerySystemInformation` class 134 (`SystemPolicyInformation`) for
+Warbird-encrypted `SPCall2` payloads (32-byte header validation matches
+Windows 10 19045.2006; encrypted payloads fail closed with
+`STATUS_NOT_IMPLEMENTED` — see `userinit.exe` above and `doc/design/absent.md`).
 
 ## ALPC and LPC
 
