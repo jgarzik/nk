@@ -911,6 +911,133 @@ mod x64 {
                 }
             }
 
+            // `\??\WMIDataDevice` open + `IOCTL_WMI_OPEN_GUID_FOR_EVENTS` (`0x224140`)
+            // returns a live `WmiGuid` handle that closes cleanly.
+            let wmi_dev_name: [u16; 17] = {
+                let bytes = b"\\??\\WMIDataDevice";
+                let mut out = [0u16; 17];
+                let mut i = 0;
+                while i < 17 {
+                    out[i] = u16::from(bytes[i]);
+                    i += 1;
+                }
+                out
+            };
+            let wmi_str_ptr = user_page.wrapping_add(0x500).cast::<u16>();
+            let wmi_us_ptr = user_page
+                .wrapping_add(0x580)
+                .cast::<nk_ntabi::io::UNICODE_STRING>();
+            let wmi_oa_ptr = user_page
+                .wrapping_add(0x5A0)
+                .cast::<nk_ntabi::ob::OBJECT_ATTRIBUTES>();
+            let wmi_fh_slot = user_page.wrapping_add(0x5E0).cast::<nk_ntabi::ob::Handle>();
+            // SAFETY: writing into dedicated scratch slots on `user_page`.
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    wmi_dev_name.as_ptr(),
+                    wmi_str_ptr,
+                    wmi_dev_name.len(),
+                );
+                wmi_us_ptr.write(nk_ntabi::io::UNICODE_STRING {
+                    Length: (wmi_dev_name.len() * 2) as u16,
+                    MaximumLength: (wmi_dev_name.len() * 2) as u16,
+                    Buffer: wmi_str_ptr,
+                });
+                wmi_oa_ptr.write(nk_ntabi::ob::OBJECT_ATTRIBUTES {
+                    Length: size_of::<nk_ntabi::ob::OBJECT_ATTRIBUTES>() as u32,
+                    RootDirectory: core::ptr::null_mut(),
+                    ObjectName: wmi_us_ptr,
+                    Attributes: 0x40,
+                    SecurityDescriptor: core::ptr::null_mut(),
+                    SecurityQualityOfService: core::ptr::null_mut(),
+                });
+            }
+            let st_wmi_open = as_user_mode(|| {
+                // SAFETY: valid user pointers in `user_page`.
+                unsafe {
+                    crate::syscall::nt::NtOpenFile(
+                        wmi_fh_slot,
+                        0x0010_0001, /* SYNCHRONIZE | FILE_READ_DATA */
+                        wmi_oa_ptr,
+                        iosb_ptr,
+                        7,
+                        0x20,
+                    )
+                }
+            });
+            if st_wmi_open != STATUS_SUCCESS {
+                return Err("NtOpenFile(\\??\\WMIDataDevice) failed");
+            }
+            // SAFETY: reading handle stored by `NtOpenFile` above.
+            let wmi_fh = unsafe { wmi_fh_slot.read() };
+            let guid_str: [u16; 45] = {
+                let bytes = b"\\WmiGuid\\98a2b9d7-94dd-496a-847e-67a5557a59f2";
+                let mut out = [0u16; 45];
+                let mut i = 0;
+                while i < 45 {
+                    out[i] = u16::from(bytes[i]);
+                    i += 1;
+                }
+                out
+            };
+            let guid_str_ptr = user_page.wrapping_add(0x600).cast::<u16>();
+            let guid_us_ptr = user_page
+                .wrapping_add(0x680)
+                .cast::<nk_ntabi::io::UNICODE_STRING>();
+            let guid_oa_ptr = user_page
+                .wrapping_add(0x6A0)
+                .cast::<nk_ntabi::ob::OBJECT_ATTRIBUTES>();
+            let wmi_blk_ptr = user_page.wrapping_add(0x700).cast::<u64>();
+            // SAFETY: writing `WMIOPENGUIDBLOCK` into dedicated user scratch page.
+            unsafe {
+                core::ptr::copy_nonoverlapping(guid_str.as_ptr(), guid_str_ptr, guid_str.len());
+                guid_us_ptr.write(nk_ntabi::io::UNICODE_STRING {
+                    Length: (guid_str.len() * 2) as u16,
+                    MaximumLength: (guid_str.len() * 2) as u16,
+                    Buffer: guid_str_ptr,
+                });
+                guid_oa_ptr.write(nk_ntabi::ob::OBJECT_ATTRIBUTES {
+                    Length: size_of::<nk_ntabi::ob::OBJECT_ATTRIBUTES>() as u32,
+                    RootDirectory: core::ptr::null_mut(),
+                    ObjectName: guid_us_ptr,
+                    Attributes: 0x40,
+                    SecurityDescriptor: core::ptr::null_mut(),
+                    SecurityQualityOfService: core::ptr::null_mut(),
+                });
+                wmi_blk_ptr.write(guid_oa_ptr.addr() as u64);
+                wmi_blk_ptr.add(1).write(0x4); // WMIGUID_NOTIFICATION
+                wmi_blk_ptr.add(2).write(0);
+            }
+            let st_wmi_ioctl = as_user_mode(|| {
+                // SAFETY: valid user pointers in `user_page`.
+                unsafe {
+                    crate::syscall::nt::NtDeviceIoControlFile(
+                        wmi_fh,
+                        nk_ntabi::ob::Handle::NULL,
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                        iosb_ptr,
+                        0x0022_4140,
+                        wmi_blk_ptr.cast(),
+                        24,
+                        wmi_blk_ptr.cast(),
+                        24,
+                    )
+                }
+            });
+            // SAFETY: reading handle returned in `WMIOPENGUIDBLOCK.Handle`.
+            let wmi_guid_h = unsafe { wmi_blk_ptr.add(2).read() };
+            let _ = as_user_mode(|| crate::syscall::nt::NtClose(wmi_fh));
+            if st_wmi_ioctl != STATUS_SUCCESS || wmi_guid_h == 0 {
+                return Err("IOCTL_WMI_OPEN_GUID_FOR_EVENTS failed on \\??\\WMIDataDevice");
+            }
+            let st_wmi_close = as_user_mode(|| {
+                crate::syscall::nt::NtClose(nk_ntabi::ob::Handle::from_u64(wmi_guid_h))
+            });
+            if st_wmi_close != STATUS_SUCCESS {
+                return Err("NtClose on WmiGuid handle failed");
+            }
+
             // Append offset (-1) on writable handle reaches driver as -1.
             let st_open_w = as_user_mode(|| {
                 // SAFETY: valid user pointers.

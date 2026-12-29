@@ -2678,6 +2678,22 @@ impl<'s> CapturedBuf<'s> {
     }
 }
 
+/// Capture a caller-mode `OBJECT_ATTRIBUTES` referenced inside an IRP
+/// `SystemBuffer` (e.g., `WMIOPENGUIDBLOCK.ObjectAttributes` in
+/// `\Device\WMIDataDevice` IOCTLs), validating user pointers when
+/// `mode == PreviousMode::User`.
+pub(crate) fn capture_irp_object_attributes(
+    oa_addr: usize,
+    mode: PreviousMode,
+) -> Result<Option<CapturedObjectAttributes>, NtError> {
+    if oa_addr == 0 {
+        return Ok(None);
+    }
+    let ptr = UserHalf::va_mut::<nk_ntabi::ob::OBJECT_ATTRIBUTES>(oa_addr).cast_const();
+    // SAFETY: `capture_object_attributes` probes and copies `ptr` under SEH when `mode.is_user()`.
+    unsafe { capture_object_attributes(ptr, mode) }
+}
+
 /// Scoped, non-`Copy`, length-bounded write-only caller byte buffer.
 #[must_use = "UserOutBuf handle must be written or explicitly documented as ignored"]
 pub(crate) struct UserOutBuf<'s> {

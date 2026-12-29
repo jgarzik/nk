@@ -58,19 +58,15 @@ power-dependency callbacks it registers through are routines in
 
 ### Services off the logon path end abnormally
 
-The `svchost.exe` of the network services (the DNS client and network location
-among them) ends with `0xc0000005`, is started again and ends the same way,
-six times in 90 seconds. A thread-pool callback enters a critical section that
-is all zeroes: `RtlpWaitOnCriticalSection` in `ntdll.dll` writes to address
-0x24. Each time the process has shortly before failed to open
-`\??\WMIDataDevice`, which Windows' kernel makes and NK does not, so its start
-is likely to have been given up with the callback still registered; that is not
-proved. Start with the device.
-
-Others exit with `0xc0000409`, `0xc000003a` and `0xc0000034`; `MsMpEng.exe`
-with `0x80000003`, `Upfc.exe` with `0x80070005`, `MpCmdRun.exe` with
-`0xc0000142`, `SearchFilterHost.exe` with `0x8007000e`, each time the
-search indexer starts it. None of these is reduced to a cause.
+Some background services exit with `0xc0000409`, `0xc000003a`, `0xc0000034`,
+or `0xc000070a`; `MsMpEng.exe` with `0x80000003`, `Upfc.exe` with
+`0x80070005`, `MpCmdRun.exe` with `0xc0000142`, and `SearchFilterHost.exe`
+with `0x8007000e` each time the search indexer starts it. None of these is
+reduced to a cause. (`\Device\WMIDataDevice` / `\??\WMIDataDevice` and
+`IOCTL_WMI_OPEN_GUID*` eliminated the repeated `0xc0000005` crashes of the
+network-services `svchost.exe`; `IOCTL_WMI_QUERY_ALL_DATA` `0x224000` and
+`IOCTL_WMI_RECEIVE_NOTIFICATIONS` `0x228144` still return
+`STATUS_INVALID_DEVICE_REQUEST`.)
 
 ### An object without references is used when `dwm.exe` ends
 

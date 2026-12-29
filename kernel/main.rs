@@ -320,6 +320,7 @@ fn system_thread(_: usize) {
     export::print_all();
     syscall::print_all();
     if let Err(why) = io::raw::init()
+        .and_then(|()| io::wmi::init_data_device())
         .and_then(|()| pnp::init())
         .and_then(|()| hal::bus::init())
     {
