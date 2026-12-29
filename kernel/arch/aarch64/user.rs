@@ -21,6 +21,10 @@ use nk_ntabi::status::{
 };
 use nk_ntabi::thread as thread_layout;
 
+/// Placeholder per-thread debug-register storage on aarch64 (zero-sized).
+#[derive(Clone, Copy, Default)]
+pub(crate) struct DebugRegs;
+
 /// SPSR_EL1 NZCV condition flags (the only bits user mode may alter via `NtContinue`).
 const SPSR_NZCV: u64 = 0xF000_0000;
 

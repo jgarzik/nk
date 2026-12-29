@@ -661,6 +661,10 @@ unsafe extern "C" fn trap_handler(frame: *mut Frame) -> u8 {
         return exception(unsafe { &mut *frame }, vector, from_user);
     }
     let outer = suspend::enter_kernel(suspend::UserFrame::trap(frame));
+    if vector == DEBUG {
+        super::user::capture_debug_status();
+    }
+    super::user::disarm_debug_regs();
     let mut disposition = 0;
     if interrupt {
         super::apic::interrupt(number);
@@ -681,6 +685,9 @@ unsafe extern "C" fn trap_handler(frame: *mut Frame) -> u8 {
         disposition = unsafe { super::user::leave_user_trap(frame) };
     }
     suspend::leave_kernel(outer);
+    if disposition == 0 {
+        super::user::arm_debug_regs();
+    }
     disposition
 }
 

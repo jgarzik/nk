@@ -570,6 +570,30 @@ nk_user_stub_cb_dispatch:
     ud2
     .globl nk_user_stub_cb_end
 nk_user_stub_cb_end:
+
+    .balign 16
+    .globl nk_user_stub_hw_bp
+// Offset 0: signal ready at [DATA_VA] and spin until redirected by NtSetContextThread.
+nk_user_stub_hw_bp:
+    mov dword ptr [rcx], 1
+1:
+    pause
+    jmp 1b
+    .balign 16
+    .globl nk_user_stub_hw_bp_target
+// Target for execute breakpoint (on `nop`) and 4-byte write watchpoint (on [rcx + 0x20]).
+nk_user_stub_hw_bp_target:
+    nop
+    mov dword ptr [rcx + 0x20], 0x12345678
+    nop
+    nop
+    xor r10d, r10d
+    xor edx, edx
+    mov eax, 83                         // nr::NtTerminateThread
+    syscall
+    ud2
+    .globl nk_user_stub_hw_bp_end
+nk_user_stub_hw_bp_end:
     .text
 "#
     );
@@ -956,6 +980,12 @@ nk_user_stub_cb_end:
         static nk_user_stub_compat_cs: u8;
         #[cfg(target_arch = "x86_64")]
         static nk_user_stub_compat_cs_end: u8;
+        #[cfg(target_arch = "x86_64")]
+        static nk_user_stub_hw_bp: u8;
+        #[cfg(target_arch = "x86_64")]
+        static nk_user_stub_hw_bp_target: u8;
+        #[cfg(target_arch = "x86_64")]
+        static nk_user_stub_hw_bp_end: u8;
         static nk_user_stub_gs_waiter: u8;
         static nk_user_stub_gs_waiter_end: u8;
         static nk_user_stub_gs_clobber: u8;
@@ -1261,6 +1291,248 @@ nk_user_stub_cb_end:
                     return Err(
                         "user GS/TPIDR base was not reloaded across same-TEB context switch",
                     );
+                }
+            }
+
+            // Per-thread x86-64 debug registers (Dr0-Dr7): Win10 sanitization,
+            // live Ring-3 hardware execute breakpoint, 4-byte write watchpoint,
+            // and same-CPU cross-thread DR7 isolation.
+            #[cfg(target_arch = "x86_64")]
+            {
+                use nk_ntabi::seh::x64::{CONTEXT, CONTEXT_CONTROL, CONTEXT_DEBUG_REGISTERS};
+                const STATUS_SINGLE_STEP_U32: u32 = 0x8000_0004;
+
+                // SAFETY: `nk_user_stub_hw_bp..end` is a valid `.rdata` stub; `code_pa`
+                // and `data_pa` are owned by this test.
+                let bp_off = unsafe {
+                    let start = &raw const nk_user_stub_hw_bp;
+                    let target = &raw const nk_user_stub_hw_bp_target;
+                    let end = &raw const nk_user_stub_hw_bp_end;
+                    let len = end.offset_from(start) as usize;
+                    assert!(len <= memory::PAGE_SIZE);
+                    let dst = memory::phys_to_virt(code_pa);
+                    core::ptr::write_bytes(dst, 0xCC, memory::PAGE_SIZE);
+                    core::ptr::copy_nonoverlapping(start, dst, len);
+                    arch::sync_icache(dst.addr(), memory::PAGE_SIZE);
+                    target.offset_from(start) as u64
+                };
+                let bp_va = CODE_VA + bp_off;
+                let watch_va = DATA_VA + 0x20;
+
+                // 1) Sanitization + live execute breakpoint at `bp_va`.
+                // SAFETY: zeroing scratch slots in our owned `data_pa`.
+                unsafe {
+                    let data = memory::phys_to_virt(data_pa);
+                    data.cast::<u32>().write(0);
+                    data.add(0x20).cast::<u32>().write(0);
+                }
+                let t1 =
+                    thread::create_unstarted(enter_user_trampoline, 0, thread::NORMAL_PRIORITY, 1)?;
+                // SAFETY: `t1` is unstarted and `proc` is live.
+                unsafe {
+                    thread::assign_process(&t1, &*proc);
+                    thread::set_teb(&t1, TEB_VA);
+                }
+                thread::Thread::begin(&t1);
+                // SAFETY: spinning until Ring 3 writes ready flag at `[DATA_VA]`.
+                unsafe {
+                    let ready =
+                        memory::phys_to_virt(data_pa).cast::<core::sync::atomic::AtomicU32>();
+                    while (*ready).load(core::sync::atomic::Ordering::Acquire) == 0 {
+                        thread::yield_now();
+                    }
+                }
+                let h1 = crate::object::handle::PendingHandle::reserve_typed(
+                    &t1,
+                    0x001F_FFFF,
+                    nk_object::handles::Attributes::requested(nk_ntabi::ob::OBJ_KERNEL_HANDLE),
+                    true,
+                )
+                .and_then(|p| p.publish())
+                .map_err(|_| "failed to open handle for hw_bp thread 1")?;
+
+                let mut prev_susp = 0u32;
+                // SAFETY: kernel-mode `NtSuspendThread` on live handle `h1`.
+                let susp_st =
+                    unsafe { crate::syscall::nt::NtSuspendThread(h1, &raw mut prev_susp) };
+                if susp_st != STATUS_SUCCESS {
+                    let _ = crate::syscall::nt::NtClose(h1);
+                    return Err("NtSuspendThread failed in Dr0-Dr7 test");
+                }
+
+                // Verify Win10 19045.2006 sanitization rules via NtSet/GetContextThread.
+                let mut set_ctx: CONTEXT = nk_pod::zeroed();
+                set_ctx.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+                set_ctx.Dr0 = 0x1234_5678;
+                set_ctx.Dr1 = crate::memory::USER_PROBE_ADDRESS;
+                set_ctx.Dr2 = 0xFFFF_F800_0000_1000;
+                set_ctx.Dr3 = 0x0040_1000;
+                set_ctx.Dr6 = u64::MAX;
+                set_ctx.Dr7 = u64::MAX;
+                // SAFETY: kernel-mode `NtSetContextThread` on suspended thread `h1`.
+                let set_st =
+                    unsafe { crate::syscall::nt::NtSetContextThread(h1, &raw const set_ctx) };
+                let mut get_ctx: CONTEXT = nk_pod::zeroed();
+                get_ctx.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+                // SAFETY: kernel-mode `NtGetContextThread` on suspended thread `h1`.
+                let get_st =
+                    unsafe { crate::syscall::nt::NtGetContextThread(h1, &raw mut get_ctx) };
+                if set_st != STATUS_SUCCESS
+                    || get_st != STATUS_SUCCESS
+                    || get_ctx.Dr0 != 0x1234_5678
+                    || get_ctx.Dr1 != 0
+                    || get_ctx.Dr2 != 0
+                    || get_ctx.Dr3 != 0x0040_1000
+                    || get_ctx.Dr6 != 0
+                    || get_ctx.Dr7 != 0xFFFF_0355
+                {
+                    let _ = crate::syscall::nt::NtTerminateThread(h1, 0);
+                    let _ = crate::syscall::nt::NtClose(h1);
+                    // SAFETY: `t1` is live.
+                    unsafe { wait::wait(Some(t1.as_ptr().cast()), None) };
+                    drop(t1);
+                    return Err("Dr0-Dr7 sanitization did not match Windows 10 rules");
+                }
+
+                // Program execute breakpoint on `bp_va` and jump `t1` there.
+                let mut bp_ctx: CONTEXT = nk_pod::zeroed();
+                bp_ctx.ContextFlags = CONTEXT_CONTROL | CONTEXT_DEBUG_REGISTERS;
+                // SAFETY: read current control frame (RSP/EFlags/CS/SS) first.
+                let _ = unsafe { crate::syscall::nt::NtGetContextThread(h1, &raw mut bp_ctx) };
+                bp_ctx.ContextFlags = CONTEXT_CONTROL | CONTEXT_DEBUG_REGISTERS;
+                bp_ctx.Rip = bp_va;
+                bp_ctx.Dr0 = bp_va;
+                bp_ctx.Dr1 = 0;
+                bp_ctx.Dr2 = 0;
+                bp_ctx.Dr3 = 0;
+                bp_ctx.Dr6 = 0;
+                bp_ctx.Dr7 = 0x1; // L0=1, R/W0=00 (exec), LEN0=00 (1 byte)
+                // SAFETY: kernel-mode `NtSetContextThread` on suspended thread `h1`.
+                let bp_set_st =
+                    unsafe { crate::syscall::nt::NtSetContextThread(h1, &raw const bp_ctx) };
+                arch::user::set_exception_observer(true);
+                // SAFETY: kernel-mode `NtResumeThread` on `h1`.
+                let _ = unsafe { crate::syscall::nt::NtResumeThread(h1, &raw mut prev_susp) };
+                let _ = crate::syscall::nt::NtClose(h1);
+                // SAFETY: `t1` is live.
+                unsafe { wait::wait(Some(t1.as_ptr().cast()), None) };
+                drop(t1);
+                arch::user::set_exception_observer(false);
+                let (bp_code, bp_rip, _, _) = arch::user::observed_exception();
+                // SAFETY: reading scratch word written after `nop` in `data_pa`.
+                let bp_store =
+                    unsafe { memory::phys_to_virt(data_pa).add(0x20).cast::<u32>().read() };
+                if bp_set_st != STATUS_SUCCESS
+                    || bp_code != STATUS_SINGLE_STEP_U32
+                    || bp_rip != bp_va
+                    || bp_store != 0
+                {
+                    return Err(
+                        "Ring 3 hardware execute breakpoint did not raise STATUS_SINGLE_STEP at Dr0",
+                    );
+                }
+
+                // 2) Live 4-byte data-write watchpoint on `watch_va`.
+                // SAFETY: zeroing scratch slots in our owned `data_pa`.
+                unsafe {
+                    let data = memory::phys_to_virt(data_pa);
+                    data.cast::<u32>().write(0);
+                    data.add(0x20).cast::<u32>().write(0);
+                }
+                let t2 =
+                    thread::create_unstarted(enter_user_trampoline, 0, thread::NORMAL_PRIORITY, 1)?;
+                // SAFETY: `t2` is unstarted and `proc` is live.
+                unsafe {
+                    thread::assign_process(&t2, &*proc);
+                    thread::set_teb(&t2, TEB_VA);
+                }
+                thread::Thread::begin(&t2);
+                // SAFETY: spinning until Ring 3 writes ready flag at `[DATA_VA]`.
+                unsafe {
+                    let ready =
+                        memory::phys_to_virt(data_pa).cast::<core::sync::atomic::AtomicU32>();
+                    while (*ready).load(core::sync::atomic::Ordering::Acquire) == 0 {
+                        thread::yield_now();
+                    }
+                }
+                let h2 = crate::object::handle::PendingHandle::reserve_typed(
+                    &t2,
+                    0x001F_FFFF,
+                    nk_object::handles::Attributes::requested(nk_ntabi::ob::OBJ_KERNEL_HANDLE),
+                    true,
+                )
+                .and_then(|p| p.publish())
+                .map_err(|_| "failed to open handle for hw_bp thread 2")?;
+                // SAFETY: kernel-mode `NtSuspendThread` on `h2`.
+                let _ = unsafe { crate::syscall::nt::NtSuspendThread(h2, &raw mut prev_susp) };
+                let mut wp_ctx: CONTEXT = nk_pod::zeroed();
+                wp_ctx.ContextFlags = CONTEXT_CONTROL;
+                // SAFETY: read current control frame.
+                let _ = unsafe { crate::syscall::nt::NtGetContextThread(h2, &raw mut wp_ctx) };
+                wp_ctx.ContextFlags = CONTEXT_CONTROL | CONTEXT_DEBUG_REGISTERS;
+                wp_ctx.Rip = bp_va;
+                wp_ctx.Dr0 = watch_va;
+                wp_ctx.Dr1 = 0;
+                wp_ctx.Dr2 = 0;
+                wp_ctx.Dr3 = 0;
+                wp_ctx.Dr6 = 0;
+                wp_ctx.Dr7 = (1 << 16) | (3 << 18) | 0x1; // L0=1, R/W0=01 (write), LEN0=11 (4B)
+                // SAFETY: kernel-mode `NtSetContextThread` on suspended thread `h2`.
+                let wp_set_st =
+                    unsafe { crate::syscall::nt::NtSetContextThread(h2, &raw const wp_ctx) };
+                arch::user::set_exception_observer(true);
+                // SAFETY: kernel-mode `NtResumeThread` on `h2`.
+                let _ = unsafe { crate::syscall::nt::NtResumeThread(h2, &raw mut prev_susp) };
+                let _ = crate::syscall::nt::NtClose(h2);
+                // SAFETY: `t2` is live.
+                unsafe { wait::wait(Some(t2.as_ptr().cast()), None) };
+                drop(t2);
+                arch::user::set_exception_observer(false);
+                let (wp_code, _, _, _) = arch::user::observed_exception();
+                // SAFETY: reading watched word in `data_pa`.
+                let wp_store =
+                    unsafe { memory::phys_to_virt(data_pa).add(0x20).cast::<u32>().read() };
+                if wp_set_st != STATUS_SUCCESS
+                    || wp_code != STATUS_SINGLE_STEP_U32
+                    || wp_store != 0x1234_5678
+                {
+                    return Err(
+                        "Ring 3 hardware write watchpoint did not raise STATUS_SINGLE_STEP after store",
+                    );
+                }
+
+                // 3) Isolation: sibling thread on the same CPU with no DRs executes
+                //    `bp_va` and writes `watch_va` without tripping `#DB`.
+                // SAFETY: clearing scratch word in `data_pa`.
+                unsafe {
+                    memory::phys_to_virt(data_pa)
+                        .add(0x20)
+                        .cast::<u32>()
+                        .write(0)
+                };
+                let t3 = thread::create_unstarted(
+                    enter_user_trampoline,
+                    crate::rt::usize_from_u64(bp_off),
+                    thread::NORMAL_PRIORITY,
+                    1,
+                )?;
+                // SAFETY: `t3` is unstarted and `proc` is live.
+                unsafe {
+                    thread::assign_process(&t3, &*proc);
+                    thread::set_teb(&t3, TEB_VA);
+                }
+                arch::user::set_exception_observer(true);
+                thread::Thread::begin(&t3);
+                // SAFETY: `t3` is live.
+                unsafe { wait::wait(Some(t3.as_ptr().cast()), None) };
+                drop(t3);
+                arch::user::set_exception_observer(false);
+                let (iso_code, _, _, _) = arch::user::observed_exception();
+                // SAFETY: reading scratch word in `data_pa`.
+                let iso_store =
+                    unsafe { memory::phys_to_virt(data_pa).add(0x20).cast::<u32>().read() };
+                if iso_code != 0 || iso_store != 0x1234_5678 {
+                    return Err("hardware DR7 leaked to a sibling Ring 3 thread on the same CPU");
                 }
             }
 
