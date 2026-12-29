@@ -573,11 +573,33 @@ fn open_guid_ioctl(req: &irp::DrvIrp<'_>, in_len: u32, out_len: u32) -> (NTSTATU
     let oa_addr = crate::rt::usize_from_u64(oa_raw);
     // SAFETY: `req.as_ptr()` is a live IRP.
     let mode = unsafe { irp::requestor_mode(req.as_ptr()) };
-    let captured = match crate::syscall::capture::capture_irp_object_attributes(oa_addr, mode) {
-        Ok(Some(oa)) => oa,
-        Ok(None) => return (STATUS_INVALID_PARAMETER, 0),
-        Err(e) => return (e.as_raw(), 0),
-    };
+    // SAFETY: for `KernelMode`, the IRP issuer guarantees `WMIOPENGUIDBLOCK.ObjectAttributes`
+    // is null or a valid kernel `OBJECT_ATTRIBUTES`; for `UserMode`, `capture_irp_object_attributes`
+    // probes and fault-copies all user pointers.
+    let captured =
+        match unsafe { crate::syscall::capture::capture_irp_object_attributes(oa_addr, mode) } {
+            Ok(Some(oa)) => oa,
+            Ok(None) => return (STATUS_INVALID_PARAMETER, 0),
+            Err(e) => return (e.as_raw(), 0),
+        };
+    if let Err(e) = captured.validate_for(&object::object::WMI_GUID_TYPE) {
+        return (e.as_raw(), 0);
+    }
+    if mode.is_user() {
+        if (desired_access & 0x00E0_0000) != 0 {
+            return (STATUS_ACCESS_DENIED, 0);
+        }
+        if (desired_access & nk_security::access::ACCESS_SYSTEM_SECURITY) != 0 {
+            const { assert!(nk_security::token::SE_SECURITY_PRIVILEGE == 8) };
+            const SE_SECURITY_LUID: nk_ntabi::se::LUID = nk_ntabi::se::LUID {
+                LowPart: 8,
+                HighPart: 0,
+            };
+            if !crate::security::access::single_privilege_check(SE_SECURITY_LUID, mode) {
+                return (STATUS_PRIVILEGE_NOT_HELD, 0);
+            }
+        }
+    }
     let Some(name) = captured.name() else {
         return (STATUS_INVALID_PARAMETER, 0);
     };
@@ -589,7 +611,16 @@ fn open_guid_ioctl(req: &irp::DrvIrp<'_>, in_len: u32, out_len: u32) -> (NTSTATU
     else {
         return (STATUS_INSUFFICIENT_RESOURCES, 0);
     };
-    let mapped = object::object::WMI_GUID_TYPE.resolve_access(desired_access);
+    if (captured.attributes() & nk_ntabi::ob::OBJ_EXCLUSIVE) != 0 {
+        // SAFETY: `obj` is a freshly created `WMI_GUID_TYPE` object not yet published.
+        unsafe {
+            object::object::set_exclusive(
+                obj.as_ptr().cast(),
+                crate::process::process::current_process_seq(),
+            )
+        };
+    }
+    let mapped = object::object::WMI_GUID_TYPE.handle_access(desired_access);
     let attrs = nk_object::handles::Attributes::requested(captured.attributes());
     let kernel_handle =
         !mode.is_user() && (captured.attributes() & nk_ntabi::ob::OBJ_KERNEL_HANDLE != 0);

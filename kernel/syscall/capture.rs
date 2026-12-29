@@ -1809,9 +1809,12 @@ unsafe fn capture_xstate_after_context<'s>(
     let neg_ctx_size = ctx_size_i64
         .checked_neg()
         .ok_or(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER))?;
+    let ex_size_i64 = size_of::<CONTEXT_EX>() as i64;
     if leg_off != neg_ctx_size
         || leg_len < ctx_size_i64
         || !chunk_in_all(leg_off, leg_len)
+        || !chunk_in_all(0, ex_size_i64)
+        || xs_off < ex_size_i64
         || xs_len < size_of::<XSAVE_AREA_HEADER>() as i64
         || !chunk_in_all(xs_off, xs_len)
     {
@@ -1845,6 +1848,13 @@ unsafe fn capture_xstate_after_context<'s>(
 
     let avx_bounds = crate::arch::xstate_avx_chunk_bounds();
     let has_avx_room = avx_bounds.is_some_and(|(off, sz)| xs_len_usize >= off.saturating_add(sz));
+    if copy_avx_in
+        && (hdr.Mask & nk_ntabi::ke::XSTATE_MASK_AVX) != 0
+        && avx_bounds.is_some()
+        && !has_avx_room
+    {
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
+    }
     let mut xs = crate::arch::ContextXState::new(hdr.Mask, has_avx_room);
     let mut avx_out = None;
     if has_avx_room && let Some((off, sz)) = avx_bounds {
@@ -2890,7 +2900,13 @@ impl<'s> CapturedBuf<'s> {
 /// `SystemBuffer` (e.g., `WMIOPENGUIDBLOCK.ObjectAttributes` in
 /// `\Device\WMIDataDevice` IOCTLs), validating user pointers when
 /// `mode == PreviousMode::User`.
-pub(crate) fn capture_irp_object_attributes(
+///
+/// # Safety
+/// For `PreviousMode::Kernel`, `oa_addr` must be `0` or point to a valid
+/// readable kernel `OBJECT_ATTRIBUTES` (and any referenced `ObjectName` /
+/// `SecurityDescriptor` / `SecurityQualityOfService`). For `PreviousMode::User`,
+/// every pointer is range-checked and fault-copied.
+pub(crate) unsafe fn capture_irp_object_attributes(
     oa_addr: usize,
     mode: PreviousMode,
 ) -> Result<Option<CapturedObjectAttributes>, NtError> {
@@ -2898,7 +2914,7 @@ pub(crate) fn capture_irp_object_attributes(
         return Ok(None);
     }
     let ptr = UserHalf::va_mut::<nk_ntabi::ob::OBJECT_ATTRIBUTES>(oa_addr).cast_const();
-    // SAFETY: `capture_object_attributes` probes and copies `ptr` under SEH when `mode.is_user()`.
+    // SAFETY: per caller contract for `KernelMode`; probed and fault-copied for `UserMode`.
     unsafe { capture_object_attributes(ptr, mode) }
 }
 

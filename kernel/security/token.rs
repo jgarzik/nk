@@ -972,9 +972,6 @@ pub(crate) fn duplicate_for_sub_process(
     Ok(dup)
 }
 
-/// Snapshot the current thread's effective token (client impersonation token if
-/// impersonating, else current process's primary token). Returns `None` only
-/// during early boot before `PsInitialSystemProcess` exists.
 /// Snapshot the current process's primary token (ignoring any thread
 /// impersonation token), falling back to the System process's primary token.
 pub(crate) fn snapshot_current_primary() -> Option<Token> {
@@ -991,6 +988,9 @@ pub(crate) fn snapshot_current_primary() -> Option<Token> {
     Some(tok.snapshot())
 }
 
+/// Snapshot the current thread's effective token (client impersonation token if
+/// impersonating, else current process's primary token). Returns `None` only
+/// during early boot before `PsInitialSystemProcess` exists.
 pub(crate) fn snapshot_current_effective() -> Option<Token> {
     if let Some(cur) = crate::kcore::thread::CurrentThread::get() {
         let (tok, imp_level) = cur.effective_token()?;

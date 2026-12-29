@@ -232,6 +232,7 @@ struct TryArcInner<T> {
 /// `STATUS_INSUFFICIENT_RESOURCES` on pool exhaustion instead of aborting.
 pub(crate) struct TryArc<T> {
     ptr: NonNull<TryArcInner<T>>,
+    _marker: core::marker::PhantomData<TryArcInner<T>>,
 }
 
 // SAFETY: `TryArc<T>` shares immutable `&T` across threads with atomic refcounting.
@@ -253,7 +254,10 @@ impl<T> TryArc<T> {
             value,
         })?;
         let ptr = alloc::boxed::Box::into_non_null(boxed);
-        Ok(Self { ptr })
+        Ok(Self {
+            ptr,
+            _marker: core::marker::PhantomData,
+        })
     }
 }
 
@@ -273,7 +277,10 @@ impl<T> Clone for TryArc<T> {
             .refs
             .fetch_add(1, AtomicOrdering::Relaxed);
         assert!(prev <= (usize::MAX >> 1), "TryArc reference count overflow");
-        Self { ptr: self.ptr }
+        Self {
+            ptr: self.ptr,
+            _marker: core::marker::PhantomData,
+        }
     }
 }
 
@@ -289,7 +296,7 @@ impl<T> Drop for TryArc<T> {
         }
         core::sync::atomic::fence(AtomicOrdering::Acquire);
         // SAFETY: the refcount reached 0 and the Acquire fence synchronizes all
-        // prior accesses; `self.ptr` came from `Box::into_raw` in `try_new`.
+        // prior accesses; `self.ptr` came from `Box::into_non_null` in `try_new`.
         drop(unsafe { alloc::boxed::Box::from_raw(self.ptr.as_ptr()) });
     }
 }

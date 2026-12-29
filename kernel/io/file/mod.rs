@@ -89,6 +89,9 @@ pub(crate) unsafe extern "C" fn security_procedure(
             let info = unsafe { security_information.read_unaligned() };
             // SAFETY: OB contract guarantees `captured_length` is readable.
             let room = unsafe { captured_length.read_unaligned() };
+            if room > 0 && security_descriptor.is_null() {
+                return STATUS_INVALID_PARAMETER;
+            }
             let params = [u64::from(info), u64::from(room), 0, 0];
             // SAFETY: `file` is a live referenced `FILE_OBJECT`.
             let sent =

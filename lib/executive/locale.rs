@@ -270,11 +270,13 @@ impl NlsIndex {
     pub fn try_parse(blob: &[u8]) -> Result<Option<Self>, TryReserveError> {
         const LOCALE_CUSTOM_UNSPECIFIED: u16 = 0x1000;
         let read_u16 = |at: usize| -> Option<u16> {
-            let chunk = blob.get(at..at + 2)?;
+            let end = at.checked_add(2)?;
+            let chunk = blob.get(at..end)?;
             Some(u16::from_le_bytes([chunk[0], chunk[1]]))
         };
         let read_u32 = |at: usize| -> Option<u32> {
-            let chunk = blob.get(at..at + 4)?;
+            let end = at.checked_add(4)?;
+            let chunk = blob.get(at..end)?;
             Some(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
         };
         let Some(hdr_size) = read_u32(0) else {
@@ -286,22 +288,30 @@ impl NlsIndex {
         let Some(base) = read_u32(0x10).map(|v| v as usize) else {
             return Ok(None);
         };
-        if read_u32(base + 0x0C) != Some(0x5344_534E) {
+        if base.checked_add(0x0C).and_then(read_u32) != Some(0x5344_534E) {
             return Ok(None);
         }
-        let Some(num_locales) = read_u16(base + 0x20).map(usize::from) else {
+        let Some(num_locales) = base.checked_add(0x20).and_then(read_u16).map(usize::from) else {
             return Ok(None);
         };
-        let Some(rec_size) = read_u16(base + 0x22).map(usize::from) else {
+        let Some(rec_size) = base.checked_add(0x22).and_then(read_u16).map(usize::from) else {
             return Ok(None);
         };
         if rec_size < 12 {
             return Ok(None);
         }
-        let Some(loc_off) = read_u32(base + 0x24).map(|v| v as usize) else {
+        let Some(loc_off) = base
+            .checked_add(0x24)
+            .and_then(read_u32)
+            .map(|v| v as usize)
+        else {
             return Ok(None);
         };
-        let Some(str_off) = read_u32(base + 0x40).map(|v| v as usize) else {
+        let Some(str_off) = base
+            .checked_add(0x40)
+            .and_then(read_u32)
+            .map(|v| v as usize)
+        else {
             return Ok(None);
         };
         let Some(loc_start) = base.checked_add(loc_off) else {
@@ -315,13 +325,16 @@ impl NlsIndex {
         let mut entries = Vec::new();
         entries.try_reserve(num_locales)?;
         for i in 0..num_locales {
-            let Some(rec) = loc_start.checked_add(i.saturating_mul(rec_size)) else {
+            let Some(rec) = i
+                .checked_mul(rec_size)
+                .and_then(|off| loc_start.checked_add(off))
+            else {
                 break;
             };
             let Some(name_words) = read_u32(rec).map(|v| v as usize) else {
                 break;
             };
-            let Some(lcid) = read_u16(rec + 8) else {
+            let Some(lcid) = rec.checked_add(8).and_then(read_u16) else {
                 break;
             };
             if lcid == 0 || lcid == LOCALE_CUSTOM_UNSPECIFIED {
@@ -339,7 +352,15 @@ impl NlsIndex {
             if len == 0 || len > 128 {
                 continue;
             }
-            let Some(raw) = blob.get(p + 2..p + 2 + len * 2) else {
+            let Some(raw) = p
+                .checked_add(2)
+                .and_then(|start| {
+                    len.checked_mul(2)
+                        .and_then(|bytes| start.checked_add(bytes))
+                        .map(|end| (start, end))
+                })
+                .and_then(|(start, end)| blob.get(start..end))
+            else {
                 continue;
             };
             let Ok(offset) = u32::try_from(names.len()) else {

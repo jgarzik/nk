@@ -64,10 +64,16 @@ pub(crate) fn register_nls(blob: &[u8]) {
     if let Ok(Some(index)) = NlsIndex::try_parse(blob)
         && let Ok(shared) = TryArc::try_new(index)
     {
-        let mut locales = LOCALES.lock();
-        if locales.nls.is_none() {
-            locales.nls = Some(shared);
-        }
+        let stale = {
+            let mut locales = LOCALES.lock();
+            if locales.nls.is_none() {
+                locales.nls = Some(shared);
+                locales.info.take()
+            } else {
+                None
+            }
+        };
+        drop(stale);
     }
 }
 
@@ -310,17 +316,37 @@ pub(super) fn mark_out_of_date() -> NtResult {
         (locales.info.clone(), locales.generation)
     };
     if let Some(existing) = existing {
-        let mut copy = crate::rt::try_clone_slice(&existing)?;
-        locale::set_generation(&mut copy, generation);
-        let updated = TryArc::try_new(copy)?;
-        let mut locales = LOCALES.lock();
-        let old = if locales.generation == generation {
-            locales.info.replace(updated)
-        } else {
-            None
-        };
-        drop(locales);
-        drop(old);
+        let updated = crate::rt::try_clone_slice(&existing).and_then(|mut copy| {
+            locale::set_generation(&mut copy, generation);
+            TryArc::try_new(copy)
+        });
+        match updated {
+            Ok(updated) => {
+                let old = {
+                    let mut locales = LOCALES.lock();
+                    if locales.generation == generation {
+                        locales.info.replace(updated)
+                    } else {
+                        None
+                    }
+                };
+                drop(old);
+            }
+            Err(err) => {
+                // Drop the stale cached buffer outside the lock so subsequent
+                // calls rebuild with the new generation instead of serving the old one.
+                let stale = {
+                    let mut locales = LOCALES.lock();
+                    if locales.generation == generation {
+                        locales.info.take()
+                    } else {
+                        None
+                    }
+                };
+                drop(stale);
+                return Err(err);
+            }
+        }
     }
     Ok(NtSuccess::SUCCESS)
 }

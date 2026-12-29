@@ -649,7 +649,11 @@ pub(super) unsafe fn duplicate_object_in(
     let dup_result = (|| -> Result<Option<Handle>, NtError> {
         let same_attrs = (options & DUPLICATE_SAME_ATTRIBUTES) != 0;
         let asks_exclusive = !same_attrs && (handle_attributes & OBJ_EXCLUSIVE) != 0;
+        let asks_inherit = !same_attrs && (handle_attributes & OBJ_INHERIT) != 0;
         let is_excl = obj.is_exclusive();
+        if asks_inherit && (asks_exclusive || is_excl) {
+            return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
+        }
         if !is_excl {
             if asks_exclusive {
                 return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
