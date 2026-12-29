@@ -383,6 +383,7 @@ struct Request {
     next: Cell<*const Request>,
     operation: Operation,
     context: Cell<Context>,
+    xstate: Cell<Option<arch::ContextXState>>,
     status: Cell<NTSTATUS>,
 }
 
@@ -436,15 +437,17 @@ unsafe fn answer(raw: *const Request, alive: bool) {
     // `done` is set.
     let request = unsafe { &*raw };
     let mut context = request.context.get();
+    let mut xstate = request.xstate.get();
     let done = alive
         && match request.operation {
-            Operation::Get => arch::read_user_context(&mut context),
-            Operation::Set => arch::write_user_context(&context),
+            Operation::Get => arch::read_user_context(&mut context, xstate.as_mut()),
+            Operation::Set => arch::write_user_context(&context, xstate.as_ref()),
         };
     if done && matches!(request.operation, Operation::Set) {
         mine(|stops, irq| stops.changed.set(irq, true));
     }
     request.context.set(context);
+    request.xstate.set(xstate);
     request.status.set(if done {
         STATUS_SUCCESS
     } else {
@@ -456,8 +459,14 @@ unsafe fn answer(raw: *const Request, alive: bool) {
     unsafe { wait::set_event_raw(event, 0) };
 }
 
-/// Have `target` do `operation` with `context`, and wait until it has.
-fn ask(target: &Thread, operation: Operation, context: &mut Context) -> NtResult {
+/// Have `target` do `operation` with `context` (and optional `xstate`), and
+/// wait until it has.
+fn ask(
+    target: &Thread,
+    operation: Operation,
+    context: &mut Context,
+    xstate: Option<&mut arch::ContextXState>,
+) -> NtResult {
     irql::expect_passive("reading or setting a thread's context");
     let mut boxed = PoolBox::try_new(
         TAG_CONTEXT,
@@ -467,6 +476,7 @@ fn ask(target: &Thread, operation: Operation, context: &mut Context) -> NtResult
             next: Cell::new(core::ptr::null()),
             operation,
             context: Cell::new(*context),
+            xstate: Cell::new(xstate.as_deref().copied()),
             status: Cell::new(STATUS_PENDING),
         },
     )?;
@@ -518,17 +528,31 @@ fn ask(target: &Thread, operation: Operation, context: &mut Context) -> NtResult
     }
     NtSuccess::from_status(request.status.get())?;
     *context = request.context.get();
+    if let (Some(dst), Some(src)) = (xstate, request.xstate.get()) {
+        *dst = src;
+    }
     Ok(NtSuccess::SUCCESS)
 }
 
 /// Read the parts of `target`'s user-mode context that
-/// `context.ContextFlags` names into `context`.
-pub(crate) fn get_context(target: &Thread, context: &mut Context) -> NtResult {
-    ask(target, Operation::Get, context)
+/// `context.ContextFlags` names into `context` (and `xstate` when
+/// `CONTEXT_XSTATE` is requested).
+pub(crate) fn get_context(
+    target: &Thread,
+    context: &mut Context,
+    xstate: Option<&mut arch::ContextXState>,
+) -> NtResult {
+    ask(target, Operation::Get, context, xstate)
 }
 
 /// Change the parts of `target`'s user-mode context that
-/// `context.ContextFlags` names to those of `context`.
-pub(crate) fn set_context(target: &Thread, context: &mut Context) -> NtResult {
-    ask(target, Operation::Set, context)
+/// `context.ContextFlags` names to those of `context` (and `xstate` when
+/// `CONTEXT_XSTATE` is requested).
+pub(crate) fn set_context(
+    target: &Thread,
+    context: &mut Context,
+    xstate: Option<&arch::ContextXState>,
+) -> NtResult {
+    let mut copy = xstate.copied();
+    ask(target, Operation::Set, context, copy.as_mut())
 }

@@ -1728,6 +1728,214 @@ impl<'s, T: FromBytes> UserInOut<'s, T> {
     }
 }
 
+/// Write-back handle for `NtGetContextThread`, covering both the legacy
+/// `CONTEXT` and (when `CONTEXT_XSTATE` is requested) the `XSAVE_AREA_HEADER`
+/// and optional AVX `YMMH` region located through `CONTEXT_EX`.
+#[must_use]
+pub(crate) struct CapturedContextOut<'s> {
+    legacy: UserOut<'s, crate::arch::seh::Context>,
+    xstate_hdr: Option<UserOut<'s, nk_ntabi::seh::x64::XSAVE_AREA_HEADER>>,
+    xstate_avx: Option<UserOutBuf<'s>>,
+}
+
+impl<'s> CapturedContextOut<'s> {
+    /// Write back the captured `CONTEXT` and any extended XState region.
+    pub(crate) fn write(
+        self,
+        context: crate::arch::seh::Context,
+        xstate: Option<&crate::arch::ContextXState>,
+    ) -> Result<(), NtError> {
+        self.legacy.write(context)?;
+        if let (Some(hdr_out), Some(xs)) = (self.xstate_hdr, xstate) {
+            let hdr = nk_ntabi::seh::x64::XSAVE_AREA_HEADER {
+                Mask: xs.mask(),
+                CompactionMask: 0,
+                Reserved2: [0; 6],
+            };
+            hdr_out.write(hdr)?;
+            if (xs.mask() & nk_ntabi::ke::XSTATE_MASK_AVX) != 0
+                && let Some(mut avx_out) = self.xstate_avx
+            {
+                avx_out.copy_from_slice(xs.avx_bytes())?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Validate the `CONTEXT_EX` descriptor immediately following `ctx_ptr` and
+/// capture its `XSAVE_AREA_HEADER` (plus AVX `YMMH` input bytes when
+/// `copy_avx_in` is true).
+///
+/// # Safety
+/// For `KernelMode`, `ctx_ptr` must point to a valid `CONTEXT` followed by a
+/// valid `CONTEXT_EX` whose `XState` chunk is readable (and writable if used
+/// for output). For `UserMode`, every access is range-checked and fault-copied.
+unsafe fn capture_xstate_after_context<'s>(
+    ctx_ptr: *mut crate::arch::seh::Context,
+    rq: &'s Requestor<'s>,
+    copy_avx_in: bool,
+) -> Result<
+    (
+        crate::arch::ContextXState,
+        UserOut<'s, nk_ntabi::seh::x64::XSAVE_AREA_HEADER>,
+        Option<UserOutBuf<'s>>,
+    ),
+    NtError,
+> {
+    use nk_ntabi::seh::x64::{CONTEXT_EX, XSAVE_AREA_HEADER};
+
+    let mode = rq.access_mode()?;
+    let ctx_size = size_of::<crate::arch::seh::Context>();
+    let ex_ptr = ctx_ptr.wrapping_byte_add(ctx_size).cast::<CONTEXT_EX>();
+    // SAFETY: kernel callers satisfy the `CONTEXT_EX` contract; user pointers are probed/fault-copied.
+    let ex = unsafe { read(ex_ptr, mode) }?;
+
+    let ctx_size_i64 = i64::try_from(ctx_size).unwrap_or(i64::MAX);
+    let all_off = i64::from(ex.All.Offset);
+    let all_len = i64::from(ex.All.Length);
+    let leg_off = i64::from(ex.Legacy.Offset);
+    let leg_len = i64::from(ex.Legacy.Length);
+    let xs_off = i64::from(ex.XState.Offset);
+    let xs_len = i64::from(ex.XState.Length);
+
+    let chunk_in_all = |off: i64, len: i64| -> bool {
+        off >= all_off
+            && off
+                .checked_sub(all_off)
+                .and_then(|rel| rel.checked_add(len))
+                .is_some_and(|end| end <= all_len)
+    };
+    let neg_ctx_size = ctx_size_i64
+        .checked_neg()
+        .ok_or(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER))?;
+    if leg_off != neg_ctx_size
+        || leg_len < ctx_size_i64
+        || !chunk_in_all(leg_off, leg_len)
+        || xs_len < size_of::<XSAVE_AREA_HEADER>() as i64
+        || !chunk_in_all(xs_off, xs_len)
+    {
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
+    }
+
+    let xs_len_usize = usize::try_from(ex.XState.Length)
+        .map_err(|_| nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER))?;
+    let ex_addr = ex_ptr.addr();
+    let xs_addr_i128 = (ex_addr as i128)
+        .checked_add(i128::from(ex.XState.Offset))
+        .ok_or(nk_ntabi::nt_err!(STATUS_ACCESS_VIOLATION))?;
+    let xs_addr =
+        usize::try_from(xs_addr_i128).map_err(|_| nk_ntabi::nt_err!(STATUS_ACCESS_VIOLATION))?;
+    if xs_addr == 0 || xs_addr.checked_add(xs_len_usize).is_none() {
+        return Err(nk_ntabi::nt_err!(STATUS_ACCESS_VIOLATION));
+    }
+    if mode.is_user() && user::UserRange::new(xs_addr, xs_len_usize).is_none() {
+        return Err(nk_ntabi::nt_err!(STATUS_ACCESS_VIOLATION));
+    }
+
+    let xs_ptr = ex_ptr
+        .cast::<u8>()
+        .wrapping_byte_offset(ex.XState.Offset as isize);
+    let hdr_ptr = xs_ptr.cast::<XSAVE_AREA_HEADER>();
+    // SAFETY: validated `xs_addr..xs_addr+xs_len_usize` above; user mode uses fault-copy.
+    let hdr = unsafe { read(hdr_ptr, mode) }?;
+    if hdr.CompactionMask != 0 {
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
+    }
+
+    let avx_bounds = crate::arch::xstate_avx_chunk_bounds();
+    let has_avx_room = avx_bounds.is_some_and(|(off, sz)| xs_len_usize >= off.saturating_add(sz));
+    let mut xs = crate::arch::ContextXState::new(hdr.Mask, has_avx_room);
+    let mut avx_out = None;
+    if has_avx_room && let Some((off, sz)) = avx_bounds {
+        let avx_ptr = xs_ptr.wrapping_byte_add(off);
+        if copy_avx_in && (hdr.Mask & nk_ntabi::ke::XSTATE_MASK_AVX) != 0 {
+            UserInBuf {
+                ptr: avx_ptr.cast_const(),
+                len: Ok(sz),
+                rq,
+            }
+            .copy_to_slice(xs.avx_bytes_mut())?;
+        }
+        avx_out = Some(UserOutBuf {
+            ptr: avx_ptr,
+            len: Ok(sz),
+            rq,
+        });
+    }
+    Ok((xs, UserOut { ptr: hdr_ptr, rq }, avx_out))
+}
+
+impl<'s> UserInOut<'s, crate::arch::seh::Context> {
+    /// Capture a caller's `CONTEXT` and (when `CONTEXT_XSTATE` is requested)
+    /// the following `CONTEXT_EX` + `XSAVE_AREA_HEADER` for `NtGetContextThread`.
+    pub(crate) fn capture_context_ex(
+        self,
+    ) -> Result<
+        (
+            crate::arch::seh::Context,
+            Option<crate::arch::ContextXState>,
+            CapturedContextOut<'s>,
+        ),
+        NtError,
+    > {
+        let ptr = self.ptr;
+        let rq = self.rq;
+        let (ctx, legacy) = self.read_for_write()?;
+        if !crate::arch::context_wants_xstate(&ctx) {
+            return Ok((
+                ctx,
+                None,
+                CapturedContextOut {
+                    legacy,
+                    xstate_hdr: None,
+                    xstate_avx: None,
+                },
+            ));
+        }
+        // SAFETY: `ptr` is the caller's live `CONTEXT` pointer; `CONTEXT_EX` is
+        // validated and fault-copied for user mode.
+        let (xs, hdr_out, avx_out) = unsafe { capture_xstate_after_context(ptr, rq, false) }?;
+        Ok((
+            ctx,
+            Some(xs),
+            CapturedContextOut {
+                legacy,
+                xstate_hdr: Some(hdr_out),
+                xstate_avx: avx_out,
+            },
+        ))
+    }
+}
+
+impl<'s> UserIn<'s, crate::arch::seh::Context> {
+    /// Capture a caller's `CONTEXT` and (when `CONTEXT_XSTATE` is requested)
+    /// the following `CONTEXT_EX` + `XSAVE_AREA_HEADER` + AVX `YMMH` bytes for
+    /// `NtSetContextThread`.
+    pub(crate) fn capture_context_ex(
+        self,
+    ) -> Result<
+        (
+            crate::arch::seh::Context,
+            Option<crate::arch::ContextXState>,
+        ),
+        NtError,
+    > {
+        let ptr = self.ptr.cast_mut();
+        let rq = self.rq;
+        let ctx = self.read()?;
+        if !crate::arch::context_wants_xstate(&ctx) {
+            return Ok((ctx, None));
+        }
+        // SAFETY: `ptr` is the caller's live `CONTEXT` pointer; `CONTEXT_EX` is
+        // validated and fault-copied for user mode (read-only here).
+        let (xs, hdr_out, avx_out) = unsafe { capture_xstate_after_context(ptr, rq, true) }?;
+        hdr_out.ignore("NtSetContextThread only reads XSAVE_AREA_HEADER");
+        let _ = avx_out;
+        Ok((ctx, Some(xs)))
+    }
+}
+
 impl<'s> UserInOut<'s, UNICODE_STRING> {
     /// Single-fetch the caller's `UNICODE_STRING` header, returning the header,
     /// a write-only [`UserOutBuf<'s>`] covering `(Buffer, MaximumLength)`, and

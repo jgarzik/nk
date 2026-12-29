@@ -13,7 +13,7 @@ use core::ffi::c_void;
 use core::mem::{offset_of, size_of};
 use nk_ntabi::seh::x64::{
     CONTEXT, CONTEXT_AMD64, CONTEXT_CONTROL, CONTEXT_DEBUG_REGISTERS, CONTEXT_FLOATING_POINT,
-    CONTEXT_FULL, CONTEXT_INTEGER, CONTEXT_SEGMENTS, KEXCEPTION_FRAME, KTRAP_FRAME,
+    CONTEXT_FULL, CONTEXT_INTEGER, CONTEXT_SEGMENTS, CONTEXT_XSTATE, KEXCEPTION_FRAME, KTRAP_FRAME,
 };
 use nk_ntabi::seh::{EXCEPTION_RECORD, USER_EXCEPTION_RECORD};
 use nk_ntabi::status::{
@@ -722,8 +722,13 @@ pub(crate) fn initial_user_context(
     c
 }
 
-/// The parts of a context [`read_user_context`] knows.
-pub(crate) const CONTEXT_PARTS: u32 = 0x1F;
+/// The parts of a context [`read_user_context`] knows (`0x1F` standard + `0x40` `CONTEXT_XSTATE`).
+pub(crate) const CONTEXT_PARTS: u32 = 0x5F;
+
+/// Whether `context` requests `CONTEXT_XSTATE` (`CONTEXT_EX` immediately after `CONTEXT`).
+pub(crate) const fn context_wants_xstate(context: &CONTEXT) -> bool {
+    (context.ContextFlags & (CONTEXT_XSTATE & 0xFF)) != 0
+}
 
 /// Copy the parts of `from` that `parts` names to `into`.
 fn copy_context(into: &mut CONTEXT, from: &CONTEXT, parts: u32) {
@@ -800,7 +805,10 @@ fn own_frame() -> Option<OwnFrame> {
 /// Read the parts of the running thread's user-mode registers that
 /// `into.ContextFlags` names. False if it has none to read. The caller sees
 /// to it that nothing else touches the frame (`kcore::suspend`).
-pub(crate) fn read_user_context(into: &mut CONTEXT) -> bool {
+pub(crate) fn read_user_context(
+    into: &mut CONTEXT,
+    xstate: Option<&mut super::xstate::ContextXState>,
+) -> bool {
     let mut now = match own_frame() {
         // SAFETY: the frame is live on this thread's stack, and per the
         // contract no reference to it is.
@@ -819,6 +827,11 @@ pub(crate) fn read_user_context(into: &mut CONTEXT) -> bool {
         (now.FltSave.MxCsr, now.FltSave.MxCsr_Mask) = (mxcsr, mask);
         now.FltSave.XmmRegisters = xmm;
     }
+    if into.ContextFlags & CONTEXT_XSTATE & 0xFF != 0
+        && let Some(xs) = xstate
+    {
+        super::xstate::read_avx_ymmh(xs);
+    }
     copy_context(into, &now, into.ContextFlags);
     into.ContextFlags |= CONTEXT_AMD64;
     true
@@ -826,7 +839,10 @@ pub(crate) fn read_user_context(into: &mut CONTEXT) -> bool {
 
 /// Change the running thread's user-mode registers as `from` says, made safe
 /// for user mode. As for [`read_user_context`].
-pub(crate) fn write_user_context(from: &CONTEXT) -> bool {
+pub(crate) fn write_user_context(
+    from: &CONTEXT,
+    xstate: Option<&super::xstate::ContextXState>,
+) -> bool {
     let from = &CONTEXT {
         Rip: canonical(from.Rip),
         ..*from
@@ -880,12 +896,22 @@ pub(crate) fn write_user_context(from: &CONTEXT) -> bool {
                 (start.Dr6, start.Dr7) = (dbg.dr6, dbg.dr7);
                 start.ContextFlags |= CONTEXT_DEBUG_REGISTERS;
             }
+            if from.ContextFlags & CONTEXT_XSTATE & 0xFF != 0
+                && let Some(xs) = xstate
+            {
+                super::xstate::write_avx_ymmh(xs);
+            }
             return crate::memory::user::write_pod_user(context, &start).is_ok();
         }
         None => return false,
     }
     if from.ContextFlags & CONTEXT_FLOATING_POINT & 0xFF != 0 {
         super::xstate::write_x87(&from.FltSave);
+    }
+    if from.ContextFlags & CONTEXT_XSTATE & 0xFF != 0
+        && let Some(xs) = xstate
+    {
+        super::xstate::write_avx_ymmh(xs);
     }
     true
 }

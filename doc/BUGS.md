@@ -110,13 +110,6 @@ faults. What Windows sends, and when, was not measured.
 
 ## Threads
 
-### A context's debug registers and extended state are not there
-
-`NtSetContextThread` refuses a context whose `Dr7` enables a breakpoint, and
-`NtGetContextThread` and `NtSetContextThread` refuse `CONTEXT_XSTATE`; Windows
-keeps debug registers per thread and handles the extended state behind the
-`CONTEXT`. Start at `write_user_context` in `kernel/arch/x86_64/user.rs`.
-
 ### Windows refuses some stack pointers in `NtSetContextThread`
 
 In a PowerShell process Windows 10 19045 refused, with

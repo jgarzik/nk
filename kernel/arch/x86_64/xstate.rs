@@ -459,6 +459,120 @@ unsafe fn restore_mask_raw(area: *mut u8, mask: u64) {
     }
 }
 
+/// Captured/returned extended XState payload carried alongside `CONTEXT` when
+/// `CONTEXT_XSTATE` is requested in `NtGetContextThread`/`NtSetContextThread`.
+#[derive(Clone, Copy)]
+pub(crate) struct ContextXState {
+    mask: u64,
+    avx: [u8; 256],
+    has_avx_room: bool,
+}
+
+impl Default for ContextXState {
+    fn default() -> Self {
+        Self {
+            mask: 0,
+            avx: [0u8; 256],
+            has_avx_room: false,
+        }
+    }
+}
+
+impl ContextXState {
+    pub(crate) const fn new(mask: u64, has_avx_room: bool) -> Self {
+        Self {
+            mask,
+            avx: [0u8; 256],
+            has_avx_room,
+        }
+    }
+
+    pub(crate) const fn mask(&self) -> u64 {
+        self.mask
+    }
+
+    pub(crate) fn avx_bytes(&self) -> &[u8] {
+        &self.avx
+    }
+
+    pub(crate) fn avx_bytes_mut(&mut self) -> &mut [u8] {
+        &mut self.avx
+    }
+}
+
+/// Offset (relative to the start of the `CONTEXT_EX.XState` chunk, i.e.
+/// `XSAVE_AREA_HEADER` at XSAVE offset 512) and byte size of the AVX `YMMH`
+/// feature area when AVX is enabled on this CPU.
+pub(crate) fn avx_chunk_bounds() -> Option<(usize, usize)> {
+    let c = caps();
+    if (c.enabled_mask & XSTATE_MASK_AVX) == 0 {
+        return None;
+    }
+    let off = c.avx_offset as usize;
+    let sz = c.avx_size as usize;
+    if off < 576 || sz != 256 || off.saturating_add(sz) > MAX_AREA_SIZE {
+        return None;
+    }
+    Some((off - 512, sz))
+}
+
+/// Read the running thread's live user-mode AVX `YMM0H..YMM15H` state into `out`.
+///
+/// The kernel emits no VEX instructions, so hardware `YMM0H..YMM15H` still hold
+/// the running thread's user-mode upper lanes (preserved across context switches
+/// by `XSAVE`/`XRSTOR`).
+pub(super) fn read_avx_ymmh(out: &mut ContextXState) {
+    let wanted = out.mask & (enabled_mask() & !XSTATE_MASK_LEGACY);
+    let Some((rel_off, sz)) = avx_chunk_bounds() else {
+        out.mask = 0;
+        out.avx = [0; 256];
+        return;
+    };
+    if (wanted & XSTATE_MASK_AVX) == 0 || !out.has_avx_room {
+        out.mask = 0;
+        out.avx = [0; 256];
+        return;
+    }
+    let mut area = XSaveArea::zeroed();
+    area.save_mask(XSTATE_MASK_AVX);
+    let xstate_bv = u64::from_le_bytes([
+        area.bytes[512],
+        area.bytes[513],
+        area.bytes[514],
+        area.bytes[515],
+        area.bytes[516],
+        area.bytes[517],
+        area.bytes[518],
+        area.bytes[519],
+    ]);
+    if (xstate_bv & XSTATE_MASK_AVX) != 0 {
+        let start = 512 + rel_off;
+        out.avx.copy_from_slice(&area.bytes[start..start + sz]);
+        out.mask = XSTATE_MASK_AVX;
+    } else {
+        out.mask = 0;
+        out.avx = [0; 256];
+    }
+}
+
+/// Load the running thread's user-mode AVX `YMM0H..YMM15H` state from `from`
+/// without altering x87, `MXCSR`, or `XMM0..15`.
+pub(super) fn write_avx_ymmh(from: &ContextXState) {
+    let Some((rel_off, sz)) = avx_chunk_bounds() else {
+        return;
+    };
+    if !from.has_avx_room {
+        return;
+    }
+    let mut area = XSaveArea::zeroed();
+    if (from.mask & XSTATE_MASK_AVX) != 0 {
+        area.bytes[512..520].copy_from_slice(&XSTATE_MASK_AVX.to_le_bytes());
+        let start = 512 + rel_off;
+        area.bytes[start..start + sz].copy_from_slice(&from.avx);
+    }
+    area.restore_mask(XSTATE_MASK_AVX);
+}
+
 /// Read the x87 state of the running thread's user mode into the x87 part of
 /// `image`. The kernel does not use the x87 registers, so they still hold it.
 pub(super) fn read_x87(image: &mut nk_ntabi::seh::x64::XSAVE_FORMAT) {

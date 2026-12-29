@@ -26,10 +26,10 @@ pub(crate) mod xstate;
 #[cfg(feature = "selftest")]
 pub(crate) use xstate::self_test as xstate_self_test;
 pub(crate) use xstate::{
-    AREA_BUF_SIZE as XSTATE_BUF_SIZE, XSaveArea, align_area as xstate_align_area,
-    area_size as xstate_area_size, enabled_mask as xstate_enabled_mask,
-    init_area as xstate_init_area, restore as xstate_restore, save as xstate_save,
-    write_kusd_features, write_kusd_xstate,
+    AREA_BUF_SIZE as XSTATE_BUF_SIZE, ContextXState, XSaveArea, align_area as xstate_align_area,
+    area_size as xstate_area_size, avx_chunk_bounds as xstate_avx_chunk_bounds,
+    enabled_mask as xstate_enabled_mask, init_area as xstate_init_area, restore as xstate_restore,
+    save as xstate_save, write_kusd_features, write_kusd_xstate,
 };
 
 pub(crate) use atomic::swap_pair;
@@ -142,8 +142,8 @@ pub(crate) use cpu::{
 pub(crate) use smp::{finish as smp_finish, prepare as smp_prepare};
 pub(crate) use user::{
     CONTEXT_PARTS, DebugRegs, KeUserModeCallback, NtCallbackReturn, context_unsupported,
-    continue_with_context, enter_user_mode, initial_user_context, raise_exception_captured,
-    read_user_context, write_user_context,
+    context_wants_xstate, continue_with_context, enter_user_mode, initial_user_context,
+    raise_exception_captured, read_user_context, write_user_context,
 };
 #[cfg(feature = "selftest")]
 /// The hardware's own name for the processor running this code: its

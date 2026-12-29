@@ -594,6 +594,28 @@ nk_user_stub_hw_bp_target:
     ud2
     .globl nk_user_stub_hw_bp_end
 nk_user_stub_hw_bp_end:
+
+    .balign 16
+    .globl nk_user_stub_avx_ctx
+// rcx = DATA_VA: load 256-bit pattern from [rcx + 0x80] into ymm6, signal
+// ready at [rcx], spin until [rcx + 8] != 0, then store ymm6 to [rcx + 0xA0]
+// and exit via NtTerminateThread(0, 0).
+nk_user_stub_avx_ctx:
+    vmovdqu ymm6, ymmword ptr [rcx + 0x80]
+    mov dword ptr [rcx], 1
+1:
+    pause
+    cmp dword ptr [rcx + 8], 0
+    je 1b
+    vmovdqu ymmword ptr [rcx + 0xA0], ymm6
+    vzeroupper
+    xor r10d, r10d
+    xor edx, edx
+    mov eax, 83                         // nr::NtTerminateThread
+    syscall
+    ud2
+    .globl nk_user_stub_avx_ctx_end
+nk_user_stub_avx_ctx_end:
     .text
 "#
     );
@@ -986,6 +1008,10 @@ nk_user_stub_cb_end:
         static nk_user_stub_hw_bp_target: u8;
         #[cfg(target_arch = "x86_64")]
         static nk_user_stub_hw_bp_end: u8;
+        #[cfg(target_arch = "x86_64")]
+        static nk_user_stub_avx_ctx: u8;
+        #[cfg(target_arch = "x86_64")]
+        static nk_user_stub_avx_ctx_end: u8;
         static nk_user_stub_gs_waiter: u8;
         static nk_user_stub_gs_waiter_end: u8;
         static nk_user_stub_gs_clobber: u8;
@@ -1047,6 +1073,422 @@ nk_user_stub_cb_end:
         // SAFETY: `t` owns a live thread reference.
         unsafe { wait::wait(Some(t.as_ptr().cast()), None) };
         drop(t);
+        Ok(())
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[inline(never)]
+    fn test_x64_debug_regs(
+        proc: *mut process::Process,
+        code_pa: memory::Pa,
+        data_pa: memory::Pa,
+    ) -> Result<(), &'static str> {
+        use nk_ntabi::seh::x64::{CONTEXT, CONTEXT_CONTROL, CONTEXT_DEBUG_REGISTERS};
+        const STATUS_SINGLE_STEP_U32: u32 = 0x8000_0004;
+
+        let mut ctx_box = crate::rt::try_box(nk_pod::zeroed::<CONTEXT>())
+            .map_err(|_| "no memory for debug-register CONTEXT")?;
+        // SAFETY: `nk_user_stub_hw_bp..end` is a valid `.rdata` stub; `code_pa`
+        // and `data_pa` are owned by this test.
+        let bp_off = unsafe {
+            let start = &raw const nk_user_stub_hw_bp;
+            let target = &raw const nk_user_stub_hw_bp_target;
+            let end = &raw const nk_user_stub_hw_bp_end;
+            let len = end.offset_from(start) as usize;
+            assert!(len <= memory::PAGE_SIZE);
+            let dst = memory::phys_to_virt(code_pa);
+            core::ptr::write_bytes(dst, 0xCC, memory::PAGE_SIZE);
+            core::ptr::copy_nonoverlapping(start, dst, len);
+            arch::sync_icache(dst.addr(), memory::PAGE_SIZE);
+            target.offset_from(start) as u64
+        };
+        let bp_va = CODE_VA + bp_off;
+        let watch_va = DATA_VA + 0x20;
+
+        // 1) Sanitization + live execute breakpoint at `bp_va`.
+        // SAFETY: zeroing scratch slots in our owned `data_pa`.
+        unsafe {
+            let data = memory::phys_to_virt(data_pa);
+            data.cast::<u32>().write(0);
+            data.add(0x20).cast::<u32>().write(0);
+        }
+        let t1 = thread::create_unstarted(enter_user_trampoline, 0, thread::NORMAL_PRIORITY, 1)?;
+        // SAFETY: `t1` is unstarted and `proc` is live.
+        unsafe {
+            thread::assign_process(&t1, &*proc);
+            thread::set_teb(&t1, TEB_VA);
+        }
+        thread::Thread::begin(&t1);
+        // SAFETY: spinning until Ring 3 writes ready flag at `[DATA_VA]`.
+        unsafe {
+            let ready = memory::phys_to_virt(data_pa).cast::<core::sync::atomic::AtomicU32>();
+            while (*ready).load(core::sync::atomic::Ordering::Acquire) == 0 {
+                thread::yield_now();
+            }
+        }
+        let h1 = crate::object::handle::PendingHandle::reserve_typed(
+            &t1,
+            0x001F_FFFF,
+            nk_object::handles::Attributes::requested(nk_ntabi::ob::OBJ_KERNEL_HANDLE),
+            true,
+        )
+        .and_then(|p| p.publish())
+        .map_err(|_| "failed to open handle for hw_bp thread 1")?;
+
+        let mut prev_susp = 0u32;
+        // SAFETY: kernel-mode `NtSuspendThread` on live handle `h1`.
+        let susp_st = unsafe { crate::syscall::nt::NtSuspendThread(h1, &raw mut prev_susp) };
+        if susp_st != STATUS_SUCCESS {
+            let _ = crate::syscall::nt::NtClose(h1);
+            return Err("NtSuspendThread failed in Dr0-Dr7 test");
+        }
+
+        // Verify Win10 19045.2006 sanitization rules via NtSet/GetContextThread.
+        *ctx_box = nk_pod::zeroed();
+        ctx_box.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+        ctx_box.Dr0 = 0x1234_5678;
+        ctx_box.Dr1 = crate::memory::USER_PROBE_ADDRESS;
+        ctx_box.Dr2 = 0xFFFF_F800_0000_1000;
+        ctx_box.Dr3 = 0x0040_1000;
+        ctx_box.Dr6 = u64::MAX;
+        ctx_box.Dr7 = u64::MAX;
+        // SAFETY: kernel-mode `NtSetContextThread` on suspended thread `h1`.
+        let set_st =
+            unsafe { crate::syscall::nt::NtSetContextThread(h1, core::ptr::from_ref(&*ctx_box)) };
+        *ctx_box = nk_pod::zeroed();
+        ctx_box.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+        // SAFETY: kernel-mode `NtGetContextThread` on suspended thread `h1`.
+        let get_st = unsafe {
+            crate::syscall::nt::NtGetContextThread(h1, core::ptr::from_mut(&mut *ctx_box))
+        };
+        if set_st != STATUS_SUCCESS
+            || get_st != STATUS_SUCCESS
+            || ctx_box.Dr0 != 0x1234_5678
+            || ctx_box.Dr1 != 0
+            || ctx_box.Dr2 != 0
+            || ctx_box.Dr3 != 0x0040_1000
+            || ctx_box.Dr6 != 0
+            || ctx_box.Dr7 != 0xFFFF_0355
+        {
+            let _ = crate::syscall::nt::NtTerminateThread(h1, 0);
+            let _ = crate::syscall::nt::NtClose(h1);
+            // SAFETY: `t1` is live.
+            unsafe { wait::wait(Some(t1.as_ptr().cast()), None) };
+            drop(t1);
+            return Err("Dr0-Dr7 sanitization did not match Windows 10 rules");
+        }
+
+        // Program execute breakpoint on `bp_va` and jump `t1` there.
+        *ctx_box = nk_pod::zeroed();
+        ctx_box.ContextFlags = CONTEXT_CONTROL | CONTEXT_DEBUG_REGISTERS;
+        // SAFETY: read current control frame (RSP/EFlags/CS/SS) first.
+        let _ = unsafe {
+            crate::syscall::nt::NtGetContextThread(h1, core::ptr::from_mut(&mut *ctx_box))
+        };
+        ctx_box.ContextFlags = CONTEXT_CONTROL | CONTEXT_DEBUG_REGISTERS;
+        ctx_box.Rip = bp_va;
+        ctx_box.Dr0 = bp_va;
+        ctx_box.Dr1 = 0;
+        ctx_box.Dr2 = 0;
+        ctx_box.Dr3 = 0;
+        ctx_box.Dr6 = 0;
+        ctx_box.Dr7 = 0x1; // L0=1, R/W0=00 (exec), LEN0=00 (1 byte)
+        // SAFETY: kernel-mode `NtSetContextThread` on suspended thread `h1`.
+        let bp_set_st =
+            unsafe { crate::syscall::nt::NtSetContextThread(h1, core::ptr::from_ref(&*ctx_box)) };
+        arch::user::set_exception_observer(true);
+        // SAFETY: kernel-mode `NtResumeThread` on `h1`.
+        let _ = unsafe { crate::syscall::nt::NtResumeThread(h1, &raw mut prev_susp) };
+        let _ = crate::syscall::nt::NtClose(h1);
+        // SAFETY: `t1` is live.
+        unsafe { wait::wait(Some(t1.as_ptr().cast()), None) };
+        drop(t1);
+        arch::user::set_exception_observer(false);
+        let (bp_code, bp_rip, _, _) = arch::user::observed_exception();
+        // SAFETY: reading scratch word written after `nop` in `data_pa`.
+        let bp_store = unsafe { memory::phys_to_virt(data_pa).add(0x20).cast::<u32>().read() };
+        if bp_set_st != STATUS_SUCCESS
+            || bp_code != STATUS_SINGLE_STEP_U32
+            || bp_rip != bp_va
+            || bp_store != 0
+        {
+            return Err(
+                "Ring 3 hardware execute breakpoint did not raise STATUS_SINGLE_STEP at Dr0",
+            );
+        }
+
+        // 2) Live 4-byte data-write watchpoint on `watch_va`.
+        // SAFETY: zeroing scratch slots in our owned `data_pa`.
+        unsafe {
+            let data = memory::phys_to_virt(data_pa);
+            data.cast::<u32>().write(0);
+            data.add(0x20).cast::<u32>().write(0);
+        }
+        let t2 = thread::create_unstarted(enter_user_trampoline, 0, thread::NORMAL_PRIORITY, 1)?;
+        // SAFETY: `t2` is unstarted and `proc` is live.
+        unsafe {
+            thread::assign_process(&t2, &*proc);
+            thread::set_teb(&t2, TEB_VA);
+        }
+        thread::Thread::begin(&t2);
+        // SAFETY: spinning until Ring 3 writes ready flag at `[DATA_VA]`.
+        unsafe {
+            let ready = memory::phys_to_virt(data_pa).cast::<core::sync::atomic::AtomicU32>();
+            while (*ready).load(core::sync::atomic::Ordering::Acquire) == 0 {
+                thread::yield_now();
+            }
+        }
+        let h2 = crate::object::handle::PendingHandle::reserve_typed(
+            &t2,
+            0x001F_FFFF,
+            nk_object::handles::Attributes::requested(nk_ntabi::ob::OBJ_KERNEL_HANDLE),
+            true,
+        )
+        .and_then(|p| p.publish())
+        .map_err(|_| "failed to open handle for hw_bp thread 2")?;
+        // SAFETY: kernel-mode `NtSuspendThread` on `h2`.
+        let _ = unsafe { crate::syscall::nt::NtSuspendThread(h2, &raw mut prev_susp) };
+        *ctx_box = nk_pod::zeroed();
+        ctx_box.ContextFlags = CONTEXT_CONTROL;
+        // SAFETY: read current control frame.
+        let _ = unsafe {
+            crate::syscall::nt::NtGetContextThread(h2, core::ptr::from_mut(&mut *ctx_box))
+        };
+        ctx_box.ContextFlags = CONTEXT_CONTROL | CONTEXT_DEBUG_REGISTERS;
+        ctx_box.Rip = bp_va;
+        ctx_box.Dr0 = watch_va;
+        ctx_box.Dr1 = 0;
+        ctx_box.Dr2 = 0;
+        ctx_box.Dr3 = 0;
+        ctx_box.Dr6 = 0;
+        ctx_box.Dr7 = (1 << 16) | (3 << 18) | 0x1; // L0=1, R/W0=01 (write), LEN0=11 (4B)
+        // SAFETY: kernel-mode `NtSetContextThread` on suspended thread `h2`.
+        let wp_set_st =
+            unsafe { crate::syscall::nt::NtSetContextThread(h2, core::ptr::from_ref(&*ctx_box)) };
+        arch::user::set_exception_observer(true);
+        // SAFETY: kernel-mode `NtResumeThread` on `h2`.
+        let _ = unsafe { crate::syscall::nt::NtResumeThread(h2, &raw mut prev_susp) };
+        let _ = crate::syscall::nt::NtClose(h2);
+        // SAFETY: `t2` is live.
+        unsafe { wait::wait(Some(t2.as_ptr().cast()), None) };
+        drop(t2);
+        arch::user::set_exception_observer(false);
+        let (wp_code, _, _, _) = arch::user::observed_exception();
+        // SAFETY: reading watched word in `data_pa`.
+        let wp_store = unsafe { memory::phys_to_virt(data_pa).add(0x20).cast::<u32>().read() };
+        if wp_set_st != STATUS_SUCCESS
+            || wp_code != STATUS_SINGLE_STEP_U32
+            || wp_store != 0x1234_5678
+        {
+            return Err(
+                "Ring 3 hardware write watchpoint did not raise STATUS_SINGLE_STEP after store",
+            );
+        }
+
+        // 3) Isolation: sibling thread on the same CPU with no DRs executes
+        //    `bp_va` and writes `watch_va` without tripping `#DB`.
+        // SAFETY: clearing scratch word in `data_pa`.
+        unsafe {
+            memory::phys_to_virt(data_pa)
+                .add(0x20)
+                .cast::<u32>()
+                .write(0)
+        };
+        let t3 = thread::create_unstarted(
+            enter_user_trampoline,
+            crate::rt::usize_from_u64(bp_off),
+            thread::NORMAL_PRIORITY,
+            1,
+        )?;
+        // SAFETY: `t3` is unstarted and `proc` is live.
+        unsafe {
+            thread::assign_process(&t3, &*proc);
+            thread::set_teb(&t3, TEB_VA);
+        }
+        arch::user::set_exception_observer(true);
+        thread::Thread::begin(&t3);
+        // SAFETY: `t3` is live.
+        unsafe { wait::wait(Some(t3.as_ptr().cast()), None) };
+        drop(t3);
+        arch::user::set_exception_observer(false);
+        let (iso_code, _, _, _) = arch::user::observed_exception();
+        // SAFETY: reading scratch word in `data_pa`.
+        let iso_store = unsafe { memory::phys_to_virt(data_pa).add(0x20).cast::<u32>().read() };
+        if iso_code != 0 || iso_store != 0x1234_5678 {
+            return Err("hardware DR7 leaked to a sibling Ring 3 thread on the same CPU");
+        }
+        Ok(())
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[inline(never)]
+    fn test_x64_context_xstate(
+        proc: *mut process::Process,
+        code_pa: memory::Pa,
+        data_pa: memory::Pa,
+        avx_pattern: [u64; 4],
+    ) -> Result<(), &'static str> {
+        if (arch::xstate_enabled_mask() & XSTATE_MASK_AVX) == 0 {
+            return Ok(());
+        }
+        use nk_ntabi::seh::x64::{
+            CONTEXT, CONTEXT_CHUNK, CONTEXT_EX, CONTEXT_FULL, CONTEXT_XSTATE, XSAVE_AREA_HEADER,
+        };
+
+        #[repr(C, align(64))]
+        struct ContextExBuf {
+            ctx: CONTEXT,
+            ex: CONTEXT_EX,
+            _pad: [u8; 24],
+            hdr: XSAVE_AREA_HEADER,
+            avx: [u8; 256],
+        }
+        const _: () = {
+            assert!(core::mem::offset_of!(ContextExBuf, ex) == 1232);
+            assert!(core::mem::offset_of!(ContextExBuf, hdr) == 1280);
+            assert!(core::mem::size_of::<ContextExBuf>() == 1600);
+        };
+
+        let mut buf = crate::rt::try_box(ContextExBuf {
+            ctx: nk_pod::zeroed(),
+            ex: CONTEXT_EX {
+                All: CONTEXT_CHUNK {
+                    Offset: -1232,
+                    Length: 1600,
+                },
+                Legacy: CONTEXT_CHUNK {
+                    Offset: -1232,
+                    Length: 1232,
+                },
+                XState: CONTEXT_CHUNK {
+                    Offset: 48,
+                    Length: 320,
+                },
+            },
+            _pad: [0; 24],
+            hdr: XSAVE_AREA_HEADER {
+                Mask: XSTATE_MASK_AVX,
+                CompactionMask: 0,
+                Reserved2: [0; 6],
+            },
+            avx: [0; 256],
+        })
+        .map_err(|_| "no memory for ContextExBuf")?;
+
+        // SAFETY: copy `nk_user_stub_avx_ctx` into `code_pa` and clear scratch slots.
+        unsafe {
+            let start = &raw const nk_user_stub_avx_ctx;
+            let end = &raw const nk_user_stub_avx_ctx_end;
+            let len = end.offset_from(start) as usize;
+            assert!(len <= memory::PAGE_SIZE);
+            let dst = memory::phys_to_virt(code_pa);
+            core::ptr::write_bytes(dst, 0xCC, memory::PAGE_SIZE);
+            core::ptr::copy_nonoverlapping(start, dst, len);
+            arch::sync_icache(dst.addr(), memory::PAGE_SIZE);
+            let data = memory::phys_to_virt(data_pa);
+            data.cast::<u32>().write(0);
+            data.add(8).cast::<u32>().write(0);
+            data.add(0x80).cast::<[u64; 4]>().write(avx_pattern);
+            data.add(0xA0).cast::<[u64; 4]>().write([0; 4]);
+        }
+        let tx = thread::create_unstarted(enter_user_trampoline, 0, thread::NORMAL_PRIORITY, 1)?;
+        // SAFETY: `tx` is unstarted and `proc` is live.
+        unsafe {
+            thread::assign_process(&tx, &*proc);
+            thread::set_teb(&tx, TEB_VA);
+        }
+        thread::Thread::begin(&tx);
+        // SAFETY: spin until Ring 3 loads `ymm6` and sets `[DATA_VA] = 1`.
+        unsafe {
+            let ready = memory::phys_to_virt(data_pa).cast::<core::sync::atomic::AtomicU32>();
+            while (*ready).load(core::sync::atomic::Ordering::Acquire) == 0 {
+                thread::yield_now();
+            }
+        }
+        let hx = crate::object::handle::PendingHandle::reserve_typed(
+            &tx,
+            0x001F_FFFF,
+            nk_object::handles::Attributes::requested(nk_ntabi::ob::OBJ_KERNEL_HANDLE),
+            true,
+        )
+        .and_then(|p| p.publish())
+        .map_err(|_| "failed to open handle for CONTEXT_XSTATE thread")?;
+
+        let mut prev_x = 0u32;
+        // SAFETY: kernel-mode suspend on live handle `hx`.
+        let _ = unsafe { crate::syscall::nt::NtSuspendThread(hx, &raw mut prev_x) };
+
+        buf.ctx.ContextFlags = CONTEXT_FULL | CONTEXT_XSTATE;
+        // SAFETY: kernel-mode `NtGetContextThread` with valid `ContextExBuf`.
+        let gx_st = unsafe { crate::syscall::nt::NtGetContextThread(hx, &raw mut buf.ctx) };
+        let got_mask = buf.hdr.Mask;
+        let got_ymm6h = [
+            u64::from_le_bytes(
+                buf.avx[96..104]
+                    .try_into()
+                    .expect("YMM6H low qword slice is 8 bytes"),
+            ),
+            u64::from_le_bytes(
+                buf.avx[104..112]
+                    .try_into()
+                    .expect("YMM6H high qword slice is 8 bytes"),
+            ),
+        ];
+
+        // Mutate YMM6H via NtSetContextThread(CONTEXT_XSTATE).
+        let new_ymm6h: [u64; 2] = [0x1111_2222_3333_4444, 0x5555_6666_7777_8888];
+        buf.ctx.ContextFlags = CONTEXT_XSTATE;
+        buf.hdr.Mask = XSTATE_MASK_AVX;
+        buf.avx[96..104].copy_from_slice(&new_ymm6h[0].to_le_bytes());
+        buf.avx[104..112].copy_from_slice(&new_ymm6h[1].to_le_bytes());
+        // SAFETY: kernel-mode `NtSetContextThread` with valid `ContextExBuf`.
+        let sx_st = unsafe { crate::syscall::nt::NtSetContextThread(hx, &raw const buf.ctx) };
+
+        // Malformed CONTEXT_EX (too-small XState chunk) must fail closed.
+        buf.ex.XState.Length = 16;
+        buf.ctx.ContextFlags = CONTEXT_XSTATE;
+        // SAFETY: kernel-mode `NtGetContextThread` / `NtSetContextThread` with bad XState length.
+        let bad_get = unsafe { crate::syscall::nt::NtGetContextThread(hx, &raw mut buf.ctx) };
+        // SAFETY: as above.
+        let bad_set = unsafe { crate::syscall::nt::NtSetContextThread(hx, &raw const buf.ctx) };
+
+        // Release Ring 3 thread so it writes out its post-set `ymm6`.
+        // SAFETY: writing release flag at `[DATA_VA + 8]`.
+        unsafe {
+            let go = memory::phys_to_virt(data_pa)
+                .add(8)
+                .cast::<core::sync::atomic::AtomicU32>();
+            (*go).store(1, core::sync::atomic::Ordering::Release);
+        }
+        // SAFETY: kernel-mode resume on `hx`.
+        let _ = unsafe { crate::syscall::nt::NtResumeThread(hx, &raw mut prev_x) };
+        let _ = crate::syscall::nt::NtClose(hx);
+        // SAFETY: `tx` is live.
+        unsafe { wait::wait(Some(tx.as_ptr().cast()), None) };
+        drop(tx);
+        // SAFETY: reading final 256-bit `ymm6` stored by Ring 3 at `[DATA_VA + 0xA0]`.
+        let final_ymm6 = unsafe {
+            memory::phys_to_virt(data_pa)
+                .add(0xA0)
+                .cast::<[u64; 4]>()
+                .read()
+        };
+        if gx_st != STATUS_SUCCESS
+            || got_mask != XSTATE_MASK_AVX
+            || got_ymm6h != [avx_pattern[2], avx_pattern[3]]
+        {
+            return Err("NtGetContextThread(CONTEXT_XSTATE) did not return live YMM6H");
+        }
+        if sx_st != STATUS_SUCCESS
+            || final_ymm6 != [avx_pattern[0], avx_pattern[1], new_ymm6h[0], new_ymm6h[1]]
+        {
+            return Err("NtSetContextThread(CONTEXT_XSTATE) did not update Ring 3 YMM6H");
+        }
+        if bad_get != nk_ntabi::status::STATUS_INVALID_PARAMETER
+            || bad_set != nk_ntabi::status::STATUS_INVALID_PARAMETER
+        {
+            return Err("malformed CONTEXT_EX was not rejected with STATUS_INVALID_PARAMETER");
+        }
         Ok(())
     }
 
@@ -1294,246 +1736,11 @@ nk_user_stub_cb_end:
                 }
             }
 
-            // Per-thread x86-64 debug registers (Dr0-Dr7): Win10 sanitization,
-            // live Ring-3 hardware execute breakpoint, 4-byte write watchpoint,
-            // and same-CPU cross-thread DR7 isolation.
+            // Per-thread x86-64 debug registers (Dr0-Dr7) and CONTEXT_EX/CONTEXT_XSTATE.
             #[cfg(target_arch = "x86_64")]
             {
-                use nk_ntabi::seh::x64::{CONTEXT, CONTEXT_CONTROL, CONTEXT_DEBUG_REGISTERS};
-                const STATUS_SINGLE_STEP_U32: u32 = 0x8000_0004;
-
-                // SAFETY: `nk_user_stub_hw_bp..end` is a valid `.rdata` stub; `code_pa`
-                // and `data_pa` are owned by this test.
-                let bp_off = unsafe {
-                    let start = &raw const nk_user_stub_hw_bp;
-                    let target = &raw const nk_user_stub_hw_bp_target;
-                    let end = &raw const nk_user_stub_hw_bp_end;
-                    let len = end.offset_from(start) as usize;
-                    assert!(len <= memory::PAGE_SIZE);
-                    let dst = memory::phys_to_virt(code_pa);
-                    core::ptr::write_bytes(dst, 0xCC, memory::PAGE_SIZE);
-                    core::ptr::copy_nonoverlapping(start, dst, len);
-                    arch::sync_icache(dst.addr(), memory::PAGE_SIZE);
-                    target.offset_from(start) as u64
-                };
-                let bp_va = CODE_VA + bp_off;
-                let watch_va = DATA_VA + 0x20;
-
-                // 1) Sanitization + live execute breakpoint at `bp_va`.
-                // SAFETY: zeroing scratch slots in our owned `data_pa`.
-                unsafe {
-                    let data = memory::phys_to_virt(data_pa);
-                    data.cast::<u32>().write(0);
-                    data.add(0x20).cast::<u32>().write(0);
-                }
-                let t1 =
-                    thread::create_unstarted(enter_user_trampoline, 0, thread::NORMAL_PRIORITY, 1)?;
-                // SAFETY: `t1` is unstarted and `proc` is live.
-                unsafe {
-                    thread::assign_process(&t1, &*proc);
-                    thread::set_teb(&t1, TEB_VA);
-                }
-                thread::Thread::begin(&t1);
-                // SAFETY: spinning until Ring 3 writes ready flag at `[DATA_VA]`.
-                unsafe {
-                    let ready =
-                        memory::phys_to_virt(data_pa).cast::<core::sync::atomic::AtomicU32>();
-                    while (*ready).load(core::sync::atomic::Ordering::Acquire) == 0 {
-                        thread::yield_now();
-                    }
-                }
-                let h1 = crate::object::handle::PendingHandle::reserve_typed(
-                    &t1,
-                    0x001F_FFFF,
-                    nk_object::handles::Attributes::requested(nk_ntabi::ob::OBJ_KERNEL_HANDLE),
-                    true,
-                )
-                .and_then(|p| p.publish())
-                .map_err(|_| "failed to open handle for hw_bp thread 1")?;
-
-                let mut prev_susp = 0u32;
-                // SAFETY: kernel-mode `NtSuspendThread` on live handle `h1`.
-                let susp_st =
-                    unsafe { crate::syscall::nt::NtSuspendThread(h1, &raw mut prev_susp) };
-                if susp_st != STATUS_SUCCESS {
-                    let _ = crate::syscall::nt::NtClose(h1);
-                    return Err("NtSuspendThread failed in Dr0-Dr7 test");
-                }
-
-                // Verify Win10 19045.2006 sanitization rules via NtSet/GetContextThread.
-                let mut set_ctx: CONTEXT = nk_pod::zeroed();
-                set_ctx.ContextFlags = CONTEXT_DEBUG_REGISTERS;
-                set_ctx.Dr0 = 0x1234_5678;
-                set_ctx.Dr1 = crate::memory::USER_PROBE_ADDRESS;
-                set_ctx.Dr2 = 0xFFFF_F800_0000_1000;
-                set_ctx.Dr3 = 0x0040_1000;
-                set_ctx.Dr6 = u64::MAX;
-                set_ctx.Dr7 = u64::MAX;
-                // SAFETY: kernel-mode `NtSetContextThread` on suspended thread `h1`.
-                let set_st =
-                    unsafe { crate::syscall::nt::NtSetContextThread(h1, &raw const set_ctx) };
-                let mut get_ctx: CONTEXT = nk_pod::zeroed();
-                get_ctx.ContextFlags = CONTEXT_DEBUG_REGISTERS;
-                // SAFETY: kernel-mode `NtGetContextThread` on suspended thread `h1`.
-                let get_st =
-                    unsafe { crate::syscall::nt::NtGetContextThread(h1, &raw mut get_ctx) };
-                if set_st != STATUS_SUCCESS
-                    || get_st != STATUS_SUCCESS
-                    || get_ctx.Dr0 != 0x1234_5678
-                    || get_ctx.Dr1 != 0
-                    || get_ctx.Dr2 != 0
-                    || get_ctx.Dr3 != 0x0040_1000
-                    || get_ctx.Dr6 != 0
-                    || get_ctx.Dr7 != 0xFFFF_0355
-                {
-                    let _ = crate::syscall::nt::NtTerminateThread(h1, 0);
-                    let _ = crate::syscall::nt::NtClose(h1);
-                    // SAFETY: `t1` is live.
-                    unsafe { wait::wait(Some(t1.as_ptr().cast()), None) };
-                    drop(t1);
-                    return Err("Dr0-Dr7 sanitization did not match Windows 10 rules");
-                }
-
-                // Program execute breakpoint on `bp_va` and jump `t1` there.
-                let mut bp_ctx: CONTEXT = nk_pod::zeroed();
-                bp_ctx.ContextFlags = CONTEXT_CONTROL | CONTEXT_DEBUG_REGISTERS;
-                // SAFETY: read current control frame (RSP/EFlags/CS/SS) first.
-                let _ = unsafe { crate::syscall::nt::NtGetContextThread(h1, &raw mut bp_ctx) };
-                bp_ctx.ContextFlags = CONTEXT_CONTROL | CONTEXT_DEBUG_REGISTERS;
-                bp_ctx.Rip = bp_va;
-                bp_ctx.Dr0 = bp_va;
-                bp_ctx.Dr1 = 0;
-                bp_ctx.Dr2 = 0;
-                bp_ctx.Dr3 = 0;
-                bp_ctx.Dr6 = 0;
-                bp_ctx.Dr7 = 0x1; // L0=1, R/W0=00 (exec), LEN0=00 (1 byte)
-                // SAFETY: kernel-mode `NtSetContextThread` on suspended thread `h1`.
-                let bp_set_st =
-                    unsafe { crate::syscall::nt::NtSetContextThread(h1, &raw const bp_ctx) };
-                arch::user::set_exception_observer(true);
-                // SAFETY: kernel-mode `NtResumeThread` on `h1`.
-                let _ = unsafe { crate::syscall::nt::NtResumeThread(h1, &raw mut prev_susp) };
-                let _ = crate::syscall::nt::NtClose(h1);
-                // SAFETY: `t1` is live.
-                unsafe { wait::wait(Some(t1.as_ptr().cast()), None) };
-                drop(t1);
-                arch::user::set_exception_observer(false);
-                let (bp_code, bp_rip, _, _) = arch::user::observed_exception();
-                // SAFETY: reading scratch word written after `nop` in `data_pa`.
-                let bp_store =
-                    unsafe { memory::phys_to_virt(data_pa).add(0x20).cast::<u32>().read() };
-                if bp_set_st != STATUS_SUCCESS
-                    || bp_code != STATUS_SINGLE_STEP_U32
-                    || bp_rip != bp_va
-                    || bp_store != 0
-                {
-                    return Err(
-                        "Ring 3 hardware execute breakpoint did not raise STATUS_SINGLE_STEP at Dr0",
-                    );
-                }
-
-                // 2) Live 4-byte data-write watchpoint on `watch_va`.
-                // SAFETY: zeroing scratch slots in our owned `data_pa`.
-                unsafe {
-                    let data = memory::phys_to_virt(data_pa);
-                    data.cast::<u32>().write(0);
-                    data.add(0x20).cast::<u32>().write(0);
-                }
-                let t2 =
-                    thread::create_unstarted(enter_user_trampoline, 0, thread::NORMAL_PRIORITY, 1)?;
-                // SAFETY: `t2` is unstarted and `proc` is live.
-                unsafe {
-                    thread::assign_process(&t2, &*proc);
-                    thread::set_teb(&t2, TEB_VA);
-                }
-                thread::Thread::begin(&t2);
-                // SAFETY: spinning until Ring 3 writes ready flag at `[DATA_VA]`.
-                unsafe {
-                    let ready =
-                        memory::phys_to_virt(data_pa).cast::<core::sync::atomic::AtomicU32>();
-                    while (*ready).load(core::sync::atomic::Ordering::Acquire) == 0 {
-                        thread::yield_now();
-                    }
-                }
-                let h2 = crate::object::handle::PendingHandle::reserve_typed(
-                    &t2,
-                    0x001F_FFFF,
-                    nk_object::handles::Attributes::requested(nk_ntabi::ob::OBJ_KERNEL_HANDLE),
-                    true,
-                )
-                .and_then(|p| p.publish())
-                .map_err(|_| "failed to open handle for hw_bp thread 2")?;
-                // SAFETY: kernel-mode `NtSuspendThread` on `h2`.
-                let _ = unsafe { crate::syscall::nt::NtSuspendThread(h2, &raw mut prev_susp) };
-                let mut wp_ctx: CONTEXT = nk_pod::zeroed();
-                wp_ctx.ContextFlags = CONTEXT_CONTROL;
-                // SAFETY: read current control frame.
-                let _ = unsafe { crate::syscall::nt::NtGetContextThread(h2, &raw mut wp_ctx) };
-                wp_ctx.ContextFlags = CONTEXT_CONTROL | CONTEXT_DEBUG_REGISTERS;
-                wp_ctx.Rip = bp_va;
-                wp_ctx.Dr0 = watch_va;
-                wp_ctx.Dr1 = 0;
-                wp_ctx.Dr2 = 0;
-                wp_ctx.Dr3 = 0;
-                wp_ctx.Dr6 = 0;
-                wp_ctx.Dr7 = (1 << 16) | (3 << 18) | 0x1; // L0=1, R/W0=01 (write), LEN0=11 (4B)
-                // SAFETY: kernel-mode `NtSetContextThread` on suspended thread `h2`.
-                let wp_set_st =
-                    unsafe { crate::syscall::nt::NtSetContextThread(h2, &raw const wp_ctx) };
-                arch::user::set_exception_observer(true);
-                // SAFETY: kernel-mode `NtResumeThread` on `h2`.
-                let _ = unsafe { crate::syscall::nt::NtResumeThread(h2, &raw mut prev_susp) };
-                let _ = crate::syscall::nt::NtClose(h2);
-                // SAFETY: `t2` is live.
-                unsafe { wait::wait(Some(t2.as_ptr().cast()), None) };
-                drop(t2);
-                arch::user::set_exception_observer(false);
-                let (wp_code, _, _, _) = arch::user::observed_exception();
-                // SAFETY: reading watched word in `data_pa`.
-                let wp_store =
-                    unsafe { memory::phys_to_virt(data_pa).add(0x20).cast::<u32>().read() };
-                if wp_set_st != STATUS_SUCCESS
-                    || wp_code != STATUS_SINGLE_STEP_U32
-                    || wp_store != 0x1234_5678
-                {
-                    return Err(
-                        "Ring 3 hardware write watchpoint did not raise STATUS_SINGLE_STEP after store",
-                    );
-                }
-
-                // 3) Isolation: sibling thread on the same CPU with no DRs executes
-                //    `bp_va` and writes `watch_va` without tripping `#DB`.
-                // SAFETY: clearing scratch word in `data_pa`.
-                unsafe {
-                    memory::phys_to_virt(data_pa)
-                        .add(0x20)
-                        .cast::<u32>()
-                        .write(0)
-                };
-                let t3 = thread::create_unstarted(
-                    enter_user_trampoline,
-                    crate::rt::usize_from_u64(bp_off),
-                    thread::NORMAL_PRIORITY,
-                    1,
-                )?;
-                // SAFETY: `t3` is unstarted and `proc` is live.
-                unsafe {
-                    thread::assign_process(&t3, &*proc);
-                    thread::set_teb(&t3, TEB_VA);
-                }
-                arch::user::set_exception_observer(true);
-                thread::Thread::begin(&t3);
-                // SAFETY: `t3` is live.
-                unsafe { wait::wait(Some(t3.as_ptr().cast()), None) };
-                drop(t3);
-                arch::user::set_exception_observer(false);
-                let (iso_code, _, _, _) = arch::user::observed_exception();
-                // SAFETY: reading scratch word in `data_pa`.
-                let iso_store =
-                    unsafe { memory::phys_to_virt(data_pa).add(0x20).cast::<u32>().read() };
-                if iso_code != 0 || iso_store != 0x1234_5678 {
-                    return Err("hardware DR7 leaked to a sibling Ring 3 thread on the same CPU");
-                }
+                test_x64_debug_regs(proc, code_pa, data_pa)?;
+                test_x64_context_xstate(proc, code_pa, data_pa, avx_pattern)?;
             }
 
             // Arch check: `SystemProcessorInformation` must report native
