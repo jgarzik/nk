@@ -145,15 +145,6 @@ for (WmiGuid, the Etw types, the remaining Tm types, FilterConnectionPort
 and more) are refused the same way; what Windows does there is not
 measured.
 
-### The security of a file is not asked of its file system
-
-`FILE_TYPE` has no security method, so `NtSetSecurityObject` on a file
-handle succeeds and changes only the file object, and what
-`NtQuerySecurityObject` answers does not come from the file; neither sends
-`IRP_MJ_SET_SECURITY` or `IRP_MJ_QUERY_SECURITY`. `NtCreateFile` does not
-pass on the `SecurityDescriptor` of its object attributes either
-(`kernel/io/file/parse.rs`, `Extra`): a new file gets what it inherits.
-
 ### Transacted registry changes take effect at once
 
 `NtCreateKeyTransacted` and `NtOpenKeyTransacted(Ex)` check the

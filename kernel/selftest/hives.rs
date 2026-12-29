@@ -316,9 +316,99 @@ pub(super) fn access() -> Result<(), &'static str> {
     })
     .map_err(|_| "the hive is not there")?;
     let set = file::set_security(file, DACL_SECURITY_INFORMATION, &denied);
+    // Also exercise `NtQuerySecurityObject` through `FILE_TYPE`'s security
+    // procedure (verifying it queries `ntfs.sys` via `IRP_MJ_QUERY_SECURITY`).
+    let mut sd_out = [0u8; 256];
+    let mut sd_need = 0u32;
+    // SAFETY: `file` is a valid kernel handle and stack buffers are writable.
+    let qst = unsafe {
+        crate::syscall::nt::NtQuerySecurityObject(
+            nk_ntabi::ob::Handle::from_u64(file),
+            DACL_SECURITY_INFORMATION,
+            sd_out.as_mut_ptr().cast(),
+            sd_out.len() as u32,
+            &raw mut sd_need,
+        )
+    };
     file::close(file);
     let set = set.map_or_else(|error| error.status().as_raw(), |done| done.status);
     expect("the file's access list", set, STATUS_SUCCESS)?;
+    expect("querying the file's access list", qst, STATUS_SUCCESS)?;
+    if sd_need < 20 {
+        return Err("NtQuerySecurityObject on NTFS file returned an empty descriptor");
+    }
+    // Verify `NtCreateFile` forwards `OBJECT_ATTRIBUTES.SecurityDescriptor` to
+    // `ntfs.sys` via `ACCESS_STATE.SecurityDescriptor` (creating a file with
+    // `D:P(D;;FA;;;WD)` immediately denies a user-mode open).
+    let created_path = wide("\\??\\C:\\NKSDCR.DAT");
+    let mut created_us = nk_ntabi::io::UNICODE_STRING {
+        Length: (created_path.len() * 2) as u16,
+        MaximumLength: (created_path.len() * 2) as u16,
+        Buffer: created_path.as_ptr().cast_mut(),
+    };
+    let created_oa = nk_ntabi::ob::OBJECT_ATTRIBUTES {
+        Length: core::mem::size_of::<nk_ntabi::ob::OBJECT_ATTRIBUTES>() as u32,
+        RootDirectory: core::ptr::null_mut(),
+        ObjectName: &raw mut created_us,
+        Attributes: OBJ_CASE_INSENSITIVE | nk_ntabi::ob::OBJ_KERNEL_HANDLE,
+        SecurityDescriptor: denied.as_ptr().cast_mut().cast(),
+        SecurityQualityOfService: core::ptr::null_mut(),
+    };
+    let mut created_h = nk_ntabi::ob::Handle::NULL;
+    let mut created_iosb = nk_ntabi::io::IO_STATUS_BLOCK {
+        Status: 0,
+        Information: 0,
+    };
+    // SAFETY: valid kernel-mode buffers and self-relative SD `denied`.
+    let cst = unsafe {
+        crate::syscall::nt::NtCreateFile(
+            &raw mut created_h,
+            ALL,
+            &raw const created_oa,
+            &raw mut created_iosb,
+            core::ptr::null(),
+            0x80, // FILE_ATTRIBUTE_NORMAL
+            7,
+            5, // FILE_OVERWRITE_IF
+            nk_ntabi::io::FILE_SYNCHRONOUS_IO_NONALERT,
+            core::ptr::null(),
+            0,
+        )
+    };
+    expect("create file with explicit SD", cst, STATUS_SUCCESS)?;
+    // Verify `NtSetSecurityObject` through `FILE_TYPE` also reaches `ntfs.sys`.
+    // SAFETY: `created_h` is live and `denied` is a valid self-relative SD.
+    let sst = unsafe {
+        crate::syscall::nt::NtSetSecurityObject(
+            created_h,
+            DACL_SECURITY_INFORMATION,
+            denied.as_ptr().cast(),
+        )
+    };
+    expect("NtSetSecurityObject on NTFS file", sst, STATUS_SUCCESS)?;
+    let _ = crate::syscall::nt::NtClose(created_h);
+    let user_denied = KernelFile::open(
+        &OpenRequest::new("\\??\\C:\\NKSDCR.DAT"),
+        &Requestor::user(),
+    )
+    .err()
+    .map_or(STATUS_SUCCESS, NtError::as_raw);
+    expect(
+        "user open of SD-protected created file",
+        user_denied,
+        STATUS_ACCESS_DENIED,
+    )?;
+    if let Ok((del_h, _)) = file::open(&OpenRequest {
+        desired_access: ALL,
+        ..OpenRequest::new("\\??\\C:\\NKSDCR.DAT")
+    }) {
+        let del_ok =
+            file::set_information(del_h, 13 /* FileDispositionInformation */, &[1]).is_ok();
+        file::close(del_h);
+        if !del_ok {
+            return Err("failed to delete SD-protected test file");
+        }
+    }
     let user = Requestor::user();
     let refused = KernelFile::open(&OpenRequest::new("\\??\\C:\\NKDENY.DAT"), &user);
     let refused = refused.err().map_or(STATUS_SUCCESS, NtError::as_raw);

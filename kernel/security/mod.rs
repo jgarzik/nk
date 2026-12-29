@@ -458,6 +458,22 @@ impl Copies {
             self.dacl.as_ref().map(nk_security::Acl::as_acl_ref),
         )
     }
+
+    /// Encode this descriptor in self-relative byte form, failing with
+    /// `STATUS_INSUFFICIENT_RESOURCES` on allocation failure.
+    pub(crate) fn try_to_relative(&self) -> Result<Vec<u8>, NtError> {
+        let parts = self.parts();
+        let len = parts.relative_length();
+        let mut buf = Vec::new();
+        buf.try_reserve_exact(len)
+            .map_err(|_| nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES))?;
+        buf.resize(len, 0);
+        let written = parts
+            .write_relative(&mut buf)
+            .map_err(|_| nk_ntabi::nt_err!(STATUS_INVALID_SECURITY_DESCR))?;
+        buf.truncate(written);
+        Ok(buf)
+    }
 }
 
 /// The revision check every routine that reads a descriptor starts

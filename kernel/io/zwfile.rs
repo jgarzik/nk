@@ -38,7 +38,7 @@ pub(super) trait IosbSink {
 pub(crate) fn create_file_captured(
     rq: &Requestor<'_>,
     desired_access: u32,
-    oa: crate::syscall::capture::CapturedObjectAttributes,
+    mut oa: crate::syscall::capture::CapturedObjectAttributes,
     allocation_size: i64,
     file_attributes: u32,
     share_access: u32,
@@ -57,6 +57,7 @@ pub(crate) fn create_file_captured(
     let root = oa.root();
     let attributes = oa.attributes();
     let qos = oa.qos();
+    let security_descriptor = oa.take_security_descriptor()?;
     let name = oa.into_name().unwrap_or_default();
     let mut location_flags = extra_location_flags;
     if attributes & OBJ_CASE_INSENSITIVE == 0 && !crate::registry::ob_case_insensitive() {
@@ -89,6 +90,7 @@ pub(crate) fn create_file_captured(
         ea_buffer: ea_data,
         dos_devices: crate::object::Whose::caller(attributes),
         qos,
+        security_descriptor,
         driver_ctx,
     };
     match file::open_pending_as(&request, &name, &extra, rq) {
@@ -989,7 +991,7 @@ pub(super) fn cancel_synchronous_io_file_core(
 pub(super) fn create_named_pipe_file_core(
     rq: &Requestor<'_>,
     desired_access: u32,
-    oa: CapturedObjectAttributes,
+    mut oa: CapturedObjectAttributes,
     share_access: u32,
     create_disposition: u32,
     create_options: u32,
@@ -998,6 +1000,7 @@ pub(super) fn create_named_pipe_file_core(
     let root = oa.root();
     let oa_attrs = oa.attributes();
     let qos = oa.qos();
+    let security_descriptor = oa.take_security_descriptor()?;
     let name = oa.into_name().unwrap_or_default();
     let mut location_flags = 0;
     if oa_attrs & OBJ_CASE_INSENSITIVE == 0 && !crate::registry::ob_case_insensitive() {
@@ -1024,6 +1027,7 @@ pub(super) fn create_named_pipe_file_core(
         force_kernel_handle: false,
         ea_buffer: None,
         qos,
+        security_descriptor,
         driver_ctx: super::file::DriverCreateContext::EMPTY,
         dos_devices: crate::object::Whose::caller(oa_attrs),
     };

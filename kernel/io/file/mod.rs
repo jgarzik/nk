@@ -35,6 +35,152 @@ pub(crate) use info::*;
 pub(crate) use parse::*;
 pub(crate) use request::*;
 
+/// `FILE_TYPE`'s `OB_SECURITY_METHOD` (`IopGetSetSecurityObject`): forwards
+/// `QUERY_SECURITY_DESCRIPTOR` / `SET_SECURITY_DESCRIPTOR` to the file's
+/// filesystem driver via `IRP_MJ_QUERY_SECURITY` / `IRP_MJ_SET_SECURITY`, and
+/// falls back to the underlying `DEVICE_OBJECT`'s security procedure for
+/// direct device opens whose driver does not handle security IRPs.
+///
+/// # Safety
+/// Called by the object manager with live `FILE_OBJECT` and valid pointers
+/// matching the requested `SECURITY_OPERATION_CODE`.
+pub(crate) unsafe extern "C" fn security_procedure(
+    object: *mut c_void,
+    operation: u32,
+    security_information: *mut u32,
+    security_descriptor: *mut c_void,
+    captured_length: *mut u32,
+    objects_security_descriptor: *mut *mut c_void,
+    pool_type: u32,
+    generic_mapping: *const nk_ntabi::ob::GENERIC_MAPPING,
+    access_mode: i8,
+) -> NTSTATUS {
+    use crate::object::security::{
+        ASSIGN_SECURITY_DESCRIPTOR, DELETE_SECURITY_DESCRIPTOR, QUERY_SECURITY_DESCRIPTOR,
+        SET_SECURITY_DESCRIPTOR,
+    };
+
+    match operation {
+        ASSIGN_SECURITY_DESCRIPTOR | DELETE_SECURITY_DESCRIPTOR => STATUS_SUCCESS,
+        QUERY_SECURITY_DESCRIPTOR => {
+            if security_information.is_null() || captured_length.is_null() {
+                return STATUS_INVALID_PARAMETER;
+            }
+            let file = object.cast::<FILE_OBJECT>();
+            // SAFETY: `file` is a live referenced `FILE_OBJECT`.
+            let (dev, direct) = unsafe { direct_device_of(file) };
+            if direct {
+                // SAFETY: `dev` is the live `DEVICE_OBJECT` behind `file`.
+                return unsafe {
+                    device::security_procedure(
+                        dev.cast(),
+                        operation,
+                        security_information,
+                        security_descriptor,
+                        captured_length,
+                        objects_security_descriptor,
+                        pool_type,
+                        generic_mapping,
+                        access_mode,
+                    )
+                };
+            }
+            // SAFETY: OB contract guarantees `security_information` and `captured_length` are readable.
+            let info = unsafe { security_information.read_unaligned() };
+            // SAFETY: OB contract guarantees `captured_length` is readable.
+            let room = unsafe { captured_length.read_unaligned() };
+            let params = [u64::from(info), u64::from(room), 0, 0];
+            // SAFETY: `file` is a live referenced `FILE_OBJECT`.
+            let sent =
+                unsafe { request::request(file, IRP_MJ_QUERY_SECURITY, params) }.and_then(|irp| {
+                    // SAFETY: `security_descriptor` is a kernel buffer of `room` bytes (or null when `room == 0`).
+                    unsafe { irp.as_view().set_user_buffer(security_descriptor) };
+                    // SAFETY: `file` and `security_descriptor` remain live until `wait()` finishes.
+                    unsafe { request::start(file, irp, PreviousMode::Kernel) }?.wait()
+                });
+            let res = match sent {
+                Ok(r) => r,
+                Err(e) => return e.status().as_raw(),
+            };
+            if res.status == STATUS_INVALID_DEVICE_REQUEST {
+                // Non-ACL filesystems (e.g. FAT32) report no descriptor so OB
+                // falls back to the default descriptor.
+                // SAFETY: `captured_length` is non-null and writable per OB contract.
+                unsafe { captured_length.write_unaligned(0) };
+                return STATUS_SUCCESS;
+            }
+            if res.status == STATUS_BUFFER_OVERFLOW || res.status == STATUS_BUFFER_TOO_SMALL {
+                let needed = u32::try_from(res.information).unwrap_or(u32::MAX);
+                // SAFETY: `captured_length` is non-null and writable per OB contract.
+                unsafe { captured_length.write_unaligned(needed) };
+                return STATUS_BUFFER_TOO_SMALL;
+            }
+            if nt_success(res.status) {
+                let written = u32::try_from(res.information).unwrap_or(u32::MAX);
+                // SAFETY: `captured_length` is non-null and writable per OB contract.
+                unsafe { captured_length.write_unaligned(written) };
+            }
+            res.status
+        }
+        SET_SECURITY_DESCRIPTOR => {
+            if security_information.is_null() || security_descriptor.is_null() {
+                return STATUS_INVALID_PARAMETER;
+            }
+            let file = object.cast::<FILE_OBJECT>();
+            // SAFETY: `file` is a live referenced `FILE_OBJECT`.
+            let (dev, direct) = unsafe { direct_device_of(file) };
+            if direct {
+                // SAFETY: `dev` is the live `DEVICE_OBJECT` behind `file`.
+                return unsafe {
+                    device::security_procedure(
+                        dev.cast(),
+                        operation,
+                        security_information,
+                        security_descriptor,
+                        captured_length,
+                        objects_security_descriptor,
+                        pool_type,
+                        generic_mapping,
+                        access_mode,
+                    )
+                };
+            }
+            // SAFETY: OB contract guarantees `security_information` is readable.
+            let info = unsafe { security_information.read_unaligned() };
+            let params = [u64::from(info), security_descriptor as u64, 0, 0];
+            // SAFETY: `file` is a live referenced `FILE_OBJECT`.
+            let sent =
+                unsafe { request::request(file, IRP_MJ_SET_SECURITY, params) }.and_then(|irp| {
+                    // SAFETY: `file` and `security_descriptor` remain live until `wait()` finishes.
+                    unsafe { request::start(file, irp, PreviousMode::Kernel) }?.wait()
+                });
+            let res = match sent {
+                Ok(r) => r,
+                Err(e) => return e.status().as_raw(),
+            };
+            res.status
+        }
+        _ => STATUS_INVALID_PARAMETER,
+    }
+}
+
+/// Return `(file->DeviceObject, is_direct_device_open)` for `file`.
+///
+/// # Safety
+/// `file` must be a live `FILE_OBJECT`.
+unsafe fn direct_device_of(file: *mut FILE_OBJECT) -> (*mut DEVICE_OBJECT, bool) {
+    // SAFETY: per the contract.
+    let dev = unsafe { (*file).DeviceObject };
+    // SAFETY: per the contract.
+    let vpb = unsafe { (*file).Vpb };
+    // SAFETY: per the contract.
+    let name_len = unsafe { (*file).FileName.Length };
+    // SAFETY: per the contract.
+    let related = unsafe { (*file).RelatedFileObject };
+    let direct = !dev.is_null() && vpb.is_null() && name_len == 0 && related.is_null();
+    (dev, direct)
+}
+
 use super::device;
 pub(in crate::io) use crate::kcore;
 pub(in crate::io) use crate::object::object::ObRef;

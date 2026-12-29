@@ -957,7 +957,7 @@ mod x64 {
                 unsafe {
                     crate::syscall::nt::NtOpenFile(
                         wmi_fh_slot,
-                        0x0010_0001, /* SYNCHRONIZE | FILE_READ_DATA */
+                        0x0012_0001, /* SYNCHRONIZE | READ_CONTROL | FILE_READ_DATA */
                         wmi_oa_ptr,
                         iosb_ptr,
                         7,
@@ -1027,7 +1027,26 @@ mod x64 {
             });
             // SAFETY: reading handle returned in `WMIOPENGUIDBLOCK.Handle`.
             let wmi_guid_h = unsafe { wmi_blk_ptr.add(2).read() };
+            // Querying security on a direct device file handle delegates through
+            // `FILE_TYPE::security_procedure` to `\Device\WMIDataDevice`'s SD.
+            let st_wmi_sec = as_user_mode(|| {
+                // SAFETY: `io_buf` (256 B) and `needed_ptr` are writable user slots.
+                unsafe {
+                    crate::syscall::nt::NtQuerySecurityObject(
+                        wmi_fh,
+                        0x7, /* OWNER | GROUP | DACL */
+                        io_buf.cast(),
+                        256,
+                        needed_ptr,
+                    )
+                }
+            });
+            // SAFETY: `needed_ptr` written by `NtQuerySecurityObject`.
+            let wmi_sd_len = unsafe { needed_ptr.read() };
             let _ = as_user_mode(|| crate::syscall::nt::NtClose(wmi_fh));
+            if st_wmi_sec != STATUS_SUCCESS || wmi_sd_len < 100 {
+                return Err("NtQuerySecurityObject(\\??\\WMIDataDevice) did not return device SD");
+            }
             if st_wmi_ioctl != STATUS_SUCCESS || wmi_guid_h == 0 {
                 return Err("IOCTL_WMI_OPEN_GUID_FOR_EVENTS failed on \\??\\WMIDataDevice");
             }

@@ -549,6 +549,21 @@ pub(crate) unsafe extern "C" fn parse_device(
         desired,
         Some(FILE_GENERIC_MAPPING),
     );
+    let (sd_bytes, sd_ok) = match extra.security_descriptor.as_ref() {
+        Some(sd) => match sd.try_to_relative() {
+            Ok(bytes) => (Some(bytes), true),
+            Err(_) => (None, false),
+        },
+        None => (None, true),
+    };
+    if let Some(ref sd) = sd_bytes {
+        let sd_slot = state
+            .wrapping_byte_add(core::mem::offset_of!(ACCESS_STATE, SecurityDescriptor))
+            .cast::<*mut c_void>();
+        // SAFETY: `state` is exclusively owned before dispatch and `sd_bytes` stays
+        // live until `wait_for_create()` completes and clears this pointer below.
+        unsafe { sd_slot.write(sd.as_ptr().cast_mut().cast()) };
+    }
     // SAFETY: `file` is a fresh `FILE_OBJECT` exclusively owned before dispatch.
     let named = unsafe { set_name(file, remainder) };
     // SAFETY: `file` is freshly allocated and owned by this open path.
@@ -566,7 +581,7 @@ pub(crate) unsafe extern "C" fn parse_device(
             );
         }
     }
-    let result = if named {
+    let result = if named && sd_ok {
         // SAFETY: `file` is initialized with its live `device` and optional `vpb`.
         unsafe { self::request(file, major, parameters) }.and_then(|irp| {
             let view = irp.as_view();
@@ -620,6 +635,8 @@ pub(crate) unsafe extern "C" fn parse_device(
     let granted = prev_granted | rem_desired;
     // SAFETY: `state` is exclusively owned after create completes.
     let state_mut = unsafe { &mut *state };
+    // Clear the borrowed `extra.security_descriptor` pointer before teardown.
+    state_mut.SecurityDescriptor = core::ptr::null_mut();
     // SAFETY: `state_mut` was initialized by `create_access_state` above.
     unsafe { security::token::delete_access_state(state_mut) };
     // SAFETY: create completed so no driver references `ctx_raw`; reclaim `PoolBox`.
@@ -1165,6 +1182,9 @@ pub(crate) struct Extra {
     pub ea_buffer: Option<Vec<u8>>,
     /// Optional `SECURITY_QUALITY_OF_SERVICE` from `OBJECT_ATTRIBUTES`.
     pub qos: Option<nk_ntabi::se::SECURITY_QUALITY_OF_SERVICE>,
+    /// Optional `SecurityDescriptor` from `OBJECT_ATTRIBUTES` passed to the
+    /// filesystem via `ACCESS_STATE.SecurityDescriptor` on `IRP_MJ_CREATE`.
+    pub security_descriptor: Option<crate::security::Copies>,
     /// Optional kernel driver create-context pointers.
     pub driver_ctx: DriverCreateContext,
     /// What `\??` is in the name, and in those it is reparsed to.
