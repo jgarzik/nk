@@ -336,7 +336,13 @@ pub(crate) fn stop_others() {
 /// Must be called exactly once during single-threaded early boot on CPU 0.
 pub(crate) unsafe fn cpu_init() {
     cpu::init(0);
-    trap::init(cpu::KERNEL_CODE, cpu::FAULT_IST, cpu::NMI_IST, cpu::MC_IST);
+    trap::init(
+        cpu::KERNEL_CODE,
+        cpu::DB_IST,
+        cpu::FAULT_IST,
+        cpu::NMI_IST,
+        cpu::MC_IST,
+    );
 }
 
 pub(crate) fn mm_init(_info: &BootInfo) {}

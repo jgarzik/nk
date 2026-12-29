@@ -592,6 +592,30 @@ nk_user_stub_hw_bp_target:
     mov eax, 83                         // nr::NtTerminateThread
     syscall
     ud2
+    .balign 16
+    .globl nk_user_stub_hw_bp_movss_syscall
+// CVE-2018-8897 Route 1: data watchpoint on [rcx + 0x24] deferred across
+// `mov ss` onto `nk_syscall_entry` (where RSP is still user stack).
+nk_user_stub_hw_bp_movss_syscall:
+    mov rbx, rcx
+    mov r10, 0x1234
+    mov eax, 15                         // nr::NtClose
+    mov ss, word ptr [rbx + 0x24]
+    syscall
+    mov dword ptr [rbx + 0x28], eax
+    xor r10d, r10d
+    xor edx, edx
+    mov eax, 83                         // nr::NtTerminateThread
+    syscall
+    ud2
+    .balign 16
+    .globl nk_user_stub_hw_bp_movss_int3
+// CVE-2018-8897 Route 2: data watchpoint on [rcx + 0x24] deferred across
+// `mov ss` onto `nk_trap_3` (before `nk_trap_common` executes `swapgs`).
+nk_user_stub_hw_bp_movss_int3:
+    mov ss, word ptr [rcx + 0x24]
+    int3
+    ud2
     .globl nk_user_stub_hw_bp_end
 nk_user_stub_hw_bp_end:
 
@@ -1104,6 +1128,10 @@ nk_user_stub_arm_ctx_end:
         #[cfg(target_arch = "x86_64")]
         static nk_user_stub_hw_bp_target: u8;
         #[cfg(target_arch = "x86_64")]
+        static nk_user_stub_hw_bp_movss_syscall: u8;
+        #[cfg(target_arch = "x86_64")]
+        static nk_user_stub_hw_bp_movss_int3: u8;
+        #[cfg(target_arch = "x86_64")]
         static nk_user_stub_hw_bp_end: u8;
         #[cfg(target_arch = "x86_64")]
         static nk_user_stub_avx_ctx: u8;
@@ -1195,9 +1223,11 @@ nk_user_stub_arm_ctx_end:
             .map_err(|_| "no memory for debug-register CONTEXT")?;
         // SAFETY: `nk_user_stub_hw_bp..end` is a valid `.rdata` stub; `code_pa`
         // and `data_pa` are owned by this test.
-        let bp_off = unsafe {
+        let (bp_off, movss_sys_off, movss_int3_off) = unsafe {
             let start = &raw const nk_user_stub_hw_bp;
             let target = &raw const nk_user_stub_hw_bp_target;
+            let movss_sys = &raw const nk_user_stub_hw_bp_movss_syscall;
+            let movss_int3 = &raw const nk_user_stub_hw_bp_movss_int3;
             let end = &raw const nk_user_stub_hw_bp_end;
             let len = end.offset_from(start) as usize;
             assert!(len <= memory::PAGE_SIZE);
@@ -1205,9 +1235,15 @@ nk_user_stub_arm_ctx_end:
             core::ptr::write_bytes(dst, 0xCC, memory::PAGE_SIZE);
             core::ptr::copy_nonoverlapping(start, dst, len);
             arch::sync_icache(dst.addr(), memory::PAGE_SIZE);
-            target.offset_from(start) as u64
+            (
+                target.offset_from(start) as u64,
+                movss_sys.offset_from(start) as u64,
+                movss_int3.offset_from(start) as u64,
+            )
         };
         let bp_va = CODE_VA + bp_off;
+        let movss_sys_va = CODE_VA + movss_sys_off;
+        let movss_int3_va = CODE_VA + movss_int3_off;
         let watch_va = DATA_VA + 0x20;
 
         // 1) Sanitization + live execute breakpoint at `bp_va`.
@@ -1421,6 +1457,146 @@ nk_user_stub_arm_ctx_end:
         let iso_store = unsafe { memory::phys_to_virt(data_pa).add(0x20).cast::<u32>().read() };
         if iso_code != 0 || iso_store != 0x1234_5678 {
             return Err("hardware DR7 leaked to a sibling Ring 3 thread on the same CPU");
+        }
+
+        // 4) CVE-2018-8897 Route 1: `mov ss, [watched]; syscall` defers a Ring 3
+        //    data watchpoint `#DB` onto `nk_syscall_entry` while RSP is still
+        //    user stack; `DB_IST` + Ring-0 `#DB` suppression must let the
+        //    syscall complete cleanly without bugchecking.
+        let ss_watch_va = DATA_VA + 0x24;
+        // SAFETY: initializing scratch slots in owned `data_pa` (`0x2B` = Ring 3 `USER_DATA`).
+        unsafe {
+            let data = memory::phys_to_virt(data_pa);
+            data.cast::<u32>().write(0);
+            data.add(0x24).cast::<u16>().write(0x2B);
+            data.add(0x28).cast::<u32>().write(0);
+        }
+        let t4 = thread::create_unstarted(enter_user_trampoline, 0, thread::NORMAL_PRIORITY, 1)?;
+        // SAFETY: `t4` is unstarted and `proc` is live.
+        unsafe {
+            thread::assign_process(&t4, &*proc);
+            thread::set_teb(&t4, TEB_VA);
+        }
+        thread::Thread::begin(&t4);
+        // SAFETY: spin until Ring 3 signals ready at `[DATA_VA]`.
+        unsafe {
+            let ready = memory::phys_to_virt(data_pa).cast::<core::sync::atomic::AtomicU32>();
+            while (*ready).load(core::sync::atomic::Ordering::Acquire) == 0 {
+                thread::yield_now();
+            }
+        }
+        let h4 = crate::object::handle::PendingHandle::reserve_typed(
+            &t4,
+            0x001F_FFFF,
+            nk_object::handles::Attributes::requested(nk_ntabi::ob::OBJ_KERNEL_HANDLE),
+            true,
+        )
+        .and_then(|p| p.publish())
+        .map_err(|_| "failed to open handle for mov-ss syscall thread")?;
+        // SAFETY: kernel-mode `NtSuspendThread` on `h4`.
+        let _ = unsafe { crate::syscall::nt::NtSuspendThread(h4, &raw mut prev_susp) };
+        *ctx_box = nk_pod::zeroed();
+        ctx_box.ContextFlags = CONTEXT_CONTROL;
+        // SAFETY: read current control frame.
+        let _ = unsafe {
+            crate::syscall::nt::NtGetContextThread(h4, core::ptr::from_mut(&mut *ctx_box))
+        };
+        ctx_box.ContextFlags = CONTEXT_CONTROL | CONTEXT_DEBUG_REGISTERS;
+        ctx_box.Rip = movss_sys_va;
+        ctx_box.Dr0 = ss_watch_va;
+        ctx_box.Dr1 = 0;
+        ctx_box.Dr2 = 0;
+        ctx_box.Dr3 = 0;
+        ctx_box.Dr6 = 0;
+        ctx_box.Dr7 = (3 << 16) | (3 << 18) | 0x1; // L0=1, R/W0=11 (read/write), LEN0=11 (4B)
+        // SAFETY: kernel-mode `NtSetContextThread` on `h4`.
+        let m1_st =
+            unsafe { crate::syscall::nt::NtSetContextThread(h4, core::ptr::from_ref(&*ctx_box)) };
+        arch::user::set_exception_observer(true);
+        // SAFETY: kernel-mode `NtResumeThread` on `h4`.
+        let _ = unsafe { crate::syscall::nt::NtResumeThread(h4, &raw mut prev_susp) };
+        let _ = crate::syscall::nt::NtClose(h4);
+        // SAFETY: `t4` is live.
+        unsafe { wait::wait(Some(t4.as_ptr().cast()), None) };
+        drop(t4);
+        arch::user::set_exception_observer(false);
+        let (m1_obs, _, _, _) = arch::user::observed_exception();
+        // SAFETY: reading syscall result stored by `nk_user_stub_hw_bp_movss_syscall`.
+        let m1_res = unsafe { memory::phys_to_virt(data_pa).add(0x28).cast::<u32>().read() };
+        // On hardware/KVM, `mov ss` defers `#DB` onto `nk_syscall_entry` (Ring 0),
+        // which `DB_IST` absorbs so `syscall` returns `STATUS_INVALID_HANDLE` with
+        // no Ring 3 exception; under TCG (no MOV SS debug shadow), `#DB` fires
+        // immediately in Ring 3 as `STATUS_SINGLE_STEP` before `syscall`.
+        let m1_ok = (m1_obs == 0 && m1_res == STATUS_INVALID_HANDLE.cast_unsigned())
+            || m1_obs == STATUS_SINGLE_STEP_U32;
+        if m1_st != STATUS_SUCCESS || !m1_ok {
+            return Err("mov ss; syscall deferred #DB did not complete cleanly");
+        }
+
+        // 5) CVE-2018-8897 Route 2: `mov ss, [watched]; int3` defers `#DB` onto
+        //    `nk_trap_3` before `swapgs`; vector-1 `IA32_GS_BASE` check must
+        //    swap to kernel GS on entry, restore user GS on `iretq`, and let
+        //    `int3` deliver `STATUS_BREAKPOINT` (or `STATUS_SINGLE_STEP` on TCG).
+        // SAFETY: initializing scratch slots in owned `data_pa`.
+        unsafe {
+            let data = memory::phys_to_virt(data_pa);
+            data.cast::<u32>().write(0);
+            data.add(0x24).cast::<u16>().write(0x2B);
+        }
+        let t5 = thread::create_unstarted(enter_user_trampoline, 0, thread::NORMAL_PRIORITY, 1)?;
+        // SAFETY: `t5` is unstarted and `proc` is live.
+        unsafe {
+            thread::assign_process(&t5, &*proc);
+            thread::set_teb(&t5, TEB_VA);
+        }
+        thread::Thread::begin(&t5);
+        // SAFETY: spin until Ring 3 signals ready at `[DATA_VA]`.
+        unsafe {
+            let ready = memory::phys_to_virt(data_pa).cast::<core::sync::atomic::AtomicU32>();
+            while (*ready).load(core::sync::atomic::Ordering::Acquire) == 0 {
+                thread::yield_now();
+            }
+        }
+        let h5 = crate::object::handle::PendingHandle::reserve_typed(
+            &t5,
+            0x001F_FFFF,
+            nk_object::handles::Attributes::requested(nk_ntabi::ob::OBJ_KERNEL_HANDLE),
+            true,
+        )
+        .and_then(|p| p.publish())
+        .map_err(|_| "failed to open handle for mov-ss int3 thread")?;
+        // SAFETY: kernel-mode `NtSuspendThread` on `h5`.
+        let _ = unsafe { crate::syscall::nt::NtSuspendThread(h5, &raw mut prev_susp) };
+        *ctx_box = nk_pod::zeroed();
+        ctx_box.ContextFlags = CONTEXT_CONTROL;
+        // SAFETY: read current control frame.
+        let _ = unsafe {
+            crate::syscall::nt::NtGetContextThread(h5, core::ptr::from_mut(&mut *ctx_box))
+        };
+        ctx_box.ContextFlags = CONTEXT_CONTROL | CONTEXT_DEBUG_REGISTERS;
+        ctx_box.Rip = movss_int3_va;
+        ctx_box.Dr0 = ss_watch_va;
+        ctx_box.Dr1 = 0;
+        ctx_box.Dr2 = 0;
+        ctx_box.Dr3 = 0;
+        ctx_box.Dr6 = 0;
+        ctx_box.Dr7 = (3 << 16) | (3 << 18) | 0x1;
+        // SAFETY: kernel-mode `NtSetContextThread` on `h5`.
+        let m2_st =
+            unsafe { crate::syscall::nt::NtSetContextThread(h5, core::ptr::from_ref(&*ctx_box)) };
+        arch::user::set_exception_observer(true);
+        // SAFETY: kernel-mode `NtResumeThread` on `h5`.
+        let _ = unsafe { crate::syscall::nt::NtResumeThread(h5, &raw mut prev_susp) };
+        let _ = crate::syscall::nt::NtClose(h5);
+        // SAFETY: `t5` is live.
+        unsafe { wait::wait(Some(t5.as_ptr().cast()), None) };
+        drop(t5);
+        arch::user::set_exception_observer(false);
+        let (m2_code, _, _, _) = arch::user::observed_exception();
+        let m2_ok =
+            m2_code == crate::kcore::seh::STATUS_BREAKPOINT || m2_code == STATUS_SINGLE_STEP_U32;
+        if m2_st != STATUS_SUCCESS || !m2_ok {
+            return Err("mov ss; int3 deferred #DB did not complete cleanly");
         }
         Ok(())
     }
