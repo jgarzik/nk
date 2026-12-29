@@ -83,15 +83,6 @@ the port `csrss.exe` serves and waits without limit. If the serving thread
 raises it, that thread and every later hard error hang. What Windows does
 there was not measured.
 
-### Hard errors and locale services stop the system without memory
-
-`ask` in `kernel/alpc/harderror.rs` makes its wait event with
-`WaiterEvent::new`, which panics when the pool is empty; so do ALPC's
-synchronous sends and connects. `user_key` and `with_installed` in
-`kernel/executive/locale.rs`, and `nk_executive::locale::registry_info`,
-allocate the same way. They should fail with
-`STATUS_INSUFFICIENT_RESOURCES`.
-
 ### A hard error's strings reach the console unescaped
 
 `texts` in `kernel/executive/harderror.rs` prints a program's strings with

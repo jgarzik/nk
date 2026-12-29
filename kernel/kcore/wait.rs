@@ -713,14 +713,6 @@ impl Event {
         Ok(alloc::boxed::Box::into_pin(boxed))
     }
 
-    /// Allocate and initialize a pinned heap `Event`.
-    pub(crate) fn boxed(
-        kind: EventKind,
-        signaled: bool,
-    ) -> core::pin::Pin<alloc::boxed::Box<Self>> {
-        Self::try_boxed(kind, signaled).expect("out of kernel pool memory for ke::Event")
-    }
-
     /// Signal this event with no priority boost, returning the previous state.
     #[inline]
     pub(crate) fn set(self: core::pin::Pin<&Self>) -> i32 {

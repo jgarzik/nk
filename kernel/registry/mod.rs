@@ -1455,20 +1455,27 @@ impl CallerKey {
     }
 }
 
+/// Fallibly build the key of the calling thread's user, from the registry's
+/// root: `User\` and the user's SID (or `User\.DEFAULT` for SYSTEM).
+pub(crate) fn try_current_user_path() -> Result<String, NtError> {
+    const SYSTEM: &str = "S-1-5-18";
+    let user = match crate::kcore::thread::CurrentThread::current().effective_token() {
+        Some((token, _)) => nk_security::sddl::try_sid_string(token.token().user.sid.as_slice())
+            .map_err(|_| nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES))?,
+        None => None,
+    };
+    let tail = match &user {
+        Some(sid) if sid != SYSTEM => sid.as_str(),
+        _ => ".DEFAULT",
+    };
+    crate::rt::try_join_str("User", "\\", tail)
+}
+
 /// The key of the calling thread's user, from the registry's root: `User\`
 /// and the user's SID. SYSTEM's own is `User\.DEFAULT`, which Windows also
 /// reaches by the SID.
 pub(crate) fn current_user_path() -> String {
-    const SYSTEM: &str = "S-1-5-18";
-    let mut path = String::from("User\\");
-    let user = crate::kcore::thread::CurrentThread::current()
-        .effective_token()
-        .and_then(|(token, _)| nk_security::sddl::sid_string(token.token().user.sid.as_slice()));
-    path.push_str(match &user {
-        Some(sid) if sid != SYSTEM => sid,
-        _ => ".DEFAULT",
-    });
-    path
+    try_current_user_path().unwrap_or_else(|_| String::from("User\\.DEFAULT"))
 }
 
 /// Open (or create when `create` is true) a registry key at full NT path
@@ -1567,49 +1574,69 @@ pub(crate) fn write_path(path: &str, values: &[(&str, u32, &[u8])]) -> Result<()
     write(path, values)
 }
 
-/// The names of the subkeys of the key at `path` (from the registry's
-/// root), in the order Windows enumerates them; none if there is no
-/// such key. For the kernel's own use.
-pub(crate) fn subkeys(path: &str) -> Vec<String> {
-    let path = wide(path);
+/// Fallibly list the names of the subkeys of the key at `path` (from the
+/// registry's root), in the order Windows enumerates them.
+pub(crate) fn try_subkeys(path: &str) -> Result<Vec<String>, NtError> {
+    let path = try_wide(path)?;
     let hive = HIVE.read();
-    let Some(key) = hive.root_id().and_then(|root| hive.open(root, &path).ok()) else {
-        return Vec::new();
+    let Some(root) = hive.root_id() else {
+        return Ok(Vec::new());
+    };
+    let key = match hive.open(root, &path) {
+        Ok(key) => key,
+        Err(nk_registry::Error::NoMemory) => {
+            return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
+        }
+        Err(_) => return Ok(Vec::new()),
     };
     let mut names = Vec::new();
     while let Ok(Some(child)) = hive.subkey(key, names.len()) {
         let name = hive.info(child).map_or(&[][..], |info| info.name);
-        if names.try_reserve(1).is_err() {
-            break;
-        }
-        names.push(String::from_utf16_lossy(name));
+        let decoded = crate::rt::try_utf16_lossy(name)?;
+        crate::rt::try_push(&mut names, decoded)?;
     }
-    names
+    Ok(names)
+}
+
+/// The names of the subkeys of the key at `path` (from the registry's
+/// root), in the order Windows enumerates them; none if there is no
+/// such key. For the kernel's own use.
+pub(crate) fn subkeys(path: &str) -> Vec<String> {
+    try_subkeys(path).unwrap_or_default()
 }
 
 /// A value: its name, type and data.
 pub(crate) type Value = (String, u32, Vec<u8>);
 
+/// Fallibly list the values of the key at `path` (from the registry's root),
+/// in the order they were first set.
+pub(crate) fn try_values(path: &str) -> Result<Vec<Value>, NtError> {
+    let path = try_wide(path)?;
+    let hive = HIVE.read();
+    let Some(root) = hive.root_id() else {
+        return Ok(Vec::new());
+    };
+    let key = match hive.open(root, &path) {
+        Ok(key) => key,
+        Err(nk_registry::Error::NoMemory) => {
+            return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
+        }
+        Err(_) => return Ok(Vec::new()),
+    };
+    let mut values = Vec::new();
+    while let Ok(Some((name, kind, data))) = hive.value_at(key, values.len()) {
+        let copy = crate::rt::try_clone_slice(data)?;
+        let decoded = crate::rt::try_utf16_lossy(name)?;
+        crate::rt::try_push(&mut values, (decoded, kind, copy))?;
+    }
+    Ok(values)
+}
+
 /// The values of the key at `path` (from the registry's root), in the
 /// order they were first set; none if there is no such key. For the
 /// kernel's own use.
 pub(crate) fn values(path: &str) -> Vec<Value> {
-    let path = wide(path);
-    let hive = HIVE.read();
-    let Some(key) = hive.root_id().and_then(|root| hive.open(root, &path).ok()) else {
-        return Vec::new();
-    };
-    let mut values = Vec::new();
-    while let Ok(Some((name, kind, data))) = hive.value_at(key, values.len()) {
-        let Ok(copy) = crate::rt::try_clone_slice(data) else {
-            break;
-        };
-        if values.try_reserve(1).is_err() {
-            break;
-        }
-        values.push((String::from_utf16_lossy(name), kind, copy));
-    }
-    values
+    try_values(path).unwrap_or_default()
 }
 
 /// Join `base` and `child` with a `\` separator without panicking on OOM.

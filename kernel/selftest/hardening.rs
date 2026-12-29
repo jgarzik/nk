@@ -876,6 +876,41 @@ mod x64 {
                 return Err("NtQuerySecurityObject under OOM returned unexpected status");
             }
 
+            // Deterministic OOM injection on `NtGetMUIRegistryInfo(REFRESH)`
+            // and `TryArc::try_new`.
+            rt::watch(1);
+            if crate::rt::TryArc::try_new(0u64).is_ok() {
+                let _ = rt::unwatch();
+                return Err("TryArc::try_new succeeded under OOM");
+            }
+            let _ = rt::unwatch();
+
+            rt::watch(0);
+            let _ = as_user_mode(|| {
+                // SAFETY: valid user pointer for size output; flags=2 refreshes MUI cache.
+                unsafe {
+                    crate::syscall::nt::NtGetMUIRegistryInfo(2, needed_ptr, core::ptr::null_mut())
+                }
+            });
+            let mui_allocs = rt::unwatch();
+            for refuse in 1..=mui_allocs.min(64) {
+                rt::watch(refuse);
+                let st_mui = as_user_mode(|| {
+                    // SAFETY: valid user pointer for size output; flags=2 refreshes MUI cache.
+                    unsafe {
+                        crate::syscall::nt::NtGetMUIRegistryInfo(
+                            2,
+                            needed_ptr,
+                            core::ptr::null_mut(),
+                        )
+                    }
+                });
+                let _ = rt::unwatch();
+                if st_mui != STATUS_INSUFFICIENT_RESOURCES && st_mui != STATUS_SUCCESS {
+                    return Err("NtGetMUIRegistryInfo under OOM returned unexpected status");
+                }
+            }
+
             // Append offset (-1) on writable handle reaches driver as -1.
             let st_open_w = as_user_mode(|| {
                 // SAFETY: valid user pointers.

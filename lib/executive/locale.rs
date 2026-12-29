@@ -7,7 +7,23 @@
 
 extern crate alloc;
 
+use alloc::collections::TryReserveError;
 use alloc::vec::Vec;
+
+/// Why [`registry_info`] could not build its table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InfoError {
+    /// More languages or characters than the table's integer fields hold.
+    Overflow,
+    /// Pool memory ran out while building the table.
+    NoMemory,
+}
+
+impl From<TryReserveError> for InfoError {
+    fn from(_: TryReserveError) -> Self {
+        Self::NoMemory
+    }
+}
 
 /// US English, the language of a system whose registry names no other.
 pub const EN_US: u16 = 0x0409;
@@ -18,6 +34,19 @@ pub fn parse(text: &[u16]) -> u32 {
     text.iter()
         .map_while(|&unit| char::from_u32(u32::from(unit))?.to_digit(16))
         .fold(0, |value, digit| value << 4 | digit)
+}
+
+/// `value` as `digits` (at most 8) capital hexadecimal digits with a NUL
+/// terminator in UTF-16, written into a stack buffer: how a locale is
+/// written to the registry without heap allocation.
+pub fn format_buf(value: u32, digits: usize) -> ([u8; 18], usize) {
+    let digits = digits.min(8);
+    let mut buf = [0u8; 18];
+    for (idx, place) in (0..digits).rev().enumerate() {
+        let digit = (value >> (4 * place)) & 0xF;
+        buf[idx * 2] = b"0123456789ABCDEF"[digit as usize];
+    }
+    (buf, (digits + 1) * 2)
 }
 
 /// `value` as `digits` capital hexadecimal digits with a terminator, in
@@ -276,7 +305,10 @@ const STRINGS_HEADER: usize = 32;
 
 /// The rows and the names of the languages in `installed`, a system
 /// installed in `install` having that one whatever the registry says.
-fn rows(installed: &[Installed<'_>], install: u16) -> (Vec<Row>, Vec<Vec<u16>>) {
+fn try_rows(
+    installed: &[Installed<'_>],
+    install: u16,
+) -> Result<(Vec<Row>, Vec<Vec<u16>>), TryReserveError> {
     let mut rows: Vec<Row> = Vec::new();
     let mut names: Vec<Vec<u16>> = Vec::new();
     for language in installed {
@@ -287,7 +319,7 @@ fn rows(installed: &[Installed<'_>], install: u16) -> (Vec<Row>, Vec<Vec<u16>>) 
         let Some(flags) = language.kind.and_then(flags) else {
             continue;
         };
-        let name = number_in(&mut names, language.name);
+        let name = try_number_in(&mut names, language.name)?;
         // An interface pack for a language that is offered whole, or the
         // other way round, leaves only its name.
         if (flags & kind::INTERFACE != 0) == whole {
@@ -302,11 +334,13 @@ fn rows(installed: &[Installed<'_>], install: u16) -> (Vec<Row>, Vec<Vec<u16>>) 
                 if let Some(base) = identifier(value)
                     && bases.len() < BASES
                 {
-                    number_in(&mut names, value);
+                    try_number_in(&mut names, value)?;
+                    bases.try_reserve(1)?;
                     bases.push(Base::Language(base));
                 }
             }
         }
+        rows.try_reserve(1)?;
         rows.push(Row {
             flags,
             language: number,
@@ -317,15 +351,26 @@ fn rows(installed: &[Installed<'_>], install: u16) -> (Vec<Row>, Vec<Vec<u16>>) 
     if !rows.iter().any(|row| row.language == install)
         && let Some((name, _)) = WHOLE.iter().find(|(_, language)| *language == install)
     {
-        let name: Vec<u16> = name.encode_utf16().collect();
+        let mut units = Vec::new();
+        units.try_reserve_exact(name.len())?;
+        for unit in name.encode_utf16() {
+            units.try_reserve(1)?;
+            units.push(unit);
+        }
+        let name_idx = try_number_in(&mut names, &units)?;
+        rows.try_reserve(1)?;
         rows.push(Row {
             flags: kind::FULL | kind::BY_NAME | kind::LISTED,
             language: install,
-            name: number_in(&mut names, &name),
+            name: name_idx,
             bases: Vec::new(),
         });
     }
-    let listed: Vec<u16> = rows.iter().map(|row| row.language).collect();
+    let mut listed = Vec::new();
+    listed.try_reserve_exact(rows.len())?;
+    for row in &rows {
+        listed.push(row.language);
+    }
     for row in &mut rows {
         let itself = row.language;
         let mut installed = false;
@@ -342,18 +387,20 @@ fn rows(installed: &[Installed<'_>], install: u16) -> (Vec<Row>, Vec<Vec<u16>>) 
             row.flags |= kind::NO_BASE;
         }
     }
-    (rows, names)
+    Ok((rows, names))
 }
 
 /// The number of `name` among `names`, where it is put if it is new.
-fn number_in(names: &mut Vec<Vec<u16>>, name: &[u16]) -> u16 {
-    let at = names.iter().position(|known| same_units(known, name));
-    number_of(
-        at.unwrap_or_else(|| {
-            names.push(name.to_vec());
-            names.len() - 1
-        }) + 1,
-    )
+fn try_number_in(names: &mut Vec<Vec<u16>>, name: &[u16]) -> Result<u16, TryReserveError> {
+    if let Some(at) = names.iter().position(|known| same_units(known, name)) {
+        return Ok(number_of(at + 1));
+    }
+    let mut copy = Vec::new();
+    copy.try_reserve_exact(name.len())?;
+    copy.extend_from_slice(name);
+    names.try_reserve(1)?;
+    names.push(copy);
+    Ok(number_of(names.len()))
 }
 
 fn same_units(a: &[u16], b: &[u16]) -> bool {
@@ -370,7 +417,9 @@ fn number_of(count: usize) -> u16 {
 /// `install` if it is among the languages of `installed`, else US English:
 /// the language of the system's own user interface.
 pub fn interface_language(installed: &[Installed<'_>], install: u16) -> u16 {
-    let (rows, _) = rows(installed, 0);
+    let Ok((rows, _)) = try_rows(installed, 0) else {
+        return EN_US;
+    };
     if rows.iter().any(|row| row.language == install) {
         install
     } else {
@@ -380,33 +429,65 @@ pub fn interface_language(installed: &[Installed<'_>], install: u16) -> u16 {
 
 /// What `NtGetMUIRegistryInfo` returns for the languages of `installed` on a
 /// system whose interface is in `install`, the information having been made
-/// `generation` times. `None` if there are more languages than its counts
-/// can hold.
+/// `generation` times.
 pub fn registry_info(
     installed: &[Installed<'_>],
     install: u16,
     generation: u32,
-) -> Option<Vec<u8>> {
-    let (rows, names) = rows(installed, install);
+) -> Result<Vec<u8>, InfoError> {
+    let (rows, names) = try_rows(installed, install)?;
     let capacity = rows.len().next_power_of_two().max(4);
-    let table = TABLE_HEADER + ROW * capacity;
-    let strings = (LANGUAGES + table).next_multiple_of(8);
+    let table = TABLE_HEADER
+        .checked_add(ROW.checked_mul(capacity).ok_or(InfoError::Overflow)?)
+        .ok_or(InfoError::Overflow)?;
+    let strings = LANGUAGES
+        .checked_add(table)
+        .and_then(|v| v.checked_next_multiple_of(8))
+        .ok_or(InfoError::Overflow)?;
     // One offset per string, the empty one first; and the characters, each
     // name with two terminators.
-    let count = names.len() + 1;
-    let used = 1 + names.iter().map(|name| name.len() + 2).sum::<usize>();
+    let count = names.len().checked_add(1).ok_or(InfoError::Overflow)?;
+    let mut used = 1usize;
+    for name in &names {
+        used = used
+            .checked_add(name.len())
+            .and_then(|v| v.checked_add(2))
+            .ok_or(InfoError::Overflow)?;
+    }
     let offsets = count.max(4);
     let characters = (used - 1).max(40);
-    let strings_length = STRINGS_HEADER + 2 * offsets + 2 * characters;
-    let last = (strings + strings_length).next_multiple_of(8);
-    let list = last + 0x20;
+    let char_bytes = 2usize.checked_mul(characters).ok_or(InfoError::Overflow)?;
+    let offset_bytes = 2usize.checked_mul(offsets).ok_or(InfoError::Overflow)?;
+    let strings_length = STRINGS_HEADER
+        .checked_add(offset_bytes)
+        .and_then(|v| v.checked_add(char_bytes))
+        .ok_or(InfoError::Overflow)?;
+    let last = strings
+        .checked_add(strings_length)
+        .and_then(|v| v.checked_next_multiple_of(8))
+        .ok_or(InfoError::Overflow)?;
+    let list = last.checked_add(0x20).ok_or(InfoError::Overflow)?;
     // A terminator after each name and two after the last one's.
     let list_length = 2 * (WHOLE.iter().map(|(name, _)| name.len() + 1).sum::<usize>() + 2);
+    let total = list
+        .checked_add(list_length)
+        .and_then(|v| v.checked_next_multiple_of(8))
+        .ok_or(InfoError::Overflow)?;
 
-    let mut info = alloc::vec![0; (list + list_length).next_multiple_of(8)];
+    let mut info = Vec::new();
+    info.try_reserve_exact(total)?;
+    info.resize(total, 0);
     let mut put = |at: usize, bytes: &[u8]| info[at..at + bytes.len()].copy_from_slice(bytes);
-    let long = |value: usize| u32::try_from(value).ok().map(u32::to_le_bytes);
-    let short = |value: usize| u16::try_from(value).ok().map(u16::to_le_bytes);
+    let long = |value: usize| {
+        u32::try_from(value)
+            .map(u32::to_le_bytes)
+            .map_err(|_| InfoError::Overflow)
+    };
+    let short = |value: usize| {
+        u16::try_from(value)
+            .map(u16::to_le_bytes)
+            .map_err(|_| InfoError::Overflow)
+    };
 
     put(0x00, &0x400u32.to_le_bytes());
     put(0x04, &u32::from(install).to_le_bytes());
@@ -466,7 +547,7 @@ pub fn registry_info(
         }
         at += 2;
     }
-    Some(info)
+    Ok(info)
 }
 
 #[cfg(test)]
@@ -501,6 +582,10 @@ mod tests {
             format(0x40C, 8),
             b"0\x000\x000\x000\x000\x004\x000\x00C\0\0\0"
         );
+        let (buf4, len4) = format_buf(0x1_0407, 4);
+        assert_eq!(&buf4[..len4], b"0\x004\x000\x007\0\0\0");
+        let (buf8, len8) = format_buf(0x40C, 8);
+        assert_eq!(&buf8[..len8], b"0\x000\x000\x000\x000\x004\x000\x00C\0\0\0");
     }
 
     /// The information about `(name, Type)`s, and its FNV-1a sum with the

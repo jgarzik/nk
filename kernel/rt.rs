@@ -11,8 +11,11 @@
 
 use crate::memory::pool;
 use core::alloc::{GlobalAlloc, Layout};
+use core::ops::Deref;
+use core::ptr::NonNull;
 #[cfg(feature = "selftest")]
 use core::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 
 const TAG: u32 = u32::from_le_bytes(*b"NkRs");
 
@@ -213,5 +216,103 @@ pub(crate) fn try_utf16_lossy(
             .map_err(|_| nk_ntabi::nt_err!(nk_ntabi::status::STATUS_INSUFFICIENT_RESOURCES))?;
         out.push_str(s);
     }
+    Ok(out)
+}
+
+/// Inner storage for [`TryArc`].
+struct TryArcInner<T> {
+    // ATOMIC(lock): reference count gating final drop and deallocation of `TryArcInner`
+    refs: AtomicUsize,
+    value: T,
+}
+
+/// Fallibly allocated reference-counted pointer backed by [`try_box`].
+///
+/// Unlike `alloc::sync::Arc::new`, [`TryArc::try_new`] returns
+/// `STATUS_INSUFFICIENT_RESOURCES` on pool exhaustion instead of aborting.
+pub(crate) struct TryArc<T> {
+    ptr: NonNull<TryArcInner<T>>,
+}
+
+// SAFETY: `TryArc<T>` shares immutable `&T` across threads with atomic refcounting.
+unsafe impl<T: Send + Sync> Send for TryArc<T> {}
+// SAFETY: `TryArc<T>` shares immutable `&T` across threads with atomic refcounting.
+unsafe impl<T: Send + Sync> Sync for TryArc<T> {}
+
+impl<T> TryArc<T> {
+    /// Allocation byte size of the refcounted control block (`TryArcInner<T>`).
+    #[allow(dead_code)] // Used by `testhooks::locale_storage` under `selftest`.
+    pub(crate) const fn inner_size() -> usize {
+        core::mem::size_of::<TryArcInner<T>>()
+    }
+
+    /// Fallibly allocate a reference-counted `value` on the kernel heap.
+    pub(crate) fn try_new(value: T) -> Result<Self, nk_ntabi::status::NtError> {
+        let boxed = try_box(TryArcInner {
+            refs: AtomicUsize::new(1),
+            value,
+        })?;
+        let ptr = alloc::boxed::Box::into_non_null(boxed);
+        Ok(Self { ptr })
+    }
+}
+
+impl<T> Deref for TryArc<T> {
+    type Target = T;
+
+    fn deref(&self) -> &Self::Target {
+        // SAFETY: `self.ptr` stays live while at least one `TryArc` handle exists.
+        unsafe { &self.ptr.as_ref().value }
+    }
+}
+
+impl<T> Clone for TryArc<T> {
+    fn clone(&self) -> Self {
+        // SAFETY: `self.ptr` is live while `&self` is borrowed.
+        let prev = unsafe { self.ptr.as_ref() }
+            .refs
+            .fetch_add(1, AtomicOrdering::Relaxed);
+        assert!(prev <= (usize::MAX >> 1), "TryArc reference count overflow");
+        Self { ptr: self.ptr }
+    }
+}
+
+impl<T> Drop for TryArc<T> {
+    fn drop(&mut self) {
+        // SAFETY: `self.ptr` is live until the last handle drops.
+        if unsafe { self.ptr.as_ref() }
+            .refs
+            .fetch_sub(1, AtomicOrdering::Release)
+            != 1
+        {
+            return;
+        }
+        core::sync::atomic::fence(AtomicOrdering::Acquire);
+        // SAFETY: the refcount reached 0 and the Acquire fence synchronizes all
+        // prior accesses; `self.ptr` came from `Box::into_raw` in `try_new`.
+        drop(unsafe { alloc::boxed::Box::from_raw(self.ptr.as_ptr()) });
+    }
+}
+
+/// Fallibly concatenate two string slices with a separator, returning
+/// `STATUS_INSUFFICIENT_RESOURCES` on pool exhaustion.
+pub(crate) fn try_join_str(
+    first: &str,
+    sep: &str,
+    second: &str,
+) -> Result<alloc::string::String, nk_ntabi::status::NtError> {
+    let cap = first
+        .len()
+        .checked_add(sep.len())
+        .and_then(|v| v.checked_add(second.len()))
+        .ok_or(nk_ntabi::nt_err!(
+            nk_ntabi::status::STATUS_INSUFFICIENT_RESOURCES
+        ))?;
+    let mut out = alloc::string::String::new();
+    out.try_reserve_exact(cap)
+        .map_err(|_| nk_ntabi::nt_err!(nk_ntabi::status::STATUS_INSUFFICIENT_RESOURCES))?;
+    out.push_str(first);
+    out.push_str(sep);
+    out.push_str(second);
     Ok(out)
 }

@@ -109,15 +109,35 @@ fn sid(authority: u8, subs: &[u32]) -> Vec<u8> {
 
 /// `sid` in string form (`S-1-15-3-1024-…`), as [`parse_sid`] reads it,
 /// if it is a well-formed SID.
-pub fn sid_string(sid: &[u8]) -> Option<alloc::string::String> {
+/// Render a binary SID as its SDDL string (`S-1-5-18`), returning
+/// `Err(TryReserveError)` on allocation failure or `Ok(None)` if `sid` is
+/// malformed.
+pub fn try_sid_string(
+    sid: &[u8],
+) -> Result<Option<alloc::string::String>, alloc::collections::TryReserveError> {
     use core::fmt::Write;
-    let len = crate::valid_sid(sid)?;
+    let Some(len) = crate::valid_sid(sid) else {
+        return Ok(None);
+    };
     let authority = sid[2..8].iter().fold(0u64, |a, &b| (a << 8) | u64::from(b));
-    let mut out = alloc::format!("S-{}-{authority}", sid[0]);
-    for sub in sid[8..len].as_chunks::<4>().0 {
-        write!(out, "-{}", u32::from_le_bytes(*sub)).ok()?;
+    let sub_count = (len - 8) / 4;
+    // "S-" + rev(3) + "-" + auth(15) + up to 15 * ("-" + u32(10)) <= 187 bytes.
+    let cap = 22 + sub_count * 11;
+    let mut out = alloc::string::String::new();
+    out.try_reserve(cap)?;
+    if write!(out, "S-{}-{authority}", sid[0]).is_err() {
+        return Ok(None);
     }
-    Some(out)
+    for sub in sid[8..len].as_chunks::<4>().0 {
+        if write!(out, "-{}", u32::from_le_bytes(*sub)).is_err() {
+            return Ok(None);
+        }
+    }
+    Ok(Some(out))
+}
+
+pub fn sid_string(sid: &[u8]) -> Option<alloc::string::String> {
+    try_sid_string(sid).ok().flatten()
 }
 
 /// The SID `text` names.

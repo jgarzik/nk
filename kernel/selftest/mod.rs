@@ -347,6 +347,8 @@ pub(crate) fn resources() -> Resources {
         // Executive worker threads come and go as work waits for them.
         let (worker_blocks, worker_bytes, worker_frames) =
             crate::kcore::thread::uncounted_storage();
+        // The cached MUI registry info table lives for the boot once built.
+        let (locale_blocks, locale_bytes) = crate::testhooks::locale_storage();
         let snapshot = Resources {
             pool_blocks: pool.blocks
                 - table_blocks
@@ -354,14 +356,16 @@ pub(crate) fn resources() -> Resources {
                 - whea_blocks
                 - hal_blocks
                 - session_blocks
-                - worker_blocks,
+                - worker_blocks
+                - locale_blocks,
             pool_bytes: pool.bytes
                 - table_bytes
                 - registry_bytes
                 - whea_bytes
                 - hal_bytes
                 - session_bytes
-                - worker_bytes,
+                - worker_bytes
+                - locale_bytes,
             irql: crate::kcore::irql::current(),
             spare_frames: memory::free_frame_count()
                 + memory::pool::frames()

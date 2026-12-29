@@ -12,8 +12,8 @@ use super::{
 use crate::object::handle;
 use crate::object::object::ObRef;
 use crate::process;
+use crate::rt::TryArc;
 use crate::syscall::capture::{CapturedObjectAttributes, Requestor};
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::mem::size_of;
 use nk_alpc::{AlpcError, CancelOutcome, MessageId, PortId, PortKind, SendInfo};
@@ -257,7 +257,7 @@ pub(super) fn send_wait_receive_core(
     let (pid, tid) = current_ids();
 
     // Track whether we sent a synchronous request/continuation whose reply we should wait on.
-    let mut sync_wait: Option<(MessageId, Arc<WaiterEvent>)> = None;
+    let mut sync_wait: Option<(MessageId, TryArc<WaiterEvent>)> = None;
 
     if let Some(SendInput {
         hdr,
@@ -421,7 +421,7 @@ pub(super) fn send_wait_receive_core(
                 };
                 hdr.Type | extra_cont | LPC_KERNELMODE_MESSAGE
             };
-            let waiter = is_sync.then(WaiterEvent::new);
+            let waiter = is_sync.then(WaiterEvent::try_new).transpose()?;
             let mut waiter_slot = waiter.clone();
             let mut sender_snap = capture_current_sender();
             let caller_eff_level = sender_snap.effective_level;

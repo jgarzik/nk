@@ -80,7 +80,7 @@ pub(crate) fn ask(
     let sender = capture_current_sender();
     let level = sender.effective_level;
     let mut sender = Some(sender);
-    let waiter = WaiterEvent::new();
+    let waiter = WaiterEvent::try_new()?;
     let mut waiting = Some(waiter.clone());
     let sent = {
         let mut st = STATE.lock();

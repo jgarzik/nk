@@ -67,8 +67,8 @@ impl Drop for KernelPort {
         close_port(self.obj.id);
     }
 }
+use crate::rt::TryArc;
 use alloc::collections::{BTreeMap, VecDeque};
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::ffi::c_void;
 use nk_alpc::{AlpcError, Engine, PortId, RemovedPort, Wake};
@@ -114,34 +114,34 @@ pub(super) type CallbackTarget = (ObRef<crate::executive::callback::Callback>, u
 pub(super) type KernelEngine = Engine<
     PortMeta,
     Option<CapturedSender>,
-    Arc<WaiterEvent>,
+    TryArc<WaiterEvent>,
     OwnedTransfer,
     IocpTarget,
     CallbackTarget,
 >;
 pub(super) type KernelMessage = nk_alpc::Message<Option<CapturedSender>, OwnedTransfer>;
-pub(super) type KernelWake = Wake<Arc<WaiterEvent>, IocpTarget, CallbackTarget>;
+pub(super) type KernelWake = Wake<TryArc<WaiterEvent>, IocpTarget, CallbackTarget>;
 pub(super) type KernelReplyOutcome = nk_alpc::ReplyOutcome<Option<CapturedSender>, OwnedTransfer>;
 pub(super) type KernelRemovedPort = RemovedPort<
     PortMeta,
     Option<CapturedSender>,
-    Arc<WaiterEvent>,
+    TryArc<WaiterEvent>,
     OwnedTransfer,
     IocpTarget,
     CallbackTarget,
 >;
 
-/// Heap-allocated pinned [`ke::Event`] owned via [`Arc`] so synchronous
-/// reply/connect waiters can never suffer a use-after-free on timeout races.
+/// Heap-allocated pinned [`ke::Event`] owned via [`TryArc`] so synchronous
+/// reply/connect waiters can never suffer a use-after-free on timeout races
+/// and fail with `STATUS_INSUFFICIENT_RESOURCES` on OOM instead of panicking.
 pub(super) struct WaiterEvent {
     ev: core::pin::Pin<alloc::boxed::Box<crate::kcore::Event>>,
 }
 
 impl WaiterEvent {
-    pub(super) fn new() -> Arc<Self> {
-        Arc::new(Self {
-            ev: crate::kcore::Event::boxed(crate::kcore::EventKind::Notification, false),
-        })
+    pub(super) fn try_new() -> Result<TryArc<Self>, NtError> {
+        let ev = crate::kcore::Event::try_boxed(crate::kcore::EventKind::Notification, false)?;
+        TryArc::try_new(Self { ev })
     }
 
     pub(super) fn signal(&self) {
@@ -971,7 +971,7 @@ pub(super) struct ReadyWake {
     deferred_drops: Vec<DeliveredSender>,
     deferred_senders: Vec<CapturedSender>,
     callback: Option<(ObRef<crate::executive::callback::Callback>, usize)>,
-    waiter: Option<Arc<WaiterEvent>>,
+    waiter: Option<TryArc<WaiterEvent>>,
 }
 
 impl ReadyWake {
