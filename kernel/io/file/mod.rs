@@ -170,10 +170,12 @@ pub(crate) unsafe extern "C" fn security_procedure(
 /// Return `(file->DeviceObject, is_direct_device_open)` for `file`.
 ///
 /// Matches Windows 10 19045.2006: both direct device opens (`Vpb == null`) and
-/// direct volume opens (`\??\C:`, where `Vpb != null` but `FileName.Length == 0`
-/// and `RelatedFileObject == null`) delegate security operations to
-/// `file->DeviceObject`'s security descriptor rather than the mounted
-/// filesystem.
+/// direct volume opens (`\??\C:`, where `Vpb != null` but the open named the
+/// volume device itself with no remainder and no `RelatedFileObject`) delegate
+/// security operations to `file->DeviceObject`'s security descriptor. Checks
+/// the immutable create-time flag in [`NkFileExt::direct_open`] so empty-name
+/// relative reopens (`RootDirectory = h_file, ObjectName = ""`) are never
+/// misclassified after `parse_device` clears `FILE_OBJECT.RelatedFileObject`.
 ///
 /// # Safety
 /// `file` must be a live `FILE_OBJECT`.
@@ -181,10 +183,9 @@ unsafe fn direct_device_of(file: *mut FILE_OBJECT) -> (*mut DEVICE_OBJECT, bool)
     // SAFETY: per the contract.
     let dev = unsafe { (*file).DeviceObject };
     // SAFETY: per the contract.
-    let name_len = unsafe { (*file).FileName.Length };
-    // SAFETY: per the contract.
-    let related = unsafe { (*file).RelatedFileObject };
-    let direct = !dev.is_null() && name_len == 0 && related.is_null();
+    let direct = !dev.is_null()
+        && unsafe { ext_raw(file) }
+            .is_some_and(|e| e.direct_open.load(core::sync::atomic::Ordering::Acquire));
     (dev, direct)
 }
 
@@ -351,6 +352,10 @@ pub(crate) struct NkFileExt {
     /// Guards `FILE_OBJECT.IrpList` (intrusive list of in-flight async IRPs on
     /// this file object) at `Rank::FileIrps`.
     pub irp_lock: kcore::SpinLock<()>,
+    /// True iff `parse_device` opened the device or volume itself (`remainder`
+    /// empty and `RelatedFileObject` null), immutable after create.
+    // ATOMIC(protocol(Lock-Free Publication and Claims)): create-time direct-device/volume open flag
+    pub direct_open: core::sync::atomic::AtomicBool,
 }
 
 // SAFETY: `device_hint` and `txn_parameters` are atomic, `contexts` and `sfio`
@@ -371,6 +376,7 @@ impl NkFileExt {
             sfio: kcore::SpinLock::new(kcore::Rank::TableLeaf, Vec::new()),
             oplock_key: core::cell::UnsafeCell::new(None),
             irp_lock: kcore::SpinLock::new(kcore::Rank::FileIrps, ()),
+            direct_open: core::sync::atomic::AtomicBool::new(false),
         }
     }
 

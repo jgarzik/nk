@@ -603,13 +603,29 @@ fn format_guid_ascii(guid: &[u8; 16]) -> [u8; 36] {
 
 /// Look up an optional per-GUID security descriptor in
 /// `HKLM\SYSTEM\CurrentControlSet\Control\WMI\Security`.
-fn registry_guid_sd(guid: &[u8; 16]) -> Option<Vec<u8>> {
+///
+/// Maps absent key/value (`STATUS_OBJECT_{NAME,PATH}_NOT_FOUND`) to `Ok(None)`
+/// and propagates OOM or other errors so callers fail closed instead of
+/// falling back to a more permissive default descriptor.
+fn registry_guid_sd(guid: &[u8; 16]) -> Result<Option<Vec<u8>>, NtError> {
     const WMI_SECURITY_KEY: &str = "Machine\\System\\CurrentControlSet\\Control\\WMI\\Security";
     const REG_BINARY: u32 = 3;
     let ascii = format_guid_ascii(guid);
-    let name = core::str::from_utf8(&ascii).ok()?;
-    let (kind, bytes) = crate::registry::read(WMI_SECURITY_KEY, name).ok()?;
-    (kind == REG_BINARY && nk_security::parse_relative(&bytes).is_some()).then_some(bytes)
+    let Ok(name) = core::str::from_utf8(&ascii) else {
+        return Ok(None);
+    };
+    match crate::registry::read(WMI_SECURITY_KEY, name) {
+        Ok((kind, bytes)) => Ok((kind == REG_BINARY
+            && nk_security::parse_relative(&bytes).is_some())
+        .then_some(bytes)),
+        Err(err)
+            if err == nk_ntabi::nt_err!(STATUS_OBJECT_NAME_NOT_FOUND)
+                || err == nk_ntabi::nt_err!(STATUS_OBJECT_PATH_NOT_FOUND) =>
+        {
+            Ok(None)
+        }
+        Err(err) => Err(err),
+    }
 }
 
 /// Handle `IOCTL_WMI_OPEN_GUID{,_FOR_QUERYSET,_FOR_EVENTS}` (`WMIOPENGUIDBLOCK`):
@@ -621,6 +637,7 @@ fn open_guid_ioctl(
     out_len: u32,
 ) -> (NTSTATUS, usize) {
     const OWNER_GROUP_DACL: u32 = 0x7;
+    const SACL_SECURITY_INFORMATION: u32 = 0x8;
     let sysbuf = req.system_buffer();
     if sysbuf.is_null() || in_len < 24 || out_len < 24 {
         return (STATUS_INVALID_PARAMETER, 0);
@@ -657,7 +674,10 @@ fn open_guid_ioctl(
     if code == IOCTL_WMI_OPEN_GUID_FOR_QUERYSET && !WMI.lock().registry.registers(&guid) {
         return (STATUS_WMI_GUID_NOT_FOUND, 0);
     }
-    let custom_sd = registry_guid_sd(&guid);
+    let custom_sd = match registry_guid_sd(&guid) {
+        Ok(sd) => sd,
+        Err(e) => return (e.as_raw(), 0),
+    };
     let Some(sd_bytes) = custom_sd
         .as_deref()
         .or_else(|| WMI_GUID_DEFAULT_SD.try_get().map(Vec::as_slice))
@@ -681,12 +701,19 @@ fn open_guid_ioctl(
     else {
         return (STATUS_INSUFFICIENT_RESOURCES, 0);
     };
+    let has_sacl = nk_security::parse_relative(sd_bytes).is_some_and(|d| d.sacl().is_some());
+    let sd_info = OWNER_GROUP_DACL
+        | if has_sacl {
+            SACL_SECURITY_INFORMATION
+        } else {
+            0
+        };
     // SAFETY: `obj` is a freshly created `WMI_GUID_TYPE` object and `sd_bytes`
     // is a validated self-relative security descriptor.
     let sd_st = unsafe {
         crate::security::set_object_security_by_pointer(
             obj.as_ptr().cast(),
-            OWNER_GROUP_DACL,
+            sd_info,
             sd_bytes.as_ptr().cast(),
         )
     };

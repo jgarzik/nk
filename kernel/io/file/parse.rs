@@ -504,6 +504,13 @@ pub(crate) unsafe extern "C" fn parse_device(
     let rel_ptr = related.as_ref().map_or(core::ptr::null_mut(), ObRef::cast);
     // SAFETY: `file` is a fresh zeroed `FILE_OBJECT` exclusively owned before dispatch.
     unsafe { (*file).RelatedFileObject = rel_ptr };
+    if itself {
+        // SAFETY: `file` is a fresh NK-allocated `FILE_OBJECT` with an initialized `NkFileExt`.
+        if let Some(ext) = unsafe { super::ext_raw(file) } {
+            ext.direct_open
+                .store(true, core::sync::atomic::Ordering::Release);
+        }
+    }
     if request.create_options & (FILE_SYNCHRONOUS_IO_ALERT | FILE_SYNCHRONOUS_IO_NONALERT) != 0 {
         let sync_flags = FO_SYNCHRONOUS_IO
             | if request.create_options & FILE_SYNCHRONOUS_IO_ALERT != 0 {

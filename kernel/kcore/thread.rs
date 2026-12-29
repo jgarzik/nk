@@ -2356,7 +2356,6 @@ pub(crate) fn set_debug_regs(regs: arch::DebugRegs) {
 
 /// Read the head of the running thread's active `KeSaveExtendedProcessorState`
 /// chain (`XSTATE_SAVE.Prev` linked list).
-#[allow(dead_code)]
 pub(crate) fn xstate_save_head() -> *mut nk_ntabi::seh::x64::XSTATE_SAVE {
     let Some(me) = CurrentThread::get() else {
         return core::ptr::null_mut();
