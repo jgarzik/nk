@@ -154,6 +154,11 @@ static MOUNTS: PushLock<Vec<MountedHive>> = PushLock::ranked(
 static NEXT_MOUNT_ID: AtomicU64 = AtomicU64::new(1);
 static REGISTRY_INITIALIZED: nk_kcore::BootOnce<()> = nk_kcore::BootOnce::new();
 
+/// Whether `NtInitializeRegistry` has loaded the boot/default hives.
+pub(crate) fn is_initialized() -> bool {
+    REGISTRY_INITIALIZED.is_initialized()
+}
+
 fn next_mount_id() -> MountId {
     MountId(NEXT_MOUNT_ID.fetch_add(1, Ordering::Relaxed))
 }

@@ -14,7 +14,7 @@ use crate::rt::TryArc;
 use crate::syscall::capture::Requestor;
 use alloc::string::String;
 use alloc::vec::Vec;
-use nk_executive::locale::{self, EN_US, InfoError, Installed};
+use nk_executive::locale::{self, EN_US, InfoError, Installed, NlsIndex};
 use nk_ntabi::status::*;
 
 const LANGUAGE: &str = "Machine\\System\\CurrentControlSet\\Control\\Nls\\Language";
@@ -37,6 +37,9 @@ pub(crate) struct Locales {
     interface: u16,
     /// What `NtGetMUIRegistryInfo` returns, made when it is first asked for.
     pub(crate) info: Option<TryArc<Vec<u8>>>,
+    /// Locale lookup table parsed from `\SystemRoot\System32\locale.nls` once
+    /// that file is loaded.
+    pub(crate) nls: Option<TryArc<NlsIndex>>,
     /// The times the information was called out of date.
     generation: u32,
 }
@@ -47,9 +50,26 @@ pub(crate) static LOCALES: SpinLock<Locales> = SpinLock::new(
         system: EN_US as u32,
         interface: EN_US,
         info: None,
+        nls: None,
         generation: 1,
     },
 );
+
+/// Parse and cache the locale-name index from `\SystemRoot\System32\locale.nls`
+/// so `NtGetMUIRegistryInfo` resolves neutral and regional locale names.
+pub(crate) fn register_nls(blob: &[u8]) {
+    if LOCALES.lock().nls.is_some() {
+        return;
+    }
+    if let Ok(Some(index)) = NlsIndex::try_parse(blob)
+        && let Ok(shared) = TryArc::try_new(index)
+    {
+        let mut locales = LOCALES.lock();
+        if locales.nls.is_none() {
+            locales.nls = Some(shared);
+        }
+    }
+}
 
 /// Read the system's locale and its language from the registry.
 pub(crate) fn init() {
@@ -92,20 +112,40 @@ pub(crate) fn interface_language() -> u16 {
 }
 
 /// The locale of the user of the current process's session: what was last
-/// set there, or else what the registry has for the caller.
+/// set there, or else what the registry has for the process's own user.
+///
+/// Only caches a value that was actually read from the registry once
+/// `NtInitializeRegistry` has loaded the hives, so early boot queries (before
+/// the DEFAULT hive is mounted) and failed reads never pin the session to
+/// `en-US`, and an impersonating thread cannot pollute the session's locale.
 pub(crate) fn user() -> u32 {
     let Some(session) = session::current_session_ref().or_else(|| session::session_ref(0)) else {
         return system();
     };
-    let known = *session.user_locale.lock();
-    known.unwrap_or_else(|| {
-        let locale = user_key(INTERNATIONAL)
-            .and_then(|path| CallerKey::open(&path, KEY_QUERY_VALUE, false))
-            .and_then(|key| key.read("Locale"))
-            .and_then(locale_in)
-            .unwrap_or_else(|_| EN_US.into());
-        *session.user_locale.lock().get_or_insert(locale)
-    })
+    if let Some(known) = *session.user_locale.lock() {
+        return known;
+    }
+    let read = process_user_key(INTERNATIONAL)
+        .and_then(|path| CallerKey::open_as_process(&path, KEY_QUERY_VALUE, false))
+        .and_then(|key| key.read("Locale"))
+        .and_then(locale_in);
+    match read {
+        Ok(locale) => {
+            if registry::is_initialized() {
+                *session.user_locale.lock().get_or_insert(locale)
+            } else {
+                locale
+            }
+        }
+        Err(_) => EN_US.into(),
+    }
+}
+
+/// `below` in the calling process's own user registry hive (ignoring thread
+/// impersonation).
+fn process_user_key(below: &str) -> Result<String, NtError> {
+    let base = registry::try_process_user_path()?;
+    crate::rt::try_join_str(&base, "\\", below)
 }
 
 /// `below` in the calling user's part of the registry.
@@ -261,19 +301,45 @@ fn with_installed<R>(f: impl FnOnce(&[Installed<'_>]) -> Result<R, NtError>) -> 
     f(&installed)
 }
 
+/// Advance the MUI generation (`NtGetMUIRegistryInfo` flag 8 without flag 2)
+/// without re-reading the registry, matching Windows 10 19045.2006.
+pub(super) fn mark_out_of_date() -> NtResult {
+    let (existing, generation) = {
+        let mut locales = LOCALES.lock();
+        locales.generation = locales.generation.wrapping_add(1);
+        (locales.info.clone(), locales.generation)
+    };
+    if let Some(existing) = existing {
+        let mut copy = crate::rt::try_clone_slice(&existing)?;
+        locale::set_generation(&mut copy, generation);
+        let updated = TryArc::try_new(copy)?;
+        let mut locales = LOCALES.lock();
+        let old = if locales.generation == generation {
+            locales.info.replace(updated)
+        } else {
+            None
+        };
+        drop(locales);
+        drop(old);
+    }
+    Ok(NtSuccess::SUCCESS)
+}
+
 /// Read the installed languages from the registry again. With `out_of_date`
 /// the information also tells processes that what they have of it is old.
 pub(super) fn refresh(out_of_date: bool) -> Result<TryArc<Vec<u8>>, NtError> {
-    let (interface, generation) = {
+    let (interface, generation, nls) = {
         let mut locales = LOCALES.lock();
         locales.generation = locales.generation.wrapping_add(out_of_date.into());
-        (locales.interface, locales.generation)
+        (locales.interface, locales.generation, locales.nls.clone())
     };
     let info = with_installed(|installed| {
-        locale::registry_info(installed, interface, generation).map_err(|err| match err {
-            InfoError::NoMemory => nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES),
-            InfoError::Overflow => nk_ntabi::nt_err!(STATUS_UNSUCCESSFUL),
-        })
+        locale::registry_info_with_nls(installed, interface, generation, nls.as_deref()).map_err(
+            |err| match err {
+                InfoError::NoMemory => nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES),
+                InfoError::Overflow => nk_ntabi::nt_err!(STATUS_UNSUCCESSFUL),
+            },
+        )
     })?;
     let info = TryArc::try_new(info)?;
     let mut locales = LOCALES.lock();

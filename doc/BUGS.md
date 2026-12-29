@@ -67,15 +67,6 @@ with `0x80000003`, `Upfc.exe` with `0x80070005`, `MpCmdRun.exe` with
 `0xc0000142`, `SearchFilterHost.exe` with `0x8007000e`, each time the
 search indexer starts it. None of these is reduced to a cause.
 
-### The user's locale can be fixed to en-US for a whole session
-
-`user()` in `kernel/executive/locale.rs` keeps its first answer for the
-session. In session 0 `smss.exe` asks before `NtInitializeRegistry` loads
-the DEFAULT hive, so another locale in that hive is not seen. A failed read
-is kept as en-US too, and the key read is that of the token the asking
-thread impersonates. Keep only a value that was read, with the process's own
-token, once the hives are loaded.
-
 ### An object without references is used when `dwm.exe` ends
 
 Seen in one of seven long boots of an installed Windows 10, 193 seconds in:
@@ -172,22 +163,6 @@ transaction and then act like the calls without one: what is done through
 the key is seen by everybody before the transaction is committed, and
 stays when it is rolled back, although `NtRollbackRegistryTransaction` and
 `NtRollbackTransaction` succeed.
-
-### MUI information leaves out installed languages with other locale names
-
-`NtGetMUIRegistryInfo` knows the names of the languages Windows 10 is offered
-in (`lib/executive/locale.rs`) and takes any other key under
-`Control\MUI\UILanguages` for no language. Windows knows every locale name:
-measured on 19045, the neutral `de` (`Type` 0x111) gets a row as language
-0x407, and `es-419` and `en-001` get no row but have their names in the
-string table. `nkt.exe --locale` does not cover these three. The names and
-their identifiers are in `locale.nls`.
-
-### The effect of flag 8 of `NtGetMUIRegistryInfo` is partly assumed
-
-Windows was measured to raise the generation in the information. That it also
-reads the registry again, as flag 2 does, is NK's assumption
-(`kernel/executive/locale.rs`).
 
 ## Rules that rest on no measurement
 

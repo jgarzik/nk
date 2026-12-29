@@ -1411,16 +1411,33 @@ pub(crate) struct CallerKey(Held);
 
 impl CallerKey {
     /// Open the key at `path` below the registry's root, or with `create`
-    /// make it if it is not there, for `access`.
+    /// make it if it is not there, for `access`, using the calling thread's
+    /// effective token.
     pub(crate) fn open(path: &str, access: u32, create: bool) -> Result<Self, NtError> {
         let token = crate::security::token::snapshot_current_effective();
+        Self::open_with_token(path, access, create, token.as_ref())
+    }
+
+    /// As [`CallerKey::open`], authorized against the current process's own
+    /// primary token (ignoring any thread impersonation token).
+    pub(crate) fn open_as_process(path: &str, access: u32, create: bool) -> Result<Self, NtError> {
+        let token = crate::security::token::snapshot_current_primary();
+        Self::open_with_token(path, access, create, token.as_ref())
+    }
+
+    fn open_with_token(
+        path: &str,
+        access: u32,
+        create: bool,
+        caller_token: Option<&nk_security::token::Token>,
+    ) -> Result<Self, NtError> {
         let mut context = KeyParseContext {
             create,
             open_link: false,
             options: 0,
             class: &[],
             explicit_sd: Ok(None),
-            caller_token: token.as_ref(),
+            caller_token,
             is_new: false,
             asked: None,
         };
@@ -1453,6 +1470,27 @@ impl CallerKey {
     pub(crate) fn delete_value(&self, name: &str) -> NtResult {
         delete_value_on_handle(&self.0, &try_wide(name)?)
     }
+}
+
+/// Whether `NtInitializeRegistry` has loaded the boot/default hives.
+pub(crate) fn is_initialized() -> bool {
+    hive::is_initialized()
+}
+
+/// Fallibly build the key of the current process's own user (using the
+/// process's primary token, ignoring thread impersonation).
+pub(crate) fn try_process_user_path() -> Result<String, NtError> {
+    const SYSTEM: &str = "S-1-5-18";
+    let user = match crate::security::token::snapshot_current_primary() {
+        Some(token) => nk_security::sddl::try_sid_string(token.user.sid.as_slice())
+            .map_err(|_| nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES))?,
+        None => None,
+    };
+    let tail = match &user {
+        Some(sid) if sid != SYSTEM => sid.as_str(),
+        _ => ".DEFAULT",
+    };
+    crate::rt::try_join_str("User", "\\", tail)
 }
 
 /// Fallibly build the key of the calling thread's user, from the registry's

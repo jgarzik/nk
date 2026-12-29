@@ -455,7 +455,11 @@ pub(crate) fn get_mui_registry_info(
     }
     let room = data.len_checked()?;
     if flags & RETURN == 0 && flags != 0 {
-        locale::refresh(flags & OUT_OF_DATE != 0)?;
+        if flags & REFRESH != 0 {
+            locale::refresh(flags & OUT_OF_DATE != 0)?;
+        } else if flags & OUT_OF_DATE != 0 {
+            locale::mark_out_of_date()?;
+        }
         return Ok(NtSuccess::SUCCESS);
     }
     if (room == 0) != data.is_null() {

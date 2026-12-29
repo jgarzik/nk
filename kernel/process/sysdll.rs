@@ -539,6 +539,18 @@ fn map_cached_nls_file(
 pub(crate) fn map_locale_nls_into(
     process: &super::process::Process,
 ) -> Result<(u64, usize), NtError> {
+    if LOCALE_NLS.read().is_none()
+        && let Ok(bytes) = read_system_file("\\SystemRoot\\System32\\locale.nls")
+        && !bytes.is_empty()
+    {
+        crate::executive::locale::register_nls(&bytes);
+        let size = bytes.len();
+        let section = memory::view::create_pagefile_section_from_bytes(&bytes, PAGE_READONLY)?;
+        let mut guard = LOCALE_NLS.lock();
+        if guard.is_none() {
+            *guard = Some(CachedNlsBlob { section, size });
+        }
+    }
     map_cached_nls_file(
         process,
         &LOCALE_NLS,
