@@ -167,32 +167,48 @@ pub(crate) unsafe extern "C" fn KeSaveExtendedProcessorState(
         return STATUS_NOT_SUPPORTED;
     }
     let area_size = arch::xstate_area_size();
-    let ptr = if area_size > 0 {
-        let Ok(mut area) =
+    let area = if area_size > 0 {
+        let Ok(area) =
             memory::pool::PoolBox::try_new(u32::from_le_bytes(*b"XSta"), arch::XSaveArea::zeroed())
         else {
             return STATUS_INSUFFICIENT_RESOURCES;
         };
-        area.save_mask(mask);
-        area.into_raw()
+        Some(area)
     } else {
-        core::ptr::null_mut()
+        None
     };
-    // SAFETY: per the contract, `xstate_save` is a valid writable `XSTATE_SAVE`.
-    unsafe {
-        xstate_save.write(XSTATE_SAVE {
-            Prev: core::ptr::null_mut(),
-            Thread: super::super::thread::current().cast(),
-            Level: super::super::irql::current() as i8,
-            _pad: [0; 7],
-            XStateContext: XSTATE_CONTEXT {
-                Mask: mask,
-                Length: u32::try_from(area_size).unwrap_or(u32::MAX),
-                Reserved1: 0,
-                Area: ptr.cast(),
-                Buffer: ptr.cast(),
-            },
-        });
+    let cur_thread = super::super::thread::current().cast();
+    let level = super::super::irql::current() as i8;
+    // Save extended state and link `xstate_save` onto the current thread's
+    // active `XSTATE_SAVE` stack with interrupts off so no special kernel APC
+    // can observe half-linked state between `XSAVE` and list publication.
+    {
+        let _irq = arch::InterruptsOff::new();
+        let ptr = match area {
+            Some(mut area) => {
+                area.save_mask(mask);
+                area.into_raw()
+            }
+            None => core::ptr::null_mut(),
+        };
+        let prev = super::super::thread::xstate_save_head();
+        // SAFETY: per the contract, `xstate_save` is a valid writable `XSTATE_SAVE`.
+        unsafe {
+            xstate_save.write(XSTATE_SAVE {
+                Prev: prev,
+                Thread: cur_thread,
+                Level: level,
+                _pad: [0; 7],
+                XStateContext: XSTATE_CONTEXT {
+                    Mask: mask,
+                    Length: u32::try_from(area_size).unwrap_or(u32::MAX),
+                    Reserved1: 0,
+                    Area: ptr.cast(),
+                    Buffer: ptr.cast(),
+                },
+            });
+        }
+        let _ = super::super::thread::replace_xstate_save_head(xstate_save);
     }
     STATUS_SUCCESS
 }
@@ -210,6 +226,9 @@ pub(crate) unsafe extern "C" fn KeRestoreExtendedProcessorState(xstate_save: *mu
         return;
     }
     let ctx_off = core::mem::offset_of!(XSTATE_SAVE, XStateContext);
+    let prev_slot = xstate_save
+        .wrapping_byte_add(core::mem::offset_of!(XSTATE_SAVE, Prev))
+        .cast::<*mut XSTATE_SAVE>();
     let buffer_slot = xstate_save
         .wrapping_byte_add(ctx_off + core::mem::offset_of!(XSTATE_CONTEXT, Buffer))
         .cast::<*mut core::ffi::c_void>();
@@ -219,17 +238,52 @@ pub(crate) unsafe extern "C" fn KeRestoreExtendedProcessorState(xstate_save: *mu
     let area_slot = xstate_save
         .wrapping_byte_add(ctx_off + core::mem::offset_of!(XSTATE_CONTEXT, Area))
         .cast::<*mut core::ffi::c_void>();
-    // SAFETY: `xstate_save` was filled by a matching `KeSaveExtendedProcessorState`.
-    let raw = unsafe { buffer_slot.read() }.cast::<arch::XSaveArea>();
-    // SAFETY: `xstate_save` was filled by a matching `KeSaveExtendedProcessorState`.
-    let mask = unsafe { mask_slot.read() };
-    // SAFETY: `xstate_save` is caller-owned writable storage; clear pointers before freeing.
-    unsafe { area_slot.write(core::ptr::null_mut()) };
-    // SAFETY: `xstate_save` is caller-owned writable storage; clear pointers before freeing.
-    unsafe { buffer_slot.write(core::ptr::null_mut()) };
+    // Unlink `xstate_save` and restore hardware state atomically with
+    // interrupts off, then free the pool buffer after re-enabling interrupts.
+    let raw = {
+        let _irq = arch::InterruptsOff::new();
+        // SAFETY: `xstate_save` was filled by a matching `KeSaveExtendedProcessorState`.
+        let next_prev = unsafe { prev_slot.read() };
+        let head = super::super::thread::xstate_save_head();
+        if head == xstate_save {
+            let _ = super::super::thread::replace_xstate_save_head(next_prev);
+        } else {
+            let mut cur = head;
+            for _ in 0..64 {
+                if cur.is_null() {
+                    break;
+                }
+                let cur_prev_slot = cur
+                    .wrapping_byte_add(core::mem::offset_of!(XSTATE_SAVE, Prev))
+                    .cast::<*mut XSTATE_SAVE>();
+                // SAFETY: `cur` is a live `XSTATE_SAVE` node on this thread's active chain.
+                let cur_prev = unsafe { cur_prev_slot.read() };
+                if cur_prev == xstate_save {
+                    // SAFETY: unlinking `xstate_save` from its predecessor's `Prev` field.
+                    unsafe { cur_prev_slot.write(next_prev) };
+                    break;
+                }
+                cur = cur_prev;
+            }
+        }
+        // SAFETY: `xstate_save` was filled by a matching `KeSaveExtendedProcessorState`.
+        let raw = unsafe { buffer_slot.read() }.cast::<arch::XSaveArea>();
+        // SAFETY: `xstate_save` was filled by a matching `KeSaveExtendedProcessorState`.
+        let mask = unsafe { mask_slot.read() };
+        // SAFETY: `xstate_save` is caller-owned writable storage; clear pointers before freeing.
+        unsafe { prev_slot.write(core::ptr::null_mut()) };
+        // SAFETY: `xstate_save` is caller-owned writable storage; clear pointers before freeing.
+        unsafe { area_slot.write(core::ptr::null_mut()) };
+        // SAFETY: `xstate_save` is caller-owned writable storage; clear pointers before freeing.
+        unsafe { buffer_slot.write(core::ptr::null_mut()) };
+        if !raw.is_null() {
+            // SAFETY: `raw` is a live `XSaveArea` owned by `xstate_save` until freed below.
+            unsafe { (*raw).restore_mask(mask) };
+        }
+        raw
+    };
     if !raw.is_null() {
         // SAFETY: `raw` was produced by `PoolBox::into_raw` in `KeSaveExtendedProcessorState`.
-        let area = unsafe { memory::pool::PoolBox::from_raw(raw) };
-        area.restore_mask(mask);
+        drop(unsafe { memory::pool::PoolBox::from_raw(raw) });
     }
 }
