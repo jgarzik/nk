@@ -985,6 +985,103 @@ nk_user_stub_cb_dispatch:
     brk #0
     .globl nk_user_stub_cb_end
 nk_user_stub_cb_end:
+
+    .balign 16
+    .globl nk_user_stub_arm_ctx_target
+// EL0 target thread: load sentinel into x20, signal ready at [DATA_VA + 0x40],
+// and spin until controller thread suspends, inspects/mutates x20 + Pc, and
+// resumes us at `nk_user_stub_arm_ctx_resume`.
+nk_user_stub_arm_ctx_target:
+    mov x19, x0
+    movz x20, #0x7788
+    movk x20, #0x5566, lsl #16
+    movk x20, #0x3344, lsl #32
+    movk x20, #0x1122, lsl #48
+    mov w1, #1
+    str w1, [x19, #0x40]
+1:
+    yield
+    b 1b
+
+    .balign 16
+    .globl nk_user_stub_arm_ctx_resume
+nk_user_stub_arm_ctx_resume:
+    str x20, [x19, #0x48]
+    mov x0, xzr
+    mov x1, xzr
+    svc #83                             // nr::NtTerminateThread
+    brk #0
+
+    .balign 16
+    .globl nk_user_stub_arm_ctx_ctrl
+// EL0 controller thread: exercises NtSuspendThread, NtGetContextThread,
+// NtSetContextThread (including hw-bp refusal + live x20/Pc mutation),
+// NtResumeThread, and NtClose entirely from EL0.
+nk_user_stub_arm_ctx_ctrl:
+    mov x19, x0                         // DATA_VA
+    ldr x20, [x19, #0x50]               // target user thread handle
+    add x21, x19, #0x200                // CONTEXT buffer at DATA_VA + 0x200
+
+    // 1. NtSuspendThread(target_h, DATA_VA + 0x60)
+    mov x0, x20
+    add x1, x19, #0x60
+    svc #444                            // nr::NtSuspendThread
+    str w0, [x19, #0x68]
+
+    // 2. NtGetContextThread(target_h, ctx) with CONTEXT_FULL (0x0040_0007)
+    movz w9, #0x0007
+    movk w9, #0x0040, lsl #16
+    str w9, [x21, #0x00]
+    mov x0, x20
+    mov x1, x21
+    svc #242                            // nr::NtGetContextThread
+    str w0, [x19, #0x6c]
+    ldr x9, [x21, #0xa8]                // ctx.X[20]
+    str x9, [x19, #0x70]
+
+    // 3. Hardware-breakpoint refusal: CONTEXT_DEBUG_REGISTERS (0x0040_0008), Bcr[0] = 1
+    movz w9, #0x0008
+    movk w9, #0x0040, lsl #16
+    str w9, [x21, #0x00]
+    mov w9, #1
+    str w9, [x21, #0x318]               // ctx.Bcr[0]
+    mov x0, x20
+    mov x1, x21
+    svc #395                            // nr::NtSetContextThread
+    str w0, [x19, #0x80]
+    str wzr, [x21, #0x318]
+
+    // 4. Mutate X[20] and Pc, then NtSetContextThread(target_h, ctx)
+    movz w9, #0x0003                    // CONTEXT_CONTROL | CONTEXT_INTEGER
+    movk w9, #0x0040, lsl #16
+    str w9, [x21, #0x00]
+    movz x9, #0xbeef
+    movk x9, #0xdead, lsl #16
+    movk x9, #0xbabe, lsl #32
+    movk x9, #0xcafe, lsl #48
+    str x9, [x21, #0xa8]                // ctx.X[20]
+    ldr x9, [x19, #0x58]                // resume_va
+    str x9, [x21, #0x108]               // ctx.Pc
+    mov x0, x20
+    mov x1, x21
+    svc #395                            // nr::NtSetContextThread
+    str w0, [x19, #0x78]
+
+    // 5. NtResumeThread(target_h, DATA_VA + 0x64)
+    mov x0, x20
+    add x1, x19, #0x64
+    svc #82                             // nr::NtResumeThread
+    str w0, [x19, #0x7c]
+
+    // 6. NtClose(target_h) and exit
+    mov x0, x20
+    svc #15                             // nr::NtClose
+    mov x0, xzr
+    mov x1, xzr
+    svc #83                             // nr::NtTerminateThread
+    brk #0
+    .globl nk_user_stub_arm_ctx_end
+nk_user_stub_arm_ctx_end:
     .text
 "#
     );
@@ -1012,6 +1109,14 @@ nk_user_stub_cb_end:
         static nk_user_stub_avx_ctx: u8;
         #[cfg(target_arch = "x86_64")]
         static nk_user_stub_avx_ctx_end: u8;
+        #[cfg(target_arch = "aarch64")]
+        static nk_user_stub_arm_ctx_target: u8;
+        #[cfg(target_arch = "aarch64")]
+        static nk_user_stub_arm_ctx_resume: u8;
+        #[cfg(target_arch = "aarch64")]
+        static nk_user_stub_arm_ctx_ctrl: u8;
+        #[cfg(target_arch = "aarch64")]
+        static nk_user_stub_arm_ctx_end: u8;
         static nk_user_stub_gs_waiter: u8;
         static nk_user_stub_gs_waiter_end: u8;
         static nk_user_stub_gs_clobber: u8;
@@ -1492,6 +1597,138 @@ nk_user_stub_cb_end:
         Ok(())
     }
 
+    #[cfg(target_arch = "aarch64")]
+    #[inline(never)]
+    fn test_arm64_el0_context(
+        proc: *mut process::Process,
+        code_pa: memory::Pa,
+        data_pa: memory::Pa,
+    ) -> Result<(), &'static str> {
+        // SAFETY: `nk_user_stub_arm_ctx_target..end` is a valid `.rdata` stub;
+        // `code_pa` and `data_pa` are owned by this test.
+        let (resume_off, ctrl_off) = unsafe {
+            let start = &raw const nk_user_stub_arm_ctx_target;
+            let resume = &raw const nk_user_stub_arm_ctx_resume;
+            let ctrl = &raw const nk_user_stub_arm_ctx_ctrl;
+            let end = &raw const nk_user_stub_arm_ctx_end;
+            let len = end.offset_from(start) as usize;
+            assert!(len <= memory::PAGE_SIZE);
+            let dst = memory::phys_to_virt(code_pa);
+            core::ptr::write_bytes(dst, 0, memory::PAGE_SIZE);
+            core::ptr::copy_nonoverlapping(start, dst, len);
+            arch::sync_icache(dst.addr(), memory::PAGE_SIZE);
+            let data = memory::phys_to_virt(data_pa);
+            core::ptr::write_bytes(data.add(0x40), 0, 0x560);
+            (
+                resume.offset_from(start) as u64,
+                ctrl.offset_from(start) as usize,
+            )
+        };
+
+        let target = thread::create_unstarted(
+            enter_user_trampoline,
+            0,
+            thread::NORMAL_PRIORITY,
+            thread::ANYWHERE,
+        )?;
+        // SAFETY: `target` is unstarted and `proc` is live.
+        unsafe {
+            thread::assign_process(&target, &*proc);
+            thread::set_teb(&target, TEB_VA);
+        }
+        thread::Thread::begin(&target);
+        // SAFETY: spin until EL0 target loads x20 and sets `[DATA_VA + 0x40] = 1`.
+        unsafe {
+            let ready = memory::phys_to_virt(data_pa)
+                .add(0x40)
+                .cast::<core::sync::atomic::AtomicU32>();
+            while (*ready).load(core::sync::atomic::Ordering::Acquire) == 0 {
+                thread::yield_now();
+            }
+        }
+
+        // Insert a user-mode thread handle into `proc`'s handle table so the
+        // EL0 controller thread can suspend/inspect/mutate/resume `target`.
+        let mut apc_state = core::mem::MaybeUninit::<nk_ntabi::ke::KAPC_STATE>::zeroed();
+        // SAFETY: attaching to our live user process `proc`.
+        unsafe { crate::process::exports::KeStackAttachProcess(proc, apc_state.as_mut_ptr()) };
+        let user_h_res = crate::object::handle::PendingHandle::reserve_typed(
+            &target,
+            0x001F_FFFF,
+            nk_object::handles::Attributes::requested(0),
+            false,
+        )
+        .and_then(|p| p.publish());
+        // SAFETY: matching detach for `KeStackAttachProcess` above.
+        unsafe { crate::process::exports::KeUnstackDetachProcess(apc_state.as_mut_ptr()) };
+        let Ok(user_h) = user_h_res else {
+            target.request_terminate(0);
+            // SAFETY: `target` is live.
+            unsafe { wait::wait(Some(target.as_ptr().cast()), None) };
+            drop(target);
+            return Err("failed to create user handle for arm64 EL0 context target");
+        };
+
+        // SAFETY: publishing handle and resume VA into our owned `data_pa`.
+        unsafe {
+            let data = memory::phys_to_virt(data_pa);
+            data.add(0x50).cast::<u64>().write(user_h.as_u64());
+            data.add(0x58).cast::<u64>().write(CODE_VA + resume_off);
+        }
+
+        let ctrl = thread::create_unstarted(
+            enter_user_trampoline,
+            ctrl_off,
+            thread::NORMAL_PRIORITY,
+            thread::ANYWHERE,
+        )?;
+        // SAFETY: `ctrl` is unstarted and `proc` is live.
+        unsafe {
+            thread::assign_process(&ctrl, &*proc);
+            thread::set_teb(&ctrl, TEB_VA);
+        }
+        thread::Thread::begin(&ctrl);
+        // SAFETY: `ctrl` and `target` are live referenced threads.
+        unsafe {
+            wait::wait(Some(ctrl.as_ptr().cast()), None);
+            wait::wait(Some(target.as_ptr().cast()), None);
+        }
+        drop(ctrl);
+        drop(target);
+
+        // SAFETY: reading EL0-recorded results from our owned `data_pa`.
+        let (prev_susp, prev_res, st_susp, st_get, read_x20, st_set, st_res, st_bad_bp, final_x20) = unsafe {
+            let data = memory::phys_to_virt(data_pa);
+            (
+                data.add(0x60).cast::<u32>().read(),
+                data.add(0x64).cast::<u32>().read(),
+                data.add(0x68).cast::<i32>().read(),
+                data.add(0x6c).cast::<i32>().read(),
+                data.add(0x70).cast::<u64>().read(),
+                data.add(0x78).cast::<i32>().read(),
+                data.add(0x7c).cast::<i32>().read(),
+                data.add(0x80).cast::<i32>().read(),
+                data.add(0x48).cast::<u64>().read(),
+            )
+        };
+        if st_susp != STATUS_SUCCESS || prev_susp != 0 {
+            return Err("arm64 EL0 NtSuspendThread failed");
+        }
+        if st_get != STATUS_SUCCESS || read_x20 != 0x1122_3344_5566_7788 {
+            return Err("arm64 EL0 NtGetContextThread did not read live X20");
+        }
+        if st_bad_bp != nk_ntabi::status::STATUS_NOT_SUPPORTED {
+            return Err("arm64 EL0 NtSetContextThread did not refuse hardware breakpoint");
+        }
+        if st_set != STATUS_SUCCESS || st_res != STATUS_SUCCESS || prev_res != 1 {
+            return Err("arm64 EL0 NtSetContextThread / NtResumeThread failed");
+        }
+        if final_x20 != 0xCAFE_BABE_DEAD_BEEF {
+            return Err("arm64 EL0 NtSetContextThread did not apply mutated X20/Pc");
+        }
+        Ok(())
+    }
+
     pub(super) fn run() -> Result<(), &'static str> {
         let proc_ref = process::create_minimal(b"stub.exe", process::system_ref(), false)
             .map_err(|_| "failed to create stub user process")?;
@@ -1742,6 +1979,10 @@ nk_user_stub_cb_end:
                 test_x64_debug_regs(proc, code_pa, data_pa)?;
                 test_x64_context_xstate(proc, code_pa, data_pa, avx_pattern)?;
             }
+
+            // Arm64 EL0 NtSuspendThread / NtGetContextThread / NtSetContextThread / NtResumeThread.
+            #[cfg(target_arch = "aarch64")]
+            test_arm64_el0_context(proc, code_pa, data_pa)?;
 
             // Arch check: `SystemProcessorInformation` must report native
             // `ProcessorArchitecture` (9 on x86-64, 12 on arm64).

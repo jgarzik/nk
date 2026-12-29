@@ -517,6 +517,15 @@ const DR7_USER_MASK: u64 = 0xFFFF_0355;
 const DR7_LOCAL_ENABLE_MASK: u64 = 0x55;
 
 impl DebugRegs {
+    /// Zero-initialized debug registers (no breakpoints active).
+    pub(crate) const fn empty() -> Self {
+        Self {
+            dr: [0; 4],
+            dr6: 0,
+            dr7: 0,
+        }
+    }
+
     /// Whether any local hardware breakpoint/watchpoint is enabled (`L0..L3`).
     #[inline]
     pub(crate) const fn is_active(self) -> bool {

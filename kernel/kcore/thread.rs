@@ -1947,7 +1947,7 @@ fn allocate(
             segments_in_use: nk_kcore::OwnerCell::new(0),
             stranded_count: nk_kcore::OwnerCell::new(0),
             force_iret: nk_kcore::OwnerCell::new(false),
-            debug_regs: nk_kcore::OwnerCell::new(arch::DebugRegs::default()),
+            debug_regs: nk_kcore::OwnerCell::new(arch::DebugRegs::empty()),
             terminating: AtomicBool::new(false),
             apc_irql_stack: core::cell::UnsafeCell::new(nk_kcore::IrqlStack::new()),
         },
@@ -2335,7 +2335,7 @@ pub(crate) fn take_force_iret() -> bool {
 #[allow(dead_code)]
 pub(crate) fn debug_regs() -> arch::DebugRegs {
     let Some(me) = CurrentThread::get() else {
-        return arch::DebugRegs::default();
+        return arch::DebugRegs::empty();
     };
     let irq = arch::InterruptsOff::new();
     me.thread().debug_regs.get(&irq)

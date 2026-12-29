@@ -25,6 +25,12 @@ use nk_ntabi::thread as thread_layout;
 #[derive(Clone, Copy, Default)]
 pub(crate) struct DebugRegs;
 
+impl DebugRegs {
+    pub(crate) const fn empty() -> Self {
+        Self
+    }
+}
+
 /// Placeholder extended-state context payload on aarch64 (zero-sized).
 #[derive(Clone, Copy, Default)]
 pub(crate) struct ContextXState;

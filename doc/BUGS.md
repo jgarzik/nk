@@ -117,12 +117,6 @@ In a PowerShell process Windows 10 19045 refused, with
 natively started `nkt.exe` it accepted every value. What tells the two apart
 was not found, and NK accepts every value.
 
-### The arm64 user context is not proved in user mode
-
-No arm64 scenario runs a user-mode program that suspends threads or reads
-contexts; the arm64 side of `kernel/kcore/suspend.rs` is compiled and its
-trap paths booted only.
-
 ## Executive and object manager
 
 ### Kernel-mode waits on some handles are refused
