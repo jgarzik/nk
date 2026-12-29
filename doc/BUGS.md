@@ -76,19 +76,6 @@ is kept as en-US too, and the key read is that of the token the asking
 thread impersonates. Keep only a value that was read, with the process's own
 token, once the hives are loaded.
 
-### A hard error of the default port's owner can wait for itself
-
-`raise` in `kernel/executive/harderror.rs` sends an error of `csrss.exe` to
-the port `csrss.exe` serves and waits without limit. If the serving thread
-raises it, that thread and every later hard error hang. What Windows does
-there was not measured.
-
-### A hard error's strings reach the console unescaped
-
-`texts` in `kernel/executive/harderror.rs` prints a program's strings with
-their control characters, so any program can write lines to the serial log
-that look like the kernel's own, a bugcheck's among them.
-
 ### An object without references is used when `dwm.exe` ends
 
 Seen in one of seven long boots of an installed Windows 10, 193 seconds in:

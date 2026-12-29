@@ -44,6 +44,11 @@ pub(crate) fn default_port() -> Option<ObRef<AlpcPort>> {
     STATE.read().hard_error_port.clone()
 }
 
+/// Whether `pid` is the process that created `port`.
+pub(crate) fn is_owner(port: &ObRef<AlpcPort>, pid: usize) -> bool {
+    port.owner_pid == pid
+}
+
 /// The port behind `port`, to be a process's exception port.
 pub(crate) fn reference_port(rq: &Requestor<'_>, port: Handle) -> Result<ObRef<AlpcPort>, NtError> {
     Ok(handle::lookup::<AlpcPort, NoAccess>(port, rq)?.into_inner())

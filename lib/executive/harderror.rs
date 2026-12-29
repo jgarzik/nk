@@ -2,6 +2,11 @@
 //! errors go to is asked: which arguments are refused, whether the error
 //! is reported at all, the message, and the answer in the reply.
 
+extern crate alloc;
+
+use alloc::collections::TryReserveError;
+use alloc::string::String;
+use core::fmt::Write as _;
 use nk_ntabi::alpc::PORT_MESSAGE;
 use nk_ntabi::harderror::*;
 use nk_ntabi::status::NTSTATUS;
@@ -101,6 +106,53 @@ impl HardError {
     }
 }
 
+/// Append a UTF-16 hard-error parameter string to `out`, quoted and with all
+/// control characters, quotes, and backslashes escaped so a user program
+/// cannot inject raw newlines, ANSI escapes, or fake kernel lines into the
+/// console log.
+pub fn append_escaped_log(units: &[u16], out: &mut String) -> Result<(), TryReserveError> {
+    out.try_reserve(units.len().saturating_add(3))?;
+    out.push('"');
+    for decoded in core::char::decode_utf16(units.iter().copied()) {
+        let ch = decoded.unwrap_or(core::char::REPLACEMENT_CHARACTER);
+        match ch {
+            '\\' => {
+                out.try_reserve(2)?;
+                out.push_str("\\\\");
+            }
+            '"' => {
+                out.try_reserve(2)?;
+                out.push_str("\\\"");
+            }
+            '\n' => {
+                out.try_reserve(2)?;
+                out.push_str("\\n");
+            }
+            '\r' => {
+                out.try_reserve(2)?;
+                out.push_str("\\r");
+            }
+            '\t' => {
+                out.try_reserve(2)?;
+                out.push_str("\\t");
+            }
+            c if c.is_control() => {
+                out.try_reserve(10)?;
+                if write!(out, "\\u{{{:x}}}", u32::from(c)).is_err() {
+                    out.push('?');
+                }
+            }
+            c => {
+                out.try_reserve(c.len_utf8())?;
+                out.push(c);
+            }
+        }
+    }
+    out.try_reserve(2)?;
+    out.push_str("\" ");
+    Ok(())
+}
+
 /// The answer in a reply whose body is `reply`. One too short to hold an
 /// answer, or whose answer is none that exists, returns to the caller.
 pub fn response(reply: &[u8]) -> u32 {
@@ -124,6 +176,23 @@ mod tests {
         parameters: [0x1234, 0x5678, 9, 9, 9],
         options: OPTION_OK,
     };
+
+    #[test]
+    fn escaped_log_strips_raw_control_characters() {
+        let evil: alloc::vec::Vec<u16> = "ok\r\nBUGCHECK: fake\t\x1b[31m\x00\"\\end\u{0085}"
+            .encode_utf16()
+            .collect();
+        let mut out = String::new();
+        append_escaped_log(&evil, &mut out).unwrap();
+        assert!(
+            !out.chars().any(char::is_control),
+            "raw control char: {out:?}"
+        );
+        assert_eq!(
+            out,
+            "\"ok\\r\\nBUGCHECK: fake\\t\\u{1b}[31m\\u{0}\\\"\\\\end\\u{85}\" "
+        );
+    }
 
     #[test]
     fn arguments_are_refused_as_windows_refuses_them() {
