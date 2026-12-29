@@ -337,6 +337,39 @@ pub(super) fn access() -> Result<(), &'static str> {
     if sd_need < 20 {
         return Err("NtQuerySecurityObject on NTFS file returned an empty descriptor");
     }
+    // Opening the volume itself (`\??\C:`, `FileName.Length == 0` with a
+    // mounted `Vpb`) must query the volume device's security descriptor via
+    // `device::security_procedure` rather than NTFS's root directory SD.
+    {
+        const OWNER_GROUP_DACL: u32 = 7;
+        let (vol_h, _) = file::open(&OpenRequest {
+            desired_access: 0x0012_0080, // SYNCHRONIZE | READ_CONTROL | FILE_READ_ATTRIBUTES
+            share_access: 7,
+            ..OpenRequest::new("\\??\\C:")
+        })
+        .map_err(|_| "opening volume \\??\\C: failed")?;
+        let mut vol_sd = [0u8; 512];
+        let mut vol_need = 0u32;
+        // SAFETY: `vol_h` is a valid kernel handle and stack buffers are writable.
+        let vol_qst = unsafe {
+            crate::syscall::nt::NtQuerySecurityObject(
+                nk_ntabi::ob::Handle::from_u64(vol_h),
+                OWNER_GROUP_DACL,
+                vol_sd.as_mut_ptr().cast(),
+                vol_sd.len() as u32,
+                &raw mut vol_need,
+            )
+        };
+        file::close(vol_h);
+        expect(
+            "querying volume \\??\\C: descriptor",
+            vol_qst,
+            STATUS_SUCCESS,
+        )?;
+        if vol_need < 20 {
+            return Err("NtQuerySecurityObject on volume \\??\\C: returned an empty descriptor");
+        }
+    }
     // Verify `NtCreateFile` forwards `OBJECT_ATTRIBUTES.SecurityDescriptor` to
     // `ntfs.sys` via `ACCESS_STATE.SecurityDescriptor` (creating a file with
     // `D:P(D;;FA;;;WD)` immediately denies a user-mode open).

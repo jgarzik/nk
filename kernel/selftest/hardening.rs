@@ -1005,9 +1005,36 @@ mod x64 {
                     SecurityQualityOfService: core::ptr::null_mut(),
                 });
                 wmi_blk_ptr.write(guid_oa_ptr.addr() as u64);
-                wmi_blk_ptr.add(1).write(0x4); // WMIGUID_NOTIFICATION
+                wmi_blk_ptr.add(1).write(0x0002_0004); // READ_CONTROL | WMIGUID_NOTIFICATION
                 wmi_blk_ptr.add(2).write(0);
             }
+            // 1) `IOCTL_WMI_OPEN_GUID_FOR_QUERYSET` (`0x22413C`) on an
+            //    unregistered GUID must fail with `STATUS_WMI_GUID_NOT_FOUND`.
+            let st_wmi_unreg = as_user_mode(|| {
+                // SAFETY: valid user pointers in `user_page`.
+                unsafe {
+                    crate::syscall::nt::NtDeviceIoControlFile(
+                        wmi_fh,
+                        nk_ntabi::ob::Handle::NULL,
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                        iosb_ptr,
+                        0x0022_413C,
+                        wmi_blk_ptr.cast(),
+                        24,
+                        wmi_blk_ptr.cast(),
+                        24,
+                    )
+                }
+            });
+            if st_wmi_unreg != STATUS_WMI_GUID_NOT_FOUND {
+                let _ = as_user_mode(|| crate::syscall::nt::NtClose(wmi_fh));
+                return Err(
+                    "IOCTL_WMI_OPEN_GUID_FOR_QUERYSET succeeded for an unregistered WMI GUID",
+                );
+            }
+            // 2) `IOCTL_WMI_OPEN_GUID_FOR_EVENTS` (`0x224140`) succeeds for
+            //    privileged callers and attaches the default WMI GUID SD.
             let st_wmi_ioctl = as_user_mode(|| {
                 // SAFETY: valid user pointers in `user_page`.
                 unsafe {
@@ -1027,6 +1054,168 @@ mod x64 {
             });
             // SAFETY: reading handle returned in `WMIOPENGUIDBLOCK.Handle`.
             let wmi_guid_h = unsafe { wmi_blk_ptr.add(2).read() };
+            let st_guid_sd = if st_wmi_ioctl == STATUS_SUCCESS && wmi_guid_h != 0 {
+                as_user_mode(|| {
+                    // SAFETY: `io_buf` (256 B) and `needed_ptr` are writable user slots.
+                    unsafe {
+                        crate::syscall::nt::NtQuerySecurityObject(
+                            nk_ntabi::ob::Handle::from_u64(wmi_guid_h),
+                            0x7,
+                            io_buf.cast(),
+                            256,
+                            needed_ptr,
+                        )
+                    }
+                })
+            } else {
+                STATUS_UNSUCCESSFUL
+            };
+            // SAFETY: `needed_ptr` written by `NtQuerySecurityObject`.
+            let guid_sd_len = unsafe { needed_ptr.read() };
+            // 3) Under a Built-in Users-restricted token, requesting
+            //    `GENERIC_ALL` or `WMIGUID_NOTIFICATION` must be denied
+            //    (`STATUS_ACCESS_DENIED`), while `0x800` (`TRACELOG_REGISTER_GUIDS`,
+            //    granted to `BU`) is allowed.
+            let (st_unpriv_deny, st_unpriv_allow) = {
+                #[repr(C)]
+                struct OneGroup {
+                    count: u32,
+                    _pad: u32,
+                    sid: *const u8,
+                    attrs: u32,
+                    _pad2: u32,
+                }
+                const BUILTIN_USERS: [u8; 16] =
+                    [1, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 0x21, 2, 0, 0];
+                let mut cur_tok = nk_ntabi::ob::Handle::NULL;
+                // SAFETY: kernel-mode `NtOpenProcessToken` on current process.
+                let st_pt = unsafe {
+                    crate::syscall::nt::NtOpenProcessToken(
+                        nk_ntabi::ob::Handle::from_raw((-1isize) as *mut c_void),
+                        0x000F_01FF,
+                        &raw mut cur_tok,
+                    )
+                };
+                let mut filtered = nk_ntabi::ob::Handle::NULL;
+                let mut r_groups = OneGroup {
+                    count: 1,
+                    _pad: 0,
+                    sid: BUILTIN_USERS.as_ptr(),
+                    attrs: 0,
+                    _pad2: 0,
+                };
+                let st_ft = if st_pt == STATUS_SUCCESS {
+                    // SAFETY: kernel-mode `NtFilterToken` with `DISABLE_MAX_PRIVILEGE` + `BU` restricted SID.
+                    unsafe {
+                        crate::syscall::nt::NtFilterToken(
+                            cur_tok,
+                            1, // DISABLE_MAX_PRIVILEGE
+                            core::ptr::null_mut(),
+                            core::ptr::null_mut(),
+                            (&raw mut r_groups).cast(),
+                            &raw mut filtered,
+                        )
+                    }
+                } else {
+                    st_pt
+                };
+                if st_pt == STATUS_SUCCESS {
+                    let _ = zw::ZwClose(cur_tok);
+                }
+                if st_ft == STATUS_SUCCESS && !filtered.is_null() {
+                    let mut tok_obj: *mut c_void = core::ptr::null_mut();
+                    // SAFETY: referencing newly created `filtered` token object.
+                    let st_ref = unsafe {
+                        crate::object::exports::ObReferenceObjectByHandle(
+                            filtered,
+                            0,
+                            (&raw const crate::object::object::TOKEN_TYPE).cast(),
+                            0, // KernelMode
+                            &raw mut tok_obj,
+                            core::ptr::null_mut(),
+                        )
+                    };
+                    let _ = zw::ZwClose(filtered);
+                    if st_ref == STATUS_SUCCESS && !tok_obj.is_null() {
+                        let cur_thr = crate::kcore::thread::CurrentThread::current().ptr();
+                        // SAFETY: impersonating `tok_obj` at `SecurityImpersonation` (2) on current thread.
+                        let st_imp = unsafe {
+                            crate::security::exports::PsImpersonateClient(
+                                cur_thr,
+                                tok_obj.cast(),
+                                0,
+                                0,
+                                2,
+                            )
+                        };
+                        // SAFETY: releasing our reference to `tok_obj`.
+                        unsafe { object::dereference(tok_obj.cast()) };
+                        if st_imp == STATUS_SUCCESS {
+                            // SAFETY: writing `DesiredAccess = GENERIC_ALL` into user scratch.
+                            unsafe {
+                                wmi_blk_ptr.add(1).write(0x1000_0000);
+                                wmi_blk_ptr.add(2).write(0);
+                            }
+                            let deny = as_user_mode(|| {
+                                // SAFETY: valid user pointers in `user_page`.
+                                unsafe {
+                                    crate::syscall::nt::NtDeviceIoControlFile(
+                                        wmi_fh,
+                                        nk_ntabi::ob::Handle::NULL,
+                                        core::ptr::null_mut(),
+                                        core::ptr::null_mut(),
+                                        iosb_ptr,
+                                        0x0022_4140,
+                                        wmi_blk_ptr.cast(),
+                                        24,
+                                        wmi_blk_ptr.cast(),
+                                        24,
+                                    )
+                                }
+                            });
+                            // SAFETY: writing `DesiredAccess = 0x800` (`TRACELOG_REGISTER_GUIDS`) into user scratch.
+                            unsafe {
+                                wmi_blk_ptr.add(1).write(0x800);
+                                wmi_blk_ptr.add(2).write(0);
+                            }
+                            let allow = as_user_mode(|| {
+                                // SAFETY: valid user pointers in `user_page`.
+                                unsafe {
+                                    crate::syscall::nt::NtDeviceIoControlFile(
+                                        wmi_fh,
+                                        nk_ntabi::ob::Handle::NULL,
+                                        core::ptr::null_mut(),
+                                        core::ptr::null_mut(),
+                                        iosb_ptr,
+                                        0x0022_4140,
+                                        wmi_blk_ptr.cast(),
+                                        24,
+                                        wmi_blk_ptr.cast(),
+                                        24,
+                                    )
+                                }
+                            });
+                            // SAFETY: reading handle returned in `WMIOPENGUIDBLOCK.Handle`.
+                            let bu_h = unsafe { wmi_blk_ptr.add(2).read() };
+                            if allow == STATUS_SUCCESS && bu_h != 0 {
+                                let _ = as_user_mode(|| {
+                                    crate::syscall::nt::NtClose(nk_ntabi::ob::Handle::from_u64(
+                                        bu_h,
+                                    ))
+                                });
+                            }
+                            crate::security::exports::PsRevertToSelf();
+                            (deny, allow)
+                        } else {
+                            (st_imp, st_imp)
+                        }
+                    } else {
+                        (st_ref, st_ref)
+                    }
+                } else {
+                    (st_ft, st_ft)
+                }
+            };
             // Querying security on a direct device file handle delegates through
             // `FILE_TYPE::security_procedure` to `\Device\WMIDataDevice`'s SD.
             let st_wmi_sec = as_user_mode(|| {
@@ -1049,6 +1238,17 @@ mod x64 {
             }
             if st_wmi_ioctl != STATUS_SUCCESS || wmi_guid_h == 0 {
                 return Err("IOCTL_WMI_OPEN_GUID_FOR_EVENTS failed on \\??\\WMIDataDevice");
+            }
+            if st_guid_sd != STATUS_SUCCESS || guid_sd_len < 80 {
+                return Err("NtQuerySecurityObject(WmiGuid) did not return default WMI GUID SD");
+            }
+            if st_unpriv_deny != STATUS_ACCESS_DENIED {
+                return Err(
+                    "unprivileged IOCTL_WMI_OPEN_GUID_FOR_EVENTS(GENERIC_ALL) was not denied",
+                );
+            }
+            if st_unpriv_allow != STATUS_SUCCESS {
+                return Err("Built-in Users IOCTL_WMI_OPEN_GUID_FOR_EVENTS(0x800) was denied");
             }
             let st_wmi_close = as_user_mode(|| {
                 crate::syscall::nt::NtClose(nk_ntabi::ob::Handle::from_u64(wmi_guid_h))

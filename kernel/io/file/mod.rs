@@ -169,18 +169,22 @@ pub(crate) unsafe extern "C" fn security_procedure(
 
 /// Return `(file->DeviceObject, is_direct_device_open)` for `file`.
 ///
+/// Matches Windows 10 19045.2006: both direct device opens (`Vpb == null`) and
+/// direct volume opens (`\??\C:`, where `Vpb != null` but `FileName.Length == 0`
+/// and `RelatedFileObject == null`) delegate security operations to
+/// `file->DeviceObject`'s security descriptor rather than the mounted
+/// filesystem.
+///
 /// # Safety
 /// `file` must be a live `FILE_OBJECT`.
 unsafe fn direct_device_of(file: *mut FILE_OBJECT) -> (*mut DEVICE_OBJECT, bool) {
     // SAFETY: per the contract.
     let dev = unsafe { (*file).DeviceObject };
     // SAFETY: per the contract.
-    let vpb = unsafe { (*file).Vpb };
-    // SAFETY: per the contract.
     let name_len = unsafe { (*file).FileName.Length };
     // SAFETY: per the contract.
     let related = unsafe { (*file).RelatedFileObject };
-    let direct = !dev.is_null() && vpb.is_null() && name_len == 0 && related.is_null();
+    let direct = !dev.is_null() && name_len == 0 && related.is_null();
     (dev, direct)
 }
 
