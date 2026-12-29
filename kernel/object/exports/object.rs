@@ -1124,8 +1124,11 @@ pub(crate) unsafe extern "C" fn ObfDereferenceObject(object: *mut c_void) -> isi
 /// # Safety
 /// `object` is an object the caller holds a reference to.
 pub(crate) unsafe extern "C" fn ObfReferenceObject(object: *mut c_void) -> isize {
+    let body = object.cast::<u8>();
     // SAFETY: per the contract.
-    referenced(unsafe { reference(object.cast()) })
+    let count = unsafe { reference(body) };
+    // SAFETY: `body` is a live OB object whose header was just referenced.
+    unsafe { referenced(body, count) }
 }
 
 /// [`ObReferenceObjectByPointer`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-obreferenceobjectbypointer):
@@ -1156,8 +1159,11 @@ pub(crate) unsafe extern "C" fn ObReferenceObjectByPointer(
     if !acceptable {
         return nk_ntabi::status::STATUS_OBJECT_TYPE_MISMATCH;
     }
+    let body = object.cast::<u8>();
     // SAFETY: caller guarantees `object` is a live referenced OB object.
-    referenced(unsafe { reference(object.cast()) });
+    let count = unsafe { reference(body) };
+    // SAFETY: `body` is a live OB object whose header was just referenced.
+    unsafe { referenced(body, count) };
     nk_ntabi::status::STATUS_SUCCESS
 }
 
@@ -1170,8 +1176,11 @@ pub(crate) unsafe extern "C" fn ObReferenceObjectByPointer(
 /// # Safety
 /// As [`ObfReferenceObject`].
 pub(crate) unsafe extern "C" fn ObfReferenceObjectWithTag(object: *mut c_void, _tag: u32) -> isize {
+    let body = object.cast::<u8>();
     // SAFETY: per the contract.
-    referenced(unsafe { reference(object.cast()) })
+    let count = unsafe { reference(body) };
+    // SAFETY: `body` is a live OB object whose header was just referenced.
+    unsafe { referenced(body, count) }
 }
 
 /// [`ObfDereferenceObjectWithTag`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-obfdereferenceobjectwithtag):

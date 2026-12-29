@@ -2158,6 +2158,21 @@ pub(crate) unsafe fn type_of(body: *mut u8) -> &'static ObjectType {
     }
 }
 
+/// Zero-allocation formatter for an object type's UTF-16 name inside bugchecks.
+struct TypeName<'a>(&'a [u16]);
+
+impl core::fmt::Display for TypeName<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        for ch in core::char::decode_utf16(self.0.iter().copied()) {
+            f.write_str(
+                ch.unwrap_or(core::char::REPLACEMENT_CHARACTER)
+                    .encode_utf8(&mut [0u8; 4]),
+            )?;
+        }
+        Ok(())
+    }
+}
+
 /// Take a reference. Returns the new count.
 ///
 /// # Safety
@@ -2168,8 +2183,11 @@ pub(crate) unsafe fn reference(body: *mut u8) -> i64 {
     // SAFETY: per the contract. Check 0->1 resurrection and i64 overflow.
     let prev = unsafe { pointer_count(body) }.fetch_add(1, Ordering::AcqRel);
     if prev <= 0 || prev >= i64::MAX - 1 {
+        // SAFETY: `body` is an OB object whose header we just read.
+        let ty_name = TypeName(unsafe { type_of(body).name() });
         crate::debug::bugcheck(format_args!(
-            "0x00000018 REFERENCE_BY_POINTER: invalid PointerCount {prev} on reference (body={body:#p})"
+            "0x00000018 REFERENCE_BY_POINTER: invalid PointerCount {prev} on reference \
+             (type={ty_name} body={body:#p})"
         ));
     }
     prev + 1
@@ -3759,10 +3777,16 @@ pub(super) const fn isize_from_i64(v: i64) -> isize {
 /// has gone is being deleted, and a pointer to it is no reference.
 /// Windows stops there too
 /// ([`REFERENCE_BY_POINTER`](https://learn.microsoft.com/en-us/windows-hardware/drivers/debugger/bug-check-0x18--reference-by-pointer)).
-pub(super) fn referenced(count: i64) -> isize {
+///
+/// # Safety
+/// `body` is an OB object body whose header is readable.
+pub(super) unsafe fn referenced(body: *mut u8, count: i64) -> isize {
     if count <= 1 {
+        // SAFETY: `body` is an OB object whose header we just read.
+        let ty_name = TypeName(unsafe { type_of(body).name() });
         crate::debug::bugcheck(format_args!(
-            "0x00000018 REFERENCE_BY_POINTER: a reference was taken to an object that had none"
+            "0x00000018 REFERENCE_BY_POINTER: a reference was taken to an object that had none \
+             (type={ty_name} body={body:#p} count={count})"
         ));
     }
     isize_from_i64(count)

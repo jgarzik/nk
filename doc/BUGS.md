@@ -72,8 +72,9 @@ search indexer starts it. None of these is reduced to a cause.
 Seen in one of seven long boots of an installed Windows 10, 193 seconds in:
 bug check 0x18 in a thread of `dwm.exe`, just after the process ended. The
 stack holds the delete procedure of a composition object
-(`kernel/process/win32.rs`) and `ObReferenceObjectByPointer`. The type of
-the object is not known; have the bug check name it.
+(`kernel/process/win32.rs`) and `ObReferenceObjectByPointer`. The 0x18 bug
+check now prints the object type name (`type=... body=...`) so the next
+reproduction identifies the object directly.
 
 ### System calls the boot asks for and NK does not answer
 
