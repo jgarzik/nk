@@ -22,12 +22,10 @@ use nk_ntabi::status::*;
 /// (`STATUS_OBJECT_NAME_EXISTS`, a success), one not registered and an
 /// unknown action (`STATUS_INVALID_PARAMETER`).
 ///
-/// An action that carries `WMIREG_FLAG_TRACE_PROVIDER`, and with it the
-/// bits that ask for trace notifications (what `partmgr.sys` and
-/// `volmgr.sys` pass), is taken without those bits, as the pinned kernel
-/// takes it while WMI runs: the device is registered as any other. No
-/// trace session exists to enable it, so the notifications are never
-/// due.
+/// An action that carries `WMIREG_FLAG_TRACE_PROVIDER` (WDK `wmistr.h`) and
+/// the trace-notification bits passed by `partmgr.sys` and `volmgr.sys` is
+/// accepted after masking those bits: the device is registered as any other.
+/// No trace session exists to enable it, so those notifications are never due.
 ///
 /// Partial: a registration by callback (`WMIREG_FLAG_CALLBACK`, which
 /// names a routine where the device would be) is the way WPP registered
@@ -87,10 +85,10 @@ pub(crate) unsafe extern "C" fn IoWMIRegistrationControl(
 }
 
 /// [`IoWMIOpenBlock`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iowmiopenblock):
-/// open a WMI data block, by its GUID, to query it, set it or run its
-/// methods. A block no registered device's registration names is not
-/// there: `STATUS_WMI_GUID_NOT_FOUND`, as the pinned kernel answers
-/// such an open (`WmipOpenBlock`), and nothing is written.
+/// open a WMI data block by its GUID to query it, set it, or run its
+/// methods. A block no registered device names is absent:
+/// `STATUS_WMI_GUID_NOT_FOUND` (per the `IoWMIOpenBlock` documentation),
+/// and nothing is written.
 ///
 /// For a block registered by a live driver (e.g. `kbdclass.sys`
 /// `MSKeyboard_ExtendedID` queried by `win32kbase.sys` when attaching a USB

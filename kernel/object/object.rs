@@ -685,8 +685,9 @@ pub(crate) static TOKEN_TYPE: ObjectType = ObjectType::new(FIRST_TYPE_INDEX + 5,
 /// Directories of the namespace (`OBJECT_DIRECTORY`): what is in one
 /// is the namespace's to know (`ob`), which hears of a handle closing
 /// (a temporary directory then loses its name) and of the last
-/// reference going. The generic rights are the pinned kernel's
-/// `ObpDirectoryMapping`.
+/// reference going. Generic rights follow WDK `ntifs.h`
+/// (`DIRECTORY_QUERY`, `DIRECTORY_TRAVERSE`, `DIRECTORY_CREATE_OBJECT`,
+/// `DIRECTORY_CREATE_SUBDIRECTORY`, `DIRECTORY_ALL_ACCESS`).
 pub(crate) static DIRECTORY_TYPE: ObjectType = ObjectType::new(
     FIRST_TYPE_INDEX + 6,
     &DIRECTORY_NAME,

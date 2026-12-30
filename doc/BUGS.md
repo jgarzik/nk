@@ -24,10 +24,11 @@ Twice in seven boots the guest went idle, every processor halted, after
 `DISPLAY\Default_Monitor` started and before `E1G60` did, and the scenario
 ran out of its 150 s. No hard error had been raised and nothing is typed
 that early, so something in the guest waited for a wakeup that did not come.
-Sixteen boots of a kernel with the size-binned pool allocator did not show
+Twenty-six consecutive boots since the size-binned pool allocator (16
+initial plus 10 additional consecutive stress boots at 43-49 s) did not show
 it, which may only be other timing. If it returns, `serial.times` says where
-it stopped; the wait reasons of the threads of `wpeinit.exe` and the plug
-and play service are the next thing to look at.
+it stopped and the x86-64 NMI hang dump now emits `HANG-THREAD` lines with
+every live thread's state and wait targets (`kernel/debug/mod.rs`).
 
 ## Installed Windows 10 boot (`x86_64-win10-ntfs`)
 
@@ -64,11 +65,12 @@ table layout has no public WDK header or PDB type definition.
 
 ### Services off the logon path end abnormally
 
-Some background services exit with `0xc0000409`, `0xc000003a`, `0xc0000034`,
-or `0xc000070a`; `MsMpEng.exe` with `0x80000003`, `Upfc.exe` with
-`0x80070005`, `MpCmdRun.exe` with `0xc0000142`, and `SearchFilterHost.exe`
-with `0x8007000e` each time the search indexer starts it. None of these is
-reduced to a cause.
+`WMIsvc.dll` (`0xc000070a`) and `trkwks.dll` (`0xc000003a`/`0xc0000034`) are
+fixed (WMI user-mode IOCTLs and `\Security` / `\Security\TRKWKS_EVENT`).
+Over a 230 s `x86_64-win10-ntfs` boot, `MsMpEng.exe`, `MpCmdRun.exe`, and
+`SearchFilterHost.exe` no longer fail; the remaining abnormal exits seen are
+`svchost.exe` (`Windows.StateRepository.dll`) with `0xc0000409` and
+`Upfc.exe` with `0x80070005`. Neither is reduced to a cause yet.
 
 ### An object without references is used when `dwm.exe` ends
 
@@ -76,8 +78,13 @@ Seen in one of seven long boots of an installed Windows 10, 193 seconds in:
 bug check 0x18 in a thread of `dwm.exe`, just after the process ended. The
 stack holds the delete procedure of a composition object
 (`kernel/process/win32.rs`) and `ObReferenceObjectByPointer`. The 0x18 bug
-check now prints the object type name (`type=... body=...`) so the next
-reproduction identifies the object directly.
+check prints the object type name (`type=... body=...`),
+`win32::on_process_exit` is now guarded once-only against re-invocation from
+`process::deleted` (where `PointerCount == 0`), and deferred Win32 OB delete
+callouts now re-attach to the object's creating session instead of dropping
+the callout on a System worker thread. Extended boots past `dwm.exe` exit
+(210 s and 230 s) showed zero `0x18` bugchecks; keep this open until
+prolonged stress confirms non-reproduction.
 
 ### System calls the boot asks for and NK does not answer
 

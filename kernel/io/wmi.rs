@@ -240,8 +240,9 @@ pub(super) const DEREGISTER: u32 = 2;
 pub(super) const REREGISTER: u32 = 3;
 pub(super) const UPDATE_GUIDS: u32 = 4;
 pub(super) const BLOCK_IRPS: u32 = 5;
-/// `WMIREG_FLAG_TRACE_PROVIDER` and the trace-notification bits that go
-/// with it: the bits the pinned kernel takes off an action.
+/// `WMIREG_FLAG_TRACE_PROVIDER` (`0x0001_0000`) and the trace-notification
+/// bits (`0x00F0_0000`, WDK `wmistr.h`) masked from `IoWMIRegistrationControl`
+/// actions.
 pub(super) const TRACE_BITS: u32 = 0x00F1_0000;
 pub(super) const FLAG_CALLBACK: u32 = 0x8000_0000;
 
