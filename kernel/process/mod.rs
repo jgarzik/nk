@@ -78,6 +78,7 @@ pub(crate) fn register_object_types() {
             delete: Some(win32::winsta::delete),
             parse: Some(win32::winsta_parse),
             okay_to_close: Some(win32::winsta::okay_to_close),
+            own_front: win32::WIN32_OBJECT_FRONT,
             ..Default::default()
         });
     }
@@ -88,6 +89,7 @@ pub(crate) fn register_object_types() {
             close: Some(win32::desktop::close),
             delete: Some(win32::desktop::delete),
             okay_to_close: Some(win32::desktop::okay_to_close),
+            own_front: win32::WIN32_OBJECT_FRONT,
             ..Default::default()
         });
     }
@@ -98,6 +100,7 @@ pub(crate) fn register_object_types() {
             close: Some(win32::composition::close),
             delete: Some(win32::composition::delete),
             okay_to_close: Some(win32::composition::okay_to_close),
+            own_front: win32::WIN32_OBJECT_FRONT,
             ..Default::default()
         });
     }
@@ -108,6 +111,7 @@ pub(crate) fn register_object_types() {
             close: Some(win32::raw_input::close),
             delete: Some(win32::raw_input::delete),
             okay_to_close: Some(win32::raw_input::okay_to_close),
+            own_front: win32::WIN32_OBJECT_FRONT,
             ..Default::default()
         });
     }
@@ -118,6 +122,7 @@ pub(crate) fn register_object_types() {
             close: Some(win32::core_messaging::close),
             delete: Some(win32::core_messaging::delete),
             okay_to_close: Some(win32::core_messaging::okay_to_close),
+            own_front: win32::WIN32_OBJECT_FRONT,
             ..Default::default()
         });
     }
@@ -128,6 +133,7 @@ pub(crate) fn register_object_types() {
             close: Some(win32::activation::close),
             delete: Some(win32::activation::delete),
             okay_to_close: Some(win32::activation::okay_to_close),
+            own_front: win32::WIN32_OBJECT_FRONT,
             ..Default::default()
         });
     }

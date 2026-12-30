@@ -45,6 +45,7 @@ pub(super) static GROUP: Group = Group {
         "se.filter-token",
         "mm.session.arch-capability",
         "rtl.atom.win32-callout",
+        "ps.win32.lifetime",
         "ob.partition-type",
         "ob.wait-multiple-abi",
         "io.fast-ioctl.user-probe",
@@ -850,6 +851,7 @@ fn run(r: &mut Report, _: &BootInfo) {
     r.check("se.filter-token", se_filter_token);
     r.check("mm.session.arch-capability", mm_session_arch_capability);
     r.check("rtl.atom.win32-callout", rtl_atom_win32_callout);
+    r.check("ps.win32.lifetime", win32_lifetime_hardening);
     r.check("ob.partition-type", ob_partition_type);
     r.check("ob.wait-multiple-abi", ob_wait_multiple_abi);
     r.check("io.fast-ioctl.user-probe", io_fast_ioctl_user_probe);
@@ -2115,6 +2117,127 @@ fn rtl_atom_win32_callout() -> Result<(), &'static str> {
         if fb_st != STATUS_OBJECT_NAME_NOT_FOUND {
             return Err("atom leaked into fallback global atom table");
         }
+    }
+    Ok(())
+}
+
+static WIN32_TEST_PROC_EXITS: AtomicU32 = AtomicU32::new(0);
+static WIN32_TEST_COMP_DELS: AtomicU32 = AtomicU32::new(0);
+static WIN32_TEST_COMP_SESS: AtomicU32 = AtomicU32::new(u32::MAX);
+
+/// Test Win32 callout observing `CALLOUT_PROCESS(initialize = 0)` and
+/// `composition::delete` (`0x15`) session context.
+///
+/// # Safety
+/// Matches the Win32k callout signature registered with `PsEstablishWin32Callouts`.
+unsafe extern "C" fn test_win32_lifetime_callout(
+    _ctx: *mut c_void,
+    callout_type: u32,
+    params: *mut c_void,
+) -> nk_ntabi::status::NTSTATUS {
+    if callout_type == crate::process::win32::CALLOUT_PROCESS && !params.is_null() {
+        // SAFETY: `CALLOUT_PROCESS` passes `Win32ProcessCalloutParams`.
+        let p = unsafe { &*params.cast::<crate::process::win32::Win32ProcessCalloutParams>() };
+        if p.initialize == 0 {
+            WIN32_TEST_PROC_EXITS.fetch_add(1, Ordering::AcqRel);
+        }
+    } else if callout_type == 0x15 {
+        let sid = crate::process::session::current_session_id().unwrap_or(u32::MAX - 1);
+        WIN32_TEST_COMP_SESS.store(sid, Ordering::Release);
+        WIN32_TEST_COMP_DELS.fetch_add(1, Ordering::AcqRel);
+    }
+    nk_ntabi::status::STATUS_SUCCESS
+}
+
+/// Win32 process-exit callout must fire at most once (never re-invoked from
+/// `process::deleted` when `PointerCount == 0`), and deferred deletion of a
+/// session-created Win32 OB object (`ObDereferenceObjectDeferDelete`) must
+/// re-attach to the creating session before dispatching its delete callout.
+fn win32_lifetime_hardening() -> Result<(), &'static str> {
+    use crate::object::exports::{ObCreateObject, ObDereferenceObjectDeferDelete};
+    use crate::object::object::ExCompositionObjectType;
+    use crate::process::exports::PsSetProcessWin32Process;
+    use crate::process::{process, session, win32};
+    use nk_ntabi::io::KERNEL_MODE;
+    use nk_ntabi::status::STATUS_SUCCESS;
+
+    const TEST_SID: u32 = 42;
+    WIN32_TEST_PROC_EXITS.store(0, Ordering::Release);
+    WIN32_TEST_COMP_DELS.store(0, Ordering::Release);
+    WIN32_TEST_COMP_SESS.store(u32::MAX, Ordering::Release);
+
+    let proc_ref = process::create_minimal(b"w32life.exe", process::system_ref(), false)
+        .map_err(|_| "failed to create test process")?;
+    if session::set_process_session(&proc_ref, TEST_SID) != STATUS_SUCCESS {
+        return Err("set_process_session failed");
+    }
+
+    // SAFETY: `test_win32_lifetime_callout` matches the Win32 callout ABI.
+    unsafe {
+        crate::process::exports::PsEstablishWin32Callouts(
+            test_win32_lifetime_callout as *const c_void,
+        );
+    }
+
+    // 1. Create a `Composition` object inside `TEST_SID`, then defer-delete it
+    //    from System context so `DEFERRED_WORK` runs `composition::delete`.
+    let mut comp: *mut c_void = core::ptr::null_mut();
+    let create_st = process::with_attached_process(&proc_ref, |_| {
+        // SAFETY: valid kernel-mode `ObCreateObject` for `ExCompositionObjectType`.
+        unsafe {
+            ObCreateObject(
+                KERNEL_MODE,
+                ExCompositionObjectType.value(),
+                core::ptr::null(),
+                KERNEL_MODE,
+                core::ptr::null_mut(),
+                24,
+                0,
+                0,
+                &raw mut comp,
+            )
+        }
+    });
+    if create_st != STATUS_SUCCESS || comp.is_null() {
+        win32::clear_for_test();
+        return Err("ObCreateObject(Composition) failed");
+    }
+    // SAFETY: drops the sole creation reference via `DEFERRED_WORK`.
+    unsafe { ObDereferenceObjectDeferDelete(comp) };
+    for _ in 0..500 {
+        if WIN32_TEST_COMP_DELS.load(Ordering::Acquire) != 0 {
+            break;
+        }
+        // SAFETY: 1 ms relative sleep waiting for `DEFERRED_WORK`.
+        unsafe { crate::kcore::wait::wait(None, Some(-10_000)) };
+    }
+    // Let `object::delete` finish `pool::free` after `delete_procedure` returns.
+    // SAFETY: 10 ms relative sleep.
+    unsafe { crate::kcore::wait::wait(None, Some(-100_000)) };
+
+    // 2. `win32::on_process_exit` must fire once even if `Win32Process` stays
+    //    non-null across a duplicate call and subsequent `process::deleted`.
+    let dummy = 0xDEAD_BEEFusize as *mut c_void;
+    // SAFETY: `proc_ref` is a live `Process`.
+    let set_st =
+        unsafe { PsSetProcessWin32Process(proc_ref.as_ptr().cast(), dummy, core::ptr::null_mut()) };
+    if set_st != STATUS_SUCCESS {
+        win32::clear_for_test();
+        return Err("PsSetProcessWin32Process failed");
+    }
+    win32::on_process_exit(&proc_ref);
+    win32::on_process_exit(&proc_ref);
+    drop(proc_ref);
+    win32::clear_for_test();
+
+    if WIN32_TEST_COMP_DELS.load(Ordering::Acquire) != 1 {
+        return Err("deferred Composition delete callout did not run once");
+    }
+    if WIN32_TEST_COMP_SESS.load(Ordering::Acquire) != TEST_SID {
+        return Err("deferred Composition delete callout did not attach to creating session");
+    }
+    if WIN32_TEST_PROC_EXITS.load(Ordering::Acquire) != 1 {
+        return Err("win32::on_process_exit fired more than once across exit + deleted");
     }
     Ok(())
 }

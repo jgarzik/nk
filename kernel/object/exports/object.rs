@@ -821,6 +821,8 @@ pub(crate) unsafe extern "C" fn ObCreateObject(
     let Some(body) = body else {
         return STATUS_INSUFFICIENT_RESOURCES;
     };
+    // SAFETY: `body` is a live freshly allocated OB object of type `ty`.
+    unsafe { crate::process::win32::record_created_session(ty, body) };
     let Ok(pending) = crate::rt::try_box(PendingCreate {
         root,
         path,

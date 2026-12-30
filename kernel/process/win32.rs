@@ -19,8 +19,111 @@
 #![allow(non_snake_case)]
 
 use core::ffi::c_void;
-use core::sync::atomic::{AtomicPtr, Ordering};
+use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 use nk_ntabi::status::*;
+
+/// `Process::win32_callout_state` values.
+const WIN32_STATE_UNINIT: u8 = 0;
+const WIN32_STATE_INITING: u8 = 1;
+const WIN32_STATE_READY: u8 = 2;
+const WIN32_STATE_EXITED: u8 = 3;
+
+/// Per-object `own_front` prefix for Win32k OB object types recording the
+/// session in which the object was created (`0` = unset, `sid + 1` = session
+/// `sid`). Kept before `OBJECT_HEADER` so no Windows ABI offset changes.
+#[repr(C, align(16))]
+struct Win32ObjectPrefix {
+    // ATOMIC(protocol(Lock-Free Publication and Claims)): creating session id + 1 published once at object creation, read on delete
+    session_plus_one: AtomicU64,
+    _pad: u64,
+}
+
+/// Aligned byte size of [`Win32ObjectPrefix`] registered as `own_front` on
+/// Win32k OB object types (`WINDOW_STATION_TYPE`, `DESKTOP_TYPE`,
+/// `COMPOSITION_TYPE`, `RAW_INPUT_MANAGER_TYPE`, `CORE_MESSAGING_TYPE`,
+/// `ACTIVATION_TYPE`).
+pub(super) const WIN32_OBJECT_FRONT: usize = core::mem::size_of::<Win32ObjectPrefix>();
+
+/// Whether `ty` is one of the Win32k OB object types that registers
+/// [`WIN32_OBJECT_FRONT`].
+fn is_win32_object_type(ty: &'static crate::object::object::ObjectType) -> bool {
+    use crate::object::object;
+    core::ptr::eq(ty, &raw const object::WINDOW_STATION_TYPE)
+        || core::ptr::eq(ty, &raw const object::DESKTOP_TYPE)
+        || core::ptr::eq(ty, &raw const object::COMPOSITION_TYPE)
+        || core::ptr::eq(ty, &raw const object::RAW_INPUT_MANAGER_TYPE)
+        || core::ptr::eq(ty, &raw const object::CORE_MESSAGING_TYPE)
+        || core::ptr::eq(ty, &raw const object::ACTIVATION_TYPE)
+}
+
+/// Record the creating session on a freshly allocated Win32k OB object so
+/// deferred deletion (e.g. `ObDereferenceObjectDeferDelete` on a System worker
+/// thread) still dispatches its `win32k` delete callout in that session.
+///
+/// # Safety
+/// `body` is a live OB object of type `ty`.
+pub(crate) unsafe fn record_created_session(
+    ty: &'static crate::object::object::ObjectType,
+    body: *mut u8,
+) {
+    if !is_win32_object_type(ty) {
+        return;
+    }
+    let Some(sid) = super::session::current_session_id() else {
+        return;
+    };
+    // SAFETY: `body` is a live OB object whose type registered `WIN32_OBJECT_FRONT`.
+    let raw = unsafe { crate::object::object::own_record(body) };
+    // SAFETY: `raw` is 16-byte aligned and zero-initialized inside `body`'s pool block.
+    let prefix = unsafe { &*raw.cast::<Win32ObjectPrefix>() };
+    prefix
+        .session_plus_one
+        .compare_exchange(0, u64::from(sid) + 1, Ordering::AcqRel, Ordering::Relaxed)
+        .ok();
+}
+
+/// Read the recorded owning session for a Win32k OB object, if any.
+///
+/// # Safety
+/// `body` is a live (or deleting) Win32k OB object whose type registered
+/// [`WIN32_OBJECT_FRONT`].
+unsafe fn object_session(body: *mut c_void) -> Option<u32> {
+    if body.is_null() {
+        return None;
+    }
+    // SAFETY: `body` is a Win32k OB object whose type registered `WIN32_OBJECT_FRONT`.
+    let raw = unsafe { crate::object::object::own_record(body.cast()) };
+    // SAFETY: `raw` is 16-byte aligned inside `body`'s pool block.
+    let encoded = unsafe { &*raw.cast::<Win32ObjectPrefix>() }
+        .session_plus_one
+        .load(Ordering::Acquire);
+    if encoded == 0 {
+        None
+    } else {
+        u32::try_from(encoded - 1).ok()
+    }
+}
+
+/// Run `tell` inside `session`, attaching to a live member process of `session`
+/// when the calling thread is in a different session (or System). Returns
+/// `STATUS_SUCCESS` when `session` has no live process left.
+fn in_session(session: Option<u32>, tell: impl FnOnce() -> NTSTATUS) -> NTSTATUS {
+    if super::session::current_session_id() == session {
+        return tell();
+    }
+    let mut member = None;
+    super::cid::for_each_user_process(|process| {
+        if process.session_id_opt() == session {
+            member = Some(process.clone_ref());
+        }
+        member.is_none()
+    });
+    member.map_or(STATUS_SUCCESS, |member| {
+        crate::kcore::seh::drop_on_unwind(member, |member| {
+            super::process::with_attached_process(member, |_| tell())
+        })
+    })
+}
 
 /// Callout 0 (`PsW32CalloutProcess`): process creation / GUI conversion / exit.
 pub(crate) const CALLOUT_PROCESS: u32 = 0;
@@ -219,23 +322,7 @@ pub(super) fn job_changed(
         // SAFETY: `params` matches `CALLOUT_JOB`.
         unsafe { invoke_callout(CALLOUT_JOB, (&raw mut params).cast()) }
     };
-    if super::session::current_session_id() == session {
-        return tell();
-    }
-    // Session space is that of the process attached to. A session with no
-    // process left has no Win32 subsystem to tell.
-    let mut member = None;
-    super::cid::for_each_user_process(|process| {
-        if process.session_id_opt() == session {
-            member = Some(process.clone_ref());
-        }
-        member.is_none()
-    });
-    member.map_or(STATUS_SUCCESS, |member| {
-        crate::kcore::seh::drop_on_unwind(member, |member| {
-            super::process::with_attached_process(member, |_| tell())
-        })
-    })
+    in_session(session, tell)
 }
 
 /// Convert the current thread (and its owning process, if not yet converted)
@@ -254,14 +341,19 @@ pub(crate) fn ensure_gui_thread() -> NTSTATUS {
     let init_st = cp.with(|proc| {
         let state = proc.win32_callout_state();
         loop {
-            match state.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire) {
+            match state.compare_exchange(
+                WIN32_STATE_UNINIT,
+                WIN32_STATE_INITING,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
                 Ok(_) => {
                     /// # Safety
                     /// `ctx` points to `Process::win32_callout_state` on the live current process.
                     unsafe fn reset_callout_state(ctx: *mut c_void) {
                         // SAFETY: `ctx` points to `Process::win32_callout_state` on the live current process.
                         let st = unsafe { &*ctx.cast::<core::sync::atomic::AtomicU8>() };
-                        st.store(0, Ordering::Release);
+                        st.store(WIN32_STATE_UNINIT, Ordering::Release);
                     }
                     let mut pparams = Win32ProcessCalloutParams {
                         process: core::ptr::from_ref(proc).cast_mut().cast(),
@@ -272,7 +364,7 @@ pub(crate) fn ensure_gui_thread() -> NTSTATUS {
                         // SAFETY: `pparams` matches `CALLOUT_PROCESS` and stays pinned on this stack.
                         unsafe { invoke_callout(CALLOUT_PROCESS, (&raw mut pparams).cast()) }
                     };
-                    // SAFETY: `with_undo` resets `win32_callout_state` from `1 -> 0` if
+                    // SAFETY: `with_undo` resets `win32_callout_state` from `INITING -> UNINIT` if
                     // `win32k` raises SEH; no `Drop` owners are live in this frame across the call.
                     let st = unsafe {
                         crate::kcore::seh::with_undo(
@@ -282,16 +374,17 @@ pub(crate) fn ensure_gui_thread() -> NTSTATUS {
                         )
                     };
                     if !nt_success(st) && st != STATUS_ALREADY_WIN32 {
-                        state.store(0, Ordering::Release);
+                        state.store(WIN32_STATE_UNINIT, Ordering::Release);
                         if crate::debug::trace_miss() {
                             kprintln!("win32: CALLOUT_PROCESS failed st={st:#x}");
                         }
                         return st;
                     }
-                    state.store(2, Ordering::Release);
+                    state.store(WIN32_STATE_READY, Ordering::Release);
                     return STATUS_SUCCESS;
                 }
-                Err(2) => return STATUS_SUCCESS,
+                Err(WIN32_STATE_READY) => return STATUS_SUCCESS,
+                Err(WIN32_STATE_EXITED) => return STATUS_PROCESS_IS_TERMINATING,
                 Err(_) => {
                     crate::kcore::thread::yield_now();
                 }
@@ -362,8 +455,26 @@ pub(crate) fn on_thread_exit(thread: &crate::kcore::thread::Thread) {
     let _ = unsafe { invoke_callout(CALLOUT_THREAD, (&raw mut tparams).cast()) };
 }
 
-/// Invoke Win32k process-exit cleanup if `process` was converted to a Win32 process.
+/// Invoke Win32k process-exit cleanup at most once if `process` was converted
+/// to a Win32 process. Guarded by `win32_callout_state -> WIN32_STATE_EXITED`
+/// so `process::deleted` (where `EPROCESS.PointerCount == 0`) cannot re-invoke
+/// `CALLOUT_PROCESS(initialize = 0)` after `finalize_process_exit` already ran.
 pub(crate) fn on_process_exit(process: &super::process::Process) {
+    let state = process.win32_callout_state();
+    loop {
+        match state.load(Ordering::Acquire) {
+            WIN32_STATE_EXITED => return,
+            WIN32_STATE_INITING => crate::kcore::thread::yield_now(),
+            cur => {
+                if state
+                    .compare_exchange(cur, WIN32_STATE_EXITED, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    break;
+                }
+            }
+        }
+    }
     if !process.has_win32_process() {
         return;
     }
@@ -499,6 +610,29 @@ unsafe fn win32_okay_to_close_common(
     u8::from(nt_success(st))
 }
 
+/// Dispatch an OB delete procedure for a Win32k object type, attaching to the
+/// object's creating session when deletion was deferred to a System worker
+/// thread (`ObDereferenceObjectDeferDelete` or `PASSIVE_LEVEL` deferral) or
+/// triggered from another session.
+///
+/// # Safety
+/// Called by OB on object deletion for a Win32k OB object type registering
+/// [`WIN32_OBJECT_FRONT`].
+unsafe fn win32_delete_common(callout: u32, object: *mut c_void) {
+    // SAFETY: `object` is a deleting Win32k OB object with `WIN32_OBJECT_FRONT`.
+    let target_session = unsafe { object_session(object) };
+    let tell = || {
+        let mut obj = object;
+        // SAFETY: `WIN32_DELETEMETHOD_PARAMETERS` is `{ PVOID Object; }`.
+        unsafe { invoke_callout(callout, (&raw mut obj).cast()) }
+    };
+    if let Some(sid) = target_session {
+        let _ = in_session(Some(sid), tell);
+    } else {
+        let _ = tell();
+    }
+}
+
 macro_rules! win32_ob_procs {
     ($mod_name:ident, $open:expr, $okay:expr, $close:expr, $delete:expr) => {
         pub(crate) mod $mod_name {
@@ -546,9 +680,9 @@ macro_rules! win32_ob_procs {
             }
             /// # Safety
             /// Invoked by OB on object deletion.
-            pub(crate) unsafe extern "C" fn delete(mut object: *mut c_void) {
-                // SAFETY: `WIN32_DELETEMETHOD_PARAMETERS` is `{ PVOID Object; }`.
-                let _ = unsafe { invoke_callout($delete, (&raw mut object).cast()) };
+            pub(crate) unsafe extern "C" fn delete(object: *mut c_void) {
+                // SAFETY: forwarded from OB for a Win32k OB object type.
+                unsafe { win32_delete_common($delete, object) };
             }
             /// # Safety
             /// Invoked by OB before closing a handle.
