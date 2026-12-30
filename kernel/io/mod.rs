@@ -85,5 +85,12 @@ pub(crate) fn register_object_types() {
             ..Default::default()
         });
     }
-    object::Kind::<wmi::WmiGuidBlock>::new().register_plain();
+    // SAFETY: called once during single-threaded early boot before concurrent WMI creation.
+    unsafe {
+        object::Kind::<wmi::WmiGuidBlock>::new().register(TypeProcedures {
+            close: Some(wmi::guid_handle_closed),
+            delete: Some(wmi::guid_deleted),
+            ..Default::default()
+        });
+    }
 }

@@ -827,6 +827,27 @@ pub(super) fn query_system_information_core(
         44 => fixed(staged, Fixed::AtLeast(172), &|out| {
             out[..172].fill(0);
         }),
+        // `SystemSystemPartitionInformation` (98): inline `UNICODE_STRING` +
+        // UTF-16LE NUL-terminated system/boot partition device path (measured
+        // on Windows 10 19045.2006: `STATUS_BUFFER_TOO_SMALL` with required
+        // byte length when buffer is too short).
+        98 => match crate::process::sysdll::system_partition_device() {
+            Some(path) => {
+                match rules::encode_unicode_string_info(path, buffer_orig_addr as u64, staged) {
+                    Ok(written) => (STATUS_SUCCESS, written),
+                    Err(needed) if needed > 0 => (STATUS_BUFFER_TOO_SMALL, needed),
+                    Err(_) => (STATUS_INSUFFICIENT_RESOURCES, 0),
+                }
+            }
+            None => (STATUS_OBJECT_NAME_NOT_FOUND, 0),
+        },
+        // `SystemDynamicTimeZoneInformation` (102): 432 bytes
+        // (`RTL_DYNAMIC_TIME_ZONE_INFORMATION`, UTC matching class 44; measured
+        // on Windows 10 19045.2006: `< 432` -> `STATUS_INFO_LENGTH_MISMATCH`,
+        // `ReturnLength = 432`).
+        102 => fixed(staged, Fixed::AtLeast(432), &|out| {
+            out[..432].fill(0);
+        }),
         // `SystemBootEnvironmentInformation` (90): 32 bytes, or the 20 it
         // first had (`FirmwareTypeUefi = 2`).
         90 if length < 20 => (STATUS_INFO_LENGTH_MISMATCH, 32),

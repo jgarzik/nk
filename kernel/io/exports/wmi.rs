@@ -22,12 +22,10 @@ use nk_ntabi::status::*;
 /// (`STATUS_OBJECT_NAME_EXISTS`, a success), one not registered and an
 /// unknown action (`STATUS_INVALID_PARAMETER`).
 ///
-/// An action that carries `WMIREG_FLAG_TRACE_PROVIDER`, and with it the
-/// bits that ask for trace notifications (what `partmgr.sys` and
-/// `volmgr.sys` pass), is taken without those bits, as the pinned kernel
-/// takes it while WMI runs: the device is registered as any other. No
-/// trace session exists to enable it, so the notifications are never
-/// due.
+/// An action that carries `WMIREG_FLAG_TRACE_PROVIDER` (WDK `wmistr.h`) and
+/// the trace-notification bits passed by `partmgr.sys` and `volmgr.sys` is
+/// accepted after masking those bits: the device is registered as any other.
+/// No trace session exists to enable it, so those notifications are never due.
 ///
 /// Partial: a registration by callback (`WMIREG_FLAG_CALLBACK`, which
 /// names a routine where the device would be) is the way WPP registered
@@ -87,10 +85,10 @@ pub(crate) unsafe extern "C" fn IoWMIRegistrationControl(
 }
 
 /// [`IoWMIOpenBlock`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iowmiopenblock):
-/// open a WMI data block, by its GUID, to query it, set it or run its
-/// methods. A block no registered device's registration names is not
-/// there: `STATUS_WMI_GUID_NOT_FOUND`, as the pinned kernel answers
-/// such an open (`WmipOpenBlock`), and nothing is written.
+/// open a WMI data block by its GUID to query it, set it, or run its
+/// methods. A block no registered device names is absent:
+/// `STATUS_WMI_GUID_NOT_FOUND` (per the `IoWMIOpenBlock` documentation),
+/// and nothing is written.
 ///
 /// For a block registered by a live driver (e.g. `kbdclass.sys`
 /// `MSKeyboard_ExtendedID` queried by `win32kbase.sys` when attaching a USB
@@ -121,9 +119,7 @@ pub(crate) unsafe extern "C" fn IoWMIOpenBlock(
     if desired_access & WMIGUID_NOTIFICATION == 0 && !WMI.lock().registry.registers(&name) {
         return STATUS_WMI_GUID_NOT_FOUND;
     }
-    let Some(obj) =
-        object::object::create_in_place(object::object::InitValue(WmiGuidBlock::new(name)))
-    else {
+    let Some(obj) = WmiGuidBlock::create(name) else {
         return STATUS_INSUFFICIENT_RESOURCES;
     };
     // SAFETY: per the contract; transfers the initial creation reference to the caller.
@@ -366,86 +362,42 @@ pub(crate) unsafe extern "C" fn IoWMIQueryAllData(
     };
     // SAFETY: per the contract.
     let caller_size = unsafe { in_out_buffer_size.read_unaligned() as usize };
-    let providers = referenced_providers(&guid);
-    if providers.is_empty() {
-        return STATUS_WMI_INSTANCE_NOT_FOUND;
-    }
-    // `WNODE_ALL_DATA` fixed header is 0x48 bytes (WNODE_HEADER 0x30 + 6 u32s).
-    let buf_size = caller_size.max(0x100);
-    let Ok(buf_size_u32) = u32::try_from(buf_size) else {
-        return STATUS_INVALID_PARAMETER;
-    };
-    for (prov_ref, prov_id) in providers {
-        let Ok(mut block) = pool::PoolBlock::try_alloc_zeroed(buf_size, TAG) else {
-            return STATUS_INSUFFICIENT_RESOURCES;
-        };
-        let buf = block.as_mut_ptr();
-        let hdr = buf.cast::<WNODE_HEADER>();
-        // SAFETY: `guid` is a 16-byte `[u8; 16]` array matching `GUID`'s size.
-        let guid_val = unsafe { guid.as_ptr().cast::<GUID>().read_unaligned() };
-        // SAFETY: `buf` is freshly allocated zeroed storage of `buf_size >= 0x100` bytes.
-        unsafe { (*hdr).BufferSize = buf_size_u32 };
-        // SAFETY: `buf` is freshly allocated zeroed storage of `buf_size >= 0x100` bytes.
-        unsafe { (*hdr).ProviderId = prov_id };
-        // SAFETY: `buf` is freshly allocated zeroed storage of `buf_size >= 0x100` bytes.
-        unsafe { (*hdr).Guid = guid_val };
-        // SAFETY: `buf` is freshly allocated zeroed storage of `buf_size >= 0x100` bytes.
-        unsafe { (*hdr).Flags = WNODE_FLAG_ALL_DATA | WNODE_FLAG_PDO_INSTANCE_NAMES };
-        let data_off_slot = buf.wrapping_add(0x30).cast::<u32>();
-        // SAFETY: `0x30 + 4 <= buf_size`.
-        unsafe { data_off_slot.write_unaligned(0x48) }; // DataBlockOffset
-        let dev = prov_ref.as_ptr();
-        let buf = block.into_raw();
-        // SAFETY: `dev` is held by `prov_ref`; `buf` is `buf_size` bytes of pool
-        // kept live across `send_query` (and intentionally leaked on `None` or SEH unwind).
-        let answered = unsafe { send_query(dev, IRP_MN_QUERY_ALL_DATA, &guid, buf, buf_size) };
-        let Some((status, written)) = answered else {
-            return STATUS_UNSUCCESSFUL;
-        };
-        let _buf_guard = CompletedWmiBuf(buf);
-        if status == STATUS_WMI_GUID_NOT_FOUND || status == STATUS_WMI_INSTANCE_NOT_FOUND {
-            continue;
-        }
-        if status == STATUS_BUFFER_TOO_SMALL || written == NEEDED_ONLY {
-            // SAFETY: `buf` holds at least 4 bytes.
-            let needed = unsafe { buf.cast::<u32>().read_unaligned() };
-            drop(_buf_guard);
-            // SAFETY: per the contract.
-            unsafe { in_out_buffer_size.write_unaligned(needed) };
-            return STATUS_BUFFER_TOO_SMALL;
-        }
-        if nt_success(status) {
-            let total = written.min(buf_size);
+    let effective_size = if out_buffer.is_null() { 0 } else { caller_size };
+    match query_all_data_core(&guid, effective_size) {
+        QueryAllDataOutcome::Data(bytes) => {
+            let total = bytes.len();
             let total_u32 = u32::try_from(total).unwrap_or(u32::MAX);
-            if total > caller_size || out_buffer.is_null() {
-                drop(_buf_guard);
-                // SAFETY: per the contract.
-                unsafe { in_out_buffer_size.write_unaligned(total_u32) };
-                return STATUS_BUFFER_TOO_SMALL;
-            }
-            // SAFETY: `out_buffer` is writable for `caller_size >= total` bytes and does not overlap `buf`.
-            unsafe {
-                core::ptr::copy_nonoverlapping(buf.cast_const(), out_buffer.cast::<u8>(), total);
+            if total > 0 {
+                // SAFETY: `out_buffer` is non-null (`effective_size >= total` when `total > 0`)
+                // and writable for `caller_size >= total` bytes.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(bytes.as_ptr(), out_buffer.cast::<u8>(), total);
+                }
             }
             // SAFETY: caller guarantees non-null `in_out_buffer_size` is writable.
             unsafe { in_out_buffer_size.write_unaligned(total_u32) };
-            return STATUS_SUCCESS;
+            STATUS_SUCCESS
         }
-        return status;
+        QueryAllDataOutcome::TooSmall { needed, .. } => {
+            // SAFETY: per the contract.
+            unsafe { in_out_buffer_size.write_unaligned(needed) };
+            STATUS_BUFFER_TOO_SMALL
+        }
+        QueryAllDataOutcome::NotFound => STATUS_WMI_INSTANCE_NOT_FOUND,
+        QueryAllDataOutcome::Err(st) => st,
     }
-    STATUS_WMI_INSTANCE_NOT_FOUND
 }
 
 /// [`IoWMIWriteEvent`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iowmiwriteevent):
-/// fire a WMI event. Nobody has asked for any, so the event is dropped:
-/// the block, which is the kernel's from the moment it says yes, is
-/// freed. Windows frees it from a worker thread a moment later; no
-/// driver can tell.
+/// fire a WMI event (`WNODE_HEADER`), fanning it out to any open user-mode
+/// `WmiGuid` event consumers and waking pending
+/// `IOCTL_WMI_RECEIVE_NOTIFICATIONS` IRPs.
 ///
-/// An event marked as a trace event (`WNODE_FLAG_TRACED_GUID`) goes to
-/// the trace session its header names, and stays the caller's: there
-/// is no session (`STATUS_INVALID_HANDLE`), after Windows' two checks
-/// of its size.
+/// On success, the kernel takes ownership of `event` and frees the pool block.
+/// On failure (invalid size, payload exceeding Windows' 64 KiB default
+/// `MaxEventSize`, `WNODE_FLAG_TRACED_GUID`, or low memory before delivery),
+/// returns an error status and leaves `event` owned by the caller as the DDI
+/// requires.
 ///
 /// # Safety
 /// `event` is a pool block that begins with a `WNODE_HEADER`. Called at
@@ -473,6 +425,50 @@ pub(crate) unsafe extern "C" fn IoWMIWriteEvent(event: *mut c_void) -> NTSTATUS 
         }
         if traced {
             return STATUS_INVALID_HANDLE;
+        }
+    }
+    let size_usize = size as usize;
+    if size_usize < size_of::<WNODE_HEADER>() {
+        return STATUS_BUFFER_TOO_SMALL;
+    }
+    if size_usize > nk_tracing::wmi::MAX_EVENT_PAYLOAD_BYTES {
+        return STATUS_BUFFER_OVERFLOW;
+    }
+    if let Some((block_len, _)) = pool::info(event.addr()) {
+        if size_usize > block_len {
+            return STATUS_INVALID_PARAMETER;
+        }
+        let prov_slot = header
+            .wrapping_byte_add(core::mem::offset_of!(WNODE_HEADER, ProviderId))
+            .cast::<u32>();
+        let guid_slot = header
+            .wrapping_byte_add(core::mem::offset_of!(WNODE_HEADER, Guid))
+            .cast::<[u8; 16]>();
+        // SAFETY: `event` is a verified pool block holding at least `size_of::<WNODE_HEADER>()` bytes.
+        let provider_id = unsafe { prov_slot.read_unaligned() };
+        // SAFETY: `event` is a verified pool block holding at least `size_of::<WNODE_HEADER>()` bytes.
+        let guid = unsafe { guid_slot.read_unaligned() };
+        let mut payload = Vec::new();
+        if payload.try_reserve_exact(size_usize).is_err() {
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+        // SAFETY: `size_usize <= block_len` and `payload` has reserved `size_usize` bytes.
+        unsafe {
+            core::ptr::copy_nonoverlapping(event.cast::<u8>(), payload.as_mut_ptr(), size_usize);
+        }
+        // SAFETY: all `size_usize` bytes were initialized by `copy_nonoverlapping`.
+        unsafe {
+            payload.set_len(size_usize);
+        }
+        if flags & nk_tracing::wmi::WNODE_FLAG_EVENT_REFERENCE != 0 {
+            let Some(ev_ref) = nk_tracing::wmi::parse_event_reference(&payload) else {
+                return STATUS_INVALID_PARAMETER;
+            };
+            if !enqueue_event_reference(ev_ref) {
+                return STATUS_INSUFFICIENT_RESOURCES;
+            }
+        } else if !deliver_wmi_event(guid, provider_id, &payload) {
+            return STATUS_INSUFFICIENT_RESOURCES;
         }
     }
     // SAFETY: per the contract; anything but a pool block stops the

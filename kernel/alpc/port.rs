@@ -271,12 +271,25 @@ pub(super) fn create_port_core(
         name.is_empty(),
         rq,
     )?;
-    let parent_dir = crate::object::resolve_parent_dir_ref(
+    let parent_dir = match crate::object::resolve_parent_dir_ref(
         start.as_ref(),
         &name,
         attrs,
         &object::ALPC_PORT_TYPE,
-    )?;
+    ) {
+        Ok(dir) => dir,
+        Err(st) => {
+            if crate::debug::trace_miss() {
+                kprintln!(
+                    "alpc-miss: pid={} create(\"{}\") -> {:#x}",
+                    crate::process::process::current_pid(),
+                    alloc::string::String::from_utf16_lossy(&name),
+                    st.as_raw().cast_unsigned()
+                );
+            }
+            return Err(st);
+        }
+    };
     let explicit_copies = match explicit_sd.as_ref() {
         Some(o) => o.security_descriptor()?,
         None => None,

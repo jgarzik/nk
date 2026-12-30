@@ -55,14 +55,30 @@ Kernel consumer (e.g. win32kbase.sys)
   `\Driver\WMIxWDM` with `\GLOBAL??\WMIDataDevice` and Windows 10's device
   security descriptor. Handles `IOCTL_WMI_OPEN_GUID` (`0x224108`),
   `IOCTL_WMI_OPEN_GUID_FOR_QUERYSET` (`0x22413C`, requiring a registered
-  provider), and `IOCTL_WMI_OPEN_GUID_FOR_EVENTS` (`0x224140`), enforcing
+  provider), `IOCTL_WMI_OPEN_GUID_FOR_EVENTS` (`0x224140`),
+  `IOCTL_WMI_QUERY_ALL_DATA` (`0x224000`, querying every registered provider
+  for the GUID, synthesizing `<DeviceInstanceId>_N` PDO instance names when
+  left to WMI, chaining replies via 8-byte-aligned `WNODE_HEADER.Linkage`, or
+  returning 56-byte `WNODE_TOO_SMALL`), and
+  `IOCTL_WMI_RECEIVE_NOTIFICATIONS` (`0x228144`, cancel-safe async IRP queue
+  fed by `IoWMIWriteEvent` — including `PASSIVE_LEVEL` resolution of
+  `WNODE_FLAG_EVENT_REFERENCE` via `IRP_MN_QUERY_SINGLE_INSTANCE` — cancelled
+  on `NtCancelIoFileEx`/`IRP_MJ_CLEANUP`, and completed with
+  `STATUS_INVALID_HANDLE` when a watched `WmiGuid` handle closes), enforcing
   `SeAccessCheck` against per-GUID `WMI\Security` overrides or Windows 10's
-  default `WmiGuid` descriptor before returning a `WmiGuid` handle.
+  default `WmiGuid` descriptor. Event blocks register in `WMI_NOTIF` only when
+  `WMIGUID_NOTIFICATION` is granted (capped at 512 open blocks), sending
+  `IRP_MN_ENABLE_EVENTS` on first consumer / late provider registration and
+  `IRP_MN_DISABLE_EVENTS` when the last consumer closes. `WmiGuid` objects
+  embed an unsignaled notification event at offset 0 so
+  `NtWaitForSingleObject` and `NtAssociateWaitCompletionPacket` match Windows
+  10 19045.2006's idle state (event-arrival signaling is unmeasured; see
+  `doc/BUGS.md`).
 
 ## Departures from Windows
 
 | Area | NK behavior vs. Windows 10 |
 | --- | --- |
 | ETW autologgers & kernel routing | User-mode sessions and real-time delivery run; boot autologgers and kernel `EtwWriteTransfer` routing into user sessions are not wired yet. Unimplemented `NtTraceControl` opcodes return `STATUS_SUCCESS` with length 0 for WinPE compatibility; `NtTraceEvent` matches `(provider_guid, logger_id)` without level/keyword re-filtering. |
-| WMI notifications & methods | `WMIGUID_NOTIFICATION` stops by name (`Partial`); `IoWMIExecuteMethod` traps; `WMIREG_FLAG_CALLBACK` returns `STATUS_UNSUCCESSFUL`. On `\Device\WMIDataDevice`, `IOCTL_WMI_QUERY_ALL_DATA` (`0x224000`) and `IOCTL_WMI_RECEIVE_NOTIFICATIONS` (`0x228144`) return `STATUS_INVALID_DEVICE_REQUEST`. |
+| WMI notifications & methods | `WMIREG_FLAG_CALLBACK` returns `STATUS_UNSUCCESSFUL`. |
 | `EtwActivityIdControl` | Generates boot-scoped IDs; system-thread get/set returns `STATUS_NOT_SUPPORTED` (no TEB). |

@@ -685,8 +685,9 @@ pub(crate) static TOKEN_TYPE: ObjectType = ObjectType::new(FIRST_TYPE_INDEX + 5,
 /// Directories of the namespace (`OBJECT_DIRECTORY`): what is in one
 /// is the namespace's to know (`ob`), which hears of a handle closing
 /// (a temporary directory then loses its name) and of the last
-/// reference going. The generic rights are the pinned kernel's
-/// `ObpDirectoryMapping`.
+/// reference going. Generic rights follow WDK `ntifs.h`
+/// (`DIRECTORY_QUERY`, `DIRECTORY_TRAVERSE`, `DIRECTORY_CREATE_OBJECT`,
+/// `DIRECTORY_CREATE_SUBDIRECTORY`, `DIRECTORY_ALL_ACCESS`).
 pub(crate) static DIRECTORY_TYPE: ObjectType = ObjectType::new(
     FIRST_TYPE_INDEX + 6,
     &DIRECTORY_NAME,
@@ -3262,6 +3263,22 @@ impl<T: WeakGuarded<L>, L> Weak<T, L> {
         // `T::TYPE`'s delete procedure under lock `self.lock_id`; `witness`
         // proves that exact lock is held now, so `self.ptr` is still allocated.
         unsafe { ObRef::try_new_typed(self.ptr.as_ptr()) }
+    }
+}
+
+impl<T: SafeBody, L> Weak<T, L> {
+    /// Borrow the target object during a fatal peers-settled stop without
+    /// mutating its reference count or allocating.
+    ///
+    /// # Safety
+    /// Every other online CPU must be halted (`debug::peers_settled_here()`)
+    /// and the guarding lock `L` must be held via `try_force_lock`, ensuring
+    /// the entry cannot be freed while the returned reference is live.
+    #[inline]
+    pub(crate) unsafe fn borrow_settled(&self) -> Option<&T> {
+        // SAFETY: peers are halted and `L` is held, so a live entry with
+        // `pointer_count > 0` remains allocated for the duration of the stop.
+        unsafe { ObRef::borrow_verified(self.ptr.as_ptr()) }
     }
 }
 

@@ -4975,9 +4975,10 @@ fn run_nkt_process(
                 return None;
             }
         };
-    // Wait up to 30 seconds for `nkt.exe` to complete.
+    // Wait up to 90 seconds for `nkt.exe` to complete: its 20,000-round
+    // `context.crossing` stress loop takes ~26-55 s under 2-core TCG CI.
     // SAFETY: `proc_ref` holds a live `EPROCESS` dispatcher object.
-    let wait_st = unsafe { wait::wait(Some(proc_ref.as_ptr().cast()), Some(-300_000_000)) };
+    let wait_st = unsafe { wait::wait(Some(proc_ref.as_ptr().cast()), Some(-900_000_000)) };
     if wait_st != 0 {
         r.fail(
             test_name,

@@ -883,12 +883,12 @@ pub(crate) fn init(info: &nk_bootinfo::BootInfo) -> Result<(), &'static str> {
     match named {
         STATUS_SUCCESS => {
             let _ = root_obj.into_typed_raw();
-            if winpe && info.system_partition.sig_type == 2 {
+            if winpe && info.windows_partition.sig_type == 2 {
                 // Seed `MountedDevices\DosDevices\X:` with `DMIO:ID:<part_guid>` so
                 // `mountmgr.sys` assigns `X:` (matching WinPE `MININT` ground truth).
                 let mut dmio = [0u8; 24];
                 dmio[..8].copy_from_slice(b"DMIO:ID:");
-                dmio[8..24].copy_from_slice(&info.system_partition.sig);
+                dmio[8..24].copy_from_slice(&info.windows_partition.sig);
                 write_path(
                     "Machine\\System\\MountedDevices",
                     &[("\\DosDevices\\X:", 3 /* REG_BINARY */, &dmio)],

@@ -821,6 +821,8 @@ pub(crate) unsafe extern "C" fn ObCreateObject(
     let Some(body) = body else {
         return STATUS_INSUFFICIENT_RESOURCES;
     };
+    // SAFETY: `body` is a live freshly allocated OB object of type `ty`.
+    unsafe { crate::process::win32::record_created_session(ty, body) };
     let Ok(pending) = crate::rt::try_box(PendingCreate {
         root,
         path,
@@ -1133,10 +1135,10 @@ pub(crate) unsafe extern "C" fn ObfReferenceObject(object: *mut c_void) -> isize
 
 /// [`ObReferenceObjectByPointer`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-obreferenceobjectbypointer):
 /// take a reference to an object the caller already has a pointer to,
-/// if it is of the type named. As the pinned kernel decides it: an
-/// object of another type is `STATUS_OBJECT_TYPE_MISMATCH` for either
-/// mode; no type named is accepted for kernel mode only. The desired
-/// access is not looked at, as on Windows.
+/// if it is of the type named. Per Microsoft's documentation: an object
+/// of another type returns `STATUS_OBJECT_TYPE_MISMATCH` for either mode,
+/// and a null `object_type` is accepted only for `KernelMode`. Desired
+/// access is ignored for kernel callers.
 ///
 /// # Safety
 /// `object` is an object the caller holds a reference to; `object_type`

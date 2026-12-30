@@ -858,14 +858,16 @@ fn exception(frame: &mut Frame, vector: u64, from_user: bool) -> u8 {
     // stop immediately before any `from_user` path can enable interrupts or
     // block on an IST stack.
     if matches!(vector, NMI | MACHINE_CHECK) {
-        let label = if vector == NMI {
-            "0x00000080 NMI_HARDWARE_FAILURE"
-        } else {
-            "0x0000009C MACHINE_CHECK_EXCEPTION"
-        };
         let image = crate::loader::FatalLocation::new(frame.rip);
+        if vector == NMI {
+            crate::debug::bugcheck_hang(format_args!(
+                "0x00000080 NMI_HARDWARE_FAILURE (vector {vector}, error {:#x}) at rip={:#018x} in {image}\n\
+                 rsp={:#018x} rflags={:#x} cs={:#x}",
+                frame.error, frame.rip, frame.rsp, frame.rflags, frame.cs,
+            ));
+        }
         crate::debug::bugcheck(format_args!(
-            "{label} (vector {vector}, error {:#x}) at rip={:#018x} in {image}\n\
+            "0x0000009C MACHINE_CHECK_EXCEPTION (vector {vector}, error {:#x}) at rip={:#018x} in {image}\n\
              rsp={:#018x} rflags={:#x} cs={:#x}",
             frame.error, frame.rip, frame.rsp, frame.rflags, frame.cs,
         ));

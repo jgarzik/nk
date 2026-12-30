@@ -150,7 +150,7 @@ const fn own(options: Options) -> Options {
 /// `smss.exe`, not `ntoskrnl.exe`.) `\GLOBAL??` is the first, since a
 /// shadow has to be older than the directory it is behind, and any other
 /// directory may be made a process's DOS device map.
-const DIRECTORIES: [&str; 9] = [
+const DIRECTORIES: [&str; 10] = [
     "GLOBAL??",
     "ArcName",
     "Device",
@@ -160,7 +160,14 @@ const DIRECTORIES: [&str; 9] = [
     "BaseNamedObjects",
     "KernelObjects",
     "Callback",
+    "Security",
 ];
+
+/// Windows 10 19045.2006 SDDL measured on `\Security`:
+/// SYSTEM gets `DIRECTORY_ALL_ACCESS` (`0xF000F`), Built-in Administrators get
+/// `READ_CONTROL | DIRECTORY_QUERY | DIRECTORY_TRAVERSE` (`0x20003`), and
+/// Everyone gets `DIRECTORY_TRAVERSE` (`0x2`).
+const SECURITY_DIRECTORY_SDDL: &str = "O:BAG:SYD:(A;;0xf000f;;;SY)(A;;0x20003;;;BA)(A;;0x2;;;WD)";
 
 fn status(error: Error) -> NtError {
     match error {
@@ -407,6 +414,7 @@ pub(crate) fn init() -> Result<(), &'static str> {
     const NO_MEMORY: &str = "no memory for the object namespace";
     let public_sd = crate::security::public_directory_sd().ok_or(NO_MEMORY)?;
     let bno_sd = crate::security::base_named_objects_sd().ok_or(NO_MEMORY)?;
+    let security_sd = nk_security::sddl::parse(SECURITY_DIRECTORY_SDDL).map_err(|_| NO_MEMORY)?;
     let root = object::create_in_place(object::InitValue(object::DirectoryBody::zeroed()))
         .ok_or(NO_MEMORY)?
         .into_typed_raw()
@@ -432,6 +440,8 @@ pub(crate) fn init() -> Result<(), &'static str> {
         .cast::<u8>();
         let sd = if dir_name == "BaseNamedObjects" {
             &bno_sd
+        } else if dir_name == "Security" {
+            &security_sd
         } else {
             &public_sd
         };
@@ -531,6 +541,21 @@ pub(crate) fn init() -> Result<(), &'static str> {
         crate::syscall::capture::PreviousMode::Kernel,
     )
     .map_err(|_| NO_MEMORY)?;
+    // `\Security\TRKWKS_EVENT`: permanent notification event seeded by
+    // Windows' kernel at boot for the Distributed Link Tracking Client
+    // (`trkwks.dll`), which opens and signals it once `\Security\TRKWKS_PORT`
+    // is listening (SDDL measured on Windows 10 19045.2006).
+    let trkwks_sd = nk_security::sddl::parse(TRKWKS_EVENT_SDDL).map_err(|_| NO_MEMORY)?;
+    create_event_with_sd_inner(
+        None,
+        &wide("\\Security\\TRKWKS_EVENT"),
+        OBJ_PERMANENT | OBJ_CASE_INSENSITIVE,
+        0,
+        0,
+        Some(&trkwks_sd),
+        crate::syscall::capture::PreviousMode::Kernel,
+    )
+    .map_err(|_| NO_MEMORY)?;
     keyed_event::init().map_err(|_| NO_MEMORY)?;
     // `Global` is the way from a session's own `\??` to the global names, and
     // `GLOBALROOT`, which leads to nothing, the way from it to every name
@@ -546,6 +571,11 @@ pub(crate) fn init() -> Result<(), &'static str> {
     }
     Ok(())
 }
+
+/// The access list Windows 10 19045.2006 gives `\Security\TRKWKS_EVENT`:
+/// SYSTEM gets `EVENT_ALL_ACCESS` (`0x1F0003`) and Built-in Administrators get
+/// `READ_CONTROL | SYNCHRONIZE | EVENT_QUERY_STATE` (`0x120001`).
+const TRKWKS_EVENT_SDDL: &str = "O:BAG:SYD:(A;;0x1f0003;;;SY)(A;;0x120001;;;BA)";
 
 /// The access list Windows gives the memory manager's notification events
 /// (`MiCreateMemoryEventSD`): anyone, app containers included, may wait
@@ -3033,6 +3063,12 @@ mod embedded_tests {
             };
             if !is_directory(&root) || !is_directory(&device) || root == device {
                 return Err("the root and \\Device are not two directory objects");
+            }
+            if !is_directory(&find("\\Security")) {
+                return Err("\\Security boot directory is missing");
+            }
+            if find("\\Security\\TRKWKS_EVENT").is_err() {
+                return Err("\\Security\\TRKWKS_EVENT boot event is missing");
             }
             if find("\\DEVICE") != device || find("\\device") != device {
                 return Err("a directory was not found whatever the case of its name");

@@ -2138,6 +2138,25 @@ fn wmi_event() -> Result<(), &'static str> {
             return Err("a trace event was not refused with Windows' status");
         }
     }
+    // Undersized, oversized (> 64 KiB), or truncated non-trace WMI events must
+    // fail closed and leave the caller's pool block unfreed.
+    for (size, expected) in [
+        (0x20u32, STATUS_BUFFER_TOO_SMALL),
+        (0x1_0001u32, STATUS_BUFFER_OVERFLOW),
+        (0x200u32, STATUS_INVALID_PARAMETER),
+    ] {
+        let block = event_block(size, EVENT);
+        // SAFETY: `block` is a valid 0x40-byte pool block with `WNODE_HEADER`.
+        let status = unsafe { IoWMIWriteEvent(block) };
+        if crate::memory::pool::usage().blocks != before + 1 {
+            return Err("a rejected non-trace WMI event's block was freed");
+        }
+        // SAFETY: caller retained ownership on failure.
+        unsafe { crate::memory::pool::free(block.cast()) }.ok();
+        if status != expected {
+            return Err("invalid non-trace WMI event did not return expected error status");
+        }
+    }
     // A logged event of a size that passes is fired like any other.
     // SAFETY: as above.
     if unsafe { IoWMIWriteEvent(event_block(0x40, WNODE_FLAG_LOG_WNODE)) } != STATUS_SUCCESS

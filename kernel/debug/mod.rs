@@ -436,20 +436,28 @@ pub(crate) fn peers_settled_here() -> bool {
 /// Stop the system on an unrecoverable error: print `BUGCHECK: <why>` in
 /// a form the boot test recognises, then power off.
 pub(crate) fn bugcheck(why: fmt::Arguments<'_>) -> ! {
-    stop(None, why)
+    stop(None, false, why)
+}
+
+/// Stop the system on an NMI hang dump: after settling peer CPUs and printing
+/// the fatal header/stack, emit a lock-free summary of live threads and their
+/// wait states so a stalled guest exposes who is blocked on what.
+#[allow(dead_code)]
+pub(crate) fn bugcheck_hang(why: fmt::Arguments<'_>) -> ! {
+    stop(None, true, why)
 }
 
 /// Stop the system with a Windows bugcheck code and its four
 /// parameters, which `KiBugCheckData` then holds for the drivers'
 /// bugcheck callbacks.
 pub(crate) fn bugcheck_with(data: [usize; 5], why: fmt::Arguments<'_>) -> ! {
-    stop(Some(data), why)
+    stop(Some(data), false, why)
 }
 
 /// Stop the other processors, report, call the drivers' bugcheck
 /// callbacks (`ke::bugcheck`), power off. The report comes first, as
 /// Windows' screen does: a callback that goes wrong cannot lose it.
-fn stop(data: Option<[usize; 5]>, why: fmt::Arguments<'_>) -> ! {
+fn stop(data: Option<[usize; 5]>, dump_threads: bool, why: fmt::Arguments<'_>) -> ! {
     // From here this processor is where it is, and nothing interrupts.
     // SAFETY: fatal bugcheck stop; raising to `HIGH_LEVEL` never returns.
     unsafe { arch::set_irql(crate::kcore::irql::HIGH_LEVEL) };
@@ -518,6 +526,10 @@ fn stop(data: Option<[usize; 5]>, why: fmt::Arguments<'_>) -> ! {
         unsafe { print_forced(format_args!("\nBUGCHECK: {why}\n{StoppingThread}")) };
         // SAFETY: peer CPUs settled; dumping fatal stack on stopping CPU.
         unsafe { dump_fatal_stack() };
+        if dump_threads {
+            // SAFETY: peer CPUs settled; dumping live thread wait states.
+            unsafe { dump_hang_threads_settled() };
+        }
         // SAFETY: peer CPUs settled; invoking registered bugcheck callbacks.
         unsafe { crate::kcore::bugcheck::run_callbacks() };
     } else {
@@ -697,6 +709,107 @@ unsafe fn dump_fatal_stack() {
     if printed > 0 {
         // SAFETY: per caller contract, this CPU is the sole stopping processor.
         unsafe { print_forced(format_args!("\n")) };
+    }
+}
+
+fn thread_state_tag(state: u8) -> &'static str {
+    use nk_ntabi::thread::state as st;
+    match state {
+        st::INITIALIZED => "INIT",
+        st::READY => "RDY",
+        st::RUNNING => "RUN",
+        st::TERMINATED => "TERM",
+        st::WAITING => "WAIT",
+        _ => "?",
+    }
+}
+
+/// Emit a concise per-thread state, wait-object, and saved kernel-stack
+/// summary during an NMI hang stop so timed-out boots expose blocked user and
+/// system threads without acquiring contending locks or allocating.
+///
+/// # Safety
+/// Caller must be the sole stopping processor in [`stop`] with all peer CPUs
+/// halted (`peers_settled_here()`).
+unsafe fn dump_hang_threads_settled() {
+    const MAX_THREADS: usize = 96;
+    const MAX_FRAMES: usize = 6;
+    let mut emitted = 0usize;
+    let mut skipped_more = 0usize;
+    let mut dump_one = |pid: u64,
+                        img_bytes: &[u8],
+                        tid: u64,
+                        thread: &crate::kcore::thread::Thread| {
+        if emitted >= MAX_THREADS {
+            skipped_more += 1;
+            return true;
+        }
+        let st = thread.state();
+        let tag = thread_state_tag(st);
+        let prio = thread.priority();
+        let (sp, limit, base, wait_obj) = thread.wait_snapshot();
+        let img = core::str::from_utf8(img_bytes).unwrap_or("?");
+        // SAFETY: sole stopping CPU with all peer CPUs settled.
+        unsafe {
+            print_forced(format_args!(
+                "HANG-THREAD pid={pid} ({img}) tid={tid} state={tag} prio={prio} wait_obj={wait_obj:#x}"
+            ));
+        }
+        if matches!(
+            st,
+            nk_ntabi::thread::state::WAITING | nk_ntabi::thread::state::READY
+        ) && limit != 0
+            && base > limit
+            && sp >= limit
+            && sp < base
+        {
+            let start = crate::rt::usize_from_u64((sp + 7) & !7);
+            let end = crate::rt::usize_from_u64(base).min(start.saturating_add(16384));
+            let mut frames = 0usize;
+            let mut p = start;
+            while p + 8 <= end && frames < MAX_FRAMES {
+                let mut raw = [0u8; 8];
+                // SAFETY: `fault_copy` catches unmapped stack pages cleanly.
+                if unsafe {
+                    crate::arch::seh::fault_copy(raw.as_mut_ptr(), p as *const u8, raw.len())
+                }
+                .is_err()
+                {
+                    break;
+                }
+                let word = u64::from_le_bytes(raw);
+                if word >= 0xFFFF_8000_0000_0000
+                    // SAFETY: all peer CPUs are halted.
+                    && let Some(loc) = unsafe { crate::loader::try_locate_fatal(word) }
+                {
+                    if frames == 0 {
+                        // SAFETY: sole stopping CPU.
+                        unsafe { print_forced(format_args!(" stack:")) };
+                    }
+                    // SAFETY: sole stopping CPU.
+                    unsafe { print_forced(format_args!(" {loc}")) };
+                    frames += 1;
+                }
+                p += 8;
+            }
+        }
+        // SAFETY: sole stopping CPU.
+        unsafe { print_forced(format_args!("\n")) };
+        emitted += 1;
+        true
+    };
+    // SAFETY: per caller contract, all peer CPUs are halted.
+    let ok = unsafe { crate::process::cid::for_each_live_thread_settled(&mut dump_one) };
+    if !ok {
+        // SAFETY: sole stopping CPU.
+        unsafe { print_forced(format_args!("HANG-DUMP: CID_TABLE busy, skipped\n")) };
+    } else if skipped_more > 0 {
+        // SAFETY: sole stopping CPU.
+        unsafe {
+            print_forced(format_args!(
+                "HANG-DUMP: {skipped_more} additional live threads omitted\n"
+            ));
+        }
     }
 }
 

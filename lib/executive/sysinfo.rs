@@ -156,6 +156,57 @@ pub fn file_name_offset(path: &[u8]) -> u16 {
         .map_or(0, |at| at as u16 + 1)
 }
 
+/// Encode an inline `UNICODE_STRING` + UTF-16LE NUL-terminated path into `out`
+/// (used by `SystemSystemPartitionInformation` class 98, matching Windows 10
+/// 19045.2006 where `Buffer` points to `user_buf_addr + 16`).
+///
+/// Returns `Ok(total_bytes)` when `out` is large enough, or `Err(needed_bytes)`
+/// when `out.len() < needed_bytes` (so the caller returns
+/// `STATUS_BUFFER_TOO_SMALL` with `ReturnLength = needed_bytes`).
+pub fn encode_unicode_string_info(
+    path: &str,
+    user_buf_addr: u64,
+    out: &mut [u8],
+) -> Result<u32, u32> {
+    let units = path.encode_utf16().count();
+    let str_bytes = units.checked_mul(2).and_then(|n| u16::try_from(n).ok());
+    let max_bytes = str_bytes.and_then(|n| n.checked_add(2));
+    let (Some(str_bytes), Some(max_bytes)) = (str_bytes, max_bytes) else {
+        return Err(0);
+    };
+    let total = 16usize.saturating_add(usize::from(max_bytes));
+    let Ok(total_u32) = u32::try_from(total) else {
+        return Err(0);
+    };
+    if out.len() < total {
+        return Err(total_u32);
+    }
+    let Some(dst) = out.get_mut(..total) else {
+        return Err(total_u32);
+    };
+    dst.fill(0);
+    if let Some(slot) = dst.get_mut(0..2) {
+        slot.copy_from_slice(&str_bytes.to_le_bytes());
+    }
+    if let Some(slot) = dst.get_mut(2..4) {
+        slot.copy_from_slice(&max_bytes.to_le_bytes());
+    }
+    if let Some(slot) = dst.get_mut(8..16) {
+        slot.copy_from_slice(&user_buf_addr.wrapping_add(16).to_le_bytes());
+    }
+    let mut off = 16usize;
+    for u in path.encode_utf16() {
+        let Some(end) = off.checked_add(2) else {
+            return Err(total_u32);
+        };
+        if let Some(slot) = dst.get_mut(off..end) {
+            slot.copy_from_slice(&u.to_le_bytes());
+        }
+        off = end;
+    }
+    Ok(total_u32)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -315,5 +366,36 @@ mod tests {
         // What follows the terminator is not looked at.
         assert_eq!(file_name_offset(b"a.sys\0\\junk"), 0);
         assert_eq!(file_name_offset(b""), 0);
+    }
+
+    #[test]
+    fn unicode_string_info_encodes_inline_path_and_reports_needed_size() {
+        let path = "\\Device\\HarddiskVolume1";
+        let mut tiny = [0u8; 16];
+        // 16-byte UNICODE_STRING + 23*2 + 2 NUL = 64 bytes (matches Win10 19045.2006).
+        assert_eq!(
+            encode_unicode_string_info(path, 0x2000_0000, &mut tiny),
+            Err(64)
+        );
+
+        let mut buf = [0xEEu8; 80];
+        assert_eq!(
+            encode_unicode_string_info(path, 0x2000_0000, &mut buf),
+            Ok(64)
+        );
+        assert_eq!(u16::from_le_bytes(buf[0..2].try_into().unwrap()), 46);
+        assert_eq!(u16::from_le_bytes(buf[2..4].try_into().unwrap()), 48);
+        assert_eq!(
+            u64::from_le_bytes(buf[8..16].try_into().unwrap()),
+            0x2000_0010
+        );
+        let decoded: Vec<u16> = buf[16..62]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| u16::from_le_bytes(c))
+            .collect();
+        assert_eq!(String::from_utf16(&decoded).unwrap(), path);
+        assert_eq!(u16::from_le_bytes(buf[62..64].try_into().unwrap()), 0);
     }
 }

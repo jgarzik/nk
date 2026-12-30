@@ -397,3 +397,59 @@ pub(crate) fn snapshot_all() -> (
     }
     (procs, threads)
 }
+
+/// Walk live non-terminated threads in `PspCidTable` during a fatal
+/// peers-settled hang stop without allocating or mutating refcounts.
+///
+/// Uses `try_force_lock()` so if a halted CPU was mid-mutation inside
+/// `CID_TABLE` when the NMI arrived, the dump skips cleanly rather than
+/// reading torn map state.
+///
+/// # Safety
+/// Every other online CPU must be halted (`debug::peers_settled_here()`).
+pub(crate) unsafe fn for_each_live_thread_settled(
+    mut f: impl FnMut(u64, &[u8], u64, &Thread) -> bool,
+) -> bool {
+    // SAFETY: caller guarantees every peer CPU is halted.
+    let Some(guard) = (unsafe { CID_TABLE.try_force_lock() }) else {
+        return false;
+    };
+    let mut visit = |tid: u64, entry: CidEntry| -> bool {
+        let CidEntry::Thread { owner_pid, weak } = entry else {
+            return true;
+        };
+        // SAFETY: peers are halted and `CID_TABLE` is held via `try_force_lock`.
+        let Some(thread) = (unsafe { weak.borrow_settled() }) else {
+            return true;
+        };
+        if thread.state() == nk_ntabi::thread::state::TERMINATED {
+            return true;
+        }
+        let img = match guard.0.get(owner_pid) {
+            Some(CidEntry::Process(pweak)) => {
+                // SAFETY: peers are halted and `CID_TABLE` is held.
+                unsafe { pweak.borrow_settled() }.map(Process::image_file_name)
+            }
+            _ => None,
+        };
+        let name_bytes = img.as_ref().map_or(&b"?"[..], |buf| {
+            let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+            &buf[..len]
+        });
+        f(owner_pid, name_bytes, tid, thread)
+    };
+    for s in &guard.0.slots {
+        if s.id != 0
+            && let Some(entry) = s.value
+            && !visit(s.id, entry)
+        {
+            return true;
+        }
+    }
+    for (&id, &entry) in &guard.0.overflow {
+        if !visit(id, entry) {
+            return true;
+        }
+    }
+    true
+}

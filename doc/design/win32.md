@@ -50,7 +50,16 @@ threads.
   so a Win32k handler terminating its own thread never deadlocks table
   removal. On a thread's first shadow syscall, `ensure_gui_thread` runs the
   session's Win32k process/thread callouts (`EPROCESS.Win32Process`,
-  `ETHREAD.Win32Thread`).
+  `ETHREAD.Win32Thread`). `win32::on_process_exit` atomically transitions
+  `win32_callout_state` to `WIN32_STATE_EXITED` so `CALLOUT_PROCESS(0)` runs
+  at most once per process and never re-enters from `process::deleted` with
+  `PointerCount == 0`.
+- **Win32 OB deferred-delete session routing:** The six Win32k OB object types
+  (`WindowStation`, `Desktop`, `Composition`, `RawInputManager`,
+  `CoreMessaging`, `Activation`) carry a 16-byte `own_front` prefix recording
+  their creating session id on `ObCreateObject` so deferred deletion
+  (`ObDereferenceObjectDeferDelete` or `PASSIVE_LEVEL` worker) re-attaches to
+  a live member of that session before invoking `win32k`'s delete callout.
 - **Nested user-mode callbacks:** `KeUserModeCallback` saves the current
   kernel trap/callout frame, copies arguments onto the user stack, and enters
   `ntdll!KiUserCallbackDispatcher`; `NtCallbackReturn` unwinds cleanly back

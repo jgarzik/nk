@@ -591,6 +591,19 @@ impl<T> SpinLock<T> {
         self.value.get()
     }
 
+    /// Take the lock without rank/IRQL checks only if it is currently unheld.
+    ///
+    /// For fatal diagnostic paths after all peer CPUs have halted: if a halted
+    /// CPU was mid-mutation inside the lock, returns `None` rather than reading
+    /// torn state.
+    ///
+    /// # Safety
+    /// Every other online processor must be stopped (the sole stopping CPU in
+    /// `kd::stop` with `peers_settled_here()`).
+    pub(crate) unsafe fn try_force_lock(&self) -> Option<Forced<'_, T>> {
+        self.lock.try_lock().then_some(Forced(self))
+    }
+
     /// Take the lock even if it is held, checking nothing. For the path
     /// that stops the system only: the holder will never run again.
     ///

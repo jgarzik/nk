@@ -45,6 +45,7 @@ pub(super) static GROUP: Group = Group {
         "se.filter-token",
         "mm.session.arch-capability",
         "rtl.atom.win32-callout",
+        "ps.win32.lifetime",
         "ob.partition-type",
         "ob.wait-multiple-abi",
         "io.fast-ioctl.user-probe",
@@ -850,6 +851,7 @@ fn run(r: &mut Report, _: &BootInfo) {
     r.check("se.filter-token", se_filter_token);
     r.check("mm.session.arch-capability", mm_session_arch_capability);
     r.check("rtl.atom.win32-callout", rtl_atom_win32_callout);
+    r.check("ps.win32.lifetime", win32_lifetime_hardening);
     r.check("ob.partition-type", ob_partition_type);
     r.check("ob.wait-multiple-abi", ob_wait_multiple_abi);
     r.check("io.fast-ioctl.user-probe", io_fast_ioctl_user_probe);
@@ -2119,6 +2121,133 @@ fn rtl_atom_win32_callout() -> Result<(), &'static str> {
     Ok(())
 }
 
+static WIN32_TEST_PROC_EXITS: AtomicU32 = AtomicU32::new(0);
+static WIN32_TEST_COMP_DELS: AtomicU32 = AtomicU32::new(0);
+static WIN32_TEST_COMP_SESS: AtomicU32 = AtomicU32::new(u32::MAX);
+
+/// Test Win32 callout observing `CALLOUT_PROCESS(initialize = 0)` and
+/// `composition::delete` (`0x15`) session context.
+///
+/// # Safety
+/// Matches the Win32k callout signature registered with `PsEstablishWin32Callouts`.
+unsafe extern "C" fn test_win32_lifetime_callout(
+    _ctx: *mut c_void,
+    callout_type: u32,
+    params: *mut c_void,
+) -> nk_ntabi::status::NTSTATUS {
+    if callout_type == crate::process::win32::CALLOUT_PROCESS && !params.is_null() {
+        // SAFETY: `CALLOUT_PROCESS` passes `Win32ProcessCalloutParams`.
+        let p = unsafe { &*params.cast::<crate::process::win32::Win32ProcessCalloutParams>() };
+        if p.initialize == 0 {
+            WIN32_TEST_PROC_EXITS.fetch_add(1, Ordering::AcqRel);
+        }
+    } else if callout_type == 0x15 {
+        let sid = crate::process::session::current_session_id().unwrap_or(u32::MAX - 1);
+        WIN32_TEST_COMP_SESS.store(sid, Ordering::Release);
+        WIN32_TEST_COMP_DELS.fetch_add(1, Ordering::AcqRel);
+    }
+    nk_ntabi::status::STATUS_SUCCESS
+}
+
+/// Win32 process-exit callout must fire at most once (never re-invoked from
+/// `process::deleted` when `PointerCount == 0`), and deferred deletion of a
+/// session-created Win32 OB object (`ObDereferenceObjectDeferDelete`) must
+/// re-attach to the creating session before dispatching its delete callout.
+fn win32_lifetime_hardening() -> Result<(), &'static str> {
+    use crate::object::exports::{ObCreateObject, ObDereferenceObjectDeferDelete};
+    use crate::object::object::ExCompositionObjectType;
+    use crate::process::exports::PsSetProcessWin32Process;
+    use crate::process::{process, session, win32};
+    use nk_ntabi::io::KERNEL_MODE;
+    use nk_ntabi::status::STATUS_SUCCESS;
+
+    const TEST_SID: u32 = 42;
+    WIN32_TEST_PROC_EXITS.store(0, Ordering::Release);
+    WIN32_TEST_COMP_DELS.store(0, Ordering::Release);
+    WIN32_TEST_COMP_SESS.store(u32::MAX, Ordering::Release);
+
+    let proc_ref = process::create_minimal(b"w32life.exe", process::system_ref(), false)
+        .map_err(|_| "failed to create test process")?;
+    if session::set_process_session(&proc_ref, TEST_SID) != STATUS_SUCCESS {
+        return Err("set_process_session failed");
+    }
+
+    // SAFETY: `test_win32_lifetime_callout` matches the Win32 callout ABI.
+    unsafe {
+        crate::process::exports::PsEstablishWin32Callouts(
+            test_win32_lifetime_callout as *const c_void,
+        );
+    }
+
+    // 1. Create a `Composition` object inside `TEST_SID`, then defer-delete it
+    //    from System context so `DEFERRED_WORK` runs `composition::delete`.
+    let mut comp: *mut c_void = core::ptr::null_mut();
+    let create_st = process::with_attached_process(&proc_ref, |_| {
+        // SAFETY: valid kernel-mode `ObCreateObject` for `ExCompositionObjectType`.
+        unsafe {
+            ObCreateObject(
+                KERNEL_MODE,
+                ExCompositionObjectType.value(),
+                core::ptr::null(),
+                KERNEL_MODE,
+                core::ptr::null_mut(),
+                24,
+                0,
+                0,
+                &raw mut comp,
+            )
+        }
+    });
+    if create_st != STATUS_SUCCESS || comp.is_null() {
+        win32::clear_for_test();
+        return Err("ObCreateObject(Composition) failed");
+    }
+    // SAFETY: drops the sole creation reference via `DEFERRED_WORK`.
+    unsafe { ObDereferenceObjectDeferDelete(comp) };
+    for _ in 0..500 {
+        if WIN32_TEST_COMP_DELS.load(Ordering::Acquire) != 0 {
+            break;
+        }
+        // SAFETY: 1 ms relative sleep waiting for `DEFERRED_WORK`.
+        unsafe { crate::kcore::wait::wait(None, Some(-10_000)) };
+    }
+    // Let `object::delete` finish `pool::free` after `delete_procedure` returns.
+    // SAFETY: 10 ms relative sleep.
+    unsafe { crate::kcore::wait::wait(None, Some(-100_000)) };
+
+    // 2. `win32::on_process_exit` must release an abandoned `WIN32_STATE_INITING`
+    //    claim owned by the current thread (no spin/deadlock) and fire once
+    //    even if `Win32Process` stays non-null across duplicate calls + `deleted`.
+    let dummy = 0xDEAD_BEEFusize as *mut c_void;
+    // SAFETY: `proc_ref` is a live `Process`.
+    let set_st =
+        unsafe { PsSetProcessWin32Process(proc_ref.as_ptr().cast(), dummy, core::ptr::null_mut()) };
+    if set_st != STATUS_SUCCESS {
+        win32::clear_for_test();
+        return Err("PsSetProcessWin32Process failed");
+    }
+    proc_ref.win32_init_owner().store(
+        crate::kcore::pcr::current_thread().cast(),
+        Ordering::Release,
+    );
+    proc_ref.win32_callout_state().store(1, Ordering::Release);
+    win32::on_process_exit(&proc_ref);
+    win32::on_process_exit(&proc_ref);
+    drop(proc_ref);
+    win32::clear_for_test();
+
+    if WIN32_TEST_COMP_DELS.load(Ordering::Acquire) != 1 {
+        return Err("deferred Composition delete callout did not run once");
+    }
+    if WIN32_TEST_COMP_SESS.load(Ordering::Acquire) != TEST_SID {
+        return Err("deferred Composition delete callout did not attach to creating session");
+    }
+    if WIN32_TEST_PROC_EXITS.load(Ordering::Acquire) != 1 {
+        return Err("win32::on_process_exit fired more than once across exit + deleted");
+    }
+    Ok(())
+}
+
 /// `PARTITION_TYPE` and `WMI_GUID_TYPE` must each occupy a distinct registered
 /// slot in `ob::object::TYPES` so `type_of` resolves them accurately instead of
 /// aliasing `RESERVE_OBJECT_TYPE`.
@@ -2129,8 +2258,7 @@ fn ob_partition_type() -> Result<(), &'static str> {
     };
     let part = object::create_in_place(object::InitValue(PartitionBody::zeroed()))
         .ok_or("create partition failed")?;
-    let wmi = object::create_in_place(object::InitValue(WmiGuidBlock::new([0; 16])))
-        .ok_or("create wmi guid failed")?;
+    let wmi = WmiGuidBlock::create([0; 16]).ok_or("create wmi guid failed")?;
     // SAFETY: both `part` and `wmi` are live objects owned by `ObRef`.
     let (part_ty, wmi_ty) = unsafe {
         (
@@ -2530,6 +2658,8 @@ const REVIEW_WMI_GUID_BYTES: [u8; 16] = [
     0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x10,
 ];
 const REVIEW_WMI_PAYLOAD: [u8; 8] = *b"NkWmiOk!";
+static REVIEW_WMI_ENABLES: AtomicU32 = AtomicU32::new(0);
+static REVIEW_WMI_DISABLES: AtomicU32 = AtomicU32::new(0);
 
 /// # Safety
 /// Matches `PDRIVER_DISPATCH` for `IRP_MJ_SYSTEM_CONTROL`.
@@ -2540,6 +2670,8 @@ unsafe extern "C" fn review_wmi_sysctrl(
     use nk_ntabi::status::{STATUS_INVALID_DEVICE_REQUEST, STATUS_SUCCESS};
     const IRP_MN_QUERY_ALL_DATA: u8 = 0;
     const IRP_MN_QUERY_SINGLE_INSTANCE: u8 = 1;
+    const IRP_MN_ENABLE_EVENTS: u8 = 4;
+    const IRP_MN_DISABLE_EVENTS: u8 = 5;
     const IRP_MN_REGINFO: u8 = 8;
     const IRP_MN_REGINFO_EX: u8 = 11;
 
@@ -2603,6 +2735,14 @@ unsafe extern "C" fn review_wmi_sysctrl(
                     (STATUS_SUCCESS, total)
                 }
             }
+            IRP_MN_ENABLE_EVENTS => {
+                REVIEW_WMI_ENABLES.fetch_add(1, Ordering::AcqRel);
+                (STATUS_SUCCESS, 0)
+            }
+            IRP_MN_DISABLE_EVENTS => {
+                REVIEW_WMI_DISABLES.fetch_add(1, Ordering::AcqRel);
+                (STATUS_SUCCESS, 0)
+            }
             _ => {
                 let _ = dev;
                 (STATUS_INVALID_DEVICE_REQUEST, 0)
@@ -2613,6 +2753,829 @@ unsafe extern "C" fn review_wmi_sysctrl(
         crate::io::exports::IofCompleteRequest(irp, 0);
         st
     }
+}
+
+/// Verify `\??\WMIDataDevice` `IOCTL_WMI_QUERY_ALL_DATA` (`0x224000`) and
+/// `WmiGuid` wait/WCP semantics against the live `REVIEW_WMI_GUID_BYTES`
+/// provider registered by [`io_wmi_query_block`].
+fn verify_wmi_data_device_query_and_wait() -> Result<(), &'static str> {
+    use alloc::vec::Vec;
+    use nk_ntabi::io::{IO_STATUS_BLOCK, UNICODE_STRING};
+    use nk_ntabi::ob::{Handle, OBJECT_ATTRIBUTES};
+    use nk_ntabi::status::{
+        NTSTATUS, STATUS_ACCESS_DENIED, STATUS_BUFFER_TOO_SMALL, STATUS_INVALID_HANDLE,
+        STATUS_SUCCESS, STATUS_TIMEOUT, STATUS_UNSUCCESSFUL,
+    };
+
+    const IOCTL_WMI_QUERY_ALL_DATA: u32 = 0x0022_4000;
+    const IOCTL_WMI_OPEN_GUID_FOR_QUERYSET: u32 = 0x0022_413C;
+    const IOCTL_WMI_OPEN_GUID_FOR_EVENTS: u32 = 0x0022_4140;
+
+    let dev_u16: Vec<u16> = "\\??\\WMIDataDevice".encode_utf16().collect();
+    let mut dev_us = UNICODE_STRING {
+        Length: (dev_u16.len() * 2) as u16,
+        MaximumLength: (dev_u16.len() * 2) as u16,
+        Buffer: dev_u16.as_ptr().cast_mut(),
+    };
+    let mut dev_oa = OBJECT_ATTRIBUTES {
+        Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+        RootDirectory: core::ptr::null_mut(),
+        ObjectName: &raw mut dev_us,
+        Attributes: 0x40,
+        SecurityDescriptor: core::ptr::null_mut(),
+        SecurityQualityOfService: core::ptr::null_mut(),
+    };
+    let mut dev_h = Handle::NULL;
+    let mut iosb = IO_STATUS_BLOCK {
+        Status: 0,
+        Information: 0,
+    };
+    // SAFETY: kernel-mode `NtOpenFile` on `\??\WMIDataDevice` with stack buffers.
+    let st_open = unsafe {
+        crate::syscall::nt::NtOpenFile(
+            &raw mut dev_h,
+            0xC010_0000,
+            &raw mut dev_oa,
+            &raw mut iosb,
+            7,
+            0x20,
+        )
+    };
+    if st_open != STATUS_SUCCESS {
+        return Err("NtOpenFile(\\??\\WMIDataDevice) failed in review WMI test");
+    }
+
+    // Format `REVIEW_WMI_GUID_BYTES` as `\WmiGuid\xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`.
+    let g = REVIEW_WMI_GUID_BYTES;
+    let guid_name = alloc::format!(
+        "\\WmiGuid\\{:08x}-{:04x}-{:04x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        u32::from_le_bytes([g[0], g[1], g[2], g[3]]),
+        u16::from_le_bytes([g[4], g[5]]),
+        u16::from_le_bytes([g[6], g[7]]),
+        g[8],
+        g[9],
+        g[10],
+        g[11],
+        g[12],
+        g[13],
+        g[14],
+        g[15],
+    );
+    let guid_u16: Vec<u16> = guid_name.encode_utf16().collect();
+    let mut guid_us = UNICODE_STRING {
+        Length: (guid_u16.len() * 2) as u16,
+        MaximumLength: (guid_u16.len() * 2) as u16,
+        Buffer: guid_u16.as_ptr().cast_mut(),
+    };
+    let guid_oa = OBJECT_ATTRIBUTES {
+        Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+        RootDirectory: core::ptr::null_mut(),
+        ObjectName: &raw mut guid_us,
+        Attributes: 0x40,
+        SecurityDescriptor: core::ptr::null_mut(),
+        SecurityQualityOfService: core::ptr::null_mut(),
+    };
+
+    let open_guid = |ioctl: u32, access: u32| -> Result<Handle, NTSTATUS> {
+        let mut blk = [guid_oa_addr(&guid_oa), u64::from(access), 0u64];
+        let mut io = IO_STATUS_BLOCK {
+            Status: 0,
+            Information: 0,
+        };
+        // SAFETY: stack buffers live across synchronous `NtDeviceIoControlFile`.
+        let st = unsafe {
+            crate::syscall::nt::NtDeviceIoControlFile(
+                dev_h,
+                Handle::NULL,
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+                &raw mut io,
+                ioctl,
+                blk.as_mut_ptr().cast(),
+                24,
+                blk.as_mut_ptr().cast(),
+                24,
+            )
+        };
+        if st == STATUS_SUCCESS {
+            Ok(Handle::from_u64(blk[2]))
+        } else {
+            Err(st)
+        }
+    };
+    fn guid_oa_addr(oa: &OBJECT_ATTRIBUTES) -> u64 {
+        core::ptr::from_ref(oa).addr() as u64
+    }
+
+    let h_query = open_guid(IOCTL_WMI_OPEN_GUID_FOR_QUERYSET, 0x0000_0001)
+        .map_err(|_| "IOCTL_WMI_OPEN_GUID_FOR_QUERYSET failed for registered test GUID")?;
+    let h_evt_nosync = open_guid(IOCTL_WMI_OPEN_GUID_FOR_EVENTS, 0x0000_0004)
+        .map_err(|_| "IOCTL_WMI_OPEN_GUID_FOR_EVENTS(0x4) failed")?;
+    let h_evt_sync = open_guid(IOCTL_WMI_OPEN_GUID_FOR_EVENTS, 0x0010_0004)
+        .map_err(|_| "IOCTL_WMI_OPEN_GUID_FOR_EVENTS(0x100004) failed")?;
+
+    let result = (|| -> Result<(), &'static str> {
+        // 1) Waitable WmiGuid semantics (`NtWaitForSingleObject` & WCP).
+        let mut zero_timeout = 0i64;
+        // SAFETY: valid handle and stack timeout.
+        let st_wait_sync = unsafe {
+            crate::syscall::nt::NtWaitForSingleObject(h_evt_sync, 0, &raw mut zero_timeout)
+        };
+        if st_wait_sync != STATUS_TIMEOUT {
+            return Err(
+                "NtWaitForSingleObject(WmiGuid, SYNCHRONIZE, 0) did not return STATUS_TIMEOUT",
+            );
+        }
+        let mut iocp = Handle::NULL;
+        let mut wcp = Handle::NULL;
+        // SAFETY: stack handles.
+        let st_iocp = unsafe {
+            crate::syscall::nt::NtCreateIoCompletion(
+                &raw mut iocp,
+                0x001F_0003,
+                core::ptr::null_mut(),
+                0,
+            )
+        };
+        // SAFETY: stack handles.
+        let st_wcp = unsafe {
+            crate::syscall::nt::NtCreateWaitCompletionPacket(
+                &raw mut wcp,
+                0x001F_0003,
+                core::ptr::null_mut(),
+            )
+        };
+        if st_iocp != STATUS_SUCCESS || st_wcp != STATUS_SUCCESS {
+            if !wcp.is_null() {
+                let _ = crate::syscall::nt::NtClose(wcp);
+            }
+            if !iocp.is_null() {
+                let _ = crate::syscall::nt::NtClose(iocp);
+            }
+            return Err("failed to create IOCP/WCP for WmiGuid wait test");
+        }
+        let mut already = 0xFFu8;
+        // SAFETY: live IOCP, WCP, and WmiGuid handles.
+        let st_assoc = unsafe {
+            crate::syscall::nt::NtAssociateWaitCompletionPacket(
+                wcp,
+                iocp,
+                h_evt_sync,
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+                0,
+                0,
+                &raw mut already,
+            )
+        };
+        // Also verify closing an associated `WaitCompletionPacket` without an
+        // explicit `NtCancelWaitCompletionPacket` unlinks the wait, prevents
+        // stale IOCP posting on subsequent signal, and leaks zero pool blocks
+        // (matching Windows 10 19045.2006).
+        let mut wcp2 = Handle::NULL;
+        let mut ev_wcp = Handle::NULL;
+        // SAFETY: stack handles.
+        let st_wcp2 = unsafe {
+            crate::syscall::nt::NtCreateWaitCompletionPacket(
+                &raw mut wcp2,
+                0x001F_0003,
+                core::ptr::null_mut(),
+            )
+        };
+        // SAFETY: stack handles.
+        let st_ev2 = unsafe {
+            crate::syscall::nt::NtCreateEvent(
+                &raw mut ev_wcp,
+                0x001F_0003,
+                core::ptr::null_mut(),
+                0,
+                0,
+            )
+        };
+        if st_wcp2 != STATUS_SUCCESS || st_ev2 != STATUS_SUCCESS {
+            if !wcp2.is_null() {
+                let _ = crate::syscall::nt::NtClose(wcp2);
+            }
+            if !ev_wcp.is_null() {
+                let _ = crate::syscall::nt::NtClose(ev_wcp);
+            }
+            let _ = crate::syscall::nt::NtClose(wcp);
+            let _ = crate::syscall::nt::NtClose(iocp);
+            return Err("failed to create WCP/Event for close-cancellation test");
+        }
+        let mut already2 = 0xFFu8;
+        // SAFETY: live IOCP, WCP, and Event handles.
+        let st_assoc2 = unsafe {
+            crate::syscall::nt::NtAssociateWaitCompletionPacket(
+                wcp2,
+                iocp,
+                ev_wcp,
+                0x1234usize as *mut c_void,
+                core::ptr::null_mut(),
+                0,
+                0,
+                &raw mut already2,
+            )
+        };
+        let _ = crate::syscall::nt::NtClose(wcp2);
+        let mut prev_state = 0i32;
+        // SAFETY: live Event handle and stack out-param.
+        let _ = unsafe { crate::syscall::nt::NtSetEvent(ev_wcp, &raw mut prev_state) };
+        let mut key_out: *mut c_void = core::ptr::null_mut();
+        let mut apc_out: *mut c_void = core::ptr::null_mut();
+        let mut rem_iosb = IO_STATUS_BLOCK {
+            Status: 0,
+            Information: 0,
+        };
+        let mut zero_rem = 0i64;
+        // SAFETY: live IOCP handle and stack out-params.
+        let st_rem = unsafe {
+            crate::syscall::nt::NtRemoveIoCompletion(
+                iocp,
+                &raw mut key_out,
+                &raw mut apc_out,
+                &raw mut rem_iosb,
+                &raw mut zero_rem,
+            )
+        };
+        let _ = crate::syscall::nt::NtClose(ev_wcp);
+        let st_cancel = if st_assoc == STATUS_SUCCESS {
+            crate::syscall::nt::NtCancelWaitCompletionPacket(wcp, 0)
+        } else {
+            STATUS_SUCCESS
+        };
+        let _ = crate::syscall::nt::NtClose(wcp);
+        let _ = crate::syscall::nt::NtClose(iocp);
+        if st_assoc != STATUS_SUCCESS
+            || already != 0
+            || st_cancel != STATUS_SUCCESS
+            || st_assoc2 != STATUS_SUCCESS
+            || already2 != 0
+            || st_rem != STATUS_TIMEOUT
+        {
+            return Err("NtAssociateWaitCompletionPacket on WmiGuid or WCP close-cancel failed");
+        }
+
+        // 2) `IOCTL_WMI_QUERY_ALL_DATA` validation edge cases.
+        let mut in_hdr = [0u8; 48];
+        let mut out_buf = [0u8; 256];
+        let qad = |in_slice: &[u8], out_slice: &mut [u8]| -> (NTSTATUS, usize) {
+            let mut io = IO_STATUS_BLOCK {
+                Status: 0,
+                Information: 0,
+            };
+            // SAFETY: caller buffers live across synchronous `NtDeviceIoControlFile`.
+            let st = unsafe {
+                crate::syscall::nt::NtDeviceIoControlFile(
+                    dev_h,
+                    Handle::NULL,
+                    core::ptr::null_mut(),
+                    core::ptr::null_mut(),
+                    &raw mut io,
+                    IOCTL_WMI_QUERY_ALL_DATA,
+                    in_slice.as_ptr().cast_mut().cast(),
+                    in_slice.len() as u32,
+                    out_slice.as_mut_ptr().cast(),
+                    out_slice.len() as u32,
+                )
+            };
+            (st, io.Information)
+        };
+        if qad(&in_hdr[..40], &mut out_buf[..72]).0 != STATUS_UNSUCCESSFUL {
+            return Err("IOCTL_WMI_QUERY_ALL_DATA(in=40) did not fail with STATUS_UNSUCCESSFUL");
+        }
+        if qad(&in_hdr, &mut out_buf[..56]).0 != STATUS_BUFFER_TOO_SMALL {
+            return Err(
+                "IOCTL_WMI_QUERY_ALL_DATA(out=56) did not fail with STATUS_BUFFER_TOO_SMALL",
+            );
+        }
+        // Flags == 0 -> STATUS_UNSUCCESSFUL.
+        if qad(&in_hdr, &mut out_buf[..72]).0 != STATUS_UNSUCCESSFUL {
+            return Err("IOCTL_WMI_QUERY_ALL_DATA(flags=0) did not fail with STATUS_UNSUCCESSFUL");
+        }
+        // Set WNODE_FLAG_ALL_DATA (1) with null handle -> STATUS_INVALID_HANDLE.
+        in_hdr[0..4].copy_from_slice(&48u32.to_le_bytes());
+        in_hdr[0x2C..0x30].copy_from_slice(&1u32.to_le_bytes());
+        if qad(&in_hdr, &mut out_buf[..72]).0 != STATUS_INVALID_HANDLE {
+            return Err(
+                "IOCTL_WMI_QUERY_ALL_DATA(null handle) did not return STATUS_INVALID_HANDLE",
+            );
+        }
+        let _ = h_evt_nosync;
+        in_hdr[0x10..0x18].copy_from_slice(&h_query.as_u64().to_le_bytes());
+        // 3) Buffer too small for 0x48 + payload (out=72) -> STATUS_SUCCESS, info=56, WNODE_TOO_SMALL.
+        let (st_small, info_small) = qad(&in_hdr, &mut out_buf[..72]);
+        let small_flags = u32::from_le_bytes(out_buf[0x2C..0x30].try_into().unwrap_or([0; 4]));
+        let small_need = u32::from_le_bytes(out_buf[0x30..0x34].try_into().unwrap_or([0; 4]));
+        let expected_total = (0x48 + REVIEW_WMI_PAYLOAD.len()) as u32;
+        if st_small != STATUS_SUCCESS
+            || info_small != 56
+            || small_flags != 0x20
+            || small_need != expected_total
+        {
+            return Err(
+                "IOCTL_WMI_QUERY_ALL_DATA did not return WNODE_TOO_SMALL on 72-byte buffer",
+            );
+        }
+        // 4) Full query (out=256) -> STATUS_SUCCESS with provider payload.
+        let (st_full, info_full) = qad(&in_hdr, &mut out_buf);
+        if st_full != STATUS_SUCCESS
+            || info_full != expected_total as usize
+            || out_buf[0x48..0x48 + REVIEW_WMI_PAYLOAD.len()] != REVIEW_WMI_PAYLOAD
+        {
+            return Err("IOCTL_WMI_QUERY_ALL_DATA did not return provider WNODE_ALL_DATA payload");
+        }
+        // 5) `SystemDynamicTimeZoneInformation` (102) and
+        //    `SystemSystemPartitionInformation` (98) contracts.
+        let mut dtz = [0xAAu8; 432];
+        let mut ret_len = 0u32;
+        // SAFETY: stack buffers live across `NtQuerySystemInformation`.
+        let st_dtz_short = unsafe {
+            crate::syscall::nt::NtQuerySystemInformation(
+                102,
+                dtz.as_mut_ptr().cast(),
+                16,
+                &raw mut ret_len,
+            )
+        };
+        if st_dtz_short != nk_ntabi::status::STATUS_INFO_LENGTH_MISMATCH || ret_len != 432 {
+            return Err("NtQuerySystemInformation(102, 16) did not report 432-byte mismatch");
+        }
+        // SAFETY: stack buffers live across `NtQuerySystemInformation`.
+        let st_dtz_ok = unsafe {
+            crate::syscall::nt::NtQuerySystemInformation(
+                102,
+                dtz.as_mut_ptr().cast(),
+                432,
+                &raw mut ret_len,
+            )
+        };
+        if st_dtz_ok != STATUS_SUCCESS || ret_len != 432 || dtz.iter().any(|&b| b != 0) {
+            return Err("NtQuerySystemInformation(102, 432) failed or did not zero-fill UTC");
+        }
+        // SAFETY: stack out-param for `SystemSystemPartitionInformation` (98).
+        let st_sp = unsafe {
+            crate::syscall::nt::NtQuerySystemInformation(
+                98,
+                core::ptr::null_mut(),
+                0,
+                &raw mut ret_len,
+            )
+        };
+        if st_sp != STATUS_BUFFER_TOO_SMALL
+            && st_sp != nk_ntabi::status::STATUS_OBJECT_NAME_NOT_FOUND
+        {
+            return Err("NtQuerySystemInformation(98, 0) returned unexpected status");
+        }
+        let _ = STATUS_ACCESS_DENIED;
+        verify_wmi_receive_notifications(&guid_oa)?;
+        Ok(())
+    })();
+
+    let _ = crate::syscall::nt::NtClose(h_evt_sync);
+    let _ = crate::syscall::nt::NtClose(h_evt_nosync);
+    let _ = crate::syscall::nt::NtClose(h_query);
+    let _ = crate::syscall::nt::NtClose(dev_h);
+    if result.is_ok() {
+        // Wait for `EVENT_WORKER` to deliver `IRP_MN_DISABLE_EVENTS` after last
+        // `WmiGuid` event block closed, verifying enable/disable lifecycle.
+        for _ in 0..200 {
+            if REVIEW_WMI_DISABLES.load(Ordering::Acquire) > 0 {
+                break;
+            }
+            // SAFETY: 1 ms relative sleep.
+            unsafe { wait::wait(None, Some(-10_000)) };
+        }
+        // Let `EVENT_WORKER` drop its device ref and shrink its queue.
+        // SAFETY: 5 ms relative sleep.
+        unsafe { wait::wait(None, Some(-50_000)) };
+        if REVIEW_WMI_ENABLES.load(Ordering::Acquire) == 0 {
+            return Err("opening WmiGuid event consumer did not send IRP_MN_ENABLE_EVENTS");
+        }
+        if REVIEW_WMI_DISABLES.load(Ordering::Acquire) == 0 {
+            return Err("closing last WmiGuid event consumer did not send IRP_MN_DISABLE_EVENTS");
+        }
+        if crate::testhooks::wmi_notif_block_count() != 0 {
+            return Err("WMI notification block leaked after closing all WmiGuid handles");
+        }
+    }
+    result
+}
+
+/// Verify `\??\WMIDataDevice` `IOCTL_WMI_RECEIVE_NOTIFICATIONS` (`0x228144`):
+/// validation errors, cancel-safe async pending + `NtCancelIoFileEx`
+/// (`STATUS_CANCELLED`), handle close completion (`STATUS_INVALID_HANDLE`),
+/// and live `IoWMIWriteEvent` delivery (`WNODE_TOO_SMALL` -> resized retry).
+fn verify_wmi_receive_notifications(
+    guid_oa: &nk_ntabi::ob::OBJECT_ATTRIBUTES,
+) -> Result<(), &'static str> {
+    use alloc::vec::Vec;
+    use nk_ntabi::etw::WNODE_HEADER;
+    use nk_ntabi::io::{IO_STATUS_BLOCK, UNICODE_STRING};
+    use nk_ntabi::ob::{Handle, OBJECT_ATTRIBUTES};
+    use nk_ntabi::status::{
+        STATUS_CANCELLED, STATUS_INVALID_DEVICE_REQUEST, STATUS_INVALID_HANDLE, STATUS_PENDING,
+        STATUS_SUCCESS,
+    };
+
+    const IOCTL_WMI_OPEN_GUID_FOR_EVENTS: u32 = 0x0022_4140;
+    const IOCTL_WMI_RECEIVE_NOTIFICATIONS: u32 = 0x0022_8144;
+
+    let dev_u16: Vec<u16> = "\\??\\WMIDataDevice".encode_utf16().collect();
+    let mut dev_us = UNICODE_STRING {
+        Length: (dev_u16.len() * 2) as u16,
+        MaximumLength: (dev_u16.len() * 2) as u16,
+        Buffer: dev_u16.as_ptr().cast_mut(),
+    };
+    let mut dev_oa = OBJECT_ATTRIBUTES {
+        Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+        RootDirectory: core::ptr::null_mut(),
+        ObjectName: &raw mut dev_us,
+        Attributes: 0x40,
+        SecurityDescriptor: core::ptr::null_mut(),
+        SecurityQualityOfService: core::ptr::null_mut(),
+    };
+    let mut dev_async = Handle::NULL;
+    let mut open_iosb = IO_STATUS_BLOCK {
+        Status: 0,
+        Information: 0,
+    };
+    // Open asynchronously (`options = 0`, no `FILE_SYNCHRONOUS_IO_NONALERT`).
+    // SAFETY: stack buffers live across `NtOpenFile`.
+    let st_open = unsafe {
+        crate::syscall::nt::NtOpenFile(
+            &raw mut dev_async,
+            0xC010_0000,
+            &raw mut dev_oa,
+            &raw mut open_iosb,
+            7,
+            0,
+        )
+    };
+    if st_open != STATUS_SUCCESS {
+        return Err("async NtOpenFile(\\??\\WMIDataDevice) failed");
+    }
+
+    let mut evt = Handle::NULL;
+    // SAFETY: stack handle out-param.
+    let st_evt = unsafe {
+        crate::syscall::nt::NtCreateEvent(&raw mut evt, 0x001F_0003, core::ptr::null_mut(), 1, 0)
+    };
+    if st_evt != STATUS_SUCCESS {
+        let _ = crate::syscall::nt::NtClose(dev_async);
+        return Err("NtCreateEvent failed in WMI notification test");
+    }
+
+    let open_evt_guid = || -> Result<Handle, &'static str> {
+        let mut blk = [
+            core::ptr::from_ref(guid_oa).addr() as u64,
+            0x0010_0004u64,
+            0,
+        ];
+        let mut io = IO_STATUS_BLOCK {
+            Status: 0,
+            Information: 0,
+        };
+        // SAFETY: stack buffers live across synchronous open-GUID IOCTL.
+        let st = unsafe {
+            crate::syscall::nt::NtDeviceIoControlFile(
+                dev_async,
+                evt,
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+                &raw mut io,
+                IOCTL_WMI_OPEN_GUID_FOR_EVENTS,
+                blk.as_mut_ptr().cast(),
+                24,
+                blk.as_mut_ptr().cast(),
+                24,
+            )
+        };
+        if st != STATUS_SUCCESS {
+            return Err("IOCTL_WMI_OPEN_GUID_FOR_EVENTS failed on async handle");
+        }
+        Ok(Handle::from_u64(blk[2]))
+    };
+
+    let res = (|| -> Result<(), &'static str> {
+        let h1 = open_evt_guid()?;
+        let mut in_buf = [0u8; 16];
+        let mut out_buf = [0u8; 128];
+        let mut io = IO_STATUS_BLOCK {
+            Status: 0,
+            Information: 0,
+        };
+
+        // 1) Validation errors match Windows 10 19045.2006.
+        in_buf[0..4].copy_from_slice(&1u32.to_le_bytes());
+        in_buf[4..8].copy_from_slice(&1u32.to_le_bytes());
+        in_buf[8..16].copy_from_slice(&h1.as_u64().to_le_bytes());
+        // SAFETY: stack buffers live across failed synchronous IOCTL.
+        let st_short_in = unsafe {
+            crate::syscall::nt::NtDeviceIoControlFile(
+                dev_async,
+                evt,
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+                &raw mut io,
+                IOCTL_WMI_RECEIVE_NOTIFICATIONS,
+                in_buf.as_mut_ptr().cast(),
+                8,
+                out_buf.as_mut_ptr().cast(),
+                56,
+            )
+        };
+        // SAFETY: stack buffers live across failed synchronous IOCTL.
+        let st_short_out = unsafe {
+            crate::syscall::nt::NtDeviceIoControlFile(
+                dev_async,
+                evt,
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+                &raw mut io,
+                IOCTL_WMI_RECEIVE_NOTIFICATIONS,
+                in_buf.as_mut_ptr().cast(),
+                16,
+                out_buf.as_mut_ptr().cast(),
+                48,
+            )
+        };
+        in_buf[8..16].copy_from_slice(&0xDEAD0u64.to_le_bytes());
+        // SAFETY: stack buffers live across failed synchronous IOCTL.
+        let st_bad_h = unsafe {
+            crate::syscall::nt::NtDeviceIoControlFile(
+                dev_async,
+                evt,
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+                &raw mut io,
+                IOCTL_WMI_RECEIVE_NOTIFICATIONS,
+                in_buf.as_mut_ptr().cast(),
+                16,
+                out_buf.as_mut_ptr().cast(),
+                56,
+            )
+        };
+        if st_short_in != STATUS_INVALID_DEVICE_REQUEST
+            || st_short_out != STATUS_INVALID_DEVICE_REQUEST
+            || st_bad_h != STATUS_INVALID_HANDLE
+        {
+            let _ = crate::syscall::nt::NtClose(h1);
+            return Err("IOCTL_WMI_RECEIVE_NOTIFICATIONS validation mismatch");
+        }
+
+        // 2) Async pending + `NtCancelIoFileEx` -> `STATUS_CANCELLED`.
+        in_buf[8..16].copy_from_slice(&h1.as_u64().to_le_bytes());
+        io = IO_STATUS_BLOCK {
+            Status: 0,
+            Information: 0,
+        };
+        // SAFETY: stack buffers remain live until `NtWaitForSingleObject(evt)` returns.
+        let st_pend = unsafe {
+            crate::syscall::nt::NtDeviceIoControlFile(
+                dev_async,
+                evt,
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+                &raw mut io,
+                IOCTL_WMI_RECEIVE_NOTIFICATIONS,
+                in_buf.as_mut_ptr().cast(),
+                16,
+                out_buf.as_mut_ptr().cast(),
+                56,
+            )
+        };
+        if st_pend != STATUS_PENDING {
+            let _ = crate::syscall::nt::NtClose(h1);
+            return Err("IOCTL_WMI_RECEIVE_NOTIFICATIONS did not pend when queue empty");
+        }
+        let mut cancel_io = IO_STATUS_BLOCK {
+            Status: 0,
+            Information: 0,
+        };
+        // SAFETY: `io` matches the pending request on `dev_async`.
+        let st_can = unsafe {
+            crate::syscall::nt::NtCancelIoFileEx(
+                dev_async,
+                (&raw mut io).cast(),
+                &raw mut cancel_io,
+            )
+        };
+        let mut t500 = -5_000_000i64;
+        // SAFETY: valid event handle and stack timeout.
+        let st_wait = unsafe { crate::syscall::nt::NtWaitForSingleObject(evt, 0, &raw mut t500) };
+        if st_can != STATUS_SUCCESS || st_wait != STATUS_SUCCESS || io.Status != STATUS_CANCELLED {
+            let _ = crate::syscall::nt::NtClose(h1);
+            return Err("IOCTL_WMI_RECEIVE_NOTIFICATIONS cancel did not complete STATUS_CANCELLED");
+        }
+
+        // 3) Closing a watched `WmiGuid` handle completes pending IRP with `STATUS_INVALID_HANDLE`.
+        io = IO_STATUS_BLOCK {
+            Status: 0,
+            Information: 0,
+        };
+        // SAFETY: stack buffers remain live until `NtWaitForSingleObject(evt)` returns.
+        let st_pend2 = unsafe {
+            crate::syscall::nt::NtDeviceIoControlFile(
+                dev_async,
+                evt,
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+                &raw mut io,
+                IOCTL_WMI_RECEIVE_NOTIFICATIONS,
+                in_buf.as_mut_ptr().cast(),
+                16,
+                out_buf.as_mut_ptr().cast(),
+                56,
+            )
+        };
+        let _ = crate::syscall::nt::NtClose(h1);
+        if st_pend2 != STATUS_PENDING {
+            return Err("IOCTL_WMI_RECEIVE_NOTIFICATIONS(2) did not pend");
+        }
+        let mut t500b = -5_000_000i64;
+        // SAFETY: valid event handle and stack timeout.
+        let st_wait2 = unsafe { crate::syscall::nt::NtWaitForSingleObject(evt, 0, &raw mut t500b) };
+        if st_wait2 != STATUS_SUCCESS || io.Status != STATUS_INVALID_HANDLE {
+            return Err(
+                "closing watched WmiGuid did not complete pending RN IRP with STATUS_INVALID_HANDLE",
+            );
+        }
+
+        // 4) Live `IoWMIWriteEvent` wakes a 56-byte waiter with `WNODE_TOO_SMALL`,
+        //    then resized retry receives the full event payload synchronously.
+        let h2 = open_evt_guid()?;
+        in_buf[8..16].copy_from_slice(&h2.as_u64().to_le_bytes());
+        io = IO_STATUS_BLOCK {
+            Status: 0,
+            Information: 0,
+        };
+        // SAFETY: stack buffers remain live until event wakeup below.
+        let st_pend3 = unsafe {
+            crate::syscall::nt::NtDeviceIoControlFile(
+                dev_async,
+                evt,
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+                &raw mut io,
+                IOCTL_WMI_RECEIVE_NOTIFICATIONS,
+                in_buf.as_mut_ptr().cast(),
+                16,
+                out_buf.as_mut_ptr().cast(),
+                56,
+            )
+        };
+        if st_pend3 != STATUS_PENDING {
+            let _ = crate::syscall::nt::NtClose(h2);
+            return Err("IOCTL_WMI_RECEIVE_NOTIFICATIONS(3) did not pend");
+        }
+        const EV_SIZE: usize = 80;
+        let ev_block = pool::alloc_zeroed(EV_SIZE, u32::from_le_bytes(*b"WmiT"));
+        if ev_block.is_null() {
+            let _ = crate::syscall::nt::NtClose(h2);
+            return Err("no pool for test WMI event");
+        }
+        // SAFETY: `ev_block` is `EV_SIZE` (80) bytes of freshly allocated pool.
+        unsafe {
+            let hdr = ev_block.cast::<WNODE_HEADER>();
+            (*hdr).BufferSize = EV_SIZE as u32;
+            (*hdr).ProviderId = 0x42;
+            (*hdr).Guid = REVIEW_WMI_GUID_BYTES
+                .as_ptr()
+                .cast::<nk_ntabi::etw::GUID>()
+                .read_unaligned();
+            (*hdr).Flags = 0x0000_0004; // WNODE_FLAG_SINGLE_ITEM
+            core::ptr::copy_nonoverlapping(
+                REVIEW_WMI_PAYLOAD.as_ptr(),
+                ev_block.add(0x30),
+                REVIEW_WMI_PAYLOAD.len(),
+            );
+            let _ = crate::io::exports::IoWMIWriteEvent(ev_block.cast());
+        }
+        let mut t500c = -5_000_000i64;
+        // SAFETY: valid event handle and stack timeout.
+        let st_wait3 = unsafe { crate::syscall::nt::NtWaitForSingleObject(evt, 0, &raw mut t500c) };
+        let ts_flags = u32::from_le_bytes(out_buf[0x2C..0x30].try_into().unwrap_or([0; 4]));
+        let ts_need = u32::from_le_bytes(out_buf[0x30..0x34].try_into().unwrap_or([0; 4]));
+        if st_wait3 != STATUS_SUCCESS
+            || io.Status != STATUS_SUCCESS
+            || io.Information != 56
+            || ts_flags != 0x20
+            || ts_need != EV_SIZE as u32
+        {
+            let _ = crate::syscall::nt::NtClose(h2);
+            return Err("IoWMIWriteEvent did not wake 56-byte waiter with WNODE_TOO_SMALL");
+        }
+        // Resized retry (128 bytes) completes immediately with the buffered 80-byte event.
+        io = IO_STATUS_BLOCK {
+            Status: 0,
+            Information: 0,
+        };
+        // SAFETY: stack buffers live across synchronous retry.
+        let st_retry = unsafe {
+            crate::syscall::nt::NtDeviceIoControlFile(
+                dev_async,
+                evt,
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+                &raw mut io,
+                IOCTL_WMI_RECEIVE_NOTIFICATIONS,
+                in_buf.as_mut_ptr().cast(),
+                16,
+                out_buf.as_mut_ptr().cast(),
+                128,
+            )
+        };
+        if st_retry != STATUS_SUCCESS
+            || io.Information != EV_SIZE
+            || out_buf[0x30..0x30 + REVIEW_WMI_PAYLOAD.len()] != REVIEW_WMI_PAYLOAD
+        {
+            let _ = crate::syscall::nt::NtClose(h2);
+            return Err("resized IOCTL_WMI_RECEIVE_NOTIFICATIONS retry did not receive WMI event");
+        }
+        // 5) `WNODE_FLAG_EVENT_REFERENCE` (`0x2000`) resolves asynchronously
+        //    via `IRP_MN_QUERY_SINGLE_INSTANCE` and wakes a pending waiter.
+        io = IO_STATUS_BLOCK {
+            Status: 0,
+            Information: 0,
+        };
+        out_buf.fill(0);
+        // SAFETY: stack buffers live across pending + wait below.
+        let st_pend_ref = unsafe {
+            crate::syscall::nt::NtDeviceIoControlFile(
+                dev_async,
+                evt,
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+                &raw mut io,
+                IOCTL_WMI_RECEIVE_NOTIFICATIONS,
+                in_buf.as_mut_ptr().cast(),
+                16,
+                out_buf.as_mut_ptr().cast(),
+                256,
+            )
+        };
+        if st_pend_ref != STATUS_PENDING {
+            let _ = crate::syscall::nt::NtClose(h2);
+            return Err("event-reference waiter did not pend");
+        }
+        const REF_SIZE: usize = 0x50;
+        let ref_block = pool::alloc_zeroed(REF_SIZE, u32::from_le_bytes(*b"WmiE"));
+        if ref_block.is_null() {
+            let _ = crate::syscall::nt::NtClose(h2);
+            return Err("no memory for WNODE_EVENT_REFERENCE test block");
+        }
+        // SAFETY: `ref_block` is a valid `REF_SIZE`-byte pool allocation.
+        let st_fire_ref = unsafe {
+            let hdr = ref_block.cast::<WNODE_HEADER>();
+            (*hdr).BufferSize = REF_SIZE as u32;
+            (*hdr).ProviderId = 0;
+            (*hdr).Guid = core::ptr::read_unaligned(REVIEW_WMI_GUID_BYTES.as_ptr().cast());
+            (*hdr).Flags = nk_tracing::wmi::WNODE_FLAG_EVENT_REFERENCE;
+            core::ptr::copy_nonoverlapping(REVIEW_WMI_GUID_BYTES.as_ptr(), ref_block.add(0x30), 16);
+            ref_block
+                .add(0x40)
+                .cast::<u32>()
+                .write_unaligned(REVIEW_WMI_PAYLOAD.len() as u32);
+            // Counted UTF-16LE TargetInstanceName = "Tst" (6 bytes).
+            ref_block.add(0x44).cast::<u16>().write_unaligned(6);
+            ref_block
+                .add(0x46)
+                .cast::<u16>()
+                .write_unaligned(u16::from(b'T'));
+            ref_block
+                .add(0x48)
+                .cast::<u16>()
+                .write_unaligned(u16::from(b's'));
+            ref_block
+                .add(0x4A)
+                .cast::<u16>()
+                .write_unaligned(u16::from(b't'));
+            crate::io::exports::IoWMIWriteEvent(ref_block.cast())
+        };
+        let mut ref_timeout: i64 = -5_000_000; // 500 ms
+        // SAFETY: `evt` is a valid kernel handle.
+        let st_wait_ref =
+            unsafe { crate::syscall::nt::NtWaitForSingleObject(evt, 0, &raw mut ref_timeout) };
+        let _ = crate::syscall::nt::NtClose(h2);
+        let res_flags = u32::from_le_bytes(out_buf[0x2C..0x30].try_into().unwrap_or([0; 4]));
+        let res_data_off =
+            u32::from_le_bytes(out_buf[0x38..0x3C].try_into().unwrap_or([0; 4])) as usize;
+        if st_fire_ref != STATUS_SUCCESS
+            || st_wait_ref != STATUS_SUCCESS
+            || io.Status != STATUS_SUCCESS
+            || (res_flags & nk_tracing::wmi::WNODE_FLAG_EVENT_ITEM) == 0
+            || res_data_off + REVIEW_WMI_PAYLOAD.len() > io.Information
+            || out_buf[res_data_off..res_data_off + REVIEW_WMI_PAYLOAD.len()] != REVIEW_WMI_PAYLOAD
+        {
+            return Err("WNODE_FLAG_EVENT_REFERENCE did not resolve and deliver target payload");
+        }
+        Ok(())
+    })();
+
+    let _ = crate::syscall::nt::NtClose(evt);
+    let _ = crate::syscall::nt::NtClose(dev_async);
+    res
 }
 
 /// `IoWMIOpenBlock` + `IoWMIQueryAllData` + `IoWMIQuerySingleInstance` must
@@ -2641,6 +3604,8 @@ fn io_wmi_query_block() -> Result<(), &'static str> {
             crate::kcore::seh::DriverFn::some(review_wmi_sysctrl);
     }
     let mut verdict: Result<(), &'static str> = Ok(());
+    REVIEW_WMI_ENABLES.store(0, Ordering::Release);
+    REVIEW_WMI_DISABLES.store(0, Ordering::Release);
     for iter in 0..8u32 {
         let mut device: *mut DEVICE_OBJECT = core::ptr::null_mut();
         let iter_res = (|| -> Result<(), &'static str> {
@@ -2707,6 +3672,91 @@ fn io_wmi_query_block() -> Result<(), &'static str> {
                         &raw mut single_size,
                         single_buf.as_mut_ptr().cast(),
                     );
+                    if let Err(msg) = verify_wmi_data_device_query_and_wait() {
+                        ObfDereferenceObject(block.cast());
+                        let _ = IoWMIRegistrationControl(device.cast(), WMIREG_ACTION_DEREGISTER);
+                        return Err(msg);
+                    }
+                    // Multi-provider chaining: register a second device on the
+                    // same GUID and verify `IoWMIQueryAllData` returns both
+                    // `WNODE_ALL_DATA` blocks linked via `WNODE_HEADER.Linkage`.
+                    let mut device2: *mut DEVICE_OBJECT = core::ptr::null_mut();
+                    let chain_res = (|| -> Result<(), &'static str> {
+                        if IoCreateDevice(
+                            driver,
+                            0,
+                            core::ptr::null(),
+                            0x22,
+                            0,
+                            0,
+                            &raw mut device2,
+                        ) != STATUS_SUCCESS
+                        {
+                            return Err("IoCreateDevice(device2) failed");
+                        }
+                        (*device2)
+                            .Flags
+                            .fetch_and(!DO_DEVICE_INITIALIZING, Ordering::AcqRel);
+                        if IoWMIRegistrationControl(device2.cast(), WMIREG_ACTION_REGISTER)
+                            != STATUS_SUCCESS
+                        {
+                            return Err("IoWMIRegistrationControl(REGISTER, device2) failed");
+                        }
+                        let mut two_buf = [0u8; 256];
+                        let mut chained_ok = false;
+                        for _ in 0..40 {
+                            let mut sz = two_buf.len() as u32;
+                            if IoWMIQueryAllData(block, &raw mut sz, two_buf.as_mut_ptr().cast())
+                                == STATUS_SUCCESS
+                                && (sz as usize) >= 0xA0
+                            {
+                                let link0 = u32::from_le_bytes(
+                                    two_buf[0x28..0x2C].try_into().unwrap_or([0; 4]),
+                                ) as usize;
+                                if link0 == 0x50
+                                    && link0 + 0x50 == sz as usize
+                                    && u32::from_le_bytes(
+                                        two_buf[link0 + 0x28..link0 + 0x2C]
+                                            .try_into()
+                                            .unwrap_or([1; 4]),
+                                    ) == 0
+                                    && two_buf
+                                        [link0 + 0x48..link0 + 0x48 + REVIEW_WMI_PAYLOAD.len()]
+                                        == REVIEW_WMI_PAYLOAD
+                                {
+                                    // Verify too-small reports the full chained size (0xA0).
+                                    let mut small_sz = 0x60u32;
+                                    let small_st = IoWMIQueryAllData(
+                                        block,
+                                        &raw mut small_sz,
+                                        two_buf.as_mut_ptr().cast(),
+                                    );
+                                    if small_st == nk_ntabi::status::STATUS_BUFFER_TOO_SMALL
+                                        && small_sz == 0xA0
+                                    {
+                                        chained_ok = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            let _ = wait::wait(None, Some(-50_000));
+                        }
+                        let _ = IoWMIRegistrationControl(device2.cast(), WMIREG_ACTION_DEREGISTER);
+                        if !chained_ok {
+                            return Err(
+                                "multi-provider IoWMIQueryAllData did not chain via Linkage",
+                            );
+                        }
+                        Ok(())
+                    })();
+                    if !device2.is_null() {
+                        crate::io::exports::IoDeleteDevice(device2);
+                    }
+                    if let Err(msg) = chain_res {
+                        ObfDereferenceObject(block.cast());
+                        let _ = IoWMIRegistrationControl(device.cast(), WMIREG_ACTION_DEREGISTER);
+                        return Err(msg);
+                    }
                     (all_st, single_st)
                 } else {
                     (STATUS_SUCCESS, STATUS_SUCCESS)
