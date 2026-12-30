@@ -17,7 +17,7 @@ pub mod font8x16;
 pub mod sha512;
 
 pub const MAGIC: u64 = u64::from_le_bytes(*b"NKBOOT\0\0");
-pub const VERSION: u32 = 12;
+pub const VERSION: u32 = 13;
 
 /// Maximum byte size accepted for UEFI Secure Boot `db` or `dbx` variable
 /// snapshots handed off by `nkload`.
@@ -538,9 +538,12 @@ pub struct BootInfo {
     /// its own, which the kernel wipes once it has given the entropy
     /// out (`doc/BOOT.md`, Boot entropy).
     pub entropy: u64,
-    /// The Windows system partition (`\Windows\System32\ntdll.dll`), if
-    /// present on any UEFI filesystem at boot.
+    /// The EFI System Partition (Windows "system partition") from which
+    /// `nkload` was loaded via `EFI_LOADED_IMAGE_PROTOCOL.DeviceHandle`.
     pub system_partition: SystemPartition,
+    /// The Windows OS volume (Windows "boot partition", holding
+    /// `\Windows\System32\ntdll.dll`), if present on any UEFI filesystem.
+    pub windows_partition: SystemPartition,
     /// Active UEFI GOP linear framebuffer, or [`Framebuffer::NONE`] if headless.
     pub framebuffer: Framebuffer,
     /// In-memory `$SDI0001` + `boot.wim` RAM-disk image, or [`Ramdisk::NONE`] if absent.
@@ -578,6 +581,7 @@ impl BootInfo {
             boot_time: 0,
             entropy: 0,
             system_partition: SystemPartition::NONE,
+            windows_partition: SystemPartition::NONE,
             framebuffer: Framebuffer::NONE,
             ramdisk: Ramdisk::NONE,
             secure_boot: SecureBootInfo::NONE,
@@ -1274,7 +1278,7 @@ mod tests {
         assert_eq!(size_of::<SecureBootInfo>(), 40);
         assert_eq!(
             size_of::<BootInfo>(),
-            120 + size_of::<SystemPartition>()
+            120 + 2 * size_of::<SystemPartition>()
                 + size_of::<Framebuffer>()
                 + size_of::<Ramdisk>()
                 + size_of::<SecureBootInfo>()

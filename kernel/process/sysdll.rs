@@ -75,12 +75,27 @@ static LOCALE_NLS: PushLock<Option<CachedNlsBlob>> =
     PushLock::ranked(crate::executive::pushlock::PassiveRank::SysDll, None);
 static SORT_DEFAULT_NLS: PushLock<Option<CachedNlsBlob>> =
     PushLock::ranked(crate::executive::pushlock::PassiveRank::SysDll, None);
+static BOOT_SYSTEM_PARTITION: nk_kcore::BootOnce<SystemPartition> = nk_kcore::BootOnce::new();
 static SYSTEM_PARTITION_DEVICE: nk_kcore::BootOnce<String> = nk_kcore::BootOnce::new();
 
-/// Resolved device path of the system/boot partition (e.g.
-/// `\Device\HarddiskVolume1`), if discovered by [`ensure_system_root`].
+/// Resolved device path of the EFI System Partition ("system partition" in
+/// Windows NT terms, e.g. `\Device\HarddiskVolume1`) for
+/// `NtQuerySystemInformation(SystemSystemPartitionInformation /* 98 */)`.
 pub(crate) fn system_partition_device() -> Option<&'static str> {
-    SYSTEM_PARTITION_DEVICE.try_get().map(String::as_str)
+    if let Some(cached) = SYSTEM_PARTITION_DEVICE.try_get() {
+        return Some(cached.as_str());
+    }
+    let esp = BOOT_SYSTEM_PARTITION.try_get()?;
+    if !esp.is_present() {
+        return None;
+    }
+    for name in discover_volumes() {
+        if volume_matches(&name, esp) {
+            SYSTEM_PARTITION_DEVICE.try_init(name).ok();
+            return SYSTEM_PARTITION_DEVICE.try_get().map(String::as_str);
+        }
+    }
+    None
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -188,13 +203,16 @@ fn discover_volumes() -> Vec<String> {
 }
 
 /// Ensure `\Device\BootDevice` and `\SystemRoot` symbolic links point to the
-/// Windows system partition containing `\Windows\System32\ntdll.dll`.
+/// Windows OS volume ("boot partition") containing `\Windows\System32\ntdll.dll`,
+/// and resolve the EFI System Partition ("system partition") for
+/// `SystemSystemPartitionInformation` (class 98).
 ///
 /// Discovers volumes dynamically via PnP `GUID_DEVINTERFACE_VOLUME` interfaces
 /// and `\Device` enumeration (`HarddiskVolume*`, `Ramdisk*`), preferring the
-/// volume matching `BootInfo::system_partition` and falling back to the first
+/// volume matching `BootInfo::windows_partition` and falling back to the first
 /// volume containing `\Windows\System32\ntdll.dll`.
 pub(crate) fn ensure_system_root(info: &BootInfo) -> Result<(), NtError> {
+    BOOT_SYSTEM_PARTITION.try_init(info.system_partition).ok();
     let sysroot = wide("\\SystemRoot");
     if object::lookup(None, &sysroot).is_ok() {
         return Ok(());
@@ -204,6 +222,7 @@ pub(crate) fn ensure_system_root(info: &BootInfo) -> Result<(), NtError> {
     // starts `storahci`/`stornvme` -> `disk` -> `partmgr` -> `volmgr`).
     let mut chosen: Option<String> = None;
     let mut fallback: Option<String> = None;
+    let mut esp_device: Option<String> = None;
     let mut ticks_since_fallback = 0u32;
     for _ in 0..100 {
         let mut volumes = discover_volumes();
@@ -217,14 +236,22 @@ pub(crate) fn ensure_system_root(info: &BootInfo) -> Result<(), NtError> {
             let is_ramdisk_vol = name
                 .get(..15)
                 .is_some_and(|p| p.eq_ignore_ascii_case("\\Device\\Ramdisk"));
-            if !info.is_ramdisk()
+            if esp_device.is_none()
                 && info.system_partition.is_present()
                 && volume_matches(name, &info.system_partition)
             {
-                chosen = Some(name.clone());
-                break;
+                esp_device = Some(name.clone());
             }
-            if fallback.is_none() || (info.is_ramdisk() && is_ramdisk_vol) {
+            if !info.is_ramdisk()
+                && info.windows_partition.is_present()
+                && volume_matches(name, &info.windows_partition)
+            {
+                chosen = Some(name.clone());
+                if esp_device.is_some() || !info.system_partition.is_present() {
+                    break;
+                }
+            }
+            if chosen.is_none() && (fallback.is_none() || (info.is_ramdisk() && is_ramdisk_vol)) {
                 let probe = format!("{name}\\Windows\\System32\\ntdll.dll");
                 let req = OpenRequest {
                     desired_access: 0x8010_0000,
@@ -234,9 +261,10 @@ pub(crate) fn ensure_system_root(info: &BootInfo) -> Result<(), NtError> {
                 if open_system_file(&req).is_ok() {
                     if info.is_ramdisk() && is_ramdisk_vol {
                         chosen = Some(name.clone());
-                        break;
-                    }
-                    if fallback.is_none() {
+                        if esp_device.is_some() || !info.system_partition.is_present() {
+                            break;
+                        }
+                    } else if fallback.is_none() {
                         fallback = Some(name.clone());
                     }
                 }
@@ -246,7 +274,7 @@ pub(crate) fn ensure_system_root(info: &BootInfo) -> Result<(), NtError> {
             break;
         }
         if fallback.is_some() {
-            if (!info.system_partition.is_present() && !info.is_ramdisk())
+            if (!info.windows_partition.is_present() && !info.is_ramdisk())
                 || ticks_since_fallback >= 5
             {
                 chosen = fallback.take();
@@ -263,7 +291,12 @@ pub(crate) fn ensure_system_root(info: &BootInfo) -> Result<(), NtError> {
 
     let boot_dev = wide("\\Device\\BootDevice");
     let _ = object::insert_link(&boot_dev, &wide(&target));
-    let _ = SYSTEM_PARTITION_DEVICE.init(target.clone());
+    if let Some(esp) = esp_device {
+        SYSTEM_PARTITION_DEVICE.try_init(esp).ok();
+    } else if !info.system_partition.is_present() {
+        // Non-partitioned / single-volume boot without a UEFI HD device path.
+        SYSTEM_PARTITION_DEVICE.try_init(target.clone()).ok();
+    }
     if info.is_winpe() {
         let x_drive = wide("\\GLOBAL??\\X:");
         if object::lookup(None, &x_drive).is_err() {
@@ -274,8 +307,11 @@ pub(crate) fn ensure_system_root(info: &BootInfo) -> Result<(), NtError> {
     if st != STATUS_OBJECT_NAME_COLLISION {
         NtSuccess::from_status(st)?;
     }
+    let esp_label = SYSTEM_PARTITION_DEVICE
+        .try_get()
+        .map_or("<pending>", String::as_str);
     kprintln!(
-        "ps: \\Device\\BootDevice -> {target}, \\SystemRoot -> \\Device\\BootDevice\\Windows"
+        "ps: \\Device\\BootDevice -> {target}, \\SystemRoot -> \\Device\\BootDevice\\Windows (ESP -> {esp_label})"
     );
     Ok(())
 }

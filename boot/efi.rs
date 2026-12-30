@@ -777,10 +777,72 @@ impl Boot {
         }
     }
 
+    /// Extract the Hard Drive partition identity from `handle`'s
+    /// `EFI_DEVICE_PATH_PROTOCOL`, if present.
+    fn partition_of_handle(&self, handle: Handle) -> Option<nk_bootinfo::SystemPartition> {
+        // SAFETY: per `Boot` invariants, `self.bs` is live `EFI_BOOT_SERVICES`.
+        let handle_protocol = unsafe { (*self.bs).handle_protocol };
+        let mut dp: *mut c_void = core::ptr::null_mut();
+        // SAFETY: `handle` is a live UEFI handle; HandleProtocol writes one
+        // interface pointer into `dp`.
+        if unsafe { handle_protocol(handle, &DEVICE_PATH, &raw mut dp) } != SUCCESS || dp.is_null()
+        {
+            return None;
+        }
+        // Walk nodes up to End-of-Device-Path (0x7F/0xFF) to bound the slice.
+        let base = dp.cast::<u8>();
+        let mut total = 0usize;
+        while total + 4 <= 4096 {
+            let hdr_ptr = base.wrapping_add(total).cast::<[u8; 4]>();
+            // SAFETY: `dp` is firmware's live `EFI_DEVICE_PATH_PROTOCOL`;
+            // every node starts with a 4-byte header before End-of-Device-Path.
+            let hdr = unsafe { hdr_ptr.read_unaligned() };
+            let kind = hdr[0];
+            let sub = hdr[1];
+            let len = u16::from_le_bytes([hdr[2], hdr[3]]) as usize;
+            if len < 4 || total + len > 4096 {
+                break;
+            }
+            total += len;
+            if kind == 0x7F && sub == 0xFF {
+                break;
+            }
+        }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "single-threaded UEFI boot loader reading firmware-allocated device path"
+        )]
+        // SAFETY: the walk above bounded `total` bytes within firmware's
+        // live device path ending at End-of-Device-Path.
+        let bytes = unsafe { core::slice::from_raw_parts(base, total) };
+        nk_bootinfo::parse_hd_device_path(bytes)
+    }
+
+    /// Return the EFI System Partition (Windows "system partition") from which
+    /// `nkload` (`image`) was loaded, via `EFI_LOADED_IMAGE_PROTOCOL.DeviceHandle`.
+    pub(crate) fn find_system_partition(
+        &self,
+        image: Handle,
+    ) -> Option<nk_bootinfo::SystemPartition> {
+        let mut li: *mut c_void = core::ptr::null_mut();
+        // SAFETY: per `Boot` invariants, `self.bs` is live `EFI_BOOT_SERVICES`.
+        let handle_protocol = unsafe { (*self.bs).handle_protocol };
+        // SAFETY: `image` is this image's handle; HandleProtocol writes one
+        // interface pointer into `li`.
+        if unsafe { handle_protocol(image, &LOADED_IMAGE, &raw mut li) } != SUCCESS || li.is_null()
+        {
+            return None;
+        }
+        // SAFETY: HandleProtocol succeeded for `LOADED_IMAGE`, so `li` points to
+        // firmware's live `EFI_LOADED_IMAGE_PROTOCOL`.
+        let device = unsafe { (*li.cast::<LoadedImage>()).device };
+        self.partition_of_handle(device)
+    }
+
     /// Scan every UEFI `SimpleFileSystem` volume for `\Windows\System32\ntdll.dll`
-    /// and return the partition identity from its `EFI_DEVICE_PATH_PROTOCOL` Hard
-    /// Drive node, if present.
-    pub(crate) fn find_system_partition(&self) -> Option<nk_bootinfo::SystemPartition> {
+    /// and return the partition identity of the Windows OS volume ("boot
+    /// partition" in Windows terminology), if present.
+    pub(crate) fn find_windows_partition(&self) -> Option<nk_bootinfo::SystemPartition> {
         const BY_PROTOCOL: u32 = 2;
         let mut count = 0usize;
         let mut handles: *mut Handle = core::ptr::null_mut();
@@ -830,41 +892,7 @@ impl Boot {
             if root.open("\\Windows\\System32\\ntdll.dll").is_none() {
                 continue;
             }
-            let mut dp: *mut c_void = core::ptr::null_mut();
-            // SAFETY: `handle` is a live UEFI handle; HandleProtocol writes one
-            // interface pointer into `dp`.
-            if unsafe { handle_protocol(handle, &DEVICE_PATH, &raw mut dp) } != SUCCESS
-                || dp.is_null()
-            {
-                continue;
-            }
-            // Walk nodes up to End-of-Device-Path (0x7F/0xFF) to bound the slice.
-            let base = dp.cast::<u8>();
-            let mut total = 0usize;
-            while total + 4 <= 4096 {
-                let hdr_ptr = base.wrapping_add(total).cast::<[u8; 4]>();
-                // SAFETY: `dp` is firmware's live `EFI_DEVICE_PATH_PROTOCOL`;
-                // every node starts with a 4-byte header before End-of-Device-Path.
-                let hdr = unsafe { hdr_ptr.read_unaligned() };
-                let kind = hdr[0];
-                let sub = hdr[1];
-                let len = u16::from_le_bytes([hdr[2], hdr[3]]) as usize;
-                if len < 4 || total + len > 4096 {
-                    break;
-                }
-                total += len;
-                if kind == 0x7F && sub == 0xFF {
-                    break;
-                }
-            }
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "single-threaded UEFI boot loader reading firmware-allocated device path"
-            )]
-            // SAFETY: the walk above bounded `total` bytes within firmware's
-            // live device path ending at End-of-Device-Path.
-            let bytes = unsafe { core::slice::from_raw_parts(base, total) };
-            if let Some(part) = nk_bootinfo::parse_hd_device_path(bytes) {
+            if let Some(part) = self.partition_of_handle(handle) {
                 found = Some(part);
                 break;
             }

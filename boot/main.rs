@@ -741,11 +741,21 @@ fn prepare(boot: &efi::Boot, image: efi::Handle) -> Result<Prepared, &'static st
     info.serial = serial(boot);
     PANIC_SERIAL_KIND.store(info.serial.kind, Ordering::Release);
     PANIC_SERIAL_BASE.store(info.serial.base, Ordering::Release);
-    if let Some(part) = boot.find_system_partition() {
+    if let Some(part) = boot.find_system_partition(image) {
         info.system_partition = part;
         println!(
             boot,
-            "nkload: system partition #{} (type {}, lba {})",
+            "nkload: EFI system partition #{} (type {}, lba {})",
+            part.number,
+            part.sig_type,
+            part.start_lba
+        );
+    }
+    if let Some(part) = boot.find_windows_partition() {
+        info.windows_partition = part;
+        println!(
+            boot,
+            "nkload: Windows partition #{} (type {}, lba {})",
             part.number,
             part.sig_type,
             part.start_lba
