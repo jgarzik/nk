@@ -111,8 +111,10 @@ QEMU runs in its own session and is killed on every exit path. Failing runs
 keep `target/qemu/<scenario>/serial.log` and `serial.times`, the arrival time
 in seconds of each of its lines (keep passing runs with `KEEP=1`),
 and on timeout dump every CPU's registers (`hang-registers.txt`) and inject
-an x86-64 NMI. A firmware hang before `nkload` prints retries once; any hang
-after `nkload` starts fails immediately.
+an x86-64 NMI (whose `bugcheck_hang` stop emits `HANG-THREAD` lines with each
+live thread's state, wait object, and saved kernel stack). A firmware hang
+before `nkload` prints retries once; any hang after `nkload` starts fails
+immediately.
 
 Built-in diagnostic command-line flags for stuck or failing boots:
 

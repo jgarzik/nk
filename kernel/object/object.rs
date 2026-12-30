@@ -3265,6 +3265,22 @@ impl<T: WeakGuarded<L>, L> Weak<T, L> {
     }
 }
 
+impl<T: SafeBody, L> Weak<T, L> {
+    /// Borrow the target object during a fatal peers-settled stop without
+    /// mutating its reference count or allocating.
+    ///
+    /// # Safety
+    /// Every other online CPU must be halted (`debug::peers_settled_here()`)
+    /// and the guarding lock `L` must be held via `try_force_lock`, ensuring
+    /// the entry cannot be freed while the returned reference is live.
+    #[inline]
+    pub(crate) unsafe fn borrow_settled(&self) -> Option<&T> {
+        // SAFETY: peers are halted and `L` is held, so a live entry with
+        // `pointer_count > 0` remains allocated for the duration of the stop.
+        unsafe { ObRef::borrow_verified(self.ptr.as_ptr()) }
+    }
+}
+
 impl<T: TypedBody, L> Weak<T, L> {
     /// Numeric address of the target object body (opaque key for sorting/lookup).
     #[inline]
