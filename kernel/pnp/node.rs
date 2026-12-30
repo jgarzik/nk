@@ -234,13 +234,6 @@ impl Node {
         &self.pdo
     }
 
-    /// Address of this node's driver-visible `DEVICE_NODE` block (read-only).
-    #[inline]
-    #[allow(dead_code)]
-    pub(crate) fn visible(&self) -> usize {
-        self.visible
-    }
-
     /// Current PnP lifecycle state of this device node.
     #[inline]
     pub(crate) fn state(&self) -> State {

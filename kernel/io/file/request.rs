@@ -590,7 +590,6 @@ pub(crate) unsafe fn transfer_referenced_sync(
 ///
 /// # Safety
 /// `buffer` and `async_comp.iosb` must stay valid until completion.
-#[allow(clippy::too_many_arguments)]
 pub(crate) unsafe fn transfer_referenced_async(
     file_ref: ObRef<FILE_OBJECT>,
     granted: u32,

@@ -215,7 +215,6 @@ pub(crate) unsafe extern "C" fn LdrResFindResource(
 ///
 /// # Safety
 /// Output pointers are null or writable per NT ABI.
-#[allow(clippy::too_many_arguments)]
 pub(crate) unsafe extern "C" fn LdrResFindResourceDirectory(
     dll_handle: *mut c_void,
     type_: usize,

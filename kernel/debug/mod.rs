@@ -108,13 +108,11 @@ const TRACE_FLAG_LOCK: u32 = 1 << 3;
 static TRACE_MASK: AtomicU32 = AtomicU32::new(0);
 
 /// Whether missing files/keys/ports/info-classes are logged (`trace=miss`).
-#[allow(dead_code)]
 pub(crate) fn trace_miss() -> bool {
     (TRACE_MASK.load(Ordering::Relaxed) & TRACE_FLAG_MISS) != 0
 }
 
 /// Whether successful process primary-token opens are logged (`trace=token`).
-#[allow(dead_code)]
 pub(crate) fn trace_token() -> bool {
     (TRACE_MASK.load(Ordering::Relaxed) & TRACE_FLAG_TOKEN) != 0
 }
@@ -139,7 +137,6 @@ pub(crate) fn trace_lock() -> bool {
 static TRACE_SVC: AtomicBool = AtomicBool::new(false);
 
 /// Whether Ring 3 system calls are logged.
-#[allow(dead_code)]
 pub(crate) fn trace_svc() -> bool {
     TRACE_SVC.load(Ordering::Relaxed)
 }
@@ -550,7 +547,6 @@ fn stop(data: Option<[usize; 5]>, dump_threads: bool, why: fmt::Arguments<'_>) -
 
 /// Print up to 10 resolved return addresses (`image+0xRVA`) scanned from the
 /// current stack page with `prefix` (for `trace=miss` diagnostics).
-#[allow(dead_code)]
 pub(crate) fn dump_stack_trace(prefix: &str) {
     let sp = arch::stack_pointer();
     let start = (sp + 7) & !7;

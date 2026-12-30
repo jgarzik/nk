@@ -2,8 +2,6 @@
 //! `\SystemRoot` symlink resolution, and shared read-only NLS / API-Set v6
 //! sections mapped into every user-mode process.
 
-#![allow(dead_code)]
-
 use crate::executive::pushlock::PushLock;
 use crate::io::file::{self, KernelFile, OpenRequest};
 use crate::memory::{self, PAGE_SIZE};
@@ -29,7 +27,6 @@ use nk_pe::{DIR_EXPORT, Pe};
 #[derive(Clone, Copy)]
 pub(crate) struct NtdllExports {
     pub preferred_base: u64,
-    pub image_size: u64,
     pub ldr_initialize_thunk: u32,
     pub ki_user_apc_dispatcher: u32,
     pub ki_user_exception_dispatcher: u32,
@@ -42,7 +39,6 @@ pub(crate) struct NtdllExports {
 #[derive(Clone, Copy)]
 pub(crate) struct MappedSysDll {
     pub ntdll_base: u64,
-    pub ntdll_size: u64,
     pub ldr_initialize_thunk: u64,
     pub ki_user_apc_dispatcher: u64,
     pub ki_user_exception_dispatcher: u64,
@@ -349,7 +345,6 @@ fn parse_ntdll_exports(bytes: &[u8]) -> Result<NtdllExports, NtError> {
     };
     Ok(NtdllExports {
         preferred_base: h.image_base,
-        image_size: img_sz as u64,
         ldr_initialize_thunk: resolve(b"LdrInitializeThunk")?,
         ki_user_apc_dispatcher: resolve(b"KiUserApcDispatcher")?,
         ki_user_exception_dispatcher: resolve(b"KiUserExceptionDispatcher")?,
@@ -425,13 +420,13 @@ pub(crate) fn map_into_process(process: &super::process::Process) -> Result<Mapp
         .space()
         .ok_or(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER))?;
 
-    let (ntdll_base, ntdll_size, exports, nls_base, oem_off, case_off, apiset_base) = {
+    let (ntdll_base, exports, nls_base, oem_off, case_off, apiset_base) = {
         let guard = SYSDLL.read();
         let cached = guard
             .as_ref()
             .ok_or(nk_ntabi::nt_err!(STATUS_UNSUCCESSFUL))?;
         // SAFETY: `cached.*_section` are live `SECTION_TYPE` objects held by `guard`.
-        let (ntdll_base, ntdll_size, _) = unsafe {
+        let (ntdll_base, _, _) = unsafe {
             memory::view::map_view_in_space(
                 cached.ntdll_section.as_ptr(),
                 space,
@@ -471,7 +466,6 @@ pub(crate) fn map_into_process(process: &super::process::Process) -> Result<Mapp
         }?;
         (
             ntdll_base,
-            ntdll_size,
             cached.exports,
             nls_base,
             cached.oem_cp_off,
@@ -516,7 +510,6 @@ pub(crate) fn map_into_process(process: &super::process::Process) -> Result<Mapp
 
     Ok(MappedSysDll {
         ntdll_base,
-        ntdll_size,
         ldr_initialize_thunk: ntdll_base + u64::from(exports.ldr_initialize_thunk),
         ki_user_apc_dispatcher: ntdll_base + u64::from(exports.ki_user_apc_dispatcher),
         ki_user_exception_dispatcher: ntdll_base + u64::from(exports.ki_user_exception_dispatcher),

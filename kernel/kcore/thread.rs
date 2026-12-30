@@ -1964,7 +1964,6 @@ unsafe fn set_current(thread: *mut Thread) {
 
 /// Allocate a thread block in place via [`ob::object::create_in_place`] and
 /// fill in what every thread has.
-#[allow(clippy::too_many_arguments)]
 fn allocate(
     stack_bounds: StackBounds,
     entry: Option<Entry>,

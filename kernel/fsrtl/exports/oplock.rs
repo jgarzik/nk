@@ -225,7 +225,6 @@ pub(crate) unsafe extern "C" fn FsRtlCheckOplockEx2(
 ///
 /// # Safety
 /// `oplock` points to the FCB's `OPLOCK` field; `irp_ptr` is null or a live IRP.
-#[allow(clippy::too_many_arguments)]
 pub(crate) unsafe extern "C" fn FsRtlCheckUpperOplock(
     oplock: *mut *mut c_void,
     irp_ptr: *mut IRP,

@@ -100,7 +100,6 @@ pub(crate) struct ClfsLog {
     api: ClfsApi,
     log_file: usize,
     marshal: usize,
-    container_size: u64,
     // Dropped *after* `ClfsLog::drop` finishes calling into `clfs.sys`.
     _module_pin: crate::loader::ModuleView,
 }
@@ -383,11 +382,7 @@ impl ClfsLog {
             } else {
                 0
             };
-            let container_size = if info.ContainerSize > 0 {
-                info.ContainerSize
-            } else {
-                cont_size
-            };
+            let _ = cont_size;
 
             // Claim the `clfs.sys` module pin *before* disarming `OpenGuard` so
             // any early error still closes `marshal` and `log_file`.
@@ -399,7 +394,6 @@ impl ClfsLog {
                     api,
                     log_file: owned_log,
                     marshal: owned_marshal,
-                    container_size,
                     _module_pin: owned_pin,
                 },
                 base_lsn,
@@ -455,12 +449,6 @@ impl ClfsLog {
             }
             Err(STATUS_LOG_STATE_INVALID)
         })
-    }
-
-    /// Return the configured container size in bytes for this CLFS log.
-    #[allow(dead_code)]
-    pub(crate) fn container_size(&self) -> u64 {
-        self.container_size
     }
 
     /// Query fresh [`CLFS_INFORMATION`] from `clfs.sys`.

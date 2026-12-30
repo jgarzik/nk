@@ -1412,7 +1412,6 @@ pub(crate) fn unmap_session_image(name: &str, sess_id: u32, pdpt: memory::Pa) {
 }
 
 /// Prune all session-space image mappings belonging to an exiting session.
-#[allow(dead_code)]
 pub(crate) fn on_session_exit(sess_id: u32, pdpt: memory::Pa) {
     serialised(|| {
         let mut list = SESSION_IMAGES.lock();

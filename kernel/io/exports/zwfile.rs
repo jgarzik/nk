@@ -375,7 +375,6 @@ pub(crate) unsafe extern "C" fn IoCreateFileSpecifyDeviceObjectHint(
 ///
 /// # Safety
 /// Pointer parameters must be valid for kernel mode.
-#[allow(clippy::too_many_arguments)]
 pub(crate) unsafe extern "C" fn IoQueryInformationByName(
     object_attributes: *const OBJECT_ATTRIBUTES,
     io_status_block: *mut IO_STATUS_BLOCK,

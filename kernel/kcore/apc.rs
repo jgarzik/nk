@@ -1094,7 +1094,6 @@ pub(crate) fn queue_apc_thread(
 /// `apc_routine` must be a valid kernel-mode `PKNORMAL_ROUTINE`; for
 /// `PreviousMode::User`, `apc_routine` is dispatched only in Ring 3 via
 /// `KiUserApcDispatcher`.
-#[allow(clippy::too_many_arguments)]
 pub(crate) unsafe fn queue_normal_apc_to_thread(
     target: *mut thread::Thread,
     apc_routine: *mut c_void,

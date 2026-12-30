@@ -177,7 +177,6 @@ pub(crate) fn try_box<T>(value: T) -> Result<alloc::boxed::Box<T>, nk_ntabi::sta
 
 /// Fallibly append `src` onto `vec`, returning `STATUS_INSUFFICIENT_RESOURCES`
 /// instead of aborting on pool exhaustion.
-#[allow(dead_code)]
 pub(crate) fn try_extend_from_slice<T: Copy>(
     vec: &mut alloc::vec::Vec<T>,
     src: &[T],

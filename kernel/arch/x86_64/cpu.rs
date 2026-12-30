@@ -496,12 +496,6 @@ pub(crate) fn set_user_gs_base(base: u64) {
     }
 }
 
-/// Read the current user-mode GS base (`IA32_KERNEL_GS_BASE`).
-#[allow(dead_code)]
-pub(super) fn user_gs_base() -> u64 {
-    super::apic::rdmsr(MSR_KERNEL_GS_BASE)
-}
-
 /// Lowest address of the current kernel stack, or 0 if not recorded.
 pub(super) fn kernel_stack() -> u64 {
     private().stack_base.load(Ordering::Relaxed)

@@ -2554,7 +2554,6 @@ fn parse_spc_indirect_data(content: &[u8]) -> Result<(HashAlg, &[u8]), CiError> 
     Ok((alg, digest))
 }
 
-#[allow(clippy::too_many_arguments)]
 fn verify_pkcs7_signed_data(
     cache: &mut PeDigestCache<'_>,
     pkcs7_bytes: &[u8],

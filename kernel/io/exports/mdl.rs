@@ -434,7 +434,6 @@ pub(crate) unsafe extern "C" fn MmProtectMdlSystemAddress(
 ///
 /// # Safety
 /// As [`MmAllocatePagesForMdlEx`].
-#[allow(clippy::too_many_arguments)]
 pub(crate) unsafe extern "C" fn MmAllocateNodePagesForMdlEx(
     low_address: i64,
     high_address: i64,

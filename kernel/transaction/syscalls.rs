@@ -42,7 +42,6 @@ const TRANSACTION_MANAGER_VOLATILE: u32 = 0x0000_0001;
 /// Attach the explicit or creator-default security descriptor to a newly created
 /// KTM object `ob`, open its creation handle, and write the handle to
 /// `out_handle` (closing in the caller's handle table on copy fault).
-#[allow(clippy::too_many_arguments)]
 fn finish_ktm_create<T: object::TypedBody>(
     rq: &Requestor<'_>,
     ob: object::ObRef<T>,

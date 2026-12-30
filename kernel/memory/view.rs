@@ -763,7 +763,6 @@ fn build_image_info(h: &nk_pe::Headers, file_size: u32) -> SECTION_IMAGE_INFORMA
 }
 
 /// Create a pagefile-backed `SECTION_TYPE` object for kernel helpers (NLS, API-set, etc.).
-#[allow(dead_code)]
 pub(crate) fn create_pagefile_section(
     max_size: u64,
     protect: u32,
@@ -775,7 +774,6 @@ pub(crate) fn create_pagefile_section(
 /// Create a committed pagefile-backed `SECTION_TYPE` object pre-populated with
 /// `bytes` (zero-padded to a page boundary). Used for shared read-only NLS and
 /// API-set sections mapped into every user process.
-#[allow(dead_code)]
 pub(crate) fn create_pagefile_section_from_bytes(
     bytes: &[u8],
     protect: u32,
@@ -886,7 +884,6 @@ fn create_pagefile_section_named(
 
 /// Create a `SEC_IMAGE` section directly from in-memory PE32+ bytes (e.g. boot
 /// modules like `ntdll.dll` or self-test fixtures).
-#[allow(dead_code)]
 pub(crate) fn create_image_section_from_bytes(
     name: &[u16],
     bytes: &[u8],
@@ -901,7 +898,6 @@ pub(crate) fn create_image_section_from_bytes(
 ///
 /// # Safety
 /// `section_body` points to a live `SECTION_TYPE` object.
-#[allow(dead_code)]
 pub(crate) unsafe fn image_info(
     section_body: *const section::Section,
 ) -> Option<SECTION_IMAGE_INFORMATION> {
@@ -2426,7 +2422,6 @@ pub(crate) fn fault_mapped_page(
 
 /// Core of `NtCreateSection` / `NtCreateSectionEx` on already-captured
 /// object attributes and optional maximum size.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn create_section_core(
     rq: &Requestor<'_>,
     desired_access: u32,
@@ -2465,7 +2460,6 @@ pub(super) fn create_section_core(
 
 /// Core section creation returning the authorized (uncommitted) section object,
 /// granted access mask, and whether an existing named object was opened.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn create_section_object(
     rq: &Requestor<'_>,
     oa: Option<crate::syscall::capture::CapturedObjectAttributes>,

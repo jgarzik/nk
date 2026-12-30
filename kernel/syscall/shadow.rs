@@ -378,7 +378,6 @@ pub(crate) fn lookup_shadow(nr: u32) -> Option<ShadowCall> {
 /// # Safety
 /// `handler` must be a valid `extern "C"` function pointer accepting `4 + stack_args`
 /// arguments.
-#[allow(clippy::too_many_arguments)]
 unsafe fn call_win32_service(
     handler: usize,
     stack_args: u8,

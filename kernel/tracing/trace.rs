@@ -1681,7 +1681,7 @@ pub(super) fn deliver_trace_event_captured(
     Ok(NtSuccess::SUCCESS)
 }
 
-#[allow(dead_code)]
+#[allow(dead_code)] // Called by selftests.
 /// Verify per-consumer delivery isolation: holding one consumer's delivery
 /// lock does not block `TRACE_STATE`, and a disconnected consumer skips
 /// cross-process memory delivery cleanly.
