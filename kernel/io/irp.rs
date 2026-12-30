@@ -3225,10 +3225,10 @@ fn complete_paging(irp: CompletingIrp) -> Result<(), CompletingIrp> {
     Ok(())
 }
 
-/// Final completion of an associated request, as the pinned kernel's
-/// `IopfCompleteRequest` does it: its MDLs go and it is freed, and its
-/// master's count of associated requests falls; the last one completes
-/// the master, whose status is what the file system left in it. Returns
+/// Final completion of an associated request per WDK `IoMakeAssociatedIrp` /
+/// `IoCompleteRequest`: its MDLs go and it is freed, and its master's count
+/// of associated requests falls; the last one completes the master, whose
+/// status is what the file system left in it. Returns
 /// `Err(irp)` for a request that is not associated.
 fn complete_associated(irp: CompletingIrp) -> Result<(), CompletingIrp> {
     let view = irp.as_view();

@@ -162,10 +162,11 @@ pub fn isspace(c: i32) -> i32 {
 }
 
 /// [`iswspace`](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/isspace-iswspace-isspace-l-iswspace-l):
-/// the space flag (8) of the kernel's wide character table, which
-/// classifies only the first 256 characters: the C-locale spaces and the
-/// no-break space (U+00A0) are spaces; every character from U+0100 up is
-/// not, as in the pinned kernel's `iswctype`.
+/// the space flag (8) of Windows' wide character table (`ntdll!iswspace` /
+/// `ntdll!iswctype(_, 8)`), measured across all 65,536 UTF-16 code units on
+/// Windows 10 19045.2006 (`oracle/user/rtl.txt`, `iswspace_all`): the C-locale
+/// spaces (`0x09..=0x0D`, `0x20`) and no-break space (`U+00A0`) return `8`;
+/// every other code unit returns `0`.
 pub fn iswspace(c: u16) -> i32 {
     if matches!(c, 9..=13 | 0x20 | 0xA0) {
         8

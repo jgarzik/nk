@@ -1047,7 +1047,7 @@ pub(super) unsafe fn read_addr_value(ptr: *const core::ffi::c_void, size: usize)
 /// Wake one (`flags & 1 != 0`) or all threads blocked on `lock` via
 /// `ExBlockOnAddressPushLock`.
 pub(super) fn unblock_on_address(lock: &EX_PUSH_LOCK, flags: u32) {
-    // Fast path matching Windows `ntoskrnl!ExUnblockOnAddressPushLockEx`:
+    // Fast path for `ExUnblockOnAddressPushLockEx` (lock word 0 = no waiters):
     // SeqCst: pairs with `ExBlockOnAddressPushLock`'s Dekker fence before `*address` read.
     core::sync::atomic::fence(Ordering::SeqCst);
     if lock.load(Ordering::Acquire) == 0 {

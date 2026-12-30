@@ -230,10 +230,10 @@ pub(crate) fn drips_set_device_flags(dev: &device::DevPtr<'_>, flags: u32) -> NT
     STATUS_SUCCESS
 }
 
-/// What the pinned kernel's `PoDirectedDripsClearDeviceFlags` does,
-/// which drivers reach through `ZwPowerInformation`: take `flags` back
-/// from those recorded for `dev`. Refused as
-/// [`PoDirectedDripsSetDeviceFlags`] refuses.
+/// Clear Directed DRIPS device flags (`PoDirectedDripsClearDeviceFlags`,
+/// reached via `ZwPowerInformation`; driver-observed contract, see
+/// `doc/BUGS.md`). Refused with the same checks as
+/// [`PoDirectedDripsSetDeviceFlags`].
 pub(crate) fn drips_clear_device_flags(dev: &device::DevPtr<'_>, flags: u32) -> NTSTATUS {
     if flags & !DRIPS_DEFINED != 0 || !has_device_node(dev) {
         return STATUS_INVALID_PARAMETER;

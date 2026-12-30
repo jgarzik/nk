@@ -3,10 +3,10 @@
 //! `HalEnumerateEnvironmentVariablesEx`, `HalSetEnvironmentVariableEx`.
 //! `pshed.dll` keeps hardware error records there.
 //!
-//! Each is what the pinned kernel's HAL makes of the firmware service
-//! (`nk_hal::variables` has the status mapping and the enumeration
-//! buffer). The firmware is called as for a shutdown
-//! (`hal::firmware_call`), with the caller's own buffers: firmware
+//! Each bridges UEFI Runtime Services variable calls (`nk_hal::variables`
+//! holds the UEFI-to-NTSTATUS mapping and enumeration packing). The firmware
+//! is called as for a shutdown (`hal::firmware_call`), with the caller's own
+//! buffers: firmware
 //! runs in the kernel's address space. UEFI's runtime services are
 //! not to be entered twice at once, so one lock is held across each
 //! call; Windows keeps to the boot processor instead.
@@ -81,8 +81,8 @@ pub(super) fn call<R>(service: impl FnOnce() -> R) -> R {
 }
 
 /// The name at `name`, as the HAL passes it to firmware: copied, and
-/// terminated. A name that does not fit the HAL's buffer reaches
-/// firmware empty, as the pinned kernel's bounded copy leaves it.
+/// terminated. A name that does not fit the bounded HAL buffer reaches
+/// firmware empty (driver-observed `Ex*FirmwareEnvironmentVariable` behavior).
 ///
 /// # Safety
 /// `name` points to 16-bit units that end with a zero.

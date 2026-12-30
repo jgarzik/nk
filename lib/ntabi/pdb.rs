@@ -2158,8 +2158,8 @@ fn access_state_matches_the_kernel() {
     );
 }
 
-/// Hold a structure of this crate to the pinned kernel's layout of the
-/// same name: its size and the offset of each field named.
+/// Hold a structure of this crate to the Windows 10 19041/19045 public PDB
+/// layout of the same name: its size and the offset of each field named.
 macro_rules! same_layout {
     ($types:expr, $ty:path, $name:literal, [$($field:ident),* $(,)?]) => {{
         let layout = $types.layout($name).expect($name);

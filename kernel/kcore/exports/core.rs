@@ -27,9 +27,10 @@ pub(crate) extern "C" fn KeInvalidateAllCaches() -> u8 {
 }
 
 /// `KeSweepLocalCaches`: write back and invalidate the current processor's
-/// caches (`ehstortcgdrv.sys`, `fvevol.sys`). The pinned kernel's routine
-/// is `wbinvd`: this processor only, at any IRQL. `fvevol.sys` calls it at
-/// `HIGH_LEVEL` from its bugcheck callback, with the other processors stopped.
+/// caches (`ehstortcgdrv.sys`, `fvevol.sys`; driver-observed contract, see
+/// `doc/BUGS.md`). Issues `wbinvd` on this processor only, at any IRQL;
+/// `fvevol.sys` calls it at `HIGH_LEVEL` from its bugcheck callback with the
+/// other processors stopped.
 #[allow(non_snake_case)]
 pub(crate) extern "C" fn KeSweepLocalCaches() {
     crate::arch::sweep_local_caches();

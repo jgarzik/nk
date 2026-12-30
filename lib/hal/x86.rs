@@ -370,10 +370,10 @@ pub fn usable_cpu(entry: &MadtEntry) -> Option<Cpu> {
     }
 }
 
-/// Whether the processor says it runs under a hypervisor, as the
-/// pinned kernel's `HviIsAnyHypervisorPresent` decides it: bit 31 of
-/// CPUID leaf 1's ECX, unless the hypervisor's interface (EAX of leaf
-/// 0x40000001, asked for only when the bit is set) is `XbnV`.
+/// Whether the processor reports running under a hypervisor per the x86 CPUID
+/// hypervisor-present contract (Microsoft TLFS): bit 31 of CPUID leaf 1's ECX,
+/// unless the hypervisor interface signature (EAX of leaf `0x40000001`, queried
+/// only when bit 31 is set) is `XbnV`.
 pub fn hypervisor_present(leaf1_ecx: u32, interface: impl FnOnce() -> u32) -> bool {
     leaf1_ecx & (1 << 31) != 0 && interface() != u32::from_le_bytes(*b"XbnV")
 }
@@ -388,11 +388,10 @@ pub fn hypervisor_is_microsoft(interface: u32) -> bool {
 /// (`ACPI_HAL\PNP0C08\0`), as `(first, count)` runs of numbers, one
 /// exclusive interrupt requirement per number.
 ///
-/// The rule is the pinned kernel's (`HalpQueryAcpiResourceRequirements`):
-/// the numbers below `0xCD` that the interrupt remapping budget covers
-/// (`HalpInterruptGetIrtInfo`: 150 per processor without a Microsoft
-/// hypervisor, so from `0xCD - 150`), and then the 256 from `0x100`,
-/// the secondary interrupt range.
+/// Driver-observed rule (`acpi.sys` interrupt arbiter; see `doc/BUGS.md`):
+/// 150 vectors below `0xCD` (per-processor IRT budget without a Microsoft
+/// hypervisor, starting at `0xCD - 150`), followed by the 256 secondary
+/// interrupt vectors starting at `0x100`.
 pub const fn acpi_device_interrupts() -> [(u32, u32); 2] {
     const LIMIT: u32 = 0xCD;
     const PER_PROCESSOR: u32 = 150;

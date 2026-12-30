@@ -1,7 +1,7 @@
 //! `HalGetInterruptTargetInformation`: how the machine's interrupt
 //! controllers address processors, which a bus driver needs before it
-//! composes message-signalled interrupts. Undocumented; the layout and
-//! the answers are the pinned kernel's.
+//! composes message-signalled interrupts. Layout and responses are
+//! driver-observed via `pci.sys` (see `doc/BUGS.md`).
 
 #![allow(non_snake_case)]
 #![cfg_attr(not(feature = "selftest"), deny(unsafe_code))]

@@ -665,8 +665,8 @@ const _: () = {
 /// [`CONFIGURATION_INFORMATION`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/ns-ntddk-_configuration_information):
 /// the system's counts of devices of the old kinds, which the drivers
 /// of such devices read and write in place
-/// (`IoGetConfigurationInformation`). `Version` is the structure's
-/// size, as the pinned kernel's own copy starts out.
+/// (`IoGetConfigurationInformation`, `ntddk.h`). `Version` is initialized to
+/// the structure's byte size (`sizeof(CONFIGURATION_INFORMATION)`).
 #[repr(C)]
 pub struct CONFIGURATION_INFORMATION {
     pub DiskCount: u32,

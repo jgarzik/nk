@@ -2,10 +2,10 @@
 //! (`ZwInitiatePowerAction`): what is refused outright, and what NK
 //! does with the rest.
 //!
-//! The checks are those the pinned kernel's `NtInitiatePowerAction`
-//! makes of a caller in kernel mode before it hands the request to its
-//! policy manager. NK has no policy manager: a request to shut down
-//! powers the machine off, which is where Windows' ends too.
+//! Parameter checks follow the WDK `ZwInitiatePowerAction` / `POWER_ACTION`
+//! contract (and driver-observed validation; see `doc/BUGS.md`). NK has no
+//! power policy manager: a shutdown action powers the machine off; other
+//! actions return `STATUS_NOT_IMPLEMENTED`.
 
 use nk_ntabi::pnp::{
     POWER_ACTION_SHUTDOWN, POWER_ACTION_SHUTDOWN_OFF, POWER_ACTION_SLEEP, POWER_SYSTEM_HIBERNATE,

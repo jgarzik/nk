@@ -12,9 +12,8 @@ use nk_ntabi::status::*;
 use nk_security::sddl::{self, SddlError};
 
 /// [`IoCreateDeviceSecure`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdmsec/nf-wdmsec-wdmlibiocreatedevicesecure):
-/// `IoCreateDevice`, then the descriptor `sddl` describes set on the new
-/// device: those of its parts the string gives, as the pinned kernel's
-/// `IopDevObjApplyPostCreationSettings` sets them. No string is
+/// `IoCreateDevice`, then apply the descriptor described by `sddl` (per WDK
+/// `wdmsec.h` contract) to the new device. No string is
 /// `STATUS_INVALID_PARAMETER`; one that is not SDDL is
 /// `STATUS_INVALID_PARAMETER` and makes no device; SDDL NK does not
 /// understand (`nk_security::sddl`) stops the system naming it.

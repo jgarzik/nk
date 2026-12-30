@@ -1,5 +1,6 @@
-//! `\Device\DeviceApi\Dev\Query` (`ntoskrnl!PiDq*`): kernel-mode Device Query
-//! engine backing Windows 10 `DevCreateObjectQuery` / `DevCreateObjectQueryEx`.
+//! `\Device\DeviceApi\Dev\Query`: kernel-mode Device Query engine backing
+//! Windows 10 `DevCreateObjectQuery` / `DevCreateObjectQueryEx` (client-observed
+//! IOCTL protocol; see `doc/BUGS.md`).
 //!
 //! Clients open `\Device\DeviceApi\Dev\Query` and issue:
 //! - `IOCTL_DQ_QUERY_CREATE` (`0x0047_0000`, `METHOD_BUFFERED`): NDR v1

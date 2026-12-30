@@ -131,8 +131,8 @@ pub(crate) fn storage() -> (usize, usize) {
 /// device starts, tells the HAL which of the sleep states S1 to S5 the
 /// firmware has and the values that enter each (`_states`: three bytes
 /// a state), and is told the interrupt model, which it hands the
-/// firmware's `_PIC` method: 1 for the APIC, 3 for a version 3 GIC, as
-/// the pinned kernel's HAL numbers its controllers.
+/// firmware's `_PIC` method: 1 for the APIC, 3 for a version 3 GIC (per the
+/// ACPI `_PIC` / `acpi.sys` contract; see `doc/BUGS.md`).
 ///
 /// Windows' HAL registers its sleep routine with the power manager for
 /// each state there is. NK registers none: the machine never sleeps,

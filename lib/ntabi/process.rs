@@ -25,9 +25,9 @@ impl Prefix for EPROCESS {
 pub const PROCESS_OBJECT: u8 = 3;
 
 /// [`PS_PROTECTION`](https://learn.microsoft.com/en-us/windows/win32/procthread/zwqueryinformationprocess):
-/// a process's protection, one byte: the type in bits 0-2, the audit
-/// flag in bit 3, the signer in bits 4-7 (the pinned kernel's
-/// `_PS_PROTECTION`).
+/// a process's protection, one byte: the type in bits 0-2, the audit flag in
+/// bit 3, and the signer in bits 4-7 (`_PS_PROTECTION` in Windows 10
+/// 19041/19045 public PDB symbols, `lib/ntabi/pdb.rs`).
 #[repr(transparent)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PS_PROTECTION(pub u8);

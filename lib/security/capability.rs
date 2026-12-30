@@ -82,8 +82,9 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
     out
 }
 
-/// The capabilities whose SIDs are `S-1-15-3-n`, `n` their place here
-/// plus one (the pinned kernel's `RtlpLegacyApplicationCapabilityNames`).
+/// The 12 legacy capabilities whose SIDs are `S-1-15-3-n`, `n` their 1-based
+/// index here — verified against `ntdll!RtlDeriveCapabilitySidsFromName` on
+/// Windows 10 19045.2006 (`oracle/user/security.txt`).
 const LEGACY: [&str; 12] = [
     "INTERNETCLIENT",
     "INTERNETCLIENTSERVER",

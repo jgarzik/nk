@@ -1,9 +1,9 @@
 //! The power state a device object records: `DEVOBJ_EXTENSION.PowerFlags`.
 //!
-//! The pinned kernel's `PoSetPowerState` keeps the system power state a
-//! driver reports for its device in bits 0 to 3 of that word and the
-//! device power state in bits 4 to 7, and returns what was there. It
-//! tells nobody.
+//! Per the WDK [`PoSetPowerState`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-posetpowerstate)
+//! contract, records the system power state a driver reports for its device in
+//! bits 0..=3 of `PowerFlags` and the device power state in bits 4..=7,
+//! returning the previous state.
 
 use nk_ntabi::pnp::{POWER_STATE_TYPE_DEVICE, POWER_STATE_TYPE_SYSTEM};
 

@@ -1,8 +1,8 @@
 //! What drivers ask the HAL about the machine's processors, interrupt
 //! vectors and memory: `HalGetProcessorIdByNtNumber`,
 //! `HalConvertDeviceIdtToIrql`, `HalGetMessageRoutingInfo` and
-//! `HalGetMemoryCachingRequirements`. None is documented; each does what
-//! the pinned kernel's routine does, for the machine as NK runs it.
+//! `HalGetMemoryCachingRequirements` (undocumented HAL dispatch queries;
+//! driver-observed contracts for `pci.sys`/`acpi.sys`, see `doc/BUGS.md`).
 
 #![allow(non_snake_case)]
 #![cfg_attr(not(feature = "selftest"), deny(unsafe_code))]

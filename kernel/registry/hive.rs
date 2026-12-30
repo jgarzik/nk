@@ -1203,9 +1203,9 @@ pub(crate) fn initialize_registry(rq: &Requestor<'_>, _boot_condition: u16) -> N
             }
         }
         load_drivers_hive();
-        // The links the pinned kernel's `CmpFinishSystemHivesLoad`
-        // makes once the SECURITY and DEFAULT hives are loaded
-        // (`CmpLinkKeyToHive`); `lsass.exe` opens SAM by the first.
+        // Standard Windows registry hive symlinks created once the SECURITY
+        // and DEFAULT hives are loaded (`lsass.exe` opens SAM through
+        // `Machine\Security\SAM`).
         link_key_to_hive("Machine\\Security\\SAM", "\\Registry\\Machine\\SAM\\SAM");
         link_key_to_hive("User\\S-1-5-18", "\\Registry\\User\\.Default");
     }

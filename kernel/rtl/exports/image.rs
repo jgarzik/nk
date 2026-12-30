@@ -409,9 +409,8 @@ pub(crate) unsafe extern "C" fn RtlImageDirectoryEntryToData(
 /// `RtlPcToFileName`: the file name of the loaded image the address
 /// `pc_value` is in (`ntoskrnl.exe`, `disk.sys`), copied into
 /// `file_name` as `RtlCopyUnicodeString` copies: as much as the
-/// buffer holds. `STATUS_NOT_FOUND` for an address in no image. The
-/// pinned kernel's routine walks its list of loaded modules and does
-/// the same.
+/// buffer holds. `STATUS_NOT_FOUND` for an address in no image (walks the
+/// loaded module list; driver-observed contract, see `doc/BUGS.md`).
 ///
 /// # Safety
 /// `file_name` is a counted string whose buffer has `MaximumLength`

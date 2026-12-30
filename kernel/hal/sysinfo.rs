@@ -43,8 +43,7 @@ const PER_DEVICE_MESSAGE_LIMIT: u32 = 50;
 /// `BOOLEAN` out, 0x10 bytes.
 const IOMMU_RESERVED_REGIONS: u32 = 40;
 
-/// The pinned kernel's limit, which NK keeps: 2048, the most MSI-X
-/// gives a device, so no limit of the HAL's own.
+/// Maximum MSI-X message count per PCIe specification (2048).
 const MESSAGE_LIMIT: u16 = 0x800;
 
 /// `HAL_AMLI_BAD_IO_ADDRESS_LIST`: one run of ports. The list ends with

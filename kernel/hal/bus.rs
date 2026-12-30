@@ -6,9 +6,9 @@
 //! device the ACPI driver is the function driver of. Everything else
 //! in the machine is found below that one.
 //!
-//! What the two devices answer is what the pinned kernel's HAL answers
-//! (`HalpDispatchPnp` and the routines it calls); what Windows' HAL
-//! answers and NK's does not is listed at `pdo_pnp`.
+//! What the two root HAL devices answer follows WDK PnP bus-driver rules
+//! and driver-observed `acpi.sys` expectations (`doc/BUGS.md`); unimplemented
+//! minor functions are listed at `pdo_pnp`.
 
 use crate::arch;
 use crate::io::{device, driver, irp};

@@ -8,9 +8,8 @@
 //! the callbacks it implements; a client asks for the state of a rule.
 //!
 //! NK reads no errata file, and applies no errata. The entry types and
-//! callbacks of its database are the ones providers register: a
-//! registration is checked as the pinned kernel's `EmpProviderRegister`
-//! checks one whose GUIDs the database knows. Every rule a client asks
+//! callbacks of its database are the ones providers register, validated per
+//! WDK `EmProviderRegister` contract (`doc/BUGS.md`). Every rule a client asks
 //! about (`EmClientQueryRuleState`, `EmClientRuleEvaluate`) is answered
 //! as Windows answers for a rule its database holds whose conditions do
 //! not hold on this machine: `STATUS_SUCCESS`, the state false. Windows

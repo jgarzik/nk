@@ -7,8 +7,8 @@
 //!
 //! The value is an `INTERRUPT_CONNECTION_DATA`: a count and that many
 //! `INTERRUPT_VECTOR_DATA`, one per interrupt descriptor of the
-//! device's resource list, in the list's order. The layout is the
-//! pinned kernel's symbols'.
+//! device's resource list, in the list's order. Layout verified against
+//! Windows 10 19041/19045 public PDB symbols (`lib/ntabi/pdb.rs`).
 //!
 //! A message is stated the way `pci.sys` insists on
 //! (`PciProcessInterruptDescriptor` refuses any other type for a

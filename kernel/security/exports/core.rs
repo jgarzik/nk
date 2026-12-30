@@ -334,8 +334,8 @@ pub(crate) unsafe extern "C" fn RtlAddAccessAllowedAceEx(
 
 /// [`RtlAddProcessTrustLabelAce`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-rtladdprocesstrustlabelace):
 /// append a `SYSTEM_PROCESS_TRUST_LABEL_ACE` entry to `acl` (`partmgr.sys`,
-/// `volmgr.sys`), with the pinned kernel's checks
-/// (`nk_security::add_process_trust_label_ace`).
+/// `volmgr.sys`), using the validation order verified against Windows 10
+/// 19045.2006 (`oracle/user/security.txt`, `nk_security::add_process_trust_label_ace`).
 ///
 /// # Safety
 /// `acl` is null or points to an `ACL`; `sid` is null or points to a `SID`.

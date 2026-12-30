@@ -170,17 +170,16 @@ pub fn build(revision: u8, entries: &[Vec<u8>]) -> Option<Vec<u8>> {
     Some(acl)
 }
 
-/// `acl` as an object is given it when it is supplied for the object
-/// or is a token's default, as the pinned kernel's `RtlpApplyAclToObject`
-/// leaves a copy of it: the whole list, spare room included, with the
-/// mask of every entry that takes effect there (is not inherit-only)
-/// mapped and then kept within what "generic all" maps to; an audit or
-/// alarm entry may also name `ACCESS_SYSTEM_SECURITY`. No SID is
-/// changed: the creator-owner and creator-group SIDs are replaced only
-/// in entries inherited from a parent. The entries so treated are those
-/// that start with a mask: allow, deny, audit and alarm, their
-/// object-specific forms, the compound entry, and the conditional
-/// allow, deny, audit and alarm.
+/// `acl` as an object receives it when supplied for the object or taken from
+/// a token's default DACL (`SeAssignSecurity` / `SeSetSecurityDescriptorInfo`,
+/// `oracle/nkc-se.txt`): the whole list, spare room included, with the mask of
+/// every entry that takes effect there (is not inherit-only) mapped and then
+/// kept within what "generic all" maps to; an audit or alarm entry may also
+/// name `ACCESS_SYSTEM_SECURITY`. No SID is changed: the creator-owner and
+/// creator-group SIDs are replaced only in entries inherited from a parent.
+/// The entries so treated are those that start with a mask: allow, deny, audit
+/// and alarm, their object-specific forms, the compound entry, and the
+/// conditional allow, deny, audit and alarm.
 /// `None` if the list is damaged.
 pub fn applied(acl: &[u8], mapping: &GenericMapping) -> Option<Vec<u8>> {
     /// `ACCESS_SYSTEM_SECURITY`.

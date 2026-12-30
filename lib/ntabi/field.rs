@@ -13,7 +13,7 @@
 use core::marker::PhantomData;
 
 /// Marker trait for an opaque Windows kernel prefix structure whose layout is
-/// verified against the pinned kernel's PDB.
+/// verified against Windows 10 19041/19045 public PDB symbols (`lib/ntabi/pdb.rs`).
 pub trait Prefix {
     /// Total byte size of the Windows prefix structure.
     const SIZE: usize;

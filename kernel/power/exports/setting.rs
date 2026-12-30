@@ -101,9 +101,8 @@ pub(crate) extern "C" fn PoUnregisterPowerSettingCallback(handle: *mut c_void) -
 /// `PoRegisterCoalescingCallback` (declared in the WDK's headers, not
 /// documented): have `callback` told when the system starts or stops coalescing
 /// I/O, which Windows does while the platform is in its low-power idle
-/// state. The registration is kept; NK never coalesces, so the
-/// callback is never called. As the pinned kernel's, the routine
-/// looks at none of its arguments.
+/// state. The registration is kept; NK never coalesces, so the callback is
+/// never invoked (WDK `PoRegisterCoalescingCallback`).
 ///
 /// # Safety
 /// `handle` is writable.

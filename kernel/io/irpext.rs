@@ -5,10 +5,11 @@
 //! components make: a file system's tracked offset, a disk I/O
 //! attribution handle, an adapter's crypto parameters.
 //!
-//! The rules are the pinned kernel's (`IopAllocateIrpExtension`,
-//! `IopFreeIrpExtension`). The extension is a block of the pool the
-//! IRP points to (`IrpExtension`), marked in the IRP's allocation
-//! flags and freed with the IRP. A generic extension alone needs no
+//! Lifecycle rules follow WDK `IoSetActivityIdIrp` / `IoCopyCurrentIrpStackLocationToNext`
+//! and driver-observed `IOP_IRP_EXTENSION` behavior (`doc/BUGS.md`). The
+//! extension is a block of pool that `IRP.IrpExtension` points to, marked in
+//! the IRP's allocation flags and freed with the IRP. A generic extension
+//! alone needs no
 //! block: its bytes are kept in the pointer's own place, another flag
 //! saying so, until a second kind makes a block necessary. NK makes
 //! the first two kinds; the others are never there, and the routines
@@ -179,9 +180,9 @@ pub(crate) struct Kept {
     activity: Option<GUID>,
 }
 
-/// Before an IRP is reused: its extensions end, a generic one kept in
-/// the field included, but the block stays the IRP's, and so does the
-/// activity id, as the pinned kernel's `IoReuseIrp` has it.
+/// Before an IRP is reused (`IoReuseIrp`): its extensions end, a generic one
+/// kept in the field included, while the extension block and activity ID stay
+/// attached to the IRP (driver-observed; see `doc/BUGS.md`).
 pub(crate) fn before_reuse(irp: &DrvIrp<'_>) -> Kept {
     let block = block(irp);
     if block.is_null() {

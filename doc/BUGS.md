@@ -103,6 +103,24 @@ Warbird-encrypted `SPCall2` payloads (32-byte header validation matches
 Windows 10 19045.2006; encrypted payloads fail closed with
 `STATUS_NOT_IMPLEMENTED` — see `userinit.exe` above and `doc/design/absent.md`).
 
+### Undocumented kernel-only contracts (driver-observed)
+
+Several kernel-only routines and internal tables have no public WDK
+documentation and are not exposed to user mode (`ntdll.dll`), so their exact
+edge-case rules were inferred from inbox driver calls and public PDB type
+names rather than a dedicated kernel conformance driver:
+
+- Executive: `SystemBootEntropyInformation` (`0x75`, `cng.sys`), `ExUnblockOnAddressPushLockEx` (`mup.sys`), `IopIoRateHostTable` (`iorate.sys`), `ExpPcwExtensionHost` (`pcw.sys`), `EmProviderRegister` (`pci.sys`), `HeadlessDispatch`.
+- HAL / Power: `HalConvertDeviceIdtToIrql`, `HalGetMessageRoutingInfo`, `HalGetMemoryCachingRequirements`, `HalpQueryAcpiResourceRequirements` (`acpi.sys`/`pci.sys`), `IoGetEnvironmentVariableEx` `0xDEADBEEF` attribute sentinel, `PoDirectedDrips{Set,Clear}DeviceFlags`, `ZwInitiatePowerAction` parameter validation.
+- I/O / PnP / Kcore / RTL: `IOP_IRP_EXTENSION` reuse behavior, `FILE_LOCK` internal layout, `KeSweepLocalCaches` (`fvevol.sys`/`ehstortcgdrv.sys`), `\Device\DeviceApi` / `\Device\DeviceApi\Dev\Query` (`cfgmgr32.dll`/`drvstore.dll`), `IoSetDeviceInterfaceState` disable-on-unenabled (`partmgr.sys`), `RtlFindModuleForAddress`.
+
+Where an `ntdll.dll` user-mode twin exists (`iswspace`/`iswctype`,
+`RtlGenerate8dot3Name`, `RtlAddProcessTrustLabelAce`,
+`RtlIsValidProcessTrustLabelSid`, `RtlDeriveCapabilitySidsFromName`,
+`RtlNtStatusToDosErrorNoTeb`), behavior is measured directly against Windows 10
+19045.2006 (`oracle/user/{rtl,security,doserror}.txt`). Closing the remaining
+kernel-only gaps requires a kernel conformance driver (`oracle/README.md`).
+
 ## ALPC and LPC
 
 What Windows does below was measured on Windows 10 19045 from user mode

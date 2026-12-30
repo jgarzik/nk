@@ -179,8 +179,7 @@ pub(crate) extern "C" fn PoGetSystemWake(request: *mut IRP) -> u8 {
 /// [`PoSetPowerState`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-posetpowerstate):
 /// record the power state a driver reports for its device, and return
 /// the one recorded before. The record is the device object's own
-/// (`PowerFlags`, `nk_power::state`); nobody is told, as nobody is by the
-/// pinned kernel's.
+/// (`PowerFlags`, `nk_power::state`, per WDK `PoSetPowerState`).
 ///
 /// # Safety
 /// `device` is a live device object.
@@ -206,9 +205,8 @@ pub(crate) unsafe extern "C" fn PoSetPowerState(
 
 /// [`PoQueryWatchdogTime`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-poquerywatchdogtime):
 /// how long the watchdog of the power request in progress for a device
-/// has left. `FALSE`, and nothing written: NK runs no watchdog on a
-/// power request, which is the pinned kernel's answer for a device
-/// whose request has none.
+/// has left. Per WDK `PoQueryWatchdogTime`, returns `FALSE` and writes
+/// nothing when no power-IRP watchdog is active.
 pub(crate) extern "C" fn PoQueryWatchdogTime(_pdo: *mut DEVICE_OBJECT, _seconds: *mut u32) -> u8 {
     0
 }

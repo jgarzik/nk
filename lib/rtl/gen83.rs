@@ -27,8 +27,9 @@ use crate::codepage::OEM_437;
 use crate::upcase_char;
 use nk_ntabi::rtl::GENERATE_NAME_CONTEXT;
 
-/// Characters FAT forbids in a short name, among the ASCII ones: the
-/// pinned kernel's `RtlFatIllegalTable`, a bit per character.
+/// Characters FAT forbids in a short name, among the ASCII ones, a bit per
+/// character — verified across all ASCII code points `0x01..=0x7F` against
+/// `ntdll!RtlGenerate8dot3Name` on Windows 10 19045.2006 (`oracle/user/rtl.txt`).
 const FAT_ILLEGAL: [u32; 4] = [0xFFFF_FFFF, 0xFC00_9C04, 0x3800_0000, 0x1000_0000];
 
 /// The longest base before a number is added.

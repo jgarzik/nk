@@ -2,7 +2,7 @@
 //! `ntdll.dll`; `oracle/user/rtl.txt` holds what it answered, a call and
 //! its answer on each line.
 
-use crate::{bitmap, convert, counted, resource};
+use crate::{bitmap, convert, counted, crt, gen83, resource};
 
 const TRANSCRIPT: &str = include_str!("../../oracle/user/rtl.txt");
 
@@ -11,6 +11,7 @@ const INVALID_PARAMETER: u32 = 0xC000_000D;
 const UNSUCCESSFUL: u32 = 0xC000_0001;
 const BUFFER_TOO_SMALL: u32 = 0xC000_0023;
 const NAME_TOO_LONG: u32 = 0xC000_0106;
+const FILE_SYSTEM_LIMITATION: u32 = 0xC000_0427;
 
 fn hex(text: &str) -> u64 {
     u64::from_str_radix(text, 16).unwrap_or_else(|_| panic!("not a number: {text}"))
@@ -160,6 +161,41 @@ fn answer(line: &str) -> String {
             let (length, found) = resource::closest_encodable(hex(args[1]));
             let status = if found { SUCCESS } else { UNSUCCESSFUL };
             format!("{status:08x} {length:x}")
+        }
+        "iswspace_all" => {
+            let mut nonzero = Vec::new();
+            for c in 0u32..=0xFFFF {
+                let r = crt::iswspace(c as u16);
+                if r != 0 {
+                    nonzero.push(format!("{c:x}:{r:x}"));
+                }
+            }
+            nonzero.join(",")
+        }
+        "gen83" => {
+            let name = units(args[1]);
+            let extended = n(2) != 0;
+            let iter = n(3) as usize;
+            let mut ctx = nk_ntabi::rtl::GENERATE_NAME_CONTEXT::default();
+            let mut out = [0u16; gen83::MAX_SHORT];
+            let mut last = Ok(0usize);
+            for _ in 0..iter {
+                last = gen83::generate(&name, extended, true, &mut ctx, &mut out);
+            }
+            let (status, len) = match last {
+                Ok(n) => (SUCCESS, n),
+                Err(n) => (FILE_SYSTEM_LIMITATION, n),
+            };
+            let encoded = if len == 0 {
+                String::from("-")
+            } else {
+                out[..len]
+                    .iter()
+                    .map(|u| format!("{u:x}"))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            };
+            format!("{status:08x} {encoded}")
         }
         other => panic!("no routine {other}"),
     }

@@ -41,8 +41,8 @@ pub(crate) unsafe extern "C" fn HalGetProcessorIdByNtNumber(number: u32, id: *mu
 }
 
 /// `HalConvertDeviceIdtToIrql`: the IRQL a device's interrupt on
-/// `vector` runs at. On x86-64 the pinned kernel's rule; on arm64,
-/// where a vector is an interrupt id, the level NK gives that id.
+/// `vector` runs at (`vector >> 4` on x86-64 per APIC priority class;
+/// interrupt-ID mapping on arm64; driver-observed contract, see `doc/BUGS.md`).
 pub(crate) extern "C" fn HalConvertDeviceIdtToIrql(vector: u32) -> KIRQL {
     InterruptVectors::device_irql(vector)
 }

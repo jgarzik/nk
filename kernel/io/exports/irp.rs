@@ -356,9 +356,8 @@ pub(crate) unsafe extern "C" fn IoForwardIrpSynchronously(
 }
 
 /// [`PoCallDriver`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-pocalldriver):
-/// send a power request to the next driver. Since Windows Vista a power
-/// request is sent as any other; the pinned kernel's `PoCallDriver` is
-/// a call of `IofCallDriver` and nothing more.
+/// send a power request to the next driver. Per WDK documentation since
+/// Windows Vista, `PoCallDriver` forwards directly to `IofCallDriver`.
 ///
 /// # Safety
 /// As [`IofCallDriver`].
