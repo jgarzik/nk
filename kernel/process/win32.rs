@@ -340,6 +340,8 @@ pub(crate) fn ensure_gui_thread() -> NTSTATUS {
     };
     let init_st = cp.with(|proc| {
         let state = proc.win32_callout_state();
+        let owner = proc.win32_init_owner();
+        let me = crate::kcore::pcr::current_thread().cast::<c_void>();
         loop {
             match state.compare_exchange(
                 WIN32_STATE_UNINIT,
@@ -348,12 +350,22 @@ pub(crate) fn ensure_gui_thread() -> NTSTATUS {
                 Ordering::Acquire,
             ) {
                 Ok(_) => {
+                    owner.store(me, Ordering::Release);
                     /// # Safety
-                    /// `ctx` points to `Process::win32_callout_state` on the live current process.
+                    /// `ctx` points to the live current [`super::process::Process`].
                     unsafe fn reset_callout_state(ctx: *mut c_void) {
-                        // SAFETY: `ctx` points to `Process::win32_callout_state` on the live current process.
-                        let st = unsafe { &*ctx.cast::<core::sync::atomic::AtomicU8>() };
-                        st.store(WIN32_STATE_UNINIT, Ordering::Release);
+                        // SAFETY: `ctx` points to the live current `Process`.
+                        let p = unsafe { &*ctx.cast::<super::process::Process>() };
+                        p.win32_init_owner()
+                            .store(core::ptr::null_mut(), Ordering::Release);
+                        p.win32_callout_state()
+                            .compare_exchange(
+                                WIN32_STATE_INITING,
+                                WIN32_STATE_UNINIT,
+                                Ordering::AcqRel,
+                                Ordering::Acquire,
+                            )
+                            .ok();
                     }
                     let mut pparams = Win32ProcessCalloutParams {
                         process: core::ptr::from_ref(proc).cast_mut().cast(),
@@ -364,23 +376,39 @@ pub(crate) fn ensure_gui_thread() -> NTSTATUS {
                         // SAFETY: `pparams` matches `CALLOUT_PROCESS` and stays pinned on this stack.
                         unsafe { invoke_callout(CALLOUT_PROCESS, (&raw mut pparams).cast()) }
                     };
-                    // SAFETY: `with_undo` resets `win32_callout_state` from `INITING -> UNINIT` if
-                    // `win32k` raises SEH; no `Drop` owners are live in this frame across the call.
+                    // SAFETY: `with_undo` clears `win32_init_owner` and resets
+                    // `win32_callout_state` from `INITING -> UNINIT` if `win32k`
+                    // raises SEH; no `Drop` owners are live across the call.
                     let st = unsafe {
                         crate::kcore::seh::with_undo(
                             reset_callout_state,
-                            core::ptr::from_ref(state).cast_mut().cast(),
+                            core::ptr::from_ref(proc).cast_mut().cast(),
                             run_callout,
                         )
                     };
+                    owner.store(core::ptr::null_mut(), Ordering::Release);
                     if !nt_success(st) && st != STATUS_ALREADY_WIN32 {
-                        state.store(WIN32_STATE_UNINIT, Ordering::Release);
+                        state
+                            .compare_exchange(
+                                WIN32_STATE_INITING,
+                                WIN32_STATE_UNINIT,
+                                Ordering::AcqRel,
+                                Ordering::Acquire,
+                            )
+                            .ok();
                         if crate::debug::trace_miss() {
                             kprintln!("win32: CALLOUT_PROCESS failed st={st:#x}");
                         }
                         return st;
                     }
-                    state.store(WIN32_STATE_READY, Ordering::Release);
+                    state
+                        .compare_exchange(
+                            WIN32_STATE_INITING,
+                            WIN32_STATE_READY,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        )
+                        .ok();
                     return STATUS_SUCCESS;
                 }
                 Err(WIN32_STATE_READY) => return STATUS_SUCCESS,
@@ -436,8 +464,35 @@ pub(crate) fn query_global_atom_table() -> *mut c_void {
     }
 }
 
-/// Invoke Win32k thread-exit cleanup if `thread` was converted to a GUI thread.
-///
+/// Release `WIN32_STATE_INITING` if `thread` terminated while inside
+/// `CALLOUT_PROCESS(initialize = 1)`, preventing a subsequent `on_process_exit`
+/// from spinning forever on a claim only `thread` could clear.
+pub(crate) fn release_init_claim_for_thread(
+    process: &super::process::Process,
+    thread: *const crate::kcore::thread::Thread,
+) {
+    if process
+        .win32_init_owner()
+        .compare_exchange(
+            thread.cast_mut().cast(),
+            core::ptr::null_mut(),
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        )
+        .is_ok()
+    {
+        process
+            .win32_callout_state()
+            .compare_exchange(
+                WIN32_STATE_INITING,
+                WIN32_STATE_UNINIT,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .ok();
+    }
+}
+
 /// Invoke Win32k thread-exit cleanup if `thread` was converted to a Win32 thread.
 pub(crate) fn on_thread_exit(thread: &crate::kcore::thread::Thread) {
     if current_callout_ptr().is_null() {
@@ -461,10 +516,17 @@ pub(crate) fn on_thread_exit(thread: &crate::kcore::thread::Thread) {
 /// `CALLOUT_PROCESS(initialize = 0)` after `finalize_process_exit` already ran.
 pub(crate) fn on_process_exit(process: &super::process::Process) {
     let state = process.win32_callout_state();
+    let me = crate::kcore::pcr::current_thread();
     loop {
         match state.load(Ordering::Acquire) {
             WIN32_STATE_EXITED => return,
-            WIN32_STATE_INITING => crate::kcore::thread::yield_now(),
+            WIN32_STATE_INITING => {
+                if process.win32_init_owner().load(Ordering::Acquire) == me.cast() {
+                    release_init_claim_for_thread(process, me.cast());
+                } else {
+                    crate::kcore::thread::yield_now();
+                }
+            }
             cur => {
                 if state
                     .compare_exchange(cur, WIN32_STATE_EXITED, Ordering::AcqRel, Ordering::Acquire)

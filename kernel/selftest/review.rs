@@ -2215,8 +2215,9 @@ fn win32_lifetime_hardening() -> Result<(), &'static str> {
     // SAFETY: 10 ms relative sleep.
     unsafe { crate::kcore::wait::wait(None, Some(-100_000)) };
 
-    // 2. `win32::on_process_exit` must fire once even if `Win32Process` stays
-    //    non-null across a duplicate call and subsequent `process::deleted`.
+    // 2. `win32::on_process_exit` must release an abandoned `WIN32_STATE_INITING`
+    //    claim owned by the current thread (no spin/deadlock) and fire once
+    //    even if `Win32Process` stays non-null across duplicate calls + `deleted`.
     let dummy = 0xDEAD_BEEFusize as *mut c_void;
     // SAFETY: `proc_ref` is a live `Process`.
     let set_st =
@@ -2225,6 +2226,11 @@ fn win32_lifetime_hardening() -> Result<(), &'static str> {
         win32::clear_for_test();
         return Err("PsSetProcessWin32Process failed");
     }
+    proc_ref.win32_init_owner().store(
+        crate::kcore::pcr::current_thread().cast(),
+        Ordering::Release,
+    );
+    proc_ref.win32_callout_state().store(1, Ordering::Release);
     win32::on_process_exit(&proc_ref);
     win32::on_process_exit(&proc_ref);
     drop(proc_ref);

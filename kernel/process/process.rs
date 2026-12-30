@@ -96,11 +96,16 @@ pub(crate) struct Process {
     /// user-process setup; dropped automatically by `Process`'s `Drop` glue).
     user: nk_kcore::BootOnce<alloc::boxed::Box<super::user::UserProcessState>>,
     /// Process Win32 callout state (`0` = uninitialized, `1` = in progress,
-    /// `2` = initialized). Distinct from `EPROCESS.Win32Process`, which
-    /// `win32kfull!NtUserNotifyProcessCreate` may pre-populate with a skeleton
-    /// `W32PROCESS` before `CALLOUT_PROCESS(initialize = 1)` runs in-process.
+    /// `2` = initialized, `3` = exited). Distinct from `EPROCESS.Win32Process`,
+    /// which `win32kfull!NtUserNotifyProcessCreate` may pre-populate with a
+    /// skeleton `W32PROCESS` before `CALLOUT_PROCESS(initialize = 1)` runs
+    /// in-process.
     // ATOMIC(protocol(Lock-Free Publication and Claims)): monotonic Win32k process callout initialization state
     win32_callout_state: core::sync::atomic::AtomicU8,
+    /// `KTHREAD` pointer currently holding `WIN32_STATE_INITING` so thread
+    /// termination mid-callout releases the claim before `on_process_exit`.
+    // ATOMIC(protocol(Lock-Free Publication and Claims)): thread owning WIN32_STATE_INITING claim
+    win32_init_owner: AtomicPtr<c_void>,
     /// Monotonic, never-reused process creation sequence number (used by
     /// `OBJ_EXCLUSIVE` ownership checks so PID reuse cannot spoof ownership).
     seq: u64,
@@ -253,10 +258,16 @@ impl Process {
         core::ptr::from_ref(self).addr()
     }
 
-    /// Access the per-process Win32 callout initialization state (`0`/`1`/`2`).
+    /// Access the per-process Win32 callout initialization state (`0`/`1`/`2`/`3`).
     #[inline(always)]
     pub(crate) fn win32_callout_state(&self) -> &core::sync::atomic::AtomicU8 {
         &self.win32_callout_state
+    }
+
+    /// Access the thread pointer currently owning `WIN32_STATE_INITING`, if any.
+    #[inline(always)]
+    pub(crate) fn win32_init_owner(&self) -> &AtomicPtr<c_void> {
+        &self.win32_init_owner
     }
 
     /// The process's [`AddressSpace`].
@@ -820,6 +831,7 @@ pub(crate) fn init(time: u64, winpe: bool) -> Result<(), &'static str> {
             space: Some(crate::memory::space::AddressSpace::for_system()),
             user: nk_kcore::BootOnce::new(),
             win32_callout_state: core::sync::atomic::AtomicU8::new(0),
+            win32_init_owner: AtomicPtr::new(core::ptr::null_mut()),
             seq,
             primary_group: 0,
             session_id_plus_one: core::sync::atomic::AtomicU32::new(0),
@@ -919,6 +931,7 @@ pub(crate) fn create_minimal_unpublished(
             space: Some(space),
             user: nk_kcore::BootOnce::new(),
             win32_callout_state: core::sync::atomic::AtomicU8::new(0),
+            win32_init_owner: AtomicPtr::new(core::ptr::null_mut()),
             seq,
             primary_group,
             session_id_plus_one: core::sync::atomic::AtomicU32::new(0),

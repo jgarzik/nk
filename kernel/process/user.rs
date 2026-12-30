@@ -1198,9 +1198,13 @@ pub(crate) fn notify_thread_exit(exit_status: NTSTATUS) {
     unsafe { crate::executive::tp::on_thread_exit(me) };
     // SAFETY: `me` is the exiting running thread (`SafeBody`).
     let me_ref = unsafe { &*me };
-    super::win32::on_thread_exit(me_ref);
     // SAFETY: `proc_ptr` is kept alive by `me`'s process reference (`SafeBody`).
     let proc = unsafe { &*proc_ptr };
+    // Release any `WIN32_STATE_INITING` claim owned by `me` (e.g. if `me`
+    // terminated mid-`CALLOUT_PROCESS(1)`) before `on_thread_exit` and
+    // `finalize_process_exit -> on_process_exit`.
+    super::win32::release_init_claim_for_thread(proc, me);
+    super::win32::on_thread_exit(me_ref);
     crate::alpc::notify_thread_terminated(
         me.addr(),
         usize::try_from(pid).unwrap_or(0),
