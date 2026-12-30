@@ -282,11 +282,6 @@ impl<'a> Dmar<'a> {
         self.haw.saturating_add(1)
     }
 
-    /// Raw DMAR header flags.
-    pub fn flags(&self) -> u8 {
-        self.flags
-    }
-
     /// True if interrupt remapping is advertised by firmware.
     pub fn interrupt_remapping_supported(&self) -> bool {
         (self.flags & DMAR_FLAG_INTR_REMAP) != 0
@@ -447,6 +442,58 @@ mod tests {
         let rmrr = dmar.rmrrs().next().unwrap();
         assert!(rmrr.applies_to_bdf(0, 0, 0x1F, 2));
         assert!(!rmrr.applies_to_bdf(0, 0, 2, 0));
+        assert!(!rmrr.applies_to_bdf(1, 0, 0x1F, 2));
+    }
+
+    #[test]
+    fn parses_all_scope_kinds_paths_and_atsr_validation() {
+        let scopes = [
+            scope(1, 0, 0, &[(1, 0)]),
+            scope(2, 1, 0, &[(2, 0), (3, 1)]),
+            scope(3, 2, 0, &[(0x1F, 0)]),
+            scope(4, 3, 0, &[(0x1E, 0)]),
+            scope(5, 4, 0, &[]),
+            scope(9, 5, 0, &[(4, 0)]),
+        ];
+        let d0 = drhd_entry(0, 0, 0xFED9_0000, &scopes);
+        // Valid ATSR entry (8-byte header + one scope).
+        let mut atsr = vec![0u8; 8];
+        atsr[0..2].copy_from_slice(&TYPE_ATSR.to_le_bytes());
+        atsr.extend_from_slice(&scope(2, 0, 0, &[(0x1C, 0)]));
+        let atsr_len = atsr.len() as u16;
+        atsr[2..4].copy_from_slice(&atsr_len.to_le_bytes());
+        let raw = build_dmar(38, 0, &[d0, atsr]);
+        let dmar = parse_dmar(&raw).expect("valid DMAR with ATSR and all scope kinds");
+        let drhd = dmar.drhds().next().unwrap();
+        let parsed: Vec<_> = drhd.scopes().collect();
+        assert_eq!(parsed.len(), 6);
+        assert_eq!(parsed[0].kind, DeviceScopeKind::PciEndpoint);
+        assert_eq!(parsed[1].kind, DeviceScopeKind::PciSubHierarchy);
+        assert_eq!(parsed[1].path().collect::<Vec<_>>(), vec![(2, 0), (3, 1)]);
+        // Multi-hop scope and bus mismatch do not match direct BDF.
+        assert!(!parsed[1].matches_direct_bdf(0, 2, 0));
+        assert!(!parsed[0].matches_direct_bdf(1, 1, 0));
+        assert_eq!(parsed[2].kind, DeviceScopeKind::IoApic);
+        assert_eq!(parsed[3].kind, DeviceScopeKind::MsiCapableHpet);
+        assert_eq!(parsed[4].kind, DeviceScopeKind::AcpiNamespace);
+        assert_eq!(parsed[5].kind, DeviceScopeKind::Unknown(9));
+
+        // Reject short DRHD (< 16), short RMRR (< 24), short ATSR (< 8), and short scope (< 6).
+        let short_drhd = vec![0, 0, 12, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        assert!(parse_dmar(&build_dmar(38, 0, &[short_drhd])).is_none());
+        let short_rmrr = vec![1, 0, 16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        assert!(parse_dmar(&build_dmar(38, 0, &[short_rmrr])).is_none());
+        let short_atsr = vec![2, 0, 6, 0, 0, 0];
+        assert!(parse_dmar(&build_dmar(38, 0, &[short_atsr])).is_none());
+        let short_scope = vec![1, 4, 0, 0];
+        assert!(
+            parse_dmar(&build_dmar(
+                38,
+                0,
+                &[drhd_entry(0, 0, 0xFED9_0000, &[short_scope])]
+            ))
+            .is_none()
+        );
     }
 
     #[test]
