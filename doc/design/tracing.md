@@ -56,15 +56,24 @@ Kernel consumer (e.g. win32kbase.sys)
   security descriptor. Handles `IOCTL_WMI_OPEN_GUID` (`0x224108`),
   `IOCTL_WMI_OPEN_GUID_FOR_QUERYSET` (`0x22413C`, requiring a registered
   provider), `IOCTL_WMI_OPEN_GUID_FOR_EVENTS` (`0x224140`),
-  `IOCTL_WMI_QUERY_ALL_DATA` (`0x224000`, dispatching `IRP_MN_QUERY_ALL_DATA`
-  or returning 56-byte `WNODE_TOO_SMALL`), and
+  `IOCTL_WMI_QUERY_ALL_DATA` (`0x224000`, querying every registered provider
+  for the GUID, synthesizing `<DeviceInstanceId>_N` PDO instance names when
+  left to WMI, chaining replies via 8-byte-aligned `WNODE_HEADER.Linkage`, or
+  returning 56-byte `WNODE_TOO_SMALL`), and
   `IOCTL_WMI_RECEIVE_NOTIFICATIONS` (`0x228144`, cancel-safe async IRP queue
-  fed by `IoWMIWriteEvent`, cancelled on `NtCancelIoFileEx`/`IRP_MJ_CLEANUP`,
-  and completed with `STATUS_INVALID_HANDLE` when a watched `WmiGuid` handle
-  closes), enforcing `SeAccessCheck` against per-GUID `WMI\Security` overrides
-  or Windows 10's default `WmiGuid` descriptor. `WmiGuid` objects embed an
-  unsignaled notification event at offset 0 so `NtWaitForSingleObject` and
-  `NtAssociateWaitCompletionPacket` match Windows 10 19045.2006.
+  fed by `IoWMIWriteEvent` — including `PASSIVE_LEVEL` resolution of
+  `WNODE_FLAG_EVENT_REFERENCE` via `IRP_MN_QUERY_SINGLE_INSTANCE` — cancelled
+  on `NtCancelIoFileEx`/`IRP_MJ_CLEANUP`, and completed with
+  `STATUS_INVALID_HANDLE` when a watched `WmiGuid` handle closes), enforcing
+  `SeAccessCheck` against per-GUID `WMI\Security` overrides or Windows 10's
+  default `WmiGuid` descriptor. Event blocks register in `WMI_NOTIF` only when
+  `WMIGUID_NOTIFICATION` is granted (capped at 512 open blocks), sending
+  `IRP_MN_ENABLE_EVENTS` on first consumer / late provider registration and
+  `IRP_MN_DISABLE_EVENTS` when the last consumer closes. `WmiGuid` objects
+  embed an unsignaled notification event at offset 0 so
+  `NtWaitForSingleObject` and `NtAssociateWaitCompletionPacket` match Windows
+  10 19045.2006's idle state (event-arrival signaling is unmeasured; see
+  `doc/BUGS.md`).
 
 ## Departures from Windows
 

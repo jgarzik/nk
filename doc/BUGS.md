@@ -256,6 +256,17 @@ are sent in no scenario. A driver that registers a routine of its own with
 the number and the parameters of each call while a program opens, closes and
 deletes such objects would measure them.
 
+### `WmiGuid` wait signaling on event arrival
+
+`WmiGuid` objects are waitable and idle-unsignaled on Windows 10 19045.2006
+(verified via `NtWaitForSingleObject` and `NtAssociateWaitCompletionPacket`).
+Whether Windows signals a `WmiGuid` handle's dispatcher object when a kernel
+driver fires `IoWMIWriteEvent` for its GUID has not been measured yet; NK
+currently keeps the embedded `NotificationEvent` unsignaled
+(`kernel/io/wmi.rs`) and delivers events through
+`IOCTL_WMI_RECEIVE_NOTIFICATIONS`. A test driver firing `IoWMIWriteEvent` on
+Windows while waiting on the `WmiGuid` handle would measure this directly.
+
 ### The power service's port
 
 `\PowerPort` exists on Windows 10 19045.2006 as an ALPC port, and an

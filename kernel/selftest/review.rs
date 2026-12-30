@@ -2652,6 +2652,8 @@ const REVIEW_WMI_GUID_BYTES: [u8; 16] = [
     0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x10,
 ];
 const REVIEW_WMI_PAYLOAD: [u8; 8] = *b"NkWmiOk!";
+static REVIEW_WMI_ENABLES: AtomicU32 = AtomicU32::new(0);
+static REVIEW_WMI_DISABLES: AtomicU32 = AtomicU32::new(0);
 
 /// # Safety
 /// Matches `PDRIVER_DISPATCH` for `IRP_MJ_SYSTEM_CONTROL`.
@@ -2662,6 +2664,8 @@ unsafe extern "C" fn review_wmi_sysctrl(
     use nk_ntabi::status::{STATUS_INVALID_DEVICE_REQUEST, STATUS_SUCCESS};
     const IRP_MN_QUERY_ALL_DATA: u8 = 0;
     const IRP_MN_QUERY_SINGLE_INSTANCE: u8 = 1;
+    const IRP_MN_ENABLE_EVENTS: u8 = 4;
+    const IRP_MN_DISABLE_EVENTS: u8 = 5;
     const IRP_MN_REGINFO: u8 = 8;
     const IRP_MN_REGINFO_EX: u8 = 11;
 
@@ -2724,6 +2728,14 @@ unsafe extern "C" fn review_wmi_sysctrl(
                     );
                     (STATUS_SUCCESS, total)
                 }
+            }
+            IRP_MN_ENABLE_EVENTS => {
+                REVIEW_WMI_ENABLES.fetch_add(1, Ordering::AcqRel);
+                (STATUS_SUCCESS, 0)
+            }
+            IRP_MN_DISABLE_EVENTS => {
+                REVIEW_WMI_DISABLES.fetch_add(1, Ordering::AcqRel);
+                (STATUS_SUCCESS, 0)
             }
             _ => {
                 let _ = dev;
@@ -3118,8 +3130,28 @@ fn verify_wmi_data_device_query_and_wait() -> Result<(), &'static str> {
     let _ = crate::syscall::nt::NtClose(h_evt_nosync);
     let _ = crate::syscall::nt::NtClose(h_query);
     let _ = crate::syscall::nt::NtClose(dev_h);
-    if result.is_ok() && crate::testhooks::wmi_notif_block_count() != 0 {
-        return Err("WMI notification block leaked after closing all WmiGuid handles");
+    if result.is_ok() {
+        // Wait for `EVENT_WORKER` to deliver `IRP_MN_DISABLE_EVENTS` after last
+        // `WmiGuid` event block closed, verifying enable/disable lifecycle.
+        for _ in 0..200 {
+            if REVIEW_WMI_DISABLES.load(Ordering::Acquire) > 0 {
+                break;
+            }
+            // SAFETY: 1 ms relative sleep.
+            unsafe { wait::wait(None, Some(-10_000)) };
+        }
+        // Let `EVENT_WORKER` drop its device ref and shrink its queue.
+        // SAFETY: 5 ms relative sleep.
+        unsafe { wait::wait(None, Some(-50_000)) };
+        if REVIEW_WMI_ENABLES.load(Ordering::Acquire) == 0 {
+            return Err("opening WmiGuid event consumer did not send IRP_MN_ENABLE_EVENTS");
+        }
+        if REVIEW_WMI_DISABLES.load(Ordering::Acquire) == 0 {
+            return Err("closing last WmiGuid event consumer did not send IRP_MN_DISABLE_EVENTS");
+        }
+        if crate::testhooks::wmi_notif_block_count() != 0 {
+            return Err("WMI notification block leaked after closing all WmiGuid handles");
+        }
     }
     result
 }
@@ -3448,12 +3480,89 @@ fn verify_wmi_receive_notifications(
                 128,
             )
         };
-        let _ = crate::syscall::nt::NtClose(h2);
         if st_retry != STATUS_SUCCESS
             || io.Information != EV_SIZE
             || out_buf[0x30..0x30 + REVIEW_WMI_PAYLOAD.len()] != REVIEW_WMI_PAYLOAD
         {
+            let _ = crate::syscall::nt::NtClose(h2);
             return Err("resized IOCTL_WMI_RECEIVE_NOTIFICATIONS retry did not receive WMI event");
+        }
+        // 5) `WNODE_FLAG_EVENT_REFERENCE` (`0x2000`) resolves asynchronously
+        //    via `IRP_MN_QUERY_SINGLE_INSTANCE` and wakes a pending waiter.
+        io = IO_STATUS_BLOCK {
+            Status: 0,
+            Information: 0,
+        };
+        out_buf.fill(0);
+        // SAFETY: stack buffers live across pending + wait below.
+        let st_pend_ref = unsafe {
+            crate::syscall::nt::NtDeviceIoControlFile(
+                dev_async,
+                evt,
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+                &raw mut io,
+                IOCTL_WMI_RECEIVE_NOTIFICATIONS,
+                in_buf.as_mut_ptr().cast(),
+                16,
+                out_buf.as_mut_ptr().cast(),
+                256,
+            )
+        };
+        if st_pend_ref != STATUS_PENDING {
+            let _ = crate::syscall::nt::NtClose(h2);
+            return Err("event-reference waiter did not pend");
+        }
+        const REF_SIZE: usize = 0x50;
+        let ref_block = pool::alloc_zeroed(REF_SIZE, u32::from_le_bytes(*b"WmiE"));
+        if ref_block.is_null() {
+            let _ = crate::syscall::nt::NtClose(h2);
+            return Err("no memory for WNODE_EVENT_REFERENCE test block");
+        }
+        // SAFETY: `ref_block` is a valid `REF_SIZE`-byte pool allocation.
+        let st_fire_ref = unsafe {
+            let hdr = ref_block.cast::<WNODE_HEADER>();
+            (*hdr).BufferSize = REF_SIZE as u32;
+            (*hdr).ProviderId = 0;
+            (*hdr).Guid = core::ptr::read_unaligned(REVIEW_WMI_GUID_BYTES.as_ptr().cast());
+            (*hdr).Flags = nk_tracing::wmi::WNODE_FLAG_EVENT_REFERENCE;
+            core::ptr::copy_nonoverlapping(REVIEW_WMI_GUID_BYTES.as_ptr(), ref_block.add(0x30), 16);
+            ref_block
+                .add(0x40)
+                .cast::<u32>()
+                .write_unaligned(REVIEW_WMI_PAYLOAD.len() as u32);
+            // Counted UTF-16LE TargetInstanceName = "Tst" (6 bytes).
+            ref_block.add(0x44).cast::<u16>().write_unaligned(6);
+            ref_block
+                .add(0x46)
+                .cast::<u16>()
+                .write_unaligned(u16::from(b'T'));
+            ref_block
+                .add(0x48)
+                .cast::<u16>()
+                .write_unaligned(u16::from(b's'));
+            ref_block
+                .add(0x4A)
+                .cast::<u16>()
+                .write_unaligned(u16::from(b't'));
+            crate::io::exports::IoWMIWriteEvent(ref_block.cast())
+        };
+        let mut ref_timeout: i64 = -5_000_000; // 500 ms
+        // SAFETY: `evt` is a valid kernel handle.
+        let st_wait_ref =
+            unsafe { crate::syscall::nt::NtWaitForSingleObject(evt, 0, &raw mut ref_timeout) };
+        let _ = crate::syscall::nt::NtClose(h2);
+        let res_flags = u32::from_le_bytes(out_buf[0x2C..0x30].try_into().unwrap_or([0; 4]));
+        let res_data_off =
+            u32::from_le_bytes(out_buf[0x38..0x3C].try_into().unwrap_or([0; 4])) as usize;
+        if st_fire_ref != STATUS_SUCCESS
+            || st_wait_ref != STATUS_SUCCESS
+            || io.Status != STATUS_SUCCESS
+            || (res_flags & nk_tracing::wmi::WNODE_FLAG_EVENT_ITEM) == 0
+            || res_data_off + REVIEW_WMI_PAYLOAD.len() > io.Information
+            || out_buf[res_data_off..res_data_off + REVIEW_WMI_PAYLOAD.len()] != REVIEW_WMI_PAYLOAD
+        {
+            return Err("WNODE_FLAG_EVENT_REFERENCE did not resolve and deliver target payload");
         }
         Ok(())
     })();
@@ -3489,6 +3598,8 @@ fn io_wmi_query_block() -> Result<(), &'static str> {
             crate::kcore::seh::DriverFn::some(review_wmi_sysctrl);
     }
     let mut verdict: Result<(), &'static str> = Ok(());
+    REVIEW_WMI_ENABLES.store(0, Ordering::Release);
+    REVIEW_WMI_DISABLES.store(0, Ordering::Release);
     for iter in 0..8u32 {
         let mut device: *mut DEVICE_OBJECT = core::ptr::null_mut();
         let iter_res = (|| -> Result<(), &'static str> {
@@ -3556,6 +3667,86 @@ fn io_wmi_query_block() -> Result<(), &'static str> {
                         single_buf.as_mut_ptr().cast(),
                     );
                     if let Err(msg) = verify_wmi_data_device_query_and_wait() {
+                        ObfDereferenceObject(block.cast());
+                        let _ = IoWMIRegistrationControl(device.cast(), WMIREG_ACTION_DEREGISTER);
+                        return Err(msg);
+                    }
+                    // Multi-provider chaining: register a second device on the
+                    // same GUID and verify `IoWMIQueryAllData` returns both
+                    // `WNODE_ALL_DATA` blocks linked via `WNODE_HEADER.Linkage`.
+                    let mut device2: *mut DEVICE_OBJECT = core::ptr::null_mut();
+                    let chain_res = (|| -> Result<(), &'static str> {
+                        if IoCreateDevice(
+                            driver,
+                            0,
+                            core::ptr::null(),
+                            0x22,
+                            0,
+                            0,
+                            &raw mut device2,
+                        ) != STATUS_SUCCESS
+                        {
+                            return Err("IoCreateDevice(device2) failed");
+                        }
+                        (*device2)
+                            .Flags
+                            .fetch_and(!DO_DEVICE_INITIALIZING, Ordering::AcqRel);
+                        if IoWMIRegistrationControl(device2.cast(), WMIREG_ACTION_REGISTER)
+                            != STATUS_SUCCESS
+                        {
+                            return Err("IoWMIRegistrationControl(REGISTER, device2) failed");
+                        }
+                        let mut two_buf = [0u8; 256];
+                        let mut chained_ok = false;
+                        for _ in 0..40 {
+                            let mut sz = two_buf.len() as u32;
+                            if IoWMIQueryAllData(block, &raw mut sz, two_buf.as_mut_ptr().cast())
+                                == STATUS_SUCCESS
+                                && (sz as usize) >= 0xA0
+                            {
+                                let link0 = u32::from_le_bytes(
+                                    two_buf[0x28..0x2C].try_into().unwrap_or([0; 4]),
+                                ) as usize;
+                                if link0 == 0x50
+                                    && link0 + 0x50 == sz as usize
+                                    && u32::from_le_bytes(
+                                        two_buf[link0 + 0x28..link0 + 0x2C]
+                                            .try_into()
+                                            .unwrap_or([1; 4]),
+                                    ) == 0
+                                    && two_buf
+                                        [link0 + 0x48..link0 + 0x48 + REVIEW_WMI_PAYLOAD.len()]
+                                        == REVIEW_WMI_PAYLOAD
+                                {
+                                    // Verify too-small reports the full chained size (0xA0).
+                                    let mut small_sz = 0x60u32;
+                                    let small_st = IoWMIQueryAllData(
+                                        block,
+                                        &raw mut small_sz,
+                                        two_buf.as_mut_ptr().cast(),
+                                    );
+                                    if small_st == nk_ntabi::status::STATUS_BUFFER_TOO_SMALL
+                                        && small_sz == 0xA0
+                                    {
+                                        chained_ok = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            let _ = wait::wait(None, Some(-50_000));
+                        }
+                        let _ = IoWMIRegistrationControl(device2.cast(), WMIREG_ACTION_DEREGISTER);
+                        if !chained_ok {
+                            return Err(
+                                "multi-provider IoWMIQueryAllData did not chain via Linkage",
+                            );
+                        }
+                        Ok(())
+                    })();
+                    if !device2.is_null() {
+                        crate::io::exports::IoDeleteDevice(device2);
+                    }
+                    if let Err(msg) = chain_res {
                         ObfDereferenceObject(block.cast());
                         let _ = IoWMIRegistrationControl(device.cast(), WMIREG_ACTION_DEREGISTER);
                         return Err(msg);

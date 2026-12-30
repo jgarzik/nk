@@ -34,6 +34,328 @@ pub(super) struct WmiState {
 pub(crate) static WMI_NOTIF: SpinLock<rules::NotificationHub> =
     SpinLock::new(Rank::TableLeaf, rules::NotificationHub::new());
 
+/// Asynchronous `PASSIVE_LEVEL` WMI event work items (provider enable/disable
+/// control IRPs and `WNODE_EVENT_REFERENCE` single-instance resolution).
+enum EventWork {
+    Control {
+        dev_addr: usize,
+        guid: [u8; 16],
+        enable: bool,
+    },
+    ResolveRef(rules::EventReference),
+}
+
+struct WmiEventWorkQueue {
+    items: Vec<EventWork>,
+    working: bool,
+}
+
+static WMI_EVENT_QUEUE: SpinLock<WmiEventWorkQueue> = SpinLock::new(
+    Rank::TableLeaf,
+    WmiEventWorkQueue {
+        items: Vec::new(),
+        working: false,
+    },
+);
+
+static EVENT_WORKER: Opaque<WORK_QUEUE_ITEM> = Opaque::new(WORK_QUEUE_ITEM {
+    List: LIST_ENTRY {
+        Flink: core::ptr::null_mut(),
+        Blink: core::ptr::null_mut(),
+    },
+    WorkerRoutine: crate::kcore::seh::DriverFn::some(run_event_work),
+    Parameter: core::ptr::null_mut(),
+});
+
+/// Queue `item` for `PASSIVE_LEVEL` execution on [`EVENT_WORKER`].
+fn enqueue_event_work(item: EventWork) -> bool {
+    let start = {
+        let mut q = WMI_EVENT_QUEUE.lock();
+        if q.items.try_reserve(1).is_err() {
+            return false;
+        }
+        q.items.push(item);
+        !core::mem::replace(&mut q.working, true)
+    };
+    if start {
+        // SAFETY: `working` flipped `false -> true`, so `EVENT_WORKER` is not queued.
+        unsafe { work::queue_raw(EVENT_WORKER.as_ptr(), DELAYED_WORK_QUEUE) };
+    }
+    true
+}
+
+/// Queue `IRP_MN_ENABLE_EVENTS` (`enable = true`) or `IRP_MN_DISABLE_EVENTS`
+/// (`enable = false`) to every currently registered provider of `guid`.
+fn notify_providers_event_state(guid: [u8; 16], enable: bool) {
+    let providers: Vec<usize> = WMI
+        .lock()
+        .registry
+        .providers_for(&guid)
+        .into_iter()
+        .map(|(dev_addr, _)| dev_addr)
+        .collect();
+    for dev_addr in providers {
+        let _ = enqueue_event_work(EventWork::Control {
+            dev_addr,
+            guid,
+            enable,
+        });
+    }
+}
+
+/// Queue a parsed `WNODE_EVENT_REFERENCE` for `PASSIVE_LEVEL`
+/// `IRP_MN_QUERY_SINGLE_INSTANCE` resolution and fan-out delivery.
+pub(super) fn enqueue_event_reference(ev_ref: rules::EventReference) -> bool {
+    enqueue_event_work(EventWork::ResolveRef(ev_ref))
+}
+
+/// Worker routine draining [`WMI_EVENT_QUEUE`] at `PASSIVE_LEVEL`.
+///
+/// # Safety
+/// Called as a work routine.
+unsafe extern "C" fn run_event_work(_: *mut c_void) {
+    loop {
+        let next = {
+            let mut q = WMI_EVENT_QUEUE.lock();
+            if q.items.is_empty() {
+                q.items.shrink_to_fit();
+                q.working = false;
+                return;
+            }
+            q.items.remove(0)
+        };
+        match next {
+            EventWork::Control {
+                dev_addr,
+                guid,
+                enable,
+            } => {
+                let dev = {
+                    let guard = WMI.lock();
+                    guard
+                        .devices
+                        .iter()
+                        .find(|d| d.as_ptr().addr() == dev_addr)
+                        .cloned()
+                };
+                if let Some(dev) = dev {
+                    let minor = if enable {
+                        IRP_MN_ENABLE_EVENTS
+                    } else {
+                        IRP_MN_DISABLE_EVENTS
+                    };
+                    // SAFETY: `dev` owns a live `DEVICE_OBJECT` reference.
+                    let _ = unsafe { send_event_control(dev.as_ptr(), minor, &guid) };
+                }
+            }
+            EventWork::ResolveRef(ev_ref) => resolve_event_reference(&ev_ref),
+        }
+    }
+}
+
+/// Send `IRP_MN_ENABLE_EVENTS` (`0x04`) or `IRP_MN_DISABLE_EVENTS` (`0x05`)
+/// to `device` for `guid`.
+///
+/// # Safety
+/// `device` is a live `DEVICE_OBJECT`.
+unsafe fn send_event_control(
+    device: *mut DEVICE_OBJECT,
+    minor: u8,
+    guid: &[u8; 16],
+) -> Option<(NTSTATUS, usize)> {
+    let Ok(guid_box) = PoolBox::try_new(TAG, *guid) else {
+        return Some((STATUS_INSUFFICIENT_RESOURCES, 0));
+    };
+    let guid_addr = PoolBox::as_ptr(&guid_box).addr();
+    // SAFETY: caller guarantees `device` is a live `DEVICE_OBJECT`.
+    let dev = unsafe { device::DevPtr::from_raw(device) };
+    let held = device::attached_device_ref(&dev);
+    let top_ptr = held.as_ptr();
+    // SAFETY: `held` keeps `top_ptr` live.
+    let top_dev = unsafe { device::DevPtr::from_raw(top_ptr) };
+    let Some(req) = irp::FreshIrp::try_new(top_dev.stack_size().saturating_add(1)) else {
+        return Some((STATUS_INSUFFICIENT_RESOURCES, 0));
+    };
+    let view = req.as_view();
+    let _ = view
+        .step_to_next_location()
+        .expect("WMI control IRP has WMI's own stack location");
+    view.bind_current_thread();
+    view.set_status(STATUS_NOT_SUPPORTED);
+    let location = view
+        .next_location()
+        .expect("WMI control IRP has a lower stack location");
+    location.set_major_function(IRP_MJ_SYSTEM_CONTROL);
+    location.set_minor_function(minor);
+    location.set_parameters([device.addr() as u64, guid_addr as u64, 0, 0]);
+    let guid_raw = guid_box.into_raw();
+    // SAFETY: `top_dev` is kept alive by `held`; `guid_raw` stays live across wait.
+    let wait = match unsafe { req.send_sync_completion(&top_dev, Some(held)) } {
+        Ok(w) => w,
+        Err(st) => {
+            // SAFETY: request was not sent; reclaim `guid_raw`.
+            drop(unsafe { PoolBox::from_raw(guid_raw) });
+            return Some((st, 0));
+        }
+    };
+    let outcome = wait.wait_outcome();
+    // SAFETY: completion finished; reclaim `guid_raw`.
+    drop(unsafe { PoolBox::from_raw(guid_raw) });
+    Some((outcome.iosb_status, outcome.information))
+}
+
+/// Resolve a `WNODE_EVENT_REFERENCE` at `PASSIVE_LEVEL` by querying its target
+/// provider via `IRP_MN_QUERY_SINGLE_INSTANCE` and delivering the resulting
+/// `WNODE_SINGLE_INSTANCE` through [`deliver_wmi_event`].
+fn resolve_event_reference(ev_ref: &rules::EventReference) {
+    let providers = referenced_providers(&ev_ref.target_guid);
+    if providers.is_empty() {
+        return;
+    }
+    let has_exact_provider =
+        ev_ref.provider_id != 0 && providers.iter().any(|(_, pid)| *pid == ev_ref.provider_id);
+    for (prov_ref, prov_id) in providers {
+        if has_exact_provider && prov_id != ev_ref.provider_id {
+            continue;
+        }
+        let (flags, name_bytes_opt, inst_idx, data_off) = match &ev_ref.target {
+            rules::EventReferenceTarget::InstanceIndex(idx) => (
+                WNODE_FLAG_SINGLE_INSTANCE | rules::WNODE_FLAG_STATIC_INSTANCE_NAMES,
+                None,
+                *idx,
+                0x40usize,
+            ),
+            rules::EventReferenceTarget::InstanceName(units) => {
+                let name_bytes = units.len().saturating_mul(2);
+                let data_off = (0x40usize.saturating_add(2).saturating_add(name_bytes) + 7) & !7;
+                (
+                    WNODE_FLAG_SINGLE_INSTANCE,
+                    Some((units.as_slice(), name_bytes)),
+                    0,
+                    data_off,
+                )
+            }
+        };
+        let Ok(data_off_u32) = u32::try_from(data_off) else {
+            continue;
+        };
+        let mut buf_size = data_off
+            .saturating_add(ev_ref.target_data_size as usize)
+            .clamp(0x100, rules::MAX_EVENT_PAYLOAD_BYTES);
+        for _attempt in 0..2 {
+            let Ok(buf_size_u32) = u32::try_from(buf_size) else {
+                break;
+            };
+            let Ok(mut block) = pool::PoolBlock::try_alloc_zeroed(buf_size, TAG) else {
+                break;
+            };
+            let buf = block.as_mut_ptr();
+            let hdr = buf.cast::<WNODE_HEADER>();
+            // SAFETY: `target_guid` is 16 bytes matching `GUID`.
+            let guid_val = unsafe { ev_ref.target_guid.as_ptr().cast::<GUID>().read_unaligned() };
+            // SAFETY: `buf` holds `buf_size >= 0x100` zeroed bytes.
+            unsafe { (*hdr).BufferSize = buf_size_u32 };
+            // SAFETY: `buf` holds `buf_size >= 0x100` zeroed bytes.
+            unsafe { (*hdr).ProviderId = prov_id };
+            // SAFETY: `buf` holds `buf_size >= 0x100` zeroed bytes.
+            unsafe { (*hdr).Guid = guid_val };
+            // SAFETY: `buf` holds `buf_size >= 0x100` zeroed bytes.
+            unsafe { (*hdr).Flags = flags };
+            let off_inst_slot = buf.wrapping_add(0x30).cast::<u32>();
+            let inst_idx_slot = buf.wrapping_add(0x34).cast::<u32>();
+            let data_off_slot = buf.wrapping_add(0x38).cast::<u32>();
+            if let Some((units, name_bytes)) = name_bytes_opt {
+                let Ok(name_u16) = u16::try_from(name_bytes) else {
+                    break;
+                };
+                if 0x42usize.saturating_add(name_bytes) > buf_size {
+                    break;
+                }
+                // SAFETY: `0x30 + 4 <= buf_size`.
+                unsafe { off_inst_slot.write_unaligned(0x40) };
+                // SAFETY: `0x38 + 4 <= buf_size`.
+                unsafe { data_off_slot.write_unaligned(data_off_u32) };
+                // SAFETY: `0x40 + 2 <= buf_size`.
+                unsafe {
+                    buf.wrapping_add(0x40)
+                        .cast::<u16>()
+                        .write_unaligned(name_u16)
+                };
+                for (k, &u) in units.iter().enumerate() {
+                    // SAFETY: `0x42 + k*2 + 2 <= buf_size`.
+                    unsafe {
+                        buf.wrapping_add(0x42 + k * 2)
+                            .cast::<u16>()
+                            .write_unaligned(u);
+                    }
+                }
+            } else {
+                // SAFETY: `0x34 + 4 <= buf_size`.
+                unsafe { inst_idx_slot.write_unaligned(inst_idx) };
+                // SAFETY: `0x38 + 4 <= buf_size`.
+                unsafe { data_off_slot.write_unaligned(data_off_u32) };
+            }
+            let dev = prov_ref.as_ptr();
+            let raw_buf = block.into_raw();
+            // SAFETY: `dev` is held by `prov_ref`; `raw_buf` lives across `send_query`.
+            let answered = unsafe {
+                send_query(
+                    dev,
+                    IRP_MN_QUERY_SINGLE_INSTANCE,
+                    &ev_ref.target_guid,
+                    raw_buf,
+                    buf_size,
+                )
+            };
+            let Some((status, written)) = answered else {
+                return;
+            };
+            let _buf_guard = CompletedWmiBuf(raw_buf);
+            if status == STATUS_BUFFER_TOO_SMALL || written == NEEDED_ONLY {
+                // SAFETY: `raw_buf` holds at least 4 bytes.
+                let needed = unsafe { raw_buf.cast::<u32>().read_unaligned() } as usize;
+                if needed > buf_size && needed <= rules::MAX_EVENT_PAYLOAD_BYTES {
+                    buf_size = needed;
+                    continue;
+                }
+                break;
+            }
+            if nt_success(status) {
+                let total = written.min(buf_size);
+                if total < rules::WNODE_HEADER_SIZE {
+                    break;
+                }
+                let mut resolved = Vec::new();
+                if resolved.try_reserve_exact(total).is_err() {
+                    return;
+                }
+                // SAFETY: `total <= buf_size` and `resolved` has reserved `total` bytes.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        raw_buf.cast_const(),
+                        resolved.as_mut_ptr(),
+                        total,
+                    );
+                }
+                // SAFETY: all `total` bytes were initialized by `copy_nonoverlapping`.
+                unsafe { resolved.set_len(total) };
+                if let Some(flag_slot) = resolved.get_mut(0x2C..0x30) {
+                    let cur = u32::from_le_bytes([
+                        flag_slot[0],
+                        flag_slot[1],
+                        flag_slot[2],
+                        flag_slot[3],
+                    ]);
+                    flag_slot.copy_from_slice(&(cur | rules::WNODE_FLAG_EVENT_ITEM).to_le_bytes());
+                }
+                let _ = deliver_wmi_event(ev_ref.event_guid, prov_id, &resolved);
+                return;
+            }
+            break;
+        }
+    }
+}
+
 /// The devices registered, and the requests owed them.
 pub(super) static WMI: SpinLock<WmiState> = SpinLock::new(
     Rank::TableLeaf,
@@ -168,7 +490,23 @@ pub(super) fn ask(device: &ObRef<DEVICE_OBJECT>, update: bool) {
                 // and drops an object reference the driver took on WMI's behalf.
                 drop(unsafe { object::object::ObRef::adopt(pdo as *mut u8) });
             }
-            WMI.lock().registry.set_guids(device.as_ptr().addr(), guids);
+            let dev_addr = device.as_ptr().addr();
+            let to_enable: Vec<[u8; 16]> = {
+                let notif = WMI_NOTIF.lock();
+                guids
+                    .iter()
+                    .copied()
+                    .filter(|g| notif.has_consumers(g))
+                    .collect()
+            };
+            WMI.lock().registry.set_guids(dev_addr, guids);
+            for g in to_enable {
+                let _ = enqueue_event_work(EventWork::Control {
+                    dev_addr,
+                    guid: g,
+                    enable: true,
+                });
+            }
         }
         return;
     }
@@ -395,7 +733,7 @@ pub(crate) unsafe extern "C" fn guid_handle_closed(
 /// # Safety
 /// Called by OB when `WmiGuidBlock`'s reference count reaches zero.
 pub(crate) unsafe extern "C" fn guid_deleted(body: *mut c_void) {
-    let woken = WMI_NOTIF.lock().remove_block(body.addr(), |irp_addr| {
+    let (woken, disabled_guid) = WMI_NOTIF.lock().remove_block(body.addr(), |irp_addr| {
         // SAFETY: `irp_addr` is a pended IRP held in `WMI_NOTIF`.
         unsafe { irp::clear_cancel_routine(irp_addr as *mut IRP) }
     });
@@ -404,6 +742,9 @@ pub(crate) unsafe extern "C" fn guid_deleted(body: *mut c_void) {
         // ownership of this live IRP to us.
         let req = unsafe { irp::DrvIrp::from_driver(irp_addr as *mut IRP) };
         let _ = complete_wmi_irp(&req, STATUS_INVALID_HANDLE, 0);
+    }
+    if let Some(guid) = disabled_guid {
+        notify_providers_event_state(guid, false);
     }
 }
 
@@ -476,9 +817,21 @@ pub(super) enum QueryAllDataOutcome {
     Err(NTSTATUS),
 }
 
-/// Dispatch `IRP_MN_QUERY_ALL_DATA` to registered providers for `guid`, sizing
-/// the provider buffer to `caller_size.max(0x100)` and checking whether the
-/// completed `WNODE_ALL_DATA` fits inside `caller_size`.
+/// Look up the PnP device instance ID string for the PDO at the base of
+/// `prov_ref`'s device stack, if any (used to synthesize PDO instance names
+/// `<DeviceInstanceId>_N` on `WNODE_ALL_DATA` replies).
+fn pdo_instance_base(prov_ref: &ObRef<DEVICE_OBJECT>) -> Option<alloc::string::String> {
+    let dev = device::DevPtr::from_ref(prov_ref);
+    let pdo_ref = device::attachment_base_ref(&dev);
+    let addr = pdo_ref.as_ptr().addr();
+    drop(pdo_ref);
+    crate::pnp::node::get(addr).map(|node| node.instance)
+}
+
+/// Dispatch `IRP_MN_QUERY_ALL_DATA` to *every* registered provider for `guid`,
+/// populate PDO instance names when `WNODE_FLAG_PDO_INSTANCE_NAMES` is left to
+/// WMI, chain all provider replies via 8-byte aligned `WNODE_HEADER.Linkage`,
+/// and report the full chained byte count when `caller_size` is too small.
 pub(super) fn query_all_data_core(guid: &[u8; 16], caller_size: usize) -> QueryAllDataOutcome {
     let providers = referenced_providers(guid);
     if providers.is_empty() {
@@ -488,6 +841,12 @@ pub(super) fn query_all_data_core(guid: &[u8; 16], caller_size: usize) -> QueryA
     let Ok(buf_size_u32) = u32::try_from(buf_size) else {
         return QueryAllDataOutcome::Err(STATUS_INVALID_PARAMETER);
     };
+    let mut collected: Vec<Vec<u8>> = Vec::new();
+    let mut total_needed = 0usize;
+    let mut any_too_small = false;
+    let mut first_prov_id: Option<u32> = None;
+    let mut last_err: Option<NTSTATUS> = None;
+
     for (prov_ref, prov_id) in providers {
         let Ok(mut block) = pool::PoolBlock::try_alloc_zeroed(buf_size, TAG) else {
             return QueryAllDataOutcome::Err(STATUS_INSUFFICIENT_RESOURCES);
@@ -508,56 +867,92 @@ pub(super) fn query_all_data_core(guid: &[u8; 16], caller_size: usize) -> QueryA
         // SAFETY: `0x30 + 4 <= buf_size`.
         unsafe { data_off_slot.write_unaligned(0x48) }; // DataBlockOffset
         let dev = prov_ref.as_ptr();
-        let buf = block.into_raw();
-        // SAFETY: `dev` is held by `prov_ref`; `buf` is `buf_size` bytes of pool
+        let raw_buf = block.into_raw();
+        // SAFETY: `dev` is held by `prov_ref`; `raw_buf` is `buf_size` bytes of pool
         // kept live across `send_query` (and intentionally leaked on `None` or SEH unwind).
-        let answered = unsafe { send_query(dev, IRP_MN_QUERY_ALL_DATA, guid, buf, buf_size) };
+        let answered = unsafe { send_query(dev, IRP_MN_QUERY_ALL_DATA, guid, raw_buf, buf_size) };
         let Some((status, written)) = answered else {
             return QueryAllDataOutcome::Err(STATUS_UNSUCCESSFUL);
         };
-        let _buf_guard = CompletedWmiBuf(buf);
+        let _buf_guard = CompletedWmiBuf(raw_buf);
         if status == STATUS_WMI_GUID_NOT_FOUND || status == STATUS_WMI_INSTANCE_NOT_FOUND {
             continue;
         }
         if status == STATUS_BUFFER_TOO_SMALL || written == NEEDED_ONLY {
-            // SAFETY: `buf` holds at least 4 bytes.
-            let needed = unsafe { buf.cast::<u32>().read_unaligned() };
-            return QueryAllDataOutcome::TooSmall {
-                provider_id: prov_id,
-                needed,
-            };
+            // SAFETY: `raw_buf` holds at least 4 bytes.
+            let prov_needed = unsafe { raw_buf.cast::<u32>().read_unaligned() } as usize;
+            let name_slack = pdo_instance_base(&prov_ref).map_or(0, |base| {
+                // Conservative estimate for one `_0\0` PDO instance name entry.
+                4 + 2 + (base.encode_utf16().count() + 3) * 2
+            });
+            if total_needed != 0 {
+                total_needed = total_needed.next_multiple_of(8);
+            }
+            total_needed = total_needed
+                .saturating_add(prov_needed)
+                .saturating_add(name_slack);
+            any_too_small = true;
+            let _ = first_prov_id.get_or_insert(prov_id);
+            continue;
         }
         if nt_success(status) {
             let total = written.min(buf_size);
-            let total_u32 = u32::try_from(total).unwrap_or(u32::MAX);
-            if total > caller_size {
-                return QueryAllDataOutcome::TooSmall {
-                    provider_id: prov_id,
-                    needed: total_u32,
-                };
-            }
-            let mut out = Vec::new();
-            if out.try_reserve_exact(total).is_err() {
+            let mut raw = Vec::new();
+            if raw.try_reserve_exact(total).is_err() {
                 return QueryAllDataOutcome::Err(STATUS_INSUFFICIENT_RESOURCES);
             }
-            // SAFETY: `total <= buf_size` and `out` has reserved `total` bytes.
+            // SAFETY: `total <= buf_size` and `raw` has reserved `total` bytes.
             unsafe {
-                core::ptr::copy_nonoverlapping(buf.cast_const(), out.as_mut_ptr(), total);
+                core::ptr::copy_nonoverlapping(raw_buf.cast_const(), raw.as_mut_ptr(), total);
             }
             // SAFETY: all `total` bytes were initialized by `copy_nonoverlapping` above.
-            unsafe {
-                out.set_len(total);
+            unsafe { raw.set_len(total) };
+            let node = match pdo_instance_base(&prov_ref) {
+                Some(base) => match rules::append_pdo_instance_names(&raw, &base) {
+                    Some(named) => named,
+                    None => raw,
+                },
+                None => raw,
+            };
+            if total_needed != 0 {
+                total_needed = total_needed.next_multiple_of(8);
             }
-            return QueryAllDataOutcome::Data(out);
+            total_needed = total_needed.saturating_add(node.len());
+            let _ = first_prov_id.get_or_insert(prov_id);
+            if !any_too_small {
+                if collected.try_reserve(1).is_err() {
+                    return QueryAllDataOutcome::Err(STATUS_INSUFFICIENT_RESOURCES);
+                }
+                collected.push(node);
+            }
+            continue;
         }
-        return QueryAllDataOutcome::Err(status);
+        last_err = Some(status);
     }
-    QueryAllDataOutcome::NotFound
+
+    if let Some(prov_id) = first_prov_id {
+        if any_too_small || total_needed > caller_size {
+            return QueryAllDataOutcome::TooSmall {
+                provider_id: prov_id,
+                needed: u32::try_from(total_needed).unwrap_or(u32::MAX),
+            };
+        }
+        return match rules::chain_wnode_all_data(&collected) {
+            Some(chained) => QueryAllDataOutcome::Data(chained),
+            None => QueryAllDataOutcome::Err(STATUS_INSUFFICIENT_RESOURCES),
+        };
+    }
+    match last_err {
+        Some(st) => QueryAllDataOutcome::Err(st),
+        None => QueryAllDataOutcome::NotFound,
+    }
 }
 
-/// `IRP_MJ_SYSTEM_CONTROL` query minor functions (`wmistr.h`).
+/// `IRP_MJ_SYSTEM_CONTROL` query and event-control minor functions (`wmistr.h`).
 pub(super) const IRP_MN_QUERY_ALL_DATA: u8 = 0;
 pub(super) const IRP_MN_QUERY_SINGLE_INSTANCE: u8 = 1;
+pub(super) const IRP_MN_ENABLE_EVENTS: u8 = 4;
+pub(super) const IRP_MN_DISABLE_EVENTS: u8 = 5;
 pub(super) const WNODE_FLAG_ALL_DATA: u32 = 0x0000_0001;
 pub(super) const WNODE_FLAG_SINGLE_INSTANCE: u32 = 0x0000_0002;
 pub(super) const WNODE_FLAG_PDO_INSTANCE_NAMES: u32 = 0x0000_0400;
@@ -1010,10 +1405,15 @@ fn open_guid_ioctl(
     // Register for event buffering only when the caller was actually granted
     // `WMIGUID_NOTIFICATION`; unprivileged opens granted only e.g. `0x800`
     // (`TRACELOG_REGISTER_GUIDS`) cannot drain events and must not buffer them.
-    if (granted & WMIGUID_NOTIFICATION) != 0
-        && !WMI_NOTIF.lock().register_block(obj.as_ptr().addr(), guid)
-    {
-        return (STATUS_INSUFFICIENT_RESOURCES, 0);
+    let mut notify_enable_guid = None;
+    if (granted & WMIGUID_NOTIFICATION) != 0 {
+        let reg = WMI_NOTIF.lock().register_block(obj.as_ptr().addr(), guid);
+        if !reg.registered {
+            return (STATUS_INSUFFICIENT_RESOURCES, 0);
+        }
+        if reg.first_for_guid {
+            notify_enable_guid = Some(guid);
+        }
     }
     let pending =
         match object::handle::PendingHandle::reserve_typed(&obj, granted, attrs, kernel_handle) {
@@ -1024,6 +1424,9 @@ fn open_guid_ioctl(
         Ok(h) => h,
         Err(e) => return (e.as_raw(), 0),
     };
+    if let Some(g) = notify_enable_guid {
+        notify_providers_event_state(g, true);
+    }
     // SAFETY: offset 16..24 is within the 24-byte buffered `WMIOPENGUIDBLOCK`.
     unsafe {
         base.wrapping_add(16)
@@ -1176,13 +1579,18 @@ fn receive_notifications_ioctl(
     let file_addr = req
         .current_location()
         .map_or(0, |loc| loc.file_object().addr());
+    let mut newly_enabled: Vec<[u8; 16]> = Vec::new();
     let immediate_or_err = {
         let mut hub = WMI_NOTIF.lock();
         // Ensure every watched block is registered even if opened via KernelMode
         // `IoWMIOpenBlock` or without `IOCTL_WMI_OPEN_GUID_FOR_EVENTS`.
         for blk in &held_blocks {
-            if !hub.register_block(blk.as_ptr().addr(), blk.guid()) {
+            let reg = hub.register_block(blk.as_ptr().addr(), blk.guid());
+            if !reg.registered {
                 return WmiIoctlDispatch::Complete(STATUS_INSUFFICIENT_RESOURCES, 0);
+            }
+            if reg.first_for_guid && newly_enabled.try_reserve(1).is_ok() {
+                newly_enabled.push(blk.guid());
             }
         }
         if let Some(delivery) = hub.try_dequeue_for(&watched_addrs, out_len as usize) {
@@ -1209,6 +1617,9 @@ fn receive_notifications_ioctl(
         }
     };
     drop(held_blocks);
+    for g in newly_enabled {
+        notify_providers_event_state(g, true);
+    }
     match immediate_or_err {
         Some(Ok(delivery)) => {
             // SAFETY: `req` was not marked pending; we own completing it synchronously.

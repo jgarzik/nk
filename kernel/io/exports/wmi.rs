@@ -460,7 +460,14 @@ pub(crate) unsafe extern "C" fn IoWMIWriteEvent(event: *mut c_void) -> NTSTATUS 
         unsafe {
             payload.set_len(size_usize);
         }
-        if !deliver_wmi_event(guid, provider_id, &payload) {
+        if flags & nk_tracing::wmi::WNODE_FLAG_EVENT_REFERENCE != 0 {
+            let Some(ev_ref) = nk_tracing::wmi::parse_event_reference(&payload) else {
+                return STATUS_INVALID_PARAMETER;
+            };
+            if !enqueue_event_reference(ev_ref) {
+                return STATUS_INSUFFICIENT_RESOURCES;
+            }
+        } else if !deliver_wmi_event(guid, provider_id, &payload) {
             return STATUS_INSUFFICIENT_RESOURCES;
         }
     }

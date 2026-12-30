@@ -315,6 +315,16 @@ pub struct PublishOutcome {
     pub oom: bool,
 }
 
+/// Result of registering an open `WmiGuid` event block in [`NotificationHub`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RegisterBlockOutcome {
+    /// True if the block is registered (already present or newly added).
+    pub registered: bool,
+    /// True if this block transitioned the GUID's active consumer count `0 -> 1`
+    /// (caller should send `IRP_MN_ENABLE_EVENTS` to providers of this GUID).
+    pub first_for_guid: bool,
+}
+
 struct QueuedEvent {
     provider_id: u32,
     payload: Vec<u8>,
@@ -353,24 +363,36 @@ impl NotificationHub {
         self.blocks.len()
     }
 
+    /// Whether at least one open `WmiGuid` event consumer is currently watching `guid`.
+    pub fn has_consumers(&self, guid: &[u8; 16]) -> bool {
+        self.blocks.iter().any(|b| &b.guid == guid)
+    }
+
     /// Track an open `WmiGuid` event block so events fired before or during
     /// `IOCTL_WMI_RECEIVE_NOTIFICATIONS` are buffered for it.
-    pub fn register_block(&mut self, block_addr: usize, guid: [u8; 16]) -> bool {
+    pub fn register_block(&mut self, block_addr: usize, guid: [u8; 16]) -> RegisterBlockOutcome {
         if self.blocks.iter().any(|b| b.block_addr == block_addr) {
-            return true;
+            return RegisterBlockOutcome {
+                registered: true,
+                first_for_guid: false,
+            };
         }
-        if self.blocks.len() >= MAX_OPEN_EVENT_BLOCKS {
-            return false;
+        if self.blocks.len() >= MAX_OPEN_EVENT_BLOCKS || self.blocks.try_reserve(1).is_err() {
+            return RegisterBlockOutcome {
+                registered: false,
+                first_for_guid: false,
+            };
         }
-        if self.blocks.try_reserve(1).is_err() {
-            return false;
-        }
+        let first_for_guid = !self.has_consumers(&guid);
         self.blocks.push(OpenEventBlock {
             block_addr,
             guid,
             events: Vec::new(),
         });
-        true
+        RegisterBlockOutcome {
+            registered: true,
+            first_for_guid,
+        }
     }
 
     /// Check if any watched `WmiGuid` block already has a queued event.
@@ -525,17 +547,27 @@ impl NotificationHub {
 
     /// Unregister a deleted `WmiGuid` block, dropping any buffered events and
     /// releasing residual capacity so leak checks stay zero.
+    ///
+    /// Returns `(woken_irps, disabled_guid)` where `disabled_guid` is `Some(guid)`
+    /// if this removal transitioned `guid`'s active consumer count `1 -> 0`
+    /// (caller should send `IRP_MN_DISABLE_EVENTS` to providers of `guid`).
     pub fn remove_block(
         &mut self,
         block_addr: usize,
         claim: impl FnMut(usize) -> bool,
-    ) -> Vec<usize> {
+    ) -> (Vec<usize>, Option<[u8; 16]>) {
         let woken = self.on_block_closed(block_addr, claim);
+        let removed_guid = self
+            .blocks
+            .iter()
+            .find(|b| b.block_addr == block_addr)
+            .map(|b| b.guid);
         self.blocks.retain(|b| b.block_addr != block_addr);
         if self.blocks.is_empty() {
             self.blocks.shrink_to_fit();
         }
-        woken
+        let disabled_guid = removed_guid.filter(|g| !self.has_consumers(g));
+        (woken, disabled_guid)
     }
 
     /// Publish a kernel WMI event (`IoWMIWriteEvent`) to every open event block
@@ -665,9 +697,189 @@ impl NotificationHub {
 pub const WNODE_HEADER_SIZE: usize = 0x30;
 pub const WNODE_TOO_SMALL_SIZE: usize = 0x38;
 pub const WNODE_ALL_DATA_HEADER_SIZE: usize = 0x48;
+pub const WNODE_EVENT_REFERENCE_MIN_SIZE: usize = 0x48;
 pub const WNODE_FLAG_ALL_DATA: u32 = 0x0000_0001;
+pub const WNODE_FLAG_SINGLE_INSTANCE: u32 = 0x0000_0002;
+pub const WNODE_FLAG_EVENT_ITEM: u32 = 0x0000_0008;
 pub const WNODE_FLAG_TOO_SMALL: u32 = 0x0000_0020;
+pub const WNODE_FLAG_STATIC_INSTANCE_NAMES: u32 = 0x0000_0080;
 pub const WNODE_FLAG_PDO_INSTANCE_NAMES: u32 = 0x0000_0400;
+pub const WNODE_FLAG_EVENT_REFERENCE: u32 = 0x0000_2000;
+
+/// Target selector inside a [`WNODE_EVENT_REFERENCE`] (`wmistr.h`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EventReferenceTarget {
+    /// Static/PDO instance index (`TargetInstanceIndex` at `+0x44`).
+    InstanceIndex(u32),
+    /// Dynamic counted UTF-16LE instance name (`TargetInstanceName` at `+0x44`).
+    InstanceName(Vec<u16>),
+}
+
+/// Parsed `WNODE_EVENT_REFERENCE` payload (`wmistr.h`) awaiting `PASSIVE_LEVEL`
+/// `IRP_MN_QUERY_SINGLE_INSTANCE` resolution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EventReference {
+    pub event_guid: [u8; 16],
+    pub provider_id: u32,
+    pub target_guid: [u8; 16],
+    pub target_data_size: u32,
+    pub target: EventReferenceTarget,
+}
+
+/// Parse a `WNODE_EVENT_REFERENCE` (`Flags & WNODE_FLAG_EVENT_REFERENCE != 0`,
+/// WDK `wmistr.h`). Returns `None` if malformed or truncated.
+pub fn parse_event_reference(payload: &[u8]) -> Option<EventReference> {
+    if payload.len() < WNODE_EVENT_REFERENCE_MIN_SIZE {
+        return None;
+    }
+    let flags = u32_at(payload, 0x2C)?;
+    if flags & WNODE_FLAG_EVENT_REFERENCE == 0 {
+        return None;
+    }
+    let provider_id = u32_at(payload, 0x04)?;
+    let event_guid: [u8; 16] = payload.get(0x18..0x28)?.try_into().ok()?;
+    let target_guid: [u8; 16] = payload.get(0x30..0x40)?.try_into().ok()?;
+    let target_data_size = u32_at(payload, 0x40)?;
+    let target = if flags & (WNODE_FLAG_STATIC_INSTANCE_NAMES | WNODE_FLAG_PDO_INSTANCE_NAMES) != 0
+    {
+        EventReferenceTarget::InstanceIndex(u32_at(payload, 0x44)?)
+    } else {
+        let &[b0, b1] = payload.get(0x44..0x46)?.first_chunk::<2>()?;
+        let byte_len = usize::from(u16::from_le_bytes([b0, b1]));
+        if byte_len & 1 != 0 {
+            return None;
+        }
+        let name_end = 0x46usize.checked_add(byte_len)?;
+        let raw_name = payload.get(0x46..name_end)?;
+        let mut units = Vec::new();
+        units.try_reserve_exact(byte_len / 2).ok()?;
+        for &chunk in raw_name.as_chunks::<2>().0 {
+            units.push(u16::from_le_bytes(chunk));
+        }
+        while units.last() == Some(&0) {
+            let _ = units.pop();
+        }
+        EventReferenceTarget::InstanceName(units)
+    };
+    Some(EventReference {
+        event_guid,
+        provider_id,
+        target_guid,
+        target_data_size,
+        target,
+    })
+}
+
+/// Populate `OffsetInstanceNameOffsets` and counted UTF-16LE NUL-terminated
+/// `<instance_base>_<k>` names on a `WNODE_ALL_DATA` reply whose provider left
+/// naming to WMI (`WNODE_FLAG_PDO_INSTANCE_NAMES` set and
+/// `OffsetInstanceNameOffsets == 0`), matching Windows 10 19045.2006.
+pub fn append_pdo_instance_names(wnode: &[u8], instance_base: &str) -> Option<Vec<u8>> {
+    const MAX_INSTANCES: usize = 4096;
+    if wnode.len() < WNODE_ALL_DATA_HEADER_SIZE {
+        return None;
+    }
+    let flags = u32_at(wnode, 0x2C)?;
+    let inst_count = u32_at(wnode, 0x34)? as usize;
+    let name_off_tbl = u32_at(wnode, 0x38)?;
+    if flags & WNODE_FLAG_PDO_INSTANCE_NAMES == 0
+        || name_off_tbl != 0
+        || inst_count == 0
+        || instance_base.is_empty()
+    {
+        let mut copy = Vec::new();
+        copy.try_reserve_exact(wnode.len()).ok()?;
+        copy.extend_from_slice(wnode);
+        return Some(copy);
+    }
+    if inst_count > MAX_INSTANCES {
+        return None;
+    }
+    let tbl_off = wnode.len().checked_add(3)? & !3;
+    let tbl_bytes = inst_count.checked_mul(4)?;
+    let strings_start = tbl_off.checked_add(tbl_bytes)?;
+
+    let mut offsets = Vec::new();
+    offsets.try_reserve_exact(inst_count).ok()?;
+    let mut strings = Vec::new();
+    let mut cur_off = strings_start;
+    for k in 0..inst_count {
+        let off_u32 = u32::try_from(cur_off).ok()?;
+        offsets.push(off_u32);
+        let name = alloc::format!("{instance_base}_{k}");
+        let utf16_units = name.encode_utf16().count();
+        let byte_len = utf16_units
+            .checked_add(1)?
+            .checked_mul(2)
+            .and_then(|n| u16::try_from(n).ok())?;
+        let entry_bytes = 2usize.checked_add(usize::from(byte_len))?;
+        strings.try_reserve(entry_bytes).ok()?;
+        strings.extend_from_slice(&byte_len.to_le_bytes());
+        for u in name.encode_utf16() {
+            strings.extend_from_slice(&u.to_le_bytes());
+        }
+        strings.extend_from_slice(&0u16.to_le_bytes());
+        cur_off = cur_off.checked_add(entry_bytes)?;
+    }
+
+    let total = strings_start.checked_add(strings.len())?;
+    let total_u32 = u32::try_from(total).ok()?;
+    let tbl_off_u32 = u32::try_from(tbl_off).ok()?;
+    let new_flags = (flags & !WNODE_FLAG_PDO_INSTANCE_NAMES) | WNODE_FLAG_STATIC_INSTANCE_NAMES;
+
+    let mut out = Vec::new();
+    out.try_reserve_exact(total).ok()?;
+    out.extend_from_slice(wnode);
+    out.resize(tbl_off, 0);
+    for off in offsets {
+        out.extend_from_slice(&off.to_le_bytes());
+    }
+    out.extend_from_slice(&strings);
+    out.get_mut(0x00..0x04)?
+        .copy_from_slice(&total_u32.to_le_bytes());
+    out.get_mut(0x2C..0x30)?
+        .copy_from_slice(&new_flags.to_le_bytes());
+    out.get_mut(0x38..0x3C)?
+        .copy_from_slice(&tbl_off_u32.to_le_bytes());
+    Some(out)
+}
+
+/// Chain one or more `WNODE_ALL_DATA` provider replies into a single buffer
+/// using 8-byte aligned `WNODE_HEADER.Linkage` offsets (`0` on the final node).
+pub fn chain_wnode_all_data(nodes: &[Vec<u8>]) -> Option<Vec<u8>> {
+    if nodes.is_empty() {
+        return None;
+    }
+    let mut total = 0usize;
+    for (idx, node) in nodes.iter().enumerate() {
+        if node.len() < WNODE_ALL_DATA_HEADER_SIZE {
+            return None;
+        }
+        let step = if idx.saturating_add(1) < nodes.len() {
+            node.len().checked_add(7)? & !7
+        } else {
+            node.len()
+        };
+        total = total.checked_add(step)?;
+    }
+    let mut out = Vec::new();
+    out.try_reserve_exact(total).ok()?;
+    for (idx, node) in nodes.iter().enumerate() {
+        let start = out.len();
+        out.extend_from_slice(node);
+        let linkage = if idx.saturating_add(1) < nodes.len() {
+            let aligned = node.len().checked_add(7)? & !7;
+            out.resize(start.checked_add(aligned)?, 0);
+            u32::try_from(aligned).ok()?
+        } else {
+            0u32
+        };
+        let link_end = start.checked_add(0x2C)?;
+        out.get_mut(start.checked_add(0x28)?..link_end)?
+            .copy_from_slice(&linkage.to_le_bytes());
+    }
+    Some(out)
+}
 
 /// Parse an `IOCTL_WMI_QUERY_ALL_DATA` (`0x224000`) input `WNODE_HEADER`,
 /// verifying `WNODE_FLAG_ALL_DATA` is set and returning the caller's
@@ -1162,8 +1374,21 @@ mod tests {
 
         let mut hub = NotificationHub::new();
         let guid = [0xAB; 16];
-        assert!(hub.register_block(0x1000, guid));
-        assert!(hub.register_block(0x1000, guid));
+        assert_eq!(
+            hub.register_block(0x1000, guid),
+            RegisterBlockOutcome {
+                registered: true,
+                first_for_guid: true,
+            }
+        );
+        assert_eq!(
+            hub.register_block(0x1000, guid),
+            RegisterBlockOutcome {
+                registered: true,
+                first_for_guid: false,
+            }
+        );
+        assert!(hub.has_consumers(&guid));
 
         let ev = vec![0x55u8; 80];
         assert!(
@@ -1222,7 +1447,13 @@ mod tests {
         assert!(hub.drain_file_waiters(0xF3, |_| false).is_empty());
 
         let other_guid = [0xCD; 16];
-        assert!(hub.register_block(0x2000, other_guid));
+        assert_eq!(
+            hub.register_block(0x2000, other_guid),
+            RegisterBlockOutcome {
+                registered: true,
+                first_for_guid: true,
+            }
+        );
         assert_eq!(hub.block_count(), 2);
         assert_eq!(hub.try_dequeue_for(&[0x9999, 0x2000], 128), None);
         assert!(hub.enqueue_waiter(0xFFE, 0xF1, 128, vec![0x2000]));
@@ -1241,8 +1472,12 @@ mod tests {
         for _ in 0..(MAX_QUEUED_EVENTS_PER_BLOCK + 3) {
             let _ = hub.publish_event(guid, 1, &ev, |_| true);
         }
-        assert!(hub.remove_block(0x1000, |_| true).is_empty());
-        assert!(hub.remove_block(0x2000, |_| true).is_empty());
+        assert_eq!(hub.remove_block(0x1000, |_| true), (vec![], Some(guid)));
+        assert_eq!(
+            hub.remove_block(0x2000, |_| true),
+            (vec![], Some(other_guid))
+        );
+        assert!(!hub.has_consumers(&guid));
         assert_eq!(hub.block_count(), 0);
         assert!(
             hub.publish_event(guid, 1, &[0u8; 8], |_| true)
@@ -1261,13 +1496,20 @@ mod tests {
         let mut hub = NotificationHub::new();
         let guid = [0x42; 16];
         for i in 0..MAX_OPEN_EVENT_BLOCKS {
-            assert!(hub.register_block(0x1000 + i * 8, guid));
+            let r = hub.register_block(0x1000 + i * 8, guid);
+            assert!(r.registered && r.first_for_guid == (i == 0));
         }
         // Cap rejects excess registrations without disturbing existing blocks.
-        assert!(!hub.register_block(0x9999_0000, guid));
+        assert_eq!(
+            hub.register_block(0x9999_0000, guid),
+            RegisterBlockOutcome {
+                registered: false,
+                first_for_guid: false,
+            }
+        );
         assert_eq!(hub.block_count(), MAX_OPEN_EVENT_BLOCKS);
         for i in 1..MAX_OPEN_EVENT_BLOCKS {
-            assert!(hub.remove_block(0x1000 + i * 8, |_| true).is_empty());
+            assert_eq!(hub.remove_block(0x1000 + i * 8, |_| true), (vec![], None));
         }
         assert_eq!(hub.block_count(), 1);
 
@@ -1330,5 +1572,101 @@ mod tests {
 
         // Waiter is still intact and cleanly drainable once memory recovers.
         assert_eq!(hub.drain_file_waiters(0xF1, |_| true), vec![0xC001]);
+    }
+
+    #[test]
+    fn pdo_instance_names_chaining_and_event_reference_parsing() {
+        // 1) PDO instance name appending matches Win10 layout.
+        assert_eq!(append_pdo_instance_names(&[0u8; 32], "DEV\\0"), None);
+        let mut node1 = vec![0u8; 0x48 + 4]; // 76 bytes (4-byte aligned, not 8-byte aligned)
+        let node1_len = node1.len() as u32;
+        node1[0x00..0x04].copy_from_slice(&node1_len.to_le_bytes());
+        node1[0x2C..0x30]
+            .copy_from_slice(&(WNODE_FLAG_ALL_DATA | WNODE_FLAG_PDO_INSTANCE_NAMES).to_le_bytes());
+        node1[0x34..0x38].copy_from_slice(&2u32.to_le_bytes()); // InstanceCount = 2
+        let named = append_pdo_instance_names(&node1, "ROOT\\DISK\\0").unwrap();
+        let flags = u32::from_le_bytes(named[0x2C..0x30].try_into().unwrap());
+        assert_eq!(flags & WNODE_FLAG_PDO_INSTANCE_NAMES, 0);
+        assert_ne!(flags & WNODE_FLAG_STATIC_INSTANCE_NAMES, 0);
+        let tbl_off = u32::from_le_bytes(named[0x38..0x3C].try_into().unwrap()) as usize;
+        assert_eq!(tbl_off, 76);
+        let off0 = u32::from_le_bytes(named[tbl_off..tbl_off + 4].try_into().unwrap()) as usize;
+        let off1 = u32::from_le_bytes(named[tbl_off + 4..tbl_off + 8].try_into().unwrap()) as usize;
+        let len0 = u16::from_le_bytes(named[off0..off0 + 2].try_into().unwrap()) as usize;
+        let len1 = u16::from_le_bytes(named[off1..off1 + 2].try_into().unwrap()) as usize;
+        let expected0: Vec<u16> = "ROOT\\DISK\\0_0\0".encode_utf16().collect();
+        let expected1: Vec<u16> = "ROOT\\DISK\\0_1\0".encode_utf16().collect();
+        assert_eq!(len0, expected0.len() * 2);
+        assert_eq!(len1, expected1.len() * 2);
+        assert_eq!(
+            u32::from_le_bytes(named[0x00..0x04].try_into().unwrap()) as usize,
+            named.len()
+        );
+        // Without PDO flag (or empty base), node is returned unmodified.
+        assert_eq!(
+            append_pdo_instance_names(&named, "ROOT\\DISK\\0").unwrap(),
+            named
+        );
+
+        // 2) Multi-provider chaining via 8-byte aligned Linkage.
+        assert_eq!(chain_wnode_all_data(&[]), None);
+        assert_eq!(chain_wnode_all_data(&[vec![0u8; 32]]), None);
+        let node2 = vec![0x22u8; 0x50];
+        let chained = chain_wnode_all_data(&[node1.clone(), node2.clone()]).unwrap();
+        let stride0 = node1.len().next_multiple_of(8);
+        assert_eq!(chained.len(), stride0 + node2.len());
+        assert_eq!(
+            u32::from_le_bytes(chained[0x28..0x2C].try_into().unwrap()) as usize,
+            stride0
+        );
+        assert_eq!(
+            u32::from_le_bytes(chained[stride0 + 0x28..stride0 + 0x2C].try_into().unwrap()),
+            0
+        );
+
+        // 3) WNODE_EVENT_REFERENCE parsing (both static index and dynamic name).
+        assert_eq!(parse_event_reference(&[0u8; 0x40]), None);
+        let mut ev_idx = vec![0u8; 0x48];
+        ev_idx[0x04..0x08].copy_from_slice(&5u32.to_le_bytes());
+        ev_idx[0x18..0x28].copy_from_slice(&[0xAA; 16]);
+        ev_idx[0x2C..0x30].copy_from_slice(
+            &(WNODE_FLAG_EVENT_REFERENCE | WNODE_FLAG_STATIC_INSTANCE_NAMES).to_le_bytes(),
+        );
+        ev_idx[0x30..0x40].copy_from_slice(&[0xBB; 16]);
+        ev_idx[0x40..0x44].copy_from_slice(&128u32.to_le_bytes());
+        ev_idx[0x44..0x48].copy_from_slice(&3u32.to_le_bytes());
+        assert_eq!(
+            parse_event_reference(&ev_idx),
+            Some(EventReference {
+                event_guid: [0xAA; 16],
+                provider_id: 5,
+                target_guid: [0xBB; 16],
+                target_data_size: 128,
+                target: EventReferenceTarget::InstanceIndex(3),
+            })
+        );
+
+        let name_u16: Vec<u16> = "Tst\0".encode_utf16().collect();
+        let mut ev_name = vec![0u8; 0x46 + name_u16.len() * 2];
+        ev_name[0x18..0x28].copy_from_slice(&[0x11; 16]);
+        ev_name[0x2C..0x30].copy_from_slice(&WNODE_FLAG_EVENT_REFERENCE.to_le_bytes());
+        ev_name[0x30..0x40].copy_from_slice(&[0x22; 16]);
+        ev_name[0x44..0x46].copy_from_slice(&((name_u16.len() * 2) as u16).to_le_bytes());
+        for (i, u) in name_u16.iter().enumerate() {
+            ev_name[0x46 + i * 2..0x48 + i * 2].copy_from_slice(&u.to_le_bytes());
+        }
+        assert_eq!(
+            parse_event_reference(&ev_name),
+            Some(EventReference {
+                event_guid: [0x11; 16],
+                provider_id: 0,
+                target_guid: [0x22; 16],
+                target_data_size: 0,
+                target: EventReferenceTarget::InstanceName("Tst".encode_utf16().collect()),
+            })
+        );
+        // Odd byte length in TargetInstanceName is rejected.
+        ev_name[0x44..0x46].copy_from_slice(&3u16.to_le_bytes());
+        assert_eq!(parse_event_reference(&ev_name), None);
     }
 }
