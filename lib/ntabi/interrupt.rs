@@ -189,8 +189,8 @@ pub struct GROUP_AFFINITY {
 
 /// `INTERRUPT_VECTOR_DATA`: how one interrupt of a device is delivered,
 /// as the interrupt arbiter (in `acpi.sys`) states it to the HAL and in
-/// a device's interrupt connection data. In no header; the layout is
-/// the pinned kernel's symbols'.
+/// a device's interrupt connection data. Verified against Windows 10 19041/19045
+/// public PDB symbols (`lib/ntabi/pdb.rs`).
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct INTERRUPT_VECTOR_DATA {

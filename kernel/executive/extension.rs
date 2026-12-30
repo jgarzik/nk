@@ -13,10 +13,11 @@
 //! either, it fails as on Windows.
 //!
 //! A host may hand the driver an interface of its own: a table of kernel
-//! routines for the driver to call. The I/O rate control host's holds the
-//! twelve routines of the pinned kernel's `IopIoRateHostTable`. NK
-//! implements those `iorate.sys` is seen to call; every other slot is a
-//! trap that stops the machine naming the routine if it is ever called.
+//! routines for the driver to call. The I/O rate control host exposes the
+//! twelve-slot callback table expected by `iorate.sys` (driver-observed
+//! contract; see `doc/BUGS.md`). NK implements the slots `iorate.sys` calls;
+//! every other slot is a trap that stops the machine naming the routine if
+//! ever called.
 //!
 //! As on Windows, a host's table is reached under run-down protection
 //! ([`table`]): protection that is run down until a table is registered,
@@ -106,8 +107,8 @@ host_traps!(
     PspSetThreadPpmPolicy,
 );
 
-/// The I/O rate control host's interface: the pinned kernel's
-/// `IopIoRateHostTable`, slot for slot.
+/// The I/O rate control host's 12-slot interface expected by `iorate.sys`
+/// (driver-observed layout; see `doc/BUGS.md`).
 #[repr(C)]
 pub(super) struct IoRateInterface {
     get_io_rate_control: Trap,

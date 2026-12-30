@@ -238,9 +238,9 @@ fn requestor_process() -> Result<u32, &'static str> {
 /// it: called with no arguments wherever a pipe or mailslot is created
 /// or its security changed, and the pointer passed on to the access
 /// check (`SeAssignSecurity`, `SeAccessCheck`), which reads the four
-/// masks through it. The masks are the pinned kernel's, the pointer is
-/// the same every time, and it is the mapping an open's desired access
-/// is mapped with before the driver sees it.
+/// masks through it. The masks match WDK `FILE_GENERIC_*` / `FILE_ALL_ACCESS`
+/// (`wdm.h`), the pointer is stable, and it is the mapping applied to an
+/// open's desired access before the driver sees it.
 fn file_generic_mapping() -> Result<(), &'static str> {
     let mapping = crate::object::exports::IoGetFileObjectGenericMapping();
     if mapping.is_null() || mapping != crate::object::exports::IoGetFileObjectGenericMapping() {
@@ -255,7 +255,7 @@ fn file_generic_mapping() -> Result<(), &'static str> {
             (*mapping).GenericAll,
         ]
     };
-    // What the pinned kernel's export points at: `FILE_GENERIC_READ`,
+    // WDK `IoGetFileObjectGenericMapping` (`wdm.h`): `FILE_GENERIC_READ`,
     // `FILE_GENERIC_WRITE`, `FILE_GENERIC_EXECUTE`, `FILE_ALL_ACCESS`.
     if masks != [0x0012_0089, 0x0012_0116, 0x0012_00A0, 0x001F_01FF] {
         return Err("the masks are not Windows' for a file");
@@ -704,8 +704,7 @@ fn driver_paging() -> Result<(), &'static str> {
 }
 
 /// A stream whose list of contexts does not link back must stop the
-/// system, as the pinned kernel's check of the links does (a fast
-/// fail), before anything is unlinked through it.
+/// system (corrupted list fast-fail) before anything is unlinked through it.
 pub(super) static BROKEN_LIST: Group = Group {
     names: &["neg.stream-context-list"],
     run: broken_list,

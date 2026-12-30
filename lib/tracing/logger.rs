@@ -5,8 +5,8 @@
 //! that enables it: the session's number in the low 16 bits, the level
 //! in the third byte, the enable flags in the upper half. Some classes
 //! only take such a handle apart, and answer whether the session exists
-//! or not; the rest ask about a session and find none. The checks and
-//! their order are the pinned kernel's.
+//! or not; the rest ask about a session and find none (WDK
+//! `WmiQueryTraceInformation` and `oracle/nkc-etw.txt`).
 
 use nk_ntabi::status::*;
 

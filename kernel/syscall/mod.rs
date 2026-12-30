@@ -658,7 +658,6 @@ macro_rules! define_nt_fn {
     };
     (typed, $nt:ident, $impl_path:path, ($($arg:ident : $ty:ty $([$len:expr])?),* $(,)?)) => {
         #[doc = concat!("C ABI `", stringify!($nt), "` boundary thunk: arms SMAP/PAN, mints a scoped `Requestor`, wraps raw caller pointers into non-`Copy` `User*` handles, and delegates to the safe `NtResult` Rust implementation.\n\n# Safety\nPointer parameters must satisfy `PreviousMode`.")]
-        #[allow(clippy::too_many_arguments)]
         pub(crate) unsafe extern "C" fn $nt($($arg: <$ty as SyscallSlot>::Raw),*) -> NTSTATUS {
             let smap = crate::arch::smap_enter();
             let rq = Requestor::from_current_thread();

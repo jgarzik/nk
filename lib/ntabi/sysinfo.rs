@@ -132,11 +132,10 @@ pub const SYSTEM_MODULE_INFORMATION_EX_CLASS: u32 = 77;
 /// Header size of `SYSTEM_FIRMWARE_TABLE_INFORMATION`.
 pub const SYSTEM_FIRMWARE_TABLE_INFORMATION_HEADER: usize = 0x10;
 
-/// `SYSTEM_FIRMWARE_TABLE_HANDLER`: a driver registers (`Register`
-/// non-zero) or takes back the routine that serves the firmware tables
-/// of one provider, named by a four-character signature. The layout is
-/// the one `acpi.sys` builds and the pinned kernel's
-/// `ExpRegisterFirmwareTableInformationHandler` reads.
+/// `SYSTEM_FIRMWARE_TABLE_HANDLER`: a driver registers (`Register` non-zero)
+/// or unregisters the routine that serves firmware tables of one provider,
+/// named by a four-character signature (`acpi.sys` contract; verified against
+/// Windows 10 19041/19045 public PDB symbols).
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct SYSTEM_FIRMWARE_TABLE_HANDLER {
@@ -473,15 +472,14 @@ const _: () = assert!(size_of::<SYSTEM_ENTROPY_TIMING_INFORMATION>() == 0x18);
 pub const SYSTEM_BOOT_ENTROPY_INFORMATION_CLASS: u32 = 0x75;
 
 /// What class 0x75 returns: the head of [`BOOT_ENTROPY_LDR_RESULT`], up
-/// to and including `SeedBytesForCng`. The pinned kernel's
-/// `ExpQuerySystemInformation` asks for this length exactly, and
-/// `cng.sys`'s `GetBootEntropy` passes it.
+/// to and including `SeedBytesForCng`, matching the exact buffer size
+/// `cng.sys`'s `GetBootEntropy` passes (`lib/ntabi/pdb.rs`).
 pub const SYSTEM_BOOT_ENTROPY_INFORMATION_SIZE: usize =
     core::mem::offset_of!(BOOT_ENTROPY_LDR_RESULT, RngBytesForNtoskrnl);
 
 /// `BOOT_ENTROPY_SOURCE_ID`: each source of boot entropy, which is also
 /// its record's place in [`BOOT_ENTROPY_LDR_RESULT::EntropySourceResult`]
-/// plus one. Values from the pinned kernel's symbols.
+/// plus one (Windows 10 19041/19045 public PDB symbols).
 pub const BOOT_ENTROPY_SOURCE_NONE: u32 = 0;
 pub const BOOT_ENTROPY_SOURCE_SEEDFILE: u32 = 1;
 pub const BOOT_ENTROPY_SOURCE_EXTERNAL: u32 = 2;
@@ -612,3 +610,27 @@ const _: () = {
     assert!(offset_of!(SYSTEM_THREAD_CID_PRIORITY_INFORMATION, ClientId) == 0x00);
     assert!(offset_of!(SYSTEM_THREAD_CID_PRIORITY_INFORMATION, Priority) == 0x10);
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn boot_entropy_ldr_result_zeroed_clears_all_fields() {
+        let res = BOOT_ENTROPY_LDR_RESULT::zeroed();
+        assert_eq!(res.maxEntropySources, 0);
+        assert_eq!(res.EntropySourceResult.len(), BOOT_MAX_ENTROPY_SOURCES);
+        assert!(res.EntropySourceResult.iter().all(|s| {
+            s.SourceId == 0
+                && s.Policy == 0
+                && s.ResultCode == 0
+                && s.ResultStatus == 0
+                && s.Time == 0
+                && s.EntropyLength == 0
+                && s.EntropyData == [0; BOOT_ENTROPY_SOURCE_DATA_SIZE]
+        }));
+        assert_eq!(res.SeedBytesForCng, [0; 48]);
+        assert_eq!(res.RngBytesForNtoskrnl, [0; 1024]);
+        assert_eq!(res.KdEntropy, [0; 32]);
+    }
+}

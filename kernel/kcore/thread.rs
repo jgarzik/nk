@@ -505,6 +505,43 @@ impl Thread {
         self.atomic_u32(layout::field::CROSS_THREAD_FLAGS)
     }
 
+    /// Read this thread's I/O priority (`CrossThreadFlags.ThreadIoPriority`, `0..=4`).
+    #[inline]
+    pub(crate) fn io_priority(&self) -> u32 {
+        (self.cross_thread_flags().load(Ordering::Acquire) >> layout::THREAD_IO_PRIORITY_SHIFT) & 7
+    }
+
+    /// Update this thread's I/O priority (`CrossThreadFlags.ThreadIoPriority`, `0..=4`).
+    #[inline]
+    pub(crate) fn set_io_priority(&self, priority: u32) {
+        let mask = !(7u32 << layout::THREAD_IO_PRIORITY_SHIFT);
+        let bits = (priority & 7) << layout::THREAD_IO_PRIORITY_SHIFT;
+        self.cross_thread_flags()
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                Some((cur & mask) | bits)
+            })
+            .ok();
+    }
+
+    /// Read this thread's page priority (`CrossThreadFlags.ThreadPagePriority`, `0..=5`).
+    #[inline]
+    pub(crate) fn page_priority(&self) -> u32 {
+        (self.cross_thread_flags().load(Ordering::Acquire) >> layout::THREAD_PAGE_PRIORITY_SHIFT)
+            & 7
+    }
+
+    /// Update this thread's page priority (`CrossThreadFlags.ThreadPagePriority`, `0..=5`).
+    #[inline]
+    pub(crate) fn set_page_priority(&self, priority: u32) {
+        let mask = !(7u32 << layout::THREAD_PAGE_PRIORITY_SHIFT);
+        let bits = (priority & 7) << layout::THREAD_PAGE_PRIORITY_SHIFT;
+        self.cross_thread_flags()
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                Some((cur & mask) | bits)
+            })
+            .ok();
+    }
+
     /// Whether this thread is currently attached to a foreign process's address
     /// space (`KTHREAD.ApcStateIndex != 0`).
     #[inline]
@@ -951,11 +988,35 @@ impl Thread {
         unsafe { apply_priority(thread, old, floor) };
     }
 
+    /// Store `(new_base, new_sat)` and reset dynamic decrement while `self`'s
+    /// dispatcher `ObjectLock` is held, applying `apply = Some((old, new))` if
+    /// the thread's priority changed.
+    fn store_base_priority_locked(
+        &self,
+        _lock: &super::object::ObjectLock,
+        new_base: u8,
+        new_sat: i8,
+        apply: Option<(u8, u8)>,
+    ) {
+        let thread = core::ptr::from_ref(self).cast_mut();
+        self.atomic_u8(layout::field::BASE_PRIORITY)
+            .store(new_base, Ordering::Relaxed);
+        // SAFETY: `ObjectLock` serializes `SATURATION` writes.
+        unsafe {
+            self.field_ptr(layout::field::SATURATION).write(new_sat);
+        }
+        self.atomic_u8(layout::field::PRIORITY_DECREMENT)
+            .store(0, Ordering::Release);
+        if let Some((old_prio, new_prio)) = apply {
+            // SAFETY: `self` is live and its dispatcher `ObjectLock` is held by `_lock`.
+            unsafe { apply_priority(thread, old_prio, new_prio) };
+        }
+    }
+
     /// Set this thread's base priority `increment` away from its process's,
     /// returning the previous increment.
     pub(crate) fn set_base_priority(&self, increment: i32) -> i32 {
-        let thread = core::ptr::from_ref(self).cast_mut();
-        let _lock = self.lock_object();
+        let lock = self.lock_object();
         let process = self
             .atomic_ptr(layout::field::PROCESS)
             .load(Ordering::Acquire)
@@ -972,20 +1033,24 @@ impl Thread {
             sat,
             increment,
         );
-        self.atomic_u8(layout::field::BASE_PRIORITY)
-            .store(change.base, Ordering::Relaxed);
-        // SAFETY: `ObjectLock` serializes `SATURATION` writes.
-        unsafe {
-            self.field_ptr(layout::field::SATURATION)
-                .write(change.saturation);
-        }
-        self.atomic_u8(layout::field::PRIORITY_DECREMENT)
-            .store(0, Ordering::Release);
+        let mut apply = None;
         if change.priority != old {
-            // SAFETY: `self` is live and its dispatcher `ObjectLock` is held above.
-            unsafe { apply_priority(thread, old, change.priority) };
+            apply = Some((old, change.priority));
         }
+        self.store_base_priority_locked(&lock, change.base, change.saturation, apply);
         change.was
+    }
+
+    /// Set this thread's actual base priority (`1..=31`, `ThreadActualBasePriority`),
+    /// resetting saturation and dynamic decrement, and returning the previous base.
+    pub(crate) fn set_actual_base_priority(&self, new_base: u8) -> u8 {
+        let lock = self.lock_object();
+        let old_base = self.base_priority();
+        let old_prio = self.priority();
+        let clamped = new_base.clamp(1, 31);
+        let apply = (clamped != old_prio).then_some((old_prio, clamped));
+        self.store_base_priority_locked(&lock, clamped, 0, apply);
+        old_base
     }
 
     /// Run `f` with this thread's intrusive IRP list sentinel head
@@ -1899,7 +1964,6 @@ unsafe fn set_current(thread: *mut Thread) {
 
 /// Allocate a thread block in place via [`ob::object::create_in_place`] and
 /// fill in what every thread has.
-#[allow(clippy::too_many_arguments)]
 fn allocate(
     stack_bounds: StackBounds,
     entry: Option<Entry>,

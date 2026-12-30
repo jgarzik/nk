@@ -1,7 +1,6 @@
-//! Share access, as the pinned kernel's `IoCheckLinkShareAccess` keeps
-//! it for `IoCheckShareAccess`, `IoSetShareAccess`,
-//! `IoUpdateShareAccess` and `IoRemoveShareAccess`: what an open asks
-//! for and lets others have, against the counts of the opens before it
+//! Share access for `IoCheckShareAccess`, `IoCheckLinkShareAccess`,
+//! `IoSetShareAccess`, `IoUpdateShareAccess`, and `IoRemoveShareAccess`: what
+//! an open asks for and lets others have, against the counts of prior opens
 //! ([`IoCheckShareAccess`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iocheckshareaccess)).
 
 /// The counts a file system keeps per file (`SHARE_ACCESS`).

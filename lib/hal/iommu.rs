@@ -3685,5 +3685,436 @@ mod tests {
                 "{backend} runtime stall"
             );
         }
+        assert!(WaitResult::Completed.is_completed());
+        assert!(!WaitResult::TimedOut.is_completed());
+        assert_eq!(UnitWatchdog::default().phase(), UnitPhase::Starting);
+    }
+
+    #[test]
+    fn coordinator_explicit_contiguous_chunk_unmap_and_fault_reporting() {
+        let bdf = PciBdf::new(0, 1, 0, 0).unwrap();
+        let bdf2 = PciBdf::new(0, 1, 1, 0).unwrap();
+        let unknown = PciBdf::new(0, 9, 0, 0).unwrap();
+        let mut backend = MockBackend::new();
+        backend.groups.insert(bdf, MappingGroup { unit: 0, id: 1 });
+        backend.groups.insert(bdf2, MappingGroup { unit: 0, id: 2 });
+        let mut coord = IommuCoordinator::new(backend);
+
+        let dom = coord.create_domain(u64::from(u32::MAX)).unwrap();
+        assert!(coord.attach_bdf(dom, bdf));
+        assert!(!coord.attach_bdf(dom, unknown));
+        assert!(!coord.attach_bdf(999, bdf));
+        assert!(coord.set_fault_reporting_for_bdf(bdf, false));
+        assert!(!coord.set_fault_reporting_for_bdf(unknown, true));
+        assert!(coord.flush_domain(dom));
+        assert!(!coord.flush_domain(999));
+
+        // Contiguous mapping in explicit range + rollback on map failure.
+        let iova = coord
+            .map_contiguous_in_range(
+                dom,
+                0x0040_0000,
+                3,
+                DEFAULT_IOVA_BASE,
+                DEFAULT_IOVA_BASE + 0x10_0000,
+                true,
+                true,
+            )
+            .unwrap();
+        assert_eq!(iova, DEFAULT_IOVA_BASE);
+        assert_eq!(
+            coord.map_contiguous_in_range(dom, 0x0040_0000, 0, 0, u64::MAX, true, true),
+            None
+        );
+        assert_eq!(
+            coord.map_contiguous_in_range(dom, 0x0040_0000, 1, 0, u64::MAX, false, false),
+            None
+        );
+
+        // Unmap in chunks across two calls.
+        let mut pas = [0u64; 2];
+        assert_eq!(
+            coord.unmap_chunk(dom, iova, 0, 2, 3, &mut pas),
+            Some((true, 2))
+        );
+        assert_eq!(pas, [0x0040_0000, 0x0040_1000]);
+        let mut pas2 = [0u64; 2];
+        assert_eq!(
+            coord.unmap_chunk(dom, iova, 2, 3, 3, &mut pas2),
+            Some((true, 1))
+        );
+        assert_eq!(pas2[0], 0x0040_2000);
+        assert_eq!(coord.unmap_chunk(999, iova, 0, 1, 1, &mut pas2), None);
+
+        // Explicit logical mapping, error validation, rollback on conflict, and unmap.
+        let exp_base = DEFAULT_IOVA_BASE + 0x20_0000;
+        coord
+            .map_explicit_pages(dom, exp_base, &[0x0050_0000, 0x0050_1000], true, true)
+            .unwrap();
+        // Conflicting second page rolls back first page cleanly.
+        assert_eq!(
+            coord.map_explicit_pages(
+                dom,
+                exp_base - PAGE_SIZE,
+                &[0x0060_0000, 0x0060_1000],
+                true,
+                true,
+            ),
+            Err(IommuMapError::AlreadyMapped)
+        );
+        let hw = coord.hw_domain(dom).unwrap();
+        assert_eq!(coord.backend().lookup_page(hw, exp_base - PAGE_SIZE), None);
+        assert_eq!(
+            coord.map_explicit_pages(dom, exp_base + 1, &[0x0060_0000], true, true),
+            Err(IommuMapError::Unaligned)
+        );
+        assert_eq!(
+            coord.map_explicit_pages(dom, exp_base, &[], true, true),
+            Err(IommuMapError::OutOfRange)
+        );
+        assert_eq!(
+            coord.map_explicit_pages(dom, exp_base, &[0x0060_0000], false, false),
+            Err(IommuMapError::OutOfRange)
+        );
+        assert_eq!(
+            coord.map_explicit_pages(dom, 1u64 << 48, &[0x0060_0000], true, true),
+            Err(IommuMapError::OutOfRange)
+        );
+        assert!(!coord.unmap_explicit_range(dom, exp_base, 0));
+        assert!(!coord.unmap_explicit_range(dom, exp_base + 1, 1));
+        assert!(!coord.unmap_explicit_range(dom, 1u64 << 48, 1));
+        assert!(!coord.unmap_explicit_range(999, exp_base, 1));
+        assert!(coord.unmap_explicit_range(dom, exp_base, 2));
+
+        // Moving bdf to a second domain, detaching, and destroying domains.
+        let dom2 = coord.create_domain(u64::from(u32::MAX)).unwrap();
+        // Attach bdf2 to dom, then re-attach bdf2 to dom2 (removes it from dom's list).
+        assert!(coord.attach_bdf(dom, bdf2));
+        coord.backend_mut().detach_bdf(bdf2);
+        assert!(coord.attach_bdf(dom2, bdf2));
+        assert!(coord.detach_bdf_from(dom2, bdf2));
+
+        // Rollback in map_pages_with and map_contiguous_in_range when page 1 fails in backend.
+        let next_iova = coord
+            .map_pages(dom2, &[0x0040_0000], u64::from(u32::MAX), true, true)
+            .unwrap();
+        assert!(coord.unmap_explicit_range(dom2, next_iova, 1));
+        let hw2 = coord.hw_domain(dom2).unwrap();
+        // Pre-populate second page in backend so 2-page map_pages and map_contiguous_in_range roll back.
+        coord
+            .backend_mut()
+            .map_page(hw2, next_iova + PAGE_SIZE, 0x0090_0000, true, true)
+            .unwrap();
+        assert_eq!(
+            coord.map_pages(
+                dom2,
+                &[0x0040_0000, 0x0040_1000],
+                u64::from(u32::MAX),
+                true,
+                true
+            ),
+            None
+        );
+        assert_eq!(coord.backend().lookup_page(hw2, next_iova), None);
+        assert_eq!(
+            coord.map_contiguous_in_range(dom2, 0x0040_0000, 2, 0, u64::from(u32::MAX), true, true),
+            None
+        );
+        assert_eq!(coord.backend().lookup_page(hw2, next_iova), None);
+        assert_eq!(
+            coord.map_pages(dom2, &[], u64::from(u32::MAX), true, true),
+            None
+        );
+        coord.backend_mut().unmap_page(hw2, next_iova + PAGE_SIZE);
+
+        // attach_bdf with existing matching identity RMRR succeeds; conflicting RMRR fails & rolls back.
+        let bdf3 = PciBdf::new(0, 1, 2, 0).unwrap();
+        coord
+            .backend_mut()
+            .groups
+            .insert(bdf3, MappingGroup { unit: 0, id: 3 });
+        coord
+            .backend_mut()
+            .reserved
+            .insert(bdf3, alloc::vec![(0x000D_0000, 0x000D_0FFF)]);
+        coord
+            .backend_mut()
+            .map_page(hw2, 0x000D_0000, 0x000D_0000, true, true)
+            .unwrap();
+        assert!(coord.attach_bdf(dom2, bdf3));
+        assert!(coord.detach_bdf_from(dom2, bdf3));
+        coord.backend_mut().unmap_page(hw2, 0x000D_0000);
+        coord
+            .backend_mut()
+            .map_page(hw2, 0x000D_0000, 0x000E_0000, true, true)
+            .unwrap();
+        assert!(!coord.attach_bdf(dom2, bdf3));
+        // Invalid (inverted) RMRR range fails attach cleanly.
+        coord
+            .backend_mut()
+            .reserved
+            .insert(bdf3, alloc::vec![(0x000E_0000, 0x000D_0000)]);
+        assert!(!coord.attach_bdf(dom2, bdf3));
+
+        // acquire_default_domain initial attach failure destroys domain cleanly,
+        // and joining a group where existing BDF has RMRR reserves it.
+        let bdf4 = PciBdf::new(0, 5, 0, 0).unwrap();
+        let bdf5 = PciBdf::new(0, 5, 1, 0).unwrap();
+        let g5 = MappingGroup { unit: 0, id: 5 };
+        coord.backend_mut().groups.insert(bdf4, g5);
+        coord.backend_mut().groups.insert(bdf5, g5);
+        coord
+            .backend_mut()
+            .reserved
+            .insert(bdf4, alloc::vec![(0x000C_0000, 0x000C_0FFF)]);
+        coord.backend_mut().fail_next_attach = true;
+        assert_eq!(
+            coord.acquire_default_domain(bdf4, u64::from(u32::MAX)),
+            None
+        );
+        let dom5 = coord
+            .acquire_default_domain(bdf4, u64::from(u32::MAX))
+            .unwrap();
+        assert_eq!(coord.acquire_default_domain(bdf5, 0x00FF_FFFF), Some(dom5));
+        coord.release_default_domain(bdf4, 999); // wrong domain ignored
+        coord.release_default_domain(bdf4, dom5);
+        coord.release_default_domain(bdf5, dom5);
+        assert!(!coord.contains_domain(dom5));
+
+        assert!(!coord.destroy_domain(dom)); // bdf still attached
+        assert!(coord.detach_bdf_from(dom, bdf));
+        assert!(!coord.detach_bdf_from(dom, bdf));
+        assert!(!coord.detach_bdf_from(dom, unknown));
+        assert!(!coord.detach_bdf_from(999, bdf));
+        assert!(coord.destroy_domain(dom));
+        assert!(!coord.destroy_domain(dom));
+        assert!(coord.destroy_domain(dom2));
+    }
+
+    #[test]
+    fn vtd_smmu_and_iova_helpers_cover_encoders_lookups_and_edge_cases() {
+        // IovaAllocator edge cases: widen upward, reserve splits/trims, alignment & double-free.
+        assert!(IovaAllocator::new(0x2000, 0x1000).is_none());
+        let mut alloc = IovaAllocator::for_limit(0x0080_0000 - 1).unwrap();
+        assert!(alloc.widen_for_limit(0x00FF_FFFF)); // extend legacy window upward
+        assert!(alloc.widen_for_limit(0x0080_0000 - 1)); // already covered
+        assert!(alloc.widen_for_limit(u64::from(u32::MAX))); // add default window
+        assert!(alloc.reserve(0x0030_0000, 4)); // split middle
+        assert!(alloc.reserve(0x0030_3000, 2)); // trim head
+        assert!(alloc.reserve(0x002F_F000, 2)); // trim tail
+        assert!(alloc.reserve(0x0000_0000, 1)); // outside window is no-op
+        assert!(!alloc.free(0x0030_0001, 1)); // unaligned
+        assert!(!alloc.free(0x0030_0000, 0)); // zero pages
+        assert!(!alloc.free(0x1000, 1)); // outside window
+        let a = alloc
+            .alloc_in_range(2, 0x0020_1000, 0x00FF_FFFF, 2)
+            .unwrap();
+        assert_eq!(a % (2 * PAGE_SIZE), 0);
+        assert!(alloc.free(a, 2));
+        assert!(!alloc.free(a, 2)); // double free rejected
+        assert!(alloc.alloc_in_range(0, 0, u64::MAX, 1).is_none());
+        assert!(alloc.alloc_in_range(1, 0, u64::MAX, 3).is_none());
+
+        // VT-d register helpers + slpt_lookup_4k + caps/IRTE edge cases.
+        assert_eq!(vtd::VtdCaps::decode(1 << 9, 0).choose_levels(), Some(3));
+        assert_eq!(vtd::VtdCaps::decode(0, 0).choose_levels(), None);
+        assert_eq!(vtd::root_entry(0x0040_0000), (0x0040_0001, 0));
+        assert_eq!(
+            vtd::context_entry_slpt(0x0050_0000, 3, 3),
+            (0x0050_0001, 0b001 | (3 << 8))
+        );
+        assert_eq!(
+            vtd::context_entry_slpt(0x0050_0000, 4, 4),
+            (0x0050_0001, 0b010 | (4 << 8))
+        );
+        assert_eq!(vtd::context_entry_absent(), (0, 0));
+        assert_eq!(vtd::IrteAllocator::default().capacity(), vtd::IRT_ENTRIES);
+        for mode in [
+            vtd::IrteDeliveryMode::Fixed,
+            vtd::IrteDeliveryMode::LowestPriority,
+            vtd::IrteDeliveryMode::Smi,
+            vtd::IrteDeliveryMode::Nmi,
+            vtd::IrteDeliveryMode::Init,
+            vtd::IrteDeliveryMode::ExtInt,
+        ] {
+            let cfg = vtd::IrteConfig {
+                present: true,
+                dest_apic_id: 2,
+                vector: 0x50,
+                level_triggered: false,
+                delivery_mode: mode,
+                sid: 0x0100,
+                svt: vtd::SidVerify::None,
+            };
+            let (lo, hi) = cfg.encode(true);
+            assert_eq!(vtd::IrteConfig::decode(lo, hi, true).delivery_mode, mode);
+        }
+        assert_eq!(
+            vtd::IrteConfig {
+                present: false,
+                dest_apic_id: 0,
+                vector: 0,
+                level_triggered: false,
+                delivery_mode: vtd::IrteDeliveryMode::Fixed,
+                sid: 0,
+                svt: vtd::SidVerify::None,
+            }
+            .encode(true),
+            (0, 0)
+        );
+        assert_eq!(vtd::ir_fault_reason_name(0x99), None);
+        assert_eq!(vtd::max_iova_exclusive(2), None);
+        assert_eq!(
+            vtd::iotlb_invalidate_domain(7),
+            vtd::IOTLB_IVT | vtd::IOTLB_IIRG_DOMAIN | vtd::IOTLB_DR | vtd::IOTLB_DW | (7 << 32)
+        );
+        assert_eq!(
+            vtd::iotlb_invalidate_global(),
+            vtd::IOTLB_IVT | vtd::IOTLB_IIRG_GLOBAL | vtd::IOTLB_DR | vtd::IOTLB_DW
+        );
+        assert_eq!(
+            vtd::ccmd_invalidate_domain(5),
+            vtd::CCMD_ICC | vtd::CCMD_CIRG_DOMAIN | 5
+        );
+        assert_eq!(
+            vtd::ccmd_invalidate_global(),
+            vtd::CCMD_ICC | vtd::CCMD_CIRG_GLOBAL
+        );
+        let mut mem = MockTables::new();
+        let root = mem.alloc_table().unwrap();
+        assert_eq!(vtd::slpt_lookup_4k(&mem, root, 4, 0x8000_0000), None);
+        assert_eq!(vtd::slpt_lookup_4k(&mem, root, 4, 0x8000_0001), None);
+        assert_eq!(
+            vtd::slpt_map_4k(
+                &mut mem,
+                root,
+                4,
+                0x8000_0001,
+                0x0020_0000,
+                true,
+                true,
+                false
+            ),
+            Err(IommuMapError::Unaligned)
+        );
+        assert_eq!(
+            vtd::slpt_map_4k(
+                &mut mem,
+                root,
+                4,
+                1u64 << 48,
+                0x0020_0000,
+                true,
+                true,
+                false
+            ),
+            Err(IommuMapError::OutOfRange)
+        );
+        assert_eq!(
+            vtd::slpt_map_4k(
+                &mut mem,
+                root,
+                4,
+                0x8000_0000,
+                0x0020_0000,
+                false,
+                false,
+                false
+            ),
+            Err(IommuMapError::OutOfRange)
+        );
+        vtd::slpt_map_4k(
+            &mut mem,
+            root,
+            4,
+            0x8000_0000,
+            0x0020_0000,
+            true,
+            true,
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            vtd::slpt_lookup_4k(&mem, root, 4, 0x8000_0000),
+            Some(0x0020_0000)
+        );
+        assert_eq!(vtd::slpt_lookup_4k(&mem, root, 4, 0x8000_1000), None);
+        assert_eq!(vtd::slpt_unmap_4k(&mut mem, root, 4, 0x8000_0001), None);
+        assert_eq!(vtd::slpt_unmap_4k(&mut mem, root, 4, 0x8000_1000), None);
+        assert_eq!(vtd::slpt_unmap_4k(&mut mem, root, 4, 0x9000_0000), None);
+        assert_eq!(vtd::slpt_translate(&mem, root, 4, 1u64 << 48), None);
+        assert_eq!(vtd::slpt_translate(&mem, root, 4, 0x8000_1000), None);
+        assert_eq!(vtd::slpt_translate(&mem, root, 4, 0x9000_0000), None);
+        vtd::slpt_free_all(&mut mem, root, 4);
+
+        // SMMUv3 Stage-1 map/lookup/unmap/translate error & miss paths.
+        let s1_root = mem.alloc_table().unwrap();
+        assert_eq!(
+            smmu::s1_map_4k(&mut mem, s1_root, 0x8000_0000, 0x0020_0000, false, false),
+            Err(IommuMapError::OutOfRange)
+        );
+        assert_eq!(
+            smmu::s1_map_4k(&mut mem, s1_root, 0x8000_0001, 0x0020_0000, true, false),
+            Err(IommuMapError::Unaligned)
+        );
+        assert_eq!(
+            smmu::s1_map_4k(&mut mem, s1_root, 1u64 << 48, 0x0020_0000, true, false),
+            Err(IommuMapError::OutOfRange)
+        );
+        assert_eq!(smmu::s1_lookup_4k(&mem, s1_root, 0x8000_0001), None);
+        assert_eq!(smmu::s1_lookup_4k(&mem, s1_root, 0x8000_0000), None);
+        assert_eq!(smmu::s1_unmap_4k(&mut mem, s1_root, 0x8000_0001), None);
+        assert_eq!(smmu::s1_unmap_4k(&mut mem, s1_root, 0x8000_0000), None);
+        assert_eq!(smmu::s1_translate(&mem, s1_root, 1u64 << 48), None);
+        assert_eq!(smmu::s1_translate(&mem, s1_root, 0x8000_0000), None);
+        smmu::s1_map_4k(&mut mem, s1_root, 0x8000_0000, 0x0020_0000, true, false).unwrap();
+        assert_eq!(
+            smmu::s1_map_4k(&mut mem, s1_root, 0x8000_0000, 0x0020_0000, true, false),
+            Err(IommuMapError::AlreadyMapped)
+        );
+        assert_eq!(smmu::s1_lookup_4k(&mem, s1_root, 0x8000_1000), None);
+        assert_eq!(smmu::s1_unmap_4k(&mut mem, s1_root, 0x8000_1000), None);
+        assert_eq!(smmu::s1_translate(&mem, s1_root, 0x8000_1000), None);
+        smmu::s1_free_all(&mut mem, s1_root);
+
+        // SMMUv3 descriptors, caps OAS decoding, commands, and event decoding.
+        for (oas, bits) in [
+            (0, 32),
+            (1, 36),
+            (2, 40),
+            (3, 42),
+            (4, 44),
+            (5, 48),
+            (6, 52),
+        ] {
+            assert_eq!(smmu::SmmuCaps::decode(0, 0, oas).oas_bits, bits);
+        }
+        assert_eq!(smmu::ste_abort()[0], 1);
+        assert_eq!(smmu::ste_bypass()[0], 1 | (0b100 << 1));
+        let ste = smmu::ste_stage1(0x0040_0040);
+        assert_eq!(ste[0] & 0xF, 1 | (0b101 << 1));
+        assert_eq!(smmu::cd_stage1(0x0050_0000, 7, 6)[1], 0x0050_0000);
+        assert_eq!(smmu::strtab_l1_desc(0x0060_0000, 6), 0x0060_0007);
+        assert_eq!(smmu::cmd_cfgi_ste(0x12, true), [0x03 | (0x12u64 << 32), 1]);
+        assert_eq!(smmu::cmd_cfgi_ste(0x12, false)[1], 0);
+        assert_eq!(smmu::cmd_cfgi_all(), [0x04, 31]);
+        assert_eq!(smmu::cmd_cfgi_cd(0x34), [0x05 | (0x34u64 << 32), 1]);
+        assert_eq!(smmu::cmd_tlbi_nh_asid(9), [0x11 | (9u64 << 48), 0]);
+        assert_eq!(
+            smmu::cmd_tlbi_nh_va(9, 0x8000_1234),
+            [0x12 | (9u64 << 48), 0x8000_1000]
+        );
+        assert_eq!(smmu::cmd_tlbi_nsnh_all(), [0x30, 0]);
+        assert_eq!(smmu::cmd_sync(), [0x46, 0]);
+        let ev = smmu::SmmuEvent::decode([0x10 | (0x0102u64 << 32), 1u64 << 33, 0x8000_5000, 0]);
+        assert_eq!(
+            ev,
+            smmu::SmmuEvent {
+                code: 0x10,
+                stream_id: 0x0102,
+                rnw: true,
+                input_addr: 0x8000_5000,
+            }
+        );
     }
 }

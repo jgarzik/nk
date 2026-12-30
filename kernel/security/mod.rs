@@ -104,7 +104,7 @@ pub(crate) struct Exports(SE_EXPORTS);
 
 impl Exports {
     /// The underlying `SE_EXPORTS` table pointer.
-    #[allow(dead_code)]
+    #[allow(dead_code)] // Called by selftests.
     pub(crate) fn table(&self) -> *const SE_EXPORTS {
         &raw const self.0
     }

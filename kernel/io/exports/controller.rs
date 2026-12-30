@@ -110,9 +110,9 @@ pub(crate) unsafe extern "C" fn IoAllocateController(
         return;
     };
 
-    // Store callback and context in `device_object->Queue` (`WAIT_CONTEXT_BLOCK`)
-    // before queueing, matching Windows `ntoskrnl!IoAllocateController` (zero
-    // heap allocation at `DISPATCH_LEVEL`).
+    // Store callback and context in `device_object->Queue` (`WAIT_CONTEXT_BLOCK`,
+    // `wdm.h`) before queueing per WDK `IoAllocateController` (zero heap
+    // allocation at `DISPATCH_LEVEL`).
     // SAFETY: caller guarantees `device_object` is a live `DEVICE_OBJECT`.
     let dev = unsafe { DevPtr::from_raw(device_object) };
     // SAFETY: `routine` and `context` are valid driver callback arguments per contract.

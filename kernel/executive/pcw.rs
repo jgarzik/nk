@@ -1,10 +1,9 @@
 //! Performance counters (`Pcw*`): the kernel passes each call to
 //! `pcw.sys`, through the extension host it creates for it (id 1,
-//! `ExpPcwExtensionHost`; `ex::extension`). Until that driver has
-//! registered, each call fails with the status the pinned kernel's
-//! `ExpPcwDisabledStatus` gives: `STATUS_NOT_IMPLEMENTED` if the `pcw`
-//! service is to start (or has no key, `Start` read as 0), success with
-//! nothing registered if it is not.
+//! `ex::extension`; driver-observed contract, see `doc/BUGS.md`). Until that
+//! driver has registered, each call returns `STATUS_NOT_IMPLEMENTED` if the
+//! `pcw` service is enabled to start (or has no `Start` value), or
+//! `STATUS_SUCCESS` with nothing registered if `pcw` is disabled.
 //!
 //! When `pcw.sys` registers, Windows' kernel registers counter sets of
 //! its own with it (synchronization, processors, thermal zones, event

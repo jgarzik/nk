@@ -1225,7 +1225,7 @@ impl SyncWait {
 /// Dynamic per-request limit on unavoidable buffered I/O kernel bounce buffers
 /// (`DO_BUFFERED_IO`, `METHOD_BUFFERED`, information queries), scaled to
 /// installed physical RAM via `nk_io::budget::system_buffer_limits`.
-#[allow(dead_code)]
+#[allow(dead_code)] // Called by x86-64-only selftests.
 pub(crate) fn max_system_buffer() -> usize {
     let total_bytes = crate::memory::physical_memory()
         .0
@@ -1235,7 +1235,7 @@ pub(crate) fn max_system_buffer() -> usize {
 
 /// Dynamic aggregate limit across all concurrent in-flight buffered I/O system
 /// buffers so concurrent requests cannot exhaust the kernel pool.
-#[allow(dead_code)]
+#[allow(dead_code)] // Called by x86-64-only selftests.
 pub(crate) fn max_aggregate_system_buffers() -> usize {
     let total_bytes = crate::memory::physical_memory()
         .0
@@ -1247,7 +1247,7 @@ pub(crate) fn max_aggregate_system_buffers() -> usize {
 static SYSTEM_BUFFER_BYTES: AtomicUsize = AtomicUsize::new(0);
 
 /// Current aggregate bytes charged to in-flight buffered I/O system buffers.
-#[allow(dead_code)]
+#[allow(dead_code)] // Called by x86-64-only selftests.
 pub(crate) fn system_buffer_bytes_in_flight() -> usize {
     SYSTEM_BUFFER_BYTES.load(Ordering::Acquire)
 }
@@ -3225,10 +3225,10 @@ fn complete_paging(irp: CompletingIrp) -> Result<(), CompletingIrp> {
     Ok(())
 }
 
-/// Final completion of an associated request, as the pinned kernel's
-/// `IopfCompleteRequest` does it: its MDLs go and it is freed, and its
-/// master's count of associated requests falls; the last one completes
-/// the master, whose status is what the file system left in it. Returns
+/// Final completion of an associated request per WDK `IoMakeAssociatedIrp` /
+/// `IoCompleteRequest`: its MDLs go and it is freed, and its master's count
+/// of associated requests falls; the last one completes the master, whose
+/// status is what the file system left in it. Returns
 /// `Err(irp)` for a request that is not associated.
 fn complete_associated(irp: CompletingIrp) -> Result<(), CompletingIrp> {
     let view = irp.as_view();

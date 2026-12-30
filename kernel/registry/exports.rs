@@ -169,9 +169,8 @@ pub(crate) unsafe extern "C" fn RtlWriteRegistryValue(
 }
 
 /// [`RtlDeleteRegistryValue`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-rtldeleteregistryvalue):
-/// take a value away from the key. The key is made if it is not
-/// there, as the pinned kernel's routine makes it, and the value is
-/// then not found.
+/// take a value away from the key. Per WDK / `oracle/nkc-reg.txt`, the key is
+/// created if absent and the missing value then returns `STATUS_OBJECT_NAME_NOT_FOUND`.
 ///
 /// # Safety
 /// As [`RtlCheckRegistryKey`]; `value_name` is null or a terminated

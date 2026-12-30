@@ -446,7 +446,6 @@ pub(crate) unsafe extern "system" fn RtlEnumerateGenericTableAvl(
 /// `table` was initialised; `restart_key` and `delete_count` are writable;
 /// `buffer` is null or a valid key buffer; `match_function` is null or a valid
 /// `PRTL_AVL_MATCH_FUNCTION`.
-#[allow(clippy::too_many_arguments)]
 pub(crate) unsafe extern "C" fn RtlEnumerateGenericTableLikeADirectory(
     table: *mut RTL_AVL_TABLE,
     match_function: *const c_void,

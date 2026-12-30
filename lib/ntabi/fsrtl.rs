@@ -94,10 +94,9 @@ pub const fn with_fcb_header_version(reserved_and_version: u8, version: u8) -> u
     (reserved_and_version & 0x0F) | (version << 4)
 }
 
-/// `FILE_LOCK` (`ntifs.h`): a stream's byte-range locks, which a file
-/// system embeds in its control block. The public symbols do not
-/// describe it; the size and offsets are those the pinned kernel's
-/// routines use (initialising writes a `LONG` at 0x58).
+/// `FILE_LOCK` (`ntifs.h`): a stream's byte-range locks, which a file system
+/// embeds in its control block. Layout matches `ntifs.h` and driver-observed
+/// FSD expectations (`fastfat.sys`, `ntfs.sys`; `doc/BUGS.md`).
 #[repr(C)]
 pub struct FILE_LOCK {
     pub CompleteLockIrpRoutine: *mut c_void,
@@ -119,9 +118,8 @@ pub const TUNNEL_FLAG_MATCH_CASE: u32 = 0x1;
 /// entry is keyed by its short name, else by its long name.
 pub const TUNNEL_FLAG_KEY_SHORT: u32 = 0x2;
 
-/// `TUNNEL` (`ntifs.h`): a volume's tunnel cache, which a file system
-/// embeds in its volume control block. The public symbols do not
-/// describe it; the offsets are those the pinned kernel's routines use.
+/// `TUNNEL` (`ntifs.h`): a volume's tunnel cache, which a file system embeds
+/// in its volume control block (`ntifs.h` layout; `fastfat.sys`, `ntfs.sys`).
 #[repr(C)]
 pub struct TUNNEL {
     pub Mutex: FAST_MUTEX,
@@ -131,9 +129,8 @@ pub struct TUNNEL {
     pub NumEntries: u16,
 }
 
-/// `BASE_MCB` (`ntifs.h`): the mapping a `LARGE_MCB` holds. The public
-/// symbols do not describe it; the offsets are those the pinned kernel's
-/// MCB routines use.
+/// `BASE_MCB` (`ntifs.h`): the mapping a `LARGE_MCB` holds (`ntifs.h` layout;
+/// `fastfat.sys`, `ntfs.sys`).
 #[repr(C)]
 pub struct BASE_MCB {
     pub MaximumPairCount: u32,

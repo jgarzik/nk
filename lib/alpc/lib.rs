@@ -518,11 +518,6 @@ impl<P: Default, S: Default, W, H, I: Clone, C: Clone> Engine<P, S, W, H, I, C> 
         self.ports.iter().map(|p| (p.id, &p.meta))
     }
 
-    /// Mutably iterate over all live `(PortId, &mut P)` pairs.
-    pub fn ports_meta_mut(&mut self) -> impl Iterator<Item = (PortId, &mut P)> {
-        self.ports.iter_mut().map(|p| (p.id, &mut p.meta))
-    }
-
     /// Create a listening ALPC connection port (`NtAlpcCreatePort`).
     pub fn create_connection_port(
         &mut self,
@@ -1624,21 +1619,6 @@ impl<P: Default, S: Default, W, H, I: Clone, C: Clone> Engine<P, S, W, H, I, C> 
                 && matches!(s.phase, SlotPhase::Queued | SlotPhase::Held)
                 && self.same_server_group(sender_port, s.holder_port)
         })
-    }
-
-    /// Whether `port_id` (or its parent `Connection` port for a `ServerComm`)
-    /// currently has an associated I/O completion port.
-    pub fn port_has_iocp(&self, port_id: PortId) -> bool {
-        let Some(p) = self.port(port_id) else {
-            return false;
-        };
-        if p.iocp.is_some() {
-            return true;
-        }
-        match p.role {
-            PortRole::ServerComm { conn, .. } => self.port(conn).is_some_and(|c| c.iocp.is_some()),
-            _ => false,
-        }
     }
 
     /// Update the `message_context` recorded on a pending request/connect slot.
@@ -5425,5 +5405,124 @@ mod tests {
         let _ = eng.remove_port(sc);
         let _ = eng.remove_port(cl);
         let _ = eng.remove_port(c);
+    }
+
+    #[test]
+    fn sync_continuation_and_receiver_sync_cancel_resolve_waiters() {
+        let mut eng: Engine<u64, u64, u64, u64, u64> = Engine::new();
+        let conn = eng.create_connection_port(0, 512).unwrap();
+        let mut connect_waiter = Some(10u64);
+        let mut sender = 1u64;
+        let (cli, cmid, _) = eng
+            .begin_connect(
+                conn,
+                1,
+                1,
+                vec![],
+                None,
+                &mut connect_waiter,
+                0,
+                512,
+                2,
+                &mut sender,
+            )
+            .unwrap();
+        let _ = eng.try_receive(conn).unwrap().unwrap();
+        let (srv, _) = eng
+            .accept_connect(conn, cmid, true, 0x10, vec![], None, 0, 512)
+            .unwrap();
+        let srv = srv.unwrap();
+        let _ = eng.take_reply(cmid);
+
+        // 1. Sync client request -> server receives and sends continuation (`continue_message`)
+        //    which resolves the blocked sync waiter directly.
+        assert!(eng.port_meta(conn).is_some());
+        assert_eq!(eng.ports_meta().count(), 3);
+        let mut iocp = Some(77u64);
+        eng.associate_iocp(conn, &mut iocp).unwrap();
+        assert_eq!(eng.port_iocp(conn), Some(&77));
+        let mut cb = Some((88usize, 99usize));
+        let _ = eng.associate_callback(conn, &mut cb).unwrap();
+        assert_eq!(eng.port_callback(conn), Some(&(88, 99)));
+        let mut w1 = Some(101u64);
+        let mut s1 = 11u64;
+        let (info1, _) = eng
+            .send_message(
+                cli,
+                LPC_REQUEST,
+                0,
+                1,
+                2,
+                0,
+                vec![1, 2, 3],
+                None,
+                &mut None,
+                true,
+                &mut w1,
+                2,
+                &mut s1,
+            )
+            .unwrap();
+        assert_ne!(eng.pending_callback_id(info1.msg_id), 0);
+        assert_eq!(eng.pending_callback_id(MessageId(99999)), 0);
+        eng.set_message_impersonation(conn, info1.msg_id, 3);
+        assert_eq!(eng.peek_inbox_front(conn).unwrap().impersonation_level, 3);
+        let req1 = eng.try_receive(conn).unwrap().unwrap();
+        assert_eq!(req1.id, info1.msg_id);
+        let mut s_cont = 12u64;
+        let wake = eng
+            .continue_message(
+                srv,
+                info1.msg_id,
+                LPC_REQUEST,
+                0,
+                9,
+                10,
+                vec![4, 5],
+                None,
+                &mut None,
+                &mut None,
+                2,
+                &mut s_cont,
+            )
+            .unwrap();
+        assert_eq!(wake.waiter, Some(101));
+        assert!(matches!(
+            eng.take_reply(info1.msg_id),
+            Some(ReplyOutcome::Replied(m)) if m.payload == [4, 5]
+        ));
+
+        // 2. Sync client request -> server receives and cancels it -> sync waiter woken with Canceled.
+        let mut w2 = Some(202u64);
+        let mut s2 = 21u64;
+        let (info2, _) = eng
+            .send_message(
+                cli,
+                LPC_REQUEST,
+                0,
+                1,
+                2,
+                0,
+                vec![9],
+                None,
+                &mut None,
+                true,
+                &mut w2,
+                2,
+                &mut s2,
+            )
+            .unwrap();
+        let _ = eng.try_receive(conn).unwrap().unwrap();
+        let (outcome, wake2, _, _) = eng.cancel_message(srv, info2.msg_id).unwrap();
+        assert_eq!(outcome, CancelOutcome::Pending);
+        assert_eq!(wake2.waiter, Some(202));
+        assert!(matches!(
+            eng.take_reply(info2.msg_id),
+            Some(ReplyOutcome::Canceled)
+        ));
+
+        let _ = eng.remove_port(srv);
+        let _ = eng.remove_port(cli);
+        let _ = eng.remove_port(conn);
     }
 }

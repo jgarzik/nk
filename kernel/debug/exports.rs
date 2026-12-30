@@ -1,6 +1,6 @@
 //! What drivers ask of the kernel debugger. NK has none: Windows'
-//! state for that is a debugger never set up (`KdPitchDebugger`), and
-//! each routine here answers as the pinned kernel's does in it. The
+//! documented state for that is a disabled debugger (`KdPitchDebugger`), and
+//! each routine returns the documented inactive-debugger status. The
 //! debugger's lock and its list of power handlers are real all the
 //! same, as they are on Windows.
 

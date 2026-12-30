@@ -725,8 +725,25 @@ pub(super) fn query_information_thread_core(
                 .map_or(0, |(_, n)| u32::from(n));
             Ok(inline(&in_group.to_le_bytes()))
         }
+        nk_process::info::ThreadQuery::IoPriority => {
+            Ok(inline(&target.io_priority().to_le_bytes()))
+        }
+        nk_process::info::ThreadQuery::PagePriority => {
+            Ok(inline(&target.page_priority().to_le_bytes()))
+        }
+        nk_process::info::ThreadQuery::ActualBasePriority => Ok(inline(
+            &i32::from(target.base_priority() as i8).to_le_bytes(),
+        )),
         nk_process::info::ThreadQuery::GroupInformation => {
             Ok(ThreadQueryOutput::Group(target.affinity().to_abi()))
+        }
+        nk_process::info::ThreadQuery::IdealProcessorEx => {
+            let flat = target.ideal_processor();
+            let (group, num) = crate::kcore::smp::topology()
+                .number_from_index(flat)
+                .unwrap_or((0, 0));
+            let g = group.to_le_bytes();
+            Ok(inline(&[g[0], g[1], num, 0]))
         }
         nk_process::info::ThreadQuery::NameInformation => {
             Ok(ThreadQueryOutput::Name(target.name()))

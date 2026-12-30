@@ -1,5 +1,5 @@
-//! Built-in `\Device\DeviceApi` device (`ntoskrnl!PiDaInit`), opened by
-//! Windows 10 `cfgmgr32.dll` / `drvstore.dll` (`\Device\DeviceApi\CMApi`) for
+//! Built-in `\Device\DeviceApi` device (driver-observed via `cfgmgr32.dll` /
+//! `drvstore.dll`; see `doc/BUGS.md`), opened at `\Device\DeviceApi\CMApi` for
 //! user-mode Plug and Play queries, driver-database access, property queries,
 //! registry key opens, device actions, and notifications.
 

@@ -458,6 +458,17 @@ mod tests {
             crate::nt_err!(STATUS_BUFFER_TOO_SMALL).as_raw(),
             STATUS_BUFFER_TOO_SMALL
         );
+        let err = NtError::new(STATUS_ACCESS_DENIED);
+        assert_eq!(NTSTATUS::from(err), STATUS_ACCESS_DENIED);
+        assert_eq!(into_status(Ok(NtSuccess::PENDING)), STATUS_PENDING);
+        assert_eq!(into_status(Err(err)), STATUS_ACCESS_DENIED);
+        assert_eq!(std::format!("{err:x}"), "c0000022");
+        assert_eq!(std::format!("{err:X}"), "C0000022");
+        assert_eq!(std::format!("{:x}", NtSuccess::PENDING), "103");
+        assert_eq!(
+            std::format!("{:X}", NtSuccess::OBJECT_NAME_EXISTS),
+            "40000000"
+        );
     }
 
     #[test]

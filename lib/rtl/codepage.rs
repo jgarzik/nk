@@ -26,8 +26,8 @@
 //!
 //! # INFERRED
 //!
-//! - That the pinned Windows, installed with the English (United
-//!   States) system locale, has 1252 as its ANSI page.
+//! - That Windows 10, installed with the English (United States)
+//!   system locale, has 1252 as its ANSI page.
 //! - `RtlUnicodeStringToAnsiString` into a buffer that is too small
 //!   stores what fits, terminated, and returns `STATUS_BUFFER_OVERFLOW`.
 //!   It needs room for the terminator. Microsoft's page says only that
@@ -709,5 +709,99 @@ mod tests {
                 "{unicode} into {maximum}"
             );
         }
+    }
+
+    #[test]
+    fn utf8_and_utf16_streaming_codecs() {
+        // Multi-chunk carry across the 64-byte buffer boundary with BMP + astral
+        // surrogate pair (`😀` = U+1F600 -> 4 UTF-8 bytes, 2 UTF-16 units),
+        // an invalid UTF-8 byte in the middle, and a truncated sequence at EOF.
+        let mut input = vec![b'A'; 62];
+        input.extend_from_slice("€😀".as_bytes()); // splits across 64B chunk!
+        input.extend_from_slice(&[0xFF, b'Z', 0xE2, 0x82]); // bad byte + truncated 3-byte seq
+        let mut pos = 0usize;
+        let mut out16 = Vec::new();
+        let res = utf8_to_utf16(
+            true,
+            100,
+            |buf| {
+                let take = (input.len() - pos).min(buf.len()).min(17);
+                buf[..take].copy_from_slice(&input[pos..pos + take]);
+                pos += take;
+                take
+            },
+            |idx, u| {
+                assert_eq!(idx, out16.len());
+                out16.push(u);
+            },
+        );
+        assert!(res.some_not_mapped);
+        assert!(!res.overflow);
+        assert_eq!(res.written, res.needed);
+        assert_eq!(res.written, 62 + 1 + 2 + 1 + 1 + 1);
+        assert_eq!(out16[62], 0x20AC);
+        assert_eq!(&out16[63..65], &[0xD83D, 0xDE00]);
+        assert_eq!(out16[65], 0xFFFD);
+        assert_eq!(out16[66], u16::from(b'Z'));
+        assert_eq!(out16[67], 0xFFFD);
+
+        // Sizing only (`has_dst = false`) and overflow (`max_units = 2`).
+        let src = "A😀B".as_bytes();
+        let mut p1 = 0;
+        let sz = utf8_to_utf16(
+            false,
+            0,
+            |b| {
+                let n = (src.len() - p1).min(b.len());
+                b[..n].copy_from_slice(&src[p1..p1 + n]);
+                p1 += n;
+                n
+            },
+            |_, _| unreachable!(),
+        );
+        assert_eq!(
+            (sz.needed, sz.written, sz.overflow, sz.some_not_mapped),
+            (4, 0, false, false)
+        );
+
+        let mut p2 = 0;
+        let mut clipped = Vec::new();
+        let ov = utf8_to_utf16(
+            true,
+            2,
+            |b| {
+                let n = (src.len() - p2).min(b.len());
+                b[..n].copy_from_slice(&src[p2..p2 + n]);
+                p2 += n;
+                n
+            },
+            |_, u| clipped.push(u),
+        );
+        assert_eq!((ov.needed, ov.written, ov.overflow), (4, 1, true));
+        assert_eq!(clipped, [u16::from(b'A')]);
+
+        // UTF-16 -> UTF-8 with surrogate pair, lone surrogate (`U+FFFD`), sizing, and overflow.
+        let units: &[u16] = &[u16::from(b'H'), 0xD83D, 0xDE00, 0xD800, u16::from(b'!')];
+        let mut out8 = Vec::new();
+        let r8 = utf16_to_utf8(true, 32, units.iter().copied(), |off, bytes| {
+            assert_eq!(off, out8.len());
+            out8.extend_from_slice(bytes);
+        });
+        assert!(r8.some_not_mapped);
+        assert!(!r8.overflow);
+        assert_eq!(out8, "H😀\u{FFFD}!".as_bytes());
+        assert_eq!(r8.written, out8.len());
+        assert_eq!(r8.needed, out8.len());
+
+        let r8_ov = utf16_to_utf8(true, 3, units.iter().copied(), |_, _| {});
+        assert!(r8_ov.overflow);
+        assert_eq!(r8_ov.written, 1);
+        assert_eq!(r8_ov.needed, out8.len());
+
+        let r8_sz = utf16_to_utf8(false, 0, units.iter().copied(), |_, _| unreachable!());
+        assert_eq!(
+            (r8_sz.needed, r8_sz.written, r8_sz.overflow),
+            (out8.len(), 0, false)
+        );
     }
 }

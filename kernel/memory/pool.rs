@@ -586,7 +586,6 @@ impl<T> PoolBox<T> {
     }
 
     /// Fallibly allocate a zero-initialized `T` in the executive pool under `tag`.
-    #[allow(dead_code)]
     pub(crate) fn try_new_zeroed(tag: u32) -> Result<Self, NtError>
     where
         T: nk_pod::FromBytes,
@@ -605,21 +604,18 @@ impl<T> PoolBox<T> {
 
     /// Raw pointer to the owned allocation.
     #[inline]
-    #[allow(dead_code)]
     pub(crate) const fn as_ptr(&self) -> *const T {
         self.ptr.as_ptr()
     }
 
     /// Raw mutable pointer to the owned allocation.
     #[inline]
-    #[allow(dead_code)]
     pub(crate) fn as_mut_ptr(&mut self) -> *mut T {
         self.ptr.as_ptr()
     }
 
     /// Consume the owner without freeing, transferring ownership to the raw pointer.
     #[inline]
-    #[allow(dead_code)]
     pub(crate) fn into_raw(self) -> *mut T {
         let this = ManuallyDrop::new(self);
         this.ptr.as_ptr()
@@ -632,7 +628,6 @@ impl<T> PoolBox<T> {
     /// [`alloc`] block holding an initialized `T` with matching alignment) and
     /// must not be aliased or freed elsewhere.
     #[inline]
-    #[allow(dead_code)]
     pub(crate) unsafe fn from_raw(ptr: *mut T) -> Self {
         let ptr = NonNull::new(ptr).expect("PoolBox::from_raw called with null pointer");
         Self {
@@ -668,7 +663,6 @@ impl<T> Drop for PoolBox<T> {
         if size_of::<T>() > 0 {
             drop(PoolBlock {
                 ptr: self.ptr.cast(),
-                len: size_of::<T>(),
             });
         }
     }
@@ -688,7 +682,6 @@ impl<T> Drop for PoolBox<T> {
 #[must_use]
 pub(crate) struct PoolBlock {
     ptr: NonNull<u8>,
-    len: usize,
 }
 
 impl PoolBlock {
@@ -699,7 +692,7 @@ impl PoolBlock {
         }
         let ptr = NonNull::new(alloc(len.max(1), tag))
             .ok_or(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES))?;
-        Ok(Self { ptr, len })
+        Ok(Self { ptr })
     }
 
     /// Fallibly allocate a zero-initialized `len`-byte pool block under `tag`.
@@ -709,7 +702,7 @@ impl PoolBlock {
         }
         let ptr = NonNull::new(alloc_zeroed(len.max(1), tag))
             .ok_or(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES))?;
-        Ok(Self { ptr, len })
+        Ok(Self { ptr })
     }
 
     /// Allocate a `len`-byte pool block matching `ExAllocatePoolWithTag`
@@ -728,7 +721,7 @@ impl PoolBlock {
         }
         let ptr = NonNull::new(alloc_with_tag(pool_type, len, tag).cast::<u8>())
             .ok_or(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES))?;
-        Ok(Self { ptr, len })
+        Ok(Self { ptr })
     }
 
     /// Fallibly allocate a zero-initialized, physically contiguous `len`-byte
@@ -743,7 +736,7 @@ impl PoolBlock {
         }
         let ptr = NonNull::new(alloc_contiguous(len, tag, within))
             .ok_or(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES))?;
-        Ok(Self { ptr, len })
+        Ok(Self { ptr })
     }
 
     /// Raw pointer to the owned byte block.
@@ -756,13 +749,6 @@ impl PoolBlock {
     #[inline]
     pub(crate) fn as_mut_ptr(&mut self) -> *mut u8 {
         self.ptr.as_ptr()
-    }
-
-    /// Requested byte length of the block.
-    #[inline]
-    #[allow(dead_code)]
-    pub(crate) const fn len(&self) -> usize {
-        self.len
     }
 
     /// Consume the owner without freeing, transferring ownership to the raw pointer.
@@ -781,7 +767,7 @@ impl PoolBlock {
     /// [`alloc_contiguous`]) not otherwise freed or aliased after adoption.
     #[inline]
     pub(crate) unsafe fn adopt(ptr: *mut u8) -> Option<Self> {
-        NonNull::new(ptr).map(|ptr| Self { ptr, len: 0 })
+        NonNull::new(ptr).map(|ptr| Self { ptr })
     }
 
     /// Drop an adopted pool block, or bugcheck `0xC2 BAD_POOL_CALLER` if
@@ -832,7 +818,6 @@ unsafe impl<T: Send + Sync> Sync for PoolArc<T> {}
 
 impl<T> PoolArc<T> {
     /// Fallibly allocate `value` in a reference-counted pool block under `tag`.
-    #[allow(dead_code)]
     pub(crate) fn try_new(tag: u32, value: T) -> Result<Self, NtError> {
         let boxed = PoolBox::try_new(
             tag,
@@ -850,7 +835,6 @@ impl<T> PoolArc<T> {
 
     /// True if `a` and `b` point to the same allocation.
     #[inline]
-    #[allow(dead_code)]
     pub(crate) fn ptr_eq(a: &Self, b: &Self) -> bool {
         a.inner == b.inner
     }
@@ -923,10 +907,8 @@ impl<T> Drop for PoolArc<T> {
 /// Exposes only fallible allocation/growth operations so callers cannot
 /// accidentally trigger an alloc-error abort on user-reachable paths.
 #[derive(Debug)]
-#[allow(dead_code)]
 pub(crate) struct PoolVec<T>(alloc::vec::Vec<T>);
 
-#[allow(dead_code)]
 impl<T> PoolVec<T> {
     /// Empty vector (no allocation).
     pub(crate) const fn new() -> Self {
@@ -936,14 +918,6 @@ impl<T> PoolVec<T> {
     /// Fallibly pre-allocate room for `cap` elements.
     pub(crate) fn try_with_capacity(cap: usize) -> Result<Self, NtError> {
         Ok(Self(crate::rt::try_vec_with_capacity(cap)?))
-    }
-
-    /// Fallibly clone `src` into a new `PoolVec<T>`.
-    pub(crate) fn try_from_slice(src: &[T]) -> Result<Self, NtError>
-    where
-        T: Clone,
-    {
-        Ok(Self(crate::rt::try_clone_slice(src)?))
     }
 
     /// Fallibly reserve capacity for at least `additional` more elements.
@@ -961,6 +935,7 @@ impl<T> PoolVec<T> {
     }
 
     /// Fallibly append all elements of `src`.
+    #[allow(dead_code)] // Called by selftests.
     pub(crate) fn try_extend_from_slice(&mut self, src: &[T]) -> Result<(), NtError>
     where
         T: Copy,
@@ -974,28 +949,8 @@ impl<T> PoolVec<T> {
         self.0.clear();
     }
 
-    pub(crate) fn pop(&mut self) -> Option<T> {
-        self.0.pop()
-    }
-
-    pub(crate) fn remove(&mut self, index: usize) -> T {
-        self.0.remove(index)
-    }
-
     pub(crate) fn swap_remove(&mut self, index: usize) -> T {
         self.0.swap_remove(index)
-    }
-
-    pub(crate) fn retain<F: FnMut(&T) -> bool>(&mut self, f: F) {
-        self.0.retain(f);
-    }
-
-    pub(crate) fn truncate(&mut self, len: usize) {
-        self.0.truncate(len);
-    }
-
-    pub(crate) fn into_vec(self) -> alloc::vec::Vec<T> {
-        self.0
     }
 }
 

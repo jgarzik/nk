@@ -8,9 +8,10 @@
 //! language, and then for a message by number in the table found
 //! ([`find_message`]).
 //!
-//! Which languages are tried for the one asked for is
-//! [`languages`]: the order of the pinned kernel's
-//! `LdrpSearchResourceSection_U`.
+//! Which languages are tried for the one asked for is [`languages`], following
+//! Windows' documented `LdrFindResource_U` / `FindResourceEx` language
+//! fallback order (exact match, neutral sublanguage, neutral language,
+//! English US, first available).
 
 use crate::DataDir;
 

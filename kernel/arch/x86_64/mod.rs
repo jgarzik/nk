@@ -328,6 +328,37 @@ pub(crate) fn stop_others() {
     apic::send_nmi_to_others();
 }
 
+/// Fault-safely read `(rax, rcx, rip)` from a user thread's saved
+/// `KTRAP_FRAME` at `tf_ptr` during a fatal hang stop.
+///
+/// # Safety
+/// Caller must be the sole stopping processor with all peer CPUs settled.
+pub(crate) unsafe fn read_trap_frame_summary(tf_ptr: u64) -> Option<(u64, u64, u64)> {
+    if tf_ptr < 0xFFFF_8000_0000_0000 {
+        return None;
+    }
+    use nk_ntabi::seh::x64::KTRAP_FRAME;
+    let read_u64 = |off: usize| -> Option<u64> {
+        let mut val = 0u64;
+        let src = tf_ptr.checked_add(off as u64)?;
+        // SAFETY: `fault_copy` catches unmapped or stale stack addresses cleanly.
+        unsafe {
+            seh::fault_copy(
+                core::ptr::from_mut(&mut val).cast::<u8>(),
+                src as *const u8,
+                size_of::<u64>(),
+            )
+        }
+        .ok()
+        .map(|()| val)
+    };
+    Some((
+        read_u64(core::mem::offset_of!(KTRAP_FRAME, Rax))?,
+        read_u64(core::mem::offset_of!(KTRAP_FRAME, Rcx))?,
+        read_u64(core::mem::offset_of!(KTRAP_FRAME, Rip))?,
+    ))
+}
+
 /// Take over the boot CPU, processor 0: descriptor tables, exception
 /// vectors, PCR. Prints nothing and takes no lock: it runs before either
 /// works.

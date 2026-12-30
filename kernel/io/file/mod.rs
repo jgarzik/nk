@@ -409,15 +409,6 @@ pub(super) fn alloc_file_object() -> Option<*mut u8> {
     Some(body)
 }
 
-/// Return the [`NkFileExt`] prefix of a referenced `FILE_OBJECT`, tied to the
-/// lifetime of the caller's [`ObRef`](object::ObRef).
-#[allow(dead_code)]
-pub(crate) fn ext(file: &object::ObRef<FILE_OBJECT>) -> Option<&NkFileExt> {
-    // SAFETY: `file` holds a live reference keeping the `FILE_OBJECT` and its
-    // `NkFileExt` prefix alive for the borrow's lifetime.
-    unsafe { ext_raw(file.as_ptr()) }
-}
-
 /// Return the [`NkFileExt`] prefix of an NK-allocated `FILE_OBJECT`, or `None`
 /// if `file` is null or not an OB-managed `FILE_OBJECT` (e.g. a driver's
 /// stack-allocated dummy struct).

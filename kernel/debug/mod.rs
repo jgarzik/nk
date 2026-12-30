@@ -108,13 +108,11 @@ const TRACE_FLAG_LOCK: u32 = 1 << 3;
 static TRACE_MASK: AtomicU32 = AtomicU32::new(0);
 
 /// Whether missing files/keys/ports/info-classes are logged (`trace=miss`).
-#[allow(dead_code)]
 pub(crate) fn trace_miss() -> bool {
     (TRACE_MASK.load(Ordering::Relaxed) & TRACE_FLAG_MISS) != 0
 }
 
 /// Whether successful process primary-token opens are logged (`trace=token`).
-#[allow(dead_code)]
 pub(crate) fn trace_token() -> bool {
     (TRACE_MASK.load(Ordering::Relaxed) & TRACE_FLAG_TOKEN) != 0
 }
@@ -139,7 +137,6 @@ pub(crate) fn trace_lock() -> bool {
 static TRACE_SVC: AtomicBool = AtomicBool::new(false);
 
 /// Whether Ring 3 system calls are logged.
-#[allow(dead_code)]
 pub(crate) fn trace_svc() -> bool {
     TRACE_SVC.load(Ordering::Relaxed)
 }
@@ -550,7 +547,6 @@ fn stop(data: Option<[usize; 5]>, dump_threads: bool, why: fmt::Arguments<'_>) -
 
 /// Print up to 10 resolved return addresses (`image+0xRVA`) scanned from the
 /// current stack page with `prefix` (for `trace=miss` diagnostics).
-#[allow(dead_code)]
 pub(crate) fn dump_stack_trace(prefix: &str) {
     let sp = arch::stack_pointer();
     let start = (sp + 7) & !7;
@@ -694,7 +690,7 @@ unsafe fn dump_fatal_stack() {
         let word = unsafe { (p as *const u64).read_volatile() };
         if word >= 0xFFFF_8000_0000_0000
             // SAFETY: per caller contract, all other CPUs are stopped.
-            && let Some(loc) = unsafe { crate::loader::try_locate_fatal(word) }
+            && let Some(loc) = unsafe { crate::loader::try_locate_code_fatal(word) }
         {
             if printed == 0 {
                 // SAFETY: per caller contract.
@@ -733,7 +729,7 @@ fn thread_state_tag(state: u8) -> &'static str {
 /// halted (`peers_settled_here()`).
 unsafe fn dump_hang_threads_settled() {
     const MAX_THREADS: usize = 96;
-    const MAX_FRAMES: usize = 6;
+    const MAX_FRAMES: usize = 10;
     let mut emitted = 0usize;
     let mut skipped_more = 0usize;
     let mut dump_one = |pid: u64,
@@ -754,6 +750,41 @@ unsafe fn dump_hang_threads_settled() {
             print_forced(format_args!(
                 "HANG-THREAD pid={pid} ({img}) tid={tid} state={tag} prio={prio} wait_obj={wait_obj:#x}"
             ));
+        }
+        if wait_obj >= 0xFFFF_8000_0000_0000 {
+            let mut hdr = [0u8; 8];
+            // SAFETY: `fault_copy` catches unmapped or stale pointers cleanly.
+            if unsafe { crate::arch::seh::fault_copy(hdr.as_mut_ptr(), wait_obj as *const u8, 8) }
+                .is_ok()
+            {
+                let obj_type = hdr[0];
+                let sig = i32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
+                // SAFETY: sole stopping CPU with all peer CPUs settled.
+                unsafe { print_forced(format_args!("(t={obj_type},s={sig})")) };
+            }
+        }
+        if pid != nk_ntabi::process::SYSTEM_PROCESS_ID {
+            let mut tf_ptr = 0u64;
+            let tf_slot = core::ptr::from_ref(thread)
+                .cast::<u8>()
+                .wrapping_add(nk_ntabi::thread::TRAP_FRAME);
+            // SAFETY: `fault_copy` guards against invalid pointers, and all peer CPUs are settled.
+            if unsafe {
+                crate::arch::seh::fault_copy(
+                    core::ptr::from_mut(&mut tf_ptr).cast::<u8>(),
+                    tf_slot,
+                    size_of::<u64>(),
+                )
+            }
+            .is_ok()
+                // SAFETY: sole stopping CPU with all peer CPUs settled.
+                && let Some((reg0, arg0, pc)) = unsafe { arch::read_trap_frame_summary(tf_ptr) }
+            {
+                // SAFETY: sole stopping CPU with all peer CPUs settled.
+                unsafe {
+                    print_forced(format_args!(" tf(svc={reg0:#x},arg0={arg0:#x},pc={pc:#x})"));
+                }
+            }
         }
         if matches!(
             st,
@@ -780,7 +811,7 @@ unsafe fn dump_hang_threads_settled() {
                 let word = u64::from_le_bytes(raw);
                 if word >= 0xFFFF_8000_0000_0000
                     // SAFETY: all peer CPUs are halted.
-                    && let Some(loc) = unsafe { crate::loader::try_locate_fatal(word) }
+                    && let Some(loc) = unsafe { crate::loader::try_locate_code_fatal(word) }
                 {
                     if frames == 0 {
                         // SAFETY: sole stopping CPU.

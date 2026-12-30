@@ -120,10 +120,9 @@ pub(crate) unsafe extern "C" fn IoRegisterDeviceInterface(
 /// - `STATUS_OBJECT_NAME_NOT_FOUND`: no such interface is registered.
 /// - `STATUS_OBJECT_NAME_EXISTS`: enabled already.
 ///
-/// Disabling answers `STATUS_SUCCESS` whatever came of it, as the
-/// pinned kernel's routine turns any failure of a disable into success:
-/// `partmgr.sys` disables an interface it never enabled on each disk it
-/// starts, and fails the start on an error.
+/// Disabling returns `STATUS_SUCCESS` even when the interface was never
+/// enabled (driver-observed via `partmgr.sys`, which disables an unenabled
+/// interface on each disk it starts and fails start on error; see `doc/BUGS.md`).
 ///
 /// # Safety
 /// `link_name` points to a counted string.

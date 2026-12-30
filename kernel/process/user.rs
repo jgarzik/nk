@@ -2,8 +2,6 @@
 //! (`MmCreateTeb`), user stack reservation/commit/guard, initial `CONTEXT`
 //! handoff to `ntdll!LdrInitializeThunk`, and first-process bootstrap.
 
-#![allow(dead_code)]
-
 use super::sysdll::{self, MappedSysDll};
 use crate::arch;
 use crate::arch::seh::Context;
@@ -42,7 +40,6 @@ fn new_unsignaled_notification_event() -> Option<ObRef<nk_ntabi::ke::KEVENT>> {
 pub(crate) struct UserProcessState {
     pub sysdll: MappedSysDll,
     pub peb_va: u64,
-    pub image_base: u64,
     pub entry_va: u64,
     pub image_info: SECTION_IMAGE_INFORMATION,
     pub image_path: Vec<u16>,
@@ -89,7 +86,6 @@ impl UserProcessState {
         Box::new(Self {
             sysdll: MappedSysDll {
                 ntdll_base: 0,
-                ntdll_size: 0,
                 ldr_initialize_thunk: 0,
                 ki_user_apc_dispatcher: 0,
                 ki_user_exception_dispatcher: 0,
@@ -101,7 +97,6 @@ impl UserProcessState {
                 apiset_va: 0,
             },
             peb_va: 0,
-            image_base: 0,
             entry_va: 0,
             image_info: nk_pod::zeroed(),
             image_path: Vec::new(),
@@ -656,7 +651,6 @@ pub(crate) fn create_process_with_params_as(
     let state = Box::new(UserProcessState {
         sysdll: mapped_sysdll,
         peb_va,
-        image_base,
         entry_va: image_base.wrapping_add(u64::from(entry_rva)),
         image_info,
         image_path: image_path_w,
@@ -1073,14 +1067,16 @@ fn finalize_process_exit(proc: &super::process::Process) {
     // Drain any active `PsAcquireProcessExitSynchronization` holders before
     // closing handles and tearing down user virtual mappings.
     proc.wait_exit_rundown();
-    // Close user handles while `W32PROCESS` and user mappings are still
-    // intact so `DesktopCloseProcedure` / `WindowStationCloseProcedure`
-    // observe a valid Win32 process state.
-    crate::object::handle::close_all_handles(proc);
-    // Run Win32 process teardown after every thread has finished
-    // `win32::on_thread_exit` and before `clean_user_mappings` removes the
-    // user address space.
+    // Run Win32 process teardown FIRST (matching Windows `PspExitThread`:
+    // `PspExitProcess` -> `W32pProcessCallout(FALSE)` before `ObKillProcess`),
+    // while every handle owned by `proc` (including `RawInputManager` and
+    // `Composition` objects) still holds `PointerCount >= 1`, so
+    // `DestroyProcessInfo -> RIMOnProcessDestroy -> RIMLockExclusive ->
+    // ObReferenceObjectByPointer` cannot race a zero-refcount object whose
+    // deletion was deferred.
     super::win32::on_process_exit(proc);
+    // Close user handles while user mappings are still intact.
+    crate::object::handle::close_all_handles(proc);
     if let Some(space) = proc.space() {
         space.clean_user_mappings();
     }
@@ -1253,6 +1249,7 @@ pub(crate) fn notify_thread_exit(exit_status: NTSTATUS) {
 
 /// Create a Session-0 user process with `ntdll.dll`, `PEB`, and `ApiSetMap`
 /// mapped, without starting an initial thread.
+#[allow(dead_code)] // Called by selftests.
 pub(crate) fn create_suspended_process(
     info: &BootInfo,
     image_path: &str,

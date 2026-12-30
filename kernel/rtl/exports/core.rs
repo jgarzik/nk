@@ -131,8 +131,8 @@ pub(crate) unsafe extern "C" fn RtlGetVersion(info: *mut RTL_OSVERSIONINFOEXW) -
 }
 
 /// [`RtlNtStatusToDosErrorNoTeb`](https://learn.microsoft.com/en-us/windows/win32/api/winternl/nf-winternl-rtlntstatustodoserror):
-/// the Windows error code for `status`, by the pinned kernel's table
-/// (`nk_rtl::doserror`).
+/// the Windows error code for `status`, verified across all 2^32 status codes
+/// against Windows 10 19045.2006 (`oracle/user/doserror.txt`, `nk_rtl::doserror`).
 pub(crate) extern "C" fn RtlNtStatusToDosErrorNoTeb(status: NTSTATUS) -> u32 {
     nk_rtl::doserror::dos_error(status.cast_unsigned())
 }

@@ -3513,6 +3513,218 @@ nk_harden_ss_end:
             return Err("ThreadIdealProcessor did not persist");
         }
 
+        // Class 22 (0x16) = ThreadIoPriority (4-byte u32),
+        // class 24 (0x18) = ThreadPagePriority (4-byte u32),
+        // class 25 (0x19) = ThreadActualBasePriority (4-byte KPRIORITY),
+        // class 30 (0x1E) = ThreadGroupInformation (16-byte GROUP_AFFINITY),
+        // class 33 (0x21) = ThreadIdealProcessorEx (4-byte PROCESSOR_NUMBER).
+        const THREAD_IO_PRIORITY_CLASS: u32 = 22;
+        const THREAD_PAGE_PRIORITY_CLASS: u32 = 24;
+        const THREAD_ACTUAL_BASE_PRIORITY_CLASS: u32 = 25;
+        const THREAD_GROUP_INFORMATION_CLASS: u32 = 30;
+        const THREAD_IDEAL_PROCESSOR_EX_CLASS: u32 = 33;
+        let mut orig_io = 99u32;
+        let mut io_rl = 0u32;
+        // SAFETY: valid 4-byte kernel buffer for ThreadIoPriority.
+        let st_qio = unsafe {
+            crate::syscall::nt::NtQueryInformationThread(
+                nk_ntabi::ob::Handle::from_raw(cur_th),
+                THREAD_IO_PRIORITY_CLASS,
+                (&raw mut orig_io).cast(),
+                4,
+                &raw mut io_rl,
+            )
+        };
+        let new_io: u32 = 1;
+        // SAFETY: valid 4-byte kernel buffer for ThreadIoPriority set.
+        let st_sio = unsafe {
+            crate::syscall::nt::NtSetInformationThread(
+                nk_ntabi::ob::Handle::from_raw(cur_th),
+                THREAD_IO_PRIORITY_CLASS,
+                (&raw const new_io).cast(),
+                4,
+            )
+        };
+        let mut got_io = 99u32;
+        // SAFETY: valid 4-byte kernel buffer verifying updated I/O priority.
+        let st_qio2 = unsafe {
+            crate::syscall::nt::NtQueryInformationThread(
+                nk_ntabi::ob::Handle::from_raw(cur_th),
+                THREAD_IO_PRIORITY_CLASS,
+                (&raw mut got_io).cast(),
+                4,
+                core::ptr::null_mut(),
+            )
+        };
+        // SAFETY: restore original I/O priority.
+        let st_rio = unsafe {
+            crate::syscall::nt::NtSetInformationThread(
+                nk_ntabi::ob::Handle::from_raw(cur_th),
+                THREAD_IO_PRIORITY_CLASS,
+                (&raw const orig_io).cast(),
+                4,
+            )
+        };
+        if st_qio != STATUS_SUCCESS
+            || io_rl != 4
+            || st_sio != STATUS_SUCCESS
+            || st_qio2 != STATUS_SUCCESS
+            || got_io != new_io
+            || st_rio != STATUS_SUCCESS
+        {
+            return Err("ThreadIoPriority (22) query/set roundtrip failed");
+        }
+        let mut orig_pg = 99u32;
+        let mut pg_rl = 0u32;
+        // SAFETY: valid 4-byte kernel buffer for ThreadPagePriority.
+        let st_qpg = unsafe {
+            crate::syscall::nt::NtQueryInformationThread(
+                nk_ntabi::ob::Handle::from_raw(cur_th),
+                THREAD_PAGE_PRIORITY_CLASS,
+                (&raw mut orig_pg).cast(),
+                4,
+                &raw mut pg_rl,
+            )
+        };
+        let new_pg: u32 = 3;
+        // SAFETY: valid 4-byte kernel buffer for ThreadPagePriority set.
+        let st_spg = unsafe {
+            crate::syscall::nt::NtSetInformationThread(
+                nk_ntabi::ob::Handle::from_raw(cur_th),
+                THREAD_PAGE_PRIORITY_CLASS,
+                (&raw const new_pg).cast(),
+                4,
+            )
+        };
+        let mut got_pg = 99u32;
+        // SAFETY: valid 4-byte kernel buffer verifying updated page priority.
+        let st_qpg2 = unsafe {
+            crate::syscall::nt::NtQueryInformationThread(
+                nk_ntabi::ob::Handle::from_raw(cur_th),
+                THREAD_PAGE_PRIORITY_CLASS,
+                (&raw mut got_pg).cast(),
+                4,
+                core::ptr::null_mut(),
+            )
+        };
+        // SAFETY: restore original page priority.
+        let st_rpg = unsafe {
+            crate::syscall::nt::NtSetInformationThread(
+                nk_ntabi::ob::Handle::from_raw(cur_th),
+                THREAD_PAGE_PRIORITY_CLASS,
+                (&raw const orig_pg).cast(),
+                4,
+            )
+        };
+        if st_qpg != STATUS_SUCCESS
+            || pg_rl != 4
+            || st_spg != STATUS_SUCCESS
+            || st_qpg2 != STATUS_SUCCESS
+            || got_pg != new_pg
+            || st_rpg != STATUS_SUCCESS
+        {
+            return Err("ThreadPagePriority (24) query/set roundtrip failed");
+        }
+        let mut orig_base = 0i32;
+        let mut base_rl = 0u32;
+        // SAFETY: valid 4-byte kernel buffer for ThreadActualBasePriority.
+        let st_qbase = unsafe {
+            crate::syscall::nt::NtQueryInformationThread(
+                nk_ntabi::ob::Handle::from_raw(cur_th),
+                THREAD_ACTUAL_BASE_PRIORITY_CLASS,
+                (&raw mut orig_base).cast(),
+                4,
+                &raw mut base_rl,
+            )
+        };
+        if st_qbase != STATUS_SUCCESS || base_rl != 4 || orig_base <= 0 {
+            return Err("ThreadActualBasePriority (25) query failed");
+        }
+        let new_base = if orig_base == 9 { 8i32 } else { 9i32 };
+        // SAFETY: valid 4-byte kernel buffer for ThreadActualBasePriority set.
+        let st_sbase = unsafe {
+            crate::syscall::nt::NtSetInformationThread(
+                nk_ntabi::ob::Handle::from_raw(cur_th),
+                THREAD_ACTUAL_BASE_PRIORITY_CLASS,
+                (&raw const new_base).cast(),
+                4,
+            )
+        };
+        let mut got_base = 0i32;
+        // SAFETY: valid 4-byte kernel buffer verifying updated base priority.
+        let st_qbase2 = unsafe {
+            crate::syscall::nt::NtQueryInformationThread(
+                nk_ntabi::ob::Handle::from_raw(cur_th),
+                THREAD_ACTUAL_BASE_PRIORITY_CLASS,
+                (&raw mut got_base).cast(),
+                4,
+                core::ptr::null_mut(),
+            )
+        };
+        // SAFETY: restore original base priority.
+        let st_rbase = unsafe {
+            crate::syscall::nt::NtSetInformationThread(
+                nk_ntabi::ob::Handle::from_raw(cur_th),
+                THREAD_ACTUAL_BASE_PRIORITY_CLASS,
+                (&raw const orig_base).cast(),
+                4,
+            )
+        };
+        if st_sbase != STATUS_SUCCESS
+            || st_qbase2 != STATUS_SUCCESS
+            || got_base != new_base
+            || st_rbase != STATUS_SUCCESS
+        {
+            return Err("ThreadActualBasePriority (25) set/query roundtrip failed");
+        }
+        let mut ga = nk_ntabi::interrupt::GROUP_AFFINITY {
+            Mask: 0,
+            Group: 0,
+            Reserved: [0; 3],
+        };
+        let mut ga_rl = 0u32;
+        // SAFETY: valid 16-byte GROUP_AFFINITY kernel buffer for class 30.
+        let st_qga = unsafe {
+            crate::syscall::nt::NtQueryInformationThread(
+                nk_ntabi::ob::Handle::from_raw(cur_th),
+                THREAD_GROUP_INFORMATION_CLASS,
+                (&raw mut ga).cast(),
+                size_of::<nk_ntabi::interrupt::GROUP_AFFINITY>() as u32,
+                &raw mut ga_rl,
+            )
+        };
+        // SAFETY: valid 16-byte GROUP_AFFINITY kernel buffer for class 30 set.
+        let st_sga = unsafe {
+            crate::syscall::nt::NtSetInformationThread(
+                nk_ntabi::ob::Handle::from_raw(cur_th),
+                THREAD_GROUP_INFORMATION_CLASS,
+                (&raw const ga).cast(),
+                size_of::<nk_ntabi::interrupt::GROUP_AFFINITY>() as u32,
+            )
+        };
+        if st_qga != STATUS_SUCCESS
+            || ga_rl != size_of::<nk_ntabi::interrupt::GROUP_AFFINITY>() as u32
+            || ga.Mask == 0
+            || st_sga != STATUS_SUCCESS
+        {
+            return Err("ThreadGroupInformation (30) query/set failed");
+        }
+        let mut proc_num = [0u8; 4];
+        let mut pn_rl = 0u32;
+        // SAFETY: valid 4-byte PROCESSOR_NUMBER kernel buffer for class 33.
+        let st_qpn = unsafe {
+            crate::syscall::nt::NtQueryInformationThread(
+                nk_ntabi::ob::Handle::from_raw(cur_th),
+                THREAD_IDEAL_PROCESSOR_EX_CLASS,
+                proc_num.as_mut_ptr().cast(),
+                4,
+                &raw mut pn_rl,
+            )
+        };
+        if st_qpn != STATUS_SUCCESS || pn_rl != 4 || proc_num[3] != 0 {
+            return Err("ThreadIdealProcessorEx (33) query failed");
+        }
+
         let tname_w: Vec<u16> = "NkHardeningThread".encode_utf16().collect();
         let tname_us = UNICODE_STRING {
             Length: (tname_w.len() * 2) as u16,

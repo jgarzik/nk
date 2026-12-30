@@ -2,10 +2,11 @@
 //! (`BOOT_ENTROPY_LDR_RESULT`, `doc/BOOT.md`), given out once, as
 //! Windows gives it out.
 //!
-//! The pinned kernel's `ExQueryBootEntropyInformation` runs
-//! `ExpInitBootEntropyInformation` once (`RtlRunOnceExecuteOnce`): it
-//! copies the head of the loader's block (the source records and the
-//! seed for `cng.sys`) into the caller's buffer and then wipes that head
+//! `SystemBootEntropyInformation` (class `0x75`, consumed by `cng.sys`'s
+//! `GetBootEntropy`; driver-observed contract, see `doc/BUGS.md`) initializes
+//! once (`RtlRunOnceExecuteOnce`): it copies the head of the loader's block
+//! (the source records and the seed for `cng.sys`) into the caller's buffer
+//! and then wipes that head so the seed is handed out only once.
 //! in the loader's block. Every later call finds the run done and fails
 //! with `STATUS_UNSUCCESSFUL`. The first caller is `cng.sys`, through
 //! `ZwQuerySystemInformation(SystemBootEntropyInformation)`; once the

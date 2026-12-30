@@ -987,7 +987,6 @@ pub(super) fn cancel_synchronous_io_file_core(
 }
 
 /// Core implementation of `NtCreateNamedPipeFile`.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn create_named_pipe_file_core(
     rq: &Requestor<'_>,
     desired_access: u32,
@@ -1087,7 +1086,6 @@ pub(super) fn unlock_file_core(
 }
 
 /// Core implementation of `NtQueryEaFile`.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn query_ea_file_core(
     rq: &Requestor<'_>,
     file_handle: Handle,
@@ -1119,7 +1117,6 @@ pub(super) fn set_ea_file_core(
 }
 
 /// Core implementation of `NtQueryQuotaInformationFile`.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn query_quota_file_core(
     rq: &Requestor<'_>,
     file_handle: Handle,

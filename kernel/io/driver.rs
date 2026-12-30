@@ -707,7 +707,7 @@ impl BuiltinDriverInit<'_> {
 
     /// Raw pointer to the `DRIVER_OBJECT` under initialization (for test
     /// harnesses populating `DriverExtension` fields).
-    #[allow(dead_code)]
+    #[allow(dead_code)] // Called by selftests.
     pub(crate) fn as_ptr(&self) -> *mut DRIVER_OBJECT {
         self.raw.as_ptr()
     }

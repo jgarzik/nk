@@ -162,10 +162,11 @@ pub fn isspace(c: i32) -> i32 {
 }
 
 /// [`iswspace`](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/isspace-iswspace-isspace-l-iswspace-l):
-/// the space flag (8) of the kernel's wide character table, which
-/// classifies only the first 256 characters: the C-locale spaces and the
-/// no-break space (U+00A0) are spaces; every character from U+0100 up is
-/// not, as in the pinned kernel's `iswctype`.
+/// the space flag (8) of Windows' wide character table (`ntdll!iswspace` /
+/// `ntdll!iswctype(_, 8)`), measured across all 65,536 UTF-16 code units on
+/// Windows 10 19045.2006 (`oracle/user/rtl.txt`, `iswspace_all`): the C-locale
+/// spaces (`0x09..=0x0D`, `0x20`) and no-break space (`U+00A0`) return `8`;
+/// every other code unit returns `0`.
 pub fn iswspace(c: u16) -> i32 {
     if matches!(c, 9..=13 | 0x20 | 0xA0) {
         8
@@ -922,5 +923,46 @@ mod tests {
         assert_eq!(scan_s(b"", b"%d", |_| true), -1);
         // Huge `%c` width with `ip > 0` must not overflow `usize`.
         assert_eq!(scan_s(b"xabc", b"x%999999999999999999999999c", |_| true), 0);
+    }
+
+    #[test]
+    fn heapsort_and_bsearch_order_and_lookup() {
+        for input in [
+            vec![],
+            vec![42i32],
+            vec![2, 1],
+            vec![1, 2, 3, 4, 5],
+            vec![9, 7, 5, 3, 1, 0, -2],
+            vec![5, 1, 4, 2, 8, 5, 3, 1, 9, 0, -7, 4],
+        ] {
+            let cell = core::cell::RefCell::new(input.clone());
+            let mut expected = input;
+            expected.sort();
+            let len = expected.len();
+            heapsort(
+                len,
+                |a, b| {
+                    let s = cell.borrow();
+                    s[a].cmp(&s[b]) as i32
+                },
+                |a, b| cell.borrow_mut().swap(a, b),
+            );
+            assert_eq!(cell.into_inner(), expected);
+        }
+
+        let sorted = [10i32, 20, 30, 40, 50, 60];
+        assert_eq!(bsearch(0, |_| 0), None);
+        for (i, &val) in sorted.iter().enumerate() {
+            assert_eq!(
+                bsearch(sorted.len(), |idx| val.cmp(&sorted[idx]) as i32),
+                Some(i)
+            );
+        }
+        for missing in [5i32, 25, 35, 65] {
+            assert_eq!(
+                bsearch(sorted.len(), |idx| missing.cmp(&sorted[idx]) as i32),
+                None
+            );
+        }
     }
 }

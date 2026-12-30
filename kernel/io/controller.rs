@@ -21,8 +21,8 @@ pub(super) use nk_ntabi::io::{
 pub(super) const TAG_CONTROLLER: u32 = u32::from_le_bytes(*b"IoCt");
 pub(super) const DEVICE_QUEUE_OBJECT: i16 = 0x14;
 
-// Verify exact Windows `DEVICE_OBJECT.Queue` (`WAIT_CONTEXT_BLOCK`) layout used
-// by `ntoskrnl!IoAllocateController` and `ntoskrnl!IoFreeController`.
+// Verify `DEVICE_OBJECT.Queue` (`WAIT_CONTEXT_BLOCK`, `wdm.h`) layout used
+// by `IoAllocateController` and `IoFreeController`.
 const _: () = {
     assert!(size_of::<KDEVICE_QUEUE_ENTRY>() <= size_of::<[u64; 3]>());
     assert!(offset_of!(WAIT_CONTEXT_BLOCK, WaitQueueEntry) == 0);

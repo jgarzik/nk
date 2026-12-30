@@ -241,7 +241,6 @@ pub(crate) unsafe fn set_information_as(
     res
 }
 
-#[allow(dead_code)]
 /// Query volume information `class` of the file into `output`
 /// (`IRP_MJ_QUERY_VOLUME_INFORMATION`, what `NtQueryVolumeInformationFile`
 /// sends), using the caller's [`IoBuffer`].
@@ -377,7 +376,6 @@ pub(crate) fn set_volume_information_as(
 }
 
 /// Query extended attributes (`IRP_MJ_QUERY_EA`).
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn query_ea_as(
     rq: &Requestor<'_>,
     handle: u64,
@@ -476,7 +474,6 @@ pub(crate) fn set_ea_captured(
 }
 
 /// Query quota information (`IRP_MJ_QUERY_QUOTA`).
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn query_quota_as(
     rq: &Requestor<'_>,
     handle: u64,
@@ -574,7 +571,6 @@ pub(crate) fn set_quota_captured(
 ///
 /// # Safety
 /// For `KernelMode`, `output` must be valid for its length until return.
-#[allow(clippy::too_many_arguments)]
 pub(crate) unsafe fn query_directory_as(
     handle: u64,
     class: u32,

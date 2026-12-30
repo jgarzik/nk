@@ -153,15 +153,6 @@ impl PageTableRoot {
     }
 }
 
-/// Active target's page-table encoding type.
-#[cfg(target_arch = "x86_64")]
-pub(crate) type PtArch = nk_memory::pt::X86_64;
-#[cfg(target_arch = "aarch64")]
-pub(crate) type PtArch = nk_memory::pt::Aarch64;
-
-/// Architecture-typed page-table entry for the active target.
-pub(crate) type KernelPte = nk_memory::Pte<PtArch>;
-
 /// Single source of truth for exported routines entered through
 /// `nk_with_caller_context` across all architectures.
 ///

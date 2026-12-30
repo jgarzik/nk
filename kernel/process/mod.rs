@@ -471,6 +471,9 @@ enum ThreadSetInput {
     HideFromDebugger,
     ZeroTlsCell(u32),
     IdealProcessor(u32),
+    IoPriority(u32),
+    PagePriority(u32),
+    ActualBasePriority(i32),
     GroupInformation(nk_ntabi::interrupt::GROUP_AFFINITY),
     IdealProcessorEx([u8; 4]),
     NameInformation(alloc::vec::Vec<u16>),
@@ -586,6 +589,45 @@ fn set_information_thread_core(
                     return STATUS_INVALID_PARAMETER;
                 }
                 let _ = thread.set_ideal_processor(flat);
+                STATUS_SUCCESS
+            })
+        }
+        ThreadSetInput::IoPriority(priority) => {
+            // `IO_PRIORITY_HINT`: 0..=2 unprivileged, 3 (`IoPriorityHigh`)
+            // requires `SeIncreaseBasePriorityPrivilege`, 4 (`IoPriorityCritical`)
+            // is kernel-only, >= 5 invalid.
+            if priority >= 5 || (rq.is_user() && priority >= 4) {
+                return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
+            }
+            if priority >= 3 {
+                rq.require_privilege(nk_security::token::SE_INC_BASE_PRIORITY_PRIVILEGE)?;
+            }
+            with_thread::<thread::ThreadSetLimitedInformation>(rq, thread_handle, |thread| {
+                thread.set_io_priority(priority);
+                STATUS_SUCCESS
+            })
+        }
+        ThreadSetInput::PagePriority(priority) => {
+            // `MEMORY_PRIORITY_INFORMATION.MemoryPriority`: 0..=5 (5 = Normal).
+            if priority > 5 {
+                return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
+            }
+            with_thread::<thread::ThreadSetLimitedInformation>(rq, thread_handle, |thread| {
+                thread.set_page_priority(priority);
+                STATUS_SUCCESS
+            })
+        }
+        ThreadSetInput::ActualBasePriority(priority) => {
+            if !info::priority_allowed(priority) {
+                return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
+            }
+            if priority >= 16 {
+                rq.require_privilege(nk_security::token::SE_INC_BASE_PRIORITY_PRIVILEGE)?;
+            }
+            let prio_u8 =
+                u8::try_from(priority).map_err(|_| nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER))?;
+            with_thread::<thread::ThreadSetLimitedInformation>(rq, thread_handle, |thread| {
+                let _ = thread.set_actual_base_priority(prio_u8);
                 STATUS_SUCCESS
             })
         }

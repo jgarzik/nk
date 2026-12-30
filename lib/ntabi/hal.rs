@@ -5,8 +5,8 @@
 //! `HalDispatchTable` is
 //! [`HAL_DISPATCH`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-halexaminembr)
 //! of `ntddk.h`. `HalPrivateDispatchTable` (`HAL_PRIVATE_DISPATCH`) is
-//! in no header; its slots are named by the pinned kernel's public
-//! symbols, against which the list below is checked.
+//! in no header; its slots are verified against Windows 10 19041/19045 public
+//! PDB symbols (`lib/ntabi/pdb.rs`).
 //!
 //! Each list is a macro that hands its slot names, in order, to the
 //! macro it is given: the kernel builds the tables from the same lists.
@@ -127,8 +127,8 @@ macro_rules! hal_private_dispatch_slots {
 
 /// The slots of the table the HAL gives `acpi.sys` in exchange for the
 /// driver's own (`HalInitPowerManagement`): a `PM_DISPATCH_TABLE`,
-/// signature and version and then routines. It is in no header; the
-/// names are those of the routines the pinned kernel's table holds.
+/// signature and version and then routines. Layout verified against Windows 10
+/// 19041/19045 public PDB symbols and `acpi.sys` calls (`lib/ntabi/pdb.rs`).
 #[macro_export]
 macro_rules! hal_acpi_dispatch_slots {
     ($with:ident) => {

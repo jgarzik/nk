@@ -580,4 +580,74 @@ mod tests {
         write_bugcheck_text(&mut mem, fb, &mut oob_col, &mut oob_row, "ignored\n");
         assert_eq!(mem.pixels, snapshot);
     }
+
+    #[test]
+    fn handles_clamping_backspace_short_shadow_and_bugcheck_formatting() {
+        // Huge framebuffer clamps to MAX_COLS x MAX_ROWS; stride < width rejected.
+        let huge = Framebuffer {
+            phys: 0x8000_0000,
+            size: u64::from(4096u32) * u64::from(4096u32) * 4,
+            width: 4096,
+            height: 4096,
+            stride: 4096,
+            format: Framebuffer::PIXEL_FORMAT_BGRX,
+        };
+        let clamped = FbConsole::new(huge).unwrap();
+        assert_eq!((clamped.cols(), clamped.rows()), (MAX_COLS, MAX_ROWS));
+        let bad_stride = Framebuffer {
+            stride: 100,
+            ..huge
+        };
+        assert!(FbConsole::new(bad_stride).is_none());
+
+        // Backspace, auto-wrap, and short shadow-buffer fallback on scroll.
+        let fb = make_fb(24, 32, 24, Framebuffer::PIXEL_FORMAT_BGRX); // 3 cols x 2 rows
+        let mut con = FbConsole::new(fb).unwrap();
+        let mut mem = MemFb::new(24, 32);
+        let mut cells = vec![b' '; con.cell_count()];
+        con.write_str(&mut mem, &mut cells, "AB\x08CDE"); // 'A', 'B', BS->col 1, 'C', 'D' wraps, 'E'
+        assert_eq!(&cells[0..3], b"ACD");
+        assert_eq!(&cells[3..6], b"E  ");
+        // Short shadow buffer falls back to clear on scroll without panicking.
+        let mut short_cells = vec![b' '; 2];
+        con.write_str(&mut mem, &mut short_cells, "123456\n\n");
+
+        // fill_screen / write_bugcheck_text ignore absent or tiny framebuffers.
+        let mut c = 0;
+        let mut r = 0;
+        fill_screen(&mut mem, Framebuffer::NONE, 0);
+        write_bugcheck_text(&mut mem, Framebuffer::NONE, &mut c, &mut r, "nope");
+        let tiny = make_fb(4, 16, 4, Framebuffer::PIXEL_FORMAT_BGRX);
+        write_bugcheck_text(&mut mem, tiny, &mut c, &mut r, "nope");
+
+        // write_bugcheck_text handles \r, \x08, \t (with wrap & bottom stop),
+        // printable auto-wrap, non-ASCII (with wrap & bottom stop), and ignored control bytes.
+        let fb2 = make_fb(32, 32, 32, Framebuffer::PIXEL_FORMAT_BGRX); // 4 cols x 2 rows
+        let mut mem2 = MemFb::new(32, 32);
+        let (mut col, mut row) = (0, 0);
+        write_bugcheck_text(
+            &mut mem2,
+            fb2,
+            &mut col,
+            &mut row,
+            "a\x08\r\x07XY\u{2603}Z\t",
+        );
+        assert_eq!(row, 2);
+
+        // Tab at pending wrap and non-ASCII wrapping onto last row / past bottom.
+        let (mut col2, mut row2) = (4, 0);
+        write_bugcheck_text(&mut mem2, fb2, &mut col2, &mut row2, "\t");
+        assert_eq!(row2, 2);
+
+        let (mut col3, mut row3) = (4, 0);
+        write_bugcheck_text(&mut mem2, fb2, &mut col3, &mut row3, "\u{2603}ABC\u{2603}");
+        assert_eq!(row3, 2);
+
+        let (mut col4, mut row4) = (4, 1);
+        write_bugcheck_text(&mut mem2, fb2, &mut col4, &mut row4, "\t");
+        assert_eq!(row4, 2);
+        let (mut col5, mut row5) = (4, 1);
+        write_bugcheck_text(&mut mem2, fb2, &mut col5, &mut row5, "A");
+        assert_eq!(row5, 2);
+    }
 }

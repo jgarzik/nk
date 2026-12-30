@@ -179,7 +179,6 @@ fn snapshot_acquired<T: Copy + PartialEq>(
 /// # Safety
 /// `create_info` (if `Some`) and its embedded `UNICODE_STRING` pointers are valid
 /// for the call.
-#[allow(dead_code)]
 pub(crate) unsafe fn dispatch_process(
     process: &super::process::Process,
     parent_pid: u64,
@@ -252,7 +251,6 @@ pub(crate) unsafe fn dispatch_process(
 }
 
 /// Dispatch registered thread-creation or thread-exit notify routines at `PASSIVE_LEVEL`.
-#[allow(dead_code)]
 pub(crate) fn dispatch_thread(pid: u64, tid: u64, create: bool) {
     let snapshot = {
         let tables = TABLES.lock();

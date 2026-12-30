@@ -19,16 +19,6 @@ use nk_ntabi::ob::{OBJ_EXCLUSIVE, OBJ_INHERIT, OBJ_OPENIF};
 #[cfg(feature = "selftest")]
 use nk_ntabi::ob::{OBJ_OPENLINK, OBJ_PERMANENT};
 
-/// Whether the object `body` is of the type `ty`.
-///
-/// # Safety
-/// The caller holds a reference to `body`.
-#[allow(dead_code)]
-pub(super) unsafe fn is(body: *mut u8, ty: &'static object::ObjectType) -> bool {
-    // SAFETY: per the contract.
-    core::ptr::eq(unsafe { object::type_of(body) }, ty)
-}
-
 /// Core of `NtCreateDirectoryObject` / `NtCreateDirectoryObjectEx` on
 /// already-captured object attributes. A new directory's shadow is `shadow`;
 /// one that `OBJ_OPENIF` finds keeps its own. `publish_or_clear` is invoked
@@ -869,7 +859,6 @@ fn query_types(
 }
 
 /// Core of `NtQueryObject`.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn query_object_core(
     rq: &Requestor<'_>,
     object_handle: Handle,

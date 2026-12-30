@@ -371,7 +371,6 @@ unsafe extern "C" fn PutDmaAdapter(adapter: *mut DMA_ADAPTER) {
 ///
 /// # Safety
 /// As [`own`]; `logical_address` is valid for a write.
-#[allow(clippy::too_many_arguments, reason = "mirrors WDM signature")]
 unsafe fn common_buffer(
     adapter: *mut DMA_ADAPTER,
     minimum_address: *const i64,

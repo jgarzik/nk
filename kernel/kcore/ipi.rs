@@ -140,7 +140,6 @@ pub(crate) fn call_ref<T: Sync>(processors: CpuSet, data: &T, routine: fn(&T)) {
 
 /// Run `routine(argument)` on every running processor.
 // Called from arch/x86_64 TLB/cache broadcast and selftests; unused on aarch64 OS builds.
-#[allow(dead_code)]
 pub(crate) fn call_all(routine: Routine, argument: usize) {
     call(smp::online_set(), routine, argument);
 }

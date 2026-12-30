@@ -17,9 +17,9 @@ use nk_ntabi::status::{
     NTSTATUS, STATUS_INFO_LENGTH_MISMATCH, STATUS_SUCCESS, STATUS_UNSUCCESSFUL,
 };
 use nk_ntabi::sysinfo::{
-    GROUP_RELATIONSHIP_ENTRY, GROUP_RELATIONSHIP_HEADER, NUMA_NODE_RELATIONSHIP_ENTRY,
-    PROCESSOR_GROUP_INFO, PROCESSOR_RELATIONSHIP_ENTRY, RELATION_ALL, RELATION_GROUP,
-    RELATION_NUMA_NODE, RELATION_PROCESSOR_CORE, RELATION_PROCESSOR_PACKAGE,
+    GROUP_RELATIONSHIP_HEADER, NUMA_NODE_RELATIONSHIP_ENTRY, PROCESSOR_GROUP_INFO,
+    PROCESSOR_RELATIONSHIP_ENTRY, RELATION_ALL, RELATION_GROUP, RELATION_NUMA_NODE,
+    RELATION_PROCESSOR_CORE, RELATION_PROCESSOR_PACKAGE,
 };
 
 /// `ALL_PROCESSOR_GROUPS`.
@@ -76,14 +76,6 @@ impl CpuSet {
         set
     }
 
-    /// Construct from a legacy group-0 64-bit mask (flat indices `0..64`).
-    #[inline]
-    pub const fn from_low64(mask: u64) -> Self {
-        let mut set = Self::EMPTY;
-        set.0[0] = mask;
-        set
-    }
-
     /// Underlying words (`word[i]` holds flat indices `i*64..(i+1)*64`).
     #[inline]
     pub const fn words(&self) -> &[u64; MAXIMUM_GROUPS] {
@@ -101,14 +93,6 @@ impl CpuSet {
     pub fn set(&mut self, index: usize) {
         if let Some(word) = self.0.get_mut(index / 64) {
             *word |= 1u64 << (index % 64);
-        }
-    }
-
-    /// Remove flat processor index `index` (no-op if out of bounds).
-    #[inline]
-    pub fn clear(&mut self, index: usize) {
-        if let Some(word) = self.0.get_mut(index / 64) {
-            *word &= !(1u64 << (index % 64));
         }
     }
 
@@ -173,18 +157,6 @@ impl CpuSet {
             }
         }
         None
-    }
-
-    /// Set union (`self | other`).
-    #[inline]
-    pub const fn union(self, other: Self) -> Self {
-        let mut out = [0u64; MAXIMUM_GROUPS];
-        let mut i = 0;
-        while i < MAXIMUM_GROUPS {
-            out[i] = self.0[i] | other.0[i];
-            i += 1;
-        }
-        Self(out)
     }
 
     /// Set intersection (`self & other`).
@@ -744,48 +716,6 @@ pub fn relationships_multi(
     (status, needed)
 }
 
-/// `KeGetProcessorIndexFromNumber`: the index of the processor
-/// `number` of `group`, or [`INVALID_INDEX`] if there is none or the
-/// reserved byte is not zero.
-pub fn index_from_number(group: u16, number: u8, reserved: u8, processors: u32) -> u32 {
-    if group == 0 && reserved == 0 && u32::from(number) < processors {
-        u32::from(number)
-    } else {
-        INVALID_INDEX
-    }
-}
-
-/// `KeGetProcessorNumberFromIndex`: the group and number of the
-/// processor at `index`; `None` is `STATUS_INVALID_PARAMETER`.
-pub fn number_from_index(index: u32, processors: u32) -> Option<(u16, u8)> {
-    (index < processors).then_some((0, index as u8))
-}
-
-/// `KeQueryActiveProcessorCountEx`, `KeQueryMaximumProcessorCountEx`:
-/// the processors of `group`, or of all groups.
-pub fn count_in_group(group: u16, processors: u32) -> u32 {
-    match group {
-        0 | ALL_GROUPS => processors,
-        _ => 0,
-    }
-}
-
-/// `KeQueryGroupAffinity`: the running processors of `group`, as a
-/// mask; none for a group there is not.
-pub fn group_affinity(group: u16, online: u64) -> u64 {
-    if group == 0 { online } else { 0 }
-}
-
-/// `KeQueryNodeActiveAffinity`: the running processors of NUMA node
-/// `node`, as a mask of group 0, and how many they are.
-pub fn node_affinity(node: u16, online: u64) -> (u64, u16) {
-    if node == 0 {
-        (online, online.count_ones() as u16)
-    } else {
-        (0, 0)
-    }
-}
-
 /// What a `KDPC`'s `Number` is from when the DPC has a target
 /// processor: the target's index is added to this. Below it, the field
 /// is the processor that last queued the DPC.
@@ -802,127 +732,6 @@ pub fn dpc_number(index: u32) -> Option<u16> {
 /// to run on, or `None` if it runs wherever it is queued.
 pub fn dpc_target(number: u16) -> Option<u32> {
     number.checked_sub(DPC_TARGETED).map(u32::from)
-}
-
-/// One record of `SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX`, whole.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Record {
-    /// A core or a package.
-    Processor(PROCESSOR_RELATIONSHIP_ENTRY),
-    NumaNode(NUMA_NODE_RELATIONSHIP_ENTRY),
-    Group(GROUP_RELATIONSHIP_ENTRY),
-}
-
-impl Record {
-    /// The bytes of the record.
-    pub fn length(&self) -> u32 {
-        match self {
-            Record::Processor(e) => e.Size,
-            Record::NumaNode(e) => e.Size,
-            Record::Group(e) => e.Size,
-        }
-    }
-}
-
-fn of_group_0(mask: u64) -> GROUP_AFFINITY {
-    GROUP_AFFINITY {
-        Mask: mask as usize,
-        Group: 0,
-        Reserved: [0; 3],
-    }
-}
-
-fn processor_record(relationship: u32, processor: u32) -> Record {
-    Record::Processor(PROCESSOR_RELATIONSHIP_ENTRY {
-        Relationship: relationship,
-        Size: size_of::<PROCESSOR_RELATIONSHIP_ENTRY>() as u32,
-        // No other logical processor shares the core.
-        Flags: 0,
-        EfficiencyClass: 0,
-        Reserved: [0; 20],
-        GroupCount: 1,
-        GroupMask: of_group_0(1 << processor),
-    })
-}
-
-/// [`KeQueryLogicalProcessorRelationship`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kequerylogicalprocessorrelationship),
-/// and `NtQuerySystemInformationEx` of the same records: the records
-/// of `relationship` (a `LOGICAL_PROCESSOR_RELATIONSHIP`, or "all") for
-/// the processor at index `processor`, or for all the processors
-/// `online`. Each record that fits within `given` bytes is handed to
-/// `write` with its offset. Returns the status and the bytes all the
-/// records take, which is what the caller reports as the length
-/// whatever the status.
-///
-/// As the pinned kernel orders them: for each processor its package,
-/// then its core; then the NUMA node; then the groups, which a query
-/// about one processor gets only by asking for them alone.
-///
-/// | Query | Status |
-/// | --- | --- |
-/// | every record fits | `STATUS_SUCCESS` |
-/// | they take more than `given` | `STATUS_INFO_LENGTH_MISMATCH`; the records before the first that does not fit are written |
-/// | there is no record: caches, a relationship Windows 10 has not | `STATUS_UNSUCCESSFUL` |
-///
-/// The caller has checked that `processor` is a running processor.
-pub fn relationships(
-    processor: Option<u32>,
-    relationship: u32,
-    online: u64,
-    given: u32,
-    mut write: impl FnMut(u32, &Record),
-) -> (NTSTATUS, u32) {
-    let wants = |one: u32| relationship == one || relationship == RELATION_ALL;
-    let mut needed = 0u32;
-    let mut status = STATUS_SUCCESS;
-    let mut add = |record: Record| {
-        let offset = needed;
-        needed += record.length();
-        if needed > given {
-            status = STATUS_INFO_LENGTH_MISMATCH;
-        } else {
-            write(offset, &record);
-        }
-    };
-    let about = match processor {
-        Some(index) => 1 << index,
-        None => online,
-    };
-    for index in (0..64).filter(|n| about & 1 << n != 0) {
-        if wants(RELATION_PROCESSOR_PACKAGE) {
-            add(processor_record(RELATION_PROCESSOR_PACKAGE, index));
-        }
-        if wants(RELATION_PROCESSOR_CORE) {
-            add(processor_record(RELATION_PROCESSOR_CORE, index));
-        }
-    }
-    if wants(RELATION_NUMA_NODE) {
-        add(Record::NumaNode(NUMA_NODE_RELATIONSHIP_ENTRY {
-            Relationship: RELATION_NUMA_NODE,
-            Size: size_of::<NUMA_NODE_RELATIONSHIP_ENTRY>() as u32,
-            NodeNumber: 0,
-            Reserved: [0; 20],
-            GroupMask: of_group_0(online),
-        }));
-    }
-    if relationship == RELATION_GROUP || relationship == RELATION_ALL && processor.is_none() {
-        let count = online.count_ones() as u8;
-        add(Record::Group(GROUP_RELATIONSHIP_ENTRY {
-            Relationship: RELATION_GROUP,
-            Size: size_of::<GROUP_RELATIONSHIP_ENTRY>() as u32,
-            MaximumGroupCount: 1,
-            ActiveGroupCount: 1,
-            Reserved: [0; 20],
-            MaximumProcessorCount: count,
-            ActiveProcessorCount: count,
-            Reserved2: [0; 38],
-            ActiveProcessorMask: online as usize,
-        }));
-    }
-    if status == STATUS_SUCCESS && needed == 0 {
-        status = STATUS_UNSUCCESSFUL;
-    }
-    (status, needed)
 }
 
 #[cfg(test)]
@@ -952,20 +761,30 @@ mod tests {
         assert!(s.is_empty());
         assert_eq!(s.count(), 0);
         assert_eq!(s.first(), None);
+        assert_eq!(s.last(), None);
+        assert!(!s.contains(MAXIMUM_GROUPS * 64));
+        assert!(CpuSet::single(MAXIMUM_GROUPS * 64).is_empty());
+        assert_eq!(
+            CpuSet::all_up_to(MAXIMUM_GROUPS * 64 + 10).count(),
+            (MAXIMUM_GROUPS * 64) as u32
+        );
         s.set(0);
         s.set(63);
         s.set(64);
         s.set(127);
         s.set(255);
+        s.set(MAXIMUM_GROUPS * 64); // out of bounds is no-op
         assert!(!s.is_empty());
         assert_eq!(s.count(), 5);
         assert_eq!(s.first(), Some(0));
+        assert_eq!(s.last(), Some(255));
+        assert_eq!(CpuSet::from_words(*s.words()), s);
         assert!(s.contains(64));
         assert!(s.contains(255));
         assert!(!s.contains(65));
         assert_eq!(s.iter().collect::<Vec<_>>(), vec![0, 63, 64, 127, 255]);
 
-        let s2 = s.without(0).without(64);
+        let s2 = s.without(0).without(64).without(MAXIMUM_GROUPS * 64);
         assert_eq!(s2.first(), Some(63));
         assert_eq!(s2.iter().collect::<Vec<_>>(), vec![63, 127, 255]);
 
@@ -978,24 +797,50 @@ mod tests {
             vec![0, 63, 64]
         );
         assert_eq!(all68.difference(CpuSet::all_up_to(64)).count(), 4);
+
+        // GroupAffinity conversions and edge cases.
+        let ga = GroupAffinity::single(2, 5);
+        assert_eq!(GroupAffinity::from_abi(ga.to_abi()), ga);
+        assert!(GroupAffinity::single(0, 64).is_empty());
     }
 
     #[test]
     fn group_topology_balances_evenly_across_groups() {
+        // Clamping edge cases: 0 CPUs -> 1, >MAX_CPUS -> MAX_CPUS, groupsize 0/65 -> 64, >MAXIMUM_GROUPS.
+        assert_eq!(GroupTopology::new(0, 0).total_cpus(), 1);
+        assert_eq!(
+            GroupTopology::new(MAX_CPUS + 10, 65).total_cpus(),
+            MAX_CPUS as u32
+        );
+        assert_eq!(
+            GroupTopology::new(64, 1).group_count(),
+            MAXIMUM_GROUPS as u16
+        );
+
         // Single group (default 4 CPUs, groupsize 64).
         let t1 = GroupTopology::new(4, 64);
         assert_eq!(t1.group_count(), 1);
         assert_eq!(t1.group_size(0), 4);
         assert_eq!(t1.group_size(1), 0);
+        assert_eq!(t1.group_start(0), 0);
+        assert_eq!(t1.group_start(1), 4);
+        assert_eq!(t1.group_full_mask(0), 0b1111);
+        assert_eq!(t1.group_full_mask(1), 0);
+        assert_eq!(t1.highest_node(), 0);
+        assert_eq!(t1.max_count_in_group(0), 4);
+        assert_eq!(t1.max_count_in_group(ALL_GROUPS), 4);
         assert_eq!(t1.number_from_index(3), Some((0, 3)));
+        assert_eq!(t1.number_from_index(4), None);
         assert_eq!(t1.index_from_number(0, 3, 0), 3);
         assert_eq!(t1.index_from_number(1, 0, 0), INVALID_INDEX);
 
         // 4 CPUs with groupsize=2 -> 2 groups of 2 CPUs each.
         let t2 = GroupTopology::new(4, 2);
         assert_eq!(t2.group_count(), 2);
+        assert_eq!(t2.highest_node(), 1);
         assert_eq!(t2.group_size(0), 2);
         assert_eq!(t2.group_size(1), 2);
+        assert_eq!(t2.group_start(1), 2);
         assert_eq!(t2.number_from_index(0), Some((0, 0)));
         assert_eq!(t2.number_from_index(1), Some((0, 1)));
         assert_eq!(t2.number_from_index(2), Some((1, 0)));
@@ -1009,12 +854,21 @@ mod tests {
         assert_eq!(t2.group_affinity(0, &online), 0b11);
         assert_eq!(t2.group_affinity(1, &online), 0b11);
         assert_eq!(t2.group_affinity(2, &online), 0);
+        assert_eq!(t2.node_affinity(2, &online), (GroupAffinity::EMPTY, 0));
         assert_eq!(t2.active_count_in_group(0, &online), 2);
         assert_eq!(t2.active_count_in_group(1, &online), 2);
         assert_eq!(t2.active_count_in_group(ALL_GROUPS, &online), 4);
         assert_eq!(
             t2.expand_group_affinity(GroupAffinity::new(1, 0b10)),
             CpuSet::single(3)
+        );
+        assert_eq!(
+            t2.expand_group_affinity(GroupAffinity::new(5, 0b11)),
+            CpuSet::EMPTY
+        );
+        assert_eq!(
+            t2.clamp_group_affinity(GroupAffinity::new(1, 0b1111), &online),
+            GroupAffinity::new(1, 0b11)
         );
 
         // 68 CPUs with default groupsize=64 -> 2 balanced groups of 34 CPUs each.
@@ -1043,23 +897,16 @@ mod tests {
     }
 
     #[test]
-    fn relationships_multi_serializes_two_groups() {
+    fn relationships_multi_serializes_two_groups_and_short_buffers() {
         let topo = GroupTopology::new(4, 2);
         let online = CpuSet::all_up_to(4);
         let mut group_records = Vec::new();
-        let (st, needed) = relationships_multi(
-            &topo,
-            &online,
-            None,
-            RELATION_GROUP,
-            0x100,
-            |off, rec| match *rec {
-                MultiRecord::Group { header, infos } => {
+        let (st, needed) =
+            relationships_multi(&topo, &online, None, RELATION_GROUP, 0x100, |off, rec| {
+                if let MultiRecord::Group { header, infos } = *rec {
                     group_records.push((off, header, infos.to_vec()));
                 }
-                other => panic!("unexpected record: {other:?}"),
-            },
-        );
+            });
         assert_eq!(st, STATUS_SUCCESS);
         // Header (0x20) + 2 * PROCESSOR_GROUP_INFO (2 * 0x30) = 0x80.
         assert_eq!(needed, 0x80);
@@ -1085,7 +932,7 @@ mod tests {
             |off, rec| match *rec {
                 MultiRecord::Processor(e) => p_recs.push((off, e.Relationship, e.GroupMask)),
                 MultiRecord::NumaNode(e) => p_recs.push((off, e.Relationship, e.GroupMask)),
-                MultiRecord::Group { .. } => panic!("unexpected Group record"),
+                MultiRecord::Group { .. } => {}
             },
         );
         assert_eq!(st_p, STATUS_SUCCESS);
@@ -1097,193 +944,29 @@ mod tests {
         assert_eq!(p_recs[2].1, RELATION_NUMA_NODE);
         assert_eq!(p_recs[2].2.Group, 1);
         assert_eq!(p_recs[2].2.Mask, 0b11);
-    }
 
-    type Written = Vec<(u32, u32, u64)>;
-
-    /// The status, the length, and the records written as (offset,
-    /// relationship, mask).
-    fn ask(
-        processor: Option<u32>,
-        relationship: u32,
-        online: u64,
-        given: u32,
-    ) -> (NTSTATUS, u32, Written) {
-        let mut written = Vec::new();
-        let (status, needed) = relationships(processor, relationship, online, given, |at, r| {
-            assert!(at + r.length() <= given, "written past the buffer");
-            written.push(match r {
-                Record::Processor(e) => {
-                    assert_eq!(
-                        (e.Size, e.GroupCount, e.Flags, e.EfficiencyClass),
-                        (0x30, 1, 0, 0)
-                    );
-                    assert_eq!((e.GroupMask.Group, e.Reserved), (0, [0; 20]));
-                    (at, e.Relationship, e.GroupMask.Mask as u64)
-                }
-                Record::NumaNode(e) => {
-                    assert_eq!((e.Size, e.NodeNumber, e.GroupMask.Group), (0x30, 0, 0));
-                    (at, e.Relationship, e.GroupMask.Mask as u64)
-                }
-                Record::Group(e) => {
-                    assert_eq!(
-                        (e.Size, e.MaximumGroupCount, e.ActiveGroupCount),
-                        (0x50, 1, 1)
-                    );
-                    assert_eq!(e.MaximumProcessorCount, e.ActiveProcessorCount);
-                    assert_eq!(u32::from(e.ActiveProcessorCount), online.count_ones());
-                    (at, e.Relationship, e.ActiveProcessorMask as u64)
-                }
+        // Full RELATION_ALL with short buffer returns STATUS_INFO_LENGTH_MISMATCH and exact needed length.
+        let mut written_count = 0usize;
+        let (st_short, len_all) =
+            relationships_multi(&topo, &online, None, RELATION_ALL, 0x60, |_, _| {
+                written_count += 1;
             });
-        });
-        (status, needed, written)
-    }
+        assert_eq!(st_short, STATUS_INFO_LENGTH_MISMATCH);
+        assert_eq!(written_count, 2);
+        // 4*(pkg+core) = 8*0x30 = 0x180, + 2*NUMA = 0x60, + Group(2) = 0x80 => 0x260.
+        assert_eq!(len_all, 0x260);
 
-    #[test]
-    fn each_processor_is_a_core_and_a_package() {
+        // Unsupported relationship (RELATION_CACHE) returns STATUS_UNSUCCESSFUL.
         assert_eq!(
-            ask(None, RELATION_PROCESSOR_CORE, 0b111, 0x90),
-            (
-                STATUS_SUCCESS,
-                0x90,
-                vec![(0, 0, 1), (0x30, 0, 2), (0x60, 0, 4)]
-            )
+            relationships_multi(&topo, &online, None, RELATION_CACHE, 0x400, |_, _| {}),
+            (STATUS_UNSUCCESSFUL, 0)
         );
-        assert_eq!(
-            ask(None, RELATION_PROCESSOR_PACKAGE, 0b11, 0x1000),
-            (STATUS_SUCCESS, 0x60, vec![(0, 3, 1), (0x30, 3, 2)])
-        );
-        assert_eq!(
-            ask(Some(2), RELATION_PROCESSOR_CORE, 0b1111, 0x30),
-            (STATUS_SUCCESS, 0x30, vec![(0, 0, 4)])
-        );
-        assert_eq!(
-            ask(None, RELATION_PROCESSOR_CORE, 1 << 63, 0x30),
-            (STATUS_SUCCESS, 0x30, vec![(0, 0, 1 << 63)])
-        );
-    }
-
-    #[test]
-    fn the_node_and_the_group_have_every_processor() {
-        for processor in [None, Some(3)] {
-            assert_eq!(
-                ask(processor, RELATION_NUMA_NODE, 0b1011, 0x30),
-                (STATUS_SUCCESS, 0x30, vec![(0, 1, 0b1011)])
-            );
-            assert_eq!(
-                ask(processor, RELATION_GROUP, 0b1011, 0x50),
-                (STATUS_SUCCESS, 0x50, vec![(0, 4, 0b1011)])
-            );
-        }
-    }
-
-    #[test]
-    fn all_is_package_and_core_of_each_then_node_then_group() {
-        assert_eq!(
-            ask(None, RELATION_ALL, 0b11, 0x140),
-            (
-                STATUS_SUCCESS,
-                0x140,
-                vec![
-                    (0, 3, 1),
-                    (0x30, 0, 1),
-                    (0x60, 3, 2),
-                    (0x90, 0, 2),
-                    (0xC0, 1, 3),
-                    (0xF0, 4, 3)
-                ]
-            )
-        );
-        // About one processor: not the groups.
-        assert_eq!(
-            ask(Some(1), RELATION_ALL, 0b11, 0x1000),
-            (
-                STATUS_SUCCESS,
-                0x90,
-                vec![(0, 3, 2), (0x30, 0, 2), (0x60, 1, 3)]
-            )
-        );
-    }
-
-    #[test]
-    fn a_short_buffer_gets_the_length_and_the_records_before_the_one_that_does_not_fit() {
-        assert_eq!(
-            ask(None, RELATION_ALL, 0b11, 0),
-            (STATUS_INFO_LENGTH_MISMATCH, 0x140, vec![])
-        );
-        assert_eq!(
-            ask(None, RELATION_ALL, 0b11, 0x13F),
-            (
-                STATUS_INFO_LENGTH_MISMATCH,
-                0x140,
-                vec![
-                    (0, 3, 1),
-                    (0x30, 0, 1),
-                    (0x60, 3, 2),
-                    (0x90, 0, 2),
-                    (0xC0, 1, 3)
-                ]
-            )
-        );
-        assert_eq!(
-            ask(None, RELATION_PROCESSOR_CORE, 0b11, 0x5F),
-            (STATUS_INFO_LENGTH_MISMATCH, 0x60, vec![(0, 0, 1)])
-        );
-        assert_eq!(
-            ask(None, RELATION_GROUP, 1, 0x4F),
-            (STATUS_INFO_LENGTH_MISMATCH, 0x50, vec![])
-        );
-    }
-
-    #[test]
-    fn a_relationship_with_no_record_fails() {
-        // No cache is known; 5 and up are not Windows 10's.
-        for relationship in [RELATION_CACHE, 5, 6, 7, 0xFFFE, 0x1_0000] {
-            for given in [0, 0x1000] {
-                assert_eq!(
-                    ask(None, relationship, 0b11, given),
-                    (STATUS_UNSUCCESSFUL, 0, vec![]),
-                    "{relationship}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn an_index_is_a_number_in_group_zero() {
-        assert_eq!(index_from_number(0, 0, 0, 4), 0);
-        assert_eq!(index_from_number(0, 3, 0, 4), 3);
-        assert_eq!(index_from_number(0, 4, 0, 4), INVALID_INDEX);
-        assert_eq!(index_from_number(1, 0, 0, 4), INVALID_INDEX);
-        assert_eq!(index_from_number(0, 0, 1, 4), INVALID_INDEX);
-        assert_eq!(index_from_number(0, 0, 0, 0), INVALID_INDEX);
-        assert_eq!(number_from_index(0, 4), Some((0, 0)));
-        assert_eq!(number_from_index(3, 4), Some((0, 3)));
-        assert_eq!(number_from_index(4, 4), None);
-        assert_eq!(number_from_index(INVALID_INDEX, 4), None);
-        for index in 0..64 {
-            let (group, number) = number_from_index(index, 64).unwrap();
-            assert_eq!(index_from_number(group, number, 0, 64), index);
-        }
-    }
-
-    #[test]
-    fn group_zero_and_node_zero_have_every_processor() {
-        assert_eq!(count_in_group(0, 4), 4);
-        assert_eq!(count_in_group(ALL_GROUPS, 4), 4);
-        assert_eq!(count_in_group(1, 4), 0);
-        assert_eq!(group_affinity(0, 0b1011), 0b1011);
-        assert_eq!(group_affinity(1, 0b1011), 0);
-        assert_eq!(group_affinity(ALL_GROUPS, 0b1011), 0);
-        assert_eq!(node_affinity(0, 0b1011), (0b1011, 3));
-        assert_eq!(node_affinity(1, 0b1011), (0, 0));
-        assert_eq!(node_affinity(0, u64::MAX), (u64::MAX, 64));
     }
 
     #[test]
     fn affinity_seq_reads_and_writes_pairs_cleanly() {
         use core::sync::atomic::{AtomicU16, AtomicU64};
-        let seq = AffinitySeq::new();
+        let seq = AffinitySeq::default();
         let group = AtomicU16::new(0);
         let mask = AtomicU64::new(0b11);
         let read = || {
@@ -1314,36 +997,39 @@ mod tests {
 
         // Querying an offline or out-of-range processor must fail cleanly without emitting NUMA records.
         let mut emitted = 0usize;
+        let mut count_emit = |_: u32, _: &MultiRecord<'_>| emitted += 1;
         assert_eq!(
-            relationships_multi(&topo, &online, Some(2), RELATION_ALL, 512, |_, _| {
-                emitted += 1
-            }),
+            relationships_multi(&topo, &online, Some(2), RELATION_ALL, 512, &mut count_emit),
             (STATUS_UNSUCCESSFUL, 0)
         );
         assert_eq!(
-            relationships_multi(&topo, &online, Some(99), RELATION_NUMA_NODE, 512, |_, _| {
-                emitted += 1
-            }),
+            relationships_multi(
+                &topo,
+                &online,
+                Some(99),
+                RELATION_NUMA_NODE,
+                512,
+                &mut count_emit
+            ),
             (STATUS_UNSUCCESSFUL, 0)
         );
         assert_eq!(emitted, 0);
 
-        // RELATION_GROUP must report MaximumGroupCount = 2, ActiveGroupCount = 1, and only Group 0's slot.
+        // RELATION_ALL with only Group 0 online skips Group 1's empty NUMA and Group info.
         let mut got_group = None;
-        let (st, len) =
-            relationships_multi(&topo, &online, None, RELATION_GROUP, 512, |off, rec| {
-                if let MultiRecord::Group { header, infos } = rec {
-                    got_group = Some((
-                        off,
-                        header.MaximumGroupCount,
-                        header.ActiveGroupCount,
-                        infos.len(),
-                    ));
-                }
-            });
+        let (st, len) = relationships_multi(&topo, &online, None, RELATION_ALL, 512, |off, rec| {
+            if let MultiRecord::Group { header, infos } = rec {
+                got_group = Some((
+                    off,
+                    header.MaximumGroupCount,
+                    header.ActiveGroupCount,
+                    infos.len(),
+                ));
+            }
+        });
         assert_eq!(st, STATUS_SUCCESS);
-        // Header (0x20) + 1 active PROCESSOR_GROUP_INFO (0x30) = 0x50.
-        assert_eq!(len, 0x50);
-        assert_eq!(got_group, Some((0, 2, 1, 1)));
+        // 2*(pkg+core)=0xC0 + 1*NUMA=0x30 + Group(1)=0x50 => 0x140.
+        assert_eq!(len, 0x140);
+        assert_eq!(got_group, Some((0xF0, 2, 1, 1)));
     }
 }

@@ -12,7 +12,7 @@
 //! table (`TTBR0_EL1`) belongs wholly to this process and all `0..512` slots
 //! are freed on teardown.
 
-use super::{DecodedPte, PAGE_SIZE, Pa, alloc_frames, free_frames, phys_to_virt};
+use super::{PAGE_SIZE, Pa, alloc_frames, free_frames, phys_to_virt};
 use crate::arch;
 use crate::executive::pushlock::{PassiveRank, PushLock, ReadGuard, WriteGuard};
 use alloc::collections::BTreeMap;
@@ -458,13 +458,6 @@ impl AddressSpaceInner {
         ensure_leaf_table(self.root, va)
     }
 
-    /// Read and decode the leaf PTE for low-half `va`.
-    #[allow(dead_code)]
-    pub(crate) fn decode_pte(&self, va: u64) -> DecodedPte {
-        let arch_pt = arch::pt_arch();
-        arch::KernelPte::from_raw(self.read_pte(va)).decode(&arch_pt)
-    }
-
     /// Write raw leaf PTE `entry` for low-half `va`.
     pub(crate) fn write_pte(&mut self, va: u64, entry: u64) -> Result<(), MapError> {
         debug_assert!(va >> 63 == 0);
@@ -699,11 +692,11 @@ pub(crate) struct AddressSpace {
 /// architecture's OS-available copy-on-write bit.
 pub(crate) fn valid_user_pte(pa: Pa, prot: Prot, cow: bool) -> u64 {
     let arch_pt = arch::pt_arch();
-    let mut entry = arch::KernelPte::leaf(&arch_pt, pa, 0, prot);
+    let mut entry = arch_pt.leaf(pa, 0, prot);
     if cow {
-        entry = entry.with_cow(&arch_pt);
+        entry |= arch_pt.cow_bit();
     }
-    entry.raw()
+    entry
 }
 
 /// Walk the 4-level page table rooted at `root` and return the raw 64-bit leaf

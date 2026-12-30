@@ -504,9 +504,9 @@ pub(crate) unsafe extern "C" fn ExBlockOnAddressPushLock(
 /// [`ExUnblockOnAddressPushLockEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exunblockonaddresspushlockex):
 /// wake thread(s) blocked on `lock` via [`ExBlockOnAddressPushLock`] (`mup.sys`).
 ///
-/// Exact Windows 10 ABI (`ntoskrnl!ExUnblockOnAddressPushLockEx`): two
-/// parameters `(PushLock, Flags)` where `Flags` is a reserved bitmask (`0..=3`,
-/// bit 0 unblocking one waiter vs. all).
+/// Two-parameter Windows 10 ABI (`ExUnblockOnAddressPushLockEx`, driver-observed
+/// via `mup.sys`; see `doc/BUGS.md`): `(PushLock, Flags)` where `Flags` is a
+/// reserved bitmask (`0..=3`, bit 0 unblocking one waiter vs. all).
 ///
 /// # Safety
 /// `lock` is null or points to a live `EX_PUSH_LOCK`.

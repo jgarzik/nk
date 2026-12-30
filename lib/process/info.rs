@@ -261,7 +261,11 @@ pub enum ThreadQuery {
     HideFromDebugger,
     IdealProcessor,
     IsTerminated,
+    IoPriority,
+    PagePriority,
+    ActualBasePriority,
     GroupInformation,
+    IdealProcessorEx,
     NameInformation,
 }
 
@@ -277,7 +281,11 @@ impl ThreadQuery {
             17 => Some(Self::HideFromDebugger),
             18 => Some(Self::IdealProcessor),
             20 => Some(Self::IsTerminated),
-            25 => Some(Self::GroupInformation),
+            22 => Some(Self::IoPriority),
+            24 => Some(Self::PagePriority),
+            25 => Some(Self::ActualBasePriority),
+            30 => Some(Self::GroupInformation),
+            33 => Some(Self::IdealProcessorEx),
             38 => Some(Self::NameInformation),
             _ => None,
         }
@@ -293,6 +301,9 @@ pub enum ThreadSet {
     ZeroTlsCell,
     HideFromDebugger,
     IdealProcessor,
+    IoPriority,
+    PagePriority,
+    ActualBasePriority,
     GroupInformation,
     IdealProcessorEx,
     NameInformation,
@@ -308,7 +319,10 @@ impl ThreadSet {
             10 => Some(Self::ZeroTlsCell),
             17 => Some(Self::HideFromDebugger),
             18 => Some(Self::IdealProcessor),
-            25 => Some(Self::GroupInformation),
+            22 => Some(Self::IoPriority),
+            24 => Some(Self::PagePriority),
+            25 => Some(Self::ActualBasePriority),
+            30 => Some(Self::GroupInformation),
             33 => Some(Self::IdealProcessorEx),
             38 => Some(Self::NameInformation),
             _ => None,
@@ -412,29 +426,108 @@ mod tests {
 
     #[test]
     fn typed_info_class_enums_and_policy_helpers() {
-        assert_eq!(ProcessQuery::from_raw(0), Some(ProcessQuery::Basic));
-        assert_eq!(ProcessQuery::from_raw(23), Some(ProcessQuery::DeviceMap));
-        assert_eq!(
-            ProcessQuery::from_raw(92),
-            Some(ProcessQuery::SequenceNumber)
-        );
+        for (raw, expected) in [
+            (0, ProcessQuery::Basic),
+            (1, ProcessQuery::QuotaLimits),
+            (3, ProcessQuery::VmCounters),
+            (4, ProcessQuery::Times),
+            (7, ProcessQuery::DebugPort),
+            (12, ProcessQuery::DefaultHardErrorMode),
+            (18, ProcessQuery::PriorityClass),
+            (20, ProcessQuery::HandleCount),
+            (23, ProcessQuery::DeviceMap),
+            (24, ProcessQuery::SessionInformation),
+            (26, ProcessQuery::Wow64Information),
+            (27, ProcessQuery::ImageFileName),
+            (28, ProcessQuery::LuidDeviceMapsEnabled),
+            (29, ProcessQuery::BreakOnTermination),
+            (30, ProcessQuery::DebugObjectHandle),
+            (31, ProcessQuery::DebugFlags),
+            (34, ProcessQuery::ExecuteFlags),
+            (36, ProcessQuery::Cookie),
+            (37, ProcessQuery::ImageInformation),
+            (43, ProcessQuery::ImageFileNameWin32),
+            (45, ProcessQuery::GroupInformation),
+            (49, ProcessQuery::ConsoleHostProcess),
+            (52, ProcessQuery::MitigationPolicy),
+            (61, ProcessQuery::ProtectionInformation),
+            (71, ProcessQuery::RaiseOnInvalidHandleClose),
+            (75, ProcessQuery::SubsystemInformation),
+            (92, ProcessQuery::SequenceNumber),
+        ] {
+            assert_eq!(
+                ProcessQuery::from_raw(raw),
+                Some(expected),
+                "ProcessQuery({raw})"
+            );
+        }
         assert_eq!(ProcessQuery::from_raw(999), None);
 
-        assert_eq!(ProcessSet::from_raw(5), Some(ProcessSet::BasePriority));
-        assert_eq!(ProcessSet::from_raw(23), Some(ProcessSet::DeviceMap));
-        assert_eq!(ProcessSet::from_raw(35), Some(ProcessSet::TlsInformation));
-        assert_eq!(
-            ProcessSet::from_raw(71),
-            Some(ProcessSet::RaiseOnInvalidHandleClose)
-        );
+        for (raw, expected) in [
+            (5, ProcessSet::BasePriority),
+            (8, ProcessSet::ExceptionPort),
+            (12, ProcessSet::DefaultHardErrorMode),
+            (18, ProcessSet::PriorityClass),
+            (23, ProcessSet::DeviceMap),
+            (24, ProcessSet::SessionInformation),
+            (25, ProcessSet::PriorityBoost),
+            (29, ProcessSet::BreakOnTermination),
+            (34, ProcessSet::ExecuteFlags),
+            (35, ProcessSet::TlsInformation),
+            (49, ProcessSet::ConsoleHostProcess),
+            (52, ProcessSet::MitigationPolicy),
+            (54, ProcessSet::FaultInformation),
+            (68, ProcessSet::TelemetryCoverage),
+            (71, ProcessSet::RaiseOnInvalidHandleClose),
+        ] {
+            assert_eq!(
+                ProcessSet::from_raw(raw),
+                Some(expected),
+                "ProcessSet({raw})"
+            );
+        }
         assert_eq!(ProcessSet::from_raw(999), None);
 
-        assert_eq!(ThreadQuery::from_raw(12), Some(ThreadQuery::AmILastThread));
-        assert_eq!(ThreadQuery::from_raw(20), Some(ThreadQuery::IsTerminated));
+        for (raw, expected) in [
+            (0, ThreadQuery::Basic),
+            (1, ThreadQuery::Times),
+            (9, ThreadQuery::QuerySetWin32StartAddress),
+            (12, ThreadQuery::AmILastThread),
+            (16, ThreadQuery::IsIoPending),
+            (17, ThreadQuery::HideFromDebugger),
+            (18, ThreadQuery::IdealProcessor),
+            (20, ThreadQuery::IsTerminated),
+            (22, ThreadQuery::IoPriority),
+            (24, ThreadQuery::PagePriority),
+            (25, ThreadQuery::ActualBasePriority),
+            (30, ThreadQuery::GroupInformation),
+            (33, ThreadQuery::IdealProcessorEx),
+            (38, ThreadQuery::NameInformation),
+        ] {
+            assert_eq!(
+                ThreadQuery::from_raw(raw),
+                Some(expected),
+                "ThreadQuery({raw})"
+            );
+        }
         assert_eq!(ThreadQuery::from_raw(999), None);
 
-        assert_eq!(ThreadSet::from_raw(10), Some(ThreadSet::ZeroTlsCell));
-        assert_eq!(ThreadSet::from_raw(38), Some(ThreadSet::NameInformation));
+        for (raw, expected) in [
+            (THREAD_PRIORITY, ThreadSet::Priority),
+            (THREAD_BASE_PRIORITY, ThreadSet::BasePriority),
+            (THREAD_IMPERSONATION_TOKEN, ThreadSet::ImpersonationToken),
+            (10, ThreadSet::ZeroTlsCell),
+            (17, ThreadSet::HideFromDebugger),
+            (18, ThreadSet::IdealProcessor),
+            (22, ThreadSet::IoPriority),
+            (24, ThreadSet::PagePriority),
+            (25, ThreadSet::ActualBasePriority),
+            (30, ThreadSet::GroupInformation),
+            (33, ThreadSet::IdealProcessorEx),
+            (38, ThreadSet::NameInformation),
+        ] {
+            assert_eq!(ThreadSet::from_raw(raw), Some(expected), "ThreadSet({raw})");
+        }
         assert_eq!(ThreadSet::from_raw(999), None);
 
         assert_eq!(validate_priority_class([0, 0]), None);

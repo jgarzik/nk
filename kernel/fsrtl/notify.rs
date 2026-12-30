@@ -37,7 +37,8 @@ const TAG: u32 = u32::from_le_bytes(*b"FSrN");
 /// Maximum buffered notification bytes when no IRP is waiting.
 const DEFAULT_BUFFER_LIMIT: usize = 64 * 1024;
 
-/// The pinned kernel's `REAL_NOTIFY_SYNC` (0x48 bytes).
+/// Internal `PNOTIFY_SYNC` body (0x48 bytes, opaque to drivers per WDK
+/// `FsRtlNotifyInitializeSync`).
 #[repr(C)]
 struct Sync {
     mutex: FAST_MUTEX,

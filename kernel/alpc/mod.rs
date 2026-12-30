@@ -524,7 +524,6 @@ static DELIVERED_SENDERS: PushLock<DeliveredSenderTable> = PushLock::ranked(
 /// Record an authenticated delivered message in [`DELIVERED_SENDERS`], using
 /// the sender identity captured at send time and the current process as
 /// `receiving_pid`.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn record_delivered_sender(
     receiving_port: PortId,
     msg_id: u32,

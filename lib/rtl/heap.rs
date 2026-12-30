@@ -209,5 +209,42 @@ mod tests {
         // Overflowing size returns OutOfMemory cleanly.
         assert_eq!(align_up(usize::MAX, ALIGN), None);
         assert_eq!(spans.try_alloc(0x10000), AllocAction::OutOfMemory);
+        assert_eq!(spans.try_alloc(usize::MAX), AllocAction::OutOfMemory);
+
+        // Exact-size reuse consumes the free span without splitting.
+        assert_eq!(spans.try_alloc(0x400), AllocAction::Allocated(0xC00));
+        assert!(spans.free_list.is_empty());
+
+        // `note_committed` with `<= committed` is a no-op.
+        spans.note_committed(0x1000);
+        assert_eq!(spans.committed, 0x2000);
+
+        // `free_offset` out of reserved range returns false; unknown in-range returns true.
+        assert!(!spans.free_offset(0x4000));
+        assert!(spans.free_offset(0x1800));
+
+        // Coalescing in both directions (bridging two non-adjacent free blocks)
+        // and auto-commit (`has_commit_routine = false`).
+        let mut auto = RegionSpans::new(0x4000, 0x1000, 0, false);
+        assert_eq!(auto.try_alloc(0x800), AllocAction::Allocated(0));
+        assert_eq!(auto.try_alloc(0x800), AllocAction::Allocated(0x800));
+        assert_eq!(auto.try_alloc(0x800), AllocAction::Allocated(0x1000));
+        assert_eq!(auto.committed, 0x2000);
+        // Free outer blocks first (non-adjacent -> 2 entries), then middle to bridge.
+        assert!(auto.free_offset(0x1000));
+        assert!(auto.free_offset(0));
+        assert_eq!(auto.free_list.len(), 2);
+        assert!(auto.free_offset(0x800));
+        assert_eq!(
+            auto.free_list,
+            vec![FreeSpan {
+                offset: 0,
+                size: 0x1800
+            }]
+        );
+
+        // Overflowing cursor alignment returns OutOfMemory.
+        let mut bad_cursor = RegionSpans::new(usize::MAX, usize::MAX, usize::MAX, false);
+        assert_eq!(bad_cursor.try_alloc(16), AllocAction::OutOfMemory);
     }
 }

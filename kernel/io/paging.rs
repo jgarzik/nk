@@ -1,6 +1,6 @@
 //! Paging I/O: the requests the memory manager sends a file system for
-//! a section's pages, built as the pinned kernel's `IoPageReadEx` and
-//! `IoSynchronousPageWriteEx` build them.
+//! a section's pages (WDK `IRP_MJ_READ` / `IRP_MJ_WRITE` paging-I/O contract
+//! verified against `fastfat.sys` and `ntfs.sys`).
 //!
 //! - `Flags` = `IRP_NOCACHE | IRP_PAGING_IO | IRP_SYNCHRONOUS_PAGING_IO`
 //!   (0x43) with the thread's I/O priority in bits 17-19, which for

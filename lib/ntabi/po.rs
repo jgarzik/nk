@@ -1,8 +1,8 @@
 //! The runtime power framework's structures: what a driver hands
 //! [`PoFxRegisterDevice`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-pofxregisterdevice).
 //!
-//! Layouts are the WDK's (`wdm.h`); the pinned kernel's
-//! `PoFxRegisterDevice` reads the fields at these offsets.
+//! Layouts match the WDK (`wdm.h`) and Windows 10 19041/19045 public PDB
+//! symbols (`lib/ntabi/pdb.rs`).
 
 use crate::ex::GUID;
 use core::ffi::c_void;

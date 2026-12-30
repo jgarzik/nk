@@ -102,11 +102,6 @@ impl<W> Registrations<W> {
         }
     }
 
-    /// Number of entries currently tracked (active plus draining).
-    pub fn len(&self) -> usize {
-        self.entries.len()
-    }
-
     /// True when no registrations are tracked.
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
@@ -295,6 +290,10 @@ mod tests {
         }
     }
 
+    fn mk_waiter() -> Option<usize> {
+        Some(0xBEEF)
+    }
+
     #[test]
     fn register_match_and_immediate_unregister() {
         let mut table: Registrations<usize> = Registrations::new();
@@ -312,14 +311,14 @@ mod tests {
         );
 
         assert_eq!(
-            table.unregister(h1, 10, || Some(99)),
+            table.unregister(h1, 10, mk_waiter),
             Unregistered::Gone(ReleasedRefs {
                 driver: 0x3000,
                 target: 0
             })
         );
         // Double unregister and stale handle are rejected (no ABA reuse).
-        assert_eq!(table.unregister(h1, 10, || Some(99)), Unregistered::Invalid);
+        assert_eq!(table.unregister(h1, 10, mk_waiter), Unregistered::Invalid);
         let h3 = table.register(sample_spec(CAT_IFACE)).unwrap();
         assert_ne!(h3, h1);
     }
@@ -338,11 +337,11 @@ mod tests {
         );
 
         assert_eq!(
-            table.unregister(h, 42, || Some(77)),
+            table.unregister(h, 42, mk_waiter),
             Unregistered::WhenItReturns
         );
         // Second unregister fails immediately; no new calls may start.
-        assert_eq!(table.unregister(h, 99, || Some(88)), Unregistered::Invalid);
+        assert_eq!(table.unregister(h, 99, mk_waiter), Unregistered::Invalid);
         assert_eq!(table.begin_call(h, CAT_TARGET, 99), None);
 
         assert_eq!(
@@ -366,11 +365,8 @@ mod tests {
         assert!(table.begin_call(h, CAT_IFACE, 11).is_some());
 
         // Thread 20 unregisters while threads 10 & 11 are inside callbacks.
-        assert_eq!(table.unregister(h, 20, || Some(0xBEEF)), Unregistered::Wait);
-        assert_eq!(
-            table.unregister(h, 21, || Some(0xCAFE)),
-            Unregistered::Invalid
-        );
+        assert_eq!(table.unregister(h, 20, mk_waiter), Unregistered::Wait);
+        assert_eq!(table.unregister(h, 21, mk_waiter), Unregistered::Invalid);
 
         // First callback finishes -> still one active.
         assert_eq!(table.finish_call(h, 10), Finished::Continue);
@@ -390,7 +386,8 @@ mod tests {
 
     #[test]
     fn fallback_drain_when_waiter_allocation_fails() {
-        let mut table: Registrations<usize> = Registrations::new();
+        let mut table: Registrations<usize> = Registrations::default();
+        assert_eq!(table.finish_call(0x1234, 1), Finished::Continue);
         let h = table.register(sample_spec(CAT_IFACE)).unwrap();
         assert!(table.begin_call(h, CAT_IFACE, 10).is_some());
         assert_eq!(table.unregister(h, 20, || None), Unregistered::WaitFallback);

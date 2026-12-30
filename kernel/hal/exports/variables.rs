@@ -13,12 +13,12 @@ use nk_ntabi::status::*;
 /// vendor `vendor_guid` into `value`. `value_length` is the buffer's
 /// size and is given the variable's (with `STATUS_BUFFER_TOO_SMALL`,
 /// the size needed); `attributes`, if asked for, the variable's.
-/// A variable that is not there is `STATUS_VARIABLE_NOT_FOUND`; every
-/// other firmware status has the pinned kernel's translation.
+/// A variable that is not there is `STATUS_VARIABLE_NOT_FOUND`; other
+/// UEFI firmware statuses are mapped per `nk_hal::variables` (WDK
+/// `ExGetFirmwareEnvironmentVariable` / UEFI status mapping).
 ///
-/// When firmware does not say the attributes, they are written as
-/// `0xDEADBEEF`, as the pinned kernel's `IoGetEnvironmentVariableEx`
-/// leaves them.
+/// When firmware does not return attributes, `*attributes` receives the
+/// sentinel `0xDEADBEEF` (driver-observed; see `doc/BUGS.md`).
 ///
 /// # Safety
 /// `name` is a terminated string; `vendor_guid` is readable;
@@ -137,8 +137,8 @@ pub(crate) unsafe extern "C" fn NtQueryEnvironmentVariableInfoEx(
 /// a list of `VARIABLE_NAME` (class 1) or `VARIABLE_NAME_AND_VALUE`
 /// (class 2) in `buffer`, which must start at a multiple of four.
 /// `buffer_length` is the buffer's size and is given the bytes used,
-/// or with `STATUS_BUFFER_TOO_SMALL` the bytes needed. The layout and
-/// the statuses are the pinned kernel's (`nk_hal::variables`).
+/// or with `STATUS_BUFFER_TOO_SMALL` the bytes needed (`nk_hal::variables`,
+/// `VARIABLE_NAME` / `VARIABLE_NAME_AND_VALUE` layout).
 ///
 /// The list is built in memory of the kernel's and copied out, so the
 /// bytes between entries keep the caller's values, as on Windows.

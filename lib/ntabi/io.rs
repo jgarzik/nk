@@ -346,8 +346,8 @@ pub const IO_TYPE_FILE: i16 = 5;
 pub const IO_TYPE_IRP: i16 = 6;
 
 /// `DRIVER_OBJECT.DriverExtension`. The WDK declares it as far as
-/// `ServiceKeyName`; the rest is the I/O manager's own, laid out as the
-/// pinned kernel's.
+/// `ServiceKeyName`; the trailing I/O-manager fields are verified against
+/// Windows 10 19041/19045 public PDB symbols (`lib/ntabi/pdb.rs`).
 #[repr(C)]
 pub struct DRIVER_EXTENSION {
     pub DriverObject: *mut DRIVER_OBJECT,
@@ -394,10 +394,10 @@ pub struct IO_ERROR_LOG_PACKET {
     pub DumpData: [u32; 1],
 }
 
-/// What the I/O manager keeps in front of an error-log packet: the
-/// pinned kernel's `ERROR_LOG_ENTRY`, which no header and no symbol
-/// file declares, as `IoAllocateErrorLogEntry` and
-/// `IoWriteErrorLogEntry` of that kernel fill it in.
+/// Internal I/O-manager header stored in front of an `IO_ERROR_LOG_PACKET`
+/// (`ERROR_LOG_ENTRY`, allocated by `IoAllocateErrorLogEntry` and consumed by
+/// `IoWriteErrorLogEntry`; private to the kernel, no driver reads fields
+/// before the returned packet pointer).
 #[repr(C)]
 pub struct ERROR_LOG_ENTRY {
     pub Type: i16,
@@ -611,7 +611,8 @@ pub const DOE_SIO_NO_CANCEL: u32 = 0x200;
 /// What `DEVICE_OBJECT.DeviceObjectExtension` points to: the I/O
 /// manager's own record of a device, which the WDK declares only the
 /// head of. Microsoft's drivers read it in line (the device node, the
-/// device attached to), so it is laid out as the pinned kernel's.
+/// device attached to), so its layout is verified against Windows 10
+/// 19041/19045 public PDB symbols (`lib/ntabi/pdb.rs`).
 #[repr(C)]
 pub struct DEVOBJ_EXTENSION {
     pub Type: i16,
@@ -990,8 +991,8 @@ pub const fn paging_io_priority(irp_flags: u32) -> u32 {
 pub const IRP_ALLOCATION_EXTENSION: u8 = 0x40;
 pub const IRP_ALLOCATION_GENERIC_INLINE: u8 = 0x80;
 
-/// `IOP_IRP_EXTENSION`: what `IRP.IrpExtension` points to. Private to
-/// Windows; its layout is the pinned kernel's.
+/// `IOP_IRP_EXTENSION`: what `IRP.IrpExtension` points to. Layout verified
+/// against Windows 10 19041/19045 public PDB symbols (`lib/ntabi/pdb.rs`).
 #[repr(C)]
 pub struct IOP_IRP_EXTENSION {
     /// Bit 0: the block is from the pool.

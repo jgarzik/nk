@@ -25,9 +25,9 @@ impl Prefix for EPROCESS {
 pub const PROCESS_OBJECT: u8 = 3;
 
 /// [`PS_PROTECTION`](https://learn.microsoft.com/en-us/windows/win32/procthread/zwqueryinformationprocess):
-/// a process's protection, one byte: the type in bits 0-2, the audit
-/// flag in bit 3, the signer in bits 4-7 (the pinned kernel's
-/// `_PS_PROTECTION`).
+/// a process's protection, one byte: the type in bits 0-2, the audit flag in
+/// bit 3, and the signer in bits 4-7 (`_PS_PROTECTION` in Windows 10
+/// 19041/19045 public PDB symbols, `lib/ntabi/pdb.rs`).
 #[repr(transparent)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PS_PROTECTION(pub u8);
@@ -207,3 +207,22 @@ const _: () = {
     assert!(offset_of!(PROCESS_DEVICEMAP_INFORMATION_QUERY, DriveMap) == 0);
     assert!(offset_of!(PROCESS_DEVICEMAP_INFORMATION_QUERY, DriveType) == 4);
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ps_protection_extracts_kind_and_signer() {
+        assert_eq!(PS_PROTECTION::default().kind(), PS_PROTECTED_TYPE_NONE);
+        assert_eq!(PS_PROTECTION::default().signer(), 0);
+        // Signer in high nibble, type in bits 0..3, audit bit in bit 3.
+        let ppl_am =
+            PS_PROTECTION((PS_PROTECTED_SIGNER_ANTIMALWARE << 4) | 0x08 | PS_PROTECTED_TYPE_LIGHT);
+        assert_eq!(ppl_am.kind(), PS_PROTECTED_TYPE_LIGHT);
+        assert_eq!(ppl_am.signer(), PS_PROTECTED_SIGNER_ANTIMALWARE);
+        let full = PS_PROTECTION((0x06 << 4) | PS_PROTECTED_TYPE_PROTECTED);
+        assert_eq!(full.kind(), PS_PROTECTED_TYPE_PROTECTED);
+        assert_eq!(full.signer(), 0x06);
+    }
+}

@@ -34,6 +34,8 @@ pub mod ci;
 pub mod ci_roots;
 pub mod descriptor;
 pub mod information;
+#[cfg(test)]
+mod oracle_tests;
 pub mod privilege;
 pub mod sddl;
 pub mod sid;
@@ -221,11 +223,11 @@ pub fn is_process_trust_label_sid(sid: &[u8]) -> bool {
 }
 
 /// Append a `SYSTEM_PROCESS_TRUST_LABEL_ACE` entry to `acl`
-/// (`RtlAddProcessTrustLabelAce`), refusing in the pinned kernel's order:
-/// a list that is not one, an ACE type other than the trust label's, a
-/// SID that is not one, one that is not a trust label, a revision past
-/// 4, ACE flags that do not exist, generic or reserved access bits, and
-/// a list with no room.
+/// (`RtlAddProcessTrustLabelAce`), validating in the precedence order measured
+/// against `ntdll!RtlAddProcessTrustLabelAce` on Windows 10 19045.2006
+/// (`oracle/user/security.txt`): a malformed ACL, an ACE type other than the
+/// trust label's, an invalid SID, a non-trust-label SID, a revision past 4,
+/// unknown ACE flags, generic or reserved access bits, and insufficient space.
 pub fn add_process_trust_label_ace(
     acl: &mut [u8],
     revision: u32,

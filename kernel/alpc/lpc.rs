@@ -99,7 +99,6 @@ pub(super) struct AcceptedLpcConnect {
 /// (populating `REMOTE_PORT_VIEW` and updating `remote_view_base` before waking
 /// the client), optionally attach the server's `PORT_VIEW` section so the
 /// waking client maps it into `ServerView`, and reserve the `ServerComm` handle.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn accept_lpc_connect_core(
     rq: &Requestor<'_>,
     port_context: UserVa,

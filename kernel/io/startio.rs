@@ -172,7 +172,7 @@ pub(super) unsafe fn start(dev: &DevPtr<'_>, request: *mut IRP, guard: &Guard) {
 }
 
 /// Start the next request waiting for the device, if there is one
-/// (the pinned kernel's `IopStartNextPacket`).
+/// (WDK `IoStartNextPacket`).
 ///
 /// # Safety
 /// `device` is a live device object at `DISPATCH_LEVEL`.

@@ -6,6 +6,13 @@ use crate::DataDir;
 /// The longest image name kept, in bytes.
 pub const NAME_MAX: usize = 47;
 
+/// Maximum number of disjoint executable RVA ranges kept per loaded image.
+pub const MAX_EXEC_RANGES: usize = 8;
+
+/// Coalesced half-open `[start_rva, end_rva)` executable section ranges
+/// (`SCN_MEM_EXECUTE`); `(0, 0)` marks unused trailing entries.
+pub type ExecRanges = [(u32, u32); MAX_EXEC_RANGES];
+
 /// One loaded image.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Module {
@@ -85,6 +92,21 @@ impl Module {
     }
 }
 
+fn ranges_contain_code(module: &Module, ranges: &ExecRanges, address: u64) -> bool {
+    if !module.contains(address) {
+        return false;
+    }
+    let Some(offset) = address.checked_sub(module.base) else {
+        return false;
+    };
+    let Ok(rva) = u32::try_from(offset) else {
+        return false;
+    };
+    ranges
+        .iter()
+        .any(|&(start, end)| start < end && rva >= start && rva < end)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InsertError {
     /// Every slot is taken.
@@ -98,6 +120,9 @@ pub enum InsertError {
 #[derive(Debug)]
 pub struct Modules<const N: usize> {
     slots: [Option<Module>; N],
+    /// Parallel executable RVA ranges for each occupied entry in `slots`.
+    /// Stored out-of-line so [`Module`] stays compact when copied by value.
+    exec_ranges: [ExecRanges; N],
     /// How many images were ever entered.
     entered: u64,
 }
@@ -106,11 +131,21 @@ impl<const N: usize> Modules<N> {
     pub const fn new() -> Self {
         Self {
             slots: [None; N],
+            exec_ranges: [[(0, 0); MAX_EXEC_RANGES]; N],
             entered: 0,
         }
     }
 
-    pub fn insert(&mut self, mut module: Module) -> Result<(), InsertError> {
+    pub fn insert(&mut self, module: Module) -> Result<(), InsertError> {
+        self.insert_with_exec(module, [(0, 0); MAX_EXEC_RANGES])
+    }
+
+    /// Enter `module` along with its coalesced executable section RVA ranges.
+    pub fn insert_with_exec(
+        &mut self,
+        mut module: Module,
+        ranges: ExecRanges,
+    ) -> Result<(), InsertError> {
         let end = module.base.saturating_add(module.size);
         if self
             .slots
@@ -120,23 +155,32 @@ impl<const N: usize> Modules<N> {
         {
             return Err(InsertError::Overlaps);
         }
-        let slot = self
+        let (idx, slot) = self
             .slots
             .iter_mut()
-            .find(|s| s.is_none())
+            .enumerate()
+            .find(|(_, s)| s.is_none())
             .ok_or(InsertError::Full)?;
         self.entered = self.entered.saturating_add(1);
         module.order = self.entered;
         *slot = Some(module);
+        if let Some(exec_slot) = self.exec_ranges.get_mut(idx) {
+            *exec_slot = ranges;
+        }
         Ok(())
     }
 
     /// Take out the image loaded at `base`.
     pub fn remove(&mut self, base: u64) -> Option<Module> {
-        self.slots
+        let (idx, slot) = self
+            .slots
             .iter_mut()
-            .find(|s| s.is_some_and(|m| m.base == base))?
-            .take()
+            .enumerate()
+            .find(|(_, s)| s.is_some_and(|m| m.base == base))?;
+        if let Some(exec_slot) = self.exec_ranges.get_mut(idx) {
+            *exec_slot = [(0, 0); MAX_EXEC_RANGES];
+        }
+        slot.take()
     }
 
     /// The image whose file name is `name`, whatever the letter case.
@@ -223,6 +267,17 @@ impl<const N: usize> Modules<N> {
             .find(|m| m.contains(address))
     }
 
+    /// The image whose executable section covers `address`.
+    pub fn containing_code(&self, address: u64) -> Option<Module> {
+        self.slots
+            .iter()
+            .zip(self.exec_ranges.iter())
+            .find_map(|(slot, ranges)| {
+                let m = (*slot)?;
+                ranges_contain_code(&m, ranges, address).then_some(m)
+            })
+    }
+
     /// Pin the read-only view of the image containing `address` by incrementing
     /// its active view-reader count. Returns `None` if no image covers `address`
     /// or its view is already closing for unmap.
@@ -253,14 +308,18 @@ impl<const N: usize> Modules<N> {
     /// removed with zero active view readers, or `Some(Err(()))` if readers are
     /// still active (with `view_closing` now set so no new pins can start).
     pub fn try_remove_for_unmap(&mut self, base: u64) -> Option<Result<Module, ()>> {
-        let slot = self
+        let (idx, slot) = self
             .slots
             .iter_mut()
-            .find(|s| s.is_some_and(|m| m.base == base))?;
+            .enumerate()
+            .find(|(_, s)| s.is_some_and(|m| m.base == base))?;
         let module = slot.as_mut()?;
         module.view_closing = true;
         if module.view_users != 0 {
             return Some(Err(()));
+        }
+        if let Some(exec_slot) = self.exec_ranges.get_mut(idx) {
+            *exec_slot = [(0, 0); MAX_EXEC_RANGES];
         }
         slot.take().map(Ok)
     }
@@ -493,5 +552,30 @@ mod tests {
             0x2000
         );
         assert_eq!(table.try_remove_for_unmap(0x2000), None);
+    }
+
+    #[test]
+    fn containing_code_filters_to_executable_ranges() {
+        let mut table = Modules::<4>::new();
+        let drv = module("drv.sys", 0x10_0000, 0x8000);
+        let mut ranges = [(0u32, 0u32); MAX_EXEC_RANGES];
+        ranges[0] = (0x1000, 0x3000);
+        ranges[1] = (0x6000, 0x7000);
+        table.insert_with_exec(drv, ranges).unwrap();
+
+        assert!(table.containing_code(0x10_0fff).is_none());
+        assert_eq!(table.containing_code(0x10_1000).unwrap().name(), b"drv.sys");
+        assert_eq!(table.containing_code(0x10_2fff).unwrap().name(), b"drv.sys");
+        // `.rdata` / `.data` gap between executable sections is excluded.
+        assert!(table.containing_code(0x10_3000).is_none());
+        assert!(table.containing_code(0x10_5fff).is_none());
+        assert_eq!(table.containing_code(0x10_6000).unwrap().name(), b"drv.sys");
+        assert!(table.containing_code(0x10_7000).is_none());
+        // Module without exec ranges never matches `containing_code`.
+        table.insert(module("data.sys", 0x20_0000, 0x2000)).unwrap();
+        assert!(table.containing_code(0x20_1000).is_none());
+        // Removing clears its slot's exec ranges too.
+        table.remove(0x10_0000).unwrap();
+        assert!(table.containing_code(0x10_1000).is_none());
     }
 }

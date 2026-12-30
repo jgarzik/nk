@@ -1,6 +1,6 @@
 //! The headless terminal (Emergency Management Services) when there is
-//! none: what the pinned kernel's `HeadlessDispatch` answers each
-//! command with while headless operation is not set up.
+//! none: the unconfigured-EMS answers for `HeadlessDispatch` commands
+//! (driver-observed contract; see `doc/BUGS.md`).
 
 use nk_ntabi::status::{NTSTATUS, STATUS_INVALID_PARAMETER, STATUS_SUCCESS, STATUS_UNSUCCESSFUL};
 

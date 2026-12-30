@@ -572,40 +572,77 @@ mod tests {
 
         // When Request 2 reacquires the lock and reports allocation failure, it
         // must retry instead of parking stranded on an idle channel.
-        match q.on_alloc_failed(lease2, req2, false) {
-            AllocFailDisposition::Retry(refreshed, returned_req) => {
-                assert_eq!(returned_req, 2);
-                assert_eq!(refreshed.id, lease2.id);
-                assert_ne!(refreshed.release_epoch, lease2.release_epoch);
-                assert!(q.is_busy());
-                // A second failure with a global/external bounce-frame release
-                // also retries immediately.
-                match q.on_alloc_failed(refreshed, returned_req, true) {
-                    AllocFailDisposition::Retry(refreshed2, r2) => {
-                        assert_eq!(r2, 2);
-                        // Without any concurrent release, the waiter parks on an
-                        // idle channel and the next FreeMapRegisters wakes it.
-                        assert_eq!(
-                            q.on_alloc_failed(refreshed2, r2, false),
-                            AllocFailDisposition::Parked
-                        );
-                        assert!(!q.is_busy());
-                        let (woken, lease3) =
-                            q.on_resources_released().expect("parked waiter woken");
-                        assert_eq!(woken, 2);
-                        assert!(q.is_busy());
-                        assert!(q.release_lease(lease3.id).is_none());
-                        assert!(!q.is_busy());
-                    }
-                    AllocFailDisposition::Parked => {
-                        panic!("waiter parked despite external bounce-frame release");
-                    }
-                }
-            }
-            AllocFailDisposition::Parked => {
-                panic!("waiter was parked on an idle channel after concurrent FreeMapRegisters");
-            }
-        }
+        let AllocFailDisposition::Retry(refreshed, returned_req) =
+            q.on_alloc_failed(lease2, req2, false)
+        else {
+            unreachable!("waiter was parked on an idle channel after concurrent FreeMapRegisters");
+        };
+        assert_eq!(returned_req, 2);
+        assert_eq!(refreshed.id, lease2.id);
+        assert_ne!(refreshed.release_epoch, lease2.release_epoch);
+        assert!(q.is_busy());
+        // A second failure with a global/external bounce-frame release also retries immediately.
+        let AllocFailDisposition::Retry(refreshed2, r2) =
+            q.on_alloc_failed(refreshed, returned_req, true)
+        else {
+            unreachable!("waiter parked despite external bounce-frame release");
+        };
+        assert_eq!(r2, 2);
+        // Without any concurrent release, the waiter parks on an idle channel
+        // and the next FreeMapRegisters wakes it.
+        assert_eq!(
+            q.on_alloc_failed(refreshed2, r2, false),
+            AllocFailDisposition::Parked
+        );
+        assert!(!q.is_busy());
+        let (woken, lease3) = q.on_resources_released().expect("parked waiter woken");
+        assert_eq!(woken, 2);
+        assert!(q.is_busy());
+        assert!(q.release_lease(lease3.id).is_none());
+        assert!(!q.is_busy());
+    }
+
+    #[test]
+    fn channel_queue_default_free_channel_reset_and_stale_lease_guards() {
+        let mut q: ChannelQueue<u32> = ChannelQueue::default();
+        assert!(q.is_empty());
+        assert_eq!(q.lease_id(), 0);
+        // Releasing an unknown/stale lease on an idle queue is a no-op.
+        assert_eq!(q.release_lease(99), None);
+
+        let lease1 = q.claim_lease();
+        assert_eq!(q.lease_id(), lease1.id);
+        q.try_push_waiter(10).unwrap();
+        q.try_push_waiter(20).unwrap();
+        assert!(!q.is_empty());
+        // Stale lease cannot release or park a waiter.
+        let stale = ChannelLease {
+            id: lease1.id + 100,
+            release_epoch: 0,
+        };
+        assert_eq!(q.release_lease(stale.id), None);
+        assert_eq!(
+            q.on_alloc_failed(stale, 77, false),
+            AllocFailDisposition::Parked
+        );
+
+        // free_channel pops queued waiters one by one, then marks idle.
+        let (w1, _l2) = q.free_channel().expect("first waiter");
+        assert_eq!(w1, 10);
+        let (w2, _l3) = q.free_channel().expect("second waiter");
+        assert_eq!(w2, 20);
+        assert!(q.is_empty());
+        assert_eq!(q.free_channel(), None);
+        assert!(!q.is_busy());
+        assert_eq!(q.lease_id(), 0);
+
+        // reset clears busy state and parked waiters.
+        let _ = q.claim_lease();
+        q.try_push_waiter(30).unwrap();
+        q.reset();
+        assert!(!q.is_busy());
+        assert!(q.is_empty());
+        assert_eq!(q.lease_id(), 0);
     }
 
     #[test]

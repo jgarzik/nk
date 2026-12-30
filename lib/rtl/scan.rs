@@ -33,6 +33,10 @@ pub enum ScanWrite<'a> {
 /// halts immediately. Returns the number of successfully assigned fields, or
 /// `-1` (`EOF`) when input ends before any assignment or matching failure.
 pub fn scan_s(input: &[u8], format: &[u8], mut emit: impl FnMut(ScanWrite<'_>) -> bool) -> i32 {
+    scan_s_inner(input, format, &mut emit)
+}
+
+fn scan_s_inner(input: &[u8], format: &[u8], emit: &mut dyn FnMut(ScanWrite<'_>) -> bool) -> i32 {
     let mut ip = 0usize;
     let mut fp = 0usize;
     let mut assigned = 0i32;
@@ -139,21 +143,17 @@ pub fn scan_s(input: &[u8], format: &[u8], mut emit: impl FnMut(ScanWrite<'_>) -
             }
             b'c' => {
                 let count = width.unwrap_or(1);
-                let remaining = input.len().saturating_sub(ip);
-                if count == 0 || count > remaining {
+                if count == 0 {
+                    return assigned;
+                }
+                let Some(slice) = input.get(ip..).and_then(|tail| tail.get(..count)) else {
                     return if assigned == 0 && ip >= input.len() {
                         -1
                     } else {
                         assigned
                     };
-                }
-                let Some(end) = ip.checked_add(count) else {
-                    return assigned;
                 };
-                let Some(slice) = input.get(ip..end) else {
-                    return assigned;
-                };
-                ip = end;
+                ip = ip.saturating_add(count);
                 if !suppress {
                     if !emit(ScanWrite::Chars(slice)) {
                         return assigned;
@@ -174,19 +174,14 @@ pub fn scan_s(input: &[u8], format: &[u8], mut emit: impl FnMut(ScanWrite<'_>) -
                 let start = ip;
                 let max_end =
                     width.map_or(input.len(), |w| input.len().min(start.saturating_add(w)));
-                while ip < max_end {
-                    let Some(&b) = input.get(ip) else {
-                        break;
-                    };
-                    if isspace(i32::from(b)) != 0 {
-                        break;
-                    }
+                while ip < max_end
+                    && let Some(&b) = input.get(ip)
+                    && isspace(i32::from(b)) == 0
+                {
                     ip = ip.saturating_add(1);
                 }
                 if !suppress {
-                    let Some(slice) = input.get(start..ip) else {
-                        return assigned;
-                    };
+                    let slice = input.get(start..ip).unwrap_or(&[]);
                     if !emit(ScanWrite::Bytes(slice)) {
                         return assigned;
                     }
@@ -231,7 +226,7 @@ pub fn scan_s(input: &[u8], format: &[u8], mut emit: impl FnMut(ScanWrite<'_>) -
                         }
                         16
                     }
-                    b'i' => {
+                    _ => {
                         if has_hex_prefix(cur) {
                             cur = cur.saturating_add(2);
                             16
@@ -241,17 +236,13 @@ pub fn scan_s(input: &[u8], format: &[u8], mut emit: impl FnMut(ScanWrite<'_>) -
                             10
                         }
                     }
-                    _ => return assigned,
                 };
                 let digits_start = cur;
                 let mut value = 0u64;
-                while cur < max_end {
-                    let Some(&b) = input.get(cur) else {
-                        break;
-                    };
-                    let Some(d) = char::from(b).to_digit(base) else {
-                        break;
-                    };
+                while cur < max_end
+                    && let Some(&b) = input.get(cur)
+                    && let Some(d) = char::from(b).to_digit(base)
+                {
                     value = value
                         .wrapping_mul(u64::from(base))
                         .wrapping_add(u64::from(d));
@@ -352,5 +343,61 @@ mod tests {
                 count <= fail_after
             });
         }
+    }
+
+    fn accept(_: ScanWrite<'_>) -> bool {
+        true
+    }
+
+    fn reject(_: ScanWrite<'_>) -> bool {
+        false
+    }
+
+    #[test]
+    fn length_modifiers_pointer_and_failure_branches() {
+        let mut vals = Vec::new();
+        let n = scan_s(
+            b"7 -8 9 10 11 12 0x1234",
+            b"%hhd %hd %ld %zd %jd %td %p",
+            |w| {
+                if let ScanWrite::Int { bits, value } = w {
+                    vals.push((bits, value));
+                }
+                true
+            },
+        );
+        assert_eq!(n, 7);
+        assert_eq!(
+            vals,
+            vec![
+                (8, 7),
+                (16, (-8i64) as u64),
+                (32, 9),
+                (64, 10),
+                (64, 11),
+                (64, 12),
+                (64, 0x1234),
+            ]
+        );
+
+        // Literal / `%%` EOF and mismatch paths.
+        assert_eq!(scan_s(b"", b"x", accept), -1);
+        assert_eq!(scan_s(b"1", b"%dx", accept), 1);
+        assert_eq!(scan_s(b"", b"%%", accept), -1);
+        assert_eq!(scan_s(b"1", b"%d%%", accept), 1);
+        assert_eq!(scan_s(b"a", b"%%", accept), 0);
+
+        // `%c` width 0, EOF, and emit failure.
+        assert_eq!(scan_s(b"ab", b"%0c", accept), 0);
+        assert_eq!(scan_s(b"", b"%c", accept), -1);
+        assert_eq!(scan_s(b"ab", b"%2c", reject), 0);
+
+        // `%s` whitespace skipping, `%n`, and `%d` emit failure and EOF after prior assignment.
+        assert_eq!(scan_s(b"123   abc", b"%d%s", accept), 2);
+        assert_eq!(scan_s(b"123 ", b"%d %s", accept), 1);
+        assert_eq!(scan_s(b"hi", b"%s", reject), 0);
+        assert_eq!(scan_s(b"hi", b"hi%n", reject), 0);
+        assert_eq!(scan_s(b"123", b"%d", reject), 0);
+        assert_eq!(scan_s(b"123 ", b"%d %d", accept), 1);
     }
 }

@@ -917,9 +917,8 @@ impl unsafe IoRegisterCallback(Option<unsafe extern "C" fn(*mut c_void, u32) -> 
         let spec = parse_file("nested.exp", "nested", src).expect("nested types should parse");
         if let DeclKind::Fn { params, .. } = &spec.decls[0].kind {
             assert_eq!(params, &["*mut [u32; 4]"]);
-        } else {
-            panic!("expected Fn");
         }
+        assert!(matches!(&spec.decls[0].kind, DeclKind::Fn { .. }));
         if let DeclKind::Fn { params, .. } = &spec.decls[1].kind {
             assert_eq!(
                 params,
@@ -928,9 +927,8 @@ impl unsafe IoRegisterCallback(Option<unsafe extern "C" fn(*mut c_void, u32) -> 
                     "*mut c_void"
                 ]
             );
-        } else {
-            panic!("expected Fn");
         }
+        assert!(matches!(&spec.decls[1].kind, DeclKind::Fn { .. }));
     }
 
     #[test]
@@ -941,6 +939,10 @@ impl unsafe IoRegisterCallback(Option<unsafe extern "C" fn(*mut c_void, u32) -> 
         assert_eq!(err.file, "b.exp");
         assert!(err.message.contains("duplicate export `Foo`"));
         assert!(err.message.contains("a.exp:1"));
+        assert_eq!(
+            err.to_string(),
+            "b.exp:1: duplicate export `Foo` (previously declared at a.exp:1)"
+        );
     }
 
     #[test]
@@ -953,5 +955,78 @@ impl unsafe IoRegisterCallback(Option<unsafe extern "C" fn(*mut c_void, u32) -> 
             parse_file("x.exp", "x", "impl leaf var Foo => x::Foo\n").is_err(),
             "leaf on var should fail"
         );
+        assert!(
+            parse_file("x.exp", "x", "impl leaf svc ZwFoo => x::ZwFoo\n").is_err(),
+            "leaf on svc should fail"
+        );
+    }
+
+    #[test]
+    fn parse_file_rejects_malformed_lines_and_handles_edge_forms() {
+        // `use` without trailing semicolon, `<=APC`, armed void fn, leaf fn with return,
+        // no-trap codegen.
+        let src = r#"
+use core::ffi::c_void
+impl <=APC safe VoidArmed(u32) => m::VoidArmed
+impl leaf safe LeafRet(u32) -> u32 => m::LeafRet
+"#;
+        let spec = parse_file("edge.exp", "edge", src).unwrap();
+        assert_eq!(spec.uses, vec!["use core::ffi::c_void;"]);
+        let code = generate_code(&[spec]).unwrap();
+        assert!(code.contains("super::check_irql(\"VoidArmed\", 1);"));
+        assert!(code.contains("crate::arch::smap_exit(smap);"));
+        assert!(!code.contains("mod traps"));
+
+        // Every parse error path.
+        let bad_cases = [
+            "impl safe NoArrow()",
+            "impl safe EmptyTarget() =>   ",
+            "bogus safe BadState() => a::b",
+            "impl Foo() => a::b",
+            "impl safe NoParen => a::b",
+            "impl safe Bad-Name() => a::b",
+            "impl safe Unclosed(u32 => a::b",
+            "impl safe EmptyRet() ->   => a::b",
+            "impl safe Trailing() extra => a::b",
+            "impl safe ExtraClose(u32)) => a::b",
+            "impl safe ExtraBracket(u32]) => a::b",
+            "impl safe ExtraAngle(u32>) => a::b",
+            "impl safe EmptyParam(, u32) => a::b",
+            "impl safe UnclosedBracket([u32; 4) => a::b",
+        ];
+        for case in bad_cases {
+            let err = parse_file("bad.exp", "bad", case).unwrap_err();
+            assert!(
+                !err.to_string().is_empty(),
+                "case `{case}` should format error"
+            );
+        }
+    }
+
+    #[test]
+    fn generate_from_dir_reads_sorted_exp_files_and_writes_output() {
+        let base = std::env::temp_dir().join(format!("nk_export_test_{}", std::process::id()));
+        let defs = base.join("defs");
+        std::fs::remove_dir_all(&base).ok();
+        std::fs::create_dir_all(&defs).unwrap();
+        std::fs::write(defs.join("b.exp"), "impl safe Beta() -> u32 => b::Beta\n").unwrap();
+        std::fs::write(defs.join("a.exp"), "impl safe Alpha() => a::Alpha\n").unwrap();
+        std::fs::write(defs.join("ignore.txt"), "not an exp file\n").unwrap();
+
+        let out = base.join("generated.rs");
+        let paths = generate_from_dir(&defs, &out).unwrap();
+        assert_eq!(paths.len(), 2);
+        assert!(paths[0].ends_with("a.exp"));
+        assert!(paths[1].ends_with("b.exp"));
+        let written = std::fs::read_to_string(&out).unwrap();
+        assert!(written.contains("name: \"Alpha\""));
+        assert!(written.contains("name: \"Beta\""));
+
+        // Non-existent dir produces an empty export table cleanly.
+        let empty_out = base.join("empty.rs");
+        let empty_paths = generate_from_dir(&base.join("missing"), &empty_out).unwrap();
+        assert!(empty_paths.is_empty());
+
+        std::fs::remove_dir_all(&base).unwrap();
     }
 }

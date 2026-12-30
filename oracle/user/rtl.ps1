@@ -35,6 +35,18 @@ public static class Rtl {
   [DllImport(N)] static extern uint RtlFindClosestEncodableLength(ulong length, out ulong target);
 
   [DllImport(N)] static extern byte RtlIsNonEmptyDirectoryReparsePointAllowed(uint tag);
+  [DllImport(N)] static extern int iswspace(ushort c);
+  [DllImport(N)] static extern int iswctype(ushort c, ushort mask);
+  [StructLayout(LayoutKind.Sequential)] struct GEN83 {
+    public short Checksum;
+    public byte ChecksumInserted;
+    public byte NameLength;
+    [MarshalAs(UnmanagedType.ByValArray, SizeConst=8)] public ushort[] NameBuffer;
+    public uint ExtensionLength;
+    [MarshalAs(UnmanagedType.ByValArray, SizeConst=4)] public ushort[] ExtensionBuffer;
+    public uint LastIndexValue;
+  }
+  [DllImport(N)] static extern uint RtlGenerate8dot3Name(ref STR name, byte extended, ref GEN83 ctx, ref STR outName);
 
   static void Out(string f, params object[] a) { Console.WriteLine(String.Format(f, a)); }
   static string Hex(uint[] w) { return String.Join(",", w.Select(x => x.ToString("x")).ToArray()); }
@@ -186,6 +198,54 @@ public static class Rtl {
         0x80000017, 0x80000018, 0x80000019, 0x8000001b, 0x8000001e, 0x9000001a, 0x9000101a, 0x9000001c, 0x90001018, 0xa0000003, 0xa000000c, 0xa000001d, 0xa0000027, 0xc0000004, 0x00000018, 0x00000017 })
       Out("reparse {0:x} = {1:x}", t, RtlIsNonEmptyDirectoryReparsePointAllowed(t));
   }
+  public static void WideSpace() {
+    var nonzero = new System.Collections.Generic.List<string>();
+    for (int c = 0; c <= 0xffff; c++) {
+      int r = iswspace((ushort)c);
+      int r2 = iswctype((ushort)c, 8);
+      if (r != r2) throw new Exception("iswspace != iswctype(8) at " + c);
+      if (r != 0) nonzero.Add(String.Format("{0:x}:{1:x}", c, r));
+    }
+    Out("iswspace_all = {0}", String.Join(",", nonzero.ToArray()));
+  }
+  static string Gen83Call(string s, bool extended, ref GEN83 ctx, out uint st) {
+    STR inp = Text(s, s.Length * 2);
+    STR outS = new STR();
+    outS.Length = 0; outS.Max = 24; outS.Buffer = Marshal.AllocHGlobal(24);
+    st = RtlGenerate8dot3Name(ref inp, (byte)(extended ? 1 : 0), ref ctx, ref outS);
+    char[] chars = new char[outS.Length / 2];
+    for (int i = 0; i < chars.Length; i++) chars[i] = (char)Marshal.ReadInt16(outS.Buffer, i * 2);
+    return Units(new string(chars));
+  }
+  public static void ShortNames() {
+    // Probe every ASCII char 0x00..0x7f as "a<ch>bcdefg.txt" to pin FAT illegal table.
+    for (int c = 1; c < 0x80; c++) {
+      string s = "a" + (char)c + "bcdefg.txt";
+      GEN83 ctx = new GEN83 { NameBuffer = new ushort[8], ExtensionBuffer = new ushort[4] };
+      uint st; string got = Gen83Call(s, true, ref ctx, out st);
+      Out("gen83 {0} 1 1 = {1:x8} {2}", Units(s), st, got);
+    }
+    // Sequences: 1..15 iterations for checksum transition & all-nines shortening,
+    // plus short bases, dots, spaces, extended OEM chars, and non-extended mode.
+    foreach (var tc in new Tuple<string, int, int>[] {
+      Tuple.Create("Long File Name.txt", 1, 15),
+      Tuple.Create("ab.document", 1, 2),
+      Tuple.Create("index.html", 1, 1),
+      Tuple.Create("a+b c[d].txt", 1, 1),
+      Tuple.Create("my.long.name.c", 1, 1),
+      Tuple.Create("...hidden", 1, 1),
+      Tuple.Create("trailing.", 1, 1),
+      Tuple.Create("caf\u00e9.txt", 1, 1),
+      Tuple.Create("caf\u00e9.txt", 0, 1),
+      Tuple.Create("price\u20aclist.txt", 1, 1),
+    }) {
+      GEN83 ctx = new GEN83 { NameBuffer = new ushort[8], ExtensionBuffer = new ushort[4] };
+      for (int i = 1; i <= tc.Item3; i++) {
+        uint st; string got = Gen83Call(tc.Item1, tc.Item2 != 0, ref ctx, out st);
+        Out("gen83 {0} {1} {2:x} = {3:x8} {4}", Units(tc.Item1), tc.Item2, i, st, got);
+      }
+    }
+  }
   static ulong[] ulongs(ulong G) {
     return new ulong[] { 0, 1, 0x1000, 0xffffffff, 4 * G, 4 * G + 1, 4 * G + 0x80, 4 * G + 0x100, 0xfffffffe01, 0xffffffff00, 0xffffffff01, 0x10000000000, 0x10000000001, 0x10000000100,
       0xffffffff0000, 0xffffffff0001, 0x1000000000000, 0x1000000000001, 0x1000000010000, 0xffffffff00000000, 0xffffffff00000001, 0xffffffffffffffff };
@@ -197,3 +257,5 @@ public static class Rtl {
 [Rtl]::Strings()
 [Rtl]::Resources()
 [Rtl]::Tags()
+[Rtl]::WideSpace()
+[Rtl]::ShortNames()

@@ -1,10 +1,9 @@
 //! Auditing: off.
 //!
 //! NK keeps no audit policy and has nobody to send an audit to (no
-//! LSA). That is a configuration Windows has too, with every audit
-//! category off, and the routines here do what the pinned kernel's do
-//! then: decide that nothing is to be audited, and say so where a
-//! driver looks.
+//! LSA). That is a valid Windows configuration with every audit category off,
+//! so per WDK `SeAuditing*` / `SeAudit*` contracts these routines report that
+//! nothing is audited.
 
 #![deny(unsafe_code)]
 

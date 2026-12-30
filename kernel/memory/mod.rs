@@ -33,7 +33,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use nk_bootinfo::{BootInfo, EFI_CONVENTIONAL, FirmwareUse, MemRegion};
 use nk_kcore::BootOnce;
 use nk_memory::frames::{Layout, LayoutError, Within};
-pub(crate) use nk_memory::{DecodedPte, Pa, PageCount, Pfn, ProtoPte};
+pub(crate) use nk_memory::{Pa, PageCount, Pfn, ProtoPte};
 
 pub(crate) const PAGE_SIZE: usize = 4096;
 pub(crate) use user::{LOWEST_USER_ADDRESS, USER_PROBE_ADDRESS};
@@ -80,12 +80,6 @@ pub(crate) fn total_usable_frames() -> u64 {
 /// System-wide commit limit in 4 KiB pages (`usable RAM + active pagefiles`).
 pub(crate) fn commit_limit() -> u64 {
     total_usable_frames().saturating_add(pagefile::total_pages())
-}
-
-/// Current system-wide committed page count.
-#[allow(dead_code)]
-pub(crate) fn committed_pages() -> u64 {
-    GLOBAL_COMMITTED_PAGES.load(Ordering::Acquire)
 }
 
 /// Atomically charge `pages` against the global commit limit; returns `false`

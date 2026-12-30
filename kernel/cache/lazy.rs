@@ -1146,7 +1146,7 @@ pub(crate) fn shutdown_flush() {
 }
 
 /// Generation counter incremented on every [`drain_dirty_for_shutdown`] pass.
-#[allow(dead_code)]
+#[allow(dead_code)] // Called by selftests.
 pub(crate) fn shutdown_drain_gen() -> u32 {
     DIRTY.lock().queue.drain_gen
 }

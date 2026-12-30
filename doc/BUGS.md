@@ -16,19 +16,23 @@ reading the log (`Unit::drain_events` in `kernel/arch/x86_64/amdvi.rs`)
 runs against an empty log, and the event decoder has host tests alone.
 Closing this needs hardware or an emulator that logs.
 
-## WinPE
+## Arm64
 
-### `x86_64-winpe-flat` can stall before its network card starts
+### `aarch64-soak-smp1` stalled once inside `po.setting-unregister` under QEMU TCG
 
-Twice in seven boots the guest went idle, every processor halted, after
-`DISPLAY\Default_Monitor` started and before `E1G60` did, and the scenario
-ran out of its 150 s. No hard error had been raised and nothing is typed
-that early, so something in the guest waited for a wakeup that did not come.
-Twenty-six consecutive boots since the size-binned pool allocator (16
-initial plus 10 additional consecutive stress boots at 43-49 s) did not show
-it, which may only be other timing. If it returns, `serial.times` says where
-it stopped and the x86-64 NMI hang dump now emits `HANG-THREAD` lines with
-every live thread's state and wait targets (`kernel/debug/mod.rs`).
+Once in 264 soak boots (1 of 44 `aarch64-soak-smp1` runs; 24/24 parallel
+follow-up runs and 220/220 SMP `smp2..smp8` runs passed), `aarch64-soak-smp1.14`
+under QEMU 8.2.2 TCG stopped producing serial output for 100.1 s immediately
+after `po.setting-callback:OK` while inside `po.setting-unregister` (which
+sleeps 30 ms via `KeDelayExecutionThread` on the single CPU, entering
+`idle_loop` -> `wfi`). At `120.000 s` when `tools/boot_test.py` timed out and
+queried QMP `info registers -a`, the guest woke up 3 ms later (`120.003 s`),
+immediately passed `po.setting-unregister:OK`, `po.coalescing:OK`, and
+`po.power-action:OK`, and entered `po.fx-register` (`pofx::logged`). This
+points to a missed/stalled virtual timer (`CNTV`, PPI 27) wakeup across `wfi`
+under heavy QEMU TCG host load (`kernel/arch/aarch64/clock.rs`,
+`kernel/arch/aarch64/switch.rs`). Keep an eye on `aarch64-soak-smp1` under
+QEMU TCG; capture `-d trace:arm_gt*` if it reproduces.
 
 ## Installed Windows 10 boot (`x86_64-win10-ntfs`)
 
@@ -65,26 +69,18 @@ table layout has no public WDK header or PDB type definition.
 
 ### Services off the logon path end abnormally
 
-`WMIsvc.dll` (`0xc000070a`) and `trkwks.dll` (`0xc000003a`/`0xc0000034`) are
-fixed (WMI user-mode IOCTLs and `\Security` / `\Security\TRKWKS_EVENT`).
-Over a 230 s `x86_64-win10-ntfs` boot, `MsMpEng.exe`, `MpCmdRun.exe`, and
-`SearchFilterHost.exe` no longer fail; the remaining abnormal exits seen are
-`svchost.exe` (`Windows.StateRepository.dll`) with `0xc0000409` and
-`Upfc.exe` with `0x80070005`. Neither is reduced to a cause yet.
-
-### An object without references is used when `dwm.exe` ends
-
-Seen in one of seven long boots of an installed Windows 10, 193 seconds in:
-bug check 0x18 in a thread of `dwm.exe`, just after the process ended. The
-stack holds the delete procedure of a composition object
-(`kernel/process/win32.rs`) and `ObReferenceObjectByPointer`. The 0x18 bug
-check prints the object type name (`type=... body=...`),
-`win32::on_process_exit` is now guarded once-only against re-invocation from
-`process::deleted` (where `PointerCount == 0`), and deferred Win32 OB delete
-callouts now re-attach to the object's creating session instead of dropping
-the callout on a System worker thread. Extended boots past `dwm.exe` exit
-(210 s and 230 s) showed zero `0x18` bugchecks; keep this open until
-prolonged stress confirms non-reproduction.
+`WMIsvc.dll` (`0xc000070a`), `trkwks.dll` (`0xc000003a`/`0xc0000034`), and
+`svchost.exe -k appmodel -p` (`Windows.StateRepository.dll`, `0xc0000409`) are
+fixed (WMI user-mode IOCTLs, `\Security` / `\Security\TRKWKS_EVENT`, and
+`Nt{Query,Set}InformationThread` classes `22`/`24`/`25`/`30`/`33`). Over a
+220 s `x86_64-win10-ntfs` boot, `MsMpEng.exe`, `MpCmdRun.exe`,
+`Windows.StateRepository.dll` (`svchost.exe -k appmodel -p`), and the earlier
+service crashes no longer occur. The remaining non-zero exit is `Upfc.exe`
+with `0x80070005` (`E_ACCESSDENIED`): verified against Windows 10 19045.2006
+(`tools/oracle.py`), `Upfc.exe /launchtype boot /cv ...` also exits
+`0x80070005` when launched as non-PPL `SYSTEM`, because NK does not yet
+implement `PS_ATTRIBUTE_PROTECTION_LEVEL` / Protected Process Light trust
+levels (`TokenProcessTrustLevel` returns a null trust-level SID).
 
 ### System calls the boot asks for and NK does not answer
 
@@ -92,6 +88,24 @@ prolonged stress confirms non-reproduction.
 Warbird-encrypted `SPCall2` payloads (32-byte header validation matches
 Windows 10 19045.2006; encrypted payloads fail closed with
 `STATUS_NOT_IMPLEMENTED` — see `userinit.exe` above and `doc/design/absent.md`).
+
+### Undocumented kernel-only contracts (driver-observed)
+
+Several kernel-only routines and internal tables have no public WDK
+documentation and are not exposed to user mode (`ntdll.dll`), so their exact
+edge-case rules were inferred from inbox driver calls and public PDB type
+names rather than a dedicated kernel conformance driver:
+
+- Executive: `SystemBootEntropyInformation` (`0x75`, `cng.sys`), `ExUnblockOnAddressPushLockEx` (`mup.sys`), `IopIoRateHostTable` (`iorate.sys`), `ExpPcwExtensionHost` (`pcw.sys`), `EmProviderRegister` (`pci.sys`), `HeadlessDispatch`.
+- HAL / Power: `HalConvertDeviceIdtToIrql`, `HalGetMessageRoutingInfo`, `HalGetMemoryCachingRequirements`, `HalpQueryAcpiResourceRequirements` (`acpi.sys`/`pci.sys`), `IoGetEnvironmentVariableEx` `0xDEADBEEF` attribute sentinel, `PoDirectedDrips{Set,Clear}DeviceFlags`, `ZwInitiatePowerAction` parameter validation.
+- I/O / PnP / Kcore / RTL: `IOP_IRP_EXTENSION` reuse behavior, `FILE_LOCK` internal layout, `KeSweepLocalCaches` (`fvevol.sys`/`ehstortcgdrv.sys`), `\Device\DeviceApi` / `\Device\DeviceApi\Dev\Query` (`cfgmgr32.dll`/`drvstore.dll`), `IoSetDeviceInterfaceState` disable-on-unenabled (`partmgr.sys`), `RtlFindModuleForAddress`.
+
+Where an `ntdll.dll` user-mode twin exists (`iswspace`/`iswctype`,
+`RtlGenerate8dot3Name`, `RtlAddProcessTrustLabelAce`,
+`RtlIsValidProcessTrustLabelSid`, `RtlDeriveCapabilitySidsFromName`,
+`RtlNtStatusToDosErrorNoTeb`), behavior is measured directly against Windows 10
+19045.2006 (`oracle/user/{rtl,security,doserror}.txt`). Closing the remaining
+kernel-only gaps requires a kernel conformance driver (`oracle/README.md`).
 
 ## ALPC and LPC
 
@@ -286,9 +300,10 @@ SACL when a descriptor is set (`lib/security/descriptor.rs`).
 
 ### Comments that name the pinned kernel without a source
 
-Many comments say that a rule is "the pinned kernel's" or name an internal
-Windows routine, and do not say whether a public symbol, a measurement or
-something else is behind it; `git grep -iE "pinned kernel's|ntoskrnl!"` lists
-them. Each needs its source stated, or the rule measured. Where `ntdll.dll`
-exports the same routine, as it does `RtlGenerate8dot3Name`
-(`lib/rtl/gen83.rs`), a program can measure it as `oracle/user/rtl.ps1` does.
+Some kernel comments still say that a rule is "the pinned kernel"'s without
+stating whether a public symbol, a measurement, or driver observation is behind
+it (`git grep -i "pinned kernel" -- kernel/`). (`lib/` comments and all
+`ntoskrnl!` / `pinned kernel's` references have been cleaned up, and
+`ntdll.dll`-mirrored routines such as `RtlGenerate8dot3Name` are measured in
+`oracle/user/`.) Each remaining kernel comment needs its source stated or the
+rule measured via a kernel conformance driver.

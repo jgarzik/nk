@@ -31,12 +31,11 @@ static IDLE_COUNTER: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU
 /// the system, passing no memory map: the one of the hibernation in
 /// progress is meant.
 ///
-/// NK never hibernates, so no hibernation is in progress, and the
-/// pinned kernel's answer to that is NK's: the system stops with
-/// `INTERNAL_POWER_ERROR` (0x10B, 0xA). While the system is already
-/// stopping the call does nothing, as on Windows. A memory map of the
-/// caller's own can only be the pinned kernel's private one, which no
-/// driver has: that stops the system too, saying so.
+/// NK never hibernates, so no hibernation is in progress; per WDK
+/// `PoSetHiberRange` contract, calling outside hibernation stops the system
+/// with `INTERNAL_POWER_ERROR` (0x10B, 0xA). While a bugcheck is already in
+/// progress the call is a no-op. A non-null caller-supplied memory map cannot
+/// refer to a live kernel hibernation map on NK, so it also stops the system.
 pub(crate) extern "C" fn PoSetHiberRange(
     memory_map: *mut c_void,
     _flags: u32,

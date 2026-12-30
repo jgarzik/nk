@@ -363,9 +363,8 @@ pub(crate) unsafe extern "C" fn PoFxSetDeviceIdleTimeout(handle: *mut c_void, ti
 }
 
 /// [`PoFxPowerControl`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-pofxpowercontrol):
-/// send a request to the platform extension. NK has none, and the
-/// pinned kernel's answer when no extension takes the request is
-/// NK's: `STATUS_NOT_SUPPORTED`, nothing returned.
+/// send a request to the platform extension. NK has no PEP, so per WDK
+/// documentation the call returns `STATUS_NOT_SUPPORTED` with nothing written.
 ///
 /// # Safety
 /// `handle` came from `PoFxRegisterDevice`; `returned` is null or

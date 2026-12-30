@@ -183,7 +183,7 @@ pub(crate) fn init(info: &'static BootInfo) -> Result<(), &'static str> {
     .ok_or("the kernel image cannot be described")?;
     MODULES
         .lock()
-        .insert(kernel)
+        .insert_with_exec(kernel, nk_pe::image_exec_ranges(first))
         .map_err(|_| "the kernel image could not be entered")
 }
 
@@ -1169,7 +1169,10 @@ fn load_image(
     .is_some_and(|mut module| {
         module.exports = h.dir(nk_pe::DIR_EXPORT);
         module.library = library;
-        MODULES.lock().insert(module).is_ok()
+        MODULES
+            .lock()
+            .insert_with_exec(module, pe.exec_ranges())
+            .is_ok()
     });
     if !entered {
         unmap_view(view, pages);
@@ -1409,7 +1412,6 @@ pub(crate) fn unmap_session_image(name: &str, sess_id: u32, pdpt: memory::Pa) {
 }
 
 /// Prune all session-space image mappings belonging to an exiting session.
-#[allow(dead_code)]
 pub(crate) fn on_session_exit(sess_id: u32, pdpt: memory::Pa) {
     serialised(|| {
         let mut list = SESSION_IMAGES.lock();
@@ -1569,7 +1571,10 @@ fn load_session_inner(
     .is_some_and(|mut module| {
         module.exports = h.dir(nk_pe::DIR_EXPORT);
         module.library = false;
-        MODULES.lock().insert(module).is_ok()
+        MODULES
+            .lock()
+            .insert_with_exec(module, pe.exec_ranges())
+            .is_ok()
     });
     if !entered {
         unmap_view(view, pages);
@@ -2102,14 +2107,14 @@ pub(crate) unsafe fn locate_fatal(address: u64) -> Located {
 }
 
 /// Like [`locate_fatal`], returning `None` when `address` does not lie inside
-/// any loaded image.
+/// an executable section of any loaded image.
 ///
 /// # Safety
 /// Every other online processor must be stopped (`kd::stopping()`).
-pub(crate) unsafe fn try_locate_fatal(address: u64) -> Option<Located> {
+pub(crate) unsafe fn try_locate_code_fatal(address: u64) -> Option<Located> {
     // SAFETY: per caller contract.
     unsafe { MODULES.force_lock() }
-        .containing(address)
+        .containing_code(address)
         .map(|module| Located(Some((module, address - module.base))))
 }
 
