@@ -1517,61 +1517,46 @@ mod tests {
         assert!(hub.enqueue_waiter(0xC001, 0xF1, 128, vec![0x1000]));
 
         // 1) Reservation failure on completions vec must NOT claim or remove the waiter.
-        let mut claimed = 0usize;
+        let claimed = core::cell::Cell::new(0usize);
+        let mut count_claim = |_: usize| {
+            claimed.set(claimed.get() + 1);
+            true
+        };
         let r1 = hub.publish_event_with(
             guid,
             1,
             &ev,
-            |_| {
-                claimed += 1;
-                true
-            },
+            &mut count_claim,
             |_| false,
             |b| Some(b.to_vec()),
         );
-        assert!(r1.oom && r1.completions.is_empty() && claimed == 0);
+        assert!(r1.oom && r1.completions.is_empty() && claimed.get() == 0);
 
         // 2) Payload allocation failure must NOT claim or remove the waiter.
         let r2 = hub.publish_event_with(
             guid,
             1,
             &ev,
-            |_| {
-                claimed += 1;
-                true
-            },
+            &mut count_claim,
             |v| v.try_reserve(1).is_ok(),
             |_| None,
         );
-        assert!(r2.oom && r2.completions.is_empty() && claimed == 0);
+        assert!(r2.oom && r2.completions.is_empty() && claimed.get() == 0);
 
         // 3) Reservation failure in drain_file_waiters / on_block_closed must NOT claim.
         assert!(
-            hub.drain_file_waiters_with(
-                0xF1,
-                |_| {
-                    claimed += 1;
-                    true
-                },
-                |_| false
-            )
-            .is_empty()
+            hub.drain_file_waiters_with(0xF1, &mut count_claim, |_| false)
+                .is_empty()
         );
         assert!(
-            hub.on_block_closed_with(
-                0x1000,
-                |_| {
-                    claimed += 1;
-                    true
-                },
-                |_| false
-            )
-            .is_empty()
+            hub.on_block_closed_with(0x1000, &mut count_claim, |_| false)
+                .is_empty()
         );
-        assert_eq!(claimed, 0);
+        assert_eq!(claimed.get(), 0);
 
         // Waiter is still intact and cleanly drainable once memory recovers.
-        assert_eq!(hub.drain_file_waiters(0xF1, |_| true), vec![0xC001]);
+        assert_eq!(hub.drain_file_waiters(0xF1, &mut count_claim), vec![0xC001]);
+        assert_eq!(claimed.get(), 1);
     }
 
     #[test]
@@ -1607,6 +1592,10 @@ mod tests {
             append_pdo_instance_names(&named, "ROOT\\DISK\\0").unwrap(),
             named
         );
+        // Excessive InstanceCount (> 4096) is rejected.
+        let mut huge_cnt = node1.clone();
+        huge_cnt[0x34..0x38].copy_from_slice(&5000u32.to_le_bytes());
+        assert_eq!(append_pdo_instance_names(&huge_cnt, "ROOT\\DISK\\0"), None);
 
         // 2) Multi-provider chaining via 8-byte aligned Linkage.
         assert_eq!(chain_wnode_all_data(&[]), None);
@@ -1626,6 +1615,7 @@ mod tests {
 
         // 3) WNODE_EVENT_REFERENCE parsing (both static index and dynamic name).
         assert_eq!(parse_event_reference(&[0u8; 0x40]), None);
+        assert_eq!(parse_event_reference(&[0u8; 0x48]), None);
         let mut ev_idx = vec![0u8; 0x48];
         ev_idx[0x04..0x08].copy_from_slice(&5u32.to_le_bytes());
         ev_idx[0x18..0x28].copy_from_slice(&[0xAA; 16]);
