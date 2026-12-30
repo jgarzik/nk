@@ -72,8 +72,8 @@ reduced to a cause.
 
 ### Unanswered WMI user-mode IOCTLs
 
-`\Device\WMIDataDevice` does not yet implement `IOCTL_WMI_QUERY_ALL_DATA`
-(`0x224000`) or `IOCTL_WMI_RECEIVE_NOTIFICATIONS` (`0x228144`); both return
+`\Device\WMIDataDevice` does not yet implement
+`IOCTL_WMI_RECEIVE_NOTIFICATIONS` (`0x228144`), which returns
 `STATUS_INVALID_DEVICE_REQUEST`.
 
 ### An object without references is used when `dwm.exe` ends
@@ -130,9 +130,8 @@ and one on a composition object goes either way: Windows waits on
 something in the object that NK's bodies do not have. NK answers
 `STATUS_INVALID_HANDLE`. No handle of a program's to one carries
 `SYNCHRONIZE`, so only a driver can tell. The other types NK has no body
-for (WmiGuid, the Etw types, the remaining Tm types, FilterConnectionPort
-and more) are refused the same way; what Windows does there is not
-measured.
+for (the Etw types, the remaining Tm types, FilterConnectionPort and more)
+are refused the same way; what Windows does there is not measured.
 
 ### Transacted registry changes take effect at once
 

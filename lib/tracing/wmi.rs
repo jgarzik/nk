@@ -224,6 +224,47 @@ impl Registry {
     }
 }
 
+/// Fixed WMI WNODE structure sizes and flags (`wmistr.h`).
+pub const WNODE_HEADER_SIZE: usize = 0x30;
+pub const WNODE_TOO_SMALL_SIZE: usize = 0x38;
+pub const WNODE_ALL_DATA_HEADER_SIZE: usize = 0x48;
+pub const WNODE_FLAG_ALL_DATA: u32 = 0x0000_0001;
+pub const WNODE_FLAG_TOO_SMALL: u32 = 0x0000_0020;
+pub const WNODE_FLAG_PDO_INSTANCE_NAMES: u32 = 0x0000_0400;
+
+/// Parse an `IOCTL_WMI_QUERY_ALL_DATA` (`0x224000`) input `WNODE_HEADER`,
+/// verifying `WNODE_FLAG_ALL_DATA` is set and returning the caller's
+/// `KernelHandle` (`WNODE_HEADER` offset `0x10`).
+pub fn parse_query_all_data_input(buf: &[u8]) -> Option<u64> {
+    if buf.len() < WNODE_HEADER_SIZE {
+        return None;
+    }
+    let flags = u32_at(buf, 0x2C)?;
+    if flags & WNODE_FLAG_ALL_DATA == 0 {
+        return None;
+    }
+    let handle_bytes = buf.get(0x10..0x18)?;
+    Some(u64::from_le_bytes(handle_bytes.try_into().ok()?))
+}
+
+/// Encode a 56-byte `WNODE_TOO_SMALL` reply (`wmistr.h`), matching Windows 10
+/// 19045.2006 (`BufferSize = 0x38`, `Flags = WNODE_FLAG_TOO_SMALL`,
+/// `SizeNeeded` at `0x30`, `Retrying = 1` at `0x34`).
+pub fn encode_wnode_too_small(
+    guid: &[u8; 16],
+    provider_id: u32,
+    size_needed: u32,
+) -> [u8; WNODE_TOO_SMALL_SIZE] {
+    let mut out = [0u8; WNODE_TOO_SMALL_SIZE];
+    out[0x00..0x04].copy_from_slice(&(WNODE_TOO_SMALL_SIZE as u32).to_le_bytes());
+    out[0x04..0x08].copy_from_slice(&provider_id.to_le_bytes());
+    out[0x18..0x28].copy_from_slice(guid);
+    out[0x2C..0x30].copy_from_slice(&WNODE_FLAG_TOO_SMALL.to_le_bytes());
+    out[0x30..0x34].copy_from_slice(&size_needed.to_le_bytes());
+    out[0x34] = 1;
+    out
+}
+
 /// `WMIREG_FLAG_INSTANCE_PDO`: a data block's instances are named after
 /// a physical device object, which the entry points to.
 pub const WMIREG_FLAG_INSTANCE_PDO: u32 = 0x20;
@@ -619,5 +660,30 @@ mod tests {
         let (pdos, guids) = parse_registration(&null_pdo, true).unwrap();
         assert!(pdos.is_empty());
         assert_eq!(guids.len(), 1);
+    }
+
+    #[test]
+    fn query_all_data_input_and_wnode_too_small_roundtrip() {
+        assert_eq!(parse_query_all_data_input(&[0u8; 40]), None);
+        let mut hdr = [0u8; WNODE_HEADER_SIZE];
+        assert_eq!(parse_query_all_data_input(&hdr), None);
+        hdr[0x10..0x18].copy_from_slice(&0x1234u64.to_le_bytes());
+        hdr[0x2C..0x30].copy_from_slice(&WNODE_FLAG_ALL_DATA.to_le_bytes());
+        assert_eq!(parse_query_all_data_input(&hdr), Some(0x1234));
+
+        let guid = [7u8; 16];
+        let small = encode_wnode_too_small(&guid, 9, 384);
+        assert_eq!(u32::from_le_bytes(small[0..4].try_into().unwrap()), 56);
+        assert_eq!(u32::from_le_bytes(small[4..8].try_into().unwrap()), 9);
+        assert_eq!(&small[0x18..0x28], &guid);
+        assert_eq!(
+            u32::from_le_bytes(small[0x2C..0x30].try_into().unwrap()),
+            WNODE_FLAG_TOO_SMALL
+        );
+        assert_eq!(
+            u32::from_le_bytes(small[0x30..0x34].try_into().unwrap()),
+            384
+        );
+        assert_eq!(small[0x34], 1);
     }
 }

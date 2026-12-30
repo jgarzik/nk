@@ -55,14 +55,18 @@ Kernel consumer (e.g. win32kbase.sys)
   `\Driver\WMIxWDM` with `\GLOBAL??\WMIDataDevice` and Windows 10's device
   security descriptor. Handles `IOCTL_WMI_OPEN_GUID` (`0x224108`),
   `IOCTL_WMI_OPEN_GUID_FOR_QUERYSET` (`0x22413C`, requiring a registered
-  provider), and `IOCTL_WMI_OPEN_GUID_FOR_EVENTS` (`0x224140`), enforcing
-  `SeAccessCheck` against per-GUID `WMI\Security` overrides or Windows 10's
-  default `WmiGuid` descriptor before returning a `WmiGuid` handle.
+  provider), `IOCTL_WMI_OPEN_GUID_FOR_EVENTS` (`0x224140`), and
+  `IOCTL_WMI_QUERY_ALL_DATA` (`0x224000`, dispatching `IRP_MN_QUERY_ALL_DATA`
+  or returning 56-byte `WNODE_TOO_SMALL`), enforcing `SeAccessCheck` against
+  per-GUID `WMI\Security` overrides or Windows 10's default `WmiGuid`
+  descriptor. `WmiGuid` objects embed an unsignaled notification event at
+  offset 0 so `NtWaitForSingleObject` and `NtAssociateWaitCompletionPacket`
+  match Windows 10 19045.2006.
 
 ## Departures from Windows
 
 | Area | NK behavior vs. Windows 10 |
 | --- | --- |
 | ETW autologgers & kernel routing | User-mode sessions and real-time delivery run; boot autologgers and kernel `EtwWriteTransfer` routing into user sessions are not wired yet. Unimplemented `NtTraceControl` opcodes return `STATUS_SUCCESS` with length 0 for WinPE compatibility; `NtTraceEvent` matches `(provider_guid, logger_id)` without level/keyword re-filtering. |
-| WMI notifications & methods | `WMIGUID_NOTIFICATION` stops by name (`Partial`); `IoWMIExecuteMethod` traps; `WMIREG_FLAG_CALLBACK` returns `STATUS_UNSUCCESSFUL`. On `\Device\WMIDataDevice`, `IOCTL_WMI_QUERY_ALL_DATA` (`0x224000`) and `IOCTL_WMI_RECEIVE_NOTIFICATIONS` (`0x228144`) return `STATUS_INVALID_DEVICE_REQUEST`. |
+| WMI notifications & methods | `WMIREG_FLAG_CALLBACK` returns `STATUS_UNSUCCESSFUL`. On `\Device\WMIDataDevice`, `IOCTL_WMI_RECEIVE_NOTIFICATIONS` (`0x228144`) returns `STATUS_INVALID_DEVICE_REQUEST`. |
 | `EtwActivityIdControl` | Generates boot-scoped IDs; system-thread get/set returns `STATUS_NOT_SUPPORTED` (no TEB). |

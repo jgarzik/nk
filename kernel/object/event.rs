@@ -255,6 +255,7 @@ pub(super) unsafe fn waitable_dispatcher(body: *mut u8, ty: &ObjectType) -> Opti
         &raw const object::IO_COMPLETION_TYPE,
         &raw const object::TX_TYPE,
         &raw const object::DEBUG_OBJECT_TYPE,
+        &raw const object::WMI_GUID_TYPE,
     ]
     .iter()
     .any(|&known| core::ptr::eq(ty, known))

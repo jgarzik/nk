@@ -121,9 +121,7 @@ pub(crate) unsafe extern "C" fn IoWMIOpenBlock(
     if desired_access & WMIGUID_NOTIFICATION == 0 && !WMI.lock().registry.registers(&name) {
         return STATUS_WMI_GUID_NOT_FOUND;
     }
-    let Some(obj) =
-        object::object::create_in_place(object::object::InitValue(WmiGuidBlock::new(name)))
-    else {
+    let Some(obj) = WmiGuidBlock::create(name) else {
         return STATUS_INSUFFICIENT_RESOURCES;
     };
     // SAFETY: per the contract; transfers the initial creation reference to the caller.
@@ -366,74 +364,30 @@ pub(crate) unsafe extern "C" fn IoWMIQueryAllData(
     };
     // SAFETY: per the contract.
     let caller_size = unsafe { in_out_buffer_size.read_unaligned() as usize };
-    let providers = referenced_providers(&guid);
-    if providers.is_empty() {
-        return STATUS_WMI_INSTANCE_NOT_FOUND;
-    }
-    // `WNODE_ALL_DATA` fixed header is 0x48 bytes (WNODE_HEADER 0x30 + 6 u32s).
-    let buf_size = caller_size.max(0x100);
-    let Ok(buf_size_u32) = u32::try_from(buf_size) else {
-        return STATUS_INVALID_PARAMETER;
-    };
-    for (prov_ref, prov_id) in providers {
-        let Ok(mut block) = pool::PoolBlock::try_alloc_zeroed(buf_size, TAG) else {
-            return STATUS_INSUFFICIENT_RESOURCES;
-        };
-        let buf = block.as_mut_ptr();
-        let hdr = buf.cast::<WNODE_HEADER>();
-        // SAFETY: `guid` is a 16-byte `[u8; 16]` array matching `GUID`'s size.
-        let guid_val = unsafe { guid.as_ptr().cast::<GUID>().read_unaligned() };
-        // SAFETY: `buf` is freshly allocated zeroed storage of `buf_size >= 0x100` bytes.
-        unsafe { (*hdr).BufferSize = buf_size_u32 };
-        // SAFETY: `buf` is freshly allocated zeroed storage of `buf_size >= 0x100` bytes.
-        unsafe { (*hdr).ProviderId = prov_id };
-        // SAFETY: `buf` is freshly allocated zeroed storage of `buf_size >= 0x100` bytes.
-        unsafe { (*hdr).Guid = guid_val };
-        // SAFETY: `buf` is freshly allocated zeroed storage of `buf_size >= 0x100` bytes.
-        unsafe { (*hdr).Flags = WNODE_FLAG_ALL_DATA | WNODE_FLAG_PDO_INSTANCE_NAMES };
-        let data_off_slot = buf.wrapping_add(0x30).cast::<u32>();
-        // SAFETY: `0x30 + 4 <= buf_size`.
-        unsafe { data_off_slot.write_unaligned(0x48) }; // DataBlockOffset
-        let dev = prov_ref.as_ptr();
-        let buf = block.into_raw();
-        // SAFETY: `dev` is held by `prov_ref`; `buf` is `buf_size` bytes of pool
-        // kept live across `send_query` (and intentionally leaked on `None` or SEH unwind).
-        let answered = unsafe { send_query(dev, IRP_MN_QUERY_ALL_DATA, &guid, buf, buf_size) };
-        let Some((status, written)) = answered else {
-            return STATUS_UNSUCCESSFUL;
-        };
-        let _buf_guard = CompletedWmiBuf(buf);
-        if status == STATUS_WMI_GUID_NOT_FOUND || status == STATUS_WMI_INSTANCE_NOT_FOUND {
-            continue;
-        }
-        if status == STATUS_BUFFER_TOO_SMALL || written == NEEDED_ONLY {
-            // SAFETY: `buf` holds at least 4 bytes.
-            let needed = unsafe { buf.cast::<u32>().read_unaligned() };
-            drop(_buf_guard);
-            // SAFETY: per the contract.
-            unsafe { in_out_buffer_size.write_unaligned(needed) };
-            return STATUS_BUFFER_TOO_SMALL;
-        }
-        if nt_success(status) {
-            let total = written.min(buf_size);
+    let effective_size = if out_buffer.is_null() { 0 } else { caller_size };
+    match query_all_data_core(&guid, effective_size) {
+        QueryAllDataOutcome::Data(bytes) => {
+            let total = bytes.len();
             let total_u32 = u32::try_from(total).unwrap_or(u32::MAX);
-            if total > caller_size || out_buffer.is_null() {
-                drop(_buf_guard);
-                // SAFETY: per the contract.
-                unsafe { in_out_buffer_size.write_unaligned(total_u32) };
-                return STATUS_BUFFER_TOO_SMALL;
-            }
-            // SAFETY: `out_buffer` is writable for `caller_size >= total` bytes and does not overlap `buf`.
-            unsafe {
-                core::ptr::copy_nonoverlapping(buf.cast_const(), out_buffer.cast::<u8>(), total);
+            if total > 0 {
+                // SAFETY: `out_buffer` is non-null (`effective_size >= total` when `total > 0`)
+                // and writable for `caller_size >= total` bytes.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(bytes.as_ptr(), out_buffer.cast::<u8>(), total);
+                }
             }
             // SAFETY: caller guarantees non-null `in_out_buffer_size` is writable.
             unsafe { in_out_buffer_size.write_unaligned(total_u32) };
-            return STATUS_SUCCESS;
+            STATUS_SUCCESS
         }
-        return status;
+        QueryAllDataOutcome::TooSmall { needed, .. } => {
+            // SAFETY: per the contract.
+            unsafe { in_out_buffer_size.write_unaligned(needed) };
+            STATUS_BUFFER_TOO_SMALL
+        }
+        QueryAllDataOutcome::NotFound => STATUS_WMI_INSTANCE_NOT_FOUND,
+        QueryAllDataOutcome::Err(st) => st,
     }
-    STATUS_WMI_INSTANCE_NOT_FOUND
 }
 
 /// [`IoWMIWriteEvent`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iowmiwriteevent):

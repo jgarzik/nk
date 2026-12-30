@@ -1072,6 +1072,65 @@ mod x64 {
             };
             // SAFETY: `needed_ptr` written by `NtQuerySecurityObject`.
             let guid_sd_len = unsafe { needed_ptr.read() };
+            // 2b) Wait & `IOCTL_WMI_QUERY_ALL_DATA` without `SYNCHRONIZE` /
+            //     `WMIGUID_QUERY` on `wmi_guid_h` (opened with `0x20004`) must
+            //     both fail closed with `STATUS_ACCESS_DENIED` in UserMode.
+            let (st_wmi_wait_deny, st_wmi_qad_deny) =
+                if st_wmi_ioctl == STATUS_SUCCESS && wmi_guid_h != 0 {
+                    let zero_ptr = user_page.wrapping_add(0x760).cast::<i64>();
+                    let qad_in = user_page.wrapping_add(0x780);
+                    let qad_out = user_page.wrapping_add(0x7C0);
+                    // SAFETY: scratch slots within `user_page`.
+                    unsafe {
+                        zero_ptr.write(0);
+                        qad_in.write_bytes(0, 48);
+                        qad_in.cast::<u32>().write_unaligned(48);
+                        qad_in
+                            .wrapping_add(0x10)
+                            .cast::<u64>()
+                            .write_unaligned(wmi_guid_h);
+                        qad_in.wrapping_add(0x2C).cast::<u32>().write_unaligned(1);
+                    }
+                    let st_w = as_user_mode(|| {
+                        // SAFETY: valid user pointer in `user_page`.
+                        unsafe {
+                            crate::syscall::nt::NtWaitForSingleObject(
+                                nk_ntabi::ob::Handle::from_u64(wmi_guid_h),
+                                0,
+                                zero_ptr,
+                            )
+                        }
+                    });
+                    let st_q = as_user_mode(|| {
+                        // SAFETY: valid user buffers in `user_page`.
+                        unsafe {
+                            crate::syscall::nt::NtDeviceIoControlFile(
+                                wmi_fh,
+                                nk_ntabi::ob::Handle::NULL,
+                                core::ptr::null_mut(),
+                                core::ptr::null_mut(),
+                                iosb_ptr,
+                                0x0022_4000,
+                                qad_in.cast(),
+                                48,
+                                qad_out.cast(),
+                                72,
+                            )
+                        }
+                    });
+                    (st_w, st_q)
+                } else {
+                    (STATUS_UNSUCCESSFUL, STATUS_UNSUCCESSFUL)
+                };
+            if st_wmi_wait_deny != STATUS_ACCESS_DENIED || st_wmi_qad_deny != STATUS_ACCESS_DENIED {
+                if wmi_guid_h != 0 {
+                    let _ = as_user_mode(|| {
+                        crate::syscall::nt::NtClose(nk_ntabi::ob::Handle::from_u64(wmi_guid_h))
+                    });
+                }
+                let _ = as_user_mode(|| crate::syscall::nt::NtClose(wmi_fh));
+                return Err("UserMode WmiGuid wait or QAD bypassed access check");
+            }
             // 3) Under a Built-in Users-restricted token, requesting
             //    `GENERIC_ALL` or `WMIGUID_NOTIFICATION` must be denied
             //    (`STATUS_ACCESS_DENIED`), while `0x800` (`TRACELOG_REGISTER_GUIDS`,

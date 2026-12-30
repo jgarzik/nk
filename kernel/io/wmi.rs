@@ -304,16 +304,40 @@ pub(super) fn deregister(device_addr: usize) -> NTSTATUS {
 pub(super) const WMIGUID_NOTIFICATION: u32 = 0x4;
 pub(super) const TRACELOG_REGISTER_GUIDS: u32 = 0x0004_0000;
 
-/// Body of a `WMI_GUID_TYPE` object handed out by [`IoWMIOpenBlock`].
+/// Body of a `WMI_GUID_TYPE` object handed out by [`IoWMIOpenBlock`] and
+/// `\Device\WMIDataDevice` `IOCTL_WMI_OPEN_GUID*`.
+///
+/// Begins with an unsignaled notification [`nk_ntabi::ke::KEVENT`] at offset 0
+/// so `WmiGuid` handles satisfy `NtWaitForSingleObject` and
+/// `NtAssociateWaitCompletionPacket` identically to Windows 10 19045.2006.
 #[repr(C)]
 pub(crate) struct WmiGuidBlock {
+    event: Opaque<nk_ntabi::ke::KEVENT>,
     guid: [u8; 16],
 }
 
+const _: () = assert!(core::mem::offset_of!(WmiGuidBlock, event) == 0);
+
 impl WmiGuidBlock {
-    /// Construct a `WmiGuidBlock` carrying `guid`.
-    pub(crate) const fn new(guid: [u8; 16]) -> Self {
-        Self { guid }
+    /// Allocate and initialize a `WmiGuidBlock` carrying `guid` with an
+    /// unsignaled embedded notification event.
+    pub(crate) fn create(guid: [u8; 16]) -> Option<ObRef<Self>> {
+        let body = object::object::InitPinned::infallible(
+            Self {
+                event: Opaque::zeroed(),
+                guid,
+            },
+            |placed| {
+                placed.init_event(|blk| &blk.event, 0 /* NotificationEvent */, 0);
+                Ok(())
+            },
+        );
+        object::object::create_in_place(body)
+    }
+
+    /// The 16-byte WMI data-block GUID associated with this handle.
+    pub(crate) const fn guid(&self) -> [u8; 16] {
+        self.guid
     }
 }
 
@@ -322,8 +346,100 @@ unsafe impl object::object::TypedBody for WmiGuidBlock {
     const TYPE: &'static object::object::ObjectType = &object::object::WMI_GUID_TYPE;
 }
 
-// SAFETY: `WmiGuidBlock` holds only an immutable `[u8; 16]` written once at creation.
+// SAFETY: `WmiGuidBlock` embeds `KEVENT` behind `Opaque` (synchronized by the
+// dispatcher lock) and an immutable `[u8; 16]` written once at creation.
 unsafe impl object::object::SafeBody for WmiGuidBlock {}
+
+crate::define_right!(WmiGuidBlock =>
+    pub(super) struct WmiGuidQuery = 0x0001;
+);
+
+/// Outcome of querying registered providers for `IRP_MN_QUERY_ALL_DATA`.
+pub(super) enum QueryAllDataOutcome {
+    Data(Vec<u8>),
+    TooSmall { provider_id: u32, needed: u32 },
+    NotFound,
+    Err(NTSTATUS),
+}
+
+/// Dispatch `IRP_MN_QUERY_ALL_DATA` to registered providers for `guid`, sizing
+/// the provider buffer to `caller_size.max(0x100)` and checking whether the
+/// completed `WNODE_ALL_DATA` fits inside `caller_size`.
+pub(super) fn query_all_data_core(guid: &[u8; 16], caller_size: usize) -> QueryAllDataOutcome {
+    let providers = referenced_providers(guid);
+    if providers.is_empty() {
+        return QueryAllDataOutcome::NotFound;
+    }
+    let buf_size = caller_size.max(0x100);
+    let Ok(buf_size_u32) = u32::try_from(buf_size) else {
+        return QueryAllDataOutcome::Err(STATUS_INVALID_PARAMETER);
+    };
+    for (prov_ref, prov_id) in providers {
+        let Ok(mut block) = pool::PoolBlock::try_alloc_zeroed(buf_size, TAG) else {
+            return QueryAllDataOutcome::Err(STATUS_INSUFFICIENT_RESOURCES);
+        };
+        let buf = block.as_mut_ptr();
+        let hdr = buf.cast::<WNODE_HEADER>();
+        // SAFETY: `guid` is a 16-byte `[u8; 16]` array matching `GUID`'s size.
+        let guid_val = unsafe { guid.as_ptr().cast::<GUID>().read_unaligned() };
+        // SAFETY: `buf` is freshly allocated zeroed storage of `buf_size >= 0x100` bytes.
+        unsafe { (*hdr).BufferSize = buf_size_u32 };
+        // SAFETY: `buf` is freshly allocated zeroed storage of `buf_size >= 0x100` bytes.
+        unsafe { (*hdr).ProviderId = prov_id };
+        // SAFETY: `buf` is freshly allocated zeroed storage of `buf_size >= 0x100` bytes.
+        unsafe { (*hdr).Guid = guid_val };
+        // SAFETY: `buf` is freshly allocated zeroed storage of `buf_size >= 0x100` bytes.
+        unsafe { (*hdr).Flags = WNODE_FLAG_ALL_DATA | WNODE_FLAG_PDO_INSTANCE_NAMES };
+        let data_off_slot = buf.wrapping_add(0x30).cast::<u32>();
+        // SAFETY: `0x30 + 4 <= buf_size`.
+        unsafe { data_off_slot.write_unaligned(0x48) }; // DataBlockOffset
+        let dev = prov_ref.as_ptr();
+        let buf = block.into_raw();
+        // SAFETY: `dev` is held by `prov_ref`; `buf` is `buf_size` bytes of pool
+        // kept live across `send_query` (and intentionally leaked on `None` or SEH unwind).
+        let answered = unsafe { send_query(dev, IRP_MN_QUERY_ALL_DATA, guid, buf, buf_size) };
+        let Some((status, written)) = answered else {
+            return QueryAllDataOutcome::Err(STATUS_UNSUCCESSFUL);
+        };
+        let _buf_guard = CompletedWmiBuf(buf);
+        if status == STATUS_WMI_GUID_NOT_FOUND || status == STATUS_WMI_INSTANCE_NOT_FOUND {
+            continue;
+        }
+        if status == STATUS_BUFFER_TOO_SMALL || written == NEEDED_ONLY {
+            // SAFETY: `buf` holds at least 4 bytes.
+            let needed = unsafe { buf.cast::<u32>().read_unaligned() };
+            return QueryAllDataOutcome::TooSmall {
+                provider_id: prov_id,
+                needed,
+            };
+        }
+        if nt_success(status) {
+            let total = written.min(buf_size);
+            let total_u32 = u32::try_from(total).unwrap_or(u32::MAX);
+            if total > caller_size {
+                return QueryAllDataOutcome::TooSmall {
+                    provider_id: prov_id,
+                    needed: total_u32,
+                };
+            }
+            let mut out = Vec::new();
+            if out.try_reserve_exact(total).is_err() {
+                return QueryAllDataOutcome::Err(STATUS_INSUFFICIENT_RESOURCES);
+            }
+            // SAFETY: `total <= buf_size` and `out` has reserved `total` bytes.
+            unsafe {
+                core::ptr::copy_nonoverlapping(buf.cast_const(), out.as_mut_ptr(), total);
+            }
+            // SAFETY: all `total` bytes were initialized by `copy_nonoverlapping` above.
+            unsafe {
+                out.set_len(total);
+            }
+            return QueryAllDataOutcome::Data(out);
+        }
+        return QueryAllDataOutcome::Err(status);
+    }
+    QueryAllDataOutcome::NotFound
+}
 
 /// `IRP_MJ_SYSTEM_CONTROL` query minor functions (`wmistr.h`).
 pub(super) const IRP_MN_QUERY_ALL_DATA: u8 = 0;
@@ -536,6 +652,7 @@ unsafe extern "C" fn wmi_data_success(_device: *mut DEVICE_OBJECT, request: *mut
 }
 
 /// WMI user-mode IOCTL codes on `\Device\WMIDataDevice` (`wmiumkm.h`).
+const IOCTL_WMI_QUERY_ALL_DATA: u32 = 0x0022_4000;
 const IOCTL_WMI_OPEN_GUID: u32 = 0x0022_4108;
 const IOCTL_WMI_OPEN_GUID_FOR_QUERYSET: u32 = 0x0022_413C;
 const IOCTL_WMI_OPEN_GUID_FOR_EVENTS: u32 = 0x0022_4140;
@@ -699,9 +816,7 @@ fn open_guid_ioctl(
         Ok(access) => object::object::WMI_GUID_TYPE.handle_access(access),
         Err(e) => return (e.as_raw(), 0),
     };
-    let Some(obj) =
-        object::object::create_in_place(object::object::InitValue(WmiGuidBlock::new(guid)))
-    else {
+    let Some(obj) = WmiGuidBlock::create(guid) else {
         return (STATUS_INSUFFICIENT_RESOURCES, 0);
     };
     let has_sacl = nk_security::parse_relative(sd_bytes).is_some_and(|d| d.sacl().is_some());
@@ -753,6 +868,75 @@ fn open_guid_ioctl(
     (STATUS_SUCCESS, 24)
 }
 
+/// Handle `IOCTL_WMI_QUERY_ALL_DATA` (`0x224000`) on `\Device\WMIDataDevice`.
+///
+/// Matches Windows 10 19045.2006 (verified via black-box oracle):
+/// - `in_len < 48` (`sizeof(WNODE_HEADER)`) or `WNODE_FLAG_ALL_DATA` unset ->
+///   `STATUS_UNSUCCESSFUL`.
+/// - `out_len < 72` (`sizeof(WNODE_ALL_DATA)`) -> `STATUS_BUFFER_TOO_SMALL`.
+/// - `WNODE_HEADER.KernelHandle` (offset `0x10`) must be a valid `WmiGuid`
+///   handle with `WMIGUID_QUERY` (`0x1`) access (`STATUS_INVALID_HANDLE` /
+///   `STATUS_ACCESS_DENIED`).
+/// - If the provider's `WNODE_ALL_DATA` exceeds `out_len`, writes a 56-byte
+///   `WNODE_TOO_SMALL` (`Flags = WNODE_FLAG_TOO_SMALL`) and completes with
+///   `STATUS_SUCCESS` and `Information = 56`.
+fn query_all_data_ioctl(
+    req: &irp::DrvIrp<'_>,
+    rq: &crate::syscall::capture::Requestor<'_>,
+    in_len: u32,
+    out_len: u32,
+) -> (NTSTATUS, usize) {
+    let sysbuf = req.system_buffer();
+    if sysbuf.is_null() || (in_len as usize) < rules::WNODE_HEADER_SIZE {
+        return (STATUS_UNSUCCESSFUL, 0);
+    }
+    if (out_len as usize) < rules::WNODE_ALL_DATA_HEADER_SIZE {
+        return (STATUS_BUFFER_TOO_SMALL, 0);
+    }
+    let mut hdr = [0u8; rules::WNODE_HEADER_SIZE];
+    // SAFETY: `METHOD_BUFFERED` guarantees `SystemBuffer` holds at least `in_len >= 48` bytes.
+    unsafe {
+        core::ptr::copy_nonoverlapping(sysbuf.cast::<u8>(), hdr.as_mut_ptr(), hdr.len());
+    }
+    let Some(raw_handle) = rules::parse_query_all_data_input(&hdr) else {
+        return (STATUS_UNSUCCESSFUL, 0);
+    };
+    let blk = match object::handle::lookup::<WmiGuidBlock, WmiGuidQuery>(
+        nk_ntabi::ob::Handle::from_u64(raw_handle),
+        rq,
+    ) {
+        Ok(found) => found,
+        Err(e) if e == nk_ntabi::nt_err!(STATUS_OBJECT_TYPE_MISMATCH) => {
+            return (STATUS_INVALID_HANDLE, 0);
+        }
+        Err(e) => return (e.as_raw(), 0),
+    };
+    let guid = blk.guid();
+    match query_all_data_core(&guid, out_len as usize) {
+        QueryAllDataOutcome::Data(bytes) => {
+            let n = bytes.len().min(out_len as usize);
+            // SAFETY: `METHOD_BUFFERED` guarantees `SystemBuffer` is writable for `out_len >= n` bytes.
+            unsafe {
+                core::ptr::copy_nonoverlapping(bytes.as_ptr(), sysbuf.cast::<u8>(), n);
+            }
+            (STATUS_SUCCESS, n)
+        }
+        QueryAllDataOutcome::TooSmall {
+            provider_id,
+            needed,
+        } => {
+            let small = rules::encode_wnode_too_small(&guid, provider_id, needed);
+            // SAFETY: `out_len >= 72 >= 56` (`WNODE_TOO_SMALL_SIZE`).
+            unsafe {
+                core::ptr::copy_nonoverlapping(small.as_ptr(), sysbuf.cast::<u8>(), small.len());
+            }
+            (STATUS_SUCCESS, small.len())
+        }
+        QueryAllDataOutcome::NotFound => (STATUS_WMI_GUID_NOT_FOUND, 0),
+        QueryAllDataOutcome::Err(st) => (st, 0),
+    }
+}
+
 /// `IRP_MJ_DEVICE_CONTROL` for `\Device\WMIDataDevice`.
 ///
 /// # Safety
@@ -772,7 +956,12 @@ unsafe extern "C" fn wmi_data_ioctl(_device: *mut DEVICE_OBJECT, request: *mut I
         loc.param(1) as u32,
         loc.param(2) as u32,
     );
+    // SAFETY: `request` is a live IRP per the dispatch contract.
+    let mode = unsafe { irp::requestor_mode(request) };
+    // SAFETY: `mode` is this IRP's actual `RequestorMode`.
+    let rq = unsafe { crate::syscall::capture::Requestor::from_mode(mode) };
     let (status, info) = match code {
+        IOCTL_WMI_QUERY_ALL_DATA => query_all_data_ioctl(&req, &rq, in_len, out_len),
         IOCTL_WMI_OPEN_GUID | IOCTL_WMI_OPEN_GUID_FOR_QUERYSET | IOCTL_WMI_OPEN_GUID_FOR_EVENTS => {
             open_guid_ioctl(&req, code, in_len, out_len)
         }
