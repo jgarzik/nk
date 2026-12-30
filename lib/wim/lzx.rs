@@ -535,3 +535,94 @@ pub fn decompress_chunk(src: &[u8], out: &mut [u8]) -> Result<(), LzxError> {
     undo_e8(out);
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bitreader_hufftable_and_undo_e8_edge_cases() {
+        // Odd-length byte stream exercises single trailing byte in `ensure`,
+        // `peek(0)`, `read_bits(0)`, and `read_bits(>16)`.
+        let mut br = BitReader::new(&[0xAB, 0xCD, 0xEF]);
+        assert_eq!(br.peek(0), 0);
+        assert_eq!(br.read_bits(0), Ok(0));
+        // Word 0 LE = 0xCDAB, Word 1 (1 trailing byte) = 0x00EF.
+        // Reading 20 bits yields hi 4 bits (0xC) << 16 | lo 16 bits (0xDAB0).
+        let v20 = br.read_bits(20).unwrap();
+        assert_eq!(v20, 0x000C_DAB0);
+
+        // `align_for_uncompressed` at 16-bit boundary (consumes 16-bit pad word)
+        // and on empty input (Truncated).
+        let mut br_aligned = BitReader::new(&[0x00, 0x00, 0x11, 0x22, 0x33, 0x44]);
+        assert_eq!(br_aligned.align_for_uncompressed(), Ok(()));
+        assert_eq!(br_aligned.read_u32_le_aligned(), Ok(0x4433_2211));
+        assert_eq!(br_aligned.read_u32_le_aligned(), Err(LzxError::Truncated));
+        let mut br_empty = BitReader::new(&[]);
+        assert_eq!(br_empty.align_for_uncompressed(), Err(LzxError::Truncated));
+
+        // `HuffTable::build`: reject length > 16, Kraft overflow, and empty table decode.
+        assert_eq!(HuffTable::build(&[17]).err(), Some(LzxError::Corrupt));
+        assert_eq!(HuffTable::build(&[1, 1, 1]).err(), Some(LzxError::Corrupt));
+        let empty = HuffTable::build(&[0, 0]).unwrap();
+        let mut br_e = BitReader::new(&[0, 0]);
+        assert_eq!(empty.decode(&mut br_e), Err(LzxError::Corrupt));
+
+        // `HuffTable::decode` slow path (code length 11..=16) and unmapped code -> Corrupt.
+        let mut lens = [0u8; 12];
+        for (i, slot) in lens.iter_mut().enumerate().take(11) {
+            *slot = (i + 1) as u8;
+        }
+        lens[11] = 11;
+        let tbl = HuffTable::build(&lens).unwrap();
+        // Code for sym 10 (len 11) is 0b111_1111_1110 (0xFFC0); sym 11 is 0b111_1111_1111 (0xFFE0).
+        let mut br_slow = BitReader::new(&[0xC0, 0xFF]);
+        assert_eq!(tbl.decode(&mut br_slow), Ok(10));
+        // Incomplete table leaves 0b111_1111_1111 unmapped -> Corrupt.
+        lens[11] = 0;
+        let tbl_inc = HuffTable::build(&lens).unwrap();
+        let mut br_bad = BitReader::new(&[0xFF, 0xFF]);
+        assert_eq!(tbl_inc.decode(&mut br_bad), Err(LzxError::Corrupt));
+
+        // `undo_e8`: short slice (<= 10) is a no-op; positive & negative offsets translate.
+        let mut short = [0xE8u8; 10];
+        undo_e8(&mut short);
+        assert_eq!(short, [0xE8u8; 10]);
+
+        let mut buf = vec![0x90u8; 24];
+        // At i = 1: positive abs_val = 100 -> rel = 100 - 1 = 99.
+        buf[1] = 0xE8;
+        buf[2..6].copy_from_slice(&100i32.to_le_bytes());
+        // At i = 6: negative abs_val = -2 (>= -6) -> rel = -2 + 12_000_000.
+        buf[6] = 0xE8;
+        buf[7..11].copy_from_slice(&(-2i32).to_le_bytes());
+        undo_e8(&mut buf);
+        assert_eq!(i32::from_le_bytes(buf[2..6].try_into().unwrap()), 99);
+        assert_eq!(
+            i32::from_le_bytes(buf[7..11].try_into().unwrap()),
+            E8_FILESIZE - 2
+        );
+
+        // `decompress_chunk`: empty `out` succeeds immediately; odd-length uncompressed
+        // block skips trailing alignment byte; truncated raw payload fails.
+        assert_eq!(decompress_chunk(&[], &mut []), Ok(()));
+        // Type=3 (011), default_size=0 (0), len=5 (0x0005) -> 0x6000, 0x5000 + R0/R1/R2 + 5 bytes + 1 pad byte
+        let mut odd_blk = Vec::new();
+        odd_blk.extend_from_slice(&0x6000u16.to_le_bytes());
+        odd_blk.extend_from_slice(&0x5000u16.to_le_bytes());
+        odd_blk.extend_from_slice(&1u32.to_le_bytes());
+        odd_blk.extend_from_slice(&1u32.to_le_bytes());
+        odd_blk.extend_from_slice(&1u32.to_le_bytes());
+        odd_blk.extend_from_slice(b"HELLO\0");
+        let mut odd_out = [0u8; 5];
+        decompress_chunk(&odd_blk, &mut odd_out).unwrap();
+        assert_eq!(&odd_out, b"HELLO");
+
+        // Truncated raw bytes in uncompressed block -> Truncated.
+        let mut trunc_out = [0u8; 5];
+        assert_eq!(
+            decompress_chunk(&odd_blk[..odd_blk.len() - 3], &mut trunc_out),
+            Err(LzxError::Truncated)
+        );
+    }
+}

@@ -22,9 +22,9 @@
 pub const SHORTEST: usize = 3;
 pub const LONGEST: usize = 0x7FFF;
 
-/// Whether `blob` is well formed, by the checks of the pinned kernel:
-/// its first two bytes are its length, its name ends inside it, and the
-/// chunks after the name end exactly where it does.
+/// Whether `blob` is well formed, matching Windows `EtwSetInformation`
+/// validation: its first two bytes are its length, its name ends inside it,
+/// and the chunks after the name end exactly where it does.
 ///
 /// One rule is NK's own: a chunk whose size is less than the two bytes
 /// that state it is refused, since a walk can make no progress there.
@@ -33,38 +33,30 @@ pub fn well_formed(blob: &[u8]) -> bool {
     if !(SHORTEST..=LONGEST).contains(&length) {
         return false;
     }
-    let Some(&[b0, b1]) = blob.first_chunk::<2>() else {
+    let Some((&[b0, b1], rest)) = blob.split_first_chunk::<2>() else {
         return false;
     };
     if usize::from(u16::from_le_bytes([b0, b1])) != length {
         return false;
     }
-    let Some(rest) = blob.get(2..) else {
-        return false;
-    };
     let Some(name) = rest.iter().position(|&b| b == 0) else {
         return false;
     };
-    let Some(mut at) = name.checked_add(3) else {
-        return false;
-    };
-    while at < length {
-        let Some(end) = at.checked_add(2) else {
-            return false;
-        };
-        let Some(&[c0, c1]) = blob.get(at..end).and_then(|s| s.first_chunk::<2>()) else {
+    let mut chunks = rest.get(name.saturating_add(1)..).unwrap_or(&[]);
+    while !chunks.is_empty() {
+        let Some(&[c0, c1]) = chunks.first_chunk::<2>() else {
             return false;
         };
         let size = usize::from(u16::from_le_bytes([c0, c1]));
         if size < 2 {
             return false;
         }
-        let Some(next) = at.checked_add(size) else {
+        let Some(next) = chunks.get(size..) else {
             return false;
         };
-        at = next;
+        chunks = next;
     }
-    at == length
+    true
 }
 
 #[cfg(test)]

@@ -1232,4 +1232,65 @@ mod tests {
             1
         );
     }
+
+    #[test]
+    fn token_set_class_from_raw_and_extended_query_classes() {
+        for (raw, expected) in [
+            (4, Some(TokenSetClass::Owner)),
+            (5, Some(TokenSetClass::PrimaryGroup)),
+            (6, Some(TokenSetClass::DefaultDacl)),
+            (12, Some(TokenSetClass::SessionId)),
+            (14, Some(TokenSetClass::SessionReference)),
+            (16, Some(TokenSetClass::AuditPolicy)),
+            (17, Some(TokenSetClass::Origin)),
+            (19, Some(TokenSetClass::LinkedToken)),
+            (23, Some(TokenSetClass::VirtualizationAllowed)),
+            (24, Some(TokenSetClass::VirtualizationEnabled)),
+            (25, Some(TokenSetClass::IntegrityLevel)),
+            (26, Some(TokenSetClass::UiAccess)),
+            (27, Some(TokenSetClass::MandatoryPolicy)),
+            (0, None),
+            (99, None),
+        ] {
+            assert_eq!(TokenSetClass::from_raw(raw), expected, "class {raw}");
+        }
+
+        let mut tok = Token::system();
+        tok.virtualization_allowed = 1;
+        let logon_sid = crate::Sid::new(5, &[5, 0, 0x1234]).unwrap();
+        tok.groups.push(crate::token::SidAndAttributes {
+            sid: logon_sid.clone(),
+            attributes: crate::token::SE_GROUP_LOGON_ID | crate::token::SE_GROUP_ENABLED,
+        });
+        assert_eq!(
+            token_information(&tok, TOKEN_VIRTUALIZATION_ALLOWED, 0),
+            Ok(Information::Value(1))
+        );
+        assert_eq!(
+            token_information(&tok, TOKEN_SANDBOX_INERT, 0),
+            Ok(Information::Value(0))
+        );
+        let Information::Block(logon_blk) =
+            token_information(&tok, TOKEN_LOGON_SID, 0x1000).unwrap()
+        else {
+            panic!("expected logon sid block");
+        };
+        assert_eq!(u32::from_le_bytes(logon_blk[0..4].try_into().unwrap()), 1);
+        assert!(matches!(
+            token_information(&tok, TOKEN_APP_CONTAINER_SID, 0x1000),
+            Ok(Information::Block(_))
+        ));
+        assert!(matches!(
+            token_information(&tok, TOKEN_PROCESS_TRUST_LEVEL, 0x1000),
+            Ok(Information::Block(_))
+        ));
+        assert!(matches!(
+            token_information(&tok, TOKEN_DEVICE_GROUPS, 0x1000),
+            Ok(Information::Block(b)) if b == [0u8; 8]
+        ));
+        assert!(matches!(
+            token_information(&tok, TOKEN_BNO_ISOLATION, 0x1000),
+            Ok(Information::Block(b)) if b == [0u8; 16]
+        ));
+    }
 }

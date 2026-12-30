@@ -94,8 +94,6 @@ pub struct Wim<'a> {
     pub chunk_size: usize,
     pub image_count: u32,
     pub boot_index: u32,
-    offset_table: ResHdr,
-    boot_metadata: ResHdr,
     /// Lookup entries sorted by 20-byte SHA-1 hash for O(log n) stream lookup.
     lookup: Vec<([u8; 20], ResHdr)>,
     /// Decompressed boot image metadata resource (cached once on open).
@@ -189,8 +187,6 @@ impl<'a> Wim<'a> {
             chunk_size,
             image_count,
             boot_index,
-            offset_table,
-            boot_metadata: meta_hdr,
             lookup,
             metadata,
             root_dir_offset,
@@ -240,16 +236,6 @@ impl<'a> Wim<'a> {
     /// Number of non-metadata file resources indexed in the lookup table.
     pub fn resource_count(&self) -> usize {
         self.lookup.len()
-    }
-
-    /// The parsed offset-table resource header.
-    pub fn offset_table(&self) -> ResHdr {
-        self.offset_table
-    }
-
-    /// The parsed boot-metadata resource header.
-    pub fn boot_metadata(&self) -> ResHdr {
-        self.boot_metadata
     }
 
     fn lookup_hash(&self, hash: &[u8; 20]) -> Option<ResHdr> {
@@ -555,10 +541,165 @@ mod tests {
         assert_eq!(wim.read_file("\\HELLO.TXT").unwrap(), b"hello wim");
         assert_eq!(wim.read_file("empty.bin").unwrap(), b"");
         assert_eq!(wim.read_file("missing.txt"), Err(WimError::NotFound));
+        assert_eq!(wim.read_file("\\"), Err(WimError::NotFound));
         assert_eq!(Wim::parse(&img[..16]).err(), Some(WimError::TooSmall));
         let mut bad = img.clone();
         bad[0] = b'X';
         assert_eq!(Wim::parse(&bad).err(), Some(WimError::BadMagic));
+
+        // Corrupt cb_size (< 208).
+        let mut bad_cb = img.clone();
+        bad_cb[8..12].copy_from_slice(&100u32.to_le_bytes());
+        assert_eq!(Wim::parse(&bad_cb).err(), Some(WimError::Corrupt));
+
+        // Unsupported compression flags (FLAG_COMPRESSION without LZX/XPRESS),
+        // and invalid chunk_size for compressed WIM.
+        let mut bad_comp = img.clone();
+        bad_comp[16..20].copy_from_slice(&FLAG_COMPRESSION.to_le_bytes());
+        assert_eq!(
+            Wim::parse(&bad_comp).err(),
+            Some(WimError::UnsupportedCompression)
+        );
+        let mut bad_chunk = img.clone();
+        bad_chunk[16..20].copy_from_slice(&(FLAG_COMPRESSION | FLAG_COMPRESS_LZX).to_le_bytes());
+        bad_chunk[20..24].copy_from_slice(&65536u32.to_le_bytes());
+        assert_eq!(
+            Wim::parse(&bad_chunk).err(),
+            Some(WimError::UnsupportedCompression)
+        );
+
+        // Zero chunk_size on uncompressed WIM defaults to 32768; zero boot_metadata
+        // falls back to `first_meta` in the offset table.
+        let mut fallback = img.clone();
+        fallback[20..24].copy_from_slice(&0u32.to_le_bytes());
+        fallback[0x60..0x78].fill(0);
+        let wim_fb = Wim::parse(&fallback).unwrap();
+        assert_eq!(wim_fb.chunk_size, 32768);
+        assert_eq!(wim_fb.read_file("hello.txt").unwrap(), b"hello wim");
+
+        // Corrupt offset table length (not multiple of 50).
+        let mut bad_ot = img.clone();
+        bad_ot[0x30..0x38].copy_from_slice(&10u64.to_le_bytes());
+        bad_ot[0x40..0x48].copy_from_slice(&10u64.to_le_bytes());
+        assert_eq!(Wim::parse(&bad_ot).err(), Some(WimError::Corrupt));
+
+        // Offset table out of bounds.
+        let mut oob_ot = img.clone();
+        oob_ot[0x38..0x40].copy_from_slice(&(img.len() as u64 + 100).to_le_bytes());
+        assert_eq!(Wim::parse(&oob_ot).err(), Some(WimError::OutOfBounds));
+
+        // Direct unit checks for `ResHdr::parse`, `security_block_end`, `eq_utf16le_ascii_ci`,
+        // and multi-chunk / verbatim / error paths in `read_resource_raw`.
+        assert!(ResHdr::parse(&[0u8; 23]).is_none());
+        assert_eq!(security_block_end(&[0u8; 4]), Err(WimError::Corrupt));
+        assert_eq!(
+            security_block_end(&[20, 0, 0, 0, 0, 0, 0, 0]),
+            Err(WimError::Corrupt)
+        );
+        assert_eq!(
+            security_block_end(&[9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+            Ok(16)
+        );
+        assert!(!eq_utf16le_ascii_ci(&[0x00, 0x01], "a"));
+        assert!(!eq_utf16le_ascii_ci(&[b'b', 0], "a"));
+
+        // Opening a directory or traversing through a non-directory file returns NotFound.
+        let mut with_dir = img.clone();
+        let meta_off = u64::from_le_bytes(with_dir[0x68..0x70].try_into().unwrap()) as usize;
+        // Mark first child ("hello.txt" at meta_off + 120) as a directory with subdir_offset = 0.
+        with_dir[meta_off + 120 + 8..meta_off + 120 + 12]
+            .copy_from_slice(&FILE_ATTRIBUTE_DIRECTORY.to_le_bytes());
+        let wim_dir = Wim::parse(&with_dir).unwrap();
+        assert_eq!(wim_dir.read_file("hello.txt"), Err(WimError::NotFound));
+        assert_eq!(wim_dir.read_file("hello.txt\\sub"), Err(WimError::NotFound));
+
+        // Compressed resource with verbatim chunk (comp.len() == dst.len()) and
+        // multi-chunk chunk-offset table (2 chunks) + corrupt chunk table error paths.
+        let mut multi_raw = Vec::new();
+        multi_raw.extend_from_slice(&4u32.to_le_bytes()); // chunk 0 ends at 4
+        multi_raw.extend_from_slice(b"ABCD"); // chunk 0 stored verbatim
+        multi_raw.extend_from_slice(b"EF"); // chunk 1 stored verbatim
+        let hdr_ok = ResHdr {
+            size_in_wim: multi_raw.len() as u64,
+            flags: RESHDR_FLAG_COMPRESSED,
+            offset: 0,
+            original_size: 6,
+        };
+        assert_eq!(
+            read_resource_raw(&multi_raw, hdr_ok, Compression::Xpress, 4).unwrap(),
+            b"ABCDEF"
+        );
+        // Truncated chunk table -> Corrupt; decreasing chunk offset -> Corrupt.
+        let hdr_short = ResHdr {
+            size_in_wim: 2,
+            flags: RESHDR_FLAG_COMPRESSED,
+            offset: 0,
+            original_size: 8,
+        };
+        assert_eq!(
+            read_resource_raw(&multi_raw, hdr_short, Compression::Xpress, 4),
+            Err(WimError::Corrupt)
+        );
+        let bad_tbl = [10u32.to_le_bytes().as_slice(), b"ABCD"].concat();
+        assert_eq!(
+            read_resource_raw(
+                &bad_tbl,
+                ResHdr {
+                    size_in_wim: bad_tbl.len() as u64,
+                    flags: RESHDR_FLAG_COMPRESSED,
+                    offset: 0,
+                    original_size: 6
+                },
+                Compression::Xpress,
+                4
+            ),
+            Err(WimError::Corrupt)
+        );
+        // Uncompressed resource with `size_in_wim < original_size` -> Corrupt.
+        assert_eq!(
+            read_resource_raw(
+                &[1, 2],
+                ResHdr {
+                    size_in_wim: 2,
+                    flags: 0,
+                    offset: 0,
+                    original_size: 4
+                },
+                Compression::None,
+                4
+            ),
+            Err(WimError::Corrupt)
+        );
+        // Corrupt XPRESS stream -> DecompressFailed.
+        assert_eq!(
+            read_resource_raw(
+                &[0xFF, 0xFF],
+                ResHdr {
+                    size_in_wim: 2,
+                    flags: RESHDR_FLAG_COMPRESSED,
+                    offset: 0,
+                    original_size: 16
+                },
+                Compression::Xpress,
+                32
+            ),
+            Err(WimError::DecompressFailed)
+        );
+        // Corrupt LZX stream -> DecompressFailed.
+        assert_eq!(
+            read_resource_raw(
+                &[0x00, 0x00],
+                ResHdr {
+                    size_in_wim: 2,
+                    flags: RESHDR_FLAG_COMPRESSED,
+                    offset: 0,
+                    original_size: 16
+                },
+                Compression::Lzx,
+                32
+            ),
+            Err(WimError::DecompressFailed)
+        );
     }
 
     #[test]
@@ -658,6 +799,35 @@ mod tests {
         assert_eq!(
             sdi::find_blob(&bad, b"WIM"),
             Err(sdi::SdiError::MissingWimSlot)
+        );
+        // Truncated TOC (only 1 entry fits, doesn't match) -> hits `off + 64 > len` break.
+        let mut short = vec![0u8; sdi::SDI_TOC_OFFSET + sdi::SDI_TOC_ENTRY_SIZE];
+        short[..8].copy_from_slice(sdi::SDI_MAGIC);
+        short[sdi::SDI_TOC_OFFSET..sdi::SDI_TOC_OFFSET + 4].copy_from_slice(b"BOOT");
+        assert_eq!(
+            sdi::find_blob(&short, b"PART"),
+            Err(sdi::SdiError::MissingPart)
+        );
+
+        // `plan_sdi_wim`: PART with size 0 -> OutOfBounds; WIM overlapping PART -> OutOfBounds.
+        let mut sdi_bad = vec![0u8; 0x3000];
+        sdi_bad[..8].copy_from_slice(sdi::SDI_MAGIC);
+        let e0 = sdi::SDI_TOC_OFFSET;
+        let e1 = e0 + sdi::SDI_TOC_ENTRY_SIZE;
+        sdi_bad[e0..e0 + 4].copy_from_slice(b"PART");
+        sdi_bad[e0 + 16..e0 + 24].copy_from_slice(&0x2000u64.to_le_bytes());
+        sdi_bad[e0 + 24..e0 + 32].copy_from_slice(&0u64.to_le_bytes()); // size == 0
+        sdi_bad[e1..e1 + 3].copy_from_slice(b"WIM");
+        sdi_bad[e1 + 16..e1 + 24].copy_from_slice(&0x2000u64.to_le_bytes());
+        assert_eq!(
+            sdi::plan_sdi_wim(&sdi_bad, 100),
+            Err(sdi::SdiError::OutOfBounds)
+        );
+        // Now give PART size 0x1000 so part_end = 0x3000, while WIM offset = 0x2000 < part_end.
+        sdi_bad[e0 + 24..e0 + 32].copy_from_slice(&0x1000u64.to_le_bytes());
+        assert_eq!(
+            sdi::plan_sdi_wim(&sdi_bad, 100),
+            Err(sdi::SdiError::OutOfBounds)
         );
     }
 

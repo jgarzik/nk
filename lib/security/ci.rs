@@ -3772,4 +3772,649 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn hash_alg_dbx_cert_revocation_and_pe_cert_table_edge_cases() {
+        // HashAlg helpers, OIDs, pkcs1_prefix, Digest::alg/as_sha256, PeDigestCache.
+        assert_eq!(HashAlg::Sha256.digest_len(), 32);
+        assert_eq!(HashAlg::Sha384.digest_len(), 48);
+        assert_eq!(HashAlg::Sha512.digest_len(), 64);
+        assert_eq!(HashAlg::Sha256.pkcs1_prefix().len(), 19);
+        assert_eq!(HashAlg::Sha384.pkcs1_prefix().len(), 19);
+        assert_eq!(HashAlg::Sha512.pkcs1_prefix().len(), 19);
+        assert_eq!(HashAlg::from_digest_oid(OID_SHA256), Some(HashAlg::Sha256));
+        assert_eq!(HashAlg::from_digest_oid(OID_SHA384), Some(HashAlg::Sha384));
+        assert_eq!(HashAlg::from_digest_oid(OID_SHA512), Some(HashAlg::Sha512));
+        assert_eq!(HashAlg::from_digest_oid(&[1, 2, 3]), None);
+        assert_eq!(
+            HashAlg::from_rsa_sig_oid(OID_SHA256_WITH_RSA),
+            Some(HashAlg::Sha256)
+        );
+        assert_eq!(
+            HashAlg::from_rsa_sig_oid(OID_SHA384_WITH_RSA),
+            Some(HashAlg::Sha384)
+        );
+        assert_eq!(
+            HashAlg::from_rsa_sig_oid(OID_SHA512_WITH_RSA),
+            Some(HashAlg::Sha512)
+        );
+        assert_eq!(HashAlg::from_rsa_sig_oid(&[1, 2, 3]), None);
+
+        let pe = synthetic_pe32_plus();
+        let sha256 = pe_authenticode_sha256(&pe).unwrap();
+        let mut cache = PeDigestCache::new(&pe, sha256);
+        let d256 = cache.digest(HashAlg::Sha256).unwrap();
+        assert_eq!(d256.alg(), HashAlg::Sha256);
+        assert_eq!(d256.as_sha256(), Some(sha256));
+        let d384 = cache.digest(HashAlg::Sha384).unwrap();
+        assert_eq!(d384.alg(), HashAlg::Sha384);
+        assert_eq!(d384.as_sha256(), None);
+        let d512 = cache.digest(HashAlg::Sha512).unwrap();
+        assert_eq!(d512.alg(), HashAlg::Sha512);
+        assert_eq!(d512.as_sha256(), None);
+        // Second calls hit the cache directly.
+        assert_eq!(cache.digest(HashAlg::Sha384).unwrap(), d384);
+        assert_eq!(cache.digest(HashAlg::Sha512).unwrap(), d512);
+
+        // `dbx_revokes_cert`: all 7 EFI signature GUID variants + unknown GUID + bad TBS sizes.
+        let cert = parse_x509(TrustStore::builtin_microsoft().builtin_roots[0]).unwrap();
+        assert_eq!(dbx_revokes_cert(&[], &cert), Ok(false));
+        let mut tbs256 = sha256_bytes(cert.tbs_raw).to_vec();
+        tbs256.extend_from_slice(&[0u8; 16]);
+        let mut tbs384 = sha384_bytes(cert.tbs_raw).to_vec();
+        tbs384.extend_from_slice(&[0u8; 16]);
+        let mut tbs512 = sha512_bytes(cert.tbs_raw).to_vec();
+        tbs512.extend_from_slice(&[0u8; 16]);
+        for (guid, payload) in [
+            (EFI_CERT_SHA256_GUID, sha256_bytes(cert.der).to_vec()),
+            (EFI_CERT_SHA384_GUID, sha384_bytes(cert.der).to_vec()),
+            (EFI_CERT_SHA512_GUID, sha512_bytes(cert.der).to_vec()),
+            (EFI_CERT_X509_GUID, cert.der.to_vec()),
+            (EFI_CERT_X509_SHA256_GUID, tbs256),
+            (EFI_CERT_X509_SHA384_GUID, tbs384),
+            (EFI_CERT_X509_SHA512_GUID, tbs512),
+        ] {
+            let dbx = build_efi_sig_list(&guid, &[&payload]);
+            assert_eq!(dbx_revokes_cert(&dbx, &cert), Ok(true));
+        }
+        // Unknown GUID is ignored cleanly; wrong-sized TBS payloads are rejected.
+        let unknown_dbx = build_efi_sig_list(&[0xAAu8; 16], &[&[1, 2, 3, 4]]);
+        assert_eq!(dbx_revokes_cert(&unknown_dbx, &cert), Ok(false));
+        for bad_guid in [
+            EFI_CERT_X509_SHA256_GUID,
+            EFI_CERT_X509_SHA384_GUID,
+            EFI_CERT_X509_SHA512_GUID,
+        ] {
+            let bad = build_efi_sig_list(&bad_guid, &[&[0u8; 8]]);
+            assert_eq!(
+                dbx_revokes_cert(&bad, &cert),
+                Err(CiError::MalformedSignatureList)
+            );
+        }
+
+        // PE32 (magic 0x10b), no security directory (`num_rva_and_sizes = 4`),
+        // out-of-order sections (exercises insertion sort), and trailing overlay.
+        let mut pe32 = vec![0u8; 0x600];
+        pe32[0..2].copy_from_slice(b"MZ");
+        pe32[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        pe32[0x80..0x84].copy_from_slice(b"PE\0\0");
+        pe32[0x84 + 2..0x84 + 4].copy_from_slice(&2u16.to_le_bytes()); // 2 sections
+        pe32[0x84 + 16..0x84 + 18].copy_from_slice(&0x80u16.to_le_bytes()); // opt_size = 128
+        let opt = 0x84 + 20;
+        pe32[opt..opt + 2].copy_from_slice(&0x10bu16.to_le_bytes()); // PE32
+        pe32[opt + 60..opt + 64].copy_from_slice(&0x200u32.to_le_bytes()); // SizeOfHeaders
+        pe32[opt + 92..opt + 96].copy_from_slice(&4u32.to_le_bytes()); // NumberOfRvaAndSizes = 4
+        let sec = opt + 0x80;
+        // Section 0 at raw_ptr = 0x300 (size 0x100), Section 1 at raw_ptr = 0x200 (size 0x100).
+        pe32[sec + 16..sec + 20].copy_from_slice(&0x100u32.to_le_bytes());
+        pe32[sec + 20..sec + 24].copy_from_slice(&0x300u32.to_le_bytes());
+        pe32[sec + 40 + 16..sec + 40 + 20].copy_from_slice(&0x100u32.to_le_bytes());
+        pe32[sec + 40 + 20..sec + 40 + 24].copy_from_slice(&0x200u32.to_le_bytes());
+        // Extra overlay bytes [0x400..0x600] hashed at step 4.
+        pe32[0x400..0x600].fill(0x5A);
+        let (d_pe32, cert_tbl) = pe_authenticode_digest(&pe32, HashAlg::Sha256).unwrap();
+        assert_eq!(d_pe32.alg(), HashAlg::Sha256);
+        assert!(cert_tbl.is_none());
+
+        // Overlapping sections rejected.
+        let mut pe_overlap = pe32.clone();
+        pe_overlap[sec + 40 + 16..sec + 40 + 20].copy_from_slice(&0x150u32.to_le_bytes());
+        assert_eq!(
+            pe_authenticode_digest(&pe_overlap, HashAlg::Sha256),
+            Err(CiError::MalformedPe)
+        );
+        // Bad optional magic rejected.
+        let mut pe_bad_magic = pe32.clone();
+        pe_bad_magic[opt..opt + 2].copy_from_slice(&0x999u16.to_le_bytes());
+        assert_eq!(
+            pe_authenticode_digest(&pe_bad_magic, HashAlg::Sha256),
+            Err(CiError::MalformedPe)
+        );
+        // Too many sections rejected.
+        let mut pe_many = pe32.clone();
+        pe_many[0x84 + 2..0x84 + 4].copy_from_slice(&((MAX_PE_SECTIONS + 1) as u16).to_le_bytes());
+        assert_eq!(
+            pe_authenticode_digest(&pe_many, HashAlg::Sha256),
+            Err(CiError::MalformedPe)
+        );
+
+        // `verify_pe_image`: malformed WIN_CERTIFICATE entries (bad type, non-zero
+        // padding smuggling, dw_len < 8, > MAX_WIN_CERTS).
+        let attach_cert_table = |cert_table: &[u8]| -> Vec<u8> {
+            let mut img = synthetic_pe32_plus();
+            let cert_off = img.len() as u32;
+            let cert_sz = cert_table.len() as u32;
+            let opt_off = 0x80 + 4 + 20;
+            let sec_dir_off = opt_off + 112 + 32;
+            img[sec_dir_off..sec_dir_off + 4].copy_from_slice(&cert_off.to_le_bytes());
+            img[sec_dir_off + 4..sec_dir_off + 8].copy_from_slice(&cert_sz.to_le_bytes());
+            img.extend_from_slice(cert_table);
+            img
+        };
+        let empty_store = TrustStore {
+            builtin_roots: &[],
+            uefi_db: &[],
+            uefi_dbx: &[],
+        };
+        // Non-zero 8-byte alignment padding rejected.
+        let mut bad_pad = vec![0u8; 16];
+        bad_pad[0..4].copy_from_slice(&10u32.to_le_bytes());
+        bad_pad[4..6].copy_from_slice(&0x0200u16.to_le_bytes());
+        bad_pad[6..8].copy_from_slice(&0x0002u16.to_le_bytes());
+        bad_pad[12] = 0xFF; // non-zero padding byte
+        assert_eq!(
+            verify_pe_image(&attach_cert_table(&bad_pad), &empty_store, CiPolicy::Strict),
+            Err(CiError::MalformedPe)
+        );
+        // Unknown wCertificateType rejected.
+        let mut bad_type = vec![0u8; 16];
+        bad_type[0..4].copy_from_slice(&16u32.to_le_bytes());
+        bad_type[4..6].copy_from_slice(&0x0200u16.to_le_bytes());
+        bad_type[6..8].copy_from_slice(&0x0001u16.to_le_bytes()); // X.509 instead of PKCS#7
+        assert_eq!(
+            verify_pe_image(
+                &attach_cert_table(&bad_type),
+                &empty_store,
+                CiPolicy::Strict
+            ),
+            Err(CiError::MalformedPe)
+        );
+        // dw_len < 8 rejected.
+        let mut bad_len = vec![0u8; 8];
+        bad_len[0..4].copy_from_slice(&4u32.to_le_bytes());
+        assert_eq!(
+            verify_pe_image(&attach_cert_table(&bad_len), &empty_store, CiPolicy::Strict),
+            Err(CiError::MalformedPe)
+        );
+        // More than MAX_WIN_CERTS entries rejected.
+        let mut many_certs = Vec::new();
+        for _ in 0..=MAX_WIN_CERTS {
+            let mut ent = [0u8; 8];
+            ent[0..4].copy_from_slice(&8u32.to_le_bytes());
+            ent[4..6].copy_from_slice(&0x0200u16.to_le_bytes());
+            ent[6..8].copy_from_slice(&0x0002u16.to_le_bytes());
+            many_certs.extend_from_slice(&ent);
+        }
+        assert_eq!(
+            verify_pe_image(
+                &attach_cert_table(&many_certs),
+                &empty_store,
+                CiPolicy::Strict
+            ),
+            Err(CiError::MalformedPe)
+        );
+
+        // `verify_pkcs7_signed_data` edge cases: nested depth overflow, trailing non-zero bytes,
+        // wrong contentType OID, wrong eContentType OID, and `parse_spc_indirect_data` optional value
+        // + bad digest length + unsupported digest OID.
+        let mut sig_b = MAX_SIG_EVALS;
+        let mut rsa_b = MAX_RSA_OPS;
+        assert_eq!(
+            verify_pkcs7_signed_data(
+                &mut cache,
+                &[],
+                &empty_store,
+                CiPolicy::Strict,
+                MAX_NESTED_DEPTH + 1,
+                &mut sig_b,
+                &mut rsa_b,
+            ),
+            Err(CiError::MalformedPkcs7)
+        );
+        let mut trailing_nz = der_tlv(TAG_SEQUENCE, &der_tlv(TAG_OID, OID_PKCS7_SIGNED_DATA));
+        trailing_nz.push(0x01);
+        assert_eq!(
+            verify_pkcs7_signed_data(
+                &mut cache,
+                &trailing_nz,
+                &empty_store,
+                CiPolicy::Strict,
+                0,
+                &mut sig_b,
+                &mut rsa_b,
+            ),
+            Err(CiError::MalformedPkcs7)
+        );
+        let wrong_ct = der_tlv(TAG_SEQUENCE, &der_tlv(TAG_OID, OID_SHA256));
+        assert_eq!(
+            verify_pkcs7_signed_data(
+                &mut cache,
+                &wrong_ct,
+                &empty_store,
+                CiPolicy::Strict,
+                0,
+                &mut sig_b,
+                &mut rsa_b,
+            ),
+            Err(CiError::MalformedPkcs7)
+        );
+        // `parse_spc_indirect_data` with optional value, bad digest len, and unsupported OID.
+        let mut attr_with_val = der_tlv(TAG_OID, OID_SPC_PE_IMAGE_DATA);
+        attr_with_val.extend_from_slice(&[TAG_NULL, 0x00]);
+        let mut alg_bad = der_tlv(TAG_OID, &[0x2a, 0x01]);
+        alg_bad.extend_from_slice(&[TAG_NULL, 0x00]);
+        let mut di_bad_oid = der_tlv(TAG_SEQUENCE, &alg_bad);
+        di_bad_oid.extend_from_slice(&der_tlv(TAG_OCTET_STRING, &[0u8; 32]));
+        let mut spc_bad_oid = der_tlv(TAG_SEQUENCE, &attr_with_val);
+        spc_bad_oid.extend_from_slice(&der_tlv(TAG_SEQUENCE, &di_bad_oid));
+        assert_eq!(
+            parse_spc_indirect_data(&spc_bad_oid),
+            Err(CiError::UnsupportedAlgorithm)
+        );
+        let mut alg_256 = der_tlv(TAG_OID, OID_SHA256);
+        alg_256.extend_from_slice(&[TAG_NULL, 0x00]);
+        let mut di_bad_len = der_tlv(TAG_SEQUENCE, &alg_256);
+        di_bad_len.extend_from_slice(&der_tlv(TAG_OCTET_STRING, &[0u8; 16]));
+        let mut spc_bad_len = der_tlv(TAG_SEQUENCE, &attr_with_val);
+        spc_bad_len.extend_from_slice(&der_tlv(TAG_SEQUENCE, &di_bad_len));
+        assert_eq!(
+            parse_spc_indirect_data(&spc_bad_len),
+            Err(CiError::MalformedPkcs7)
+        );
+    }
+
+    #[test]
+    fn der_rsa_x509_and_pkcs7_edge_cases() {
+        // DerReader edge cases.
+        assert_eq!(
+            DerReader::new(&[TAG_OID, 0x00], 0).unwrap().read_oid(),
+            Err(CiError::MalformedDer)
+        );
+        assert_eq!(
+            DerReader::new(&[TAG_INTEGER, 0x01, 0x80], 0)
+                .unwrap()
+                .read_positive_integer(),
+            Err(CiError::MalformedDer)
+        );
+        assert_eq!(
+            DerReader::new(&[TAG_INTEGER, 0x01, 0x00], 0)
+                .unwrap()
+                .read_positive_integer(),
+            Ok(&[0x00][..])
+        );
+        assert_eq!(
+            DerReader::new(&[TAG_INTEGER, 0x02, 0x00, 0x01], 0)
+                .unwrap()
+                .read_positive_integer(),
+            Err(CiError::MalformedDer)
+        );
+        assert_eq!(
+            DerReader::new(&[TAG_INTEGER, 0x09, 1, 2, 3, 4, 5, 6, 7, 8, 9], 0)
+                .unwrap()
+                .read_small_uint(),
+            Err(CiError::MalformedDer)
+        );
+        assert_eq!(
+            DerReader::new(&[TAG_BIT_STRING, 0x01, 0x08], 0)
+                .unwrap()
+                .read_bit_string(),
+            Err(CiError::MalformedDer)
+        );
+        assert_eq!(
+            DerReader::new(&[TAG_BIT_STRING, 0x01, 0x01], 0)
+                .unwrap()
+                .read_bit_string(),
+            Err(CiError::MalformedDer)
+        );
+        assert_eq!(
+            DerReader::new(&[TAG_BIT_STRING, 0x02, 0x01, 0x01], 0)
+                .unwrap()
+                .read_bit_string(),
+            Err(CiError::MalformedDer)
+        );
+        assert_eq!(
+            DerReader::new(&[TAG_BIT_STRING, 0x02, 0x01, 0xFE], 0)
+                .unwrap()
+                .read_bit_string(),
+            Ok((1, &[0xFE][..]))
+        );
+        assert_eq!(
+            DerReader::new(&[TAG_BOOLEAN, 0x00], 0)
+                .unwrap()
+                .read_boolean(),
+            Err(CiError::MalformedDer)
+        );
+        assert_eq!(
+            DerReader::new(&[TAG_BOOLEAN, 0x01, 0x01], 0)
+                .unwrap()
+                .read_boolean(),
+            Err(CiError::MalformedDer)
+        );
+        let non_empty_null_alg = {
+            let mut body = der_tlv(TAG_OID, OID_RSA_ENCRYPTION);
+            body.extend_from_slice(&der_tlv(TAG_NULL, &[0x00]));
+            der_tlv(TAG_SEQUENCE, &body)
+        };
+        assert_eq!(
+            DerReader::new(&non_empty_null_alg, 0)
+                .unwrap()
+                .read_algorithm_id(),
+            Err(CiError::MalformedDer)
+        );
+        assert_eq!(
+            DerReader::new(&non_empty_null_alg, 0)
+                .unwrap()
+                .read_spki_algorithm_oid(),
+            Err(CiError::MalformedDer)
+        );
+        let non_rsa_spki = {
+            let mut body = der_tlv(TAG_OID, &[0x2a, 0x03]);
+            body.extend_from_slice(&der_tlv(TAG_OID, &[0x2a, 0x04]));
+            der_tlv(TAG_SEQUENCE, &body)
+        };
+        assert_eq!(
+            DerReader::new(&non_rsa_spki, 0)
+                .unwrap()
+                .read_spki_algorithm_oid(),
+            Ok(&[0x2a, 0x03][..])
+        );
+
+        // `load_big_endian` and `rsa_verify_pkcs1v15` bounds errors.
+        assert_eq!(load_big_endian(&[1], 0), Err(CiError::KeyTooSmall));
+        assert_eq!(load_big_endian(&[1; 9], 1), Err(CiError::SignatureInvalid));
+        let mut mod256 = [0x80u8; 256];
+        mod256[255] = 1;
+        assert_eq!(
+            rsa_verify_pkcs1v15(&mod256, 65537, HashAlg::Sha256, &[0u8; 16], &mod256),
+            Err(CiError::DigestMismatch)
+        );
+        let mut mod_big = [0x80u8; RSA_MAX_BYTES + 1];
+        mod_big[RSA_MAX_BYTES] = 1;
+        assert_eq!(
+            rsa_verify_pkcs1v15(&mod_big, 65537, HashAlg::Sha256, &[0u8; 32], &mod_big),
+            Err(CiError::UnsupportedAlgorithm)
+        );
+        assert_eq!(
+            rsa_verify_pkcs1v15(&mod256, 65537, HashAlg::Sha256, &[0u8; 32], &[0u8; 16]),
+            Err(CiError::SignatureInvalid)
+        );
+
+        // Synthetic X.509 edge cases: v1 (no version tag), ver > 2, empty serial,
+        // sig_unused != 0, issuerUniqueID/subjectUniqueID, extensions on v1,
+        // > MAX_X509_EXTS, BasicConstraints cA=TRUE + pathLenConstraint, RSA pk_unused != 0.
+        let alg_sha256_rsa_null = {
+            let mut inner = der_tlv(TAG_OID, OID_SHA256_WITH_RSA);
+            inner.extend_from_slice(&[TAG_NULL, 0x00]);
+            der_tlv(TAG_SEQUENCE, &inner)
+        };
+        let mk_cert = |ver: Option<u8>,
+                       serial: &[u8],
+                       spki_rsa: bool,
+                       pk_unused: u8,
+                       unique_ids: bool,
+                       exts: &[Vec<u8>],
+                       sig_unused: u8|
+         -> Vec<u8> {
+            let mut tbs = Vec::new();
+            if let Some(v) = ver {
+                tbs.extend_from_slice(&der_tlv(0xa0, &der_tlv(TAG_INTEGER, &[v])));
+            }
+            tbs.extend_from_slice(&der_tlv(TAG_INTEGER, serial));
+            tbs.extend_from_slice(&alg_sha256_rsa_null);
+            let name = der_tlv(TAG_SEQUENCE, &[]);
+            tbs.extend_from_slice(&name);
+            let mut val = der_tlv(0x17, b"260101000000Z");
+            val.extend_from_slice(&der_tlv(0x17, b"300101000000Z"));
+            tbs.extend_from_slice(&der_tlv(TAG_SEQUENCE, &val));
+            tbs.extend_from_slice(&name);
+            let spki_alg = if spki_rsa {
+                let mut inner = der_tlv(TAG_OID, OID_RSA_ENCRYPTION);
+                inner.extend_from_slice(&[TAG_NULL, 0x00]);
+                der_tlv(TAG_SEQUENCE, &inner)
+            } else {
+                der_tlv(TAG_SEQUENCE, &der_tlv(TAG_OID, &[0x2a, 0x03]))
+            };
+            let mut spki = spki_alg;
+            spki.extend_from_slice(&der_tlv(TAG_BIT_STRING, &[pk_unused, 0x80]));
+            tbs.extend_from_slice(&der_tlv(TAG_SEQUENCE, &spki));
+            if unique_ids {
+                tbs.extend_from_slice(&der_tlv(0x81, &[0x00, 0x01]));
+                tbs.extend_from_slice(&der_tlv(0x82, &[0x00, 0x02]));
+            }
+            if !exts.is_empty() {
+                let mut body = Vec::new();
+                for e in exts {
+                    body.extend_from_slice(e);
+                }
+                tbs.extend_from_slice(&der_tlv(0xa3, &der_tlv(TAG_SEQUENCE, &body)));
+            }
+            let mut cert = der_tlv(TAG_SEQUENCE, &tbs);
+            cert.extend_from_slice(&alg_sha256_rsa_null);
+            cert.extend_from_slice(&der_tlv(TAG_BIT_STRING, &[sig_unused, 0x80]));
+            der_tlv(TAG_SEQUENCE, &cert)
+        };
+        // Valid v1 cert with unique IDs.
+        let v1 = mk_cert(None, &[0x01], false, 0, true, &[], 0);
+        let parsed_v1 = parse_x509(&v1).unwrap();
+        assert!(!parsed_v1.is_ca);
+        // Invalid sig_unused != 0, ver == 3, empty serial, RSA pk_unused != 0, v1 with extensions.
+        assert_eq!(
+            parse_x509(&mk_cert(None, &[0x01], false, 0, false, &[], 1)).err(),
+            Some(CiError::MalformedX509)
+        );
+        assert_eq!(
+            parse_x509(&mk_cert(Some(3), &[0x01], false, 0, false, &[], 0)).err(),
+            Some(CiError::MalformedX509)
+        );
+        assert_eq!(
+            parse_x509(&mk_cert(None, &[], false, 0, false, &[], 0)).err(),
+            Some(CiError::MalformedX509)
+        );
+        assert_eq!(
+            parse_x509(&mk_cert(None, &[0x01], true, 1, false, &[], 0)).err(),
+            Some(CiError::MalformedX509)
+        );
+        let bc_ca_pl = {
+            let mut bc_body = der_tlv(TAG_BOOLEAN, &[0xff]);
+            bc_body.extend_from_slice(&der_tlv(TAG_INTEGER, &[0x02]));
+            let mut ext = der_tlv(TAG_OID, OID_EXT_BASIC_CONSTRAINTS);
+            ext.extend_from_slice(&der_tlv(TAG_OCTET_STRING, &der_tlv(TAG_SEQUENCE, &bc_body)));
+            der_tlv(TAG_SEQUENCE, &ext)
+        };
+        assert_eq!(
+            parse_x509(&mk_cert(
+                None,
+                &[0x01],
+                false,
+                0,
+                false,
+                core::slice::from_ref(&bc_ca_pl),
+                0
+            ))
+            .err(),
+            Some(CiError::MalformedX509)
+        );
+        // Valid v3 cert with BasicConstraints cA=TRUE + pathLenConstraint = 2.
+        let v3_ca = mk_cert(Some(2), &[0x01], false, 0, false, &[bc_ca_pl], 0);
+        let parsed_ca = parse_x509(&v3_ca).unwrap();
+        assert!(parsed_ca.is_ca);
+        assert_eq!(parsed_ca.path_len, Some(2));
+        // Too many extensions (> MAX_X509_EXTS) -> MalformedX509.
+        let many_exts: Vec<Vec<u8>> = (0..=MAX_X509_EXTS)
+            .map(|i| {
+                let mut ext = der_tlv(TAG_OID, &[0x88, 0x37, i as u8]);
+                ext.extend_from_slice(&der_tlv(TAG_OCTET_STRING, &[0x05, 0x00]));
+                der_tlv(TAG_SEQUENCE, &ext)
+            })
+            .collect();
+        assert_eq!(
+            parse_x509(&mk_cert(Some(2), &[0x01], false, 0, false, &many_exts, 0)).err(),
+            Some(CiError::MalformedX509)
+        );
+
+        // `verify_cert_issued_by` issuer mismatch + `check_test_signing_chain_dbx` +
+        // `verify_cert_chain` TestSigning CA leaf & UefiSecureBoot pinned leaf.
+        let root = parse_x509(TrustStore::builtin_microsoft().builtin_roots[0]).unwrap();
+        assert_eq!(
+            verify_cert_issued_by(&parsed_v1, &root),
+            Err(CiError::UntrustedChain)
+        );
+        let mut bag = [None; MAX_BAG_CERTS];
+        bag[0] = Some(root);
+        let mut rsa_b = MAX_RSA_OPS;
+        // Self-signed root pinned in UEFI db under UefiSecureBoot -> UefiDbAnchor.
+        let db_pin = build_efi_sig_list(&EFI_CERT_X509_GUID, &[root.der]);
+        let store_pin = TrustStore {
+            builtin_roots: &[],
+            uefi_db: &db_pin,
+            uefi_dbx: &[],
+        };
+        assert_eq!(
+            verify_cert_chain(
+                &root,
+                &bag,
+                1,
+                &store_pin,
+                CiPolicy::UefiSecureBoot,
+                &mut rsa_b
+            ),
+            Ok(VerifiedBy::UefiDbAnchor)
+        );
+        // CA leaf under TestSigning exercises `check_test_signing_chain_dbx`.
+        let dbx_other = build_efi_sig_list(&EFI_CERT_SHA256_GUID, &[&[0x11u8; 32]]);
+        let store_ts = TrustStore {
+            builtin_roots: &[],
+            uefi_db: &[],
+            uefi_dbx: &dbx_other,
+        };
+        assert_eq!(
+            verify_cert_chain(
+                &parsed_ca,
+                &bag,
+                1,
+                &store_ts,
+                CiPolicy::TestSigning,
+                &mut rsa_b
+            ),
+            Ok(VerifiedBy::TestSigned)
+        );
+        // `check_test_signing_chain_dbx` depth limit returns Ok(()).
+        assert_eq!(
+            check_test_signing_chain_dbx(
+                &parsed_ca,
+                &bag,
+                1,
+                0,
+                MAX_CHAIN_DEPTH,
+                &dbx_other,
+                &mut rsa_b,
+            ),
+            Ok(())
+        );
+
+        // Synthetic PKCS#7 SignedData with optional CRL (`0xa1`), SignerInfo carrying
+        // `unauthenticatedAttributes` (`0xa1`) with `OID_SPC_NESTED_SIGNATURE` -> exercises
+        // CRL skip, SignerInfo mismatched-alg error, and nested signature traversal!
+        let pe = synthetic_pe32_plus();
+        let sha256 = pe_authenticode_sha256(&pe).unwrap();
+        let mut cache = PeDigestCache::new(&pe, sha256);
+        let spc_inner = {
+            let attr = der_tlv(TAG_SEQUENCE, &der_tlv(TAG_OID, OID_SPC_PE_IMAGE_DATA));
+            let mut alg = der_tlv(TAG_OID, OID_SHA256);
+            alg.extend_from_slice(&[TAG_NULL, 0x00]);
+            let mut di = der_tlv(TAG_SEQUENCE, &alg);
+            di.extend_from_slice(&der_tlv(TAG_OCTET_STRING, &sha256));
+            let mut body = attr;
+            body.extend_from_slice(&der_tlv(TAG_SEQUENCE, &di));
+            der_tlv(TAG_SEQUENCE, &body)
+        };
+        let build_p7 =
+            |si_digest_oid: &[u8], enc_oid: &[u8], nested_payload: Option<&[u8]>| -> Vec<u8> {
+                let mut sd = der_tlv(TAG_INTEGER, &[1]); // version = 1
+                sd.extend_from_slice(&der_tlv(TAG_SET, &[])); // digestAlgorithms
+                let mut eci = der_tlv(TAG_OID, OID_SPC_INDIRECT_DATA);
+                eci.extend_from_slice(&der_tlv(0xa0, &spc_inner));
+                sd.extend_from_slice(&der_tlv(TAG_SEQUENCE, &eci));
+                sd.extend_from_slice(&der_tlv(0xa1, &[])); // optional CRLs
+                let mut si = der_tlv(TAG_INTEGER, &[1]); // si version
+                let mut ias = der_tlv(TAG_SEQUENCE, &[]); // issuer
+                ias.extend_from_slice(&der_tlv(TAG_INTEGER, &[1])); // serial
+                si.extend_from_slice(&der_tlv(TAG_SEQUENCE, &ias));
+                let mut da = der_tlv(TAG_OID, si_digest_oid);
+                da.extend_from_slice(&[TAG_NULL, 0x00]);
+                si.extend_from_slice(&der_tlv(TAG_SEQUENCE, &da));
+                let mut ea = der_tlv(TAG_OID, enc_oid);
+                ea.extend_from_slice(&[TAG_NULL, 0x00]);
+                si.extend_from_slice(&der_tlv(TAG_SEQUENCE, &ea));
+                si.extend_from_slice(&der_tlv(TAG_OCTET_STRING, &[0xAA])); // encryptedDigest
+                if let Some(nested) = nested_payload {
+                    let mut nattr = der_tlv(TAG_OID, OID_SPC_NESTED_SIGNATURE);
+                    nattr.extend_from_slice(&der_tlv(TAG_SET, nested));
+                    si.extend_from_slice(&der_tlv(0xa1, &der_tlv(TAG_SEQUENCE, &nattr)));
+                }
+                sd.extend_from_slice(&der_tlv(TAG_SET, &der_tlv(TAG_SEQUENCE, &si)));
+                let mut ci = der_tlv(TAG_OID, OID_PKCS7_SIGNED_DATA);
+                ci.extend_from_slice(&der_tlv(0xa0, &der_tlv(TAG_SEQUENCE, &sd)));
+                der_tlv(TAG_SEQUENCE, &ci)
+            };
+        let empty_store = TrustStore {
+            builtin_roots: &[],
+            uefi_db: &[],
+            uefi_dbx: &[],
+        };
+        let mut sig_b = MAX_SIG_EVALS;
+        // 1. Mismatched SignerInfo digest alg (SHA-384 vs SPC SHA-256) + nested signature traversal.
+        let nested_bad = der_tlv(TAG_SEQUENCE, &der_tlv(TAG_OID, OID_SHA256));
+        let p7_nested = build_p7(OID_SHA384, OID_RSA_ENCRYPTION, Some(&nested_bad));
+        assert_eq!(
+            verify_pkcs7_signed_data(
+                &mut cache,
+                &p7_nested,
+                &empty_store,
+                CiPolicy::Strict,
+                0,
+                &mut sig_b,
+                &mut rsa_b,
+            ),
+            Err(CiError::MalformedPkcs7)
+        );
+        // 2. Unsupported encryption OID -> UnsupportedAlgorithm.
+        let p7_bad_enc = build_p7(OID_SHA256, &[0x2a, 0x03], None);
+        assert_eq!(
+            verify_pkcs7_signed_data(
+                &mut cache,
+                &p7_bad_enc,
+                &empty_store,
+                CiPolicy::Strict,
+                0,
+                &mut sig_b,
+                &mut rsa_b,
+            ),
+            Err(CiError::UnsupportedAlgorithm)
+        );
+        // 3. Matching alg + RSA OID, signer cert missing from bag -> UntrustedChain.
+        let p7_no_cert = build_p7(OID_SHA256, OID_RSA_ENCRYPTION, None);
+        assert_eq!(
+            verify_pkcs7_signed_data(
+                &mut cache,
+                &p7_no_cert,
+                &empty_store,
+                CiPolicy::Strict,
+                0,
+                &mut sig_b,
+                &mut rsa_b,
+            ),
+            Err(CiError::UntrustedChain)
+        );
+    }
 }

@@ -501,4 +501,95 @@ mod tests {
             "must reject non-4-byte-aligned owner offset"
         );
     }
+
+    #[test]
+    fn domain_type_conversions_accessors_and_equality() {
+        // Sid / SidRef constructors, accessors, Deref, AsRef, TryFrom, PartialEq.
+        assert!(Sid::new(5, &[0u32; 16]).is_none());
+        let sid = Sid::new(5, &[18]).unwrap();
+        let raw_sid = sid.as_bytes().to_vec();
+        assert_eq!(sid.as_slice(), raw_sid.as_slice());
+        assert_eq!(sid.as_ref(), raw_sid.as_slice());
+        assert_eq!(&*sid, raw_sid.as_slice());
+        assert_eq!(sid.authority(), [0, 0, 0, 0, 0, 5]);
+        assert_eq!(sid.sub_authorities().collect::<Vec<_>>(), [18]);
+
+        let sid_ref = SidRef::try_from(raw_sid.as_slice()).unwrap();
+        assert_eq!(sid_ref.revision(), 1);
+        assert_eq!(sid_ref.sub_authority_count(), 1);
+        assert_eq!(sid_ref.authority(), [0, 0, 0, 0, 0, 5]);
+        assert_eq!(sid_ref.sub_authorities().collect::<Vec<_>>(), [18]);
+        assert_eq!(sid_ref.as_bytes(), raw_sid.as_slice());
+        assert_eq!(sid_ref.as_ref(), raw_sid.as_slice());
+        assert_eq!(&*sid_ref, raw_sid.as_slice());
+        assert!(sid_ref == *raw_sid.as_slice());
+        assert!(sid_ref == raw_sid.as_slice());
+        assert!(sid_ref == sid);
+        assert!(sid == *raw_sid.as_slice());
+        assert!(sid == raw_sid.as_slice());
+        assert!(sid == raw_sid);
+        assert!(sid == sid_ref);
+        let raw_arr: [u8; 12] = raw_sid.as_slice().try_into().unwrap();
+        assert!(sid == raw_arr);
+
+        assert_eq!(Sid::try_from(raw_sid.clone()), Ok(sid.clone()));
+        assert_eq!(Sid::try_from(raw_sid.as_slice()), Ok(sid.clone()));
+        assert_eq!(SidRef::try_from(&[0u8; 2][..]), Err(Invalid::Sid));
+        assert_eq!(Sid::try_from(vec![0u8; 2]), Err(Invalid::Sid));
+        assert_eq!(Sid::try_from(&[0u8; 2][..]), Err(Invalid::Sid));
+        let mut with_tail = raw_sid.clone();
+        with_tail.extend_from_slice(&[0xAA, 0xBB]);
+        assert_eq!(Sid::from_prefix(&with_tail), Some(sid.clone()));
+        assert_eq!(sid.clone().into_bytes(), raw_sid);
+
+        // Acl / AclRef constructors, accessors, Deref, AsRef, TryFrom, PartialEq.
+        let mut raw_acl = [0u8; crate::ACL_HEADER];
+        raw_acl[0] = crate::ACL_REVISION;
+        raw_acl[2] = raw_acl.len() as u8;
+        let acl_ref = AclRef::try_from(raw_acl.as_slice()).unwrap();
+        assert_eq!(acl_ref.as_bytes(), raw_acl.as_slice());
+        assert_eq!(acl_ref.as_ref(), raw_acl.as_slice());
+        assert_eq!(&*acl_ref, raw_acl.as_slice());
+        assert!(acl_ref == *raw_acl.as_slice());
+        assert_eq!(AclRef::try_from(&[0u8; 4][..]), Err(Invalid::Acl));
+
+        let acl = Acl::try_from(raw_acl.to_vec()).unwrap();
+        assert_eq!(Acl::try_from(raw_acl.as_slice()), Ok(acl.clone()));
+        assert_eq!(Acl::try_from(vec![0u8; 4]), Err(Invalid::Acl));
+        assert_eq!(Acl::try_from(&[0u8; 4][..]), Err(Invalid::Acl));
+        assert_eq!(acl.as_acl_ref(), acl_ref);
+        assert_eq!(acl.as_bytes(), raw_acl.as_slice());
+        assert_eq!(acl.as_slice(), raw_acl.as_slice());
+        assert_eq!(acl.as_ref(), raw_acl.as_slice());
+        assert_eq!(&*acl, raw_acl.as_slice());
+        assert!(acl == *raw_acl.as_slice());
+        assert!(acl == raw_acl.as_slice());
+        assert!(acl == raw_acl.to_vec());
+        assert_eq!(acl.into_bytes(), raw_acl.to_vec());
+
+        // SecurityDescriptor constructors, accessors, Deref, AsRef, TryFrom.
+        let parts = Parts::new(
+            crate::SE_DACL_PRESENT,
+            Some(sid.as_sid_ref()),
+            Some(sid.as_sid_ref()),
+            None,
+            Some(acl_ref),
+        );
+        let sd = SecurityDescriptor::from_parts(&parts).unwrap();
+        let sd_bytes = sd.as_bytes().to_vec();
+        assert_eq!(sd.as_ref(), sd_bytes.as_slice());
+        assert_eq!(&*sd, sd_bytes.as_slice());
+        assert_eq!(sd.parts().owner(), Some(raw_sid.as_slice()));
+        assert_eq!(
+            SecurityDescriptor::try_from(sd_bytes.clone()),
+            Ok(sd.clone())
+        );
+        assert_eq!(
+            SecurityDescriptor::try_from(sd_bytes.as_slice()),
+            Ok(sd.clone())
+        );
+        assert_eq!(SecurityDescriptor::try_from(vec![0u8; 4]), Err(()));
+        assert_eq!(SecurityDescriptor::try_from(&[0u8; 4][..]), Err(()));
+        assert_eq!(sd.into_bytes(), sd_bytes);
+    }
 }

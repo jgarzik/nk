@@ -394,11 +394,10 @@ impl Token {
     }
 
     /// The token of the anonymous logon, which a thread takes on to act
-    /// as nobody in particular (`NtImpersonateAnonymousToken`). The
-    /// pinned kernel builds two at boot; this is the one it uses unless
-    /// the registry says that everyone includes anonymous
-    /// (`EveryoneIncludesAnonymous`), which NK's does not. As that
-    /// kernel builds it:
+    /// as nobody in particular (`NtImpersonateAnonymousToken`). Windows
+    /// builds two at boot; this is the one it uses unless the registry
+    /// says that everyone includes anonymous (`EveryoneIncludesAnonymous`),
+    /// which NK's does not. As Windows builds it:
     ///
     /// - user S-1-5-7, no group but the untrusted mandatory label
     ///   (S-1-16-0), no privilege;
@@ -998,5 +997,49 @@ mod tests {
         // Write-restricted SIDs do not restrict READ_CONTROL.
         token.write_restricted = true;
         assert!(!token.is_sandboxed());
+
+        // `set_integrity_level` inserts a label when none is present.
+        let mut unlabeled = Token::system();
+        unlabeled
+            .groups
+            .retain(|g| g.attributes & SE_GROUP_INTEGRITY == 0);
+        unlabeled.set_integrity_level(SECURITY_MANDATORY_LOW_RID);
+        assert_eq!(
+            unlabeled.effective_integrity_level(),
+            SECURITY_MANDATORY_LOW_RID
+        );
+
+        // `system_winpe()` includes TrustedInstaller as a mandatory enabled group.
+        let winpe = Token::system_winpe();
+        assert!(winpe.has_sid(&TRUSTED_INSTALLER, false));
+        assert!(!Token::system().has_sid(&TRUSTED_INSTALLER, false));
+
+        // AppContainer capabilities & SIDs.
+        let mut ac = Token::system();
+        assert!(!ac.has_appcontainer_sid(&ALL_APPLICATION_PACKAGES, false));
+        let parent_pkg = Sid::new(15, &[2, 1, 2, 3, 4, 5, 6, 7]).unwrap();
+        let child_pkg = Sid::new(15, &[2, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]).unwrap();
+        let cap_ok = Sid::new(15, &[3, 1]).unwrap();
+        let cap_deny = Sid::new(15, &[3, 2]).unwrap();
+        ac.is_appcontainer = true;
+        ac.package_sid = Some(child_pkg.clone());
+        ac.capabilities.push(SidAndAttributes {
+            sid: cap_ok.clone(),
+            attributes: SE_GROUP_ENABLED,
+        });
+        ac.capabilities.push(SidAndAttributes {
+            sid: cap_deny.clone(),
+            attributes: SE_GROUP_USE_FOR_DENY_ONLY,
+        });
+        assert!(ac.has_appcontainer_sid(&ALL_APPLICATION_PACKAGES, false));
+        assert!(ac.has_appcontainer_sid(&child_pkg, false));
+        assert!(ac.has_appcontainer_sid(&parent_pkg, false));
+        assert!(ac.has_appcontainer_sid(&cap_ok, false));
+        assert!(!ac.has_appcontainer_sid(&cap_deny, false));
+        assert!(ac.has_appcontainer_sid(&cap_deny, true));
+        assert!(ac.has_capability(&cap_ok));
+        assert!(!ac.has_capability(&cap_deny));
+        assert!(!ac.has_capability(&parent_pkg));
+        assert_eq!(mandatory_label_rid(&cap_ok), None);
     }
 }

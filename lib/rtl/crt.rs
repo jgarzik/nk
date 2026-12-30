@@ -924,4 +924,45 @@ mod tests {
         // Huge `%c` width with `ip > 0` must not overflow `usize`.
         assert_eq!(scan_s(b"xabc", b"x%999999999999999999999999c", |_| true), 0);
     }
+
+    #[test]
+    fn heapsort_and_bsearch_order_and_lookup() {
+        for input in [
+            vec![],
+            vec![42i32],
+            vec![2, 1],
+            vec![1, 2, 3, 4, 5],
+            vec![9, 7, 5, 3, 1, 0, -2],
+            vec![5, 1, 4, 2, 8, 5, 3, 1, 9, 0, -7, 4],
+        ] {
+            let cell = core::cell::RefCell::new(input.clone());
+            let mut expected = input;
+            expected.sort();
+            let len = expected.len();
+            heapsort(
+                len,
+                |a, b| {
+                    let s = cell.borrow();
+                    s[a].cmp(&s[b]) as i32
+                },
+                |a, b| cell.borrow_mut().swap(a, b),
+            );
+            assert_eq!(cell.into_inner(), expected);
+        }
+
+        let sorted = [10i32, 20, 30, 40, 50, 60];
+        assert_eq!(bsearch(0, |_| 0), None);
+        for (i, &val) in sorted.iter().enumerate() {
+            assert_eq!(
+                bsearch(sorted.len(), |idx| val.cmp(&sorted[idx]) as i32),
+                Some(i)
+            );
+        }
+        for missing in [5i32, 25, 35, 65] {
+            assert_eq!(
+                bsearch(sorted.len(), |idx| missing.cmp(&sorted[idx]) as i32),
+                None
+            );
+        }
+    }
 }

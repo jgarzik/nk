@@ -403,5 +403,109 @@ mod tests {
             VER_MAJORVERSION | VER_MINORVERSION | VER_BUILDNUMBER,
             mask_with_build
         ));
+
+        // `Sha1::default()` agrees with `Sha1::new()`.
+        let mut h = Sha1::default();
+        h.update(b"abc");
+        assert_eq!(h.finalize()[0], 0xa9);
+
+        // `type_mask == 0` leaves condition mask unchanged.
+        assert_eq!(set_condition_mask(0x1234, 0, 3), 0x1234);
+
+        // Test all operators (EQ=1, GT=2, GE=3, LT=4, LE=5, invalid=0) and fields
+        // (platform_id, product_type, suite_mask AND/OR/EQ, sp_major, sp_minor).
+        let eq = set_condition_mask(0, VER_PLATFORMID, 1);
+        assert!(verify_version_info(
+            NK_OS_VERSION,
+            NK_OS_VERSION,
+            VER_PLATFORMID,
+            eq
+        ));
+        assert!(!verify_version_info(
+            NK_OS_VERSION,
+            OsVersion {
+                platform_id: 1,
+                ..NK_OS_VERSION
+            },
+            VER_PLATFORMID,
+            eq
+        ));
+        let gt = set_condition_mask(0, VER_PRODUCT_TYPE, 2);
+        assert!(!verify_version_info(
+            NK_OS_VERSION,
+            NK_OS_VERSION,
+            VER_PRODUCT_TYPE,
+            gt
+        ));
+        assert!(verify_version_info(
+            OsVersion {
+                product_type: 3,
+                ..NK_OS_VERSION
+            },
+            NK_OS_VERSION,
+            VER_PRODUCT_TYPE,
+            gt
+        ));
+        let lt = set_condition_mask(0, VER_SERVICEPACKMAJOR, 4);
+        assert!(verify_version_info(
+            NK_OS_VERSION,
+            OsVersion {
+                sp_major: 1,
+                ..NK_OS_VERSION
+            },
+            VER_SERVICEPACKMAJOR,
+            lt
+        ));
+        let le = set_condition_mask(0, VER_SERVICEPACKMINOR, 5);
+        assert!(verify_version_info(
+            NK_OS_VERSION,
+            NK_OS_VERSION,
+            VER_SERVICEPACKMINOR,
+            le
+        ));
+        assert!(!verify_version_info(
+            NK_OS_VERSION,
+            NK_OS_VERSION,
+            VER_SERVICEPACKMINOR,
+            0 // invalid op 0 -> false
+        ));
+
+        // Suite mask: VER_AND (6), VER_OR (7), VER_EQUAL (1).
+        let suite_and = set_condition_mask(0, VER_SUITENAME, 6);
+        assert!(verify_version_info(
+            NK_OS_VERSION,
+            OsVersion {
+                suite_mask: 0x0100,
+                ..NK_OS_VERSION
+            },
+            VER_SUITENAME,
+            suite_and
+        ));
+        assert!(!verify_version_info(
+            NK_OS_VERSION,
+            OsVersion {
+                suite_mask: 0x0200,
+                ..NK_OS_VERSION
+            },
+            VER_SUITENAME,
+            suite_and
+        ));
+        let suite_or = set_condition_mask(0, VER_SUITENAME, 7);
+        assert!(verify_version_info(
+            NK_OS_VERSION,
+            OsVersion {
+                suite_mask: 0x0210,
+                ..NK_OS_VERSION
+            },
+            VER_SUITENAME,
+            suite_or
+        ));
+        let suite_eq = set_condition_mask(0, VER_SUITENAME, 1);
+        assert!(verify_version_info(
+            NK_OS_VERSION,
+            NK_OS_VERSION,
+            VER_SUITENAME,
+            suite_eq
+        ));
     }
 }
