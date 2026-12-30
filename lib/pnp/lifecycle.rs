@@ -393,5 +393,21 @@ mod tests {
         let mut sr = Machine::started();
         sr.on(Event::SurpriseRemove).unwrap();
         assert!(sr.on(Event::QueryStop).is_err());
+
+        // Default, refused forward transitions, idempotent DeferRemove, and SurpriseRemove from New.
+        let mut fresh = Machine::default();
+        assert_eq!(fresh.state(), State::New);
+        assert!(fresh.on(Event::DriversStacked).is_err());
+        assert!(fresh.on(Event::Started).is_err());
+        assert!(fresh.on(Event::RetryInstall).is_err());
+        assert_eq!(fresh.on(Event::Fail).unwrap().to, State::Failed);
+        assert_eq!(fresh.on(Event::Fail).unwrap().to, State::Failed);
+        assert!(fresh.on(Event::Identified).is_err());
+        let ts = fresh.on(Event::SurpriseRemove).unwrap();
+        assert!(ts.enter_remove_pending);
+        assert!(!ts.send_surprise_irp);
+        let td = fresh.on(Event::DeferRemove).unwrap();
+        assert_eq!(td.to, State::SurpriseRemoved);
+        assert_eq!(td.pending_delta, 0);
     }
 }

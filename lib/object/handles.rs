@@ -759,4 +759,42 @@ mod tests {
         assert_eq!(handles.reference(r1, WRITE, Mode::User), Ok(&'b'));
         assert_eq!(handles.close(r0), Err(HandleError::Protected));
     }
+
+    #[test]
+    fn mode_attributes_and_insert_at_unlink_free_positions() {
+        assert_eq!(Mode::from_kernel(true), Mode::Kernel);
+        assert_eq!(Mode::from_kernel(false), Mode::User);
+        assert!(Attributes::inheritable(true).inherit);
+        assert!(!Attributes::inheritable(false).inherit);
+        assert!(!Attributes::inheritable(true).protect_from_close);
+
+        // Create 4 free slots in the FIFO free list [0 -> 1 -> 2 -> 3], then
+        // insert_at into middle (2), tail (3), head (0), and single remaining (1).
+        let mut handles = Handles::new();
+        handles.insert_at(4, 'e', READ, PLAIN).unwrap();
+        assert_eq!(handles.count(), 1);
+        // Occupied slot rejected.
+        assert_eq!(
+            handles.insert_at(4, 'x', READ, PLAIN),
+            Err(HandleError::Invalid)
+        );
+        // Unlink middle, tail, head, and sole remaining free slot.
+        handles.insert_at(2, 'c', READ, PLAIN).unwrap();
+        handles.insert_at(3, 'd', READ, PLAIN).unwrap();
+        handles.insert_at(0, 'a', READ, PLAIN).unwrap();
+        handles.insert_at(1, 'b', READ, PLAIN).unwrap();
+        assert_eq!(handles.count(), 5);
+        // Next reserve grows table cleanly since free list is now empty.
+        let r5 = handles.reserve().unwrap();
+        assert_eq!(r5, 5);
+        assert_eq!(
+            handles.insert_at(r5, 'y', READ, PLAIN),
+            Err(HandleError::Invalid)
+        );
+        assert_eq!(handles.close(r5), Err(HandleError::Invalid));
+        assert_eq!(
+            handles.commit(99, 'z', READ, PLAIN),
+            Err(HandleError::Invalid)
+        );
+    }
 }

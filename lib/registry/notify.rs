@@ -193,4 +193,17 @@ mod tests {
         assert_eq!(watches.count(), 1);
         assert_eq!(owners(watches.closed(2)), [2]);
     }
+
+    #[test]
+    fn remove_first_takes_matching_watch_without_allocating() {
+        let mut watches = Watches::new();
+        watches.add(watch(5, 1, CHANGE_NAME, false)).unwrap();
+        watches.add(watch(6, 2, CHANGE_LAST_SET, false)).unwrap();
+        assert_eq!(watches.remove_first(|w| w.owner == 99), None);
+        assert_eq!(watches.remove_first(|w| w.owner == 1).unwrap().key, 5);
+        assert_eq!(watches.count(), 1);
+        assert_eq!(watches.remove_first(|w| w.owner == 2).unwrap().key, 6);
+        assert_eq!(watches.count(), 0);
+        assert_eq!(watches.remove_first(|_| true), None);
+    }
 }

@@ -87,53 +87,89 @@ pub struct IrTimerKind {
     pub instances: u16,
 }
 
-const fn ir(name: &'static str, service_sid: Option<&'static str>, instances: u16) -> IrTimerKind {
-    IrTimerKind {
-        name,
-        service_sid,
-        instances,
-    }
-}
-
-/// The IR timer kinds of the pinned Windows kernel (`ExpIRTimerDescs`),
+/// The IR timer kinds of Windows 10 (`ExpIRTimerDescs`),
 /// in identifier order. Index 0 is not an identifier a creator may use.
 pub const IR_TIMERS: [IrTimerKind; 16] = [
-    ir("Unknown", None, 1),
-    ir("TestIdentifier", None, 1),
-    ir(
-        "BrokerInfrastructure",
-        Some("S-1-5-80-1988685059-1921232356-378231328-2704142597-890457928"),
-        1,
-    ),
-    ir(
-        "TimeBrokerSvc",
-        Some("S-1-5-80-410965207-2550896871-1717734767-2321332215-3755966139"),
-        1,
-    ),
-    ir(
-        "LfSvc",
-        Some("S-1-5-80-3704025948-1094794811-1175534343-2088422159-783153058"),
-        9,
-    ),
-    ir("WinLogon", None, 1),
-    ir(
-        "Power",
-        Some("S-1-5-80-2343416411-2961288913-598565901-392633850-2111459193"),
-        2,
-    ),
-    ir(
-        "SensorService",
-        Some("S-1-5-80-869152694-422618349-3448047118-1397179936-2828741493"),
-        1,
-    ),
-    ir("NtosPo", None, 6),
-    ir("Acpi", None, 1),
-    ir("Button", None, 1),
-    ir("MsGpioClx", None, 2),
-    ir("ButtonConverter", None, 1),
-    ir("MsGpioWin32", None, 2),
-    ir("KNetPwrDepBroker", None, 2),
-    ir("Cmbatt", None, 1),
+    IrTimerKind {
+        name: "Unknown",
+        service_sid: None,
+        instances: 1,
+    },
+    IrTimerKind {
+        name: "TestIdentifier",
+        service_sid: None,
+        instances: 1,
+    },
+    IrTimerKind {
+        name: "BrokerInfrastructure",
+        service_sid: Some("S-1-5-80-1988685059-1921232356-378231328-2704142597-890457928"),
+        instances: 1,
+    },
+    IrTimerKind {
+        name: "TimeBrokerSvc",
+        service_sid: Some("S-1-5-80-410965207-2550896871-1717734767-2321332215-3755966139"),
+        instances: 1,
+    },
+    IrTimerKind {
+        name: "LfSvc",
+        service_sid: Some("S-1-5-80-3704025948-1094794811-1175534343-2088422159-783153058"),
+        instances: 9,
+    },
+    IrTimerKind {
+        name: "WinLogon",
+        service_sid: None,
+        instances: 1,
+    },
+    IrTimerKind {
+        name: "Power",
+        service_sid: Some("S-1-5-80-2343416411-2961288913-598565901-392633850-2111459193"),
+        instances: 2,
+    },
+    IrTimerKind {
+        name: "SensorService",
+        service_sid: Some("S-1-5-80-869152694-422618349-3448047118-1397179936-2828741493"),
+        instances: 1,
+    },
+    IrTimerKind {
+        name: "NtosPo",
+        service_sid: None,
+        instances: 6,
+    },
+    IrTimerKind {
+        name: "Acpi",
+        service_sid: None,
+        instances: 1,
+    },
+    IrTimerKind {
+        name: "Button",
+        service_sid: None,
+        instances: 1,
+    },
+    IrTimerKind {
+        name: "MsGpioClx",
+        service_sid: None,
+        instances: 2,
+    },
+    IrTimerKind {
+        name: "ButtonConverter",
+        service_sid: None,
+        instances: 1,
+    },
+    IrTimerKind {
+        name: "MsGpioWin32",
+        service_sid: None,
+        instances: 2,
+    },
+    IrTimerKind {
+        name: "KNetPwrDepBroker",
+        service_sid: None,
+        instances: 2,
+    },
+    IrTimerKind {
+        name: "Cmbatt",
+        service_sid: None,
+        instances: 1,
+    },
 ];
 
 /// The descriptor user mode is checked against (for access 1, with the

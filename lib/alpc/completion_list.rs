@@ -707,4 +707,227 @@ mod tests {
             assert_eq!(st2.read_u32(CL_BITMAP_OFFSET + w * 4), 0);
         }
     }
+
+    #[test]
+    fn error_paths_geometry_contention_and_write_failure_rollback() {
+        let small = VecStorage::new(0x1000);
+        // Geometry validation errors in init and try_post_message.
+        assert_eq!(
+            init_completion_list(&small, 0x4000, 0),
+            Err(ClError::InvalidGeometry)
+        );
+        assert_eq!(
+            init_completion_list(&small, 0x5001, 0),
+            Err(ClError::InvalidGeometry)
+        );
+        assert_eq!(
+            init_completion_list(&small, CL_MIN_SIZE, 0),
+            Err(ClError::InvalidGeometry)
+        );
+        assert_eq!(
+            try_post_message(&small, CL_MIN_SIZE, 0, &[0u8; 40], &[], 1, 1),
+            Err(ClError::InvalidGeometry)
+        );
+
+        let sz = CL_MIN_SIZE;
+        let st = VecStorage::new(sz);
+        init_completion_list(&st, sz, 0).unwrap();
+        // Wrong attribute buffer length.
+        assert_eq!(
+            try_post_message(&st, sz, 0, &[0u8; 40], &[0u8; 4], 1, 1),
+            Err(ClError::InvalidGeometry)
+        );
+        // Zero-length message uses 1 chunk (`chunks_needed(0, 0) == 1`).
+        assert_eq!(chunks_needed(0, 0), 1);
+
+        // Storage wrapper that fails CAS or writes to exercise rollback & Contention.
+        struct FaultStorage {
+            inner: VecStorage,
+            fail_cas64: Option<bool>, // Some(true)=Err, Some(false)=None
+            fail_write_at_data: bool,
+            fail_write_at_list: bool,
+            fail_write_at_hdr: bool,
+            fail_cas32_word1: Option<bool>, // Some(true)=Err, Some(false)=None
+            fail_zero_at: Option<usize>,
+            fail_fill: bool,
+            fail_load64: bool,
+            fail_load32: bool,
+        }
+        impl CompletionListStorage for FaultStorage {
+            fn len_bytes(&self) -> usize {
+                self.inner.len_bytes()
+            }
+            fn write_bytes(&self, off: usize, src: &[u8]) -> bool {
+                if self.fail_write_at_data && off >= CL_DATA_OFFSET {
+                    return false;
+                }
+                if self.fail_write_at_list && (CL_LIST_OFFSET..CL_BITMAP_OFFSET).contains(&off) {
+                    return false;
+                }
+                if self.fail_write_at_hdr && off == OFF_END_MAGIC {
+                    return false;
+                }
+                self.inner.write_bytes(off, src)
+            }
+            fn read_bytes(&self, off: usize, dst: &mut [u8]) -> bool {
+                self.inner.read_bytes(off, dst)
+            }
+            fn zero_range(&self, off: usize, len: usize) -> bool {
+                if self.fail_zero_at == Some(off) {
+                    return false;
+                }
+                self.inner.zero_range(off, len)
+            }
+            fn fill_u32(&self, off: usize, count: usize, val: u32) -> bool {
+                if self.fail_fill {
+                    return false;
+                }
+                self.inner.fill_u32(off, count, val)
+            }
+            fn load_u64(&self, off: usize) -> Option<u64> {
+                if self.fail_load64 {
+                    return None;
+                }
+                self.inner.load_u64(off)
+            }
+            fn cas_u64(&self, off: usize, cur: u64, new: u64) -> Option<Result<u64, u64>> {
+                match self.fail_cas64 {
+                    Some(true) => Some(Err(cur)),
+                    Some(false) => None,
+                    None => self.inner.cas_u64(off, cur, new),
+                }
+            }
+            fn load_u32(&self, off: usize) -> Option<u32> {
+                if self.fail_load32 {
+                    return None;
+                }
+                self.inner.load_u32(off)
+            }
+            fn cas_u32(&self, off: usize, cur: u32, new: u32) -> Option<Result<u32, u32>> {
+                if off == CL_BITMAP_OFFSET + 4 {
+                    match self.fail_cas32_word1 {
+                        Some(true) => return Some(Err(cur)),
+                        Some(false) => return None,
+                        None => {}
+                    }
+                }
+                self.inner.cas_u32(off, cur, new)
+            }
+            fn fetch_add_u32(&self, off: usize, delta: u32) -> Option<u32> {
+                self.inner.fetch_add_u32(off, delta)
+            }
+        }
+
+        // Exercise VecStorage OOB guards directly.
+        let mut scratch = [0u8; 4];
+        assert!(!st.write_bytes(usize::MAX, &scratch));
+        assert!(!st.write_bytes(sz, &scratch));
+        assert!(!st.read_bytes(usize::MAX, &mut scratch));
+        assert!(!st.read_bytes(sz, &mut scratch));
+        assert!(!st.zero_range(usize::MAX, 4));
+        assert!(!st.zero_range(sz, 4));
+        assert!(!st.fill_u32(usize::MAX, 1, 0));
+        assert!(!st.fill_u32(sz, 1, 0));
+        assert_eq!(
+            st.cas_u64(OFF_STATE, 0x1234, 0),
+            Some(Err(ALPC_COMPLETION_LIST_EMPTY_STATE))
+        );
+        assert_eq!(st.cas_u32(CL_BITMAP_OFFSET, 0x1234, 0), Some(Err(0)));
+
+        let attr = vec![0u8; alpc_header_size(0)];
+        let msg = make_msg_bytes(5, 0x11); // odd len exercises pad_len > 0 zeroing
+
+        let mut fs = FaultStorage {
+            inner: VecStorage::new(sz),
+            fail_cas64: None,
+            fail_write_at_data: false,
+            fail_write_at_list: false,
+            fail_write_at_hdr: false,
+            fail_cas32_word1: None,
+            fail_zero_at: Some(0),
+            fail_fill: false,
+            fail_load64: false,
+            fail_load32: false,
+        };
+        assert_eq!(
+            init_completion_list(&fs, sz, 0),
+            Err(ClError::InvalidGeometry)
+        );
+        fs.fail_zero_at = None;
+        fs.fail_fill = true;
+        assert_eq!(
+            init_completion_list(&fs, sz, 0),
+            Err(ClError::InvalidGeometry)
+        );
+        fs.fail_fill = false;
+        fs.fail_zero_at = Some(CL_BITMAP_OFFSET);
+        assert_eq!(
+            init_completion_list(&fs, sz, 0),
+            Err(ClError::InvalidGeometry)
+        );
+        fs.fail_zero_at = None;
+        fs.fail_write_at_hdr = true;
+        assert_eq!(
+            init_completion_list(&fs, sz, 0),
+            Err(ClError::InvalidGeometry)
+        );
+        fs.fail_write_at_hdr = false;
+        init_completion_list(&fs, sz, 0).unwrap();
+        assert!(fs.read_bytes(0, &mut scratch));
+        assert!(fs.fetch_add_u32(OFF_POST_COUNT, 0).is_some());
+
+        // Data write, list write, load_u64, and cas_u64 None failures roll back claimed bitmap bits.
+        fs.fail_write_at_data = true;
+        assert_eq!(
+            try_post_message(&fs, sz, 0, &msg, &attr, 1, 1),
+            Err(ClError::InvalidGeometry)
+        );
+        fs.fail_write_at_data = false;
+        fs.fail_write_at_list = true;
+        assert_eq!(
+            try_post_message(&fs, sz, 0, &msg, &attr, 1, 1),
+            Err(ClError::InvalidGeometry)
+        );
+        fs.fail_write_at_list = false;
+        fs.fail_load64 = true;
+        assert_eq!(
+            try_post_message(&fs, sz, 0, &msg, &attr, 1, 1),
+            Err(ClError::InvalidGeometry)
+        );
+        fs.fail_load64 = false;
+        fs.fail_cas64 = Some(false);
+        assert_eq!(
+            try_post_message(&fs, sz, 0, &msg, &attr, 1, 1),
+            Err(ClError::InvalidGeometry)
+        );
+        assert_eq!(fs.inner.read_u32(CL_BITMAP_OFFSET), 0);
+
+        // CAS contention on State returns ClError::Contention and rolls back bitmap bits.
+        fs.fail_cas64 = Some(true);
+        assert_eq!(
+            try_post_message(&fs, sz, 0, &msg, &attr, 2, 2),
+            Err(ClError::Contention)
+        );
+        assert_eq!(fs.inner.read_u32(CL_BITMAP_OFFSET), 0);
+
+        // Multi-word bitmap CAS Err and None on word 1 roll back word 0 cleanly.
+        fs.fail_cas64 = None;
+        let big = make_msg_bytes(2200, 0x22);
+        for mode in [Some(true), Some(false)] {
+            fs.fail_cas32_word1 = mode;
+            assert_eq!(
+                try_post_message(&fs, sz, 0, &big, &attr, 3, 3),
+                Err(ClError::DataFull)
+            );
+            assert_eq!(fs.inner.read_u32(CL_BITMAP_OFFSET), 0);
+            assert_eq!(fs.inner.read_u32(CL_BITMAP_OFFSET + 4), 0);
+        }
+        // clear_bitmap_range tolerates load_u32 None and cas_u32 Err.
+        fs.fail_cas32_word1 = Some(true);
+        clear_bitmap_range(&fs, 32, 4);
+        fs.fail_cas32_word1 = None;
+        fs.fail_load32 = true;
+        clear_bitmap_range(&fs, 0, 4);
+        assert_eq!(alloc_bitmap_chunks(&fs, 64, 0), None);
+    }
 }

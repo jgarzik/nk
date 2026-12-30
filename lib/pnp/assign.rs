@@ -2114,4 +2114,96 @@ mod tests {
             Some((0x9020_0000, 0x10_0000))
         );
     }
+
+    #[test]
+    fn multi_peer_rebalance_displaces_two_overlapping_peers_within_window() {
+        let bridge = 10usize;
+        let peer_a = 11usize;
+        let peer_b = 12usize;
+        let target_h = 13usize;
+        let mut claims = Claims::new();
+        let win = Range {
+            space: Space::Memory,
+            start: 0xA000_0000,
+            end: 0xA003_FFFF,
+            shared: false,
+        };
+        assert!(claims.claim(bridge, &[win]));
+        // Two 64 KiB peers sit at 0xA000_0000 and 0xA001_0000, blocking a
+        // 128 KiB aligned fixed-range target at 0xA000_0000..0xA001_FFFF.
+        let r_a = Range {
+            space: Space::Memory,
+            start: 0xA000_0000,
+            end: 0xA000_FFFF,
+            shared: false,
+        };
+        let r_b = Range {
+            space: Space::Memory,
+            start: 0xA001_0000,
+            end: 0xA001_FFFF,
+            shared: false,
+        };
+        assert!(claims.claim(peer_a, &[r_a]));
+        assert!(claims.claim(peer_b, &[r_b]));
+
+        let req_64k = IoDescriptor::range(
+            0,
+            TYPE_MEMORY,
+            1,
+            0,
+            Wanted {
+                length: 0x1_0000,
+                alignment: 0x1_0000,
+                minimum: 0xA000_0000,
+                maximum: 0xA003_FFFF,
+            },
+        );
+        let req_128k_fixed = IoDescriptor::range(
+            0,
+            TYPE_MEMORY,
+            1,
+            0,
+            Wanted {
+                length: 0x2_0000,
+                alignment: 0x2_0000,
+                minimum: 0xA000_0000,
+                maximum: 0xA001_FFFF,
+            },
+        );
+        let pa = RebalancePeer {
+            holder: peer_a,
+            lists: vec![list(vec![req_64k.clone()])],
+            boot: vec![],
+            parent_windows: vec![win],
+            exempt_holders: vec![bridge],
+        };
+        let pb = RebalancePeer {
+            holder: peer_b,
+            lists: vec![list(vec![req_64k])],
+            boot: vec![],
+            parent_windows: vec![win],
+            exempt_holders: vec![bridge],
+        };
+        let target = RebalancePeer {
+            holder: target_h,
+            lists: vec![list(vec![req_128k_fixed])],
+            boot: vec![],
+            parent_windows: vec![win],
+            exempt_holders: vec![bridge],
+        };
+
+        let plan = plan_rebalance(&target, &claims, &[pa, pb]).unwrap();
+        assert_eq!(
+            plan.target.partials[0].as_range(),
+            Some((0xA000_0000, 0x2_0000))
+        );
+        assert_eq!(plan.moved_peers.len(), 2);
+        let starts: Vec<u64> = plan
+            .moved_peers
+            .iter()
+            .map(|p| p.assignment.partials[0].as_range().unwrap().0)
+            .collect();
+        assert!(starts.contains(&0xA002_0000));
+        assert!(starts.contains(&0xA003_0000));
+    }
 }

@@ -156,7 +156,7 @@ mod tests {
 
     #[test]
     fn an_empty_line_has_no_memory() {
-        let mut line = Line::new();
+        let mut line = Line::default();
         let Ok(Came::Stands(ticket)) = line.come(Waits, key(1, 8), "a") else {
             panic!("the line was empty");
         };
