@@ -541,6 +541,21 @@ pub(crate) fn init() -> Result<(), &'static str> {
         crate::syscall::capture::PreviousMode::Kernel,
     )
     .map_err(|_| NO_MEMORY)?;
+    // `\Security\TRKWKS_EVENT`: permanent notification event seeded by
+    // Windows' kernel at boot for the Distributed Link Tracking Client
+    // (`trkwks.dll`), which opens and signals it once `\Security\TRKWKS_PORT`
+    // is listening (SDDL measured on Windows 10 19045.2006).
+    let trkwks_sd = nk_security::sddl::parse(TRKWKS_EVENT_SDDL).map_err(|_| NO_MEMORY)?;
+    create_event_with_sd_inner(
+        None,
+        &wide("\\Security\\TRKWKS_EVENT"),
+        OBJ_PERMANENT | OBJ_CASE_INSENSITIVE,
+        0,
+        0,
+        Some(&trkwks_sd),
+        crate::syscall::capture::PreviousMode::Kernel,
+    )
+    .map_err(|_| NO_MEMORY)?;
     keyed_event::init().map_err(|_| NO_MEMORY)?;
     // `Global` is the way from a session's own `\??` to the global names, and
     // `GLOBALROOT`, which leads to nothing, the way from it to every name
@@ -556,6 +571,11 @@ pub(crate) fn init() -> Result<(), &'static str> {
     }
     Ok(())
 }
+
+/// The access list Windows 10 19045.2006 gives `\Security\TRKWKS_EVENT`:
+/// SYSTEM gets `EVENT_ALL_ACCESS` (`0x1F0003`) and Built-in Administrators get
+/// `READ_CONTROL | SYNCHRONIZE | EVENT_QUERY_STATE` (`0x120001`).
+const TRKWKS_EVENT_SDDL: &str = "O:BAG:SYD:(A;;0x1f0003;;;SY)(A;;0x120001;;;BA)";
 
 /// The access list Windows gives the memory manager's notification events
 /// (`MiCreateMemoryEventSD`): anyone, app containers included, may wait
@@ -3046,6 +3066,9 @@ mod embedded_tests {
             }
             if !is_directory(&find("\\Security")) {
                 return Err("\\Security boot directory is missing");
+            }
+            if find("\\Security\\TRKWKS_EVENT").is_err() {
+                return Err("\\Security\\TRKWKS_EVENT boot event is missing");
             }
             if find("\\DEVICE") != device || find("\\device") != device {
                 return Err("a directory was not found whatever the case of its name");
