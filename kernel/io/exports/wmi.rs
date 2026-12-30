@@ -429,6 +429,40 @@ pub(crate) unsafe extern "C" fn IoWMIWriteEvent(event: *mut c_void) -> NTSTATUS 
             return STATUS_INVALID_HANDLE;
         }
     }
+    if let Some((block_len, _)) = pool::info(event.addr()) {
+        let size_usize = size as usize;
+        if size_usize >= size_of::<WNODE_HEADER>()
+            && size_usize <= block_len
+            && size_usize <= nk_tracing::wmi::MAX_EVENT_PAYLOAD_BYTES
+        {
+            let prov_slot = header
+                .wrapping_byte_add(core::mem::offset_of!(WNODE_HEADER, ProviderId))
+                .cast::<u32>();
+            let guid_slot = header
+                .wrapping_byte_add(core::mem::offset_of!(WNODE_HEADER, Guid))
+                .cast::<[u8; 16]>();
+            // SAFETY: `event` is a verified pool block holding at least `size_of::<WNODE_HEADER>()` bytes.
+            let provider_id = unsafe { prov_slot.read_unaligned() };
+            // SAFETY: `event` is a verified pool block holding at least `size_of::<WNODE_HEADER>()` bytes.
+            let guid = unsafe { guid_slot.read_unaligned() };
+            let mut payload = Vec::new();
+            if payload.try_reserve_exact(size_usize).is_ok() {
+                // SAFETY: `size_usize <= block_len` and `payload` has reserved `size_usize` bytes.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        event.cast::<u8>(),
+                        payload.as_mut_ptr(),
+                        size_usize,
+                    );
+                }
+                // SAFETY: all `size_usize` bytes were initialized by `copy_nonoverlapping`.
+                unsafe {
+                    payload.set_len(size_usize);
+                }
+                deliver_wmi_event(guid, provider_id, &payload);
+            }
+        }
+    }
     // SAFETY: per the contract; anything but a pool block stops the
     // system, as freeing it does on Windows.
     drop(unsafe { pool::PoolBlock::adopt(event.cast()) });

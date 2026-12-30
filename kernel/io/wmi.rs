@@ -29,6 +29,11 @@ pub(super) struct WmiState {
     devices: Vec<ObRef<DEVICE_OBJECT>>,
 }
 
+/// Pending user-mode `IOCTL_WMI_RECEIVE_NOTIFICATIONS` waiters and buffered
+/// WMI events per open `WmiGuid` event block.
+static WMI_NOTIF: SpinLock<rules::NotificationHub> =
+    SpinLock::new(Rank::TableLeaf, rules::NotificationHub::new());
+
 /// The devices registered, and the requests owed them.
 pub(super) static WMI: SpinLock<WmiState> = SpinLock::new(
     Rank::TableLeaf,
@@ -352,7 +357,109 @@ unsafe impl object::object::SafeBody for WmiGuidBlock {}
 
 crate::define_right!(WmiGuidBlock =>
     pub(super) struct WmiGuidQuery = 0x0001;
+    pub(super) struct WmiGuidNotification = 0x0004;
 );
+
+/// `WMI_GUID_TYPE` close procedure: when the last handle to a `WmiGuid` block
+/// closes, complete any pending `IOCTL_WMI_RECEIVE_NOTIFICATIONS` IRPs watching
+/// that block with `STATUS_INVALID_HANDLE` (matching Windows 10 19045.2006).
+///
+/// # Safety
+/// Called by OB with a live `WmiGuidBlock` object pointer.
+pub(crate) unsafe extern "C" fn guid_handle_closed(
+    _process: *mut c_void,
+    object: *mut c_void,
+    _process_handle_count: usize,
+    system_handle_count: usize,
+) {
+    if system_handle_count != 1 {
+        return;
+    }
+    let woken = WMI_NOTIF.lock().on_block_closed(object.addr(), |irp_addr| {
+        // SAFETY: `irp_addr` is a pended IRP held in `WMI_NOTIF` until its cancel
+        // routine is atomically claimed.
+        unsafe { irp::clear_cancel_routine(irp_addr as *mut IRP) }
+    });
+    for irp_addr in woken {
+        // SAFETY: `clear_cancel_routine` returned `true`, transferring completion
+        // ownership of this live IRP to us.
+        let req = unsafe { irp::DrvIrp::from_driver(irp_addr as *mut IRP) };
+        let _ = complete_wmi_irp(&req, STATUS_INVALID_HANDLE, 0);
+    }
+}
+
+/// `WMI_GUID_TYPE` delete procedure: unregister the block from [`WMI_NOTIF`],
+/// dropping any buffered events and completing any lingering waiters.
+///
+/// # Safety
+/// Called by OB when `WmiGuidBlock`'s reference count reaches zero.
+pub(crate) unsafe extern "C" fn guid_deleted(body: *mut c_void) {
+    let woken = WMI_NOTIF.lock().remove_block(body.addr(), |irp_addr| {
+        // SAFETY: `irp_addr` is a pended IRP held in `WMI_NOTIF`.
+        unsafe { irp::clear_cancel_routine(irp_addr as *mut IRP) }
+    });
+    for irp_addr in woken {
+        // SAFETY: `clear_cancel_routine` returned `true`, transferring completion
+        // ownership of this live IRP to us.
+        let req = unsafe { irp::DrvIrp::from_driver(irp_addr as *mut IRP) };
+        let _ = complete_wmi_irp(&req, STATUS_INVALID_HANDLE, 0);
+    }
+}
+
+/// Write a [`rules::NotificationDelivery`] into a `METHOD_BUFFERED` IRP's
+/// `SystemBuffer` and complete the IRP with `STATUS_SUCCESS`.
+///
+/// # Safety
+/// `irp_ptr` is a live `IOCTL_WMI_RECEIVE_NOTIFICATIONS` IRP whose completion
+/// ownership belongs exclusively to the caller, with `SystemBuffer` writable
+/// for at least `WNODE_TOO_SMALL_SIZE` (and `bytes.len()` for `Event`).
+unsafe fn complete_notification_delivery(irp_ptr: *mut IRP, delivery: rules::NotificationDelivery) {
+    // SAFETY: caller guarantees exclusive ownership of live `irp_ptr`.
+    let req = unsafe { irp::DrvIrp::from_driver(irp_ptr) };
+    let sysbuf = req.system_buffer();
+    if sysbuf.is_null() {
+        let _ = complete_wmi_irp(&req, STATUS_INVALID_PARAMETER, 0);
+        return;
+    }
+    match delivery {
+        rules::NotificationDelivery::Event(bytes) => {
+            // SAFETY: `NotificationHub` ensured `bytes.len() <= waiter.out_len`,
+            // and `METHOD_BUFFERED` sized `SystemBuffer` to at least `out_len`.
+            unsafe {
+                core::ptr::copy_nonoverlapping(bytes.as_ptr(), sysbuf.cast::<u8>(), bytes.len());
+            }
+            let _ = complete_wmi_irp(&req, STATUS_SUCCESS, bytes.len());
+        }
+        rules::NotificationDelivery::TooSmall {
+            guid,
+            provider_id,
+            size_needed,
+        } => {
+            let small = rules::encode_wnode_too_small(&guid, provider_id, size_needed);
+            // SAFETY: `IOCTL_WMI_RECEIVE_NOTIFICATIONS` verified `out_len >= 56`.
+            unsafe {
+                core::ptr::copy_nonoverlapping(small.as_ptr(), sysbuf.cast::<u8>(), small.len());
+            }
+            let _ = complete_wmi_irp(&req, STATUS_SUCCESS, small.len());
+        }
+    }
+}
+
+/// Fan out a kernel WMI event (`IoWMIWriteEvent`) to matching open user-mode
+/// `WmiGuid` event blocks and wake any pending `IOCTL_WMI_RECEIVE_NOTIFICATIONS`
+/// IRPs (callable at `<= DISPATCH_LEVEL`).
+pub(super) fn deliver_wmi_event(guid: [u8; 16], provider_id: u32, payload: &[u8]) {
+    let completions = WMI_NOTIF
+        .lock()
+        .publish_event(guid, provider_id, payload, |irp_addr| {
+            // SAFETY: `irp_addr` is a pended IRP held in `WMI_NOTIF`.
+            unsafe { irp::clear_cancel_routine(irp_addr as *mut IRP) }
+        });
+    for (irp_addr, delivery) in completions {
+        // SAFETY: `clear_cancel_routine` returned `true` inside `publish_event`.
+        unsafe { complete_notification_delivery(irp_addr as *mut IRP, delivery) };
+    }
+}
 
 /// Outcome of querying registered providers for `IRP_MN_QUERY_ALL_DATA`.
 pub(super) enum QueryAllDataOutcome {
@@ -589,7 +696,7 @@ pub(crate) fn init_data_device() -> Result<(), &'static str> {
 
     let drv = super::driver::builtin_in("\\Driver\\", "WMIxWDM", |obj| {
         obj.set_dispatch(IRP_MJ_CREATE, wmi_data_success);
-        obj.set_dispatch(IRP_MJ_CLEANUP, wmi_data_success);
+        obj.set_dispatch(IRP_MJ_CLEANUP, wmi_data_cleanup);
         obj.set_dispatch(IRP_MJ_CLOSE, wmi_data_success);
         obj.set_dispatch(IRP_MJ_DEVICE_CONTROL, wmi_data_ioctl);
     })
@@ -641,7 +748,7 @@ fn complete_wmi_irp(req: &irp::DrvIrp<'_>, status: NTSTATUS, information: usize)
     status
 }
 
-/// `IRP_MJ_CREATE` / `IRP_MJ_CLEANUP` / `IRP_MJ_CLOSE` for `\Device\WMIDataDevice`.
+/// `IRP_MJ_CREATE` / `IRP_MJ_CLOSE` for `\Device\WMIDataDevice`.
 ///
 /// # Safety
 /// Called by the I/O manager with live `device` and `request`.
@@ -651,11 +758,54 @@ unsafe extern "C" fn wmi_data_success(_device: *mut DEVICE_OBJECT, request: *mut
     complete_wmi_irp(&req, STATUS_SUCCESS, 0)
 }
 
+/// `IRP_MJ_CLEANUP` for `\Device\WMIDataDevice`: cancel all pending
+/// `IOCTL_WMI_RECEIVE_NOTIFICATIONS` IRPs associated with the closing file.
+///
+/// # Safety
+/// Called by the I/O manager with live `device` and `request`.
+unsafe extern "C" fn wmi_data_cleanup(_device: *mut DEVICE_OBJECT, request: *mut IRP) -> NTSTATUS {
+    // SAFETY: `request` is a live `IRP` per the dispatch contract.
+    let req = unsafe { irp::DrvIrp::from_driver(request) };
+    let file_addr = req
+        .current_location()
+        .map_or(0, |loc| loc.file_object().addr());
+    if file_addr != 0 {
+        let cancelled = WMI_NOTIF.lock().drain_file_waiters(file_addr, |irp_addr| {
+            // SAFETY: `irp_addr` is a pended IRP held in `WMI_NOTIF`.
+            unsafe { irp::clear_cancel_routine(irp_addr as *mut IRP) }
+        });
+        for irp_addr in cancelled {
+            // SAFETY: `clear_cancel_routine` returned `true`.
+            let pended = unsafe { irp::DrvIrp::from_driver(irp_addr as *mut IRP) };
+            let _ = complete_wmi_irp(&pended, STATUS_CANCELLED, 0);
+        }
+    }
+    complete_wmi_irp(&req, STATUS_SUCCESS, 0)
+}
+
+/// Cancel routine for pended `IOCTL_WMI_RECEIVE_NOTIFICATIONS` IRPs.
+///
+/// Releases `CancelLock` before locking `WMI_NOTIF` so lock rank ordering is
+/// preserved, removes the waiter entry if still present, and completes the IRP
+/// with `STATUS_CANCELLED`.
+///
+/// # Safety
+/// Called by `IoCancelIrp` with the cancel spinlock held and exclusive
+/// completion ownership of `request`.
+unsafe extern "C" fn cancel_wmi_notification(_device: *mut DEVICE_OBJECT, request: *mut IRP) {
+    // SAFETY: `request` is a live IRP handed to this cancel routine by `IoCancelIrp`.
+    let req = unsafe { irp::DrvIrp::from_driver(request) };
+    irp::release_cancel_lock(req.cancel_irql());
+    let _ = WMI_NOTIF.lock().remove_waiter(request.addr());
+    let _ = complete_wmi_irp(&req, STATUS_CANCELLED, 0);
+}
+
 /// WMI user-mode IOCTL codes on `\Device\WMIDataDevice` (`wmiumkm.h`).
 const IOCTL_WMI_QUERY_ALL_DATA: u32 = 0x0022_4000;
 const IOCTL_WMI_OPEN_GUID: u32 = 0x0022_4108;
 const IOCTL_WMI_OPEN_GUID_FOR_QUERYSET: u32 = 0x0022_413C;
 const IOCTL_WMI_OPEN_GUID_FOR_EVENTS: u32 = 0x0022_4140;
+const IOCTL_WMI_RECEIVE_NOTIFICATIONS: u32 = 0x0022_8144;
 
 /// Parse a `\WmiGuid\<GUID>` object name (with or without `{}`) into raw GUID bytes.
 fn parse_wmi_guid_name(name: &[u16]) -> Option<[u8; 16]> {
@@ -850,6 +1000,11 @@ fn open_guid_ioctl(
     let attrs = nk_object::handles::Attributes::requested(captured.attributes());
     let kernel_handle =
         !mode.is_user() && (captured.attributes() & nk_ntabi::ob::OBJ_KERNEL_HANDLE != 0);
+    if (code == IOCTL_WMI_OPEN_GUID_FOR_EVENTS || (granted & WMIGUID_NOTIFICATION) != 0)
+        && !WMI_NOTIF.lock().register_block(obj.as_ptr().addr(), guid)
+    {
+        return (STATUS_INSUFFICIENT_RESOURCES, 0);
+    }
     let pending =
         match object::handle::PendingHandle::reserve_typed(&obj, granted, attrs, kernel_handle) {
             Ok(p) => p,
@@ -937,6 +1092,128 @@ fn query_all_data_ioctl(
     }
 }
 
+/// Dispatch outcome for [`receive_notifications_ioctl`].
+enum WmiIoctlDispatch {
+    Complete(NTSTATUS, usize),
+    AlreadyCompleted(NTSTATUS),
+    Pending,
+}
+
+/// Handle `IOCTL_WMI_RECEIVE_NOTIFICATIONS` (`0x228144`) on `\Device\WMIDataDevice`.
+fn receive_notifications_ioctl(
+    req: &irp::DrvIrp<'_>,
+    rq: &crate::syscall::capture::Requestor<'_>,
+    in_len: u32,
+    out_len: u32,
+) -> WmiIoctlDispatch {
+    let sysbuf = req.system_buffer();
+    if sysbuf.is_null() {
+        return WmiIoctlDispatch::Complete(STATUS_INVALID_DEVICE_REQUEST, 0);
+    }
+    let mut in_copy = Vec::new();
+    let in_size = in_len as usize;
+    if in_size < rules::WMI_RECEIVE_MIN_IN || (out_len as usize) < rules::WNODE_TOO_SMALL_SIZE {
+        return WmiIoctlDispatch::Complete(STATUS_INVALID_DEVICE_REQUEST, 0);
+    }
+    let max_in = 8usize.saturating_add(rules::WMI_RECEIVE_MAX_HANDLES.saturating_mul(8));
+    if in_size > max_in {
+        return WmiIoctlDispatch::Complete(STATUS_INVALID_PARAMETER, 0);
+    }
+    if in_copy.try_reserve_exact(in_size).is_err() {
+        return WmiIoctlDispatch::Complete(STATUS_INSUFFICIENT_RESOURCES, 0);
+    }
+    // SAFETY: `METHOD_BUFFERED` guarantees `SystemBuffer` holds `in_size` bytes.
+    unsafe {
+        core::ptr::copy_nonoverlapping(sysbuf.cast::<u8>(), in_copy.as_mut_ptr(), in_size);
+    }
+    // SAFETY: all `in_size` bytes were initialized by `copy_nonoverlapping`.
+    unsafe {
+        in_copy.set_len(in_size);
+    }
+    let raw_handles = match rules::parse_receive_notifications_input(&in_copy, out_len as usize) {
+        Ok(h) => h,
+        Err(rules::ReceiveParseError::InvalidDeviceRequest) => {
+            return WmiIoctlDispatch::Complete(STATUS_INVALID_DEVICE_REQUEST, 0);
+        }
+        Err(rules::ReceiveParseError::InvalidParameter) => {
+            return WmiIoctlDispatch::Complete(STATUS_INVALID_PARAMETER, 0);
+        }
+        Err(rules::ReceiveParseError::InsufficientResources) => {
+            return WmiIoctlDispatch::Complete(STATUS_INSUFFICIENT_RESOURCES, 0);
+        }
+    };
+    let mut held_blocks: Vec<ObRef<WmiGuidBlock>> = Vec::new();
+    let mut watched_addrs: Vec<usize> = Vec::new();
+    if held_blocks.try_reserve_exact(raw_handles.len()).is_err()
+        || watched_addrs.try_reserve_exact(raw_handles.len()).is_err()
+    {
+        return WmiIoctlDispatch::Complete(STATUS_INSUFFICIENT_RESOURCES, 0);
+    }
+    for raw_h in raw_handles {
+        let blk = match object::handle::lookup::<WmiGuidBlock, WmiGuidNotification>(
+            nk_ntabi::ob::Handle::from_u64(raw_h),
+            rq,
+        ) {
+            Ok(found) => found.into_inner(),
+            Err(e) if e == nk_ntabi::nt_err!(STATUS_OBJECT_TYPE_MISMATCH) => {
+                return WmiIoctlDispatch::Complete(STATUS_INVALID_HANDLE, 0);
+            }
+            Err(e) => return WmiIoctlDispatch::Complete(e.as_raw(), 0),
+        };
+        watched_addrs.push(blk.as_ptr().addr());
+        held_blocks.push(blk);
+    }
+    let file_addr = req
+        .current_location()
+        .map_or(0, |loc| loc.file_object().addr());
+    let immediate_or_err = {
+        let mut hub = WMI_NOTIF.lock();
+        // Ensure every watched block is registered even if opened via KernelMode
+        // `IoWMIOpenBlock` or without `IOCTL_WMI_OPEN_GUID_FOR_EVENTS`.
+        for blk in &held_blocks {
+            if !hub.register_block(blk.as_ptr().addr(), blk.guid()) {
+                return WmiIoctlDispatch::Complete(STATUS_INSUFFICIENT_RESOURCES, 0);
+            }
+        }
+        if let Some(delivery) = hub.try_dequeue_for(&watched_addrs, out_len as usize) {
+            Some(Ok(delivery))
+        } else {
+            if !hub.enqueue_waiter(
+                req.as_ptr().addr(),
+                file_addr,
+                out_len as usize,
+                watched_addrs,
+            ) {
+                return WmiIoctlDispatch::Complete(STATUS_INSUFFICIENT_RESOURCES, 0);
+            }
+            if let Some(loc) = req.current_location() {
+                loc.or_control(SL_PENDING_RETURNED);
+            }
+            // SAFETY: `req` is live, pending in `WMI_NOTIF`, and has no cancel routine yet.
+            let installed =
+                unsafe { irp::install_cancel_routine(req.as_ptr(), cancel_wmi_notification) };
+            (installed == irp::CancelInstall::AlreadyCancelled).then(|| {
+                let _ = hub.remove_waiter(req.as_ptr().addr());
+                Err(STATUS_CANCELLED)
+            })
+        }
+    };
+    drop(held_blocks);
+    match immediate_or_err {
+        Some(Ok(delivery)) => {
+            // SAFETY: `req` was not marked pending; we own completing it synchronously.
+            unsafe { complete_notification_delivery(req.as_ptr(), delivery) };
+            WmiIoctlDispatch::AlreadyCompleted(STATUS_SUCCESS)
+        }
+        Some(Err(st)) => {
+            let _ = complete_wmi_irp(req, st, 0);
+            // `SL_PENDING_RETURNED` was set before `AlreadyCancelled`; WDM requires returning `STATUS_PENDING`.
+            WmiIoctlDispatch::AlreadyCompleted(STATUS_PENDING)
+        }
+        None => WmiIoctlDispatch::Pending,
+    }
+}
+
 /// `IRP_MJ_DEVICE_CONTROL` for `\Device\WMIDataDevice`.
 ///
 /// # Safety
@@ -960,6 +1237,13 @@ unsafe extern "C" fn wmi_data_ioctl(_device: *mut DEVICE_OBJECT, request: *mut I
     let mode = unsafe { irp::requestor_mode(request) };
     // SAFETY: `mode` is this IRP's actual `RequestorMode`.
     let rq = unsafe { crate::syscall::capture::Requestor::from_mode(mode) };
+    if code == IOCTL_WMI_RECEIVE_NOTIFICATIONS {
+        return match receive_notifications_ioctl(&req, &rq, in_len, out_len) {
+            WmiIoctlDispatch::Complete(status, info) => complete_wmi_irp(&req, status, info),
+            WmiIoctlDispatch::AlreadyCompleted(status) => status,
+            WmiIoctlDispatch::Pending => STATUS_PENDING,
+        };
+    }
     let (status, info) = match code {
         IOCTL_WMI_QUERY_ALL_DATA => query_all_data_ioctl(&req, &rq, in_len, out_len),
         IOCTL_WMI_OPEN_GUID | IOCTL_WMI_OPEN_GUID_FOR_QUERYSET | IOCTL_WMI_OPEN_GUID_FOR_EVENTS => {

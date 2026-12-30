@@ -224,6 +224,355 @@ impl Registry {
     }
 }
 
+/// Minimum input buffer length (`HandleCount: u32, Action: u32, Handles[1]`)
+/// and safety cap for `IOCTL_WMI_RECEIVE_NOTIFICATIONS` (`0x228144`).
+pub const WMI_RECEIVE_MIN_IN: usize = 16;
+pub const WMI_RECEIVE_MAX_HANDLES: usize = 1024;
+/// Maximum queued WMI events retained per open `WmiGuid` event block.
+pub const MAX_QUEUED_EVENTS_PER_BLOCK: usize = 16;
+/// Maximum WMI event payload size buffered for user-mode notification delivery.
+pub const MAX_EVENT_PAYLOAD_BYTES: usize = 64 * 1024;
+
+/// Validation error from [`parse_receive_notifications_input`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReceiveParseError {
+    InvalidDeviceRequest,
+    InvalidParameter,
+    InsufficientResources,
+}
+
+/// Parse a `WMIRECEIVENOTIFICATION` input buffer (`wmiumkm.h`) for
+/// `IOCTL_WMI_RECEIVE_NOTIFICATIONS` (`0x228144`), matching Windows 10
+/// 19045.2006 validation:
+/// - `in_len < 16` or `out_len < 56` (`WNODE_TOO_SMALL_SIZE`) ->
+///   `InvalidDeviceRequest` (`STATUS_INVALID_DEVICE_REQUEST`).
+/// - `HandleCount == 0` with `in_len >= 16` is valid (pends cancelably).
+/// - `in_len < 8 + 8 * HandleCount` -> `InvalidDeviceRequest`.
+pub fn parse_receive_notifications_input(
+    buf: &[u8],
+    out_len: usize,
+) -> Result<Vec<u64>, ReceiveParseError> {
+    if buf.len() < WMI_RECEIVE_MIN_IN || out_len < WNODE_TOO_SMALL_SIZE {
+        return Err(ReceiveParseError::InvalidDeviceRequest);
+    }
+    let Some(count_u32) = u32_at(buf, 0) else {
+        return Err(ReceiveParseError::InvalidDeviceRequest);
+    };
+    let count = count_u32 as usize;
+    if count > WMI_RECEIVE_MAX_HANDLES {
+        return Err(ReceiveParseError::InvalidParameter);
+    }
+    let Some(needed) = count.checked_mul(8).and_then(|n| n.checked_add(8)) else {
+        return Err(ReceiveParseError::InvalidParameter);
+    };
+    if buf.len() < needed {
+        return Err(ReceiveParseError::InvalidDeviceRequest);
+    }
+    let mut handles = Vec::new();
+    handles
+        .try_reserve_exact(count)
+        .map_err(|_| ReceiveParseError::InsufficientResources)?;
+    for i in 0..count {
+        let Some(off) = i.checked_mul(8).and_then(|n| n.checked_add(8)) else {
+            return Err(ReceiveParseError::InvalidParameter);
+        };
+        let Some(end) = off.checked_add(8) else {
+            return Err(ReceiveParseError::InvalidParameter);
+        };
+        let Some(raw) = buf.get(off..end).and_then(|s| s.first_chunk::<8>()) else {
+            return Err(ReceiveParseError::InvalidDeviceRequest);
+        };
+        handles.push(u64::from_le_bytes(*raw));
+    }
+    Ok(handles)
+}
+
+/// Payload delivered to a user-mode `IOCTL_WMI_RECEIVE_NOTIFICATIONS` caller.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NotificationDelivery {
+    /// Complete event WNODE fitting in the caller's output buffer.
+    Event(Vec<u8>),
+    /// Event exceeded `out_len`; caller receives 56-byte `WNODE_TOO_SMALL` and
+    /// the event stays queued for the caller's resized retry.
+    TooSmall {
+        guid: [u8; 16],
+        provider_id: u32,
+        size_needed: u32,
+    },
+}
+
+struct QueuedEvent {
+    provider_id: u32,
+    payload: Vec<u8>,
+}
+
+struct OpenEventBlock {
+    block_addr: usize,
+    guid: [u8; 16],
+    events: Vec<QueuedEvent>,
+}
+
+struct PendingWaiter {
+    irp: usize,
+    file_object: usize,
+    out_len: usize,
+    watched_blocks: Vec<usize>,
+}
+
+/// Pure in-memory hub pairing open `WmiGuid` event blocks, buffered WMI event
+/// payloads, and pending `IOCTL_WMI_RECEIVE_NOTIFICATIONS` IRPs.
+pub struct NotificationHub {
+    blocks: Vec<OpenEventBlock>,
+    waiters: Vec<PendingWaiter>,
+}
+
+impl NotificationHub {
+    pub const fn new() -> Self {
+        Self {
+            blocks: Vec::new(),
+            waiters: Vec::new(),
+        }
+    }
+
+    /// Track an open `WmiGuid` event block so events fired before or during
+    /// `IOCTL_WMI_RECEIVE_NOTIFICATIONS` are buffered for it.
+    pub fn register_block(&mut self, block_addr: usize, guid: [u8; 16]) -> bool {
+        if self.blocks.iter().any(|b| b.block_addr == block_addr) {
+            return true;
+        }
+        if self.blocks.try_reserve(1).is_err() {
+            return false;
+        }
+        self.blocks.push(OpenEventBlock {
+            block_addr,
+            guid,
+            events: Vec::new(),
+        });
+        true
+    }
+
+    /// Check if any watched `WmiGuid` block already has a queued event.
+    ///
+    /// If the front event fits in `out_len`, pops and returns it; if it exceeds
+    /// `out_len`, leaves it queued so the caller's resized retry receives it and
+    /// returns [`NotificationDelivery::TooSmall`].
+    pub fn try_dequeue_for(
+        &mut self,
+        watched_blocks: &[usize],
+        out_len: usize,
+    ) -> Option<NotificationDelivery> {
+        for &addr in watched_blocks {
+            let Some(block) = self.blocks.iter_mut().find(|b| b.block_addr == addr) else {
+                continue;
+            };
+            let Some(front) = block.events.first() else {
+                continue;
+            };
+            if front.payload.len() <= out_len {
+                let ev = block.events.remove(0);
+                if block.events.is_empty() {
+                    block.events.shrink_to_fit();
+                }
+                return Some(NotificationDelivery::Event(ev.payload));
+            }
+            let size_needed = u32::try_from(front.payload.len()).unwrap_or(u32::MAX);
+            return Some(NotificationDelivery::TooSmall {
+                guid: block.guid,
+                provider_id: front.provider_id,
+                size_needed,
+            });
+        }
+        None
+    }
+
+    /// Queue a pended `IOCTL_WMI_RECEIVE_NOTIFICATIONS` IRP.
+    pub fn enqueue_waiter(
+        &mut self,
+        irp: usize,
+        file_object: usize,
+        out_len: usize,
+        watched_blocks: Vec<usize>,
+    ) -> bool {
+        if self.waiters.try_reserve(1).is_err() {
+            return false;
+        }
+        self.waiters.push(PendingWaiter {
+            irp,
+            file_object,
+            out_len,
+            watched_blocks,
+        });
+        true
+    }
+
+    /// Remove a pending waiter by IRP address (e.g. from its cancel routine).
+    pub fn remove_waiter(&mut self, irp: usize) -> bool {
+        let Some(pos) = self.waiters.iter().position(|w| w.irp == irp) else {
+            return false;
+        };
+        let _ = self.waiters.remove(pos);
+        if self.waiters.is_empty() {
+            self.waiters.shrink_to_fit();
+        }
+        true
+    }
+
+    /// Claim and remove all pending waiters belonging to `file_object` for
+    /// `IRP_MJ_CLEANUP`. `claim` must atomically clear the IRP's cancel routine;
+    /// only IRPs for which `claim(irp)` returns `true` are returned for completion.
+    pub fn drain_file_waiters(
+        &mut self,
+        file_object: usize,
+        mut claim: impl FnMut(usize) -> bool,
+    ) -> Vec<usize> {
+        let mut owned = Vec::new();
+        let mut i = 0;
+        while i < self.waiters.len() {
+            if let Some(w) = self.waiters.get(i)
+                && w.file_object == file_object
+            {
+                let removed = self.waiters.remove(i);
+                if claim(removed.irp) && owned.try_reserve(1).is_ok() {
+                    owned.push(removed.irp);
+                }
+            } else {
+                i = i.saturating_add(1);
+            }
+        }
+        if self.waiters.is_empty() {
+            self.waiters.shrink_to_fit();
+        }
+        owned
+    }
+
+    /// Claim and remove all pending waiters watching `block_addr` when its last
+    /// handle closes (Windows completes them with `STATUS_INVALID_HANDLE`).
+    pub fn on_block_closed(
+        &mut self,
+        block_addr: usize,
+        mut claim: impl FnMut(usize) -> bool,
+    ) -> Vec<usize> {
+        let mut owned = Vec::new();
+        let mut i = 0;
+        while i < self.waiters.len() {
+            if let Some(w) = self.waiters.get(i)
+                && w.watched_blocks.contains(&block_addr)
+            {
+                let removed = self.waiters.remove(i);
+                if claim(removed.irp) && owned.try_reserve(1).is_ok() {
+                    owned.push(removed.irp);
+                }
+            } else {
+                i = i.saturating_add(1);
+            }
+        }
+        if self.waiters.is_empty() {
+            self.waiters.shrink_to_fit();
+        }
+        owned
+    }
+
+    /// Unregister a deleted `WmiGuid` block, dropping any buffered events and
+    /// releasing residual capacity so leak checks stay zero.
+    pub fn remove_block(
+        &mut self,
+        block_addr: usize,
+        claim: impl FnMut(usize) -> bool,
+    ) -> Vec<usize> {
+        let woken = self.on_block_closed(block_addr, claim);
+        self.blocks.retain(|b| b.block_addr != block_addr);
+        if self.blocks.is_empty() {
+            self.blocks.shrink_to_fit();
+        }
+        woken
+    }
+
+    /// Publish a kernel WMI event (`IoWMIWriteEvent`) to every open event block
+    /// matching `guid`.
+    ///
+    /// For each matching block, wakes a live waiter watching it (validated via
+    /// `claim(irp)`) with either [`NotificationDelivery::Event`] or
+    /// [`NotificationDelivery::TooSmall`] (buffering the event for retry), or
+    /// buffers the event on the block when no waiter is currently pending.
+    pub fn publish_event(
+        &mut self,
+        guid: [u8; 16],
+        provider_id: u32,
+        payload: &[u8],
+        mut claim: impl FnMut(usize) -> bool,
+    ) -> Vec<(usize, NotificationDelivery)> {
+        if payload.len() < WNODE_HEADER_SIZE || payload.len() > MAX_EVENT_PAYLOAD_BYTES {
+            return Vec::new();
+        }
+        let mut completions = Vec::new();
+        let size_needed = u32::try_from(payload.len()).unwrap_or(u32::MAX);
+        for block in &mut self.blocks {
+            if block.guid != guid {
+                continue;
+            }
+            let addr = block.block_addr;
+            let mut delivered = false;
+            let mut i = 0;
+            while i < self.waiters.len() {
+                if let Some(w) = self.waiters.get(i)
+                    && w.watched_blocks.contains(&addr)
+                {
+                    let waiter = self.waiters.remove(i);
+                    if !claim(waiter.irp) {
+                        // Cancel routine won this IRP; keep looking for a live waiter.
+                        continue;
+                    }
+                    if payload.len() <= waiter.out_len {
+                        let mut copy = Vec::new();
+                        if copy.try_reserve_exact(payload.len()).is_ok()
+                            && completions.try_reserve(1).is_ok()
+                        {
+                            copy.extend_from_slice(payload);
+                            completions.push((waiter.irp, NotificationDelivery::Event(copy)));
+                            delivered = true;
+                        }
+                    } else if completions.try_reserve(1).is_ok() {
+                        // Buffer for caller's resized retry, then wake with WNODE_TOO_SMALL.
+                        Self::buffer_on_block(block, provider_id, payload);
+                        completions.push((
+                            waiter.irp,
+                            NotificationDelivery::TooSmall {
+                                guid,
+                                provider_id,
+                                size_needed,
+                            },
+                        ));
+                        delivered = true;
+                    }
+                    break;
+                }
+                i = i.saturating_add(1);
+            }
+            if !delivered {
+                Self::buffer_on_block(block, provider_id, payload);
+            }
+        }
+        if self.waiters.is_empty() {
+            self.waiters.shrink_to_fit();
+        }
+        completions
+    }
+
+    fn buffer_on_block(block: &mut OpenEventBlock, provider_id: u32, payload: &[u8]) {
+        if block.events.len() >= MAX_QUEUED_EVENTS_PER_BLOCK {
+            let _ = block.events.remove(0);
+        }
+        let mut copy = Vec::new();
+        if copy.try_reserve_exact(payload.len()).is_ok() && block.events.try_reserve(1).is_ok() {
+            copy.extend_from_slice(payload);
+            block.events.push(QueuedEvent {
+                provider_id,
+                payload: copy,
+            });
+        }
+    }
+}
+
 /// Fixed WMI WNODE structure sizes and flags (`wmistr.h`).
 pub const WNODE_HEADER_SIZE: usize = 0x30;
 pub const WNODE_TOO_SMALL_SIZE: usize = 0x38;
@@ -685,5 +1034,104 @@ mod tests {
             384
         );
         assert_eq!(small[0x34], 1);
+    }
+
+    #[test]
+    fn receive_notifications_parsing_and_hub_lifecycle() {
+        assert_eq!(
+            parse_receive_notifications_input(&[0u8; 8], 56),
+            Err(ReceiveParseError::InvalidDeviceRequest)
+        );
+        assert_eq!(
+            parse_receive_notifications_input(&[0u8; 16], 48),
+            Err(ReceiveParseError::InvalidDeviceRequest)
+        );
+        assert_eq!(
+            parse_receive_notifications_input(&[0u8; 16], 56),
+            Ok(vec![])
+        );
+        let mut bad_len = [0u8; 16];
+        bad_len[0..4].copy_from_slice(&2u32.to_le_bytes());
+        assert_eq!(
+            parse_receive_notifications_input(&bad_len, 56),
+            Err(ReceiveParseError::InvalidDeviceRequest)
+        );
+        let mut too_many = [0u8; 16];
+        too_many[0..4].copy_from_slice(&((WMI_RECEIVE_MAX_HANDLES as u32) + 1).to_le_bytes());
+        assert_eq!(
+            parse_receive_notifications_input(&too_many, 56),
+            Err(ReceiveParseError::InvalidParameter)
+        );
+        let mut ok_buf = [0u8; 24];
+        ok_buf[0..4].copy_from_slice(&2u32.to_le_bytes());
+        ok_buf[4..8].copy_from_slice(&1u32.to_le_bytes());
+        ok_buf[8..16].copy_from_slice(&0x100u64.to_le_bytes());
+        ok_buf[16..24].copy_from_slice(&0x200u64.to_le_bytes());
+        assert_eq!(
+            parse_receive_notifications_input(&ok_buf, 56),
+            Ok(vec![0x100, 0x200])
+        );
+
+        let mut hub = NotificationHub::new();
+        let guid = [0xAB; 16];
+        assert!(hub.register_block(0x1000, guid));
+        assert!(hub.register_block(0x1000, guid));
+
+        let ev = vec![0x55u8; 80];
+        assert!(hub.publish_event(guid, 7, &ev, |_| true).is_empty());
+        assert_eq!(
+            hub.try_dequeue_for(&[0x1000], 56),
+            Some(NotificationDelivery::TooSmall {
+                guid,
+                provider_id: 7,
+                size_needed: 80,
+            })
+        );
+        assert_eq!(
+            hub.try_dequeue_for(&[0x1000], 128),
+            Some(NotificationDelivery::Event(ev.clone()))
+        );
+        assert_eq!(hub.try_dequeue_for(&[0x1000], 128), None);
+
+        assert!(hub.enqueue_waiter(0xAAA, 0xF1, 128, vec![0x1000]));
+        assert!(hub.enqueue_waiter(0xBBB, 0xF1, 56, vec![0x1000]));
+        let woken = hub.publish_event(guid, 9, &ev, |irp| irp != 0xAAA);
+        assert_eq!(
+            woken,
+            vec![(
+                0xBBB,
+                NotificationDelivery::TooSmall {
+                    guid,
+                    provider_id: 9,
+                    size_needed: 80,
+                }
+            )]
+        );
+        assert_eq!(
+            hub.try_dequeue_for(&[0x1000], 128),
+            Some(NotificationDelivery::Event(ev.clone()))
+        );
+
+        assert!(hub.enqueue_waiter(0xCCC, 0xF1, 128, vec![0x1000]));
+        assert_eq!(
+            hub.publish_event(guid, 9, &ev, |_| true),
+            vec![(0xCCC, NotificationDelivery::Event(ev.clone()))]
+        );
+
+        assert!(hub.enqueue_waiter(0xDDD, 0xF1, 56, vec![0x1000]));
+        assert!(hub.remove_waiter(0xDDD));
+        assert!(!hub.remove_waiter(0xDDD));
+
+        assert!(hub.enqueue_waiter(0xEEE, 0xF2, 56, vec![0x1000]));
+        assert_eq!(hub.drain_file_waiters(0xF2, |_| true), vec![0xEEE]);
+
+        assert!(hub.enqueue_waiter(0xFFF, 0xF1, 56, vec![0x1000]));
+        assert_eq!(hub.on_block_closed(0x1000, |_| true), vec![0xFFF]);
+
+        for _ in 0..(MAX_QUEUED_EVENTS_PER_BLOCK + 3) {
+            let _ = hub.publish_event(guid, 1, &ev, |_| true);
+        }
+        assert!(hub.remove_block(0x1000, |_| true).is_empty());
+        assert!(hub.publish_event(guid, 1, &[0u8; 8], |_| true).is_empty());
     }
 }

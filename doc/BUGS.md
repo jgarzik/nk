@@ -70,12 +70,6 @@ or `0xc000070a`; `MsMpEng.exe` with `0x80000003`, `Upfc.exe` with
 with `0x8007000e` each time the search indexer starts it. None of these is
 reduced to a cause.
 
-### Unanswered WMI user-mode IOCTLs
-
-`\Device\WMIDataDevice` does not yet implement
-`IOCTL_WMI_RECEIVE_NOTIFICATIONS` (`0x228144`), which returns
-`STATUS_INVALID_DEVICE_REQUEST`.
-
 ### An object without references is used when `dwm.exe` ends
 
 Seen in one of seven long boots of an installed Windows 10, 193 seconds in:
