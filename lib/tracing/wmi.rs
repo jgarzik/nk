@@ -1123,15 +1123,36 @@ mod tests {
         assert!(!hub.remove_waiter(0xDDD));
 
         assert!(hub.enqueue_waiter(0xEEE, 0xF2, 56, vec![0x1000]));
+        assert!(hub.enqueue_waiter(0xEEF, 0xF3, 56, vec![0x1000]));
         assert_eq!(hub.drain_file_waiters(0xF2, |_| true), vec![0xEEE]);
+        // Non-matching file waiter stays queued; unclaimed waiter is dropped without returning.
+        assert!(hub.drain_file_waiters(0xF3, |_| false).is_empty());
 
-        assert!(hub.enqueue_waiter(0xFFF, 0xF1, 56, vec![0x1000]));
-        assert_eq!(hub.on_block_closed(0x1000, |_| true), vec![0xFFF]);
+        let other_guid = [0xCD; 16];
+        assert!(hub.register_block(0x2000, other_guid));
+        assert_eq!(hub.try_dequeue_for(&[0x9999, 0x2000], 128), None);
+        assert!(hub.enqueue_waiter(0xFFE, 0xF1, 128, vec![0x2000]));
+        assert!(hub.enqueue_waiter(0xFFF, 0xF1, 128, vec![0x1000]));
+        // Publishing for `guid` skips the `other_guid` block and non-matching `0xFFE` waiter.
+        assert_eq!(
+            hub.publish_event(guid, 2, &ev, |_| true),
+            vec![(0xFFF, NotificationDelivery::Event(ev.clone()))]
+        );
+        // Closing `0x1000` leaves `0xFFE` (watching `0x2000`) intact.
+        assert!(hub.on_block_closed(0x1000, |_| true).is_empty());
+        assert_eq!(hub.on_block_closed(0x2000, |_| true), vec![0xFFE]);
+        assert!(hub.enqueue_waiter(0xFFD, 0xF1, 56, vec![0x2000]));
+        assert!(hub.on_block_closed(0x2000, |_| false).is_empty());
 
         for _ in 0..(MAX_QUEUED_EVENTS_PER_BLOCK + 3) {
             let _ = hub.publish_event(guid, 1, &ev, |_| true);
         }
         assert!(hub.remove_block(0x1000, |_| true).is_empty());
+        assert!(hub.remove_block(0x2000, |_| true).is_empty());
         assert!(hub.publish_event(guid, 1, &[0u8; 8], |_| true).is_empty());
+        assert!(
+            hub.publish_event(guid, 1, &vec![0u8; MAX_EVENT_PAYLOAD_BYTES + 1], |_| true)
+                .is_empty()
+        );
     }
 }
