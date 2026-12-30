@@ -2944,6 +2944,48 @@ fn verify_wmi_data_device_query_and_wait() -> Result<(), &'static str> {
         {
             return Err("IOCTL_WMI_QUERY_ALL_DATA did not return provider WNODE_ALL_DATA payload");
         }
+        // 5) `SystemDynamicTimeZoneInformation` (102) and
+        //    `SystemSystemPartitionInformation` (98) contracts.
+        let mut dtz = [0xAAu8; 432];
+        let mut ret_len = 0u32;
+        // SAFETY: stack buffers live across `NtQuerySystemInformation`.
+        let st_dtz_short = unsafe {
+            crate::syscall::nt::NtQuerySystemInformation(
+                102,
+                dtz.as_mut_ptr().cast(),
+                16,
+                &raw mut ret_len,
+            )
+        };
+        if st_dtz_short != nk_ntabi::status::STATUS_INFO_LENGTH_MISMATCH || ret_len != 432 {
+            return Err("NtQuerySystemInformation(102, 16) did not report 432-byte mismatch");
+        }
+        // SAFETY: stack buffers live across `NtQuerySystemInformation`.
+        let st_dtz_ok = unsafe {
+            crate::syscall::nt::NtQuerySystemInformation(
+                102,
+                dtz.as_mut_ptr().cast(),
+                432,
+                &raw mut ret_len,
+            )
+        };
+        if st_dtz_ok != STATUS_SUCCESS || ret_len != 432 || dtz.iter().any(|&b| b != 0) {
+            return Err("NtQuerySystemInformation(102, 432) failed or did not zero-fill UTC");
+        }
+        // SAFETY: stack out-param for `SystemSystemPartitionInformation` (98).
+        let st_sp = unsafe {
+            crate::syscall::nt::NtQuerySystemInformation(
+                98,
+                core::ptr::null_mut(),
+                0,
+                &raw mut ret_len,
+            )
+        };
+        if st_sp != STATUS_BUFFER_TOO_SMALL
+            && st_sp != nk_ntabi::status::STATUS_OBJECT_NAME_NOT_FOUND
+        {
+            return Err("NtQuerySystemInformation(98, 0) returned unexpected status");
+        }
         let _ = STATUS_ACCESS_DENIED;
         verify_wmi_receive_notifications(&guid_oa)?;
         Ok(())

@@ -75,6 +75,13 @@ static LOCALE_NLS: PushLock<Option<CachedNlsBlob>> =
     PushLock::ranked(crate::executive::pushlock::PassiveRank::SysDll, None);
 static SORT_DEFAULT_NLS: PushLock<Option<CachedNlsBlob>> =
     PushLock::ranked(crate::executive::pushlock::PassiveRank::SysDll, None);
+static SYSTEM_PARTITION_DEVICE: nk_kcore::BootOnce<String> = nk_kcore::BootOnce::new();
+
+/// Resolved device path of the system/boot partition (e.g.
+/// `\Device\HarddiskVolume1`), if discovered by [`ensure_system_root`].
+pub(crate) fn system_partition_device() -> Option<&'static str> {
+    SYSTEM_PARTITION_DEVICE.try_get().map(String::as_str)
+}
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().collect()
@@ -256,6 +263,7 @@ pub(crate) fn ensure_system_root(info: &BootInfo) -> Result<(), NtError> {
 
     let boot_dev = wide("\\Device\\BootDevice");
     let _ = object::insert_link(&boot_dev, &wide(&target));
+    let _ = SYSTEM_PARTITION_DEVICE.init(target.clone());
     if info.is_winpe() {
         let x_drive = wide("\\GLOBAL??\\X:");
         if object::lookup(None, &x_drive).is_err() {
