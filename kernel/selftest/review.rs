@@ -2124,9 +2124,14 @@ fn rtl_atom_win32_callout() -> Result<(), &'static str> {
 static WIN32_TEST_PROC_EXITS: AtomicU32 = AtomicU32::new(0);
 static WIN32_TEST_COMP_DELS: AtomicU32 = AtomicU32::new(0);
 static WIN32_TEST_COMP_SESS: AtomicU32 = AtomicU32::new(u32::MAX);
+static WIN32_TEST_RIM_PTR: core::sync::atomic::AtomicPtr<c_void> =
+    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+static WIN32_TEST_RIM_CLOSED: AtomicU32 = AtomicU32::new(0);
+static WIN32_TEST_RIM_REF_OK: AtomicU32 = AtomicU32::new(0);
 
-/// Test Win32 callout observing `CALLOUT_PROCESS(initialize = 0)` and
-/// `composition::delete` (`0x15`) session context.
+/// Test Win32 callout observing `CALLOUT_PROCESS(initialize = 0)`,
+/// `composition::delete` (`0x15`) session context, and `raw_input::close`
+/// (`0x1D`) teardown ordering.
 ///
 /// # Safety
 /// Matches the Win32k callout signature registered with `PsEstablishWin32Callouts`.
@@ -2140,11 +2145,31 @@ unsafe extern "C" fn test_win32_lifetime_callout(
         let p = unsafe { &*params.cast::<crate::process::win32::Win32ProcessCalloutParams>() };
         if p.initialize == 0 {
             WIN32_TEST_PROC_EXITS.fetch_add(1, Ordering::AcqRel);
+            let rim = WIN32_TEST_RIM_PTR.swap(core::ptr::null_mut(), Ordering::AcqRel);
+            if !rim.is_null() && WIN32_TEST_RIM_CLOSED.load(Ordering::Acquire) == 0 {
+                // SAFETY: `rim` is held open by the exiting process's handle table
+                // because `win32::on_process_exit` runs before `close_all_handles`.
+                let st = unsafe {
+                    crate::object::exports::ObReferenceObjectByPointer(
+                        rim,
+                        0,
+                        crate::object::object::ExRawInputManagerObjectType.value(),
+                        nk_ntabi::io::KERNEL_MODE,
+                    )
+                };
+                if st == nk_ntabi::status::STATUS_SUCCESS {
+                    // SAFETY: balances `ObReferenceObjectByPointer` above.
+                    unsafe { crate::object::exports::ObfDereferenceObject(rim) };
+                    WIN32_TEST_RIM_REF_OK.store(1, Ordering::Release);
+                }
+            }
         }
     } else if callout_type == 0x15 {
         let sid = crate::process::session::current_session_id().unwrap_or(u32::MAX - 1);
         WIN32_TEST_COMP_SESS.store(sid, Ordering::Release);
         WIN32_TEST_COMP_DELS.fetch_add(1, Ordering::AcqRel);
+    } else if callout_type == 0x1D {
+        WIN32_TEST_RIM_CLOSED.fetch_add(1, Ordering::AcqRel);
     }
     nk_ntabi::status::STATUS_SUCCESS
 }
@@ -2165,6 +2190,9 @@ fn win32_lifetime_hardening() -> Result<(), &'static str> {
     WIN32_TEST_PROC_EXITS.store(0, Ordering::Release);
     WIN32_TEST_COMP_DELS.store(0, Ordering::Release);
     WIN32_TEST_COMP_SESS.store(u32::MAX, Ordering::Release);
+    WIN32_TEST_RIM_PTR.store(core::ptr::null_mut(), Ordering::Release);
+    WIN32_TEST_RIM_CLOSED.store(0, Ordering::Release);
+    WIN32_TEST_RIM_REF_OK.store(0, Ordering::Release);
 
     let proc_ref = process::create_minimal(b"w32life.exe", process::system_ref(), false)
         .map_err(|_| "failed to create test process")?;
@@ -2234,6 +2262,65 @@ fn win32_lifetime_hardening() -> Result<(), &'static str> {
     win32::on_process_exit(&proc_ref);
     win32::on_process_exit(&proc_ref);
     drop(proc_ref);
+
+    // 3. `finalize_process_exit` must invoke `win32::on_process_exit` BEFORE
+    //    `close_all_handles` so `RawInputManager` handles owned by the exiting
+    //    process keep `PointerCount >= 1` while `CALLOUT_PROCESS(0)` runs
+    //    (`dwm.exe` 0x18 regression).
+    let proc2 = process::create_minimal(b"w32rim.exe", process::system_ref(), false)
+        .map_err(|_| "failed to create rim test process")?;
+    let _ = session::set_process_session(&proc2, TEST_SID);
+    // SAFETY: `proc2` is a live `Process`.
+    let set2 =
+        unsafe { PsSetProcessWin32Process(proc2.as_ptr().cast(), dummy, core::ptr::null_mut()) };
+    if set2 != STATUS_SUCCESS {
+        win32::clear_for_test();
+        return Err("PsSetProcessWin32Process(proc2) failed");
+    }
+    let mut rim: *mut c_void = core::ptr::null_mut();
+    let mut rim_handle = nk_ntabi::ob::Handle::NULL;
+    let rim_st = process::with_attached_process(&proc2, |_| {
+        // SAFETY: valid kernel-mode `ObCreateObject` for `ExRawInputManagerObjectType`.
+        let st = unsafe {
+            ObCreateObject(
+                KERNEL_MODE,
+                crate::object::object::ExRawInputManagerObjectType.value(),
+                core::ptr::null(),
+                KERNEL_MODE,
+                core::ptr::null_mut(),
+                24,
+                0,
+                0,
+                &raw mut rim,
+            )
+        };
+        if st != STATUS_SUCCESS {
+            return st;
+        }
+        // SAFETY: `rim` is a live `RawInputManager` object; opens a user handle in `proc2`.
+        let open_st = unsafe {
+            crate::object::exports::ObOpenObjectByPointer(
+                rim,
+                0,
+                core::ptr::null_mut(),
+                0x000F_0003,
+                crate::object::object::ExRawInputManagerObjectType.value(),
+                KERNEL_MODE,
+                &raw mut rim_handle,
+            )
+        };
+        // Drop the creator reference so only `proc2`'s handle keeps `PointerCount == 1`.
+        // SAFETY: `rim` has a valid creation reference.
+        unsafe { crate::object::exports::ObfDereferenceObject(rim) };
+        open_st
+    });
+    if rim_st != STATUS_SUCCESS || rim.is_null() || rim_handle.is_null() {
+        win32::clear_for_test();
+        return Err("RawInputManager handle setup failed");
+    }
+    WIN32_TEST_RIM_PTR.store(rim, Ordering::Release);
+    crate::process::user::mark_process_terminated(&proc2, STATUS_SUCCESS);
+    drop(proc2);
     win32::clear_for_test();
 
     if WIN32_TEST_COMP_DELS.load(Ordering::Acquire) != 1 {
@@ -2242,8 +2329,15 @@ fn win32_lifetime_hardening() -> Result<(), &'static str> {
     if WIN32_TEST_COMP_SESS.load(Ordering::Acquire) != TEST_SID {
         return Err("deferred Composition delete callout did not attach to creating session");
     }
-    if WIN32_TEST_PROC_EXITS.load(Ordering::Acquire) != 1 {
-        return Err("win32::on_process_exit fired more than once across exit + deleted");
+    if WIN32_TEST_PROC_EXITS.load(Ordering::Acquire) != 2 {
+        return Err("win32::on_process_exit fired unexpected count across exit + deleted");
+    }
+    if WIN32_TEST_RIM_REF_OK.load(Ordering::Acquire) != 1
+        || WIN32_TEST_RIM_CLOSED.load(Ordering::Acquire) != 1
+    {
+        return Err(
+            "CALLOUT_PROCESS(0) did not run before RawInputManager handle close (0x18 regression)",
+        );
     }
     Ok(())
 }

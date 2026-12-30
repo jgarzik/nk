@@ -1073,14 +1073,16 @@ fn finalize_process_exit(proc: &super::process::Process) {
     // Drain any active `PsAcquireProcessExitSynchronization` holders before
     // closing handles and tearing down user virtual mappings.
     proc.wait_exit_rundown();
-    // Close user handles while `W32PROCESS` and user mappings are still
-    // intact so `DesktopCloseProcedure` / `WindowStationCloseProcedure`
-    // observe a valid Win32 process state.
-    crate::object::handle::close_all_handles(proc);
-    // Run Win32 process teardown after every thread has finished
-    // `win32::on_thread_exit` and before `clean_user_mappings` removes the
-    // user address space.
+    // Run Win32 process teardown FIRST (matching Windows `PspExitThread`:
+    // `PspExitProcess` -> `W32pProcessCallout(FALSE)` before `ObKillProcess`),
+    // while every handle owned by `proc` (including `RawInputManager` and
+    // `Composition` objects) still holds `PointerCount >= 1`, so
+    // `DestroyProcessInfo -> RIMOnProcessDestroy -> RIMLockExclusive ->
+    // ObReferenceObjectByPointer` cannot race a zero-refcount object whose
+    // deletion was deferred.
     super::win32::on_process_exit(proc);
+    // Close user handles while user mappings are still intact.
+    crate::object::handle::close_all_handles(proc);
     if let Some(space) = proc.space() {
         space.clean_user_mappings();
     }

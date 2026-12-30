@@ -80,17 +80,21 @@ levels (`TokenProcessTrustLevel` returns a null trust-level SID).
 
 ### An object without references is used when `dwm.exe` ends
 
-Seen in one of seven long boots of an installed Windows 10, 193 seconds in:
-bug check 0x18 in a thread of `dwm.exe`, just after the process ended. The
-stack holds the delete procedure of a composition object
-(`kernel/process/win32.rs`) and `ObReferenceObjectByPointer`. The 0x18 bug
-check prints the object type name (`type=... body=...`),
-`win32::on_process_exit` is now guarded once-only against re-invocation from
-`process::deleted` (where `PointerCount == 0`), and deferred Win32 OB delete
-callouts now re-attach to the object's creating session instead of dropping
-the callout on a System worker thread. Extended boots past `dwm.exe` exit
-(210 s and 230 s) showed zero `0x18` bugchecks; keep this open until
-prolonged stress confirms non-reproduction.
+Seen during long boots of an installed Windows 10 (~183–193 s in): bug check
+`0x18` (`REFERENCE_BY_POINTER`, `PointerCount == 0`) on a `RawInputManager`
+object (`type=RawInputManager`) inside `dwm.exe`'s exit path
+(`win32::on_process_exit` -> `W32pProcessCallout` -> `DestroyProcessInfo` ->
+`RIMOnProcessDestroy` -> `RIMUnregisterCurrentProcessForInput` ->
+`RIMLockExclusive` -> `ObReferenceObjectByPointer`). Root cause:
+`finalize_process_exit` (`kernel/process/user.rs`) closed `dwm.exe`'s handles
+(`close_all_handles`) *before* calling `win32::on_process_exit`, allowing
+`RawInputManager`'s `PointerCount` to reach 0 (with deferred deletion still
+pending before `RIMDeleteProcedure` unlinked it) while `W32pProcessCallout`
+walked `gObRimList`. Fixed by running `win32::on_process_exit` before
+`close_all_handles` (matching Windows `PspExitThread`: `PspExitProcess` ->
+`W32pProcessCallout(FALSE)` before `ObKillProcess`), guarded by a regression
+test in `ps.win32.lifetime`; keep open until Phase 4 prolonged Win10 stress
+confirms non-reproduction.
 
 ### System calls the boot asks for and NK does not answer
 
