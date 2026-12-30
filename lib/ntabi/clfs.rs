@@ -230,6 +230,26 @@ mod tests {
         assert_eq!(offset_of!(CLFS_INFORMATION, BaseLsn), 72);
         assert_eq!(offset_of!(CLFS_INFORMATION, LastLsn), 88);
         assert_eq!(offset_of!(CLFS_INFORMATION, Identity), 104);
+
+        let info = CLFS_INFORMATION::default();
+        assert_eq!(info.TotalAvailable, 0);
+        assert_eq!(info.CurrentAvailable, 0);
+        assert_eq!(info.TotalReservation, 0);
+        assert_eq!(info.BaseFileSize, 0);
+        assert_eq!(info.ContainerSize, 0);
+        assert_eq!(info.TotalContainers, 0);
+        assert_eq!(info.FreeContainers, 0);
+        assert_eq!(info.TotalClients, 0);
+        assert_eq!(info.Attributes, 0);
+        assert_eq!(info.FlushThreshold, 0);
+        assert_eq!(info.SectorSize, 0);
+        assert_eq!(info.MinArchiveTailLsn, CLFS_LSN::NULL);
+        assert_eq!(info.BaseLsn, CLFS_LSN::NULL);
+        assert_eq!(info.LastFlushedLsn, CLFS_LSN::NULL);
+        assert_eq!(info.LastLsn, CLFS_LSN::NULL);
+        assert_eq!(info.RestartLsn, CLFS_LSN::NULL);
+        assert_eq!(info.Identity.Data1, 0);
+        assert_eq!(info.Identity.Data4, [0; 8]);
     }
 
     #[test]

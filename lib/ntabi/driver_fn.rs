@@ -249,6 +249,10 @@ mod tests {
         0
     }
 
+    extern "system" fn sample_sys_cb(_a: u64) -> i32 {
+        1
+    }
+
     type SampleSig = unsafe extern "C" fn(usize, u32) -> i32;
 
     #[test]
@@ -271,12 +275,67 @@ mod tests {
         assert!(!null_fn.is_some());
         assert_eq!(null_fn.addr(), None);
         assert_eq!(null_fn, DriverFn::default());
+        assert_eq!(null_fn, DriverFn::new(None));
+        assert_eq!(null_fn, DriverFn::from(None));
+        assert_eq!(std::format!("{null_fn:?}"), "DriverFn(null)");
 
         let cb = DriverFn::some(sample_cb as SampleSig);
         assert!(cb.is_some());
         assert!(!cb.is_none());
-        assert_eq!(cb.addr(), Some((sample_cb as *const ()).addr()));
+        let expected_addr = (sample_cb as *const ()).addr();
+        assert_eq!(cb.addr(), Some(expected_addr));
+        assert_eq!(cb, DriverFn::new(Some(sample_cb as SampleSig)));
+        assert_eq!(cb, DriverFn::from(Some(sample_cb as SampleSig)));
         assert_eq!(cb, DriverFn::from(sample_cb as SampleSig));
         assert_ne!(cb, null_fn);
+        assert_eq!(
+            std::format!("{cb:?}"),
+            std::format!("DriverFn({expected_addr:#x})")
+        );
+
+        // Exercise all four ABI DriverSig impls (safe/unsafe x C/system).
+        let safe_c: extern "C" fn(usize, u32) -> i32 = sample_cb;
+        let safe_sys: extern "system" fn(u64) -> i32 = sample_sys_cb;
+        let unsafe_sys: unsafe extern "system" fn(u64) -> i32 = sample_sys_cb;
+        assert_eq!(DriverFn::some(safe_c).addr(), Some(expected_addr));
+        assert_eq!(
+            DriverFn::some(safe_sys).addr(),
+            Some((sample_sys_cb as *const ()).addr())
+        );
+        assert_eq!(
+            DriverFn::some(unsafe_sys).addr(),
+            Some((sample_sys_cb as *const ()).addr())
+        );
+        assert_eq!(sample_cb(0, 0), 0);
+        assert_eq!(sample_sys_cb(0), 1);
+    }
+
+    #[test]
+    fn reg_and_ret_round_trip_all_types() {
+        <() as Ret>::from_reg(0xDEAD);
+
+        assert_eq!(u8::from_reg(0xABu8.to_reg()), 0xAB);
+        assert_eq!(u16::from_reg(0x1234u16.to_reg()), 0x1234);
+        assert_eq!(u32::from_reg(0x89AB_CDEFu32.to_reg()), 0x89AB_CDEF);
+        assert_eq!(
+            u64::from_reg(0x0102_0304_0506_0708u64.to_reg()),
+            0x0102_0304_0506_0708
+        );
+        assert_eq!(usize::from_reg(0xCAFE_BABEusize.to_reg()), 0xCAFE_BABE);
+
+        assert_eq!(i8::from_reg((-5i8).to_reg()), -5);
+        assert_eq!(i16::from_reg((-1234i16).to_reg()), -1234);
+        assert_eq!(i32::from_reg((-98765i32).to_reg()), -98765);
+        assert_eq!(
+            i64::from_reg((-0x1234_5678_9ABCi64).to_reg()),
+            -0x1234_5678_9ABC
+        );
+        assert_eq!(isize::from_reg((-42isize).to_reg()), -42);
+
+        let mut x = 7u32;
+        let mp: *mut u32 = &raw mut x;
+        let cp: *const u32 = &raw const x;
+        assert_eq!(<*mut u32>::from_reg(mp.to_reg()), mp);
+        assert_eq!(<*const u32>::from_reg(cp.to_reg()), cp);
     }
 }

@@ -809,4 +809,132 @@ fn exec_ranges_collects_coalesces_and_handles_invalid_images() {
         coalesced[modules::MAX_EXEC_RANGES - 1].1,
         adj[11].rva + 0x1000
     );
+
+    // Zero-sized exec section, raw_size fallback (`virt_size == 0`), and >32 exec sections.
+    let mut many = vec![
+        Section {
+            name: *b".text\0\0\0",
+            virt_size: 0,
+            rva: 0x1000,
+            raw_size: 0,
+            raw_off: 0,
+            characteristics: SCN_MEM_EXECUTE,
+        },
+        Section {
+            name: *b".text2\0\0",
+            virt_size: 0,
+            rva: 0x2000,
+            raw_size: 0x400,
+            raw_off: 0,
+            characteristics: SCN_MEM_EXECUTE,
+        },
+    ];
+    for i in 0..36u32 {
+        many.push(Section {
+            name: *b".code\0\0\0",
+            virt_size: 0x100,
+            rva: 0x3000 + i * 0x1000,
+            raw_size: 0x100,
+            raw_off: 0,
+            characteristics: SCN_MEM_EXECUTE,
+        });
+    }
+    assert_eq!(many[1].mem_size(), 0x400);
+    let r = collect_exec_ranges(many.into_iter());
+    assert_eq!(r[0], (0x2000, 0x2400));
+    assert!(r[modules::MAX_EXEC_RANGES - 1].1 >= 0x3000 + 35 * 0x1000 + 0x100);
+
+    // Malformed / truncated images return false for image_page_has_discardable_init.
+    assert!(!image_page_has_discardable_init(&[], TEXT));
+    assert!(!image_page_has_discardable_init(&mapped_img[..0x180], TEXT));
+}
+
+#[test]
+fn read_cstr_at_and_bind_imports_foreign_cover_all_paths() {
+    // Direct read_cstr_at checks: valid, truncated buffer, unterminated, OOB.
+    let sample = b"hello\0world";
+    let mut buf = [0u8; 4];
+    assert_eq!(read_cstr_at(sample.as_slice(), 0, &mut buf), Ok(5));
+    assert_eq!(&buf, b"hell");
+    assert_eq!(
+        read_cstr_at(sample.as_slice(), 6, &mut buf),
+        Err(PeError::OutOfBounds)
+    );
+    assert_eq!(
+        read_cstr_at(sample.as_slice(), 64, &mut buf),
+        Err(PeError::OutOfBounds)
+    );
+
+    // Bind name + ordinal imports via bind_imports_foreign (with lookup table and without).
+    for lookup_table in [true, false] {
+        let mut b = Builder::new();
+        b.lookup_table = lookup_table;
+        b.ordinal = Some(42);
+        let file = b.build();
+        let (h, mut img) = mapped(&file);
+
+        let mut seen = Vec::new();
+        bind_imports_foreign(&mut img.as_mut_slice(), &h, BASE, |dll, sym| {
+            let dll_s = String::from_utf8_lossy(dll).into_owned();
+            let sym_s = match sym {
+                Symbol::Name(n) => String::from_utf8_lossy(n).into_owned(),
+                Symbol::Ordinal(o) => format!("#{o}"),
+            };
+            seen.push((dll_s, sym_s));
+            Some(Bind::Address(0xFFFF_F800_0001_0000))
+        })
+        .unwrap();
+        // Two passes (validate + write) over 3 imports = 6 resolve calls.
+        assert_eq!(seen.len(), 6);
+        assert!(seen.iter().any(|(_, s)| s == "IoCreateDevice"));
+        assert!(seen.iter().any(|(_, s)| s == "#42"));
+
+        // Unresolved name import returns PeError::Unresolved.
+        let (h2, mut img2) = mapped(&file);
+        let err =
+            bind_imports_foreign(&mut img2.as_mut_slice(), &h2, BASE, |_dll, sym| match sym {
+                Symbol::Name(b"IofCompleteRequest") => None,
+                _ => Some(Bind::Address(0xFFFF_F800_0001_0000)),
+            })
+            .unwrap_err();
+        assert!(matches!(err, PeError::Unresolved { ordinal: 0, .. }));
+
+        // Bind::Own fails when IAT still holds the unbound thunk (not an in-image address).
+        let (h3, mut img3) = mapped(&file);
+        let own_err = bind_imports_foreign(&mut img3.as_mut_slice(), &h3, BASE, |_dll, _sym| {
+            Some(Bind::Own)
+        })
+        .unwrap_err();
+        assert!(matches!(own_err, PeError::Unresolved { .. }));
+    }
+
+    // Bind::Own succeeds when IAT slot already points inside [loaded_base, loaded_base + size).
+    let b = Builder::new();
+    let file = b.build();
+    let (h, mut img) = mapped(&file);
+    let iat_rva = u32_at(&img, (IMPORTS + 16) as usize).unwrap() as usize;
+    put_u64(&mut img, iat_rva, BASE + u64::from(TEXT) + 0x20).unwrap();
+    bind_imports_foreign(&mut img.as_mut_slice(), &h, BASE, |_dll, sym| match sym {
+        Symbol::Name(b"IoCreateDevice") => Some(Bind::Own),
+        _ => Some(Bind::Address(0xFFFF_F800_0002_0000)),
+    })
+    .unwrap();
+    assert_eq!(
+        u64_at(&img, iat_rva).unwrap(),
+        BASE + u64::from(TEXT) + 0x20
+    );
+
+    // Empty import directory succeeds immediately in bind_imports_foreign and for_each_import_dll.
+    let mut no_imp = Builder::new();
+    no_imp.imports.clear();
+    let file_no_imp = no_imp.build();
+    let pe_no_imp = Pe::parse(&file_no_imp).unwrap();
+    assert_eq!(pe_no_imp.rva_to_offset(0x40), Some(0x40));
+    assert_eq!(pe_no_imp.rva_to_offset(0x9000), None);
+    let mut count = 0usize;
+    pe_no_imp.for_each_import_dll(|_| count += 1).unwrap();
+    assert_eq!(count, 0);
+    let (mut h0, mut img0) = mapped(&file_no_imp);
+    h0.dirs[DIR_IMPORT] = DataDir::default();
+    bind_imports_foreign(&mut img0.as_mut_slice(), &h0, BASE, |_, _| None).unwrap();
 }

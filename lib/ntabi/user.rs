@@ -479,3 +479,26 @@ const _: () = {
     assert!(offset_of!(KCONTINUE_ARGUMENT, ContinueFlags) == 4);
     assert!(offset_of!(KCONTINUE_ARGUMENT, Reserved) == 8);
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn user_va_round_trips_and_null_checks() {
+        assert!(UserVa::NULL.is_null());
+        assert_eq!(UserVa::NULL.addr(), 0);
+        assert_eq!(UserVa::NULL.as_u64(), 0);
+        assert!(UserVa::NULL.as_ptr::<u8>().is_null());
+        assert!(UserVa::NULL.as_mut_ptr::<u8>().is_null());
+
+        let va = UserVa::from_usize(0x7FFE_0000);
+        assert!(!va.is_null());
+        assert_eq!(va.addr(), 0x7FFE_0000);
+        assert_eq!(va.as_u64(), 0x7FFE_0000);
+        assert_eq!(UserVa::from_u64(0x7FFE_0000), va);
+        assert_eq!(va.as_ptr::<u32>().addr(), 0x7FFE_0000);
+        assert_eq!(va.as_mut_ptr::<u32>().addr(), 0x7FFE_0000);
+        va.ignore("test ignored parameter");
+    }
+}

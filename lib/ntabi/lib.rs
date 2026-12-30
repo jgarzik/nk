@@ -65,6 +65,18 @@ pub const fn sentinel_ptr<T>(value: usize) -> *mut T {
 }
 
 #[cfg(test)]
+mod tests {
+    use super::sentinel_ptr;
+
+    #[test]
+    fn sentinel_ptr_preserves_address_without_provenance() {
+        assert!(sentinel_ptr::<u8>(0).is_null());
+        assert_eq!(sentinel_ptr::<u32>(0x102).addr(), 0x102);
+        assert_eq!(sentinel_ptr::<()>(usize::MAX).addr(), usize::MAX);
+    }
+}
+
+#[cfg(test)]
 mod pdb;
 #[cfg(test)]
 mod probe;

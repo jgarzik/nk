@@ -610,3 +610,27 @@ const _: () = {
     assert!(offset_of!(SYSTEM_THREAD_CID_PRIORITY_INFORMATION, ClientId) == 0x00);
     assert!(offset_of!(SYSTEM_THREAD_CID_PRIORITY_INFORMATION, Priority) == 0x10);
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn boot_entropy_ldr_result_zeroed_clears_all_fields() {
+        let res = BOOT_ENTROPY_LDR_RESULT::zeroed();
+        assert_eq!(res.maxEntropySources, 0);
+        assert_eq!(res.EntropySourceResult.len(), BOOT_MAX_ENTROPY_SOURCES);
+        assert!(res.EntropySourceResult.iter().all(|s| {
+            s.SourceId == 0
+                && s.Policy == 0
+                && s.ResultCode == 0
+                && s.ResultStatus == 0
+                && s.Time == 0
+                && s.EntropyLength == 0
+                && s.EntropyData == [0; BOOT_ENTROPY_SOURCE_DATA_SIZE]
+        }));
+        assert_eq!(res.SeedBytesForCng, [0; 48]);
+        assert_eq!(res.RngBytesForNtoskrnl, [0; 1024]);
+        assert_eq!(res.KdEntropy, [0; 32]);
+    }
+}

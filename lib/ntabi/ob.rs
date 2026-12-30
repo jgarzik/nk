@@ -484,5 +484,8 @@ mod tests {
         assert!(!h.is_null());
         assert_eq!(Handle::from_raw(h.as_raw()), h);
         assert_eq!(h.as_u64(), kernel_handle(7));
+        let u = Handle::from_usize(0x44);
+        assert_eq!(u.as_usize(), 0x44);
+        assert_eq!(u.as_u64(), 0x44);
     }
 }

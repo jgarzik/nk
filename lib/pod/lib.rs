@@ -474,6 +474,19 @@ mod sealed {
 pub trait SamePair: sealed::Sealed {}
 impl<T> SamePair for (T, T) {}
 
+#[doc(hidden)]
+pub fn assert_from_bytes<P: FromBytes>() {}
+
+#[doc(hidden)]
+pub fn assert_pod<P: Pod>() {}
+
+#[doc(hidden)]
+pub fn assert_same<A, B>(_: *mut A)
+where
+    (A, B): SamePair,
+{
+}
+
 macro_rules! impl_pod_prim {
     ($($T:ty),* $(,)?) => {
         $(
@@ -557,12 +570,7 @@ unsafe impl IntoBytes for nk_ntabi::UserVa {}
 macro_rules! impl_from_bytes_struct {
     ($T:path { $($f:ident : $F:ty),* $(,)? }) => {
         const _: () = {
-            fn _assert_from_bytes<P: $crate::FromBytes>() {}
-            $( let _ = _assert_from_bytes::<$F>; )*
-            fn _assert_same<A, B>(_: *mut A)
-            where
-                (A, B): $crate::SamePair,
-            {}
+            $( let _ = $crate::assert_from_bytes::<$F>; )*
             fn _check_fields(v: $T) {
                 // Exhaustive destructuring guarantees no unlisted field can be
                 // added to `$T` without also being checked; `&raw mut $f`
@@ -570,7 +578,7 @@ macro_rules! impl_from_bytes_struct {
                 // unsizing, and pointer-mutability coercions, and sealed
                 // `SamePair` blocks downstream witness forging.
                 let $T { $(mut $f),* } = v;
-                $( _assert_same::<_, $F>(&raw mut $f); )*
+                $( $crate::assert_same::<_, $F>(&raw mut $f); )*
             }
             let _ = _check_fields;
         };
@@ -666,15 +674,10 @@ macro_rules! impl_from_bytes_struct {
 macro_rules! impl_pod_struct {
     ($T:path { $($f:ident : $F:ty),* $(,)? }) => {
         const _: () = {
-            fn _assert_pod<P: $crate::Pod>() {}
-            $( let _ = _assert_pod::<$F>; )*
-            fn _assert_same<A, B>(_: *mut A)
-            where
-                (A, B): $crate::SamePair,
-            {}
+            $( let _ = $crate::assert_pod::<$F>; )*
             fn _check_fields(v: $T) {
                 let $T { $(mut $f),* } = v;
-                $( _assert_same::<_, $F>(&raw mut $f); )*
+                $( $crate::assert_same::<_, $F>(&raw mut $f); )*
             }
             let _ = _check_fields;
             assert!(
@@ -1642,5 +1645,101 @@ mod tests {
 
         let z: nk_ntabi::se::LUID = zeroed();
         assert_eq!((z.LowPart, z.HighPart), (0, 0));
+    }
+
+    #[test]
+    fn byte_source_and_sink_all_blanket_impls_and_error_paths() {
+        // Test `[u8; N]`, `&T`, `&mut T`, `[u8]` impls for ByteSource and ByteSink.
+        let mut arr = [0u8; 8];
+        assert_eq!(arr.cap(), 8);
+        assert!(arr.put_at(0, &[1, 2, 3, 4]));
+        assert!(arr.fill_at(4, 4, 0xAB));
+        assert!(!arr.put_at(6, &[1, 2, 3]));
+        assert!(!arr.put_at(usize::MAX, &[1]));
+        assert!(!arr.fill_at(6, 4, 0xFF));
+        assert!(!arr.fill_at(usize::MAX, 1, 0xFF));
+
+        // `&mut T` ByteSink forwarding.
+        fn write_via_mut_ref<S: ByteSink>(mut s: S) {
+            assert_eq!(s.cap(), 8);
+            assert!(s.put_at(0, &[0x10, 0x20]));
+            assert!(s.fill_at(2, 2, 0x30));
+        }
+        write_via_mut_ref(&mut arr);
+        assert_eq!(arr, [0x10, 0x20, 0x30, 0x30, 0xAB, 0xAB, 0xAB, 0xAB]);
+
+        // `[u8]` ByteSink overflow & bounds checks.
+        let slice_mut: &mut [u8] = &mut arr;
+        assert_eq!(slice_mut.cap(), 8);
+        assert!(!slice_mut.put_at(usize::MAX, &[1]));
+        assert!(!slice_mut.put_at(8, &[1]));
+        assert!(!slice_mut.fill_at(usize::MAX, 1, 0));
+        assert!(!slice_mut.fill_at(7, 2, 0));
+        assert!(slice_mut.fill_at(6, 2, 0xCD));
+
+        // `[u8; N]` ByteSource.
+        assert_eq!(arr.len(), 8);
+        assert!(!arr.is_empty());
+        let empty: &[u8] = &[];
+        assert!(ByteSource::is_empty(empty));
+        assert_eq!(arr.get_u8(0), Some(0x10));
+        assert_eq!(arr.get_u8(8), None);
+        let mut tmp = [0u8; 2];
+        assert!(arr.copy_at(0, &mut tmp));
+        assert_eq!(tmp, [0x10, 0x20]);
+        assert!(!arr.copy_at(usize::MAX, &mut tmp));
+        assert!(!arr.copy_at(7, &mut tmp));
+        assert!(arr.eq_at(6, &[0xCD, 0xCD]));
+        assert!(!arr.eq_at(6, &[0xCD, 0x00]));
+        assert!(!arr.eq_at(usize::MAX, &[0xCD]));
+
+        // `&T` and `&mut T` ByteSource forwarding.
+        fn read_via_ref<S: ByteSource>(s: S) {
+            assert_eq!(s.len(), 8);
+            assert_eq!(s.get_u8(1), Some(0x20));
+            let mut dst = [0u8; 2];
+            assert!(s.copy_at(2, &mut dst));
+            assert_eq!(dst, [0x30, 0x30]);
+            assert!(s.eq_at(4, &[0xAB, 0xAB]));
+        }
+        let arr_ref: &[u8; 8] = &arr;
+        read_via_ref::<&[u8; 8]>(arr_ref);
+        let arr_mut: &mut [u8; 8] = &mut arr;
+        read_via_ref::<&mut [u8; 8]>(arr_mut);
+
+        // Failing ByteSource / ByteSink (simulating mid-transfer failure).
+        struct FlakySource;
+        impl ByteSource for FlakySource {
+            fn len(&self) -> usize {
+                8
+            }
+            fn get_u8(&self, offset: usize) -> Option<u8> {
+                (offset == 0).then_some(0x42)
+            }
+        }
+        let flaky = FlakySource;
+        let mut out = [0u8; 4];
+        assert!(!flaky.copy_at(0, &mut out));
+        assert!(flaky.read_pod::<u32>(0).is_none());
+        assert!(!flaky.eq_at(0, &[0x42, 0x00]));
+        assert!(!flaky.eq_at(0, &[0x99]));
+
+        struct FlakySink;
+        impl ByteSink for FlakySink {
+            fn cap(&self) -> usize {
+                8
+            }
+            fn put_at(&mut self, _offset: usize, _src: &[u8]) -> bool {
+                false
+            }
+        }
+        let mut fsink = FlakySink;
+        assert!(!fsink.fill_at(0, 4, 0xAA));
+
+        // Verify macro proof helpers directly.
+        assert_from_bytes::<u32>();
+        assert_pod::<u32>();
+        let mut x = 0u32;
+        assert_same::<u32, u32>(&raw mut x);
     }
 }

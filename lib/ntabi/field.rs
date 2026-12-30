@@ -94,16 +94,20 @@ mod tests {
 
     #[test]
     fn field_tokens_preserve_offset_size_and_projection() {
-        const A: Field<Dummy, u64> = Field::at(8);
-        const B: Field<Dummy, AtomicU32> = Field::at(16);
-        assert_eq!(A.offset(), 8);
-        assert_eq!(A.size(), 8);
-        assert_eq!(B.offset(), 16);
-        assert_eq!(B.size(), 4);
+        fn clone_val<T: Clone>(v: &T) -> T {
+            v.clone()
+        }
+        let a: Field<Dummy, u64> = Field::at(std::hint::black_box(8));
+        let a_copy = clone_val(&a);
+        let b: Field<Dummy, AtomicU32> = Field::at(std::hint::black_box(16));
+        assert_eq!(a_copy.offset(), 8);
+        assert_eq!(a.size(), 8);
+        assert_eq!(b.offset(), 16);
+        assert_eq!(b.size(), 4);
 
         let mut buf = [0u8; 32];
         let base = buf.as_mut_ptr();
-        assert_eq!(A.ptr(base).addr(), base.addr() + 8);
-        assert_eq!(B.ptr_mut(base).addr(), base.addr() + 16);
+        assert_eq!(a.ptr(base).addr(), base.addr() + 8);
+        assert_eq!(b.ptr_mut(base).addr(), base.addr() + 16);
     }
 }
