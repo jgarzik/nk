@@ -284,6 +284,35 @@ pub(crate) fn set_user_gs_base(base: u64) {
     unsafe { core::arch::asm!("msr tpidr_el0, {}", in(reg) base, options(nomem, nostack)) };
 }
 
+/// Fault-safely read `(esr_imm16, x0, elr)` from a user thread's saved
+/// `trap::Frame` at `tf_ptr` during a fatal hang stop.
+///
+/// # Safety
+/// Caller must be the sole stopping processor with all peer CPUs settled.
+pub(crate) unsafe fn read_trap_frame_summary(tf_ptr: u64) -> Option<(u64, u64, u64)> {
+    if tf_ptr < 0xFFFF_8000_0000_0000 {
+        return None;
+    }
+    let read_u64 = |off: usize| -> Option<u64> {
+        let mut val = 0u64;
+        let src = tf_ptr.checked_add(off as u64)?;
+        // SAFETY: `fault_copy` catches unmapped or stale stack addresses cleanly.
+        unsafe {
+            seh::fault_copy(
+                core::ptr::from_mut(&mut val).cast::<u8>(),
+                src as *const u8,
+                size_of::<u64>(),
+            )
+        }
+        .ok()
+        .map(|()| val)
+    };
+    let esr = read_u64(core::mem::offset_of!(trap::Frame, esr))?;
+    let x0 = read_u64(core::mem::offset_of!(trap::Frame, x))?;
+    let elr = read_u64(core::mem::offset_of!(trap::Frame, elr))?;
+    Some((esr & 0xFFFF, x0, elr))
+}
+
 /// Take over the boot CPU, processor 0: exception vectors, PCR. Prints
 /// nothing and takes no lock: it runs before either works.
 ///

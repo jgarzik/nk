@@ -288,6 +288,78 @@ pub fn image_page_flags(image: &[u8], rva: u32) -> Option<u32> {
     page_flags_filtered(&headers, sections, rva, |_| true)
 }
 
+/// Coalesced half-open `[start_rva, end_rva)` executable section ranges
+/// (`SCN_MEM_EXECUTE`) parsed from a mapped PE image's headers.
+pub fn image_exec_ranges(image: &[u8]) -> [(u32, u32); modules::MAX_EXEC_RANGES] {
+    let Ok((_headers, off, count)) = read_headers(image) else {
+        return [(0, 0); modules::MAX_EXEC_RANGES];
+    };
+    let Some(end) = count
+        .checked_mul(SECTION_HEADER_SIZE)
+        .and_then(|n| off.checked_add(n))
+    else {
+        return [(0, 0); modules::MAX_EXEC_RANGES];
+    };
+    let Some(table) = image.get(off..end) else {
+        return [(0, 0); modules::MAX_EXEC_RANGES];
+    };
+    let sections = table
+        .as_chunks::<SECTION_HEADER_SIZE>()
+        .0
+        .iter()
+        .map(section_at);
+    collect_exec_ranges(sections)
+}
+
+fn collect_exec_ranges(
+    sections: impl Iterator<Item = Section>,
+) -> [(u32, u32); modules::MAX_EXEC_RANGES] {
+    let mut raw = [(0u32, 0u32); 32];
+    let mut n = 0usize;
+    for s in sections {
+        if s.characteristics & SCN_MEM_EXECUTE == 0 {
+            continue;
+        }
+        let size = s.mem_size();
+        if size == 0 {
+            continue;
+        }
+        let start = s.rva;
+        let end = start.saturating_add(size);
+        if start >= end {
+            continue;
+        }
+        if let Some(slot) = raw.get_mut(n) {
+            *slot = (start, end);
+            n = n.saturating_add(1);
+        } else if let Some(last) = raw.last_mut() {
+            last.0 = last.0.min(start);
+            last.1 = last.1.max(end);
+        }
+    }
+    let Some(slice) = raw.get_mut(..n) else {
+        return [(0, 0); modules::MAX_EXEC_RANGES];
+    };
+    slice.sort_unstable_by_key(|&(start, _)| start);
+    let mut out = [(0u32, 0u32); modules::MAX_EXEC_RANGES];
+    let mut out_len = 0usize;
+    for &(start, end) in slice.iter() {
+        if let Some(prev) = out_len.checked_sub(1).and_then(|idx| out.get_mut(idx))
+            && start <= prev.1
+        {
+            prev.1 = prev.1.max(end);
+            continue;
+        }
+        if let Some(slot) = out.get_mut(out_len) {
+            *slot = (start, end);
+            out_len = out_len.saturating_add(1);
+        } else if let Some(last) = out.last_mut() {
+            last.1 = last.1.max(end);
+        }
+    }
+    out
+}
+
 /// As [`image_page_flags`], excluding discardable initialization sections
 /// ([`is_discardable_init`]). Used after `DriverEntry` to re-protect shared
 /// pages or unmap pure-`INIT` pages.
@@ -472,6 +544,12 @@ impl<'a> Pe<'a> {
         page_flags_filtered(&self.headers, self.sections(), rva, |s| {
             !is_discardable_init(s)
         })
+    }
+
+    /// Coalesced half-open `[start_rva, end_rva)` executable section ranges
+    /// (`SCN_MEM_EXECUTE`) of this PE image.
+    pub fn exec_ranges(&self) -> [(u32, u32); modules::MAX_EXEC_RANGES] {
+        collect_exec_ranges(self.sections())
     }
 
     /// Lay the file out as it sits in memory: headers, then each section at

@@ -767,3 +767,46 @@ fn directory_entry_offset_mapped_raw_and_corruption_sweep() {
         }
     }
 }
+
+#[test]
+fn exec_ranges_collects_coalesces_and_handles_invalid_images() {
+    let file = Builder::new().build();
+    let pe = Pe::parse(&file).unwrap();
+    let ranges = pe.exec_ranges();
+    assert_eq!(ranges[0].0, TEXT);
+    assert!(ranges[0].1 > TEXT);
+    assert_eq!(ranges[1], (0, 0));
+
+    let (_, mapped_img) = mapped(&file);
+    assert_eq!(image_exec_ranges(&mapped_img), ranges);
+    // Truncated / malformed image yields all-zero ranges cleanly.
+    assert_eq!(image_exec_ranges(&[]), [(0, 0); modules::MAX_EXEC_RANGES]);
+    assert_eq!(
+        image_exec_ranges(&mapped_img[..16]),
+        [(0, 0); modules::MAX_EXEC_RANGES]
+    );
+
+    // Adjacent executable sections coalesce into a single range; >8 disjoint
+    // ranges clamp cleanly by extending the final entry.
+    let mut adj = [Section {
+        name: *b".text\0\0\0",
+        virt_size: 0x1000,
+        rva: 0x1000,
+        raw_size: 0x1000,
+        raw_off: 0,
+        characteristics: SCN_MEM_EXECUTE | SCN_MEM_READ,
+    }; 12];
+    adj[1].rva = 0x2000; // touches adj[0] -> coalesces into 0x1000..0x3000
+    adj[2].characteristics = SCN_MEM_READ; // non-exec -> skipped
+    adj[2].rva = 0x4000;
+    for (i, sec) in adj.iter_mut().enumerate().skip(3) {
+        sec.rva = ((i as u32) * 2 + 1) * 0x1000;
+    }
+    let coalesced = collect_exec_ranges(adj.into_iter());
+    assert_eq!(coalesced[0], (0x1000, 0x3000));
+    assert_eq!(coalesced[1], (0x7000, 0x8000));
+    assert_eq!(
+        coalesced[modules::MAX_EXEC_RANGES - 1].1,
+        adj[11].rva + 0x1000
+    );
+}
