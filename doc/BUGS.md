@@ -16,19 +16,23 @@ reading the log (`Unit::drain_events` in `kernel/arch/x86_64/amdvi.rs`)
 runs against an empty log, and the event decoder has host tests alone.
 Closing this needs hardware or an emulator that logs.
 
-## WinPE
+## Arm64
 
-### `x86_64-winpe-flat` can stall before its network card starts
+### `aarch64-soak-smp1` stalled once inside `po.setting-unregister` under QEMU TCG
 
-Twice in seven boots the guest went idle, every processor halted, after
-`DISPLAY\Default_Monitor` started and before `E1G60` did, and the scenario
-ran out of its 150 s. No hard error had been raised and nothing is typed
-that early, so something in the guest waited for a wakeup that did not come.
-Twenty-six consecutive boots since the size-binned pool allocator (16
-initial plus 10 additional consecutive stress boots at 43-49 s) did not show
-it, which may only be other timing. If it returns, `serial.times` says where
-it stopped and the x86-64 NMI hang dump now emits `HANG-THREAD` lines with
-every live thread's state and wait targets (`kernel/debug/mod.rs`).
+Once in 264 soak boots (1 of 44 `aarch64-soak-smp1` runs; 24/24 parallel
+follow-up runs and 220/220 SMP `smp2..smp8` runs passed), `aarch64-soak-smp1.14`
+under QEMU 8.2.2 TCG stopped producing serial output for 100.1 s immediately
+after `po.setting-callback:OK` while inside `po.setting-unregister` (which
+sleeps 30 ms via `KeDelayExecutionThread` on the single CPU, entering
+`idle_loop` -> `wfi`). At `120.000 s` when `tools/boot_test.py` timed out and
+queried QMP `info registers -a`, the guest woke up 3 ms later (`120.003 s`),
+immediately passed `po.setting-unregister:OK`, `po.coalescing:OK`, and
+`po.power-action:OK`, and entered `po.fx-register` (`pofx::logged`). This
+points to a missed/stalled virtual timer (`CNTV`, PPI 27) wakeup across `wfi`
+under heavy QEMU TCG host load (`kernel/arch/aarch64/clock.rs`,
+`kernel/arch/aarch64/switch.rs`). Keep an eye on `aarch64-soak-smp1` under
+QEMU TCG; capture `-d trace:arm_gt*` if it reproduces.
 
 ## Installed Windows 10 boot (`x86_64-win10-ntfs`)
 
@@ -77,24 +81,6 @@ with `0x80070005` (`E_ACCESSDENIED`): verified against Windows 10 19045.2006
 `0x80070005` when launched as non-PPL `SYSTEM`, because NK does not yet
 implement `PS_ATTRIBUTE_PROTECTION_LEVEL` / Protected Process Light trust
 levels (`TokenProcessTrustLevel` returns a null trust-level SID).
-
-### An object without references is used when `dwm.exe` ends
-
-Seen during long boots of an installed Windows 10 (~183–193 s in): bug check
-`0x18` (`REFERENCE_BY_POINTER`, `PointerCount == 0`) on a `RawInputManager`
-object (`type=RawInputManager`) inside `dwm.exe`'s exit path
-(`win32::on_process_exit` -> `W32pProcessCallout` -> `DestroyProcessInfo` ->
-`RIMOnProcessDestroy` -> `RIMUnregisterCurrentProcessForInput` ->
-`RIMLockExclusive` -> `ObReferenceObjectByPointer`). Root cause:
-`finalize_process_exit` (`kernel/process/user.rs`) closed `dwm.exe`'s handles
-(`close_all_handles`) *before* calling `win32::on_process_exit`, allowing
-`RawInputManager`'s `PointerCount` to reach 0 (with deferred deletion still
-pending before `RIMDeleteProcedure` unlinked it) while `W32pProcessCallout`
-walked `gObRimList`. Fixed by running `win32::on_process_exit` before
-`close_all_handles` (matching Windows `PspExitThread`: `PspExitProcess` ->
-`W32pProcessCallout(FALSE)` before `ObKillProcess`), guarded by a regression
-test in `ps.win32.lifetime`; keep open until Phase 4 prolonged Win10 stress
-confirms non-reproduction.
 
 ### System calls the boot asks for and NK does not answer
 
@@ -314,9 +300,10 @@ SACL when a descriptor is set (`lib/security/descriptor.rs`).
 
 ### Comments that name the pinned kernel without a source
 
-Many comments say that a rule is "the pinned kernel's" or name an internal
-Windows routine, and do not say whether a public symbol, a measurement or
-something else is behind it; `git grep -iE "pinned kernel's|ntoskrnl!"` lists
-them. Each needs its source stated, or the rule measured. Where `ntdll.dll`
-exports the same routine, as it does `RtlGenerate8dot3Name`
-(`lib/rtl/gen83.rs`), a program can measure it as `oracle/user/rtl.ps1` does.
+Some kernel comments still say that a rule is "the pinned kernel"'s without
+stating whether a public symbol, a measurement, or driver observation is behind
+it (`git grep -i "pinned kernel" -- kernel/`). (`lib/` comments and all
+`ntoskrnl!` / `pinned kernel's` references have been cleaned up, and
+`ntdll.dll`-mirrored routines such as `RtlGenerate8dot3Name` are measured in
+`oracle/user/`.) Each remaining kernel comment needs its source stated or the
+rule measured via a kernel conformance driver.
