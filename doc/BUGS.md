@@ -65,12 +65,18 @@ table layout has no public WDK header or PDB type definition.
 
 ### Services off the logon path end abnormally
 
-`WMIsvc.dll` (`0xc000070a`) and `trkwks.dll` (`0xc000003a`/`0xc0000034`) are
-fixed (WMI user-mode IOCTLs and `\Security` / `\Security\TRKWKS_EVENT`).
-Over a 230 s `x86_64-win10-ntfs` boot, `MsMpEng.exe`, `MpCmdRun.exe`, and
-`SearchFilterHost.exe` no longer fail; the remaining abnormal exits seen are
-`svchost.exe` (`Windows.StateRepository.dll`) with `0xc0000409` and
-`Upfc.exe` with `0x80070005`. Neither is reduced to a cause yet.
+`WMIsvc.dll` (`0xc000070a`), `trkwks.dll` (`0xc000003a`/`0xc0000034`), and
+`svchost.exe -k appmodel -p` (`Windows.StateRepository.dll`, `0xc0000409`) are
+fixed (WMI user-mode IOCTLs, `\Security` / `\Security\TRKWKS_EVENT`, and
+`Nt{Query,Set}InformationThread` classes `22`/`24`/`25`/`30`/`33`). Over a
+220 s `x86_64-win10-ntfs` boot, `MsMpEng.exe`, `MpCmdRun.exe`,
+`Windows.StateRepository.dll` (`svchost.exe -k appmodel -p`), and the earlier
+service crashes no longer occur. The remaining non-zero exit is `Upfc.exe`
+with `0x80070005` (`E_ACCESSDENIED`): verified against Windows 10 19045.2006
+(`tools/oracle.py`), `Upfc.exe /launchtype boot /cv ...` also exits
+`0x80070005` when launched as non-PPL `SYSTEM`, because NK does not yet
+implement `PS_ATTRIBUTE_PROTECTION_LEVEL` / Protected Process Light trust
+levels (`TokenProcessTrustLevel` returns a null trust-level SID).
 
 ### An object without references is used when `dwm.exe` ends
 

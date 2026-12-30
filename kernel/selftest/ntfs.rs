@@ -437,6 +437,67 @@ fn write_proof() -> Result<(), &'static str> {
         return Err("FileLinkInformation returned error");
     }
 
+    // Verify byte-range lock / unlock (`NtLockFile` / `NtUnlockFile`) on live NTFS.
+    {
+        let mut iosb = nk_ntabi::io::IO_STATUS_BLOCK {
+            Status: 0,
+            Information: 0,
+        };
+        let off: i64 = 0x4000_0000;
+        let len: i64 = 1;
+        // SAFETY: kernel-mode Zw calls with stack buffers on open handle `wh`.
+        let st_lock = unsafe {
+            crate::syscall::zw::ZwLockFile(
+                nk_ntabi::ob::Handle::from_u64(wh),
+                nk_ntabi::ob::Handle::NULL,
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+                core::ptr::from_mut(&mut iosb),
+                core::ptr::from_ref(&off),
+                core::ptr::from_ref(&len),
+                0,
+                1,
+                1,
+            )
+        };
+        if st_lock != STATUS_SUCCESS {
+            kprintln!("ntfs: ZwLockFile failed: {st_lock:#x}");
+            file::close(wh);
+            return Err("ZwLockFile failed on NTFS");
+        }
+        // SAFETY: unlocking the exact range locked above.
+        let st_unlock = unsafe {
+            crate::syscall::zw::ZwUnlockFile(
+                nk_ntabi::ob::Handle::from_u64(wh),
+                core::ptr::from_mut(&mut iosb),
+                core::ptr::from_ref(&off),
+                core::ptr::from_ref(&len),
+                0,
+            )
+        };
+        if st_unlock != STATUS_SUCCESS {
+            kprintln!("ntfs: ZwUnlockFile failed: {st_unlock:#x}");
+            file::close(wh);
+            return Err("ZwUnlockFile failed on NTFS");
+        }
+        // Unlocking again must return STATUS_RANGE_NOT_LOCKED.
+        // SAFETY: probing second unlock of already-unlocked range.
+        let st_unlock2 = unsafe {
+            crate::syscall::zw::ZwUnlockFile(
+                nk_ntabi::ob::Handle::from_u64(wh),
+                core::ptr::from_mut(&mut iosb),
+                core::ptr::from_ref(&off),
+                core::ptr::from_ref(&len),
+                0,
+            )
+        };
+        if st_unlock2 != STATUS_RANGE_NOT_LOCKED {
+            kprintln!("ntfs: second ZwUnlockFile returned {st_unlock2:#x}, expected 0xc000007e");
+            file::close(wh);
+            return Err("second ZwUnlockFile did not return STATUS_RANGE_NOT_LOCKED");
+        }
+    }
+
     file::flush(wh).ok();
     file::close(wh);
 

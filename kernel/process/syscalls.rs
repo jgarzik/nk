@@ -207,6 +207,24 @@ pub(crate) fn set_information_thread(
             }
             ThreadSetInput::IdealProcessor(information.read::<u32>()?)
         }
+        ThreadSet::IoPriority => {
+            if length != 4 {
+                return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
+            }
+            ThreadSetInput::IoPriority(information.read::<u32>()?)
+        }
+        ThreadSet::PagePriority => {
+            if length != 4 {
+                return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
+            }
+            ThreadSetInput::PagePriority(information.read::<u32>()?)
+        }
+        ThreadSet::ActualBasePriority => {
+            if length != 4 {
+                return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
+            }
+            ThreadSetInput::ActualBasePriority(information.read::<i32>()?)
+        }
         ThreadSet::GroupInformation => {
             if length as usize != size_of::<nk_ntabi::interrupt::GROUP_AFFINITY>() {
                 return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));

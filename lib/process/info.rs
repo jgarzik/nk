@@ -261,7 +261,11 @@ pub enum ThreadQuery {
     HideFromDebugger,
     IdealProcessor,
     IsTerminated,
+    IoPriority,
+    PagePriority,
+    ActualBasePriority,
     GroupInformation,
+    IdealProcessorEx,
     NameInformation,
 }
 
@@ -277,7 +281,11 @@ impl ThreadQuery {
             17 => Some(Self::HideFromDebugger),
             18 => Some(Self::IdealProcessor),
             20 => Some(Self::IsTerminated),
-            25 => Some(Self::GroupInformation),
+            22 => Some(Self::IoPriority),
+            24 => Some(Self::PagePriority),
+            25 => Some(Self::ActualBasePriority),
+            30 => Some(Self::GroupInformation),
+            33 => Some(Self::IdealProcessorEx),
             38 => Some(Self::NameInformation),
             _ => None,
         }
@@ -293,6 +301,9 @@ pub enum ThreadSet {
     ZeroTlsCell,
     HideFromDebugger,
     IdealProcessor,
+    IoPriority,
+    PagePriority,
+    ActualBasePriority,
     GroupInformation,
     IdealProcessorEx,
     NameInformation,
@@ -308,7 +319,10 @@ impl ThreadSet {
             10 => Some(Self::ZeroTlsCell),
             17 => Some(Self::HideFromDebugger),
             18 => Some(Self::IdealProcessor),
-            25 => Some(Self::GroupInformation),
+            22 => Some(Self::IoPriority),
+            24 => Some(Self::PagePriority),
+            25 => Some(Self::ActualBasePriority),
+            30 => Some(Self::GroupInformation),
             33 => Some(Self::IdealProcessorEx),
             38 => Some(Self::NameInformation),
             _ => None,
@@ -431,9 +445,38 @@ mod tests {
 
         assert_eq!(ThreadQuery::from_raw(12), Some(ThreadQuery::AmILastThread));
         assert_eq!(ThreadQuery::from_raw(20), Some(ThreadQuery::IsTerminated));
+        assert_eq!(ThreadQuery::from_raw(22), Some(ThreadQuery::IoPriority));
+        assert_eq!(ThreadQuery::from_raw(24), Some(ThreadQuery::PagePriority));
+        assert_eq!(
+            ThreadQuery::from_raw(25),
+            Some(ThreadQuery::ActualBasePriority),
+            "class 25 (0x19) is ThreadActualBasePriority"
+        );
+        assert_eq!(
+            ThreadQuery::from_raw(30),
+            Some(ThreadQuery::GroupInformation),
+            "class 30 (0x1E) is ThreadGroupInformation"
+        );
+        assert_eq!(
+            ThreadQuery::from_raw(33),
+            Some(ThreadQuery::IdealProcessorEx),
+            "class 33 (0x21) is ThreadIdealProcessorEx"
+        );
         assert_eq!(ThreadQuery::from_raw(999), None);
 
         assert_eq!(ThreadSet::from_raw(10), Some(ThreadSet::ZeroTlsCell));
+        assert_eq!(ThreadSet::from_raw(22), Some(ThreadSet::IoPriority));
+        assert_eq!(ThreadSet::from_raw(24), Some(ThreadSet::PagePriority));
+        assert_eq!(
+            ThreadSet::from_raw(25),
+            Some(ThreadSet::ActualBasePriority),
+            "class 25 (0x19) is ThreadActualBasePriority"
+        );
+        assert_eq!(
+            ThreadSet::from_raw(30),
+            Some(ThreadSet::GroupInformation),
+            "class 30 (0x1E) is ThreadGroupInformation"
+        );
         assert_eq!(ThreadSet::from_raw(38), Some(ThreadSet::NameInformation));
         assert_eq!(ThreadSet::from_raw(999), None);
 
