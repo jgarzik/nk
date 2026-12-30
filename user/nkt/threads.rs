@@ -332,6 +332,12 @@ fn suspend_counts(log: &mut Log) {
 fn rights(log: &mut Log) {
     static SPIN: Shared = Shared::new();
     let thread = start(nkt_spin, &SPIN, true);
+    // Raise the suspend count to 2 before probing `THREAD_RESUME` (`0x1000`),
+    // which denies `NtSuspendThread` and allows `NtResumeThread`: starting at
+    // 1 would let that probe drop the count to 0, letting the thread enter
+    // `ntdll!LdrpInitializeThread` right before `NtTerminateThread` kills it
+    // (which can orphan `LdrpLoaderLock` and deadlock every later thread).
+    suspend(thread);
     let (_, context) = get(thread, INTEGER);
     write!(log, "NKT thread.rights:").ok();
     for access in [0x2, 0x8, 0x10, 0x800, 0x1000] {
@@ -355,7 +361,7 @@ fn rights(log: &mut Log) {
             set(limited, &context) == 0,
         ];
         if ok[0] != ok[1] {
-            // Leave the count at one.
+            // Leave the count at two.
             if ok[0] {
                 resume(thread);
             } else {
@@ -375,6 +381,7 @@ fn rights(log: &mut Log) {
     // SAFETY: a thread that never ran, ended and closed.
     unsafe {
         NtTerminateThread(thread, 0);
+        let _ = wait_ms(thread, 5000);
         NtClose(thread);
     }
 }
@@ -683,12 +690,14 @@ unsafe extern "system" fn nkt_leave_other(shared: *mut c_void) -> u32 {
 }
 
 static WOKEN: AtomicU32 = AtomicU32::new(0);
+static SLEEPER_READY: AtomicU32 = AtomicU32::new(0);
 
 /// Sleep alertably, and record how the sleep ended.
 ///
 /// # Safety
 /// None: it is a thread's start routine.
 unsafe extern "system" fn sleeper(_: *mut c_void) -> u32 {
+    SLEEPER_READY.store(1, Ordering::Release);
     let long = -600_000_000i64;
     // SAFETY: the interval outlives the call.
     let status = unsafe { NtDelayExecution(1, &raw const long) };
@@ -701,6 +710,8 @@ static STOP: AtomicU32 = AtomicU32::new(0);
 static ASKED: AtomicU32 = AtomicU32::new(0);
 static ANSWERED: AtomicU32 = AtomicU32::new(0);
 static BUSY: AtomicU64 = AtomicU64::new(0);
+static BUSY_READY: AtomicU32 = AtomicU32::new(0);
+static ASKER_READY: AtomicU32 = AtomicU32::new(0);
 
 /// A user APC with nothing to do.
 ///
@@ -714,6 +725,7 @@ unsafe extern "system" fn nothing(_: *mut c_void, _: *mut c_void, _: *mut c_void
 /// # Safety
 /// None: it is a thread's start routine.
 unsafe extern "system" fn busy_with_apcs(_: *mut c_void) -> u32 {
+    BUSY_READY.store(1, Ordering::Release);
     let now = 0i64;
     while STOP.load(Ordering::Acquire) == 0 {
         // SAFETY: an APC for this thread itself, and an interval that
@@ -758,6 +770,7 @@ unsafe extern "system" fn busy_with_apcs(_: *mut c_void) -> u32 {
 /// # Safety
 /// None: it is a thread's start routine.
 unsafe extern "system" fn asker(_: *mut c_void) -> u32 {
+    ASKER_READY.store(1, Ordering::Release);
     let busy = core::ptr::with_exposed_provenance_mut(BUSY.load(Ordering::Acquire) as usize);
     let mut done = 0;
     while STOP.load(Ordering::Acquire) == 0 {
@@ -795,9 +808,17 @@ fn crossing(log: &mut Log) {
         }
         thread
     };
+    BUSY_READY.store(0, Ordering::Release);
+    ASKER_READY.store(0, Ordering::Release);
     let busy = make(busy_with_apcs);
     BUSY.store(busy.expose_provenance() as u64, Ordering::Release);
     let asks = make(asker);
+    // Wait until both threads have exited `ntdll!LdrpInitializeThread` so
+    // round 1's `suspend(busy)` cannot freeze `busy` while holding
+    // `LdrpLoaderLock` and block `asks` before it reaches `asker`.
+    while BUSY_READY.load(Ordering::Acquire) == 0 || ASKER_READY.load(Ordering::Acquire) == 0 {
+        sleep_ms(1);
+    }
     let mut stuck = 0;
     for round in 1..=ROUNDS {
         ASKED.store(round, Ordering::Release);
@@ -838,6 +859,7 @@ fn crossing(log: &mut Log) {
 }
 
 fn alert_resume(log: &mut Log) {
+    SLEEPER_READY.store(0, Ordering::Release);
     let mut thread: Handle = core::ptr::null_mut();
     // SAFETY: a thread of this test, joined and closed below.
     unsafe {
@@ -855,7 +877,10 @@ fn alert_resume(log: &mut Log) {
             core::ptr::null_mut(),
         );
     }
-    sleep_ms(100);
+    while SLEEPER_READY.load(Ordering::Acquire) == 0 {
+        sleep_ms(1);
+    }
+    sleep_ms(50);
     suspend(thread);
     let alerted = count(thread, NtAlertResumeThread);
     let ended = wait_ms(thread, 5000);
