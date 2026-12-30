@@ -103,7 +103,7 @@ object::open_by_name(path, root_handle, access, mode)
   type opted into `delete_at_dispatch: true` ([LOCKING.md](../LOCKING.md)).
 - **Namespace and sessions:** Boot seeds `\Device`, `\Driver`, `\FileSystem`,
   `\GLOBAL??` (with the links `Global` and `GLOBALROOT` in it),
-  `\BaseNamedObjects`, `\KernelObjects`, `\DosDevices -> \??`,
+  `\BaseNamedObjects`, `\KernelObjects`, `\Security`, `\DosDevices -> \??`,
   `\UMDFCommunicationPorts`, and per-session `\Sessions\<id>\BaseNamedObjects`.
 - **DOS device maps** (`kernel/object/dos_devices.rs`): `\??` is no entry of
   the root but the directory of whoever asks: `\GLOBAL??` for SYSTEM's logon

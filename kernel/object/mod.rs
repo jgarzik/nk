@@ -150,7 +150,7 @@ const fn own(options: Options) -> Options {
 /// `smss.exe`, not `ntoskrnl.exe`.) `\GLOBAL??` is the first, since a
 /// shadow has to be older than the directory it is behind, and any other
 /// directory may be made a process's DOS device map.
-const DIRECTORIES: [&str; 9] = [
+const DIRECTORIES: [&str; 10] = [
     "GLOBAL??",
     "ArcName",
     "Device",
@@ -160,7 +160,14 @@ const DIRECTORIES: [&str; 9] = [
     "BaseNamedObjects",
     "KernelObjects",
     "Callback",
+    "Security",
 ];
+
+/// Windows 10 19045.2006 SDDL measured on `\Security`:
+/// SYSTEM gets `DIRECTORY_ALL_ACCESS` (`0xF000F`), Built-in Administrators get
+/// `READ_CONTROL | DIRECTORY_QUERY | DIRECTORY_TRAVERSE` (`0x20003`), and
+/// Everyone gets `DIRECTORY_TRAVERSE` (`0x2`).
+const SECURITY_DIRECTORY_SDDL: &str = "O:BAG:SYD:(A;;0xf000f;;;SY)(A;;0x20003;;;BA)(A;;0x2;;;WD)";
 
 fn status(error: Error) -> NtError {
     match error {
@@ -407,6 +414,7 @@ pub(crate) fn init() -> Result<(), &'static str> {
     const NO_MEMORY: &str = "no memory for the object namespace";
     let public_sd = crate::security::public_directory_sd().ok_or(NO_MEMORY)?;
     let bno_sd = crate::security::base_named_objects_sd().ok_or(NO_MEMORY)?;
+    let security_sd = nk_security::sddl::parse(SECURITY_DIRECTORY_SDDL).map_err(|_| NO_MEMORY)?;
     let root = object::create_in_place(object::InitValue(object::DirectoryBody::zeroed()))
         .ok_or(NO_MEMORY)?
         .into_typed_raw()
@@ -432,6 +440,8 @@ pub(crate) fn init() -> Result<(), &'static str> {
         .cast::<u8>();
         let sd = if dir_name == "BaseNamedObjects" {
             &bno_sd
+        } else if dir_name == "Security" {
+            &security_sd
         } else {
             &public_sd
         };
@@ -3033,6 +3043,9 @@ mod embedded_tests {
             };
             if !is_directory(&root) || !is_directory(&device) || root == device {
                 return Err("the root and \\Device are not two directory objects");
+            }
+            if !is_directory(&find("\\Security")) {
+                return Err("\\Security boot directory is missing");
             }
             if find("\\DEVICE") != device || find("\\device") != device {
                 return Err("a directory was not found whatever the case of its name");
