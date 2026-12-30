@@ -31,7 +31,7 @@ pub(super) struct WmiState {
 
 /// Pending user-mode `IOCTL_WMI_RECEIVE_NOTIFICATIONS` waiters and buffered
 /// WMI events per open `WmiGuid` event block.
-static WMI_NOTIF: SpinLock<rules::NotificationHub> =
+pub(crate) static WMI_NOTIF: SpinLock<rules::NotificationHub> =
     SpinLock::new(Rank::TableLeaf, rules::NotificationHub::new());
 
 /// The devices registered, and the requests owed them.
@@ -449,17 +449,23 @@ unsafe fn complete_notification_delivery(irp_ptr: *mut IRP, delivery: rules::Not
 /// Fan out a kernel WMI event (`IoWMIWriteEvent`) to matching open user-mode
 /// `WmiGuid` event blocks and wake any pending `IOCTL_WMI_RECEIVE_NOTIFICATIONS`
 /// IRPs (callable at `<= DISPATCH_LEVEL`).
-pub(super) fn deliver_wmi_event(guid: [u8; 16], provider_id: u32, payload: &[u8]) {
-    let completions = WMI_NOTIF
+///
+/// Returns `false` if no waiter was woken and at least one open consumer failed
+/// to receive or buffer the event due to OOM (allowing `IoWMIWriteEvent` to
+/// return `STATUS_INSUFFICIENT_RESOURCES` without freeing the caller's block).
+pub(super) fn deliver_wmi_event(guid: [u8; 16], provider_id: u32, payload: &[u8]) -> bool {
+    let outcome = WMI_NOTIF
         .lock()
         .publish_event(guid, provider_id, payload, |irp_addr| {
             // SAFETY: `irp_addr` is a pended IRP held in `WMI_NOTIF`.
             unsafe { irp::clear_cancel_routine(irp_addr as *mut IRP) }
         });
-    for (irp_addr, delivery) in completions {
+    let had_completions = !outcome.completions.is_empty();
+    for (irp_addr, delivery) in outcome.completions {
         // SAFETY: `clear_cancel_routine` returned `true` inside `publish_event`.
         unsafe { complete_notification_delivery(irp_addr as *mut IRP, delivery) };
     }
+    had_completions || !outcome.oom
 }
 
 /// Outcome of querying registered providers for `IRP_MN_QUERY_ALL_DATA`.
@@ -1001,7 +1007,10 @@ fn open_guid_ioctl(
     let attrs = nk_object::handles::Attributes::requested(captured.attributes());
     let kernel_handle =
         !mode.is_user() && (captured.attributes() & nk_ntabi::ob::OBJ_KERNEL_HANDLE != 0);
-    if (code == IOCTL_WMI_OPEN_GUID_FOR_EVENTS || (granted & WMIGUID_NOTIFICATION) != 0)
+    // Register for event buffering only when the caller was actually granted
+    // `WMIGUID_NOTIFICATION`; unprivileged opens granted only e.g. `0x800`
+    // (`TRACELOG_REGISTER_GUIDS`) cannot drain events and must not buffer them.
+    if (granted & WMIGUID_NOTIFICATION) != 0
         && !WMI_NOTIF.lock().register_block(obj.as_ptr().addr(), guid)
     {
         return (STATUS_INSUFFICIENT_RESOURCES, 0);

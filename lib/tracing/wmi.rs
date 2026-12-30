@@ -228,9 +228,13 @@ impl Registry {
 /// and safety cap for `IOCTL_WMI_RECEIVE_NOTIFICATIONS` (`0x228144`).
 pub const WMI_RECEIVE_MIN_IN: usize = 16;
 pub const WMI_RECEIVE_MAX_HANDLES: usize = 1024;
+/// Maximum open `WmiGuid` event blocks tracked simultaneously by
+/// [`NotificationHub`] (caps kernel memory held by event consumers).
+pub const MAX_OPEN_EVENT_BLOCKS: usize = 512;
 /// Maximum queued WMI events retained per open `WmiGuid` event block.
 pub const MAX_QUEUED_EVENTS_PER_BLOCK: usize = 16;
-/// Maximum WMI event payload size buffered for user-mode notification delivery.
+/// Maximum WMI event payload size buffered for user-mode notification delivery
+/// (matches Windows' default 64 KiB WMI `MaxEventSize`).
 pub const MAX_EVENT_PAYLOAD_BYTES: usize = 64 * 1024;
 
 /// Validation error from [`parse_receive_notifications_input`].
@@ -301,6 +305,16 @@ pub enum NotificationDelivery {
     },
 }
 
+/// Outcome of [`NotificationHub::publish_event`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublishOutcome {
+    /// Claimed pending IRPs ready for completion outside the hub lock.
+    pub completions: Vec<(usize, NotificationDelivery)>,
+    /// True if an open consumer for the event's GUID could neither wake a
+    /// waiter nor buffer the event due to allocation failure.
+    pub oom: bool,
+}
+
 struct QueuedEvent {
     provider_id: u32,
     payload: Vec<u8>,
@@ -334,11 +348,19 @@ impl NotificationHub {
         }
     }
 
+    /// Number of currently registered open `WmiGuid` event blocks.
+    pub fn block_count(&self) -> usize {
+        self.blocks.len()
+    }
+
     /// Track an open `WmiGuid` event block so events fired before or during
     /// `IOCTL_WMI_RECEIVE_NOTIFICATIONS` are buffered for it.
     pub fn register_block(&mut self, block_addr: usize, guid: [u8; 16]) -> bool {
         if self.blocks.iter().any(|b| b.block_addr == block_addr) {
             return true;
+        }
+        if self.blocks.len() >= MAX_OPEN_EVENT_BLOCKS {
+            return false;
         }
         if self.blocks.try_reserve(1).is_err() {
             return false;
@@ -419,11 +441,21 @@ impl NotificationHub {
 
     /// Claim and remove all pending waiters belonging to `file_object` for
     /// `IRP_MJ_CLEANUP`. `claim` must atomically clear the IRP's cancel routine;
-    /// only IRPs for which `claim(irp)` returns `true` are returned for completion.
+    /// capacity in the returned vector is reserved *before* removing and
+    /// claiming each waiter so low memory can never orphan a claimed IRP.
     pub fn drain_file_waiters(
         &mut self,
         file_object: usize,
+        claim: impl FnMut(usize) -> bool,
+    ) -> Vec<usize> {
+        self.drain_file_waiters_with(file_object, claim, |v| v.try_reserve(1).is_ok())
+    }
+
+    fn drain_file_waiters_with(
+        &mut self,
+        file_object: usize,
         mut claim: impl FnMut(usize) -> bool,
+        mut reserve: impl FnMut(&mut Vec<usize>) -> bool,
     ) -> Vec<usize> {
         let mut owned = Vec::new();
         let mut i = 0;
@@ -431,8 +463,13 @@ impl NotificationHub {
             if let Some(w) = self.waiters.get(i)
                 && w.file_object == file_object
             {
+                if !reserve(&mut owned) {
+                    // Leave remaining waiters armed and queued rather than
+                    // clearing a cancel routine we cannot return to complete.
+                    break;
+                }
                 let removed = self.waiters.remove(i);
-                if claim(removed.irp) && owned.try_reserve(1).is_ok() {
+                if claim(removed.irp) {
                     owned.push(removed.irp);
                 }
             } else {
@@ -447,10 +484,21 @@ impl NotificationHub {
 
     /// Claim and remove all pending waiters watching `block_addr` when its last
     /// handle closes (Windows completes them with `STATUS_INVALID_HANDLE`).
+    /// Capacity is reserved before removing and claiming each waiter so low
+    /// memory can never orphan a claimed IRP.
     pub fn on_block_closed(
         &mut self,
         block_addr: usize,
+        claim: impl FnMut(usize) -> bool,
+    ) -> Vec<usize> {
+        self.on_block_closed_with(block_addr, claim, |v| v.try_reserve(1).is_ok())
+    }
+
+    fn on_block_closed_with(
+        &mut self,
+        block_addr: usize,
         mut claim: impl FnMut(usize) -> bool,
+        mut reserve: impl FnMut(&mut Vec<usize>) -> bool,
     ) -> Vec<usize> {
         let mut owned = Vec::new();
         let mut i = 0;
@@ -458,8 +506,11 @@ impl NotificationHub {
             if let Some(w) = self.waiters.get(i)
                 && w.watched_blocks.contains(&block_addr)
             {
+                if !reserve(&mut owned) {
+                    break;
+                }
                 let removed = self.waiters.remove(i);
-                if claim(removed.irp) && owned.try_reserve(1).is_ok() {
+                if claim(removed.irp) {
                     owned.push(removed.irp);
                 }
             } else {
@@ -490,21 +541,48 @@ impl NotificationHub {
     /// Publish a kernel WMI event (`IoWMIWriteEvent`) to every open event block
     /// matching `guid`.
     ///
-    /// For each matching block, wakes a live waiter watching it (validated via
-    /// `claim(irp)`) with either [`NotificationDelivery::Event`] or
-    /// [`NotificationDelivery::TooSmall`] (buffering the event for retry), or
-    /// buffers the event on the block when no waiter is currently pending.
+    /// For each matching block, reserves completion-list and payload-copy
+    /// storage *before* removing or claiming a waiter so allocation failure
+    /// never clears a cancel routine on an IRP that cannot be completed.
     pub fn publish_event(
         &mut self,
         guid: [u8; 16],
         provider_id: u32,
         payload: &[u8],
+        claim: impl FnMut(usize) -> bool,
+    ) -> PublishOutcome {
+        self.publish_event_with(
+            guid,
+            provider_id,
+            payload,
+            claim,
+            |v| v.try_reserve(1).is_ok(),
+            |bytes| {
+                let mut copy = Vec::new();
+                copy.try_reserve_exact(bytes.len()).ok()?;
+                copy.extend_from_slice(bytes);
+                Some(copy)
+            },
+        )
+    }
+
+    fn publish_event_with(
+        &mut self,
+        guid: [u8; 16],
+        provider_id: u32,
+        payload: &[u8],
         mut claim: impl FnMut(usize) -> bool,
-    ) -> Vec<(usize, NotificationDelivery)> {
+        mut reserve_completion: impl FnMut(&mut Vec<(usize, NotificationDelivery)>) -> bool,
+        mut alloc_payload: impl FnMut(&[u8]) -> Option<Vec<u8>>,
+    ) -> PublishOutcome {
         if payload.len() < WNODE_HEADER_SIZE || payload.len() > MAX_EVENT_PAYLOAD_BYTES {
-            return Vec::new();
+            return PublishOutcome {
+                completions: Vec::new(),
+                oom: false,
+            };
         }
         let mut completions = Vec::new();
+        let mut oom = false;
         let size_needed = u32::try_from(payload.len()).unwrap_or(u32::MAX);
         for block in &mut self.blocks {
             if block.guid != guid {
@@ -514,62 +592,72 @@ impl NotificationHub {
             let mut delivered = false;
             let mut i = 0;
             while i < self.waiters.len() {
-                if let Some(w) = self.waiters.get(i)
-                    && w.watched_blocks.contains(&addr)
-                {
-                    let waiter = self.waiters.remove(i);
-                    if !claim(waiter.irp) {
-                        // Cancel routine won this IRP; keep looking for a live waiter.
-                        continue;
-                    }
-                    if payload.len() <= waiter.out_len {
-                        let mut copy = Vec::new();
-                        if copy.try_reserve_exact(payload.len()).is_ok()
-                            && completions.try_reserve(1).is_ok()
-                        {
-                            copy.extend_from_slice(payload);
-                            completions.push((waiter.irp, NotificationDelivery::Event(copy)));
-                            delivered = true;
-                        }
-                    } else if completions.try_reserve(1).is_ok() {
-                        // Buffer for caller's resized retry, then wake with WNODE_TOO_SMALL.
-                        Self::buffer_on_block(block, provider_id, payload);
-                        completions.push((
-                            waiter.irp,
-                            NotificationDelivery::TooSmall {
-                                guid,
-                                provider_id,
-                                size_needed,
-                            },
-                        ));
-                        delivered = true;
-                    }
+                let Some(waiter_out_len) = self
+                    .waiters
+                    .get(i)
+                    .filter(|w| w.watched_blocks.contains(&addr))
+                    .map(|w| w.out_len)
+                else {
+                    i = i.saturating_add(1);
+                    continue;
+                };
+                // Reserve all output memory BEFORE removing the waiter and
+                // BEFORE calling `claim(irp)` (which clears the cancel routine).
+                if !reserve_completion(&mut completions) {
+                    oom = true;
                     break;
                 }
-                i = i.saturating_add(1);
+                let delivery = if payload.len() <= waiter_out_len {
+                    let Some(copy) = alloc_payload(payload) else {
+                        oom = true;
+                        break;
+                    };
+                    NotificationDelivery::Event(copy)
+                } else {
+                    NotificationDelivery::TooSmall {
+                        guid,
+                        provider_id,
+                        size_needed,
+                    }
+                };
+                let waiter = self.waiters.remove(i);
+                if !claim(waiter.irp) {
+                    // Cancel routine won this IRP; keep looking for a live waiter.
+                    continue;
+                }
+                if matches!(delivery, NotificationDelivery::TooSmall { .. })
+                    && !Self::buffer_on_block(block, provider_id, payload)
+                {
+                    oom = true;
+                }
+                completions.push((waiter.irp, delivery));
+                delivered = true;
+                break;
             }
-            if !delivered {
-                Self::buffer_on_block(block, provider_id, payload);
+            if !delivered && !Self::buffer_on_block(block, provider_id, payload) {
+                oom = true;
             }
         }
         if self.waiters.is_empty() {
             self.waiters.shrink_to_fit();
         }
-        completions
+        PublishOutcome { completions, oom }
     }
 
-    fn buffer_on_block(block: &mut OpenEventBlock, provider_id: u32, payload: &[u8]) {
+    fn buffer_on_block(block: &mut OpenEventBlock, provider_id: u32, payload: &[u8]) -> bool {
         if block.events.len() >= MAX_QUEUED_EVENTS_PER_BLOCK {
             let _ = block.events.remove(0);
         }
         let mut copy = Vec::new();
-        if copy.try_reserve_exact(payload.len()).is_ok() && block.events.try_reserve(1).is_ok() {
-            copy.extend_from_slice(payload);
-            block.events.push(QueuedEvent {
-                provider_id,
-                payload: copy,
-            });
+        if copy.try_reserve_exact(payload.len()).is_err() || block.events.try_reserve(1).is_err() {
+            return false;
         }
+        copy.extend_from_slice(payload);
+        block.events.push(QueuedEvent {
+            provider_id,
+            payload: copy,
+        });
+        true
     }
 }
 
@@ -1078,7 +1166,11 @@ mod tests {
         assert!(hub.register_block(0x1000, guid));
 
         let ev = vec![0x55u8; 80];
-        assert!(hub.publish_event(guid, 7, &ev, |_| true).is_empty());
+        assert!(
+            hub.publish_event(guid, 7, &ev, |_| true)
+                .completions
+                .is_empty()
+        );
         assert_eq!(
             hub.try_dequeue_for(&[0x1000], 56),
             Some(NotificationDelivery::TooSmall {
@@ -1096,8 +1188,9 @@ mod tests {
         assert!(hub.enqueue_waiter(0xAAA, 0xF1, 128, vec![0x1000]));
         assert!(hub.enqueue_waiter(0xBBB, 0xF1, 56, vec![0x1000]));
         let woken = hub.publish_event(guid, 9, &ev, |irp| irp != 0xAAA);
+        assert!(!woken.oom);
         assert_eq!(
-            woken,
+            woken.completions,
             vec![(
                 0xBBB,
                 NotificationDelivery::TooSmall {
@@ -1114,7 +1207,7 @@ mod tests {
 
         assert!(hub.enqueue_waiter(0xCCC, 0xF1, 128, vec![0x1000]));
         assert_eq!(
-            hub.publish_event(guid, 9, &ev, |_| true),
+            hub.publish_event(guid, 9, &ev, |_| true).completions,
             vec![(0xCCC, NotificationDelivery::Event(ev.clone()))]
         );
 
@@ -1130,12 +1223,13 @@ mod tests {
 
         let other_guid = [0xCD; 16];
         assert!(hub.register_block(0x2000, other_guid));
+        assert_eq!(hub.block_count(), 2);
         assert_eq!(hub.try_dequeue_for(&[0x9999, 0x2000], 128), None);
         assert!(hub.enqueue_waiter(0xFFE, 0xF1, 128, vec![0x2000]));
         assert!(hub.enqueue_waiter(0xFFF, 0xF1, 128, vec![0x1000]));
         // Publishing for `guid` skips the `other_guid` block and non-matching `0xFFE` waiter.
         assert_eq!(
-            hub.publish_event(guid, 2, &ev, |_| true),
+            hub.publish_event(guid, 2, &ev, |_| true).completions,
             vec![(0xFFF, NotificationDelivery::Event(ev.clone()))]
         );
         // Closing `0x1000` leaves `0xFFE` (watching `0x2000`) intact.
@@ -1149,10 +1243,92 @@ mod tests {
         }
         assert!(hub.remove_block(0x1000, |_| true).is_empty());
         assert!(hub.remove_block(0x2000, |_| true).is_empty());
-        assert!(hub.publish_event(guid, 1, &[0u8; 8], |_| true).is_empty());
+        assert_eq!(hub.block_count(), 0);
         assert!(
-            hub.publish_event(guid, 1, &vec![0u8; MAX_EVENT_PAYLOAD_BYTES + 1], |_| true)
+            hub.publish_event(guid, 1, &[0u8; 8], |_| true)
+                .completions
                 .is_empty()
         );
+        assert!(
+            hub.publish_event(guid, 1, &vec![0u8; MAX_EVENT_PAYLOAD_BYTES + 1], |_| true)
+                .completions
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn low_memory_never_orphans_claimed_irps_and_enforces_block_cap() {
+        let mut hub = NotificationHub::new();
+        let guid = [0x42; 16];
+        for i in 0..MAX_OPEN_EVENT_BLOCKS {
+            assert!(hub.register_block(0x1000 + i * 8, guid));
+        }
+        // Cap rejects excess registrations without disturbing existing blocks.
+        assert!(!hub.register_block(0x9999_0000, guid));
+        assert_eq!(hub.block_count(), MAX_OPEN_EVENT_BLOCKS);
+        for i in 1..MAX_OPEN_EVENT_BLOCKS {
+            assert!(hub.remove_block(0x1000 + i * 8, |_| true).is_empty());
+        }
+        assert_eq!(hub.block_count(), 1);
+
+        let ev = vec![0x77u8; 80];
+        assert!(hub.enqueue_waiter(0xC001, 0xF1, 128, vec![0x1000]));
+
+        // 1) Reservation failure on completions vec must NOT claim or remove the waiter.
+        let mut claimed = 0usize;
+        let r1 = hub.publish_event_with(
+            guid,
+            1,
+            &ev,
+            |_| {
+                claimed += 1;
+                true
+            },
+            |_| false,
+            |b| Some(b.to_vec()),
+        );
+        assert!(r1.oom && r1.completions.is_empty() && claimed == 0);
+
+        // 2) Payload allocation failure must NOT claim or remove the waiter.
+        let r2 = hub.publish_event_with(
+            guid,
+            1,
+            &ev,
+            |_| {
+                claimed += 1;
+                true
+            },
+            |v| v.try_reserve(1).is_ok(),
+            |_| None,
+        );
+        assert!(r2.oom && r2.completions.is_empty() && claimed == 0);
+
+        // 3) Reservation failure in drain_file_waiters / on_block_closed must NOT claim.
+        assert!(
+            hub.drain_file_waiters_with(
+                0xF1,
+                |_| {
+                    claimed += 1;
+                    true
+                },
+                |_| false
+            )
+            .is_empty()
+        );
+        assert!(
+            hub.on_block_closed_with(
+                0x1000,
+                |_| {
+                    claimed += 1;
+                    true
+                },
+                |_| false
+            )
+            .is_empty()
+        );
+        assert_eq!(claimed, 0);
+
+        // Waiter is still intact and cleanly drainable once memory recovers.
+        assert_eq!(hub.drain_file_waiters(0xF1, |_| true), vec![0xC001]);
     }
 }

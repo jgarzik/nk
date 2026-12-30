@@ -3118,6 +3118,9 @@ fn verify_wmi_data_device_query_and_wait() -> Result<(), &'static str> {
     let _ = crate::syscall::nt::NtClose(h_evt_nosync);
     let _ = crate::syscall::nt::NtClose(h_query);
     let _ = crate::syscall::nt::NtClose(dev_h);
+    if result.is_ok() && crate::testhooks::wmi_notif_block_count() != 0 {
+        return Err("WMI notification block leaked after closing all WmiGuid handles");
+    }
     result
 }
 

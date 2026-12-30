@@ -15,6 +15,11 @@ pub(crate) fn hard_errors_told() -> bool {
     !crate::executive::harderror::NOTICES.lock().telling
 }
 
+/// Current number of open `WmiGuid` event blocks registered in `WMI_NOTIF`.
+pub(crate) fn wmi_notif_block_count() -> usize {
+    crate::io::wmi::WMI_NOTIF.lock().block_count()
+}
+
 /// Pool `(blocks, bytes)` held by the cached `NtGetMUIRegistryInfo` table and
 /// `locale.nls` lookup index, which live for the boot once populated.
 pub(crate) fn locale_storage() -> (usize, usize) {

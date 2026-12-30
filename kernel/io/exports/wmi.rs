@@ -389,15 +389,15 @@ pub(crate) unsafe extern "C" fn IoWMIQueryAllData(
 }
 
 /// [`IoWMIWriteEvent`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iowmiwriteevent):
-/// fire a WMI event. Nobody has asked for any, so the event is dropped:
-/// the block, which is the kernel's from the moment it says yes, is
-/// freed. Windows frees it from a worker thread a moment later; no
-/// driver can tell.
+/// fire a WMI event (`WNODE_HEADER`), fanning it out to any open user-mode
+/// `WmiGuid` event consumers and waking pending
+/// `IOCTL_WMI_RECEIVE_NOTIFICATIONS` IRPs.
 ///
-/// An event marked as a trace event (`WNODE_FLAG_TRACED_GUID`) goes to
-/// the trace session its header names, and stays the caller's: there
-/// is no session (`STATUS_INVALID_HANDLE`), after Windows' two checks
-/// of its size.
+/// On success, the kernel takes ownership of `event` and frees the pool block.
+/// On failure (invalid size, payload exceeding Windows' 64 KiB default
+/// `MaxEventSize`, `WNODE_FLAG_TRACED_GUID`, or low memory before delivery),
+/// returns an error status and leaves `event` owned by the caller as the DDI
+/// requires.
 ///
 /// # Safety
 /// `event` is a pool block that begins with a `WNODE_HEADER`. Called at
@@ -427,38 +427,41 @@ pub(crate) unsafe extern "C" fn IoWMIWriteEvent(event: *mut c_void) -> NTSTATUS 
             return STATUS_INVALID_HANDLE;
         }
     }
+    let size_usize = size as usize;
+    if size_usize < size_of::<WNODE_HEADER>() {
+        return STATUS_BUFFER_TOO_SMALL;
+    }
+    if size_usize > nk_tracing::wmi::MAX_EVENT_PAYLOAD_BYTES {
+        return STATUS_BUFFER_OVERFLOW;
+    }
     if let Some((block_len, _)) = pool::info(event.addr()) {
-        let size_usize = size as usize;
-        if size_usize >= size_of::<WNODE_HEADER>()
-            && size_usize <= block_len
-            && size_usize <= nk_tracing::wmi::MAX_EVENT_PAYLOAD_BYTES
-        {
-            let prov_slot = header
-                .wrapping_byte_add(core::mem::offset_of!(WNODE_HEADER, ProviderId))
-                .cast::<u32>();
-            let guid_slot = header
-                .wrapping_byte_add(core::mem::offset_of!(WNODE_HEADER, Guid))
-                .cast::<[u8; 16]>();
-            // SAFETY: `event` is a verified pool block holding at least `size_of::<WNODE_HEADER>()` bytes.
-            let provider_id = unsafe { prov_slot.read_unaligned() };
-            // SAFETY: `event` is a verified pool block holding at least `size_of::<WNODE_HEADER>()` bytes.
-            let guid = unsafe { guid_slot.read_unaligned() };
-            let mut payload = Vec::new();
-            if payload.try_reserve_exact(size_usize).is_ok() {
-                // SAFETY: `size_usize <= block_len` and `payload` has reserved `size_usize` bytes.
-                unsafe {
-                    core::ptr::copy_nonoverlapping(
-                        event.cast::<u8>(),
-                        payload.as_mut_ptr(),
-                        size_usize,
-                    );
-                }
-                // SAFETY: all `size_usize` bytes were initialized by `copy_nonoverlapping`.
-                unsafe {
-                    payload.set_len(size_usize);
-                }
-                deliver_wmi_event(guid, provider_id, &payload);
-            }
+        if size_usize > block_len {
+            return STATUS_INVALID_PARAMETER;
+        }
+        let prov_slot = header
+            .wrapping_byte_add(core::mem::offset_of!(WNODE_HEADER, ProviderId))
+            .cast::<u32>();
+        let guid_slot = header
+            .wrapping_byte_add(core::mem::offset_of!(WNODE_HEADER, Guid))
+            .cast::<[u8; 16]>();
+        // SAFETY: `event` is a verified pool block holding at least `size_of::<WNODE_HEADER>()` bytes.
+        let provider_id = unsafe { prov_slot.read_unaligned() };
+        // SAFETY: `event` is a verified pool block holding at least `size_of::<WNODE_HEADER>()` bytes.
+        let guid = unsafe { guid_slot.read_unaligned() };
+        let mut payload = Vec::new();
+        if payload.try_reserve_exact(size_usize).is_err() {
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+        // SAFETY: `size_usize <= block_len` and `payload` has reserved `size_usize` bytes.
+        unsafe {
+            core::ptr::copy_nonoverlapping(event.cast::<u8>(), payload.as_mut_ptr(), size_usize);
+        }
+        // SAFETY: all `size_usize` bytes were initialized by `copy_nonoverlapping`.
+        unsafe {
+            payload.set_len(size_usize);
+        }
+        if !deliver_wmi_event(guid, provider_id, &payload) {
+            return STATUS_INSUFFICIENT_RESOURCES;
         }
     }
     // SAFETY: per the contract; anything but a pool block stops the

@@ -1237,6 +1237,7 @@ mod x64 {
                                 wmi_blk_ptr.add(1).write(0x800);
                                 wmi_blk_ptr.add(2).write(0);
                             }
+                            let notif_before = crate::testhooks::wmi_notif_block_count();
                             let allow = as_user_mode(|| {
                                 // SAFETY: valid user pointers in `user_page`.
                                 unsafe {
@@ -1254,6 +1255,8 @@ mod x64 {
                                     )
                                 }
                             });
+                            let notif_registered_unpriv =
+                                crate::testhooks::wmi_notif_block_count() != notif_before;
                             // SAFETY: reading handle returned in `WMIOPENGUIDBLOCK.Handle`.
                             let bu_h = unsafe { wmi_blk_ptr.add(2).read() };
                             if allow == STATUS_SUCCESS && bu_h != 0 {
@@ -1264,7 +1267,12 @@ mod x64 {
                                 });
                             }
                             crate::security::exports::PsRevertToSelf();
-                            (deny, allow)
+                            let allow_ok = if notif_registered_unpriv {
+                                STATUS_UNSUCCESSFUL
+                            } else {
+                                allow
+                            };
+                            (deny, allow_ok)
                         } else {
                             (st_imp, st_imp)
                         }
