@@ -34,6 +34,7 @@ pub(crate) fn register_object_types() {
     // SAFETY: called once during single-threaded early boot before concurrent object creation.
     unsafe {
         object::Kind::<WaitCompletionPacket>::new().register(TypeProcedures {
+            close: Some(wcp_closed),
             delete: Some(wcp_deleted),
             delete_at_dispatch: true,
             ..Default::default()
@@ -174,6 +175,27 @@ pub(crate) unsafe fn fire_wcp(wcp: *mut WaitCompletionPacket) {
     // Release the self-reference taken when `wait_block` was linked.
     // SAFETY: matched with `wcp_ref.clone_ref().into_typed_raw()` in `NtAssociateWaitCompletionPacket`.
     drop(unsafe { ObRef::<WaitCompletionPacket>::adopt_typed(wcp) });
+}
+
+/// `WAIT_COMPLETION_PACKET_TYPE`'s close procedure: when the last handle to a
+/// wait completion packet closes, cancel any active wait association so the
+/// self-reference cycle (`wcp -> target -> wcp.wait_block`) is broken and no
+/// stale completion posts after handle close (matching Windows 10 19045.2006).
+///
+/// # Safety
+/// Called by OB with a live `WaitCompletionPacket` object pointer.
+pub(crate) unsafe extern "C" fn wcp_closed(
+    _process: *mut c_void,
+    object: *mut c_void,
+    _process_handle_count: usize,
+    system_handle_count: usize,
+) {
+    if system_handle_count != 1 {
+        return;
+    }
+    // SAFETY: OB holds a live reference across `CloseProcedure`.
+    let wcp = unsafe { &*object.cast::<WaitCompletionPacket>() };
+    let _ = cancel_wcp_object(wcp).ok();
 }
 
 /// `WAIT_COMPLETION_PACKET_TYPE`'s delete procedure.
@@ -381,12 +403,18 @@ pub(crate) fn cancel_wait_completion_packet(
     _remove_signaled_packet: u8,
 ) -> NtResult {
     let wcp_ref = handle::lookup::<WaitCompletionPacket, WcpModifyState>(wcp_handle, rq)?;
+    cancel_wcp_object(&wcp_ref)
+}
+
+/// Cancel an active association on `wcp`, unlinking its wait block and dropping
+/// its self-reference and target/IOCP references outside all locks.
+fn cancel_wcp_object(wcp: &WaitCompletionPacket) -> NtResult {
     // Hold `op_lock` across peek + unlink + state clear so no concurrent
     // associate can write `wait_block`, and drop all `ObRef`s AFTER `op_lock`.
     let (res, target_ref, dropped_iocp, dropped_target) = {
-        let _op = wcp_ref.op_lock.lock();
+        let _op = wcp.op_lock.lock();
         let (target_ref, snap_gen): (Option<ObRef>, u64) = {
-            let guard = wcp_ref.state.lock();
+            let guard = wcp.state.lock();
             if !guard.associated {
                 return Err(nk_ntabi::nt_err!(STATUS_CANCELLED));
             }
@@ -401,14 +429,14 @@ pub(crate) fn cancel_wait_completion_packet(
         let unlinked = {
             // SAFETY: `target_hdr` is a live dispatcher object held by `target_ref`.
             let lock = unsafe { ObjectLock::take(target_hdr) };
-            let block = wcp_ref.wait_block.as_ptr();
+            let block = wcp.wait_block.as_ptr();
             // SAFETY: `op_lock` prevents concurrent associate; `lock` serializes dispatcher state.
             let state = unsafe { (*block).BlockState };
             // SAFETY: `op_lock` prevents concurrent associate; `lock` serializes dispatcher state.
             let obj = unsafe { (*block).Object };
             if state == WAIT_BLOCK_ACTIVE
                 && obj == target_hdr.cast()
-                && wcp_ref.wait_gen.load(Ordering::Acquire) == snap_gen
+                && wcp.wait_gen.load(Ordering::Acquire) == snap_gen
             {
                 // SAFETY: `block` is active and linked on `target_hdr` under `lock`.
                 unsafe { lock.unlink(block) };
@@ -418,7 +446,7 @@ pub(crate) fn cancel_wait_completion_packet(
             }
         };
         let (dropped_iocp, dropped_target) = if unlinked {
-            let mut guard = wcp_ref.state.lock();
+            let mut guard = wcp.state.lock();
             if guard.generation == snap_gen {
                 guard.associated = false;
                 (guard.iocp.take(), guard.target.take())
@@ -435,7 +463,9 @@ pub(crate) fn cancel_wait_completion_packet(
     drop(target_ref);
     if res {
         // SAFETY: balances the self-reference taken when `wait_block` was linked.
-        drop(unsafe { ObRef::<WaitCompletionPacket>::adopt_typed(wcp_ref.as_ptr()) });
+        drop(unsafe {
+            ObRef::<WaitCompletionPacket>::adopt_typed(core::ptr::from_ref(wcp).cast_mut())
+        });
         Ok(NtSuccess::SUCCESS)
     } else {
         Ok(NtSuccess::PENDING)

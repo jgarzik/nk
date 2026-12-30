@@ -2787,6 +2787,77 @@ fn verify_wmi_data_device_query_and_wait() -> Result<(), &'static str> {
                 &raw mut already,
             )
         };
+        // Also verify closing an associated `WaitCompletionPacket` without an
+        // explicit `NtCancelWaitCompletionPacket` unlinks the wait, prevents
+        // stale IOCP posting on subsequent signal, and leaks zero pool blocks
+        // (matching Windows 10 19045.2006).
+        let mut wcp2 = Handle::NULL;
+        let mut ev_wcp = Handle::NULL;
+        // SAFETY: stack handles.
+        let st_wcp2 = unsafe {
+            crate::syscall::nt::NtCreateWaitCompletionPacket(
+                &raw mut wcp2,
+                0x001F_0003,
+                core::ptr::null_mut(),
+            )
+        };
+        // SAFETY: stack handles.
+        let st_ev2 = unsafe {
+            crate::syscall::nt::NtCreateEvent(
+                &raw mut ev_wcp,
+                0x001F_0003,
+                core::ptr::null_mut(),
+                0,
+                0,
+            )
+        };
+        if st_wcp2 != STATUS_SUCCESS || st_ev2 != STATUS_SUCCESS {
+            if !wcp2.is_null() {
+                let _ = crate::syscall::nt::NtClose(wcp2);
+            }
+            if !ev_wcp.is_null() {
+                let _ = crate::syscall::nt::NtClose(ev_wcp);
+            }
+            let _ = crate::syscall::nt::NtClose(wcp);
+            let _ = crate::syscall::nt::NtClose(iocp);
+            return Err("failed to create WCP/Event for close-cancellation test");
+        }
+        let mut already2 = 0xFFu8;
+        // SAFETY: live IOCP, WCP, and Event handles.
+        let st_assoc2 = unsafe {
+            crate::syscall::nt::NtAssociateWaitCompletionPacket(
+                wcp2,
+                iocp,
+                ev_wcp,
+                0x1234usize as *mut c_void,
+                core::ptr::null_mut(),
+                0,
+                0,
+                &raw mut already2,
+            )
+        };
+        let _ = crate::syscall::nt::NtClose(wcp2);
+        let mut prev_state = 0i32;
+        // SAFETY: live Event handle and stack out-param.
+        let _ = unsafe { crate::syscall::nt::NtSetEvent(ev_wcp, &raw mut prev_state) };
+        let mut key_out: *mut c_void = core::ptr::null_mut();
+        let mut apc_out: *mut c_void = core::ptr::null_mut();
+        let mut rem_iosb = IO_STATUS_BLOCK {
+            Status: 0,
+            Information: 0,
+        };
+        let mut zero_rem = 0i64;
+        // SAFETY: live IOCP handle and stack out-params.
+        let st_rem = unsafe {
+            crate::syscall::nt::NtRemoveIoCompletion(
+                iocp,
+                &raw mut key_out,
+                &raw mut apc_out,
+                &raw mut rem_iosb,
+                &raw mut zero_rem,
+            )
+        };
+        let _ = crate::syscall::nt::NtClose(ev_wcp);
         let st_cancel = if st_assoc == STATUS_SUCCESS {
             crate::syscall::nt::NtCancelWaitCompletionPacket(wcp, 0)
         } else {
@@ -2794,8 +2865,14 @@ fn verify_wmi_data_device_query_and_wait() -> Result<(), &'static str> {
         };
         let _ = crate::syscall::nt::NtClose(wcp);
         let _ = crate::syscall::nt::NtClose(iocp);
-        if st_assoc != STATUS_SUCCESS || already != 0 || st_cancel != STATUS_SUCCESS {
-            return Err("NtAssociateWaitCompletionPacket on WmiGuid failed or reported signaled");
+        if st_assoc != STATUS_SUCCESS
+            || already != 0
+            || st_cancel != STATUS_SUCCESS
+            || st_assoc2 != STATUS_SUCCESS
+            || already2 != 0
+            || st_rem != STATUS_TIMEOUT
+        {
+            return Err("NtAssociateWaitCompletionPacket on WmiGuid or WCP close-cancel failed");
         }
 
         // 2) `IOCTL_WMI_QUERY_ALL_DATA` validation edge cases.
