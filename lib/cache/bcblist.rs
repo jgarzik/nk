@@ -88,30 +88,6 @@ impl<const N: usize> BcbList for [Entry; N] {
     }
 }
 
-impl BcbList for alloc::vec::Vec<Entry> {
-    #[inline]
-    fn len(&self) -> usize {
-        self.len()
-    }
-
-    #[inline]
-    fn get(&self, index: usize) -> Entry {
-        self[index]
-    }
-}
-
-impl<T: BcbList + ?Sized> BcbList for &T {
-    #[inline]
-    fn len(&self) -> usize {
-        (**self).len()
-    }
-
-    #[inline]
-    fn get(&self, index: usize) -> Entry {
-        (**self).get(index)
-    }
-}
-
 /// First index in `list` (sorted by `offset`) whose `offset > target`.
 ///
 /// Used both by [`find`] and as the sorted insertion index for a new BCB at
@@ -291,8 +267,21 @@ mod tests {
     #[test]
     fn dirty_run_into_aborts_cleanly_when_emitter_declines() {
         let list = [e(0x1000, 0x1200, true), e(0x1200, 0x1400, true)];
+        let slice: &[Entry] = &list;
+        assert!(!BcbList::is_empty(slice));
+        assert!(BcbList::is_empty(&[][..]));
+        assert_eq!(find(slice, r(0x1000, 0x1200)), Ok(0));
         assert_eq!(
             dirty_run_into(&list, FileOffset::ZERO, 0x1000, |_| false),
+            None
+        );
+        // Decline on the second member of a coalesced run.
+        let mut calls = 0usize;
+        assert_eq!(
+            dirty_run_into(&list, FileOffset::ZERO, 0x1000, |_| {
+                calls += 1;
+                calls == 1
+            }),
             None
         );
     }

@@ -692,11 +692,11 @@ pub(crate) struct AddressSpace {
 /// architecture's OS-available copy-on-write bit.
 pub(crate) fn valid_user_pte(pa: Pa, prot: Prot, cow: bool) -> u64 {
     let arch_pt = arch::pt_arch();
-    let mut entry = arch::KernelPte::leaf(&arch_pt, pa, 0, prot);
+    let mut entry = arch_pt.leaf(pa, 0, prot);
     if cow {
-        entry = entry.with_cow(&arch_pt);
+        entry |= arch_pt.cow_bit();
     }
-    entry.raw()
+    entry
 }
 
 /// Walk the 4-level page table rooted at `root` and return the raw 64-bit leaf

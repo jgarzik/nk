@@ -451,4 +451,50 @@ mod tests {
         assert!(t.conflicts(1000 * 10 + 2, 1, true));
         assert!(!t.conflicts(1000 * 10 + 6, 3, true));
     }
+
+    #[test]
+    fn ending_byte_get_at_unlock_single_and_empty_paths() {
+        let mut t = LockTable::new();
+        assert!(t.is_empty());
+        assert_eq!(t.get_at(0), None);
+        assert!(t.allows_access(0, 0, 1, 0, true));
+
+        let ex1 = lock(10, 5, true, 1, 1);
+        let ex2 = lock(20, 5, true, 1, 1);
+        let sh1 = lock(30, 5, false, 2, 2);
+        let zero = lock(30, 0, false, 2, 3);
+        assert_eq!(ex1.ending_byte(), 14);
+        assert_eq!(zero.ending_byte(), 30);
+        assert!(!zero.overlaps(30, 5));
+
+        t.try_insert(ex1).unwrap();
+        t.try_insert(ex2).unwrap();
+        t.try_insert(sh1).unwrap();
+        t.try_insert(zero).unwrap();
+        assert!(!t.is_empty());
+        // Enumerate across both exclusive and shared arrays (`zero` inserts before `sh1` at start 30).
+        assert_eq!(t.get_at(0), Some(ex1));
+        assert_eq!(t.get_at(1), Some(ex2));
+        assert_eq!(t.get_at(2), Some(zero));
+        assert_eq!(t.get_at(3), Some(sh1));
+        assert_eq!(t.get_at(4), None);
+
+        // Access across two exclusive locks owned by same (proc, key).
+        assert!(t.allows_access(10, 20, 1, 1, true));
+
+        // unlock_single miss on exclusive (wrong key / wrong start) and hit on exclusive.
+        assert_eq!(t.unlock_single(10, 5, 0x1000, 1, 999), None);
+        assert_eq!(t.unlock_single(12, 5, 0x1000, 1, 1), None);
+        assert_eq!(t.unlock_single(10, 5, 0x1000, 1, 1), Some(ex1));
+
+        // unlock_single skips non-matching shared entry (`zero`) at same start before finding `sh1`.
+        assert_eq!(t.unlock_single(30, 5, 0x1000, 2, 999), None);
+        assert_eq!(t.unlock_single(30, 5, 0x1000, 2, 2), Some(sh1));
+
+        // unlock_matching with collect = None and non-matching owner.
+        assert!(!t.unlock_matching(0x1000, 99, None, None));
+        assert!(t.unlock_matching(0x1000, 2, None, None));
+        assert!(t.unlock_matching(0x1000, 1, None, None));
+        assert!(t.is_empty());
+    }
 }

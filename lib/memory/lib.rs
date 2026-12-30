@@ -31,5 +31,5 @@ pub mod section;
 pub mod space;
 pub mod vad;
 
-pub use addr::{DecodedPte, Pa, PageCount, Pfn, ProtoPte, Pte};
+pub use addr::{Pa, PageCount, Pfn, ProtoPte};
 pub const PAGE_SIZE: u64 = 4096;

@@ -57,17 +57,6 @@ impl FileOffset {
     }
 
     #[inline]
-    pub const fn checked_distance_from(self, start: Self) -> Option<u64> {
-        self.0.checked_sub(start.0)
-    }
-
-    #[inline]
-    pub const fn align_down(self, align: u64) -> Self {
-        debug_assert!(align.is_power_of_two());
-        Self(self.0 & !(align - 1))
-    }
-
-    #[inline]
     pub const fn checked_align_up(self, align: u64) -> Option<Self> {
         match self.0.checked_next_multiple_of(align) {
             Some(v) => Some(Self(v)),
@@ -441,8 +430,16 @@ mod tests {
         assert_eq!(a.view_index(), 0);
         assert_eq!(a.in_view_offset(), 0x1234);
         assert_eq!(a.view_floor(), FileOffset::ZERO);
+        assert_eq!(a.as_i64(), 0x1234);
+        assert_eq!(a.checked_sub(0x234), Some(FileOffset::new(0x1000)));
         assert_eq!(FileOffset::MAX.checked_add(1), None);
         assert_eq!(FileOffset::ZERO.checked_sub(1), None);
+        assert_eq!(FileOffset::MAX.saturating_add(1), FileOffset::MAX);
+        assert_eq!(FileOffset::ZERO.saturating_sub(1), FileOffset::ZERO);
+        assert_eq!(FileOffset::MAX.checked_align_up(PAGE_SIZE), None);
+        assert_eq!(alloc::format!("{a:?}"), "FileOffset(0x1234)");
+        assert_eq!(alloc::format!("{a:x}"), "1234");
+        assert_eq!(FileRange::from_len(FileOffset::MAX, 1), None);
 
         let r1 = FileRange::from_len(FileOffset::new(0x1000), 0x2000).unwrap();
         let r2 = FileRange::from_len(FileOffset::new(0x1800), 0x400).unwrap();
@@ -513,6 +510,22 @@ mod tests {
             )
             .unwrap()
         );
+        // Range starting at view boundary and range overflowing align_up clamp cleanly.
+        let at_start = FileRange::from_len(FileOffset::ZERO, 0x100).unwrap();
+        assert_eq!(
+            bcb_extent(at_start, true),
+            FileRange::new(FileOffset::ZERO, FileOffset::new(PAGE_SIZE)).unwrap()
+        );
+        let at_max = FileRange::new(FileOffset::new(u64::MAX - 0x10), FileOffset::MAX).unwrap();
+        assert_eq!(
+            bcb_extent(at_max, true),
+            FileRange::new(
+                FileOffset::new(u64::MAX - 0x10).page_floor(),
+                FileOffset::MAX
+            )
+            .unwrap()
+        );
+        assert_eq!(alloc::format!("{at_start:?}"), "[0x0..0x100)");
     }
 
     #[test]
@@ -580,6 +593,28 @@ mod tests {
                     sector_offset: FileOffset::new(1536),
                     zero_offset: 0,
                     zero_len: 164,
+                }),
+            }
+        );
+
+        // Lead + trail with no aligned middle.
+        let lead_and_trail = sector_zero_plan(
+            FileRange::new(FileOffset::new(400), FileOffset::new(600)).unwrap(),
+            512,
+        );
+        assert_eq!(
+            lead_and_trail,
+            SectorZeroPlan::Multi {
+                lead: Some(PartialSector {
+                    sector_offset: FileOffset::ZERO,
+                    zero_offset: 400,
+                    zero_len: 112,
+                }),
+                middle: None,
+                trail: Some(PartialSector {
+                    sector_offset: FileOffset::new(512),
+                    zero_offset: 0,
+                    zero_len: 88,
                 }),
             }
         );

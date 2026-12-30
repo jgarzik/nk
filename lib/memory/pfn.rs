@@ -187,16 +187,6 @@ impl PfnEntry {
         self.flags & flag != 0
     }
 
-    #[inline]
-    pub const fn pte(&self) -> u64 {
-        self.pte
-    }
-
-    #[inline]
-    pub const fn original_pte(&self) -> ProtoPte {
-        self.original_pte
-    }
-
     /// The validated [`ProtoBacking`] for this frame if it is a prototype
     /// section page (`flag::PROTOTYPE`), else `None`.
     #[inline]
@@ -1038,5 +1028,69 @@ mod tests {
         // Rotating a non-modified frame is a no-op returning false.
         assert!(!d.rotate_modified(p(0)));
         d.check().unwrap();
+    }
+
+    #[test]
+    fn modified_no_write_rotation_write_retry_and_error_guards() {
+        let mut e = [PfnEntry::FREE; 8];
+        let mut d = db(&mut e);
+        assert_eq!(d.len(), PageCount::new(8));
+        assert!(!d.is_empty());
+        assert!(PfnDb::new(&mut []).is_empty());
+        assert_eq!(d.first_modified_no_write(), None);
+
+        let b1 = backing(0x1000, 0x401);
+        assert_eq!(b1.pte(), 0x1000);
+        assert_eq!(b1.original_pte(), ProtoPte::from_raw(0x401));
+        for pfn in [1u64, 2] {
+            d.allocate(p(pfn), backing(0x1000 * pfn, 0x400 + pfn), false);
+            assert!(!d.is_pinned(p(pfn)));
+            d.reference(p(pfn)).unwrap();
+            assert!(d.is_pinned(p(pfn)));
+            d.dereference(p(pfn), true, false).unwrap();
+            assert!(!d.mark_modified_relist(p(pfn), true));
+            d.unshare(p(pfn), true, false).unwrap();
+        }
+        assert_eq!(d.first_modified_no_write(), Some((p(1), b1)));
+        assert!(d.rotate_modified_no_write(p(1)));
+        assert!(!d.rotate_modified_no_write(p(0)));
+        assert_eq!(order(&d, Location::ModifiedNoWrite), [2, 1]);
+
+        // begin_write with clear_modified=false and finish_write with restore_modified=true.
+        d.begin_write(p(2), false).unwrap();
+        assert!(d.get(p(2)).has(flag::MODIFIED | flag::WRITE_IN_PROGRESS));
+        d.finish_write(p(2), true);
+        assert!(d.get(p(2)).has(flag::MODIFIED));
+        assert!(!d.get(p(2)).has(flag::WRITE_IN_PROGRESS));
+        // relist on non-listed (Transition) frame is a no-op.
+        d.relist(p(2), true);
+        assert_eq!(
+            d.dereference(p(2), true, false),
+            Ok(Some(Location::ModifiedNoWrite))
+        );
+        d.check().unwrap();
+
+        // Kernel pin/unpin error guards.
+        assert!(d.pin_kernel(p(0)).is_err());
+        assert!(d.unpin_kernel(p(0)).is_err());
+        d.kernel_allocate(p(5));
+        assert!(d.unpin_kernel(p(5)).is_err());
+
+        // check() detects every structural violation.
+        d.allocate(p(6), backing(0x6000, 0x406), false);
+        d.get_mut(p(6)).location = Location::Transition as u8;
+        assert!(d.check().is_err());
+        d.get_mut(p(6)).location = Location::Active as u8;
+        d.get_mut(p(6)).flags |= flag::READ_IN_PROGRESS;
+        assert!(d.check().is_err());
+        d.get_mut(p(6)).flags &= !flag::READ_IN_PROGRESS;
+        d.get_mut(p(6)).flink = 1;
+        assert!(d.check().is_err());
+        d.get_mut(p(6)).flink = NONE;
+        d.get_mut(p(1)).blink = 99;
+        assert!(d.check().is_err());
+        d.get_mut(p(1)).blink = NONE;
+        d.lists[Location::ModifiedNoWrite.list().unwrap()].count = 0;
+        assert!(d.check().is_err());
     }
 }

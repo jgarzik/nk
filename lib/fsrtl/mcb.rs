@@ -4,7 +4,7 @@
 //!
 //! # As Windows keeps it
 //!
-//! The pinned kernel keeps an array of pairs, `{ NextVbn, Lbn }`, both
+//! Windows keeps an array of pairs, `{ NextVbn, Lbn }`, both
 //! 32-bit: run `i` covers the VBNs from the previous pair's `NextVbn`
 //! (0 for the first) up to its own, and starts at `Lbn`; an `Lbn` of
 //! `0xFFFFFFFF` is a hole. The 64-bit numbers of the exports are cut to
@@ -49,11 +49,6 @@ impl Vbn {
     #[inline]
     pub const fn raw(self) -> u32 {
         self.0
-    }
-
-    #[inline]
-    pub const fn to_i64(self) -> i64 {
-        self.0 as i64
     }
 
     #[inline]
@@ -112,11 +107,6 @@ impl Lbn {
     #[inline]
     pub const fn raw(self) -> u32 {
         self.0
-    }
-
-    #[inline]
-    pub const fn to_i64(self) -> i64 {
-        self.0 as i64
     }
 
     #[inline]
@@ -201,18 +191,6 @@ impl McbPairs for [Pair] {
     }
 }
 
-impl<const N: usize> McbPairs for [Pair; N] {
-    #[inline]
-    fn len(&self) -> usize {
-        N
-    }
-
-    #[inline]
-    fn get(&self, index: usize) -> Pair {
-        self[index]
-    }
-}
-
 impl McbPairs for Vec<Pair> {
     #[inline]
     fn len(&self) -> usize {
@@ -222,18 +200,6 @@ impl McbPairs for Vec<Pair> {
     #[inline]
     fn get(&self, index: usize) -> Pair {
         self[index]
-    }
-}
-
-impl<T: McbPairs + ?Sized> McbPairs for &T {
-    #[inline]
-    fn len(&self) -> usize {
-        (**self).len()
-    }
-
-    #[inline]
-    fn get(&self, index: usize) -> Pair {
-        (**self).get(index)
     }
 }
 
@@ -566,9 +532,28 @@ mod tests {
             }
         }
         let t = Table([p(4, HOLE), p(10, 50)]);
+        assert!(!t.is_empty());
+        assert!(McbPairs::is_empty(&[][..]));
         assert_eq!(lookup(&t, v(6)).unwrap().lbn, Some(l(52)));
         assert_eq!(last(&t), Some((v(9), Some(l(55)), 1)));
         assert_eq!(run(&t, 0), Some((v(0), None, 4)));
         assert_eq!(run(&t, 1), Some((v(4), Some(l(50)), 6)));
+
+        // Slice McbPairs, truncation from i64, overflow, Debug, and adjacent hole merging.
+        let slice: &[Pair] = &[p(4, HOLE), p(10, 50)];
+        assert_eq!(lookup(slice, v(6)).unwrap().lbn, Some(l(52)));
+        assert_eq!(Vbn::from_i64_trunc(0x1_0000_0005), v(5));
+        assert_eq!(Lbn::from_i64_trunc(0x2_0000_0007), l(7));
+        assert_eq!(v(u32::MAX).checked_add(1), None);
+        assert_eq!(l(u32::MAX).checked_add(1), None);
+        assert_eq!(v(0).checked_sub_u32(1), None);
+        assert_eq!(add(slice, v(u32::MAX), l(0), 2), None);
+        assert_eq!(add(slice, v(0), l(u32::MAX), 2), None);
+        assert_eq!(alloc::format!("{:?}", v(0x10)), "Vbn(0x10)");
+        assert_eq!(alloc::format!("{:?}", l(0x20)), "Lbn(0x20)");
+        assert_eq!(alloc::format!("{:?}", Lbn::HOLE), "Lbn(HOLE)");
+        // Removing next to an existing hole merges the two holes.
+        let merged_holes = remove(slice, v(4), 2);
+        assert_eq!(merged_holes, [p(6, HOLE), p(10, 52)]);
     }
 }

@@ -333,13 +333,13 @@ mod tests {
         let (_, pages) =
             build_image_page_descs(0x3000, 0x400, backing.len() as u64, sections, false).unwrap();
 
-        let mut out = [0xAAu8; 16];
-        read_unrelocated_image(&pages, 0x1FFC, &mut out, |off, dst| -> Result<(), ()> {
+        let mut read = |off: u64, dst: &mut [u8]| -> Result<(), u32> {
             let start = off as usize;
             dst.copy_from_slice(&backing[start..start + dst.len()]);
             Ok(())
-        })
-        .unwrap();
+        };
+        let mut out = [0xAAu8; 16];
+        read_unrelocated_image(&pages, 0x1FFC, &mut out, &mut read).unwrap();
         // First 4 bytes from end of page 1 (file_off 0x400 + 0xFFC = 0x13FC)
         assert_eq!(&out[0..4], &backing[0x13FC..0x1400]);
         // Next 4 bytes from start of page 2 (file_off 0x1400..0x1404)
@@ -349,10 +349,19 @@ mod tests {
 
         // Out-of-bounds read fails cleanly
         assert_eq!(
-            read_unrelocated_image(&pages, 0x2FF8, &mut out, |_, _| -> Result<(), ()> {
-                Ok(())
-            }),
+            read_unrelocated_image(&pages, 0x2FF8, &mut out, &mut read),
             Err(ImageReadError::OutOfBounds)
+        );
+
+        // Pure BSS page (off >= copy_len) zero-fills without calling read_at,
+        // and source I/O errors propagate as ImageReadError::Source.
+        let mut bss = [0x55u8; 8];
+        let mut fail_read = |_: u64, _: &mut [u8]| -> Result<(), u32> { Err(42) };
+        read_unrelocated_image(&pages, 0x2100, &mut bss, &mut fail_read).unwrap();
+        assert_eq!(bss, [0u8; 8]);
+        assert_eq!(
+            read_unrelocated_image(&pages, 0x1000, &mut bss, &mut fail_read),
+            Err(ImageReadError::Source(42))
         );
     }
 }
