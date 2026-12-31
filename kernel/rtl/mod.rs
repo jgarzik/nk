@@ -64,10 +64,16 @@ pub(crate) unsafe fn copy_unicode(us: *const UNICODE_STRING) -> alloc::vec::Vec<
 /// top-level export boundary (no uncovered outer thread RAII guards), freeing
 /// the heap buffer if reading caller memory raises an SEH exception.
 ///
+/// Returns `Err(NtError::new(STATUS_INSUFFICIENT_RESOURCES))` if the heap
+/// reservation fails so callers never confuse out-of-memory with an empty
+/// string.
+///
 /// # Safety
 /// `us` must be null or point to a `UNICODE_STRING` whose buffer holds
 /// `Length` bytes.
-pub(crate) unsafe fn copy_unicode_guarded(us: *const UNICODE_STRING) -> alloc::vec::Vec<u16> {
+pub(crate) unsafe fn copy_unicode_guarded(
+    us: *const UNICODE_STRING,
+) -> Result<alloc::vec::Vec<u16>, nk_ntabi::status::NtError> {
     crate::kcore::seh::drop_on_unwind_preserving_user(
         core::cell::RefCell::new(alloc::vec::Vec::<u16>::new()),
         |cell| {
@@ -76,12 +82,14 @@ pub(crate) unsafe fn copy_unicode_guarded(us: *const UNICODE_STRING) -> alloc::v
             let mut buf = cell.borrow_mut();
             let (len, _) = units.size_hint();
             if buf.try_reserve_exact(len).is_err() {
-                return alloc::vec::Vec::new();
+                return Err(nk_ntabi::status::NtError::new(
+                    nk_ntabi::status::STATUS_INSUFFICIENT_RESOURCES,
+                ));
             }
             for u in units {
                 buf.push(u);
             }
-            core::mem::take(&mut *buf)
+            Ok(core::mem::take(&mut *buf))
         },
     )
 }

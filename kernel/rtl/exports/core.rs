@@ -246,7 +246,10 @@ pub(crate) unsafe extern "C" fn RtlDeriveCapabilitySidsFromName(
         ));
     }
     // SAFETY: per the contract; `copy_unicode_guarded` frees on source fault.
-    let mut upper = unsafe { copy_unicode_guarded(name) };
+    let mut upper = match unsafe { copy_unicode_guarded(name) } {
+        Ok(v) => v,
+        Err(err) => return err.as_raw(),
+    };
     for u in &mut upper {
         *u = crate::lib::rtl::upcase::upcase_char(*u);
     }
@@ -878,98 +881,110 @@ pub(crate) unsafe extern "C" fn RtlFormatMessage(
     if message_format.is_null() || buffer.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    let mut src_units = alloc::vec::Vec::new();
-    let mut p = message_format;
-    loop {
-        // SAFETY: caller guarantees `message_format` is a readable NUL-terminated UTF-16 string.
-        let ch = unsafe { p.read_unaligned() };
-        if ch == 0 {
-            break;
-        }
-        src_units.push(ch);
-        p = p.wrapping_add(1);
-    }
-    let Ok(mut out_units) = crate::rt::try_vec_with_capacity::<u16>(src_units.len() + 1) else {
-        return nk_ntabi::status::STATUS_INSUFFICIENT_RESOURCES;
-    };
-    let _ = arguments_are_an_array;
-    let mut oom = false;
-    crate::lib::rtl::message::format_message(
-        &src_units,
-        ignore_inserts != 0 || arguments.is_null(),
-        |idx, sink| {
-            // SAFETY: caller-provided argument array or va_list slot for `%1`..`%9`.
-            let ptr = unsafe { arguments.wrapping_add(idx).read_unaligned() };
-            if ptr == 0 {
-                return;
-            }
-            if ansi != 0 {
-                let mut s = ptr as *const u8;
-                loop {
-                    // SAFETY: caller supplied NUL-terminated ANSI insert.
-                    let b = unsafe { s.read() };
-                    if b == 0 {
-                        break;
-                    }
-                    sink(u16::from(b));
-                    s = s.wrapping_add(1);
-                }
-            } else {
-                let mut s = ptr as *const u16;
-                loop {
-                    // SAFETY: caller supplied NUL-terminated UTF-16 insert.
-                    let u = unsafe { s.read_unaligned() };
-                    if u == 0 {
-                        break;
-                    }
-                    sink(u);
-                    s = s.wrapping_add(1);
-                }
-            }
-        },
-        |u| {
-            if !oom && crate::rt::try_push(&mut out_units, u).is_err() {
-                oom = true;
-            }
-        },
+    let guards = (
+        core::cell::RefCell::new(alloc::vec::Vec::<u16>::new()),
+        core::cell::RefCell::new(alloc::vec::Vec::<u16>::new()),
     );
-    if oom {
-        return nk_ntabi::status::STATUS_INSUFFICIENT_RESOURCES;
-    }
+    crate::kcore::seh::drop_on_unwind_preserving_user(guards, |(src_cell, out_cell)| {
+        {
+            let mut src_units = src_cell.borrow_mut();
+            let mut p = message_format;
+            loop {
+                // SAFETY: caller guarantees `message_format` is a readable NUL-terminated UTF-16 string.
+                let ch = unsafe { p.read_unaligned() };
+                if ch == 0 {
+                    break;
+                }
+                if crate::rt::try_push(&mut src_units, ch).is_err() {
+                    return nk_ntabi::status::STATUS_INSUFFICIENT_RESOURCES;
+                }
+                p = p.wrapping_add(1);
+            }
+        }
+        let src_units = src_cell.borrow();
+        let mut out_units = out_cell.borrow_mut();
+        if out_units.try_reserve_exact(src_units.len() + 1).is_err() {
+            return nk_ntabi::status::STATUS_INSUFFICIENT_RESOURCES;
+        }
+        let _ = arguments_are_an_array;
+        let mut oom = false;
+        crate::lib::rtl::message::format_message(
+            &src_units,
+            ignore_inserts != 0 || arguments.is_null(),
+            |idx, sink| {
+                // SAFETY: caller-provided argument array or va_list slot for `%1`..`%9`.
+                let ptr = unsafe { arguments.wrapping_add(idx).read_unaligned() };
+                if ptr == 0 {
+                    return;
+                }
+                if ansi != 0 {
+                    let mut s = ptr as *const u8;
+                    loop {
+                        // SAFETY: caller supplied NUL-terminated ANSI insert.
+                        let b = unsafe { s.read() };
+                        if b == 0 {
+                            break;
+                        }
+                        sink(u16::from(b));
+                        s = s.wrapping_add(1);
+                    }
+                } else {
+                    let mut s = ptr as *const u16;
+                    loop {
+                        // SAFETY: caller supplied NUL-terminated UTF-16 insert.
+                        let u = unsafe { s.read_unaligned() };
+                        if u == 0 {
+                            break;
+                        }
+                        sink(u);
+                        s = s.wrapping_add(1);
+                    }
+                }
+            },
+            |u| {
+                if !oom && crate::rt::try_push(&mut out_units, u).is_err() {
+                    oom = true;
+                }
+            },
+        );
+        if oom {
+            return nk_ntabi::status::STATUS_INSUFFICIENT_RESOURCES;
+        }
 
-    let Some(need_bytes_u32) = (if ansi != 0 {
-        Some(out_units.len())
-    } else {
-        out_units.len().checked_mul(2)
+        let Some(need_bytes_u32) = (if ansi != 0 {
+            Some(out_units.len())
+        } else {
+            out_units.len().checked_mul(2)
+        })
+        .and_then(|n| u32::try_from(n).ok()) else {
+            return STATUS_BUFFER_OVERFLOW;
+        };
+        if !return_length.is_null() {
+            // SAFETY: per the contract.
+            unsafe { return_length.write_unaligned(need_bytes_u32) };
+        }
+        if length < need_bytes_u32 {
+            return STATUS_BUFFER_OVERFLOW;
+        }
+        if ansi != 0 {
+            for (idx, &u) in out_units.iter().enumerate() {
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "ANSI RtlFormatMessage writes the low byte of each formatted unit"
+                )]
+                let b = u as u8;
+                // SAFETY: `idx < need_bytes <= length`.
+                unsafe { buffer.wrapping_add(idx).write(b) };
+            }
+        } else {
+            let out_w = buffer.cast::<u16>();
+            for (idx, &u) in out_units.iter().enumerate() {
+                // SAFETY: `idx * 2 + 2 <= need_bytes <= length`.
+                unsafe { out_w.wrapping_add(idx).write_unaligned(u) };
+            }
+        }
+        STATUS_SUCCESS
     })
-    .and_then(|n| u32::try_from(n).ok()) else {
-        return STATUS_BUFFER_OVERFLOW;
-    };
-    if !return_length.is_null() {
-        // SAFETY: per the contract.
-        unsafe { return_length.write_unaligned(need_bytes_u32) };
-    }
-    if length < need_bytes_u32 {
-        return STATUS_BUFFER_OVERFLOW;
-    }
-    if ansi != 0 {
-        for (idx, &u) in out_units.iter().enumerate() {
-            #[expect(
-                clippy::cast_possible_truncation,
-                reason = "ANSI RtlFormatMessage writes the low byte of each formatted unit"
-            )]
-            let b = u as u8;
-            // SAFETY: `idx < need_bytes <= length`.
-            unsafe { buffer.wrapping_add(idx).write(b) };
-        }
-    } else {
-        let out_w = buffer.cast::<u16>();
-        for (idx, &u) in out_units.iter().enumerate() {
-            // SAFETY: `idx * 2 + 2 <= need_bytes <= length`.
-            unsafe { out_w.wrapping_add(idx).write_unaligned(u) };
-        }
-    }
-    STATUS_SUCCESS
 }
 
 /// `RtlIsNonEmptyDirectoryReparsePointAllowed` (`ntifs.h`): whether a
@@ -1105,7 +1120,10 @@ pub(crate) unsafe extern "C" fn RtlCreateSystemVolumeInformationFolder(
         return STATUS_INVALID_PARAMETER;
     }
     // SAFETY: checked non-null; per the contract.
-    let root = unsafe { copy_unicode_guarded(volume_root_path) };
+    let root = match unsafe { copy_unicode_guarded(volume_root_path) } {
+        Ok(v) => v,
+        Err(err) => return err.as_raw(),
+    };
     if root.is_empty() {
         return STATUS_INVALID_PARAMETER;
     }

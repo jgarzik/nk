@@ -97,20 +97,32 @@ pub(crate) unsafe extern "C" fn SeConvertStringSidToSid(
     if string_sid.is_null() || sid.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    let mut text = alloc::string::String::new();
-    let mut i = 0usize;
-    while i < 512 {
-        // SAFETY: NUL-terminated UTF-16 input per caller contract.
-        let u = unsafe { string_sid.wrapping_add(i).read_unaligned() };
-        if u == 0 {
-            break;
-        }
-        let Some(ch) = char::from_u32(u32::from(u)) else {
-            return STATUS_INVALID_SID;
-        };
-        text.push(ch);
-        i += 1;
-    }
+    let text = match crate::kcore::seh::drop_on_unwind_preserving_user(
+        core::cell::RefCell::new(alloc::string::String::new()),
+        |cell| {
+            let mut text = cell.borrow_mut();
+            let mut i = 0usize;
+            while i < 512 {
+                // SAFETY: NUL-terminated UTF-16 input per caller contract.
+                let u = unsafe { string_sid.wrapping_add(i).read_unaligned() };
+                if u == 0 {
+                    break;
+                }
+                let Some(ch) = char::from_u32(u32::from(u)) else {
+                    return Err(STATUS_INVALID_SID);
+                };
+                if text.try_reserve(ch.len_utf8()).is_err() {
+                    return Err(STATUS_INSUFFICIENT_RESOURCES);
+                }
+                text.push(ch);
+                i += 1;
+            }
+            Ok(core::mem::take(&mut *text))
+        },
+    ) {
+        Ok(text) => text,
+        Err(status) => return status,
+    };
     let Ok(bytes) = crate::lib::security::sddl::parse_sid(&text) else {
         return STATUS_INVALID_SID;
     };
@@ -123,8 +135,16 @@ pub(crate) unsafe extern "C" fn SeConvertStringSidToSid(
             .as_mut_ptr()
             .copy_from_nonoverlapping(bytes.as_ptr(), bytes.len())
     };
-    // SAFETY: caller guarantees `sid` is writable.
-    unsafe { sid.write_unaligned(block.into_raw()) };
+    drop(bytes);
+    drop(text);
+    let raw = block.as_mut_ptr();
+    crate::kcore::seh::drop_on_unwind_preserving_user(core::cell::Cell::new(Some(block)), |slot| {
+        // SAFETY: caller guarantees `sid` is writable.
+        unsafe { sid.write_unaligned(raw) };
+        if let Some(owned) = slot.take() {
+            let _ = owned.into_raw();
+        }
+    });
     STATUS_SUCCESS
 }
 
@@ -347,8 +367,14 @@ pub(crate) unsafe extern "C" fn RtlGetAppContainerParent(sid: PSID, parent: *mut
     };
     // SAFETY: `block` is a fresh pool allocation of `length` bytes.
     unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), block.as_mut_ptr(), length) };
-    // SAFETY: caller guarantees `parent` is writable.
-    unsafe { parent.write_unaligned(block.into_raw()) };
+    let raw = block.as_mut_ptr();
+    crate::kcore::seh::drop_on_unwind_preserving_user(core::cell::Cell::new(Some(block)), |slot| {
+        // SAFETY: caller guarantees `parent` is writable.
+        unsafe { parent.write_unaligned(raw) };
+        if let Some(owned) = slot.take() {
+            let _ = owned.into_raw();
+        }
+    });
     STATUS_SUCCESS
 }
 

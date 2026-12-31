@@ -474,15 +474,23 @@ fn alloc_string_fault_no_leak() -> Result<(), &'static str> {
                             u16::from(b'T'),
                         ];
                         let u = counted_over(&mut legal);
-                        let _ = RtlIsNameLegalDOS8Dot3(
-                            &raw const u,
-                            BAD_USER as *mut STRING,
-                            core::ptr::null_mut(),
-                        );
+                        type Fn =
+                            unsafe extern "C" fn(*const UNICODE_STRING, *mut STRING, *mut u8) -> u8;
+                        let addr =
+                            crate::export::resolve(b"ntoskrnl.exe", b"RtlIsNameLegalDOS8Dot3")
+                                .expect("RtlIsNameLegalDOS8Dot3 exported");
+                        let f = core::mem::transmute::<u64, Fn>(addr);
+                        let _ = f(&raw const u, BAD_USER as *mut STRING, core::ptr::null_mut());
                     }
                     12 => {
                         // Bad source UNICODE_STRING buffer in `RtlIsNameLegalDOS8Dot3`.
-                        let _ = RtlIsNameLegalDOS8Dot3(
+                        type Fn =
+                            unsafe extern "C" fn(*const UNICODE_STRING, *mut STRING, *mut u8) -> u8;
+                        let addr =
+                            crate::export::resolve(b"ntoskrnl.exe", b"RtlIsNameLegalDOS8Dot3")
+                                .expect("RtlIsNameLegalDOS8Dot3 exported");
+                        let f = core::mem::transmute::<u64, Fn>(addr);
+                        let _ = f(
                             &raw const bad_u,
                             core::ptr::null_mut(),
                             core::ptr::null_mut(),
@@ -491,31 +499,48 @@ fn alloc_string_fault_no_leak() -> Result<(), &'static str> {
                     13 => {
                         // Fault writing `string_sid` out-pointer after pool allocation.
                         let sid = crate::lib::security::token::LOCAL_SYSTEM;
-                        let _ = crate::security::exports::SeConvertSidToStringSid(
-                            sid.as_ptr().cast(),
-                            BAD_USER as *mut *mut u16,
-                        );
+                        type Fn =
+                            unsafe extern "C" fn(nk_ntabi::se::PSID, *mut *mut u16) -> NTSTATUS;
+                        let addr =
+                            crate::export::resolve(b"ntoskrnl.exe", b"SeConvertSidToStringSid")
+                                .expect("SeConvertSidToStringSid exported");
+                        let f = core::mem::transmute::<u64, Fn>(addr);
+                        let _ = f(sid.as_ptr().cast(), BAD_USER as *mut *mut u16);
                     }
                     14 => {
                         // Fault reading source buffer in `RtlDeriveCapabilitySidsFromName`.
                         let mut grp = [0u8; 0x2C];
                         let mut cap = [0u8; 0x30];
-                        let _ = crate::rtl::exports::RtlDeriveCapabilitySidsFromName(
-                            &raw const bad_u,
-                            grp.as_mut_ptr(),
-                            cap.as_mut_ptr(),
-                        );
+                        type Fn = unsafe extern "C" fn(
+                            *const UNICODE_STRING,
+                            *mut u8,
+                            *mut u8,
+                        ) -> NTSTATUS;
+                        let addr = crate::export::resolve(
+                            b"ntoskrnl.exe",
+                            b"RtlDeriveCapabilitySidsFromName",
+                        )
+                        .expect("RtlDeriveCapabilitySidsFromName exported");
+                        let f = core::mem::transmute::<u64, Fn>(addr);
+                        let _ = f(&raw const bad_u, grp.as_mut_ptr(), cap.as_mut_ptr());
                     }
                     15 => {
                         // Fault writing `capability_sid` after deriving capability SIDs.
                         let mut name = [u16::from(b'c'), u16::from(b'a'), u16::from(b'p')];
                         let u = counted_over(&mut name);
                         let mut grp = [0u8; 0x2C];
-                        let _ = crate::rtl::exports::RtlDeriveCapabilitySidsFromName(
-                            &raw const u,
-                            grp.as_mut_ptr(),
-                            BAD_USER as *mut u8,
-                        );
+                        type Fn = unsafe extern "C" fn(
+                            *const UNICODE_STRING,
+                            *mut u8,
+                            *mut u8,
+                        ) -> NTSTATUS;
+                        let addr = crate::export::resolve(
+                            b"ntoskrnl.exe",
+                            b"RtlDeriveCapabilitySidsFromName",
+                        )
+                        .expect("RtlDeriveCapabilitySidsFromName exported");
+                        let f = core::mem::transmute::<u64, Fn>(addr);
+                        let _ = f(&raw const u, grp.as_mut_ptr(), BAD_USER as *mut u8);
                     }
                     16 => {
                         // Fault writing `has_capability` after copying capability name.
@@ -531,6 +556,122 @@ fn alloc_string_fault_no_leak() -> Result<(), &'static str> {
                         // Fault reading source buffer in `RtlCreateSystemVolumeInformationFolder`.
                         let _ = crate::rtl::exports::RtlCreateSystemVolumeInformationFolder(
                             &raw const bad_u,
+                        );
+                    }
+                    18 => {
+                        // Fault writing `sid` out-pointer in `SeConvertStringSidToSid`.
+                        let text = [
+                            u16::from(b'S'),
+                            u16::from(b'-'),
+                            u16::from(b'1'),
+                            u16::from(b'-'),
+                            u16::from(b'5'),
+                            u16::from(b'-'),
+                            u16::from(b'1'),
+                            u16::from(b'8'),
+                            0,
+                        ];
+                        type Fn =
+                            unsafe extern "C" fn(*const u16, *mut nk_ntabi::se::PSID) -> NTSTATUS;
+                        let addr =
+                            crate::export::resolve(b"ntoskrnl.exe", b"SeConvertStringSidToSid")
+                                .expect("SeConvertStringSidToSid exported");
+                        let f = core::mem::transmute::<u64, Fn>(addr);
+                        let _ = f(text.as_ptr(), BAD_USER as *mut nk_ntabi::se::PSID);
+                    }
+                    19 => {
+                        // Fault writing `parent` out-pointer in `RtlGetAppContainerParent`.
+                        let (child, _) =
+                            crate::lib::security::sid(15, &[2, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+                        type Fn = unsafe extern "C" fn(
+                            nk_ntabi::se::PSID,
+                            *mut nk_ntabi::se::PSID,
+                        ) -> NTSTATUS;
+                        let addr =
+                            crate::export::resolve(b"ntoskrnl.exe", b"RtlGetAppContainerParent")
+                                .expect("RtlGetAppContainerParent exported");
+                        let f = core::mem::transmute::<u64, Fn>(addr);
+                        let _ = f(child.as_ptr().cast(), BAD_USER as *mut nk_ntabi::se::PSID);
+                    }
+                    20 => {
+                        // Fault writing `captured` out-pointer in `SeCaptureSecurityDescriptor`.
+                        let mut sd = [0u8; 20];
+                        sd[0] = 1; // SECURITY_DESCRIPTOR_REVISION
+                        sd[2..4].copy_from_slice(&0x8000u16.to_le_bytes()); // SE_SELF_RELATIVE
+                        let _ = crate::security::exports::SeCaptureSecurityDescriptor(
+                            sd.as_mut_ptr().cast(),
+                            0,
+                            0,
+                            1,
+                            BAD_USER as *mut *mut core::ffi::c_void,
+                        );
+                    }
+                    21 => {
+                        // Fault writing `information` out-pointer in `SeQueryInformationToken`.
+                        let _ = crate::security::exports::SeQueryInformationToken(
+                            crate::security::token::anonymous().cast(),
+                            1, // TokenUser
+                            BAD_USER as *mut *mut core::ffi::c_void,
+                        );
+                    }
+                    22 => {
+                        // Fault writing `image_file_name` out-pointer in `SeLocateProcessImageName`.
+                        let _ = crate::security::exports::SeLocateProcessImageName(
+                            crate::process::process::system(),
+                            BAD_USER as *mut *mut UNICODE_STRING,
+                        );
+                    }
+                    23 => {
+                        // Fault reading source buffer in `RtlGenerate8dot3Name`.
+                        let mut ctx = nk_ntabi::rtl::GENERATE_NAME_CONTEXT {
+                            Checksum: 0,
+                            ChecksumInserted: 0,
+                            NameLength: 0,
+                            NameBuffer: [0; 8],
+                            ExtensionLength: 0,
+                            ExtensionBuffer: [0; 4],
+                            LastIndexValue: 0,
+                        };
+                        let mut short_buf = [0u16; 12];
+                        let mut short = counted_over(&mut short_buf);
+                        type Fn = unsafe extern "C" fn(
+                            *const UNICODE_STRING,
+                            u8,
+                            *mut nk_ntabi::rtl::GENERATE_NAME_CONTEXT,
+                            *mut UNICODE_STRING,
+                        ) -> NTSTATUS;
+                        let addr = crate::export::resolve(b"ntoskrnl.exe", b"RtlGenerate8dot3Name")
+                            .expect("RtlGenerate8dot3Name exported");
+                        let f = core::mem::transmute::<u64, Fn>(addr);
+                        let _ = f(&raw const bad_u, 0, &raw mut ctx, &raw mut short);
+                    }
+                    24 => {
+                        // Fault writing output buffer in `RtlFormatMessage`.
+                        let msg = [u16::from(b'H'), u16::from(b'i'), 0];
+                        type Fn = unsafe extern "C" fn(
+                            *const u16,
+                            u32,
+                            u8,
+                            u8,
+                            u8,
+                            *const usize,
+                            *mut u8,
+                            u32,
+                            *mut u32,
+                        ) -> NTSTATUS;
+                        let addr = crate::export::resolve(b"ntoskrnl.exe", b"RtlFormatMessage")
+                            .expect("RtlFormatMessage exported");
+                        let f = core::mem::transmute::<u64, Fn>(addr);
+                        let _ = f(
+                            msg.as_ptr(),
+                            0,
+                            1,
+                            0,
+                            0,
+                            core::ptr::null(),
+                            BAD_USER as *mut u8,
+                            64,
+                            core::ptr::null_mut(),
                         );
                     }
                     _ => {}
@@ -549,7 +690,7 @@ fn alloc_string_fault_no_leak() -> Result<(), &'static str> {
     }
 
     SAW_DANGLING.store(false, core::sync::atomic::Ordering::Release);
-    for case in 0..=17 {
+    for case in 0..=24 {
         let blocks_before = pool::usage().blocks;
         // SAFETY: `driver_try` runs inside a guarded driver-context call and catches the fault.
         let caught = unsafe {

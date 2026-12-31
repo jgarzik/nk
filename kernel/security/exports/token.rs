@@ -462,6 +462,7 @@ pub(crate) unsafe extern "C" fn SeQueryInformationToken(
     // has: its pointers are made from it.
     let length = match token_information(&token, class, 0) {
         Ok(Information::Value(value)) => {
+            drop(token);
             // SAFETY: caller guarantees `information` is writable for a pointer-sized slot.
             unsafe { information.cast::<u32>().write_unaligned(value) };
             return STATUS_SUCCESS;
@@ -486,8 +487,16 @@ pub(crate) unsafe extern "C" fn SeQueryInformationToken(
                     .as_mut_ptr()
                     .copy_from_nonoverlapping(bytes.as_ptr(), length)
             };
-            // SAFETY: caller guarantees `information` is writable.
-            unsafe { information.write_unaligned(block.into_raw().cast()) };
+            drop(bytes);
+            drop(token);
+            let raw = block.as_mut_ptr().cast();
+            crate::kcore::seh::drop_on_unwind(core::cell::Cell::new(Some(block)), |slot| {
+                // SAFETY: caller guarantees `information` is writable.
+                unsafe { information.write_unaligned(raw) };
+                if let Some(owned) = slot.take() {
+                    let _ = owned.into_raw();
+                }
+            });
             STATUS_SUCCESS
         }
         // A token does not change between the two questions.
@@ -641,6 +650,7 @@ pub(crate) unsafe extern "C" fn SeLocateProcessImageName(
         // SAFETY: `block` has `byte_len + 2` bytes after the `UNICODE_STRING` header.
         unsafe { buf.copy_from_nonoverlapping(units.as_ptr(), units.len()) };
     }
+    drop(units);
     // SAFETY: `block` is an aligned fresh pool allocation of at least `size_of::<UNICODE_STRING>()` bytes.
     unsafe {
         raw.cast::<UNICODE_STRING>().write(UNICODE_STRING {
@@ -649,7 +659,12 @@ pub(crate) unsafe extern "C" fn SeLocateProcessImageName(
             Buffer: buf,
         });
     }
-    // SAFETY: caller guarantees `image_file_name` is writable.
-    unsafe { image_file_name.write_unaligned(block.into_raw().cast()) };
+    crate::kcore::seh::drop_on_unwind(core::cell::Cell::new(Some(block)), |slot| {
+        // SAFETY: caller guarantees `image_file_name` is writable.
+        unsafe { image_file_name.write_unaligned(raw.cast()) };
+        if let Some(owned) = slot.take() {
+            let _ = owned.into_raw();
+        }
+    });
     STATUS_SUCCESS
 }

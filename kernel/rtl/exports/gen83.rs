@@ -1,9 +1,7 @@
 //! WDK driver DDI exports for `RtlGenerate8dot3Name`.
 
 #![allow(non_snake_case)]
-use super::super::string::Wide;
 use crate::lib::rtl::gen83;
-use alloc::vec::Vec;
 use nk_ntabi::io::UNICODE_STRING;
 use nk_ntabi::rtl::GENERATE_NAME_CONTEXT;
 use nk_ntabi::status::*;
@@ -22,10 +20,15 @@ pub(crate) unsafe extern "C" fn RtlGenerate8dot3Name(
     context: *mut GENERATE_NAME_CONTEXT,
     short: *mut UNICODE_STRING,
 ) -> NTSTATUS {
-    // SAFETY: caller guarantees `name` points to a valid `UNICODE_STRING`.
-    let long: Vec<u16> = unsafe { Wide::of(name) }.units().collect();
+    // Read `context` before allocating `long` so a faulting `context` leaves
+    // nothing allocated; `copy_unicode_guarded` frees `long` on a source fault.
     // SAFETY: caller guarantees `context` points to a valid `GENERATE_NAME_CONTEXT`.
     let mut ctx = unsafe { context.read_unaligned() };
+    // SAFETY: caller guarantees `name` points to a valid `UNICODE_STRING`.
+    let long = match unsafe { crate::rtl::copy_unicode_guarded(name) } {
+        Ok(v) => v,
+        Err(err) => return err.as_raw(),
+    };
     let mut out = [0u16; gen83::MAX_SHORT];
     let made = gen83::generate(
         &long,
@@ -34,6 +37,7 @@ pub(crate) unsafe extern "C" fn RtlGenerate8dot3Name(
         &mut ctx,
         &mut out,
     );
+    drop(long);
     // SAFETY: caller guarantees `context` is writable.
     unsafe { context.write_unaligned(ctx) };
     let (Ok(length) | Err(length)) = made;
