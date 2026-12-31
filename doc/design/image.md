@@ -55,8 +55,10 @@ Driver PE import (module, name or ordinal)
   `__try`: those that only read and write plain data the caller hands them,
   which is numbers, text, times, checksums, addresses and SIDs, but not
   security descriptors or the kernel's own structures such as tables, trees
-  and bitmaps. Such a routine reads the caller's data where it lies and
-  allocates nothing, for a read that raises would lose the allocation). Build-time checks reject duplicate symbols and unannotated raw
+  and bitmaps. Such a routine reads the caller's data where it lies and either
+  allocates nothing or holds every allocation inside
+  `seh::drop_on_unwind_preserving_user` so a fault on caller memory frees it
+  on unwind). Build-time checks reject duplicate symbols and unannotated raw
   pointer parameters, and the same table drives both runtime resolution and
   `make ledger` dumps so `ledger/` cannot drift from code. Absent
   `MmGetSystemRoutineAddress` lookups record into `looked_up_absent`.

@@ -41,8 +41,8 @@ pub(super) use nk_ntabi::status::{
 };
 
 const TAG_MDL: u32 = u32::from_le_bytes(*b"Mdl ");
-/// Small-MDL block size covering up to 17 pages (`size_of::<MDL>() + 17 * 8`,
-/// matching WDK `IOP_FIXED_SIZE_MDL_PFNS` sizing).
+/// Fixed-size small-MDL pool slab covering up to 17 pages (`size_of::<MDL>()
+/// + 17 * 8`, enough for an unaligned 64 KiB transfer).
 const FIXED_MDL_BYTES: usize = size_of::<MDL>() + 17 * 8;
 /// Largest buffer one MDL can describe: its `Size` field is 16 bits.
 pub(super) const MAX_MDL_BYTES: usize = i16::MAX as usize;

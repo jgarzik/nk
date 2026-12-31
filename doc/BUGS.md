@@ -28,8 +28,9 @@ sleeps 30 ms via `KeDelayExecutionThread` on the single CPU, entering
 `idle_loop` -> `wfi`). At `120.000 s` when `tools/boot_test.py` timed out and
 queried QMP `info registers -a`, the guest woke up 3 ms later (`120.003 s`),
 immediately passed `po.setting-unregister:OK`, `po.coalescing:OK`, and
-`po.power-action:OK`, and entered `po.fx-register` (`pofx::logged`). `CNTVCT_EL0`, `CNTV_CVAL_EL0`,
-`DAIF`, and `WFI` barriers plus `next_tick` early-tick clamping are in place
+`po.power-action:OK`, and entered `po.fx-register` (`pofx::logged`).
+`CNTVCT_EL0`, `CNTV_CVAL_EL0`, `DAIF`, and `WFI` barriers plus `next_tick`
+early-tick clamping are in place
 (`kernel/arch/aarch64/{mod,clock,gic,switch}.rs`, `lib/hal/arm.rs`); keep
 watching `aarch64-soak-smp1` under heavy QEMU TCG host load and capture
 `-d trace:arm_gt*` if the stall ever reproduces.
@@ -144,18 +145,19 @@ faults. What Windows sends, and when, was not measured.
 
 ## Threads
 
-### Awake or `BeforeSleep` waiters can return before an IRP completion APC is queued
+### IRP wakes can outrun completion APCs below DISPATCH_LEVEL or before sleep
 
 `DeferredReadyList` (`kernel/kcore/thread.rs`) holds back threads woken while
 `Asleep` at `>= DISPATCH_LEVEL`, closing the main `hidusb.sys` stack-event
-race. A narrower window remains (Ring 1): a waiter claimed `BeforeSleep`
-(between `WaitRegister::begin()` and `commit_sleep()`), or one that calls
+race. Narrower windows remain (Ring 1): a waiter claimed `BeforeSleep` (between
+`WaitRegister::begin()` and `commit_sleep()`), one that calls
 `KeWaitForSingleObject` after a completion routine already signaled the event,
-never goes through `make_ready` and returns immediately before
+or a completion routine invoked from `IoCompleteRequest` at `< DISPATCH_LEVEL`
+(where `make_ready` publishes immediately) can let the requester return before
 `io::irp::finish` queues the completion special kernel APC, which can then
 signal a reused stack frame (`ke::object::satisfy: bad wait entry`). Measure
-how Windows' `IofCompleteRequest` / `IopCompleteRequest` serializes this
-window before adding a requester pin or pre-APC ordering rule.
+how Windows' `IofCompleteRequest` / `IopCompleteRequest` serializes these
+windows before adding a requester pin or pre-APC ordering rule.
 
 ### Windows refuses some stack pointers in `NtSetContextThread`
 
@@ -362,4 +364,11 @@ conditional entry or a restricted token in an access check
 at a level below `SecurityImpersonation` (`lib/security/privilege.rs`); the
 "protected" and "auto-inherited" bits and the
 SACL when a descriptor is set (`lib/security/descriptor.rs`).
+
+### Comments in `lib/` that name the pinned kernel without a source
+
+Comments in `lib/` still say that a rule is "the pinned kernel"'s without
+stating whether a public symbol, a measurement, or driver observation is behind
+it (`git grep -i "pinned kernel" -- lib/`). Each needs a source or an entry
+under `Rules that rest on no measurement`.
 
