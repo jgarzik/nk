@@ -50,6 +50,11 @@ impl<'a> Wide<'a> {
         self.length
     }
 
+    /// Where unit `at`, or the end, lies.
+    pub(crate) fn place(&self, at: usize) -> *const u16 {
+        self.buffer.wrapping_add(at)
+    }
+
     pub(crate) fn byte_len(&self) -> u16 {
         #[expect(
             clippy::cast_possible_truncation,

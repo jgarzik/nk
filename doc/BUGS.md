@@ -104,7 +104,7 @@ Where an `ntdll.dll` user-mode twin exists (`iswspace`/`iswctype`,
 `RtlGenerate8dot3Name`, `RtlAddProcessTrustLabelAce`,
 `RtlIsValidProcessTrustLabelSid`, `RtlDeriveCapabilitySidsFromName`,
 `RtlNtStatusToDosErrorNoTeb`), behavior is measured directly against Windows 10
-19045.2006 (`oracle/user/{rtl,security,doserror}.txt`). Closing the remaining
+19045.2006 (`oracle/user/{rtl,rtl-more,security,doserror}.txt`). Closing the remaining
 kernel-only gaps requires a kernel conformance driver (`oracle/README.md`).
 
 ## ALPC and LPC

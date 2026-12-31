@@ -44,3 +44,25 @@ pub(crate) unsafe extern "C" fn RtlDeleteNoSplay(links: Node, root: *mut Node) {
         unsafe { root.write_unaligned(new_root.as_ptr()) };
     }
 }
+
+/// [`RtlRealSuccessor`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-rtlrealsuccessor):
+/// the node after `links` in order, or null.
+///
+/// # Safety
+/// As [`RtlSplay`].
+pub(crate) unsafe extern "C" fn RtlRealSuccessor(links: Node) -> Node {
+    // SAFETY: per the contract.
+    let (tree, node) = unsafe { Tree::new(links) };
+    splay::successor(&tree, node).as_ptr()
+}
+
+/// [`RtlRealPredecessor`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-rtlrealpredecessor):
+/// the node before `links` in order, or null.
+///
+/// # Safety
+/// As [`RtlSplay`].
+pub(crate) unsafe extern "C" fn RtlRealPredecessor(links: Node) -> Node {
+    // SAFETY: per the contract.
+    let (tree, node) = unsafe { Tree::new(links) };
+    splay::predecessor(&tree, node).as_ptr()
+}

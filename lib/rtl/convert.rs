@@ -369,6 +369,14 @@ pub fn crc32(partial: u32, bytes: impl Iterator<Item = u8>) -> u32 {
     !crc
 }
 
+/// [`RtlTimeToSecondsSince1980`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-rtltimetosecondssince1980):
+/// `None` for a time before 1980 or more than 32 bits of seconds after.
+pub fn seconds_since_1980(time: i64) -> Option<u32> {
+    const START_OF_1980: i64 = 119_600_064_000_000_000;
+    let ticks = time.checked_sub(START_OF_1980)?;
+    u32::try_from(ticks.div_euclid(10_000_000)).ok()
+}
+
 #[cfg(test)]
 mod tests {
     #[test]

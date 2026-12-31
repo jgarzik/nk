@@ -63,6 +63,30 @@ fn rotate<T: RbTree>(t: &mut T, x: T::Node, dir_right: bool) {
     t.set_parent(x, y);
 }
 
+/// `RtlRbReplaceNode`: put `new`, which is in no tree, where `old` is.
+pub fn replace<T: RbTree>(t: &mut T, old: T::Node, new: T::Node) {
+    let (parent, left, right) = (t.parent(old), t.left(old), t.right(old));
+    let red = t.is_red(old);
+    t.set_left(new, left);
+    t.set_right(new, right);
+    t.set_parent(new, parent);
+    t.set_red(new, red);
+    for child in [left, right] {
+        if child != T::NULL {
+            t.set_parent(child, new);
+        }
+    }
+    if parent == T::NULL {
+        t.set_root(new);
+    } else {
+        let is_right = t.right(parent) == old;
+        set_child(t, parent, is_right, new);
+    }
+    if t.min() == old {
+        t.set_min(new);
+    }
+}
+
 /// Insert `node` as the left (`right == false`) or right (`right == true`)
 /// child of `parent` (or as root when `parent == T::NULL`), update `Min`, and
 /// restore Red-Black invariants.
@@ -387,6 +411,27 @@ mod tests {
         }
         fn set_red(&mut self, node: usize, red: bool) {
             self.nodes[node].red = red;
+        }
+    }
+
+    #[test]
+    fn a_replaced_node_leaves_its_place_to_the_new_one() {
+        let mut t = MemTree::new();
+        let ids: Vec<usize> = [5, 2, 8, 1, 3, 7, 9, 4].map(|key| t.insert_key(key)).into();
+        for old in ids {
+            let new = t.nodes.len();
+            let key = t.nodes[old].key;
+            t.nodes.push(Node {
+                key,
+                ..Node::default()
+            });
+            replace(&mut t, old, new);
+            // The walk below would show it, were it still reached.
+            t.nodes[old].key = 99;
+            t.verify();
+            let mut keys = Vec::new();
+            t.inorder(t.root, &mut keys);
+            assert_eq!(keys, [1, 2, 3, 4, 5, 7, 8, 9]);
         }
     }
 

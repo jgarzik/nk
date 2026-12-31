@@ -747,6 +747,17 @@ pub(crate) unsafe extern "C" fn RtlCopyMemoryNonTemporal(
     crate::arch::store_barrier();
 }
 
+/// [`RtlCrc32`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-rtlcrc32):
+/// CRC-32C over `buffer[..size]` starting from `initial_crc`.
+///
+/// # Safety
+/// `buffer` is readable for `size` bytes when `size > 0`.
+pub(crate) unsafe extern "C" fn RtlCrc32(buffer: *const u8, size: usize, initial_crc: u32) -> u32 {
+    // SAFETY: per the contract.
+    let bytes = (0..size).map(|at| unsafe { buffer.wrapping_add(at).read() });
+    nk_rtl::crc::crc32c(bytes, initial_crc)
+}
+
 /// [`RtlCrc64`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-rtlcrc64):
 /// compute Windows' 64-bit CRC over `buffer[..size]` starting from `initial_crc`.
 ///

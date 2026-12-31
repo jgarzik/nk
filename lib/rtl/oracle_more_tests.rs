@@ -2,15 +2,26 @@
 //! `ntdll.dll`; `oracle/user/rtl-more.txt` holds what it answered, a call
 //! and its answer on each line.
 
-use crate::ip;
+use crate::{bitmap, convert, correlation, counted, crc, crt, ip};
 
 const TRANSCRIPT: &str = include_str!("../../oracle/user/rtl-more.txt");
 
 const SUCCESS: u32 = 0;
+const OVERFLOW: u32 = 0x8000_0005;
 const INVALID_PARAMETER: u32 = 0xC000_000D;
 
 fn hex(text: &str) -> u64 {
     u64::from_str_radix(text, 16).unwrap_or_else(|_| panic!("not a number: {text}"))
+}
+
+fn map(words: &str) -> Vec<u64> {
+    words.split(',').map(hex).chain([0]).take(4).collect()
+}
+
+fn words(map: &[u64]) -> String {
+    let mut text: Vec<String> = map.iter().map(|word| format!("{word:x}")).collect();
+    text.resize(4, String::from("0"));
+    text.join(",")
 }
 
 fn units(text: &str) -> Vec<u16> {
@@ -50,10 +61,54 @@ fn address(text: &[u16], stored: &[(usize, u8)], room: usize) -> Vec<u8> {
     buffer
 }
 
-/// What NK answers to the call `line` holds, if it is about addresses.
+fn integer(value: u64, negative: bool, size: &str, radix: &str) -> String {
+    let size = hex(size) as usize;
+    let mut buffer = vec![0xEEEEu16; size + 1];
+    let radix = hex(radix) as i32;
+    let result = crt::integer_text_s(value, negative, radix, size, |at, c| buffer[at] = c.into());
+    // The script's buffer had 80 bytes.
+    let shown = dump(buffer.iter().flat_map(|unit| unit.to_le_bytes()).take(80));
+    format!("{result:x} {shown}")
+}
+
+/// What NK answers to the call `line` holds; `None` for one that another
+/// crate or a boot test answers.
 fn answer(line: &str) -> Option<String> {
     let args: Vec<&str> = line.split(' ').collect();
+    let n = |at: usize| hex(args[at]);
+    let bit = |found: Option<u64>| format!("{:x}", found.unwrap_or(u64::MAX));
     Some(match args[0] {
+        "find_set" => bit(bitmap::find_set_ex(&map(args[1])[..], n(2), n(3), n(4))),
+        "find_clear" => bit(bitmap::find_clear_ex(&map(args[1])[..], n(2), n(3), n(4))),
+        "count_set" => format!("{:x}", bitmap::count_set_ex(&map(args[1])[..], n(2))),
+        verb @ ("set" | "clear") => {
+            let mut bits = map(args[1]);
+            bitmap::set_run_ex(&mut bits[..], n(3), n(4), verb == "set");
+            words(&bits)
+        }
+        verb @ ("set_all" | "clear_all") => {
+            let mut bits = map(args[1]);
+            bitmap::fill_ex(&mut bits[..], n(2), verb == "set_all");
+            words(&bits)
+        }
+        "crc32" => format!("{:x}", crc::crc32c(bytes(args[1]).into_iter(), n(2) as u32)),
+        "crc64" => format!("{:x}", crc::crc64(&bytes(args[1])[..], n(2))),
+        "since1980" => match convert::seconds_since_1980(n(1).cast_signed()) {
+            Some(seconds) => format!("1 {seconds:x}"),
+            None => String::from("0 eeeeeeee"),
+        },
+        "isdigit_all" => (-1..256)
+            .filter(|&c| crt::isdigit(c) != 0)
+            .map(|c| format!("{c:x}:{:x}", crt::isdigit(c)))
+            .collect::<Vec<_>>()
+            .join(","),
+        "ultow" => integer(n(1), false, args[2], args[3]),
+        "i64tow" => {
+            let value = n(1).cast_signed();
+            let negative = value < 0 && args[3] == "a";
+            let magnitude = if negative { value.unsigned_abs() } else { n(1) };
+            integer(magnitude, negative, args[2], args[3])
+        }
         verb @ ("ipv4_a" | "ipv4_w") => {
             let (text, length) = ip::format_ipv4(bytes(args[1]).try_into().unwrap(), 0);
             // The kernel stores both terminators.
@@ -83,7 +138,64 @@ fn answer(line: &str) -> Option<String> {
             Err(Some(stopped)) => format!("{INVALID_PARAMETER:08x} {stopped:x}"),
             Err(None) => format!("{INVALID_PARAMETER:08x} -"),
         },
-        _ => return None,
+        "validate" => {
+            let header = (args[2] != "-").then(|| {
+                let parts: Vec<&str> = args[2].split(',').collect();
+                counted::Header {
+                    length: hex(parts[0]) as u16,
+                    maximum: hex(parts[1]) as u16,
+                    buffer_is_null: parts[2] == "0",
+                }
+            });
+            let valid = counted::valid(n(1) as u32, header);
+            format!("{:08x}", if valid { SUCCESS } else { INVALID_PARAMETER })
+        }
+        "substring" => {
+            let (full, search) = (units(args[1]), units(args[2]));
+            let found = counted::find_substring(
+                (full.len(), |at| full[at]),
+                (search.len(), |at| search[at]),
+                args[3] == "1",
+            );
+            found.map_or(String::from("-"), |at| format!("{at:x}"))
+        }
+        // Without a GUID the kernel's wrapper refuses.
+        "cv_init" if args[2] == "-" => return None,
+        "cv_init" => {
+            let guid = bytes(args[2]).try_into().unwrap();
+            match correlation::initialize(n(1) as i32, &guid) {
+                Some((text, length)) => {
+                    let text = String::from_utf8(text[..length].to_vec()).unwrap();
+                    format!("{SUCCESS:08x} {} {text}", args[1])
+                }
+                None => format!("{INVALID_PARAMETER:08x} eeee"),
+            }
+        }
+        verb @ ("cv_inc" | "cv_ext") => {
+            // One text has a space in it, and `-` stands for an empty one.
+            let shown = line.splitn(3, ' ').nth(2).unwrap();
+            let given = if shown == "-" { "" } else { shown };
+            let mut text = [0; correlation::TEXT];
+            text[..given.len()].copy_from_slice(given.as_bytes());
+            let change = if verb == "cv_inc" {
+                correlation::increment
+            } else {
+                correlation::extend
+            };
+            let done = change(n(1) as u8, &mut text);
+            let length = text.iter().position(|&c| c == 0).unwrap();
+            let text = core::str::from_utf8(&text[..length]).unwrap();
+            let text = if text.is_empty() { "-" } else { text };
+            format!(
+                "{:08x} {} {text}",
+                if done { SUCCESS } else { OVERFLOW },
+                args[1]
+            )
+        }
+        // `lib/pe`, `lib/security` and `kernel/selftest/rtl_more.rs`.
+        "nt_header" | "nt_header_old" | "nt_header_at" | "sid_hash" | "sid_hash_null_sids"
+        | "sid_hash_null_hash" | "copy_sids" | "copy_luids" => return None,
+        other => panic!("no routine {other}"),
     })
 }
 

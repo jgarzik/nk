@@ -889,3 +889,67 @@ pub(crate) unsafe extern "C" fn RtlQueryPackageIdentity(
     }
     STATUS_NOT_FOUND
 }
+
+/// [`RtlTimeToSecondsSince1980`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-rtltimetosecondssince1980).
+///
+/// # Safety
+/// `time` is readable and `elapsed_seconds` writable.
+pub(crate) unsafe extern "C" fn RtlTimeToSecondsSince1980(
+    time: *const i64,
+    elapsed_seconds: *mut u32,
+) -> u8 {
+    // SAFETY: per the contract.
+    let Some(seconds) = convert::seconds_since_1980(unsafe { time.read_unaligned() }) else {
+        return 0;
+    };
+    // SAFETY: per the contract.
+    unsafe { elapsed_seconds.write_unaligned(seconds) };
+    1
+}
+
+/// `RtlValidateUnicodeString` (`ntstrsafe.h`'s counterpart in the kernel,
+/// imported by `csc.sys`): whether a string's header is well formed.
+///
+/// # Safety
+/// `string` is null or a readable header.
+pub(crate) unsafe extern "C" fn RtlValidateUnicodeString(
+    flags: u32,
+    string: *const UNICODE_STRING,
+) -> NTSTATUS {
+    let header = (!string.is_null()).then(|| {
+        // SAFETY: not null, so readable per the contract.
+        let string = unsafe { string.read_unaligned() };
+        Header {
+            length: string.Length,
+            maximum: string.MaximumLength,
+            buffer_is_null: string.Buffer.is_null(),
+        }
+    });
+    if counted::valid(flags, header) {
+        STATUS_SUCCESS
+    } else {
+        STATUS_INVALID_PARAMETER
+    }
+}
+
+/// `RtlFindUnicodeSubstring` (imported by `ci.dll`): the first place
+/// `search` occurs in `full`, or null.
+///
+/// # Safety
+/// Both are counted strings.
+pub(crate) unsafe extern "C" fn RtlFindUnicodeSubstring(
+    full: *const UNICODE_STRING,
+    search: *const UNICODE_STRING,
+    case_insensitive: u8,
+) -> *mut u16 {
+    // SAFETY: per the contract.
+    let from = unsafe { Wide::of(full) };
+    // SAFETY: per the contract.
+    let wanted = unsafe { Wide::of(search) };
+    let found = counted::find_substring(
+        (from.len(), |at| from.unit(at)),
+        (wanted.len(), |at| wanted.unit(at)),
+        case_insensitive != 0,
+    );
+    found.map_or(core::ptr::null_mut(), |at| from.place(at).cast_mut())
+}

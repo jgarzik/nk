@@ -352,6 +352,7 @@ kernel/rtl/exports/avl.rs  # export-boundary
 kernel/rtl/exports/bitmap.rs  # export-boundary
 kernel/rtl/exports/compress.rs  # export-boundary
 kernel/rtl/exports/core.rs  # export-boundary
+kernel/rtl/exports/correlation.rs  # export-boundary
 kernel/rtl/exports/counted.rs  # export-boundary
 kernel/rtl/exports/crt.rs  # export-boundary
 kernel/rtl/exports/feature.rs  # export-boundary

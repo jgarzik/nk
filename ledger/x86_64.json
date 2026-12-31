@@ -64004,13 +64004,13 @@
  },
  "corpus": {
   "note": "Microsoft's kernel-mode binaries of the pinned build (fixtures/corpus.toml): distinct names they import from ntoskrnl.exe and hal.dll, by what NK does about each. Those that are fixtures too are loaded; the rest are not.",
-  "binaries": 60,
+  "binaries": 136,
   "kernel_names": {
-   "total": 1740,
-   "implemented": 1591,
-   "partial": 124,
-   "traps": 1,
-   "missing": 24
+   "total": 2006,
+   "implemented": 1729,
+   "partial": 134,
+   "traps": 2,
+   "missing": 141
   },
   "high_priority": {
    "note": "high-priority Microsoft driver subsystems (storport.sys, tcpip.sys, ndis.sys, afd.sys, ntfs.sys): static kernel import gaps, shared cross-subsystem gaps, and transitive in-corpus closure (static import coverage is not functional completion; private ABI layouts, dynamic lookups, and runtime semantics are not captured)",
@@ -64535,6 +64535,22 @@
     }
    },
    {
+    "file": "acpiex.sys",
+    "version": "10.0.19041.1",
+    "kernel": {
+     "total": 32,
+     "implemented": 30,
+     "partial": 2,
+     "traps": 0,
+     "missing": 0
+    },
+    "by_ordinal": 0,
+    "other_modules": {
+     "wdfldr.sys": 4,
+     "wpprecorder.sys": 6
+    }
+   },
+   {
     "file": "afd.sys",
     "version": "10.0.19041.1766",
     "kernel": {
@@ -64550,6 +64566,47 @@
      "netio.sys": 35,
      "tdi.sys": 6
     }
+   },
+   {
+    "file": "afunix.sys",
+    "version": "10.0.19041.1865",
+    "kernel": {
+     "total": 58,
+     "implemented": 53,
+     "partial": 3,
+     "traps": 0,
+     "missing": 2
+    },
+    "by_ordinal": 0,
+    "other_modules": {
+     "netio.sys": 5
+    }
+   },
+   {
+    "file": "ahcache.sys",
+    "version": "10.0.19041.928",
+    "kernel": {
+     "total": 143,
+     "implemented": 131,
+     "partial": 10,
+     "traps": 0,
+     "missing": 2
+    },
+    "by_ordinal": 0,
+    "other_modules": {}
+   },
+   {
+    "file": "bam.sys",
+    "version": "10.0.19041.1",
+    "kernel": {
+     "total": 85,
+     "implemented": 78,
+     "partial": 7,
+     "traps": 0,
+     "missing": 0
+    },
+    "by_ordinal": 0,
+    "other_modules": {}
    },
    {
     "file": "basicdisplay.sys",
@@ -64568,6 +64625,48 @@
     }
    },
    {
+    "file": "basicrender.sys",
+    "version": "10.0.19041.2006",
+    "kernel": {
+     "total": 68,
+     "implemented": 60,
+     "partial": 8,
+     "traps": 0,
+     "missing": 0
+    },
+    "by_ordinal": 0,
+    "other_modules": {}
+   },
+   {
+    "file": "beep.sys",
+    "version": "10.0.19041.1",
+    "kernel": {
+     "total": 25,
+     "implemented": 23,
+     "partial": 0,
+     "traps": 0,
+     "missing": 2
+    },
+    "by_ordinal": 0,
+    "other_modules": {}
+   },
+   {
+    "file": "bindflt.sys",
+    "version": "10.0.19041.1766",
+    "kernel": {
+     "total": 89,
+     "implemented": 84,
+     "partial": 2,
+     "traps": 0,
+     "missing": 3
+    },
+    "by_ordinal": 0,
+    "other_modules": {
+     "fltmgr.sys": 55,
+     "wpprecorder.sys": 7
+    }
+   },
+   {
     "file": "bootvid.dll",
     "version": "10.0.19041.1",
     "kernel": {
@@ -64581,14 +64680,43 @@
     "other_modules": {}
    },
    {
+    "file": "bowser.sys",
+    "version": "10.0.19041.1586",
+    "kernel": {
+     "total": 129,
+     "implemented": 121,
+     "partial": 8,
+     "traps": 0,
+     "missing": 0
+    },
+    "by_ordinal": 0,
+    "other_modules": {}
+   },
+   {
+    "file": "cdrom.sys",
+    "version": "10.0.19041.1266",
+    "kernel": {
+     "total": 75,
+     "implemented": 69,
+     "partial": 6,
+     "traps": 0,
+     "missing": 0
+    },
+    "by_ordinal": 0,
+    "other_modules": {
+     "wdfldr.sys": 4,
+     "wpprecorder.sys": 4
+    }
+   },
+   {
     "file": "ci.dll",
     "version": "10.0.19041.1865",
     "kernel": {
      "total": 240,
-     "implemented": 197,
-     "partial": 23,
+     "implemented": 198,
+     "partial": 24,
      "traps": 0,
-     "missing": 20
+     "missing": 18
     },
     "by_ordinal": 0,
     "other_modules": {
@@ -64608,6 +64736,22 @@
     },
     "by_ordinal": 0,
     "other_modules": {}
+   },
+   {
+    "file": "cldflt.sys",
+    "version": "10.0.19041.1949",
+    "kernel": {
+     "total": 215,
+     "implemented": 193,
+     "partial": 15,
+     "traps": 0,
+     "missing": 7
+    },
+    "by_ordinal": 0,
+    "other_modules": {
+     "cng.sys": 7,
+     "fltmgr.sys": 103
+    }
    },
    {
     "file": "clfs.sys",
@@ -64636,6 +64780,21 @@
     "other_modules": {}
    },
    {
+    "file": "compositebus.sys",
+    "version": "10.0.19041.1",
+    "kernel": {
+     "total": 15,
+     "implemented": 13,
+     "partial": 2,
+     "traps": 0,
+     "missing": 0
+    },
+    "by_ordinal": 0,
+    "other_modules": {
+     "wdfldr.sys": 4
+    }
+   },
+   {
     "file": "condrv.sys",
     "version": "10.0.19041.1110",
     "kernel": {
@@ -64647,6 +64806,54 @@
     },
     "by_ordinal": 2,
     "other_modules": {}
+   },
+   {
+    "file": "csc.sys",
+    "version": "10.0.19041.1949",
+    "kernel": {
+     "total": 203,
+     "implemented": 187,
+     "partial": 13,
+     "traps": 0,
+     "missing": 3
+    },
+    "by_ordinal": 0,
+    "other_modules": {
+     "mup.sys": 6,
+     "rdbss.sys": 87
+    }
+   },
+   {
+    "file": "dam.sys",
+    "version": "10.0.19041.1052",
+    "kernel": {
+     "total": 114,
+     "implemented": 101,
+     "partial": 10,
+     "traps": 0,
+     "missing": 3
+    },
+    "by_ordinal": 0,
+    "other_modules": {
+     "cea.sys": 2
+    }
+   },
+   {
+    "file": "dfsc.sys",
+    "version": "10.0.19041.2006",
+    "kernel": {
+     "total": 138,
+     "implemented": 131,
+     "partial": 7,
+     "traps": 0,
+     "missing": 0
+    },
+    "by_ordinal": 0,
+    "other_modules": {
+     "ksecdd.sys": 5,
+     "msrpc.sys": 8,
+     "mup.sys": 7
+    }
    },
    {
     "file": "disk.sys",
@@ -64681,6 +64888,37 @@
     }
    },
    {
+    "file": "e1g6032e.sys",
+    "version": "8.4.13.0",
+    "kernel": {
+     "total": 12,
+     "implemented": 10,
+     "partial": 2,
+     "traps": 0,
+     "missing": 0
+    },
+    "by_ordinal": 0,
+    "other_modules": {
+     "ndis.sys": 51
+    }
+   },
+   {
+    "file": "ehstorclass.sys",
+    "version": "10.0.19041.964",
+    "kernel": {
+     "total": 47,
+     "implemented": 40,
+     "partial": 7,
+     "traps": 0,
+     "missing": 0
+    },
+    "by_ordinal": 0,
+    "other_modules": {
+     "ext-ms-win-ntos-ksr-l1-1-3.dll": 6,
+     "wdfldr.sys": 4
+    }
+   },
+   {
     "file": "fastfat.sys",
     "version": "10.0.19041.1826",
     "kernel": {
@@ -64699,6 +64937,38 @@
     }
    },
    {
+    "file": "filecrypt.sys",
+    "version": "10.0.19041.1",
+    "kernel": {
+     "total": 66,
+     "implemented": 62,
+     "partial": 3,
+     "traps": 1,
+     "missing": 0
+    },
+    "by_ordinal": 0,
+    "other_modules": {
+     "fltmgr.sys": 30,
+     "ksecdd.sys": 14,
+     "tbs.sys": 3
+    }
+   },
+   {
+    "file": "fileinfo.sys",
+    "version": "10.0.19041.1",
+    "kernel": {
+     "total": 95,
+     "implemented": 93,
+     "partial": 2,
+     "traps": 0,
+     "missing": 0
+    },
+    "by_ordinal": 0,
+    "other_modules": {
+     "fltmgr.sys": 46
+    }
+   },
+   {
     "file": "fltmgr.sys",
     "version": "10.0.19041.1806",
     "kernel": {
@@ -64710,6 +64980,37 @@
     },
     "by_ordinal": 0,
     "other_modules": {}
+   },
+   {
+    "file": "fs_rec.sys",
+    "version": "10.0.19041.1",
+    "kernel": {
+     "total": 19,
+     "implemented": 17,
+     "partial": 2,
+     "traps": 0,
+     "missing": 0
+    },
+    "by_ordinal": 0,
+    "other_modules": {}
+   },
+   {
+    "file": "fvevol.sys",
+    "version": "10.0.19041.1949",
+    "kernel": {
+     "total": 282,
+     "implemented": 264,
+     "partial": 18,
+     "traps": 0,
+     "missing": 0
+    },
+    "by_ordinal": 0,
+    "other_modules": {
+     "cea.sys": 2,
+     "ext-ms-win-crypto-xbox-l1-1-0.dll": 2,
+     "ext-ms-win-ntos-ksr-l1-1-1.dll": 5,
+     "ksecdd.sys": 14
+    }
    },
    {
     "file": "fwpkclnt.sys",
@@ -64727,6 +65028,19 @@
      "ndis.sys": 11,
      "netio.sys": 38
     }
+   },
+   {
+    "file": "gpuenergydrv.sys",
+    "version": "10.0.19041.1",
+    "kernel": {
+     "total": 7,
+     "implemented": 7,
+     "partial": 0,
+     "traps": 0,
+     "missing": 0
+    },
+    "by_ordinal": 0,
+    "other_modules": {}
    },
    {
     "file": "hidclass.sys",
@@ -64777,6 +65091,25 @@
     }
    },
    {
+    "file": "http.sys",
+    "version": "10.0.19041.1889",
+    "kernel": {
+     "total": 342,
+     "implemented": 310,
+     "partial": 17,
+     "traps": 0,
+     "missing": 15
+    },
+    "by_ordinal": 0,
+    "other_modules": {
+     "fwpkclnt.sys": 2,
+     "ksecdd.sys": 34,
+     "msquic.sys": 2,
+     "ndis.sys": 2,
+     "netio.sys": 37
+    }
+   },
+   {
     "file": "i8042prt.sys",
     "version": "10.0.19041.1",
     "kernel": {
@@ -64806,6 +65139,50 @@
     "other_modules": {
      "wdfldr.sys": 4
     }
+   },
+   {
+    "file": "intelppm.sys",
+    "version": "10.0.19041.1865",
+    "kernel": {
+     "total": 88,
+     "implemented": 57,
+     "partial": 9,
+     "traps": 0,
+     "missing": 22
+    },
+    "by_ordinal": 0,
+    "other_modules": {
+     "wdfldr.sys": 4,
+     "wpprecorder.sys": 4
+    }
+   },
+   {
+    "file": "intelta.sys",
+    "version": "10.0.19041.546",
+    "kernel": {
+     "total": 16,
+     "implemented": 16,
+     "partial": 0,
+     "traps": 0,
+     "missing": 0
+    },
+    "by_ordinal": 0,
+    "other_modules": {
+     "wdfldr.sys": 4
+    }
+   },
+   {
+    "file": "iorate.sys",
+    "version": "10.0.19041.1052",
+    "kernel": {
+     "total": 81,
+     "implemented": 77,
+     "partial": 4,
+     "traps": 0,
+     "missing": 0
+    },
+    "by_ordinal": 0,
+    "other_modules": {}
    },
    {
     "file": "kbdclass.sys",
@@ -64854,6 +65231,21 @@
     "other_modules": {}
    },
    {
+    "file": "kdnic.sys",
+    "version": "6.01.00.0000",
+    "kernel": {
+     "total": 24,
+     "implemented": 24,
+     "partial": 0,
+     "traps": 0,
+     "missing": 0
+    },
+    "by_ordinal": 0,
+    "other_modules": {
+     "ndis.sys": 31
+    }
+   },
+   {
     "file": "ksecdd.sys",
     "version": "10.0.19041.1586",
     "kernel": {
@@ -64869,6 +65261,99 @@
     }
    },
    {
+    "file": "ksecpkg.sys",
+    "version": "10.0.19041.2006",
+    "kernel": {
+     "total": 65,
+     "implemented": 63,
+     "partial": 2,
+     "traps": 0,
+     "missing": 0
+    },
+    "by_ordinal": 0,
+    "other_modules": {
+     "cng.sys": 27,
+     "ksecdd.sys": 2
+    }
+   },
+   {
+    "file": "lltdio.sys",
+    "version": "10.0.19041.1",
+    "kernel": {
+     "total": 83,
+     "implemented": 77,
+     "partial": 6,
+     "traps": 0,
+     "missing": 0
+    },
+    "by_ordinal": 0,
+    "other_modules": {
+     "ndis.sys": 26,
+     "netio.sys": 3
+    }
+   },
+   {
+    "file": "luafv.sys",
+    "version": "10.0.19041.867",
+    "kernel": {
+     "total": 113,
+     "implemented": 102,
+     "partial": 3,
+     "traps": 0,
+     "missing": 8
+    },
+    "by_ordinal": 0,
+    "other_modules": {
+     "fltmgr.sys": 54
+    }
+   },
+   {
+    "file": "mmcss.sys",
+    "version": "10.0.19041.546",
+    "kernel": {
+     "total": 71,
+     "implemented": 60,
+     "partial": 7,
+     "traps": 0,
+     "missing": 4
+    },
+    "by_ordinal": 0,
+    "other_modules": {}
+   },
+   {
+    "file": "monitor.sys",
+    "version": "10.0.19041.1151",
+    "kernel": {
+     "total": 88,
+     "implemented": 81,
+     "partial": 7,
+     "traps": 0,
+     "missing": 0
+    },
+    "by_ordinal": 0,
+    "other_modules": {
+     "cea.sys": 2,
+     "watchdog.sys": 1,
+     "wdfldr.sys": 4
+    }
+   },
+   {
+    "file": "mouclass.sys",
+    "version": "10.0.19041.1",
+    "kernel": {
+     "total": 63,
+     "implemented": 59,
+     "partial": 4,
+     "traps": 0,
+     "missing": 0
+    },
+    "by_ordinal": 0,
+    "other_modules": {
+     "wmilib.sys": 2,
+     "wpprecorder.sys": 4
+    }
+   },
+   {
     "file": "mountmgr.sys",
     "version": "10.0.19041.1",
     "kernel": {
@@ -64880,6 +65365,60 @@
     },
     "by_ordinal": 0,
     "other_modules": {}
+   },
+   {
+    "file": "mpsdrv.sys",
+    "version": "10.0.19041.1",
+    "kernel": {
+     "total": 56,
+     "implemented": 53,
+     "partial": 3,
+     "traps": 0,
+     "missing": 0
+    },
+    "by_ordinal": 0,
+    "other_modules": {
+     "fwpkclnt.sys": 7,
+     "ndis.sys": 3
+    }
+   },
+   {
+    "file": "mrxsmb.sys",
+    "version": "10.0.19041.1865",
+    "kernel": {
+     "total": 216,
+     "implemented": 195,
+     "partial": 21,
+     "traps": 0,
+     "missing": 0
+    },
+    "by_ordinal": 0,
+    "other_modules": {
+     "fwpkclnt.sys": 2,
+     "ksecdd.sys": 26,
+     "msquic.sys": 2,
+     "msrpc.sys": 14,
+     "netio.sys": 23,
+     "rdbss.sys": 60,
+     "tdi.sys": 2
+    }
+   },
+   {
+    "file": "mrxsmb20.sys",
+    "version": "10.0.19041.1949",
+    "kernel": {
+     "total": 114,
+     "implemented": 106,
+     "partial": 8,
+     "traps": 0,
+     "missing": 0
+    },
+    "by_ordinal": 0,
+    "other_modules": {
+     "ksecdd.sys": 16,
+     "mrxsmb.sys": 84,
+     "rdbss.sys": 39
+    }
    },
    {
     "file": "msfs.sys",
@@ -64910,6 +65449,42 @@
     }
    },
    {
+    "file": "mslldp.sys",
+    "version": "10.0.19041.1",
+    "kernel": {
+     "total": 49,
+     "implemented": 47,
+     "partial": 1,
+     "traps": 0,
+     "missing": 1
+    },
+    "by_ordinal": 0,
+    "other_modules": {
+     "ndis.sys": 20,
+     "netio.sys": 4,
+     "wdfldr.sys": 4
+    }
+   },
+   {
+    "file": "msquic.sys",
+    "version": "10.0.19041.488",
+    "kernel": {
+     "total": 96,
+     "implemented": 91,
+     "partial": 5,
+     "traps": 0,
+     "missing": 0
+    },
+    "by_ordinal": 0,
+    "other_modules": {
+     "cng.sys": 12,
+     "ksecdd.sys": 11,
+     "ndis.sys": 2,
+     "netio.sys": 4,
+     "wdfldr.sys": 4
+    }
+   },
+   {
     "file": "msrpc.sys",
     "version": "10.0.19041.1706",
     "kernel": {
@@ -64921,6 +65496,37 @@
     },
     "by_ordinal": 0,
     "other_modules": {}
+   },
+   {
+    "file": "mssecflt.sys",
+    "version": "10.0.19041.1949",
+    "kernel": {
+     "total": 255,
+     "implemented": 222,
+     "partial": 16,
+     "traps": 0,
+     "missing": 17
+    },
+    "by_ordinal": 0,
+    "other_modules": {
+     "fltmgr.sys": 58
+    }
+   },
+   {
+    "file": "mssmbios.sys",
+    "version": "10.0.19041.1",
+    "kernel": {
+     "total": 43,
+     "implemented": 38,
+     "partial": 5,
+     "traps": 0,
+     "missing": 0
+    },
+    "by_ordinal": 0,
+    "other_modules": {
+     "ksecdd.sys": 7,
+     "wmilib.sys": 2
+    }
    },
    {
     "file": "mup.sys",
@@ -64952,6 +65558,86 @@
     }
    },
    {
+    "file": "ndiscap.sys",
+    "version": "10.0.19041.1",
+    "kernel": {
+     "total": 23,
+     "implemented": 22,
+     "partial": 1,
+     "traps": 0,
+     "missing": 0
+    },
+    "by_ordinal": 0,
+    "other_modules": {
+     "ndis.sys": 21,
+     "netio.sys": 3
+    }
+   },
+   {
+    "file": "ndisvirtualbus.sys",
+    "version": "10.0.19041.1",
+    "kernel": {
+     "total": 8,
+     "implemented": 7,
+     "partial": 1,
+     "traps": 0,
+     "missing": 0
+    },
+    "by_ordinal": 0,
+    "other_modules": {
+     "netio.sys": 3,
+     "wdfldr.sys": 4
+    }
+   },
+   {
+    "file": "ndu.sys",
+    "version": "10.0.19041.1",
+    "kernel": {
+     "total": 73,
+     "implemented": 72,
+     "partial": 1,
+     "traps": 0,
+     "missing": 0
+    },
+    "by_ordinal": 0,
+    "other_modules": {
+     "fwpkclnt.sys": 30,
+     "netio.sys": 1
+    }
+   },
+   {
+    "file": "netbios.sys",
+    "version": "10.0.19041.1",
+    "kernel": {
+     "total": 56,
+     "implemented": 52,
+     "partial": 4,
+     "traps": 0,
+     "missing": 0
+    },
+    "by_ordinal": 0,
+    "other_modules": {
+     "tdi.sys": 2
+    }
+   },
+   {
+    "file": "netbt.sys",
+    "version": "10.0.19041.572",
+    "kernel": {
+     "total": 137,
+     "implemented": 131,
+     "partial": 6,
+     "traps": 0,
+     "missing": 0
+    },
+    "by_ordinal": 0,
+    "other_modules": {
+     "ndis.sys": 2,
+     "netio.sys": 7,
+     "tdi.sys": 25
+    }
+   },
+   {
     "file": "netio.sys",
     "version": "10.0.19041.1682",
     "kernel": {
@@ -64980,6 +65666,37 @@
     },
     "by_ordinal": 0,
     "other_modules": {}
+   },
+   {
+    "file": "npsvctrig.sys",
+    "version": "10.0.19041.1",
+    "kernel": {
+     "total": 23,
+     "implemented": 20,
+     "partial": 3,
+     "traps": 0,
+     "missing": 0
+    },
+    "by_ordinal": 0,
+    "other_modules": {
+     "fltmgr.sys": 21
+    }
+   },
+   {
+    "file": "nsiproxy.sys",
+    "version": "10.0.19041.546",
+    "kernel": {
+     "total": 67,
+     "implemented": 66,
+     "partial": 1,
+     "traps": 0,
+     "missing": 0
+    },
+    "by_ordinal": 0,
+    "other_modules": {
+     "ndis.sys": 1,
+     "netio.sys": 11
+    }
    },
    {
     "file": "ntfs.sys",
@@ -65015,6 +65732,38 @@
     "other_modules": {}
    },
    {
+    "file": "pacer.sys",
+    "version": "10.0.19041.546",
+    "kernel": {
+     "total": 84,
+     "implemented": 81,
+     "partial": 3,
+     "traps": 0,
+     "missing": 0
+    },
+    "by_ordinal": 0,
+    "other_modules": {
+     "fwpkclnt.sys": 6,
+     "ndis.sys": 41,
+     "netio.sys": 26
+    }
+   },
+   {
+    "file": "parport.sys",
+    "version": "10.0.19041.1",
+    "kernel": {
+     "total": 87,
+     "implemented": 82,
+     "partial": 4,
+     "traps": 0,
+     "missing": 1
+    },
+    "by_ordinal": 0,
+    "other_modules": {
+     "wmilib.sys": 2
+    }
+   },
+   {
     "file": "partmgr.sys",
     "version": "10.0.19041.1889",
     "kernel": {
@@ -65047,6 +65796,34 @@
     }
    },
    {
+    "file": "pcw.sys",
+    "version": "10.0.19041.1826",
+    "kernel": {
+     "total": 103,
+     "implemented": 103,
+     "partial": 0,
+     "traps": 0,
+     "missing": 0
+    },
+    "by_ordinal": 0,
+    "other_modules": {}
+   },
+   {
+    "file": "pdc.sys",
+    "version": "10.0.19041.1052",
+    "kernel": {
+     "total": 131,
+     "implemented": 118,
+     "partial": 13,
+     "traps": 0,
+     "missing": 0
+    },
+    "by_ordinal": 0,
+    "other_modules": {
+     "cea.sys": 4
+    }
+   },
+   {
     "file": "pshed.dll",
     "version": "10.0.19041.1",
     "kernel": {
@@ -65071,6 +65848,66 @@
     },
     "by_ordinal": 0,
     "other_modules": {}
+   },
+   {
+    "file": "rdbss.sys",
+    "version": "10.0.19041.1806",
+    "kernel": {
+     "total": 318,
+     "implemented": 308,
+     "partial": 10,
+     "traps": 0,
+     "missing": 0
+    },
+    "by_ordinal": 0,
+    "other_modules": {
+     "ksecdd.sys": 9,
+     "mup.sys": 4
+    }
+   },
+   {
+    "file": "rdpbus.sys",
+    "version": "10.0.19041.1",
+    "kernel": {
+     "total": 46,
+     "implemented": 45,
+     "partial": 1,
+     "traps": 0,
+     "missing": 0
+    },
+    "by_ordinal": 0,
+    "other_modules": {}
+   },
+   {
+    "file": "rdyboost.sys",
+    "version": "10.0.19041.1",
+    "kernel": {
+     "total": 184,
+     "implemented": 173,
+     "partial": 11,
+     "traps": 0,
+     "missing": 0
+    },
+    "by_ordinal": 0,
+    "other_modules": {
+     "ksecdd.sys": 9
+    }
+   },
+   {
+    "file": "rspndr.sys",
+    "version": "10.0.19041.1",
+    "kernel": {
+     "total": 71,
+     "implemented": 63,
+     "partial": 8,
+     "traps": 0,
+     "missing": 0
+    },
+    "by_ordinal": 0,
+    "other_modules": {
+     "ndis.sys": 28,
+     "netio.sys": 6
+    }
    },
    {
     "file": "serenum.sys",
@@ -65101,6 +65938,19 @@
     }
    },
    {
+    "file": "sgrmagent.sys",
+    "version": "10.0.19041.1",
+    "kernel": {
+     "total": 96,
+     "implemented": 87,
+     "partial": 8,
+     "traps": 0,
+     "missing": 1
+    },
+    "by_ordinal": 0,
+    "other_modules": {}
+   },
+   {
     "file": "sleepstudyhelper.sys",
     "version": "10.0.19041.1",
     "kernel": {
@@ -65113,6 +65963,58 @@
     "by_ordinal": 0,
     "other_modules": {
      "wpprecorder.sys": 4
+    }
+   },
+   {
+    "file": "spaceport.sys",
+    "version": "10.0.19041.1949",
+    "kernel": {
+     "total": 217,
+     "implemented": 205,
+     "partial": 12,
+     "traps": 0,
+     "missing": 0
+    },
+    "by_ordinal": 0,
+    "other_modules": {
+     "cng.sys": 4
+    }
+   },
+   {
+    "file": "srv2.sys",
+    "version": "10.0.19041.1865",
+    "kernel": {
+     "total": 252,
+     "implemented": 224,
+     "partial": 15,
+     "traps": 0,
+     "missing": 13
+    },
+    "by_ordinal": 0,
+    "other_modules": {
+     "ksecdd.sys": 16,
+     "srvnet.sys": 135,
+     "tdi.sys": 1
+    }
+   },
+   {
+    "file": "srvnet.sys",
+    "version": "10.0.19041.1865",
+    "kernel": {
+     "total": 237,
+     "implemented": 211,
+     "partial": 16,
+     "traps": 0,
+     "missing": 10
+    },
+    "by_ordinal": 0,
+    "other_modules": {
+     "cng.sys": 1,
+     "ksecdd.sys": 21,
+     "msquic.sys": 2,
+     "msrpc.sys": 11,
+     "netio.sys": 22,
+     "tdi.sys": 6
     }
    },
    {
@@ -65159,6 +66061,37 @@
     "other_modules": {}
    },
    {
+    "file": "storqosflt.sys",
+    "version": "10.0.19041.1",
+    "kernel": {
+     "total": 87,
+     "implemented": 83,
+     "partial": 4,
+     "traps": 0,
+     "missing": 0
+    },
+    "by_ordinal": 0,
+    "other_modules": {
+     "fltmgr.sys": 39,
+     "ksecdd.sys": 1
+    }
+   },
+   {
+    "file": "swenum.sys",
+    "version": "10.0.19041.1",
+    "kernel": {
+     "total": 9,
+     "implemented": 9,
+     "partial": 0,
+     "traps": 0,
+     "missing": 0
+    },
+    "by_ordinal": 0,
+    "other_modules": {
+     "ks.sys": 8
+    }
+   },
+   {
     "file": "tcpip.sys",
     "version": "10.0.19041.2006",
     "kernel": {
@@ -65180,6 +66113,21 @@
     }
    },
    {
+    "file": "tcpipreg.sys",
+    "version": "10.0.19041.1",
+    "kernel": {
+     "total": 37,
+     "implemented": 35,
+     "partial": 2,
+     "traps": 0,
+     "missing": 0
+    },
+    "by_ordinal": 0,
+    "other_modules": {
+     "netio.sys": 14
+    }
+   },
+   {
     "file": "tdi.sys",
     "version": "10.0.19041.1",
     "kernel": {
@@ -65192,6 +66140,23 @@
     "by_ordinal": 0,
     "other_modules": {
      "ndis.sys": 3
+    }
+   },
+   {
+    "file": "tdx.sys",
+    "version": "10.0.19041.1237",
+    "kernel": {
+     "total": 74,
+     "implemented": 69,
+     "partial": 5,
+     "traps": 0,
+     "missing": 0
+    },
+    "by_ordinal": 0,
+    "other_modules": {
+     "ndis.sys": 1,
+     "netio.sys": 19,
+     "tdi.sys": 9
     }
    },
    {
@@ -65209,6 +66174,21 @@
      "sleepstudyhelper.sys": 6,
      "wdfldr.sys": 5,
      "wpprecorder.sys": 4
+    }
+   },
+   {
+    "file": "umbus.sys",
+    "version": "10.0.19041.1",
+    "kernel": {
+     "total": 17,
+     "implemented": 16,
+     "partial": 1,
+     "traps": 0,
+     "missing": 0
+    },
+    "by_ordinal": 0,
+    "other_modules": {
+     "wdfldr.sys": 4
     }
    },
    {
@@ -65261,6 +66241,39 @@
     }
    },
    {
+    "file": "vdrvroot.sys",
+    "version": "10.0.19041.1",
+    "kernel": {
+     "total": 21,
+     "implemented": 18,
+     "partial": 3,
+     "traps": 0,
+     "missing": 0
+    },
+    "by_ordinal": 0,
+    "other_modules": {
+     "wdfldr.sys": 4
+    }
+   },
+   {
+    "file": "vid.sys",
+    "version": "10.0.19041.1466",
+    "kernel": {
+     "total": 248,
+     "implemented": 191,
+     "partial": 29,
+     "traps": 0,
+     "missing": 28
+    },
+    "by_ordinal": 0,
+    "other_modules": {
+     "ext-ms-win-ntos-ksr-l1-1-2.dll": 10,
+     "ksecdd.sys": 9,
+     "wdfldr.sys": 4,
+     "winhvr.sys": 86
+    }
+   },
+   {
     "file": "volmgr.sys",
     "version": "10.0.19041.1806",
     "kernel": {
@@ -65276,6 +66289,32 @@
     }
    },
    {
+    "file": "volmgrx.sys",
+    "version": "10.0.19041.1",
+    "kernel": {
+     "total": 77,
+     "implemented": 73,
+     "partial": 4,
+     "traps": 0,
+     "missing": 0
+    },
+    "by_ordinal": 0,
+    "other_modules": {}
+   },
+   {
+    "file": "volsnap.sys",
+    "version": "10.0.19041.488",
+    "kernel": {
+     "total": 196,
+     "implemented": 181,
+     "partial": 15,
+     "traps": 0,
+     "missing": 0
+    },
+    "by_ordinal": 0,
+    "other_modules": {}
+   },
+   {
     "file": "volume.sys",
     "version": "10.0.19041.1",
     "kernel": {
@@ -65287,6 +66326,21 @@
     },
     "by_ordinal": 0,
     "other_modules": {}
+   },
+   {
+    "file": "vwififlt.sys",
+    "version": "10.0.19041.1202",
+    "kernel": {
+     "total": 44,
+     "implemented": 42,
+     "partial": 2,
+     "traps": 0,
+     "missing": 0
+    },
+    "by_ordinal": 0,
+    "other_modules": {
+     "ndis.sys": 36
+    }
    },
    {
     "file": "watchdog.sys",
@@ -65301,6 +66355,37 @@
     "by_ordinal": 0,
     "other_modules": {
      "ext-ms-win-ntos-werkernel-l1-1-0.dll": 5
+    }
+   },
+   {
+    "file": "wcifs.sys",
+    "version": "10.0.19041.1348",
+    "kernel": {
+     "total": 116,
+     "implemented": 105,
+     "partial": 4,
+     "traps": 0,
+     "missing": 7
+    },
+    "by_ordinal": 0,
+    "other_modules": {
+     "fltmgr.sys": 100,
+     "wpprecorder.sys": 6
+    }
+   },
+   {
+    "file": "wdboot.sys",
+    "version": "4.18.1909.6",
+    "kernel": {
+     "total": 32,
+     "implemented": 26,
+     "partial": 3,
+     "traps": 0,
+     "missing": 3
+    },
+    "by_ordinal": 0,
+    "other_modules": {
+     "cng.sys": 10
     }
    },
    {
@@ -65320,6 +66405,21 @@
     }
    },
    {
+    "file": "wdfilter.sys",
+    "version": "4.18.1909.6",
+    "kernel": {
+     "total": 171,
+     "implemented": 158,
+     "partial": 7,
+     "traps": 0,
+     "missing": 6
+    },
+    "by_ordinal": 0,
+    "other_modules": {
+     "fltmgr.sys": 79
+    }
+   },
+   {
     "file": "wdfldr.sys",
     "version": "1.31.19041.1151",
     "kernel": {
@@ -65331,6 +66431,40 @@
     },
     "by_ordinal": 0,
     "other_modules": {}
+   },
+   {
+    "file": "wdnisdrv.sys",
+    "version": "4.18.1909.6",
+    "kernel": {
+     "total": 69,
+     "implemented": 66,
+     "partial": 3,
+     "traps": 0,
+     "missing": 0
+    },
+    "by_ordinal": 0,
+    "other_modules": {
+     "fwpkclnt.sys": 21,
+     "ndis.sys": 5
+    }
+   },
+   {
+    "file": "wfplwfs.sys",
+    "version": "10.0.19041.2006",
+    "kernel": {
+     "total": 116,
+     "implemented": 108,
+     "partial": 8,
+     "traps": 0,
+     "missing": 0
+    },
+    "by_ordinal": 0,
+    "other_modules": {
+     "fwpkclnt.sys": 27,
+     "msrpc.sys": 10,
+     "ndis.sys": 45,
+     "netio.sys": 47
+    }
    },
    {
     "file": "wimmount.sys",
@@ -65408,6 +66542,37 @@
     }
    },
    {
+    "file": "windowstrustedrt.sys",
+    "version": "10.0.19041.1",
+    "kernel": {
+     "total": 28,
+     "implemented": 23,
+     "partial": 5,
+     "traps": 0,
+     "missing": 0
+    },
+    "by_ordinal": 0,
+    "other_modules": {
+     "wdfldr.sys": 5,
+     "wpprecorder.sys": 4
+    }
+   },
+   {
+    "file": "windowstrustedrtproxy.sys",
+    "version": "10.0.19041.1",
+    "kernel": {
+     "total": 4,
+     "implemented": 4,
+     "partial": 0,
+     "traps": 0,
+     "missing": 0
+    },
+    "by_ordinal": 0,
+    "other_modules": {
+     "wdfldr.sys": 4
+    }
+   },
+   {
     "file": "wmilib.sys",
     "version": "10.0.19041.1",
     "kernel": {
@@ -65419,6 +66584,22 @@
     },
     "by_ordinal": 0,
     "other_modules": {}
+   },
+   {
+    "file": "wof.sys",
+    "version": "10.0.19041.928",
+    "kernel": {
+     "total": 149,
+     "implemented": 141,
+     "partial": 8,
+     "traps": 0,
+     "missing": 0
+    },
+    "by_ordinal": 0,
+    "other_modules": {
+     "cng.sys": 7,
+     "fltmgr.sys": 77
+    }
    },
    {
     "file": "wpprecorder.sys",
@@ -65439,7 +66620,7 @@
    "names": 3064,
    "by_ordinal_only": 23,
    "forwarded": 0,
-   "exported_by_nk": 1928,
+   "exported_by_nk": 1947,
    "nk_names_it_lacks": [
     "ExAllocateTimerInternal2",
     "KeRemoveQueueApc",

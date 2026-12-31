@@ -407,15 +407,9 @@ pub(crate) unsafe extern "C" fn RtlFindClearBitsAndSetEx(
 /// # Safety
 /// `header` is an initialised `RTL_BITMAP_EX`.
 pub(crate) unsafe extern "C" fn RtlClearAllBitsEx(header: *mut RTL_BITMAP_EX) {
-    // SAFETY: caller guarantees `header` is an initialised `RTL_BITMAP_EX`.
-    let hdr = unsafe { header.read_unaligned() };
-    if hdr.Buffer.is_null() || hdr.SizeOfBitMap == 0 {
-        return;
-    }
-    let words = usize::try_from(hdr.SizeOfBitMap.div_ceil(64)).unwrap_or(usize::MAX);
-    // SAFETY: caller guarantees `hdr.Buffer` covers `words` 64-bit words.
-    let mut bits = unsafe { RawBits64::new(hdr.Buffer, words) };
-    bitmap::clear_all_ex(&mut bits, hdr.SizeOfBitMap);
+    // SAFETY: per the contract.
+    let (mut bits, size) = unsafe { of_ex(header) };
+    bitmap::fill_ex(&mut bits, size, false);
 }
 
 /// `RtlCopyBitMapEx`: copy `source` bitmap into `destination` (imported by `dxgmms2.sys`).
@@ -621,4 +615,136 @@ pub(crate) unsafe extern "C" fn RtlNumberOfClearBitsInRange(
     // SAFETY: per the contract.
     let (bits, size) = unsafe { of(header) };
     bitmap::count_clear_in_range(&bits, size, starting_index, length).unwrap_or(u32::MAX)
+}
+
+/// `RtlSetAllBitsEx` (`wdm.h`): `RtlSetAllBits` for a bitmap of 64-bit words.
+///
+/// # Safety
+/// `header` is an initialised `RTL_BITMAP_EX`.
+pub(crate) unsafe extern "C" fn RtlSetAllBitsEx(header: *mut RTL_BITMAP_EX) {
+    // SAFETY: per the contract.
+    let (mut bits, size) = unsafe { of_ex(header) };
+    bitmap::fill_ex(&mut bits, size, true);
+}
+
+/// `RtlSetBitsEx` (`wdm.h`): `RtlSetBits` for a bitmap of 64-bit words.
+///
+/// # Safety
+/// `header` is an initialised `RTL_BITMAP_EX` that has the run.
+pub(crate) unsafe extern "C" fn RtlSetBitsEx(header: *mut RTL_BITMAP_EX, start: u64, count: u64) {
+    // SAFETY: per the contract.
+    let (mut bits, _) = unsafe { of_ex(header) };
+    bitmap::set_run_ex(&mut bits, start, count, true);
+}
+
+/// `RtlClearBitsEx` (`wdm.h`): `RtlClearBits` for a bitmap of 64-bit words.
+///
+/// # Safety
+/// `header` is an initialised `RTL_BITMAP_EX` that has the run.
+pub(crate) unsafe extern "C" fn RtlClearBitsEx(header: *mut RTL_BITMAP_EX, start: u64, count: u64) {
+    // SAFETY: per the contract.
+    let (mut bits, _) = unsafe { of_ex(header) };
+    bitmap::set_run_ex(&mut bits, start, count, false);
+}
+
+/// `RtlFindClearBitsEx` (`wdm.h`): `RtlFindClearBits` for a bitmap of 64-bit words.
+///
+/// # Safety
+/// `header` is an initialised `RTL_BITMAP_EX`.
+pub(crate) unsafe extern "C" fn RtlFindClearBitsEx(
+    header: *const RTL_BITMAP_EX,
+    number_to_find: u64,
+    hint_index: u64,
+) -> u64 {
+    // SAFETY: per the contract.
+    let (bits, size) = unsafe { of_ex(header) };
+    bitmap::find_clear_ex(&bits, size, number_to_find, hint_index).unwrap_or(u64::MAX)
+}
+
+/// `RtlNumberOfSetBitsEx` (`wdm.h`): `RtlNumberOfSetBits` for a bitmap of 64-bit words.
+///
+/// # Safety
+/// `header` is an initialised `RTL_BITMAP_EX`.
+pub(crate) unsafe extern "C" fn RtlNumberOfSetBitsEx(header: *const RTL_BITMAP_EX) -> u64 {
+    // SAFETY: per the contract.
+    let (bits, size) = unsafe { of_ex(header) };
+    bitmap::count_set_ex(&bits, size)
+}
+
+/// `RtlNumberOfSetBitsInRangeEx` (`wdm.h`): `RtlNumberOfSetBitsInRange` for a bitmap of 64-bit words.
+///
+/// # Safety
+/// `header` is an initialised `RTL_BITMAP_EX`.
+pub(crate) unsafe extern "C" fn RtlNumberOfSetBitsInRangeEx(
+    header: *const RTL_BITMAP_EX,
+    starting_index: u64,
+    length: u64,
+) -> u64 {
+    // SAFETY: per the contract.
+    let (bits, size) = unsafe { of_ex(header) };
+    bitmap::count_set_in_range_ex(&bits, size, starting_index, length).unwrap_or(u64::MAX)
+}
+
+/// `RtlAreBitsSetEx` (`wdm.h`): `RtlAreBitsSet` for a bitmap of 64-bit words.
+///
+/// # Safety
+/// `header` is an initialised `RTL_BITMAP_EX`.
+pub(crate) unsafe extern "C" fn RtlAreBitsSetEx(
+    header: *const RTL_BITMAP_EX,
+    starting_index: u64,
+    length: u64,
+) -> u8 {
+    // SAFETY: per the contract.
+    let (bits, size) = unsafe { of_ex(header) };
+    u8::from(bitmap::are_set_ex(&bits, size, starting_index, length))
+}
+
+/// `RtlFindNextForwardRunClearEx` (`wdm.h`): `RtlFindNextForwardRunClear` for a bitmap of 64-bit words.
+///
+/// # Safety
+/// `header` is an initialised `RTL_BITMAP_EX`; `starting_run_index` is
+/// writable.
+pub(crate) unsafe extern "C" fn RtlFindNextForwardRunClearEx(
+    header: *const RTL_BITMAP_EX,
+    from_index: u64,
+    starting_run_index: *mut u64,
+) -> u64 {
+    // SAFETY: per the contract.
+    let (bits, size) = unsafe { of_ex(header) };
+    let (start, length) = bitmap::next_clear_run_ex(&bits, size, from_index);
+    // SAFETY: per the contract.
+    unsafe { starting_run_index.write_unaligned(start) };
+    length
+}
+
+/// `RtlInterlockedSetBitRunEx` (`wdm.h`): `RtlInterlockedSetBitRun` for a
+/// bitmap of 64-bit words, each changed atomically.
+///
+/// # Safety
+/// `header` is an initialised `RTL_BITMAP_EX` that has the run.
+pub(crate) unsafe extern "C" fn RtlInterlockedSetBitRunEx(
+    header: *mut RTL_BITMAP_EX,
+    start: u64,
+    count: u64,
+) {
+    for (index, mask) in bitmap::words_ex(start, count) {
+        // SAFETY: per the contract; SeqCst full-barrier ABI, as `RtlInterlockedSetBitRun`.
+        unsafe { atomic_ex(header, index) }.fetch_or(mask, Ordering::SeqCst);
+    }
+}
+
+/// `RtlInterlockedClearBitRunEx` (`wdm.h`): `RtlInterlockedClearBitRun` for a
+/// bitmap of 64-bit words, each changed atomically.
+///
+/// # Safety
+/// `header` is an initialised `RTL_BITMAP_EX` that has the run.
+pub(crate) unsafe extern "C" fn RtlInterlockedClearBitRunEx(
+    header: *mut RTL_BITMAP_EX,
+    start: u64,
+    count: u64,
+) {
+    for (index, mask) in bitmap::words_ex(start, count) {
+        // SAFETY: per the contract; SeqCst full-barrier ABI, as `RtlInterlockedClearBitRun`.
+        unsafe { atomic_ex(header, index) }.fetch_and(!mask, Ordering::SeqCst);
+    }
 }

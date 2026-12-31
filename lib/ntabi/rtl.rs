@@ -375,6 +375,15 @@ pub struct RTL_RB_TREE {
     pub Min: *mut RTL_BALANCED_NODE,
 }
 
+/// [`CORRELATION_VECTOR`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/ns-wdm-correlation_vector).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct CORRELATION_VECTOR {
+    pub Version: u8,
+    pub Vector: [u8; 129],
+}
+const _: () = assert!(size_of::<CORRELATION_VECTOR>() == 130);
+
 /// [`RTL_GENERIC_TABLE`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/ns-ntddk-_rtl_generic_table):
 /// splay-tree generic table header (Windows 10 x64 layout, 72 bytes).
 #[repr(C)]

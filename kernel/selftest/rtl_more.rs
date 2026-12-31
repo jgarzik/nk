@@ -1,16 +1,21 @@
 //! The lines of `oracle/user/rtl-more.txt` whose answer is what a routine
-//! leaves in its caller's memory; `nk_rtl` and `nk_security`
-//! answer others on the host.
+//! leaves in its caller's memory; `nk_rtl`, `nk_pe` and `nk_security`
+//! answer the others on the host.
 
+use crate::rtl::exports::*;
 use crate::security::exports::*;
 use crate::test::{Group, Report};
+use core::ffi::c_void;
 use core::ptr::null_mut;
 use nk_bootinfo::BootInfo;
+use nk_ntabi::rtl::CORRELATION_VECTOR;
 use nk_ntabi::se::{SID_AND_ATTRIBUTES, SID_AND_ATTRIBUTES_HASH};
-use nk_ntabi::status::{STATUS_BUFFER_TOO_SMALL, STATUS_INVALID_PARAMETER, STATUS_SUCCESS};
+use nk_ntabi::status::{
+    STATUS_BUFFER_TOO_SMALL, STATUS_INVALID_IMAGE_FORMAT, STATUS_INVALID_PARAMETER, STATUS_SUCCESS,
+};
 
 static GROUP: Group = Group {
-    names: &["rtl.sid-arrays"],
+    names: &["rtl.sid-arrays", "rtl.nt-header", "rtl.correlation"],
     run,
     manual: false,
 };
@@ -101,8 +106,73 @@ fn sid_arrays() -> Result<(), &'static str> {
     Ok(())
 }
 
+fn nt_header() -> Result<(), &'static str> {
+    #[repr(align(8))]
+    struct Image([u8; 0x200]);
+    let mut image = Image([0; 0x200]);
+    image.0[..2].copy_from_slice(b"MZ");
+    image.0[0x3C] = 0x80;
+    image.0[0x80..0x84].copy_from_slice(b"PE\0\0");
+    let base: *mut c_void = (&raw mut image).cast();
+    let there = base.wrapping_byte_add(0x80);
+    let bad = STATUS_INVALID_IMAGE_FORMAT;
+    let refused = STATUS_INVALID_PARAMETER;
+    for (flags, base, size, expected) in [
+        (0, base, 0x99, (STATUS_SUCCESS, there)),
+        (2, base, 0x99, (STATUS_SUCCESS, there)),
+        (0, base, 0x98, (bad, null_mut())),
+        (0, base, 0x3F, (bad, null_mut())),
+        (1, base, 0, (STATUS_SUCCESS, there)),
+        (4, base, 0x200, (refused, null_mut())),
+        (0, null_mut(), 0x200, (refused, null_mut())),
+        (
+            1,
+            null_mut::<c_void>().wrapping_byte_sub(1),
+            0x200,
+            (refused, null_mut()),
+        ),
+    ] {
+        let mut found = base;
+        // SAFETY: the image is a local and its headers lie in it.
+        let status = unsafe { RtlImageNtHeaderEx(flags, base, size, &raw mut found) };
+        if (status, found) != expected {
+            return Err("RtlImageNtHeaderEx answered differently from Windows");
+        }
+    }
+    Ok(())
+}
+
+fn correlation() -> Result<(), &'static str> {
+    let mut vector = CORRELATION_VECTOR {
+        Version: 0xEE,
+        Vector: [0xEE; 129],
+    };
+    let v = &raw mut vector;
+    let guid = [0u8; 16];
+    // SAFETY: the vector and the GUID are locals; a null GUID is refused.
+    let refused = unsafe { RtlInitializeCorrelationVector(v, 1, core::ptr::null()) };
+    if refused != STATUS_INVALID_PARAMETER || vector.Version != 0xEE {
+        return Err("RtlInitializeCorrelationVector took a null GUID");
+    }
+    // SAFETY: as above.
+    let made = unsafe { RtlInitializeCorrelationVector(v, 1, &raw const guid) };
+    // SAFETY: the vector was just initialised.
+    let extended = unsafe { RtlExtendCorrelationVector(v) };
+    // SAFETY: as above.
+    let incremented = unsafe { RtlIncrementCorrelationVector(v) };
+    if [made, extended, incremented] != [STATUS_SUCCESS; 3] {
+        return Err("a correlation vector was refused");
+    }
+    if vector.Version != 1 || !vector.Vector.starts_with(b"AAAAAAAAAAAAAAAA.0.1\0") {
+        return Err("a correlation vector's text is wrong");
+    }
+    Ok(())
+}
+
 fn run(r: &mut Report, _: &BootInfo) {
     r.check("rtl.sid-arrays", sid_arrays);
+    r.check("rtl.nt-header", nt_header);
+    r.check("rtl.correlation", correlation);
 }
 
 /// This file's test groups, in the order they run.

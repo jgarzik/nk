@@ -273,6 +273,64 @@ pub(crate) unsafe extern "C" fn LdrResFindResourceDirectory(
     STATUS_SUCCESS
 }
 
+/// The headers of the image at `base`, in its first `size` bytes if that
+/// is given, or null.
+///
+/// # Safety
+/// `base` points to a DOS header, and the headers it leads to are readable.
+unsafe fn nt_header(base: *mut c_void, size: Option<u64>) -> *mut c_void {
+    // SAFETY: per the contract.
+    let dos = unsafe { base.cast::<[u8; 0x40]>().read_unaligned() };
+    let Some(place) = nk_pe::nt_header_place(&dos, size) else {
+        return core::ptr::null_mut();
+    };
+    let header = base.wrapping_byte_add(place);
+    // SAFETY: per the contract.
+    let signature = unsafe { header.cast::<[u8; 4]>().read_unaligned() };
+    if signature == *b"PE\0\0" {
+        header
+    } else {
+        core::ptr::null_mut()
+    }
+}
+
+/// `RtlImageNtHeaderEx` (imported by `ci.dll`): [`RtlImageNtHeader`] in an
+/// image of `size` bytes. Flag 1 asks for no range check; flag 2 changes
+/// nothing that was seen, and there is no other
+/// (`oracle/user/rtl-more.txt`).
+///
+/// # Safety
+/// `base` is null, -1, or an image readable for `size` bytes (with flag 1,
+/// to the end of its headers); `header` is null or writable.
+pub(crate) unsafe extern "C" fn RtlImageNtHeaderEx(
+    flags: u32,
+    base: *mut c_void,
+    size: u64,
+    header: *mut *mut c_void,
+) -> NTSTATUS {
+    if header.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    // SAFETY: not null, so writable per the contract.
+    unsafe { header.write_unaligned(core::ptr::null_mut()) };
+    if flags & !3 != 0 || base.is_null() || base.addr() == usize::MAX {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let checked = (flags & 1 == 0).then_some(size);
+    if checked.is_some_and(|size| size < 0x40) {
+        return STATUS_INVALID_IMAGE_FORMAT;
+    }
+    // SAFETY: per the contract; a checked image has its DOS header, and
+    // headers are only looked for within `size`.
+    let found = unsafe { nt_header(base, checked) };
+    if found.is_null() {
+        return STATUS_INVALID_IMAGE_FORMAT;
+    }
+    // SAFETY: as above.
+    unsafe { header.write_unaligned(found) };
+    STATUS_SUCCESS
+}
+
 /// [`RtlImageNtHeader`](https://learn.microsoft.com/en-us/windows/win32/api/winternl/nf-winternl-rtlimagentheader):
 /// locate the `IMAGE_NT_HEADERS` of a PE image mapped at `base`, or null.
 ///
@@ -294,23 +352,8 @@ pub(crate) unsafe extern "C" fn RtlImageNtHeader(base: *mut c_void) -> *mut c_vo
             None => core::ptr::null_mut(),
         };
     }
-    let bytes = base.cast::<u8>();
-    // SAFETY: per the contract, 64-byte DOS header is readable at `base`.
-    let dos = unsafe { bytes.cast::<[u8; 0x40]>().read_unaligned() };
-    if dos[0] != b'M' || dos[1] != b'Z' {
-        return core::ptr::null_mut();
-    }
-    let lfanew = u32::from_le_bytes([dos[0x3C], dos[0x3D], dos[0x3E], dos[0x3F]]) as usize;
-    if !(0x40..0x1000_0000).contains(&lfanew) {
-        return core::ptr::null_mut();
-    }
-    let nt = bytes.wrapping_add(lfanew);
-    // SAFETY: `lfanew` validated within caller's PE header.
-    let sig = unsafe { nt.cast::<u32>().read_unaligned() };
-    if sig != 0x0000_4550 {
-        return core::ptr::null_mut();
-    }
-    nt.cast()
+    // SAFETY: per the contract.
+    unsafe { nt_header(base, None) }
 }
 
 /// [`RtlImageDirectoryEntryToData`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntimage/nf-ntimage-rtlimagedirectoryentrytodata):

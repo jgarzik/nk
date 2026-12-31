@@ -485,3 +485,12 @@ pub(crate) unsafe extern "C" fn RtlInsertElementGenericTableFull(
     }
     elem_ptr!(raw)
 }
+
+/// [`RtlIsGenericTableEmpty`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-rtlisgenerictableempty).
+///
+/// # Safety
+/// `table` was initialised.
+pub(crate) unsafe extern "C" fn RtlIsGenericTableEmpty(table: *mut RTL_GENERIC_TABLE) -> u8 {
+    // SAFETY: per the contract.
+    u8::from(unsafe { (*table).TableRoot }.is_null())
+}

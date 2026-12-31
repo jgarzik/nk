@@ -83,6 +83,42 @@ fn rotate<L: Links>(t: &mut L, x: L::Node) {
     }
 }
 
+/// `RtlRealSuccessor`: the node after `x` in order, or none.
+pub fn successor<L: Links>(t: &L, x: L::Node) -> L::Node {
+    neighbour(t, x, L::right, L::left)
+}
+
+/// `RtlRealPredecessor`: the node before `x` in order, or none.
+pub fn predecessor<L: Links>(t: &L, x: L::Node) -> L::Node {
+    neighbour(t, x, L::left, L::right)
+}
+
+/// The next node towards `side`: the farthest `other` way below that
+/// child, or the first ancestor `x` is on the `other` side of.
+fn neighbour<L: Links>(
+    t: &L,
+    x: L::Node,
+    side: impl Fn(&L, L::Node) -> L::Node,
+    other: impl Fn(&L, L::Node) -> L::Node,
+) -> L::Node {
+    let mut at = side(t, x);
+    if at != L::NULL {
+        while other(t, at) != L::NULL {
+            at = other(t, at);
+        }
+        return at;
+    }
+    let mut below = x;
+    while !is_root(t, below) {
+        let above = t.parent(below);
+        if other(t, above) == below {
+            return above;
+        }
+        below = above;
+    }
+    L::NULL
+}
+
 /// `RtlSplay`: make `x` the root; returns it.
 pub fn splay<L: Links>(t: &mut L, x: L::Node) -> L::Node {
     while !is_root(t, x) {
@@ -304,6 +340,18 @@ mod tests {
         for k in [1, 12, 6, 7, 2, 10] {
             assert_eq!(splay(&mut a, k), k);
             assert_eq!(a.check(k), (1..=12).collect::<std::vec::Vec<_>>());
+        }
+    }
+
+    #[test]
+    fn neighbours_are_found_in_order() {
+        let (mut a, _) = tree();
+        for root in 1..=12 {
+            splay(&mut a, root);
+            for k in 1..=12 {
+                assert_eq!(predecessor(&a, k), k - 1);
+                assert_eq!(successor(&a, k), if k == 12 { 0 } else { k + 1 });
+            }
         }
     }
 

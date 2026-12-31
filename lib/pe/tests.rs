@@ -938,3 +938,45 @@ fn read_cstr_at_and_bind_imports_foreign_cover_all_paths() {
     h0.dirs[DIR_IMPORT] = DataDir::default();
     bind_imports_foreign(&mut img0.as_mut_slice(), &h0, BASE, |_, _| None).unwrap();
 }
+
+/// The `RtlImageNtHeader(Ex)` lines of `oracle/user/rtl-more.txt`. The
+/// kernel checks the flags and that a checked image holds a DOS header.
+#[test]
+fn headers_are_found_where_windows_finds_them() {
+    let transcript = include_str!("../../oracle/user/rtl-more.txt");
+    let hex = |text: &str| u64::from_str_radix(text, 16).unwrap();
+    let mut lines = 0;
+    for line in transcript.lines() {
+        let (call, windows) = line.split_once(" = ").unwrap();
+        let args: Vec<&str> = call.split(' ').collect();
+        let (flags, args) = match args[0] {
+            "nt_header" => (hex(args[1]), &args[2..]),
+            "nt_header_old" => (1, &args[1..]),
+            _ => continue,
+        };
+        if flags > 3 {
+            assert!(windows.starts_with("c000000d"));
+            continue;
+        }
+        let place = hex(args[1]) as usize;
+        let mut image = vec![0u8; 0x2000];
+        if args[0] == "1" {
+            image[..2].copy_from_slice(b"MZ");
+        }
+        image[0x3C..0x40].copy_from_slice(&(place as u32).to_le_bytes());
+        if args[2] == "1" {
+            image[place..place + 4].copy_from_slice(b"PE\0\0");
+        }
+        let size = (flags & 1 == 0).then(|| hex(args[3]));
+        let found = nt_header_place(image[..0x40].try_into().unwrap(), size)
+            .filter(|&at| &image[at..at + 4] == b"PE\0\0" && size.is_none_or(|size| size >= 0x40));
+        let expected = windows.rsplit(' ').next().unwrap();
+        assert_eq!(
+            found,
+            (expected != "-").then(|| hex(expected) as usize),
+            "{line}"
+        );
+        lines += 1;
+    }
+    assert!(lines > 200);
+}

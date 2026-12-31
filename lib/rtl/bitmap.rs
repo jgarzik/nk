@@ -486,12 +486,88 @@ pub fn clear_ex<B: Bits64 + ?Sized>(bits: &mut B, bit_number: u64) {
     bits.set_word64(idx, w);
 }
 
-/// `RtlClearAllBitsEx`: zero every 64-bit word covering `size` bits.
-pub fn clear_all_ex<B: Bits64 + ?Sized>(bits: &mut B, size: u64) {
-    let words = size.div_ceil(64) as usize;
-    for i in 0..words {
-        bits.set_word64(i, 0);
+/// `RtlSetAllBitsEx`, `RtlClearAllBitsEx`: every `ULONG` of the bitmap,
+/// the bits past the size in the last one included. The upper half of a
+/// last word whose lower half ends the bitmap is not touched.
+pub fn fill_ex<B: Bits64 + ?Sized>(bits: &mut B, size: u64, value: bool) {
+    set_run_ex(bits, 0, size.div_ceil(32) * 32, value);
+}
+
+/// `RtlSetBitsEx`, `RtlClearBitsEx`: make a run of bits `value`.
+pub fn set_run_ex<B: Bits64 + ?Sized>(bits: &mut B, start: u64, count: u64, value: bool) {
+    for (index, mask) in words_ex(start, count) {
+        let word = bits.word64(index);
+        bits.set_word64(index, if value { word | mask } else { word & !mask });
     }
+}
+
+/// The parts of a run of `count` bits from `start`, 64 at a time: the
+/// index of each word and the run's bits in it.
+pub fn words_ex(start: u64, count: u64) -> impl Iterator<Item = (usize, u64)> {
+    let mut at = start;
+    let mut left = count;
+    core::iter::from_fn(move || {
+        if left == 0 {
+            return None;
+        }
+        let low = at % 64;
+        let width = (64 - low).min(left);
+        let part = ((at / 64) as usize, (u64::MAX >> (64 - width)) << low);
+        at = at.wrapping_add(width);
+        left -= width;
+        Some(part)
+    })
+}
+
+/// `RtlNumberOfSetBitsEx`.
+pub fn count_set_ex<B: Bits64 + ?Sized>(bits: &B, size: u64) -> u64 {
+    words_ex(0, size)
+        .map(|(index, mask)| u64::from((bits.word64(index) & mask).count_ones()))
+        .sum()
+}
+
+/// `RtlNumberOfSetBitsInRangeEx`: `None` (all ones at the NT ABI) as
+/// [`count_set_in_range`] answers.
+pub fn count_set_in_range_ex<B: Bits64 + ?Sized>(
+    bits: &B,
+    size: u64,
+    start: u64,
+    length: u64,
+) -> Option<u64> {
+    if start >= size || length == 0 || size - start < length {
+        return None;
+    }
+    Some(
+        words_ex(start, length)
+            .map(|(index, mask)| u64::from((bits.word64(index) & mask).count_ones()))
+            .sum(),
+    )
+}
+
+/// `RtlAreBitsSetEx`, as [`are_set`].
+pub fn are_set_ex<B: Bits64 + ?Sized>(bits: &B, size: u64, start: u64, length: u64) -> bool {
+    count_set_in_range_ex(bits, size, start, length) == Some(length)
+}
+
+/// `RtlFindNextForwardRunClearEx`, as [`next_clear_run`].
+pub fn next_clear_run_ex<B: Bits64 + ?Sized>(bits: &B, size: u64, from: u64) -> (u64, u64) {
+    if from >= size {
+        return (from, 0);
+    }
+    let start = next_ex(bits, from, size, false);
+    (start, next_ex(bits, start, size, true) - start)
+}
+
+/// The first bit of `value` from `from` on, or `end`.
+fn next_ex<B: Bits64 + ?Sized>(bits: &B, from: u64, end: u64, value: bool) -> u64 {
+    for (index, mask) in words_ex(from, end - from) {
+        let word = bits.word64(index);
+        let found = if value { word } else { !word } & mask;
+        if found != 0 {
+            return index as u64 * 64 + u64::from(found.trailing_zeros());
+        }
+    }
+    end
 }
 
 /// `RtlCopyBitMapEx`: copy `min(src_size, dst_size - target_bit)` bits from
@@ -557,7 +633,7 @@ fn find_run_ex<B: Bits64 + ?Sized>(
     want: bool,
 ) -> Option<u64> {
     if count == 0 {
-        return Some(if hint < size { hint } else { 0 });
+        return Some(if hint < size { hint & !7 } else { 0 });
     }
     if count > size {
         return None;
@@ -605,6 +681,16 @@ pub fn find_clear_and_set_ex<B: Bits64 + ?Sized>(
         set_ex(bits, bit);
     }
     Some(pos)
+}
+
+/// `RtlFindClearBitsEx`: find `count` contiguous clear bits near `hint`.
+pub fn find_clear_ex<B: Bits64 + ?Sized>(
+    bits: &B,
+    size: u64,
+    count: u64,
+    hint: u64,
+) -> Option<u64> {
+    find_run_ex(bits, size, count, hint, false)
 }
 
 /// `RtlFindSetBitsEx`: find `count` contiguous set bits near `hint`.
@@ -1062,7 +1148,7 @@ mod tests {
         let mut dst = [0u64; 3];
         copy_ex(&map[..], 150, &mut dst[..], 150, 5);
         assert_eq!(find_set_ex(&dst[..], 150, 10, 0), Some(65));
-        clear_all_ex(&mut dst[..], 150);
+        fill_ex(&mut dst[..], 150, false);
         assert!(are_clear_ex(&dst[..], 150, 0, 150));
     }
 

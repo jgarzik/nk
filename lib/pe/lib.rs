@@ -1004,6 +1004,20 @@ pub const fn security_cookie(entropy: u64) -> u64 {
     }
 }
 
+/// The offset from which on `RtlImageNtHeader` looks for no headers.
+pub const NT_HEADER_LIMIT: usize = 0x1000_0000;
+
+/// Where `RtlImageNtHeaderEx` looks for the headers of an image of `size`
+/// bytes (`None`: the caller asks for no range check) whose
+/// `IMAGE_DOS_HEADER` is `dos`. The signature and the 20 bytes of
+/// `IMAGE_FILE_HEADER` after it must end before the image does
+/// (`oracle/user/rtl-more.txt`).
+pub fn nt_header_place(dos: &[u8; 0x40], size: Option<u64>) -> Option<usize> {
+    let lfanew = usize::try_from(u32_at(dos, 0x3C).ok()?).ok()?;
+    let fits = size.is_none_or(|size| (lfanew as u64).saturating_add(0x18) < size);
+    (dos.starts_with(b"MZ") && lfanew < NT_HEADER_LIMIT && fits).then_some(lfanew)
+}
+
 /// Validate DOS + `PE\0\0` signatures and return the byte offset of
 /// `IMAGE_NT_HEADERS` (`e_lfanew`) inside `bytes`, matching
 /// `RtlImageNtHeader` (`0x40 <= e_lfanew < 0x1000_0000`).
@@ -1012,7 +1026,7 @@ pub fn nt_header_offset(bytes: &[u8]) -> Option<usize> {
         return None;
     }
     let lfanew = u32_at(bytes, 0x3C).ok()? as usize;
-    if !(0x40..0x1000_0000).contains(&lfanew) {
+    if lfanew >= NT_HEADER_LIMIT {
         return None;
     }
     let end = lfanew.checked_add(4)?;

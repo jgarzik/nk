@@ -1,4 +1,4 @@
-//! NT 64-bit CRC (`RtlCrc64`).
+//! NT 64-bit CRC (`RtlCrc64`) and CRC-32C (`RtlCrc32`).
 //!
 //! Uses the Windows 10 `ntoskrnl.exe` reflected polynomial
 //! `0x9A6C_9329_AC4B_C9B5` with pre/post bitwise inversion (`!initial_crc` in,
@@ -29,6 +29,19 @@ const fn make_table() -> [u64; 256] {
 static TABLE: [u64; 256] = make_table();
 
 use nk_pod::ByteSource;
+
+/// [`RtlCrc32`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-rtlcrc32):
+/// the checksum of [RFC 3720](https://www.rfc-editor.org/rfc/rfc3720#appendix-B.4)
+/// (CRC-32C, Castagnoli), which chains through `initial`. It is not the
+/// polynomial of `RtlComputeCrc32`.
+pub fn crc32c(bytes: impl Iterator<Item = u8>, initial: u32) -> u32 {
+    const POLY: u32 = 0x82F6_3B78;
+    !bytes.fold(!initial, |crc, byte| {
+        (0..8).fold(crc ^ u32::from(byte), |crc, _| {
+            crc >> 1 ^ if crc & 1 != 0 { POLY } else { 0 }
+        })
+    })
+}
 
 /// Compute NT `RtlCrc64(data, initial_crc)` over any [`ByteSource`].
 pub fn crc64(data: &(impl ByteSource + ?Sized), initial_crc: u64) -> u64 {
