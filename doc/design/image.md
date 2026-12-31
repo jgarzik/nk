@@ -52,7 +52,10 @@ Driver PE import (module, name or ordinal)
   optional WDK IRQL contract (checked under `selftest`), and SMAP/PAN mode
   (`armed` by default so kernel code runs with SMAP/PAN enabled; `leaf` for
   CRT/RTL routines drivers legally call on probed user pointers inside
-  `__try`). Build-time checks reject duplicate symbols and unannotated raw
+  `__try`: those that only read and write plain data the caller hands them,
+  which is numbers, text, times, checksums, addresses and SIDs, but not
+  security descriptors or the kernel's own structures such as tables, trees
+  and bitmaps). Build-time checks reject duplicate symbols and unannotated raw
   pointer parameters, and the same table drives both runtime resolution and
   `make ledger` dumps so `ledger/` cannot drift from code. Absent
   `MmGetSystemRoutineAddress` lookups record into `looked_up_absent`.
