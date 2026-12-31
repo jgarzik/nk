@@ -396,29 +396,35 @@ fn access_information(token: &Token, base: u64) -> Vec<u8> {
     block.extend(0u64.to_le_bytes()); // SecurityAttributes @ 80
     debug_assert_eq!(block.len(), hash_off);
 
-    // SidHash: SID_AND_ATTRIBUTES_HASH (272 bytes)
-    block.extend((sid_count as u64).to_le_bytes()); // SidCount + pad
-    block.extend((base + attrs_off as u64).to_le_bytes()); // SidAttr
-    block.extend([0u8; 256]); // Hash
-    debug_assert_eq!(block.len(), restricted_hash_off);
-
-    // RestrictedSidHash (272 bytes)
-    if restricted_count > 0 {
-        block.extend((restricted_count as u64).to_le_bytes());
-        block.extend((base + restricted_attrs_off as u64).to_le_bytes());
-        block.extend([0u8; 256]);
-    } else {
-        block.extend([0u8; HASH_SIZE]);
-    }
-    debug_assert_eq!(block.len(), caps_hash_off);
-
-    // CapabilitiesHash (272 bytes)
-    if caps_count > 0 {
-        block.extend((caps_count as u64).to_le_bytes());
-        block.extend((base + caps_attrs_off as u64).to_le_bytes());
-        block.extend([0u8; 256]);
-    } else {
-        block.extend([0u8; HASH_SIZE]);
+    // Three SID_AND_ATTRIBUTES_HASH (272 bytes each): of the user and the
+    // groups, of the restricting SIDs and of the capabilities. An empty one
+    // points at an array all the same.
+    let groups = token.groups.iter().map(|g| &g.sid[..]);
+    let user_and_groups = core::iter::once(&token.user.sid[..]).chain(groups);
+    let restricted = token.restricted_sids.iter().map(|g| &g.sid[..]);
+    let capabilities = token.capabilities.iter().map(|g| &g.sid[..]);
+    let last_byte = |sid: &[u8]| sid.len().checked_sub(4).map_or(0, |at| sid[at]);
+    let tables = [
+        (
+            sid_count,
+            attrs_off,
+            crate::sid::hash(user_and_groups.map(last_byte)),
+        ),
+        (
+            restricted_count,
+            restricted_attrs_off,
+            crate::sid::hash(restricted.map(last_byte)),
+        ),
+        (
+            caps_count,
+            caps_attrs_off,
+            crate::sid::hash(capabilities.map(last_byte)),
+        ),
+    ];
+    for (count, array_off, hash) in tables {
+        block.extend((count as u64).to_le_bytes()); // SidCount + pad
+        block.extend((base + array_off as u64).to_le_bytes()); // SidAttr
+        block.extend(hash.iter().flat_map(|word| word.to_le_bytes()));
     }
     debug_assert_eq!(block.len(), attrs_off);
 
@@ -1040,6 +1046,20 @@ mod tests {
         );
         let rdata = block(&restr, TOKEN_ACCESS_INFORMATION_CLASS);
         assert_eq!(u32_at(&rdata, 44), 0x0010, "TOKEN_IS_RESTRICTED");
+        // Each table is what `RtlSidHashInitialize` makes of its SIDs, and an
+        // empty one points at an array too, as on Windows (the `token_hash`
+        // lines of `oracle/user/rtl-more.txt`).
+        for (field, count) in [(0, 1 + restr.groups.len()), (8, 1), (64, 0)] {
+            let table = (u64_at(&rdata, field) - BASE) as usize;
+            assert_eq!(u32_at(&rdata, table) as usize, count);
+            let array = (u64_at(&rdata, table + 8) - BASE) as usize;
+            let last_bytes = (0..count).map(|i| {
+                let sid = (u64_at(&rdata, array + 16 * i) - BASE) as usize;
+                rdata[sid + 4 + 4 * usize::from(rdata[sid + 1])]
+            });
+            let words = (0..32).map(|i| u64_at(&rdata, table + 16 + 8 * i));
+            assert!(words.eq(crate::sid::hash(last_bytes)), "table at {field}");
+        }
 
         let mut wrestr = Token::system();
         wrestr.apply_restricted_sids(
