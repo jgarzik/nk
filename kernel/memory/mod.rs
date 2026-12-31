@@ -184,6 +184,113 @@ fn memory_map() -> impl Iterator<Item = MemRegion> {
     crate::lib::bootinfo::regions(map, crate::rt::usize_from_u64(bm.mmap_desc_size))
 }
 
+/// Maximum merged firmware runtime intervals cached for O(1)/O(log N)
+/// `overlaps_firmware` queries (falls back to a raw memory-map scan on
+/// overflow).
+const MAX_CACHED_FIRMWARE_RANGES: usize = 64;
+
+/// Sorted, merged firmware runtime physical intervals (`[start, end)`) built
+/// once in `mm::init` so `ProbeForRead`/`ProbeForWrite`/`UserRange::new` in
+/// the System process avoid scanning the raw UEFI memory map on every call.
+struct FirmwareIndex {
+    ranges: [(u64, u64); MAX_CACHED_FIRMWARE_RANGES],
+    len: usize,
+    min_start: u64,
+    max_end: u64,
+    overflow: bool,
+}
+
+static FIRMWARE_INDEX: BootOnce<FirmwareIndex> = BootOnce::new();
+
+impl FirmwareIndex {
+    fn build() -> Self {
+        let mut ranges = [(0u64, 0u64); MAX_CACHED_FIRMWARE_RANGES];
+        let mut len = 0usize;
+        let mut overflow = false;
+        for (r, _) in firmware_regions() {
+            if r.pages == 0 {
+                continue;
+            }
+            let start = r.phys;
+            let end = r.end();
+            if end <= start {
+                continue;
+            }
+            if len == MAX_CACHED_FIRMWARE_RANGES {
+                overflow = true;
+                break;
+            }
+            ranges[len] = (start, end);
+            len += 1;
+        }
+        if overflow || len == 0 {
+            return Self {
+                ranges,
+                len: 0,
+                min_start: u64::MAX,
+                max_end: 0,
+                overflow,
+            };
+        }
+        // Insertion sort small array (typically 3-12 firmware runtime regions).
+        for i in 1..len {
+            let key = ranges[i];
+            let mut j = i;
+            while j > 0 && ranges[j - 1].0 > key.0 {
+                ranges[j] = ranges[j - 1];
+                j -= 1;
+            }
+            ranges[j] = key;
+        }
+        // Merge overlapping or adjacent intervals in place.
+        let mut out = 1usize;
+        for i in 1..len {
+            let (s, e) = ranges[i];
+            if s <= ranges[out - 1].1 {
+                ranges[out - 1].1 = ranges[out - 1].1.max(e);
+            } else {
+                ranges[out] = (s, e);
+                out += 1;
+            }
+        }
+        Self {
+            ranges,
+            len: out,
+            min_start: ranges[0].0,
+            max_end: ranges[out - 1].1,
+            overflow: false,
+        }
+    }
+
+    #[inline]
+    fn overlaps(&self, address: u64, len: u64) -> bool {
+        if len == 0 || self.len == 0 {
+            return false;
+        }
+        let end = address.saturating_add(len);
+        if end <= self.min_start || address >= self.max_end {
+            return false;
+        }
+        let slice = &self.ranges[..self.len];
+        let pos = slice.partition_point(|&(_, r_end)| r_end <= address);
+        pos < slice.len() && slice[pos].0 < end
+    }
+}
+
+/// Whether `[address, address + len)` overlaps any firmware runtime region.
+#[inline]
+pub(crate) fn overlaps_firmware(address: u64, len: u64) -> bool {
+    if len == 0 {
+        return false;
+    }
+    if let Some(idx) = FIRMWARE_INDEX.try_get()
+        && !idx.overflow
+    {
+        return idx.overlaps(address, len);
+    }
+    firmware_regions().any(|(region, _)| region.overlaps(address, len))
+}
+
 /// The memory firmware's runtime services use, code and data: what the
 /// low half of the address space holds, each region at its physical
 /// address.
@@ -237,6 +344,7 @@ pub(crate) fn init(info: &BootInfo) -> Result<(), &'static str> {
         ram_top,
         total_usable_frames: bitmap.free_frames().raw(),
     });
+    FIRMWARE_INDEX.init(FirmwareIndex::build());
     pfn::init(bitmap, layout.nframes)
 }
 

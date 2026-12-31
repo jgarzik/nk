@@ -311,38 +311,36 @@ pub(crate) unsafe fn call(routine: usize, args: impl CallArgs, guard: &Guard) ->
 
 /// Verify that no uncovered thread or per-CPU spin RAII guard is live.
 fn assert_no_uncovered_guards(where_: &str, addr: u64) {
-    let live = super::thread::live_guards();
-    let covered = super::thread::unwind_covered();
+    let (live, covered, spin) = {
+        let irq = crate::arch::InterruptsOff::new();
+        let live = super::thread::live_guards_masked(&irq);
+        let covered = super::thread::unwind_covered_masked(&irq);
+        let spin = (super::irql::current() >= super::irql::DISPATCH_LEVEL).then(|| {
+            (
+                super::percpu::PerCpu::spin_guard_depth_masked(&irq),
+                super::percpu::PerCpu::spin_guard_covered_masked(&irq),
+            )
+        });
+        (live, covered, spin)
+    };
     if live != covered {
         debug::bugcheck(format_args!(
             "{where_} at {addr:#x} with {} uncovered thread RAII guard(s) (live={live}, covered={covered})",
             live.saturating_sub(covered),
         ));
     }
-    if super::irql::current() >= super::irql::DISPATCH_LEVEL {
-        let spin_live = super::percpu::PerCpu::spin_guard_depth();
-        let spin_covered = super::percpu::PerCpu::spin_guard_covered();
-        if spin_live != spin_covered {
-            debug::bugcheck(format_args!(
-                "{where_} at {addr:#x} with {} uncovered SpinLock guard(s) (live={spin_live}, covered={spin_covered})",
-                spin_live.saturating_sub(spin_covered),
-            ));
-        }
+    if let Some((spin_live, spin_covered)) = spin
+        && spin_live != spin_covered
+    {
+        debug::bugcheck(format_args!(
+            "{where_} at {addr:#x} with {} uncovered SpinLock guard(s) (live={spin_live}, covered={spin_covered})",
+            spin_live.saturating_sub(spin_covered),
+        ));
     }
 }
 
 /// Check or update SEH unwind-coverage accounting around `invoke`.
 fn with_guard_accounting(routine: usize, guard: &Guard, invoke: impl FnOnce() -> usize) -> usize {
-    let live = super::thread::live_guards();
-    // Below `DISPATCH_LEVEL` a thread can migrate CPUs and owns zero spin-lock
-    // or `>= DISPATCH_LEVEL` IRQL guards, so never read or mutate per-CPU
-    // spin-guard counters unless already pinned at `>= DISPATCH_LEVEL`.
-    let pinned = super::irql::current() >= super::irql::DISPATCH_LEVEL;
-    let spin_live = if pinned {
-        super::percpu::PerCpu::spin_guard_depth()
-    } else {
-        0
-    };
     match guard {
         Guard::Nothing => {
             assert_no_uncovered_guards("seh::call(Guard::Nothing)", routine as u64);
@@ -353,24 +351,37 @@ fn with_guard_accounting(routine: usize, guard: &Guard, invoke: impl FnOnce() ->
             invoke()
         }
         Guard::Base(_) => {
-            let prev_thread = super::thread::swap_unwind_covered(live);
-            let prev_spin = pinned.then(|| {
-                let cpu = crate::arch::percpu();
-                (
-                    core::ptr::from_ref(cpu).addr(),
-                    super::percpu::PerCpu::swap_spin_guard_covered(spin_live),
-                )
-            });
+            let (prev_thread, prev_spin) = {
+                let irq = crate::arch::InterruptsOff::new();
+                let (_, prev_thread) = super::thread::cover_live_guards_masked(&irq);
+                // Below `DISPATCH_LEVEL` a thread can migrate CPUs and owns zero
+                // spin-lock or `>= DISPATCH_LEVEL` IRQL guards.
+                let prev_spin =
+                    (super::irql::current() >= super::irql::DISPATCH_LEVEL).then(|| {
+                        let cpu = crate::arch::percpu();
+                        let depth = super::percpu::PerCpu::spin_guard_depth_masked(&irq);
+                        (
+                            core::ptr::from_ref(cpu).addr(),
+                            super::percpu::PerCpu::swap_spin_guard_covered_masked(&irq, depth),
+                        )
+                    });
+                (prev_thread, prev_spin)
+            };
             let r = invoke();
-            super::thread::swap_unwind_covered(prev_thread.min(super::thread::live_guards()));
-            if let Some((enter_cpu, prev)) = prev_spin
-                && super::irql::current() >= super::irql::DISPATCH_LEVEL
             {
-                let cpu = crate::arch::percpu();
-                if core::ptr::from_ref(cpu).addr() == enter_cpu {
-                    super::percpu::PerCpu::swap_spin_guard_covered(
-                        prev.min(super::percpu::PerCpu::spin_guard_depth()),
-                    );
+                let irq = crate::arch::InterruptsOff::new();
+                let _ = super::thread::restore_unwind_covered_masked(&irq, prev_thread);
+                if let Some((enter_cpu, prev)) = prev_spin
+                    && super::irql::current() >= super::irql::DISPATCH_LEVEL
+                {
+                    let cpu = crate::arch::percpu();
+                    if core::ptr::from_ref(cpu).addr() == enter_cpu {
+                        let depth = super::percpu::PerCpu::spin_guard_depth_masked(&irq);
+                        super::percpu::PerCpu::swap_spin_guard_covered_masked(
+                            &irq,
+                            prev.min(depth),
+                        );
+                    }
                 }
             }
             r
@@ -613,17 +624,19 @@ fn drop_on_unwind_with<G, R, F: FnOnce(&G) -> R>(guards: G, work: F, user_access
         // on the entering CPU) and `Thread::unwind_covered` BEFORE dropping
         // `guards`, so a `Drop` impl invoking a driver cannot run with an
         // elevated coverage baseline covering un-dropped sibling guards.
-        if let Some((enter_cpu, prev)) = prev_spin_covered
-            && super::irql::current() >= super::irql::DISPATCH_LEVEL
         {
-            let cpu = crate::arch::percpu();
-            if core::ptr::from_ref(cpu).addr() == enter_cpu {
-                super::percpu::PerCpu::swap_spin_guard_covered(
-                    prev.min(super::percpu::PerCpu::spin_guard_depth()),
-                );
+            let irq = crate::arch::InterruptsOff::new();
+            if let Some((enter_cpu, prev)) = prev_spin_covered
+                && super::irql::current() >= super::irql::DISPATCH_LEVEL
+            {
+                let cpu = crate::arch::percpu();
+                if core::ptr::from_ref(cpu).addr() == enter_cpu {
+                    let depth = super::percpu::PerCpu::spin_guard_depth_masked(&irq);
+                    super::percpu::PerCpu::swap_spin_guard_covered_masked(&irq, prev.min(depth));
+                }
             }
+            let _ = super::thread::restore_unwind_covered_masked(&irq, prev_thread_covered);
         }
-        super::thread::swap_unwind_covered(prev_thread_covered.min(super::thread::live_guards()));
         // SAFETY: `slot` lives on `drop_on_unwind`'s active stack frame; get the `UnsafeCell` pointer.
         let guards_ptr = unsafe { (*slot).guards.get() };
         // SAFETY: `guard_handler` ensures `undo` runs at most once with exclusive access to `guards`.
@@ -661,18 +674,25 @@ fn drop_on_unwind_with<G, R, F: FnOnce(&G) -> R>(guards: G, work: F, user_access
             slot.result.set(Some(work(guards_ref)));
         }
     }
-    let entry_live = super::thread::live_guards();
-    let prev_thread_covered = super::thread::unwind_covered();
-    let pinned = super::irql::current() >= super::irql::DISPATCH_LEVEL;
-    let (entry_spin_live, prev_spin_covered) = if pinned {
-        let cpu = crate::arch::percpu();
-        let depth = super::percpu::PerCpu::spin_guard_depth();
-        let prev = super::percpu::PerCpu::swap_spin_guard_covered(depth);
-        (depth, Some((core::ptr::from_ref(cpu).addr(), prev)))
-    } else {
-        (0, None)
+    let (entry_live, prev_thread_covered, entry_spin_live, prev_spin_covered) = {
+        let irq = crate::arch::InterruptsOff::new();
+        let (entry_live, prev_thread_covered) = super::thread::cover_live_guards_masked(&irq);
+        let (entry_spin_live, prev_spin_covered) =
+            if super::irql::current() >= super::irql::DISPATCH_LEVEL {
+                let cpu = crate::arch::percpu();
+                let depth = super::percpu::PerCpu::spin_guard_depth_masked(&irq);
+                let prev = super::percpu::PerCpu::swap_spin_guard_covered_masked(&irq, depth);
+                (depth, Some((core::ptr::from_ref(cpu).addr(), prev)))
+            } else {
+                (0, None)
+            };
+        (
+            entry_live,
+            prev_thread_covered,
+            entry_spin_live,
+            prev_spin_covered,
+        )
     };
-    let _ = super::thread::swap_unwind_covered(entry_live);
     let mut slot = Slot {
         guards: core::cell::UnsafeCell::new(core::mem::ManuallyDrop::new(guards)),
         work: core::cell::Cell::new(Some(work)),
@@ -699,48 +719,62 @@ fn drop_on_unwind_with<G, R, F: FnOnce(&G) -> R>(guards: G, work: F, user_access
             user_access,
         );
     }
-    let before_thread = super::thread::live_guards();
-    let before_spin = if super::irql::current() >= super::irql::DISPATCH_LEVEL {
-        super::percpu::PerCpu::spin_guard_depth()
-    } else {
-        0
-    };
     // Restore both coverage baselines BEFORE dropping `slot.guards` (the
     // `Guard::Undo` frame has already popped on normal return) so a `Drop`
     // impl that calls into a driver cannot observe stale coverage for
     // un-dropped sibling guards.
-    super::thread::swap_unwind_covered(slot.prev_thread_covered.min(before_thread));
-    if let Some((enter_cpu, prev_spin)) = slot.prev_spin_covered
-        && super::irql::current() >= super::irql::DISPATCH_LEVEL
-    {
-        let cpu = crate::arch::percpu();
-        if core::ptr::from_ref(cpu).addr() == enter_cpu {
-            super::percpu::PerCpu::swap_spin_guard_covered(prev_spin.min(before_spin));
-        }
-    }
+    let (before_thread, before_spin) = {
+        let irq = crate::arch::InterruptsOff::new();
+        let before_thread =
+            super::thread::restore_unwind_covered_masked(&irq, slot.prev_thread_covered);
+        let before_spin = if let Some((enter_cpu, prev_spin)) = slot.prev_spin_covered
+            && super::irql::current() >= super::irql::DISPATCH_LEVEL
+        {
+            let cpu = crate::arch::percpu();
+            let depth = super::percpu::PerCpu::spin_guard_depth_masked(&irq);
+            if core::ptr::from_ref(cpu).addr() == enter_cpu {
+                super::percpu::PerCpu::swap_spin_guard_covered_masked(&irq, prev_spin.min(depth));
+            }
+            depth
+        } else {
+            0
+        };
+        (before_thread, before_spin)
+    };
     // SAFETY: `call` returned normally so `undo` did not run.
     unsafe { core::mem::ManuallyDrop::drop(slot.guards.get_mut()) };
-    let after_thread = super::thread::live_guards();
     let uncovered_thread = slot.entry_live.saturating_sub(slot.prev_thread_covered);
-    let dropped_thread = before_thread.saturating_sub(after_thread);
-    if uncovered_thread > 0
-        && dropped_thread < uncovered_thread
-        && after_thread > slot.prev_thread_covered
-    {
-        debug::bugcheck(format_args!(
-            "seh::drop_on_unwind did not own/drop outer uncovered thread RAII guard(s) (entry_live={}, prev_covered={}, dropped={dropped_thread}, after_live={after_thread})",
-            slot.entry_live, slot.prev_thread_covered,
-        ));
-    }
-    if let Some((enter_cpu, prev_spin)) = slot.prev_spin_covered
-        && super::irql::current() >= super::irql::DISPATCH_LEVEL
-    {
-        let cpu = crate::arch::percpu();
-        if core::ptr::from_ref(cpu).addr() == enter_cpu {
-            let after_spin = super::percpu::PerCpu::spin_guard_depth();
-            let uncovered_spin = slot.entry_spin_live.saturating_sub(prev_spin);
+    let uncovered_spin = slot
+        .prev_spin_covered
+        .map_or(0, |(_, prev)| slot.entry_spin_live.saturating_sub(prev));
+    if uncovered_thread > 0 || uncovered_spin > 0 {
+        let (after_thread, after_spin) = {
+            let irq = crate::arch::InterruptsOff::new();
+            let after_thread = super::thread::live_guards_masked(&irq);
+            let after_spin = if uncovered_spin > 0
+                && let Some((enter_cpu, _)) = slot.prev_spin_covered
+                && super::irql::current() >= super::irql::DISPATCH_LEVEL
+                && core::ptr::from_ref(crate::arch::percpu()).addr() == enter_cpu
+            {
+                Some(super::percpu::PerCpu::spin_guard_depth_masked(&irq))
+            } else {
+                None
+            };
+            (after_thread, after_spin)
+        };
+        let dropped_thread = before_thread.saturating_sub(after_thread);
+        if uncovered_thread > 0
+            && dropped_thread < uncovered_thread
+            && after_thread > slot.prev_thread_covered
+        {
+            debug::bugcheck(format_args!(
+                "seh::drop_on_unwind did not own/drop outer uncovered thread RAII guard(s) (entry_live={}, prev_covered={}, dropped={dropped_thread}, after_live={after_thread})",
+                slot.entry_live, slot.prev_thread_covered,
+            ));
+        }
+        if let (Some((_, prev_spin)), Some(after_spin)) = (slot.prev_spin_covered, after_spin) {
             let dropped_spin = before_spin.saturating_sub(after_spin);
-            if uncovered_spin > 0 && dropped_spin < uncovered_spin && after_spin > prev_spin {
+            if dropped_spin < uncovered_spin && after_spin > prev_spin {
                 debug::bugcheck(format_args!(
                     "seh::drop_on_unwind did not own/drop outer uncovered SpinLock guard(s) (entry_live={}, prev_covered={prev_spin}, dropped={dropped_spin}, after_live={after_spin})",
                     slot.entry_spin_live,
@@ -1924,6 +1958,93 @@ fn probe(
         return Err(STATUS_DATATYPE_MISALIGNMENT);
     }
     Ok(crate::memory::user::UserRange::new(address, length))
+}
+
+/// Fast-path validation for [`ProbeForRead`] avoiding `nk_with_caller_context`
+/// (1.2 KiB `CONTEXT` zeroing + FP/SIMD register save) on the normal non-raising
+/// path. Returns `0` when valid, or `1` to tail-call `nk_with_caller_context`
+/// -> [`nk_probe_for_read`].
+#[unsafe(no_mangle)]
+extern "C" fn nk_probe_for_read_fast(address: usize, length: usize, alignment: u32) -> u8 {
+    u8::from(!matches!(probe(address, length, alignment), Ok(Some(_))))
+}
+
+/// Fast-path validation and page probing for [`ProbeForWrite`] avoiding
+/// `nk_with_caller_context` on the normal non-raising path.
+///
+/// Returns:
+/// - `0`: range is valid and every page is writable; return directly.
+/// - `1`: alignment or user-range check failed before touching any page;
+///   tail-call `nk_with_caller_context` -> [`nk_probe_for_write`].
+/// - `2`: a page probe faulted and `[fault.address, fault.access]` was stored
+///   in `fault_out`; tail-call `nk_with_caller_context` ->
+///   [`nk_probe_for_write_fault`] without re-probing (preserving single-shot
+///   `PAGE_GUARD` semantics).
+///
+/// # Safety
+/// `fault_out` points to a writable `[u64; 2]` buffer on the caller's stack.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn nk_probe_for_write_fast(
+    address: usize,
+    length: usize,
+    alignment: u32,
+    fault_out: *mut [u64; 2],
+) -> u32 {
+    let Ok(Some(range)) = probe(address, length, alignment) else {
+        return 1;
+    };
+    match crate::memory::user::probe_range(range) {
+        Ok(()) => 0,
+        Err(fault) => {
+            // SAFETY: caller provides writable stack storage for `[u64; 2]`.
+            unsafe { fault_out.write([fault.address, fault.access]) };
+            2
+        }
+    }
+}
+
+/// Slow path for [`ProbeForWrite`] entered via `nk_with_caller_context` after
+/// [`nk_probe_for_write_fast`] already observed a page fault at `fault_addr`,
+/// dispatching that exact fault first and continuing to probe `[fault_addr,
+/// end_addr)` only if an `__except` filter returns `EXCEPTION_CONTINUE_EXECUTION`
+/// without redirecting PC.
+///
+/// # Safety
+/// Called through `nk_with_caller_context`.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn nk_probe_for_write_fault(
+    fault_addr: u64,
+    fault_access: u64,
+    end_addr: usize,
+    context: *mut Context,
+) {
+    // SAFETY: `context` is valid from `nk_with_caller_context`.
+    let caller_pc = cpu::pc(unsafe { &*context });
+    let mut fault = crate::memory::user::Fault {
+        address: fault_addr,
+        access: fault_access,
+    };
+    loop {
+        assert_no_uncovered_guards("seh::nk_probe_for_write", caller_pc);
+        let mut record = new_record(
+            STATUS_ACCESS_VIOLATION,
+            0,
+            caller_pc,
+            &[fault.access, fault.address],
+        );
+        // SAFETY: dispatch on `context`, resuming if the filter updated PC, or
+        // re-probing in case the filter mapped the faulting user page.
+        unsafe { dispatch_or_resume(&mut record, context, caller_pc) };
+        let at = crate::rt::usize_from_u64(fault.address);
+        let rem = end_addr.saturating_sub(at);
+        let Some(range) = crate::memory::user::UserRange::new(at, rem) else {
+            return;
+        };
+        match crate::memory::user::probe_range(range) {
+            Ok(()) => return,
+            Err(next_fault) => fault = next_fault,
+        }
+    }
 }
 
 /// What [`ProbeForRead`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-probeforread)

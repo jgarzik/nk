@@ -1098,10 +1098,10 @@ pub(crate) fn smap_enter() -> super::SmapSaved {
     }
     let was_open = (pan & (1 << 22)) == 0;
     if was_open {
-        // SAFETY: `FEAT_PAN` is active; setting `PAN = 1` (`msr pan, #1`,
-        // encoding `0xd500419f`) arms user-page access prevention for NK code.
+        // SAFETY: `FEAT_PAN` is active; immediate `msr pan, #1` (`0xd500419f`)
+        // is self-synchronizing per ARMv8.1-PAN C5.2.11 and arms PAN for NK.
         unsafe {
-            core::arch::asm!(".inst 0xd500419f", "isb", options(nostack));
+            core::arch::asm!(".inst 0xd500419f", options(nostack));
         }
         return super::SmapSaved::new(true, false);
     }
@@ -1125,10 +1125,11 @@ pub(crate) fn smap_exit(saved: super::SmapSaved) {
     }
     if saved.was_open() || saved.entered_at_dispatch() {
         // SAFETY: `FEAT_PAN` is active and we are returning to a driver caller
-        // below `DISPATCH_LEVEL` (`msr pan, #0`, encoding `0xd500409f`).
-        // Omitting `nomem` prevents memory reordering across `msr pan`.
+        // below `DISPATCH_LEVEL` (immediate `msr pan, #0`, `0xd500409f`, is
+        // self-synchronizing per ARMv8.1-PAN C5.2.11). Omitting `nomem`
+        // prevents memory reordering across `msr pan`.
         unsafe {
-            core::arch::asm!(".inst 0xd500409f", "isb", options(nostack));
+            core::arch::asm!(".inst 0xd500409f", options(nostack));
         }
     }
 }

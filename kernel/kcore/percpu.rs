@@ -206,26 +206,40 @@ impl PerCpu {
         cpu.nk_spin_covered.update(irq, |c| c.min(new_depth));
     }
 
+    /// Current count of live NK Rust RAII spinlock guards on the current
+    /// processor, using an already-held `InterruptsOff` witness.
+    #[inline]
+    pub(crate) fn spin_guard_depth_masked(irq: &arch::InterruptsOff) -> u32 {
+        arch::percpu().nk_spin_guards.get(irq)
+    }
+
     /// Current count of live NK Rust RAII spinlock guards on the current processor.
     #[inline]
     pub(crate) fn spin_guard_depth() -> u32 {
         let irq = arch::InterruptsOff::new();
-        arch::percpu().nk_spin_guards.get(&irq)
+        Self::spin_guard_depth_masked(&irq)
+    }
+
+    /// Current SEH-covered spinlock guard baseline on the current processor,
+    /// using an already-held `InterruptsOff` witness.
+    #[inline]
+    pub(crate) fn spin_guard_covered_masked(irq: &arch::InterruptsOff) -> u32 {
+        arch::percpu().nk_spin_covered.get(irq)
     }
 
     /// Current SEH-covered spinlock guard baseline on the current processor.
+    #[cfg(feature = "selftest")]
     #[inline]
     pub(crate) fn spin_guard_covered() -> u32 {
         let irq = arch::InterruptsOff::new();
-        arch::percpu().nk_spin_covered.get(&irq)
+        Self::spin_guard_covered_masked(&irq)
     }
 
-    /// Replace the SEH-covered spinlock guard baseline on the current processor,
-    /// returning the previous value.
+    /// Replace the SEH-covered spinlock guard baseline on the current processor
+    /// using an already-held `InterruptsOff` witness, returning the previous value.
     #[inline]
-    pub(crate) fn swap_spin_guard_covered(val: u32) -> u32 {
-        let irq = arch::InterruptsOff::new();
-        arch::percpu().nk_spin_covered.replace(&irq, val)
+    pub(crate) fn swap_spin_guard_covered_masked(irq: &arch::InterruptsOff, val: u32) -> u32 {
+        arch::percpu().nk_spin_covered.replace(irq, val)
     }
 
     /// Interrupt-time timestamp when the DPC currently executing on this CPU

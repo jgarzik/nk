@@ -2704,43 +2704,70 @@ pub(crate) fn guard_leave() {
     }
 }
 
+/// Current number of live thread-affine NK Rust RAII guards on the current
+/// thread, using an already-held `InterruptsOff` witness.
+#[inline]
+pub(crate) fn live_guards_masked(irq: &arch::InterruptsOff) -> u32 {
+    let me = current();
+    if me.is_null() {
+        0
+    } else {
+        // SAFETY: `me` is the live running `Thread` on this CPU with interrupts masked.
+        u32::from(unsafe { (*me).live_guards.get(irq) })
+    }
+}
+
 /// Current number of live thread-affine NK Rust RAII guards on the current thread.
 #[inline]
 pub(crate) fn live_guards() -> u32 {
     let irq = arch::InterruptsOff::new();
+    live_guards_masked(&irq)
+}
+
+/// Current SEH-covered RAII guard baseline on the current thread, using an
+/// already-held `InterruptsOff` witness.
+#[inline]
+pub(crate) fn unwind_covered_masked(irq: &arch::InterruptsOff) -> u32 {
     let me = current();
     if me.is_null() {
         0
     } else {
         // SAFETY: `me` is the live running `Thread` on this CPU with interrupts masked.
-        u32::from(unsafe { (*me).live_guards.get(&irq) })
+        u32::from(unsafe { (*me).unwind_covered.get(irq) })
     }
 }
 
-/// Current SEH-covered RAII guard baseline on the current thread.
+/// Snapshot the current thread's live RAII guard count and advance
+/// `unwind_covered` to match it in one `InterruptsOff` lookup, returning
+/// `(live, prev_covered)`.
 #[inline]
-pub(crate) fn unwind_covered() -> u32 {
-    let irq = arch::InterruptsOff::new();
+pub(crate) fn cover_live_guards_masked(irq: &arch::InterruptsOff) -> (u32, u32) {
     let me = current();
     if me.is_null() {
-        0
+        (0, 0)
     } else {
         // SAFETY: `me` is the live running `Thread` on this CPU with interrupts masked.
-        u32::from(unsafe { (*me).unwind_covered.get(&irq) })
+        let thread = unsafe { &*me };
+        let live = thread.live_guards.get(irq);
+        let prev = thread.unwind_covered.replace(irq, live);
+        (u32::from(live), u32::from(prev))
     }
 }
 
-/// Replace the current thread's SEH-covered RAII guard baseline, returning the previous value.
+/// Clamp and restore the current thread's `unwind_covered` baseline to
+/// `prev.min(live)` in one `InterruptsOff` lookup, returning `live`.
 #[inline]
-pub(crate) fn swap_unwind_covered(val: u32) -> u32 {
-    let irq = arch::InterruptsOff::new();
+pub(crate) fn restore_unwind_covered_masked(irq: &arch::InterruptsOff, prev: u32) -> u32 {
     let me = current();
     if me.is_null() {
         0
     } else {
-        let val = u16::try_from(val).expect("Thread::unwind_covered overflow");
         // SAFETY: `me` is the live running `Thread` on this CPU with interrupts masked.
-        u32::from(unsafe { (*me).unwind_covered.replace(&irq, val) })
+        let thread = unsafe { &*me };
+        let live = thread.live_guards.get(irq);
+        let clamped = u16::try_from(prev).unwrap_or(u16::MAX).min(live);
+        thread.unwind_covered.set(irq, clamped);
+        u32::from(live)
     }
 }
 
