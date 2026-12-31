@@ -48,9 +48,9 @@ fn counted<N: Display>(r: &mut Report, name: &str, what: &str, result: Result<N,
     }
 }
 
-/// `ZwQueryLicenseValue` parameter rules (measured in `oracle/user/nkt.txt`):
-/// a name and a result-size pointer are required, and a data length needs a
-/// buffer. A name the boot's product policy does
+/// `ZwQueryLicenseValue` parameter rules (inferred; unmeasured, see
+/// `doc/BUGS.md`): a name and a result-size pointer are required, and a
+/// data length needs a buffer. A name the boot's product policy does
 /// not hold is unknown.
 fn licence_values() -> Result<(), &'static str> {
     use crate::syscall::zw::ZwQueryLicenseValue;

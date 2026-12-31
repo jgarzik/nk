@@ -194,8 +194,7 @@ pub(crate) unsafe extern "C" fn RtlUnicodeStringToInteger(
 /// append the NUL-terminated `source` (nothing if it is null), with a
 /// terminator if there is room for one. A source too long for a counted
 /// string, or one the destination cannot hold, returns
-/// `STATUS_BUFFER_TOO_SMALL` (per WDK `RtlAppendUnicodeToString` and
-/// `oracle/user/rtl.txt`).
+/// `STATUS_BUFFER_TOO_SMALL` (per WDK `RtlAppendUnicodeToString`).
 ///
 /// # Safety
 /// `destination` points to a counted string whose buffer has

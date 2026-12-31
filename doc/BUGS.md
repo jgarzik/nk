@@ -144,6 +144,19 @@ faults. What Windows sends, and when, was not measured.
 
 ## Threads
 
+### Awake or `BeforeSleep` waiters can return before an IRP completion APC is queued
+
+`DeferredReadyList` (`kernel/kcore/thread.rs`) holds back threads woken while
+`Asleep` at `>= DISPATCH_LEVEL`, closing the main `hidusb.sys` stack-event
+race. A narrower window remains (Ring 1): a waiter claimed `BeforeSleep`
+(between `WaitRegister::begin()` and `commit_sleep()`), or one that calls
+`KeWaitForSingleObject` after a completion routine already signaled the event,
+never goes through `make_ready` and returns immediately before
+`io::irp::finish` queues the completion special kernel APC, which can then
+signal a reused stack frame (`ke::object::satisfy: bad wait entry`). Measure
+how Windows' `IofCompleteRequest` / `IopCompleteRequest` serializes this
+window before adding a requester pin or pre-APC ordering rule.
+
 ### Windows refuses some stack pointers in `NtSetContextThread`
 
 In a PowerShell process Windows 10 19045 refused, with
@@ -152,6 +165,17 @@ natively started `nkt.exe` it accepted every value. What tells the two apart
 was not found, and NK accepts every value.
 
 ## Executive and object manager
+
+### Commit-limit charges do not trigger paging-file growth
+
+Swap-slot exhaustion dynamically extends paging files up to `max_pages`
+(`kernel/memory/pagefile.rs`), but `commit_limit()` (`kernel/memory/mod.rs`)
+sums physical RAM and the paging files' current size, and
+`try_charge_commit()` refuses charges above that limit without extending a
+paging file first (Ring 1). Because `vm.rs` and `view.rs` call
+`try_charge_commit()` while holding `AddressSpace` or control-area push locks,
+closing this requires dropping MM locks (or pre-extending at `PASSIVE_LEVEL`
+with no locks held) and retrying the charge.
 
 ### Kernel-mode waits on some handles are refused
 
@@ -245,6 +269,11 @@ its own that makes the calls and logs the answers.
 - `ExTryQueueWorkItem`: when it answers `FALSE`, and what an item already
   queued or a queue that does not exist does
   (`kernel/executive/exports/work.rs`).
+- `ExInitializeLookasideListEx`: exact `STATUS_INVALID_PARAMETER_{4,5,8}`
+  status selection (`kernel/executive/exports/lookaside.rs`).
+- `ZwQueryLicenseValue`: exact parameter-validation statuses for missing name,
+  missing result-size pointer, and non-zero data length with null buffer
+  (`kernel/selftest/ex.rs`, `kernel/executive/license.rs`).
 - `KeUserModeCallback`: that the callback past the deepest one allowed fails
   with `STATUS_STACK_OVERFLOW`. That 31 nest is measured
   (`kernel/kcore/thread.rs`).
@@ -323,7 +352,10 @@ message it takes, and what the kernel answers on it, are not measured
 
 ### Security
 
-`nkc-se` does not ask about: `SeAccessCheckWithHint`'s extra argument
+- `ZwImpersonateAnonymousToken`: copy-on-open behavior and
+  `STATUS_ACCESS_DENIED` refusal for a user-mode process with a restricted
+  primary token (`kernel/security/impersonate.rs`).
+- `nkc-se` does not ask about: `SeAccessCheckWithHint`'s extra argument
 (`kernel/security/exports/access.rs`); a descriptor with no owner, a SACL, a
 conditional entry or a restricted token in an access check
 (`lib/security/access.rs`); a privilege check of a thread that impersonates

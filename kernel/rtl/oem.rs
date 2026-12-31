@@ -1,6 +1,6 @@
 //! Strings in the OEM code page (437, `crate::lib::rtl::codepage::OEM_437`), in
 //! which FAT keeps short names: conversion to and from UTF-16 (per WDK
-//! `ntifs.h` documentation and `oracle/user/rtl*.txt`).
+//! `ntifs.h` documentation).
 //!
 //! The counted forms carry no terminator. Converting to OEM reports
 //! `STATUS_UNMAPPABLE_CHARACTER` when a character of the source had no

@@ -28,7 +28,8 @@ pub(crate) extern "C" fn IoGetFileObjectGenericMapping() -> *const GENERIC_MAPPI
 
 /// `ObCreateObjectType` (exported, undocumented; `doc/BUGS.md`): make a
 /// type of object named `name` from `initializer`, and give its address.
-/// Parameter checks (observed via `oracle/nkc-ob.txt` and inbox callers):
+/// Parameter checks (inferred from inbox callers; unmeasured, see
+/// `doc/BUGS.md`):
 /// a missing or empty name, or one of an odd length, a missing initializer,
 /// one of the wrong length, with invalid attributes Windows refuses or with
 /// flags it does not know, stops at a

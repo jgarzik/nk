@@ -88,9 +88,10 @@ pub(crate) unsafe extern "C" fn ExDeleteNPagedLookasideList(list: *mut NPAGED_LO
 /// [`ExInitializeLookasideListEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exinitializelookasidelistex):
 /// as the paged and non-paged forms, with the pool type given, flags
 /// that join it, an optional maximum depth, and routines that take the
-/// list too. Argument validation follows WDK rules and `oracle/nkc-ex.txt`
+/// list too. Argument validation follows WDK rules
 /// (`crate::lib::executive::lookaside::ex`): `STATUS_INVALID_PARAMETER_4`,
-/// `_5`, or `_8` for the parameter that is wrong. The default routines are
+/// `_5`, or `_8` for the parameter that is wrong (exact parameter-index
+/// statuses inferred; see `doc/BUGS.md`). The default routines are
 /// the pool's, which ignore the list.
 ///
 /// # Safety

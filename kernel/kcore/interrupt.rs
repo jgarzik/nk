@@ -85,7 +85,11 @@ pub(crate) fn dispatch(vector: u32, level: u8, eoi: impl FnOnce()) {
     }
     // Publish any threads deferred on this processor before checking for
     // preemption on return to `< DISPATCH_LEVEL`.
-    if old < irql::DISPATCH_LEVEL && super::thread::has_deferred_ready() {
+    let has_deferred = old < irql::DISPATCH_LEVEL && {
+        let irq = arch::InterruptsOff::new();
+        super::thread::has_deferred_ready(&irq)
+    };
+    if has_deferred {
         // SAFETY: flushing deferred ready threads runs at `DISPATCH_LEVEL` after EOI.
         unsafe { arch::set_irql(irql::DISPATCH_LEVEL) };
         // SAFETY: `flush_deferred_ready` takes `Rank::Ready` spinlocks with interrupts enabled.

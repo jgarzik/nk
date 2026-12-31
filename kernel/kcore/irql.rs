@@ -36,7 +36,7 @@ pub(in crate::kcore) fn lower_below_dispatch(new: u8) {
     loop {
         let irq = arch::InterruptsOff::new();
         if irq.were_enabled()
-            && super::thread::has_deferred_ready()
+            && super::thread::has_deferred_ready(&irq)
             && super::percpu::PerCpu::held_depth(&irq) == 0
         {
             if current() > DISPATCH_LEVEL {

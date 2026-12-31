@@ -1322,10 +1322,9 @@ pub(crate) struct Dispatcher {
     /// Set by `tick()` when the dispatcher should scan for starved ready threads.
     age_wanted: crate::lib::kcore::OwnerCell<bool, super::percpu::ThisCpu>,
     /// Head of this processor's FIFO deferred-ready list for threads woken at
-    /// `>= DISPATCH_LEVEL`. Mutated only on this processor with interrupts
-    /// masked and peeked lock-free before lowering IRQL below `DISPATCH_LEVEL`.
-    // ATOMIC(protocol(Lock-Free Context Switch)): per-CPU deferred ready list head
-    deferred_head: AtomicPtr<Thread>,
+    /// `>= DISPATCH_LEVEL`. Owned exclusively by this processor with
+    /// interrupts masked.
+    deferred_head: crate::lib::kcore::OwnerCell<*mut Thread, super::percpu::ThisCpu>,
     /// Tail of this processor's FIFO deferred-ready list.
     deferred_tail: crate::lib::kcore::OwnerCell<*mut Thread, super::percpu::ThisCpu>,
     /// Whether a `DISPATCH_LEVEL` self-interrupt has been armed to flush
@@ -1345,7 +1344,7 @@ impl Dispatcher {
             switch_wanted: AtomicBool::new(false),
             age_ticks: crate::lib::kcore::OwnerCell::new(0),
             age_wanted: crate::lib::kcore::OwnerCell::new(false),
-            deferred_head: AtomicPtr::new(core::ptr::null_mut()),
+            deferred_head: crate::lib::kcore::OwnerCell::new(core::ptr::null_mut()),
             deferred_tail: crate::lib::kcore::OwnerCell::new(core::ptr::null_mut()),
             deferred_notified: crate::lib::kcore::OwnerCell::new(false),
         }
@@ -3048,12 +3047,8 @@ pub(crate) fn sleep() {
 
 /// Whether this processor has threads waiting in its deferred-ready list.
 #[inline]
-pub(super) fn has_deferred_ready() -> bool {
-    !arch::percpu()
-        .dispatcher()
-        .deferred_head
-        .load(Ordering::Relaxed)
-        .is_null()
+pub(super) fn has_deferred_ready(irq: &arch::InterruptsOff) -> bool {
+    !arch::percpu().dispatcher().deferred_head.get(irq).is_null()
 }
 
 /// Immediately enqueue `thread` onto its chosen processor's ready queue and
@@ -3115,7 +3110,7 @@ pub(super) fn flush_deferred_ready() {
             let irq = arch::InterruptsOff::new();
             let head = dispatcher
                 .deferred_head
-                .swap(core::ptr::null_mut(), Ordering::Relaxed);
+                .replace(&irq, core::ptr::null_mut());
             if !head.is_null() {
                 dispatcher.deferred_tail.set(&irq, core::ptr::null_mut());
             }
@@ -3147,13 +3142,10 @@ pub(super) fn flush_deferred_ready() {
 /// `CR8` drops below `DISPATCH_LEVEL`.
 #[inline]
 pub(super) fn notify_deferred_if_unguarded() {
-    if !has_deferred_ready() {
-        return;
-    }
     let notify = {
         let irq = arch::InterruptsOff::new();
         let dispatcher = arch::percpu().dispatcher();
-        !dispatcher.deferred_head.load(Ordering::Relaxed).is_null()
+        !dispatcher.deferred_head.get(&irq).is_null()
             && !dispatcher.deferred_notified.get(&irq)
             && !super::dpc::running()
             && super::percpu::PerCpu::held_depth(&irq) == 0
@@ -3192,7 +3184,7 @@ pub(crate) unsafe fn make_ready(thread: *mut Thread) {
             unsafe { thread_slot.write(core::ptr::null_mut()) };
             let tail = dispatcher.deferred_tail.get(&irq);
             if tail.is_null() {
-                dispatcher.deferred_head.store(thread, Ordering::Relaxed);
+                dispatcher.deferred_head.set(&irq, thread);
             } else {
                 // SAFETY: `tail` is the live last node on this CPU's deferred list.
                 let tail_slot = unsafe { (*tail).deferred_next.get() };
@@ -4019,9 +4011,13 @@ pub(crate) fn idle_loop() -> ! {
         // preempted into an `IPI_LEVEL` broadcast waiting on this CPU).
         let mask = arch::interrupts_off();
         if let Some(ready) = dispatcher.ready.try_lock() {
+            let has_deferred = {
+                let irq = arch::InterruptsOff::new();
+                has_deferred_ready(&irq)
+            };
             let halt = ready.queues.highest().is_none()
                 && !dispatcher.switch_wanted.load(Ordering::Acquire)
-                && !has_deferred_ready();
+                && !has_deferred;
             drop(ready);
             if halt {
                 arch::wait_for_interrupt(mask);
@@ -4029,7 +4025,11 @@ pub(crate) fn idle_loop() -> ! {
             }
         }
         arch::interrupts_restore(mask);
-        if has_deferred_ready() {
+        let has_deferred = {
+            let irq = arch::InterruptsOff::new();
+            has_deferred_ready(&irq)
+        };
+        if has_deferred {
             let _d = irql::raise_to(irql::DISPATCH_LEVEL);
             flush_deferred_ready();
         }

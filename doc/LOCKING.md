@@ -145,6 +145,16 @@ No spin lock or `irql::Raised` guard is held across a context switch
 - **Priority changes:** Serialized under the target thread's `ObjectLock`
   using a publish-then-read / write-then-look protocol so a queued thread
   never lingers at a stale priority.
+- **Per-CPU deferred-ready list:** Wakes at `>= DISPATCH_LEVEL` append to the
+  waking CPU's intrusive FIFO (`Dispatcher::{deferred_head, deferred_tail,
+  deferred_notified}` — all `OwnerCell<_, ThisCpu>` under `InterruptsOff`)
+  without taking `Rank::Ready`. Flushing detaches the list under
+  `InterruptsOff` and publishes each thread with interrupts enabled and zero
+  spinlocks held on `irql::lower_below_dispatch`, `dpc::drain`, interrupt
+  return to `< DISPATCH_LEVEL`, `dispatch()`, and `idle_loop`. Returning to
+  an unguarded `>= DISPATCH_LEVEL` caller outside a DPC arms one
+  `DISPATCH_LEVEL` self-interrupt (`deferred_notified`) so inline `CR8` drops
+  flush on interrupt entry.
 
 ### Waiting and waking
 
