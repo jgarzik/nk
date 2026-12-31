@@ -244,8 +244,13 @@ pub(crate) unsafe extern "C" fn SeConvertSidToStringSid(
         // SAFETY: `buffer` holds `chars + 1` UTF-16 units.
         unsafe { buffer.wrapping_add(at).write_unaligned(unit) };
     }
-    // SAFETY: per the contract, non-null `string_sid` is writable.
-    unsafe { string_sid.write_unaligned(block.into_raw().cast()) };
+    crate::kcore::seh::drop_on_unwind_preserving_user(core::cell::Cell::new(Some(block)), |slot| {
+        // SAFETY: per the contract, non-null `string_sid` is writable.
+        unsafe { string_sid.write_unaligned(buffer) };
+        if let Some(owned) = slot.take() {
+            let _ = owned.into_raw();
+        }
+    });
     STATUS_SUCCESS
 }
 

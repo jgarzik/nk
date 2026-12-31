@@ -603,7 +603,7 @@ pub(crate) unsafe extern "C" fn RtlCapabilityCheck(
         return STATUS_INVALID_PARAMETER;
     }
     // SAFETY: caller guarantees `capability_name` points to a readable `UNICODE_STRING`.
-    let name = unsafe { crate::rtl::copy_unicode(capability_name) };
+    let name = unsafe { crate::rtl::copy_unicode_guarded(capability_name) };
     // SAFETY: `RtlCapabilityCheck` is a kernel-mode driver export.
     let rq = unsafe { crate::syscall::capture::Requestor::kernel() };
     let (val, st) =
@@ -611,6 +611,7 @@ pub(crate) unsafe extern "C" fn RtlCapabilityCheck(
             Ok(has) => (u8::from(has), STATUS_SUCCESS),
             Err(st) => (0, st.as_raw()),
         };
+    drop(name);
     // SAFETY: caller guarantees `has_capability` is writable.
     unsafe { has_capability.write(val) };
     st

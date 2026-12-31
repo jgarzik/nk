@@ -795,23 +795,26 @@ pub(crate) unsafe extern "C" fn RtlIsNameLegalDOS8Dot3(
         core::cell::Cell::new(Option::<crate::memory::pool::PoolBlock>::None),
     );
     crate::kcore::seh::drop_on_unwind_preserving_user(guards, |(oem_cell, pool_cell)| {
-        // Read `name` directly into `oem_cell` without an intermediate heap Vec.
+        // Reserve and fill directly inside `oem_cell` so a source-buffer SEH
+        // fault frees the heap allocation on unwind.
         // SAFETY: caller guarantees non-null `name` points to a valid `UNICODE_STRING`.
         let wide = unsafe { Wide::of(name) };
-        let Ok(mut oem_bytes) = crate::rt::try_vec_with_capacity::<u8>(wide.len()) else {
-            return 0;
-        };
-        for unit in wide.units() {
-            if unit > 0x7F {
+        {
+            let mut oem_bytes = oem_cell.borrow_mut();
+            if oem_bytes.try_reserve_exact(wide.len()).is_err() {
                 return 0;
             }
-            #[expect(
-                clippy::cast_possible_truncation,
-                reason = "unit <= 0x7F checked above"
-            )]
-            oem_bytes.push((unit as u8).to_ascii_uppercase());
+            for unit in wide.units() {
+                if unit > 0x7F {
+                    return 0;
+                }
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "unit <= 0x7F checked above"
+                )]
+                oem_bytes.push((unit as u8).to_ascii_uppercase());
+            }
         }
-        *oem_cell.borrow_mut() = oem_bytes;
         let oem_bytes = oem_cell.borrow();
         let has_spaces = oem_bytes.contains(&b' ');
         if !name_contains_spaces.is_null() {

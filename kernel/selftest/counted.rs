@@ -480,6 +480,59 @@ fn alloc_string_fault_no_leak() -> Result<(), &'static str> {
                             core::ptr::null_mut(),
                         );
                     }
+                    12 => {
+                        // Bad source UNICODE_STRING buffer in `RtlIsNameLegalDOS8Dot3`.
+                        let _ = RtlIsNameLegalDOS8Dot3(
+                            &raw const bad_u,
+                            core::ptr::null_mut(),
+                            core::ptr::null_mut(),
+                        );
+                    }
+                    13 => {
+                        // Fault writing `string_sid` out-pointer after pool allocation.
+                        let sid = crate::lib::security::token::LOCAL_SYSTEM;
+                        let _ = crate::security::exports::SeConvertSidToStringSid(
+                            sid.as_ptr().cast(),
+                            BAD_USER as *mut *mut u16,
+                        );
+                    }
+                    14 => {
+                        // Fault reading source buffer in `RtlDeriveCapabilitySidsFromName`.
+                        let mut grp = [0u8; 0x2C];
+                        let mut cap = [0u8; 0x30];
+                        let _ = crate::rtl::exports::RtlDeriveCapabilitySidsFromName(
+                            &raw const bad_u,
+                            grp.as_mut_ptr(),
+                            cap.as_mut_ptr(),
+                        );
+                    }
+                    15 => {
+                        // Fault writing `capability_sid` after deriving capability SIDs.
+                        let mut name = [u16::from(b'c'), u16::from(b'a'), u16::from(b'p')];
+                        let u = counted_over(&mut name);
+                        let mut grp = [0u8; 0x2C];
+                        let _ = crate::rtl::exports::RtlDeriveCapabilitySidsFromName(
+                            &raw const u,
+                            grp.as_mut_ptr(),
+                            BAD_USER as *mut u8,
+                        );
+                    }
+                    16 => {
+                        // Fault writing `has_capability` after copying capability name.
+                        let mut name = [u16::from(b'c'), u16::from(b'a'), u16::from(b'p')];
+                        let u = counted_over(&mut name);
+                        let _ = crate::security::exports::RtlCapabilityCheck(
+                            core::ptr::null_mut(),
+                            &raw const u,
+                            BAD_USER as *mut u8,
+                        );
+                    }
+                    17 => {
+                        // Fault reading source buffer in `RtlCreateSystemVolumeInformationFolder`.
+                        let _ = crate::rtl::exports::RtlCreateSystemVolumeInformationFolder(
+                            &raw const bad_u,
+                        );
+                    }
                     _ => {}
                 }
             }
@@ -496,7 +549,7 @@ fn alloc_string_fault_no_leak() -> Result<(), &'static str> {
     }
 
     SAW_DANGLING.store(false, core::sync::atomic::Ordering::Release);
-    for case in 0..=11 {
+    for case in 0..=17 {
         let blocks_before = pool::usage().blocks;
         // SAFETY: `driver_try` runs inside a guarded driver-context call and catches the fault.
         let caught = unsafe {

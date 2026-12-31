@@ -245,20 +245,23 @@ pub(crate) unsafe extern "C" fn RtlDeriveCapabilitySidsFromName(
             "0x00000139 KERNEL_SECURITY_CHECK_FAILURE: RtlDeriveCapabilitySidsFromName was given no buffer (parameter 1 0x0000000000000005)"
         ));
     }
-    // SAFETY: per the contract.
-    let upper: alloc::vec::Vec<u16> = unsafe { copy_unicode(name) }
-        .into_iter()
-        .map(crate::lib::rtl::upcase::upcase_char)
-        .collect();
-    let (group, capability) = crate::lib::security::capability::derive(&upper);
-    // SAFETY: caller guarantees `group_sid` is writable for `GROUP_SID_ROOM` bytes.
-    unsafe { group_sid.write_bytes(0, GROUP_SID_ROOM) };
-    // SAFETY: caller guarantees `capability_sid` is writable for `CAPABILITY_SID_ROOM` bytes.
-    unsafe { capability_sid.write_bytes(0, CAPABILITY_SID_ROOM) };
-    // SAFETY: `group.len() <= GROUP_SID_ROOM` and `group_sid` is writable.
-    unsafe { group_sid.copy_from_nonoverlapping(group.as_ptr(), group.len()) };
-    // SAFETY: `capability.len() <= CAPABILITY_SID_ROOM` and `capability_sid` is writable.
-    unsafe { capability_sid.copy_from_nonoverlapping(capability.as_ptr(), capability.len()) };
+    // SAFETY: per the contract; `copy_unicode_guarded` frees on source fault.
+    let mut upper = unsafe { copy_unicode_guarded(name) };
+    for u in &mut upper {
+        *u = crate::lib::rtl::upcase::upcase_char(*u);
+    }
+    let derived = crate::lib::security::capability::derive(&upper);
+    drop(upper);
+    crate::kcore::seh::drop_on_unwind_preserving_user(derived, |(group, capability)| {
+        // SAFETY: caller guarantees `group_sid` is writable for `GROUP_SID_ROOM` bytes.
+        unsafe { group_sid.write_bytes(0, GROUP_SID_ROOM) };
+        // SAFETY: caller guarantees `capability_sid` is writable for `CAPABILITY_SID_ROOM` bytes.
+        unsafe { capability_sid.write_bytes(0, CAPABILITY_SID_ROOM) };
+        // SAFETY: `group.len() <= GROUP_SID_ROOM` and `group_sid` is writable.
+        unsafe { group_sid.copy_from_nonoverlapping(group.as_ptr(), group.len()) };
+        // SAFETY: `capability.len() <= CAPABILITY_SID_ROOM` and `capability_sid` is writable.
+        unsafe { capability_sid.copy_from_nonoverlapping(capability.as_ptr(), capability.len()) };
+    });
     STATUS_SUCCESS
 }
 
@@ -1102,7 +1105,7 @@ pub(crate) unsafe extern "C" fn RtlCreateSystemVolumeInformationFolder(
         return STATUS_INVALID_PARAMETER;
     }
     // SAFETY: checked non-null; per the contract.
-    let root = unsafe { copy_unicode(volume_root_path) };
+    let root = unsafe { copy_unicode_guarded(volume_root_path) };
     if root.is_empty() {
         return STATUS_INVALID_PARAMETER;
     }
