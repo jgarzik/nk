@@ -997,7 +997,8 @@ fn directories_are_found_where_windows_finds_them() {
             image[at..at + size].copy_from_slice(&value.to_le_bytes()[..size]);
         };
         put(at + 4, 0x8664, 2);
-        put(at + 20, 240, 2);
+        let optional_size = kind.strip_prefix("optional_").unwrap_or("f0");
+        put(at + 20, u32::from_str_radix(optional_size, 16).unwrap(), 2);
         put(optional, 0x20B, 2);
         put(optional + 56, 0x2000, 4);
         put(optional + 60, 0x400, 4);
@@ -1021,5 +1022,5 @@ fn directories_are_found_where_windows_finds_them() {
         assert_eq!(answer, windows, "{line}");
         lines += 1;
     }
-    assert_eq!(lines, 40);
+    assert_eq!(lines, 72);
 }

@@ -245,12 +245,13 @@ public static class More {
   public static void Directories() {
     // A PE32+ image whose headers start at `at`, as `kind` says: whole,
     // without its signature, or its directory 1 (0x30 bytes at 0x300)
-    // empty or past the directories it says it has.
-    foreach (string kind in new string[] { "whole", "unsigned", "empty", "few", "no_mz" })
+    // empty or past the directories it says it has, or with an optional
+    // header of fewer bytes than its fields take.
+    foreach (string kind in new string[] { "whole", "unsigned", "empty", "few", "no_mz", "optional_0", "optional_70", "optional_78", "optional_80" })
       foreach (int at in new int[] { 4, 0x20, 0x40, 0x80 })
         foreach (byte mapped in new byte[] { 0, 1 }) {
           IntPtr p = VirtualAlloc(IntPtr.Zero, (UIntPtr)0x2000u, 0x3000, 4); int o = at + 24;
-          Marshal.WriteInt16(p, at + 4, unchecked((short)0x8664)); Marshal.WriteInt16(p, at + 20, 240); Marshal.WriteInt16(p, o, 0x20b);
+          Marshal.WriteInt16(p, at + 4, unchecked((short)0x8664)); Marshal.WriteInt16(p, at + 20, kind.StartsWith("optional_") ? Convert.ToInt16(kind.Substring(9), 16) : (short)240); Marshal.WriteInt16(p, o, 0x20b);
           Marshal.WriteInt32(p, o + 56, 0x2000); Marshal.WriteInt32(p, o + 60, 0x400); Marshal.WriteInt32(p, o + 108, kind == "few" ? 1 : 16);
           if (kind != "empty") { Marshal.WriteInt32(p, o + 120, 0x300); Marshal.WriteInt32(p, o + 124, 0x30); }
           if (kind != "no_mz") Marshal.WriteInt16(p, 0, 0x5a4d);

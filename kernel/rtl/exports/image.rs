@@ -363,7 +363,8 @@ pub(crate) unsafe extern "C" fn RtlImageNtHeader(base: *mut c_void) -> *mut c_vo
 /// alone when there is no such directory (`oracle/user/rtl-more.txt`).
 ///
 /// # Safety
-/// `base` points to a readable PE image; `size` is writable.
+/// `base` points to a readable PE image, which holds as many directories and
+/// section headers as it says; `size` is writable.
 pub(crate) unsafe extern "C" fn RtlImageDirectoryEntryToData(
     base: *mut c_void,
     mapped_as_image: u8,
@@ -395,8 +396,10 @@ pub(crate) unsafe extern "C" fn RtlImageDirectoryEntryToData(
     // it may be in user memory, where a read can raise.
     let byte = |at: usize| {
         (at < MAX_PE_HEADER_BYTES).then(|| {
-            // SAFETY: the caller's image holds its headers, and only they
-            // are asked for.
+            // SAFETY: the caller's image holds the headers it says it has:
+            // the fields every image has, as many directories as it counts,
+            // of which one is read, and its section headers. Nothing else
+            // is asked for.
             unsafe { base.cast::<u8>().wrapping_add(at).read() }
         })
     };

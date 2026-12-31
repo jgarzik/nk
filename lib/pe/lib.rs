@@ -1050,7 +1050,10 @@ pub fn directory_entry_offset(
 }
 
 /// [`directory_entry_offset`] of an image whose bytes `byte` gives by
-/// offset, `None` past the end: for one that is read where it lies.
+/// offset, `None` past the end: for one that is read where it lies. As on
+/// Windows, `SizeOfOptionalHeader` says only where the section headers are:
+/// a directory is read past it if the image says it has that many (the
+/// `directory` lines of `oracle/user/rtl-more.txt`).
 pub fn directory_entry_offset_in(
     byte: impl Fn(usize) -> Option<u8>,
     mapped_as_image: bool,
