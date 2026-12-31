@@ -54,7 +54,7 @@ pub(crate) extern "C" fn HalConvertDeviceIdtToIrql(vector: u32) -> KIRQL {
 /// and data, and for a request still to be composed, the request's
 /// destination mode. `STATUS_INVALID_PARAMETER`, with nothing written,
 /// for a target or a mode such a machine cannot route
-/// (`crate::lib::hal::interrupt::message_routable`).
+/// (`crate::lib::hal::interrupt::message_routable_in_group`).
 ///
 /// # Safety
 /// `request` is readable; `routing` points to the 0x60 bytes of the
