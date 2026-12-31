@@ -17,6 +17,10 @@
     clippy::cast_sign_loss,
     reason = "denied in the kernel's own code only"
 )]
+#![allow(
+    clippy::len_without_is_empty,
+    reason = "an `is_empty` the kernel does not call would be dead code"
+)]
 #![allow(dead_code)]
 
 pub mod acpi;

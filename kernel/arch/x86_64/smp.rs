@@ -158,12 +158,12 @@ fn find_trampoline_page(info: &BootInfo) -> Option<u64> {
     }?;
     let desc_size = crate::rt::usize_from_u64(info.mmap_desc_size);
     let is_usable = |kind: u32| matches!(kind, EFI_CONVENTIONAL | EFI_BOOT_CODE | EFI_BOOT_DATA);
-    if crate::lib::bootinfo::regions_source(map, desc_size)
+    if crate::lib::bootinfo::regions(map, desc_size)
         .any(|r| is_usable(r.kind) && r.contains(PREFERRED_TRAMPOLINE, 4096))
     {
         return Some(PREFERRED_TRAMPOLINE);
     }
-    for r in crate::lib::bootinfo::regions_source(map, desc_size) {
+    for r in crate::lib::bootinfo::regions(map, desc_size) {
         if !is_usable(r.kind) {
             continue;
         }

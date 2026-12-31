@@ -3,7 +3,7 @@
 //! Stands where Windows has `bootmgfw.efi` and `winload.efi`: firmware
 //! starts it from the EFI system partition, it reads the kernel and the
 //! boot drivers from `\NK`, maps the kernel, leaves boot services and
-//! jumps. What it hands over is described in `nk-bootinfo`.
+//! jumps. What it hands over is described in `nk_lib::bootinfo`.
 
 #![no_std]
 #![no_main]
@@ -16,17 +16,19 @@ extern crate alloc;
 mod arch;
 mod efi;
 mod entropy;
+mod logic;
 
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use logic::firmware::{BlockRam, block_ram_kind, has_firmware_mem, has_ram, ram_top, windows_time};
+use logic::wim;
 use nk_lib::bootinfo::{
-    BOOT_FLAG_FLAT, BOOT_FLAG_RAMDISK, BOOT_FLAG_WINPE, BlockRam, BootInfo, FirmwareUse, HHDM_BASE,
+    BOOT_FLAG_FLAT, BOOT_FLAG_RAMDISK, BOOT_FLAG_WINPE, BootInfo, FirmwareUse, HHDM_BASE,
     HIVE_MODULE, KERNEL_BASE, KERNEL_STACK_SIZE, MAX_MODULES, MODULE_NAME_LEN, Module,
-    OVERLAY_MODULE, Ramdisk, Serial, block_ram_kind, has_firmware_mem, has_ram, ram_top, regions,
-    stack_top_in, windows_time,
+    OVERLAY_MODULE, Ramdisk, Serial, regions, stack_top_in,
 };
 use nk_lib::memory::Pa;
 use nk_lib::memory::pt::{self, Prot, TableMem};
@@ -268,7 +270,7 @@ fn copy_to_pages(boot: &efi::Boot, data: &[u8]) -> Option<&'static [u8]> {
 /// DLL name) from an in-memory WIM archive into permanent loader pages.
 fn open_wim_image(
     boot: &efi::Boot,
-    wim: &nk_wim::Wim<'_>,
+    wim: &wim::Wim<'_>,
     rel_or_name: &str,
 ) -> Option<&'static [u8]> {
     if rel_or_name.contains('\\') {
@@ -290,7 +292,7 @@ fn open_wim_image(
 /// Untouched `boot.wim` + `boot.sdi` RAM-disk boot loader:
 /// 1. Reads `\boot\boot.sdi` and `\sources\boot.wim` into one contiguous
 ///    `EfiLoaderData` physical buffer and patches the `$SDI0001` `WIM` TOC size.
-/// 2. Parses the untouched WIM in memory (`nk-wim`), extracts
+/// 2. Parses the untouched WIM in memory (`logic/wim`), extracts
 ///    `\Windows\System32\config\SYSTEM`, enumerates `Start=0` boot-start drivers
 ///    plus RAM-disk/NTFS/WIM filter drivers (`ramdisk.sys`, `ntfs.sys`,
 ///    `fltmgr.sys`, `wimfsf.sys`, `fbwf.sys`, `wimmount.sys`), and loads their
@@ -314,7 +316,7 @@ fn load_wim_modules(
     sdi_file
         .read_exact(&mut sdi_tmp)
         .ok_or("cannot read \\boot\\boot.sdi")?;
-    let plan = nk_wim::sdi::plan_sdi_wim(&sdi_tmp, wim_size as u64)
+    let plan = wim::sdi::plan_sdi_wim(&sdi_tmp, wim_size as u64)
         .map_err(|_| "\\boot\\boot.sdi is not a valid SDI image")?;
 
     let total_usize = usize::try_from(plan.total_size)
@@ -327,7 +329,7 @@ fn load_wim_modules(
     let wim_off = usize_from_u64(plan.wim_offset);
     ramdisk_buf[..wim_off].copy_from_slice(&sdi_tmp[..wim_off]);
     drop(sdi_tmp);
-    nk_wim::sdi::patch_wim_size(&mut ramdisk_buf[..wim_off], plan.wim_size)
+    wim::sdi::patch_wim_size(&mut ramdisk_buf[..wim_off], plan.wim_size)
         .map_err(|_| "cannot patch SDI WIM TOC size")?;
     println!(
         boot,
@@ -347,7 +349,7 @@ fn load_wim_modules(
     };
     info.flags |= BOOT_FLAG_FLAT | BOOT_FLAG_WINPE | BOOT_FLAG_RAMDISK;
 
-    let wim = nk_wim::Wim::parse(&ramdisk_buf[wim_off..wim_off + wim_size])
+    let wim = wim::Wim::parse(&ramdisk_buf[wim_off..wim_off + wim_size])
         .map_err(|_| "\\sources\\boot.wim is not a supported WIM archive")?;
     let hive_vec = wim
         .read_file(FLAT_HIVE_PATH)

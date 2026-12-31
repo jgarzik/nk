@@ -5,17 +5,12 @@
 //! directly from an untouched `\sources\boot.wim` before handing the intact
 //! SDI + WIM buffer to `ramdisk.sys` + `wimfsf.sys` + `fbwf.sys`.
 
-#![cfg_attr(not(test), no_std)]
-#![forbid(unsafe_code)]
-
-extern crate alloc;
-
 pub mod lzx;
 pub mod sdi;
 
 use alloc::vec;
 use alloc::vec::Vec;
-use nk_lib::rtl::compress::{COMPRESSION_FORMAT_XPRESS_HUFF, decompress_buffer};
+use nk_lib::rtl::compress::{COMPRESSION_FORMAT_XPRESS_HUFF, decompress_buffer_io};
 
 const WIM_MAGIC: &[u8; 8] = b"MSWIM\0\0\0";
 const WIM_HEADER_SIZE: usize = 208;
@@ -92,8 +87,6 @@ pub struct Wim<'a> {
     data: &'a [u8],
     pub compression: Compression,
     pub chunk_size: usize,
-    pub image_count: u32,
-    pub boot_index: u32,
     /// Lookup entries sorted by 20-byte SHA-1 hash for O(log n) stream lookup.
     lookup: Vec<([u8; 20], ResHdr)>,
     /// Decompressed boot image metadata resource (cached once on open).
@@ -117,7 +110,6 @@ impl<'a> Wim<'a> {
         }
         let flags = u32::from_le_bytes(data[16..20].try_into().unwrap());
         let chunk_size = u32::from_le_bytes(data[20..24].try_into().unwrap()) as usize;
-        let image_count = u32::from_le_bytes(data[44..48].try_into().unwrap());
         let offset_table = ResHdr::parse(&data[0x30..0x48]).ok_or(WimError::Corrupt)?;
         let boot_metadata = ResHdr::parse(&data[0x60..0x78]).ok_or(WimError::Corrupt)?;
         let boot_index = u32::from_le_bytes(data[0x78..0x7C].try_into().unwrap());
@@ -185,8 +177,6 @@ impl<'a> Wim<'a> {
             data,
             compression,
             chunk_size,
-            image_count,
-            boot_index,
             lookup,
             metadata,
             root_dir_offset,
@@ -231,11 +221,6 @@ impl<'a> Wim<'a> {
             dir_off = usize::try_from(entry.subdir_offset).map_err(|_| WimError::Corrupt)?;
         }
         Err(WimError::NotFound)
-    }
-
-    /// Number of non-metadata file resources indexed in the lookup table.
-    pub fn resource_count(&self) -> usize {
-        self.lookup.len()
     }
 
     fn lookup_hash(&self, hash: &[u8; 20]) -> Option<ResHdr> {
@@ -408,7 +393,7 @@ fn read_resource_raw(
                     lzx::decompress_chunk(comp, dst).map_err(|_| WimError::DecompressFailed)?;
                 }
                 Compression::Xpress => {
-                    let got = decompress_buffer(
+                    let got = decompress_buffer_io(
                         COMPRESSION_FORMAT_XPRESS_HUFF,
                         comp,
                         dst,
@@ -535,9 +520,7 @@ mod tests {
         let img = build_uncompressed_wim(&[("hello.txt", b"hello wim"), ("empty.bin", b"")]);
         let wim = Wim::parse(&img).unwrap();
         assert_eq!(wim.compression, Compression::None);
-        assert_eq!(wim.image_count, 1);
-        assert_eq!(wim.boot_index, 1);
-        assert_eq!(wim.resource_count(), 2);
+        assert_eq!(wim.lookup.len(), 2);
         assert_eq!(wim.read_file("\\HELLO.TXT").unwrap(), b"hello wim");
         assert_eq!(wim.read_file("empty.bin").unwrap(), b"");
         assert_eq!(wim.read_file("missing.txt"), Err(WimError::NotFound));
@@ -728,14 +711,19 @@ mod tests {
 
     #[test]
     fn xpress_huff_wim_roundtrip() {
-        use nk_lib::rtl::compress::{COMPRESSION_FORMAT_XPRESS_HUFF, compress_buffer};
+        use nk_lib::rtl::compress::{COMPRESSION_FORMAT_XPRESS_HUFF, compress_buffer_io};
         let mut payload = Vec::new();
         for _ in 0..64 {
             payload.extend_from_slice(b"NK XPRESS-Huffman WIM test payload repeated!\n");
         }
         let mut comp = vec![0u8; payload.len() * 2 + 512];
-        let outcome =
-            compress_buffer(COMPRESSION_FORMAT_XPRESS_HUFF, &payload, &mut comp, 0).unwrap();
+        let outcome = compress_buffer_io(
+            COMPRESSION_FORMAT_XPRESS_HUFF,
+            payload.as_slice(),
+            comp.as_mut_slice(),
+            0,
+        )
+        .unwrap();
         let comp = &comp[..outcome.written];
         assert!(comp.len() < payload.len());
 

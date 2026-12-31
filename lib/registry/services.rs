@@ -13,7 +13,8 @@
 use crate::lib::registry::{Hive, KeyId};
 use alloc::vec::Vec;
 
-/// `SERVICE_BOOT_START` and `SERVICE_SYSTEM_START`.
+/// Boot-start, then system-start.
+#[cfg(test)]
 const STARTS: [u32; 2] = [0, 1];
 
 /// A service key's values that decide when it starts.
@@ -96,6 +97,7 @@ fn waits_for(service: &Service<'_>, other: &Service<'_>) -> bool {
 /// in. A dependency is honoured among services of the same start type
 /// (one that starts earlier has started already); one on a service or
 /// group that is not there holds nothing up.
+#[cfg(test)]
 pub fn start_order(
     services: &[Service<'_>],
     group_order: &[&[u16]],
@@ -247,6 +249,7 @@ fn slices<'a>(
 /// `Control\ServiceGroupOrder` (`List`) and `Control\GroupOrderList`.
 /// A key that is no driver's (`Type`) is left out; a control set with
 /// no `Services` key starts nothing.
+#[cfg(test)]
 pub fn boot_start(hive: &Hive, control_set: KeyId) -> Result<Vec<KeyId>, OrderError> {
     services_for_start(hive, control_set, &STARTS)
 }

@@ -1,5 +1,6 @@
 //! Tests of the hive-file walker, on files the test writer makes.
 
+use crate::lib::registry::boot::Lookup;
 use crate::lib::registry::regf::*;
 use crate::lib::registry::writer::{NIL, Sample, Writer, big_data, sample, seal, wide};
 

@@ -10,7 +10,7 @@
 //! random bytes no binary can tell from any others; NK makes them its own
 //! way ([`finish`]).
 
-use crate::lib::bootinfo::sha512::{self, Sha512};
+use crate::logic::sha512::{self, Sha512};
 use nk_ntabi::status::*;
 use nk_ntabi::sysinfo::*;
 
@@ -104,9 +104,6 @@ pub fn external(value: Result<&[u8], NTSTATUS>) -> Outcome {
     }
 }
 
-/// The TPM's random bytes winload asks for.
-pub const TPM_BYTES: usize = 40;
-
 /// The time source's bytes: two cycle counts around the counter and its
 /// frequency, the firmware clock as `TIME_FIELDS`, and the time since the
 /// loader started in milliseconds. winload leaves the last four bytes
@@ -147,7 +144,7 @@ pub fn time_fields(clock: [u16; 6], nanosecond: u32, time_zone: i16) -> [u16; 8]
     if !(-MAX_TIME_ZONE..=MAX_TIME_ZONE).contains(&time_zone) {
         return local;
     }
-    let Some(time) = crate::lib::bootinfo::windows_time(
+    let Some(time) = super::firmware::windows_time(
         year.into(),
         month.into(),
         day.into(),

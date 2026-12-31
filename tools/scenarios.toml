@@ -2395,7 +2395,7 @@ paths = [
     "boot/",
     "kernel/process/user.rs",
     "lib/process/params.rs",
-    "boot/wim/",
+    "boot/logic/",
     "lib/bootinfo/mod.rs",
     "kernel/registry/mod.rs",
     "kernel/hal/description.rs",

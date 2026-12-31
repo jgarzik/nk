@@ -116,14 +116,17 @@ impl FbConsole {
         self.cols * self.rows
     }
 
+    #[cfg(test)]
     pub const fn cursor(&self) -> (usize, usize) {
         (self.col, self.row)
     }
 
+    #[cfg(test)]
     pub const fn fg_pixel(&self) -> u32 {
         self.fg
     }
 
+    #[cfg(test)]
     pub const fn bg_pixel(&self) -> u32 {
         self.bg
     }

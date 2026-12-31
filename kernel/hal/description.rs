@@ -45,9 +45,8 @@ fn acpi_bios() -> Option<Vec<u8>> {
             crate::rt::usize_from_u64(info.mmap_len),
         )
     }?;
-    let regions = || {
-        crate::lib::bootinfo::regions_source(&map, crate::rt::usize_from_u64(info.mmap_desc_size))
-    };
+    let regions =
+        || crate::lib::bootinfo::regions(&map, crate::rt::usize_from_u64(info.mmap_desc_size));
     let mut ranges = Vec::new();
     ranges.try_reserve_exact(regions().count()).ok()?;
     ranges.extend(regions().map(|region| Range {

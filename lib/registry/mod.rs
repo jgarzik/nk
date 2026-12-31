@@ -21,6 +21,11 @@
 use alloc::vec::Vec;
 use core::cmp::Ordering;
 
+#[allow(
+    dead_code,
+    reason = "the loader and tools/bootset read hive files before NK runs"
+)]
+pub mod boot;
 #[cfg(test)]
 mod fixture_tests;
 mod import;
@@ -210,6 +215,7 @@ impl KeySlab {
         Ok(idx)
     }
 
+    #[cfg(any(test, feature = "selftest"))]
     fn iter(&self) -> impl Iterator<Item = &Key> {
         self.chunks.iter().flat_map(|c| c.iter())
     }
@@ -331,6 +337,7 @@ impl Hive {
     }
 
     /// Current live payload bytes accounted against this hive's quota.
+    #[cfg(test)]
     pub const fn live_bytes(&self) -> usize {
         self.live_bytes
     }
@@ -420,6 +427,7 @@ impl Hive {
     }
 
     /// How many handles are open to `key`.
+    #[cfg(any(test, feature = "selftest"))]
     pub fn handles(&self, key: KeyId) -> Result<u32, Error> {
         Ok(self.keys[self.live(key)?].open)
     }
@@ -934,6 +942,7 @@ impl Hive {
     }
 
     /// The memory the tree holds, as `(allocations, bytes)`.
+    #[cfg(any(test, feature = "selftest"))]
     pub fn storage(&self) -> (usize, usize) {
         let mut total = (0, 0);
         let mut count = |capacity: usize, each: usize| {

@@ -20,7 +20,7 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-MEASURED = ("lib/", "boot/wim/", "tools/pdb/")
+MEASURED = ("lib/", "boot/logic/", "tools/pdb/")
 FLOOR = 95.0
 SKIP = {"lib/ntabi/pdb.rs", "lib/ntabi/probe.rs"}
 

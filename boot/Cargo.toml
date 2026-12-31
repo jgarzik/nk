@@ -16,7 +16,6 @@ bench = false
 [dependencies]
 nk-lib = { path = "../lib" }
 nk-ntabi = { path = "../lib/ntabi" }
-nk-wim = { path = "wim" }
 
 [lints]
 workspace = true

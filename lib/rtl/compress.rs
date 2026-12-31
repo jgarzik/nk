@@ -9,9 +9,13 @@ use alloc::vec::Vec;
 use nk_pod::{ByteSink, ByteSource};
 
 /// No compression.
+#[cfg(test)]
 pub const COMPRESSION_FORMAT_NONE: u16 = 0x0000;
+
 /// Default compression (invalid as a direct format argument).
+#[cfg(test)]
 pub const COMPRESSION_FORMAT_DEFAULT: u16 = 0x0001;
+
 /// LZNT1 chunked compression (NTFS compressed attributes).
 pub const COMPRESSION_FORMAT_LZNT1: u16 = 0x0002;
 /// Plain LZ77 XPRESS (MS-XCA section 2.3/2.4).
@@ -85,6 +89,7 @@ pub fn workspace_size(format_and_engine: u16) -> Result<(u32, u32), CompressErro
 }
 
 /// Compress `src` into `dst` using `format_and_engine` and `chunk_size`.
+#[cfg(test)]
 pub fn compress_buffer(
     format_and_engine: u16,
     src: &[u8],
@@ -139,6 +144,7 @@ where
 }
 
 /// Decompress `src` into `dst` using `format` and `chunk_size`.
+#[cfg(test)]
 pub fn decompress_buffer(
     format: u16,
     src: &[u8],
@@ -178,6 +184,7 @@ where
 
 /// Decompress a slice starting at `fragment_offset` of the logical uncompressed
 /// stream into `dst`.
+#[cfg(test)]
 pub fn decompress_fragment(
     format: u16,
     src: &[u8],

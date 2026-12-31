@@ -192,10 +192,8 @@ pub(crate) fn reserved_physical_ranges() -> ReservedPhysicalRanges {
     if let Some(info) = boot_info()
         && let Some(map) = mmap_view(info)
     {
-        for r in crate::lib::bootinfo::regions_source(
-            &map,
-            crate::rt::usize_from_u64(info.mmap_desc_size),
-        ) {
+        for r in crate::lib::bootinfo::regions(&map, crate::rt::usize_from_u64(info.mmap_desc_size))
+        {
             let len = r.pages.saturating_mul(4096);
             if len == 0 {
                 continue;

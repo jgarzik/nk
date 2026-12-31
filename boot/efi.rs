@@ -815,7 +815,7 @@ impl Boot {
         // SAFETY: the walk above bounded `total` bytes within firmware's
         // live device path ending at End-of-Device-Path.
         let bytes = unsafe { core::slice::from_raw_parts(base, total) };
-        nk_lib::bootinfo::parse_hd_device_path(bytes)
+        crate::logic::firmware::parse_hd_device_path(bytes)
     }
 
     /// Return the EFI System Partition (Windows "system partition") from which
@@ -1176,7 +1176,7 @@ impl<'a> File<'a> {
         if self.read(bytes)? == 0 {
             return None;
         }
-        nk_lib::bootinfo::directory_entry(bytes, name)
+        crate::logic::firmware::directory_entry(bytes, name)
     }
 }
 

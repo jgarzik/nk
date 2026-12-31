@@ -1,6 +1,6 @@
 [package]
-name = "nk-wim"
-description = "Clean-room WIM (Windows Imaging Format) and SDI parser + LZX/XPRESS decompressor"
+name = "nk-boot-logic"
+description = "The loader's hardware-independent logic, for its host tests"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -12,6 +12,7 @@ path = "lib.rs"
 
 [dependencies]
 nk-lib = { path = "../../lib" }
+nk-ntabi = { path = "../../lib/ntabi" }
 
 [lints]
 workspace = true

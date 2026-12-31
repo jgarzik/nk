@@ -181,7 +181,7 @@ fn memory_map() -> impl Iterator<Item = MemRegion> {
         )
     }
     .unwrap_or_else(crate::foreign::ForeignSlice::empty);
-    crate::lib::bootinfo::regions_source(map, crate::rt::usize_from_u64(bm.mmap_desc_size))
+    crate::lib::bootinfo::regions(map, crate::rt::usize_from_u64(bm.mmap_desc_size))
 }
 
 /// The memory firmware's runtime services use, code and data: what the

@@ -459,6 +459,7 @@ fn parse_log_entries<'a>(log: &'a [u8]) -> Result<Vec<ParsedEntry<'a>>, LogError
 ///   contiguous chain starting at `SecondarySequence + 1`, updates
 ///   `PrimarySequence`, `SecondarySequence`, `HiveBinsDataSize`, and
 ///   `HeaderChecksum`, and returns the number of replayed entries.
+#[cfg(test)]
 pub fn replay(
     primary: &mut Vec<u8>,
     log1: Option<&[u8]>,
