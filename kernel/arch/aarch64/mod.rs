@@ -1014,25 +1014,30 @@ pub(crate) fn dma_cache_sync_ram(pa: crate::lib::memory::Pa, len: usize, write_t
 /// driver and return the caller's saved `PAN` and entry-IRQL state.
 #[inline(always)]
 pub(crate) fn smap_enter() -> super::SmapSaved {
-    let entered_at_dispatch = irql() >= 2;
     if !cpu::has_pan() {
-        return super::SmapSaved::new(false, entered_at_dispatch);
+        return super::SmapSaved::new(false, false);
     }
     let pan: u64;
-    // SAFETY: `FEAT_PAN` is active; reading `PAN` (`s3_0_c4_c2_3`) and setting
-    // `PAN = 1` (`msr pan, #1`, encoding `0xd500419f`) arms user-page access
-    // prevention for NK code. Omitting `nomem` acts as a compiler memory
-    // barrier so user accesses cannot hoist/sink across the PAN boundary.
+    // SAFETY: `FEAT_PAN` is active; reading `PAN` (`s3_0_c4_c2_3`) checks
+    // whether user-page access is currently open (`PAN == 0`).
     unsafe {
         core::arch::asm!(
             "mrs {}, s3_0_c4_c2_3",
-            ".inst 0xd500419f",
-            "isb",
             out(reg) pan,
             options(nostack),
         );
     }
-    super::SmapSaved::new((pan & (1 << 22)) == 0, entered_at_dispatch)
+    let was_open = (pan & (1 << 22)) == 0;
+    if was_open {
+        // SAFETY: `FEAT_PAN` is active; setting `PAN = 1` (`msr pan, #1`,
+        // encoding `0xd500419f`) arms user-page access prevention for NK code.
+        unsafe {
+            core::arch::asm!(".inst 0xd500419f", "isb", options(nostack));
+        }
+        return super::SmapSaved::new(true, false);
+    }
+    let entered_at_dispatch = irql() >= 2 && crate::kcore::thread::in_driver_call();
+    super::SmapSaved::new(false, entered_at_dispatch)
 }
 
 /// Restore hardware PAN (`PSTATE.PAN`) on exit from an armed NK kernel export

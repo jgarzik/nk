@@ -974,6 +974,20 @@ fn smap_context_switch_test() -> Result<(), &'static str> {
         if crate::kcore::seh::drop_on_unwind_preserving_user((), |()| user_access_enabled()) {
             return Err("seh::drop_on_unwind_preserving_user enabled user access from NK code");
         }
+        // Calling an armed IRQL-lowering export directly from NK code (outside
+        // any driver `seh::call`) must keep SMAP/PAN armed after lowering back
+        // below `DISPATCH_LEVEL`.
+        if let Some(lower_addr) = crate::export::resolve(b"ntoskrnl.exe", b"KeLowerIrql") {
+            type LowerFn = unsafe extern "C" fn(u8);
+            // SAFETY: matches `KeLowerIrql` export signature.
+            let ke_lower = unsafe { core::mem::transmute::<u64, LowerFn>(lower_addr) };
+            let old = crate::kcore::exports::KfRaiseIrql(irql::DISPATCH_LEVEL);
+            // SAFETY: paired lower restoring `old` from NK context.
+            unsafe { ke_lower(old) };
+            if user_access_enabled() {
+                return Err("armed IRQL-lowering export disarmed SMAP/PAN for NK caller");
+            }
+        }
         // Verify `drop_on_unwind_preserving_user` runs its unwind cleanup with
         // SMAP/PAN re-armed when a user-memory fault unwinds out of driver context.
         struct UnwindProbe<'a> {

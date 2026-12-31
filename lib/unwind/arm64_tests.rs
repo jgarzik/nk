@@ -304,6 +304,39 @@ fn xdata_parse_rejects_malformed_records() {
         Err(UnwindError::BadUnwindInfo)
     );
 
+    // Packed entry whose canonical epilog is longer than `func.len` must
+    // return `BadUnwindInfo` rather than wrapping `epilog_start`.
+    let short_packed = FunctionEntry {
+        begin: 0x1000,
+        len: 4, // 1 instruction, far shorter than cr=3 + reg_i=4 epilog
+        unwind: UnwindData::Packed(packed(1, 4, 0, 4, 0, 3, 0x20)),
+    };
+    let regs = Regs {
+        x: [0; 12],
+        sp: 0x1000,
+        pc: 0x1000,
+        d: [0; 8],
+    };
+    assert_eq!(
+        virtual_unwind(&[], &short_packed, 0x1000, &regs, &mut |_| None),
+        Err(UnwindError::BadUnwindInfo)
+    );
+
+    // Unpacked `.xdata` with E=1 (packed epilog starting at code index 1)
+    // whose epilog length (2 nop + ret = 12 bytes) exceeds `function_len` (4).
+    // Code byte 0 is `0xE4` (End -> 0-byte prolog), bytes 1..=3 are `0xE3, 0xE3, 0xE4`.
+    let mut img_ep = Image::new();
+    let rva_ep = img_ep.words(&[1 | (1 << 21) | (1 << 22) | (1 << 27), 0xE4E3_E3E4]);
+    let short_xdata = FunctionEntry {
+        begin: 0x1000,
+        len: 4,
+        unwind: UnwindData::Xdata(rva_ep),
+    };
+    assert_eq!(
+        virtual_unwind(&img_ep.bytes, &short_xdata, 0x1000, &regs, &mut |_| None),
+        Err(UnwindError::BadUnwindInfo)
+    );
+
     // The header, extension word, scopes, codes and handler must each
     // lie inside the image.
     let end = IMAGE_SIZE as u32;

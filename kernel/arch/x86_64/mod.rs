@@ -874,24 +874,31 @@ pub(crate) fn dma_cache_sync_ram(_pa: crate::lib::memory::Pa, _len: usize, _writ
 /// and return the caller's saved `AC` and entry-IRQL state.
 #[inline(always)]
 pub(crate) fn smap_enter() -> super::SmapSaved {
-    let entered_at_dispatch = irql() >= 2;
     if !xstate::has_smap() {
-        return super::SmapSaved::new(false, entered_at_dispatch);
+        return super::SmapSaved::new(false, false);
     }
     let rflags: u64;
     // SAFETY: `CR4.SMAP` is active; reading `RFLAGS` and clearing `AC` (`clac`)
-    // arms supervisor user-page access prevention for NK code. Omitting `nomem`
-    // acts as a compiler memory barrier so user accesses cannot hoist/sink
-    // across the SMAP boundary.
+    // when open arms supervisor user-page access prevention for NK code.
+    // Omitting `nomem` acts as a compiler memory barrier so user accesses
+    // cannot hoist/sink across the SMAP boundary.
     unsafe {
         core::arch::asm!(
             "pushfq",
             "pop {}",
-            "clac",
             out(reg) rflags,
         );
     }
-    super::SmapSaved::new((rflags & (1 << 18)) != 0, entered_at_dispatch)
+    let was_open = (rflags & (1 << 18)) != 0;
+    if was_open {
+        // SAFETY: `CR4.SMAP` is active; `clac` clears `RFLAGS.AC`.
+        unsafe {
+            core::arch::asm!("clac", options(nostack));
+        }
+        return super::SmapSaved::new(true, false);
+    }
+    let entered_at_dispatch = irql() >= 2 && crate::kcore::thread::in_driver_call();
+    super::SmapSaved::new(false, entered_at_dispatch)
 }
 
 /// Restore hardware SMAP (`RFLAGS.AC`) on exit from an armed NK kernel export

@@ -285,6 +285,10 @@ pub(crate) struct Thread {
     /// Baseline of `live_guards` covered by the innermost enclosing SEH
     /// `Guard::Base` / `Guard::Undo` / `drop_on_unwind` frame.
     unwind_covered: crate::lib::kcore::OwnerCell<u16, CurrentThread>,
+    /// Nesting depth of active external-driver `seh::call` / `__C_specific_handler`
+    /// frames on this thread; gates `smap_exit` IRQL-lower restoration so NK
+    /// internal callers never have SMAP/PAN disarmed.
+    driver_call_depth: crate::lib::kcore::OwnerCell<u16, CurrentThread>,
     /// Still on its stack, though already marked as not running.
     // ATOMIC(protocol(Lock-Free Context Switch)): stack-in-use flag cleared by next thread after switch
     swap_busy: AtomicBool,
@@ -2015,6 +2019,7 @@ fn allocate(
             held_passive_ranks: core::cell::UnsafeCell::new(crate::lib::kcore::PassiveHeld::new()),
             live_guards: crate::lib::kcore::OwnerCell::new(0),
             unwind_covered: crate::lib::kcore::OwnerCell::new(0),
+            driver_call_depth: crate::lib::kcore::OwnerCell::new(0),
             irp_list: SpinLock::new(Rank::ThreadIrps, object::object::Opaque::zeroed()),
             open_packet_head: crate::lib::kcore::OwnerCell::new(core::ptr::null()),
             shadow_pin_head: core::cell::UnsafeCell::new(core::ptr::null_mut()),
@@ -2726,6 +2731,51 @@ pub(crate) fn swap_unwind_covered(val: u32) -> u32 {
         let val = u16::try_from(val).expect("Thread::unwind_covered overflow");
         // SAFETY: `me` is the live running `Thread` on this CPU with interrupts masked.
         u32::from(unsafe { (*me).unwind_covered.replace(&irq, val) })
+    }
+}
+
+/// Record entry into an external driver callback (`seh::call` or driver SEH
+/// filter/finally) on the current thread.
+#[inline]
+pub(crate) fn enter_driver_call() {
+    let irq = arch::InterruptsOff::new();
+    let me = current();
+    if !me.is_null() {
+        // SAFETY: `me` is the live running `Thread` on this CPU with interrupts masked.
+        unsafe {
+            (*me)
+                .driver_call_depth
+                .update(&irq, |n| n.saturating_add(1))
+        };
+    }
+}
+
+/// Record normal or unwind exit from an external driver callback on the
+/// current thread.
+#[inline]
+pub(crate) fn leave_driver_call() {
+    let irq = arch::InterruptsOff::new();
+    let me = current();
+    if !me.is_null() {
+        // SAFETY: `me` is the live running `Thread` on this CPU with interrupts masked.
+        unsafe {
+            (*me)
+                .driver_call_depth
+                .update(&irq, |n| n.saturating_sub(1))
+        };
+    }
+}
+
+/// Whether the current thread is executing inside an external driver callback.
+#[inline]
+pub(crate) fn in_driver_call() -> bool {
+    let irq = arch::InterruptsOff::new();
+    let me = current();
+    if me.is_null() {
+        false
+    } else {
+        // SAFETY: `me` is the live running `Thread` on this CPU with interrupts masked.
+        unsafe { (*me).driver_call_depth.get(&irq) != 0 }
     }
 }
 

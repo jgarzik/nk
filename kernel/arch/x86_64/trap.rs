@@ -911,20 +911,19 @@ fn exception(frame: &mut Frame, vector: u64, from_user: bool) -> u8 {
     } else {
         (u64::MAX, ACCESS_READ, None)
     };
-    // A kernel-mode page fault on a present user-half page with `AC == 0`
-    // outside the user-copy leaf is a SMAP violation: fail immediately with an
-    // attributable bugcheck naming PC and faulting VA.
+    // A kernel-mode page fault on a user-half VA with `AC == 0` outside the
+    // user-copy leaf is a SMAP violation: fail immediately on present pages
+    // and refuse demand-paging / `PAGE_GUARD` side effects on non-present ones.
     const FLAG_AC: u64 = 1 << 18;
     const PF_PRESENT: u64 = 1 << 0;
-    if vector == PAGE_FAULT
+    let smap_blocked_user_fault = vector == PAGE_FAULT
         && !from_user
-        && (frame.error & PF_PRESENT) != 0
         && (frame.error & PF_FETCH) == 0
         && cr2 < crate::memory::user::USER_PROBE_ADDRESS
         && (frame.rflags & FLAG_AC) == 0
         && super::xstate::has_smap()
-        && seh::fixup(frame.rip).is_none()
-    {
+        && seh::fixup(frame.rip).is_none();
+    if smap_blocked_user_fault && (frame.error & PF_PRESENT) != 0 {
         crate::debug::bugcheck(format_args!(
             "SMAP violation: kernel access to user address {cr2:#018x} at rip={:#018x} (error={:#x})",
             frame.rip, frame.error
@@ -932,7 +931,7 @@ fn exception(frame: &mut Frame, vector: u64, from_user: bool) -> u8 {
     }
     // A page of a file the memory manager can bring in.
     let mut in_page = None;
-    if vector == PAGE_FAULT && !overflow {
+    if vector == PAGE_FAULT && !overflow && !smap_blocked_user_fault {
         match crate::memory::fault::page_fault(
             cr2,
             access,
