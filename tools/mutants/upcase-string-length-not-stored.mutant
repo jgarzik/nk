@@ -5,4 +5,4 @@ scenario: x86_64
 fails: rtl.upcase
 file: kernel/rtl/exports/string.rs
 occurrence: 2
-remove:     unsafe { len_slot.write_unaligned(length) };
+remove:         unsafe { len_slot.write_unaligned(length) };

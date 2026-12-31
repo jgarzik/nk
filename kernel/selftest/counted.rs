@@ -254,6 +254,7 @@ fn counted() -> Result<(), &'static str> {
             return Err("RtlComputeCrc32 is not CRC-32, or does not chain");
         }
     }
+    alloc_string_fault_no_leak()?;
     Ok(())
 }
 
@@ -357,6 +358,116 @@ fn crt_strings() -> Result<(), &'static str> {
     let (a, b) = (rand(), rand());
     if !(0..=0x7FFF).contains(&a) || !(0..=0x7FFF).contains(&b) || a == b {
         return Err("rand is not Microsoft's generator");
+    }
+    Ok(())
+}
+
+fn alloc_string_fault_no_leak() -> Result<(), &'static str> {
+    use crate::arch::seh_test::nk_seh_try;
+    use crate::kcore::seh::{self, Guard};
+    use crate::memory::pool;
+    use crate::rtl::exports::{
+        RtlOemStringToCountedUnicodeString, RtlOemStringToUnicodeString,
+        RtlUnicodeStringToAnsiString, RtlUnicodeStringToCountedOemString,
+        RtlUnicodeStringToOemString, RtlUpcaseUnicodeString,
+    };
+
+    const BAD_USER: usize = 0x0000_0000_0001_0000;
+
+    /// # Safety
+    /// Invoked inside `nk_seh_try` from driver context with SMAP/PAN disarmed.
+    unsafe extern "C" fn fault_case(case: usize) {
+        let mut out_u = EMPTY;
+        let mut out_s = STRING {
+            Length: 0,
+            MaximumLength: 0,
+            Buffer: core::ptr::null_mut(),
+        };
+        let bad_u = UNICODE_STRING {
+            Length: 8,
+            MaximumLength: 8,
+            Buffer: BAD_USER as *mut u16,
+        };
+        let bad_s = STRING {
+            Length: 8,
+            MaximumLength: 8,
+            Buffer: BAD_USER as *mut u8,
+        };
+        // SAFETY: intentional user-memory read/write faults caught by `nk_seh_try`.
+        unsafe {
+            match case {
+                0 => {
+                    let _ = RtlAnsiStringToUnicodeString(&raw mut out_u, &raw const bad_s, 1);
+                }
+                1 => {
+                    let _ = RtlOemStringToUnicodeString(&raw mut out_u, &raw const bad_s, 1);
+                }
+                2 => {
+                    let _ = RtlOemStringToCountedUnicodeString(&raw mut out_u, &raw const bad_s, 1);
+                }
+                3 => {
+                    let _ = RtlUnicodeStringToCountedOemString(&raw mut out_s, &raw const bad_u, 1);
+                }
+                4 => {
+                    let _ = RtlUnicodeStringToOemString(&raw mut out_s, &raw const bad_u, 1);
+                }
+                5 => {
+                    let _ = RtlUnicodeStringToAnsiString(&raw mut out_s, &raw const bad_u, 1);
+                }
+                6 => {
+                    let _ = RtlUpcaseUnicodeString(&raw mut out_u, &raw const bad_u, 1);
+                }
+                7 => {
+                    let _ = RtlDowncaseUnicodeString(&raw mut out_u, &raw const bad_u, 1);
+                }
+                8 => {
+                    let _ = RtlDuplicateUnicodeString(1, &raw const bad_u, &raw mut out_u);
+                }
+                9 => {
+                    // Valid source, faulting destination header write after allocation.
+                    let ok_src = [u16::from(b'a'), u16::from(b'b'), 0];
+                    let _ =
+                        RtlCreateUnicodeString(BAD_USER as *mut UNICODE_STRING, ok_src.as_ptr());
+                }
+                10 => {
+                    let guid = GUID {
+                        Data1: 1,
+                        Data2: 2,
+                        Data3: 3,
+                        Data4: [4; 8],
+                    };
+                    let _ = RtlStringFromGUID(&raw const guid, BAD_USER as *mut UNICODE_STRING);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    extern "C" fn driver_try(case: usize) -> usize {
+        super::except::arm([super::except::ACCEPT, super::except::DECLINE]);
+        // SAFETY: `nk_seh_try` catches the access violation raised by `fault_case`.
+        usize::from(
+            unsafe { nk_seh_try(fault_case, case, 0x55AB) } as u32
+                == STATUS_ACCESS_VIOLATION.cast_unsigned(),
+        )
+    }
+
+    for case in 0..=10 {
+        let blocks_before = pool::usage().blocks;
+        // SAFETY: `driver_try` runs inside a guarded driver-context call and catches the fault.
+        let caught = unsafe {
+            seh::call(
+                driver_try as *const () as usize,
+                [case, 0, 0, 0],
+                &Guard::Nothing,
+            )
+        };
+        if caught != 1 {
+            return Err("allocating string routine fault was not caught by driver __try");
+        }
+        if pool::usage().blocks != blocks_before {
+            return Err("allocating string routine leaked pool block on user-memory fault");
+        }
     }
     Ok(())
 }

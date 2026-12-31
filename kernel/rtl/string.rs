@@ -14,12 +14,29 @@ use nk_ntabi::status::*;
 /// Pool tag of strings these routines allocate.
 const TAG: u32 = u32::from_le_bytes(*b"Strg");
 
-/// A buffer of `bytes` bytes for a string, from the pool; null without
-/// memory. An empty string still gets a block, which the routines that
-/// free strings give back.
-pub(crate) fn buffer(bytes: usize) -> *mut u8 {
-    pool::PoolBlock::try_alloc(bytes.max(1), TAG)
-        .map_or(core::ptr::null_mut(), pool::PoolBlock::into_raw)
+/// Allocate a pool buffer of `bytes` bytes (at least 1) for a string and run
+/// `work` under [`crate::kcore::seh::drop_on_unwind_preserving_user`].
+///
+/// The closure receives the raw buffer pointer and returns `(keep, result)`.
+/// When `keep` is `true`, ownership of the pool block transfers to the caller;
+/// when `keep` is `false` or an SEH exception unwinds out of `work`, the block
+/// is freed automatically with SMAP/PAN re-armed. Returns `None` on OOM.
+pub(crate) fn with_allocated_buffer<R>(
+    bytes: usize,
+    work: impl FnOnce(*mut u8) -> (bool, R),
+) -> Option<R> {
+    let block = pool::PoolBlock::try_alloc(bytes.max(1), TAG).ok()?;
+    let ptr = block.as_ptr().cast_mut();
+    Some(crate::kcore::seh::drop_on_unwind_preserving_user(
+        core::cell::Cell::new(Some(block)),
+        |slot| {
+            let (keep, result) = work(ptr);
+            if keep && let Some(owned) = slot.take() {
+                let _ = owned.into_raw();
+            }
+            result
+        },
+    ))
 }
 
 /// A driver's wide string, where it lies, scoped to the lifetime `'a` of the
@@ -105,21 +122,21 @@ pub(crate) fn downcase_unicode_char(character: u16) -> u16 {
 /// `string` is writable.
 pub(crate) unsafe fn allocated(string: *mut UNICODE_STRING, text: &[u16]) -> NTSTATUS {
     let (length, maximum) = crate::lib::rtl::init_unicode_lengths(text.len());
-    let to = buffer(usize::from(maximum)).cast::<u16>();
-    if to.is_null() {
-        return STATUS_NO_MEMORY;
-    }
-    for (at, &unit) in text.iter().chain(&[0]).enumerate() {
-        // SAFETY: `to` is a fresh pool block of `maximum >= (text.len() + 1) * 2` bytes.
-        unsafe { to.wrapping_add(at).write(unit) };
-    }
-    // SAFETY: caller guarantees `string` is writable.
-    unsafe {
-        string.write_unaligned(UNICODE_STRING {
-            Length: length,
-            MaximumLength: maximum,
-            Buffer: to,
-        });
-    }
-    STATUS_SUCCESS
+    with_allocated_buffer(usize::from(maximum), |raw| {
+        let to = raw.cast::<u16>();
+        for (at, &unit) in text.iter().chain(&[0]).enumerate() {
+            // SAFETY: `to` is a fresh pool block of `maximum >= (text.len() + 1) * 2` bytes.
+            unsafe { to.wrapping_add(at).write(unit) };
+        }
+        // SAFETY: caller guarantees `string` is writable.
+        unsafe {
+            string.write_unaligned(UNICODE_STRING {
+                Length: length,
+                MaximumLength: maximum,
+                Buffer: to,
+            });
+        }
+        (true, STATUS_SUCCESS)
+    })
+    .unwrap_or(STATUS_NO_MEMORY)
 }

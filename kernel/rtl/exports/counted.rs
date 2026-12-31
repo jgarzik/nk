@@ -3,7 +3,7 @@
 #![allow(non_snake_case)]
 
 use super::super::counted::*;
-use super::super::string::{Wide, buffer};
+use super::super::string::{Wide, with_allocated_buffer};
 use crate::lib::rtl::codepage::{self, ANSI_1252};
 use crate::lib::rtl::counted::{self, DuplicateError, Header};
 use crate::lib::rtl::{convert, upcase};
@@ -359,12 +359,19 @@ pub(crate) unsafe extern "C" fn RtlDuplicateUnicodeString(
         Err(DuplicateError::InvalidParameter) => return STATUS_INVALID_PARAMETER,
         Err(DuplicateError::NameTooLong) => return STATUS_NAME_TOO_LONG,
     };
-    let mut to = core::ptr::null_mut();
-    if maximum != 0 {
-        to = buffer(usize::from(maximum)).cast::<u16>();
-        if to.is_null() {
-            return STATUS_NO_MEMORY;
+    if maximum == 0 {
+        // SAFETY: caller guarantees `destination` is writable.
+        unsafe {
+            destination.write_unaligned(UNICODE_STRING {
+                Length: length,
+                MaximumLength: 0,
+                Buffer: core::ptr::null_mut(),
+            });
         }
+        return STATUS_SUCCESS;
+    }
+    with_allocated_buffer(usize::from(maximum), |raw| {
+        let to = raw.cast::<u16>();
         if let Some(source) = source {
             for at in 0..usize::from(length) / 2 {
                 // SAFETY: the source's buffer holds its `Length`, `length`.
@@ -377,16 +384,17 @@ pub(crate) unsafe extern "C" fn RtlDuplicateUnicodeString(
             // SAFETY: `maximum > length` leaves room for the trailing NUL unit.
             unsafe { to.wrapping_add(usize::from(length) / 2).write(0) };
         }
-    }
-    // SAFETY: caller guarantees `destination` is writable.
-    unsafe {
-        destination.write_unaligned(UNICODE_STRING {
-            Length: length,
-            MaximumLength: maximum,
-            Buffer: to,
-        });
-    }
-    STATUS_SUCCESS
+        // SAFETY: caller guarantees `destination` is writable.
+        unsafe {
+            destination.write_unaligned(UNICODE_STRING {
+                Length: length,
+                MaximumLength: maximum,
+                Buffer: to,
+            });
+        }
+        (true, STATUS_SUCCESS)
+    })
+    .unwrap_or(STATUS_NO_MEMORY)
 }
 
 /// [`RtlCompareString`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-rtlcomparestring).
@@ -675,30 +683,27 @@ pub(crate) unsafe extern "C" fn RtlCreateUnicodeString(
         len += 1;
     }
     let (byte_len, max_len) = crate::lib::rtl::init_unicode_lengths(len);
-    let Ok(buf_block) = crate::memory::pool::PoolBlock::try_alloc(
-        usize::from(max_len),
-        u32::from_le_bytes(*b"Strg"),
-    ) else {
-        return 0;
-    };
-    let buf = buf_block.into_raw().cast::<u16>();
-    for i in 0..len {
-        // SAFETY: `i < len`, before `source`'s NUL terminator.
-        let ch = unsafe { source.wrapping_add(i).read_unaligned() };
-        // SAFETY: `buf` is a fresh pool block holding `len + 1` `u16` units.
-        unsafe { buf.wrapping_add(i).write(ch) };
-    }
-    // SAFETY: `buf` holds `len + 1` `u16` units.
-    unsafe { buf.wrapping_add(len).write(0) };
-    // SAFETY: caller guarantees `destination` is writable.
-    unsafe {
-        destination.write_unaligned(UNICODE_STRING {
-            Length: byte_len,
-            MaximumLength: max_len,
-            Buffer: buf,
-        });
-    }
-    1
+    with_allocated_buffer(usize::from(max_len), |raw| {
+        let buf = raw.cast::<u16>();
+        for i in 0..len {
+            // SAFETY: `i < len`, before `source`'s NUL terminator.
+            let ch = unsafe { source.wrapping_add(i).read_unaligned() };
+            // SAFETY: `buf` is a fresh pool block holding `len + 1` `u16` units.
+            unsafe { buf.wrapping_add(i).write(ch) };
+        }
+        // SAFETY: `buf` holds `len + 1` `u16` units.
+        unsafe { buf.wrapping_add(len).write(0) };
+        // SAFETY: caller guarantees `destination` is writable.
+        unsafe {
+            destination.write_unaligned(UNICODE_STRING {
+                Length: byte_len,
+                MaximumLength: max_len,
+                Buffer: buf,
+            });
+        }
+        (true, 1u8)
+    })
+    .unwrap_or(0)
 }
 
 /// [`RtlInt64ToUnicodeString`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-rtlint64tounicodestring).

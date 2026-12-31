@@ -6,7 +6,7 @@
 
 #![allow(non_snake_case)]
 
-pub(super) use super::string::buffer;
+use super::string::with_allocated_buffer;
 pub(super) use crate::lib::rtl::codepage::{self, CodePage};
 pub(super) use core::mem::offset_of;
 pub(super) use nk_ntabi::io::UNICODE_STRING;
@@ -71,43 +71,50 @@ pub(crate) unsafe fn from_narrow(
         .cast::<u16>();
     // SAFETY: caller guarantees `destination` is writable.
     unsafe { len_slot.write_unaligned(length) };
-    let to = if allocate {
+    let write_units = |to: *mut u16| {
+        let mut at = 0;
+        for byte in bytes {
+            // SAFETY: `to` holds `needed` writable bytes (`bytes.len() + 1` units).
+            unsafe { to.wrapping_add(at).write_unaligned(page.to_unicode(byte)) };
+            at += 1;
+        }
+        // SAFETY: `to` has room for the trailing NUL unit at `at`.
+        unsafe { to.wrapping_add(at).write_unaligned(0) };
+    };
+    if allocate {
         let max_slot = destination
             .wrapping_byte_add(offset_of!(UNICODE_STRING, MaximumLength))
             .cast::<u16>();
         // SAFETY: caller guarantees `destination` is writable.
         unsafe { max_slot.write_unaligned(needed) };
-        let to = buffer(usize::from(needed)).cast::<u16>();
         let buf_slot = destination
             .wrapping_byte_add(offset_of!(UNICODE_STRING, Buffer))
             .cast::<*mut u16>();
-        // SAFETY: caller guarantees `destination` is writable.
-        unsafe { buf_slot.write_unaligned(to) };
-        if to.is_null() {
+        let Some(status) = with_allocated_buffer(usize::from(needed), |raw| {
+            let to = raw.cast::<u16>();
+            // SAFETY: caller guarantees `destination` is writable.
+            unsafe { buf_slot.write_unaligned(to) };
+            write_units(to);
+            (true, STATUS_SUCCESS)
+        }) else {
+            // SAFETY: caller guarantees `destination` is writable.
+            unsafe { buf_slot.write_unaligned(core::ptr::null_mut()) };
             return STATUS_NO_MEMORY;
-        }
-        to
-    } else {
-        let max_slot = destination
-            .wrapping_byte_add(offset_of!(UNICODE_STRING, MaximumLength))
-            .cast::<u16>();
-        // SAFETY: caller guarantees `destination` points to a readable `UNICODE_STRING`.
-        if needed > unsafe { max_slot.read_unaligned() } {
-            return STATUS_BUFFER_OVERFLOW;
-        }
-        let buf_slot = destination
-            .wrapping_byte_add(offset_of!(UNICODE_STRING, Buffer))
-            .cast::<*mut u16>();
-        // SAFETY: caller guarantees `destination` points to a readable `UNICODE_STRING`.
-        unsafe { buf_slot.read_unaligned() }
-    };
-    let mut at = 0;
-    for byte in bytes {
-        // SAFETY: `to` holds `needed` writable bytes (`bytes.len() + 1` units).
-        unsafe { to.wrapping_add(at).write_unaligned(page.to_unicode(byte)) };
-        at += 1;
+        };
+        return status;
     }
-    // SAFETY: `to` has room for the trailing NUL unit at `at`.
-    unsafe { to.wrapping_add(at).write_unaligned(0) };
+    let max_slot = destination
+        .wrapping_byte_add(offset_of!(UNICODE_STRING, MaximumLength))
+        .cast::<u16>();
+    // SAFETY: caller guarantees `destination` points to a readable `UNICODE_STRING`.
+    if needed > unsafe { max_slot.read_unaligned() } {
+        return STATUS_BUFFER_OVERFLOW;
+    }
+    let buf_slot = destination
+        .wrapping_byte_add(offset_of!(UNICODE_STRING, Buffer))
+        .cast::<*mut u16>();
+    // SAFETY: caller guarantees `destination` points to a readable `UNICODE_STRING`.
+    let to = unsafe { buf_slot.read_unaligned() };
+    write_units(to);
     STATUS_SUCCESS
 }
