@@ -1,6 +1,6 @@
-//! SIDs taken apart: validity by the header alone, equality, the parts
-//! a text form is made of, a new ACL's header, and what kind of
-//! app-container SID one is.
+//! SIDs taken apart: validity by the header alone, the parts a text
+//! form is made of, a new ACL's header, and what kind of app-container
+//! SID one is.
 //!
 //! # App containers
 //!
@@ -31,16 +31,6 @@ use crate::lib::security::{SID_REVISION, sid_length};
 /// they also say how long it is.
 pub const fn valid_header(revision: u8, sub_authorities: u8) -> bool {
     revision == SID_REVISION && sub_authorities as usize <= SID_MAX_SUB_AUTHORITIES
-}
-
-/// [`RtlEqualSid`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-rtlequalsid).
-/// Each SID is a function from an offset to the byte there. The
-/// revisions and counts are compared first, so that neither is read
-/// past the length its own count gives it. A count is asked for once:
-/// another thread may be able to change it.
-pub fn equal(a: impl Fn(usize) -> u8, b: impl Fn(usize) -> u8) -> bool {
-    let count = a(1);
-    a(0) == b(0) && count == b(1) && (2..sid_length(usize::from(count))).all(|at| a(at) == b(at))
 }
 
 /// The identifier authority of `sid`, most significant byte first
@@ -163,12 +153,6 @@ mod tests {
         bytes[..length].to_vec()
     }
 
-    /// A SID as `equal` takes it, in memory that ends where the SID
-    /// does.
-    fn at(sid: &[u8]) -> impl Fn(usize) -> u8 + '_ {
-        |offset| sid[offset]
-    }
-
     #[test]
     fn a_sid_is_valid_by_its_header() {
         assert!(valid_header(1, 0));
@@ -176,38 +160,6 @@ mod tests {
         assert!(!valid_header(1, 16));
         assert!(!valid_header(2, 2));
         assert!(!valid_header(0, 2));
-    }
-
-    #[test]
-    fn equal_sids_are_the_same_bytes() {
-        let admins = bytes(5, &[32, 544]);
-        assert!(equal(at(&admins), at(&admins)));
-        assert!(equal(at(&admins), at(&bytes(5, &[32, 544]))));
-        assert!(!equal(at(&admins), at(&bytes(5, &[32, 545]))));
-        assert!(!equal(at(&admins), at(&bytes(1, &[32, 544]))));
-        // Another count: the shorter one is not read past its end.
-        assert!(!equal(at(&admins), at(&bytes(5, &[32]))));
-        assert!(!equal(at(&bytes(5, &[32])), at(&admins)));
-        let mut other = admins.clone();
-        other[0] = 2;
-        assert!(!equal(at(&admins), at(&other)));
-        assert!(equal(at(&bytes(5, &[])), at(&bytes(5, &[]))));
-    }
-
-    /// Another thread raises a SID's count after it was compared: neither
-    /// SID is read past the length that was agreed on.
-    #[test]
-    fn equality_reads_no_further_than_the_count_it_compared() {
-        let sid = bytes(5, &[18]);
-        let asked = core::cell::Cell::new(0);
-        let changing = |at: usize| {
-            if at == 1 {
-                asked.set(asked.get() + 1);
-                return if asked.get() == 1 { sid[1] } else { 255 };
-            }
-            sid[at]
-        };
-        assert!(equal(changing, |at| sid[at]));
     }
 
     #[test]

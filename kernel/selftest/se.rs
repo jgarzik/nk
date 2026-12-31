@@ -14,6 +14,7 @@ pub(super) static GROUP: Group = Group {
     names: &[
         "se.well-known",
         "se.descriptor",
+        "se.replace-sid",
         "se.capture",
         "se.device",
         "se.token",
@@ -33,6 +34,63 @@ fn empty_acl(room: usize) -> Vec<u8> {
     acl[0] = crate::lib::security::ACL_REVISION;
     acl[2..4].copy_from_slice(&(room as u16).to_le_bytes());
     acl
+}
+
+/// The bytes that `hex` spells, and after them the 64 bytes of 0xEE that
+/// `oracle/user/replace-sid.ps1` puts behind every argument.
+fn padded(hex: &str) -> Option<Vec<u8>> {
+    let mut bytes = Vec::new();
+    for at in (0..hex.len()).step_by(2) {
+        bytes.push(u8::from_str_radix(hex.get(at..at + 2)?, 16).ok()?);
+    }
+    bytes.extend([0xEE; 64]);
+    Some(bytes)
+}
+
+/// Whether `RtlReplaceSidInSd` answers one line of the transcript, whose
+/// format the script explains, as Windows did.
+fn replaces_like_windows(line: &str) -> Option<bool> {
+    let (asked, answer) = line.split_once(" = ")?;
+    let mut asked = asked.split(' ').skip(1);
+    let mut sd = padded(asked.next()?)?;
+    let old = asked.next()?;
+    let new = padded(asked.next()?)?;
+    let apart = match old.strip_prefix('@') {
+        Some(_) => Vec::new(),
+        None => padded(old)?,
+    };
+    let sd_at = sd.as_mut_ptr();
+    let old_at = match old.strip_prefix('@') {
+        Some(offset) => sd_at.wrapping_add(offset.parse().ok()?).cast_const(),
+        None => apart.as_ptr(),
+    };
+    let mut count = u32::MAX;
+    // SAFETY: the descriptor and both SIDs are whole and have room behind
+    // them; the vectors outlive the call.
+    let status = unsafe { RtlReplaceSidInSd(sd_at.cast(), old_at, new.as_ptr(), &raw mut count) };
+
+    let mut answer = answer.split(' ');
+    let same = u32::from_str_radix(answer.next()?, 16).ok()? == status.cast_unsigned()
+        && answer.next()?.parse::<u32>().ok()? == count
+        && padded(answer.next()?)? == sd;
+    Some(same)
+}
+
+/// `RtlReplaceSidInSd`, asked what `oracle/user/replace-sid.ps1` asked of
+/// Windows.
+fn replace_sid() -> Result<(), &'static str> {
+    let mut right = true;
+    for line in include_str!("../../oracle/user/replace-sid.txt").lines() {
+        if replaces_like_windows(line) != Some(true) {
+            let label = line.split(' ').next().unwrap_or_default();
+            crate::debug::print(format_args!("se.replace-sid: {label} differs\n"));
+            right = false;
+        }
+    }
+    if !right {
+        return Err("RtlReplaceSidInSd does not answer as Windows does");
+    }
+    Ok(())
 }
 
 /// A descriptor written to a page mapped at a user-mode address. Dropping
@@ -1099,6 +1157,7 @@ fn unnamed_section_has_null_sd() -> Result<(), &'static str> {
 fn run(r: &mut Report, _: &BootInfo) {
     r.check("se.well-known", well_known);
     r.check("se.descriptor", descriptor);
+    r.check("se.replace-sid", replace_sid);
     r.check("se.capture", capture);
     r.check("se.device", device);
     r.check("se.token", token::token_test);

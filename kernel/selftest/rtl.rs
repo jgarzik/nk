@@ -735,19 +735,21 @@ fn sid() -> Result<(), &'static str> {
         {
             return Err("a SID built by hand is not the administrators' SID");
         }
+        let mut revised = SidRoom::new(5, &[32, 544]);
+        revised.0[0] = 2;
         let equal = [
             RtlEqualSid(one, SidRoom::new(5, &[32, 545]).at()),
             RtlEqualSid(one, SidRoom::new(5, &[32]).at()),
             RtlEqualSid(one, SidRoom::new(1, &[32, 544]).at()),
+            RtlEqualSid(one, revised.at()),
             RtlEqualSid(one, one),
         ];
-        if equal != [0, 0, 0, 1] {
+        if equal != [0, 0, 0, 0, 1] {
             return Err("RtlEqualSid called different SIDs equal, or a SID unlike itself");
         }
         let fifteen = SidRoom::new(5, &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]);
-        let (mut sixteen, mut revised) = (SidRoom::new(5, &[1]), SidRoom::new(5, &[32, 544]));
+        let mut sixteen = SidRoom::new(5, &[1]);
         sixteen.0[1] = 16;
-        revised.0[0] = 2;
         let valid = [
             RtlValidSid(fifteen.at()),
             RtlValidSid(sixteen.at()),

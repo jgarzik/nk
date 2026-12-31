@@ -171,26 +171,6 @@ impl<'a, T: FromBytes> ForeignSlice<'a, T> {
     }
 }
 
-impl ForeignSlice<'_, u8> {
-    /// Count leading matching bytes (`0..=min(self.len(), other.len())`) via
-    /// [`bytes::compare`].
-    #[inline]
-    pub(crate) fn compare_bytes(&self, other: ForeignSlice<'_, u8>) -> usize {
-        let len = self.len.min(other.len);
-        if len == 0 {
-            return 0;
-        }
-        // SAFETY: both views are valid for at least `len` bytes.
-        unsafe { bytes::compare(self.ptr.as_ptr(), other.ptr.as_ptr(), len) }
-    }
-
-    /// Exact byte-for-byte equality against another foreign byte view.
-    #[inline]
-    pub(crate) fn eq_foreign(&self, other: ForeignSlice<'_, u8>) -> bool {
-        self.len == other.len && self.compare_bytes(other) == self.len
-    }
-}
-
 impl ByteSource for ForeignSlice<'_, u8> {
     #[inline]
     fn len(&self) -> usize {

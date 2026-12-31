@@ -43,6 +43,60 @@ pub(super) fn measured([_, count]: [u8; 2]) -> usize {
     crate::lib::security::sid_length(usize::from(count))
 }
 
+/// Whether the SID at `a`, whose `header_of_a` was fetched before, is the one
+/// at `b`
+/// ([`RtlEqualSid`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-rtlequalsid)).
+/// Neither is read past its header unless the headers are the same.
+///
+/// # Safety
+/// `a` is readable for `measured(header_of_a)` bytes, and `b` points to a SID.
+pub(super) unsafe fn same(a: PSID, header_of_a: [u8; 2], b: PSID) -> bool {
+    // SAFETY: a SID's two header bytes are readable.
+    if header_of_a != unsafe { header(b) } {
+        return false;
+    }
+    let rest = measured(header_of_a) - header_of_a.len();
+    let past_header = |sid: PSID| sid.wrapping_add(header_of_a.len());
+    // SAFETY: per the contract; `b`'s header gives it the length of `a`.
+    unsafe { crate::arch::bytes::compare(past_header(a), past_header(b), rest) == rest }
+}
+
+/// Where the sub-authorities of a SID begin.
+const SUB_AUTHORITIES: usize = crate::lib::security::sid_length(0);
+
+/// If the SID at `at` is the one at `old` and no longer than `room` bytes,
+/// give it the sub-authorities of the one at `new`, as many as it has, and
+/// return true. Its revision, count and authority stay, and nothing
+/// compares the lengths of the two: so Windows does it
+/// (`oracle/user/replace-sid.txt`).
+///
+/// # Safety
+/// `at` points to a SID or to `room` bytes, readable and writable; `old`
+/// points to a SID. `new` is readable for as many sub-authorities as `old`
+/// has, whatever its own count.
+pub(super) unsafe fn replace(at: *mut u8, room: usize, old: PSID, new: PSID) -> bool {
+    if room < SUB_AUTHORITIES {
+        return false;
+    }
+    // SAFETY: `at` is a SID, or has room for a header.
+    let header = unsafe { header(at) };
+    let length = measured(header);
+    // SAFETY: `at` is a SID of `length` bytes, or `room` is no fewer.
+    if length > room || !unsafe { same(at, header, old) } {
+        return false;
+    }
+    // The new SID may be in the descriptor too.
+    // SAFETY: per the contract, for the `length` bytes `old` has as well.
+    unsafe {
+        crate::arch::bytes::move_(
+            at.wrapping_add(SUB_AUTHORITIES),
+            new.wrapping_add(SUB_AUTHORITIES),
+            length - SUB_AUTHORITIES,
+        );
+    }
+    true
+}
+
 /// Copy the SID at `sid`, whose `header` was fetched before, to `to`. The
 /// two may overlap.
 ///
