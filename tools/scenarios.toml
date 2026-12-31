@@ -2709,3 +2709,18 @@ paths = [
     "tools/boot_test.py",
     "tools/judge.py",
 ]
+
+# On-demand Ring 0 microbenchmark scenarios (`make bench-r0` / `make bench-r0-arm`).
+# Excluded from gate and soak tiers so CI never flakes on noisy shared runners.
+
+[x86_64-bench-r0]
+arch = "x86_64"
+tier = "bench"
+smp = 4
+cmdline = "test=bench.r0"
+
+[aarch64-bench-r0]
+arch = "aarch64"
+tier = "bench"
+smp = 4
+cmdline = "test=bench.r0"

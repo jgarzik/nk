@@ -10,6 +10,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "nk-bench-r0"
+version = "0.11.0"
+dependencies = [
+ "nk-boot-logic",
+ "nk-lib",
+]
+
+[[package]]
 name = "nk-boot-logic"
 version = "0.11.0"
 dependencies = [

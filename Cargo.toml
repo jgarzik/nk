@@ -1,9 +1,9 @@
 [workspace]
 resolver = "2"
-members = ["lib", "lib/ntabi", "lib/pod", "lib/export", "boot/logic", "tools/pdb", "tools/peinfo", "tools/pdbinfo", "tools/bootset", "boot", "kernel", "user/nkt", "user/nkwin", "user/nkws", "user/nkgui", "user/nkcon"]
+members = ["lib", "lib/ntabi", "lib/pod", "lib/export", "boot/logic", "tools/pdb", "tools/peinfo", "tools/pdbinfo", "tools/bootset", "tools/bench-r0", "boot", "kernel", "user/nkt", "user/nkwin", "user/nkws", "user/nkgui", "user/nkcon"]
 # Bare `cargo test` / `cargo clippy` cover the host-testable crates. The
 # loader and kernel only build for the UEFI targets: use the Makefile.
-default-members = ["lib", "lib/ntabi", "lib/pod", "lib/export", "boot/logic", "tools/pdb", "tools/peinfo", "tools/pdbinfo", "tools/bootset", "boot", "kernel"]
+default-members = ["lib", "lib/ntabi", "lib/pod", "lib/export", "boot/logic", "tools/pdb", "tools/peinfo", "tools/pdbinfo", "tools/bootset", "tools/bench-r0", "boot", "kernel"]
 
 [workspace.package]
 version = "0.11.0"

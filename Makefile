@@ -203,6 +203,16 @@ mutants: fixtures
 coverage: fixtures
 	@tools/coverage.py
 
+# On-demand two-tier Ring 0 microbenchmarks (host lib/ + KVM x86-64; optional
+# aarch64 TCG smoke). Not in CI gates so shared-runner jitter never flakes CI.
+bench-r0: build
+	$(CARGO) build --release -p nk-bench-r0
+	@tools/bench_r0.py --tier default
+
+bench-r0-arm: build build-arm
+	$(CARGO) build --release -p nk-bench-r0
+	@tools/bench_r0.py --tier all
+
 # The three gates (doc/TESTING.md): every commit passes the fast one, the
 # merged tip of `updates` the batch one, and the full one runs nightly
 # and at milestones.

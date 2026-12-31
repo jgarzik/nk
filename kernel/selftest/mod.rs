@@ -12,6 +12,7 @@ mod ahcibus;
 mod alpc;
 mod apc;
 mod base;
+mod bench_r0;
 mod bitmap;
 mod callback;
 mod cancel;
@@ -293,6 +294,7 @@ pub(crate) static GROUPS: &[&[&Group]] = &[
     net_tcpip::GROUPS,
     user::GROUPS,
     hardening::GROUPS,
+    bench_r0::GROUPS,
     ci::GROUPS,
     iommu::GROUPS,
 ];

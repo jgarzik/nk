@@ -43,7 +43,7 @@ class Scenarios(unittest.TestCase):
             with self.subTest(scenario=name):
                 self.assertFalse(sc.keys() - KEYS, "unknown keys")
                 self.assertIn(sc["arch"], ("x86_64", "aarch64"))
-                self.assertIn(sc["tier"], ("gate", "soak"))
+                self.assertIn(sc["tier"], ("gate", "soak", "bench"))
                 expect = sc.get("expect", "ok")
                 self.assertIn(expect, ("ok", "bugcheck", "fail", "os-boot", "winpe-flat", "winpe-wim", "win10-ntfs"))
                 if "kernel" in sc:
