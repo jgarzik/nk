@@ -70,30 +70,20 @@ impl RelocIndex {
         let mut blocks = Vec::new();
         let mut off = 0usize;
         let mut malformed = false;
-        while off.checked_add(8).is_some_and(|e| e <= relocs.len()) {
-            let Some(block_rva) = u32_le(relocs, off) else {
-                malformed = true;
+        while let Some(hdr) = relocs.get(off..).and_then(|s| s.first_chunk::<8>()) {
+            let [b0, b1, b2, b3, b4, b5, b6, b7] = *hdr;
+            let block_rva = u32::from_le_bytes([b0, b1, b2, b3]);
+            let block_size = u32::from_le_bytes([b4, b5, b6, b7]) as usize;
+            if block_size == 0 {
                 break;
-            };
-            let Some(block_size) = off
-                .checked_add(4)
-                .and_then(|p| u32_le(relocs, p))
-                .map(|s| s as usize)
+            }
+            let Some(next_off) = off
+                .checked_add(block_size)
+                .filter(|&n| block_size >= 8 && n <= relocs.len())
             else {
                 malformed = true;
                 break;
             };
-            if block_size == 0 {
-                break;
-            }
-            let Some(next_off) = off.checked_add(block_size) else {
-                malformed = true;
-                break;
-            };
-            if block_size < 8 || next_off > relocs.len() {
-                malformed = true;
-                break;
-            }
             let Ok(off_u32) = u32::try_from(off) else {
                 malformed = true;
                 break;
@@ -480,5 +470,22 @@ mod tests {
             relocate(&relocs, at as u32 * 4096, delta, page, read).unwrap();
         }
         assert_eq!(pages, relocated);
+
+        // Overflowing block_size marks index malformed; non-overlapping entries
+        // in the preceding page block are skipped cleanly.
+        let mut bad_ovf = alloc::vec::Vec::new();
+        bad_ovf.extend_from_slice(&0u32.to_le_bytes());
+        bad_ovf.extend_from_slice(&u32::MAX.to_le_bytes());
+        let bad_idx = RelocIndex::build(&bad_ovf).unwrap();
+        let mut scratch = [0u8; 4096];
+        assert_eq!(
+            apply_page_relocs_indexed(&bad_ovf, &bad_idx, 0, 0x1000, &mut scratch, |_, _| false),
+            Err(RelocError::MalformedBlock)
+        );
+        // Preceding page block (0x0000) with in-page entry (0x010) skipped when
+        // relocating page 0x1000.
+        let mut skip_relocs = alloc::vec::Vec::new();
+        push_block(&mut skip_relocs, 0x0000, &[(REL_DIR64 << 12) | 0x010]);
+        relocate(&skip_relocs, 0x1000, 0x1000, &mut scratch, |_, _| false).unwrap();
     }
 }
