@@ -12,10 +12,12 @@ use crate::lib::security::token::{CREATOR_GROUP, CREATOR_OWNER};
 use crate::lib::security::{ACL_HEADER, acl_used, u16_at, valid_sid};
 use alloc::vec::Vec;
 
+#[cfg(test)]
+pub const SYSTEM_AUDIT_ACE: u8 = 2;
+
 /// ACE types with a mask and a SID and nothing else. `ACCESS_ALLOWED_ACE`
 /// is zero.
 pub const ACCESS_DENIED_ACE: u8 = 1;
-pub const SYSTEM_AUDIT_ACE: u8 = 2;
 pub const SYSTEM_ALARM_ACE: u8 = 3;
 /// `SYSTEM_MANDATORY_LABEL_ACE_TYPE`: mandatory integrity label in a SACL.
 pub const SYSTEM_MANDATORY_LABEL_ACE: u8 = 0x11;

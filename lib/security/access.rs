@@ -153,12 +153,6 @@ pub struct Outcome {
     pub privileges: Vec<Luid>,
 }
 
-/// The token an access check is made against: the client's while a
-/// thread impersonates, else the process's (`SECURITY_SUBJECT_CONTEXT`).
-pub fn subject_token<'a>(client: Option<&'a Token>, primary: &'a Token) -> &'a Token {
-    client.unwrap_or(primary)
-}
-
 /// Extract the effective mandatory integrity `(level_rid, policy_mask)` of
 /// `descriptor` from the first non-inherit-only `SYSTEM_MANDATORY_LABEL_ACE`
 /// in its SACL. Objects without an effective mandatory label default to
@@ -1383,13 +1377,6 @@ mod tests {
         // S-1-5-21-1-2-3-1002.
         assert_eq!(BOB[..12], [1, 5, 0, 0, 0, 0, 0, 5, 21, 0, 0, 0]);
         assert_eq!(BOB[24..], [0xEA, 3, 0, 0]);
-    }
-
-    #[test]
-    fn the_subject_is_the_client_while_impersonating() {
-        let (primary, client) = (Token::system(), token(IMPERSONATED));
-        assert_eq!(subject_token(None, &primary), &primary);
-        assert_eq!(subject_token(Some(&client), &primary), &client);
     }
 
     #[test]

@@ -568,11 +568,6 @@ fn groups_and_privileges(token: &Token, base: u64) -> Vec<u8> {
     block
 }
 
-/// `TOKEN_ADJUST_DEFAULT` access right mask.
-pub const TOKEN_ADJUST_DEFAULT: u32 = 0x0080;
-/// `TOKEN_ADJUST_SESSIONID` access right mask.
-pub const TOKEN_ADJUST_SESSIONID: u32 = 0x0100;
-
 /// Maximum `TokenAuditPolicy` payload accepted by `NtSetInformationToken` (64 KiB).
 pub const MAX_AUDIT_POLICY_BYTES: usize = 64 * 1024;
 
@@ -612,14 +607,6 @@ impl TokenSetClass {
             26 => Some(Self::UiAccess),
             27 => Some(Self::MandatoryPolicy),
             _ => None,
-        }
-    }
-
-    /// Required token handle access mask (`TOKEN_ADJUST_SESSIONID` or `TOKEN_ADJUST_DEFAULT`).
-    pub const fn required_access(self) -> u32 {
-        match self {
-            Self::SessionId => TOKEN_ADJUST_SESSIONID,
-            _ => TOKEN_ADJUST_DEFAULT,
         }
     }
 
@@ -1131,11 +1118,6 @@ mod tests {
             TokenSetClass::from_raw(TOKEN_SESSION_ID),
             Some(TokenSetClass::SessionId)
         );
-        assert_eq!(
-            TokenSetClass::SessionId.required_access(),
-            TOKEN_ADJUST_SESSIONID
-        );
-        assert_eq!(TokenSetClass::Owner.required_access(), TOKEN_ADJUST_DEFAULT);
         assert_eq!(
             TokenSetClass::SessionId.required_any_privilege(),
             &[SE_TCB_PRIVILEGE]

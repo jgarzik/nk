@@ -283,17 +283,6 @@ pub struct Parts<'a> {
 }
 
 impl<'a> Parts<'a> {
-    /// An empty descriptor with no parts and zero control bits.
-    pub const fn empty() -> Self {
-        Self {
-            control: 0,
-            owner: None,
-            group: None,
-            sacl: None,
-            dacl: None,
-        }
-    }
-
     /// Construct validated descriptor parts from pre-validated SID and ACL references.
     pub const fn new(
         control: u16,
@@ -360,19 +349,9 @@ impl<'a> Parts<'a> {
         self.owner
     }
 
-    /// Validated owner [`SidRef`], if present.
-    pub fn owner_sid(&self) -> Option<SidRef<'a>> {
-        self.owner.and_then(SidRef::parse)
-    }
-
     /// Primary group SID bytes, if present.
     pub const fn group(&self) -> Option<&'a [u8]> {
         self.group
-    }
-
-    /// Validated primary group [`SidRef`], if present.
-    pub fn group_sid(&self) -> Option<SidRef<'a>> {
-        self.group.and_then(SidRef::parse)
     }
 
     /// SACL bytes, if present.
@@ -492,22 +471,6 @@ pub enum Invalid {
 }
 
 impl<'a> Parts<'a> {
-    /// Whether every part is what it should be: owner and group sound
-    /// SIDs, the lists sound ACLs.
-    pub fn validate(&self) -> Result<(), Invalid> {
-        for sid in [self.owner, self.group].into_iter().flatten() {
-            if valid_sid(sid) != Some(sid.len()) {
-                return Err(Invalid::Sid);
-            }
-        }
-        for acl in [self.sacl, self.dacl].into_iter().flatten() {
-            if acl_used(acl).is_none() {
-                return Err(Invalid::Acl);
-            }
-        }
-        Ok(())
-    }
-
     /// This descriptor as its control bits say to read it: an ACL not
     /// marked present is not there, whatever the field holds.
     #[must_use]
@@ -693,7 +656,6 @@ pub fn valid_relative_sd(block: &[u8], required_info: u32) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::types::SecurityDescriptor;
     use super::*;
 
     fn system() -> Vec<u8> {
@@ -930,50 +892,6 @@ mod tests {
     }
 
     #[test]
-    fn parts_are_validated() {
-        let (acl, sys) = (empty_acl(32), system());
-        let good = Parts {
-            control: SE_DACL_PRESENT,
-            owner: Some(&sys),
-            group: None,
-            sacl: None,
-            dacl: Some(&acl),
-        };
-        assert_eq!(good.validate(), Ok(()));
-        assert_eq!(Parts::default().validate(), Ok(()));
-        let mut bad_sid = system();
-        bad_sid[0] = 3;
-        assert_eq!(
-            Parts {
-                group: Some(&bad_sid),
-                ..good
-            }
-            .validate(),
-            Err(Invalid::Sid)
-        );
-        // A slice longer than the SID in it is not that SID.
-        let long = [&system()[..], &[0, 0]].concat();
-        assert_eq!(
-            Parts {
-                owner: Some(&long),
-                ..good
-            }
-            .validate(),
-            Err(Invalid::Sid)
-        );
-        let mut bad_acl = empty_acl(32);
-        bad_acl[4] = 2;
-        assert_eq!(
-            Parts {
-                sacl: Some(&bad_acl),
-                ..good
-            }
-            .validate(),
-            Err(Invalid::Acl)
-        );
-    }
-
-    #[test]
     fn an_empty_descriptor_is_just_a_header() {
         let parts = Parts::default();
         let mut block = [0u8; 20];
@@ -1200,7 +1118,6 @@ mod tests {
         // 1. Every truncation and every single-byte corruption of the sample SD.
         for len in 0..=sd.len() {
             exercise_sd(&sd[..len]);
-            let _ = SecurityDescriptor::from_slice(&sd[..len]);
         }
         let mut bad = sd.clone();
         for i in 0..sd.len() {
@@ -1208,7 +1125,6 @@ mod tests {
             for mutated in [orig ^ 0xFF, 0x00, orig ^ 0x55] {
                 bad[i] = mutated;
                 exercise_sd(&bad);
-                let _ = SecurityDescriptor::from_slice(&bad);
             }
             bad[i] = orig;
         }
@@ -1258,7 +1174,6 @@ mod tests {
             let _ = valid_sid(&buf);
             let _ = Sid::from_slice(&buf);
             let _ = Acl::from_slice(&buf);
-            let _ = SecurityDescriptor::from_slice(&buf);
             let _ = acl_used(&buf);
             let _ = crate::lib::security::sid::app_container_sid_type(&buf);
             let _ = crate::lib::security::sid::app_container_parent(&buf);
@@ -1276,44 +1191,53 @@ mod tests {
     }
 
     #[test]
+    fn security_descriptor_rejects_header_overlapping_and_unaligned_offsets() {
+        // Craft a 20-byte self-relative SD whose Owner offset points into the
+        // 20-byte header at offset 1 (`bytes[1..9]` = `[1, 0, 0x80, ...]` which
+        // passes `valid_sid` as a 0-sub-authority SID).
+        let mut overlapping = alloc::vec![0u8; RELATIVE_HEADER];
+        overlapping[0] = SECURITY_DESCRIPTOR_REVISION; // Revision = 1
+        overlapping[1] = 1; // Sbz1 = 1 -> SID revision = 1 at offset 1
+        overlapping[2..4].copy_from_slice(&SE_SELF_RELATIVE.to_le_bytes()); // byte 2 = 0 -> SubAuthorityCount = 0
+        overlapping[4..8].copy_from_slice(&1u32.to_le_bytes()); // Owner offset = 1 (< 20)
+        assert!(
+            !valid_relative_sd(&overlapping, 0),
+            "must reject owner offset overlapping 20-byte header"
+        );
+
+        // Unaligned offset (>= 20, but not 4-byte aligned).
+        let mut unaligned = alloc::vec![0u8; RELATIVE_HEADER + 10];
+        unaligned[0] = SECURITY_DESCRIPTOR_REVISION;
+        unaligned[2..4].copy_from_slice(&SE_SELF_RELATIVE.to_le_bytes());
+        unaligned[4..8].copy_from_slice(&21u32.to_le_bytes());
+        unaligned[21] = 1;
+        unaligned[22] = 0;
+        assert!(
+            !valid_relative_sd(&unaligned, 0),
+            "must reject non-4-byte-aligned owner offset"
+        );
+    }
+
+    #[test]
     fn validated_domain_types_reject_malformed_and_preserve_valid() {
         let sys_sid = Sid::new(5, &[18]).expect("S-1-5-18");
         assert_eq!(sys_sid.authority(), [0, 0, 0, 0, 0, 5]);
         assert_eq!(sys_sid.sub_authorities().collect::<Vec<_>>(), [18]);
-        assert_eq!(SidRef::parse(&sys_sid).unwrap().revision(), 1);
-        assert_eq!(SidRef::parse(&sys_sid).unwrap().sub_authority_count(), 1);
         assert!(Sid::new(5, &[0; 16]).is_none());
         assert!(Sid::from_slice(&[]).is_none());
         let mut trailing = sys_sid.as_bytes().to_vec();
         trailing.push(0);
         assert!(Sid::from_slice(&trailing).is_none());
-        assert_eq!(Sid::from_prefix(&trailing), Some(sys_sid.clone()));
 
         let mut raw_acl = empty_acl(48);
         add_access_allowed(&mut raw_acl, 2, 0x1000_0000, &sys_sid).unwrap();
         let valid_acl = Acl::from_slice(&raw_acl).expect("valid ACL");
-        assert_eq!(valid_acl.as_bytes(), raw_acl.as_slice());
+        assert_eq!(&*valid_acl, raw_acl.as_slice());
         let mut bad_acl = raw_acl.clone();
         bad_acl[4] = 9;
         assert!(Acl::from_slice(&bad_acl).is_none());
         let mut trailing_acl = raw_acl.clone();
         trailing_acl.push(0);
         assert!(Acl::from_slice(&trailing_acl).is_none());
-        assert_eq!(
-            AclRef::parse_prefix(&trailing_acl).unwrap().as_bytes(),
-            raw_acl.as_slice()
-        );
-
-        let parts = Parts::new(
-            SE_DACL_PRESENT,
-            Some(sys_sid.as_sid_ref()),
-            Some(sys_sid.as_sid_ref()),
-            None,
-            Some(valid_acl.as_acl_ref()),
-        );
-        let sd = SecurityDescriptor::from_parts(&parts).expect("valid SD");
-        assert_eq!(sd.parts().owner(), Some(sys_sid.as_bytes()));
-        assert_eq!(sd.parts().dacl(), Some(valid_acl.as_bytes()));
-        assert!(SecurityDescriptor::from_slice(&sd[..sd.len() - 1]).is_none());
     }
 }

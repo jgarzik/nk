@@ -119,6 +119,7 @@ pub struct Digest {
 
 impl Digest {
     /// Hash algorithm that produced this digest.
+    #[cfg(test)]
     #[inline]
     pub const fn alg(&self) -> HashAlg {
         self.alg
@@ -1065,6 +1066,7 @@ pub fn pe_authenticode_digest(
 }
 
 /// Convenience wrapper returning the 32-byte Authenticode SHA-256 image digest.
+#[cfg(any(test, feature = "selftest"))]
 pub fn pe_authenticode_sha256(image: &[u8]) -> Result<[u8; 32], CiError> {
     let (digest, _) = pe_authenticode_digest(image, HashAlg::Sha256)?;
     digest.as_sha256().ok_or(CiError::MalformedPe)

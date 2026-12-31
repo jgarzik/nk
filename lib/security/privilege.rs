@@ -20,7 +20,7 @@
 //! [SeSinglePrivilegeCheck]: https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-sesingleprivilegecheck
 
 use crate::lib::security::token::{
-    Luid, Privilege, SE_PRIVILEGE_USED_FOR_ACCESS, SECURITY_IMPERSONATION, Token,
+    Privilege, SE_PRIVILEGE_USED_FOR_ACCESS, SECURITY_IMPERSONATION, Token,
 };
 
 /// `PRIVILEGE_SET.Control`: every privilege of the set is needed. Zero:
@@ -59,30 +59,10 @@ pub fn privilege_check(
     }
 }
 
-/// `SeSinglePrivilegeCheck`: whether the subject has `privilege`
-/// enabled: a check of a set of that one, all necessary.
-pub fn single_privilege_check(
-    token: &Token,
-    impersonation_level: Option<u32>,
-    privilege: Luid,
-    kernel_mode: bool,
-) -> bool {
-    let mut set = [Privilege {
-        luid: privilege,
-        attributes: 0,
-    }];
-    privilege_check(
-        token,
-        impersonation_level,
-        PRIVILEGE_SET_ALL_NECESSARY,
-        &mut set,
-        kernel_mode,
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::lib::security::token::Luid;
     use crate::lib::security::token::{
         SE_CHANGE_NOTIFY_PRIVILEGE, SE_DEBUG_PRIVILEGE, SE_SECURITY_PRIVILEGE, SE_TCB_PRIVILEGE,
         SECURITY_IDENTIFICATION,
@@ -239,23 +219,26 @@ mod tests {
         assert_eq!(set, before);
         // Kernel mode does not ask who.
         assert!(privilege_check(&token, level, ALL, &mut set, true));
-        assert!(!single_privilege_check(&token, level, ON, false));
+        assert!(!single(&token, level, ON, false));
+    }
+
+    fn single(token: &Token, level: Option<u32>, luid: Luid, kernel_mode: bool) -> bool {
+        let mut set = [Privilege {
+            luid,
+            attributes: 0,
+        }];
+        privilege_check(token, level, ALL, &mut set, kernel_mode)
     }
 
     #[test]
     fn one_privilege() {
         let token = Token::system();
-        assert!(single_privilege_check(&token, None, ON, false));
-        assert!(single_privilege_check(
-            &token,
-            None,
-            SE_CHANGE_NOTIFY_PRIVILEGE,
-            false
-        ));
-        assert!(!single_privilege_check(&token, None, OFF, false));
-        assert!(!single_privilege_check(&token, None, ABSENT, false));
-        assert!(single_privilege_check(&token, None, OFF, true));
-        assert!(single_privilege_check(&token, None, ABSENT, true));
+        assert!(single(&token, None, ON, false));
+        assert!(single(&token, None, SE_CHANGE_NOTIFY_PRIVILEGE, false));
+        assert!(!single(&token, None, OFF, false));
+        assert!(!single(&token, None, ABSENT, false));
+        assert!(single(&token, None, OFF, true));
+        assert!(single(&token, None, ABSENT, true));
     }
 
     #[test]
@@ -264,8 +247,8 @@ mod tests {
         // The high part of the LUID is not looked at, and the low part
         // counts modulo 64: Windows keeps a token's privileges as the
         // bits of a 64-bit word.
-        assert!(single_privilege_check(&token, None, ON | 5 << 32, false));
-        assert!(single_privilege_check(&token, None, ON + 64, false));
-        assert!(!single_privilege_check(&token, None, OFF + 64, false));
+        assert!(single(&token, None, ON | 5 << 32, false));
+        assert!(single(&token, None, ON + 64, false));
+        assert!(!single(&token, None, OFF + 64, false));
     }
 }
