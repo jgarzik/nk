@@ -416,7 +416,7 @@ pub(crate) unsafe extern "C" fn RtlFormatCurrentUserKeyPath(
     else {
         return nk_ntabi::status::STATUS_INSUFFICIENT_RESOURCES;
     };
-    let buf = buf_block.into_raw().cast::<u16>();
+    let buf = buf_block.as_ptr().cast_mut().cast::<u16>();
     #[expect(
         clippy::cast_possible_truncation,
         reason = "a SID in text form is under 200 characters long"
@@ -426,15 +426,25 @@ pub(crate) unsafe extern "C" fn RtlFormatCurrentUserKeyPath(
     unsafe { buf.copy_from_nonoverlapping(units.as_ptr(), units.len()) };
     // SAFETY: `buf` has space for the trailing NUL `u16` at `units.len()`.
     unsafe { buf.wrapping_add(units.len()).write(0) };
-    // SAFETY: caller guarantees `current_user_key_path` is writable.
-    unsafe {
-        current_user_key_path.write_unaligned(UNICODE_STRING {
-            Length: length,
-            MaximumLength: max_length,
-            Buffer: buf,
-        });
-    }
-    STATUS_SUCCESS
+    drop(units);
+    drop(path);
+    crate::kcore::seh::drop_on_unwind_preserving_user(
+        core::cell::Cell::new(Some(buf_block)),
+        |slot| {
+            // SAFETY: caller guarantees `current_user_key_path` is writable.
+            unsafe {
+                current_user_key_path.write_unaligned(UNICODE_STRING {
+                    Length: length,
+                    MaximumLength: max_length,
+                    Buffer: buf,
+                });
+            }
+            if let Some(owned) = slot.take() {
+                let _ = owned.into_raw();
+            }
+            STATUS_SUCCESS
+        },
+    )
 }
 
 /// `RtlGenerateClass5Guid`: RFC 4122 version-5 (SHA-1) deterministic UUID from

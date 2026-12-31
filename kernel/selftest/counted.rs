@@ -374,6 +374,9 @@ fn alloc_string_fault_no_leak() -> Result<(), &'static str> {
 
     const BAD_USER: usize = 0x0000_0000_0001_0000;
 
+    static SAW_DANGLING: core::sync::atomic::AtomicBool =
+        core::sync::atomic::AtomicBool::new(false);
+
     /// # Safety
     /// Invoked inside `nk_seh_try` from driver context with SMAP/PAN disarmed.
     unsafe extern "C" fn fault_case(case: usize) {
@@ -393,54 +396,94 @@ fn alloc_string_fault_no_leak() -> Result<(), &'static str> {
             MaximumLength: 8,
             Buffer: BAD_USER as *mut u8,
         };
-        // SAFETY: intentional user-memory read/write faults caught by `nk_seh_try`.
-        unsafe {
-            match case {
-                0 => {
-                    let _ = RtlAnsiStringToUnicodeString(&raw mut out_u, &raw const bad_s, 1);
+        let out_u_ptr = &raw mut out_u;
+        let out_s_ptr = &raw mut out_s;
+        struct DanglingCheck {
+            u: *const UNICODE_STRING,
+            s: *const STRING,
+        }
+        impl Drop for DanglingCheck {
+            fn drop(&mut self) {
+                // SAFETY: `out_u` and `out_s` live on `fault_case`'s stack frame.
+                let u_buf = unsafe { (*self.u).Buffer };
+                // SAFETY: `out_s` lives on `fault_case`'s stack frame.
+                let s_buf = unsafe { (*self.s).Buffer };
+                if !u_buf.is_null() || !s_buf.is_null() {
+                    SAW_DANGLING.store(true, core::sync::atomic::Ordering::Release);
                 }
-                1 => {
-                    let _ = RtlOemStringToUnicodeString(&raw mut out_u, &raw const bad_s, 1);
-                }
-                2 => {
-                    let _ = RtlOemStringToCountedUnicodeString(&raw mut out_u, &raw const bad_s, 1);
-                }
-                3 => {
-                    let _ = RtlUnicodeStringToCountedOemString(&raw mut out_s, &raw const bad_u, 1);
-                }
-                4 => {
-                    let _ = RtlUnicodeStringToOemString(&raw mut out_s, &raw const bad_u, 1);
-                }
-                5 => {
-                    let _ = RtlUnicodeStringToAnsiString(&raw mut out_s, &raw const bad_u, 1);
-                }
-                6 => {
-                    let _ = RtlUpcaseUnicodeString(&raw mut out_u, &raw const bad_u, 1);
-                }
-                7 => {
-                    let _ = RtlDowncaseUnicodeString(&raw mut out_u, &raw const bad_u, 1);
-                }
-                8 => {
-                    let _ = RtlDuplicateUnicodeString(1, &raw const bad_u, &raw mut out_u);
-                }
-                9 => {
-                    // Valid source, faulting destination header write after allocation.
-                    let ok_src = [u16::from(b'a'), u16::from(b'b'), 0];
-                    let _ =
-                        RtlCreateUnicodeString(BAD_USER as *mut UNICODE_STRING, ok_src.as_ptr());
-                }
-                10 => {
-                    let guid = GUID {
-                        Data1: 1,
-                        Data2: 2,
-                        Data3: 3,
-                        Data4: [4; 8],
-                    };
-                    let _ = RtlStringFromGUID(&raw const guid, BAD_USER as *mut UNICODE_STRING);
-                }
-                _ => {}
             }
         }
+        let guard = DanglingCheck {
+            u: out_u_ptr,
+            s: out_s_ptr,
+        };
+        seh::drop_on_unwind_preserving_user(guard, |_| {
+            // SAFETY: intentional user-memory read/write faults caught by `nk_seh_try`.
+            unsafe {
+                match case {
+                    0 => {
+                        let _ = RtlAnsiStringToUnicodeString(out_u_ptr, &raw const bad_s, 1);
+                    }
+                    1 => {
+                        let _ = RtlOemStringToUnicodeString(out_u_ptr, &raw const bad_s, 1);
+                    }
+                    2 => {
+                        let _ = RtlOemStringToCountedUnicodeString(out_u_ptr, &raw const bad_s, 1);
+                    }
+                    3 => {
+                        let _ = RtlUnicodeStringToCountedOemString(out_s_ptr, &raw const bad_u, 1);
+                    }
+                    4 => {
+                        let _ = RtlUnicodeStringToOemString(out_s_ptr, &raw const bad_u, 1);
+                    }
+                    5 => {
+                        let _ = RtlUnicodeStringToAnsiString(out_s_ptr, &raw const bad_u, 1);
+                    }
+                    6 => {
+                        let _ = RtlUpcaseUnicodeString(out_u_ptr, &raw const bad_u, 1);
+                    }
+                    7 => {
+                        let _ = RtlDowncaseUnicodeString(out_u_ptr, &raw const bad_u, 1);
+                    }
+                    8 => {
+                        let _ = RtlDuplicateUnicodeString(1, &raw const bad_u, out_u_ptr);
+                    }
+                    9 => {
+                        // Valid source, faulting destination header write after allocation.
+                        let ok_src = [u16::from(b'a'), u16::from(b'b'), 0];
+                        let _ = RtlCreateUnicodeString(
+                            BAD_USER as *mut UNICODE_STRING,
+                            ok_src.as_ptr(),
+                        );
+                    }
+                    10 => {
+                        let guid = GUID {
+                            Data1: 1,
+                            Data2: 2,
+                            Data3: 3,
+                            Data4: [4; 8],
+                        };
+                        let _ = RtlStringFromGUID(&raw const guid, BAD_USER as *mut UNICODE_STRING);
+                    }
+                    11 => {
+                        let mut legal = [
+                            u16::from(b'A'),
+                            u16::from(b'.'),
+                            u16::from(b'T'),
+                            u16::from(b'X'),
+                            u16::from(b'T'),
+                        ];
+                        let u = counted_over(&mut legal);
+                        let _ = RtlIsNameLegalDOS8Dot3(
+                            &raw const u,
+                            BAD_USER as *mut STRING,
+                            core::ptr::null_mut(),
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        });
     }
 
     extern "C" fn driver_try(case: usize) -> usize {
@@ -452,7 +495,8 @@ fn alloc_string_fault_no_leak() -> Result<(), &'static str> {
         )
     }
 
-    for case in 0..=10 {
+    SAW_DANGLING.store(false, core::sync::atomic::Ordering::Release);
+    for case in 0..=11 {
         let blocks_before = pool::usage().blocks;
         // SAFETY: `driver_try` runs inside a guarded driver-context call and catches the fault.
         let caught = unsafe {
@@ -464,6 +508,9 @@ fn alloc_string_fault_no_leak() -> Result<(), &'static str> {
         };
         if caught != 1 {
             return Err("allocating string routine fault was not caught by driver __try");
+        }
+        if SAW_DANGLING.load(core::sync::atomic::Ordering::Acquire) {
+            return Err("allocating string routine left dangling destination.Buffer on unwind");
         }
         if pool::usage().blocks != blocks_before {
             return Err("allocating string routine leaked pool block on user-memory fault");

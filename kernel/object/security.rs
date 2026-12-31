@@ -793,7 +793,9 @@ mod embedded_tests {
             }
         }
         let mut toctou_sd = owned_by(&crate::lib::security::token::LOCAL_SYSTEM)?;
-        TOCTOU_BUF.store(toctou_sd.as_mut_ptr(), Ordering::Release);
+        // Keep raw pointer without forming `&[u8]` while `mutator` writes atomically.
+        let toctou_ptr = toctou_sd.as_mut_ptr();
+        TOCTOU_BUF.store(toctou_ptr, Ordering::Release);
         TOCTOU_STOP.store(false, Ordering::Release);
         let tb = thread::count();
         let made_mut = thread::create_on_cpu(
@@ -805,15 +807,25 @@ mod embedded_tests {
         let mut bad_stored = false;
         if made_mut.is_ok() {
             for _ in 0..1000 {
-                let p = logged(&toctou_sd, 1);
-                if !p.is_null() {
-                    // SAFETY: `p` is an immutable stored descriptor we hold 1 ref to.
-                    let slice = unsafe { Entry::descriptor_bytes(p) };
+                let mut out = core::ptr::null_mut();
+                // SAFETY: `toctou_ptr` stays live until after `thread::settle(tb)`.
+                let st = unsafe {
+                    crate::object::exports::ObLogSecurityDescriptor(
+                        toctou_ptr.cast(),
+                        &raw mut out,
+                        1,
+                    )
+                };
+                if st == STATUS_SUCCESS && !out.is_null() {
+                    // SAFETY: `out` is an immutable stored descriptor we hold 1 ref to.
+                    let slice = unsafe { Entry::descriptor_bytes(out.cast()) };
                     if !crate::lib::security::valid_relative_sd(slice, 0) {
                         bad_stored = true;
                     }
                     // SAFETY: releases the reference acquired above.
-                    unsafe { crate::object::exports::ObDereferenceSecurityDescriptor(p.cast(), 1) };
+                    unsafe {
+                        crate::object::exports::ObDereferenceSecurityDescriptor(out, 1);
+                    }
                 }
             }
         }

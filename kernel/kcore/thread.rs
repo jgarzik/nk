@@ -3058,7 +3058,7 @@ pub(super) fn has_deferred_ready() -> bool {
 /// `thread` is live, on no queue, and not running (or about to stop:
 /// `swap_busy` set).
 unsafe fn publish_ready(thread: *mut Thread) {
-    // May already be above `DISPATCH_LEVEL` when called from an ISR or flush.
+    // Runs at `<= DISPATCH_LEVEL` (ISRs defer via `make_ready` instead).
     let _irql =
         (irql::current() < irql::DISPATCH_LEVEL).then(|| irql::raise_to(irql::DISPATCH_LEVEL));
     // SAFETY: caller guarantees `thread` is live and on no queue.
@@ -3712,8 +3712,7 @@ extern "C" fn start() -> ! {
     unsafe { arch::enable_interrupts() };
     after_switch();
     super::apc::switched_in();
-    // SAFETY: new thread starts execution at `PASSIVE_LEVEL` after initial switch-in.
-    unsafe { arch::set_irql(irql::PASSIVE_LEVEL) };
+    irql::lower(irql::PASSIVE_LEVEL);
     let me = current();
     // SAFETY: `me` is the live running thread; `entry` and `argument` were written at creation.
     let me_ref = unsafe { &*me };

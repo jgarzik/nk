@@ -573,7 +573,7 @@ pub fn relative_sd_span(control: u16, parts: [(usize, usize); 4]) -> Option<usiz
         if offset < RELATIVE_HEADER || offset % 4 != 0 || len == 0 {
             return None;
         }
-        let end = offset.checked_add(aligned(len))?;
+        let end = offset.checked_add(len)?;
         span = span.max(end);
     }
     Some(span)
@@ -1028,6 +1028,16 @@ mod tests {
         assert_eq!(
             relative_sd_span(ctrl, [(usize::MAX - 3, 12), (0, 0), (0, 0), (0, 0)]),
             None
+        );
+        // Large `len` near `usize::MAX` must not overflow or wrap, and an
+        // unaligned `AclSize` must not round past the caller's buffer end.
+        assert_eq!(
+            relative_sd_span(ctrl, [(20, usize::MAX - 1), (0, 0), (0, 0), (0, 0)]),
+            None
+        );
+        assert_eq!(
+            relative_sd_span(ctrl, [(0, 0), (0, 0), (0, 0), (20, 10)]),
+            Some(30)
         );
     }
 

@@ -453,8 +453,8 @@ fn wake_at_dispatch() -> Result<(), &'static str> {
             // published immediately across CPUs.
             time::stall(1000);
             let early = CROSS_WOKEN.load(Ordering::Acquire);
-            // Queue the completion special kernel APC while still at DISPATCH_LEVEL,
-            // matching `io::irp::finish` right after a completion routine's `KeSetEvent`.
+            // Queue the completion special kernel APC while still at
+            // DISPATCH_LEVEL, matching `io::irp::finish` after `KeSetEvent`.
             // SAFETY: `apc` lives until `cross_sleeper` settles below; `target` is live.
             unsafe {
                 crate::kcore::apc::initialize_apc(
@@ -488,8 +488,8 @@ fn wake_at_dispatch() -> Result<(), &'static str> {
         if !apc_queued || !CROSS_SAW_APC.load(Ordering::Acquire) {
             return Err("woken thread returned from wait before DISPATCH_LEVEL completion APC ran");
         }
-        // Also verify WDK-style inline IRQL lowering (`mov cr8, 0` without calling
-        // `KeLowerIrql`) flushes deferred cross-CPU wakes via the pending DPC interrupt.
+        // Also verify WDK-style inline IRQL lowering (`mov cr8, 0` without
+        // calling `KeLowerIrql`) flushes deferred cross-CPU wakes via DPC.
         CROSS_READY.store(false, Ordering::Release);
         CROSS_WOKEN.store(false, Ordering::Release);
         let raw_threads = thread::count();
@@ -504,7 +504,7 @@ fn wake_at_dispatch() -> Result<(), &'static str> {
         unsafe { wait::set_event_raw(CROSS_EV.ptr(), 0) };
         time::stall(500);
         let early_raw = CROSS_WOKEN.load(Ordering::Acquire);
-        // Lower IRQL directly without calling `KeLowerIrql`, matching WDK inline `mov cr8`.
+        // Lower IRQL directly without `KeLowerIrql` (WDK inline `mov cr8`).
         // SAFETY: restoring saved IRQL after `KfRaiseIrql`.
         unsafe { crate::arch::set_irql(saved_irql) };
         while thread::count() != raw_threads {

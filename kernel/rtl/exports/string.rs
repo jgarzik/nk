@@ -77,8 +77,8 @@ pub(crate) unsafe extern "C" fn RtlDowncaseUnicodeString(
     let convert = |to: *mut u16| {
         for at in 0..from.len() {
             let ch = downcase_unicode_char(from.unit(at));
-            // SAFETY: `to` holds at least `from.len()` writable `u16` units; each unit
-            // is read before writing the same index so `source` and `destination` may alias.
+            // SAFETY: `to` holds at least `from.len()` writable `u16` units;
+            // reading each unit before writing allows `source` == `destination`.
             unsafe { to.wrapping_add(at).write_unaligned(ch) };
         }
         let len_slot = destination
@@ -90,6 +90,9 @@ pub(crate) unsafe extern "C" fn RtlDowncaseUnicodeString(
     if allocate != 0 {
         return with_allocated_buffer(usize::from(length), |raw| {
             let to = raw.cast::<u16>();
+            // Populate `to` before writing `destination.Buffer` so a source
+            // fault never leaves a dangling pointer in `destination`.
+            convert(to);
             let max_slot = destination
                 .wrapping_byte_add(offset_of!(UNICODE_STRING, MaximumLength))
                 .cast::<u16>();
@@ -100,7 +103,6 @@ pub(crate) unsafe extern "C" fn RtlDowncaseUnicodeString(
                 .cast::<*mut u16>();
             // SAFETY: caller guarantees `destination` is writable.
             unsafe { buf_slot.write_unaligned(to) };
-            convert(to);
             (true, STATUS_SUCCESS)
         })
         .unwrap_or(STATUS_NO_MEMORY);
@@ -142,8 +144,8 @@ pub(crate) unsafe extern "C" fn RtlUpcaseUnicodeString(
     let convert = |to: *mut u16| {
         for at in 0..from.len() {
             let ch = crate::lib::rtl::upcase_char(from.unit(at));
-            // SAFETY: `to` holds at least `from.len()` writable `u16` units; each unit
-            // is read before writing the same index so `source` and `destination` may alias.
+            // SAFETY: `to` holds at least `from.len()` writable `u16` units;
+            // reading each unit before writing allows `source` == `destination`.
             unsafe { to.wrapping_add(at).write_unaligned(ch) };
         }
         let len_slot = destination
@@ -155,6 +157,9 @@ pub(crate) unsafe extern "C" fn RtlUpcaseUnicodeString(
     if allocate != 0 {
         return with_allocated_buffer(usize::from(length), |raw| {
             let to = raw.cast::<u16>();
+            // Populate `to` before writing `destination.Buffer` so a source
+            // fault never leaves a dangling pointer in `destination`.
+            convert(to);
             let max_slot = destination
                 .wrapping_byte_add(offset_of!(UNICODE_STRING, MaximumLength))
                 .cast::<u16>();
@@ -165,7 +170,6 @@ pub(crate) unsafe extern "C" fn RtlUpcaseUnicodeString(
                 .cast::<*mut u16>();
             // SAFETY: caller guarantees `destination` is writable.
             unsafe { buf_slot.write_unaligned(to) };
-            convert(to);
             (true, STATUS_SUCCESS)
         })
         .unwrap_or(STATUS_NO_MEMORY);
@@ -285,6 +289,9 @@ pub(crate) unsafe extern "C" fn RtlUnicodeStringToAnsiString(
     };
     if allocate != 0 {
         return with_allocated_buffer(usize::from(needed), |to| {
+            // Populate `to` before writing `destination.Buffer` so a source
+            // fault never leaves a dangling pointer in `destination`.
+            write_ansi(to, whole);
             let max_slot = destination
                 .wrapping_byte_add(offset_of!(ANSI_STRING, MaximumLength))
                 .cast::<u16>();
@@ -295,7 +302,6 @@ pub(crate) unsafe extern "C" fn RtlUnicodeStringToAnsiString(
                 .cast::<*mut u8>();
             // SAFETY: caller guarantees `destination` is writable.
             unsafe { buf_slot.write_unaligned(to) };
-            write_ansi(to, whole);
             (true, STATUS_SUCCESS)
         })
         .unwrap_or(STATUS_NO_MEMORY);

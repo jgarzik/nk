@@ -96,9 +96,26 @@ documentation and are not exposed to user mode (`ntdll.dll`), so their exact
 edge-case rules were inferred from inbox driver calls and public PDB type
 names rather than a dedicated kernel conformance driver:
 
-- Executive: `SystemBootEntropyInformation` (`0x75`, `cng.sys`), `ExUnblockOnAddressPushLockEx` (`mup.sys`), `ExRegisterExtension` / `WINDOWS_HOSTS` (`pcw.sys`/`iorate.sys`), `IopIoRateHostTable` (`iorate.sys`), `ExpPcwExtensionHost` (`pcw.sys`), `EmProviderRegister` (`pci.sys`), `HeadlessDispatch`, `SystemWin32WerStartCallout` (177).
-- HAL / Power: `HalConvertDeviceIdtToIrql`, `HalGetMessageRoutingInfo`, `HalGetMemoryCachingRequirements`, `HalpQueryAcpiResourceRequirements` (`acpi.sys`/`pci.sys`), `HalSetProfileInterval` / physical-mode target routing (`kernel/hal/exports/target.rs`), `IoGetEnvironmentVariableEx` `0xDEADBEEF` attribute sentinel, `PoDirectedDrips{Set,Clear}DeviceFlags`, `ZwInitiatePowerAction` parameter validation.
-- I/O / PnP / Kcore / RTL / Security: `IOP_IRP_EXTENSION` reuse behavior, `FILE_LOCK` internal layout, `FsRtlNotifyFilterReportChangeLiteEx` / `FsRtl{AddTo,FindIn}TunnelCacheEx` (`ntfs.sys`), `KeSweepLocalCaches` (`fvevol.sys`/`ehstortcgdrv.sys`), `\Device\DeviceApi` / `\Device\DeviceApi\Dev\Query` (`cfgmgr32.dll`/`drvstore.dll`), `Io{Bind,Reserve,Set}Dependency` (`acpi.sys`), `IoSetDeviceInterfaceState` disable-on-unenabled (`partmgr.sys`), `IoGetDevicePropertyData` non-neutral locale status, `RtlFindModuleForAddress`, `SeConvertSidToStringSid` (`filecrypt.sys`).
+- Executive: `SystemBootEntropyInformation` (`0x75`, `cng.sys`),
+  `ExUnblockOnAddressPushLockEx` (`mup.sys`), `ExRegisterExtension` /
+  `WINDOWS_HOSTS` (`pcw.sys`/`iorate.sys`), `IopIoRateHostTable`
+  (`iorate.sys`), `ExpPcwExtensionHost` (`pcw.sys`), `EmProviderRegister`
+  (`pci.sys`), `HeadlessDispatch`, `SystemWin32WerStartCallout` (177).
+- HAL / Power: `HalConvertDeviceIdtToIrql`, `HalGetMessageRoutingInfo`,
+  `HalGetMemoryCachingRequirements`, `HalpQueryAcpiResourceRequirements`
+  (`acpi.sys`/`pci.sys`), `HalSetProfileInterval` / physical-mode target
+  routing (`kernel/hal/exports/target.rs`), `IoGetEnvironmentVariableEx`
+  `0xDEADBEEF` attribute sentinel, `PoDirectedDrips{Set,Clear}DeviceFlags`,
+  `ZwInitiatePowerAction` parameter validation.
+- I/O / PnP / Kcore / RTL / Security: `IOP_IRP_EXTENSION` reuse behavior,
+  `FILE_LOCK` internal layout, `FsRtlNotifyFilterReportChangeLiteEx` /
+  `FsRtl{AddTo,FindIn}TunnelCacheEx` (`ntfs.sys`), `KeSweepLocalCaches`
+  (`fvevol.sys`/`ehstortcgdrv.sys`), `\Device\DeviceApi` /
+  `\Device\DeviceApi\Dev\Query` (`cfgmgr32.dll`/`drvstore.dll`),
+  `Io{Bind,Reserve,Set}Dependency` (`acpi.sys`), `IoSetDeviceInterfaceState`
+  disable-on-unenabled (`partmgr.sys`), `IoGetDevicePropertyData` non-neutral
+  locale status, `RtlFindModuleForAddress`, `SeConvertSidToStringSid`
+  (`filecrypt.sys`).
 
 Where an `ntdll.dll` user-mode twin exists (`iswspace`/`iswctype`,
 `RtlGenerate8dot3Name`, `RtlAddProcessTrustLabelAce`,

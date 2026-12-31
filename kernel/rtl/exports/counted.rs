@@ -790,56 +790,73 @@ pub(crate) unsafe extern "C" fn RtlIsNameLegalDOS8Dot3(
     if name.is_null() {
         return 0;
     }
-    // SAFETY: per the contract.
-    let units = unsafe { super::super::copy_unicode(name) };
-    let Ok(mut oem_bytes) = crate::rt::try_vec_with_capacity::<u8>(units.len()) else {
-        return 0;
-    };
-    for &u in &units {
-        if u > 0x7F {
+    let guards = (
+        core::cell::RefCell::new(alloc::vec::Vec::<u8>::new()),
+        core::cell::Cell::new(Option::<crate::memory::pool::PoolBlock>::None),
+    );
+    crate::kcore::seh::drop_on_unwind_preserving_user(guards, |(oem_cell, pool_cell)| {
+        // Read `name` directly into `oem_cell` without an intermediate heap Vec.
+        // SAFETY: caller guarantees non-null `name` points to a valid `UNICODE_STRING`.
+        let wide = unsafe { Wide::of(name) };
+        let Ok(mut oem_bytes) = crate::rt::try_vec_with_capacity::<u8>(wide.len()) else {
             return 0;
-        }
-        #[expect(clippy::cast_possible_truncation, reason = "u <= 0x7F checked above")]
-        oem_bytes.push((u as u8).to_ascii_uppercase());
-    }
-    let has_spaces = oem_bytes.contains(&b' ');
-    if !name_contains_spaces.is_null() {
-        // SAFETY: per the contract.
-        unsafe { name_contains_spaces.write(u8::from(has_spaces)) };
-    }
-    if !crate::lib::rtl::fatname::is_fat_legal(&oem_bytes, false) {
-        return 0;
-    }
-    if !oem_name.is_null() {
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "FAT 8.3 name length is at most 12 bytes"
-        )]
-        let oem_len = oem_bytes.len() as u16;
-        // SAFETY: caller guarantees non-null `oem_name` is readable.
-        let mut dest = unsafe { oem_name.read_unaligned() };
-        if dest.Buffer.is_null() {
-            let Ok(buf_block) = crate::memory::pool::PoolBlock::try_alloc(
-                oem_bytes.len() + 1,
-                u32::from_le_bytes(*b"Oem8"),
-            ) else {
+        };
+        for unit in wide.units() {
+            if unit > 0x7F {
                 return 0;
-            };
-            dest.Buffer = buf_block.into_raw();
-            dest.MaximumLength = oem_len + 1;
+            }
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "unit <= 0x7F checked above"
+            )]
+            oem_bytes.push((unit as u8).to_ascii_uppercase());
         }
-        if usize::from(dest.MaximumLength) < oem_bytes.len() {
+        *oem_cell.borrow_mut() = oem_bytes;
+        let oem_bytes = oem_cell.borrow();
+        let has_spaces = oem_bytes.contains(&b' ');
+        if !name_contains_spaces.is_null() {
+            // SAFETY: per the contract.
+            unsafe { name_contains_spaces.write(u8::from(has_spaces)) };
+        }
+        if !crate::lib::rtl::fatname::is_fat_legal(&oem_bytes, false) {
             return 0;
         }
-        for (i, &b) in oem_bytes.iter().enumerate() {
-            // SAFETY: `i < oem_bytes.len() <= dest.MaximumLength`, within `dest.Buffer`.
-            unsafe { dest.Buffer.wrapping_add(i).write(b) };
+        if !oem_name.is_null() {
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "FAT 8.3 name length is at most 12 bytes"
+            )]
+            let oem_len = oem_bytes.len() as u16;
+            // SAFETY: caller guarantees non-null `oem_name` is readable.
+            let mut dest = unsafe { oem_name.read_unaligned() };
+            let allocated = dest.Buffer.is_null();
+            if allocated {
+                let Ok(buf_block) = crate::memory::pool::PoolBlock::try_alloc(
+                    oem_bytes.len() + 1,
+                    u32::from_le_bytes(*b"Oem8"),
+                ) else {
+                    return 0;
+                };
+                dest.Buffer = buf_block.as_ptr().cast_mut();
+                dest.MaximumLength = oem_len + 1;
+                pool_cell.set(Some(buf_block));
+            }
+            if usize::from(dest.MaximumLength) < oem_bytes.len() {
+                return 0;
+            }
+            for (i, &b) in oem_bytes.iter().enumerate() {
+                // SAFETY: `i < oem_bytes.len() <= dest.MaximumLength`, within `dest.Buffer`.
+                unsafe { dest.Buffer.wrapping_add(i).write(b) };
+            }
+            dest.Length = oem_len;
+            // SAFETY: caller guarantees non-null `oem_name` is writable.
+            unsafe { oem_name.write_unaligned(dest) };
+            if allocated && let Some(owned) = pool_cell.take() {
+                let _ = owned.into_raw();
+            }
         }
-        dest.Length = oem_len;
-        // SAFETY: caller guarantees non-null `oem_name` is writable.
-        unsafe { oem_name.write_unaligned(dest) };
-    }
-    1
+        1
+    })
 }
 
 /// [`RtlSecondsSince1970ToTime`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-rtlsecondssince1970totime):

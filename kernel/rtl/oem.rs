@@ -64,16 +64,18 @@ pub(super) unsafe fn with_counted_target(
             .wrapping_byte_add(offset_of!(STRING, Buffer))
             .cast::<*mut u8>();
         let Some(status) = with_allocated_buffer(usize::from(length), |to| {
+            // Populate `to` before writing `destination.Buffer` so a source
+            // fault never leaves a dangling pointer in `destination`.
+            let status = fill(to);
             // SAFETY: caller guarantees `destination` is writable.
             unsafe { max_slot.write_unaligned(length) };
-            // SAFETY: caller guarantees `destination` is writable.
-            unsafe { buf_slot.write_unaligned(to) };
-            let status = fill(to);
             if status != STATUS_SUCCESS {
                 // SAFETY: caller guarantees `destination` is writable.
                 unsafe { buf_slot.write_unaligned(core::ptr::null_mut()) };
                 (false, status)
             } else {
+                // SAFETY: caller guarantees `destination` is writable.
+                unsafe { buf_slot.write_unaligned(to) };
                 (true, status)
             }
         }) else {
@@ -186,6 +188,9 @@ pub(super) unsafe fn to_oem_terminated(
     };
     if allocate {
         let Some(status) = with_allocated_buffer(needed, |p| {
+            // Populate `p` before publishing `destination.Buffer` so a source
+            // fault never leaves a dangling pointer in `destination`.
+            write_body(p);
             let max_slot = destination
                 .wrapping_byte_add(offset_of!(STRING, MaximumLength))
                 .cast::<u16>();
@@ -196,7 +201,6 @@ pub(super) unsafe fn to_oem_terminated(
                 .cast::<*mut u8>();
             // SAFETY: caller guarantees `destination` is writable.
             unsafe { buf_slot.write_unaligned(p) };
-            write_body(p);
             (true, STATUS_SUCCESS)
         }) else {
             // SAFETY: caller guarantees `destination` is writable.

@@ -274,43 +274,51 @@ pub(crate) fn alloc_cluster(max_count: usize) -> Option<(u8, u32, usize)> {
         return None;
     }
     let _extending = ExtendGuard;
+    let needed = u32::try_from(max_count).unwrap_or(u32::MAX);
+    let mut failed_mask = 0u16;
 
-    let (pf_idx, target_pages, file_ref) = {
-        let mut state = PAGEFILES.lock();
-        if let Some(hit) = state.pool.alloc_cluster(max_count) {
-            return Some(hit);
+    loop {
+        let (pf_idx, target_pages, file_ref) = {
+            let mut state = PAGEFILES.lock();
+            if let Some(hit) = state.pool.alloc_cluster(max_count) {
+                return Some(hit);
+            }
+            let (pf_idx, target_pages) = state.pool.plan_extend(needed, failed_mask)?;
+            let file_ref = state.files[pf_idx as usize].as_ref()?.file.clone();
+            (pf_idx, target_pages, file_ref)
+        };
+
+        let Some(new_eof) = u64::from(target_pages).checked_mul(PAGE_SIZE as u64) else {
+            failed_mask |= 1u16 << pf_idx;
+            continue;
+        };
+        let eof_bytes = (new_eof as i64).to_le_bytes();
+        // SAFETY: `file_ref` holds a live `FILE_OBJECT` reference and `PAGEFILES` lock is dropped.
+        let io_ok = matches!(
+            unsafe {
+                file::set_information_object(
+                    file_ref.as_ptr(),
+                    FILE_END_OF_FILE_INFORMATION,
+                    &eof_bytes,
+                )
+            },
+            Ok(res) if !nt_error(res.status)
+        );
+        if !io_ok {
+            // Fall back to the next growable paging file if this volume is full.
+            failed_mask |= 1u16 << pf_idx;
+            continue;
         }
-        let needed = u32::try_from(max_count).unwrap_or(u32::MAX);
-        let (pf_idx, target_pages) = state.pool.plan_extend(needed)?;
-        let file_ref = state.files[pf_idx as usize].as_ref()?.file.clone();
-        (pf_idx, target_pages, file_ref)
-    };
 
-    let new_eof = u64::from(target_pages).checked_mul(PAGE_SIZE as u64)?;
-    let eof_bytes = (new_eof as i64).to_le_bytes();
-    // SAFETY: `file_ref` holds a live `FILE_OBJECT` reference and `PAGEFILES` lock is dropped.
-    let io_ok = matches!(
-        unsafe {
-            file::set_information_object(
-                file_ref.as_ptr(),
-                FILE_END_OF_FILE_INFORMATION,
-                &eof_bytes,
-            )
-        },
-        Ok(res) if !nt_error(res.status)
-    );
-    if !io_ok {
-        return None;
+        let mut state = PAGEFILES.lock();
+        let still_same = state.files[pf_idx as usize]
+            .as_ref()
+            .is_some_and(|pf| pf.file.as_ptr() == file_ref.as_ptr());
+        if still_same && state.pool.extend_pagefile(pf_idx, target_pages).is_ok() {
+            TOTAL_PAGEFILE_PAGES.store(state.pool.stats().total_pages, Ordering::Release);
+        }
+        return state.pool.alloc_cluster(max_count);
     }
-
-    let mut state = PAGEFILES.lock();
-    let still_same = state.files[pf_idx as usize]
-        .as_ref()
-        .is_some_and(|pf| pf.file.as_ptr() == file_ref.as_ptr());
-    if still_same && state.pool.extend_pagefile(pf_idx, target_pages).is_ok() {
-        TOTAL_PAGEFILE_PAGES.store(state.pool.stats().total_pages, Ordering::Release);
-    }
-    state.pool.alloc_cluster(max_count)
 }
 
 /// Pin a swap slot for the duration of an in-flight disk page-in read so

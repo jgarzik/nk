@@ -85,18 +85,22 @@ pub(crate) unsafe fn from_narrow(
         let max_slot = destination
             .wrapping_byte_add(offset_of!(UNICODE_STRING, MaximumLength))
             .cast::<u16>();
-        // SAFETY: caller guarantees `destination` is writable.
-        unsafe { max_slot.write_unaligned(needed) };
         let buf_slot = destination
             .wrapping_byte_add(offset_of!(UNICODE_STRING, Buffer))
             .cast::<*mut u16>();
         let Some(status) = with_allocated_buffer(usize::from(needed), |raw| {
             let to = raw.cast::<u16>();
+            // Fill the pool buffer before publishing `destination.Buffer` so a
+            // faulting source read never leaves a dangling pointer behind.
+            write_units(to);
+            // SAFETY: caller guarantees `destination` is writable.
+            unsafe { max_slot.write_unaligned(needed) };
             // SAFETY: caller guarantees `destination` is writable.
             unsafe { buf_slot.write_unaligned(to) };
-            write_units(to);
             (true, STATUS_SUCCESS)
         }) else {
+            // SAFETY: caller guarantees `destination` is writable.
+            unsafe { max_slot.write_unaligned(needed) };
             // SAFETY: caller guarantees `destination` is writable.
             unsafe { buf_slot.write_unaligned(core::ptr::null_mut()) };
             return STATUS_NO_MEMORY;

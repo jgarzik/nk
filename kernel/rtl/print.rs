@@ -538,10 +538,18 @@ unsafe extern "C" fn nk_sscanf_s(args: *const u64) -> i32 {
             else {
                 return -1;
             };
-            let Some(input) = iv.try_to_vec() else {
-                return -1;
-            };
-            *input_cell.borrow_mut() = input;
+            // Reserve directly inside `input_cell` before touching `input_ptr`
+            // so even a concurrent unmap during copy cannot leak an in-flight Vec.
+            {
+                let mut dst = input_cell.borrow_mut();
+                if dst.try_reserve_exact(ilen).is_err() {
+                    return -1;
+                }
+                dst.resize(ilen, 0);
+                if !iv.copy_elements_at(0, &mut dst) {
+                    return -1;
+                }
+            }
 
             // SAFETY: caller provides NUL-terminated `format_ptr`.
             let flen = unsafe { crate::arch::bytes::scan8(format_ptr, 0, MAX_SCAN) };
@@ -550,10 +558,16 @@ unsafe extern "C" fn nk_sscanf_s(args: *const u64) -> i32 {
             else {
                 return -1;
             };
-            let Some(fmt) = fv.try_to_vec() else {
-                return -1;
-            };
-            *fmt_cell.borrow_mut() = fmt;
+            {
+                let mut dst = fmt_cell.borrow_mut();
+                if dst.try_reserve_exact(flen).is_err() {
+                    return -1;
+                }
+                dst.resize(flen, 0);
+                if !fv.copy_elements_at(0, &mut dst) {
+                    return -1;
+                }
+            }
 
             let input = input_cell.borrow();
             let fmt = fmt_cell.borrow();
@@ -591,8 +605,8 @@ unsafe extern "C" fn nk_sscanf_s(args: *const u64) -> i32 {
                         true
                     }
                     crate::lib::rtl::crt::ScanWrite::Bytes(bytes) => {
-                        // Per MSVC/WDK ABI on x64/ARM64, `sscanf_s` takes a 32-bit
-                        // `unsigned int` buffer size (upper 32 bits of the slot are undefined).
+                        // Per MSVC/WDK ABI on x64/ARM64, `sscanf_s` takes a
+                        // 32-bit `unsigned int` capacity (upper 32 bits ignored).
                         // SAFETY: caller passed buffer size argument after `%s` destination pointer.
                         let cap = slot_u32(unsafe { out_args.read() }) as usize;
                         out_args = out_args.wrapping_add(1);
