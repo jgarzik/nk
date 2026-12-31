@@ -199,7 +199,7 @@ pub(crate) unsafe extern "C" fn KeReleaseInStackQueuedSpinLockForDpc(
     // SAFETY: `handle` was filled by the matching acquire and the lock is held.
     unsafe { release_queued(handle) };
     if old < irql::DISPATCH_LEVEL {
-        irql::lower(old);
+        set_irql(old, false);
     }
 }
 
@@ -249,9 +249,12 @@ pub(crate) extern "C" fn KeReleaseQueuedSpinLock(number: u32, old_irql: KIRQL) {
 }
 
 /// [`KeGetEffectiveIrql`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kegeteffectiveirql):
-/// the IRQL. Windows answers `HIGH_LEVEL` instead while the processor
-/// has interrupts turned off below that level; NK turns them off only
-/// by raising the IRQL, so the level is the answer.
+/// returns `HIGH_LEVEL` when hardware interrupts are masked below `HIGH_LEVEL`,
+/// and `irql::current()` otherwise, matching Windows.
 pub(crate) extern "C" fn KeGetEffectiveIrql() -> KIRQL {
+    let irq = crate::arch::InterruptsOff::new();
+    if !irq.were_enabled() {
+        return irql::HIGH_LEVEL;
+    }
     irql::current()
 }

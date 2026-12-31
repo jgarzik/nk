@@ -30,7 +30,8 @@ pub(crate) fn calibrate() -> Result<u64, &'static str> {
 
 fn arm(due: u64) {
     // SAFETY: programming this processor's virtual timer: compare value,
-    // then enabled and unmasked.
+    // then enabled and unmasked. Omitting `nomem` keeps timer programming
+    // ordered with respect to surrounding memory accesses.
     unsafe {
         asm!(
             "msr cntv_cval_el0, {due}",
@@ -38,7 +39,7 @@ fn arm(due: u64) {
             "isb",
             due = in(reg) due,
             on = in(reg) 1u64,
-            options(nomem, nostack),
+            options(nostack),
         );
     }
 }

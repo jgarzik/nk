@@ -12,7 +12,8 @@ use core::fmt;
 /// numerically lower priority, sixteen apart, so the sixteen levels fit
 /// a GIC that implements only the top four priority bits.
 pub const fn priority(level: u8) -> u8 {
-    0xF0 - 0x10 * level
+    let clamped = if level > 15 { 15 } else { level };
+    0xF0 - 0x10 * clamped
 }
 
 /// The IRQL a priority mask stands for: the inverse of [`priority`].
@@ -71,8 +72,13 @@ pub const fn distributor_lines(typer: u32) -> u32 {
 /// handled, so lateness does not accumulate; if a whole period was
 /// missed, start afresh from now.
 pub const fn next_tick(last: u64, period: u64, now: u64) -> u64 {
-    let due = last + period;
-    if due <= now { now + period } else { due }
+    let due = last.saturating_add(period);
+    let ceiling = now.saturating_add(period);
+    if due <= now || due > ceiling {
+        ceiling
+    } else {
+        due
+    }
 }
 
 /// The first shared peripheral interrupt: ids below are private to a
@@ -517,5 +523,12 @@ mod tests {
         for now in [1100, 1101, 1500, 99_999] {
             assert!(next_tick(1000, 100, now) > now);
         }
+        // Early/spurious tick (`last > now`) must clamp to `now + period` so
+        // `CNTV_CVAL_EL0` never drifts into the future.
+        assert_eq!(next_tick(2000, 100, 1000), 1100);
+        // Out-of-range IRQL clamps safely to HIGH_LEVEL (15).
+        assert_eq!(priority(15), 0x00);
+        assert_eq!(priority(16), 0x00);
+        assert_eq!(priority(255), 0x00);
     }
 }

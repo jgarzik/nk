@@ -64,9 +64,19 @@ pub(crate) unsafe fn acquire(lock: *mut KSPIN_LOCK) {
 }
 
 /// Set the IRQL for a driver. A driver asking for a move in the wrong
-/// direction gets it, as on Windows, and a report.
+/// direction gets it, as on Windows, and a report; an out-of-range level
+/// above `HIGH_LEVEL` is reported and clamped to `HIGH_LEVEL`.
 pub(super) fn set_irql(new: KIRQL, raising: bool) -> KIRQL {
     let old = irql::current();
+    let new = if new > irql::HIGH_LEVEL {
+        crate::debug::verify(format_args!(
+            "IRQL {new} exceeds HIGH_LEVEL ({})",
+            irql::HIGH_LEVEL
+        ));
+        irql::HIGH_LEVEL
+    } else {
+        new
+    };
     if raising && new < old {
         crate::debug::verify(format_args!("IRQL raised from {old} down to {new}"));
     } else if !raising && new > old {
@@ -75,7 +85,7 @@ pub(super) fn set_irql(new: KIRQL, raising: bool) -> KIRQL {
     if !raising && old >= irql::DISPATCH_LEVEL && new < irql::DISPATCH_LEVEL {
         irql::lower_below_dispatch(new);
     } else {
-        // SAFETY: driver-facing `KeRaiseIrql`/`KeLowerIrql` already ran verify checks above.
+        // SAFETY: `new <= HIGH_LEVEL` clamped above and verify checks ran.
         unsafe { crate::arch::set_irql(new) };
         if !raising && new >= irql::DISPATCH_LEVEL {
             super::thread::notify_deferred_if_unguarded();
@@ -222,7 +232,14 @@ pub(super) unsafe fn release_queued(handle: *mut KLOCK_QUEUE_HANDLE) {
     let next = unsafe { queue_field(next_slot) };
     // SAFETY: `handle` was filled by the matching acquire and remains live while held.
     let mine_lock = unsafe { queue_field(lock_slot) };
-    let lock = (mine_lock.load(Ordering::Relaxed) & !QUEUE_WAIT) as *mut KSPIN_LOCK;
+    let lock_bits = mine_lock.swap(0, Ordering::AcqRel);
+    let lock = (lock_bits & !QUEUE_WAIT) as *mut KSPIN_LOCK;
+    if lock.is_null() {
+        crate::debug::verify(format_args!(
+            "release_queued called on an unheld or already-released KLOCK_QUEUE_HANDLE"
+        ));
+        return;
+    }
     let mut behind = next.load(Ordering::Acquire);
     if behind == 0 {
         // Nobody behind, unless somebody is just joining: then the
@@ -230,11 +247,13 @@ pub(super) unsafe fn release_queued(handle: *mut KLOCK_QUEUE_HANDLE) {
         // to say who it is.
         // SAFETY: `lock` is the initialized `KSPIN_LOCK` recorded during `acquire_queued`.
         let lock_word = unsafe { word(lock) };
-        if lock_word
-            .compare_exchange(queue.addr(), 0, Ordering::AcqRel, Ordering::Relaxed)
-            .is_ok()
-        {
-            return;
+        match lock_word.compare_exchange(queue.addr(), 0, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return,
+            Err(0) => {
+                crate::debug::verify(format_args!("release_queued called on a free KSPIN_LOCK"));
+                return;
+            }
+            Err(_) => {}
         }
         loop {
             behind = next.load(Ordering::Acquire);
@@ -341,6 +360,50 @@ pub(crate) fn queued_test() -> Result<u32, &'static str> {
     }
     if super::exports::KeGetEffectiveIrql() != level {
         return Err("KeGetEffectiveIrql is not the IRQL");
+    }
+    let eff_masked = {
+        let _irq = crate::arch::InterruptsOff::new();
+        super::exports::KeGetEffectiveIrql()
+    };
+    if eff_masked != irql::HIGH_LEVEL {
+        return Err("KeGetEffectiveIrql did not return HIGH_LEVEL with interrupts masked");
+    }
+    // Real multi-CPU contention on MCS queued spinlock when >= 2 CPUs are online.
+    let cpus = super::smp::online_count();
+    if cpus >= 2 {
+        use core::sync::atomic::AtomicU64;
+        static SMP_LOCK: KSPIN_LOCK = KSPIN_LOCK::new(0);
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        const ITERS: u64 = 500;
+        COUNTER.store(0, Ordering::Release);
+        fn worker(_: usize) {
+            for _ in 0..ITERS {
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "selftest initializes stack KLOCK_QUEUE_HANDLE"
+                )]
+                // SAFETY: zeroed stack storage for `KLOCK_QUEUE_HANDLE`.
+                let mut h = unsafe { core::mem::zeroed::<KLOCK_QUEUE_HANDLE>() };
+                let lp = core::ptr::from_ref(&SMP_LOCK).cast_mut();
+                // SAFETY: `SMP_LOCK` is static and `h` lives until release.
+                unsafe { super::exports::KeAcquireInStackQueuedSpinLock(lp, &raw mut h) };
+                let v = COUNTER.load(Ordering::Relaxed);
+                COUNTER.store(v + 1, Ordering::Relaxed);
+                // SAFETY: `h` holds `SMP_LOCK`.
+                unsafe { super::exports::KeReleaseInStackQueuedSpinLock(&raw mut h) };
+            }
+        }
+        let workers = cpus.min(4);
+        let before = super::thread::count();
+        for cpu in 0..workers {
+            super::thread::create(worker, 0, super::thread::NORMAL_PRIORITY, 1u64 << cpu)?;
+        }
+        super::thread::settle(before);
+        if COUNTER.load(Ordering::Acquire) != (workers as u64) * ITERS
+            || SMP_LOCK.load(Ordering::Acquire) != 0
+        {
+            return Err("queued spinlock lost updates or stayed locked under SMP contention");
+        }
     }
     Ok(2)
 }

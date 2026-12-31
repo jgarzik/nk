@@ -858,8 +858,16 @@ pub(crate) fn clock_start(period: u64) {
 /// The time counter: the generic timer's virtual count.
 pub(crate) fn counter() -> u64 {
     let count: u64;
-    // SAFETY: reading the virtual counter touches no memory.
-    unsafe { core::arch::asm!("mrs {}, cntvct_el0", out(reg) count, options(nomem, nostack)) };
+    // SAFETY: ARMv8 ARM D11.2.2 requires `isb` before `mrs cntvct_el0` to
+    // prevent speculative out-of-order counter reads across timer/WFI loops.
+    unsafe {
+        core::arch::asm!(
+            "isb",
+            "mrs {}, cntvct_el0",
+            out(reg) count,
+            options(nomem, nostack),
+        )
+    };
     count
 }
 

@@ -894,13 +894,21 @@ pub(in crate::arch) fn wait_for_interrupt_raw(daif: u64) {
         // SAFETY: `dsb sy` ensures prior GIC priority-mask / state writes are
         // visible to the Redistributor before halting; `wfi` returns when an
         // interrupt is pending even while interrupts are masked, so none is
-        // missed; then `daif` is restored to its witnessed value.
+        // missed; `msr daif` + `isb` restores and immediately synchronizes
+        // interrupt unmask visibility.
         unsafe {
-            core::arch::asm!("dsb sy", "wfi", "msr daif, {}", in(reg) daif, options(nostack))
+            core::arch::asm!(
+                "dsb sy",
+                "wfi",
+                "msr daif, {}",
+                "isb",
+                in(reg) daif,
+                options(nostack),
+            )
         };
     } else {
         // SAFETY: restoring the masked `daif` witnessed by `IrqMask`.
-        unsafe { core::arch::asm!("msr daif, {}", in(reg) daif, options(nostack)) };
+        unsafe { core::arch::asm!("msr daif, {}", "isb", in(reg) daif, options(nostack)) };
     }
 }
 
