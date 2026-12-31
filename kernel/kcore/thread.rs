@@ -1328,6 +1328,10 @@ pub(crate) struct Dispatcher {
     deferred_head: AtomicPtr<Thread>,
     /// Tail of this processor's FIFO deferred-ready list.
     deferred_tail: crate::lib::kcore::OwnerCell<*mut Thread, super::percpu::ThisCpu>,
+    /// Whether a `DISPATCH_LEVEL` self-interrupt has been armed to flush
+    /// `deferred_head` when an unguarded caller (such as a WDK driver that
+    /// raised `CR8` inline) lowers IRQL below `DISPATCH_LEVEL`.
+    deferred_notified: crate::lib::kcore::OwnerCell<bool, super::percpu::ThisCpu>,
 }
 
 impl Dispatcher {
@@ -1343,6 +1347,7 @@ impl Dispatcher {
             age_wanted: crate::lib::kcore::OwnerCell::new(false),
             deferred_head: AtomicPtr::new(core::ptr::null_mut()),
             deferred_tail: crate::lib::kcore::OwnerCell::new(core::ptr::null_mut()),
+            deferred_notified: crate::lib::kcore::OwnerCell::new(false),
         }
     }
 }
@@ -3114,6 +3119,7 @@ pub(super) fn flush_deferred_ready() {
             if !head.is_null() {
                 dispatcher.deferred_tail.set(&irq, core::ptr::null_mut());
             }
+            dispatcher.deferred_notified.set(&irq, false);
             head
         };
         if head.is_null() {
@@ -3131,6 +3137,34 @@ pub(super) fn flush_deferred_ready() {
             unsafe { publish_ready(cur) };
             cur = next;
         }
+    }
+}
+
+/// If this processor has deferred-ready threads and is returning to an
+/// unguarded `>= DISPATCH_LEVEL` caller outside a DPC (e.g. a WDK driver that
+/// raised `CR8` inline and may lower it inline without calling `KeLowerIrql`),
+/// arm one `DISPATCH_LEVEL` self-interrupt so deferred wakes flush as soon as
+/// `CR8` drops below `DISPATCH_LEVEL`.
+#[inline]
+pub(super) fn notify_deferred_if_unguarded() {
+    if !has_deferred_ready() {
+        return;
+    }
+    let notify = {
+        let irq = arch::InterruptsOff::new();
+        let dispatcher = arch::percpu().dispatcher();
+        !dispatcher.deferred_head.load(Ordering::Relaxed).is_null()
+            && !dispatcher.deferred_notified.get(&irq)
+            && !super::dpc::running()
+            && super::percpu::PerCpu::held_depth(&irq) == 0
+            && super::percpu::PerCpu::irql_depth(&irq) == 0
+            && {
+                dispatcher.deferred_notified.set(&irq, true);
+                true
+            }
+    };
+    if notify {
+        arch::self_interrupt(arch::DPC.0);
     }
 }
 
@@ -3157,8 +3191,7 @@ pub(crate) unsafe fn make_ready(thread: *mut Thread) {
             // SAFETY: caller exclusively owns `thread` until published.
             unsafe { thread_slot.write(core::ptr::null_mut()) };
             let tail = dispatcher.deferred_tail.get(&irq);
-            let was_empty = tail.is_null();
-            if was_empty {
+            if tail.is_null() {
                 dispatcher.deferred_head.store(thread, Ordering::Relaxed);
             } else {
                 // SAFETY: `tail` is the live last node on this CPU's deferred list.
@@ -3167,11 +3200,22 @@ pub(crate) unsafe fn make_ready(thread: *mut Thread) {
                 unsafe { tail_slot.write(thread) };
             }
             dispatcher.deferred_tail.set(&irq, thread);
-            was_empty && !super::dpc::running()
+            // Kernel spinlocks and `irql::Raised` guards flush synchronously
+            // when dropping below `DISPATCH_LEVEL` (or arm this interrupt when
+            // dropping back to an unguarded `>= DISPATCH_LEVEL` caller), and
+            // `dpc::drain` flushes after each DPC routine. Only arm a DPC
+            // self-interrupt directly here when no kernel guard or DPC owns
+            // the current `>= DISPATCH_LEVEL` window.
+            !dispatcher.deferred_notified.get(&irq)
+                && !super::dpc::running()
+                && super::percpu::PerCpu::held_depth(&irq) == 0
+                && super::percpu::PerCpu::irql_depth(&irq) == 0
+                && {
+                    dispatcher.deferred_notified.set(&irq, true);
+                    true
+                }
         };
         if notify {
-            // Ensure even a WDK driver that lowers `CR8` inline without calling
-            // `KeLowerIrql` triggers a `DISPATCH_LEVEL` interrupt to flush.
             arch::self_interrupt(arch::DPC.0);
         }
         return;

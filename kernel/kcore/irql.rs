@@ -68,6 +68,9 @@ pub(in crate::kcore) fn lower(new: u8) {
     } else {
         // SAFETY: `check_lower` verified `new <= cur`.
         unsafe { arch::set_irql(new) };
+        if new >= DISPATCH_LEVEL {
+            super::thread::notify_deferred_if_unguarded();
+        }
     }
 }
 
@@ -214,7 +217,11 @@ impl Drop for Raised {
             };
             match outcome {
                 Ok(Some(old)) => lower_below_dispatch(old),
-                Ok(None) => {}
+                Ok(None) => {
+                    if current() >= DISPATCH_LEVEL {
+                        super::thread::notify_deferred_if_unguarded();
+                    }
+                }
                 Err(v) => violation(v),
             }
         } else {

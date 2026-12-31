@@ -77,6 +77,9 @@ pub(super) fn set_irql(new: KIRQL, raising: bool) -> KIRQL {
     } else {
         // SAFETY: driver-facing `KeRaiseIrql`/`KeLowerIrql` already ran verify checks above.
         unsafe { crate::arch::set_irql(new) };
+        if !raising && new >= irql::DISPATCH_LEVEL {
+            super::thread::notify_deferred_if_unguarded();
+        }
     }
     old
 }
