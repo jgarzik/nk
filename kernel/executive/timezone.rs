@@ -19,7 +19,21 @@ const TIME_ZONE: &str = "Machine\\System\\CurrentControlSet\\Control\\TimeZoneIn
 const TICKS_PER_MINUTE: i64 = 600_000_000;
 
 /// Active time-zone bias in 100 ns units (`LocalTime = SystemTime - BIAS`).
-pub(super) static BIAS_100NS: BootOnce<i64> = BootOnce::new();
+static BIAS_100NS: BootOnce<i64> = BootOnce::new();
+
+/// The local time at the system time `utc`.
+pub(crate) fn local_time(utc: i64) -> i64 {
+    utc.wrapping_sub(bias())
+}
+
+/// The system time at the local time `local`.
+pub(super) fn system_time(local: i64) -> i64 {
+    local.wrapping_add(bias())
+}
+
+fn bias() -> i64 {
+    BIAS_100NS.try_get().copied().unwrap_or(0)
+}
 
 fn read_bias_minutes(name: &str) -> Option<i32> {
     let (kind, data) = crate::registry::read(TIME_ZONE, name).ok()?;

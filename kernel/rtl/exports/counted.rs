@@ -854,7 +854,7 @@ pub(crate) unsafe extern "C" fn RtlSecondsSince1970ToTime(elapsed_seconds: u32, 
 }
 
 /// [`RtlSystemTimeToLocalTime`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-rtlsystemtimetolocaltime):
-/// convert UTC system time to local time (NK runs UTC, bias 0).
+/// `ExSystemTimeToLocalTime` with a status.
 ///
 /// # Safety
 /// `system_time` is readable and `local_time` is writable.
@@ -863,9 +863,9 @@ pub(crate) unsafe extern "C" fn RtlSystemTimeToLocalTime(
     local_time: *mut i64,
 ) -> NTSTATUS {
     // SAFETY: caller guarantees `system_time` is readable.
-    let val = unsafe { system_time.read_unaligned() };
+    let utc = unsafe { system_time.read_unaligned() };
     // SAFETY: caller guarantees `local_time` is writable.
-    unsafe { local_time.write_unaligned(val) };
+    unsafe { local_time.write_unaligned(crate::executive::timezone::local_time(utc)) };
     STATUS_SUCCESS
 }
 
