@@ -326,6 +326,14 @@ class GateAndArchSelection(unittest.TestCase):
 
 class NoBootLog(unittest.TestCase):
     def test_a_ledger_is_not_overwritten_without_a_boot_log(self):
+        # Refused when asked for by name, passed over when not.
+        x86 = ("x86_64",)
+        self.assertEqual(self.run_with_booted(x86, ["--arch", "aarch64"]), 1)
+        self.assertEqual(self.run_with_booted(x86, []), 0)
+        self.assertEqual(self.run_with_booted(x86, ["--check"]), 1)
+        self.assertEqual(self.run_with_booted((), []), 1)
+
+    def run_with_booted(self, booted, args):
         with tempfile.TemporaryDirectory() as root:
             root = pathlib.Path(root)
             (root / "fixtures").mkdir()
@@ -333,13 +341,17 @@ class NoBootLog(unittest.TestCase):
             (root / "ledger").mkdir()
             kept = root / "ledger" / "aarch64.json"
             kept.write_text("kept")
-            unbooted = {"export_states_from_boot_log": False}
+
+            def build(arch, _):
+                return {"export_states_from_boot_log": arch in booted}
+
             with mock.patch.object(ledger, "ROOT", root), \
-                    mock.patch.object(ledger, "build", return_value=unbooted), \
+                    mock.patch.object(ledger, "build", build), \
                     mock.patch.object(ledger.subprocess, "run"), \
-                    mock.patch.object(ledger.sys, "argv", ["ledger.py", "--arch", "aarch64"]):
-                self.assertEqual(ledger.main(), 1)
+                    mock.patch.object(ledger.sys, "argv", ["ledger.py", *args]):
+                status = ledger.main()
             self.assertEqual(kept.read_text(), "kept")
+            return status
 
 
 if __name__ == "__main__":

@@ -574,6 +574,10 @@ def main():
     else:
         subprocess.run(["cargo", "build", "-q", "-p", "peinfo"], check=True, cwd=ROOT)
     rc = 0
+    # An architecture asked for by name must have booted; of all of them,
+    # one is enough.
+    named = any(arg.startswith("--arch") for arg in sys.argv[1:])
+    written = 0
     for arch in arches:
         data = build(arch, [f for f in manifest if f["arch"] == arch])
         text = json.dumps(data, indent=1) + "\n"
@@ -582,15 +586,18 @@ def main():
             print(
                 f"ledger: no boot log for {arch} "
                 f"(target/qemu/exports-{arch}.txt missing; run boot test first)"
+                + ("" if check else f"; {path.relative_to(ROOT)} is left as it is")
             )
-            rc = 1
+            if check or named:
+                rc = 1
         elif not check:
             path.write_text(text)
+            written += 1
             print(f"wrote {path.relative_to(ROOT)}")
         elif not path.exists() or path.read_text() != text:
             print(f"ledger: {path.relative_to(ROOT)} is stale (run: make ledger)")
             rc = 1
-    return rc
+    return rc if check or written else 1
 
 
 if __name__ == "__main__":
