@@ -3,7 +3,8 @@
 
 Pure logic lives in lib/ so the host can test it; this checks that it is.
 Runs the host unit tests under `cargo llvm-cov` and fails if any file in
-lib/, or in the crates the loader and tools have for themselves, has fewer than FLOOR percent of its lines executed.
+lib/, or in the crates the loader and tools have for themselves, has
+fewer than FLOOR percent of its lines executed.
 
 Not part of the gate: it needs the `cargo-llvm-cov` tool, which the gate
 does not otherwise require. Run it when a library changes and at the end

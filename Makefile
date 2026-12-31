@@ -31,7 +31,7 @@ help:
 	@echo "  oracle     replay the oracle scripts on real Windows (KVM; not in the gate)"
 	@echo "  soak       the whole test list, many times, on an overloaded host"
 	@echo "  mutants    break the kernel on purpose; each break must fail a test"
-	@echo "  coverage   unit-test coverage of lib/, with a floor (needs cargo-llvm-cov)"
+	@echo "  coverage   unit-test coverage of the host-testable code, with a floor (needs cargo-llvm-cov)"
 	@echo "  gate-fast  what every commit must pass; prints GATE-FAST-OK"
 	@echo "  gate       what the merged tip of updates must pass; prints GATE-OK"
 	@echo "  gate-arm   arm64 gate (clippy-arm, host test, all arm64 boots, unwind-check-arm); prints GATE-ARM-OK"
@@ -197,8 +197,9 @@ soak: build build-arm fixtures
 mutants: fixtures
 	@tools/mutants.py
 
-# Fails if any file in lib/ has under 95% of its lines run by the host
-# unit tests. Needs cargo-llvm-cov, so it is not in the gate.
+# Fails if any file in lib/, boot/logic/ or tools/pdb/ has under 95% of its
+# lines run by the host unit tests. Needs cargo-llvm-cov, so it is not in the
+# gate.
 coverage: fixtures
 	@tools/coverage.py
 

@@ -47,14 +47,14 @@ fans out four parallel `boot-x64` shards while `gate-arm` runs on
 
 | Target | Purpose | Gated |
 | --- | --- | --- |
-| `make test` | Host unit tests for `lib/` (including WDK/PDB checks) and `tools/` | All gates |
+| `make test` | Host unit tests for `lib/` (including WDK/PDB checks), `boot/logic/` and `tools/` | All gates |
 | `make unsafe-check` | Enforce [BOUNDARIES.md](BOUNDARIES.md) and [LOCKING.md](LOCKING.md) invariants | All gates |
 | `make check` / `check-arm` | Boot canonical scenario on x86-64 / arm64 | `check` in all; `check-arm` in full |
 | `make unwind-check` / `-arm` | Verify every kernel code symbol has `.pdata` or an allowlist entry | x64 in all; arm64 in arm/full |
 | `make ledger-check` | Verify `ledger/` matches the canonical boot's export list | `batch`, `arm`, `full` |
 | `make soak` | Repeat soak tier at 2× host vCPUs to expose SMP races | Hardening |
 | `make mutants` | Verify one-line kernel breaks fail their target test | Hardening |
-| `make coverage` | Measure `lib/` line coverage (`cargo-llvm-cov`, 95% target) | Hardening |
+| `make coverage` | Measure line coverage of `lib/`, `boot/logic/` and `tools/pdb/` (`cargo-llvm-cov`, 95% target) | Hardening |
 | `make oracle` | Re-record Windows 10 VM transcripts (`oracle/*.txt`) | On oracle changes |
 
 **Strict fixture flags:**
