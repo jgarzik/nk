@@ -1793,7 +1793,7 @@ fn probe(
     if length == 0 {
         return Ok(crate::memory::user::UserRange::new(0, 0));
     }
-    if !alignment.is_power_of_two() || (address & (alignment as usize - 1)) != 0 {
+    if (address & (alignment.wrapping_sub(1) as usize)) != 0 {
         return Err(STATUS_DATATYPE_MISALIGNMENT);
     }
     Ok(crate::memory::user::UserRange::new(address, length))

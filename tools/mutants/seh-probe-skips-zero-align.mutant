@@ -1,0 +1,8 @@
+# seh::probe skips checking alignment == 0 so ProbeForRead(LOW, 4, 0) succeeds
+# instead of wrapping alignment - 1 to 0xFFFF_FFFF and raising
+# STATUS_DATATYPE_MISALIGNMENT.
+scenario: x86_64
+fails: seh.probe
+file: kernel/kcore/seh.rs
+replace:     if (address & (alignment.wrapping_sub(1) as usize)) != 0 {
+with:     if alignment > 1 && (address & (alignment as usize - 1)) != 0 {

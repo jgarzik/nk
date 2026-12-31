@@ -242,11 +242,11 @@ fn load_flat_modules(
         if leaf.is_empty()
             || is_virtual_kernel_import(leaf)
             || has_module_ci(info, leaf)
-            || seen.iter().any(|s| s.eq_ignore_ascii_case(leaf))
+            || seen.iter().any(|s| s.eq_ignore_ascii_case(&spec))
         {
             continue;
         }
-        seen.push(String::from(leaf));
+        seen.push(spec.clone());
         let Some(bytes) = open_flat_image(root, prefix, &spec) else {
             continue;
         };
@@ -258,7 +258,7 @@ fn load_flat_modules(
                     && !is_virtual_kernel_import(name)
                     && !has_module_ci(info, name)
                     && !seen.iter().any(|s| s.eq_ignore_ascii_case(name))
-                    && !queue.iter().any(|q| basename(q).eq_ignore_ascii_case(name))
+                    && !queue.iter().any(|q| q.eq_ignore_ascii_case(name))
                     && queue.len() < MAX_MODULES * 4
                 {
                     queue.push(String::from(name));
@@ -414,11 +414,11 @@ fn load_wim_modules(
         if leaf.is_empty()
             || is_virtual_kernel_import(leaf)
             || has_module_ci(info, leaf)
-            || seen.iter().any(|s| s.eq_ignore_ascii_case(leaf))
+            || seen.iter().any(|s| s.eq_ignore_ascii_case(&spec))
         {
             continue;
         }
-        seen.push(String::from(leaf));
+        seen.push(spec.clone());
         let Some(bytes) = open_wim_image(boot, &wim, &spec) else {
             continue;
         };
@@ -430,7 +430,7 @@ fn load_wim_modules(
                     && !is_virtual_kernel_import(name)
                     && !has_module_ci(info, name)
                     && !seen.iter().any(|s| s.eq_ignore_ascii_case(name))
-                    && !queue.iter().any(|q| basename(q).eq_ignore_ascii_case(name))
+                    && !queue.iter().any(|q| q.eq_ignore_ascii_case(name))
                     && queue.len() < MAX_MODULES * 4
                 {
                     queue.push(String::from(name));

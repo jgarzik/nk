@@ -213,7 +213,12 @@ pub(crate) fn init(info: &BootInfo) -> Result<(), &'static str> {
             .filter(|r| r.kind == EFI_CONVENTIONAL)
             .map(|r| (Pa::new(r.phys), PageCount::new(r.pages)))
     };
-    let layout = Layout::of(usable()).map_err(|e| match e {
+    let non_usable = || {
+        memory_map()
+            .filter(|r| r.kind != EFI_CONVENTIONAL)
+            .map(|r| (Pa::new(r.phys), PageCount::new(r.pages)))
+    };
+    let layout = Layout::of_excluding(usable(), non_usable).map_err(|e| match e {
         LayoutError::NoMemory => "no usable memory",
         LayoutError::NoRoom => "no region large enough for the frame bitmap",
     })?;
@@ -227,7 +232,7 @@ pub(crate) fn init(info: &BootInfo) -> Result<(), &'static str> {
     let bits = unsafe {
         core::slice::from_raw_parts_mut(phys_to_virt(layout.home).cast::<u64>(), layout.words)
     };
-    let bitmap = layout.build(bits, usable());
+    let bitmap = layout.build_excluding(bits, usable(), non_usable);
     RAM_LIMITS.init(RamLimits {
         ram_top,
         total_usable_frames: bitmap.free_frames().raw(),
@@ -265,6 +270,9 @@ pub(crate) fn is_ram(pa: Pa, bytes: u64) -> bool {
     let Some(end) = pa.raw().checked_add(bytes) else {
         return false;
     };
+    if memory_map().any(|r| !r.is_ram() && r.overlaps(pa.raw(), bytes)) {
+        return false;
+    }
     let mut at = pa.raw();
     // The range may run across regions that touch.
     while at < end {

@@ -278,19 +278,107 @@ pub struct Layout {
     pub home: Pa,
 }
 
+/// Visit each maximal contiguous `(Pa, PageCount)` sub-run of `usable` that
+/// does not overlap any region in `excluded`, with zero heap allocation.
+///
+/// Excluded ranges are conservatively rounded outward to whole 4 KiB pages so
+/// any frame even partially covered by a reserved/MMIO/loader descriptor is
+/// never handed to the frame allocator or used to host the frame bitmap.
+pub fn for_each_clean_run<I, J, E, F>(usable: I, excluded: E, mut visit: F)
+where
+    I: IntoIterator<Item = (Pa, PageCount)>,
+    J: IntoIterator<Item = (Pa, PageCount)>,
+    E: Fn() -> J,
+    F: FnMut(Pa, PageCount),
+{
+    let excluded_bounds = |phys: Pa, pages: PageCount| -> Option<(u64, u64)> {
+        if pages.raw() == 0 {
+            return None;
+        }
+        let ex_start = phys.raw() / PAGE_SIZE;
+        let bytes = pages.raw().saturating_mul(PAGE_SIZE);
+        let ex_end = phys.raw().saturating_add(bytes).div_ceil(PAGE_SIZE);
+        (ex_end > ex_start).then_some((ex_start, ex_end))
+    };
+
+    for (phys, pages) in usable {
+        let start = phys.pfn().raw();
+        let end = start.saturating_add(pages.raw());
+        let mut cursor = start;
+        while cursor < end {
+            // Skip past all excluded ranges covering `cursor`, looping until
+            // fixed point to handle adjacent or overlapping excluded entries.
+            loop {
+                let mut advanced = false;
+                for (ex_phys, ex_pages) in excluded() {
+                    let Some((ex_start, ex_end)) = excluded_bounds(ex_phys, ex_pages) else {
+                        continue;
+                    };
+                    if ex_start <= cursor && cursor < ex_end {
+                        cursor = ex_end;
+                        advanced = true;
+                        if cursor >= end {
+                            break;
+                        }
+                    }
+                }
+                if !advanced || cursor >= end {
+                    break;
+                }
+            }
+            if cursor >= end {
+                break;
+            }
+            let mut next_cut = end;
+            for (ex_phys, ex_pages) in excluded() {
+                let Some((ex_start, _)) = excluded_bounds(ex_phys, ex_pages) else {
+                    continue;
+                };
+                if ex_start > cursor && ex_start < next_cut {
+                    next_cut = ex_start;
+                }
+            }
+            visit(Pfn::new(cursor).pa(), PageCount::new(next_cut - cursor));
+            cursor = next_cut;
+        }
+    }
+}
+
 impl Layout {
     /// Lay the allocator out over `usable`.
+    #[cfg(test)]
     pub fn of(usable: impl Iterator<Item = (Pa, PageCount)>) -> Result<Self, LayoutError> {
+        Self::of_excluding(usable, core::iter::empty)
+    }
+
+    /// Lay the allocator out over `usable`, excluding any frames overlapped by
+    /// `excluded` (such as overlapping firmware-reserved, MMIO, or loader
+    /// descriptors).
+    pub fn of_excluding<J>(
+        usable: impl Iterator<Item = (Pa, PageCount)>,
+        excluded: impl Fn() -> J,
+    ) -> Result<Self, LayoutError>
+    where
+        J: IntoIterator<Item = (Pa, PageCount)>,
+    {
+        let mut saw_any = false;
         let (mut top, mut largest) = (None::<u64>, (Pa::ZERO, PageCount::ZERO));
-        for (phys, pages) in usable {
-            let end = phys.pfn().raw() + pages.raw();
-            top = Some(top.map_or(end, |t| t.max(end)));
-            // Of regions equally large, the last.
-            if pages >= largest.1 {
-                largest = (phys, pages);
-            }
+        for_each_clean_run(
+            usable.inspect(|_| saw_any = true),
+            excluded,
+            |phys, pages| {
+                let end = phys.pfn().raw().saturating_add(pages.raw());
+                top = Some(top.map_or(end, |t| t.max(end)));
+                // Of regions equally large, the last.
+                if pages >= largest.1 {
+                    largest = (phys, pages);
+                }
+            },
+        );
+        if !saw_any {
+            return Err(LayoutError::NoMemory);
         }
-        let nframes = PageCount::new(top.ok_or(LayoutError::NoMemory)?);
+        let nframes = PageCount::new(top.ok_or(LayoutError::NoRoom)?);
         let words = FrameBitmap::words_for(nframes);
         let bitmap_frames = PageCount::from_bytes_ceil(words as u64 * 8);
         if largest.1 <= bitmap_frames {
@@ -307,15 +395,30 @@ impl Layout {
     /// Build the bitmap in `bits`, the storage at [`Layout::home`]: the
     /// frames of `usable` are free, except those the bitmap occupies and
     /// the low ones nothing may have.
+    #[cfg(test)]
     pub fn build<'a>(
         &self,
         bits: &'a mut [u64],
         usable: impl Iterator<Item = (Pa, PageCount)>,
     ) -> FrameBitmap<'a> {
+        self.build_excluding(bits, usable, core::iter::empty)
+    }
+
+    /// Build the bitmap in `bits`, freeing only frames in `usable` that do not
+    /// overlap any region in `excluded`.
+    pub fn build_excluding<'a, J>(
+        &self,
+        bits: &'a mut [u64],
+        usable: impl Iterator<Item = (Pa, PageCount)>,
+        excluded: impl Fn() -> J,
+    ) -> FrameBitmap<'a>
+    where
+        J: IntoIterator<Item = (Pa, PageCount)>,
+    {
         let mut frames = FrameBitmap::new(bits, self.nframes);
-        for (phys, pages) in usable {
+        for_each_clean_run(usable, excluded, |phys, pages| {
             frames.release(phys.pfn(), pages);
-        }
+        });
         frames.reserve(self.home.pfn(), self.bitmap_frames);
         frames.reserve(Pfn::ZERO, LOW_RESERVED_FRAMES);
         frames
@@ -713,5 +816,53 @@ mod tests {
         f.release(p(0), c(1000));
         assert_eq!(f.free_frames(), c(64));
         assert_eq!(FrameBitmap::words_for(c(65)), 2);
+    }
+
+    #[test]
+    fn layout_excluding_carves_out_overlapping_non_ram_and_relocates_home() {
+        let mib = 1024 * 1024;
+        // One 2 MiB conventional range at 2 MiB..4 MiB, overlapped by:
+        // - a 4 KiB MMIO descriptor at its start (2 MiB),
+        // - two overlapping reserved descriptors in the middle (2.5 MiB),
+        // - a zero-page descriptor (ignored),
+        // - a descriptor covering an entire second conventional range at 6 MiB.
+        let usable = [(2 * mib, 512), (6 * mib, 64)];
+        let excluded = [
+            (2 * mib, 1),
+            (2 * mib + 200 * PAGE_SIZE, 10),
+            (2 * mib + 205 * PAGE_SIZE, 15),
+            (2 * mib + 50 * PAGE_SIZE, 0),
+            (6 * mib, 64),
+        ];
+        let to_iter = |s: &[(u64, u64)]| {
+            s.iter()
+                .map(|&(a, n)| (Pa::new(a), PageCount::new(n)))
+                .collect::<Vec<_>>()
+                .into_iter()
+        };
+        let layout = Layout::of_excluding(to_iter(&usable), || to_iter(&excluded)).unwrap();
+        // Largest clean sub-run is [2 MiB + 220 pages, 4 MiB) = 292 pages.
+        assert_eq!(layout.home, Pa::new(2 * mib + 220 * PAGE_SIZE));
+        assert_eq!(layout.nframes, c((4 * mib) / PAGE_SIZE));
+        let mut bits = vec![0u64; layout.words];
+        let mut f = layout.build_excluding(&mut bits, to_iter(&usable), || to_iter(&excluded));
+        // Clean pages: 199 (pages 1..200) + 292 (pages 220..512) - bitmap_frames (1).
+        assert_eq!(f.free_frames(), c(199 + 292 - layout.bitmap_frames.raw()));
+        // Every allocated frame must avoid the excluded PFNs.
+        let mut count = 0u64;
+        while let Some(pf) = f.alloc(c(1)) {
+            let n = pf.raw();
+            assert_ne!(n, 512, "MMIO-overlapped start page handed out");
+            assert!(
+                !(712..732).contains(&n),
+                "reserved-overlapped page {n} handed out"
+            );
+            assert!(
+                !(1536..1600).contains(&n),
+                "fully-excluded range page {n} handed out"
+            );
+            count += 1;
+        }
+        assert_eq!(count, 199 + 292 - layout.bitmap_frames.raw());
     }
 }

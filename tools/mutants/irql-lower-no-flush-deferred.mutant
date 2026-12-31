@@ -3,5 +3,5 @@
 scenario: x86_64
 fails: thread.wake-at-dispatch
 file: kernel/kcore/irql.rs
-replace:             && super::thread::has_deferred_ready(&irq)
-with:             && false
+replace:         if super::thread::has_deferred_ready(&irq) {
+with:         if false {

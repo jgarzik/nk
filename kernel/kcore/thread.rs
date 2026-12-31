@@ -3135,6 +3135,18 @@ pub(super) fn flush_deferred_ready() {
     }
 }
 
+/// Arm this processor's deferred-ready self-interrupt flag under `irq` if not
+/// already armed, returning `true` when the caller should issue the
+/// `DISPATCH_LEVEL` self-interrupt.
+#[inline]
+pub(super) fn arm_deferred_notify(irq: &arch::InterruptsOff) -> bool {
+    let dispatcher = arch::percpu().dispatcher();
+    !dispatcher.deferred_notified.get(irq) && {
+        dispatcher.deferred_notified.set(irq, true);
+        true
+    }
+}
+
 /// If this processor has deferred-ready threads and is returning to an
 /// unguarded `>= DISPATCH_LEVEL` caller outside a DPC (e.g. a WDK driver that
 /// raised `CR8` inline and may lower it inline without calling `KeLowerIrql`),

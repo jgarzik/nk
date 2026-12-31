@@ -673,10 +673,25 @@ const PROBES: &[Probe] = &[
     probe(true, MAPPED + 0xFF0, 0x1000, 1, 0, 0),
     // The second page of the range is the one that is not there.
     probe(true, MAPPED + 0x1FF0, 0x20, 1, VIOLATION, 2),
-    // Non-power-of-two alignments (0 and 3) are rejected as misaligned.
-    probe(false, LOW, 4, 0, MISALIGNED, 0),
-    probe(false, LOW, 4, 3, MISALIGNED, 0),
 ];
+
+/// Edge-case alignment probes beyond `nkc-seh` (Windows free-build mask
+/// `address & (alignment.wrapping_sub(1) as usize)`): alignment `0` wraps to
+/// `0xFFFF_FFFF` and raises `STATUS_DATATYPE_MISALIGNMENT` without panicking,
+/// while a non-power-of-two alignment such as `12` passes when `LOW & 11 == 0`.
+extern "C" fn probe_zero_align(_: usize) {
+    // SAFETY: `ProbeForRead` takes any arguments.
+    unsafe {
+        arch::seh::nk_entry_ProbeForRead(core::ptr::without_provenance_mut(LOW as usize), 4, 0);
+    }
+}
+
+extern "C" fn probe_non_pow2_aligned(_: usize) {
+    // SAFETY: `ProbeForRead` takes any arguments.
+    unsafe {
+        arch::seh::nk_entry_ProbeForRead(core::ptr::without_provenance_mut(LOW as usize), 4, 12);
+    }
+}
 
 /// Make the probe `PROBES[index]`, the way a driver calls it.
 extern "C" fn probe_body(index: usize) {
@@ -718,6 +733,12 @@ fn probe_test() -> Result<usize, &'static str> {
     }
     crate::memory::user::unmap_pages(MAPPED, 2);
     let cases = verdict?;
+    raises(probe_zero_align, 0, MISALIGNED)
+        .map_err(|_| "ProbeForRead(LOW, 4, 0) did not raise STATUS_DATATYPE_MISALIGNMENT")?;
+    // SAFETY: `nk_seh_try` runs `probe_non_pow2_aligned` and returns 0 if no exception is raised.
+    if unsafe { nk_seh_try(probe_non_pow2_aligned, 0, 8) } != 0 {
+        return Err("ProbeForRead(LOW, 4, 12) unexpectedly raised");
+    }
     raises(
         mdl_nonpaged_user_map,
         0,
@@ -725,7 +746,7 @@ fn probe_test() -> Result<usize, &'static str> {
     )
     .map_err(|_| "MmMapLockedPagesSpecifyCache(UserMode) on nonpaged-pool MDL did not raise")?;
     smap_context_switch_test()?;
-    Ok(cases + 2)
+    Ok(cases + 4)
 }
 
 /// Whether hardware SMAP (x86-64) or PAN (arm64) is active on this CPU.

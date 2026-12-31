@@ -35,17 +35,27 @@ pub(in crate::kcore) fn raise(new: u8) -> u8 {
 pub(in crate::kcore) fn lower_below_dispatch(new: u8) {
     loop {
         let irq = arch::InterruptsOff::new();
-        if irq.were_enabled()
-            && super::thread::has_deferred_ready(&irq)
-            && super::percpu::PerCpu::held_depth(&irq) == 0
-        {
-            if current() > DISPATCH_LEVEL {
-                // SAFETY: lowering from `> DISPATCH_LEVEL` to `DISPATCH_LEVEL` to flush.
-                unsafe { arch::set_irql(DISPATCH_LEVEL) };
+        if super::thread::has_deferred_ready(&irq) {
+            if irq.were_enabled() && super::percpu::PerCpu::held_depth(&irq) == 0 {
+                if current() > DISPATCH_LEVEL {
+                    // SAFETY: lowering from `> DISPATCH_LEVEL` to `DISPATCH_LEVEL` to flush.
+                    unsafe { arch::set_irql(DISPATCH_LEVEL) };
+                }
+                drop(irq);
+                super::thread::flush_deferred_ready();
+                continue;
             }
+            // Interrupts are masked or a spinlock is still held: pend the
+            // `DISPATCH_LEVEL` self-interrupt so deferred wakes flush as soon
+            // as interrupts are re-enabled and IRQL permits delivery.
+            let notify = super::thread::arm_deferred_notify(&irq);
+            // SAFETY: caller verified `new <= current()`.
+            unsafe { arch::set_irql(new) };
             drop(irq);
-            super::thread::flush_deferred_ready();
-            continue;
+            if notify {
+                arch::self_interrupt(arch::DPC.0);
+            }
+            break;
         }
         // SAFETY: caller verified `new <= current()`.
         unsafe { arch::set_irql(new) };
