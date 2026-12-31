@@ -6,12 +6,12 @@
 //! mappings would break them. So the loader keeps firmware's attribute
 //! register and looks up which indices mean "normal" and "device" memory.
 
-use nk_bootinfo::{BootInfo, Serial};
-use nk_memory::Pa;
-use nk_memory::pt::{self, MairError};
+use nk_lib::bootinfo::{BootInfo, Serial};
+use nk_lib::memory::Pa;
+use nk_lib::memory::pt::{self, MairError};
 
 pub(crate) const NAME: &str = "aarch64";
-pub(crate) const MACHINE: u16 = nk_pe::MACHINE_ARM64;
+pub(crate) const MACHINE: u16 = nk_lib::pe::MACHINE_ARM64;
 
 pub(crate) type PtArch = pt::Aarch64;
 

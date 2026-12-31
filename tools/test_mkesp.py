@@ -11,7 +11,7 @@ import mkesp
 import negpe
 
 MANIFEST = tomllib.loads((mkesp.ROOT / "fixtures" / "manifest.toml").read_text())["fixture"]
-BOOTINFO = (mkesp.ROOT / "lib" / "bootinfo" / "lib.rs").read_text()
+BOOTINFO = (mkesp.ROOT / "lib" / "bootinfo" / "mod.rs").read_text()
 
 
 def limit(name):

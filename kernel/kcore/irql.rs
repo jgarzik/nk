@@ -7,7 +7,7 @@
 //! every change.
 
 use crate::arch;
-use nk_kcore::Violation;
+use crate::lib::kcore::Violation;
 pub(crate) use nk_ntabi::pcr::{DISPATCH_LEVEL, HIGH_LEVEL, PASSIVE_LEVEL};
 
 pub(crate) fn current() -> u8 {
@@ -21,7 +21,7 @@ pub(crate) fn current() -> u8 {
 /// guard stacks; all other kernel code must use [`raise_to`] or [`at`].
 pub(in crate::kcore) fn raise(new: u8) -> u8 {
     let old = current();
-    if let Err(v) = nk_kcore::check_raise(old, new) {
+    if let Err(v) = crate::lib::kcore::check_raise(old, new) {
         violation(v);
     }
     // SAFETY: `check_raise` verified `new >= old`.
@@ -35,7 +35,7 @@ pub(in crate::kcore) fn raise(new: u8) -> u8 {
 /// Restricted to `crate::kcore`; all other kernel code lowers IRQL by dropping
 /// [`Raised`] or returning from [`at`].
 pub(in crate::kcore) fn lower(new: u8) {
-    if let Err(v) = nk_kcore::check_lower(current(), new) {
+    if let Err(v) = crate::lib::kcore::check_lower(current(), new) {
         violation(v);
     }
     // SAFETY: `check_lower` verified `new <= current`.
@@ -71,7 +71,7 @@ pub(crate) fn raise_to(level: u8) -> Raised {
         let res = {
             let irq = arch::InterruptsOff::new();
             let old = current();
-            if let Err(v) = nk_kcore::check_raise(old, level) {
+            if let Err(v) = crate::lib::kcore::check_raise(old, level) {
                 Err(v)
             } else {
                 let held_depth =
@@ -100,7 +100,7 @@ pub(crate) fn raise_to(level: u8) -> Raised {
     }
 
     let old = current();
-    if let Err(v) = nk_kcore::check_raise(old, level) {
+    if let Err(v) = crate::lib::kcore::check_raise(old, level) {
         violation(v);
     }
     match super::thread::with_apc_irql_stack(|s| s.push(old)) {
@@ -165,7 +165,7 @@ impl Drop for Raised {
                 } else {
                     match super::percpu::PerCpu::irql_pop(&irq, self.token) {
                         Ok(old) => {
-                            if let Err(v) = nk_kcore::check_lower(current(), old) {
+                            if let Err(v) = crate::lib::kcore::check_lower(current(), old) {
                                 Some(v)
                             } else {
                                 super::percpu::PerCpu::spin_guard_leave_masked(&irq);

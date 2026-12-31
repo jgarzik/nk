@@ -1,12 +1,12 @@
 //! Security: SIDs, ACLs, security descriptors, tokens, impersonation,
 //! privilege checks, and DACL access enforcement (`SeAccessCheck`).
 //!
-//! Pure byte-layout, validation, and access-evaluation rules live in `nk_security`
-//! (host-tested). This module owns the kernel's `TOKEN_TYPE` objects,
-//! thread impersonation and `SeTokenCanImpersonate` enforcement,
-//! well-known SIDs and privileges (`SeExports`), and the `Nt*Token` /
-//! `NtAccessCheck*` system service interiors (with boundary capture in
-//! `syscall::capture` and `security::syscalls`).
+//! Pure byte-layout, validation, and access-evaluation rules live in
+//! `crate::lib::security` (host-tested). This module owns the kernel's
+//! `TOKEN_TYPE` objects, thread impersonation and `SeTokenCanImpersonate`
+//! enforcement, well-known SIDs and privileges (`SeExports`), and the
+//! `Nt*Token` / `NtAccessCheck*` system service interiors (with boundary
+//! capture in `syscall::capture` and `security::syscalls`).
 
 #![allow(non_snake_case, non_upper_case_globals)]
 
@@ -22,22 +22,23 @@ pub(crate) mod syscalls;
 pub(crate) mod token;
 pub(crate) mod zwtoken;
 
+use crate::lib::security::descriptor::replaced_relative;
+use crate::lib::security::{AclError, Parts};
 use crate::memory::pool;
 use alloc::vec::Vec;
 use core::ffi::c_void;
 use nk_ntabi::se::{LUID, PSID, SE_EXPORTS, SECURITY_DESCRIPTOR};
 use nk_ntabi::status::*;
-use nk_security::{AclError, Parts};
 
 /// Pool tag of captured security descriptors.
 const TAG: u32 = u32::from_le_bytes(*b"SeSc");
 
 /// A well-known SID's bytes, aligned as a SID is.
 #[repr(C, align(4))]
-struct Sid([u8; nk_security::SID_MAX_SIZE]);
+struct Sid([u8; crate::lib::security::SID_MAX_SIZE]);
 
 const fn well_known(authority: u8, sub_authorities: &[u32]) -> Sid {
-    Sid(nk_security::sid(authority, sub_authorities).0)
+    Sid(crate::lib::security::sid(authority, sub_authorities).0)
 }
 
 const fn at(sid: &'static Sid) -> PSID {
@@ -219,7 +220,7 @@ pub(crate) static SePublicDefaultDacl: crate::export::Variable<&'static StaticAc
 /// `sid` points to a SID's first two bytes at least.
 unsafe fn sid_length(sid: *const u8) -> usize {
     // SAFETY: per the contract.
-    nk_security::sid_length(usize::from(unsafe { sid.wrapping_add(1).read() }))
+    crate::lib::security::sid_length(usize::from(unsafe { sid.wrapping_add(1).read() }))
 }
 
 /// The length an ACL says it has.
@@ -253,7 +254,7 @@ pub(crate) unsafe fn copied(from: *const u8, len: usize) -> Option<Vec<u8>> {
 unsafe fn parts_of(sd: *const u8) -> (u16, [*const u8; 4]) {
     // SAFETY: per the contract: `Control` is at byte offset +2 of any security descriptor.
     let control = unsafe { sd.wrapping_add(2).cast::<u16>().read_unaligned() };
-    let mut parts = if control & nk_security::SE_SELF_RELATIVE != 0 {
+    let mut parts = if control & crate::lib::security::SE_SELF_RELATIVE != 0 {
         [4, 8, 12, 16].map(|field| {
             // SAFETY: a self-relative descriptor stores four 32-bit offsets at +4..+20.
             match unsafe { sd.wrapping_add(field).cast::<u32>().read_unaligned() } {
@@ -267,10 +268,10 @@ unsafe fn parts_of(sd: *const u8) -> (u16, [*const u8; 4]) {
             unsafe { sd.wrapping_add(field).cast::<*const u8>().read_unaligned() }
         })
     };
-    if control & nk_security::SE_SACL_PRESENT == 0 {
+    if control & crate::lib::security::SE_SACL_PRESENT == 0 {
         parts[2] = core::ptr::null();
     }
-    if control & nk_security::SE_DACL_PRESENT == 0 {
+    if control & crate::lib::security::SE_DACL_PRESENT == 0 {
         parts[3] = core::ptr::null();
     }
     (control, parts)
@@ -279,10 +280,10 @@ unsafe fn parts_of(sd: *const u8) -> (u16, [*const u8; 4]) {
 /// Validated owned copies of a descriptor's parts.
 pub(crate) struct Copies {
     pub(crate) control: u16,
-    pub(crate) owner: Option<nk_security::Sid>,
-    pub(crate) group: Option<nk_security::Sid>,
-    pub(crate) sacl: Option<nk_security::Acl>,
-    pub(crate) dacl: Option<nk_security::Acl>,
+    pub(crate) owner: Option<crate::lib::security::Sid>,
+    pub(crate) group: Option<crate::lib::security::Sid>,
+    pub(crate) sacl: Option<crate::lib::security::Acl>,
+    pub(crate) dacl: Option<crate::lib::security::Acl>,
 }
 
 impl Copies {
@@ -319,10 +320,11 @@ impl Copies {
             return Ok(all.selected(info_mask));
         }
         const PART_BITS: [u32; 4] = [
-            nk_security::OWNER_SECURITY_INFORMATION,
-            nk_security::GROUP_SECURITY_INFORMATION,
-            nk_security::SACL_SECURITY_INFORMATION | nk_security::LABEL_SECURITY_INFORMATION,
-            nk_security::DACL_SECURITY_INFORMATION,
+            crate::lib::security::OWNER_SECURITY_INFORMATION,
+            crate::lib::security::GROUP_SECURITY_INFORMATION,
+            crate::lib::security::SACL_SECURITY_INFORMATION
+                | crate::lib::security::LABEL_SECURITY_INFORMATION,
+            crate::lib::security::DACL_SECURITY_INFORMATION,
         ];
         // SAFETY: `sd` points to a readable security descriptor header.
         let (control, at) = unsafe { parts_of(sd) };
@@ -337,13 +339,13 @@ impl Copies {
             if i < 2 {
                 // SAFETY: `part` points to a readable SID header in `sd`.
                 let len = unsafe { sid_length(part) };
-                if len > nk_security::SID_MAX_SIZE {
+                if len > crate::lib::security::SID_MAX_SIZE {
                     return Err(nk_ntabi::nt_err!(STATUS_INVALID_SID));
                 }
                 // SAFETY: `part` is readable for `len` bytes.
                 let bytes = unsafe { copied(part, len) }
                     .ok_or(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES))?;
-                let sid = nk_security::Sid::from_vec(bytes)
+                let sid = crate::lib::security::Sid::from_vec(bytes)
                     .ok_or(nk_ntabi::nt_err!(STATUS_INVALID_SID))?;
                 if i == 0 {
                     owner = Some(sid);
@@ -353,13 +355,13 @@ impl Copies {
             } else {
                 // SAFETY: `part` points to a readable ACL header in `sd`.
                 let len = unsafe { acl_length(part) };
-                if len < nk_security::ACL_HEADER {
+                if len < crate::lib::security::ACL_HEADER {
                     return Err(nk_ntabi::nt_err!(STATUS_INVALID_ACL));
                 }
                 // SAFETY: `part` is readable for `len` bytes.
                 let bytes = unsafe { copied(part, len) }
                     .ok_or(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES))?;
-                let acl = nk_security::Acl::from_vec(bytes)
+                let acl = crate::lib::security::Acl::from_vec(bytes)
                     .ok_or(nk_ntabi::nt_err!(STATUS_INVALID_ACL))?;
                 if i == 2 {
                     sacl = Some(acl);
@@ -384,25 +386,25 @@ impl Copies {
             control: self.control,
             owner: self
                 .owner
-                .filter(|_| has(nk_security::OWNER_SECURITY_INFORMATION)),
+                .filter(|_| has(crate::lib::security::OWNER_SECURITY_INFORMATION)),
             group: self
                 .group
-                .filter(|_| has(nk_security::GROUP_SECURITY_INFORMATION)),
+                .filter(|_| has(crate::lib::security::GROUP_SECURITY_INFORMATION)),
             sacl: self.sacl.filter(|_| {
-                has(nk_security::SACL_SECURITY_INFORMATION
-                    | nk_security::LABEL_SECURITY_INFORMATION)
+                has(crate::lib::security::SACL_SECURITY_INFORMATION
+                    | crate::lib::security::LABEL_SECURITY_INFORMATION)
             }),
             dacl: self
                 .dacl
-                .filter(|_| has(nk_security::DACL_SECURITY_INFORMATION)),
+                .filter(|_| has(crate::lib::security::DACL_SECURITY_INFORMATION)),
         }
     }
 
     /// All four `SECURITY_INFORMATION` component bits (`OWNER | GROUP | SACL | DACL`).
-    pub(crate) const ALL_PARTS: u32 = nk_security::OWNER_SECURITY_INFORMATION
-        | nk_security::GROUP_SECURITY_INFORMATION
-        | nk_security::SACL_SECURITY_INFORMATION
-        | nk_security::DACL_SECURITY_INFORMATION;
+    pub(crate) const ALL_PARTS: u32 = crate::lib::security::OWNER_SECURITY_INFORMATION
+        | crate::lib::security::GROUP_SECURITY_INFORMATION
+        | crate::lib::security::SACL_SECURITY_INFORMATION
+        | crate::lib::security::DACL_SECURITY_INFORMATION;
 
     /// # Safety
     /// `sd` points to a security descriptor whose parts are where it
@@ -415,27 +417,27 @@ impl Copies {
     /// Decode owned validated copies of the parts of a self-relative security
     /// descriptor byte slice (such as [`crate::object::security::SdRef::bytes`]).
     pub(crate) fn from_relative(bytes: &[u8]) -> Option<Self> {
-        let p = nk_security::parse_relative(bytes)?;
+        let p = crate::lib::security::parse_relative(bytes)?;
         let owner = match p.owner() {
-            Some(s) => Some(nk_security::Sid::from_vec(
+            Some(s) => Some(crate::lib::security::Sid::from_vec(
                 crate::rt::try_clone_slice(s).ok()?,
             )?),
             None => None,
         };
         let group = match p.group() {
-            Some(s) => Some(nk_security::Sid::from_vec(
+            Some(s) => Some(crate::lib::security::Sid::from_vec(
                 crate::rt::try_clone_slice(s).ok()?,
             )?),
             None => None,
         };
         let sacl = match p.sacl() {
-            Some(a) => Some(nk_security::Acl::from_vec(
+            Some(a) => Some(crate::lib::security::Acl::from_vec(
                 crate::rt::try_clone_slice(a).ok()?,
             )?),
             None => None,
         };
         let dacl = match p.dacl() {
-            Some(a) => Some(nk_security::Acl::from_vec(
+            Some(a) => Some(crate::lib::security::Acl::from_vec(
                 crate::rt::try_clone_slice(a).ok()?,
             )?),
             None => None,
@@ -452,10 +454,18 @@ impl Copies {
     pub(crate) fn parts(&self) -> Parts<'_> {
         Parts::new(
             self.control,
-            self.owner.as_ref().map(nk_security::Sid::as_sid_ref),
-            self.group.as_ref().map(nk_security::Sid::as_sid_ref),
-            self.sacl.as_ref().map(nk_security::Acl::as_acl_ref),
-            self.dacl.as_ref().map(nk_security::Acl::as_acl_ref),
+            self.owner
+                .as_ref()
+                .map(crate::lib::security::Sid::as_sid_ref),
+            self.group
+                .as_ref()
+                .map(crate::lib::security::Sid::as_sid_ref),
+            self.sacl
+                .as_ref()
+                .map(crate::lib::security::Acl::as_acl_ref),
+            self.dacl
+                .as_ref()
+                .map(crate::lib::security::Acl::as_acl_ref),
         )
     }
 
@@ -483,7 +493,7 @@ impl Copies {
 /// `sd` points to a security descriptor.
 unsafe fn known_revision(sd: *const u8) -> bool {
     // SAFETY: per the contract.
-    unsafe { sd.read() == nk_security::SECURITY_DESCRIPTOR_REVISION }
+    unsafe { sd.read() == crate::lib::security::SECURITY_DESCRIPTOR_REVISION }
 }
 
 /// The ACL `which` (2 SACL, 3 DACL) of a descriptor: whether it is
@@ -568,7 +578,7 @@ unsafe fn set_sid(
     // SAFETY: `sd` points to a readable `SECURITY_DESCRIPTOR`.
     let bits = unsafe { control.read_unaligned() };
     // Only an absolute descriptor has a pointer to set.
-    if bits & nk_security::SE_SELF_RELATIVE != 0 {
+    if bits & crate::lib::security::SE_SELF_RELATIVE != 0 {
         return STATUS_INVALID_SECURITY_DESCR;
     }
     // SAFETY: `field` points to the writable `Owner` or `Group` slot of `sd`.
@@ -591,10 +601,10 @@ unsafe fn set_sid(
 pub(crate) unsafe fn sd_length_raw(sd: *const c_void) -> u32 {
     // SAFETY: caller guarantees `sd` points to a readable security descriptor.
     let (control, parts) = unsafe { parts_of(sd.cast()) };
-    let mut length = if control & nk_security::SE_SELF_RELATIVE != 0 {
-        nk_security::RELATIVE_HEADER
+    let mut length = if control & crate::lib::security::SE_SELF_RELATIVE != 0 {
+        crate::lib::security::RELATIVE_HEADER
     } else {
-        nk_security::ABSOLUTE_SIZE
+        crate::lib::security::ABSOLUTE_SIZE
     };
     for (i, &part) in parts.iter().enumerate() {
         if !part.is_null() {
@@ -605,7 +615,7 @@ pub(crate) unsafe fn sd_length_raw(sd: *const c_void) -> u32 {
                 // SAFETY: non-null ACL part is readable per caller contract.
                 unsafe { acl_length(part) }
             };
-            length += nk_security::aligned(part_len);
+            length += crate::lib::security::aligned(part_len);
         }
     }
     u32::try_from(length).unwrap_or(u32::MAX)
@@ -624,7 +634,7 @@ unsafe fn add_access_allowed_ace_raw(
     sid: PSID,
 ) -> NTSTATUS {
     // SAFETY: caller guarantees `acl` points to a readable ACL header.
-    let room = unsafe { acl_length(acl) }.max(nk_security::ACL_HEADER);
+    let room = unsafe { acl_length(acl) }.max(crate::lib::security::ACL_HEADER);
     // SAFETY: caller guarantees `acl` is readable for `room` bytes.
     let Some(mut list) = (unsafe { copied(acl, room) }) else {
         return STATUS_INSUFFICIENT_RESOURCES;
@@ -640,7 +650,7 @@ unsafe fn add_access_allowed_ace_raw(
         reason = "ACE_HEADER::AceFlags is 8-bit; NT DDI passes AceFlags in a ULONG"
     )]
     let ace_flags = flags as u8;
-    match nk_security::add_access_allowed_ex(&mut list, revision, ace_flags, mask, &who) {
+    match crate::lib::security::add_access_allowed_ex(&mut list, revision, ace_flags, mask, &who) {
         Ok(()) => {
             // SAFETY: caller guarantees `acl` is writable for `list.len() == room` bytes.
             unsafe { core::ptr::copy_nonoverlapping(list.as_ptr(), acl, list.len()) };
@@ -664,7 +674,7 @@ fn acl_status(e: AclError) -> NTSTATUS {
 /// Whether `sid` is an enabled SID of `token` and, for a restricted
 /// token that is not write-restricted, also an enabled restricting SID
 /// (`RtlCheckTokenMembership`'s answer).
-pub(crate) fn token_is_member(token: &nk_security::token::Token, sid: &[u8]) -> bool {
+pub(crate) fn token_is_member(token: &crate::lib::security::token::Token, sid: &[u8]) -> bool {
     (token.has_sid(sid, false) || token.has_appcontainer_sid(sid, false))
         && (!token.is_restricted()
             || token.write_restricted
@@ -676,8 +686,8 @@ pub(crate) fn token_is_member(token: &nk_security::token::Token, sid: &[u8]) -> 
 ///
 /// Non-AppContainer tokens (SYSTEM/standard desktop) grant capabilities
 /// (`Ok(true)`); AppContainer tokens derive `(group_sid, capability_sid)` via
-/// `nk_security::capability::derive` and require an enabled matching capability
-/// or group SID.
+/// `crate::lib::security::capability::derive` and require an enabled matching
+/// capability or group SID.
 pub(crate) fn check_token_capability(
     token_handle: nk_ntabi::ob::Handle,
     capability_name: &[u16],
@@ -701,9 +711,9 @@ pub(crate) fn check_token_capability(
     let upper: Vec<u16> = capability_name
         .iter()
         .copied()
-        .map(nk_rtl::upcase::upcase_char)
+        .map(crate::lib::rtl::upcase::upcase_char)
         .collect();
-    let (group_sid, cap_sid) = nk_security::capability::derive(&upper);
+    let (group_sid, cap_sid) = crate::lib::security::capability::derive(&upper);
     Ok(tok.has_capability(&cap_sid) || tok.has_sid(&group_sid, false))
 }
 
@@ -741,7 +751,7 @@ pub(super) fn query_security_object_bytes(
     }
     let (held, _) = crate::object::handle::reference_for(handle.as_u64(), None, req_access, rq)?;
     let encode_filtered = |c: &Copies| -> Option<Vec<u8>> {
-        nk_security::descriptor::selected_relative(&c.parts(), security_information).ok()
+        crate::lib::security::descriptor::selected_relative(&c.parts(), security_information).ok()
     };
     let ty = held.object_type();
     let proc = ty.security_procedure();
@@ -821,12 +831,12 @@ pub(super) fn set_security_object_captured(
     let check_relabel_caller = if rq.is_user() && (information & LABEL_SECURITY_INFORMATION) != 0 {
         let tok = token::snapshot_current_effective();
         let caller_il = tok.as_ref().map_or(0, |t| t.effective_integrity_level());
-        let can_relabel = tok
-            .as_ref()
-            .is_some_and(|t| t.privilege_enabled(nk_security::token::SE_RELABEL_PRIVILEGE));
+        let can_relabel = tok.as_ref().is_some_and(|t| {
+            t.privilege_enabled(crate::lib::security::token::SE_RELABEL_PRIVILEGE)
+        });
         if !can_relabel {
             if let Some(sacl) = captured.parts().sacl()
-                && nk_security::acl::aces(sacl)
+                && crate::lib::security::acl::aces(sacl)
                     .filter_map(|a| a.mandatory_label())
                     .any(|(_, rid)| rid > caller_il)
             {
@@ -845,10 +855,10 @@ pub(super) fn set_security_object_captured(
     let st = crate::kcore::seh::drop_on_unwind((body, kblock), |(body, kblock)| {
         if let Some(caller_il) = check_relabel_caller {
             let existing_il = if let Some(sd) = body.security_descriptor() {
-                nk_security::parse_relative(sd.bytes())
-                    .map_or(nk_security::token::SECURITY_MANDATORY_MEDIUM_RID, |p| {
-                        nk_security::access::mandatory_label(&p.present()).0
-                    })
+                crate::lib::security::parse_relative(sd.bytes()).map_or(
+                    crate::lib::security::token::SECURITY_MANDATORY_MEDIUM_RID,
+                    |p| crate::lib::security::access::mandatory_label(&p.present()).0,
+                )
             } else {
                 let proc = body.object_type().security_procedure();
                 if proc.is_some() {
@@ -856,12 +866,13 @@ pub(super) fn set_security_object_captured(
                         .ok()
                         .flatten()
                         .and_then(|bytes| {
-                            nk_security::parse_relative(&bytes)
-                                .map(|p| nk_security::access::mandatory_label(&p.present()).0)
+                            crate::lib::security::parse_relative(&bytes).map(|p| {
+                                crate::lib::security::access::mandatory_label(&p.present()).0
+                            })
                         })
-                        .unwrap_or(nk_security::token::SECURITY_MANDATORY_MEDIUM_RID)
+                        .unwrap_or(crate::lib::security::token::SECURITY_MANDATORY_MEDIUM_RID)
                 } else {
-                    nk_security::token::SECURITY_MANDATORY_MEDIUM_RID
+                    crate::lib::security::token::SECURITY_MANDATORY_MEDIUM_RID
                 }
             };
             if existing_il > caller_il {
@@ -898,15 +909,15 @@ pub(crate) unsafe fn prepare_security_update(
         let mapping = access::mapping_of_ref(&unsafe { generic_mapping.read_unaligned() });
         if (information & 0x0000_0008) != 0
             && let Some(ref sacl) = new.sacl
-            && let Some(mapped) = nk_security::acl::applied(sacl, &mapping)
-            && let Some(valid) = nk_security::Acl::from_vec(mapped)
+            && let Some(mapped) = crate::lib::security::acl::applied(sacl, &mapping)
+            && let Some(valid) = crate::lib::security::Acl::from_vec(mapped)
         {
             new.sacl = Some(valid);
         }
         if (information & 0x0000_0004) != 0
             && let Some(ref dacl) = new.dacl
-            && let Some(mapped) = nk_security::acl::applied(dacl, &mapping)
-            && let Some(valid) = nk_security::Acl::from_vec(mapped)
+            && let Some(mapped) = crate::lib::security::acl::applied(dacl, &mapping)
+            && let Some(valid) = crate::lib::security::Acl::from_vec(mapped)
         {
             new.dacl = Some(valid);
         }
@@ -930,9 +941,8 @@ pub(crate) unsafe fn merge_sd_block(
         // SAFETY: `old` is a live self-relative security descriptor per caller contract.
         unsafe { Copies::of(old) }?
     };
-    let bytes =
-        nk_security::descriptor::replaced_relative(&old.parts(), &new.parts(), information).ok()?;
-    Copies::block(&nk_security::parse_relative(&bytes)?).map(pool::PoolBlock::into_raw)
+    let bytes = replaced_relative(&old.parts(), &new.parts(), information).ok()?;
+    Copies::block(&crate::lib::security::parse_relative(&bytes)?).map(pool::PoolBlock::into_raw)
 }
 
 /// Default `SET_SECURITY_DESCRIPTOR` implementation for objects backed by the
@@ -961,11 +971,10 @@ pub(crate) unsafe fn set_default_object_security(
                 None => return Err(STATUS_INSUFFICIENT_RESOURCES),
             },
         };
-        nk_security::descriptor::replaced_relative(&old.parts(), &new.parts(), information)
-            .map_err(|e| match e {
-                nk_security::descriptor::SetError::NoMemory => STATUS_INSUFFICIENT_RESOURCES,
-                _ => STATUS_INVALID_ACL,
-            })?
+        replaced_relative(&old.parts(), &new.parts(), information).map_err(|e| match e {
+            crate::lib::security::descriptor::SetError::NoMemory => STATUS_INSUFFICIENT_RESOURCES,
+            _ => STATUS_INVALID_ACL,
+        })?
     };
     drop(old_ref);
     let bytes = merged;
@@ -1196,30 +1205,31 @@ fn assign_sd(
     explicit: Option<&Copies>,
     is_directory: bool,
     mapping: &nk_ntabi::ob::GENERIC_MAPPING,
-    token: &nk_security::token::Token,
+    token: &crate::lib::security::token::Token,
     kernel_mode: bool,
 ) -> Result<Vec<u8>, NtError> {
     let parent_copies = parent_sd.and_then(|psd| Copies::from_relative(psd.bytes()));
     let parent_parts = parent_copies.as_ref().map(Copies::parts);
     let explicit_parts = explicit.map(Copies::parts);
     let generic_mapping = access::mapping_of_ref(mapping);
-    let assigned = nk_security::assign::assign_security(&nk_security::assign::Creation {
-        parent: parent_parts.as_ref(),
-        explicit: explicit_parts.as_ref(),
-        token,
-        is_directory,
-        mapping: generic_mapping,
-        kernel_mode,
-    });
+    let assigned =
+        crate::lib::security::assign::assign_security(&crate::lib::security::assign::Creation {
+            parent: parent_parts.as_ref(),
+            explicit: explicit_parts.as_ref(),
+            token,
+            is_directory,
+            mapping: generic_mapping,
+            kernel_mode,
+        });
     match assigned {
         Ok(bytes) => Ok(bytes),
-        Err(nk_security::assign::AssignError::InvalidOwner) => {
+        Err(crate::lib::security::assign::AssignError::InvalidOwner) => {
             Err(nk_ntabi::nt_err!(STATUS_INVALID_OWNER))
         }
-        Err(nk_security::assign::AssignError::PrivilegeNotHeld) => {
+        Err(crate::lib::security::assign::AssignError::PrivilegeNotHeld) => {
             Err(nk_ntabi::nt_err!(STATUS_PRIVILEGE_NOT_HELD))
         }
-        Err(nk_security::assign::AssignError::InvalidAcl) => {
+        Err(crate::lib::security::assign::AssignError::InvalidAcl) => {
             Err(nk_ntabi::nt_err!(STATUS_INVALID_ACL))
         }
     }
@@ -1259,7 +1269,7 @@ pub(crate) unsafe fn assign_default_sd(body: *mut u8, is_directory: bool) -> boo
 /// `Everyone` (`S-1-1-0`) gets `DIRECTORY_QUERY | DIRECTORY_TRAVERSE |
 /// READ_CONTROL` (`0x0002_0003`).
 pub(crate) fn public_directory_sd() -> Option<Vec<u8>> {
-    nk_security::sddl::parse(
+    crate::lib::security::sddl::parse(
         "O:BAG:SYD:P(A;;0x000F000F;;;SY)(A;;0x000F000F;;;BA)(A;;0x00020003;;;WD)",
     )
     .ok()
@@ -1271,7 +1281,7 @@ pub(crate) fn public_directory_sd() -> Option<Vec<u8>> {
 /// `WRITE_RESTRICTED` services (`WD` / `S-1-5-33`) can open and create
 /// synchronization objects.
 pub(crate) fn base_named_objects_sd() -> Option<Vec<u8>> {
-    nk_security::sddl::parse(
+    crate::lib::security::sddl::parse(
         "O:BAG:SYD:P(A;;0x000F000F;;;SY)(A;;0x000F000F;;;BA)(A;;0x0002000F;;;WD)(A;;0x00000002;;;RC)",
     )
     .ok()
@@ -1284,7 +1294,7 @@ pub(crate) fn subject_has_traverse_privilege() -> bool {
         return true;
     };
     cur.effective_token().is_some_and(|(tok, _)| {
-        tok.privilege_enabled(nk_security::token::SE_CHANGE_NOTIFY_PRIVILEGE)
+        tok.privilege_enabled(crate::lib::security::token::SE_CHANGE_NOTIFY_PRIVILEGE)
     })
 }
 
@@ -1361,17 +1371,34 @@ pub(crate) fn default_device_sd() -> Option<pool::PoolBlock> {
     const DEFAULT_DACL_LEN: usize = 72;
     const DEFAULT_DACL_LEN_U16: u16 = 72;
     let mut acl = [0u8; DEFAULT_DACL_LEN];
-    acl[0] = nk_security::ACL_REVISION;
+    acl[0] = crate::lib::security::ACL_REVISION;
     acl[2..4].copy_from_slice(&DEFAULT_DACL_LEN_U16.to_le_bytes());
-    let rev = u32::from(nk_security::ACL_REVISION);
-    nk_security::add_access_allowed(&mut acl, rev, all, &nk_security::token::LOCAL_SYSTEM).ok()?;
-    nk_security::add_access_allowed(&mut acl, rev, all, &nk_security::token::ADMINISTRATORS)
-        .ok()?;
-    nk_security::add_access_allowed(&mut acl, rev, read_exec, &nk_security::token::WORLD).ok()?;
-    let parts = nk_security::Parts::try_from_slices(
-        nk_security::SE_DACL_PRESENT,
-        Some(&nk_security::token::LOCAL_SYSTEM),
-        Some(&nk_security::token::LOCAL_SYSTEM),
+    let rev = u32::from(crate::lib::security::ACL_REVISION);
+    crate::lib::security::add_access_allowed(
+        &mut acl,
+        rev,
+        all,
+        &crate::lib::security::token::LOCAL_SYSTEM,
+    )
+    .ok()?;
+    crate::lib::security::add_access_allowed(
+        &mut acl,
+        rev,
+        all,
+        &crate::lib::security::token::ADMINISTRATORS,
+    )
+    .ok()?;
+    crate::lib::security::add_access_allowed(
+        &mut acl,
+        rev,
+        read_exec,
+        &crate::lib::security::token::WORLD,
+    )
+    .ok()?;
+    let parts = crate::lib::security::Parts::try_from_slices(
+        crate::lib::security::SE_DACL_PRESENT,
+        Some(&crate::lib::security::token::LOCAL_SYSTEM),
+        Some(&crate::lib::security::token::LOCAL_SYSTEM),
         None,
         Some(&acl),
     )

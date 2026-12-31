@@ -4,17 +4,17 @@
 
 use super::super::image::*;
 use crate::executive::locale::{interface_language, system_language};
+use crate::lib::pe::resources::{self, ResourceError};
 use crate::loader;
 use core::ffi::c_void;
 use nk_ntabi::io::UNICODE_STRING;
 use nk_ntabi::status::*;
-use nk_pe::resources::{self, ResourceError};
 
 /// [`RtlFindMessage`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-rtlfindmessage):
 /// the entry of message `message_id` in the message table of the
 /// image loaded at `dll_handle`: the resource of type
 /// `message_table_id` (`RT_MESSAGETABLE`), name 1, in the language
-/// asked for or one Windows falls back to (`nk_pe::resources`). The
+/// asked for or one Windows falls back to (`crate::lib::pe::resources`). The
 /// entry is in the image, and is the caller's to read while the image
 /// is loaded.
 ///
@@ -46,7 +46,7 @@ pub(crate) unsafe extern "C" fn RtlFindMessage(
         if module.base != base {
             return Err(STATUS_RESOURCE_DATA_NOT_FOUND);
         }
-        let Ok(headers) = nk_pe::image_headers(image) else {
+        let Ok(headers) = crate::lib::pe::image_headers(image) else {
             return Err(STATUS_RESOURCE_DATA_NOT_FOUND);
         };
         #[expect(
@@ -122,11 +122,11 @@ pub(crate) unsafe extern "C" fn RtlFindExportedRoutineByName(
         if module.base != base {
             return None;
         }
-        let headers = nk_pe::image_headers(image).ok()?;
-        let dir = headers.dir(nk_pe::DIR_EXPORT);
-        let exports = nk_pe::exports::Exports::parse(image, dir).ok()??;
+        let headers = crate::lib::pe::image_headers(image).ok()?;
+        let dir = headers.dir(crate::lib::pe::DIR_EXPORT);
+        let exports = crate::lib::pe::exports::Exports::parse(image, dir).ok()??;
         match exports.by_name(name) {
-            Ok(Some(nk_pe::exports::Export::Rva(rva))) => Some(rva),
+            Ok(Some(crate::lib::pe::exports::Export::Rva(rva))) => Some(rva),
             _ => None,
         }
     })
@@ -168,7 +168,7 @@ pub(crate) unsafe extern "C" fn LdrResFindResource(
         if module.base != base {
             return Err(STATUS_RESOURCE_DATA_NOT_FOUND);
         }
-        let Ok(headers) = nk_pe::image_headers(image) else {
+        let Ok(headers) = crate::lib::pe::image_headers(image) else {
             return Err(STATUS_RESOURCE_DATA_NOT_FOUND);
         };
         let languages = resources::languages(
@@ -240,7 +240,7 @@ pub(crate) unsafe extern "C" fn LdrResFindResourceDirectory(
         if module.base != base {
             return Err(STATUS_RESOURCE_DATA_NOT_FOUND);
         }
-        let Ok(headers) = nk_pe::image_headers(image) else {
+        let Ok(headers) = crate::lib::pe::image_headers(image) else {
             return Err(STATUS_RESOURCE_DATA_NOT_FOUND);
         };
         match resources::find_directory(
@@ -281,7 +281,7 @@ pub(crate) unsafe extern "C" fn LdrResFindResourceDirectory(
 unsafe fn nt_header(base: *mut c_void, size: Option<u64>) -> *mut c_void {
     // SAFETY: per the contract.
     let dos = unsafe { base.cast::<[u8; 0x40]>().read_unaligned() };
-    let Some(place) = nk_pe::nt_header_place(&dos, size) else {
+    let Some(place) = crate::lib::pe::nt_header_place(&dos, size) else {
         return core::ptr::null_mut();
     };
     let header = base.wrapping_byte_add(place);
@@ -345,7 +345,7 @@ pub(crate) unsafe extern "C" fn RtlImageNtHeader(base: *mut c_void) -> *mut c_vo
         if module.base != base_addr {
             return None;
         }
-        nk_pe::nt_header_offset(image)
+        crate::lib::pe::nt_header_offset(image)
     }) {
         return match found {
             Some(off) => base.cast::<u8>().wrapping_add(off).cast(),
@@ -379,7 +379,7 @@ pub(crate) unsafe extern "C" fn RtlImageDirectoryEntryToData(
         if module.base != base_addr {
             return None;
         }
-        nk_pe::directory_entry_offset(image, mapped_as_image != 0, directory_entry)
+        crate::lib::pe::directory_entry_offset(image, mapped_as_image != 0, directory_entry)
     }) {
         return match found {
             Some((off, dir_size)) => {
@@ -403,7 +403,7 @@ pub(crate) unsafe extern "C" fn RtlImageDirectoryEntryToData(
             unsafe { base.cast::<u8>().wrapping_add(at).read() }
         })
     };
-    match nk_pe::directory_entry_offset_in(byte, mapped_as_image != 0, directory_entry) {
+    match crate::lib::pe::directory_entry_offset_in(byte, mapped_as_image != 0, directory_entry) {
         Some((off, dir_size)) => {
             if !size.is_null() {
                 // SAFETY: per the contract.
@@ -432,7 +432,7 @@ pub(crate) unsafe extern "C" fn RtlPcToFileName(
         return STATUS_NOT_FOUND;
     };
     // Image names are ASCII, and no longer than this.
-    let mut wide = [0u16; nk_pe::modules::NAME_MAX];
+    let mut wide = [0u16; crate::lib::pe::modules::NAME_MAX];
     let name = module.name();
     for (to, from) in wide.iter_mut().zip(name) {
         *to = u16::from(*from);
@@ -447,7 +447,7 @@ pub(crate) unsafe extern "C" fn RtlPcToFileName(
         .cast::<u16>();
     // SAFETY: caller guarantees `file_name` points to a valid `UNICODE_STRING`.
     let max_len = unsafe { max_slot.read_unaligned() };
-    let (copy_bytes, terminate) = nk_rtl::counted::copy(byte_len, max_len);
+    let (copy_bytes, terminate) = crate::lib::rtl::counted::copy(byte_len, max_len);
     let buf_slot = file_name
         .wrapping_byte_add(core::mem::offset_of!(UNICODE_STRING, Buffer))
         .cast::<*mut u16>();

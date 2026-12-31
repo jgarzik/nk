@@ -1,10 +1,10 @@
 //! The object namespace: the directories every Windows system has, and
 //! in them the named objects and the symbolic links.
 //!
-//! The tree and its rules for paths are `nk_object::tree`, tested on the
-//! host; here are the lock around it, the objects and the references.
-//! Names compare case-insensitively, whatever the caller asks: Windows
-//! does the same unless it is configured otherwise.
+//! The tree and its rules for paths are `crate::lib::object::tree`, tested on
+//! the host; here are the lock around it, the objects and the references. Names
+//! compare case-insensitively, whatever the caller asks: Windows does the same
+//! unless it is configured otherwise.
 //!
 //! An entry does not keep its object alive, except a symbolic link's
 //! and a directory's, which nothing else holds. Whoever names an
@@ -38,6 +38,7 @@ pub(crate) mod security;
 pub(crate) mod syscalls;
 
 use crate::executive::pushlock::PushLock;
+use crate::lib::object::tree::{DirId, Error, Found, Options, Removed, Tree};
 use alloc::vec::Vec;
 pub(crate) use dos_devices::Whose;
 use dos_devices::{Refused, with_dos_devices};
@@ -45,7 +46,6 @@ use nk_ntabi::io::UNICODE_STRING;
 use nk_ntabi::ke::KEVENT;
 use nk_ntabi::ob::{OBJ_CASE_INSENSITIVE, OBJ_OPENIF, OBJ_PERMANENT, OBJECT_SYMBOLIC_LINK};
 use nk_ntabi::status::*;
-use nk_object::tree::{DirId, Error, Found, Options, Removed, Tree};
 use object::ObRef;
 
 /// An object as the namespace holds it: `(body, owns_ref)`.
@@ -94,8 +94,8 @@ struct Namespace {
     /// The DOS device directories of logon sessions.
     dos_maps: Vec<dos_devices::SessionMap>,
     /// The private namespaces: the key of the boundary descriptor each
-    /// is known by (`nk_object::boundary`), and its directory, on which
-    /// the list holds a reference.
+    /// is known by (`crate::lib::object::boundary`), and its directory, on
+    /// which the list holds a reference.
     private: Vec<(Vec<u8>, ObRef<object::DirectoryBody>)>,
 }
 
@@ -132,7 +132,7 @@ const fn tree_options(case_insensitive: bool, open_link: bool) -> Options {
     Options {
         case_insensitive,
         open_link,
-        dos_devices: nk_object::tree::DosDevices::Unsaid,
+        dos_devices: crate::lib::object::tree::DosDevices::Unsaid,
         own_entries: false,
     }
 }
@@ -414,7 +414,8 @@ pub(crate) fn init() -> Result<(), &'static str> {
     const NO_MEMORY: &str = "no memory for the object namespace";
     let public_sd = crate::security::public_directory_sd().ok_or(NO_MEMORY)?;
     let bno_sd = crate::security::base_named_objects_sd().ok_or(NO_MEMORY)?;
-    let security_sd = nk_security::sddl::parse(SECURITY_DIRECTORY_SDDL).map_err(|_| NO_MEMORY)?;
+    let security_sd =
+        crate::lib::security::sddl::parse(SECURITY_DIRECTORY_SDDL).map_err(|_| NO_MEMORY)?;
     let root = object::create_in_place(object::InitValue(object::DirectoryBody::zeroed()))
         .ok_or(NO_MEMORY)?
         .into_typed_raw()
@@ -496,7 +497,7 @@ pub(crate) fn init() -> Result<(), &'static str> {
         // SAFETY: `body` is a named directory object just inserted under `\FileSystem`.
         unsafe { object::entered(body, parent_dir) };
     }
-    let memory_sd = nk_security::sddl::parse(MEMORY_EVENT_SDDL).map_err(|_| NO_MEMORY)?;
+    let memory_sd = crate::lib::security::sddl::parse(MEMORY_EVENT_SDDL).map_err(|_| NO_MEMORY)?;
     // The memory manager's notification events in `\KernelObjects`, all of
     // `MiMemoryEventNames` (`MiInitializeMemoryEvents`), opened by name by
     // `tcpip.sys`, services and `CreateMemoryResourceNotification`. They
@@ -530,7 +531,7 @@ pub(crate) fn init() -> Result<(), &'static str> {
     // is registered (`DbgkpInitializePhase1SiloState`): permanent, not
     // signalled, with `DbgkpCreateNotificationEvent`'s access list.
     let error_port_sd =
-        nk_security::sddl::parse(&error_port_ready_sddl()).map_err(|_| NO_MEMORY)?;
+        crate::lib::security::sddl::parse(&error_port_ready_sddl()).map_err(|_| NO_MEMORY)?;
     create_event_with_sd_inner(
         None,
         &wide("\\KernelObjects\\SystemErrorPortReady"),
@@ -545,7 +546,7 @@ pub(crate) fn init() -> Result<(), &'static str> {
     // Windows' kernel at boot for the Distributed Link Tracking Client
     // (`trkwks.dll`), which opens and signals it once `\Security\TRKWKS_PORT`
     // is listening (SDDL measured on Windows 10 19045.2006).
-    let trkwks_sd = nk_security::sddl::parse(TRKWKS_EVENT_SDDL).map_err(|_| NO_MEMORY)?;
+    let trkwks_sd = crate::lib::security::sddl::parse(TRKWKS_EVENT_SDDL).map_err(|_| NO_MEMORY)?;
     create_event_with_sd_inner(
         None,
         &wide("\\Security\\TRKWKS_EVENT"),
@@ -590,10 +591,10 @@ pub(crate) const MEMORY_EVENT_SDDL: &str = "D:(A;;0x120001;;;WD)(A;;0x1F0003;;;B
 pub(crate) fn error_port_ready_sddl() -> alloc::string::String {
     let name: Vec<u16> = "lpacInstrumentation"
         .encode_utf16()
-        .map(nk_rtl::upcase::upcase_char)
+        .map(crate::lib::rtl::upcase::upcase_char)
         .collect();
-    let (_, capability) = nk_security::capability::derive(&name);
-    let capability = nk_security::sddl::sid_string(&capability).unwrap_or_default();
+    let (_, capability) = crate::lib::security::capability::derive(&name);
+    let capability = crate::lib::security::sddl::sid_string(&capability).unwrap_or_default();
     alloc::format!(
         "D:(A;;0x120001;;;S-1-2-0)(A;;0x120001;;;AC)(A;;0x120001;;;{capability})\
          (A;;0x1F0003;;;SY)(A;;0x120001;;;WD)"
@@ -735,7 +736,7 @@ fn new_link(name: Option<&[u16]>, target: &[u16], max_length: u16) -> Option<*mu
 
 /// Windows' `ObCaseInsensitive` boot policy (`Control\Session Manager\kernel\ObCaseInsensitive`),
 /// published once by `registry::init` so `object` stays decoupled from `registry`.
-static OB_CASE_INSENSITIVE: nk_kcore::BootOnce<bool> = nk_kcore::BootOnce::new();
+static OB_CASE_INSENSITIVE: crate::lib::kcore::BootOnce<bool> = crate::lib::kcore::BootOnce::new();
 
 /// Record the boot-time `ObCaseInsensitive` policy read from the registry hive.
 pub(crate) fn set_case_insensitive_policy(enabled: bool) {
@@ -1154,7 +1155,7 @@ fn check_symlink_access_cap_pre(
         return Ok(());
     };
     let mapped = ty.map_generic(desired);
-    let explicit = mapped & !nk_security::access::MAXIMUM_ALLOWED;
+    let explicit = mapped & !crate::lib::security::access::MAXIMUM_ALLOWED;
     if (explicit & !cap) != 0 {
         return Err(nk_ntabi::nt_err!(STATUS_ACCESS_DENIED));
     }
@@ -1891,8 +1892,10 @@ impl<'a> Creation<'a> {
             && attributes & nk_ntabi::ob::OBJ_PERMANENT != 0
             && !crate::security::access::single_privilege_check(
                 nk_ntabi::se::LUID {
-                    LowPart: u32::try_from(nk_security::token::SE_CREATE_PERMANENT_PRIVILEGE)
-                        .unwrap_or(u32::MAX),
+                    LowPart: u32::try_from(
+                        crate::lib::security::token::SE_CREATE_PERMANENT_PRIVILEGE,
+                    )
+                    .unwrap_or(u32::MAX),
                     HighPart: 0,
                 },
                 mode,
@@ -2937,7 +2940,7 @@ mod embedded_tests {
                 } else {
                     "D:P(A;;0xF000F;;;WD)"
                 };
-                let access = nk_security::sddl::parse(access).ok()?;
+                let access = crate::lib::security::sddl::parse(access).ok()?;
                 let path = wide(&alloc::format!("\\NkCreation{name}"));
                 let (made, _) =
                     create_kernel_directory_with_sd_ref(None, &path, false, false, Some(&access))

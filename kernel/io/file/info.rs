@@ -320,7 +320,7 @@ pub(crate) fn query_volume_information_as(
 pub(crate) fn validate_ea_buffer(
     buf: &(impl nk_pod::ByteSource + ?Sized),
 ) -> Result<(), (NtError, usize)> {
-    nk_io::ea::validate_full_ea_list(buf)
+    crate::lib::io::ea::validate_full_ea_list(buf)
         .map_err(|off| (nk_ntabi::nt_err!(STATUS_EA_LIST_INCONSISTENT), off))
 }
 
@@ -330,14 +330,14 @@ pub(crate) fn validate_quota_buffer(
     buf: &(impl nk_pod::ByteSource + ?Sized),
     aligned_8: bool,
 ) -> Result<(), (NtError, usize)> {
-    nk_io::quota::validate_quota_list(buf, aligned_8).map_err(|err| match err {
-        nk_io::quota::QuotaError::LengthTooLarge => {
+    crate::lib::io::quota::validate_quota_list(buf, aligned_8).map_err(|err| match err {
+        crate::lib::io::quota::QuotaError::LengthTooLarge => {
             (nk_ntabi::nt_err!(STATUS_EA_LIST_INCONSISTENT), 0)
         }
-        nk_io::quota::QuotaError::Misaligned => {
+        crate::lib::io::quota::QuotaError::Misaligned => {
             (nk_ntabi::nt_err!(STATUS_DATATYPE_MISALIGNMENT), 0)
         }
-        nk_io::quota::QuotaError::Inconsistent(off) => {
+        crate::lib::io::quota::QuotaError::Inconsistent(off) => {
             (nk_ntabi::nt_err!(STATUS_QUOTA_LIST_INCONSISTENT), off)
         }
     })

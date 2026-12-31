@@ -6,14 +6,14 @@
 #![deny(unsafe_code)]
 
 use crate::io::{file, service};
+use crate::lib::bootinfo::BootInfo;
+use crate::lib::pnp::ids;
 use crate::loader;
 use crate::pnp::interface;
 use crate::pnp::node::{self, State};
 use crate::pnp::registry;
 use crate::test::{Group, Report};
-use nk_bootinfo::BootInfo;
 use nk_ntabi::status::STATUS_SUCCESS;
-use nk_pnp::ids;
 
 pub(super) static GROUP: Group = Group {
     names: &["echo.load", "echo.io"],

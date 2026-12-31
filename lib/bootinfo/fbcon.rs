@@ -1,12 +1,13 @@
 //! Pure `no_std`, write-only linear GOP framebuffer text console.
 //!
-//! Renders ASCII text through [`PixelSink`] using [`crate::font8x16`] and a
-//! caller-provided RAM cell shadow buffer so scrolling never reads from VRAM
-//! (critical on uncached/Write-Combined bare-metal framebuffers) and skips
-//! unchanged cells when scrolling.
+//! Renders ASCII text through [`PixelSink`] using
+//! [`crate::lib::bootinfo::font8x16`] and a caller-provided RAM cell shadow
+//! buffer so scrolling never reads from VRAM (critical on
+//! uncached/Write-Combined bare-metal framebuffers) and skips unchanged cells
+//! when scrolling.
 
-use crate::Framebuffer;
-use crate::font8x16::{self, GLYPH_HEIGHT, GLYPH_WIDTH};
+use crate::lib::bootinfo::Framebuffer;
+use crate::lib::bootinfo::font8x16::{self, GLYPH_HEIGHT, GLYPH_WIDTH};
 
 /// Normal boot console palette: light grey text on dark charcoal background.
 pub const NORMAL_FG: (u8, u8, u8) = (0xE0, 0xE0, 0xE0);
@@ -44,7 +45,7 @@ pub const fn pack_pixel(format: u32, r: u8, g: u8, b: u8) -> u32 {
 /// Stateful text-grid console targeting a validated linear [`Framebuffer`].
 ///
 /// The caller owns the RAM shadow buffer (`cells`, length `>= cols * rows`) so
-/// `nk-bootinfo` stays allocation-free.
+/// this module stays allocation-free.
 #[derive(Debug, Clone)]
 pub struct FbConsole {
     width: usize,
@@ -116,14 +117,17 @@ impl FbConsole {
         self.cols * self.rows
     }
 
+    #[cfg(test)]
     pub const fn cursor(&self) -> (usize, usize) {
         (self.col, self.row)
     }
 
+    #[cfg(test)]
     pub const fn fg_pixel(&self) -> u32 {
         self.fg
     }
 
+    #[cfg(test)]
     pub const fn bg_pixel(&self) -> u32 {
         self.bg
     }

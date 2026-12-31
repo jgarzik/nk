@@ -14,12 +14,12 @@
 use super::{Scm, cache_manager_bugcheck};
 use crate::kcore::spinlock::{Rank, SpinLock};
 use crate::kcore::wait;
+use crate::lib::cache::VIEW_BYTES;
+use crate::lib::cache::vacbidx::Leaf;
 use crate::memory::cache::{self, CacheSlot};
 use crate::memory::section::SectionRef;
 use alloc::vec::Vec;
 use core::mem::{ManuallyDrop, MaybeUninit};
-use nk_cache::VIEW_BYTES;
-use nk_cache::vacbidx::Leaf;
 use nk_ntabi::ke::KEVENT;
 use nk_ntabi::status::*;
 
@@ -386,7 +386,7 @@ pub(crate) fn get_va_wait(
                     .set(view, None);
                 let waiters = v.take_waiters();
                 (
-                    Err(nk_fsrtl::status::normalize(
+                    Err(crate::lib::fsrtl::status::normalize(
                         status.cast_unsigned(),
                         STATUS_UNEXPECTED_MM_MAP_ERROR.cast_unsigned(),
                     ) as NTSTATUS),
@@ -622,8 +622,8 @@ pub(crate) fn with<R>(f: impl FnOnce(&Vacbs) -> R) -> R {
 /// The index of a map's views, made for a section of `size` bytes and
 /// installed, or `STATUS_INSUFFICIENT_RESOURCES`.
 pub(crate) fn make_index(scm: &Scm, size: u64) -> Result<(), NTSTATUS> {
-    let index =
-        nk_cache::vacbidx::VacbIndex::new(size).map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
+    let index = crate::lib::cache::vacbidx::VacbIndex::new(size)
+        .map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
     let old = {
         let _g = VACBS.lock();
         // SAFETY: guarded by the lock.
@@ -635,8 +635,8 @@ pub(crate) fn make_index(scm: &Scm, size: u64) -> Result<(), NTSTATUS> {
 
 /// Grow a map's index for a section of `size` bytes, keeping its views.
 pub(crate) fn grow_index(scm: &Scm, size: u64) -> Result<(), NTSTATUS> {
-    let mut index =
-        nk_cache::vacbidx::VacbIndex::new(size).map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
+    let mut index = crate::lib::cache::vacbidx::VacbIndex::new(size)
+        .map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
     let old_views = {
         let _g = VACBS.lock();
         // SAFETY: guarded by the lock.

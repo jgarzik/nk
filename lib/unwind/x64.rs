@@ -17,7 +17,7 @@
 //! instruction forms for version 1. Either way the rest of an epilog is
 //! undone by simulating its instructions.
 
-use crate::{
+use crate::lib::unwind::{
     MAX_CHAIN, Place, UnwindError, bytes_at, last_at_or_below, slot, u8_at, u16_at, u32_at,
 };
 
@@ -84,6 +84,7 @@ pub fn entry(image: &[u8], dir_rva: u32, index: usize) -> Result<RuntimeFunction
 ///
 /// An entry whose unwind RVA has bit 0 set points at another entry, which
 /// is returned in its place.
+#[cfg(test)]
 pub fn lookup(
     image: &[u8],
     dir_rva: u32,

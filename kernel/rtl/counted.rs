@@ -1,17 +1,17 @@
 //! Counted strings a driver initialises, fills, compares and converts:
 //! the routines beside those of `string`. The length rules are
-//! `nk_rtl::counted`, the conversions `nk_rtl::convert` and
-//! `nk_rtl::codepage`; here the characters are moved, in the driver's
+//! `crate::lib::rtl::counted`, the conversions `crate::lib::rtl::convert` and
+//! `crate::lib::rtl::codepage`; here the characters are moved, in the driver's
 //! memory.
 
 #![allow(non_snake_case)]
 
 pub(super) use super::string::buffer;
+pub(super) use crate::lib::rtl::codepage::{self, CodePage};
 pub(super) use core::mem::offset_of;
 pub(super) use nk_ntabi::io::UNICODE_STRING;
 pub(super) use nk_ntabi::rtl::STRING;
 pub(super) use nk_ntabi::status::*;
-pub(super) use nk_rtl::codepage::{self, CodePage};
 
 /// A driver's byte string, where it lies, scoped to the lifetime `'a` of the
 /// call that vouches for the underlying buffer.

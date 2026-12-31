@@ -6,7 +6,7 @@
 //! coalescing, [`fx`] is the runtime power framework, [`action`] takes
 //! a request to shut the system down, [`absent`]
 //! answers for what a machine that never sleeps or hibernates does not
-//! have. The rules are `nk_power`'s.
+//! have. The rules are `crate::lib::power`'s.
 
 #![allow(non_snake_case)]
 
@@ -19,14 +19,14 @@ pub(crate) mod syscalls;
 pub(crate) mod umpo;
 
 use crate::kcore::spinlock::{Rank, SpinLock};
+use crate::lib::power::execution::{Demands, ES_CONTINUOUS};
+use crate::lib::power::logging::{Logged, Reasons};
+use crate::lib::power::request::Turns;
+use crate::lib::power::setting::Registrations;
 use crate::memory::pool::PoolBox;
 use alloc::vec::Vec;
 use nk_ntabi::io::DEVICE_OBJECT;
 use nk_ntabi::status::{NTSTATUS, STATUS_ACCESS_DENIED, STATUS_INVALID_PARAMETER};
-use nk_power::execution::{Demands, ES_CONTINUOUS};
-use nk_power::logging::{Logged, Reasons};
-use nk_power::request::Turns;
-use nk_power::setting::Registrations;
 
 /// Pool tag of a device's power block.
 const TAG_DOPE: u32 = u32::from_le_bytes(*b"Dope");

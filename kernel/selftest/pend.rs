@@ -10,13 +10,13 @@
 use crate::io::file::{self, IoResult, OpenRequest};
 use crate::io::irp;
 use crate::kcore::{thread, time, wait};
+use crate::lib::bootinfo::BootInfo;
 use crate::memory::pool;
 use crate::object;
 use crate::test::{Group, Report, Slot};
 use core::ffi::c_void;
 use core::fmt::Display;
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU32, AtomicUsize, Ordering};
-use nk_bootinfo::BootInfo;
 use nk_ntabi::ex::WORK_QUEUE_ITEM;
 use nk_ntabi::io::*;
 use nk_ntabi::ke::{KDPC, KEVENT, KTIMER};

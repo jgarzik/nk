@@ -22,6 +22,9 @@
 use super::{token, zwtoken};
 pub(super) use crate::kcore::thread::{self, Thread};
 pub(super) use crate::kcore::{Rank, SpinLock};
+use crate::lib::security::token::{
+    SECURITY_ANONYMOUS, SECURITY_DELEGATION, SECURITY_IMPERSONATION, TokenType,
+};
 pub(super) use crate::object::{handle, object};
 pub(super) use core::ffi::c_void;
 pub(super) use core::sync::atomic::{AtomicU32, Ordering};
@@ -29,9 +32,6 @@ use nk_ntabi::se::SECURITY_QUALITY_OF_SERVICE;
 use nk_ntabi::status::*;
 use nk_ntabi::thread::{
     ACTIVE_IMPERSONATION_INFO, CLIENT_SECURITY, COPY_TOKEN_ON_OPEN, CROSS_THREAD_FLAGS,
-};
-use nk_security::token::{
-    SECURITY_ANONYMOUS, SECURITY_DELEGATION, SECURITY_IMPERSONATION, TokenType,
 };
 
 /// Guards every thread's `ClientSecurity` and its two flags.
@@ -199,8 +199,8 @@ pub(crate) fn cap_impersonation_level(
 ) -> u32 {
     if requested_level < SECURITY_IMPERSONATION
         || rq.has_any_privilege(&[
-            nk_security::token::SE_IMPERSONATE_PRIVILEGE,
-            nk_security::token::SE_TCB_PRIVILEGE,
+            crate::lib::security::token::SE_IMPERSONATE_PRIVILEGE,
+            crate::lib::security::token::SE_TCB_PRIVILEGE,
         ])
     {
         return requested_level;
@@ -225,7 +225,7 @@ pub(crate) fn cap_impersonation_level(
     if allowed {
         requested_level
     } else {
-        nk_security::token::SECURITY_IDENTIFICATION
+        crate::lib::security::token::SECURITY_IDENTIFICATION
     }
 }
 

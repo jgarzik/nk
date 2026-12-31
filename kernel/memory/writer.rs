@@ -7,12 +7,12 @@ use super::fault::PagingMdl;
 use super::pfn::{self, PfnLock};
 use super::section::{self, FlushHold, SubsectionHold};
 use super::{PAGE_SIZE, Pfn};
+use crate::lib::kcore::PeekU64;
+use crate::lib::memory::pfn::{Location, flag};
+use crate::lib::memory::pte::Proto;
+use crate::lib::memory::section::SUBSECTION_PAGES;
 use core::mem::MaybeUninit;
 use core::sync::atomic::{AtomicU64, Ordering};
-use nk_kcore::PeekU64;
-use nk_memory::pfn::{Location, flag};
-use nk_memory::pte::Proto;
-use nk_memory::section::SUBSECTION_PAGES;
 use nk_ntabi::io::IO_STATUS_BLOCK;
 use nk_ntabi::ke::KEVENT;
 use nk_ntabi::status::*;
@@ -30,7 +30,7 @@ static EVENTS: Events = Events {
     wake: crate::kcore::StaticEvent::new(),
     progress: crate::kcore::StaticEvent::new(),
 };
-static STARTED: nk_kcore::BootOnce<()> = nk_kcore::BootOnce::new();
+static STARTED: crate::lib::kcore::BootOnce<()> = crate::lib::kcore::BootOnce::new();
 // ATOMIC(stat): cumulative modified-page writer cluster counter
 static CLUSTERS_WRITTEN: AtomicU64 = AtomicU64::new(0);
 // ATOMIC(stat): cumulative modified-page writer page counter

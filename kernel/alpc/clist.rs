@@ -1,20 +1,20 @@
 //! Kernel ALPC completion-list lifecycle and direct-to-user-ring delivery.
 //!
 //! Backed by PFN-pinned user pages ([`crate::memory::vm::PinnedUserPages`])
-//! and the pure protocol engine in [`nk_alpc::completion_list`], keeping this
-//! module completely free of `unsafe`.
+//! and the pure protocol engine in [`crate::lib::alpc::completion_list`],
+//! keeping this module completely free of `unsafe`.
 
 #![forbid(unsafe_code)]
 
 use super::msg::build_port_message_header;
 use super::{KernelMessage, STATE};
+use crate::lib::alpc::PortId;
+use crate::lib::alpc::completion_list::{
+    CL_PAGE_SIZE, CompletionListStorage, init_completion_list, try_post_message, validate_geometry,
+};
 use crate::memory::vm::{PinnedUserPages, pin_user_pages};
 use alloc::vec::Vec;
 use core::mem::size_of;
-use nk_alpc::PortId;
-use nk_alpc::completion_list::{
-    CL_PAGE_SIZE, CompletionListStorage, init_completion_list, try_post_message, validate_geometry,
-};
 use nk_ntabi::alpc::{
     ALPC_CONTEXT_ATTR, ALPC_MESSAGE_ATTRIBUTES, ALPC_MESSAGE_CONTEXT_ATTRIBUTE,
     ALPC_MESSAGE_TOKEN_ATTRIBUTE, ALPC_PORT_COMPLETION_LIST_INFORMATION, ALPC_TOKEN_ATTR,
@@ -34,10 +34,6 @@ impl CompletionListStorage for PinnedClStorage<'_> {
 
     fn write_bytes(&self, off: usize, src: &[u8]) -> bool {
         self.0.write_bytes(off, src)
-    }
-
-    fn read_bytes(&self, off: usize, dst: &mut [u8]) -> bool {
-        self.0.read_bytes(off, dst)
     }
 
     fn zero_range(&self, off: usize, len: usize) -> bool {

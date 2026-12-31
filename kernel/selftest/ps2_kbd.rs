@@ -9,6 +9,7 @@ use crate::io::exports::{
 };
 use crate::io::file::{self, OpenRequest};
 use crate::kcore::{thread, time};
+use crate::lib::bootinfo::BootInfo;
 use crate::loader;
 use crate::object::handle;
 use crate::pnp::interface;
@@ -17,7 +18,6 @@ use crate::test::{Group, Report};
 use alloc::vec::Vec;
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicU32, Ordering};
-use nk_bootinfo::BootInfo;
 use nk_ntabi::dma::{DEALLOCATE_OBJECT, KEEP_OBJECT};
 use nk_ntabi::io::KEYBOARD_INPUT_DATA;
 use nk_ntabi::status::STATUS_SUCCESS;

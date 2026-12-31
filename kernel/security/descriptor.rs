@@ -1,26 +1,26 @@
 //! The security descriptor of an object a driver keeps: made for a new
 //! object, read part by part, and changed.
 //!
-//! The rules are `nk_security::assign` and `nk_security::descriptor`. A descriptor
-//! these routines hand out is one self-relative pool block, the
-//! caller's to keep and to free (`SeDeassignSecurity`, `ExFreePool`),
-//! as [SeAssignSecurity] documents. Nothing here knows the object
-//! manager's own store of descriptors (`ob::security`): a file system
-//! that wants its descriptor shared and counted hands the block to
-//! that store itself.
+//! The rules are `crate::lib::security::assign` and
+//! `crate::lib::security::descriptor`. A descriptor these routines hand out is
+//! one self-relative pool block, the caller's to keep and to free
+//! (`SeDeassignSecurity`, `ExFreePool`), as [SeAssignSecurity] documents.
+//! Nothing here knows the object manager's own store of descriptors
+//! (`ob::security`): a file system that wants its descriptor shared and counted
+//! hands the block to that store itself.
 //!
 //! [SeAssignSecurity]: https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-seassignsecurity
 
 use super::access::mapping_of_ref;
 use super::{Copies, token};
+pub(super) use crate::lib::security::assign::{AssignError, Creation, assign_security};
+pub(super) use crate::lib::security::descriptor::{SetError, query_security, set_security};
 pub(super) use crate::memory::pool;
 use alloc::vec::Vec;
 pub(super) use core::ffi::c_void;
 use nk_ntabi::ob::GENERIC_MAPPING;
 use nk_ntabi::se::SECURITY_SUBJECT_CONTEXT;
 use nk_ntabi::status::*;
-pub(super) use nk_security::assign::{AssignError, Creation, assign_security};
-pub(super) use nk_security::descriptor::{SetError, query_security, set_security};
 
 /// Pool tag of the descriptors handed out, Windows' own (`SeSd`).
 const TAG: u32 = u32::from_le_bytes(*b"SeSd");
@@ -42,8 +42,8 @@ pub(super) fn block(bytes: &[u8]) -> *mut c_void {
 /// [`SeAssignSecurity`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-seassignsecurity):
 /// the security descriptor of a new object, from its parent's, the one
 /// its creator supplied and the creator's token, by the rules of
-/// `nk_security::assign`. The creator is the captured subject: its client
-/// token if it has one, else its primary token.
+/// `crate::lib::security::assign`. The creator is the captured subject: its
+/// client token if it has one, else its primary token.
 ///
 /// Windows lets a creator whose previous mode is kernel mode name any
 /// owner and supply a SACL without the privilege. Every thread NK runs
@@ -96,7 +96,7 @@ pub(crate) unsafe fn assign_security_raw(
         return STATUS_NO_TOKEN;
     };
     let mapping = if mapping.is_null() {
-        nk_security::access::GenericMapping {
+        crate::lib::security::access::GenericMapping {
             read: 0,
             write: 0,
             execute: 0,
@@ -138,7 +138,7 @@ pub(crate) unsafe fn assign_security_raw(
 /// `information` and `length` point to a 32-bit value each; `out` is writable
 /// for `*length` bytes.
 pub(crate) unsafe fn query_parts_raw(
-    parts: Option<&nk_security::Parts<'_>>,
+    parts: Option<&crate::lib::security::Parts<'_>>,
     information: *const u32,
     out: *mut u8,
     length: *mut u32,
@@ -174,9 +174,9 @@ pub(crate) unsafe fn query_parts_raw(
 /// [`SeSetSecurityDescriptorInfo`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-sesetsecuritydescriptorinfo):
 /// replace the parts of an object's descriptor that `information`
 /// names with those of `modification`, by the rules of
-/// `nk_security::descriptor`. The object's new descriptor is a pool block
-/// `*object_descriptor` is made to name; the one it had is the
-/// caller's to free.
+/// `crate::lib::security::descriptor`. The object's new descriptor is a pool
+/// block `*object_descriptor` is made to name; the one it had is the caller's
+/// to free.
 ///
 /// A new owner must be one the calling thread's subject may make an
 /// owner (`Token::valid_owner`), whatever the thread's previous mode:
@@ -214,7 +214,7 @@ pub(crate) unsafe fn set_security_info_raw(
             .cast::<u16>()
             .read_unaligned()
     };
-    if (control & nk_security::SE_SELF_RELATIVE) == 0 {
+    if (control & crate::lib::security::SE_SELF_RELATIVE) == 0 {
         return STATUS_BAD_DESCRIPTOR_FORMAT;
     }
     // SAFETY: caller guarantees `*object_descriptor` is a valid security descriptor.
@@ -231,7 +231,7 @@ pub(crate) unsafe fn set_security_info_raw(
         Err(st) => return st.as_raw(),
     };
     // The owner's validity is the caller's subject's to give.
-    if information & nk_security::OWNER_SECURITY_INFORMATION != 0
+    if information & crate::lib::security::OWNER_SECURITY_INFORMATION != 0
         && let Some(owner) = new.parts().owner()
     {
         let valid = token::snapshot_current_effective().is_some_and(|t| t.valid_owner(owner));
@@ -248,7 +248,7 @@ pub(crate) unsafe fn set_security_info_raw(
     let written = old.write_relative(&mut current);
     debug_assert_eq!(written, Ok(current.len()));
     let mapping = if mapping.is_null() {
-        nk_security::access::GenericMapping {
+        crate::lib::security::access::GenericMapping {
             read: 0,
             write: 0,
             execute: 0,
@@ -284,13 +284,13 @@ pub(crate) fn valid_self_relative_sd(bytes: crate::foreign::ForeignSlice<'_, u8>
     if bytes.len() < 20 {
         return false;
     }
-    if bytes.get_u8(0) != Some(nk_security::SECURITY_DESCRIPTOR_REVISION) {
+    if bytes.get_u8(0) != Some(crate::lib::security::SECURITY_DESCRIPTOR_REVISION) {
         return false;
     }
     let Some(control) = bytes.get_u16_le(2) else {
         return false;
     };
-    if control & nk_security::SE_SELF_RELATIVE == 0 {
+    if control & crate::lib::security::SE_SELF_RELATIVE == 0 {
         return false;
     }
     let (Some(owner_off), Some(group_off), Some(sacl_off), Some(dacl_off)) = (

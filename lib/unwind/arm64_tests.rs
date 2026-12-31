@@ -3,8 +3,8 @@
 //! from address to value. The worked examples of Microsoft's document
 //! are used as they are printed.
 
-use crate::arm64::*;
-use crate::{Place, UnwindError};
+use crate::lib::unwind::arm64::*;
+use crate::lib::unwind::{Place, UnwindError};
 use std::collections::HashMap;
 
 const PDATA: u32 = 0x2000;

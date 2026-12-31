@@ -2,9 +2,9 @@
 //! driver's memory: its two header bytes say whether it is one and how
 //! long it is, so they are read first and the rest only then.
 
+pub(super) use crate::lib::security::SID_MAX_SIZE;
 pub(super) use nk_ntabi::se::PSID;
 pub(super) use nk_ntabi::status::*;
-pub(super) use nk_security::SID_MAX_SIZE;
 
 /// Pool tag of the SIDs these routines allocate.
 pub(super) const TAG: u32 = u32::from_le_bytes(*b"SeSi");
@@ -21,7 +21,92 @@ pub(super) unsafe fn valid(sid: PSID) -> bool {
     let rev = unsafe { sid.read() };
     // SAFETY: second header byte of a non-null SID pointer is readable.
     let sub_count = unsafe { sid.wrapping_add(1).read() };
-    nk_security::sid::valid_header(rev, sub_count)
+    crate::lib::security::sid::valid_header(rev, sub_count)
+}
+
+/// The revision and sub-authority count of the SID at `sid`, fetched once.
+/// Another thread may be able to write that memory, so what is checked,
+/// measured and stored has to come from one fetch: [`measured`] and
+/// [`place`] take it.
+///
+/// # Safety
+/// `sid`'s first two bytes are readable.
+pub(super) unsafe fn header(sid: PSID) -> [u8; 2] {
+    let mut header = [0u8; 2];
+    // SAFETY: per the contract; `header` is local.
+    unsafe { crate::arch::bytes::copy(header.as_mut_ptr(), sid, header.len()) };
+    header
+}
+
+/// How long a SID with this `header` is.
+pub(super) fn measured([_, count]: [u8; 2]) -> usize {
+    crate::lib::security::sid_length(usize::from(count))
+}
+
+/// Whether the SID at `a`, whose `header_of_a` was fetched before, is the one
+/// at `b`
+/// ([`RtlEqualSid`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-rtlequalsid)).
+/// Neither is read past its header unless the headers are the same.
+///
+/// # Safety
+/// `a` is readable for `measured(header_of_a)` bytes, and `b` points to a SID.
+pub(super) unsafe fn same(a: PSID, header_of_a: [u8; 2], b: PSID) -> bool {
+    // SAFETY: a SID's two header bytes are readable.
+    if header_of_a != unsafe { header(b) } {
+        return false;
+    }
+    let rest = measured(header_of_a) - header_of_a.len();
+    let past_header = |sid: PSID| sid.wrapping_add(header_of_a.len());
+    // SAFETY: per the contract; `b`'s header gives it the length of `a`.
+    unsafe { crate::arch::bytes::compare(past_header(a), past_header(b), rest) == rest }
+}
+
+/// Where the sub-authorities of a SID begin.
+const SUB_AUTHORITIES: usize = crate::lib::security::sid_length(0);
+
+/// If the SID at `at` is the one at `old` and no longer than `room` bytes,
+/// give it the sub-authorities of the one at `new`, as many as it has, and
+/// return true. Its revision, count and authority stay, and nothing
+/// compares the lengths of the two: so Windows does it
+/// (`oracle/user/replace-sid.txt`).
+///
+/// # Safety
+/// `at` points to a SID or to `room` bytes, readable and writable; `old`
+/// points to a SID. `new` is readable for as many sub-authorities as `old`
+/// has, whatever its own count.
+pub(super) unsafe fn replace(at: *mut u8, room: usize, old: PSID, new: PSID) -> bool {
+    if room < SUB_AUTHORITIES {
+        return false;
+    }
+    // SAFETY: `at` is a SID, or has room for a header.
+    let header = unsafe { header(at) };
+    let length = measured(header);
+    // SAFETY: `at` is a SID of `length` bytes, or `room` is no fewer.
+    if length > room || !unsafe { same(at, header, old) } {
+        return false;
+    }
+    // The new SID may be in the descriptor too.
+    // SAFETY: per the contract, for the `length` bytes `old` has as well.
+    unsafe {
+        crate::arch::bytes::move_(
+            at.wrapping_add(SUB_AUTHORITIES),
+            new.wrapping_add(SUB_AUTHORITIES),
+            length - SUB_AUTHORITIES,
+        );
+    }
+    true
+}
+
+/// Copy the SID at `sid`, whose `header` was fetched before, to `to`. The
+/// two may overlap.
+///
+/// # Safety
+/// `sid` is readable and `to` writable for `measured(header)` bytes.
+pub(super) unsafe fn place(to: *mut u8, sid: PSID, header: [u8; 2]) {
+    // SAFETY: per the contract.
+    unsafe { crate::arch::bytes::move_(to, sid, measured(header)) };
+    // SAFETY: per the contract; a SID is longer than its header.
+    unsafe { crate::arch::bytes::copy(to, header.as_ptr(), header.len()) };
 }
 
 /// A copy of the SID at `sid`, and its length; `None` if it is not a
@@ -30,16 +115,19 @@ pub(super) unsafe fn valid(sid: PSID) -> bool {
 /// # Safety
 /// `sid` is null or points to a SID.
 pub(super) unsafe fn copy(sid: PSID) -> Option<([u8; SID_MAX_SIZE], usize)> {
-    // SAFETY: per the contract; `sid` is null or its first two bytes are readable.
-    if !unsafe { valid(sid) } {
+    if sid.is_null() {
         return None;
     }
-    // SAFETY: `valid(sid)` confirmed `sid` points to a valid SID header.
-    let length = unsafe { super::sid_length(sid) };
+    // SAFETY: a SID's two header bytes are readable.
+    let header = unsafe { header(sid) };
+    if !crate::lib::security::sid::valid_header(header[0], header[1]) {
+        return None;
+    }
     let mut bytes = [0u8; SID_MAX_SIZE];
-    // SAFETY: a valid SID is readable for `length <= SID_MAX_SIZE` bytes; `bytes` is local.
-    unsafe { core::ptr::copy_nonoverlapping(sid, bytes.as_mut_ptr(), length) };
-    Some((bytes, length))
+    // SAFETY: a valid header measures at most `SID_MAX_SIZE` bytes, which
+    // `sid` has; `bytes` is local.
+    unsafe { place(bytes.as_mut_ptr(), sid, header) };
+    Some((bytes, measured(header)))
 }
 
 unsafe extern "C" {
@@ -71,13 +159,13 @@ unsafe fn init_sid_ex_inner(args: *const u64) -> NTSTATUS {
     if sid.is_null() || authority.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    if usize::from(count) > nk_security::SID_MAX_SUB_AUTHORITIES {
+    if usize::from(count) > crate::lib::security::SID_MAX_SUB_AUTHORITIES {
         return STATUS_INVALID_PARAMETER;
     }
     // SAFETY: caller guarantees `authority` is readable for 6 bytes.
     let auth = unsafe { authority.cast::<[u8; 6]>().read_unaligned() };
     let hdr = [
-        nk_security::SID_REVISION,
+        crate::lib::security::SID_REVISION,
         count,
         auth[0],
         auth[1],
@@ -122,19 +210,24 @@ unsafe extern "C" fn nk_rtl_initialize_sid_ex(args: *const u64) -> NTSTATUS {
 ///
 /// # Safety
 /// `sid` points to a readable SID.
-pub(super) unsafe fn text_of(sid: PSID) -> Option<([u16; nk_rtl::string::SID_TEXT_MAX], usize)> {
+pub(super) unsafe fn text_of(
+    sid: PSID,
+) -> Option<([u16; crate::lib::rtl::string::SID_TEXT_MAX], usize)> {
     // SAFETY: the caller guarantees `sid` points to a readable SID.
     let (bytes, length) = unsafe { copy(sid) }?;
     let sid = &bytes[..length];
-    let mut subs = [0u32; nk_security::SID_MAX_SUB_AUTHORITIES];
+    let mut subs = [0u32; crate::lib::security::SID_MAX_SUB_AUTHORITIES];
     let count = usize::from(sid[1]);
-    for (slot, sub) in subs.iter_mut().zip(nk_security::sid::sub_authorities(sid)) {
+    for (slot, sub) in subs
+        .iter_mut()
+        .zip(crate::lib::security::sid::sub_authorities(sid))
+    {
         *slot = sub;
     }
-    let mut out = [0u16; nk_rtl::string::SID_TEXT_MAX];
-    let chars = nk_rtl::string::sid_text(
+    let mut out = [0u16; crate::lib::rtl::string::SID_TEXT_MAX];
+    let chars = crate::lib::rtl::string::sid_text(
         sid[0],
-        &nk_security::sid::authority(sid),
+        &crate::lib::security::sid::authority(sid),
         &subs[..count],
         &mut out,
     )?;

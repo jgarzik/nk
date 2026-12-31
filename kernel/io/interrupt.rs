@@ -25,6 +25,7 @@ pub(super) use crate::hal::interrupt::{self as routing, Polarity, Translated, Tr
 pub(super) use crate::kcore::kinterrupt::{self, Connection, Routine};
 pub(super) use crate::kcore::seh::DriverFn;
 pub(super) use crate::kcore::{Rank, SpinLock};
+use crate::lib::pnp::connection::{CONNECTION_DATA_CATEGORY, CONNECTION_DATA_NUMBER};
 pub(super) use crate::memory::pool;
 use alloc::vec::Vec;
 pub(super) use core::ffi::c_void;
@@ -36,7 +37,6 @@ use nk_ntabi::pnp::DEVPROPKEY;
 use nk_ntabi::status::{
     NTSTATUS, STATUS_INSUFFICIENT_RESOURCES, STATUS_INVALID_PARAMETER, STATUS_NOT_FOUND,
 };
-use nk_pnp::connection::{CONNECTION_DATA_CATEGORY, CONNECTION_DATA_NUMBER};
 
 const TAG: u32 = u32::from_le_bytes(*b"IntM");
 

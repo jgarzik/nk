@@ -1,10 +1,10 @@
 //! Query tables: `RtlQueryRegistryValues` and
 //! `RtlQueryRegistryValuesEx`.
 //!
-//! `nk_registry::query` decides what a table asks for, one action at a time.
-//! This file copies the caller's table, reads the registry for the
-//! query, and does each action: calls the driver's routine, writes
-//! through an entry's pointer, deletes a value.
+//! `crate::lib::registry::query` decides what a table asks for, one action at a
+//! time. This file copies the caller's table, reads the registry for the query,
+//! and does each action: calls the driver's routine, writes through an entry's
+//! pointer, deletes a value.
 //!
 //! A routine may raise an exception that a handler beneath the caller
 //! takes; the call into it is then unwound and never returns here. So
@@ -15,6 +15,8 @@
 use super::{HIVE, Held, PinnedKey, absolute, commit_hive, now, status};
 use crate::foreign::ForeignSliceMut;
 use crate::kcore::seh::{DriverCall, DriverFn, Guard};
+use crate::lib::registry::query::{self, Action, Entry, Query, QueryError, Reader, Table, Value};
+use crate::lib::registry::{Error, Hive, KeyId};
 use crate::memory::pool;
 use alloc::vec::Vec;
 use core::ffi::c_void;
@@ -26,8 +28,6 @@ use nk_ntabi::cm::{
 };
 use nk_ntabi::io::UNICODE_STRING;
 use nk_ntabi::status::*;
-use nk_registry::query::{self, Action, Entry, Query, QueryError, Reader, Table, Value};
-use nk_registry::{Error, Hive, KeyId};
 
 /// Upper bound on UTF-16 units scanned in a caller-supplied NUL-terminated
 /// registry string or multi-string (128 KiB), preventing unbounded scans or
@@ -238,8 +238,8 @@ impl CapturedQuery {
             // drivers routinely leave default fields uninitialized on `SUBKEY`,
             // `REQUIRED`, and unnamed enumeration/`NOVALUE` rows; clear the low
             // byte of `default_type` on those rows (preserving the upper
-            // `TYPECHECK` byte) so `nk_registry::query::take` never mistakes an
-            // existing 0-byte value for a default fallback.
+            // `TYPECHECK` byte) so `crate::lib::registry::query::take` never
+            // mistakes an existing 0-byte value for a default fallback.
             let name = if name.is_null() {
                 None
             } else {
@@ -247,7 +247,10 @@ impl CapturedQuery {
                 Some(unsafe { capture_wide_z(name) }?)
             };
             let uses_default = name.is_some()
-                && (flags & (nk_registry::query::SUBKEY | nk_registry::query::REQUIRED)) == 0
+                && (flags
+                    & (crate::lib::registry::query::SUBKEY
+                        | crate::lib::registry::query::REQUIRED))
+                    == 0
                 && (default_type & 0xFF) != REG_NONE;
             let (default_type, default_data) = if uses_default {
                 (
@@ -548,7 +551,7 @@ fn act(
                 let target = hive.open(key, subkey.unwrap_or(&[])).map_err(status)?;
                 hive.delete_value(target, name).map_err(status)?;
                 hive.set_last_write(target, stamp).map_err(status)?;
-                Ok(((), target, nk_registry::notify::CHANGE_LAST_SET))
+                Ok(((), target, crate::lib::registry::notify::CHANGE_LAST_SET))
             })
         }
     })

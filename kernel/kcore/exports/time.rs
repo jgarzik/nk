@@ -3,8 +3,8 @@
 #![allow(non_snake_case)]
 
 use super::super::time::*;
+use crate::lib::kcore::{TIME_INCREMENT, counter_to_time};
 use crate::{arch, memory};
-use nk_kcore::{TIME_INCREMENT, counter_to_time};
 use nk_ntabi::seh::x64::{XSTATE_CONTEXT, XSTATE_SAVE};
 use nk_ntabi::status::{
     NTSTATUS, STATUS_INSUFFICIENT_RESOURCES, STATUS_INVALID_PARAMETER, STATUS_NOT_SUPPORTED,

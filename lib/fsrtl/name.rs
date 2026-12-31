@@ -1,6 +1,6 @@
 //! Pure FAT DBCS path/name legality rules (`FsRtlIsFatDbcsLegal`).
 
-use nk_rtl::fatname;
+use crate::lib::rtl::fatname;
 
 /// Whether an OEM byte sequence is a legal FAT 8.3 name or path, honoring
 /// `wildcards`, `path` (multi-component backslash separation), and

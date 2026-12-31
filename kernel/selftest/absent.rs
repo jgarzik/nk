@@ -4,8 +4,8 @@
 #![deny(unsafe_code)]
 
 use crate::executive::exports as shim;
+use crate::lib::bootinfo::BootInfo;
 use crate::test::{Group, Report};
-use nk_bootinfo::BootInfo;
 use nk_ntabi::status::{STATUS_INVALID_PARAMETER, STATUS_UNSUCCESSFUL};
 
 pub(super) static GROUP: Group = Group {

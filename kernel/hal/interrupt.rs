@@ -23,10 +23,10 @@
 
 use crate::arch::{self, InterruptVectors};
 use crate::kcore::{self, Rank, SpinLock};
-use nk_hal::interrupt::LineRemapping;
-pub(crate) use nk_hal::interrupt::{Line, Polarity, Trigger};
-use nk_hal::iommu::PciBdf;
-use nk_kcore::topology::{CpuSet, GroupAffinity};
+use crate::lib::hal::interrupt::LineRemapping;
+pub(crate) use crate::lib::hal::interrupt::{Line, Polarity, Trigger};
+use crate::lib::hal::iommu::PciBdf;
+use crate::lib::kcore::topology::{CpuSet, GroupAffinity};
 use nk_ntabi::interrupt::{INTERRUPT_CONNECTION_CONTROLLER_INPUT, INTERRUPT_VECTOR_DATA};
 use nk_ntabi::status::{
     NTSTATUS, STATUS_INSUFFICIENT_RESOURCES, STATUS_INVALID_PARAMETER, STATUS_NO_SUCH_DEVICE,
@@ -818,11 +818,11 @@ pub(crate) fn enable(vector: u32, on: bool) {
 /// takes for the version register of the interrupt controller whose
 /// lines start at the global system interrupt `gsi_base`, from which it
 /// learns how many lines the controller has
-/// (`nk_hal::interrupt::apic_version`).
+/// (`crate::lib::hal::interrupt::apic_version`).
 #[allow(non_snake_case)]
 pub(crate) extern "C" fn HalInterruptGetApicVersion(gsi_base: u32) -> u32 {
     let lines = STATE.lock().controller.line_set(gsi_base);
-    nk_hal::interrupt::apic_version(lines.map(|(_, count)| count))
+    crate::lib::hal::interrupt::apic_version(lines.map(|(_, count)| count))
 }
 
 /// `HalPrivateDispatchTable.HalIsInterruptTypeSecondary`: whether the
@@ -961,16 +961,17 @@ pub(crate) fn arbiter_test() -> Result<bool, &'static str> {
     };
     // What a line-based connection takes from connection data that
     // names the line: found while the line is placed.
-    let property = nk_pnp::connection::connection_data(&[nk_pnp::connection::Delivery {
-        vector: first.vector,
-        irql: first.level,
-        affinity: first.affinity,
-        source: nk_pnp::connection::Source::Line {
-            gsi,
-            edge: false,
-            low: false,
-        },
-    }]);
+    let property =
+        crate::lib::pnp::connection::connection_data(&[crate::lib::pnp::connection::Delivery {
+            vector: first.vector,
+            irql: first.level,
+            affinity: first.affinity,
+            source: crate::lib::pnp::connection::Source::Line {
+                gsi,
+                edge: false,
+                low: false,
+            },
+        }]);
     if crate::io::interrupt::stated_line_in(&property) != Some((first.vector, first.level)) {
         release(first.vector);
         return Err("connection data that names a placed line states no line");

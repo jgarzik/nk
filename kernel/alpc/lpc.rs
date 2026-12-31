@@ -13,12 +13,12 @@ use super::{
     AlpcPort, KernelMessage, PAGE_READWRITE, ReadyWake, STATE, alpc_err, current_ids,
     lookup_delivered_connect_port, ref_port, remove_delivered_sender,
 };
+use crate::lib::alpc::{MessageId, PortId};
 use crate::memory::view;
 use crate::object::handle;
 use crate::object::object::ObRef;
 use crate::syscall::capture::{Requestor, UserVa};
 use alloc::vec::Vec;
-use nk_alpc::{MessageId, PortId};
 use nk_ntabi::alpc::*;
 use nk_ntabi::ob::Handle;
 use nk_ntabi::status::*;
@@ -148,7 +148,7 @@ pub(super) fn accept_lpc_connect_core(
             st.next_section_id = id.wrapping_add(1).max(1);
             (
                 Some(id),
-                Some(nk_alpc::ViewTransfer {
+                Some(crate::lib::alpc::ViewTransfer {
                     section_id: id,
                     view_size: sv.size,
                 }),

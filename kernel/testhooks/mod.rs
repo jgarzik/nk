@@ -34,7 +34,8 @@ pub(crate) fn locale_storage() -> (usize, usize) {
     if let Some(nls) = &locales.nls {
         let (nb, nbytes) = nls.storage();
         blocks += 1 + nb;
-        bytes += crate::rt::TryArc::<nk_executive::locale::NlsIndex>::inner_size() + nbytes;
+        bytes +=
+            crate::rt::TryArc::<crate::lib::executive::locale::NlsIndex>::inner_size() + nbytes;
     }
     (blocks, bytes)
 }
@@ -71,10 +72,11 @@ pub(crate) fn minimal_user_process_state()
 
 /// Permanent GOP framebuffer console VRAM mapping metadata recorded once when
 /// `FbSink` attaches (`(base_addr, total_pixels)`).
-static FBCON_MAPPED_VRAM: nk_kcore::BootOnce<(usize, usize)> = nk_kcore::BootOnce::new();
+static FBCON_MAPPED_VRAM: crate::lib::kcore::BootOnce<(usize, usize)> =
+    crate::lib::kcore::BootOnce::new();
 
 /// Physical address of `loader::ZERO_FRAME`, recorded once in `loader::init`.
-static ZERO_FRAME_PA: nk_kcore::BootOnce<u64> = nk_kcore::BootOnce::new();
+static ZERO_FRAME_PA: crate::lib::kcore::BootOnce<u64> = crate::lib::kcore::BootOnce::new();
 
 /// Record the physical address of `loader::ZERO_FRAME` for selftest inspection.
 pub(crate) fn note_zero_frame(pa: u64) {
@@ -173,7 +175,7 @@ pub(crate) fn fbcon_read_corner_pixel() -> Option<u32> {
 pub(crate) fn fbcon_top_row_checksum() -> Option<u64> {
     let fb = crate::executive::bootgfx::framebuffer()?;
     let (base, total) = fbcon_mapped_vram()?;
-    let rows = nk_bootinfo::font8x16::GLYPH_HEIGHT.min(fb.height as usize);
+    let rows = crate::lib::bootinfo::font8x16::GLYPH_HEIGHT.min(fb.height as usize);
     let width = fb.width as usize;
     let stride = fb.stride as usize;
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;

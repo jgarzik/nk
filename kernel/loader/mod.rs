@@ -21,18 +21,18 @@ pub(crate) mod exports;
 use crate::executive::pushlock::{PassiveRank, PushLock, RankedMutex};
 use crate::kcore::seh::{self, Guard, Unhandled};
 use crate::kcore::{Rank, SpinLock};
+use crate::lib::bootinfo::BootInfo;
+use crate::lib::kcore::BootOnce;
+use crate::lib::memory::pt::Prot;
+use crate::lib::pe::exports::{Export, Exports, forward_target};
+use crate::lib::pe::modules::{Module, Modules};
+use crate::lib::pe::{Bind, Pe, PeError, Symbol};
 use crate::memory::{self, PAGE_SIZE, map};
 use crate::{arch, export};
 use alloc::string::String;
 use alloc::vec::Vec;
-use nk_bootinfo::BootInfo;
-use nk_kcore::BootOnce;
-use nk_memory::pt::Prot;
 use nk_ntabi::io::UNICODE_STRING;
 use nk_ntabi::status::*;
-use nk_pe::exports::{Export, Exports, forward_target};
-use nk_pe::modules::{Module, Modules};
-use nk_pe::{Bind, Pe, PeError, Symbol};
 
 /// The loader's hand-off block, for the files it read from the boot
 /// volume.
@@ -58,7 +58,7 @@ fn map_view(phys: memory::Pa, pages: usize, flags: impl Fn(u32) -> Option<u32>) 
     let mut mapping = map::KernelMapping::reserve(pages)?;
     for page in 0..pages {
         let rva = u32::try_from(page * PAGE_SIZE).ok()?;
-        let constant = flags(rva).is_some_and(|f| f & nk_pe::SCN_MEM_WRITE == 0);
+        let constant = flags(rva).is_some_and(|f| f & crate::lib::pe::SCN_MEM_WRITE == 0);
         let frame = if constant {
             phys.saturating_add(u64::from(rva))
         } else {
@@ -167,23 +167,24 @@ pub(crate) fn init(info: &'static BootInfo) -> Result<(), &'static str> {
             crate::rt::usize_from_u64(info.kernel_size).min(PAGE_SIZE),
         )
     };
-    let headers = nk_pe::image_headers(first).map_err(|_| "the kernel image has no headers")?;
+    let headers =
+        crate::lib::pe::image_headers(first).map_err(|_| "the kernel image has no headers")?;
     let pages = crate::rt::usize_from_u64(info.kernel_size).div_ceil(PAGE_SIZE);
     let view = map_view(kernel_phys, pages, |rva| {
-        nk_pe::image_page_flags(first, rva)
+        crate::lib::pe::image_page_flags(first, rva)
     })
     .ok_or("no memory for the view of the kernel image")?;
     let kernel = Module::new(
         KERNEL_NAME,
-        nk_bootinfo::KERNEL_BASE,
+        crate::lib::bootinfo::KERNEL_BASE,
         info.kernel_size,
-        headers.dir(nk_pe::DIR_EXCEPTION),
+        headers.dir(crate::lib::pe::DIR_EXCEPTION),
         view,
     )
     .ok_or("the kernel image cannot be described")?;
     MODULES
         .lock()
-        .insert_with_exec(kernel, nk_pe::image_exec_ranges(first))
+        .insert_with_exec(kernel, crate::lib::pe::image_exec_ranges(first))
         .map_err(|_| "the kernel image could not be entered")
 }
 
@@ -428,7 +429,7 @@ pub(crate) enum LoadError {
         module: String,
     },
     /// Rejected by Code Integrity / Authenticode verification.
-    CodeIntegrity(nk_security::ci::CiError),
+    CodeIntegrity(crate::lib::security::ci::CiError),
 }
 
 impl LoadError {
@@ -470,7 +471,7 @@ fn lossy(bytes: &[u8]) -> String {
 /// A stack-protector cookie for one image, drawn from the kernel CSPRNG
 /// seeded from boot entropy.
 fn security_cookie() -> u64 {
-    nk_pe::security_cookie(crate::executive::entropy::random_u64())
+    crate::lib::pe::security_cookie(crate::executive::entropy::random_u64())
 }
 
 /// The address of the export `symbol` of the loaded image `module`,
@@ -512,7 +513,8 @@ fn export_address(
             }
             let next = if export::is_api_set(stem) {
                 let contract = core::str::from_utf8(stem).ok()?;
-                let nk_apiset::Resolution::Host(host) = nk_apiset::resolve_default(contract, None)
+                let crate::lib::apiset::Resolution::Host(host) =
+                    crate::lib::apiset::resolve_default(contract, None)
                 else {
                     return None;
                 };
@@ -1017,7 +1019,7 @@ pub(crate) fn load_boot(name: &str, file: &[u8]) -> Result<Image, LoadError> {
 /// Mirrors Windows 10 (without HVCI): valid sub-page-aligned (`/ALIGN:128`)
 /// and writable+executable driver images load normally, while discardable
 /// `INIT` pages are unmapped/reprotected post-`DriverEntry` by [`discard_init`].
-fn validate_headers(pe: &Pe<'_>) -> Result<nk_pe::Headers, LoadError> {
+fn validate_headers(pe: &Pe<'_>) -> Result<crate::lib::pe::Headers, LoadError> {
     let h = pe.headers();
     if h.subsystem != SUBSYSTEM_NATIVE {
         return Err(LoadError::NotNative(h.subsystem));
@@ -1062,18 +1064,18 @@ pub(crate) fn discard_init(image: &Image) {
             return;
         };
         for rva in (0..image_size).step_by(PAGE_SIZE) {
-            if !nk_pe::image_page_has_discardable_init(view_bytes, rva) {
+            if !crate::lib::pe::image_page_has_discardable_init(view_bytes, rva) {
                 continue;
             }
             let va = image.base + u64::from(rva);
             let pa = image.phys.saturating_add(u64::from(rva));
-            match nk_pe::image_page_flags_without_discardable_init(view_bytes, rva) {
+            match crate::lib::pe::image_page_flags_without_discardable_init(view_bytes, rva) {
                 Some(flags) => {
                     let prot = Prot {
-                        write: flags & nk_pe::SCN_MEM_WRITE != 0,
-                        exec: flags & nk_pe::SCN_MEM_EXECUTE != 0,
+                        write: flags & crate::lib::pe::SCN_MEM_WRITE != 0,
+                        exec: flags & crate::lib::pe::SCN_MEM_EXECUTE != 0,
                         user: false,
-                        cache: nk_memory::pt::Cache::Cached,
+                        cache: crate::lib::memory::pt::Cache::Cached,
                     };
                     // SAFETY: `va` is a page of this loaded image being protected before use.
                     unsafe { map::remap(va, 1, |_| pa, Some(prot)) }.ok();
@@ -1109,7 +1111,7 @@ fn load_image(
         return Err(LoadError::AlreadyLoaded);
     }
     let pe = Pe::parse(file).map_err(LoadError::Pe)?;
-    pe.check_machine(nk_pe::MACHINE_NATIVE)
+    pe.check_machine(crate::lib::pe::MACHINE_NATIVE)
         .map_err(LoadError::Pe)?;
     let h = validate_headers(&pe)?;
     crate::security::ci::enforce_driver_image(name, file).map_err(LoadError::CodeIntegrity)?;
@@ -1146,12 +1148,12 @@ fn load_image(
         };
         if let Err(e) = pe
             .map_into(mem)
-            .and_then(|()| nk_pe::relocate(mem, &h, base))
+            .and_then(|()| crate::lib::pe::relocate(mem, &h, base))
         {
             release(image, false);
             return Err(LoadError::Pe(e));
         }
-        if let Some(rva) = nk_pe::security_cookie_rva(mem, &h, base) {
+        if let Some(rva) = crate::lib::pe::security_cookie_rva(mem, &h, base) {
             mem[rva as usize..rva as usize + 8].copy_from_slice(&security_cookie().to_le_bytes());
         }
     }
@@ -1163,11 +1165,11 @@ fn load_image(
         name.as_bytes(),
         base,
         size as u64,
-        h.dir(nk_pe::DIR_EXCEPTION),
+        h.dir(crate::lib::pe::DIR_EXCEPTION),
         view,
     )
     .is_some_and(|mut module| {
-        module.exports = h.dir(nk_pe::DIR_EXPORT);
+        module.exports = h.dir(crate::lib::pe::DIR_EXPORT);
         module.library = library;
         MODULES
             .lock()
@@ -1196,8 +1198,8 @@ fn load_image(
             if export::is_api_set(module) {
                 let is_ext = export::is_extension_api_set(module);
                 let contract = core::str::from_utf8(module).unwrap_or("");
-                match nk_apiset::resolve_default(contract, Some(name)) {
-                    nk_apiset::Resolution::Host(host) => {
+                match crate::lib::apiset::resolve_default(contract, Some(name)) {
+                    crate::lib::apiset::Resolution::Host(host) => {
                         if export::is_kernel(host.as_bytes()) {
                             return match sym {
                                 Symbol::Name(n) => export::resolve(host.as_bytes(), n),
@@ -1226,7 +1228,8 @@ fn load_image(
                             }
                         }
                     }
-                    nk_apiset::Resolution::EmptyHost | nk_apiset::Resolution::Unknown => {
+                    crate::lib::apiset::Resolution::EmptyHost
+                    | crate::lib::apiset::Resolution::Unknown => {
                         if is_ext {
                             return Some(Bind::Own);
                         }
@@ -1253,7 +1256,7 @@ fn load_image(
         }) else {
             return Err(LoadError::NoMemory);
         };
-        let bound = nk_pe::bind_imports_foreign(&mut img_rw, &h, base, resolver);
+        let bound = crate::lib::pe::bind_imports_foreign(&mut img_rw, &h, base, resolver);
         bound.map_err(|e| match (e, unusable) {
             (PeError::Unresolved { .. }, Some(unusable)) => unusable,
             (
@@ -1266,11 +1269,11 @@ fn load_image(
             ) => {
                 let mut dll_buf = [0u8; 256];
                 let mut sym_buf = [0u8; 512];
-                let module = nk_pe::read_cstr_at(&img_rw, dll_rva, &mut dll_buf)
+                let module = crate::lib::pe::read_cstr_at(&img_rw, dll_rva, &mut dll_buf)
                     .map(|n| lossy(&dll_buf[..n.min(dll_buf.len())]))
                     .unwrap_or_default();
                 let symbol = if name_rva != 0 {
-                    nk_pe::read_cstr_at(&img_rw, name_rva, &mut sym_buf)
+                    crate::lib::pe::read_cstr_at(&img_rw, name_rva, &mut sym_buf)
                         .map(|n| lossy(&sym_buf[..n.min(sym_buf.len())]))
                         .unwrap_or_else(|_| alloc::format!("#{ordinal}"))
                 } else {
@@ -1287,10 +1290,10 @@ fn load_image(
         for (page_idx, rva) in (0..h.size_of_image).step_by(PAGE_SIZE).enumerate() {
             if let Some(flags) = pe.page_flags(rva) {
                 let prot = Prot {
-                    write: flags & nk_pe::SCN_MEM_WRITE != 0,
-                    exec: flags & nk_pe::SCN_MEM_EXECUTE != 0,
+                    write: flags & crate::lib::pe::SCN_MEM_WRITE != 0,
+                    exec: flags & crate::lib::pe::SCN_MEM_EXECUTE != 0,
                     user: false,
-                    cache: nk_memory::pt::Cache::Cached,
+                    cache: crate::lib::memory::pt::Cache::Cached,
                 };
                 mapping
                     .map_page(page_idx, phys.saturating_add(u64::from(rva)), prot)
@@ -1307,7 +1310,7 @@ fn load_image(
                 && u32::try_from(page * PAGE_SIZE)
                     .ok()
                     .and_then(|rva| pe.page_flags(rva))
-                    .is_some_and(|flags| flags & nk_pe::SCN_MEM_WRITE == 0);
+                    .is_some_and(|flags| flags & crate::lib::pe::SCN_MEM_WRITE == 0);
             match (ro_run_start, is_ro) {
                 (None, true) => ro_run_start = Some(page),
                 (Some(start), false) => {
@@ -1524,7 +1527,7 @@ fn load_session_inner(
         return Err(LoadError::AlreadyLoaded);
     }
     let pe = Pe::parse(file).map_err(LoadError::Pe)?;
-    pe.check_machine(nk_pe::MACHINE_NATIVE)
+    pe.check_machine(crate::lib::pe::MACHINE_NATIVE)
         .map_err(LoadError::Pe)?;
     let h = validate_headers(&pe)?;
     crate::security::ci::enforce_driver_image(name, file).map_err(LoadError::CodeIntegrity)?;
@@ -1548,12 +1551,12 @@ fn load_session_inner(
         };
         if let Err(e) = pe
             .map_into(mem)
-            .and_then(|()| nk_pe::relocate(mem, &h, base))
+            .and_then(|()| crate::lib::pe::relocate(mem, &h, base))
         {
             memory::session::free_session_image_va(base, pages);
             return Err(LoadError::Pe(e));
         }
-        if let Some(rva) = nk_pe::security_cookie_rva(mem, &h, base) {
+        if let Some(rva) = crate::lib::pe::security_cookie_rva(mem, &h, base) {
             mem[rva as usize..rva as usize + 8].copy_from_slice(&security_cookie().to_le_bytes());
         }
     }
@@ -1565,11 +1568,11 @@ fn load_session_inner(
         name.as_bytes(),
         base,
         size as u64,
-        h.dir(nk_pe::DIR_EXCEPTION),
+        h.dir(crate::lib::pe::DIR_EXCEPTION),
         view,
     )
     .is_some_and(|mut module| {
-        module.exports = h.dir(nk_pe::DIR_EXPORT);
+        module.exports = h.dir(crate::lib::pe::DIR_EXPORT);
         module.library = false;
         MODULES
             .lock()
@@ -1598,8 +1601,8 @@ fn load_session_inner(
             if export::is_api_set(module) {
                 let is_ext = export::is_extension_api_set(module);
                 let contract = core::str::from_utf8(module).unwrap_or("");
-                match nk_apiset::resolve_default(contract, Some(name)) {
-                    nk_apiset::Resolution::Host(host) => {
+                match crate::lib::apiset::resolve_default(contract, Some(name)) {
+                    crate::lib::apiset::Resolution::Host(host) => {
                         if export::is_kernel(host.as_bytes()) {
                             return match sym {
                                 Symbol::Name(n) => export::resolve(host.as_bytes(), n),
@@ -1629,7 +1632,8 @@ fn load_session_inner(
                             }
                         }
                     }
-                    nk_apiset::Resolution::EmptyHost | nk_apiset::Resolution::Unknown => {
+                    crate::lib::apiset::Resolution::EmptyHost
+                    | crate::lib::apiset::Resolution::Unknown => {
                         if is_ext {
                             return Some(Bind::Own);
                         }
@@ -1656,7 +1660,7 @@ fn load_session_inner(
         }) else {
             return Err(LoadError::NoMemory);
         };
-        let bound = nk_pe::bind_imports_foreign(&mut img_rw, &h, base, resolver);
+        let bound = crate::lib::pe::bind_imports_foreign(&mut img_rw, &h, base, resolver);
         bound.map_err(|e| match (e, unusable) {
             (PeError::Unresolved { .. }, Some(unusable)) => unusable,
             (
@@ -1669,11 +1673,11 @@ fn load_session_inner(
             ) => {
                 let mut dll_buf = [0u8; 256];
                 let mut sym_buf = [0u8; 512];
-                let module = nk_pe::read_cstr_at(&img_rw, dll_rva, &mut dll_buf)
+                let module = crate::lib::pe::read_cstr_at(&img_rw, dll_rva, &mut dll_buf)
                     .map(|n| lossy(&dll_buf[..n.min(dll_buf.len())]))
                     .unwrap_or_default();
                 let symbol = if name_rva != 0 {
-                    nk_pe::read_cstr_at(&img_rw, name_rva, &mut sym_buf)
+                    crate::lib::pe::read_cstr_at(&img_rw, name_rva, &mut sym_buf)
                         .map(|n| lossy(&sym_buf[..n.min(sym_buf.len())]))
                         .unwrap_or_else(|_| alloc::format!("#{ordinal}"))
                 } else {
@@ -1694,10 +1698,10 @@ fn load_session_inner(
             };
             if let Some(flags) = pe.page_flags(rva) {
                 let prot = Prot {
-                    write: flags & nk_pe::SCN_MEM_WRITE != 0,
-                    exec: flags & nk_pe::SCN_MEM_EXECUTE != 0,
+                    write: flags & crate::lib::pe::SCN_MEM_WRITE != 0,
+                    exec: flags & crate::lib::pe::SCN_MEM_EXECUTE != 0,
                     user: false,
-                    cache: nk_memory::pt::Cache::Cached,
+                    cache: crate::lib::memory::pt::Cache::Cached,
                 };
                 let pa = phys.saturating_add(u64::from(rva));
                 let map_pa = if prot.write {
@@ -2071,7 +2075,7 @@ pub(crate) fn is_external_address(address: u64) -> bool {
     let Some(info) = boot_info() else {
         return false;
     };
-    let base = nk_bootinfo::KERNEL_BASE;
+    let base = crate::lib::bootinfo::KERNEL_BASE;
     address < base || address >= base.saturating_add(info.kernel_size)
 }
 
@@ -2227,7 +2231,7 @@ mod embedded_tests {
             name.as_bytes(),
             base,
             image.len() as u64,
-            nk_pe::DataDir::default(),
+            crate::lib::pe::DataDir::default(),
             image.as_ptr() as u64,
         )?;
         serialised(|| {
@@ -2250,14 +2254,14 @@ mod embedded_tests {
         name: &str,
         base: u64,
         image: &[u8],
-        exports: nk_pe::DataDir,
+        exports: crate::lib::pe::DataDir,
         symbols: &[Symbol<'_>],
     ) -> Option<Vec<Option<u64>>> {
         let mut module = Module::new(
             name.as_bytes(),
             base,
             image.len() as u64,
-            nk_pe::DataDir::default(),
+            crate::lib::pe::DataDir::default(),
             image.as_ptr() as u64,
         )?;
         module.exports = exports;

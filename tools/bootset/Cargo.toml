@@ -12,7 +12,7 @@ name = "bootset"
 path = "main.rs"
 
 [dependencies]
-nk-registry = { path = "../../lib/registry" }
+nk-lib = { path = "../../lib" }
 
 [lints]
 workspace = true

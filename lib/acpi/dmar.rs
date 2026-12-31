@@ -16,7 +16,7 @@
     )
 )]
 
-use crate::{u16_at, u32_at, u64_at};
+use crate::lib::acpi::{u16_at, u32_at, u64_at};
 
 /// Fixed `DMAR` table header length (36-byte SDT header + HAW + Flags + 10 reserved).
 pub const DMAR_HEADER: usize = 48;
@@ -34,8 +34,6 @@ pub const DRHD_INCLUDE_PCI_ALL: u8 = 1 << 0;
 
 /// `DMAR.Flags`: platform supports interrupt remapping.
 pub const DMAR_FLAG_INTR_REMAP: u8 = 1 << 0;
-/// `DMAR.Flags`: firmware requests x2APIC opt-out.
-pub const DMAR_FLAG_X2APIC_OPT_OUT: u8 = 1 << 1;
 
 /// Device scope type inside DRHD/RMRR/ATSR structures.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -79,24 +77,6 @@ impl<'a> DeviceScope<'a> {
             .0
             .iter()
             .map(|&[dev, func]| (dev, func))
-    }
-
-    /// True if this scope directly names single-hop PCI device `(bus, dev, func)`.
-    pub fn matches_direct_bdf(&self, bus: u8, dev: u8, func: u8) -> bool {
-        if self.start_bus != bus {
-            return false;
-        }
-        if self.path_bytes.len() == 2 {
-            let Some(&d) = self.path_bytes.first() else {
-                return false;
-            };
-            let Some(&f) = self.path_bytes.get(1) else {
-                return false;
-            };
-            d == dev && f == func
-        } else {
-            false
-        }
     }
 }
 
@@ -189,25 +169,11 @@ impl<'a> Rmrr<'a> {
     pub fn scopes(&self) -> DeviceScopes<'a> {
         DeviceScopes { rest: self.scopes }
     }
-
-    /// True if this RMRR applies to PCI device `(segment, bus, dev, func)`.
-    pub fn applies_to_bdf(&self, segment: u16, bus: u8, dev: u8, func: u8) -> bool {
-        if self.segment != segment {
-            return false;
-        }
-        self.scopes().any(|s| {
-            matches!(
-                s.kind,
-                DeviceScopeKind::PciEndpoint | DeviceScopeKind::PciSubHierarchy
-            ) && s.matches_direct_bdf(bus, dev, func)
-        })
-    }
 }
 
 /// Validated ACPI `DMAR` table.
 #[derive(Debug, Clone, Copy)]
 pub struct Dmar<'a> {
-    haw: u8,
     flags: u8,
     entries: &'a [u8],
 }
@@ -222,7 +188,6 @@ pub fn parse_dmar(table: &[u8]) -> Option<Dmar<'_>> {
     if declared_len < DMAR_HEADER || declared_len > table.len() {
         return None;
     }
-    let haw = *table.get(36)?;
     let flags = *table.get(37)?;
     let entries = table.get(DMAR_HEADER..declared_len)?;
 
@@ -269,19 +234,10 @@ pub fn parse_dmar(table: &[u8]) -> Option<Dmar<'_>> {
         rest = rest.get(len..)?;
     }
 
-    Some(Dmar {
-        haw,
-        flags,
-        entries,
-    })
+    Some(Dmar { flags, entries })
 }
 
 impl<'a> Dmar<'a> {
-    /// Maximum DMA physical address width in bits (`HostAddressWidth + 1`).
-    pub fn host_address_width_bits(&self) -> u8 {
-        self.haw.saturating_add(1)
-    }
-
     /// True if interrupt remapping is advertised by firmware.
     pub fn interrupt_remapping_supported(&self) -> bool {
         (self.flags & DMAR_FLAG_INTR_REMAP) != 0
@@ -315,30 +271,6 @@ impl<'a> Dmar<'a> {
                 scopes: entry.get(24..)?,
             })
         })
-    }
-
-    /// Find the `DRHD` unit governing PCI device `(segment, bus, dev, func)`:
-    /// explicit endpoint/sub-hierarchy scopes take precedence over an
-    /// `INCLUDE_PCI_ALL` unit on the same segment.
-    pub fn drhd_for_bdf(&self, segment: u16, bus: u8, dev: u8, func: u8) -> Option<Drhd<'a>> {
-        let mut fallback: Option<Drhd<'a>> = None;
-        for drhd in self.drhds() {
-            if drhd.segment != segment {
-                continue;
-            }
-            if drhd.scopes().any(|s| {
-                matches!(
-                    s.kind,
-                    DeviceScopeKind::PciEndpoint | DeviceScopeKind::PciSubHierarchy
-                ) && s.matches_direct_bdf(bus, dev, func)
-            }) {
-                return Some(drhd);
-            }
-            if drhd.include_pci_all() && fallback.is_none() {
-                fallback = Some(drhd);
-            }
-        }
-        fallback
     }
 }
 
@@ -420,29 +352,23 @@ mod tests {
     }
 
     #[test]
-    fn parses_drhd_rmrr_and_precedence() {
+    fn parses_drhd_and_rmrr() {
         let d0 = drhd_entry(0, 0, 0xFED9_0000, &[scope(1, 0, 0, &[(2, 0)])]);
         let d1 = drhd_entry(DRHD_INCLUDE_PCI_ALL, 0, 0xFED9_1000, &[]);
         let r0 = rmrr_entry(0, 0x000E_0000, 0x000E_FFFF, &[scope(1, 0, 0, &[(0x1F, 2)])]);
         let raw = build_dmar(38, DMAR_FLAG_INTR_REMAP, &[d0, d1, r0]);
         let dmar = parse_dmar(&raw).expect("valid DMAR");
-        assert_eq!(dmar.host_address_width_bits(), 39);
         assert!(dmar.interrupt_remapping_supported());
         assert_eq!(dmar.drhds().count(), 2);
         assert_eq!(dmar.rmrrs().count(), 1);
-        assert_eq!(
-            dmar.drhd_for_bdf(0, 0, 2, 0).map(|d| d.register_base),
-            Some(0xFED9_0000)
-        );
-        assert_eq!(
-            dmar.drhd_for_bdf(0, 0, 0x1F, 2).map(|d| d.register_base),
-            Some(0xFED9_1000)
-        );
-        assert_eq!(dmar.drhd_for_bdf(1, 0, 0, 0), None);
+        let units: Vec<_> = dmar
+            .drhds()
+            .map(|d| (d.register_base, d.include_pci_all()))
+            .collect();
+        assert_eq!(units, [(0xFED9_0000, false), (0xFED9_1000, true)]);
         let rmrr = dmar.rmrrs().next().unwrap();
-        assert!(rmrr.applies_to_bdf(0, 0, 0x1F, 2));
-        assert!(!rmrr.applies_to_bdf(0, 0, 2, 0));
-        assert!(!rmrr.applies_to_bdf(1, 0, 0x1F, 2));
+        let reserved = rmrr.scopes().next().unwrap();
+        assert_eq!(reserved.path().collect::<Vec<_>>(), [(0x1F, 2)]);
     }
 
     #[test]
@@ -470,9 +396,6 @@ mod tests {
         assert_eq!(parsed[0].kind, DeviceScopeKind::PciEndpoint);
         assert_eq!(parsed[1].kind, DeviceScopeKind::PciSubHierarchy);
         assert_eq!(parsed[1].path().collect::<Vec<_>>(), vec![(2, 0), (3, 1)]);
-        // Multi-hop scope and bus mismatch do not match direct BDF.
-        assert!(!parsed[1].matches_direct_bdf(0, 2, 0));
-        assert!(!parsed[0].matches_direct_bdf(1, 1, 0));
         assert_eq!(parsed[2].kind, DeviceScopeKind::IoApic);
         assert_eq!(parsed[3].kind, DeviceScopeKind::MsiCapableHpet);
         assert_eq!(parsed[4].kind, DeviceScopeKind::AcpiNamespace);
@@ -535,7 +458,7 @@ mod tests {
                 if let Some(parsed) = parse_dmar(&mutated) {
                     let _ = parsed.drhds().count();
                     let _ = parsed.rmrrs().count();
-                    let _ = parsed.drhd_for_bdf(0, 0, 1, 0);
+                    let _ = parsed.drhds().map(|d| d.scopes().count()).sum::<usize>();
                 }
             }
         }

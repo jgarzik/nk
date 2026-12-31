@@ -334,7 +334,7 @@ mod tests {
 
     #[test]
     fn every_unit_has_the_upper_case_windows_gave_it() {
-        let recorded = crate::recorded::upcase();
+        let recorded = crate::lib::rtl::recorded::upcase();
         assert_eq!(recorded.len(), 0x1_0000);
         for (c, &upper) in (0..=u16::MAX).zip(&recorded) {
             assert_eq!(upcase_char(c), upper, "{c:04X}");

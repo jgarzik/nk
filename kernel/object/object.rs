@@ -24,6 +24,7 @@
 
 pub(super) use crate::kcore::irql;
 pub(super) use crate::kcore::seh::{DriverCall, DriverFn, DriverSig, Guard, Unhandled};
+pub(super) use crate::lib::object::header::{FIRST_TYPE_INDEX, type_index};
 pub(super) use crate::memory::pool;
 pub(super) use core::cell::UnsafeCell;
 pub(super) use core::ffi::c_void;
@@ -44,7 +45,6 @@ pub(super) use nk_ntabi::ob::{
     OB_TYPE_SECURITY_REQUIRED as SECURITY_REQUIRED,
 };
 pub(super) use nk_ntabi::status::*;
-pub(super) use nk_object::header::{FIRST_TYPE_INDEX, type_index};
 
 /// Pool tag of object-manager allocations.
 const TAG: u32 = u32::from_le_bytes(*b"ObNK");
@@ -331,9 +331,9 @@ impl ObjectType {
     /// stand for in this type.
     pub(crate) fn map_generic(&self, access: u32) -> u32 {
         let mapping = self.generic_mapping_copy();
-        nk_security::access::map_generic(
+        crate::lib::security::access::map_generic(
             access,
-            &nk_security::access::GenericMapping {
+            &crate::lib::security::access::GenericMapping {
                 read: mapping.GenericRead,
                 write: mapping.GenericWrite,
                 execute: mapping.GenericExecute,
@@ -347,8 +347,8 @@ impl ObjectType {
     /// without a security descriptor).
     pub(crate) fn resolve_access(&self, access: u32) -> u32 {
         let mapped = self.map_generic(access);
-        if mapped & nk_security::access::MAXIMUM_ALLOWED != 0 {
-            (mapped & !nk_security::access::MAXIMUM_ALLOWED) | self.generic_all()
+        if mapped & crate::lib::security::access::MAXIMUM_ALLOWED != 0 {
+            (mapped & !crate::lib::security::access::MAXIMUM_ALLOWED) | self.generic_all()
         } else {
             mapped
         }
@@ -362,7 +362,8 @@ impl ObjectType {
     /// Windows makes the handle without the rest and says nothing.
     pub(crate) fn handle_access(&self, access: u32) -> u32 {
         self.resolve_access(access)
-            & (self.initializer().ValidAccessMask | nk_security::access::ACCESS_SYSTEM_SECURITY)
+            & (self.initializer().ValidAccessMask
+                | crate::lib::security::access::ACCESS_SYSTEM_SECURITY)
     }
 
     /// This type's `GenericAll` access mask.
@@ -411,8 +412,8 @@ struct TypeMeta {
 const STATIC_TYPE_COUNT: usize = TYPES.len();
 
 /// Unified NK-private metadata table for every static built-in [`ObjectType`].
-static TYPE_META: [nk_kcore::BootOnce<TypeMeta>; STATIC_TYPE_COUNT] =
-    [const { nk_kcore::BootOnce::new() }; STATIC_TYPE_COUNT];
+static TYPE_META: [crate::lib::kcore::BootOnce<TypeMeta>; STATIC_TYPE_COUNT] =
+    [const { crate::lib::kcore::BootOnce::new() }; STATIC_TYPE_COUNT];
 
 const _: () = assert!(TYPE_META.len() == TYPES.len());
 
@@ -1491,7 +1492,7 @@ struct Cookies {
     header_cookie: u64,
 }
 
-static COOKIES: nk_kcore::BootOnce<Cookies> = nk_kcore::BootOnce::new();
+static COOKIES: crate::lib::kcore::BootOnce<Cookies> = crate::lib::kcore::BootOnce::new();
 
 #[inline]
 fn type_cookie() -> u8 {
@@ -2893,7 +2894,7 @@ impl ObRef {
         child: &crate::process::process::Process,
         index: usize,
         granted: u32,
-        attrs: nk_object::handles::Attributes,
+        attrs: crate::lib::object::handles::Attributes,
     ) -> Result<u64, NtError> {
         // SAFETY: `self` owns a live OB reference to `self.body`.
         unsafe {
@@ -3056,7 +3057,7 @@ impl<T> ObRef<T> {
     pub(crate) fn open_handle_with_reason(
         &self,
         access: u32,
-        attrs: nk_object::handles::Attributes,
+        attrs: crate::lib::object::handles::Attributes,
         kernel_handle: bool,
         open_reason: u32,
     ) -> Result<u64, NtError> {
@@ -3177,10 +3178,11 @@ impl<T> Clone for ObRef<T> {
 ///
 /// # Safety
 /// Implementors must guarantee that for any [`Weak<Self, L>`] minted under a
-/// [`nk_kcore::LockWitness<'_, L>`] with identity `lock_id`, `Self::TYPE`'s delete
-/// procedure acquires that exact lock instance (`lock_id`) and removes/drops
-/// the weak entry before returning (preventing the object's pool block from
-/// being freed while any holder possesses a witness for `lock_id`).
+/// [`crate::lib::kcore::LockWitness<'_, L>`] with identity `lock_id`,
+/// `Self::TYPE`'s delete procedure acquires that exact lock instance
+/// (`lock_id`) and removes/drops the weak entry before returning (preventing
+/// the object's pool block from being freed while any holder possesses a
+/// witness for `lock_id`).
 pub(crate) unsafe trait WeakGuarded<L>: TypedBody {}
 
 /// Non-owning weak reference to an OB object of type `T`, guarded against
@@ -3194,8 +3196,8 @@ pub(crate) unsafe trait WeakGuarded<L>: TypedBody {}
 ///   `lock_id` and removes/drops this weak entry from its registry before
 ///   freeing `ptr`. `Weak` is `Copy` so inline fixed-slot registries (such as
 ///   `PspCidTable`) can store and compact entries by value, while upgrading is
-///   `unsafe` and requires both a live [`nk_kcore::LockWitness<L>`] matching
-///   `lock_id` and residency in that guarded registry.
+///   `unsafe` and requires both a live [`crate::lib::kcore::LockWitness<L>`]
+///   matching `lock_id` and residency in that guarded registry.
 pub(crate) struct Weak<T: TypedBody, L> {
     ptr: core::ptr::NonNull<T>,
     lock_id: usize,
@@ -3230,7 +3232,7 @@ impl<T: TypedBody, L> Eq for Weak<T, L> {}
 impl<T: WeakGuarded<L>, L> Weak<T, L> {
     /// Mint a weak reference to `obj` bound to the lock instance held by `witness`.
     #[inline]
-    pub(crate) fn new(obj: &ObRef<T>, witness: nk_kcore::LockWitness<'_, L>) -> Self {
+    pub(crate) fn new(obj: &ObRef<T>, witness: crate::lib::kcore::LockWitness<'_, L>) -> Self {
         let ptr = core::ptr::NonNull::new(obj.as_ptr()).expect("ObRef body is non-null");
         Self {
             ptr,
@@ -3253,7 +3255,10 @@ impl<T: WeakGuarded<L>, L> Weak<T, L> {
     /// - `self` must still reside in that unlinked registry (never removed and
     ///   retained across a lock release) under the current hold of `witness`.
     #[inline]
-    pub(crate) unsafe fn upgrade(&self, witness: nk_kcore::LockWitness<'_, L>) -> Option<ObRef<T>> {
+    pub(crate) unsafe fn upgrade(
+        &self,
+        witness: crate::lib::kcore::LockWitness<'_, L>,
+    ) -> Option<ObRef<T>> {
         assert_eq!(
             self.lock_id,
             witness.lock_id(),

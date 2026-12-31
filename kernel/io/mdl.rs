@@ -27,13 +27,13 @@
 
 pub(super) use crate::debug;
 pub(super) use crate::kcore::seh;
+pub(super) use crate::lib::memory::frames::Within;
+pub(super) use crate::lib::memory::protect;
+pub(super) use crate::lib::memory::pt::Prot;
 pub(super) use crate::memory::{self, PAGE_SIZE, map, pool, user};
 pub(super) use crate::syscall::capture::PreviousMode;
 pub(super) use core::ffi::c_void;
 pub(super) use core::ptr::NonNull;
-pub(super) use nk_memory::frames::Within;
-pub(super) use nk_memory::protect;
-pub(super) use nk_memory::pt::Prot;
 pub(super) use nk_ntabi::io::*;
 pub(super) use nk_ntabi::status::{
     NTSTATUS, NtError, STATUS_ACCESS_VIOLATION, STATUS_INSUFFICIENT_RESOURCES,
@@ -826,7 +826,7 @@ pub(crate) unsafe fn map_locked_pages(
     }
     // SAFETY: `mdl` is a live MDL per caller contract.
     let count = unsafe { pages(mdl) };
-    let cache = protect::cache_type(cache_type).unwrap_or(nk_memory::pt::Cache::Cached);
+    let cache = protect::cache_type(cache_type).unwrap_or(crate::lib::memory::pt::Cache::Cached);
     let prot = Prot {
         write: true,
         exec: false,

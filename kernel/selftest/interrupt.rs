@@ -18,11 +18,11 @@ use crate::kcore::exports::{
 use crate::kcore::irql::current as KeGetCurrentIrql;
 use crate::kcore::kinterrupt::{self};
 use crate::kcore::{self, irql};
+use crate::lib::bootinfo::BootInfo;
 use crate::test::{Group, Report};
 use core::ffi::c_void;
 use core::mem::MaybeUninit;
 use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
-use nk_bootinfo::BootInfo;
 use nk_ntabi::interrupt::*;
 use nk_ntabi::io::DEVICE_OBJECT;
 use nk_ntabi::ke::KSPIN_LOCK;

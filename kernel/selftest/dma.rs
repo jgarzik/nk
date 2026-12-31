@@ -10,14 +10,14 @@ use crate::io::exports::{
 };
 use crate::kcore::exports::{KeLowerIrql, KfRaiseIrql};
 use crate::kcore::irql::current as KeGetCurrentIrql;
+use crate::lib::bootinfo::BootInfo;
+use crate::lib::memory::protect::MM_CACHED;
 use crate::memory::exports::{ExAllocatePoolWithTag, ExFreePool};
 use crate::memory::exports::{MmGetPhysicalAddress, MmGetVirtualForPhysical};
 use crate::memory::{self, PAGE_SIZE};
 use crate::test::{Group, Report};
 use core::ffi::c_void;
 use core::mem::MaybeUninit;
-use nk_bootinfo::BootInfo;
-use nk_memory::protect::MM_CACHED;
 use nk_ntabi::dma::*;
 use nk_ntabi::io::{KERNEL_MODE, MDL, MDL_MAPPED_TO_SYSTEM_VA, MDL_SOURCE_IS_NONPAGED_POOL};
 use nk_ntabi::pcr::DISPATCH_LEVEL;

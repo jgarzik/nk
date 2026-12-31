@@ -11,8 +11,8 @@
 #![deny(unsafe_code)]
 #![allow(non_snake_case)]
 
-use nk_executive::timezone;
-use nk_kcore::BootOnce;
+use crate::lib::executive::timezone;
+use crate::lib::kcore::BootOnce;
 
 /// The key a configured time zone lives in.
 const TIME_ZONE: &str = "Machine\\System\\CurrentControlSet\\Control\\TimeZoneInformation";

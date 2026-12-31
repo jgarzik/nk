@@ -16,11 +16,11 @@ pub(super) use core::ffi::c_void;
 
 const TAG_ATOM: u32 = u32::from_le_bytes(*b"RtAt");
 const ATOM_MAGIC: u64 = 0x4E4B_4154_4F4D_5442;
-use nk_ntabi::status::*;
-use nk_rtl::atom::{
+use crate::lib::rtl::atom::{
     ATOM_FLAG_PINNED, AddError, AtomTable as CoreAtomTable, DeleteResult, MAX_ATOM_CHARS,
     MIN_STRING_ATOM, parse_integer_atom_str,
 };
+use nk_ntabi::status::*;
 
 pub(super) struct AtomTable {
     pub(super) magic: u64,

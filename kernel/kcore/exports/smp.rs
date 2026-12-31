@@ -5,10 +5,10 @@
 use super::super::smp::*;
 use crate::arch;
 use crate::executive::callback;
+use crate::lib::kcore::topology::{self, MultiRecord};
 use alloc::vec::Vec;
 use core::ffi::c_void;
 use core::sync::atomic::Ordering;
-use nk_kcore::topology::{self, MultiRecord};
 use nk_ntabi::interrupt::GROUP_AFFINITY;
 use nk_ntabi::ke::{
     KE_PROCESSOR_ADD_COMPLETE_NOTIFY, KE_PROCESSOR_ADD_FAILURE_NOTIFY,

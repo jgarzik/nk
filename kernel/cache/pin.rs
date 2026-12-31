@@ -3,7 +3,7 @@
 //! `CcPinMappedData` and `CcPreparePinWrite` a buffer control block
 //! (BCB) that keeps the range's view while it is pinned and records
 //! whether the range is dirty. `CcUnpinData` tells the handles apart as
-//! Windows does (`nk_cache::bcblist::handle_kind`).
+//! Windows does (`crate::lib::cache::bcblist::handle_kind`).
 //!
 //! On a stream whose modified writing is disabled (the file system's
 //! metadata), a pin takes the BCB's resource, shared or with
@@ -30,6 +30,10 @@ pub(super) use super::{free_in_pool, or_raise};
 pub(super) use crate::arch::seh::{Context, fourth_argument, stack_argument};
 pub(super) use crate::executive::resource;
 pub(super) use crate::kcore::seh;
+use crate::lib::cache::bcblist::{self, BCB_NODE, BcbList, Entry, Handle, OBCB_NODE};
+use crate::lib::cache::{FileOffset, FileRange};
+use crate::lib::kcore::{LockedCell, PeekBool};
+use crate::lib::memory::pt::Prot;
 pub(super) use crate::memory::cache::{self, Resident};
 pub(super) use crate::memory::{PAGE_SIZE, flush, map};
 use alloc::vec::Vec;
@@ -37,10 +41,6 @@ use core::cell::{Cell, UnsafeCell};
 use core::mem::ManuallyDrop;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
-use nk_cache::bcblist::{self, BCB_NODE, BcbList, Entry, Handle, OBCB_NODE};
-use nk_cache::{FileOffset, FileRange};
-use nk_kcore::{LockedCell, PeekBool};
-use nk_memory::pt::Prot;
 use nk_ntabi::cc::*;
 use nk_ntabi::ex::ERESOURCE;
 use nk_ntabi::io::{FILE_OBJECT, IO_STATUS_BLOCK};
@@ -673,7 +673,7 @@ fn pin_file_data(
             == flag::PIN_ACCESS | flag::MODIFIED_WRITE_DISABLED;
     let req_range =
         FileRange::new(FileOffset::new(offset), FileOffset::new(end)).expect("validated pin range");
-    let bcb_range = nk_cache::range::bcb_extent(req_range, whole_pages);
+    let bcb_range = crate::lib::cache::range::bcb_extent(req_range, whole_pages);
     let (bcb_offset, bcb_end) = (bcb_range.start().raw(), bcb_range.end().raw());
     const { assert!(size_of::<Bcb>() <= i16::MAX as usize) };
     #[expect(
@@ -783,7 +783,7 @@ fn pin_file_data(
             let how = if flags & PIN_EXCLUSIVE != 0 {
                 None
             } else {
-                Some(nk_executive::resource::Shared::StarveExclusive)
+                Some(crate::lib::executive::resource::Shared::StarveExclusive)
             };
             let crit = crate::kcore::mutex::CriticalRegionGuard::enter();
             // SAFETY: `b.resource()` was initialized when `b` was created.
@@ -1019,7 +1019,7 @@ unsafe extern "C" fn nk_cc_pin_mapped_data(
                 let how = if exclusive {
                     None
                 } else {
-                    Some(nk_executive::resource::Shared::StarveExclusive)
+                    Some(crate::lib::executive::resource::Shared::StarveExclusive)
                 };
                 // SAFETY: `res` is the initialized `ERESOURCE` of live child BCB `child`.
                 let Some(guard) =
@@ -1313,7 +1313,11 @@ pub(super) fn flush_repinned_one(b: &Bcb) -> Option<IO_STATUS_BLOCK> {
                     Some(crate::fsrtl::acquire::CC_FLUSH),
                 );
                 if !(nt_error(result.Status)
-                    && !nk_memory::section::is_write_error_fatal(true, false, result.Status))
+                    && !crate::lib::memory::section::is_write_error_fatal(
+                        true,
+                        false,
+                        result.Status,
+                    ))
                 {
                     dirty_guard.restore.set(None);
                 }

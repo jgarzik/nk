@@ -100,6 +100,18 @@ class UnwindAuditTests(unittest.TestCase):
         self.assertIsNone(ua.WRAPPER_RE.search("kcore::seh::system_service::run::<syscall>"))
         self.assertIsNone(ua.WRAPPER_RE.search("kcore::seh::drop_on_unwind_helper"))
 
+    def test_seh_call_is_a_guarded_callee(self):
+        for name in (
+            "nk_guarded_call",
+            "_RINvNtNtCsiNeTx80UJtT_8nkkernel5kcore3seh4callNtB2_10PackedArgsEB6_",
+        ):
+            self.assertTrue(ua.is_guarded_callee(name), name)
+        for name in (
+            "_RINvNtNtCsiNeTx80UJtT_8nkkernel5kcore3seh9call_onceEB6_",
+            "?dtor$1@?0?_RINvNtNtCsiNeTx80UJtT_8nkkernel5kcore3seh4callEB6_",
+        ):
+            self.assertFalse(ua.is_guarded_callee(name), name)
+
     def test_funcinfo_and_abort_pad_validation(self):
         pcu = {0x1000, 0x1020}
         self.assertTrue(ua.is_abort_pad_targets({0x1000}, pcu, 0x20))

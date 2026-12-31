@@ -9,6 +9,8 @@ use super::{
     alpc_err, capture_current_sender, current_ids, lookup_delivered_sender, port_max_message_total,
     record_delivered_sender, remove_delivered_sender, remove_delivered_sender_if_owned,
 };
+use crate::lib::alpc::{AlpcError, CancelOutcome, MessageId, PortId, PortKind, SendInfo};
+use crate::lib::object::handles::Attributes;
 use crate::object::handle;
 use crate::object::object::ObRef;
 use crate::process;
@@ -16,12 +18,10 @@ use crate::rt::TryArc;
 use crate::syscall::capture::{CapturedObjectAttributes, Requestor};
 use alloc::vec::Vec;
 use core::mem::size_of;
-use nk_alpc::{AlpcError, CancelOutcome, MessageId, PortId, PortKind, SendInfo};
 use nk_ntabi::alpc::*;
 use nk_ntabi::ob::{Handle, OBJ_INHERIT};
 use nk_ntabi::status::*;
 use nk_ntabi::user::CLIENT_ID;
-use nk_object::handles::Attributes;
 
 /// Validate `PORT_MESSAGE` header lengths after single-fetch capture.
 ///
@@ -118,7 +118,7 @@ pub(super) fn wait_for_inbox_message(
         if due == 0 {
             0
         } else {
-            nk_kcore::wait::deadline(due, crate::kcore::time::system_time())
+            crate::lib::kcore::wait::deadline(due, crate::kcore::time::system_time())
         }
     });
     loop {
@@ -334,9 +334,10 @@ pub(super) fn send_wait_receive_core(
             // transfers ownership of `hdr.MessageId` to the other side as 0x2001/0x0001.
             let port_kind = STATE.read().engine.port_kind(port_id);
             let cont_type = if mode.is_user() {
-                nk_alpc::user_message_type(hdr.Type, true, port_kind)
+                crate::lib::alpc::user_message_type(hdr.Type, true, port_kind)
             } else {
-                nk_alpc::user_message_type(hdr.Type, true, port_kind) | LPC_KERNELMODE_MESSAGE
+                crate::lib::alpc::user_message_type(hdr.Type, true, port_kind)
+                    | LPC_KERNELMODE_MESSAGE
             };
             let mut waiter_slot = None;
             let mut sender_snap = capture_current_sender();
@@ -406,9 +407,9 @@ pub(super) fn send_wait_receive_core(
             let is_sync = expects_reply && want_receive && (flags & ALPC_MSGFLG_SYNC_REQUEST) != 0;
             let port_kind = STATE.read().engine.port_kind(port_id);
             let msg_type = if mode.is_user() {
-                nk_alpc::user_message_type(hdr.Type, expects_reply, port_kind)
+                crate::lib::alpc::user_message_type(hdr.Type, expects_reply, port_kind)
             } else if (hdr.Type & 0xFF) == 0 {
-                nk_alpc::user_message_type(hdr.Type, expects_reply, port_kind)
+                crate::lib::alpc::user_message_type(hdr.Type, expects_reply, port_kind)
                     | LPC_KERNELMODE_MESSAGE
             } else {
                 let extra_cont = if expects_reply
@@ -658,7 +659,7 @@ pub(super) fn impersonate_client_core(
     };
     let requested = sender
         .impersonation_level
-        .min(nk_alpc::SECURITY_IMPERSONATION);
+        .min(crate::lib::alpc::SECURITY_IMPERSONATION);
     let cur_thread =
         crate::kcore::thread::CurrentThread::get().ok_or(nk_ntabi::nt_err!(STATUS_NO_TOKEN))?;
     let level = crate::security::impersonate::cap_impersonation_level(

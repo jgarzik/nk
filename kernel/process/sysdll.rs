@@ -4,6 +4,11 @@
 
 use crate::executive::pushlock::PushLock;
 use crate::io::file::{self, KernelFile, OpenRequest};
+use crate::lib::bootinfo::{BootInfo, SystemPartition};
+use crate::lib::memory::protect::PAGE_READONLY;
+use crate::lib::memory::vad::USER_PROBE_VA;
+use crate::lib::pe::exports::{Export, Exports};
+use crate::lib::pe::{DIR_EXPORT, Pe};
 use crate::memory::{self, PAGE_SIZE};
 use crate::object::{self, object::ObRef};
 use alloc::collections::BTreeMap;
@@ -11,17 +16,12 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
-use nk_bootinfo::{BootInfo, SystemPartition};
-use nk_memory::protect::PAGE_READONLY;
-use nk_memory::vad::USER_PROBE_VA;
 use nk_ntabi::disk::{
     IOCTL_DISK_GET_PARTITION_INFO_EX, PARTITION_INFORMATION_EX, PARTITION_STYLE_GPT,
     PARTITION_STYLE_MBR,
 };
 use nk_ntabi::status::*;
 use nk_ntabi::user::PS_SYSTEM_DLL_INIT_BLOCK;
-use nk_pe::exports::{Export, Exports};
-use nk_pe::{DIR_EXPORT, Pe};
 
 /// Resolved export RVAs inside `ntdll.dll`.
 #[derive(Clone, Copy)]
@@ -71,8 +71,10 @@ static LOCALE_NLS: PushLock<Option<CachedNlsBlob>> =
     PushLock::ranked(crate::executive::pushlock::PassiveRank::SysDll, None);
 static SORT_DEFAULT_NLS: PushLock<Option<CachedNlsBlob>> =
     PushLock::ranked(crate::executive::pushlock::PassiveRank::SysDll, None);
-static BOOT_SYSTEM_PARTITION: nk_kcore::BootOnce<SystemPartition> = nk_kcore::BootOnce::new();
-static SYSTEM_PARTITION_DEVICE: nk_kcore::BootOnce<String> = nk_kcore::BootOnce::new();
+static BOOT_SYSTEM_PARTITION: crate::lib::kcore::BootOnce<SystemPartition> =
+    crate::lib::kcore::BootOnce::new();
+static SYSTEM_PARTITION_DEVICE: crate::lib::kcore::BootOnce<String> =
+    crate::lib::kcore::BootOnce::new();
 
 /// Resolved device path of the EFI System Partition ("system partition" in
 /// Windows NT terms, e.g. `\Device\HarddiskVolume1`) for
@@ -365,9 +367,9 @@ pub(crate) fn ensure_loaded() -> Result<(), NtError> {
     let ntdll_section = memory::view::create_image_section_from_bytes(&ntdll_name, &ntdll_bytes)?;
 
     // Build combined page-aligned NLS blob: C_1252, C_437, l_intl.
-    let c1252 = nk_nls::c_1252();
-    let c437 = nk_nls::c_437();
-    let lintl = nk_nls::l_intl();
+    let c1252 = crate::lib::nls::c_1252();
+    let c437 = crate::lib::nls::c_437();
+    let lintl = crate::lib::nls::l_intl();
     let oem_cp_off = c1252.len().next_multiple_of(PAGE_SIZE);
     let unicode_case_off = (oem_cp_off + c437.len()).next_multiple_of(PAGE_SIZE);
     let total_nls = (unicode_case_off + lintl.len()).next_multiple_of(PAGE_SIZE);
@@ -378,7 +380,7 @@ pub(crate) fn ensure_loaded() -> Result<(), NtError> {
     let nls_section = memory::view::create_pagefile_section_from_bytes(&nls_blob, PAGE_READONLY)?;
 
     let mut host_cache: BTreeMap<String, bool> = BTreeMap::new();
-    let apiset_blob = nk_apiset::build_filtered_map(|target| {
+    let apiset_blob = crate::lib::apiset::build_filtered_map(|target| {
         if target.len() >= 4 && target[target.len() - 4..].eq_ignore_ascii_case(".sys") {
             return true;
         }
@@ -434,7 +436,7 @@ pub(crate) fn map_into_process(process: &super::process::Process) -> Result<Mapp
                 0,
                 0,
                 0,
-                nk_memory::protect::PAGE_EXECUTE_WRITECOPY,
+                crate::lib::memory::protect::PAGE_EXECUTE_WRITECOPY,
                 USER_PROBE_VA,
             )
         }?;
@@ -608,12 +610,12 @@ pub(crate) fn map_nls_section_into(
             // Fast-path built-in 1252 / 437 tables already mapped in every user process.
             if let Some(state) = process.user_state() {
                 if code_page == 1252 && state.sysdll.ansi_cp_va != 0 {
-                    let len = u32::try_from(nk_nls::c_1252().len())
+                    let len = u32::try_from(crate::lib::nls::c_1252().len())
                         .expect("built-in c_1252 NLS table fits in u32");
                     return Ok((state.sysdll.ansi_cp_va, len));
                 }
                 if code_page == 437 && state.sysdll.oem_cp_va != 0 {
-                    let len = u32::try_from(nk_nls::c_437().len())
+                    let len = u32::try_from(crate::lib::nls::c_437().len())
                         .expect("built-in c_437 NLS table fits in u32");
                     return Ok((state.sysdll.oem_cp_va, len));
                 }

@@ -2,8 +2,8 @@
 //! setting, and for the coalescing of I/O.
 //!
 //! Which settings have a value, and the bookkeeping of who is told, are
-//! `nk_power::setting`'s. The calls are made as Windows makes them: from a
-//! worker thread, at `PASSIVE_LEVEL`, with nothing held.
+//! `crate::lib::power::setting`'s. The calls are made as Windows makes them:
+//! from a worker thread, at `PASSIVE_LEVEL`, with nothing held.
 
 use super::POWER;
 pub(super) use crate::kcore::seh::{self, Guard};

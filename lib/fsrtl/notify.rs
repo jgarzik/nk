@@ -8,10 +8,19 @@ use alloc::vec::Vec;
 use nk_pod::ByteSink;
 
 /// Standard `FILE_ACTION_*` constants.
+#[cfg(test)]
 pub const FILE_ACTION_ADDED: u32 = 1;
+
+#[cfg(test)]
 pub const FILE_ACTION_REMOVED: u32 = 2;
+
+#[cfg(test)]
 pub const FILE_ACTION_MODIFIED: u32 = 3;
+
+#[cfg(test)]
 pub const FILE_ACTION_RENAMED_OLD_NAME: u32 = 4;
+
+#[cfg(test)]
 pub const FILE_ACTION_RENAMED_NEW_NAME: u32 = 5;
 
 /// `FILE_NOTIFY_INFORMATION` fixed header size (`NextEntryOffset`, `Action`, `FileNameLength`).

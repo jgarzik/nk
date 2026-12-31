@@ -6,16 +6,16 @@ use super::sysdll::{self, MappedSysDll};
 use crate::arch;
 use crate::arch::seh::Context;
 use crate::kcore::thread;
+use crate::lib::bootinfo::BootInfo;
+use crate::lib::memory::protect::{
+    MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_READWRITE,
+};
+use crate::lib::memory::vad::{ALLOC_GRANULARITY, USER_PROBE_VA};
 use crate::memory::{self, PAGE_SIZE};
 use crate::object::object::ObRef;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use nk_bootinfo::BootInfo;
-use nk_memory::protect::{
-    MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_READWRITE,
-};
-use nk_memory::vad::{ALLOC_GRANULARITY, USER_PROBE_VA};
 use nk_ntabi::mm::SECTION_IMAGE_INFORMATION;
 use nk_ntabi::process as proc_layout;
 use nk_ntabi::status::*;
@@ -561,7 +561,7 @@ pub(crate) fn create_process_with_params_as(
         Some(rq) => crate::io::file::read_file_bytes_as(image_path, rq)?,
         None => crate::io::file::read_kernel_file_bytes(image_path)?,
     };
-    let entry_rva = nk_pe::Pe::parse(&exe_bytes)
+    let entry_rva = crate::lib::pe::Pe::parse(&exe_bytes)
         .map_err(|_| nk_ntabi::nt_err!(STATUS_INVALID_IMAGE_FORMAT))?
         .headers()
         .entry_rva;
@@ -673,12 +673,12 @@ pub(crate) fn create_process_with_params_as(
     let parent_pid = parent.pid();
     let (mut img_us, mut cmd_us) = match proc_ref.user_state() {
         Some(s) => (
-            nk_rtl::counted::unicode_string_clamped(&s.image_path),
-            nk_rtl::counted::unicode_string_clamped(&s.cmd_line),
+            crate::lib::rtl::counted::unicode_string_clamped(&s.image_path),
+            crate::lib::rtl::counted::unicode_string_clamped(&s.cmd_line),
         ),
         None => (
-            nk_rtl::counted::unicode_string_clamped(&[]),
-            nk_rtl::counted::unicode_string_clamped(&[]),
+            crate::lib::rtl::counted::unicode_string_clamped(&[]),
+            crate::lib::rtl::counted::unicode_string_clamped(&[]),
         ),
     };
     let mut notify_info = PS_CREATE_NOTIFY_INFO {
@@ -957,7 +957,7 @@ pub(crate) fn create_thread(
                         crate::memory::vm::free_in_current_process(
                             va,
                             0,
-                            nk_memory::protect::MEM_RELEASE,
+                            crate::lib::memory::protect::MEM_RELEASE,
                         )
                         .ok();
                     }
@@ -965,7 +965,7 @@ pub(crate) fn create_thread(
                         crate::memory::vm::free_in_current_process(
                             va,
                             0,
-                            nk_memory::protect::MEM_RELEASE,
+                            crate::lib::memory::protect::MEM_RELEASE,
                         )
                         .ok();
                     }
@@ -1273,7 +1273,7 @@ pub(crate) fn start_first(
     } else {
         'C'
     };
-    let environment = nk_process::params::first_process_environment(drive);
+    let environment = crate::lib::process::params::first_process_environment(drive);
     let proc_ref = create_process(image_path, cmd_line, environment)?;
     let s = proc_ref
         .user_state()

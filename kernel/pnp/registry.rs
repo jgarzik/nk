@@ -12,11 +12,11 @@
 #![deny(unsafe_code)]
 
 use super::node::Node;
+use crate::lib::pnp::{database, ids};
 use crate::registry;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use nk_pnp::{database, ids};
 
 const CONTROL_SET: &str = "Machine\\System\\CurrentControlSet";
 /// The driver database roots: boot-critical records live in `SYSTEM`, while
@@ -420,7 +420,7 @@ pub(crate) const DEVPROP_REGISTRY_TYPE: u32 = 0xFFFF_0000;
 const DEVPROP_TYPE_BINARY: u32 = 0x1003;
 
 fn connection_key(instance: &str) -> String {
-    use nk_pnp::connection::{CONNECTION_DATA_CATEGORY, CONNECTION_DATA_NUMBER};
+    use crate::lib::pnp::connection::{CONNECTION_DATA_CATEGORY, CONNECTION_DATA_NUMBER};
     property_key(instance, &CONNECTION_DATA_CATEGORY, CONNECTION_DATA_NUMBER)
 }
 

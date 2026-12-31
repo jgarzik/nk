@@ -32,7 +32,7 @@
 //! [SeQueryInformationToken]: https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-sequeryinformationtoken
 //! [TOKEN_INFORMATION_CLASS]: https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/ne-ntifs-_token_information_class
 
-use crate::token::{SE_GROUP_INTEGRITY, SE_GROUP_LOGON_ID, Token, TokenType};
+use crate::lib::security::token::{SE_GROUP_INTEGRITY, SE_GROUP_LOGON_ID, Token, TokenType};
 use alloc::vec::Vec;
 
 /// `TOKEN_INFORMATION_CLASS` values answered here.
@@ -408,17 +408,17 @@ fn access_information(token: &Token, base: u64) -> Vec<u8> {
         (
             sid_count,
             attrs_off,
-            crate::sid::hash(user_and_groups.map(last_byte)),
+            crate::lib::security::sid::hash(user_and_groups.map(last_byte)),
         ),
         (
             restricted_count,
             restricted_attrs_off,
-            crate::sid::hash(restricted.map(last_byte)),
+            crate::lib::security::sid::hash(restricted.map(last_byte)),
         ),
         (
             caps_count,
             caps_attrs_off,
-            crate::sid::hash(capabilities.map(last_byte)),
+            crate::lib::security::sid::hash(capabilities.map(last_byte)),
         ),
     ];
     for (count, array_off, hash) in tables {
@@ -568,11 +568,6 @@ fn groups_and_privileges(token: &Token, base: u64) -> Vec<u8> {
     block
 }
 
-/// `TOKEN_ADJUST_DEFAULT` access right mask.
-pub const TOKEN_ADJUST_DEFAULT: u32 = 0x0080;
-/// `TOKEN_ADJUST_SESSIONID` access right mask.
-pub const TOKEN_ADJUST_SESSIONID: u32 = 0x0100;
-
 /// Maximum `TokenAuditPolicy` payload accepted by `NtSetInformationToken` (64 KiB).
 pub const MAX_AUDIT_POLICY_BYTES: usize = 64 * 1024;
 
@@ -615,18 +610,10 @@ impl TokenSetClass {
         }
     }
 
-    /// Required token handle access mask (`TOKEN_ADJUST_SESSIONID` or `TOKEN_ADJUST_DEFAULT`).
-    pub const fn required_access(self) -> u32 {
-        match self {
-            Self::SessionId => TOKEN_ADJUST_SESSIONID,
-            _ => TOKEN_ADJUST_DEFAULT,
-        }
-    }
-
     /// User-mode privileges of which at least one must be held before applying
     /// this set-information class (empty slice means no upfront privilege gate).
-    pub const fn required_any_privilege(self) -> &'static [crate::token::Luid] {
-        use crate::token::{SE_CREATE_TOKEN_PRIVILEGE, SE_TCB_PRIVILEGE};
+    pub const fn required_any_privilege(self) -> &'static [crate::lib::security::token::Luid] {
+        use crate::lib::security::token::{SE_CREATE_TOKEN_PRIVILEGE, SE_TCB_PRIVILEGE};
         match self {
             Self::SessionId
             | Self::MandatoryPolicy
@@ -685,9 +672,9 @@ pub enum TokenSet {
     Origin(u64),
     VirtualizationAllowed(u32),
     IntegrityLevel { rid: u32 },
-    Owner(crate::Sid),
-    PrimaryGroup(crate::Sid),
-    DefaultDacl(Option<crate::Acl>),
+    Owner(crate::lib::security::Sid),
+    PrimaryGroup(crate::lib::security::Sid),
+    DefaultDacl(Option<crate::lib::security::Acl>),
     SessionReference(u32),
     LinkedToken(Option<u64>),
     AuditPolicy(Option<Vec<u8>>),
@@ -745,7 +732,7 @@ impl TokenSet {
     }
 
     /// Validate a mandatory integrity label SID (`S-1-16-<rid>`) and extract its RID.
-    pub fn validate_integrity_sid(sid: &crate::Sid) -> Result<u32, SetDecodeError> {
+    pub fn validate_integrity_sid(sid: &crate::lib::security::Sid) -> Result<u32, SetDecodeError> {
         if sid.len() != 12 || sid.authority() != [0, 0, 0, 0, 0, 16] {
             return Err(SetDecodeError::InvalidSid);
         }
@@ -758,7 +745,7 @@ impl TokenSet {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::token::{
+    use crate::lib::security::token::{
         ADMINISTRATORS, AUTHENTICATED_USERS, LOCAL_SYSTEM, SECURITY_IDENTIFICATION, SYSTEM_LABEL,
         WORLD,
     };
@@ -880,7 +867,7 @@ mod tests {
         assert_eq!(u64_at(&statistics, 8), 0x3E7, "AuthenticationId");
         assert_eq!(
             u64_at(&statistics, 16),
-            crate::token::SYSTEM_TOKEN_EXPIRATION as u64,
+            crate::lib::security::token::SYSTEM_TOKEN_EXPIRATION as u64,
             "ExpirationTime"
         );
         assert_eq!(u32_at(&statistics, 24), 1, "TokenType");
@@ -944,7 +931,7 @@ mod tests {
         assert_eq!(label.len(), 28);
         assert_eq!(u64_at(&label, 0), 0x2010);
         assert_eq!(u64_at(&label, 8), 0x60);
-        assert_eq!(label[16..], crate::token::SYSTEM_LABEL);
+        assert_eq!(label[16..], crate::lib::security::token::SYSTEM_LABEL);
         let mut bare = token.clone();
         bare.groups.pop();
         assert_eq!(
@@ -986,10 +973,13 @@ mod tests {
             token_information(&token, TOKEN_IS_RESTRICTED, BASE),
             Ok(Information::Value(0))
         );
-        token.restricted_sids.push(crate::token::SidAndAttributes {
-            sid: crate::Sid::from_slice(&crate::token::WORLD).unwrap(),
-            attributes: crate::token::SE_GROUP_ENABLED,
-        });
+        token
+            .restricted_sids
+            .push(crate::lib::security::token::SidAndAttributes {
+                sid: crate::lib::security::Sid::from_slice(&crate::lib::security::token::WORLD)
+                    .unwrap(),
+                attributes: crate::lib::security::token::SE_GROUP_ENABLED,
+            });
         assert_eq!(
             token_information(&token, TOKEN_HAS_RESTRICTIONS, BASE),
             Ok(Information::Value(1))
@@ -1038,9 +1028,10 @@ mod tests {
         // Restricted vs write-restricted flag bits (`0x0010` vs `0x0008`).
         let mut restr = Token::system();
         restr.apply_restricted_sids(
-            alloc::vec![crate::token::SidAndAttributes {
-                sid: crate::Sid::from_slice(&crate::token::WORLD).unwrap(),
-                attributes: crate::token::SE_GROUP_ENABLED,
+            alloc::vec![crate::lib::security::token::SidAndAttributes {
+                sid: crate::lib::security::Sid::from_slice(&crate::lib::security::token::WORLD)
+                    .unwrap(),
+                attributes: crate::lib::security::token::SE_GROUP_ENABLED,
             }],
             false,
         );
@@ -1058,14 +1049,18 @@ mod tests {
                 rdata[sid + 4 + 4 * usize::from(rdata[sid + 1])]
             });
             let words = (0..32).map(|i| u64_at(&rdata, table + 16 + 8 * i));
-            assert!(words.eq(crate::sid::hash(last_bytes)), "table at {field}");
+            assert!(
+                words.eq(crate::lib::security::sid::hash(last_bytes)),
+                "table at {field}"
+            );
         }
 
         let mut wrestr = Token::system();
         wrestr.apply_restricted_sids(
-            alloc::vec![crate::token::SidAndAttributes {
-                sid: crate::Sid::from_slice(&crate::token::WORLD).unwrap(),
-                attributes: crate::token::SE_GROUP_ENABLED,
+            alloc::vec![crate::lib::security::token::SidAndAttributes {
+                sid: crate::lib::security::Sid::from_slice(&crate::lib::security::token::WORLD)
+                    .unwrap(),
+                attributes: crate::lib::security::token::SE_GROUP_ENABLED,
             }],
             true,
         );
@@ -1117,17 +1112,12 @@ mod tests {
 
     #[test]
     fn token_set_class_policy_and_decode_rules() {
-        use crate::token::{SE_CREATE_TOKEN_PRIVILEGE, SE_TCB_PRIVILEGE};
+        use crate::lib::security::token::{SE_CREATE_TOKEN_PRIVILEGE, SE_TCB_PRIVILEGE};
 
         assert_eq!(
             TokenSetClass::from_raw(TOKEN_SESSION_ID),
             Some(TokenSetClass::SessionId)
         );
-        assert_eq!(
-            TokenSetClass::SessionId.required_access(),
-            TOKEN_ADJUST_SESSIONID
-        );
-        assert_eq!(TokenSetClass::Owner.required_access(), TOKEN_ADJUST_DEFAULT);
         assert_eq!(
             TokenSetClass::SessionId.required_any_privilege(),
             &[SE_TCB_PRIVILEGE]
@@ -1184,14 +1174,14 @@ mod tests {
         );
 
         // Integrity label validation: S-1-16-0x2000 succeeds; non-authority-16 or extra RIDs fail.
-        let medium = crate::Sid::new(16, &[0x2000]).unwrap();
+        let medium = crate::lib::security::Sid::new(16, &[0x2000]).unwrap();
         assert_eq!(TokenSet::validate_integrity_sid(&medium), Ok(0x2000));
-        let wrong_auth = crate::Sid::new(5, &[18]).unwrap();
+        let wrong_auth = crate::lib::security::Sid::new(5, &[18]).unwrap();
         assert_eq!(
             TokenSet::validate_integrity_sid(&wrong_auth),
             Err(SetDecodeError::InvalidSid)
         );
-        let two_rids = crate::Sid::new(16, &[0x2000, 1]).unwrap();
+        let two_rids = crate::lib::security::Sid::new(16, &[0x2000, 1]).unwrap();
         assert_eq!(
             TokenSet::validate_integrity_sid(&two_rids),
             Err(SetDecodeError::InvalidSid)
@@ -1201,15 +1191,16 @@ mod tests {
     #[test]
     fn appcontainer_capabilities_and_access_information() {
         let mut tok = Token::system();
-        let pkg = crate::Sid::new(15, &[2, 1, 2, 3, 4, 5, 6, 7]).unwrap();
-        let cap = crate::Sid::new(15, &[3, 1]).unwrap();
+        let pkg = crate::lib::security::Sid::new(15, &[2, 1, 2, 3, 4, 5, 6, 7]).unwrap();
+        let cap = crate::lib::security::Sid::new(15, &[3, 1]).unwrap();
         tok.is_appcontainer = true;
         tok.appcontainer_number = 42;
         tok.package_sid = Some(pkg.clone());
-        tok.capabilities.push(crate::token::SidAndAttributes {
-            sid: cap.clone(),
-            attributes: crate::token::SE_GROUP_ENABLED,
-        });
+        tok.capabilities
+            .push(crate::lib::security::token::SidAndAttributes {
+                sid: cap.clone(),
+                attributes: crate::lib::security::token::SE_GROUP_ENABLED,
+            });
 
         assert_eq!(
             token_information(&tok, TOKEN_IS_APP_CONTAINER, 0),
@@ -1277,11 +1268,13 @@ mod tests {
 
         let mut tok = Token::system();
         tok.virtualization_allowed = 1;
-        let logon_sid = crate::Sid::new(5, &[5, 0, 0x1234]).unwrap();
-        tok.groups.push(crate::token::SidAndAttributes {
-            sid: logon_sid.clone(),
-            attributes: crate::token::SE_GROUP_LOGON_ID | crate::token::SE_GROUP_ENABLED,
-        });
+        let logon_sid = crate::lib::security::Sid::new(5, &[5, 0, 0x1234]).unwrap();
+        tok.groups
+            .push(crate::lib::security::token::SidAndAttributes {
+                sid: logon_sid.clone(),
+                attributes: crate::lib::security::token::SE_GROUP_LOGON_ID
+                    | crate::lib::security::token::SE_GROUP_ENABLED,
+            });
         assert_eq!(
             token_information(&tok, TOKEN_VIRTUALIZATION_ALLOWED, 0),
             Ok(Information::Value(1))

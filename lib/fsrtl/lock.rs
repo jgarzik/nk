@@ -91,6 +91,7 @@ impl LockTable {
         self.exclusive.is_empty() && self.shared.is_empty()
     }
 
+    #[cfg(test)]
     #[inline]
     pub fn len(&self) -> usize {
         self.exclusive.len() + self.shared.len()

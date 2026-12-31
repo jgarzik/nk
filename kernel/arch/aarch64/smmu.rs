@@ -2,20 +2,16 @@
 //!
 //! 100% safe Rust (`#![forbid(unsafe_code)]`) built on NK's RAII `IoMapping`,
 //! `OwnedFrame`, and `OwnedFrames` capabilities and the host-tested
-//! `nk_acpi::iort` and `nk_hal::iommu::smmu` cores.
+//! `crate::lib::acpi::iort` and `crate::lib::hal::iommu::smmu` cores.
 
 #![forbid(unsafe_code)]
 
 use crate::hal::iommu::{FrameTablePool, HwDomainId, HwFault, ReservedRegion};
 use crate::hal::platform;
 use crate::kcore::time::spin_until;
-use crate::memory::{OwnedFrame, OwnedFrames, PAGE_SIZE, Pa, PageCount, Pfn, io::IoMapping};
-use alloc::collections::BTreeMap;
-use alloc::vec::Vec;
-use core::sync::atomic::{Ordering, fence};
-use nk_acpi::iort::{IdMapping, parse_iort};
-use nk_hal::iommu::smmu::SmmuEvent;
-use nk_hal::iommu::{
+use crate::lib::acpi::iort::{IdMapping, parse_iort};
+use crate::lib::hal::iommu::smmu::SmmuEvent;
+use crate::lib::hal::iommu::{
     IommuMapError, IommuTableMem, MappingGroup, PciBdf,
     poll::{ANSWER_MICROS, StallAction, UnitWatchdog, WaitResult, start_all_units},
     smmu::{
@@ -25,7 +21,11 @@ use nk_hal::iommu::{
         REG_STRTAB_BASE, REG_STRTAB_BASE_CFG, SmmuCaps,
     },
 };
-use nk_memory::frames::Within;
+use crate::lib::memory::frames::Within;
+use crate::memory::{OwnedFrame, OwnedFrames, PAGE_SIZE, Pa, PageCount, Pfn, io::IoMapping};
+use alloc::collections::BTreeMap;
+use alloc::vec::Vec;
+use core::sync::atomic::{Ordering, fence};
 
 /// Size of an ARM SMMUv3 register space (Page 0 + Page 1 = 128 KiB).
 const SMMU_MMIO_BYTES: usize = 0x20000;

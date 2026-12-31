@@ -18,7 +18,7 @@
 //! The database is memory, reached through a slice, so the host tests
 //! drive every transition.
 
-use crate::addr::{PageCount, Pfn, ProtoPte};
+use crate::lib::memory::addr::{PageCount, Pfn, ProtoPte};
 
 /// No entry: the end of a list.
 pub const NONE: u32 = u32::MAX;
@@ -251,6 +251,7 @@ impl<'a> PfnDb<'a> {
         PageCount::from_usize(self.entries.len())
     }
 
+    #[cfg(test)]
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
@@ -276,6 +277,7 @@ impl<'a> PfnDb<'a> {
     }
 
     /// The frame after `pfn` on its list.
+    #[cfg(test)]
     pub fn next(&self, pfn: Pfn) -> Option<Pfn> {
         let next = self.get(pfn).flink;
         (next != NONE).then_some(Pfn::new(u64::from(next)))
@@ -681,6 +683,7 @@ impl<'a> PfnDb<'a> {
     /// mapped frame is active; that a frame being read is in
     /// transition; that no clean frame is on modified nor dirty one on
     /// standby.
+    #[cfg(any(test, feature = "selftest"))]
     pub fn check(&self) -> Result<(), Illegal> {
         for (l, location) in [
             Location::Standby,

@@ -58,6 +58,7 @@
 pub const RESOURCE_OWNED_EXCLUSIVE: u16 = 0x80;
 
 /// The bug check for releasing a resource the thread does not own.
+#[cfg(test)]
 pub const RESOURCE_NOT_OWNED: u32 = 0xE3;
 
 /// One owner and how many times it has acquired: `OWNER_ENTRY`. A free
@@ -398,7 +399,7 @@ impl Resource {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::explore;
+    use crate::lib::executive::model::explore;
 
     const A: usize = 0x1000;
     const B: usize = 0x2000;

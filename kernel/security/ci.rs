@@ -1,16 +1,19 @@
 //! Kernel Code Integrity (CI) and UEFI Secure Boot enforcement.
 //!
-//! Pure cryptographic and format verification lives in `nk_security::ci`
-//! (host-tested, zero-dep, zero-alloc, totality-linted). This module owns the
-//! immutable boot-captured CI policy, enforces driver Authenticode signatures
-//! at `kernel/loader` load time, and answers `SystemCodeIntegrityInformation`
-//! (`0x67`) and `SystemSecureBootInformation` (`0x91`).
+//! Pure cryptographic and format verification lives in
+//! `crate::lib::security::ci` (host-tested, zero-dep, zero-alloc,
+//! totality-linted). This module owns the immutable boot-captured CI policy,
+//! enforces driver Authenticode signatures at `kernel/loader` load time, and
+//! answers `SystemCodeIntegrityInformation` (`0x67`) and
+//! `SystemSecureBootInformation` (`0x91`).
 
 #![deny(unsafe_code)]
 
-use nk_bootinfo::BootInfo;
-use nk_kcore::BootOnce;
-use nk_security::ci::{CiError, CiPolicy, TrustStore, verify_efi_signature_list, verify_pe_image};
+use crate::lib::bootinfo::BootInfo;
+use crate::lib::kcore::BootOnce;
+use crate::lib::security::ci::{
+    CiError, CiPolicy, TrustStore, verify_efi_signature_list, verify_pe_image,
+};
 
 /// `CODEINTEGRITY_OPTION_ENABLED` (Windows `SYSTEM_CODEINTEGRITY_INFORMATION`).
 pub(crate) const CODEINTEGRITY_OPTION_ENABLED: u32 = 0x0000_0001;

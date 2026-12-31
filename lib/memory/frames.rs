@@ -5,8 +5,8 @@
 //! runs for callers that need them (page tables need one frame; driver
 //! images and pool arenas need many).
 
-use crate::PAGE_SIZE;
-use crate::addr::{Pa, PageCount, Pfn};
+use crate::lib::memory::PAGE_SIZE;
+use crate::lib::memory::addr::{Pa, PageCount, Pfn};
 
 /// A bitmap over frames `0..nframes`. A set bit means "in use".
 pub struct FrameBitmap<'a> {
@@ -213,9 +213,10 @@ pub struct Within {
 
 impl Within {
     /// Anywhere.
+    #[cfg(test)]
     pub const ANYWHERE: Self = Self {
         lowest: Pfn::ZERO,
-        highest: Pfn::MAX,
+        highest: Pfn::new(u64::MAX),
         align: PageCount::ONE,
         boundary: PageCount::ZERO,
     };
@@ -430,7 +431,7 @@ mod tests {
         // Boundary and alignment together.
         let both = Within {
             lowest: p(49),
-            highest: Pfn::MAX,
+            highest: Pfn::new(u64::MAX),
             align: c(2),
             boundary: c(8),
         };
@@ -592,13 +593,13 @@ mod tests {
         while let Some(pfn) = frames.alloc(c(1)) {
             assert!(
                 pfn.raw() >= LOW_RESERVED_FRAMES.raw(),
-                "frame {pfn} is below 1 MiB"
+                "frame {pfn:?} is below 1 MiB"
             );
             assert_ne!(pfn, p(bitmap_pfn), "the bitmap's own frame was handed out");
             assert!(
                 (256..512).contains(&pfn.raw())
                     || (bitmap_pfn..bitmap_pfn + 2048).contains(&pfn.raw()),
-                "frame {pfn} is not usable memory"
+                "frame {pfn:?} is not usable memory"
             );
             taken += 1;
         }

@@ -55,11 +55,11 @@ pub(crate) fn line_controller_ioapic_id(_ctrl: &LineController, _gsi: u32) -> Op
 
 pub(crate) fn line_controller_route(
     ctrl: &mut LineController,
-    line: nk_hal::interrupt::Line,
+    line: crate::lib::hal::interrupt::Line,
     vector: u32,
     level: u8,
     processor: usize,
-    _remapping: nk_hal::interrupt::LineRemapping,
+    _remapping: crate::lib::hal::interrupt::LineRemapping,
 ) -> bool {
     ctrl.line_route(line, vector, level, processor)
 }
@@ -76,7 +76,7 @@ pub(crate) fn iommu_ir_uses_remappable_format(_hw: &iommu::HwIommu) -> bool {
     false
 }
 
-pub(crate) fn iommu_ir_prepare(_hw: &mut iommu::HwIommu, _bdf: nk_hal::iommu::PciBdf) {}
+pub(crate) fn iommu_ir_prepare(_hw: &mut iommu::HwIommu, _bdf: crate::lib::hal::iommu::PciBdf) {}
 
 pub(crate) fn iommu_ir_status(_hw: &iommu::HwIommu) -> Option<crate::hal::iommu::IrStatus> {
     None
@@ -94,7 +94,7 @@ pub(crate) fn iommu_ir_alloc_ioapic(
 
 pub(crate) fn iommu_ir_alloc_msi(
     _hw: &mut iommu::HwIommu,
-    _bdf: Option<nk_hal::iommu::PciBdf>,
+    _bdf: Option<crate::lib::hal::iommu::PciBdf>,
     _vector: u8,
     _dest_apic_id: u32,
 ) -> Option<u16> {
@@ -103,7 +103,7 @@ pub(crate) fn iommu_ir_alloc_msi(
 
 pub(crate) fn iommu_ir_alloc_msi_block(
     _hw: &mut iommu::HwIommu,
-    _bdf: Option<nk_hal::iommu::PciBdf>,
+    _bdf: Option<crate::lib::hal::iommu::PciBdf>,
     _first_vector: u8,
     _count: usize,
     _dest_apic_id: u32,
@@ -114,7 +114,7 @@ pub(crate) fn iommu_ir_alloc_msi_block(
 pub(crate) fn iommu_ir_alloc_raw_sid(
     _hw: &mut iommu::HwIommu,
     _sid: u16,
-    _svt: nk_hal::iommu::vtd::SidVerify,
+    _svt: crate::lib::hal::iommu::vtd::SidVerify,
     _vector: u8,
     _dest_apic_id: u32,
 ) -> Option<u16> {
@@ -186,7 +186,7 @@ pub(crate) use trap::driver_breakpoint;
 #[cfg(feature = "selftest")]
 pub(crate) use trap::{breakpoint, breakpoints, fp_trap_test};
 
-use nk_bootinfo::{BootInfo, Serial};
+use crate::lib::bootinfo::{BootInfo, Serial};
 
 pub(crate) const NAME: &str = "aarch64";
 
@@ -324,16 +324,17 @@ pub(crate) unsafe fn cpu_init() {
 }
 
 /// Indices into firmware's `MAIR_EL1`, which the loader looked up.
-static PT_ARCH: nk_kcore::BootOnce<nk_memory::pt::Aarch64> = nk_kcore::BootOnce::new();
+static PT_ARCH: crate::lib::kcore::BootOnce<crate::lib::memory::pt::Aarch64> =
+    crate::lib::kcore::BootOnce::new();
 
 pub(crate) fn mm_init(info: &BootInfo) {
     let mair: u64;
     // SAFETY: reading `MAIR_EL1` has no side effects.
     unsafe { core::arch::asm!("mrs {}, mair_el1", out(reg) mair, options(nomem, nostack)) };
-    let mair_wc = nk_memory::pt::Aarch64::from_mair(mair)
+    let mair_wc = crate::lib::memory::pt::Aarch64::from_mair(mair)
         .map(|a| a.mair_wc)
         .unwrap_or(info.mair_device);
-    PT_ARCH.init(nk_memory::pt::Aarch64 {
+    PT_ARCH.init(crate::lib::memory::pt::Aarch64 {
         mair_normal: info.mair_normal,
         mair_wc,
         mair_device: info.mair_device,
@@ -341,14 +342,15 @@ pub(crate) fn mm_init(info: &BootInfo) {
 }
 
 /// The low 16 bits of `TCR_EL1` describe the lower half of the address
-/// space. NK's are what `nk_memory::pt` builds: 48-bit addresses, 4 KiB
-/// pages, cacheable inner-shareable table walks. Firmware's own may
-/// differ, so they are replaced along with its table.
+/// space. NK's are what `crate::lib::memory::pt` builds: 48-bit addresses, 4
+/// KiB pages, cacheable inner-shareable table walks. Firmware's own may differ,
+/// so they are replaced along with its table.
 const TCR_T0_MASK: u64 = 0xFFFF;
 const TCR_T0: u64 = 16 | 1 << 8 | 1 << 10 | 3 << 12;
 
 /// Physical address of the root of the low half's tables, once built.
-static LOW_ROOT: nk_kcore::BootOnce<nk_memory::Pa> = nk_kcore::BootOnce::new();
+static LOW_ROOT: crate::lib::kcore::BootOnce<crate::lib::memory::Pa> =
+    crate::lib::kcore::BootOnce::new();
 
 /// Build NK's own low half and leave firmware's: a table holding only
 /// the regions firmware's runtime services use, each at its physical
@@ -360,9 +362,9 @@ static LOW_ROOT: nk_kcore::BootOnce<nk_memory::Pa> = nk_kcore::BootOnce::new();
 /// Must be called once during single-threaded early boot after memory
 /// allocation is initialized.
 pub(crate) unsafe fn low_half_init() -> Result<(), &'static str> {
+    use crate::lib::bootinfo::FirmwareUse;
+    use crate::lib::memory::pt::{self, Prot, TableMem};
     use crate::memory::map::Tables;
-    use nk_bootinfo::FirmwareUse;
-    use nk_memory::pt::{self, Prot, TableMem};
 
     let root = Tables.alloc_table().ok_or("no memory for the low half")?;
     LOW_ROOT.init(root);
@@ -379,7 +381,7 @@ pub(crate) unsafe fn low_half_init() -> Result<(), &'static str> {
             &arch_pt,
             root,
             region.phys,
-            nk_memory::Pa::new(region.phys),
+            crate::lib::memory::Pa::new(region.phys),
             region.pages * 4096,
             0,
             prot,
@@ -402,8 +404,8 @@ pub(crate) fn kernel_address_space() -> Option<super::PageTableRoot> {
 
 /// Physical address of the System process's low-half (`TTBR0_EL1`) root table,
 /// or `Pa::ZERO` before [`low_half_init`].
-pub(crate) fn kernel_address_space_pa() -> nk_memory::Pa {
-    kernel_address_space().map_or(nk_memory::Pa::ZERO, super::PageTableRoot::pa)
+pub(crate) fn kernel_address_space_pa() -> crate::lib::memory::Pa {
+    kernel_address_space().map_or(crate::lib::memory::Pa::ZERO, super::PageTableRoot::pa)
 }
 
 /// Root page-table capability of the active low-half (`TTBR0_EL1`) root page table.
@@ -411,7 +413,7 @@ pub(crate) fn current_address_space() -> super::PageTableRoot {
     let ttbr: u64;
     // SAFETY: reading TTBR0_EL1 has no side effects.
     unsafe { core::arch::asm!("mrs {}, ttbr0_el1", out(reg) ttbr, options(nomem, nostack)) };
-    super::PageTableRoot::from_arch_phys(nk_memory::Pa::new(ttbr & 0x0000_FFFF_FFFF_F000))
+    super::PageTableRoot::from_arch_phys(crate::lib::memory::Pa::new(ttbr & 0x0000_FFFF_FFFF_F000))
 }
 
 /// Switch this CPU's low half (`TTBR0_EL1`) to the root page table at `root`
@@ -483,7 +485,7 @@ pub(crate) fn adopt_low_half() {
 
 /// Physical address of the root of the table tree that translates `va`:
 /// each half of the address space has its own.
-pub(crate) fn pt_root_of(va: u64) -> nk_memory::Pa {
+pub(crate) fn pt_root_of(va: u64) -> crate::lib::memory::Pa {
     if va >> 63 == 0 {
         current_address_space().pa()
     } else {
@@ -586,7 +588,11 @@ pub(crate) const fn session_space_supported() -> bool {
 ///
 /// # Safety
 /// Mirrors x86-64's `set_session_pdpt` contract.
-pub(crate) unsafe fn set_session_pdpt(_root: super::PageTableRoot, _pdpt: Option<nk_memory::Pa>) {}
+pub(crate) unsafe fn set_session_pdpt(
+    _root: super::PageTableRoot,
+    _pdpt: Option<crate::lib::memory::Pa>,
+) {
+}
 
 /// `KUSER_SHARED_DATA` `(ImageNumber, NativeProcessorArchitecture, TestRetInstruction)`.
 pub(crate) const KUSD_MACHINE_TUPLE: (u16, u16, u64) = (0xAA64, 12, 0);
@@ -750,9 +756,9 @@ pub(crate) fn sweep_local_caches() {
 }
 
 /// Page-table entry encoding for this CPU.
-pub(crate) fn pt_arch() -> nk_memory::pt::Aarch64 {
+pub(crate) fn pt_arch() -> crate::lib::memory::pt::Aarch64 {
     let a = PT_ARCH.get();
-    nk_memory::pt::Aarch64 {
+    crate::lib::memory::pt::Aarch64 {
         mair_normal: a.mair_normal,
         mair_wc: a.mair_wc,
         mair_device: a.mair_device,
@@ -760,11 +766,11 @@ pub(crate) fn pt_arch() -> nk_memory::pt::Aarch64 {
 }
 
 /// Physical address of the root of the kernel (TTBR1) page tables.
-pub(crate) fn pt_root() -> nk_memory::Pa {
+pub(crate) fn pt_root() -> crate::lib::memory::Pa {
     let ttbr: u64;
     // SAFETY: reading TTBR1_EL1 has no side effects.
     unsafe { core::arch::asm!("mrs {}, ttbr1_el1", out(reg) ttbr, options(nomem, nostack)) };
-    nk_memory::Pa::new(ttbr & 0x0000_FFFF_FFFF_F000)
+    crate::lib::memory::Pa::new(ttbr & 0x0000_FFFF_FFFF_F000)
 }
 
 /// Mask for the 44-bit VA[55:12] operand of `tlbi vaae1is`, clearing upper
@@ -970,7 +976,7 @@ pub(crate) fn dma_alignment() -> u32 {
 /// clean (`dc cvac`) before write-to-device and clean+invalidate (`dc civac`)
 /// after read-from-device, followed by `dsb sy` for non-coherent DMA masters.
 /// Validates `mm::is_ram(pa, len)` before touching the direct map.
-pub(crate) fn dma_cache_sync_ram(pa: nk_memory::Pa, len: usize, write_to_device: bool) {
+pub(crate) fn dma_cache_sync_ram(pa: crate::lib::memory::Pa, len: usize, write_to_device: bool) {
     if len == 0 || !crate::memory::is_ram(pa, len as u64) {
         return;
     }

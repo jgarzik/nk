@@ -2,7 +2,7 @@
 //! a dispatch routine, whose one device is a disk kept in pool memory.
 //! It is sent requests through the same entry points a real driver's
 //! device is, and answers them as Microsoft's `disk.sys` on
-//! `classpnp.sys` answers for a disk (`nk_disk::model` has the rules):
+//! `classpnp.sys` answers for a disk (`crate::lib::disk::model` has the rules):
 //!
 //! - the device does direct I/O (`DO_DIRECT_IO`): a read or a write
 //!   comes with an MDL over the requestor's buffer, which the dispatch
@@ -22,11 +22,11 @@
 use super::stack;
 use crate::io::irp;
 use crate::kcore::{dpc, irql};
+use crate::lib::disk::model::{self, Identity};
+use crate::lib::disk::pattern::{self, Mismatch, SECTOR};
 use crate::memory::pool;
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use nk_disk::model::{self, Identity};
-use nk_disk::pattern::{self, Mismatch, SECTOR};
 use nk_ntabi::disk::{BUS_TYPE_RAM, FILE_DEVICE_DISK};
 use nk_ntabi::io::*;
 use nk_ntabi::ke::{KDPC, KSPIN_LOCK};

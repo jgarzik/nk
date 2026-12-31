@@ -224,7 +224,7 @@ fn directory_there(path: &str, attributes: u32) -> NTSTATUS {
 
 /// Run `f` as a token of the logon session `session`, worn at `level`.
 fn as_session<R>(session: u32, level: u32, f: impl FnOnce() -> R) -> Result<R, &'static str> {
-    let mut token = nk_security::token::Token::system();
+    let mut token = crate::lib::security::token::Token::system();
     token.authentication_id = u64::from(session);
     let token = crate::security::token::create(token).ok_or("no memory for a token")?;
     let thread = crate::kcore::thread::CurrentThread::current();
@@ -252,7 +252,7 @@ fn inherited() -> Result<(), &'static str> {
             .map_err(|_| "no directory of the session's")?;
     let before = directory.security_descriptor();
     let sddl = "O:SYG:SYD:(A;;0xF000F;;;SY)(A;OICIIO;0x1;;;BG)";
-    let access = nk_security::sddl::parse(sddl).map_err(|_| "a bad descriptor")?;
+    let access = crate::lib::security::sddl::parse(sddl).map_err(|_| "a bad descriptor")?;
     if !directory.set_security(&access) {
         return Err("no memory for a descriptor");
     }
@@ -346,7 +346,7 @@ fn whose_file() -> Result<(), &'static str> {
 pub(super) fn device_maps() -> Result<(), &'static str> {
     const SESSION: u32 = 0x004E_4B01;
     const MAP: &str = "\\Sessions\\0\\DosDevices\\00000000-004e4b01";
-    const IMPERSONATION: u32 = nk_security::token::SECURITY_IMPERSONATION;
+    const IMPERSONATION: u32 = crate::lib::security::token::SECURITY_IMPERSONATION;
     let luid = nk_ntabi::se::LUID {
         LowPart: SESSION,
         HighPart: 0,
@@ -462,7 +462,7 @@ pub(super) fn device_maps() -> Result<(), &'static str> {
         )?;
         drop(mine);
 
-        let identification = nk_security::token::SECURITY_IMPERSONATION - 1;
+        let identification = crate::lib::security::token::SECURITY_IMPERSONATION - 1;
         let refused = as_session(SESSION, identification, || directory_there("\\??", 0))?;
         expect(
             "a token worn to identify",
@@ -509,7 +509,7 @@ fn map_of_a_process() -> Result<(), &'static str> {
         crate::object::handle::KernelHandle::open(
             &target,
             0x001F_FFFF,
-            nk_object::handles::Attributes::default(),
+            crate::lib::object::handles::Attributes::default(),
         )
         .map(crate::object::handle::KernelHandle::into_handle)
         .map_err(NtError::as_raw),

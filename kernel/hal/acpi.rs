@@ -11,8 +11,8 @@
 
 use super::dispatch::{HalAcpiDispatchTable, HalDispatchTable, acpi_slot, public_slot};
 use super::platform;
+use crate::lib::kcore::BootOncePtr;
 use core::ffi::c_void;
-use nk_kcore::BootOncePtr;
 use nk_ntabi::status::{NTSTATUS, STATUS_INVALID_PARAMETER, STATUS_SUCCESS};
 
 /// `HalDispatchTable.HalInitPowerManagement`: take the ACPI driver's

@@ -17,6 +17,7 @@
 //! across a call.
 
 use crate::kcore::{Rank, SpinLock};
+pub(crate) use crate::lib::pnp::lifecycle::{Event, Machine, Refused, State, Transition};
 use crate::object::object::ObRef;
 use alloc::boxed::Box;
 use alloc::string::String;
@@ -25,7 +26,6 @@ use core::mem::size_of;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use nk_ntabi::io::DEVICE_OBJECT;
 use nk_ntabi::pnp::DEVICE_NODE;
-pub(crate) use nk_pnp::lifecycle::{Event, Machine, Refused, State, Transition};
 
 /// Owned reference to a physical device object (`DEVICE_OBJECT`) tracked by
 /// the Plug and Play manager.
@@ -100,7 +100,8 @@ impl core::fmt::Debug for Pdo {
 
 /// Count of device nodes currently in a deferred-removal state
 /// (`State::SurpriseRemoved` or `State::RemovePending`), maintained exclusively
-/// from [`nk_pnp::lifecycle::Machine`] transition deltas inside [`TREE`].
+/// from [`crate::lib::pnp::lifecycle::Machine`] transition deltas inside
+/// [`TREE`].
 // ATOMIC(stat): count of deferred-removal devnodes awaiting handle close
 static DEFERRED_REMOVALS: AtomicUsize = AtomicUsize::new(0);
 
@@ -514,7 +515,7 @@ pub(crate) fn is_at_or_above(ancestor: usize, pdo: usize) -> bool {
 /// Resolve the governing PCI `(segment, bus, device, function)` for `pdo` (or
 /// its nearest PCI ancestor in the PnP device tree), if the device lives on a
 /// PCI bus (`INTERFACE_TYPE::PCIBus = 5`).
-pub(crate) fn pci_bdf_for_pdo(pdo: usize) -> Option<nk_hal::iommu::PciBdf> {
+pub(crate) fn pci_bdf_for_pdo(pdo: usize) -> Option<crate::lib::hal::iommu::PciBdf> {
     const PCI_BUS_TYPE: u32 = 5;
     let tree = TREE.lock();
     let mut at = pdo;
@@ -525,7 +526,9 @@ pub(crate) fn pci_bdf_for_pdo(pdo: usize) -> Option<nk_hal::iommu::PciBdf> {
         {
             let segment = u16::try_from(bus.bus_number >> 8).ok()?;
             let bus_num = bus.bus_number & 0xFF;
-            if let Some(bdf) = nk_hal::iommu::PciBdf::from_pnp(segment, bus_num, node.address) {
+            if let Some(bdf) =
+                crate::lib::hal::iommu::PciBdf::from_pnp(segment, bus_num, node.address)
+            {
                 return Some(bdf);
             }
         }

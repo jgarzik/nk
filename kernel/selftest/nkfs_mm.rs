@@ -2,11 +2,11 @@
 //! I/O, driven as the cache manager drives them, over nkfs.
 
 use super::nkfs::{self, Record, Volume};
+use crate::lib::bootinfo::BootInfo;
 use crate::memory::cache::{self, CacheSlot, Resident};
 use crate::memory::{PAGE_SIZE, flush, pfn, section};
 use crate::test::{Group, Report};
 use alloc::vec::Vec;
-use nk_bootinfo::BootInfo;
 use nk_ntabi::io::{IRP_MJ_READ, IRP_MJ_WRITE, IRP_PRIORITY_HINT_NORMAL};
 use nk_ntabi::status::*;
 
@@ -262,7 +262,7 @@ fn run(verdicts: &mut Vec<(&'static str, Result<(), &'static str>)>) -> Result<(
     })();
     verdicts.push(("mm.section-overwrite", overwrite));
     let hw_dirty = {
-        use nk_memory::pt::{Arch, Prot};
+        use crate::lib::memory::pt::{Arch, Prot};
         let a = crate::arch::pt_arch();
         !a.dirty(a.leaf(crate::memory::Pa::ZERO, 0, Prot::RW))
     };

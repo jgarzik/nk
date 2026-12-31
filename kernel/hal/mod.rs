@@ -20,9 +20,9 @@ pub(crate) mod target;
 pub(crate) mod variables;
 
 use crate::arch;
+use crate::lib::bootinfo::BootInfo;
+use crate::lib::kcore::BootOnce;
 use core::ffi::c_void;
-use nk_bootinfo::BootInfo;
-use nk_kcore::BootOnce;
 
 /// Physical address of the UEFI runtime services table, or 0.
 static EFI_RUNTIME: BootOnce<u64> = BootOnce::new();

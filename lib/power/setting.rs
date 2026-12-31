@@ -246,14 +246,16 @@ impl Registrations {
         }
     }
 
-    /// How many registrations there are.
-    pub fn len(&self) -> usize {
-        self.list.len()
-    }
-
     /// Whether there is no registration.
+    #[cfg(test)]
     pub fn is_empty(&self) -> bool {
         self.list.is_empty()
+    }
+
+    /// How many registrations there are.
+    #[cfg(any(test, feature = "selftest"))]
+    pub fn len(&self) -> usize {
+        self.list.len()
     }
 }
 

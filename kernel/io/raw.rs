@@ -20,9 +20,9 @@ use super::device::DevPtr;
 use super::irp::{self, DrvIrp};
 use super::{device, driver, share};
 use crate::executive::pushlock::PushLock;
+use crate::lib::kcore::{BootOnce, BootOncePtr};
 use crate::object::object;
 use core::ffi::c_void;
-use nk_kcore::{BootOnce, BootOncePtr};
 use nk_ntabi::io::*;
 use nk_ntabi::status::*;
 

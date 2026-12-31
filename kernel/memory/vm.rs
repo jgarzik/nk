@@ -10,21 +10,21 @@ pub(super) use super::space::{AddressSpace, AddressSpaceInner, valid_user_pte};
 pub(super) use super::{OwnedFrame, PAGE_SIZE, Pa, free_frames, phys_to_virt};
 pub(super) use crate::arch;
 pub(super) use crate::kcore::thread;
-pub(super) use crate::object::{handle, object};
-pub(super) use crate::process::process;
-pub(super) use crate::syscall::capture::{Requestor, UserVa};
-pub(super) use nk_memory::protect::{
+pub(super) use crate::lib::memory::protect::{
     self, MEM_COMMIT, MEM_DECOMMIT, MEM_FREE, MEM_LARGE_PAGES, MEM_RELEASE, MEM_RESERVE, MEM_RESET,
     MEM_TOP_DOWN, MEM_WRITE_WATCH, MM_PROT_EMPTY, MM_PROT_EXECUTE, MM_PROT_EXECUTE_READ,
     MM_PROT_EXECUTE_READWRITE, MM_PROT_EXECUTE_WRITECOPY, MM_PROT_GUARD, MM_PROT_NOACCESS,
     MM_PROT_READONLY, MM_PROT_READWRITE, MM_PROT_WRITECOPY, PAGE_NOACCESS, mm_break_cow, mm_is_cow,
     mm_is_guard, mm_to_user_hw, mm_to_win32, user_hw_to_mm, win32_to_mm,
 };
-pub(super) use nk_memory::pt::Arch;
-pub(super) use nk_memory::pte::{Access, UserSwPte};
-pub(super) use nk_memory::vad::{
+pub(super) use crate::lib::memory::pt::Arch;
+pub(super) use crate::lib::memory::pte::{Access, UserSwPte};
+pub(super) use crate::lib::memory::vad::{
     ALLOC_GRANULARITY, KUSD_WINDOW_END, KUSD_WINDOW_START, MIN_USER_VA, USER_PROBE_VA, Vad, VadKind,
 };
+pub(super) use crate::object::{handle, object};
+pub(super) use crate::process::process;
+pub(super) use crate::syscall::capture::{Requestor, UserVa};
 use nk_ntabi::mm::{MEMORY_BASIC_INFORMATION, MEMORY_REGION_INFORMATION};
 use nk_ntabi::status::*;
 use nk_ntabi::thread as thread_layout;
@@ -157,7 +157,12 @@ pub(super) fn zero_bits_ceiling(zero_bits: usize) -> Result<u64, NtError> {
 /// Build a valid user leaf PTE, arming write-watch tracking when `arm_ww` is
 /// set (no-op on fresh x86-64 PTEs; sets `AP_RO | ARM64_WW_BIT` on writable
 /// arm64 pages).
-fn valid_user_pte_for_vad(pa: Pa, prot: nk_memory::pt::Prot, cow: bool, arm_ww: bool) -> u64 {
+fn valid_user_pte_for_vad(
+    pa: Pa,
+    prot: crate::lib::memory::pt::Prot,
+    cow: bool,
+    arm_ww: bool,
+) -> u64 {
     let pte = valid_user_pte(pa, prot, cow);
     if arm_ww {
         arch::pt_arch().arm_write_watch(pte)
@@ -819,7 +824,9 @@ fn allocate_vm(
             inner.uncharge_commit(pages);
         }
         return Err(match e {
-            nk_memory::vad::VadError::NoMemory => nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES),
+            crate::lib::memory::vad::VadError::NoMemory => {
+                nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES)
+            }
             _ => nk_ntabi::nt_err!(STATUS_CONFLICTING_ADDRESSES),
         });
     }
@@ -1763,7 +1770,7 @@ pub(super) fn open_partition_core(
     crate::object::handle::PendingHandle::reserve_typed(
         &part,
         desired_access,
-        nk_object::handles::Attributes::default(),
+        crate::lib::object::handles::Attributes::default(),
         crate::object::handle::is_kernel_handle_open(
             rq,
             if kernel_h {
@@ -1956,36 +1963,6 @@ impl PinnedUserPages {
             // `page_off + chunk <= PAGE_SIZE`.
             unsafe {
                 core::ptr::copy_nonoverlapping(src[copied..copied + chunk].as_ptr(), dst, chunk);
-            }
-            cur += chunk;
-            copied += chunk;
-        }
-        true
-    }
-
-    /// Read `dst.len()` bytes starting at byte offset `off` across pinned pages.
-    pub(crate) fn read_bytes(&self, off: usize, dst: &mut [u8]) -> bool {
-        let Some(end) = off.checked_add(dst.len()) else {
-            return false;
-        };
-        if end > self.len_bytes() {
-            return false;
-        }
-        let mut cur = off;
-        let mut copied = 0usize;
-        while copied < dst.len() {
-            let Some((pa, page_off)) = self.resolve(cur) else {
-                return false;
-            };
-            let chunk = (dst.len() - copied).min(PAGE_SIZE - page_off);
-            let src = phys_to_virt(pa.saturating_add(page_off as u64));
-            // SAFETY: `pa` is PFN-pinned for `PAGE_SIZE` bytes; `page_off + chunk <= PAGE_SIZE`.
-            unsafe {
-                core::ptr::copy_nonoverlapping(
-                    src,
-                    dst[copied..copied + chunk].as_mut_ptr(),
-                    chunk,
-                );
             }
             cur += chunk;
             copied += chunk;
@@ -2870,7 +2847,7 @@ pub(crate) fn flush_instruction_cache(
     base_address: UserVa,
     length: usize,
 ) -> NtResult {
-    use nk_memory::pt::Arch;
+    use crate::lib::memory::pt::Arch;
     let target = TargetProcess::resolve::<process::ProcessVmWrite>(rq, process_handle)?;
     if base_address.is_null() || length == 0 {
         crate::arch::flush_icache_all();

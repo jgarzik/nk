@@ -1,6 +1,6 @@
 //! Structured exception handling on arm64: the assembly the dispatcher
 //! (`ke::seh`) stands on, and the conversions between Windows' `CONTEXT`
-//! and the register set `nk_unwind` works on.
+//! and the register set `crate::lib::unwind` works on.
 //!
 //! Four routines, each with unwind information and, where the dispatcher
 //! must recognise the frame, a language handler of NK's own:
@@ -24,11 +24,11 @@
 //! A frame's base, as a language handler is given it, is the stack
 //! pointer its function was entered with.
 
+use crate::lib::unwind::arm64::Regs;
 use core::arch::global_asm;
 use core::ffi::c_void;
 use nk_ntabi::seh::EXCEPTION_RECORD;
 use nk_ntabi::seh::arm64::{CONTEXT, CONTEXT_FULL, CONTEXT_UNWOUND_TO_CALL, DISPATCHER_CONTEXT};
-use nk_unwind::arm64::Regs;
 
 pub(crate) type Context = CONTEXT;
 pub(crate) type DispatcherContext = DISPATCHER_CONTEXT;

@@ -12,13 +12,13 @@
 
 use super::node::Pdo;
 use crate::io::stack::{ioctl_synchronous, send_synchronous};
+use crate::lib::pnp::resources::{Requirements, ResourceList};
 use crate::memory::pool;
 use alloc::string::String;
 use alloc::vec::Vec;
 use nk_ntabi::io::{DEVICE_OBJECT, IRP_MJ_PNP};
 use nk_ntabi::pnp::*;
 use nk_ntabi::status::*;
-use nk_pnp::resources::{Requirements, ResourceList};
 
 /// The longest answer, in bytes, the manager copies: far beyond what
 /// any device answers.
@@ -114,7 +114,7 @@ pub(crate) fn id(pdo: &Pdo, kind: u32) -> Result<Vec<String>, NTSTATUS> {
         .and_then(|bytes| text_of(&bytes, multi))
         .ok_or(STATUS_PNP_INVALID_ID)?;
     Ok(if multi {
-        nk_pnp::ids::multi_sz(&found)
+        crate::lib::pnp::ids::multi_sz(&found)
     } else {
         alloc::vec![String::from_utf16_lossy(&found)]
     })
@@ -401,7 +401,7 @@ fn acpi_eval_ioctl(pdo: &Pdo, code: u32, input: &[u8]) -> Option<Vec<u8>> {
             return Some(output);
         }
         if status == STATUS_BUFFER_OVERFLOW
-            && let Some(needed) = nk_pnp::prt::output_required_length(&output)
+            && let Some(needed) = crate::lib::pnp::prt::output_required_length(&output)
             && needed > out_len
             && needed <= LONGEST
         {
@@ -417,13 +417,13 @@ fn acpi_eval_ioctl(pdo: &Pdo, code: u32, input: &[u8]) -> Option<Vec<u8>> {
 /// `IOCTL_ACPI_EVAL_METHOD`. Returns the raw `ACPI_EVAL_OUTPUT_BUFFER` bytes on
 /// success.
 pub(crate) fn acpi_eval_method(pdo: &Pdo, method: [u8; 4]) -> Option<Vec<u8>> {
-    let input = nk_pnp::prt::eval_input(method);
-    acpi_eval_ioctl(pdo, nk_pnp::prt::IOCTL_ACPI_EVAL_METHOD, &input)
+    let input = crate::lib::pnp::prt::eval_input(method);
+    acpi_eval_ioctl(pdo, crate::lib::pnp::prt::IOCTL_ACPI_EVAL_METHOD, &input)
 }
 
 /// Evaluate a zero-argument ACPI method path (e.g. `"GSIH._CRS"`) relative to
 /// `pdo` via `IOCTL_ACPI_EVAL_METHOD_EX`.
 pub(crate) fn acpi_eval_method_ex(pdo: &Pdo, method_path: &str) -> Option<Vec<u8>> {
-    let input = nk_pnp::prt::eval_input_ex(method_path)?;
-    acpi_eval_ioctl(pdo, nk_pnp::prt::IOCTL_ACPI_EVAL_METHOD_EX, &input)
+    let input = crate::lib::pnp::prt::eval_input_ex(method_path)?;
+    acpi_eval_ioctl(pdo, crate::lib::pnp::prt::IOCTL_ACPI_EVAL_METHOD_EX, &input)
 }

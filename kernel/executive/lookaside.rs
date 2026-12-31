@@ -5,8 +5,8 @@
 //! headers, compiled into the driver: it pops and pushes `ListHead`,
 //! counts in the structure, and on a miss calls the structure's
 //! `Allocate` or `Free` routine itself. The kernel's part is to fill
-//! the structure in (`nk_executive::lookaside` says with what) and, when the
-//! list is deleted, to hand every block it still keeps to `Free`.
+//! the structure in (`crate::lib::executive::lookaside` says with what) and,
+//! when the list is deleted, to hand every block it still keeps to `Free`.
 //!
 //! `Allocate` and `Free` are therefore always callable: the driver's
 //! own routines, or the pool's (`ExAllocatePoolWithTag`, `ExFreePool`).
@@ -20,7 +20,7 @@
 
 use super::slist;
 pub(super) use crate::kcore::seh::{DriverCall, DriverFn, Guard};
-pub(super) use nk_executive::lookaside::Fields;
+pub(super) use crate::lib::executive::lookaside::Fields;
 pub(super) use nk_ntabi::ex::{
     ALLOCATE_FUNCTION, FREE_FUNCTION, GENERAL_LOOKASIDE, GENERAL_LOOKASIDE_POOL,
 };

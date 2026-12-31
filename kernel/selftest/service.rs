@@ -6,13 +6,13 @@
 use super::resources;
 use crate::io::{driver, service};
 use crate::kcore::{thread, time};
+use crate::lib::bootinfo::BootInfo;
 use crate::test::{Group, Report};
 use crate::{loader, registry};
 use alloc::string::String;
 use core::ffi::c_void;
 use core::fmt::Write;
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering};
-use nk_bootinfo::BootInfo;
 use nk_ntabi::io::*;
 use nk_ntabi::status::*;
 
@@ -519,7 +519,7 @@ fn run(r: &mut Report, _: &BootInfo) {
             format_args!("module nkc-irql.sys not provided"),
         );
     }
-    if loader::boot_file(nk_bootinfo::HIVE_MODULE).is_none() {
+    if loader::boot_file(crate::lib::bootinfo::HIVE_MODULE).is_none() {
         return r.skip(
             "io.service.boot-start",
             format_args!("no SYSTEM hive provided"),

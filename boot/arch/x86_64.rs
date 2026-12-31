@@ -4,11 +4,11 @@
 //! (which run at their physical addresses) stay callable. High half: the
 //! direct map and the kernel image.
 
-use nk_bootinfo::{BootInfo, Serial};
-use nk_memory::{Pa, pt};
+use nk_lib::bootinfo::{BootInfo, Serial};
+use nk_lib::memory::{Pa, pt};
 
 pub(crate) const NAME: &str = "x86_64";
-pub(crate) const MACHINE: u16 = nk_pe::MACHINE_AMD64;
+pub(crate) const MACHINE: u16 = nk_lib::pe::MACHINE_AMD64;
 
 pub(crate) type PtArch = pt::X86_64;
 

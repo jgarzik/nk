@@ -2395,8 +2395,8 @@ paths = [
     "boot/",
     "kernel/process/user.rs",
     "lib/process/params.rs",
-    "lib/wim/",
-    "lib/bootinfo/lib.rs",
+    "boot/logic/",
+    "lib/bootinfo/mod.rs",
     "kernel/registry/mod.rs",
     "kernel/hal/description.rs",
     "kernel/io/service.rs",
@@ -2409,7 +2409,7 @@ paths = [
 ]
 
 # Early UEFI GOP framebuffer text console (`kd::console` + `kd::fbcon` +
-# `nk_bootinfo::fbcon`): driver-free proof of WC framebuffer mapping, glyph
+# `lib::bootinfo::fbcon`): driver-free proof of WC framebuffer mapping, glyph
 # rendering, `InbvNotifyDisplayOwnershipChange` ownership pause/resume, and
 # shadow-buffer scrolling on QEMU `-vga std` with `fbcon=on`.
 
@@ -2455,7 +2455,7 @@ cmdline = "test=ci.verify.x64 ci=enforce"
 paths = [
     "boot/efi.rs",
     "boot/main.rs",
-    "lib/bootinfo/lib.rs",
+    "lib/bootinfo/mod.rs",
     "lib/security/ci.rs",
     "lib/security/ci_roots.rs",
     "kernel/security/ci.rs",

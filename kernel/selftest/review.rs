@@ -5,6 +5,7 @@ use crate::io::exports::{IoAllocateMdl, IoFreeMdl, MmUnlockPages};
 use crate::io::exports::{IoCreateDevice, IoDeleteDevice};
 use crate::kcore::seh::STATUS_ACCESS_VIOLATION;
 use crate::kcore::{irql, smp, thread, time, wait};
+use crate::lib::bootinfo::BootInfo;
 use crate::memory::pool;
 use crate::object::exports::ObReferenceObjectByHandle;
 use crate::object::exports::ObfDereferenceObject;
@@ -13,7 +14,6 @@ use crate::object::object::{ExEventObjectType, PsThreadType};
 use crate::test::{Group, Report, Slot};
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
-use nk_bootinfo::BootInfo;
 use nk_ntabi::io::{
     DEVICE_OBJECT, DRIVER_EXTENSION, DRIVER_OBJECT, IO_MODIFY_ACCESS, IO_READ_ACCESS,
     IO_WRITE_ACCESS, KERNEL_MODE, MDL, MDL_PAGES_LOCKED,
@@ -750,8 +750,8 @@ extern "C" fn probe_for(operation: usize) {
 /// violation Windows raises. Pages that can be written are locked for
 /// all three. Returns the probes made.
 fn read_only_probe() -> Result<u32, &'static str> {
+    use crate::lib::memory::pt::Prot;
     use crate::memory::{self, map};
-    use nk_memory::pt::Prot;
     let frame = memory::OwnedFrame::alloc().ok_or("no frames")?;
     let mut probes = 0;
     let mut check = |prot: Prot, writable: bool| -> Result<(), &'static str> {
@@ -1100,8 +1100,8 @@ fn hashtable_sig_zero() -> Result<(), &'static str> {
 /// `MDL.Process` until the final `MmUnlockPages`.
 fn mdl_advance_mapped() -> Result<(), &'static str> {
     use crate::io::exports::{MmAdvanceMdl, MmMapLockedPagesSpecifyCache};
+    use crate::lib::memory::pt::Prot;
     use crate::memory::{self, map};
-    use nk_memory::pt::Prot;
     use nk_ntabi::io::{MDL_MAPPED_TO_SYSTEM_VA, MDL_PAGES_LOCKED};
     use nk_ntabi::status::STATUS_SUCCESS;
 
@@ -1534,6 +1534,7 @@ fn cancel_file_open() -> Result<(), &'static str> {
 /// `TOKEN_ACCESS_INFORMATION.SidHash` is null/empty, and must enforce
 /// `RestrictedSidHash` when present.
 fn access_from_state_empty_sid() -> Result<(), &'static str> {
+    use crate::lib::security::token::{ANONYMOUS_LOGON, LOCAL_SYSTEM};
     use crate::security::exports::RtlCreateAcl;
     use crate::security::exports::SeAccessCheckFromState;
     use crate::security::exports::{
@@ -1546,7 +1547,6 @@ fn access_from_state_empty_sid() -> Result<(), &'static str> {
         SECURITY_DESCRIPTOR, SID_AND_ATTRIBUTES, SID_AND_ATTRIBUTES_HASH, TOKEN_ACCESS_INFORMATION,
     };
     use nk_ntabi::status::{STATUS_ACCESS_DENIED, STATUS_SUCCESS};
-    use nk_security::token::{ANONYMOUS_LOGON, LOCAL_SYSTEM};
 
     const READ_RIGHT: u32 = 0x0001;
     let mapping = GENERIC_MAPPING {
@@ -1676,6 +1676,9 @@ fn signal_wait_full_sem() -> Result<(), &'static str> {
 /// must enforce real security descriptors (including parent inheritance)
 /// instead of unconditionally succeeding.
 fn ob_auth_access_and_assign() -> Result<(), &'static str> {
+    use crate::lib::security::token::{
+        ANONYMOUS_LOGON, LOCAL_SYSTEM, SidAndAttributes, Token, TokenType,
+    };
     use crate::object::exports::{
         ObAssignSecurity, ObCheckCreateObjectAccess, ObCheckObjectAccess,
     };
@@ -1689,7 +1692,6 @@ fn ob_auth_access_and_assign() -> Result<(), &'static str> {
     use nk_ntabi::ob::GENERIC_MAPPING;
     use nk_ntabi::se::{ACCESS_STATE, AUX_ACCESS_DATA, SECURITY_DESCRIPTOR};
     use nk_ntabi::status::{STATUS_ACCESS_DENIED, STATUS_SUCCESS};
-    use nk_security::token::{ANONYMOUS_LOGON, LOCAL_SYSTEM, SidAndAttributes, Token, TokenType};
 
     const READ_RIGHT: u32 = 0x0001;
     let mapping = GENERIC_MAPPING {
@@ -1715,7 +1717,8 @@ fn ob_auth_access_and_assign() -> Result<(), &'static str> {
 
     let anon_tok = Token {
         user: SidAndAttributes {
-            sid: nk_security::Sid::from_slice(&ANONYMOUS_LOGON).expect("valid well-known SID"),
+            sid: crate::lib::security::Sid::from_slice(&ANONYMOUS_LOGON)
+                .expect("valid well-known SID"),
             attributes: 0,
         },
         groups: alloc::vec::Vec::new(),
@@ -1732,8 +1735,9 @@ fn ob_auth_access_and_assign() -> Result<(), &'static str> {
         package_sid: None,
         capabilities: alloc::vec::Vec::new(),
         privileges: alloc::vec::Vec::new(),
-        owner: nk_security::Sid::from_slice(&ANONYMOUS_LOGON).expect("valid well-known SID"),
-        primary_group: nk_security::Sid::from_slice(&ANONYMOUS_LOGON)
+        owner: crate::lib::security::Sid::from_slice(&ANONYMOUS_LOGON)
+            .expect("valid well-known SID"),
+        primary_group: crate::lib::security::Sid::from_slice(&ANONYMOUS_LOGON)
             .expect("valid well-known SID"),
         default_dacl: None,
         token_type: TokenType::Primary,
@@ -1941,7 +1945,7 @@ fn se_filter_token() -> Result<(), &'static str> {
             attrs: u32,
             _pad2: u32,
         }
-        let world_sid = nk_security::token::WORLD;
+        let world_sid = crate::lib::security::token::WORLD;
         let mut r_groups = OneGroup {
             count: 1,
             _pad: 0,
@@ -2410,7 +2414,7 @@ fn ob_wait_multiple_abi() -> Result<(), &'static str> {
             handle::open_with(
                 ev,
                 access,
-                nk_object::handles::Attributes::default(),
+                crate::lib::object::handles::Attributes::default(),
                 kernel,
             )
         };
@@ -3625,7 +3629,7 @@ fn verify_wmi_receive_notifications(
             (*hdr).BufferSize = REF_SIZE as u32;
             (*hdr).ProviderId = 0;
             (*hdr).Guid = core::ptr::read_unaligned(REVIEW_WMI_GUID_BYTES.as_ptr().cast());
-            (*hdr).Flags = nk_tracing::wmi::WNODE_FLAG_EVENT_REFERENCE;
+            (*hdr).Flags = crate::lib::tracing::wmi::WNODE_FLAG_EVENT_REFERENCE;
             core::ptr::copy_nonoverlapping(REVIEW_WMI_GUID_BYTES.as_ptr(), ref_block.add(0x30), 16);
             ref_block
                 .add(0x40)
@@ -3658,7 +3662,7 @@ fn verify_wmi_receive_notifications(
         if st_fire_ref != STATUS_SUCCESS
             || st_wait_ref != STATUS_SUCCESS
             || io.Status != STATUS_SUCCESS
-            || (res_flags & nk_tracing::wmi::WNODE_FLAG_EVENT_ITEM) == 0
+            || (res_flags & crate::lib::tracing::wmi::WNODE_FLAG_EVENT_ITEM) == 0
             || res_data_off + REVIEW_WMI_PAYLOAD.len() > io.Information
             || out_buf[res_data_off..res_data_off + REVIEW_WMI_PAYLOAD.len()] != REVIEW_WMI_PAYLOAD
         {
@@ -5003,6 +5007,8 @@ fn ke_sync_audit() -> Result<(), &'static str> {
 ///   for a Primary token.
 fn se_hardening_audit() -> Result<(), &'static str> {
     use crate::kcore::thread::{previous_mode, with_kernel_previous_mode};
+    use crate::lib::security::information::{TOKEN_INTEGRITY_LEVEL, TOKEN_IS_APP_CONTAINER};
+    use crate::lib::security::token::{ADMINISTRATORS, LOCAL_SYSTEM};
     use crate::syscall::nt::{
         NtAccessCheck, NtCreateLowBoxToken, NtOpenProcessTokenEx, NtQueryInformationToken,
         NtSetInformationToken,
@@ -5014,8 +5020,6 @@ fn se_hardening_audit() -> Result<(), &'static str> {
         STATUS_ACCESS_DENIED, STATUS_INVALID_PARAMETER, STATUS_NO_IMPERSONATION_TOKEN,
         STATUS_SUCCESS,
     };
-    use nk_security::information::{TOKEN_INTEGRITY_LEVEL, TOKEN_IS_APP_CONTAINER};
-    use nk_security::token::{ADMINISTRATORS, LOCAL_SYSTEM};
 
     // Open current process's primary token (for KernelMode tests).
     let mut h_tok = nk_ntabi::ob::Handle::NULL;
@@ -5053,20 +5057,21 @@ fn se_hardening_audit() -> Result<(), &'static str> {
     let mut ps_len = size_of::<PRIVILEGE_SET>() as u32;
     let mut granted = 0u32;
     let mut acc_st = 0i32;
-    let sd = nk_security::assign::assign_security(&nk_security::assign::Creation {
-        parent: None,
-        explicit: None,
-        token: &nk_security::token::Token::system(),
-        is_directory: false,
-        mapping: nk_security::access::GenericMapping {
-            read: 1,
-            write: 2,
-            execute: 4,
-            all: 7,
-        },
-        kernel_mode: true,
-    })
-    .map_err(|_| "assign_security failed")?;
+    let sd =
+        crate::lib::security::assign::assign_security(&crate::lib::security::assign::Creation {
+            parent: None,
+            explicit: None,
+            token: &crate::lib::security::token::Token::system(),
+            is_directory: false,
+            mapping: crate::lib::security::access::GenericMapping {
+                read: 1,
+                write: 2,
+                execute: 4,
+                all: 7,
+            },
+            kernel_mode: true,
+        })
+        .map_err(|_| "assign_security failed")?;
     // SAFETY: valid kernel pointers.
     let st_ac = unsafe {
         NtAccessCheck(
@@ -5108,7 +5113,7 @@ fn se_hardening_audit() -> Result<(), &'static str> {
             return Err("NtCreateLowBoxToken accepted non-AppContainer SID");
         }
     }
-    let (pkg_bytes, pkg_len) = nk_security::sid(15, &[2, 1, 2, 3, 4, 5, 6, 7]);
+    let (pkg_bytes, pkg_len) = crate::lib::security::sid(15, &[2, 1, 2, 3, 4, 5, 6, 7]);
     let mut h_low = nk_ntabi::ob::Handle::NULL;
     // SAFETY: valid AppContainer package SID.
     let st_low = unsafe {
@@ -5148,7 +5153,7 @@ fn se_hardening_audit() -> Result<(), &'static str> {
 
     // 3. NtSetInformationToken(TokenIntegrityLevel) updates live integrity RID
     // and enforces TOKEN_ADJUST_DEFAULT for user-mode callers.
-    let (low_label, low_label_len) = nk_security::sid(16, &[0x1000]);
+    let (low_label, low_label_len) = crate::lib::security::sid(16, &[0x1000]);
     #[repr(C)]
     struct MandatoryLabel {
         sid: *const u8,
@@ -5157,8 +5162,8 @@ fn se_hardening_audit() -> Result<(), &'static str> {
     }
     let lbl = MandatoryLabel {
         sid: low_label[..low_label_len].as_ptr(),
-        attrs: nk_security::token::SE_GROUP_INTEGRITY
-            | nk_security::token::SE_GROUP_INTEGRITY_ENABLED,
+        attrs: crate::lib::security::token::SE_GROUP_INTEGRITY
+            | crate::lib::security::token::SE_GROUP_INTEGRITY_ENABLED,
         _pad: 0,
     };
     // SAFETY: valid kernel handle and label buffer.
@@ -5204,9 +5209,12 @@ fn se_hardening_audit() -> Result<(), &'static str> {
     // Read-only non-kernel handle must fail TOKEN_INTEGRITY_LEVEL under UserMode.
     let low_ref = handle::reference(h_low.as_u64(), Some(&crate::object::object::TOKEN_TYPE))
         .map_err(|_| "failed to reference LowBox token")?;
-    if let Ok(h_ro) =
-        low_ref.open_handle_with_reason(0x0008, nk_object::handles::Attributes::default(), false, 1)
-    {
+    if let Ok(h_ro) = low_ref.open_handle_with_reason(
+        0x0008,
+        crate::lib::object::handles::Attributes::default(),
+        false,
+        1,
+    ) {
         let st_denied = with_user_previous_mode(|| {
             // SAFETY: access check runs before probing pointer.
             unsafe {
@@ -5297,15 +5305,15 @@ fn ob_audit() -> Result<(), &'static str> {
     // (member of Everyone/WD, NOT SYSTEM/Administrators, no SeCreatePermanentPrivilege),
     // UserMode OBJ_PERMANENT must fail STATUS_PRIVILEGE_NOT_HELD and creation under `\`
     // must fail STATUS_ACCESS_DENIED, while `\BaseNamedObjects` succeeds.
-    let mut unpriv_tok = nk_security::token::Token::anonymous();
-    unpriv_tok.set_integrity_level(nk_security::token::SECURITY_MANDATORY_MEDIUM_RID);
+    let mut unpriv_tok = crate::lib::security::token::Token::anonymous();
+    unpriv_tok.set_integrity_level(crate::lib::security::token::SECURITY_MANDATORY_MEDIUM_RID);
     unpriv_tok
         .groups
-        .push(nk_security::token::SidAndAttributes {
-            sid: nk_security::Sid::from_slice(&nk_security::token::WORLD)
+        .push(crate::lib::security::token::SidAndAttributes {
+            sid: crate::lib::security::Sid::from_slice(&crate::lib::security::token::WORLD)
                 .expect("valid well-known SID"),
-            attributes: nk_security::token::SE_GROUP_ENABLED
-                | nk_security::token::SE_GROUP_MANDATORY,
+            attributes: crate::lib::security::token::SE_GROUP_ENABLED
+                | crate::lib::security::token::SE_GROUP_MANDATORY,
         });
     let low_ref = crate::security::token::create(unpriv_tok)
         .ok_or("failed to create unprivileged test token")?;
@@ -5314,7 +5322,7 @@ fn ob_audit() -> Result<(), &'static str> {
     let openif_path: alloc::vec::Vec<u16> = "\\BaseNamedObjects\\nk_ob_audit_openif"
         .encode_utf16()
         .collect();
-    let sys_only_sd = nk_security::sddl::parse("O:SYG:SYD:P(A;;0x001F0003;;;SY)")
+    let sys_only_sd = crate::lib::security::sddl::parse("O:SYG:SYD:P(A;;0x001F0003;;;SY)")
         .map_err(|_| "parse sys_only_sd failed")?;
     let (sys_evt, _) = super::with_kernel_rq(|kern_rq| {
         crate::object::create_event_with_sd_ref(
@@ -5526,7 +5534,7 @@ fn ob_audit() -> Result<(), &'static str> {
         handle::open_with(
             null_sd_evt,
             0x0002_0000, // READ_CONTROL only
-            nk_object::handles::Attributes::default(),
+            crate::lib::object::handles::Attributes::default(),
             false,
         )
     }
@@ -5594,7 +5602,7 @@ fn ob_audit() -> Result<(), &'static str> {
             handle::open_with(
                 core::ptr::without_provenance_mut(key_obj.addr()),
                 0x0001, // KEY_QUERY_VALUE only
-                nk_object::handles::Attributes::default(),
+                crate::lib::object::handles::Attributes::default(),
                 false,
             )
         }
@@ -5792,7 +5800,7 @@ fn io_audit() -> Result<(), &'static str> {
             handle::open_with(
                 fo,
                 0x0010_0000, // SYNCHRONIZE only
-                nk_object::handles::Attributes::default(),
+                crate::lib::object::handles::Attributes::default(),
                 false,
             )
         }
@@ -5803,7 +5811,7 @@ fn io_audit() -> Result<(), &'static str> {
             handle::open_with(
                 fo,
                 FILE_WRITE_DATA,
-                nk_object::handles::Attributes::default(),
+                crate::lib::object::handles::Attributes::default(),
                 false,
             )
         }
@@ -6248,8 +6256,9 @@ fn ps_audit() -> Result<(), &'static str> {
 
     // 4. `SystemBootGraphicsInformation` and `SystemConsoleInformation`
     //    require privilege in `UserMode`.
-    let unpriv_tok = crate::security::token::create(nk_security::token::Token::anonymous())
-        .ok_or("failed to create anonymous token in ps.audit")?;
+    let unpriv_tok =
+        crate::security::token::create(crate::lib::security::token::Token::anonymous())
+            .ok_or("failed to create anonymous token in ps.audit")?;
     let cur_thread = thread::CurrentThread::current().ptr();
     let sec10_res: Result<(), &'static str> = crate::testhooks::with_user_previous_mode(|| {
         // SAFETY: `cur_thread` and `unpriv_tok` are live.
@@ -6311,7 +6320,7 @@ fn ps_audit() -> Result<(), &'static str> {
         handle::open_with(
             test_proc.as_ptr().cast(),
             0x001F_FFFF,
-            nk_object::handles::Attributes::default(),
+            crate::lib::object::handles::Attributes::default(),
             true,
         )
     }
@@ -6459,7 +6468,7 @@ fn tm_audit() -> Result<(), &'static str> {
     if st_cp != STATUS_SUCCESS {
         return Err("NtAlpcCreatePort failed in tm.audit");
     }
-    let anon_tok = crate::security::token::create(nk_security::token::Token::anonymous())
+    let anon_tok = crate::security::token::create(crate::lib::security::token::Token::anonymous())
         .ok_or("anonymous token create failed in tm.audit")?;
     let cur_thread = crate::kcore::thread::CurrentThread::current().ptr();
     let alpc_sid_res: Result<(), &'static str> = (|| {
@@ -6535,7 +6544,7 @@ fn tm_audit() -> Result<(), &'static str> {
         if st_sid != STATUS_SUCCESS {
             return Err("NtAlpcQueryInformationMessage(SID) failed in tm.audit");
         }
-        let anon_sid = nk_security::token::ANONYMOUS_LOGON;
+        let anon_sid = crate::lib::security::token::ANONYMOUS_LOGON;
         if ret_len as usize != anon_sid.len() || sid_buf[..anon_sid.len()] != anon_sid {
             return Err("ALPC_MESSAGE_SID_INFORMATION did not return sender's actual SID");
         }
@@ -6652,10 +6661,10 @@ fn tm_audit() -> Result<(), &'static str> {
 ///    subsequent waiter's `KEEP_OBJECT` registers.
 fn hal_audit() -> Result<(), &'static str> {
     use crate::hal::dma;
+    use crate::lib::hal::dma::Description;
     use crate::memory::{self, io as mm_io, pool};
     use core::ffi::c_void;
     use core::sync::atomic::{AtomicBool, Ordering};
-    use nk_hal::dma::Description;
     use nk_ntabi::dma::DMA_ADAPTER;
     use nk_ntabi::io::{DEVICE_OBJECT, IRP};
     use nk_ntabi::status::STATUS_SUCCESS;
@@ -6664,7 +6673,11 @@ fn hal_audit() -> Result<(), &'static str> {
 
     struct TestIoMap(*mut u8, usize);
     impl TestIoMap {
-        fn new(pa: memory::Pa, bytes: usize, prot: nk_memory::protect::Protection) -> Option<Self> {
+        fn new(
+            pa: memory::Pa,
+            bytes: usize,
+            prot: crate::lib::memory::protect::Protection,
+        ) -> Option<Self> {
             mm_io::map_physical(pa, bytes, prot).map(|va| Self(va, bytes))
         }
     }
@@ -6681,7 +6694,9 @@ fn hal_audit() -> Result<(), &'static str> {
         return Err("hal.audit: failed to allocate test frame");
     };
     let frame_pa = frame.pa();
-    let Some(prot) = nk_memory::protect::protection(nk_memory::protect::PAGE_READWRITE) else {
+    let Some(prot) =
+        crate::lib::memory::protect::protection(crate::lib::memory::protect::PAGE_READWRITE)
+    else {
         return Err("hal.audit: protection lookup failed");
     };
     let mut maps: alloc::vec::Vec<TestIoMap> = alloc::vec::Vec::new();
@@ -6717,21 +6732,22 @@ fn hal_audit() -> Result<(), &'static str> {
             return Err("hal.audit: failed to allocate RAM frame for cache override test");
         };
         let ram_pa = ram_frame.pa();
-        let uc_prot = nk_memory::protect::protection(
-            nk_memory::protect::PAGE_READWRITE | nk_memory::protect::PAGE_NOCACHE,
+        let uc_prot = crate::lib::memory::protect::protection(
+            crate::lib::memory::protect::PAGE_READWRITE | crate::lib::memory::protect::PAGE_NOCACHE,
         )
         .ok_or("hal.audit: UC protection lookup failed")?;
-        let wc_prot = nk_memory::protect::protection(
-            nk_memory::protect::PAGE_READWRITE | nk_memory::protect::PAGE_WRITECOMBINE,
+        let wc_prot = crate::lib::memory::protect::protection(
+            crate::lib::memory::protect::PAGE_READWRITE
+                | crate::lib::memory::protect::PAGE_WRITECOMBINE,
         )
         .ok_or("hal.audit: WC protection lookup failed")?;
-        if memory::map::direct_cache(ram_pa) != Some(nk_memory::pt::Cache::Cached) {
+        if memory::map::direct_cache(ram_pa) != Some(crate::lib::memory::pt::Cache::Cached) {
             return Err("hal.audit: direct map of fresh RAM frame was not Cached");
         }
         {
             let m1 = TestIoMap::new(ram_pa, 4096, uc_prot)
                 .ok_or("hal.audit: UC map_physical on RAM failed")?;
-            if memory::map::direct_cache(ram_pa) != Some(nk_memory::pt::Cache::Uncached) {
+            if memory::map::direct_cache(ram_pa) != Some(crate::lib::memory::pt::Cache::Uncached) {
                 return Err("hal.audit: direct map was not updated to Uncached");
             }
             if TestIoMap::new(ram_pa, 4096, wc_prot).is_some() {
@@ -6740,23 +6756,25 @@ fn hal_audit() -> Result<(), &'static str> {
             let m2 = TestIoMap::new(ram_pa, 4096, uc_prot)
                 .ok_or("hal.audit: second matching UC map_physical failed")?;
             drop(m1);
-            if memory::map::direct_cache(ram_pa) != Some(nk_memory::pt::Cache::Uncached) {
+            if memory::map::direct_cache(ram_pa) != Some(crate::lib::memory::pt::Cache::Uncached) {
                 return Err("hal.audit: direct map reverted to WB while second UC alias remained");
             }
             drop(m2);
         }
-        if memory::map::direct_cache(ram_pa) != Some(nk_memory::pt::Cache::Cached) {
+        if memory::map::direct_cache(ram_pa) != Some(crate::lib::memory::pt::Cache::Cached) {
             return Err("hal.audit: direct map was not restored to Cached after UC unmap");
         }
         {
             let m_wc = TestIoMap::new(ram_pa, 4096, wc_prot)
                 .ok_or("hal.audit: WC map_physical on RAM failed")?;
-            if memory::map::direct_cache(ram_pa) != Some(nk_memory::pt::Cache::WriteCombine) {
+            if memory::map::direct_cache(ram_pa)
+                != Some(crate::lib::memory::pt::Cache::WriteCombine)
+            {
                 return Err("hal.audit: direct map was not updated to WriteCombine");
             }
             drop(m_wc);
         }
-        if memory::map::direct_cache(ram_pa) != Some(nk_memory::pt::Cache::Cached) {
+        if memory::map::direct_cache(ram_pa) != Some(crate::lib::memory::pt::Cache::Cached) {
             return Err("hal.audit: direct map was not restored to Cached after WC unmap");
         }
         drop(ram_frame);

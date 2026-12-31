@@ -6,10 +6,9 @@
 //! 1582, a 14-bit clock sequence, and a 48-bit node. [`version1`] lays
 //! the three out as a `GUID` in memory.
 //!
-//! The node is a network card's address when the kernel has one. With
-//! none it is random bits under two marks ([`local_node`]) and
-//! `ExUuidCreate` then returns [`RPC_NT_UUID_LOCAL_ONLY`]
-//! ([`is_universal`] decides).
+//! The node is random bits under two marks ([`local_node`]), never a
+//! network card's address, so `ExUuidCreate` always returns
+//! [`RPC_NT_UUID_LOCAL_ONLY`].
 //!
 //! [`Sequencer`] picks the time of each UUID so that none is used twice,
 //! whatever the clock does: each is later than the one before. Windows
@@ -66,13 +65,6 @@ pub const fn identity(entropy: [u64; 3]) -> (u16, [u8; 6]) {
         sequence,
         local_node([node[0], node[1], node[2], node[3], node[4], node[5]]),
     )
-}
-
-/// Whether a node is a universally administered card address, and so a
-/// UUID built on it unique everywhere: neither the multicast bit nor
-/// the locally-administered bit is set.
-pub const fn is_universal(node: [u8; 6]) -> bool {
-    node[0] & 3 == 0
 }
 
 /// A version-1 UUID as the 16 bytes of a `GUID` in memory: `Data1` the
@@ -194,13 +186,6 @@ mod tests {
     fn a_random_node_is_marked_as_no_cards_address() {
         assert_eq!(local_node([0; 6]), [0x81, 0, 0, 0, 0, 0]);
         assert_eq!(local_node([0x7E, 1, 2, 3, 4, 5]), [0xFF, 1, 2, 3, 4, 5]);
-        assert!(!is_universal(local_node([
-            0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC
-        ])));
-        // A card's own address is universal; a locally administered one
-        // is not.
-        assert!(is_universal([0x00, 0xA0, 0xC9, 0x12, 0x34, 0x56]));
-        assert!(!is_universal([0x02, 0xA0, 0xC9, 0x12, 0x34, 0x56]));
         assert_eq!(RPC_NT_UUID_LOCAL_ONLY, 0x40020056);
     }
 
@@ -216,7 +201,6 @@ mod tests {
                 let (sequence, node) = identity(changed);
                 assert!(sequence <= SEQUENCE_MASK);
                 assert_eq!(node[0] & 0x81, 0x81);
-                assert!(!is_universal(node));
                 // A node is 46 free bits: no two of these collide.
                 assert!(seen.insert((sequence, node)), "input {input} bit {bit}");
             }

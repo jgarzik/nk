@@ -127,6 +127,22 @@ faults. What Windows sends, and when, was not measured.
 
 ## Threads
 
+### A woken thread can leave before the request that woke it is finished
+
+`x86_64-win10-ntfs` can stop while `hidusb.sys` starts, with
+`ke::object::satisfy: bad wait entry`. The event of a request from
+`IoBuildDeviceIoControlRequest` is on `hidusb.sys`' stack. A driver's
+completion routine sets that event at `DISPATCH_LEVEL`, and NK sets it again
+when `IopCompleteRequest` runs in the thread. `thread::make_ready` lets another
+processor run the thread at once, so its wait can return, and the frame that
+holds the event be reused, before `io::irp::finish` has queued that APC, which
+then signals whatever is there now. In most boots the APC arrives after the
+wait has returned but while the frame is still whole.
+
+A thread woken at `DISPATCH_LEVEL` or above probably has to stay off every
+processor until the waking one lowers its IRQL: the APC is queued by then and
+runs before the wait returns. What Windows does here is to be measured first.
+
 ### Windows refuses some stack pointers in `NtSetContextThread`
 
 In a PowerShell process Windows 10 19045 refused, with
@@ -186,6 +202,25 @@ requests fill the table. What Windows leaves behind is not measured.
 Only the arm64 kernel exports it by that name. An export definition
 (`kernel/export/defs/`) cannot say that it is for one architecture.
 
+### A stored descriptor is not checked after it is copied
+
+`ObLogSecurityDescriptor` takes the lengths of a descriptor's parts together
+(`sd_length_raw` in `kernel/security/mod.rs`) and copies that many bytes in
+one run (`log` in `kernel/object/security.rs`). Two things can leave the
+store with a SID or an ACL that reaches past the end of its block, and an
+access check that uses it reads there:
+
+- The parts lie further apart than their lengths add up to. A valid
+  self-relative descriptor may: one that holds a SACL with
+  `SE_SACL_PRESENT` clear and its DACL behind it is measured without the
+  SACL, and the DACL is cut off.
+- Another thread writes the descriptor between the measuring and the copying.
+
+Found by reading. The length should reach the end of the furthest part, and
+the copy should be checked before it is stored. What Windows stores for a
+descriptor with a gap, and what it returns for one that does not hold
+together, is to be measured first.
+
 ### Transacted registry changes take effect at once
 
 `NtCreateKeyTransacted` and `NtOpenKeyTransacted(Ex)` check the
@@ -193,6 +228,18 @@ transaction and then act like the calls without one: what is done through
 the key is seen by everybody before the transaction is committed, and
 stays when it is rolled back, although `NtRollbackRegistryTransaction` and
 `NtRollbackTransaction` succeed.
+
+## Memory
+
+### A paging file never grows past its minimum size
+
+`NtCreatePagingFile` checks the maximum size and makes the file at the
+minimum, and nothing extends it later: once its slots are used, the trimmer
+finds none (`pagefile::alloc_cluster` in `kernel/memory/pagefile.rs`) and
+modified pages stay in memory. Windows extends the file up to the maximum.
+Seen by reading: the rule that extended the slot map had no caller. Start at
+`alloc_cluster`: when it finds no slot, set a larger end of file on a file
+below its maximum, with no lock held, and then add the slots.
 
 ## Rules that rest on no measurement
 

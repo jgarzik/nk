@@ -1,6 +1,6 @@
 //! The Unicode prefix table. The table, its entries and the names they
 //! point to are the driver's memory, laid out as `ntifs.h` declares
-//! them; the algorithm is `nk_rtl::prefix`, which is handed the
+//! them; the algorithm is `crate::lib::rtl::prefix`, which is handed the
 //! driver's fields to read and write through raw pointers ([`Driver`]).
 //! Nothing is kept here, and the caller serialises the calls on one
 //! table, as on Windows.
@@ -8,10 +8,10 @@
 #![allow(non_snake_case)]
 
 use super::string::Wide;
+use crate::lib::rtl::Text;
+use crate::lib::rtl::prefix::Nodes;
 pub(super) use core::mem::offset_of;
 use nk_ntabi::rtl::{RTL_SPLAY_LINKS, UNICODE_PREFIX_TABLE, UNICODE_PREFIX_TABLE_ENTRY};
-use nk_rtl::Text;
-use nk_rtl::prefix::Nodes;
 
 impl Text for Wide<'_> {
     fn length(&self) -> usize {

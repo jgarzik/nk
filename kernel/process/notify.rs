@@ -92,8 +92,9 @@ fn verify(routine: usize, flags: u32) -> bool {
         if flags & EX == 0 {
             return true;
         }
-        nk_pe::image_headers(image)
-            .is_ok_and(|h| h.dll_characteristics & nk_pe::DLLCHARACTERISTICS_FORCE_INTEGRITY != 0)
+        crate::lib::pe::image_headers(image).is_ok_and(|h| {
+            h.dll_characteristics & crate::lib::pe::DLLCHARACTERISTICS_FORCE_INTEGRITY != 0
+        })
     })
     .unwrap_or(false)
 }
@@ -322,7 +323,7 @@ pub(crate) fn notify_image_load(load: ImageLoadInfo<'_>) {
     if !has_image_callbacks() {
         return;
     }
-    let us = nk_rtl::counted::unicode_string_clamped(load.name_utf16);
+    let us = crate::lib::rtl::counted::unicode_string_clamped(load.name_utf16);
     let byte_len = us.Length;
     // `IMAGE_INFO.Properties`: bits 0..8 = `ImageAddressingMode`
     // (`IMAGE_ADDRESSING_MODE_32BIT = 3` on Windows 64-bit), bit 8 (`0x100`) = `SystemModeImage`.

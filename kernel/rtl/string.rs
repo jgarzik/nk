@@ -1,9 +1,9 @@
 //! Counted strings: comparison, upper case, conversion between the ANSI
-//! code page and UTF-16, and text forms. The rules are `nk_rtl`; here a
-//! driver's strings are read and written in place, one unit at a time.
+//! code page and UTF-16, and text forms. The rules are `crate::lib::rtl`; here
+//! a driver's strings are read and written in place, one unit at a time.
 //!
 //! The ANSI code page is Windows-1252 and the upper-case table is
-//! `nk_rtl::upcase` (`doc/design/rtl.md`, "Strings").
+//! `crate::lib::rtl::upcase` (`doc/design/rtl.md`, "Strings").
 
 #![allow(non_snake_case)]
 
@@ -104,7 +104,7 @@ pub(crate) fn downcase_unicode_char(character: u16) -> u16 {
 /// # Safety
 /// `string` is writable.
 pub(crate) unsafe fn allocated(string: *mut UNICODE_STRING, text: &[u16]) -> NTSTATUS {
-    let (length, maximum) = nk_rtl::init_unicode_lengths(text.len());
+    let (length, maximum) = crate::lib::rtl::init_unicode_lengths(text.len());
     let to = buffer(usize::from(maximum)).cast::<u16>();
     if to.is_null() {
         return STATUS_NO_MEMORY;

@@ -6,12 +6,12 @@
 use crate::executive::exports::{ExBlockOnAddressPushLock, ExUnblockOnAddressPushLockEx};
 use crate::io::file::{self, OpenRequest};
 use crate::kcore::thread;
+use crate::lib::bootinfo::BootInfo;
 use crate::loader;
 use crate::object::handle;
 use crate::test::{Group, Report};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
-use nk_bootinfo::BootInfo;
 use nk_ntabi::io::UNICODE_STRING;
 use nk_ntabi::status::{STATUS_SUCCESS, STATUS_TIMEOUT};
 

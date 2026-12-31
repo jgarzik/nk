@@ -404,7 +404,7 @@ impl IoCompletion {
             if due == 0 {
                 0i64
             } else {
-                nk_kcore::wait::deadline(due, crate::kcore::time::system_time())
+                crate::lib::kcore::wait::deadline(due, crate::kcore::time::system_time())
             }
         });
         loop {

@@ -8,9 +8,9 @@
 
 use super::resources;
 use crate::export;
+use crate::lib::bootinfo::BootInfo;
 use crate::loader::{self, TestImporter};
 use crate::test::{Group, Report};
-use nk_bootinfo::BootInfo;
 
 pub(super) static GROUP: Group = Group {
     names: &["ms.wpprecorder", "ms.wmilib", "ms.msrpc"],

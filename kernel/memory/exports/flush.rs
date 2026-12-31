@@ -5,7 +5,7 @@
 use super::super::flush::*;
 use super::super::pfn::{self};
 use super::super::section::{self, Sop};
-use nk_memory::section::{self as rule};
+use crate::lib::memory::section::{self as rule};
 use nk_ntabi::io::{MDL, SECTION_OBJECT_POINTERS};
 
 /// [`MmCanFileBeTruncated`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-mmcanfilebetruncated).

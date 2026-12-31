@@ -4,10 +4,10 @@
 
 use super::super::apc::*;
 use super::super::{irql, thread};
+use crate::lib::kcore::apc::{self as rules};
 use crate::syscall::capture::PreviousMode;
 use core::ffi::c_void;
 use core::sync::atomic::Ordering;
-use nk_kcore::apc::{self as rules};
 use nk_ntabi::ke::{KAPC, PKKERNEL_ROUTINE, PKNORMAL_ROUTINE, PKRUNDOWN_ROUTINE};
 
 /// `KeInitializeApc`, which no header declares and ntoskrnl exports:

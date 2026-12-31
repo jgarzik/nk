@@ -97,6 +97,7 @@ fn read_mbr_slot(sector: &[u8], slot: usize) -> (bool, u8, u64, u64) {
 /// Serialize an MBR sector into a Windows `DRIVE_LAYOUT_INFORMATION_EX` buffer
 /// without following extended partition EBR chains (useful when only sector 0
 /// is available).
+#[cfg(test)]
 pub fn build_mbr_layout_ex(mbr: &[u8], bytes_per_sector: u64) -> Vec<u8> {
     build_mbr_layout_ex_with_reader(mbr, bytes_per_sector, |_| None)
 }

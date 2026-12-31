@@ -1,19 +1,20 @@
 //! Tests of security descriptors, access lists and the well-known SIDs,
 //! through the routines drivers call.
 
+use crate::lib::bootinfo::BootInfo;
 use crate::memory::pool;
 use crate::security::exports::*;
 use crate::security::*;
 use crate::test::{Group, Report};
 use alloc::vec::Vec;
 use core::ffi::c_void;
-use nk_bootinfo::BootInfo;
 use nk_ntabi::se::SECURITY_DESCRIPTOR;
 
 pub(super) static GROUP: Group = Group {
     names: &[
         "se.well-known",
         "se.descriptor",
+        "se.replace-sid",
         "se.capture",
         "se.device",
         "se.token",
@@ -30,9 +31,66 @@ const ACL_ROOM: usize = 64;
 /// An empty access list in `room` bytes.
 fn empty_acl(room: usize) -> Vec<u8> {
     let mut acl = alloc::vec![0u8; room];
-    acl[0] = nk_security::ACL_REVISION;
+    acl[0] = crate::lib::security::ACL_REVISION;
     acl[2..4].copy_from_slice(&(room as u16).to_le_bytes());
     acl
+}
+
+/// The bytes that `hex` spells, and after them the 64 bytes of 0xEE that
+/// `oracle/user/replace-sid.ps1` puts behind every argument.
+fn padded(hex: &str) -> Option<Vec<u8>> {
+    let mut bytes = Vec::new();
+    for at in (0..hex.len()).step_by(2) {
+        bytes.push(u8::from_str_radix(hex.get(at..at + 2)?, 16).ok()?);
+    }
+    bytes.extend([0xEE; 64]);
+    Some(bytes)
+}
+
+/// Whether `RtlReplaceSidInSd` answers one line of the transcript, whose
+/// format the script explains, as Windows did.
+fn replaces_like_windows(line: &str) -> Option<bool> {
+    let (asked, answer) = line.split_once(" = ")?;
+    let mut asked = asked.split(' ').skip(1);
+    let mut sd = padded(asked.next()?)?;
+    let old = asked.next()?;
+    let new = padded(asked.next()?)?;
+    let apart = match old.strip_prefix('@') {
+        Some(_) => Vec::new(),
+        None => padded(old)?,
+    };
+    let sd_at = sd.as_mut_ptr();
+    let old_at = match old.strip_prefix('@') {
+        Some(offset) => sd_at.wrapping_add(offset.parse().ok()?).cast_const(),
+        None => apart.as_ptr(),
+    };
+    let mut count = u32::MAX;
+    // SAFETY: the descriptor and both SIDs are whole and have room behind
+    // them; the vectors outlive the call.
+    let status = unsafe { RtlReplaceSidInSd(sd_at.cast(), old_at, new.as_ptr(), &raw mut count) };
+
+    let mut answer = answer.split(' ');
+    let same = u32::from_str_radix(answer.next()?, 16).ok()? == status.cast_unsigned()
+        && answer.next()?.parse::<u32>().ok()? == count
+        && padded(answer.next()?)? == sd;
+    Some(same)
+}
+
+/// `RtlReplaceSidInSd`, asked what `oracle/user/replace-sid.ps1` asked of
+/// Windows.
+fn replace_sid() -> Result<(), &'static str> {
+    let mut right = true;
+    for line in include_str!("../../oracle/user/replace-sid.txt").lines() {
+        if replaces_like_windows(line) != Some(true) {
+            let label = line.split(' ').next().unwrap_or_default();
+            crate::debug::print(format_args!("se.replace-sid: {label} differs\n"));
+            right = false;
+        }
+    }
+    if !right {
+        return Err("RtlReplaceSidInSd does not answer as Windows does");
+    }
+    Ok(())
 }
 
 /// A descriptor written to a page mapped at a user-mode address. Dropping
@@ -50,13 +108,13 @@ impl UserDescriptor {
     fn new() -> Result<Self, &'static str> {
         const VA: u64 =
             crate::memory::user::USER_PROBE_ADDRESS - 6 * crate::memory::PAGE_SIZE as u64;
-        let want = nk_security::sddl::parse("O:SYD:(A;;GA;;;WD)").map_err(|_| "SDDL")?;
+        let want = crate::lib::security::sddl::parse("O:SYD:(A;;GA;;;WD)").map_err(|_| "SDDL")?;
         let frame = crate::memory::OwnedFrame::alloc().ok_or("no frame")?;
         let mapping = crate::memory::map::KernelMapping::map_fixed_at(
             VA,
             frame.pa(),
             1,
-            nk_memory::pt::Prot::USER_RW,
+            crate::lib::memory::pt::Prot::USER_RW,
         )
         .map_err(|_| "cannot map a user page")?;
         let range =
@@ -90,7 +148,7 @@ fn capture_user_address() -> Result<(), &'static str> {
     let owner_only = unsafe {
         crate::security::Copies::try_of_selected(
             ptr.cast(),
-            nk_security::OWNER_SECURITY_INFORMATION,
+            crate::lib::security::OWNER_SECURITY_INFORMATION,
         )
     };
     drop(user);
@@ -401,8 +459,8 @@ fn well_known() -> Result<(), &'static str> {
         // SID, and the access mask after them.
         let mut trust_sid = [1u8, 2, 0, 0, 0, 0, 0, 19, 0, 2, 0, 0, 0, 0x10, 0, 0];
         let trust = trust_sid.as_mut_ptr().cast();
-        let label = nk_security::SYSTEM_PROCESS_TRUST_LABEL_ACE;
-        let rev = u32::from(nk_security::ACL_REVISION);
+        let label = crate::lib::security::SYSTEM_PROCESS_TRUST_LABEL_ACE;
+        let rev = u32::from(crate::lib::security::ACL_REVISION);
         let mut trust_acl = empty_acl(ACL_ROOM);
         let added =
             RtlAddProcessTrustLabelAce(trust_acl.as_mut_ptr(), rev, 0, trust, label, 0x0002_0000);
@@ -485,7 +543,7 @@ fn descriptor() -> Result<(), &'static str> {
         log.push(RtlAddAccessAllowedAce(acl.as_mut_ptr(), 2, GENERIC_ALL, system) as u32);
         log.push(RtlAddAccessAllowedAce(acl.as_mut_ptr(), 2, GENERIC_ALL, admins) as u32);
         log.push(u32::from(u16::from_le_bytes([acl[4], acl[5]])));
-        log.push(nk_security::acl_used(&acl).ok_or("the access list is damaged")? as u32);
+        log.push(crate::lib::security::acl_used(&acl).ok_or("the access list is damaged")? as u32);
 
         let mut small = empty_acl(16);
         log.push(RtlAddAccessAllowedAce(small.as_mut_ptr(), 2, GENERIC_ALL, admins) as u32);
@@ -623,7 +681,7 @@ fn capture() -> Result<(), &'static str> {
             return Err("the captured copy has the wrong length");
         }
         let copy = core::slice::from_raw_parts(captured.cast::<u8>(), 100);
-        let parts = nk_security::parse_relative(copy)
+        let parts = crate::lib::security::parse_relative(copy)
             .ok_or("the captured copy is not a sound descriptor")?;
         if parts.dacl() != Some(&acl[..])
             || parts.owner().map(<[u8]>::len) != Some(16)
@@ -682,8 +740,8 @@ fn device() -> Result<(), &'static str> {
 
     // Pool blocks in use, the handle table's own storage aside.
     let blocks = || pool::usage().blocks - crate::object::handle::storage().0;
-    const DACL: u32 = nk_security::DACL_SECURITY_INFORMATION;
-    const OWNER: u32 = nk_security::OWNER_SECURITY_INFORMATION;
+    const DACL: u32 = crate::lib::security::DACL_SECURITY_INFORMATION;
+    const OWNER: u32 = crate::lib::security::OWNER_SECURITY_INFORMATION;
     let size = size_of::<DRIVER_OBJECT>() + size_of::<DRIVER_EXTENSION>();
     let driver = pool::alloc_zeroed(size, u32::from_le_bytes(*b"Test")).cast::<DRIVER_OBJECT>();
     if driver.is_null() {
@@ -761,7 +819,7 @@ fn device() -> Result<(), &'static str> {
                 initial.cast::<u8>(),
                 RtlLengthSecurityDescriptor(initial) as usize,
             );
-            let initial_parts = nk_security::parse_relative(initial_copy)
+            let initial_parts = crate::lib::security::parse_relative(initial_copy)
                 .ok_or("a new device's default descriptor is damaged")?;
             if initial_parts.owner().map(<[u8]>::len) != Some(12)
                 || initial_parts.group().map(<[u8]>::len) != Some(12)
@@ -786,12 +844,12 @@ fn device() -> Result<(), &'static str> {
                 second.cast::<u8>(),
                 RtlLengthSecurityDescriptor(second) as usize,
             );
-            let parts =
-                nk_security::parse_relative(copy).ok_or("the device's descriptor is damaged")?;
+            let parts = crate::lib::security::parse_relative(copy)
+                .ok_or("the device's descriptor is damaged")?;
             let dev_map = *crate::object::object::DEVICE_TYPE.generic_mapping();
-            let expected_dacl = nk_security::acl::applied(
+            let expected_dacl = crate::lib::security::acl::applied(
                 &acl,
-                &nk_security::access::GenericMapping {
+                &crate::lib::security::access::GenericMapping {
                     read: dev_map.GenericRead,
                     write: dev_map.GenericWrite,
                     execute: dev_map.GenericExecute,
@@ -906,7 +964,7 @@ fn ob_insert_maps_generic_explicit_sd() -> Result<(), &'static str> {
     use crate::object::object::ExCompositionObjectType;
     use crate::syscall::zw::ZwClose;
 
-    let ga_sd = nk_security::sddl::parse("D:(A;;GA;;;SY)")
+    let ga_sd = crate::lib::security::sddl::parse("D:(A;;GA;;;SY)")
         .map_err(|_| "failed to build GENERIC_ALL SDDL")?;
     let oa = nk_ntabi::ob::OBJECT_ATTRIBUTES {
         Length: size_of::<nk_ntabi::ob::OBJECT_ATTRIBUTES>() as u32,
@@ -1040,14 +1098,14 @@ fn unnamed_section_has_null_sd() -> Result<(), &'static str> {
     if st_ref != 0 || sec_ptr.is_null() {
         return Err("ObReferenceObjectByHandle failed for unnamed Section");
     }
-    let anon = crate::security::token::create(nk_security::token::Token::anonymous())
+    let anon = crate::security::token::create(crate::lib::security::token::Token::anonymous())
         .ok_or("failed to create anonymous token for unnamed Section open test")?;
     let cur_thr = crate::kcore::thread::CurrentThread::current();
     crate::security::impersonate::set(
         &cur_thr,
         Some(crate::security::impersonate::Worn {
             token: anon,
-            level: nk_security::token::SECURITY_IMPERSONATION,
+            level: crate::lib::security::token::SECURITY_IMPERSONATION,
             effective_only: false,
             copy_on_open: false,
         }),
@@ -1099,6 +1157,7 @@ fn unnamed_section_has_null_sd() -> Result<(), &'static str> {
 fn run(r: &mut Report, _: &BootInfo) {
     r.check("se.well-known", well_known);
     r.check("se.descriptor", descriptor);
+    r.check("se.replace-sid", replace_sid);
     r.check("se.capture", capture);
     r.check("se.device", device);
     r.check("se.token", token::token_test);

@@ -1,7 +1,7 @@
 //! `\Registry\Machine\Hardware\Description\System`: the
 //! firmware's description of the machine, which Windows' loader and
 //! kernel put in the registry at every boot and nothing keeps on disk.
-//! NK writes the keys Microsoft's drivers read (`nk_hal::description`
+//! NK writes the keys Microsoft's drivers read (`crate::lib::hal::description`
 //! has the formats):
 //!
 //! - `MultifunctionAdapter\<n>` with `Identifier` "ACPI BIOS": the root
@@ -15,9 +15,9 @@
 //! an "ISA" key before these two; NK describes no ISA bus.
 
 use super::platform;
+use crate::lib::hal::description::{self, Range};
 pub(super) use crate::registry;
 pub(super) use alloc::vec::Vec;
-use nk_hal::description::{self, Range};
 
 const SYSTEM: &str = "Machine\\Hardware\\Description\\System";
 const LOADER_RESERVED: &str = "Machine\\Hardware\\ResourceMap\\System Resources\\Loader Reserved";
@@ -46,7 +46,7 @@ fn acpi_bios() -> Option<Vec<u8>> {
         )
     }?;
     let regions =
-        || nk_bootinfo::regions_source(&map, crate::rt::usize_from_u64(info.mmap_desc_size));
+        || crate::lib::bootinfo::regions(&map, crate::rt::usize_from_u64(info.mmap_desc_size));
     let mut ranges = Vec::new();
     ranges.try_reserve_exact(regions().count()).ok()?;
     ranges.extend(regions().map(|region| Range {

@@ -21,12 +21,12 @@ pub(super) use super::pfn::{self, Guard, PfnLock};
 pub(super) use super::section::{self, SectionRef, Subsection};
 pub(super) use super::{PAGE_SIZE, Pa, Pfn, map};
 pub(super) use crate::arch;
+use crate::lib::kcore::PeekPtr;
+use crate::lib::memory::pt::{Arch, Prot};
+use crate::lib::memory::pte::{self, Proto};
+use crate::lib::memory::section::{SUBSECTION_BYTES, SUBSECTION_PAGES};
 use alloc::vec::Vec;
 pub(super) use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use nk_kcore::PeekPtr;
-use nk_memory::pt::{Arch, Prot};
-use nk_memory::pte::{self, Proto};
-use nk_memory::section::{SUBSECTION_BYTES, SUBSECTION_PAGES};
 pub(super) use nk_ntabi::status::*;
 
 /// A view's size.
@@ -344,10 +344,13 @@ pub(crate) fn unmap_cache_view(s: &SectionRef, slot: &mut CacheSlot, front_of_li
                 .db
                 .unshare(frame, no_write, front_of_list);
             match unshared {
-                Ok(nk_memory::pfn::Unshared::Transition | nk_memory::pfn::Unshared::Listed(_)) => {
+                Ok(
+                    crate::lib::memory::pfn::Unshared::Transition
+                    | crate::lib::memory::pfn::Unshared::Listed(_),
+                ) => {
                     ss.protos[i].set(&mut g, Proto::Transition(frame).encode());
                 }
-                Ok(nk_memory::pfn::Unshared::StillMapped) => {}
+                Ok(crate::lib::memory::pfn::Unshared::StillMapped) => {}
                 Err(e) => crate::debug::bugcheck(format_args!("mm: unmapping a view: {}", e.0)),
             }
             // Drop the Phase-1 shootdown pin, moving unmapped frames to their
@@ -490,7 +493,7 @@ pub(crate) unsafe fn lock_if_prototype(frame: Pfn) {
             return;
         }
         let e = *db.get(frame);
-        if !e.has(nk_memory::pfn::flag::PROTOTYPE) {
+        if !e.has(crate::lib::memory::pfn::flag::PROTOTYPE) {
             return;
         }
         if let Err(err) = db.reference(frame) {
@@ -527,7 +530,7 @@ pub(crate) unsafe fn unlock_page(frame: Pfn) -> bool {
             return false;
         }
         let e = *db.get(frame);
-        if !e.has(nk_memory::pfn::flag::PROTOTYPE) {
+        if !e.has(crate::lib::memory::pfn::flag::PROTOTYPE) {
             return false;
         }
         e

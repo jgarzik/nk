@@ -14,11 +14,11 @@
 pub(super) use super::{PAGE_SIZE, Pa, map, phys_to_virt, view};
 pub(super) use crate::arch;
 pub(super) use crate::executive::pushlock::PushLock;
+use crate::lib::memory::pt::{Arch, MapError, Prot};
+use crate::lib::memory::space::Space;
 pub(super) use crate::object::object::ObRef;
 use alloc::vec::Vec;
 pub(super) use core::sync::atomic::{AtomicU64, Ordering};
-use nk_memory::pt::{Arch, MapError, Prot};
-use nk_memory::space::Space;
 use nk_ntabi::status::*;
 
 /// Base of per-session mapped views (x86-64 PML4 slot 498).

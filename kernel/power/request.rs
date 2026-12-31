@@ -12,13 +12,13 @@
 use super::{POWER, dope, existing_dope, has_device_node};
 pub(super) use crate::io::{device, irp};
 pub(super) use crate::kcore::seh::{self, Guard};
+pub(super) use crate::lib::power::request::{Kind, kind};
 pub(super) use crate::memory::pool::PoolBox;
 pub(super) use crate::object::object::ObRef;
 pub(super) use core::ffi::c_void;
 use nk_ntabi::io::*;
 use nk_ntabi::pnp::*;
 use nk_ntabi::status::*;
-pub(super) use nk_power::request::{Kind, kind};
 
 /// Pool tag of the record of a request.
 pub(super) const TAG_REQUEST: u32 = u32::from_le_bytes(*b"PoIr");

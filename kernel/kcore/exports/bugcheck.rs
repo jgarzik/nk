@@ -4,8 +4,8 @@
 
 use super::super::bugcheck::*;
 use super::super::seh::DriverFn;
+use crate::lib::kcore::bugcheck::{self as rules};
 use core::ffi::c_void;
-use nk_kcore::bugcheck::{self as rules};
 use nk_ntabi::ke::{
     BUFFER_EMPTY, BUFFER_INSERTED, KBUGCHECK_CALLBACK_RECORD, KBUGCHECK_CALLBACK_ROUTINE,
     KBUGCHECK_REASON_CALLBACK_RECORD, KBUGCHECK_REASON_CALLBACK_ROUTINE, LIST_ENTRY,

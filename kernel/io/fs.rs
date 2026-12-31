@@ -9,7 +9,7 @@
 //! that nothing is mounted on (`io::mount`) walks the queue for the
 //! device's type with `IRP_MN_MOUNT_VOLUME` until one file system takes
 //! the volume. The rules of the walk, and where they come from, are
-//! `nk_io::mount`; the mounts of one device are serialised by its
+//! `crate::lib::io::mount`; the mounts of one device are serialised by its
 //! `DeviceLock`, and the queue is not held while a file system is asked:
 //! one that registers or goes meanwhile sends the walk back to the head.
 
@@ -17,10 +17,10 @@
 
 pub(super) use super::{device, irp};
 pub(super) use crate::kcore::{self, Rank, SpinLock};
+use crate::lib::io::mount::{self as rules, Next, Offer, Queue};
 pub(super) use crate::memory::pool::PoolArc;
 pub(super) use crate::object::object::ObRef;
 use alloc::vec::Vec;
-use nk_io::mount::{self as rules, Next, Offer, Queue};
 use nk_ntabi::io::*;
 use nk_ntabi::status::*;
 use nk_ntabi::thread::TOP_LEVEL_IRP;
@@ -392,7 +392,7 @@ unsafe fn mount_locked(real: *mut DEVICE_OBJECT, allow_raw: bool) -> NTSTATUS {
                             Step::Continue(at + 1)
                         }
                     }
-                    Next::Next => Step::Continue(at + 1),
+                    Next::Continue => Step::Continue(at + 1),
                     Next::Restart => Step::Continue(0),
                 }
             });

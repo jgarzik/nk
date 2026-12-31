@@ -26,7 +26,7 @@ If unsure whether something qualifies, ask before writing it.
   (`doc/TESTING.md`).
 - **Come with proof.** A Microsoft binary doing its work in a boot
   scenario is the proof of a routine it calls. Algorithmic code gets a
-  host unit test in its `lib/` crate; a structure a binary sees gets a
+  host unit test in its `lib/` module; a structure a binary sees gets a
   layout check; a kernel behaviour no Microsoft binary reaches gets a
   boot test (`NK-TEST` line). A bug fix starts with a test that
   reproduces the bug (`doc/TESTING.md`).

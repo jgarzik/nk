@@ -10,7 +10,7 @@
 //! `~/.cache/nk/extracted/apisetschema.dll` because Microsoft's public symbol
 //! server does not serve this resource-only DLL). Verified entry-for-entry
 //! against the extracted `.apiset` section by
-//! `nk_apiset::tests::reference_apisetschema_matches_parser_and_rebuilds_equivalently`
+//! `crate::lib::apiset::tests::reference_apisetschema_matches_parser_and_rebuilds_equivalently`
 //! (fail-closed under `NK_REQUIRE_WINVM=1`).
 
 use super::{Entry, Host};

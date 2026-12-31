@@ -40,6 +40,12 @@ pub struct Turns<T> {
 }
 
 impl<T> Turns<T> {
+    /// Whether nothing is sent and nothing waits.
+    #[cfg(test)]
+    pub fn is_idle(&self) -> bool {
+        !self.sent && self.waiting.is_empty()
+    }
+
     pub const fn new() -> Self {
         Self {
             sent: false,
@@ -72,11 +78,6 @@ impl<T> Turns<T> {
             self.waiting = VecDeque::new();
         }
         next
-    }
-
-    /// Whether nothing is sent and nothing waits.
-    pub fn is_idle(&self) -> bool {
-        !self.sent && self.waiting.is_empty()
     }
 }
 

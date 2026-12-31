@@ -11,10 +11,10 @@
 //! to the test is not mistaken for the one the test meant to cause.
 
 use crate::kcore::{Rank, SpinLock, irql};
+use crate::lib::bootinfo::BootInfo;
 use crate::memory;
 use crate::test::{Group, Report, Slot};
 use core::ffi::c_void;
-use nk_bootinfo::BootInfo;
 use nk_ntabi::ke::KDPC;
 
 /// A Rust panic in the kernel must become a bugcheck.
@@ -444,7 +444,7 @@ fn smap_violation(r: &mut Report, _: &BootInfo) {
         VA,
         frame.pa(),
         1,
-        nk_memory::pt::Prot::USER_RW,
+        crate::lib::memory::pt::Prot::USER_RW,
     ) else {
         return r.fail(
             "neg.smap-violation",

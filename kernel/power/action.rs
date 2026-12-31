@@ -3,11 +3,11 @@
 
 #![deny(unsafe_code)]
 
+use crate::lib::power::action::{Outcome, outcome};
 use nk_ntabi::status::{
     NtResult, NtSuccess, STATUS_INVALID_PARAMETER, STATUS_NOT_IMPLEMENTED,
     STATUS_PRIVILEGE_NOT_HELD,
 };
-use nk_power::action::{Outcome, outcome};
 
 /// `ZwInitiatePowerAction` (exported; documented for user mode as
 /// `NtInitiatePowerAction`): ask for `action`, a `POWER_ACTION`.
@@ -15,7 +15,7 @@ use nk_power::action::{Outcome, outcome};
 /// when a thermal zone passes its critical temperature.
 ///
 /// A request the pinned kernel refuses outright is refused the same
-/// way (`nk_power::action`). A shutdown that ends with the power off
+/// way (`crate::lib::power::action`). A shutdown that ends with the power off
 /// flushes dirty cache pages (matching `NtShutdownSystem`) and powers
 /// the machine off through the path the kernel itself ends a run by:
 /// the devices and file systems registered for it are sent their
@@ -38,7 +38,7 @@ pub(crate) fn initiate_power_action(
         Outcome::PowerOff => {
             if !crate::security::access::check_privilege(
                 rq,
-                nk_security::token::SE_SHUTDOWN_PRIVILEGE,
+                crate::lib::security::token::SE_SHUTDOWN_PRIVILEGE,
             ) {
                 return Err(nk_ntabi::nt_err!(STATUS_PRIVILEGE_NOT_HELD));
             }
@@ -58,7 +58,7 @@ pub(crate) fn initiate_power_action(
         Outcome::NotImplemented if rq.is_user() => {
             if !crate::security::access::check_privilege(
                 rq,
-                nk_security::token::SE_SHUTDOWN_PRIVILEGE,
+                crate::lib::security::token::SE_SHUTDOWN_PRIVILEGE,
             ) {
                 return Err(nk_ntabi::nt_err!(STATUS_PRIVILEGE_NOT_HELD));
             }
@@ -121,12 +121,12 @@ pub(crate) fn test() -> Result<(), &'static str> {
     let tok = proc
         .primary_token()
         .ok_or("po.power-action: current process has no primary token")?;
-    let was_enabled = tok.privilege_enabled(nk_security::token::SE_SHUTDOWN_PRIVILEGE);
+    let was_enabled = tok.privilege_enabled(crate::lib::security::token::SE_SHUTDOWN_PRIVILEGE);
     tok.adjust_privileges(
         false,
         &[(
-            nk_security::token::SE_SHUTDOWN_PRIVILEGE,
-            nk_security::token::SE_PRIVILEGE_ENABLED,
+            crate::lib::security::token::SE_SHUTDOWN_PRIVILEGE,
+            crate::lib::security::token::SE_PRIVILEGE_ENABLED,
         )],
         None,
     );
@@ -146,7 +146,7 @@ pub(crate) fn test() -> Result<(), &'static str> {
     if !was_enabled {
         tok.adjust_privileges(
             false,
-            &[(nk_security::token::SE_SHUTDOWN_PRIVILEGE, 0)],
+            &[(crate::lib::security::token::SE_SHUTDOWN_PRIVILEGE, 0)],
             None,
         );
     }

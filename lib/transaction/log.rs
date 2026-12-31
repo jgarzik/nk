@@ -8,7 +8,7 @@
 //! (`Committed` vs `Aborted` for rolled-back or in-doubt transactions) along
 //! with its persisted `recovery_info` payload and virtual clock.
 
-use crate::state::Outcome;
+use crate::lib::transaction::state::Outcome;
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
@@ -86,6 +86,7 @@ pub struct ReplayResult {
     pub pending: Vec<RecoveredEnlistment>,
 }
 
+#[cfg(test)]
 impl ReplayResult {
     /// Return all pending recovered enlistments owned by `rm_guid`.
     pub fn for_rm(&self, rm_guid: &[u8; 16]) -> Vec<RecoveredEnlistment> {

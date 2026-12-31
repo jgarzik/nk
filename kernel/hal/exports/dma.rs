@@ -3,8 +3,8 @@
 #![allow(non_snake_case)]
 
 use super::super::dma::*;
+use crate::lib::hal::dma::Description;
 use core::ffi::c_void;
-use nk_hal::dma::Description;
 use nk_ntabi::dma::*;
 use nk_ntabi::io::DEVICE_OBJECT;
 use nk_ntabi::status::{NTSTATUS, STATUS_INVALID_PARAMETER, STATUS_NOT_SUPPORTED, STATUS_SUCCESS};

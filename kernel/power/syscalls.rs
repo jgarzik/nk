@@ -17,6 +17,7 @@ use super::{
     QUERY_POTENTIAL_DRIPS_CONSTRAINT, SYSTEM_BATTERY_STATE, SYSTEM_EXECUTION_STATE,
     SYSTEM_POWER_CAPABILITIES, SYSTEM_POWER_INFORMATION, SYSTEM_POWER_LOGGING_ENTRY, action,
 };
+use crate::lib::power::logging::Logged;
 use crate::syscall::capture::{Requestor, UserInBuf, UserOut, UserOutBuf};
 use nk_ntabi::status::{
     NTSTATUS, NtResult, NtSuccess, STATUS_ACCESS_DENIED, STATUS_ACCESS_VIOLATION,
@@ -24,7 +25,6 @@ use nk_ntabi::status::{
     STATUS_NOT_IMPLEMENTED, STATUS_NOT_SUPPORTED, STATUS_OBJECT_NAME_COLLISION,
     STATUS_PRIVILEGE_NOT_HELD, STATUS_SUCCESS,
 };
-use nk_power::logging::Logged;
 
 /// [`ZwInitiatePowerAction`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-zwinitiatepoweraction).
 pub(crate) fn initiate_power_action(
@@ -117,7 +117,7 @@ pub(crate) fn power_information(
             if input_length != 0
                 && !crate::security::access::check_privilege(
                     rq,
-                    nk_security::token::SE_SHUTDOWN_PRIVILEGE,
+                    crate::lib::security::token::SE_SHUTDOWN_PRIVILEGE,
                 )
             {
                 return Err(nk_ntabi::nt_err!(STATUS_PRIVILEGE_NOT_HELD));
@@ -144,7 +144,7 @@ pub(crate) fn power_information(
         SYSTEM_POWER_LOGGING_ENTRY => {
             if is_user
                 && !crate::security::access::has_privilege_id(
-                    nk_security::token::SE_TCB_PRIVILEGE,
+                    crate::lib::security::token::SE_TCB_PRIVILEGE,
                     rq,
                 )
             {

@@ -1,7 +1,7 @@
 //! Cache maps: `CcInitializeCacheMap` makes a file's shared cache map and
 //! a file object's private one; `CcUninitializeCacheMap` takes the
 //! private one away and deletes the shared one as Windows decides
-//! (`nk_cache::uninit`).
+//! (`crate::lib::cache::uninit`).
 //!
 //! A shared cache map is put in `SharedCacheMap` before its section is
 //! made, marked as being created; whoever finds it so waits. Its
@@ -16,14 +16,14 @@ use super::{
     or_raise, trace, wait_lifecycle, wake_lifecycle_waiters,
 };
 pub(super) use crate::arch::seh::{Context, fourth_argument, stack_argument};
+use crate::lib::cache::mbcb::Mbcb;
+use crate::lib::cache::uninit::{self, Outcome};
+use crate::lib::kcore::{LockedCell, PeekI64, PeekPtr, PeekU32, PeekU64};
 pub(super) use crate::memory::pool::PoolBox;
 pub(super) use crate::memory::{flush, section};
 pub(super) use crate::object::object;
 use core::cell::UnsafeCell;
 use core::ffi::c_void;
-use nk_cache::mbcb::Mbcb;
-use nk_cache::uninit::{self, Outcome};
-use nk_kcore::{LockedCell, PeekI64, PeekPtr, PeekU32, PeekU64};
 use nk_ntabi::cc::*;
 use nk_ntabi::io::FILE_OBJECT;
 use nk_ntabi::status::*;
@@ -42,7 +42,7 @@ fn new_pcm(init: PcmInit) -> Pcm {
         flags: 0,
         read_ahead_mask: LockedCell::new(READ_AHEAD_MASK),
         file_object: LockedCell::new(init.file),
-        history: LockedCell::new(nk_cache::readahead::History::default()),
+        history: LockedCell::new(crate::lib::cache::readahead::History::default()),
         _abi_pad: [0; 72],
         scm: LockedCell::new(init.scm),
         next: LockedCell::new(core::ptr::null_mut()),
@@ -81,7 +81,7 @@ fn new_scm(init: ScmInit) -> Result<PoolBox<Scm>, NTSTATUS> {
             uninit_events: LockedCell::new(core::ptr::null_mut()),
             inflight: LockedCell::new(core::ptr::null_mut()),
             flush_waiters: LockedCell::new(core::ptr::null_mut()),
-            drain: LockedCell::new(nk_cache::drain::MapDrainState::new()),
+            drain: LockedCell::new(crate::lib::cache::drain::MapDrainState::new()),
             log_handle: LockedCell::new(core::ptr::null_mut()),
             flush_to_lsn: LockedCell::new(None),
             query_log_flags: LockedCell::new(0),
@@ -379,9 +379,10 @@ fn create(
     let raw_file = file.as_ptr();
     // SAFETY: `file` owns a live `FILE_OBJECT`.
     let write_access = unsafe { (*raw_file).WriteAccess } != 0;
-    let size = nk_cache::first_section_size(sizes.AllocationSize.cast_unsigned(), write_access);
+    let size =
+        crate::lib::cache::first_section_size(sizes.AllocationSize.cast_unsigned(), write_access);
     let section = section::create_cache_manager_section(&file, size).map_err(|status| {
-        nk_fsrtl::status::normalize(
+        crate::lib::fsrtl::status::normalize(
             status.as_raw().cast_unsigned(),
             STATUS_UNEXPECTED_MM_CREATE_ERR.cast_unsigned(),
         ) as NTSTATUS
@@ -462,9 +463,9 @@ pub(crate) fn extend_for(scm: &Scm, allocation: u64) -> Result<(), NTSTATUS> {
     if allocation <= scm.section_size.peek_acquire() {
         return Ok(());
     }
-    let size = nk_cache::extended_section_size(allocation);
+    let size = crate::lib::cache::extended_section_size(allocation);
     let grown = section::extend_section(scm.section(), size).map_err(|status| {
-        nk_fsrtl::status::normalize(
+        crate::lib::fsrtl::status::normalize(
             status.as_raw().cast_unsigned(),
             STATUS_UNEXPECTED_MM_EXTEND_ERR.cast_unsigned(),
         ) as NTSTATUS

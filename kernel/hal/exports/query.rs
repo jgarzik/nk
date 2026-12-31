@@ -5,7 +5,7 @@
 use super::super::platform;
 use crate::arch::InterruptVectors;
 use crate::kcore::smp;
-use nk_hal::interrupt::message_routable_in_group;
+use crate::lib::hal::interrupt::message_routable_in_group;
 use nk_ntabi::interrupt::{
     HAL_MESSAGE_KIND_MESSAGE, HAL_MESSAGE_ROUTING, HAL_MESSAGE_ROUTING_REQUEST,
     HAL_ROUTING_MESSAGE, HAL_ROUTING_REQUEST,
@@ -54,7 +54,7 @@ pub(crate) extern "C" fn HalConvertDeviceIdtToIrql(vector: u32) -> KIRQL {
 /// and data, and for a request still to be composed, the request's
 /// destination mode. `STATUS_INVALID_PARAMETER`, with nothing written,
 /// for a target or a mode such a machine cannot route
-/// (`nk_hal::interrupt::message_routable`).
+/// (`crate::lib::hal::interrupt::message_routable_in_group`).
 ///
 /// # Safety
 /// `request` is readable; `routing` points to the 0x60 bytes of the

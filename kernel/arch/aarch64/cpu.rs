@@ -7,11 +7,11 @@
 
 use crate::hal::platform::MAX_CPUS;
 use crate::kcore::percpu::PerCpu;
+use crate::lib::bootinfo::{KERNEL_STACK_SIZE, stack_top_in};
 use crate::memory;
 use core::cell::UnsafeCell;
 use core::mem::offset_of;
 use core::sync::atomic::{AtomicPtr, AtomicU8, Ordering};
-use nk_bootinfo::{KERNEL_STACK_SIZE, stack_top_in};
 use nk_ntabi::pcr::NATIVE as PCR;
 
 const PCR_SIZE: usize = PCR.size;

@@ -10,18 +10,18 @@
 #![allow(non_snake_case)]
 
 pub(super) use crate::kcore::seh::{DriverCall, Guard};
+pub(super) use crate::lib::rtl::generic_table::{self as core_gt, Search};
 pub(super) use core::cmp::Ordering;
 pub(super) use core::ffi::c_void;
 pub(super) use core::mem::{offset_of, size_of};
 pub(super) use core::ptr::null_mut;
 use nk_ntabi::ke::LIST_ENTRY;
 use nk_ntabi::rtl::{GENERIC_GREATER_THAN, GENERIC_LESS_THAN, RTL_GENERIC_TABLE, RTL_SPLAY_LINKS};
-pub(super) use nk_rtl::generic_table::{self as core_gt, Search};
 
 pub(super) mod adapter {
+    use crate::lib::rtl::splay::Links;
     use core::ptr::null_mut;
     use nk_ntabi::rtl::RTL_SPLAY_LINKS;
-    use nk_rtl::splay::Links;
 
     /// Opaque handle to a validated `RTL_SPLAY_LINKS` node.
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -121,7 +121,7 @@ macro_rules! header_from_list {
 }
 pub(super) use header_from_list;
 
-/// Search `table` for `buffer` via `nk_rtl::generic_table::find_node`.
+/// Search `table` for `buffer` via `crate::lib::rtl::generic_table::find_node`.
 ///
 /// # Safety
 /// `table` is an initialized `RTL_GENERIC_TABLE`.

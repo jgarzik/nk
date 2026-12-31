@@ -16,6 +16,7 @@
 
 use crate::io::{irp, service};
 use crate::kcore::wait::{init_event_raw, reset_event_raw, set_event_raw, wait};
+use crate::lib::bootinfo::BootInfo;
 use crate::loader;
 use crate::memory::pool;
 use crate::test::{Group, Report};
@@ -23,7 +24,6 @@ use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::ffi::c_void;
-use nk_bootinfo::BootInfo;
 use nk_ntabi::io::{DEVICE_OBJECT, IRP, MDL};
 use nk_ntabi::ke::KEVENT;
 use nk_ntabi::status::{

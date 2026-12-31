@@ -192,6 +192,7 @@ impl Component {
     }
 
     /// How many activations are outstanding.
+    #[cfg(any(test, feature = "selftest"))]
     pub fn count(&self) -> u32 {
         self.count
     }

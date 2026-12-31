@@ -23,9 +23,10 @@
 //!
 //! # Deleting
 //!
-//! `ExDelete...LookasideList` flushes `ListHead` ([`crate::slist::flush`])
-//! and passes every entry of the chain to the structure's `Free`
-//! routine; the flushed header's depth says how many there are.
+//! `ExDelete...LookasideList` flushes `ListHead`
+//! ([`crate::lib::executive::slist::flush`]) and passes every entry of the
+//! chain to the structure's `Free` routine; the flushed header's depth says how
+//! many there are.
 //!
 //! # Depth
 //!

@@ -4,10 +4,10 @@
 
 use super::super::expand::*;
 use super::super::{Rank, SpinLock};
+use crate::lib::bootinfo::KERNEL_STACK_SIZE;
 use crate::memory::stack::{self};
 use alloc::boxed::Box;
 use core::ffi::c_void;
-use nk_bootinfo::KERNEL_STACK_SIZE;
 use nk_ntabi::status::{
     NTSTATUS, STATUS_INSUFFICIENT_RESOURCES, STATUS_INVALID_PARAMETER, STATUS_SUCCESS,
 };

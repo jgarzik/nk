@@ -4,7 +4,7 @@
 //! the ACPI MCFG table describes them (ECAM: 4096 bytes per function),
 //! and otherwise, on an architecture that has them, through the two
 //! configuration ports (256 bytes per function, segment 0 only). The
-//! arithmetic is `nk_hal::pci`.
+//! arithmetic is `crate::lib::hal::pci`.
 //!
 //! Every access is made under one lock, held at `HIGH_LEVEL`, as Windows
 //! serialises configuration access: the ports are an address register
@@ -21,10 +21,10 @@
 use super::platform::{self, MAX_ECAM};
 pub(super) use crate::arch;
 pub(super) use crate::kcore::{Rank, SpinLock};
+pub(crate) use crate::lib::hal::pci::Function;
+use crate::lib::hal::pci::{self, Piece};
 pub(super) use crate::memory::{self, io::Mmio};
 use core::ffi::c_void;
-pub(crate) use nk_hal::pci::Function;
-use nk_hal::pci::{self, Piece};
 
 /// Lock-owned PCI configuration state: the singleton legacy configuration port
 /// capability, permanently mapped ECAM [`Mmio`] windows, and the last `0xCF8`

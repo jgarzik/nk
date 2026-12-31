@@ -5,12 +5,12 @@ use super::except;
 use super::nkfs::{self, Record, Volume};
 use crate::arch::seh as entry;
 use crate::cache;
+use crate::lib::bootinfo::BootInfo;
 use crate::memory::flush;
 use crate::test::{Group, Report};
 use alloc::vec::Vec;
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicUsize, Ordering};
-use nk_bootinfo::BootInfo;
 use nk_ntabi::cc::*;
 use nk_ntabi::io::{
     FAST_IO_DISPATCH, FILE_OBJECT, IO_STATUS_BLOCK, IRP_MJ_READ, IRP_MJ_WRITE, MDL,

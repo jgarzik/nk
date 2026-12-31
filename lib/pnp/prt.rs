@@ -5,7 +5,7 @@
 //! `IOCTL_ACPI_EVAL_METHOD("_PRT")` and `IOCTL_ACPI_EVAL_METHOD_EX("<link>._CRS")`,
 //! kept here so the build host can test it directly.
 
-use crate::resources::{Partial, SHARE_SHARED, TYPE_INTERRUPT};
+use crate::lib::pnp::resources::{Partial, SHARE_SHARED, TYPE_INTERRUPT};
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -200,6 +200,7 @@ pub fn lookup_route(output: &[u8], device_slot: u8, pci_pin: u8) -> Option<PrtRo
 }
 
 /// Convenience wrapper for direct-GSI `_PRT` lookups.
+#[cfg(test)]
 pub fn lookup_gsi(output: &[u8], device_slot: u8, pci_pin: u8) -> Option<u32> {
     match lookup_route(output, device_slot, pci_pin)? {
         PrtRoute::Direct(gsi) => Some(gsi),
@@ -320,8 +321,8 @@ pub fn apply_routed_gsi(boot: &mut Vec<Partial>, gsi: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::assign::{self, Claims};
-    use crate::resources::{IoDescriptor, IoList, TYPE_MEMORY};
+    use crate::lib::pnp::assign::{self, Claims};
+    use crate::lib::pnp::resources::{IoDescriptor, IoList, TYPE_MEMORY};
 
     fn push_arg(buf: &mut Vec<u8>, kind: u16, data: &[u8]) {
         buf.extend_from_slice(&kind.to_le_bytes());

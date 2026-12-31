@@ -11,7 +11,7 @@
 //!
 //! [`MmCanFileBeTruncated`]: https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-mmcanfilebetruncated
 
-use crate::{PAGE_SIZE, Pfn};
+use crate::lib::memory::{PAGE_SIZE, Pfn};
 
 /// Bytes of a file one subsection covers: one system-cache view.
 pub const SUBSECTION_BYTES: u64 = 256 * 1024;
@@ -20,6 +20,7 @@ pub const SUBSECTION_PAGES: usize = (SUBSECTION_BYTES / PAGE_SIZE) as usize;
 
 /// Which subsection holds the page at file offset `offset`, and which
 /// of its pages it is.
+#[cfg(any(test, feature = "selftest"))]
 pub fn locate(offset: u64) -> (usize, usize) {
     (
         (offset / SUBSECTION_BYTES) as usize,
@@ -36,7 +37,6 @@ pub fn subsections(size: u64) -> usize {
 pub mod flag {
     pub const BEING_DELETED: u32 = 1 << 0;
     pub const BEING_CREATED: u32 = 1 << 1;
-    pub const BEING_PURGED: u32 = 1 << 2;
     pub const NO_MODIFIED_WRITING: u32 = 1 << 3;
     pub const IMAGE: u32 = 1 << 5;
     pub const FILE: u32 = 1 << 7;

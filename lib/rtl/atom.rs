@@ -165,7 +165,7 @@ pub fn eq_case_insensitive(a: &[u16], b: &[u16]) -> bool {
     }
     a.iter()
         .zip(b.iter())
-        .all(|(&x, &y)| crate::upcase_char(x) == crate::upcase_char(y))
+        .all(|(&x, &y)| crate::lib::rtl::upcase_char(x) == crate::lib::rtl::upcase_char(y))
 }
 
 /// Parse an integer atom encoded as `#<digits>` (UTF-16 slice without NUL).

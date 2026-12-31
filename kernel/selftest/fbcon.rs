@@ -9,11 +9,11 @@
 
 use crate::debug;
 use crate::executive::bootgfx;
+use crate::lib::bootinfo::BootInfo;
+use crate::lib::bootinfo::fbcon::{MAX_ROWS, NORMAL_BG, NORMAL_FG, pack_pixel};
+use crate::lib::bootinfo::font8x16::GLYPH_HEIGHT;
 use crate::test::{Group, Report};
 use crate::testhooks;
-use nk_bootinfo::BootInfo;
-use nk_bootinfo::fbcon::{MAX_ROWS, NORMAL_BG, NORMAL_FG, pack_pixel};
-use nk_bootinfo::font8x16::GLYPH_HEIGHT;
 use nk_ntabi::status::STATUS_SUCCESS;
 
 pub(super) static GROUP: Group = Group {

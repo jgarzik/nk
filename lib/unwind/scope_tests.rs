@@ -1,8 +1,8 @@
 //! Tests of the scope-table search and of the dispatch decisions.
 
-use crate::UnwindError;
-use crate::dispatch::*;
-use crate::scope::{Action, Phase, ScopeRecord, count, next, record};
+use crate::lib::unwind::UnwindError;
+use crate::lib::unwind::dispatch::*;
+use crate::lib::unwind::scope::{Action, Phase, ScopeRecord, count, next, record};
 
 fn table(records: &[[u32; 4]]) -> Vec<u8> {
     let mut t = (records.len() as u32).to_le_bytes().to_vec();
@@ -300,7 +300,7 @@ fn search_dispositions_map_to_the_next_step() {
     );
     assert_eq!(
         after_search_handler(EXCEPTION_CONTINUE_SEARCH, EXCEPTION_NONCONTINUABLE),
-        Next::NextFrame
+        Next::Search
     );
     assert_eq!(
         after_search_handler(EXCEPTION_NESTED_EXCEPTION, 0),
@@ -324,7 +324,7 @@ fn search_dispositions_map_to_the_next_step() {
 fn unwind_dispositions_map_to_the_next_step() {
     assert_eq!(
         after_unwind_handler(EXCEPTION_CONTINUE_SEARCH),
-        Next::NextFrame
+        Next::Search
     );
     assert_eq!(
         after_unwind_handler(EXCEPTION_COLLIDED_UNWIND_DISPOSITION),
@@ -349,14 +349,7 @@ fn filter_values_map_by_sign() {
 
 #[test]
 fn unwind_flags_name_the_phase_of_each_frame() {
-    assert_eq!(
-        (
-            EXCEPTION_UNWINDING,
-            EXCEPTION_EXIT_UNWIND,
-            EXCEPTION_STACK_INVALID
-        ),
-        (2, 4, 8)
-    );
+    assert_eq!((EXCEPTION_UNWINDING, EXCEPTION_EXIT_UNWIND), (2, 4));
     assert_eq!(
         (
             EXCEPTION_NESTED_CALL,
@@ -366,11 +359,7 @@ fn unwind_flags_name_the_phase_of_each_frame() {
         (0x10, 0x20, 0x40)
     );
     assert_eq!(EXCEPTION_UNWIND, 0x66);
-    assert_eq!(
-        (STATUS_UNWIND, STATUS_BAD_STACK),
-        (0xC000_0027, 0xC000_0028)
-    );
-    assert_eq!(STATUS_INVALID_UNWIND_TARGET, 0xC000_0029);
+    assert_eq!(STATUS_UNWIND, 0xC000_0027);
 
     assert_eq!(unwind_flags(0, 0x1000, Some(0x2000)), EXCEPTION_UNWINDING);
     assert_eq!(
@@ -391,27 +380,6 @@ fn unwind_flags_name_the_phase_of_each_frame() {
             Some(0x2000)
         ),
         EXCEPTION_NONCONTINUABLE | EXCEPTION_UNWINDING
-    );
-}
-
-#[test]
-fn frames_are_checked_against_the_stack_and_the_target() {
-    let (low, high) = (0x1000, 0x2000);
-    assert_eq!(check_frame(0x1000, low, high, None), FrameCheck::Ok);
-    assert_eq!(check_frame(0x1FF8, low, high, None), FrameCheck::Ok);
-    assert_eq!(check_frame(0x0FF8, low, high, None), FrameCheck::BadStack);
-    assert_eq!(check_frame(0x2000, low, high, None), FrameCheck::BadStack);
-    assert_eq!(check_frame(0x1804, low, high, None), FrameCheck::BadStack);
-    assert_eq!(check_frame(0x1800, low, high, Some(0x1800)), FrameCheck::Ok);
-    assert_eq!(check_frame(0x1800, low, high, Some(0x1900)), FrameCheck::Ok);
-    assert_eq!(
-        check_frame(0x1800, low, high, Some(0x17F8)),
-        FrameCheck::PastTarget
-    );
-    // A bad stack is reported before a missed target.
-    assert_eq!(
-        check_frame(0x3000, low, high, Some(0x1800)),
-        FrameCheck::BadStack
     );
 }
 

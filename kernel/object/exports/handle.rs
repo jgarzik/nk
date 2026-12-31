@@ -4,11 +4,11 @@
 
 use super::super::handle::*;
 use super::super::object::{self, ObjectType};
+use crate::lib::object::handles::Attributes;
 use crate::syscall::capture::Requestor;
 use core::ffi::c_void;
 use nk_ntabi::ob::{kernel_handle, process_handle};
 use nk_ntabi::status::*;
-use nk_object::handles::Attributes;
 
 /// [`ObCloseHandle`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-obclosehandle):
 /// close `handle` honoring `previous_mode` (`KernelMode` or `UserMode`).

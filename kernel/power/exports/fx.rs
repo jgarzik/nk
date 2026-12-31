@@ -7,6 +7,7 @@ use super::super::{POWER, dope, has_device_node};
 use crate::io::device;
 use crate::kcore::irql;
 use crate::kcore::seh::{self, Guard};
+use crate::lib::power::fx::FLAG_BLOCKING;
 use crate::memory::pool::PoolBox;
 use core::ffi::c_void;
 use core::ptr::NonNull;
@@ -14,7 +15,6 @@ use nk_ntabi::ex::GUID;
 use nk_ntabi::io::DEVICE_OBJECT;
 use nk_ntabi::po::*;
 use nk_ntabi::status::*;
-use nk_power::fx::FLAG_BLOCKING;
 
 /// [`PoFxRegisterDevice`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-pofxregisterdevice):
 /// register a device, described as a set of components, with the
@@ -25,8 +25,8 @@ use nk_power::fx::FLAG_BLOCKING;
 /// device, a version other than 1, 2 or 3, one directed callback
 /// without the other, a stack whose bottom device has no device node,
 /// or components the kernel does not accept
-/// (`nk_power::fx::registration`); `STATUS_DEVICE_NOT_READY` for a device
-/// the Plug and Play manager has not begun to start. A second
+/// (`crate::lib::power::fx::registration`); `STATUS_DEVICE_NOT_READY` for a
+/// device the Plug and Play manager has not begun to start. A second
 /// registration of one device stops the system, as on Windows.
 ///
 /// Partial: a component that names providers stops the system: NK

@@ -9,13 +9,15 @@
 use super::testdisk::{self, Fault, TestDisk};
 use crate::io::file::{self, IoError, IoResult, OpenRequest};
 use crate::kcore::thread;
+use crate::lib::bootinfo::BootInfo;
+use crate::lib::disk::answer;
+use crate::lib::disk::pattern::{
+    self, Mismatch, ORIGINAL, SECTOR, WRITE_END, WRITE_FIRST, WRITTEN,
+};
 use crate::memory::PAGE_SIZE;
 use crate::test::{Group, Report};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use nk_bootinfo::BootInfo;
-use nk_disk::answer;
-use nk_disk::pattern::{self, Mismatch, ORIGINAL, SECTOR, WRITE_END, WRITE_FIRST, WRITTEN};
 use nk_ntabi::disk::*;
 use nk_ntabi::io::*;
 use nk_ntabi::status::*;

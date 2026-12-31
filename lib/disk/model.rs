@@ -12,8 +12,8 @@ use core::ops::Range;
 use nk_ntabi::disk::*;
 use nk_ntabi::status::*;
 
-use crate::answer::GEOMETRY_EX_FULL;
-use crate::pattern::SECTOR;
+use crate::lib::disk::answer::GEOMETRY_EX_FULL;
+use crate::lib::disk::pattern::SECTOR;
 
 /// What a read or a write of `length` bytes at byte `offset` of a disk
 /// of `size` bytes comes to: the bytes of the disk it transfers, none
@@ -299,7 +299,7 @@ pub fn control(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::answer;
+    use crate::lib::disk::answer;
 
     const SIZE: u64 = 8 << 20;
     const DISK: Identity<'static> = Identity {

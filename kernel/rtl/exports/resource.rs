@@ -1,10 +1,10 @@
 //! WDK driver DDI exports for resource descriptor length encodings.
 
 #![allow(non_snake_case)]
+use crate::lib::rtl::resource::{self, EncodeError};
 use core::mem::offset_of;
 use nk_ntabi::resource::{CM_PARTIAL_RESOURCE_DESCRIPTOR, IO_RESOURCE_DESCRIPTOR};
 use nk_ntabi::status::*;
-use nk_rtl::resource::{self, EncodeError};
 
 /// [`RtlCmDecodeMemIoResource`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-rtlcmdecodememioresource):
 /// the length in bytes of a port or memory resource, and where it

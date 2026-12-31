@@ -22,6 +22,8 @@ mod fsrtl;
 mod hal;
 mod io;
 mod kcore;
+#[path = "../lib/mod.rs"]
+mod lib;
 mod loader;
 mod memory;
 mod object;
@@ -127,12 +129,12 @@ mod test {
 mod hwerror;
 mod transaction;
 
-use nk_bootinfo::BootInfo;
+use crate::lib::bootinfo::BootInfo;
 pub(crate) use nk_pod::{impl_from_bytes_struct, impl_pod_struct};
 
 /// True when the kernel is running in OS boot mode (`--no-default-features` or
 /// `boot=os` on the kernel command line), rather than the boot self-test runner.
-static OS_BOOT: nk_kcore::BootOnce<()> = nk_kcore::BootOnce::new();
+static OS_BOOT: crate::lib::kcore::BootOnce<()> = crate::lib::kcore::BootOnce::new();
 
 pub fn os_boot_active() -> bool {
     OS_BOOT.is_initialized()
@@ -265,7 +267,8 @@ extern "C" fn on_kernel_stack(info: &'static BootInfo) -> ! {
 }
 
 /// Loader hand-off block published once in [`boot_main`] for [`system_thread`].
-static BOOT_INFO: nk_kcore::BootOnce<&'static BootInfo> = nk_kcore::BootOnce::new();
+static BOOT_INFO: crate::lib::kcore::BootOnce<&'static BootInfo> =
+    crate::lib::kcore::BootOnce::new();
 
 /// The first thread: finish Phase-1 kernel initialization, start the drivers
 /// that start at boot, run the OS or tests, then power off.

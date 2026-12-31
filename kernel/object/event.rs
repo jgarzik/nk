@@ -14,6 +14,7 @@ use super::handle;
 use super::handle::OBJ_KERNEL_HANDLE;
 use super::object::{self, ObRef, ObjectType};
 pub(super) use crate::kcore::wait;
+use crate::lib::object::handles::Attributes;
 pub(super) use crate::syscall::capture::{CapturedObjectAttributes, Requestor};
 use alloc::vec::Vec;
 pub(super) use core::ffi::c_void;
@@ -21,7 +22,6 @@ pub(super) use core::ffi::c_void;
 pub(super) use nk_ntabi::io::KERNEL_MODE;
 pub(super) use nk_ntabi::ob::Handle;
 pub(super) use nk_ntabi::status::*;
-use nk_object::handles::Attributes;
 
 /// `SYNCHRONIZE`: the right to wait on an object.
 const SYNCHRONIZE: u32 = 0x0010_0000;
@@ -408,7 +408,7 @@ pub(super) fn wait_on_handles(
         ptrs.push(p);
         refs.push(held);
     }
-    if all && nk_kcore::wait::repeated(&ptrs) {
+    if all && crate::lib::kcore::wait::repeated(&ptrs) {
         return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER_MIX));
     }
     let mut blocks = [const { core::mem::MaybeUninit::<nk_ntabi::ke::KWAIT_BLOCK>::zeroed() };
@@ -1012,7 +1012,7 @@ pub(super) fn create_io_event(
     let Ok(pending) = handle::PendingHandle::reserve_typed(
         &obj_ref,
         granted,
-        nk_object::handles::Attributes::default(),
+        crate::lib::object::handles::Attributes::default(),
         true,
     ) else {
         if !existed && named {

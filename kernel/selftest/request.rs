@@ -12,12 +12,12 @@
 use super::stack::{self, ECHO, HOLD, PDO, PEND, PENDED_OFFSET, Stack};
 use crate::io::{irp, mdl};
 use crate::kcore::{irql, wait};
+use crate::lib::bootinfo::BootInfo;
 use crate::memory::pool;
 use crate::object::object::{self, ObRef};
 use crate::test::{Group, Report};
 use core::ffi::c_void;
 use core::sync::atomic::Ordering;
-use nk_bootinfo::BootInfo;
 use nk_ntabi::io::*;
 use nk_ntabi::status::*;
 

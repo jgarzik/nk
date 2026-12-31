@@ -1,7 +1,7 @@
 //! Range lists. The header is the driver's; the entries are pool
 //! blocks of the kernel's, each a range as the iterator hands it out
 //! followed by its links, chained from the header in order. The rules
-//! are `nk_rtl::range`, which says how NK's one chain stands to
+//! are `crate::lib::rtl::range`, which says how NK's one chain stands to
 //! Windows' two levels. The caller serialises the calls on one list, as
 //! on Windows.
 //!
@@ -11,13 +11,13 @@
 #![allow(non_snake_case)]
 
 pub(super) use crate::kcore::seh::{self, Guard};
+pub(super) use crate::lib::rtl::range::{self, Ranges};
 pub(super) use crate::memory::pool;
 pub(super) use core::ffi::c_void;
 pub(super) use core::mem::{offset_of, size_of};
 use nk_ntabi::ke::LIST_ENTRY;
 use nk_ntabi::rtl::{RTL_RANGE, RTL_RANGE_LIST_ITERATOR};
 use nk_ntabi::status::*;
-pub(super) use nk_rtl::range::{self, Ranges};
 
 /// One range of a list: what a driver sees of it, then its place in the
 /// chain. The links lie where Windows' entries have theirs.
@@ -37,11 +37,11 @@ const TAG: u32 = u32::from_le_bytes(*b"RRle");
 
 pub(super) mod adapter {
     use super::{Entry, TAG};
+    use crate::lib::rtl::range::{Range, Ranges};
     use crate::memory::pool;
     use core::mem::{offset_of, size_of};
     use nk_ntabi::ke::LIST_ENTRY;
     use nk_ntabi::rtl::{RTL_RANGE, RTL_RANGE_LIST};
-    use nk_rtl::range::{Range, Ranges};
 
     /// Opaque handle to a live range-list [`Entry`], constructible only by
     /// [`Driver`] from a validated list or freshly allocated pool block.
@@ -117,7 +117,7 @@ pub(super) mod adapter {
                 .cast::<RTL_RANGE>();
             // SAFETY: `twin` is a fresh pool block sized for `Entry`.
             unsafe { dst_slot.write(copied) };
-            if flags & nk_rtl::range::COUNTED != 0 {
+            if flags & crate::lib::rtl::range::COUNTED != 0 {
                 let count = user_data.cast::<u32>();
                 // SAFETY: counted user data starts with a caller-owned `u32` reference count.
                 let cur = unsafe { count.read_unaligned() };

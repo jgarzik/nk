@@ -1,7 +1,7 @@
 //! Pure-Rust, zero-dependency Authenticode PE & UEFI Secure Boot verifier.
 //!
 //! Designed for kernel-mode untrusted-input parsing:
-//! - `#![forbid(unsafe_code)]` (inherited from `nk-security`)
+//! - No `unsafe`
 //! - Zero heap allocation in the verification path
 //! - Totality-linted (no `unwrap`, `expect`, `panic`, unchecked indexing, or
 //!   unchecked arithmetic)
@@ -119,6 +119,7 @@ pub struct Digest {
 
 impl Digest {
     /// Hash algorithm that produced this digest.
+    #[cfg(test)]
     #[inline]
     pub const fn alg(&self) -> HashAlg {
         self.alg
@@ -189,7 +190,7 @@ impl TrustStore<'static> {
     /// Default built-in Microsoft production root store with empty UEFI `db`/`dbx`.
     pub const fn builtin_microsoft() -> Self {
         Self {
-            builtin_roots: &[crate::ci_roots::MS_ROOT_CA_2010_DER],
+            builtin_roots: &[crate::lib::security::ci_roots::MS_ROOT_CA_2010_DER],
             uefi_db: &[],
             uefi_dbx: &[],
         }
@@ -1065,6 +1066,7 @@ pub fn pe_authenticode_digest(
 }
 
 /// Convenience wrapper returning the 32-byte Authenticode SHA-256 image digest.
+#[cfg(any(test, feature = "selftest"))]
 pub fn pe_authenticode_sha256(image: &[u8]) -> Result<[u8; 32], CiError> {
     let (digest, _) = pe_authenticode_digest(image, HashAlg::Sha256)?;
     digest.as_sha256().ok_or(CiError::MalformedPe)
@@ -3016,7 +3018,8 @@ mod tests {
 
     #[test]
     fn builtin_microsoft_root_ca_2010_self_verifies() {
-        let root = parse_x509(crate::ci_roots::MS_ROOT_CA_2010_DER).expect("parse MS Root 2010");
+        let root = parse_x509(crate::lib::security::ci_roots::MS_ROOT_CA_2010_DER)
+            .expect("parse MS Root 2010");
         assert!(root.is_ca);
         assert!(root.ku_key_cert_sign);
         assert_eq!(root.issuer_raw, root.subject_raw);
@@ -3026,7 +3029,7 @@ mod tests {
         verify_cert_issued_by(&root, &root).expect("RSA-4096 self-signature must verify");
 
         // Flip 1 bit of the RSA signature -> must fail RSA verification.
-        let mut bad_sig = crate::ci_roots::MS_ROOT_CA_2010_DER.to_vec();
+        let mut bad_sig = crate::lib::security::ci_roots::MS_ROOT_CA_2010_DER.to_vec();
         let last = bad_sig.len() - 1;
         bad_sig[last] ^= 0x01;
         let bad_cert = parse_x509(&bad_sig).expect("still valid DER");
@@ -3036,7 +3039,7 @@ mod tests {
         );
 
         // Flip 1 bit inside the RSA modulus in TBS (after issuer/subject) -> must fail RSA verification.
-        let mut bad_tbs = crate::ci_roots::MS_ROOT_CA_2010_DER.to_vec();
+        let mut bad_tbs = crate::lib::security::ci_roots::MS_ROOT_CA_2010_DER.to_vec();
         bad_tbs[400] ^= 0x01;
         let bad_tbs_cert = parse_x509(&bad_tbs).expect("still valid DER");
         assert_eq!(
@@ -3171,8 +3174,6 @@ mod tests {
     fn real_microsoft_signed_fixtures_verify_and_resist_tampering() {
         let root_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
-            .unwrap()
-            .parent()
             .unwrap();
         let fixtures = root_dir.join("target/fixtures");
         let acpi_path = fixtures.join("acpi.x64.sys");
@@ -3234,7 +3235,7 @@ mod tests {
         // 4. UEFI `dbx` X.509 TBS cert revocation revokes under `UefiSecureBoot`,
         //    but does NOT brick inbox Windows drivers under `Strict` (KB5025885
         //    BlackLotus PCA 2011 mitigation compatibility).
-        let root_cert = parse_x509(crate::ci_roots::MS_ROOT_CA_2010_DER).unwrap();
+        let root_cert = parse_x509(crate::lib::security::ci_roots::MS_ROOT_CA_2010_DER).unwrap();
         let mut tbs_entry = [0u8; 48];
         tbs_entry[..32].copy_from_slice(&sha256_bytes(root_cert.tbs_raw));
         let dbx_tbs = build_efi_sig_list(&EFI_CERT_X509_SHA256_GUID, &[&tbs_entry]);
@@ -3287,7 +3288,7 @@ mod tests {
         //    CAs must never become ring-0 kernel driver trust anchors).
         let db_root = build_efi_sig_list(
             &EFI_CERT_X509_GUID,
-            &[crate::ci_roots::MS_ROOT_CA_2010_DER.as_slice()],
+            &[crate::lib::security::ci_roots::MS_ROOT_CA_2010_DER.as_slice()],
         );
         let store_uefi_only = TrustStore {
             builtin_roots: &[],
@@ -3443,7 +3444,7 @@ mod tests {
         // MS Root CA 2010 is a CA cert (`is_ca == true`, no code-signing EKU)
         // directly issued by itself. Presenting it as a leaf against
         // `TrustStore::builtin_microsoft()` MUST fail Strict mode!
-        let root = parse_x509(crate::ci_roots::MS_ROOT_CA_2010_DER).unwrap();
+        let root = parse_x509(crate::lib::security::ci_roots::MS_ROOT_CA_2010_DER).unwrap();
         let store = TrustStore::builtin_microsoft();
         let bag = [None; MAX_BAG_CERTS];
         let mut rsa_budget = MAX_RSA_OPS;
@@ -3457,7 +3458,7 @@ mod tests {
         // unless revoked in `dbx`.
         let db = build_efi_sig_list(
             &EFI_CERT_X509_GUID,
-            &[crate::ci_roots::MS_ROOT_CA_2010_DER.as_slice()],
+            &[crate::lib::security::ci_roots::MS_ROOT_CA_2010_DER.as_slice()],
         );
         let pinned_store = TrustStore {
             builtin_roots: &[],
@@ -3524,7 +3525,7 @@ mod tests {
 
         // Exhausted RSA budget on a subject-matching candidate MUST return
         // `BudgetExceeded` (never silently treated as non-match / `TestSigned`!).
-        let root = parse_x509(crate::ci_roots::MS_ROOT_CA_2010_DER).unwrap();
+        let root = parse_x509(crate::lib::security::ci_roots::MS_ROOT_CA_2010_DER).unwrap();
         let mut fake_child = root;
         fake_child.der = &leaf_der; // distinct DER, same issuer_raw == root.subject_raw
         let mut bag_with_root = [None; MAX_BAG_CERTS];

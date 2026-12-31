@@ -12,12 +12,12 @@
 
 pub(super) use crate::executive::pushlock::PushLock;
 pub(super) use crate::kcore::seh::DriverFn;
+use crate::lib::rtl::heap::{ALIGN, RegionSpans};
 pub(super) use crate::memory::pool::{self, PoolBox};
 use alloc::vec::Vec;
 pub(super) use core::cell::UnsafeCell;
 pub(super) use core::ffi::c_void;
 pub(super) use nk_ntabi::status::NTSTATUS;
-use nk_rtl::heap::{ALIGN, RegionSpans};
 
 const _: () = assert!(align_of::<UnsafeCell<u128>>() == ALIGN);
 const _: () = assert!(size_of::<UnsafeCell<u128>>() == ALIGN);

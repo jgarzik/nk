@@ -62,6 +62,7 @@ pub const fn slot(slot_number: u32) -> (u8, u8) {
 }
 
 /// The `PCI_SLOT_NUMBER` of a device and function.
+#[cfg(any(test, feature = "selftest"))]
 pub const fn slot_number(device: u8, function: u8) -> u32 {
     (device as u32 & 0x1F) | (function as u32 & 7) << 5
 }
@@ -150,6 +151,7 @@ pub const fn present(function: u8, vendor: u16, first_header_type: u8) -> bool {
 }
 
 /// Decoded PCI-to-PCI bridge (Type 1 header) bus numbers and address windows.
+#[cfg(any(test, feature = "selftest"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BridgeWindows {
     pub primary_bus: u8,
@@ -163,11 +165,13 @@ pub struct BridgeWindows {
     pub pref_mem: Option<(u64, u64)>,
 }
 
+#[cfg(any(test, feature = "selftest"))]
 impl BridgeWindows {
     /// Parse PCI-to-PCI bridge bus numbers and forwarding windows from at least
     /// the first `0x34` bytes of a Type 1 configuration header. Returns `None`
     /// if the buffer is too short or the header type (low 7 bits of `0x0E`) is
     /// not `1`.
+    #[cfg(any(test, feature = "selftest"))]
     pub fn parse_type1(config: &[u8]) -> Option<Self> {
         if config.len() < 0x34 || (config[HEADER_TYPE as usize] & 0x7F) != 1 {
             return None;
@@ -240,12 +244,14 @@ impl BridgeWindows {
     }
 
     /// Whether `bus` falls within `[secondary_bus, subordinate_bus]`.
+    #[cfg(test)]
     pub const fn covers_bus(&self, bus: u8) -> bool {
         self.secondary_bus != 0 && bus >= self.secondary_bus && bus <= self.subordinate_bus
     }
 
     /// Whether the MMIO range `[start, start + len - 1]` lies completely inside
     /// either the non-prefetchable or prefetchable bridge window.
+    #[cfg(any(test, feature = "selftest"))]
     pub const fn contains_mmio(&self, start: u64, len: u64) -> bool {
         if len == 0 {
             return false;

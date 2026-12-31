@@ -8,8 +8,8 @@
 
 use crate::kcore::kspin;
 use crate::kcore::{Rank, SpinLock};
+use crate::lib::kcore::kdpower::{Handler, Handlers};
 use core::ffi::c_void;
-use nk_kcore::kdpower::{Handler, Handlers};
 use nk_ntabi::ke::KSPIN_LOCK;
 use nk_ntabi::status::{
     NTSTATUS, STATUS_DEBUGGER_INACTIVE, STATUS_INSUFFICIENT_RESOURCES, STATUS_NOT_FOUND,

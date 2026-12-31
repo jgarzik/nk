@@ -3,8 +3,8 @@
 //! <https://learn.microsoft.com/en-us/windows-hardware/drivers/kernel/introduction-to-eresource-routines>
 //!
 //! Who gets in, and who is let in next, is decided by
-//! `nk_executive::resource`, one transition at a time. This file runs each
-//! transition on the driver's `ERESOURCE` under the resource's own spin
+//! `crate::lib::executive::resource`, one transition at a time. This file runs
+//! each transition on the driver's `ERESOURCE` under the resource's own spin
 //! lock (`ERESOURCE.SpinLock`), and supplies the rest:
 //!
 //! - **The state** is read from the Windows fields into the logic's
@@ -32,10 +32,10 @@
 #![allow(non_snake_case)]
 
 pub(super) use crate::kcore::{kspin, thread, wait};
+pub(crate) use crate::lib::executive::resource::Shared;
+use crate::lib::executive::resource::{Acquire, OwnerEntry, Release, Resource};
 pub(super) use crate::memory::pool;
 pub(super) use core::mem::MaybeUninit;
-pub(crate) use nk_executive::resource::Shared;
-use nk_executive::resource::{Acquire, OwnerEntry, Release, Resource};
 use nk_ntabi::ex::{ERESOURCE, OWNER_ENTRY};
 use nk_ntabi::ke::KEVENT;
 use nk_ntabi::status::{NTSTATUS, STATUS_SUCCESS};
@@ -612,9 +612,9 @@ mod embedded_tests {
 
     use super::super::stress;
     use crate::kcore::mutex::{enter_critical_region, leave_critical_region};
+    use crate::lib::executive::resource::RESOURCE_OWNED_EXCLUSIVE;
     use crate::test::Slot;
     use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-    use nk_executive::resource::RESOURCE_OWNED_EXCLUSIVE;
 
     /// The resource under test, as a driver would keep it.
     static RESOURCE: Slot<ERESOURCE> = Slot::new();
@@ -710,7 +710,7 @@ mod embedded_tests {
     }
 
     /// Free what the resource holds; the pool must be as it was `before`.
-    fn delete(before: nk_memory::heap::Usage) -> Result<(), &'static str> {
+    fn delete(before: crate::lib::memory::heap::Usage) -> Result<(), &'static str> {
         // SAFETY: the static resource, which no thread uses any more.
         if unsafe { crate::executive::exports::ExDeleteResourceLite(res()) } != STATUS_SUCCESS {
             return Err("deleting a resource failed");

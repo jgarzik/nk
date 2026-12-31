@@ -1,6 +1,6 @@
-//! SIDs taken apart: validity by the header alone, equality, the parts
-//! a text form is made of, a new ACL's header, and what kind of
-//! app-container SID one is.
+//! SIDs taken apart: validity by the header alone, the parts a text
+//! form is made of, a new ACL's header, and what kind of app-container
+//! SID one is.
 //!
 //! # App containers
 //!
@@ -21,22 +21,16 @@
 //! or invalid) and `STATUS_NOT_APPCONTAINER`; asked for its parent,
 //! every SID but a child's is `STATUS_INVALID_PARAMETER`.
 
-use crate::{ACL_HEADER, ACL_REVISION, ACL_REVISION4, SID_MAX_SIZE, SID_MAX_SUB_AUTHORITIES};
-use crate::{SID_REVISION, sid_length};
+use crate::lib::security::{
+    ACL_HEADER, ACL_REVISION, ACL_REVISION4, SID_MAX_SIZE, SID_MAX_SUB_AUTHORITIES,
+};
+use crate::lib::security::{SID_REVISION, sid_length};
 
 /// [`RtlValidSid`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-rtlvalidsid)
 /// by a SID's first two bytes, which is all that can be wrong with one:
 /// they also say how long it is.
 pub const fn valid_header(revision: u8, sub_authorities: u8) -> bool {
     revision == SID_REVISION && sub_authorities as usize <= SID_MAX_SUB_AUTHORITIES
-}
-
-/// [`RtlEqualSid`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-rtlequalsid).
-/// Each SID is a function from an offset to the byte there. The
-/// revisions and counts are compared first, so that neither is read
-/// past the length its own count gives it.
-pub fn equal(a: impl Fn(usize) -> u8, b: impl Fn(usize) -> u8) -> bool {
-    a(0) == b(0) && a(1) == b(1) && (2..sid_length(usize::from(a(1)))).all(|at| a(at) == b(at))
 }
 
 /// The identifier authority of `sid`, most significant byte first
@@ -119,7 +113,7 @@ const CHILD_PACKAGE_RID_COUNT: usize = 12;
 
 /// What kind of app-container SID `sid` is (`Invalid` if `sid` is malformed).
 pub fn app_container_sid_type(sid: &[u8]) -> AppContainerSidType {
-    if crate::valid_sid(sid).is_none() {
+    if crate::lib::security::valid_sid(sid).is_none() {
         return AppContainerSidType::Invalid;
     }
     if authority(sid) != APP_PACKAGE_AUTHORITY
@@ -151,18 +145,12 @@ pub fn app_container_parent(sid: &[u8]) -> Option<([u8; SID_MAX_SIZE], usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sid;
+    use crate::lib::security::sid;
 
     /// The bytes of S-1-`authority`-`subs`.
     fn bytes(authority: u8, subs: &[u32]) -> Vec<u8> {
         let (bytes, length) = sid(authority, subs);
         bytes[..length].to_vec()
-    }
-
-    /// A SID as `equal` takes it, in memory that ends where the SID
-    /// does.
-    fn at(sid: &[u8]) -> impl Fn(usize) -> u8 + '_ {
-        |offset| sid[offset]
     }
 
     #[test]
@@ -172,22 +160,6 @@ mod tests {
         assert!(!valid_header(1, 16));
         assert!(!valid_header(2, 2));
         assert!(!valid_header(0, 2));
-    }
-
-    #[test]
-    fn equal_sids_are_the_same_bytes() {
-        let admins = bytes(5, &[32, 544]);
-        assert!(equal(at(&admins), at(&admins)));
-        assert!(equal(at(&admins), at(&bytes(5, &[32, 544]))));
-        assert!(!equal(at(&admins), at(&bytes(5, &[32, 545]))));
-        assert!(!equal(at(&admins), at(&bytes(1, &[32, 544]))));
-        // Another count: the shorter one is not read past its end.
-        assert!(!equal(at(&admins), at(&bytes(5, &[32]))));
-        assert!(!equal(at(&bytes(5, &[32])), at(&admins)));
-        let mut other = admins.clone();
-        other[0] = 2;
-        assert!(!equal(at(&admins), at(&other)));
-        assert!(equal(at(&bytes(5, &[])), at(&bytes(5, &[]))));
     }
 
     #[test]

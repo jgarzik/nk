@@ -13,12 +13,12 @@
 pub(super) use super::{DIRTY, MASTER, Scm, ScmRef, trace};
 pub(super) use crate::fsrtl::acquire::CC_FLUSH;
 pub(super) use crate::kcore::seh;
+use crate::lib::cache::mbcb::Run;
+use crate::lib::cache::{FileOffset, FileRange};
 pub(super) use crate::memory::{PAGE_SIZE, flush};
 pub(super) use core::cell::Cell;
 pub(super) use core::mem::{ManuallyDrop, MaybeUninit};
 pub(super) use core::ptr::NonNull;
-use nk_cache::mbcb::Run;
-use nk_cache::{FileOffset, FileRange};
 use nk_ntabi::io::IO_STATUS_BLOCK;
 use nk_ntabi::ke::KEVENT;
 use nk_ntabi::status::*;
@@ -248,7 +248,7 @@ fn note(result: &mut IO_STATUS_BLOCK, written: &IO_STATUS_BLOCK) {
 
 /// Whether a failed write's run stays dirty: unless the error is fatal.
 fn keep_dirty(status: NTSTATUS) -> bool {
-    nt_error(status) && !nk_memory::section::is_write_error_fatal(true, false, status)
+    nt_error(status) && !crate::lib::memory::section::is_write_error_fatal(true, false, status)
 }
 
 /// Unlinks a stack [`InFlight`] node and finishes/redirties a pinned [`super::pin::DirtyRun`]

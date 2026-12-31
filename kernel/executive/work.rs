@@ -19,10 +19,10 @@
 pub(super) use crate::io::device;
 pub(super) use crate::kcore::seh::{self, DriverCall, DriverFn, Guard, Unhandled};
 pub(super) use crate::kcore::{Rank, SpinLock, irql, mutex, thread, wait};
+use crate::lib::executive::work::Pool;
 pub(super) use core::cell::UnsafeCell;
 pub(super) use core::ffi::c_void;
 pub(super) use core::mem::MaybeUninit;
-use nk_executive::work::Pool;
 pub(super) use nk_ntabi::ex::{IO_WORKITEM, WORK_QUEUE_ITEM, WORK_QUEUES, work_queue};
 pub(super) use nk_ntabi::io::DEVICE_OBJECT;
 pub(super) use nk_ntabi::ke::{KSEMAPHORE, LIST_ENTRY};
@@ -54,7 +54,7 @@ struct QueueState {
     /// The items waiting, oldest first: a circular list through the
     /// items' list entries, with this head.
     head: LIST_ENTRY,
-    /// Dynamic worker counts (`nk_executive::work::Pool`).
+    /// Dynamic worker counts (`crate::lib::executive::work::Pool`).
     pool: Pool,
 }
 

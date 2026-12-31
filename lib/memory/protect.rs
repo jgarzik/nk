@@ -115,12 +115,12 @@ pub const fn mm_break_cow(mm: u8) -> u8 {
     }
 }
 
-/// Hardware user-page [`crate::pt::Prot`] for a non-guard, accessible 5-bit
-/// protection code, plus whether the valid PTE should carry the copy-on-write
-/// software bit (mapped read-only in hardware so the first write faults).
-/// Returns `None` for `EMPTY`, `NOACCESS`, or `GUARD`.
-pub const fn mm_to_user_hw(mm: u8) -> Option<(crate::pt::Prot, bool)> {
-    use crate::pt::Prot;
+/// Hardware user-page [`crate::lib::memory::pt::Prot`] for a non-guard,
+/// accessible 5-bit protection code, plus whether the valid PTE should carry
+/// the copy-on-write software bit (mapped read-only in hardware so the first
+/// write faults). Returns `None` for `EMPTY`, `NOACCESS`, or `GUARD`.
+pub const fn mm_to_user_hw(mm: u8) -> Option<(crate::lib::memory::pt::Prot, bool)> {
+    use crate::lib::memory::pt::Prot;
     if mm == MM_PROT_EMPTY || mm & MM_PROT_GUARD != 0 {
         return None;
     }
@@ -164,7 +164,7 @@ pub struct Protection {
     pub write: bool,
     pub exec: bool,
     /// Memory caching attribute (`Cached`, `WriteCombine`, or `Uncached`).
-    pub cache: crate::pt::Cache,
+    pub cache: crate::lib::memory::pt::Cache,
 }
 
 /// What `protect`, a system mapping's protection, asks for. `None` for a
@@ -172,7 +172,7 @@ pub struct Protection {
 /// modifiers: copy-on-write, guard pages and unknown bits have no
 /// meaning for a system mapping.
 pub const fn protection(protect: u32) -> Option<Protection> {
-    use crate::pt::Cache;
+    use crate::lib::memory::pt::Cache;
     let (access, write, exec) = match protect & !(PAGE_NOCACHE | PAGE_WRITECOMBINE) {
         PAGE_NOACCESS => (false, false, false),
         PAGE_READONLY => (true, false, false),
@@ -197,8 +197,8 @@ pub const fn protection(protect: u32) -> Option<Protection> {
 
 /// Convert a Windows `MEMORY_CACHING_TYPE` into NK's page-table [`Cache`];
 /// `None` for a value that is not a valid caching type.
-pub const fn cache_type(cache_type: u32) -> Option<crate::pt::Cache> {
-    use crate::pt::Cache;
+pub const fn cache_type(cache_type: u32) -> Option<crate::lib::memory::pt::Cache> {
+    use crate::lib::memory::pt::Cache;
     match cache_type {
         MM_NON_CACHED | MM_NON_CACHED_UNORDERED => Some(Cache::Uncached),
         MM_WRITE_COMBINED | MM_USWC_CACHED => Some(Cache::WriteCombine),
@@ -210,7 +210,7 @@ pub const fn cache_type(cache_type: u32) -> Option<crate::pt::Cache> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pt::Cache;
+    use crate::lib::memory::pt::Cache;
 
     fn p(access: bool, write: bool, exec: bool, cache: Cache) -> Option<Protection> {
         Some(Protection {
@@ -338,7 +338,7 @@ mod tests {
 
     #[test]
     fn cow_and_user_hw_protection_helpers() {
-        use crate::pt::Prot;
+        use crate::lib::memory::pt::Prot;
 
         assert!(mm_is_cow(MM_PROT_WRITECOPY));
         assert!(mm_is_cow(MM_PROT_EXECUTE_WRITECOPY));

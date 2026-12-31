@@ -4,12 +4,12 @@
 
 use super::super::counted::*;
 use super::super::string::{Wide, buffer};
+use crate::lib::rtl::codepage::{self, ANSI_1252};
+use crate::lib::rtl::counted::{self, DuplicateError, Header};
+use crate::lib::rtl::{convert, upcase};
 use core::mem::offset_of;
 use nk_ntabi::io::UNICODE_STRING;
 use nk_ntabi::rtl::{ANSI_STRING, GUID, STRING, TIME_FIELDS};
-use nk_rtl::codepage::{self, ANSI_1252};
-use nk_rtl::counted::{self, DuplicateError, Header};
-use nk_rtl::{convert, upcase};
 
 /// [`RtlInitString`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-rtlinitstring):
 /// point `destination` at the NUL-terminated string `source` without
@@ -165,7 +165,7 @@ pub(crate) unsafe extern "C" fn RtlIntegerToUnicode(
 }
 
 /// [`RtlUnicodeStringToInteger`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-rtlunicodestringtointeger).
-/// What the page leaves open is stated in `nk_rtl::convert`.
+/// What the page leaves open is stated in `crate::lib::rtl::convert`.
 ///
 /// # Safety
 /// `string` points to a counted string and `value` is writable.
@@ -534,8 +534,8 @@ pub(crate) unsafe extern "C" fn RtlTimeToElapsedTimeFields(
 
 /// [`RtlTimeFieldsToTime`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-rtltimefieldstotime):
 /// the time the fields name; false, the time left alone, for fields
-/// Windows refuses (`nk_rtl::convert::fields_time`). The weekday is not
-/// looked at. NK keeps no leap seconds, as Windows without them.
+/// Windows refuses (`crate::lib::rtl::convert::fields_time`). The weekday is
+/// not looked at. NK keeps no leap seconds, as Windows without them.
 ///
 /// # Safety
 /// `fields` is readable and `time` writable.
@@ -599,8 +599,8 @@ pub(crate) unsafe extern "C" fn RtlCompareUnicodeStrings(
         // SAFETY: `i < common <= len2`, within `s2`.
         let mut b = unsafe { s2.wrapping_add(i).read_unaligned() };
         if fold {
-            a = nk_rtl::upcase_char(a);
-            b = nk_rtl::upcase_char(b);
+            a = crate::lib::rtl::upcase_char(a);
+            b = crate::lib::rtl::upcase_char(b);
         }
         if a != b {
             return i32::from(a) - i32::from(b);
@@ -667,14 +667,14 @@ pub(crate) unsafe extern "C" fn RtlCreateUnicodeString(
         return 1;
     }
     let mut len = 0usize;
-    while len < nk_rtl::MAX_INIT_LENGTH / 2 {
+    while len < crate::lib::rtl::MAX_INIT_LENGTH / 2 {
         // SAFETY: caller guarantees `source` is NUL-terminated UTF-16.
         if unsafe { source.wrapping_add(len).read_unaligned() } == 0 {
             break;
         }
         len += 1;
     }
-    let (byte_len, max_len) = nk_rtl::init_unicode_lengths(len);
+    let (byte_len, max_len) = crate::lib::rtl::init_unicode_lengths(len);
     let Ok(buf_block) = crate::memory::pool::PoolBlock::try_alloc(
         usize::from(max_len),
         u32::from_le_bytes(*b"Strg"),
@@ -801,7 +801,7 @@ pub(crate) unsafe extern "C" fn RtlIsNameLegalDOS8Dot3(
         // SAFETY: per the contract.
         unsafe { name_contains_spaces.write(u8::from(has_spaces)) };
     }
-    if !nk_rtl::fatname::is_fat_legal(&oem_bytes, false) {
+    if !crate::lib::rtl::fatname::is_fat_legal(&oem_bytes, false) {
         return 0;
     }
     if !oem_name.is_null() {

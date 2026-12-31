@@ -8,12 +8,12 @@ use super::{
     OwnedTransfer, PAGE_READWRITE, SECTION_MAP_WRITE, STATE, SecCtx, alpc_object_type_code,
     capture_current_sender, ref_port,
 };
+use crate::lib::alpc::{PortId, ViewTransfer};
 use crate::memory::view;
 use crate::object::handle;
 use crate::object::object::ObRef;
 use crate::syscall::capture::{Requestor, UserVa};
 use alloc::vec::Vec;
-use nk_alpc::{PortId, ViewTransfer};
 use nk_ntabi::alpc::*;
 use nk_ntabi::ob::Handle;
 use nk_ntabi::status::*;
@@ -198,7 +198,7 @@ pub(super) fn map_alpc_section_into_current(
     let protect = if writable {
         PAGE_READWRITE
     } else {
-        nk_memory::protect::PAGE_READONLY
+        crate::lib::memory::protect::PAGE_READONLY
     };
     let pending_view =
         view::map_view_in_current_pending(&sec_ref, sec_offset, map_size as u64, protect)?;

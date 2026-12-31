@@ -18,7 +18,11 @@ const STATE_KEY: u64 = 0x41C6_4E6D_A3BC_0074;
 /// `WNF_STATE_NAME_LIFETIME`.
 pub const WELL_KNOWN: u32 = 0;
 pub const PERMANENT: u32 = 1;
+
+#[cfg(test)]
 pub const PERSISTENT: u32 = 2;
+
+#[cfg(test)]
 pub const TEMPORARY: u32 = 3;
 
 /// The lifetime of a state name: bits 4 and 5 of its plain form.

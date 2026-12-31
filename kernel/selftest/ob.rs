@@ -1,8 +1,8 @@
 //! Tests of reference-counted objects and kernel handles.
 
+use crate::lib::bootinfo::BootInfo;
 use crate::object::{handle, object};
 use crate::test::{Group, Report};
-use nk_bootinfo::BootInfo;
 
 pub(super) static GROUP: Group = Group {
     names: &[
@@ -82,8 +82,8 @@ fn memory_events() -> Result<(), &'static str> {
     const SYNCHRONIZE_QUERY_READ_CONTROL: u32 = 0x0012_0001;
     const DACL_SECURITY_INFORMATION: u32 = 4;
     let dacl_of = |sddl: &str| -> Result<alloc::vec::Vec<u8>, &'static str> {
-        let sd = nk_security::sddl::parse(sddl).map_err(|_| "the SDDL does not parse")?;
-        let parts = nk_security::parse_relative(&sd).ok_or("no descriptor")?;
+        let sd = crate::lib::security::sddl::parse(sddl).map_err(|_| "the SDDL does not parse")?;
+        let parts = crate::lib::security::parse_relative(&sd).ok_or("no descriptor")?;
         Ok(parts.dacl().ok_or("no DACL")?.to_vec())
     };
     let memory = dacl_of(crate::object::MEMORY_EVENT_SDDL)?;
@@ -149,7 +149,7 @@ fn memory_events() -> Result<(), &'static str> {
             )
         };
         let _ = handle::close(event.as_u64());
-        let dacl = nk_security::parse_relative(&sd).and_then(|p| p.dacl());
+        let dacl = crate::lib::security::parse_relative(&sd).and_then(|p| p.dacl());
         if queried != STATUS_SUCCESS || dacl != Some(want.as_slice()) {
             kprintln!("selftest: \\KernelObjects\\{name}: security {queried:#x}");
             return Err("a memory notification event's access list is not Windows'");
@@ -573,7 +573,7 @@ fn open_proc_failure_does_not_call_close() -> Result<(), &'static str> {
     let res = handle::PendingHandle::reserve_untyped(
         &obj,
         0,
-        nk_object::handles::Attributes::default(),
+        crate::lib::object::handles::Attributes::default(),
         true,
     );
     drop(obj);
@@ -879,7 +879,7 @@ mod wait_handles {
                 handle::open_with(
                     event,
                     access,
-                    nk_object::handles::Attributes::default(),
+                    crate::lib::object::handles::Attributes::default(),
                     false,
                 )
             };
@@ -1515,7 +1515,7 @@ mod wait_handles {
 /// `NtQueryObject` against what Windows 10 19045 answers, each length,
 /// status and field measured on the test oracle from user mode. The
 /// handles here are kernel handles, which the service looks up the same
-/// way; the bytes it writes are `nk_object::query`'s, whose host tests
+/// way; the bytes it writes are `crate::lib::object::query`'s, whose host tests
 /// hold the layout.
 mod query {
     use super::object;

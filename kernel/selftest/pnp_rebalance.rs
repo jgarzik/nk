@@ -7,6 +7,10 @@
 
 use crate::io::{driver, file};
 use crate::kcore::{Rank, SpinLock, thread, time};
+use crate::lib::bootinfo::BootInfo;
+use crate::lib::pnp::ids;
+use crate::lib::pnp::prt::INTERFACE_TYPE_PCI_BUS;
+use crate::lib::pnp::resources::*;
 use crate::loader;
 use crate::pnp::node::{self, State};
 use crate::pnp::root::{complete, complete_unchanged, pool_string, relations_of_raw};
@@ -17,13 +21,9 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicUsize, Ordering};
-use nk_bootinfo::BootInfo;
 use nk_ntabi::io::*;
 use nk_ntabi::pnp::*;
 use nk_ntabi::status::*;
-use nk_pnp::ids;
-use nk_pnp::prt::INTERFACE_TYPE_PCI_BUS;
-use nk_pnp::resources::*;
 
 pub(super) static GROUP: Group = Group {
     names: &[

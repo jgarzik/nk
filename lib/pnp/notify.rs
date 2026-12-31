@@ -103,6 +103,7 @@ impl<W> Registrations<W> {
     }
 
     /// True when no registrations are tracked.
+    #[cfg(test)]
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }

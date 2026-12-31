@@ -3,13 +3,13 @@
 #![allow(non_snake_case)]
 
 use super::super::range::*;
+use crate::lib::rtl::range::{self, FindError, Ranges, Tolerance};
 use adapter::Driver;
 use core::ffi::c_void;
 use core::mem::offset_of;
 use nk_ntabi::ke::LIST_ENTRY;
 use nk_ntabi::rtl::{RTL_RANGE, RTL_RANGE_LIST, RTL_RANGE_LIST_ITERATOR};
 use nk_ntabi::status::*;
-use nk_rtl::range::{self, FindError, Ranges, Tolerance};
 
 /// `RtlInitializeRangeList`: make `list` an empty list.
 ///
@@ -170,7 +170,7 @@ pub(crate) unsafe extern "C" fn RtlCopyRangeList(
 
 /// `RtlFindRange`: the highest start, a multiple of `alignment`, of
 /// `length` available bytes between `minimum` and `maximum`. What makes
-/// a place available is stated at `nk_rtl::range`.
+/// a place available is stated at `crate::lib::rtl::range`.
 /// `STATUS_UNSUCCESSFUL` if there is none.
 ///
 /// # Safety

@@ -160,7 +160,7 @@ pub(crate) fn set_system_information(
         return sysinfo::set_entropy_timing_core(rq, request);
     }
     if class == 38 {
-        sysinfo::check_set_privilege(nk_security::token::SE_LOAD_DRIVER_PRIVILEGE, rq)?;
+        sysinfo::check_set_privilege(crate::lib::security::token::SE_LOAD_DRIVER_PRIVILEGE, rq)?;
         if information.is_null() || length as usize != size_of::<UNICODE_STRING>() {
             return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
         }
@@ -220,7 +220,10 @@ pub(crate) fn set_system_information(
         return sysinfo::unload_gdi_driver_core(rq, section.addr());
     }
     if class == 82 {
-        sysinfo::check_set_privilege(nk_security::token::SE_INC_BASE_PRIORITY_PRIVILEGE, rq)?;
+        sysinfo::check_set_privilege(
+            crate::lib::security::token::SE_INC_BASE_PRIORITY_PRIVILEGE,
+            rq,
+        )?;
         if information.is_null()
             || length as usize != size_of::<SYSTEM_THREAD_CID_PRIORITY_INFORMATION>()
         {
@@ -233,7 +236,7 @@ pub(crate) fn set_system_information(
         return sysinfo::set_console_information_core(rq);
     }
     if class == 39 {
-        sysinfo::check_set_privilege(nk_security::token::SE_TCB_PRIVILEGE, rq)?;
+        sysinfo::check_set_privilege(crate::lib::security::token::SE_TCB_PRIVILEGE, rq)?;
         if information.is_null() || length != 4 {
             return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
         }
@@ -241,7 +244,7 @@ pub(crate) fn set_system_information(
         return Ok(NtSuccess::SUCCESS);
     }
     if class == 47 {
-        sysinfo::check_set_privilege(nk_security::token::SE_TCB_PRIVILEGE, rq)?;
+        sysinfo::check_set_privilege(crate::lib::security::token::SE_TCB_PRIVILEGE, rq)?;
         if information.is_null() || length != 4 {
             return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
         }
@@ -256,7 +259,7 @@ pub(crate) fn set_system_information(
         return match length {
             0 => sysinfo::wer_start_core(rq, None),
             8 => {
-                sysinfo::check_set_privilege(nk_security::token::SE_TCB_PRIVILEGE, rq)?;
+                sysinfo::check_set_privilege(crate::lib::security::token::SE_TCB_PRIVILEGE, rq)?;
                 let handle = information.read::<Handle>()?;
                 sysinfo::wer_start_core(rq, Some(handle))
             }
@@ -267,7 +270,7 @@ pub(crate) fn set_system_information(
         return Err(nk_ntabi::nt_err!(STATUS_NOT_SUPPORTED));
     }
     if class == 94 {
-        sysinfo::check_set_privilege(nk_security::token::SE_TCB_PRIVILEGE, rq)?;
+        sysinfo::check_set_privilege(crate::lib::security::token::SE_TCB_PRIVILEGE, rq)?;
         if information.is_null() || length != 8 {
             return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
         }
@@ -312,7 +315,7 @@ pub(crate) fn query_system_information_ex(
     output_length: u32,
     return_length: UserOut<'_, u32>,
 ) -> NtResult {
-    nk_executive::sysinfo_ex::has_input(input.is_null(), input_length)
+    crate::lib::executive::sysinfo_ex::has_input(input.is_null(), input_length)
         .map_err(|_| nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER))?;
     let outcome = match class {
         SYSTEM_LOGICAL_PROCESSOR_AND_GROUP_INFORMATION_CLASS => {

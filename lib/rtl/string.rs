@@ -112,14 +112,6 @@ pub fn sid_text(
     Some(at)
 }
 
-/// [`RtlCompareMemory`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-rtlcomparememory):
-/// how many bytes, from the start, the two blocks have in common. Each
-/// block is given as its bytes in order, the routine's `Length` of
-/// them; none is read after the first that differs.
-pub fn compare_memory(a: impl Iterator<Item = u8>, b: impl Iterator<Item = u8>) -> usize {
-    a.zip(b).take_while(|(x, y)| x == y).count()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -243,31 +235,5 @@ mod tests {
         assert_eq!(len, Some(SID_TEXT_MAX));
         assert_eq!(parse_sid(&text(&out)), (255, [0xFF; 6], vec![u32::MAX; 15]));
         assert_eq!(sid_text(1, &[0; 6], &[0; 16], &mut out), None);
-    }
-
-    #[test]
-    fn memory_comparison_counts_the_common_start() {
-        for (a, b, expected) in [
-            (&b""[..], &b""[..], 0),
-            (b"abc", b"abc", 3),
-            (b"abc", b"abd", 2),
-            (b"abc", b"xbc", 0),
-            (b"abc", b"ab", 2),
-            (b"\0\0", b"\0\x01", 1),
-        ] {
-            assert_eq!(
-                compare_memory(a.iter().copied(), b.iter().copied()),
-                expected,
-                "{a:?} {b:?}"
-            );
-        }
-        // Nothing is read after the first difference.
-        let poisoned = |bytes: &'static [u8]| {
-            bytes
-                .iter()
-                .copied()
-                .chain(core::iter::from_fn(|| panic!("read past the difference")))
-        };
-        assert_eq!(compare_memory(poisoned(b"abc"), poisoned(b"abd")), 2);
     }
 }

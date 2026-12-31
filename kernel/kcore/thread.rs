@@ -49,6 +49,9 @@ use alloc::vec::Vec;
 
 pub(super) use super::{Rank, SpinLock, irql, pcr};
 pub(super) use crate::arch;
+pub(super) use crate::lib::kcore::sched::{self, Leaving};
+pub(super) use crate::lib::kcore::topology::GroupAffinity;
+pub(super) use crate::lib::kcore::{ListEntry, QUANTUM_TICKS, ReadyQueues, WaitRegister};
 pub(super) use crate::memory::{
     self,
     stack::{KernelStack, StackBounds},
@@ -57,9 +60,6 @@ pub(super) use crate::object;
 pub(super) use core::sync::atomic::{
     AtomicBool, AtomicPtr, AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering,
 };
-pub(super) use nk_kcore::sched::{self, Leaving};
-pub(super) use nk_kcore::topology::GroupAffinity;
-pub(super) use nk_kcore::{ListEntry, QUANTUM_TICKS, ReadyQueues, WaitRegister};
 pub(super) use nk_ntabi::interrupt::GROUP_AFFINITY;
 pub(super) use nk_ntabi::ke::{DISPATCHER_HEADER, KEVENT, KTIMER, KWAIT_BLOCK};
 pub(super) use nk_ntabi::pcr::NATIVE as PCR;
@@ -115,7 +115,7 @@ pub(crate) const NORMAL_PRIORITY: u8 = 8;
 // SAFETY: `arch::InterruptsOff` masks local interrupts on the current CPU and
 // is `!Send`, preventing preemption, migration, and re-entrant ISR/DPC access
 // to the running thread's `OwnerCell` fields.
-unsafe impl nk_kcore::OwnerWitness<CurrentThread> for arch::InterruptsOff {}
+unsafe impl crate::lib::kcore::OwnerWitness<CurrentThread> for arch::InterruptsOff {}
 
 /// Per-thread lifecycle fields guarded exclusively by this thread's own
 /// dispatcher [`super::object::ObjectLock`].
@@ -211,19 +211,19 @@ pub(crate) struct Thread {
     /// `Woken::ready_with_boost` before `make_ready`).
     wake_link: core::cell::UnsafeCell<*mut Thread>,
     /// Expanded kernel-stack segments owned by this thread (`ke::expand`).
-    segments_state: nk_kcore::OwnerCell<StackSegments, CurrentThread>,
+    segments_state: crate::lib::kcore::OwnerCell<StackSegments, CurrentThread>,
     /// Backing storage for the thread's 64-byte-aligned XSAVE/FXSAVE area
     /// (`KTHREAD.StateSaveArea` points to the aligned slice inside this array).
     xstate_buf: object::object::Opaque<[u8; arch::XSTATE_BUF_SIZE]>,
     /// Active `KEXCEPTION_FRAME` pointer during a user-mode syscall (x86-64).
-    active_ef: nk_kcore::OwnerCell<u64, CurrentThread>,
+    active_ef: crate::lib::kcore::OwnerCell<u64, CurrentThread>,
     /// Active `KeUserModeCallback` kernel frame chain head (lives on this
     /// thread's kernel stack while inside a user-mode callback), or null.
-    callback_frame: nk_kcore::OwnerCell<*mut u8, CurrentThread>,
+    callback_frame: crate::lib::kcore::OwnerCell<*mut u8, CurrentThread>,
     /// Pending `NtCallbackReturn` status to be executed at the assembly boundary
     /// (`nk_syscall_entry` / `nk_trap_common`) once all inner Rust frames have
     /// returned cleanly (`0` = none, `(1 << 32) | (status as u32)` = pending).
-    pending_cb_return: nk_kcore::OwnerCell<u64, CurrentThread>,
+    pending_cb_return: crate::lib::kcore::OwnerCell<u64, CurrentThread>,
     /// Per-thread synchronization event used by `NtWaitForAlertByThreadId` /
     /// `NtAlertThreadByThreadId` (SRW locks, condition variables, `RtlWaitOnAddress`).
     tid_alert_event: object::object::Opaque<KEVENT>,
@@ -231,18 +231,18 @@ pub(crate) struct Thread {
     stops: super::suspend::Stops,
     /// Active `KQUEUE` currently counting this thread toward `CurrentCount`,
     /// or null when not associated with a queue (`ke::queue`).
-    queue: nk_kcore::PeekPtr<nk_ntabi::ke::KQUEUE, super::queue::QueueAttachLock>,
+    queue: crate::lib::kcore::PeekPtr<nk_ntabi::ke::KQUEUE, super::queue::QueueAttachLock>,
     /// UTF-16 thread description set by `NtSetInformationThread(ThreadNameInformation)`.
     thread_name: crate::executive::pushlock::PushLock<alloc::boxed::Box<[u16]>>,
     /// Interrupt-time timestamp when this thread was last enqueued on a ready
     /// queue, used for anti-starvation aging boosts.
-    ready_since: nk_kcore::LockedCell<u64, ReadyLock>,
+    ready_since: crate::lib::kcore::LockedCell<u64, ReadyLock>,
     /// Intrusive circular sentinel head of in-flight IRPs owned by this thread
     /// (`IRP.ThreadListEntry`), guarded at `Rank::ThreadIrps`.
     irp_list: SpinLock<object::object::Opaque<nk_ntabi::ke::LIST_ENTRY>>,
     /// Intrusive per-thread stack head of active `io::file::parse::OpenPacket`
     /// frames on this thread's kernel stack (zero-lock, zero-allocation).
-    open_packet_head: nk_kcore::OwnerCell<*const u8, CurrentThread>,
+    open_packet_head: crate::lib::kcore::OwnerCell<*const u8, CurrentThread>,
     /// Intrusive per-thread stack of raw `Arc<ShadowTable>` pins held by
     /// in-flight Win32k shadow syscalls on this thread (nodes live on the
     /// thread's kernel stack; accessed strictly by the running thread itself
@@ -256,7 +256,7 @@ pub(crate) struct Thread {
     /// Per-thread stack of ranked passive `PushLock`s currently held by this
     /// thread (unconditionally checked in all builds; touched strictly by the
     /// running thread).
-    held_passive_ranks: core::cell::UnsafeCell<nk_kcore::PassiveHeld>,
+    held_passive_ranks: core::cell::UnsafeCell<crate::lib::kcore::PassiveHeld>,
     /// Guards the thread's APC queues (`ke::apc`).
     apc: SpinLock<ApcLock>,
     /// Where the thread stands with respect to waiting.
@@ -268,19 +268,19 @@ pub(crate) struct Thread {
     /// Per-thread display/system execution state (`NtSetThreadExecutionState`),
     /// initialized to `ES_CONTINUOUS` (`0x8000_0000`), accessed exclusively by
     /// the running thread itself.
-    execution_state: nk_kcore::OwnerCell<u32, CurrentThread>,
+    execution_state: crate::lib::kcore::OwnerCell<u32, CurrentThread>,
     /// Lock-free sequence counter bracketing `KTHREAD.Affinity.{Group, Mask}`
     /// updates under `ObjectLock` so readers at any IRQL observe tear-free pairs.
-    affinity_seq: nk_kcore::topology::AffinitySeq,
+    affinity_seq: crate::lib::kcore::topology::AffinitySeq,
     /// Per-thread LIFO stack of `APC_LEVEL` `ke::irql::Raised` guards (such as
     /// `FastMutexGuard`), which remain thread-affine across CPU migration.
-    apc_irql_stack: core::cell::UnsafeCell<nk_kcore::IrqlStack<16>>,
+    apc_irql_stack: core::cell::UnsafeCell<crate::lib::kcore::IrqlStack<16>>,
     /// Number of live thread-affine NK Rust RAII guards currently held on this
     /// thread's stack.
-    live_guards: nk_kcore::OwnerCell<u16, CurrentThread>,
+    live_guards: crate::lib::kcore::OwnerCell<u16, CurrentThread>,
     /// Baseline of `live_guards` covered by the innermost enclosing SEH
     /// `Guard::Base` / `Guard::Undo` / `drop_on_unwind` frame.
-    unwind_covered: nk_kcore::OwnerCell<u16, CurrentThread>,
+    unwind_covered: crate::lib::kcore::OwnerCell<u16, CurrentThread>,
     /// Still on its stack, though already marked as not running.
     // ATOMIC(protocol(Lock-Free Context Switch)): stack-in-use flag cleared by next thread after switch
     swap_busy: AtomicBool,
@@ -291,27 +291,28 @@ pub(crate) struct Thread {
     counted: bool,
     /// Clock ticks left before threads of this priority get a turn.
     /// Accessed exclusively on the thread's owner CPU with interrupts masked.
-    quantum: nk_kcore::OwnerCell<u8, CurrentThread>,
+    quantum: crate::lib::kcore::OwnerCell<u8, CurrentThread>,
     /// Pending cross-CPU quantum refill set by `apply_priority` and consumed on
     /// this thread's owner CPU so priority boosts always grant a full quantum
     /// without racing [`Self::quantum`].
     // ATOMIC(protocol(Lock-Free Context Switch)): cross-CPU quantum refill request consumed on owner CPU
     quantum_reset: AtomicBool,
     /// The priority it is queued at. Guarded by that processor's ready-queue lock.
-    queued_at: nk_kcore::LockedCell<u8, ReadyLock>,
+    queued_at: crate::lib::kcore::LockedCell<u8, ReadyLock>,
     /// Active expanded kernel-stack segment count (`segments_state.segments[..n]`).
-    segments_in_use: nk_kcore::OwnerCell<u8, CurrentThread>,
+    segments_in_use: crate::lib::kcore::OwnerCell<u8, CurrentThread>,
     /// Stranded expanded kernel-stack segment count (`segments_state.stranded[..n]`).
-    stranded_count: nk_kcore::OwnerCell<u8, CurrentThread>,
+    stranded_count: crate::lib::kcore::OwnerCell<u8, CurrentThread>,
     /// Set by `NtContinue`/`NtRaiseException` so `syscall_dispatch` returns
     /// via full `iretq` without overwriting `tf.Rax`.
-    force_iret: nk_kcore::OwnerCell<bool, CurrentThread>,
+    force_iret: crate::lib::kcore::OwnerCell<bool, CurrentThread>,
     /// Per-thread sanitized user-mode hardware debug registers (`Dr0..Dr3`,
     /// `Dr6`, `Dr7` on x86-64; zero-sized on arm64).
-    debug_regs: nk_kcore::OwnerCell<arch::DebugRegs, CurrentThread>,
+    debug_regs: crate::lib::kcore::OwnerCell<arch::DebugRegs, CurrentThread>,
     /// Intrusive per-thread LIFO head of active `KeSaveExtendedProcessorState`
     /// `XSTATE_SAVE` records (linked via `XSTATE_SAVE.Prev`), or null.
-    xstate_save_head: nk_kcore::OwnerCell<*mut nk_ntabi::seh::x64::XSTATE_SAVE, CurrentThread>,
+    xstate_save_head:
+        crate::lib::kcore::OwnerCell<*mut nk_ntabi::seh::x64::XSTATE_SAVE, CurrentThread>,
     /// Set by `NtTerminateProcess` / `NtTerminateThread` so this thread exits
     /// cleanly at its next syscall/interrupt boundary without leaking kernel state.
     // ATOMIC(protocol(Lock-Free Context Switch)): cross-CPU termination latch checked on trap/wait boundaries
@@ -650,7 +651,7 @@ impl Thread {
         )]
         let (group, num) = (encoded as u16, (encoded >> 16) as u8);
         let idx = super::smp::topology().index_from_number(group, num, 0);
-        if idx != nk_kcore::topology::INVALID_INDEX {
+        if idx != crate::lib::kcore::topology::INVALID_INDEX {
             idx
         } else {
             0
@@ -1026,7 +1027,7 @@ impl Thread {
         let proc_base = unsafe { (&*process).base_priority() };
         // SAFETY: `ObjectLock` serializes `SATURATION` reads and writes.
         let sat = unsafe { self.field_ptr(layout::field::SATURATION).read() };
-        let change = nk_process::info::set_base_priority(
+        let change = crate::lib::process::info::set_base_priority(
             proc_base,
             self.base_priority(),
             old,
@@ -1269,9 +1270,9 @@ struct ReadyState {
 // SAFETY: `ReadyState` is private to `ke::thread`, and every write to
 // `Dispatcher::running_state` passes `&mut ready` from the owning CPU's
 // `Dispatcher::ready` lock.
-unsafe impl nk_kcore::LockRead<ReadyLock> for super::spinlock::Guard<'_, ReadyState> {}
+unsafe impl crate::lib::kcore::LockRead<ReadyLock> for super::spinlock::Guard<'_, ReadyState> {}
 // SAFETY: as above.
-unsafe impl nk_kcore::LockWrite<ReadyLock> for super::spinlock::Guard<'_, ReadyState> {}
+unsafe impl crate::lib::kcore::LockWrite<ReadyLock> for super::spinlock::Guard<'_, ReadyState> {}
 
 impl ReadyState {
     const fn new() -> Self {
@@ -1299,7 +1300,7 @@ pub(crate) struct Dispatcher {
     ready: SpinLock<ReadyState>,
     /// Packed `(idling, running_priority)` written under this CPU's `ready`
     /// lock and read lock-free via `peek_acquire()` during thread placement.
-    running_state: nk_kcore::PeekU16<ReadyLock>,
+    running_state: crate::lib::kcore::PeekU16<ReadyLock>,
     // ATOMIC(protocol(Lock-Free Context Switch)): per-CPU idle thread pointer published at CPU init
     idle: AtomicPtr<Thread>,
     /// The thread this processor just switched away from, until the
@@ -1313,22 +1314,22 @@ pub(crate) struct Dispatcher {
     // ATOMIC(protocol(Lock-Free Context Switch)): cross-CPU preemption request latch paired with reschedule
     switch_wanted: AtomicBool,
     /// Clock ticks since the last ready-queue anti-starvation scan.
-    age_ticks: nk_kcore::OwnerCell<u32, super::percpu::ThisCpu>,
+    age_ticks: crate::lib::kcore::OwnerCell<u32, super::percpu::ThisCpu>,
     /// Set by `tick()` when the dispatcher should scan for starved ready threads.
-    age_wanted: nk_kcore::OwnerCell<bool, super::percpu::ThisCpu>,
+    age_wanted: crate::lib::kcore::OwnerCell<bool, super::percpu::ThisCpu>,
 }
 
 impl Dispatcher {
     pub(crate) const fn new() -> Self {
         Self {
             ready: SpinLock::new(Rank::Ready, ReadyState::new()),
-            running_state: nk_kcore::PeekU16::new(pack_running_state(true, 0)),
+            running_state: crate::lib::kcore::PeekU16::new(pack_running_state(true, 0)),
             idle: AtomicPtr::new(core::ptr::null_mut()),
             previous: AtomicPtr::new(core::ptr::null_mut()),
             switches: AtomicU64::new(0),
             switch_wanted: AtomicBool::new(false),
-            age_ticks: nk_kcore::OwnerCell::new(0),
-            age_wanted: nk_kcore::OwnerCell::new(false),
+            age_ticks: crate::lib::kcore::OwnerCell::new(0),
+            age_wanted: crate::lib::kcore::OwnerCell::new(false),
         }
     }
 }
@@ -1980,44 +1981,44 @@ fn allocate(
             entry,
             argument,
             wake_link: core::cell::UnsafeCell::new(core::ptr::null_mut()),
-            segments_state: nk_kcore::OwnerCell::new(StackSegments::new()),
+            segments_state: crate::lib::kcore::OwnerCell::new(StackSegments::new()),
             xstate_buf: object::object::Opaque::zeroed(),
-            active_ef: nk_kcore::OwnerCell::new(0),
-            callback_frame: nk_kcore::OwnerCell::new(core::ptr::null_mut()),
-            pending_cb_return: nk_kcore::OwnerCell::new(0),
+            active_ef: crate::lib::kcore::OwnerCell::new(0),
+            callback_frame: crate::lib::kcore::OwnerCell::new(core::ptr::null_mut()),
+            pending_cb_return: crate::lib::kcore::OwnerCell::new(0),
             tid_alert_event: object::object::Opaque::zeroed(),
             stops: super::suspend::Stops::new(),
-            queue: nk_kcore::PeekPtr::new(core::ptr::null_mut()),
+            queue: crate::lib::kcore::PeekPtr::new(core::ptr::null_mut()),
             thread_name: crate::executive::pushlock::PushLock::ranked(
                 crate::executive::pushlock::PassiveRank::ThreadName,
                 alloc::boxed::Box::default(),
             ),
-            ready_since: nk_kcore::LockedCell::new(0),
-            held_passive_ranks: core::cell::UnsafeCell::new(nk_kcore::PassiveHeld::new()),
-            live_guards: nk_kcore::OwnerCell::new(0),
-            unwind_covered: nk_kcore::OwnerCell::new(0),
+            ready_since: crate::lib::kcore::LockedCell::new(0),
+            held_passive_ranks: core::cell::UnsafeCell::new(crate::lib::kcore::PassiveHeld::new()),
+            live_guards: crate::lib::kcore::OwnerCell::new(0),
+            unwind_covered: crate::lib::kcore::OwnerCell::new(0),
             irp_list: SpinLock::new(Rank::ThreadIrps, object::object::Opaque::zeroed()),
-            open_packet_head: nk_kcore::OwnerCell::new(core::ptr::null()),
+            open_packet_head: crate::lib::kcore::OwnerCell::new(core::ptr::null()),
             shadow_pin_head: core::cell::UnsafeCell::new(core::ptr::null_mut()),
             apc: SpinLock::new(Rank::Apc, ApcLock),
             wait: WaitRegister::new(),
             queued_on: AtomicU32::new(0),
-            execution_state: nk_kcore::OwnerCell::new(0x8000_0000),
-            affinity_seq: nk_kcore::topology::AffinitySeq::new(),
+            execution_state: crate::lib::kcore::OwnerCell::new(0x8000_0000),
+            affinity_seq: crate::lib::kcore::topology::AffinitySeq::new(),
             object_state: core::cell::UnsafeCell::new(ThreadObjectState::new()),
             swap_busy: AtomicBool::new(false),
             idle,
             counted,
-            quantum: nk_kcore::OwnerCell::new(QUANTUM_TICKS),
+            quantum: crate::lib::kcore::OwnerCell::new(QUANTUM_TICKS),
             quantum_reset: AtomicBool::new(false),
-            queued_at: nk_kcore::LockedCell::new(0),
-            segments_in_use: nk_kcore::OwnerCell::new(0),
-            stranded_count: nk_kcore::OwnerCell::new(0),
-            force_iret: nk_kcore::OwnerCell::new(false),
-            debug_regs: nk_kcore::OwnerCell::new(arch::DebugRegs::empty()),
-            xstate_save_head: nk_kcore::OwnerCell::new(core::ptr::null_mut()),
+            queued_at: crate::lib::kcore::LockedCell::new(0),
+            segments_in_use: crate::lib::kcore::OwnerCell::new(0),
+            stranded_count: crate::lib::kcore::OwnerCell::new(0),
+            force_iret: crate::lib::kcore::OwnerCell::new(false),
+            debug_regs: crate::lib::kcore::OwnerCell::new(arch::DebugRegs::empty()),
+            xstate_save_head: crate::lib::kcore::OwnerCell::new(core::ptr::null_mut()),
             terminating: AtomicBool::new(false),
-            apc_irql_stack: core::cell::UnsafeCell::new(nk_kcore::IrqlStack::new()),
+            apc_irql_stack: core::cell::UnsafeCell::new(crate::lib::kcore::IrqlStack::new()),
         },
         |placed| {
             placed.init_event(|t| &t.tid_alert_event, 1, 0);
@@ -2578,7 +2579,9 @@ pub(crate) fn drain_shadow_pins(mut f: impl FnMut(ShadowPin)) {
 
 /// Private helper to operate on the running thread's `held_passive_ranks`
 /// without exposing `&mut PassiveHeld` to arbitrary re-entrant closures.
-fn with_passive_ranks_inner<R>(f: impl FnOnce(&mut nk_kcore::PassiveHeld) -> R) -> Option<R> {
+fn with_passive_ranks_inner<R>(
+    f: impl FnOnce(&mut crate::lib::kcore::PassiveHeld) -> R,
+) -> Option<R> {
     let me = current();
     if me.is_null() {
         return None;
@@ -2596,7 +2599,7 @@ fn with_passive_ranks_inner<R>(f: impl FnOnce(&mut nk_kcore::PassiveHeld) -> R) 
 pub(crate) fn passive_ranks_enter(
     id: usize,
     rank: u8,
-) -> Option<Result<(), nk_kcore::PassiveViolation>> {
+) -> Option<Result<(), crate::lib::kcore::PassiveViolation>> {
     with_passive_ranks_inner(|h| h.acquire(id, rank))
 }
 
@@ -2623,7 +2626,7 @@ pub(crate) fn passive_ranks_depth() -> usize {
 /// Inspect or update the running thread's `APC_LEVEL` raised-IRQL stack.
 /// Returns `None` during early boot before threading starts.
 pub(super) fn with_apc_irql_stack<R>(
-    f: impl FnOnce(&mut nk_kcore::IrqlStack<16>) -> R,
+    f: impl FnOnce(&mut crate::lib::kcore::IrqlStack<16>) -> R,
 ) -> Option<R> {
     let me = current();
     if me.is_null() {

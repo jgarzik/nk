@@ -1,9 +1,9 @@
 //! Tests of work items and the worker threads.
 
 use crate::executive::work;
+use crate::lib::bootinfo::BootInfo;
 use crate::memory::pool;
 use crate::test::{Group, Report};
-use nk_bootinfo::BootInfo;
 use nk_ntabi::io::{DEVICE_OBJECT, DRIVER_EXTENSION, DRIVER_OBJECT};
 
 pub(super) static GROUP: Group = Group {

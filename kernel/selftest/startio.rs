@@ -10,11 +10,11 @@
 use super::stack;
 use crate::io::file::{self, Pending};
 use crate::kcore::{dpc, irql};
+use crate::lib::bootinfo::BootInfo;
 use crate::test::{Group, Report, Slot};
 use alloc::vec::Vec;
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicUsize, Ordering};
-use nk_bootinfo::BootInfo;
 use nk_ntabi::io::*;
 use nk_ntabi::ke::KDPC;
 use nk_ntabi::status::*;

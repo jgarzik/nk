@@ -559,7 +559,7 @@ impl Boot {
 
     /// Snapshot UEFI Secure Boot state (`SecureBoot`, `SetupMode`) and bounded
     /// immutable copies of `db` / `dbx` while boot services are active.
-    pub(crate) fn read_secure_boot(&self) -> nk_bootinfo::SecureBootInfo {
+    pub(crate) fn read_secure_boot(&self) -> nk_lib::bootinfo::SecureBootInfo {
         const NAME_SECURE_BOOT: [u16; 11] = [
             b'S' as u16,
             b'e' as u16,
@@ -588,7 +588,7 @@ impl Boot {
         const NAME_DB: [u16; 3] = [b'd' as u16, b'b' as u16, 0];
         const NAME_DBX: [u16; 4] = [b'd' as u16, b'b' as u16, b'x' as u16, 0];
 
-        let mut sb = nk_bootinfo::SecureBootInfo::NONE;
+        let mut sb = nk_lib::bootinfo::SecureBootInfo::NONE;
         match self.get_variable_u8(&NAME_SECURE_BOOT, &EFI_GLOBAL_VARIABLE) {
             Ok(Some(val)) => {
                 sb.capable = 1;
@@ -608,7 +608,7 @@ impl Boot {
         if let Ok(Some(setup)) = self.get_variable_u8(&NAME_SETUP_MODE, &EFI_GLOBAL_VARIABLE) {
             sb.setup_mode = u8::from(setup != 0);
         }
-        let max_db = usize::try_from(nk_bootinfo::SECURE_BOOT_DB_MAX).unwrap_or(usize::MAX);
+        let max_db = usize::try_from(nk_lib::bootinfo::SECURE_BOOT_DB_MAX).unwrap_or(usize::MAX);
         if let Ok(Some((phys, size))) =
             self.read_variable_pages(&NAME_DB, &EFI_IMAGE_SECURITY_DATABASE, max_db)
         {
@@ -779,7 +779,7 @@ impl Boot {
 
     /// Extract the Hard Drive partition identity from `handle`'s
     /// `EFI_DEVICE_PATH_PROTOCOL`, if present.
-    fn partition_of_handle(&self, handle: Handle) -> Option<nk_bootinfo::SystemPartition> {
+    fn partition_of_handle(&self, handle: Handle) -> Option<nk_lib::bootinfo::SystemPartition> {
         // SAFETY: per `Boot` invariants, `self.bs` is live `EFI_BOOT_SERVICES`.
         let handle_protocol = unsafe { (*self.bs).handle_protocol };
         let mut dp: *mut c_void = core::ptr::null_mut();
@@ -815,7 +815,7 @@ impl Boot {
         // SAFETY: the walk above bounded `total` bytes within firmware's
         // live device path ending at End-of-Device-Path.
         let bytes = unsafe { core::slice::from_raw_parts(base, total) };
-        nk_bootinfo::parse_hd_device_path(bytes)
+        crate::logic::firmware::parse_hd_device_path(bytes)
     }
 
     /// Return the EFI System Partition (Windows "system partition") from which
@@ -823,7 +823,7 @@ impl Boot {
     pub(crate) fn find_system_partition(
         &self,
         image: Handle,
-    ) -> Option<nk_bootinfo::SystemPartition> {
+    ) -> Option<nk_lib::bootinfo::SystemPartition> {
         let mut li: *mut c_void = core::ptr::null_mut();
         // SAFETY: per `Boot` invariants, `self.bs` is live `EFI_BOOT_SERVICES`.
         let handle_protocol = unsafe { (*self.bs).handle_protocol };
@@ -842,7 +842,7 @@ impl Boot {
     /// Scan every UEFI `SimpleFileSystem` volume for `\Windows\System32\ntdll.dll`
     /// and return the partition identity of the Windows OS volume ("boot
     /// partition" in Windows terminology), if present.
-    pub(crate) fn find_windows_partition(&self) -> Option<nk_bootinfo::SystemPartition> {
+    pub(crate) fn find_windows_partition(&self) -> Option<nk_lib::bootinfo::SystemPartition> {
         const BY_PROTOCOL: u32 = 2;
         let mut count = 0usize;
         let mut handles: *mut Handle = core::ptr::null_mut();
@@ -941,7 +941,7 @@ impl Boot {
     /// Query the active UEFI Graphics Output Protocol linear framebuffer before
     /// `ExitBootServices`. Returns `None` on headless systems, BLT-only modes, or
     /// unsupported pixel formats.
-    pub(crate) fn find_framebuffer(&self) -> Option<nk_bootinfo::Framebuffer> {
+    pub(crate) fn find_framebuffer(&self) -> Option<nk_lib::bootinfo::Framebuffer> {
         let mut proto: *mut c_void = core::ptr::null_mut();
         // SAFETY: per `Boot` invariants, `self.bs` is live `EFI_BOOT_SERVICES`.
         let locate_protocol = unsafe { (*self.bs).locate_protocol };
@@ -965,15 +965,15 @@ impl Boot {
         // SAFETY: `info_ptr` is non-null per check above.
         let info = unsafe { info_ptr.read() };
         let format = match info.pixel_format {
-            0 => nk_bootinfo::Framebuffer::PIXEL_FORMAT_RGBX,
-            1 => nk_bootinfo::Framebuffer::PIXEL_FORMAT_BGRX,
+            0 => nk_lib::bootinfo::Framebuffer::PIXEL_FORMAT_RGBX,
+            1 => nk_lib::bootinfo::Framebuffer::PIXEL_FORMAT_BGRX,
             2 => {
                 // `PixelBitMask`: accept 32-bpp BGRX or RGBX masks only.
                 let m = info.pixel_info;
                 if m.red == 0x00FF_0000 && m.green == 0x0000_FF00 && m.blue == 0x0000_00FF {
-                    nk_bootinfo::Framebuffer::PIXEL_FORMAT_BGRX
+                    nk_lib::bootinfo::Framebuffer::PIXEL_FORMAT_BGRX
                 } else if m.red == 0x0000_00FF && m.green == 0x0000_FF00 && m.blue == 0x00FF_0000 {
-                    nk_bootinfo::Framebuffer::PIXEL_FORMAT_RGBX
+                    nk_lib::bootinfo::Framebuffer::PIXEL_FORMAT_RGBX
                 } else {
                     return None;
                 }
@@ -981,7 +981,7 @@ impl Boot {
             // `PixelBltOnly` (3) or unknown: no linear framebuffer.
             _ => return None,
         };
-        nk_bootinfo::Framebuffer::validate(
+        nk_lib::bootinfo::Framebuffer::validate(
             fb_base,
             fb_size as u64,
             info.horizontal_resolution,
@@ -1176,7 +1176,7 @@ impl<'a> File<'a> {
         if self.read(bytes)? == 0 {
             return None;
         }
-        nk_bootinfo::directory_entry(bytes, name)
+        crate::logic::firmware::directory_entry(bytes, name)
     }
 }
 

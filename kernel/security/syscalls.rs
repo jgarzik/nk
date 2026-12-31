@@ -14,6 +14,8 @@
 )]
 
 use super::{access, audit, impersonate, token, zwtoken};
+use crate::lib::security::information::{class_known, token_information_buffer};
+use crate::lib::security::token::TokenType;
 use crate::object::handle::{self, NoAccess};
 use crate::security::token::{
     TokenAdjustDefault, TokenAdjustGroups, TokenAdjustPrivileges, TokenAdjustSessionId,
@@ -32,8 +34,6 @@ use nk_ntabi::se::{
     TOKEN_OWNER, TOKEN_PRIMARY_GROUP,
 };
 use nk_ntabi::status::*;
-use nk_security::information::{class_known, token_information_buffer};
-use nk_security::token::TokenType;
 
 // ---- Token open, duplicate, query, modify, filter, create ---------------
 
@@ -185,10 +185,10 @@ pub(crate) fn query_information_token(
     }
     let snap = source.snapshot();
     match token_information_buffer(&snap, class, buffer.addr() as u64) {
-        Err(nk_security::information::QueryError::NotFound) => {
+        Err(crate::lib::security::information::QueryError::NotFound) => {
             Err(nk_ntabi::nt_err!(STATUS_NOT_FOUND))
         }
-        Err(nk_security::information::QueryError::InvalidInfoClass) => {
+        Err(crate::lib::security::information::QueryError::InvalidInfoClass) => {
             Err(nk_ntabi::nt_err!(STATUS_INVALID_INFO_CLASS))
         }
         Ok(answer) => {
@@ -319,7 +319,7 @@ pub(crate) fn set_information_token(
     token_information: UserInBuf<'_>,
     token_information_length: u32,
 ) -> NtResult {
-    use nk_security::information::{SetDecodeError, TokenSet, TokenSetClass};
+    use crate::lib::security::information::{SetDecodeError, TokenSet, TokenSetClass};
 
     let map_decode_err = |e: SetDecodeError| match e {
         SetDecodeError::InfoLengthMismatch => nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH),
@@ -361,7 +361,7 @@ pub(crate) fn set_information_token(
         TokenSetClass::AuditPolicy => {
             if len == 0 {
                 TokenSet::AuditPolicy(None)
-            } else if len > nk_security::information::MAX_AUDIT_POLICY_BYTES {
+            } else if len > crate::lib::security::information::MAX_AUDIT_POLICY_BYTES {
                 return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
             } else {
                 TokenSet::AuditPolicy(Some(token_information.capture_bytes(len)?))
@@ -421,13 +421,13 @@ pub(crate) fn set_information_token(
 
     let allow_raise_integrity = matches!(op, TokenSet::IntegrityLevel { .. })
         && rq.has_any_privilege(&[
-            nk_security::token::SE_RELABEL_PRIVILEGE,
-            nk_security::token::SE_TCB_PRIVILEGE,
+            crate::lib::security::token::SE_RELABEL_PRIVILEGE,
+            crate::lib::security::token::SE_TCB_PRIVILEGE,
         ]);
     let allow_arbitrary_owner = matches!(op, TokenSet::Owner(_))
         && rq.has_any_privilege(&[
-            nk_security::token::SE_RESTORE_PRIVILEGE,
-            nk_security::token::SE_TCB_PRIVILEGE,
+            crate::lib::security::token::SE_RESTORE_PRIVILEGE,
+            crate::lib::security::token::SE_TCB_PRIVILEGE,
         ]);
     source.apply_set(op, allow_raise_integrity, allow_arbitrary_owner)?;
     Ok(NtSuccess::SUCCESS)
@@ -518,7 +518,7 @@ pub(crate) fn filter_token(
     if (flags & !token::FILTER_VALID_FLAGS) != 0 {
         return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     }
-    let mut restricted_list: Vec<nk_security::Sid> = Vec::new();
+    let mut restricted_list: Vec<crate::lib::security::Sid> = Vec::new();
     if let Some(entries) = restricted_sids.capture_entries(1024)? {
         for entry in entries {
             let sid = entry
@@ -533,7 +533,7 @@ pub(crate) fn filter_token(
     if (flags & token::FILTER_WRITE_RESTRICTED) != 0 && restricted_list.is_empty() {
         return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     }
-    let mut disable_list: Vec<nk_security::Sid> = Vec::new();
+    let mut disable_list: Vec<crate::lib::security::Sid> = Vec::new();
     if let Some(entries) = sids_to_disable.capture_entries(1024)? {
         for entry in entries {
             let sid_sd = entry.nested_user_self_delimited(fields::SID_AND_ATTRIBUTES_SID);
@@ -633,7 +633,7 @@ pub(crate) fn create_token_ex<'s>(
     let captured_mandatory_policy = match mandatory_policy.read_opt()? {
         Some(policy) if (policy & !3) == 0 => policy,
         Some(_) => return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER)),
-        None => nk_security::token::TOKEN_MANDATORY_POLICY_NO_WRITE_UP,
+        None => crate::lib::security::token::TOKEN_MANDATORY_POLICY_NO_WRITE_UP,
     };
     if token_handle.is_null()
         || authentication_id.is_null()
@@ -645,7 +645,7 @@ pub(crate) fn create_token_ex<'s>(
     {
         return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     }
-    rq.require_privilege(nk_security::token::SE_CREATE_TOKEN_PRIVILEGE)?;
+    rq.require_privilege(crate::lib::security::token::SE_CREATE_TOKEN_PRIVILEGE)?;
     let ttype = match token_type {
         1 => TokenType::Primary,
         2 => TokenType::Impersonation,
@@ -671,7 +671,7 @@ pub(crate) fn create_token_ex<'s>(
         let sid = entry
             .nested_user_self_delimited(fields::SID_AND_ATTRIBUTES_SID)
             .capture_sid()?;
-        cap_groups.push(nk_security::token::SidAndAttributes {
+        cap_groups.push(crate::lib::security::token::SidAndAttributes {
             sid,
             attributes: attrs,
         });
@@ -684,7 +684,7 @@ pub(crate) fn create_token_ex<'s>(
     {
         let luid =
             (u64::from(entry.Luid.HighPart.cast_unsigned()) << 32) | u64::from(entry.Luid.LowPart);
-        cap_privs.push(nk_security::token::Privilege {
+        cap_privs.push(crate::lib::security::token::Privilege {
             luid,
             attributes: entry.Attributes,
         });
@@ -727,7 +727,7 @@ pub(crate) fn create_token_ex<'s>(
             token_type: ttype,
             auth_luid,
             expiration_time: exp,
-            user: nk_security::token::SidAndAttributes {
+            user: crate::lib::security::token::SidAndAttributes {
                 sid: user_sid,
                 attributes: user_attrs,
             },
@@ -747,7 +747,9 @@ pub(crate) fn create_token_ex<'s>(
         } else {
             "impersonation"
         };
-        if let Some(sid) = nk_security::sddl::sid_string(new_body.token().user.sid.as_slice()) {
+        if let Some(sid) =
+            crate::lib::security::sddl::sid_string(new_body.token().user.sid.as_slice())
+        {
             kprintln!("se-token-create: pid={caller_pid} user={sid} type={kind}");
         }
     }
@@ -795,12 +797,12 @@ pub(crate) fn create_low_box_token(
             if !zwtoken::is_capability_sid(&sid) {
                 return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
             }
-            if entry.Attributes != nk_security::token::SE_GROUP_ENABLED {
+            if entry.Attributes != crate::lib::security::token::SE_GROUP_ENABLED {
                 return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
             }
-            out.push(nk_security::token::SidAndAttributes {
+            out.push(crate::lib::security::token::SidAndAttributes {
                 sid,
-                attributes: nk_security::token::SE_GROUP_ENABLED,
+                attributes: crate::lib::security::token::SE_GROUP_ENABLED,
             });
         }
         out
@@ -843,7 +845,7 @@ pub(crate) fn adjust_groups_token(
         tok_ref.into_inner()
     };
 
-    let mut reqs: Vec<(nk_security::Sid, u32)> = Vec::new();
+    let mut reqs: Vec<(crate::lib::security::Sid, u32)> = Vec::new();
     if reset_to_default == 0 {
         for entry in new_state
             .capture_entries(MAX_GROUPS)?
@@ -922,7 +924,7 @@ pub(crate) fn set_security_object(
 
 #[allow(clippy::too_many_arguments)]
 fn access_check_adapter<'s>(
-    tok: &nk_security::token::Token,
+    tok: &crate::lib::security::token::Token,
     security_descriptor: UserSelfDelimited<'s>,
     desired_access: u32,
     generic_mapping: UserIn<'s, GENERIC_MAPPING>,

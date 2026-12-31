@@ -18,7 +18,7 @@ pub(crate) unsafe extern "C" fn IoCreateSymbolicLink(
     let link = unsafe { rtl::copy_unicode(link_name) };
     // SAFETY: caller guarantees `device_name` points to a valid `UNICODE_STRING`.
     let target = unsafe { rtl::copy_unicode(device_name) };
-    if !nk_rtl::is_valid_object_name(&target) {
+    if !crate::lib::rtl::is_valid_object_name(&target) {
         return STATUS_OBJECT_NAME_INVALID;
     }
     object::insert_link(&link, &target)

@@ -4,11 +4,11 @@
 
 use super::super::counted::{Narrow, from_narrow};
 use super::super::oem::*;
+use crate::lib::rtl::codepage::{self, OEM_437};
 use core::mem::offset_of;
 use nk_ntabi::io::UNICODE_STRING;
 use nk_ntabi::rtl::STRING;
 use nk_ntabi::status::*;
-use nk_rtl::codepage::{self, OEM_437};
 
 /// [`RtlOemToUnicodeN`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-rtloemtounicoden):
 /// OEM bytes to UTF-16, as many as fit; no terminator. As
@@ -206,7 +206,7 @@ pub(crate) unsafe extern "C" fn RtlUpcaseUnicodeToOemN(
     for i in 0..count {
         // SAFETY: caller guarantees `unicode_in` is readable for `count` `u16` units.
         let u = unsafe { unicode_in.wrapping_add(i).read_unaligned() };
-        let b = OEM_437.from_unicode(nk_rtl::upcase_char(u));
+        let b = OEM_437.encode(crate::lib::rtl::upcase_char(u));
         // SAFETY: caller guarantees `oem_out` is writable for `count` bytes.
         unsafe { oem_out.wrapping_add(i).write(b) };
     }
@@ -251,7 +251,7 @@ pub(crate) unsafe extern "C" fn RtlUTF8ToUnicodeN(
     };
     let max_units = (unicode_max_bytes / 2) as usize;
     let mut off = 0usize;
-    let outcome = nk_rtl::codepage::utf8_to_utf16(
+    let outcome = crate::lib::rtl::codepage::utf8_to_utf16(
         !unicode_dst.is_null(),
         max_units,
         |buf| {
@@ -313,7 +313,7 @@ pub(crate) unsafe extern "C" fn RtlUnicodeToUTF8N(
         // SAFETY: caller guarantees `unicode_src` is readable for `unit_count` `u16` units.
         unsafe { unicode_src.wrapping_add(idx).read_unaligned() }
     });
-    let outcome = nk_rtl::codepage::utf16_to_utf8(
+    let outcome = crate::lib::rtl::codepage::utf16_to_utf8(
         !utf8_dst.is_null(),
         utf8_max_bytes as usize,
         units,

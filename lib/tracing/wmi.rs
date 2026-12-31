@@ -359,6 +359,7 @@ impl NotificationHub {
     }
 
     /// Number of currently registered open `WmiGuid` event blocks.
+    #[cfg(any(test, feature = "selftest"))]
     pub fn block_count(&self) -> usize {
         self.blocks.len()
     }
@@ -699,7 +700,6 @@ pub const WNODE_TOO_SMALL_SIZE: usize = 0x38;
 pub const WNODE_ALL_DATA_HEADER_SIZE: usize = 0x48;
 pub const WNODE_EVENT_REFERENCE_MIN_SIZE: usize = 0x48;
 pub const WNODE_FLAG_ALL_DATA: u32 = 0x0000_0001;
-pub const WNODE_FLAG_SINGLE_INSTANCE: u32 = 0x0000_0002;
 pub const WNODE_FLAG_EVENT_ITEM: u32 = 0x0000_0008;
 pub const WNODE_FLAG_TOO_SMALL: u32 = 0x0000_0020;
 pub const WNODE_FLAG_STATIC_INSTANCE_NAMES: u32 = 0x0000_0080;
@@ -992,6 +992,7 @@ pub fn parse_registration(reply: &[u8], extended: bool) -> Option<(Vec<u64>, Vec
 /// point to. A driver answering `IRP_MN_REGINFO_EX` (`extended`) has
 /// referenced each for WMI, which owes the references back; answering
 /// the older request it has not, and the list is empty.
+#[cfg(test)]
 pub fn registration_pdos(reply: &[u8], extended: bool) -> Option<Vec<u64>> {
     parse_registration(reply, extended).map(|(pdos, _)| pdos)
 }
@@ -1000,6 +1001,7 @@ pub fn registration_pdos(reply: &[u8], extended: bool) -> Option<Vec<u64>> {
 /// registers: the GUID of each entry that does not take its block
 /// away. `None` for an answer that breaks Windows' rules
 /// ([`registration_pdos`]).
+#[cfg(test)]
 pub fn registration_guids(reply: &[u8]) -> Option<Vec<[u8; 16]>> {
     parse_registration(reply, false).map(|(_, guids)| guids)
 }

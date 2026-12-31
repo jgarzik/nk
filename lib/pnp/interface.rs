@@ -25,7 +25,7 @@ pub fn link_name(instance: &str, class: &[u8; 16], reference: &str) -> Option<St
         return None;
     }
     let device = instance.replace('\\', "#");
-    let class = crate::ids::guid_text(class);
+    let class = crate::lib::pnp::ids::guid_text(class);
     Some(if reference.is_empty() {
         format!("{KERNEL_PREFIX}{device}#{class}")
     } else {
@@ -66,7 +66,7 @@ mod tests {
     const DISK: &str = "SCSI\\Disk&Ven_QEMU&Prod_HARDDISK\\4&35424867&0&000000";
 
     fn disk_class() -> [u8; 16] {
-        crate::ids::guid_from_text("{53f56307-b6bf-11d0-94f2-00a0c91efb8b}").unwrap()
+        crate::lib::pnp::ids::guid_from_text("{53f56307-b6bf-11d0-94f2-00a0c91efb8b}").unwrap()
     }
 
     #[test]

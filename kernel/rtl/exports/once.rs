@@ -5,11 +5,11 @@
 use super::super::once::*;
 use crate::kcore::seh::{self, Guard};
 use crate::kcore::wait;
+use crate::lib::rtl::once::{self, Begin, BeginStep, CompleteResult};
 use core::ffi::c_void;
 use core::sync::atomic::Ordering;
 use nk_ntabi::rtl::RTL_RUN_ONCE;
 use nk_ntabi::status::*;
-use nk_rtl::once::{self, Begin, BeginStep, CompleteResult};
 
 /// [`RtlRunOnceInitialize`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-rtlrunonceinitialize):
 /// initialise an `RTL_RUN_ONCE` structure to the uninitialised state.

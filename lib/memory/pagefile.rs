@@ -41,7 +41,6 @@ pub struct PagefileEntryStats {
 /// Bitmap allocator for one paging file. Bit = 1 means allocated/reserved.
 struct SlotMap {
     total_pages: u32,
-    max_pages: u32,
     used_pages: u32,
     peak_used_pages: u32,
     priority: u32,
@@ -56,7 +55,7 @@ struct SlotMap {
 }
 
 impl SlotMap {
-    fn new(initial_pages: u32, max_pages: u32, priority: u32) -> Self {
+    fn new(initial_pages: u32, priority: u32) -> Self {
         let nwords = (initial_pages as usize).div_ceil(64);
         let mut words = vec![0u64; nwords];
         // Reserve page 0 permanently so every allocated slot has offset >= 1.
@@ -65,7 +64,6 @@ impl SlotMap {
         }
         Self {
             total_pages: initial_pages,
-            max_pages,
             used_pages: 0,
             peak_used_pages: 0,
             priority,
@@ -193,19 +191,6 @@ impl SlotMap {
         }
         (true, true)
     }
-
-    /// Extend the slot map up to `new_total_pages` (capped at `max_pages`).
-    fn extend(&mut self, new_total_pages: u32) -> bool {
-        if new_total_pages <= self.total_pages || new_total_pages > self.max_pages {
-            return false;
-        }
-        let needed_words = (new_total_pages as usize).div_ceil(64);
-        if needed_words > self.words.len() {
-            self.words.resize(needed_words, 0);
-        }
-        self.total_pages = new_total_pages;
-        true
-    }
 }
 
 /// Manages up to [`MAX_PAGEFILES`] paging files and their slot bitmaps.
@@ -247,7 +232,7 @@ impl PagefilePool {
         let Some(idx) = self.slots.iter().position(Option::is_none) else {
             return Err(PagefileError::TooManyFiles);
         };
-        self.slots[idx] = Some(SlotMap::new(initial_pages, max_pages, priority));
+        self.slots[idx] = Some(SlotMap::new(initial_pages, priority));
         Ok(idx as u8)
     }
 
@@ -267,16 +252,9 @@ impl PagefilePool {
     }
 
     /// True if at least one paging file is registered.
+    #[cfg(test)]
     pub fn has_pagefile(&self) -> bool {
         self.slots.iter().any(Option::is_some)
-    }
-
-    /// Extend `pf_index` to `new_total_pages` (after backing file EOF grew).
-    pub fn extend_pagefile(&mut self, pf_index: u8, new_total_pages: u32) -> bool {
-        self.slots
-            .get_mut(pf_index as usize)
-            .and_then(Option::as_mut)
-            .is_some_and(|m| m.extend(new_total_pages))
     }
 
     /// Allocate a contiguous run of `1..=max_count` pages in the best available
@@ -312,6 +290,7 @@ impl PagefilePool {
     }
 
     /// Allocate a single swap slot `(pf_index, page_offset)`.
+    #[cfg(test)]
     pub fn alloc_slot(&mut self) -> Option<(u8, u32)> {
         let (pf, off, _) = self.alloc_cluster(1)?;
         Some((pf, off))
@@ -394,19 +373,14 @@ mod tests {
         assert!(pool.alloc_slot().is_none());
         assert_eq!(pool.remove_pagefile(pf), Err(PagefileError::InUse));
 
-        // Extend to 9 pages -> 4 new slots (5..=8).
-        assert!(pool.extend_pagefile(pf, 9));
-        let (p1, off1, len1) = pool.alloc_cluster(8).unwrap();
-        assert_eq!((p1, off1, len1), (0, 5, 4));
-
         // Free all and remove cleanly.
-        for s in 1..=8 {
+        for s in 1..=4 {
             assert!(pool.free_slot(pf, s));
         }
         assert!(!pool.free_slot(pf, 0));
         assert!(!pool.free_slot(pf, 1));
         assert_eq!(pool.stats().used_pages, 0);
-        assert_eq!(pool.stats().peak_used_pages, 8);
+        assert_eq!(pool.stats().peak_used_pages, 4);
         assert_eq!(pool.remove_pagefile(pf), Ok(()));
     }
 
@@ -457,7 +431,7 @@ mod tests {
     }
 
     #[test]
-    fn edge_cases_extend_across_word_and_pin_unpin_hint() {
+    fn edge_cases_and_pin_unpin_hint() {
         let mut pool = PagefilePool::default();
         assert!(!pool.has_pagefile());
         assert_eq!(pool.remove_pagefile(0), Err(PagefileError::NotFound));
@@ -465,10 +439,9 @@ mod tests {
         assert!(!pool.free_slot(0, 1));
         assert!(!pool.free_slot(16, 1));
         assert!(!pool.pin_slot(0, 1));
-        assert!(!pool.extend_pagefile(0, 8));
 
         // Add two pagefiles with same priority; alloc picks the one with more free pages.
-        let pf0 = pool.add_pagefile(10, 128, 1).unwrap();
+        pool.add_pagefile(10, 128, 1).unwrap();
         let pf1 = pool.add_pagefile(20, 20, 1).unwrap();
         assert!(pool.has_pagefile());
         assert_eq!(pool.alloc_cluster(0), None);
@@ -496,12 +469,7 @@ mod tests {
         pool.unpin_slot(pf1, 1);
         assert_eq!(pool.alloc_slot(), Some((pf1, 1)));
 
-        // Extend rejections (shrinking, same size, > max_pages) and growth across 64-bit word.
-        assert!(!pool.extend_pagefile(pf0, 10));
-        assert!(!pool.extend_pagefile(pf0, 5));
-        assert!(!pool.extend_pagefile(pf0, 129));
-        assert!(pool.extend_pagefile(pf0, 80));
-        assert_eq!(pool.stats().total_pages, (80 - 1) + (20 - 1));
+        assert_eq!(pool.stats().total_pages, (10 - 1) + (20 - 1));
         let st1 = pool.entry_stats(pf1).unwrap();
         assert_eq!(st1.total_pages, 19);
         assert_eq!(st1.used_pages, 3);

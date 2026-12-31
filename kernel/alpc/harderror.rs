@@ -3,9 +3,9 @@
 //! port of a process.
 //!
 //! An error is a request the raising thread waits for the answer to, queued
-//! on the port as `LPC_ERROR_EVENT`; `nk_executive::harderror` lays out its
-//! body and reads the answer, and `executive::harderror` decides which port
-//! is asked.
+//! on the port as `LPC_ERROR_EVENT`; `crate::lib::executive::harderror` lays
+//! out its body and reads the answer, and `executive::harderror` decides which
+//! port is asked.
 
 #![forbid(unsafe_code)]
 
@@ -13,11 +13,11 @@ use super::{
     AlpcPort, KernelReplyOutcome, ReadyWake, STATE, WaiterEvent, alpc_err, capture_current_sender,
     current_ids, ref_port, remove_delivered_sender,
 };
+use crate::lib::alpc::PortKind;
 use crate::object::handle::{self, NoAccess};
 use crate::object::object::ObRef;
 use crate::syscall::capture::{PreviousMode, Requestor};
 use alloc::vec::Vec;
-use nk_alpc::PortKind;
 use nk_ntabi::alpc::*;
 use nk_ntabi::ob::Handle;
 use nk_ntabi::status::*;
@@ -25,7 +25,7 @@ use nk_ntabi::status::*;
 /// `NtSetDefaultHardErrorPort`: the caller needs `SeTcbPrivilege`, and only
 /// the first port is taken. Both are judged before the handle is.
 pub(super) fn set_default_port(rq: &Requestor<'_>, port: Handle) -> NtResult {
-    rq.require_privilege(nk_security::token::SE_TCB_PRIVILEGE)?;
+    rq.require_privilege(crate::lib::security::token::SE_TCB_PRIVILEGE)?;
     if STATE.read().hard_error_port.is_some() {
         return Err(nk_ntabi::nt_err!(STATUS_UNSUCCESSFUL));
     }

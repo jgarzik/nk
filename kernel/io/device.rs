@@ -854,7 +854,7 @@ pub(crate) unsafe extern "C" fn security_procedure(
                 }
                 Err(st) => return st,
             };
-            match nk_security::parse_relative(&copy) {
+            match crate::lib::security::parse_relative(&copy) {
                 Some(parts) => {
                     // SAFETY: OB security method contract guarantees query output pointers are valid.
                     unsafe {

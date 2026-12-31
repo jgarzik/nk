@@ -27,7 +27,7 @@
     )
 )]
 
-use crate::{u16_at, u32_at, u64_at};
+use crate::lib::acpi::{u16_at, u32_at, u64_at};
 
 /// Length of the `IVRS` header: the ACPI table header, `IVinfo`, 8 reserved bytes.
 pub const IVRS_HEADER: usize = 48;
@@ -54,6 +54,8 @@ pub const IVHD_FLAG_HT_TUN_EN: u8 = 1 << 0;
 pub const IVHD_FLAG_PASS_PW: u8 = 1 << 1;
 pub const IVHD_FLAG_RES_PASS_PW: u8 = 1 << 2;
 pub const IVHD_FLAG_ISOC: u8 = 1 << 3;
+
+#[cfg(test)]
 pub const IVHD_FLAG_COHERENT: u8 = 1 << 5;
 
 /// `IVMD` flags.
@@ -76,6 +78,8 @@ pub const DEV_ACPI_HID: u8 = 0xF0;
 
 /// What a special device (type `48h`) is.
 pub const SPECIAL_IOAPIC: u8 = 0x01;
+
+#[cfg(test)]
 pub const SPECIAL_HPET: u8 = 0x02;
 
 /// One device entry of an `IVHD`.
@@ -371,6 +375,7 @@ impl<'a> Ivhd<'a> {
 
     /// The range that describes `device_id`: the narrowest one holding it,
     /// so an entry for one device or a few overrides one for all.
+    #[cfg(test)]
     pub fn range_of(&self, device_id: u16) -> Option<DeviceRange> {
         self.ranges()
             .filter(|range| range.contains(device_id))

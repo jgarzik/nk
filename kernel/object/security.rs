@@ -4,12 +4,11 @@
 //! A stored descriptor is a self-relative copy in a pool block of its
 //! own, counted, and there is one copy per distinct descriptor: logging
 //! the same bytes again gives the same copy with more references
-//! (`nk_object::descriptors`). File systems log the descriptors of their
-//! files and hold the copies (`ObLogSecurityDescriptor`), as Windows
-//! has them do. An object holds one reference to the copy in its
-//! header, and whoever reads it takes another for as long as it looks,
-//! so replacing an object's descriptor never frees one that is being
-//! read.
+//! (`crate::lib::object::descriptors`). File systems log the descriptors of
+//! their files and hold the copies (`ObLogSecurityDescriptor`), as Windows has
+//! them do. An object holds one reference to the copy in its header, and
+//! whoever reads it takes another for as long as it looks, so replacing an
+//! object's descriptor never frees one that is being read.
 //!
 //! The store is under its own lock, held only to search a bucket's
 //! chain and to link or unlink an entry: blocks are allocated before it
@@ -34,11 +33,11 @@
 
 use super::object;
 pub(super) use crate::kcore::{Rank, Ranked, SpinLock};
+use crate::lib::object::descriptors::{Entry, Released, Store, hash_iter};
 pub(super) use crate::memory::pool;
 use core::ffi::c_void;
 use core::sync::atomic::Ordering;
 use nk_ntabi::status::*;
-use nk_object::descriptors::{Entry, Released, Store, hash_iter};
 
 /// Pool tag of stored security descriptors, Windows' own for them.
 pub(super) const TAG: u32 = u32::from_le_bytes(*b"ObSc");
@@ -236,8 +235,8 @@ pub(crate) unsafe fn compare_and_set(
 ///
 /// # Invariants
 /// - `self.0` points to a live stored self-relative security descriptor
-///   preceded by its `nk_object::descriptors::Entry`, with one owned `+1`
-///   reference count released by `Drop`.
+///   preceded by its `crate::lib::object::descriptors::Entry`, with one owned
+///   `+1` reference count released by `Drop`.
 /// - Stored descriptors are immutable while referenced.
 #[must_use = "dropping SdRef immediately releases the security descriptor reference"]
 pub(crate) struct SdRef(*mut u8);
@@ -453,7 +452,7 @@ mod embedded_tests {
 
     /// A self-relative descriptor that names `owner` and nothing else.
     fn owned_by(owner: &[u8]) -> Result<alloc::vec::Vec<u8>, &'static str> {
-        let parts = nk_security::Parts::try_from_slices(0, Some(owner), None, None, None)
+        let parts = crate::lib::security::Parts::try_from_slices(0, Some(owner), None, None, None)
             .map_err(|_| "invalid owner SID")?;
         let mut bytes = alloc::vec![0u8; parts.relative_length()];
         parts
@@ -485,9 +484,9 @@ mod embedded_tests {
     /// goes with its last reference and not before. Returns the
     /// descriptors logged.
     pub(crate) fn store_test() -> Result<u32, &'static str> {
-        let first = owned_by(&nk_security::token::LOCAL_SYSTEM)?;
+        let first = owned_by(&crate::lib::security::token::LOCAL_SYSTEM)?;
         let elsewhere = first.clone();
-        let second = owned_by(&nk_security::token::ADMINISTRATORS)?;
+        let second = owned_by(&crate::lib::security::token::ADMINISTRATORS)?;
         let (blocks, entries) = (pool::usage().blocks, stored());
         let one = logged(&first, 1);
         if one.is_null() {
@@ -605,7 +604,7 @@ mod embedded_tests {
                 };
             }
         }
-        let mut bytes = owned_by(&nk_security::token::LOCAL_SYSTEM)?;
+        let mut bytes = owned_by(&crate::lib::security::token::LOCAL_SYSTEM)?;
         let (blocks, entries, threads_before) = (pool::usage().blocks, stored(), thread::count());
         LOG_BYTES.store(&raw mut bytes, Ordering::Release);
         LOG_WRONG.store(0, Ordering::Relaxed);
@@ -634,8 +633,8 @@ mod embedded_tests {
     /// stored copy.
     pub(crate) fn self_test() -> Result<(), &'static str> {
         use nk_ntabi::ob::{OBJECT_BODY, OBJECT_HEADER};
-        let first = owned_by(&nk_security::token::LOCAL_SYSTEM)?;
-        let second = owned_by(&nk_security::token::ADMINISTRATORS)?;
+        let first = owned_by(&crate::lib::security::token::LOCAL_SYSTEM)?;
+        let second = owned_by(&crate::lib::security::token::ADMINISTRATORS)?;
         let before = pool::usage().blocks;
         let body = object::create(&object::EVENT_TYPE, size_of::<nk_ntabi::ke::KEVENT>())
             .ok_or("no memory")?;

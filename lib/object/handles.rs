@@ -94,9 +94,6 @@ impl Attributes {
 pub enum HandleError {
     /// No such handle (`STATUS_INVALID_HANDLE`).
     Invalid,
-    /// The handle was not granted the access asked for
-    /// (`STATUS_ACCESS_DENIED`).
-    Denied,
     /// The handle is protected from close
     /// (`STATUS_HANDLE_NOT_CLOSABLE`).
     Protected,
@@ -292,6 +289,7 @@ impl<T> Handles<T> {
 
     /// Open a handle to `object` in the oldest free slot (FIFO delayed reuse)
     /// or a fresh slot and return its index.
+    #[cfg(test)]
     pub fn insert(
         &mut self,
         object: T,
@@ -353,18 +351,6 @@ impl<T> Handles<T> {
             granted: slot.granted,
             attributes: slot.attributes,
         })
-    }
-
-    /// The object handle `index` names, for a caller that wants
-    /// `desired` access to it. User mode gets it only if the handle was
-    /// granted every right asked for; kernel mode is not checked
-    /// ([`ObReferenceObjectByHandle`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-obreferenceobjectbyhandle)).
-    pub fn reference(&self, index: usize, desired: u32, mode: Mode) -> Result<&T, HandleError> {
-        let handle = self.get(index).ok_or(HandleError::Invalid)?;
-        if mode == Mode::User && desired & !handle.granted != 0 {
-            return Err(HandleError::Denied);
-        }
-        Ok(handle.object)
     }
 
     /// Close handle `index` and return what it named. A handle
@@ -444,6 +430,7 @@ impl<T> Handles<T> {
 
     /// The memory the table itself occupies, in bytes. It grows with the
     /// most handles ever open at once and is kept.
+    #[cfg(any(test, feature = "selftest"))]
     pub fn storage(&self) -> usize {
         self.slots.capacity() * size_of::<Entry<T>>()
     }
@@ -570,43 +557,11 @@ mod tests {
         let index = handles.insert(5u8, READ, PLAIN).unwrap();
         assert_eq!(handles.get(index + 1), None);
         assert_eq!(handles.close(usize::MAX), Err(HandleError::Invalid));
-        for mode in [Mode::Kernel, Mode::User] {
-            let unknown = handles.reference(index + 1, 0, mode);
-            assert_eq!(unknown, Err(HandleError::Invalid));
-        }
         assert_eq!(handles.close(index), Ok(5));
         // Closed: it is gone, and closing it again fails.
         assert_eq!(handles.get(index), None);
         assert_eq!(handles.close(index), Err(HandleError::Invalid));
-        let closed = handles.reference(index, 0, Mode::Kernel);
-        assert_eq!(closed, Err(HandleError::Invalid));
         assert_eq!(handles.count(), 0);
-    }
-
-    #[test]
-    fn user_mode_gets_only_the_access_the_handle_was_granted() {
-        let mut handles = Handles::new();
-        let index = handles.insert('o', READ | SYNCHRONIZE, PLAIN).unwrap();
-        let none = handles.insert('n', 0, PLAIN).unwrap();
-        let cases = [
-            (index, 0, Ok(&'o')),
-            (index, READ, Ok(&'o')),
-            (index, SYNCHRONIZE, Ok(&'o')),
-            (index, READ | SYNCHRONIZE, Ok(&'o')),
-            (index, WRITE, Err(HandleError::Denied)),
-            // One right too many spoils the rest.
-            (index, READ | WRITE, Err(HandleError::Denied)),
-            (index, u32::MAX, Err(HandleError::Denied)),
-            (none, 0, Ok(&'n')),
-            (none, READ, Err(HandleError::Denied)),
-        ];
-        for (handle, desired, expected) in cases {
-            let user = handles.reference(handle, desired, Mode::User);
-            assert_eq!(user, expected, "{handle} {desired:#x}");
-            // Kernel mode is not held to the mask.
-            let kernel = handles.reference(handle, desired, Mode::Kernel);
-            assert_eq!(kernel.ok(), handles.get(handle).map(|h| h.object));
-        }
     }
 
     #[test]
@@ -615,7 +570,7 @@ mod tests {
         let index = handles.insert('p', READ, PROTECTED).unwrap();
         assert_eq!(handles.close(index), Err(HandleError::Protected));
         assert_eq!(handles.count(), 1);
-        assert_eq!(handles.reference(index, READ, Mode::User), Ok(&'p'));
+        assert_eq!(handles.get(index).map(|h| h.object), Some(&'p'));
         let other = handles.insert('q', READ, INHERIT).unwrap();
         assert_eq!(handles.close(other), Ok('q'));
     }
@@ -677,10 +632,6 @@ mod tests {
         // Reserved slot cannot be named, referenced, closed, or mutated.
         assert_eq!(handles.count(), 0);
         assert_eq!(handles.get(r), None);
-        assert_eq!(
-            handles.reference(r, 0, Mode::Kernel),
-            Err(HandleError::Invalid)
-        );
         assert_eq!(handles.close(r), Err(HandleError::Invalid));
         assert_eq!(
             handles.set_attributes(r, PROTECTED),
@@ -698,7 +649,7 @@ mod tests {
         // Committing publishes the reserved slot atomically.
         assert_eq!(handles.commit(r, 'a', WRITE, PROTECTED), Ok(()));
         assert_eq!(handles.count(), 2);
-        assert_eq!(handles.reference(r, WRITE, Mode::User), Ok(&'a'));
+        assert_eq!(handles.get(r).map(|h| h.object), Some(&'a'));
         assert_eq!(handles.close(r), Err(HandleError::Protected));
         // Double commit fails.
         assert_eq!(
@@ -755,8 +706,8 @@ mod tests {
             Ok(())
         );
         assert_eq!(handles.count(), 2);
-        assert_eq!(handles.reference(r0, READ, Mode::User), Ok(&'a'));
-        assert_eq!(handles.reference(r1, WRITE, Mode::User), Ok(&'b'));
+        assert_eq!(handles.get(r0).map(|h| h.object), Some(&'a'));
+        assert_eq!(handles.get(r1).map(|h| h.object), Some(&'b'));
         assert_eq!(handles.close(r0), Err(HandleError::Protected));
     }
 

@@ -8,6 +8,12 @@ use crate::io::exports::{
     MmFreePagesFromMdl, MmMapLockedPagesSpecifyCache, MmProtectMdlSystemAddress,
     MmUnmapLockedPages,
 };
+use crate::lib::bootinfo::BootInfo;
+use crate::lib::hal::pci::{PCI_CONFIGURATION, slot_number};
+use crate::lib::memory::protect::{
+    MM_CACHED, MM_NON_CACHED, PAGE_EXECUTE_READWRITE, PAGE_NOACCESS, PAGE_NOCACHE, PAGE_READONLY,
+    PAGE_READWRITE, PAGE_WRITECOMBINE,
+};
 use crate::memory::exports::{ExAllocatePoolWithTag, ExFreePool};
 use crate::memory::exports::{
     MmAllocateContiguousMemorySpecifyCache, MmAllocateContiguousNodeMemory, MmFreeContiguousMemory,
@@ -19,12 +25,6 @@ use crate::memory::exports::{
 use crate::memory::{PAGE_SIZE, map};
 use crate::test::{Group, Report};
 use core::ffi::c_void;
-use nk_bootinfo::BootInfo;
-use nk_hal::pci::{PCI_CONFIGURATION, slot_number};
-use nk_memory::protect::{
-    MM_CACHED, MM_NON_CACHED, PAGE_EXECUTE_READWRITE, PAGE_NOACCESS, PAGE_NOCACHE, PAGE_READONLY,
-    PAGE_READWRITE, PAGE_WRITECOMBINE,
-};
 use nk_ntabi::io::{KERNEL_MODE, MDL, MDL_MAPPED_TO_SYSTEM_VA, MDL_SOURCE_IS_NONPAGED_POOL};
 use nk_ntabi::status::{STATUS_INVALID_PAGE_PROTECTION, STATUS_NOT_MAPPED_VIEW, STATUS_SUCCESS};
 

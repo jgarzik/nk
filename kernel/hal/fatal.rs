@@ -2,7 +2,7 @@
 //! The platform-specific hardware error driver (`pshed.dll`) and its
 //! plug-ins call it with the error's source and record. Undocumented;
 //! what it looks for in the record and how it stops are the pinned
-//! kernel's (`nk_hwerror::fatal_stop`).
+//! kernel's (`crate::lib::hwerror::fatal_stop`).
 
 #![allow(non_snake_case)]
 #![cfg_attr(not(feature = "selftest"), deny(unsafe_code))]

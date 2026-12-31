@@ -4,10 +4,10 @@
 
 use super::super::oplock::*;
 use crate::kcore::seh::{self};
+use crate::lib::fsrtl::oplock::CheckOp;
 use alloc::boxed::Box;
 use alloc::collections::BTreeSet;
 use core::ffi::c_void;
-use nk_fsrtl::oplock::CheckOp;
 use nk_ntabi::io::{IO_STACK_LOCATION, IRP, IRP_MJ_FILE_SYSTEM_CONTROL};
 use nk_ntabi::status::*;
 

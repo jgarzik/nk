@@ -26,13 +26,13 @@ pub(crate) mod win32;
 
 use crate::kcore::seh::{self, Guard, Unhandled};
 use crate::kcore::thread;
+use crate::lib::object::handles::Attributes;
 use crate::object::{handle, object};
 use crate::syscall::capture;
 use core::ffi::c_void;
 use nk_ntabi::ob::OBJECT_ATTRIBUTES;
 use nk_ntabi::status::*;
 use nk_ntabi::user::CLIENT_ID;
-use nk_object::handles::Attributes;
 
 /// Register process, silo-context, job, and Win32k object-type procedures
 /// with the object manager during early boot.
@@ -290,7 +290,7 @@ pub(crate) unsafe fn create_system_thread_raw(
         }
         let open_res = th.open_handle_with_reason(
             desired_access,
-            nk_object::handles::Attributes::inheritable((oa_attrs & 0x2) != 0),
+            crate::lib::object::handles::Attributes::inheritable((oa_attrs & 0x2) != 0),
             kernel_handle,
             0,
         );
@@ -360,7 +360,7 @@ pub(crate) fn check_process_or_thread_access<T>(
     match obj.check_access(desired_access, rq.mode(), false) {
         Ok(g) => Ok(g),
         Err(e) if e == nk_ntabi::nt_err!(STATUS_ACCESS_DENIED) => {
-            if rq.has_privilege(nk_security::token::SE_DEBUG_PRIVILEGE) {
+            if rq.has_privilege(crate::lib::security::token::SE_DEBUG_PRIVILEGE) {
                 Ok(obj.object_type().resolve_access(desired_access))
             } else {
                 Err(nk_ntabi::nt_err!(STATUS_ACCESS_DENIED))
@@ -484,14 +484,14 @@ fn set_information_thread_core(
     thread_handle: nk_ntabi::ob::Handle,
     input: ThreadSetInput,
 ) -> NtResult {
-    use nk_process::info;
+    use crate::lib::process::info;
     match input {
         ThreadSetInput::Priority(priority) => {
             if !info::priority_allowed(priority) {
                 return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
             }
             if priority >= 16 {
-                rq.require_privilege(nk_security::token::SE_INC_BASE_PRIORITY_PRIVILEGE)?;
+                rq.require_privilege(crate::lib::security::token::SE_INC_BASE_PRIORITY_PRIVILEGE)?;
             }
             let prio_u8 =
                 u8::try_from(priority).map_err(|_| nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER))?;
@@ -521,7 +521,7 @@ fn set_information_thread_core(
             })
         }
         ThreadSetInput::ZeroTlsCell(slot) => {
-            if !nk_process::tls::valid_zero_tls_slot(slot) {
+            if !crate::lib::process::tls::valid_zero_tls_slot(slot) {
                 return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
             }
             with_thread::<thread::ThreadSetInformation>(rq, thread_handle, |target| {
@@ -550,16 +550,16 @@ fn set_information_thread_core(
                             continue;
                         }
                         let user = capture::UserHalf::attached(att);
-                        let exp_base = if slot >= nk_process::tls::TLS_MINIMUM_AVAILABLE {
+                        let exp_base = if slot >= crate::lib::process::tls::TLS_MINIMUM_AVAILABLE {
                             teb_va
                                 .checked_add(exp_off)
                                 .and_then(|va| user.user_in::<usize>(va).read().ok())
                         } else {
                             None
                         };
-                        if let Some(cell_va) =
-                            nk_process::tls::zero_tls_cell_va(slot, teb_va, tls_off, exp_base)
-                        {
+                        if let Some(cell_va) = crate::lib::process::tls::zero_tls_cell_va(
+                            slot, teb_va, tls_off, exp_base,
+                        ) {
                             user.user_out::<u64>(cell_va).write(0u64).ok();
                         }
                     }
@@ -583,7 +583,7 @@ fn set_information_thread_core(
                     return STATUS_INVALID_PARAMETER;
                 }
                 let flat = topo.index_from_number(ga.group, num, 0);
-                if flat == nk_kcore::topology::INVALID_INDEX
+                if flat == crate::lib::kcore::topology::INVALID_INDEX
                     || !crate::kcore::smp::is_online(flat as usize)
                 {
                     return STATUS_INVALID_PARAMETER;
@@ -600,7 +600,7 @@ fn set_information_thread_core(
                 return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
             }
             if priority >= 3 {
-                rq.require_privilege(nk_security::token::SE_INC_BASE_PRIORITY_PRIVILEGE)?;
+                rq.require_privilege(crate::lib::security::token::SE_INC_BASE_PRIORITY_PRIVILEGE)?;
             }
             with_thread::<thread::ThreadSetLimitedInformation>(rq, thread_handle, |thread| {
                 thread.set_io_priority(priority);
@@ -622,7 +622,7 @@ fn set_information_thread_core(
                 return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
             }
             if priority >= 16 {
-                rq.require_privilege(nk_security::token::SE_INC_BASE_PRIORITY_PRIVILEGE)?;
+                rq.require_privilege(crate::lib::security::token::SE_INC_BASE_PRIORITY_PRIVILEGE)?;
             }
             let prio_u8 =
                 u8::try_from(priority).map_err(|_| nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER))?;
@@ -644,7 +644,7 @@ fn set_information_thread_core(
             let cpu = raw[2];
             let reserved = raw[3];
             let flat = crate::kcore::smp::topology().index_from_number(group, cpu, reserved);
-            if flat == nk_kcore::topology::INVALID_INDEX
+            if flat == crate::lib::kcore::topology::INVALID_INDEX
                 || !crate::kcore::smp::is_online(flat as usize)
             {
                 return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
@@ -718,7 +718,7 @@ pub(crate) fn thread_information_test() -> Result<u32, &'static str> {
         let sat = unsafe { sat_slot.read() };
         (prio, base, sat)
     };
-    use nk_process::info::{THREAD_BASE_PRIORITY as BASE, THREAD_PRIORITY as SET};
+    use crate::lib::process::info::{THREAD_BASE_PRIORITY as BASE, THREAD_PRIORITY as SET};
     let normal = i32::from(thread::NORMAL_PRIORITY);
     // The priority, set through the handle, is what KeSetPriorityThread
     // then finds; the base priority is not touched by either.

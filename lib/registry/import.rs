@@ -1,7 +1,7 @@
 //! Copy a hive file into the tree.
 
-use crate::regf::{KEY_SYM_LINK, KeyNode, Regf, RegfError, Subkeys};
-use crate::{Error, Hive, KeyId};
+use crate::lib::registry::regf::{KEY_SYM_LINK, KeyNode, Regf, RegfError, Subkeys};
+use crate::lib::registry::{Error, Hive, KeyId};
 use alloc::vec::Vec;
 
 /// How many keys may lie one below another: Windows' own limit on the
@@ -54,7 +54,7 @@ fn copy(
     charge_bytes(byte_budget, class.len())?;
     hive.set_class(key, class)?;
     let security = regf.security(node)?;
-    if !security.is_empty() && nk_security::parse_relative(security).is_none() {
+    if !security.is_empty() && crate::lib::security::parse_relative(security).is_none() {
         return Err(RegfError::BadCell.into());
     }
     charge_bytes(byte_budget, security.len())?;
@@ -160,7 +160,7 @@ pub fn import(hive: &mut Hive, under: KeyId, regf: &Regf<'_>) -> Result<(), Impo
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::writer::{NIL, Writer, big_data, sample, w, wide};
+    use crate::lib::registry::writer::{NIL, Writer, big_data, sample, w, wide};
 
     /// A tree with `\Registry\Machine\System`.
     fn tree() -> (Hive, KeyId) {
@@ -453,7 +453,7 @@ mod tests {
         let mut writer = Writer::new();
         let root = writer.key(NIL, "R", true);
         // One 16,344-byte segment cell repeated 8 times -> 130,752 bytes from a ~20 KiB hive.
-        let seg = writer.cell(&vec![0x5Au8; crate::regf::BIG_SEGMENT]);
+        let seg = writer.cell(&vec![0x5Au8; crate::lib::registry::regf::BIG_SEGMENT]);
         let mut list = Vec::new();
         for _ in 0..8 {
             list.extend(seg.to_le_bytes());
@@ -464,7 +464,7 @@ mod tests {
         db.extend(8u16.to_le_bytes());
         db.extend(list_cell.to_le_bytes());
         let db_cell = writer.cell(&db);
-        let total = (crate::regf::BIG_SEGMENT * 8) as u32;
+        let total = (crate::lib::registry::regf::BIG_SEGMENT * 8) as u32;
         let mut vk = vec![0u8; 20];
         vk[..2].copy_from_slice(b"vk");
         vk[2..4].copy_from_slice(&1u16.to_le_bytes());

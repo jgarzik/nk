@@ -4,6 +4,7 @@
 
 use super::super::object::*;
 use crate::kcore::seh::{DriverCall, Guard};
+use crate::lib::object::header::FIRST_TYPE_INDEX;
 use crate::memory::pool;
 use core::ffi::c_void;
 use core::sync::atomic::Ordering;
@@ -14,7 +15,6 @@ use nk_ntabi::ob::{
     OBJECT_TYPE_INITIALIZER,
 };
 use nk_ntabi::status::*;
-use nk_object::header::FIRST_TYPE_INDEX;
 
 /// [`IoGetFileObjectGenericMapping`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-iogetfileobjectgenericmapping):
 /// what the generic rights stand for in a file. The answer points into
@@ -81,7 +81,7 @@ pub(crate) unsafe extern "C" fn ObCreateObjectType(
         return STATUS_INSUFFICIENT_RESOURCES;
     }
     let making = MAKING.lock();
-    let taken = |ty: &ObjectType| nk_rtl::names_equal(ty.name(), chars.as_slice());
+    let taken = |ty: &ObjectType| crate::lib::rtl::names_equal(ty.name(), chars.as_slice());
     let made = || MADE.iter().map_while(|ty| type_at_ptr(ty));
     if TYPES.iter().any(|ty| taken(ty)) || made().any(taken) {
         return STATUS_OBJECT_NAME_COLLISION;
@@ -459,7 +459,7 @@ pub(crate) unsafe extern "C" fn ObSetHandleAttributes(
     };
     super::super::handle::set_attributes(
         handle.as_u64(),
-        nk_object::handles::Attributes {
+        crate::lib::object::handles::Attributes {
             inherit,
             protect_from_close,
             audit_on_close: false,
@@ -1069,7 +1069,7 @@ pub(crate) unsafe extern "C" fn ObInsertObject(
             super::super::handle::is_kernel_handle_open_raw(probe_mode.is_kernel(), attributes);
         let opened = target_ref.open_handle_with_reason(
             granted,
-            nk_object::handles::Attributes::inheritable(attributes & OBJ_INHERIT != 0)
+            crate::lib::object::handles::Attributes::inheritable(attributes & OBJ_INHERIT != 0)
                 // SAFETY: caller supplied null or a live `ACCESS_STATE`.
                 .with_audit_on_close(unsafe {
                     super::super::handle::generates_on_close(access_state)

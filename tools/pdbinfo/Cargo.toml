@@ -12,7 +12,7 @@ name = "pdbinfo"
 path = "main.rs"
 
 [dependencies]
-nk-pdb = { path = "../../lib/pdb" }
+nk-pdb = { path = "../pdb" }
 
 [lints]
 workspace = true

@@ -3,7 +3,7 @@
 //! on. The kernel supplies the facts (the thread's priority, which
 //! processors are idle) and acts on the answers.
 
-use crate::topology::{CpuSet, GroupAffinity, GroupTopology};
+use crate::lib::kcore::topology::{CpuSet, GroupAffinity, GroupTopology};
 
 /// Why the running thread is calling the dispatcher.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -139,129 +139,6 @@ pub const fn decay_priority(base: u8, current: u8, decrement: u8) -> Option<(u8,
     Some((next, next_dec))
 }
 
-/// The affinity
-/// [`KeSetSystemGroupAffinityThread`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kesetsystemgroupaffinitythread)
-/// gives the calling thread for a `GROUP_AFFINITY` of `mask`, `group`
-/// and `reserved`, where the processors `online` run: those of the
-/// mask that run. `None` if the routine leaves the affinity as it is:
-/// a group other than 0, a reserved field not zero, or no running
-/// processor in the mask.
-pub fn system_affinity(mask: u64, group: u16, reserved: [u16; 3], online: u64) -> Option<u64> {
-    (group == 0 && reserved == [0; 3] && mask & online != 0).then_some(mask & online)
-}
-
-/// What
-/// [`KeRevertToUserGroupAffinityThread`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kereverttousergroupaffinitythread)
-/// does.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Revert {
-    /// Nothing.
-    Nothing,
-    /// The thread goes back to its own affinity and ideal processor,
-    /// and is no longer in system affinity.
-    ToUser,
-    /// The thread stays in system affinity, with this one.
-    To(u64),
-}
-
-/// What `KeRevertToUserGroupAffinityThread` does for a thread that is
-/// (`active`) or is not in system affinity, given the `GROUP_AFFINITY`
-/// its caller got from `KeSetSystemGroupAffinityThread`. As the pinned
-/// kernel decides it: a mask of zero goes back to the thread's own
-/// affinity, whatever the group; any other must be one
-/// [`system_affinity`] takes.
-pub fn revert_affinity(
-    active: bool,
-    mask: u64,
-    group: u16,
-    reserved: [u16; 3],
-    online: u64,
-) -> Revert {
-    if !active || reserved != [0; 3] {
-        Revert::Nothing
-    } else if mask == 0 {
-        Revert::ToUser
-    } else {
-        system_affinity(mask, group, reserved, online).map_or(Revert::Nothing, Revert::To)
-    }
-}
-
-/// The ideal processor of a thread whose affinity becomes `affinity`
-/// (not empty): the one it has, `ideal`, if the affinity allows it,
-/// else the highest processor of the affinity, as on Windows.
-pub fn ideal_within(affinity: u64, ideal: usize) -> usize {
-    if ideal < 64 && affinity & 1 << ideal != 0 {
-        ideal
-    } else {
-        63 - affinity.leading_zeros() as usize
-    }
-}
-
-/// The processors of a mask, lowest first.
-fn processors(mask: u64) -> impl Iterator<Item = usize> {
-    (0..64).filter(move |n| mask & 1 << n != 0)
-}
-
-/// The ideal processor of a new thread: threads are spread in turn over
-/// the processors `allowed`, `turn` being a count of threads made so
-/// far. `None` if no processor is allowed.
-pub fn ideal_processor(allowed: u64, turn: u32) -> Option<usize> {
-    let turn = turn.checked_rem(allowed.count_ones())?;
-    processors(allowed).nth(turn as usize)
-}
-
-/// The processor a thread should be made ready on: its ideal processor
-/// if that one is idle, else the lowest idle processor its affinity
-/// (`allowed`) admits, else its ideal processor all the same.
-pub fn place(allowed: u64, ideal: usize, idling: impl Fn(usize) -> bool) -> usize {
-    if idling(ideal) {
-        return ideal;
-    }
-    processors(allowed).find(|&n| idling(n)).unwrap_or(ideal)
-}
-
-/// Preemptive processor placement for a thread of `priority`:
-/// 1. `ideal` if idle;
-/// 2. lowest idle processor admitted by `allowed`;
-/// 3. `ideal` if it is running a lower-priority thread;
-/// 4. the allowed processor running the lowest-priority thread strictly below
-///    `priority` (so the woken thread preempts it immediately via IPI);
-/// 5. `ideal` as fallback when every allowed CPU runs `>= priority`.
-pub fn place_preemptive(
-    allowed: u64,
-    ideal: usize,
-    priority: u8,
-    cpu_state: impl Fn(usize) -> (bool, u8),
-) -> usize {
-    let (ideal_idle, ideal_prio) = cpu_state(ideal);
-    if ideal_idle {
-        return ideal;
-    }
-    let mut best_busy: Option<(usize, u8)> = None;
-    for n in processors(allowed) {
-        if n == ideal {
-            continue;
-        }
-        let (idle, p) = cpu_state(n);
-        if idle {
-            return n;
-        }
-        if p < priority && best_busy.is_none_or(|(_, bp)| p < bp) {
-            best_busy = Some((n, p));
-        }
-    }
-    if ideal_prio < priority {
-        return ideal;
-    }
-    best_busy.map_or(ideal, |(cpu, _)| cpu)
-}
-
-/// The processor to wake so that it looks for work to take: the lowest
-/// idle one among `allowed`, other than `me`.
-pub fn idle_to_wake(allowed: u64, me: usize, idling: impl Fn(usize) -> bool) -> Option<usize> {
-    processors(allowed).find(|&n| n != me && idling(n))
-}
-
 /// Multi-group [`KeSetSystemGroupAffinityThread`]: validate `given` and
 /// `reserved` against `topo`/`online`, returning the clamped [`GroupAffinity`]
 /// (`None` if `reserved != [0; 3]`, `group` is out of range, or no online
@@ -378,7 +255,8 @@ pub fn steal_order(me: usize, processors: usize) -> impl Iterator<Item = usize> 
 mod tests {
     use super::Leaving::{Exit, Preempt, Wait, Yield};
     use super::*;
-    use crate::{ListEntry, ReadyQueues};
+    use crate::lib::kcore::{ListEntry, ReadyQueues};
+    use nk_ntabi::ke::MAXIMUM_GROUPS;
 
     #[test]
     fn what_a_thread_is_set_to() {
@@ -441,6 +319,36 @@ mod tests {
         }
     }
 
+    /// Processors 0 to 63 by a bit each.
+    fn cpus(mask: u64) -> CpuSet {
+        let mut words = [0; MAXIMUM_GROUPS];
+        words[0] = mask;
+        CpuSet::from_words(words)
+    }
+
+    fn system_affinity(mask: u64, group: u16, reserved: [u16; 3], online: u64) -> Option<u64> {
+        let topo = GroupTopology::new(64, 64);
+        let given = GroupAffinity::new(group, mask);
+        system_group_affinity(given, reserved, &topo, &cpus(online)).map(|a| a.mask)
+    }
+
+    fn revert_affinity(
+        active: bool,
+        mask: u64,
+        group: u16,
+        reserved: [u16; 3],
+        online: u64,
+    ) -> GroupRevert {
+        let topo = GroupTopology::new(64, 64);
+        let given = GroupAffinity::new(group, mask);
+        revert_group_affinity(active, given, reserved, &topo, &cpus(online))
+    }
+
+    /// Where a thread goes that preempts nobody.
+    fn place(allowed: u64, ideal: usize, idling: impl Fn(usize) -> bool) -> usize {
+        place_preemptive_set(&cpus(allowed), ideal, 0, |n| (idling(n), 0))
+    }
+
     #[test]
     fn a_system_affinity_is_the_running_processors_of_group_0_named() {
         let none = [0; 3];
@@ -458,34 +366,46 @@ mod tests {
     #[test]
     fn reverting_goes_back_to_the_threads_own_affinity_or_to_the_one_given() {
         let none = [0; 3];
-        assert_eq!(revert_affinity(true, 0, 0, none, 0b11), Revert::ToUser);
+        assert_eq!(revert_affinity(true, 0, 0, none, 0b11), GroupRevert::ToUser);
         // The group of an empty mask is not looked at.
-        assert_eq!(revert_affinity(true, 0, 7, none, 0b11), Revert::ToUser);
+        assert_eq!(revert_affinity(true, 0, 7, none, 0b11), GroupRevert::ToUser);
         assert_eq!(
             revert_affinity(true, 0b110, 0, none, 0b11),
-            Revert::To(0b10)
+            GroupRevert::To(GroupAffinity::new(0, 0b10))
         );
-        assert_eq!(revert_affinity(true, 0b100, 0, none, 0b11), Revert::Nothing);
-        assert_eq!(revert_affinity(true, 0b1, 1, none, 0b11), Revert::Nothing);
+        assert_eq!(
+            revert_affinity(true, 0b100, 0, none, 0b11),
+            GroupRevert::Nothing
+        );
+        assert_eq!(
+            revert_affinity(true, 0b1, 1, none, 0b11),
+            GroupRevert::Nothing
+        );
         assert_eq!(
             revert_affinity(true, 0, 0, [0, 0, 1], 0b11),
-            Revert::Nothing
+            GroupRevert::Nothing
         );
         // Not in system affinity: nothing to go back from.
-        assert_eq!(revert_affinity(false, 0, 0, none, 0b11), Revert::Nothing);
-        assert_eq!(revert_affinity(false, 0b1, 0, none, 0b11), Revert::Nothing);
+        assert_eq!(
+            revert_affinity(false, 0, 0, none, 0b11),
+            GroupRevert::Nothing
+        );
+        assert_eq!(
+            revert_affinity(false, 0b1, 0, none, 0b11),
+            GroupRevert::Nothing
+        );
     }
 
     #[test]
     fn the_ideal_processor_stays_if_allowed_and_is_else_the_highest_allowed() {
-        assert_eq!(ideal_within(0b1010, 1), 1);
-        assert_eq!(ideal_within(0b1010, 3), 3);
-        assert_eq!(ideal_within(0b1010, 0), 3);
-        assert_eq!(ideal_within(0b0010, 2), 1);
-        assert_eq!(ideal_within(1, 63), 0);
-        assert_eq!(ideal_within(1 << 63, 0), 63);
-        assert_eq!(ideal_within(u64::MAX, 63), 63);
-        assert_eq!(ideal_within(1, 64), 0);
+        assert_eq!(ideal_within_set(&cpus(0b1010), 1), 1);
+        assert_eq!(ideal_within_set(&cpus(0b1010), 3), 3);
+        assert_eq!(ideal_within_set(&cpus(0b1010), 0), 3);
+        assert_eq!(ideal_within_set(&cpus(0b0010), 2), 1);
+        assert_eq!(ideal_within_set(&cpus(1), 63), 0);
+        assert_eq!(ideal_within_set(&cpus(1 << 63), 0), 63);
+        assert_eq!(ideal_within_set(&cpus(u64::MAX), 63), 63);
+        assert_eq!(ideal_within_set(&cpus(1), 64), 0);
     }
 
     #[test]
@@ -558,20 +478,22 @@ mod tests {
     fn ideal_processors_go_round_the_allowed_ones() {
         // Processors 1, 4 and 63.
         let allowed = 1 << 1 | 1 << 4 | 1 << 63;
-        let turns: Vec<_> = (0..7).map(|t| ideal_processor(allowed, t)).collect();
+        let turns: Vec<_> = (0..7)
+            .map(|t| ideal_processor_set(&cpus(allowed), t))
+            .collect();
         assert_eq!(
             turns,
             [1, 4, 63, 1, 4, 63, 1].map(Some),
             "each allowed processor in turn, and round again"
         );
-        assert_eq!(ideal_processor(1 << 5, 0), Some(5));
-        assert_eq!(ideal_processor(1 << 5, u32::MAX), Some(5));
-        assert_eq!(ideal_processor(u64::MAX, 63), Some(63));
-        assert_eq!(ideal_processor(u64::MAX, 64), Some(0));
+        assert_eq!(ideal_processor_set(&cpus(1 << 5), 0), Some(5));
+        assert_eq!(ideal_processor_set(&cpus(1 << 5), u32::MAX), Some(5));
+        assert_eq!(ideal_processor_set(&cpus(u64::MAX), 63), Some(63));
+        assert_eq!(ideal_processor_set(&cpus(u64::MAX), 64), Some(0));
         // The count may wrap; the turn is still an allowed processor.
-        assert_eq!(ideal_processor(0b1011, u32::MAX), Some(0));
-        assert_eq!(ideal_processor(0, 0), None);
-        assert_eq!(ideal_processor(0, 7), None);
+        assert_eq!(ideal_processor_set(&cpus(0b1011), u32::MAX), Some(0));
+        assert_eq!(ideal_processor_set(&cpus(0), 0), None);
+        assert_eq!(ideal_processor_set(&cpus(0), 7), None);
     }
 
     #[test]
@@ -604,15 +526,15 @@ mod tests {
     fn the_idle_processor_woken_is_allowed_idle_and_not_the_caller() {
         let idle = |n| n == 0 || n == 2 || n == 3;
         // Not the caller, though it is the lowest idle one.
-        assert_eq!(idle_to_wake(0b1111, 0, idle), Some(2));
-        assert_eq!(idle_to_wake(0b1111, 1, idle), Some(0));
+        assert_eq!(idle_to_wake_set(&cpus(0b1111), 0, idle), Some(2));
+        assert_eq!(idle_to_wake_set(&cpus(0b1111), 1, idle), Some(0));
         // Not one outside the affinity.
-        assert_eq!(idle_to_wake(0b1010, 1, idle), Some(3));
+        assert_eq!(idle_to_wake_set(&cpus(0b1010), 1, idle), Some(3));
         // Nobody else is idle, or allowed.
-        assert_eq!(idle_to_wake(0b1111, 0, |n| n == 0), None);
-        assert_eq!(idle_to_wake(0b0001, 0, |_| true), None);
-        assert_eq!(idle_to_wake(0, 0, |_| true), None);
-        assert_eq!(idle_to_wake(1 << 63, 0, |_| true), Some(63));
+        assert_eq!(idle_to_wake_set(&cpus(0b1111), 0, |n| n == 0), None);
+        assert_eq!(idle_to_wake_set(&cpus(0b0001), 0, |_| true), None);
+        assert_eq!(idle_to_wake_set(&cpus(0), 0, |_| true), None);
+        assert_eq!(idle_to_wake_set(&cpus(1 << 63), 0, |_| true), Some(63));
     }
 
     #[test]
@@ -667,13 +589,25 @@ mod tests {
         // All 4 CPUs busy: CPU 0 (ideal) runs prio 12, CPU 1 runs 10, CPU 2 runs 3, CPU 3 runs 8.
         let prios = [12u8, 10, 3, 8];
         // A prio-8 thread cannot preempt ideal (12), so it preempts CPU 2 (3).
-        assert_eq!(place_preemptive(0b1111, 0, 8, |c| (false, prios[c])), 2);
+        assert_eq!(
+            place_preemptive_set(&cpus(0b1111), 0, 8, |c| (false, prios[c])),
+            2
+        );
         // A prio-15 thread can preempt ideal (12) directly for cache affinity.
-        assert_eq!(place_preemptive(0b1111, 0, 15, |c| (false, prios[c])), 0);
+        assert_eq!(
+            place_preemptive_set(&cpus(0b1111), 0, 15, |c| (false, prios[c])),
+            0
+        );
         // A prio-2 thread cannot preempt anyone -> falls back to ideal.
-        assert_eq!(place_preemptive(0b1111, 0, 2, |c| (false, prios[c])), 0);
+        assert_eq!(
+            place_preemptive_set(&cpus(0b1111), 0, 2, |c| (false, prios[c])),
+            0
+        );
         // Idle CPU still beats busy lower-priority CPUs.
-        assert_eq!(place_preemptive(0b1111, 0, 15, |c| (c == 3, prios[c])), 3);
+        assert_eq!(
+            place_preemptive_set(&cpus(0b1111), 0, 15, |c| (c == 3, prios[c])),
+            3
+        );
     }
 
     #[test]

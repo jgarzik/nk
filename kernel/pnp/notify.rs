@@ -25,6 +25,7 @@
 
 pub(super) use crate::kcore::seh::{self, Guard};
 pub(super) use crate::kcore::{Rank, SpinLock};
+use crate::lib::pnp::notify::{Finished, Registrations, ReleasedRefs};
 pub(super) use crate::memory::pool;
 pub(super) use crate::object::object;
 use alloc::collections::VecDeque;
@@ -35,7 +36,6 @@ pub(super) use nk_ntabi::io::UNICODE_STRING;
 pub(super) use nk_ntabi::ke::KEVENT;
 pub(super) use nk_ntabi::pnp::*;
 pub(super) use nk_ntabi::status::*;
-use nk_pnp::notify::{Finished, Registrations, ReleasedRefs};
 
 pub(super) static REGISTRATIONS: SpinLock<Registrations<object::ObRef<KEVENT>>> =
     SpinLock::new(Rank::PnpNotifyRegistrations, Registrations::new());

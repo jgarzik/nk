@@ -1,5 +1,6 @@
 se.well-known ok
 se.descriptor ok
+se.replace-sid ok
 se.capture ok
 se.device ok
 se.token ok

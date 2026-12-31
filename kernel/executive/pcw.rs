@@ -14,7 +14,7 @@
 
 use super::extension::{self, PCW};
 pub(super) use crate::kcore::seh::{self, Guard};
-use nk_kcore::BootOnce;
+use crate::lib::kcore::BootOnce;
 use nk_ntabi::status::*;
 
 /// Cached status for disabled/unregistered `pcw` (`ExpPcwEnableState`):

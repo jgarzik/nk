@@ -3,10 +3,10 @@
 #![allow(non_snake_case)]
 
 use super::super::depend::*;
+use crate::lib::pnp::depend::flags_valid;
 use alloc::string::String;
 use nk_ntabi::io::{DEVICE_OBJECT, UNICODE_STRING};
 use nk_ntabi::status::*;
-use nk_pnp::depend::flags_valid;
 
 /// The text of a counted string.
 ///

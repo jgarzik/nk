@@ -12,13 +12,13 @@
 #![allow(non_snake_case)]
 
 pub(super) use crate::executive::pushlock::PushLock;
+use crate::lib::executive::wnf;
 pub(super) use crate::object::object::ObRef;
 pub(super) use crate::registry;
 pub(super) use crate::syscall::capture::Requestor;
 use alloc::vec::Vec;
 pub(super) use core::mem::size_of;
 pub(super) use core::sync::atomic::{AtomicU64, Ordering};
-use nk_executive::wnf;
 use nk_ntabi::ke::KEVENT;
 use nk_ntabi::ob::Handle;
 use nk_ntabi::status::{
@@ -190,8 +190,8 @@ fn caller_pid() -> u64 {
 /// Windows WNF write access right (`WNF_STATE_NAME_WRITE_DATA`) checked against
 /// the self-relative `SECURITY_DESCRIPTOR` stored in `Control\Notifications`.
 const WNF_WRITE_ACCESS: u32 = 0x0002;
-const WNF_GENERIC_MAPPING: nk_security::access::GenericMapping =
-    nk_security::access::GenericMapping {
+const WNF_GENERIC_MAPPING: crate::lib::security::access::GenericMapping =
+    crate::lib::security::access::GenericMapping {
         read: 0x0002_0001,
         write: 0x0002_0002,
         execute: 0x0002_0000,
@@ -203,8 +203,8 @@ fn caller_is_privileged(kernel: bool) -> bool {
         return true;
     }
     crate::security::token::snapshot_current_effective().is_some_and(|tok| {
-        tok.has_sid(&nk_security::token::LOCAL_SYSTEM, false)
-            || tok.has_sid(&nk_security::token::ADMINISTRATORS, false)
+        tok.has_sid(&crate::lib::security::token::LOCAL_SYSTEM, false)
+            || tok.has_sid(&crate::lib::security::token::ADMINISTRATORS, false)
     })
 }
 
@@ -222,23 +222,24 @@ fn read_listed_sd(state_name: u64) -> Option<Vec<u8>> {
 const WNF_DELETE_ACCESS: u32 = 0x0001_0000;
 
 fn parts_grants_access(
-    parts: &nk_security::Parts<'_>,
-    caller_tok: Option<&nk_security::token::Token>,
+    parts: &crate::lib::security::Parts<'_>,
+    caller_tok: Option<&crate::lib::security::token::Token>,
     desired: u32,
 ) -> bool {
     let Some(tok) = caller_tok else {
         return false;
     };
-    let outcome = nk_security::access::access_check_mapped(&nk_security::access::Request {
-        token: tok,
-        impersonation_level: None,
-        descriptor: parts,
-        desired,
-        previously_granted: 0,
-        mapping: WNF_GENERIC_MAPPING,
-        kernel_mode: false,
-    });
-    outcome.status == nk_security::access::Status::Success
+    let outcome =
+        crate::lib::security::access::access_check_mapped(&crate::lib::security::access::Request {
+            token: tok,
+            impersonation_level: None,
+            descriptor: parts,
+            desired,
+            previously_granted: 0,
+            mapping: WNF_GENERIC_MAPPING,
+            kernel_mode: false,
+        });
+    outcome.status == crate::lib::security::access::Status::Success
 }
 
 /// Evaluate whether `caller_tok` may modify a WNF state governed by a
@@ -248,7 +249,7 @@ fn parts_grants_access(
 fn sd_grants_write(
     sd_bytes: Option<&[u8]>,
     privileged: bool,
-    caller_tok: Option<&nk_security::token::Token>,
+    caller_tok: Option<&crate::lib::security::token::Token>,
 ) -> bool {
     if privileged {
         return true;
@@ -256,9 +257,11 @@ fn sd_grants_write(
     let Some(bytes) = sd_bytes else {
         return false;
     };
-    let Some(parts) = nk_security::parse_relative(bytes)
-        .or_else(|| bytes.get(4..).and_then(nk_security::parse_relative))
-    else {
+    let Some(parts) = crate::lib::security::parse_relative(bytes).or_else(|| {
+        bytes
+            .get(4..)
+            .and_then(crate::lib::security::parse_relative)
+    }) else {
         return false;
     };
     parts_grants_access(&parts, caller_tok, WNF_WRITE_ACCESS)
@@ -273,7 +276,7 @@ fn can_modify_state(
     pid: u64,
     privileged: bool,
     listed_write_ok: bool,
-    caller_tok: Option<&nk_security::token::Token>,
+    caller_tok: Option<&crate::lib::security::token::Token>,
 ) -> bool {
     if s.owner_pid == 0 {
         privileged || listed_write_ok
@@ -290,7 +293,7 @@ fn can_delete_state(
     s: &DynWnfState,
     pid: u64,
     privileged: bool,
-    caller_tok: Option<&nk_security::token::Token>,
+    caller_tok: Option<&crate::lib::security::token::Token>,
 ) -> bool {
     if s.owner_pid == 0 {
         privileged

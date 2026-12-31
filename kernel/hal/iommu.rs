@@ -17,13 +17,13 @@
 
 use crate::arch::iommu::HwIommu;
 use crate::kcore::{Rank, SpinLock};
+use crate::lib::bootinfo::BootInfo;
+use crate::lib::hal::iommu::{
+    IommuBackend, IommuCoordinator, IommuMapError, IommuTableMem, MappingGroup, PciBdf,
+};
 use crate::memory::{OwnedFrame, PAGE_SIZE, Pa};
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
-use nk_bootinfo::BootInfo;
-use nk_hal::iommu::{
-    IommuBackend, IommuCoordinator, IommuMapError, IommuTableMem, MappingGroup, PciBdf,
-};
 
 /// Opaque hardware-backend domain identifier managed by `arch::iommu::HwIommu`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -449,7 +449,7 @@ pub(crate) fn drain_faults() -> Vec<HwFault> {
         st.backend_mut().drain_faults(&mut out);
     }
     for f in &out {
-        if ir_on && let Some(name) = nk_hal::iommu::vtd::ir_fault_reason_name(f.reason) {
+        if ir_on && let Some(name) = crate::lib::hal::iommu::vtd::ir_fault_reason_name(f.reason) {
             kprintln!(
                 "iommu: IR fault unit={} src={:#06x} handle={} reason={:#04x} ({name})",
                 f.unit,
@@ -680,7 +680,7 @@ pub(crate) fn ir_alloc_msi(bdf: Option<PciBdf>, vector: u8, dest_apic_id: u32) -
 #[allow(dead_code)]
 pub(crate) fn ir_alloc_raw_sid(
     sid: u16,
-    svt: nk_hal::iommu::vtd::SidVerify,
+    svt: crate::lib::hal::iommu::vtd::SidVerify,
     vector: u8,
     dest_apic_id: u32,
 ) -> Option<u16> {

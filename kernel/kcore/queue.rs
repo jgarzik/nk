@@ -20,14 +20,21 @@ pub(super) use nk_ntabi::ke::{KQUEUE, LIST_ENTRY};
 pub(super) struct QueueAttachLock;
 
 /// Private payload inside [`QUEUE_ATTACH_LOCK`] so only holders of its
-/// [`super::spinlock::Guard`] can present a [`nk_kcore::LockWrite<QueueAttachLock>`].
+/// [`super::spinlock::Guard`] can present a
+/// [`crate::lib::kcore::LockWrite<QueueAttachLock>`].
 pub(super) struct QueueAttachState(());
 
 // SAFETY: holding `QUEUE_ATTACH_LOCK`'s guard provides exclusive access to all
 // `QueueAttachLock`-guarded `Thread::queue` transitions.
-unsafe impl nk_kcore::LockRead<QueueAttachLock> for super::spinlock::Guard<'_, QueueAttachState> {}
+unsafe impl crate::lib::kcore::LockRead<QueueAttachLock>
+    for super::spinlock::Guard<'_, QueueAttachState>
+{
+}
 // SAFETY: as above.
-unsafe impl nk_kcore::LockWrite<QueueAttachLock> for super::spinlock::Guard<'_, QueueAttachState> {}
+unsafe impl crate::lib::kcore::LockWrite<QueueAttachLock>
+    for super::spinlock::Guard<'_, QueueAttachState>
+{
+}
 
 /// Serializes `Thread::queue` / `KQUEUE.ThreadListHead` transitions between
 /// [`KeRemoveQueue`], [`thread_exit`], and [`KeRundownQueue`]. Always taken

@@ -15,7 +15,7 @@
     )
 )]
 
-use crate::crt::isspace;
+use crate::lib::rtl::crt::isspace;
 
 /// One value parsed by [`scan_s`] to be written to the caller's output argument.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

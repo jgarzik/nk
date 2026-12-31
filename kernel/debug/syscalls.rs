@@ -58,7 +58,10 @@ pub(crate) fn set_debug_filter_state(
     state: u8,
 ) -> NtResult {
     if rq.is_user()
-        && !crate::security::access::has_privilege_id(nk_security::token::SE_DEBUG_PRIVILEGE, rq)
+        && !crate::security::access::has_privilege_id(
+            crate::lib::security::token::SE_DEBUG_PRIVILEGE,
+            rq,
+        )
     {
         return Err(nk_ntabi::nt_err!(STATUS_ACCESS_DENIED));
     }

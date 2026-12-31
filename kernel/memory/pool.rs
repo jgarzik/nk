@@ -1,28 +1,27 @@
 //! The executive pool: the memory behind `ExAllocatePoolWithTag`.
 //!
-//! Small requests come from 1 MiB arenas managed by `nk_memory::heap`, as
-//! many as the pool needs, tried next fit; a request of a page or more
-//! gets its own page-aligned run of frames, as drivers expect of
-//! Windows, noted in a table (`nk_memory::pooltab`) that grows with them.
-//! Both live in the direct map, so pool memory is non-paged and
-//! physically contiguous. The pool's own records are in frames of their
-//! own, never in the pool.
+//! Small requests come from 1 MiB arenas managed by `crate::lib::memory::heap`,
+//! as many as the pool needs, tried next fit; a request of a page or more gets
+//! its own page-aligned run of frames, as drivers expect of Windows, noted in a
+//! table (`crate::lib::memory::pooltab`) that grows with them. Both live in the
+//! direct map, so pool memory is non-paged and physically contiguous. The
+//! pool's own records are in frames of their own, never in the pool.
 //!
 //! Every allocation is tracked: `usage()` is what the driver-unload leak
 //! check compares, and a bad or overrunning free is reported, not obeyed.
 
 use super::{PAGE_SIZE, alloc_frames, direct_to_phys, free_frames, phys_to_virt};
 pub(super) use crate::kcore::{Rank, SpinLock};
+use crate::lib::memory::frames::Within;
+#[cfg(feature = "selftest")]
+use crate::lib::memory::heap::Usage;
+use crate::lib::memory::heap::{Arena, HeapError};
+use crate::lib::memory::pooltab::{self, Entry};
 pub(super) use core::marker::PhantomData;
 pub(super) use core::mem::ManuallyDrop;
 pub(super) use core::ops::{Deref, DerefMut};
 pub(super) use core::ptr::NonNull;
 pub(super) use core::sync::atomic::{AtomicUsize, Ordering};
-use nk_memory::frames::Within;
-#[cfg(feature = "selftest")]
-use nk_memory::heap::Usage;
-use nk_memory::heap::{Arena, HeapError};
-use nk_memory::pooltab::{self, Entry};
 use nk_ntabi::status::{NtError, STATUS_INSUFFICIENT_RESOURCES};
 
 const ARENA_PAGES: usize = 256;

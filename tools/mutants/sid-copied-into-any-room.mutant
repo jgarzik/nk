@@ -3,5 +3,5 @@
 scenario: x86_64
 fails: rtl.sid
 file: kernel/security/exports/sid.rs
-replace:     if (length as usize) < needed {
+replace:     if (length as usize) < measured(header) {
 with:     if false {

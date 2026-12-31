@@ -116,7 +116,7 @@ Server (smss / csrss)                      Client (kernel32 / wininit)
   `_ALPC_COMPLETION_LIST_HEADER` (384 bytes), 2048-entry `List` ring (`0x1000`),
   and 64-byte-chunk `Bitmap` (`0x3000`). On message arrival, `ReadyWake` drains
   eligible messages directly into the pinned ring via the pure
-  `nk_alpc::completion_list` protocol (writing `PORT_MESSAGE` at
+  `lib::alpc::completion_list` protocol (writing `PORT_MESSAGE` at
   `0x4000 + off` and `ALPC_MESSAGE_ATTRIBUTES` at `align8(TotalLength)`),
   records `DELIVERED_SENDERS` before posting IOCP packets with
   `ApcContext = -1` (`ALPC_COMPLETION_LIST_PACKET`), and falls back to the

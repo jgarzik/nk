@@ -3,7 +3,7 @@
 //! sessions/real-time delivery (`trace`).
 //!
 //! Kernel-mode provider registrations live in the lock-free `PROVIDERS` table
-//! (`nk_tracing::provider`), while user-mode trace sessions, provider
+//! (`crate::lib::tracing::provider`), while user-mode trace sessions, provider
 //! registrations, notifications, and real-time event buffers live in `trace`.
 //! See `doc/design/tracing.md`.
 
@@ -15,14 +15,14 @@ pub(crate) mod syscalls;
 #[allow(unsafe_code)]
 pub(crate) mod trace;
 
+use crate::lib::tracing::activity;
+use crate::lib::tracing::provider::{Kind, Registrations};
 use core::sync::atomic::{AtomicU64, Ordering};
 use nk_ntabi::etw::{GUID, REGHANDLE};
 use nk_ntabi::status::{
     NTSTATUS, STATUS_ACCESS_DENIED, STATUS_INVALID_HANDLE, STATUS_INVALID_PARAMETER,
     STATUS_NO_MEMORY, STATUS_SUCCESS,
 };
-use nk_tracing::activity;
-use nk_tracing::provider::{Kind, Registrations};
 
 /// How many providers can be registered at once.
 const MAX_PROVIDERS: usize = 1024;

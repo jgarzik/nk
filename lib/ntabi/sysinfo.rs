@@ -522,7 +522,7 @@ pub struct BOOT_ENTROPY_SOURCE_LDR_RESULT {
 /// `BOOT_ENTROPY_LDR_RESULT`: what Windows' loader hands the kernel of
 /// the entropy it gathered (the loader block extension's
 /// `BootEntropyResult`). NK's loader hands over the same block
-/// (`nk-bootinfo`); the kernel copies its head out for class 0x75.
+/// (`lib::bootinfo`); the kernel copies its head out for class 0x75.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BOOT_ENTROPY_LDR_RESULT {

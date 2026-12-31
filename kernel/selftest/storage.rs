@@ -11,6 +11,7 @@
 
 use super::diskio;
 use crate::io::service;
+use crate::lib::bootinfo::BootInfo;
 use crate::loader;
 use crate::object;
 use crate::pnp::node::{self, State};
@@ -18,7 +19,6 @@ use crate::pnp::registry;
 use crate::test::{Group, Report};
 use alloc::format;
 use alloc::string::String;
-use nk_bootinfo::BootInfo;
 
 pub(super) static GROUP: Group = Group {
     names: &["stor.load", "stor.enumerate", "stor.io"],
@@ -192,7 +192,7 @@ fn enumerate() -> Result<(), &'static str> {
 /// message-signalled interrupt, which its settings from the driver
 /// database allow.
 fn controller_resources() -> Result<(), &'static str> {
-    use nk_pnp::resources::{ResourceList, TYPE_MEMORY, TYPE_PORT};
+    use crate::lib::pnp::resources::{ResourceList, TYPE_MEMORY, TYPE_PORT};
     let found = node::by_instance(AHCI)
         .and_then(node::get)
         .ok_or("the controller has no node")?;

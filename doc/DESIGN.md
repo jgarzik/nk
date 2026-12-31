@@ -80,16 +80,37 @@ contract.
 |   kernel/syscall  SSDT & Shadow SSDT, PreviousMode, pointer capture  |
 |   kernel/export   PE export table, API sets, named traps             |
 |   kernel/<subsys> NT subsystems (one directory per subsystem)        |
-|   lib/<crate>     Pure no_std state machines, parsers, lib/ntabi     |
+|   lib/<subsys>    Pure no_std state machines, parsers, lib/ntabi     |
 |   kernel/arch/    x86_64 & aarch64 traps, paging, APIC/GIC, SEH, SMP |
 +----------------------------------------------------------------------+
 ```
 
 Top-level layout: `boot/` (`nkload` UEFI loader), `kernel/` (`nkkrnl.exe`
-subsystems, arch backends, exports, self-tests), `lib/` (host-tested pure
-`no_std` crates mirroring kernel subsystems plus `ntabi` and binary parsers),
+subsystems, arch backends, exports, self-tests), `lib/` (pure `no_std`
+logic mirroring kernel subsystems, plus `ntabi` and binary parsers),
 `user/` (`no_std` test harnesses run on both NK and Windows), and `tools/`,
 `fixtures/`, `ledger/`, `oracle/` for verification.
+
+`lib/` is one source tree compiled two ways. `kernel/main.rs` includes
+`lib/mod.rs` as a private module, `crate::lib`, so the compiler sees which of
+it the kernel uses and `make clippy` fails on what it does not. The crate
+`nk-lib` includes the same files as a public module of the same name, for the
+host unit tests, the loader and the tools. `lib/` cannot call the kernel, for
+the host build would not compile. Four parts stay crates of their own:
+`ntabi`, a catalogue of Windows' ABI in which an unused constant is no fault;
+`pod`, whose macros expand to `unsafe` code that a file which forbids it takes
+only from another crate; `export`, which `kernel/build.rs` runs; and what the
+kernel does not use, which lives with its user (`tools/pdb`). The loader's own
+logic is compiled two ways in the same manner: `boot/logic/mod.rs` is a private
+module of `nkload` and the crate `nk-boot-logic` for host tests.
+
+An item of `lib/` that a kernel build does not use is deleted, together with
+the tests that cover nothing else, unless it is one of these:
+
+- a test's way to look at live code: `#[cfg(test)]`;
+- the boot self-tests': `#[cfg(any(test, feature = "selftest"))]`;
+- the other architecture's, the loader's or a tool's: `allow(dead_code)` with
+  the reason, on the whole module where all of it is.
 
 ## Boot flow
 

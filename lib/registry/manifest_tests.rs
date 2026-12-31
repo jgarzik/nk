@@ -3,9 +3,9 @@
 //! overlay file, `fixtures/registry-overlay.txt`, alone and over the
 //! Windows-written hive.
 
-use crate::manifest::{ManifestError, Op, apply, parse};
-use crate::regf::Regf;
-use crate::{Error, Hive, KeyId, import};
+use crate::lib::registry::manifest::{ManifestError, Op, apply, parse};
+use crate::lib::registry::regf::Regf;
+use crate::lib::registry::{Error, Hive, KeyId, import};
 use std::path::PathBuf;
 
 fn w(text: &str) -> Vec<u16> {
@@ -463,7 +463,7 @@ fn a_deleted_key_takes_nothing() {
 // ---- NK's overlay file ---------------------------------------------------
 
 fn repository() -> PathBuf {
-    [env!("CARGO_MANIFEST_DIR"), "..", ".."].iter().collect()
+    [env!("CARGO_MANIFEST_DIR"), ".."].iter().collect()
 }
 
 fn overlay() -> Vec<Op> {

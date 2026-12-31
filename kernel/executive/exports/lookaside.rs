@@ -5,8 +5,8 @@
 use super::super::lookaside::*;
 use super::super::slist;
 use crate::kcore::seh::{self, DriverFn, Guard};
+use crate::lib::executive::lookaside::{self};
 use core::ffi::c_void;
-use nk_executive::lookaside::{self};
 use nk_ntabi::ex::{
     ALLOCATE_FUNCTION, FREE_FUNCTION, GENERAL_LOOKASIDE, GENERAL_LOOKASIDE_POOL, LOOKASIDE_LIST_EX,
     NPAGED_LOOKASIDE_LIST, PAGED_LOOKASIDE_LIST,
@@ -89,8 +89,8 @@ pub(crate) unsafe extern "C" fn ExDeleteNPagedLookasideList(list: *mut NPAGED_LO
 /// as the paged and non-paged forms, with the pool type given, flags
 /// that join it, an optional maximum depth, and routines that take the
 /// list too. Arguments are checked as the pinned kernel checks them
-/// (`nk_executive::lookaside::ex`): `STATUS_INVALID_PARAMETER_4`, `_5` or `_8`
-/// for the one that is wrong. The default routines are the pool's,
+/// (`crate::lib::executive::lookaside::ex`): `STATUS_INVALID_PARAMETER_4`, `_5`
+/// or `_8` for the one that is wrong. The default routines are the pool's,
 /// which ignore the list.
 ///
 /// # Safety

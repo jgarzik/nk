@@ -1,15 +1,15 @@
 //! Splay trees in a driver's memory: `RtlSplay` and `RtlDelete`, over
-//! the rules of `nk_rtl::splay`.
+//! the rules of `crate::lib::rtl::splay`.
 
 #![allow(non_snake_case)]
 
 use nk_ntabi::rtl::RTL_SPLAY_LINKS;
 
 pub(super) mod adapter {
+    use crate::lib::rtl::splay::Links;
     use core::mem::offset_of;
     use core::ptr::null_mut;
     use nk_ntabi::rtl::RTL_SPLAY_LINKS;
-    use nk_rtl::splay::Links;
 
     /// Opaque handle to a validated `RTL_SPLAY_LINKS` node.
     #[derive(Clone, Copy, PartialEq, Eq)]

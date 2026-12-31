@@ -229,8 +229,8 @@ unsafe fn unwound(_: *mut c_void) {
 mod embedded_tests {
     use super::*;
 
+    use crate::lib::bootinfo::KERNEL_STACK_SIZE;
     use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-    use nk_bootinfo::KERNEL_STACK_SIZE;
 
     /// Where the last test callout ran, and the stack limits it was told.
     static SEEN_SP: AtomicUsize = AtomicUsize::new(0);

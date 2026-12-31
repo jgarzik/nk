@@ -132,8 +132,8 @@ pub(super) unsafe fn read_path(
     }
     // SAFETY: `offset` is a caller-supplied readable `i64` file offset.
     let start = unsafe { offset.read_unaligned() };
-    match nk_fsrtl::fastio::check_read_request(start, length) {
-        nk_fsrtl::fastio::ReadCheck::Zero => {
+    match crate::lib::fsrtl::fastio::check_read_request(start, length) {
+        crate::lib::fsrtl::fastio::ReadCheck::Zero => {
             // SAFETY: `iosb` is a caller-supplied writable `IO_STATUS_BLOCK`.
             unsafe {
                 iosb.write(IO_STATUS_BLOCK {
@@ -143,7 +143,7 @@ pub(super) unsafe fn read_path(
             };
             return 1;
         }
-        nk_fsrtl::fastio::ReadCheck::Invalid => {
+        crate::lib::fsrtl::fastio::ReadCheck::Invalid => {
             // SAFETY: `iosb` is a caller-supplied writable `IO_STATUS_BLOCK`.
             unsafe {
                 iosb.write(IO_STATUS_BLOCK {
@@ -153,7 +153,7 @@ pub(super) unsafe fn read_path(
             };
             return 0;
         }
-        nk_fsrtl::fastio::ReadCheck::Ok => {}
+        crate::lib::fsrtl::fastio::ReadCheck::Ok => {}
     }
     // SAFETY: `file` is a live `FILE_OBJECT` with a valid FCB header.
     let h = unsafe { header(file) };
@@ -170,7 +170,7 @@ pub(super) unsafe fn read_path(
         }
         // SAFETY: `h` is the live FCB header for `file`, locked by `held`.
         let size = unsafe { (*h).FileSize };
-        let Some(length) = nk_fsrtl::fastio::clamp_read(start, length, size) else {
+        let Some(length) = crate::lib::fsrtl::fastio::clamp_read(start, length, size) else {
             // SAFETY: `iosb` is a caller-supplied writable `IO_STATUS_BLOCK`.
             unsafe {
                 iosb.write(IO_STATUS_BLOCK {
@@ -253,7 +253,9 @@ pub(super) unsafe fn write_path(
     let append = requested == -1;
     // SAFETY: `h` is the live `FSRTL_COMMON_FCB_HEADER` for `file`.
     let valid = unsafe { (*h).ValidDataLength };
-    let Some(exclusive) = nk_fsrtl::fastio::write_needs_exclusive(requested, length, valid) else {
+    let Some(exclusive) =
+        crate::lib::fsrtl::fastio::write_needs_exclusive(requested, length, valid)
+    else {
         return 0;
     };
     // SAFETY: `resource` is the initialized main `ERESOURCE` of `h`.
@@ -282,7 +284,8 @@ pub(super) unsafe fn write_path(
         // SAFETY: `h` is the live FCB header for `file`, locked by `held`.
         let alloc_size = unsafe { (*h).AllocationSize };
         let start = if append { size } else { requested };
-        let Some(end) = nk_fsrtl::fastio::write_end(start, length, valid, alloc_size, exclusive)
+        let Some(end) =
+            crate::lib::fsrtl::fastio::write_end(start, length, valid, alloc_size, exclusive)
         else {
             return false;
         };

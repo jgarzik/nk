@@ -4,6 +4,8 @@
 
 use super::super::token::*;
 use crate::kcore::mutex::{enter_critical_region, leave_critical_region};
+use crate::lib::security::information::{Information, QueryError, token_information};
+use crate::lib::security::token::TokenType;
 use crate::memory::pool;
 use crate::process::process;
 use core::ffi::c_void;
@@ -13,8 +15,6 @@ use nk_ntabi::se::{
     ACCESS_STATE, AUX_ACCESS_DATA, SECURITY_SUBJECT_CONTEXT, TOKEN_ACCESS_INFORMATION,
 };
 use nk_ntabi::status::*;
-use nk_security::information::{Information, QueryError, token_information};
-use nk_security::token::TokenType;
 
 /// # Safety
 /// `existing_token` is a live referenced token object (or pseudo-token, which is
@@ -42,7 +42,7 @@ pub(crate) unsafe extern "C" fn SeFilterToken(
     let read_u32 = |p: *const c_void| unsafe { p.cast::<u32>().read_unaligned() };
     let read_kernel_groups = |raw: *const c_void,
                               skip_null: bool|
-     -> Result<alloc::vec::Vec<nk_security::Sid>, NTSTATUS> {
+     -> Result<alloc::vec::Vec<crate::lib::security::Sid>, NTSTATUS> {
         if raw.is_null() {
             return Ok(alloc::vec::Vec::new());
         }
@@ -72,7 +72,7 @@ pub(crate) unsafe extern "C" fn SeFilterToken(
             };
             let mut v = crate::rt::try_vec_with_capacity(len)?;
             v.extend_from_slice(&buf[..len]);
-            let sid = nk_security::Sid::from_vec(v).ok_or(STATUS_INVALID_SID)?;
+            let sid = crate::lib::security::Sid::from_vec(v).ok_or(STATUS_INVALID_SID)?;
             out.push(sid);
         }
         Ok(out)
@@ -438,7 +438,7 @@ pub(crate) unsafe extern "C" fn SeTokenType(token: *mut DriverToken) -> u32 {
 }
 
 /// [`SeQueryInformationToken`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-sequeryinformationtoken):
-/// what a token answers for `class` (`nk_security::information`). Most
+/// what a token answers for `class` (`crate::lib::security::information`). Most
 /// classes come back in a pool block the caller frees with
 /// `ExFreePool`, whose address `*information` receives; the session
 /// id, the integrity level and "is an app container" are 32-bit values

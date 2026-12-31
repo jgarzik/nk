@@ -1,7 +1,7 @@
 //! What a driver asks about loaded images: a message of an image's
 //! message table (`RtlFindMessage`), and the image an address is in
 //! (`RtlPcToFileName`). The images are the loader's (`ldr`); the
-//! resource directory and the message table are read by `nk_pe`.
+//! resource directory and the message table are read by `crate::lib::pe`.
 
 #![cfg_attr(not(feature = "selftest"), deny(unsafe_code))]
 #![allow(non_snake_case)]
@@ -166,7 +166,9 @@ mod embedded_tests {
             return Err("a message was not found where its table has it, or not refused as it is");
         }
         // The kernel's own image has no resources.
-        if find(nk_bootinfo::KERNEL_BASE, 11, 0, 1) != untouched(STATUS_RESOURCE_DATA_NOT_FOUND) {
+        if find(crate::lib::bootinfo::KERNEL_BASE, 11, 0, 1)
+            != untouched(STATUS_RESOURCE_DATA_NOT_FOUND)
+        {
             return Err("the kernel's image, which has no resources, had a message");
         }
         #[expect(

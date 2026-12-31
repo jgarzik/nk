@@ -431,7 +431,7 @@ pub(crate) unsafe extern "C" fn IoWMIWriteEvent(event: *mut c_void) -> NTSTATUS 
     if size_usize < size_of::<WNODE_HEADER>() {
         return STATUS_BUFFER_TOO_SMALL;
     }
-    if size_usize > nk_tracing::wmi::MAX_EVENT_PAYLOAD_BYTES {
+    if size_usize > crate::lib::tracing::wmi::MAX_EVENT_PAYLOAD_BYTES {
         return STATUS_BUFFER_OVERFLOW;
     }
     if let Some((block_len, _)) = pool::info(event.addr()) {
@@ -460,8 +460,8 @@ pub(crate) unsafe extern "C" fn IoWMIWriteEvent(event: *mut c_void) -> NTSTATUS 
         unsafe {
             payload.set_len(size_usize);
         }
-        if flags & nk_tracing::wmi::WNODE_FLAG_EVENT_REFERENCE != 0 {
-            let Some(ev_ref) = nk_tracing::wmi::parse_event_reference(&payload) else {
+        if flags & crate::lib::tracing::wmi::WNODE_FLAG_EVENT_REFERENCE != 0 {
+            let Some(ev_ref) = crate::lib::tracing::wmi::parse_event_reference(&payload) else {
                 return STATUS_INVALID_PARAMETER;
             };
             if !enqueue_event_reference(ev_ref) {

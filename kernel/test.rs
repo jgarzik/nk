@@ -19,11 +19,11 @@
 //! characters). A `manual` group runs only when a name of its own is
 //! given exactly; those are the tests that end the boot on purpose.
 
+use crate::lib::bootinfo::BootInfo;
+use crate::lib::selftest::{ClaimError, Claims};
 use crate::selftest::resources;
 use core::fmt;
 use core::sync::atomic::{AtomicU32, Ordering};
-use nk_bootinfo::BootInfo;
-use nk_selftest::{ClaimError, Claims};
 
 static PASS: AtomicU32 = AtomicU32::new(0);
 static FAIL: AtomicU32 = AtomicU32::new(0);
@@ -128,7 +128,7 @@ impl Report {
 }
 
 fn selected(group: &Group, pattern: Option<&str>) -> bool {
-    nk_selftest::selected(group.names, group.manual, pattern)
+    crate::lib::selftest::selected(group.names, group.manual, pattern)
 }
 
 /// Report a failure that ends the boot before the tests can run.

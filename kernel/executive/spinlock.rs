@@ -3,10 +3,10 @@
 //! its own (`ExInterlocked...List`).
 //!
 //! An `EX_SPIN_LOCK` is a `LONG` the driver owns, with Windows' bits
-//! (`nk_executive::spinlock`); NK changes it only by single atomic operations
-//! through the driver's pointer and keeps nothing about it. Nobody
-//! queues: readers and writers spin, a writer that has claimed the word
-//! keeping new readers out while those inside leave.
+//! (`crate::lib::executive::spinlock`); NK changes it only by single atomic
+//! operations through the driver's pointer and keeps nothing about it. Nobody
+//! queues: readers and writers spin, a writer that has claimed the word keeping
+//! new readers out while those inside leave.
 //!
 //! The interlocked list routines take the driver's `KSPIN_LOCK` with
 //! the IRQL at `HIGH_LEVEL`, where Windows turns interrupts off: either
@@ -17,8 +17,8 @@
 #![allow(non_snake_case)]
 
 pub(super) use crate::kcore::{irql, kspin};
+use crate::lib::executive::spinlock;
 pub(super) use core::sync::atomic::{AtomicU32, Ordering};
-use nk_executive::spinlock;
 use nk_ntabi::ke::KSPIN_LOCK;
 
 /// Shared raw `LIST_ENTRY` circular doubly-linked list primitives.

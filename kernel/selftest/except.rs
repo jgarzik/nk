@@ -21,10 +21,10 @@ use crate::arch::seh_test::{
 use crate::kcore::exports::{KeInitializeDpc, KeInsertQueueDpc};
 use crate::kcore::seh::{self, Guard, system_service};
 use crate::kcore::{irql, mutex};
+use crate::lib::bootinfo::BootInfo;
 use crate::test::{Group, Report, Slot};
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use nk_bootinfo::BootInfo;
 use nk_ntabi::ke::KDPC;
 use nk_ntabi::seh::EXCEPTION_POINTERS;
 
@@ -878,7 +878,7 @@ fn smap_context_switch_test() -> Result<(), &'static str> {
         VA,
         frame.pa(),
         1,
-        nk_memory::pt::Prot::USER_RW,
+        crate::lib::memory::pt::Prot::USER_RW,
     ) else {
         return Err("smap_context_switch_test: map USER_RW failed");
     };

@@ -221,15 +221,18 @@ pub(crate) unsafe fn copy_write(
     if !wait && flags & FO_WRITE_THROUGH != 0 {
         return Ok(false);
     }
-    let vdl_off = nk_cache::FileOffset::new(vdl);
+    let vdl_off = crate::lib::cache::FileOffset::new(vdl);
     // Preflight no-wait writes across the entire requested range before
     // modifying any cache byte so a cold partial page below valid data
     // length (or a busy VACB) returns `FALSE` without leaving earlier
     // pages modified.
     if !wait {
         let ready = each_view(scm, offset, u64::from(length), false, |v, at, part| {
-            let slice_range = nk_cache::FileRange::from_len(nk_cache::FileOffset::new(at), part)
-                .expect("validated view slice");
+            let slice_range = crate::lib::cache::FileRange::from_len(
+                crate::lib::cache::FileOffset::new(at),
+                part,
+            )
+            .expect("validated view slice");
             for chunk in slice_range.page_chunks() {
                 if !chunk.whole_page && chunk.page_start < vdl_off {
                     let va = v.va() + crate::rt::usize_from_u64(chunk.range.start().raw() - at);
@@ -256,8 +259,9 @@ pub(crate) unsafe fn copy_write(
         Some(CopyBuf::validate(buffer.addr(), length as usize).ok_or(STATUS_INVALID_USER_BUFFER)?)
     };
     let done = each_view(scm, offset, u64::from(length), wait, |v, at, part| {
-        let slice_range = nk_cache::FileRange::from_len(nk_cache::FileOffset::new(at), part)
-            .expect("validated view slice");
+        let slice_range =
+            crate::lib::cache::FileRange::from_len(crate::lib::cache::FileOffset::new(at), part)
+                .expect("validated view slice");
         for chunk in slice_range.page_chunks() {
             let p = chunk.range.start().raw();
             let len_u64 = chunk.range.len();

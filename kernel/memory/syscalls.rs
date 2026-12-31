@@ -14,12 +14,12 @@
 )]
 
 use super::{PAGE_SIZE, pagefile, view, vm};
+use crate::lib::memory::vad::{ALLOC_GRANULARITY, MIN_USER_VA, USER_PROBE_VA};
 use crate::process::process;
 use crate::syscall::capture::{
     Requestor, UserIn, UserInBuf, UserInOut, UserInOutBuf, UserOut, UserOutBuf, UserVa,
 };
 use core::mem::size_of;
-use nk_memory::vad::{ALLOC_GRANULARITY, MIN_USER_VA, USER_PROBE_VA};
 use nk_ntabi::io::{IO_STATUS_BLOCK, UNICODE_STRING};
 use nk_ntabi::mm::{
     MEMORY_BASIC_INFORMATION, MEMORY_BASIC_INFORMATION_CLASS, MEMORY_IMAGE_INFORMATION,

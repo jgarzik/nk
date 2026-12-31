@@ -9,13 +9,13 @@
 use super::resources;
 use crate::io::file;
 use crate::io::service::{self, ServiceError};
+use crate::lib::bootinfo::BootInfo;
+use crate::lib::pe::{DataDir, Symbol};
 use crate::loader::{self, LoadError, TestImporter};
 use crate::memory::map;
 use crate::test::{Group, Report};
 use alloc::vec::Vec;
-use nk_bootinfo::BootInfo;
 use nk_ntabi::status::*;
-use nk_pe::{DataDir, Symbol};
 
 pub(super) static GROUP: Group = Group {
     names: &[

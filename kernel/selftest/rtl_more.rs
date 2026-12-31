@@ -1,13 +1,13 @@
 //! The lines of `oracle/user/rtl-more.txt` whose answer is what a routine
-//! leaves in its caller's memory; `nk_rtl`, `nk_pe` and `nk_security`
-//! answer the others on the host.
+//! leaves in its caller's memory; `crate::lib::rtl`, `crate::lib::pe` and
+//! `crate::lib::security` answer the others on the host.
 
+use crate::lib::bootinfo::BootInfo;
 use crate::rtl::exports::*;
 use crate::security::exports::*;
 use crate::test::{Group, Report};
 use core::ffi::c_void;
 use core::ptr::null_mut;
-use nk_bootinfo::BootInfo;
 use nk_ntabi::rtl::CORRELATION_VECTOR;
 use nk_ntabi::se::{SID_AND_ATTRIBUTES, SID_AND_ATTRIBUTES_HASH};
 use nk_ntabi::status::{

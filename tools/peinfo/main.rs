@@ -11,18 +11,18 @@
 //! export 13 - forward=HAL.#4
 //! ```
 //!
-//! It goes through `nk-pe`, the same code the kernel loads drivers with,
+//! It goes through `lib::pe`, the same code the kernel loads drivers with,
 //! so the ledger and the kernel cannot disagree about a binary.
 
-use nk_pe::exports::{Export, Exports};
-use nk_pe::{Pe, Symbol, for_each_import};
+use nk_lib::pe::exports::{Export, Exports};
+use nk_lib::pe::{Pe, Symbol, for_each_import};
 use std::collections::HashMap;
 use std::process::ExitCode;
 
 fn machine(m: u16) -> String {
     match m {
-        nk_pe::MACHINE_AMD64 => "x86_64".into(),
-        nk_pe::MACHINE_ARM64 => "aarch64".into(),
+        nk_lib::pe::MACHINE_AMD64 => "x86_64".into(),
+        nk_lib::pe::MACHINE_ARM64 => "aarch64".into(),
         other => format!("{other:#06x}"),
     }
 }
@@ -45,18 +45,18 @@ fn dump(path: &str) -> Result<(), String> {
             name.trim_end_matches('\0'),
             s.rva,
             s.mem_size(),
-            flag(nk_pe::SCN_MEM_READ, 'r'),
-            flag(nk_pe::SCN_MEM_WRITE, 'w'),
-            flag(nk_pe::SCN_MEM_EXECUTE, 'x'),
-            flag(nk_pe::SCN_MEM_DISCARDABLE, 'd'),
+            flag(nk_lib::pe::SCN_MEM_READ, 'r'),
+            flag(nk_lib::pe::SCN_MEM_WRITE, 'w'),
+            flag(nk_lib::pe::SCN_MEM_EXECUTE, 'x'),
+            flag(nk_lib::pe::SCN_MEM_DISCARDABLE, 'd'),
         );
     }
     let mut image = vec![0; h.size_of_image as usize];
     pe.map_into(&mut image)
         .map_err(|e| format!("{path}: map: {e:?}"))?;
     for (name, index) in [
-        ("exception", nk_pe::DIR_EXCEPTION),
-        ("reloc", nk_pe::DIR_BASERELOC),
+        ("exception", nk_lib::pe::DIR_EXCEPTION),
+        ("reloc", nk_lib::pe::DIR_BASERELOC),
     ] {
         println!(
             "dir {name} rva={:#x} size={:#x}",
@@ -64,7 +64,7 @@ fn dump(path: &str) -> Result<(), String> {
             h.dir(index).size
         );
     }
-    if let Some(rva) = nk_pe::security_cookie_rva(&image, &h, h.image_base) {
+    if let Some(rva) = nk_lib::pe::security_cookie_rva(&image, &h, h.image_base) {
         println!("security_cookie_rva {rva:#x}");
     }
     for_each_import(&image, &h, |dll, sym| {
@@ -80,8 +80,8 @@ fn dump(path: &str) -> Result<(), String> {
 
 /// One line per export, by ordinal: its name (`-` if it has none) and
 /// where it leads.
-fn exports(image: &[u8], h: &nk_pe::Headers) -> Result<(), nk_pe::PeError> {
-    let Some(exports) = Exports::parse(image, h.dir(nk_pe::DIR_EXPORT))? else {
+fn exports(image: &[u8], h: &nk_lib::pe::Headers) -> Result<(), nk_lib::pe::PeError> {
+    let Some(exports) = Exports::parse(image, h.dir(nk_lib::pe::DIR_EXPORT))? else {
         return Ok(());
     };
     let mut names = HashMap::new();

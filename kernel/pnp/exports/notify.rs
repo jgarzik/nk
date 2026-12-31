@@ -3,13 +3,13 @@
 #![allow(non_snake_case)]
 
 use super::super::notify::*;
+use crate::lib::pnp::notify::{Spec, Unregistered};
 use crate::object::object;
 use core::ffi::c_void;
 use nk_ntabi::io::DRIVER_OBJECT;
 use nk_ntabi::ke::KEVENT;
 use nk_ntabi::pnp::*;
 use nk_ntabi::status::*;
-use nk_pnp::notify::{Spec, Unregistered};
 
 /// [`IoRegisterPlugPlayNotification`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-ioregisterplugplaynotification):
 /// have `callback` called with `context` for events of `category`. The

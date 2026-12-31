@@ -11,6 +11,7 @@
 use crate::io::file::{self, IoError, IoResult, Kind, OpenRequest};
 use crate::io::irp;
 use crate::kcore::{irql, thread, time, wait};
+use crate::lib::bootinfo::BootInfo;
 use crate::memory::pool;
 use crate::object::{handle, object};
 use crate::test::{Group, Report, Slot};
@@ -18,7 +19,6 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicUsize, Ordering};
-use nk_bootinfo::BootInfo;
 use nk_ntabi::io::*;
 use nk_ntabi::status::*;
 

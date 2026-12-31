@@ -1,22 +1,26 @@
 //! The access check and the privilege checks, as drivers call them.
 //!
-//! The rules are `nk_security::access` and `nk_security::privilege`. Here the
-//! driver's structures are read through raw pointers, the rules run on
-//! copies, and the answers are written back where Windows writes them.
+//! The rules are `crate::lib::security::access` and
+//! `crate::lib::security::privilege`. Here the driver's structures are read
+//! through raw pointers, the rules run on copies, and the answers are written
+//! back where Windows writes them.
 
 use super::{Copies, token};
+pub(super) use crate::lib::security::access::{
+    GenericMapping, Outcome, Request, Status, access_check,
+};
+pub(super) use crate::lib::security::token::{Luid, SE_PRIVILEGE_USED_FOR_ACCESS, Token};
 pub(super) use crate::memory::pool;
 pub(super) use core::ffi::c_void;
 use nk_ntabi::ob::GENERIC_MAPPING;
 use nk_ntabi::se::{LUID, LUID_AND_ATTRIBUTES, PRIVILEGE_SET, SECURITY_SUBJECT_CONTEXT};
 use nk_ntabi::status::*;
-pub(super) use nk_security::access::{GenericMapping, Outcome, Request, Status, access_check};
-pub(super) use nk_security::token::{Luid, SE_PRIVILEGE_USED_FOR_ACCESS, Token};
 
 /// Pool tag of privilege sets, Windows' own (`SePr`).
 pub(super) const TAG_PRIVILEGES: u32 = u32::from_le_bytes(*b"SePr");
 
-/// Convert a [`GENERIC_MAPPING`] reference into an `nk_security` [`GenericMapping`].
+/// Convert a [`GENERIC_MAPPING`] reference into an `crate::lib::security`
+/// [`GenericMapping`].
 pub(super) fn mapping_of_ref(mapping: &GENERIC_MAPPING) -> GenericMapping {
     GenericMapping {
         read: mapping.GenericRead,
@@ -236,7 +240,7 @@ pub(crate) unsafe fn check_subject_sd_slice(
     previously_granted: u32,
     mode: crate::syscall::capture::PreviousMode,
 ) -> Result<u32, NtError> {
-    let map = nk_security::access::GenericMapping {
+    let map = crate::lib::security::access::GenericMapping {
         read: mapping.GenericRead,
         write: mapping.GenericWrite,
         execute: mapping.GenericExecute,
@@ -248,7 +252,7 @@ pub(crate) unsafe fn check_subject_sd_slice(
     let descriptor = if kernel_mode {
         empty_parts.parts()
     } else {
-        let Some(p) = nk_security::parse_relative(sd_bytes) else {
+        let Some(p) = crate::lib::security::parse_relative(sd_bytes) else {
             return Err(nk_ntabi::nt_err!(STATUS_ACCESS_DENIED));
         };
         parsed = p;
@@ -295,16 +299,16 @@ pub(crate) fn check_current_subject_with_prev(
     mode: crate::syscall::capture::PreviousMode,
     force_access_check: bool,
 ) -> Result<u32, NtError> {
-    let map = nk_security::access::GenericMapping {
+    let map = crate::lib::security::access::GenericMapping {
         read: mapping.GenericRead,
         write: mapping.GenericWrite,
         execute: mapping.GenericExecute,
         all: mapping.GenericAll,
     };
-    let mapped = nk_security::access::map_generic(desired, &map);
+    let mapped = crate::lib::security::access::map_generic(desired, &map);
     let expand_max = |m: u32| {
-        if m & nk_security::access::MAXIMUM_ALLOWED != 0 {
-            (m & !nk_security::access::MAXIMUM_ALLOWED) | map.all
+        if m & crate::lib::security::access::MAXIMUM_ALLOWED != 0 {
+            (m & !crate::lib::security::access::MAXIMUM_ALLOWED) | map.all
         } else {
             m
         }
@@ -328,7 +332,7 @@ pub(crate) fn check_current_subject_with_prev(
     let Some(snap) = subject.effective_snapshot() else {
         return Err(nk_ntabi::nt_err!(STATUS_NO_TOKEN));
     };
-    let Some(descriptor) = nk_security::parse_relative(sd_bytes) else {
+    let Some(descriptor) = crate::lib::security::parse_relative(sd_bytes) else {
         return Err(nk_ntabi::nt_err!(STATUS_ACCESS_DENIED));
     };
     let Outcome {
@@ -365,7 +369,8 @@ pub(crate) fn check_privilege(rq: &crate::syscall::capture::Requestor<'_>, luid:
     else {
         return false;
     };
-    let imp_ok = imp_level.is_none_or(|lvl| lvl >= nk_security::token::SECURITY_IMPERSONATION);
+    let imp_ok =
+        imp_level.is_none_or(|lvl| lvl >= crate::lib::security::token::SECURITY_IMPERSONATION);
     imp_ok && tok.privilege_enabled(luid)
 }
 
@@ -383,7 +388,8 @@ pub(crate) fn single_privilege_check(
     else {
         return false;
     };
-    let imp_ok = imp_level.is_none_or(|lvl| lvl >= nk_security::token::SECURITY_IMPERSONATION);
+    let imp_ok =
+        imp_level.is_none_or(|lvl| lvl >= crate::lib::security::token::SECURITY_IMPERSONATION);
     imp_ok && tok.privilege_enabled(luid_of(privilege))
 }
 
@@ -395,8 +401,8 @@ pub(crate) fn has_privilege(privilege: LUID, rq: &crate::syscall::capture::Reque
     single_privilege_check(privilege, crate::syscall::capture::PreviousMode::User)
 }
 
-/// Convenience wrapper around [`has_privilege`] for a `nk_security::token::SE_*_PRIVILEGE`
-/// LUID number.
+/// Convenience wrapper around [`has_privilege`] for a
+/// `crate::lib::security::token::SE_*_PRIVILEGE` LUID number.
 pub(crate) fn has_privilege_id(luid: u64, rq: &crate::syscall::capture::Requestor<'_>) -> bool {
     has_privilege(
         LUID {
@@ -429,15 +435,15 @@ pub(super) const PRIVILEGE_SET_MIN_LEN_BYTES: u32 = PRIVILEGE_SET_MIN_LEN;
 /// Returns `Err((Some(needed), STATUS_BUFFER_TOO_SMALL))` when `priv_buf_len`
 /// is too small to hold the formatted privilege set.
 pub(super) fn evaluate_nt_access_check(
-    tok: &nk_security::token::Token,
+    tok: &crate::lib::security::token::Token,
     captured_sd: &super::Copies,
     desired_access: u32,
     mapping: &GENERIC_MAPPING,
     priv_buf_len: Option<u32>,
 ) -> Result<AccessCheckEval, (Option<u32>, NtError)> {
     let desc = captured_sd.parts();
-    let imp_level = (tok.token_type == nk_security::token::TokenType::Impersonation
-        && tok.impersonation_level < nk_security::token::SECURITY_IDENTIFICATION)
+    let imp_level = (tok.token_type == crate::lib::security::token::TokenType::Impersonation
+        && tok.impersonation_level < crate::lib::security::token::SECURITY_IDENTIFICATION)
         .then_some(tok.impersonation_level);
     let gen_map = mapping_of_ref(mapping);
     let outcome = access_check(&Request {
@@ -478,8 +484,9 @@ pub(super) fn evaluate_nt_access_check(
             let off = 8 + i * size_of::<LUID_AND_ATTRIBUTES>();
             ps_out[off..off + 4].copy_from_slice(&luid_low32(luid).to_le_bytes());
             ps_out[off + 4..off + 8].copy_from_slice(&((luid >> 32) as u32).to_le_bytes());
-            ps_out[off + 8..off + 12]
-                .copy_from_slice(&nk_security::token::SE_PRIVILEGE_USED_FOR_ACCESS.to_le_bytes());
+            ps_out[off + 8..off + 12].copy_from_slice(
+                &crate::lib::security::token::SE_PRIVILEGE_USED_FOR_ACCESS.to_le_bytes(),
+            );
         }
         (Some(ps_out), req_ps_len_u32)
     } else {
@@ -511,8 +518,8 @@ pub(super) fn evaluate_nt_access_check(
 /// user and groups (each with its attributes) as an `se-access-token:`
 /// line, and an `se-access-ace:` line for each entry of the descriptor's
 /// DACL, so a refusal in the log can be read without another boot.
-fn trace_refused(tok: &nk_security::token::Token, desc: &nk_security::Parts<'_>) {
-    let text = |sid: &[u8]| nk_security::sddl::sid_string(sid).unwrap_or_default();
+fn trace_refused(tok: &crate::lib::security::token::Token, desc: &crate::lib::security::Parts<'_>) {
+    let text = |sid: &[u8]| crate::lib::security::sddl::sid_string(sid).unwrap_or_default();
     // The whole line is made before it is printed: the console is written
     // at HIGH_LEVEL, where nothing may allocate.
     let mut groups = alloc::string::String::new();
@@ -523,7 +530,11 @@ fn trace_refused(tok: &nk_security::token::Token, desc: &nk_security::Parts<'_>)
         "se-access-token: user={} groups:{groups}",
         text(tok.user.sid.as_bytes())
     );
-    for ace in desc.dacl().into_iter().flat_map(nk_security::acl::aces) {
+    for ace in desc
+        .dacl()
+        .into_iter()
+        .flat_map(crate::lib::security::acl::aces)
+    {
         match ace.basic() {
             Some((mask, sid)) => kprintln!(
                 "se-access-ace: kind={} flags={:#x} mask={mask:#x} sid={}",
@@ -538,7 +549,8 @@ fn trace_refused(tok: &nk_security::token::Token, desc: &nk_security::Parts<'_>)
 
 /// Snapshot the calling thread's impersonation token for
 /// `NtAccessCheckAndAuditAlarm` / `NtAccessCheckByTypeAndAuditAlarm`.
-pub(super) fn snapshot_impersonation_for_audit() -> Result<nk_security::token::Token, NtError> {
+pub(super) fn snapshot_impersonation_for_audit()
+-> Result<crate::lib::security::token::Token, NtError> {
     use nk_ntabi::status::STATUS_NO_IMPERSONATION_TOKEN;
     let (imp_tok, imp_level) = crate::kcore::thread::CurrentThread::get()
         .and_then(|t| t.impersonation_token())

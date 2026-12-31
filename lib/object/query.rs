@@ -10,10 +10,9 @@
 //! name; [`types`] is the list of them that the class
 //! `ObjectTypesInformation` returns.
 
-/// The attribute bits `OBJECT_BASIC_INFORMATION.Attributes` reports for
-/// the handle: `OBJ_PROTECT_CLOSE`, `OBJ_INHERIT`.
-pub const ATTRIBUTE_PROTECT_CLOSE: u32 = 0x01;
+#[cfg(test)]
 pub const ATTRIBUTE_INHERIT: u32 = 0x02;
+
 /// The attribute bits it reports for the object: `OBJ_PERMANENT`,
 /// `OBJ_EXCLUSIVE`.
 pub const ATTRIBUTE_PERMANENT: u32 = 0x10;

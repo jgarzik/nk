@@ -6,8 +6,8 @@
 
 use super::testdisk::{self, TestDisk};
 use crate::io::file::{self, OpenRequest};
+use crate::lib::bootinfo::BootInfo;
 use crate::test::{Group, Report};
-use nk_bootinfo::BootInfo;
 use nk_ntabi::io::*;
 use nk_ntabi::status::*;
 
@@ -105,7 +105,9 @@ fn mount() -> Result<(), &'static str> {
         if read.status != STATUS_SUCCESS || read.information != sector.len() {
             return Err("a read through RAW did not succeed in full");
         }
-        if nk_disk::pattern::check(&sector, 0, nk_disk::pattern::ORIGINAL).is_err() {
+        if crate::lib::disk::pattern::check(&sector, 0, crate::lib::disk::pattern::ORIGINAL)
+            .is_err()
+        {
             return Err("a read through RAW did not return the disk's sector");
         }
         let name = alloc::format!("{}\\FILE.TXT", testdisk::NAME);
@@ -219,7 +221,8 @@ fn mount() -> Result<(), &'static str> {
         || waited != STATUS_SUCCESS
         || async_iosb.Status != STATUS_SUCCESS
         || async_iosb.Information != 512
-        || nk_disk::pattern::check(&async_buf, 0, nk_disk::pattern::ORIGINAL).is_err()
+        || crate::lib::disk::pattern::check(&async_buf, 0, crate::lib::disk::pattern::ORIGINAL)
+            .is_err()
     {
         return Err("async read via IopCompleteRequest APC did not complete with disk data");
     }

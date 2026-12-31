@@ -3,10 +3,10 @@
 #![allow(non_snake_case)]
 
 use super::super::rundown::*;
+use crate::lib::executive::rundown::{self};
 use crate::memory::pool;
 use core::mem::MaybeUninit;
 use core::sync::atomic::Ordering;
-use nk_executive::rundown::{self};
 use nk_ntabi::ex::{EX_RUNDOWN_REF, EX_RUNDOWN_REF_CACHE_AWARE};
 
 /// [`ExInitializeRundownProtection`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exinitializerundownprotection).

@@ -1,17 +1,17 @@
 //! Stack walking on arm64: capturing a register set to start from, and
-//! one step of the walk, over `nk_unwind::arm64`.
+//! one step of the walk, over `crate::lib::unwind::arm64`.
 
+use crate::lib::pe::DataDir;
+use crate::lib::unwind::UnwindError;
+use crate::lib::unwind::arm64;
 use core::arch::global_asm;
 use core::ffi::c_void;
 use core::mem::MaybeUninit;
 #[cfg(feature = "selftest")]
 use nk_ntabi::seh::arm64::CONTEXT;
 use nk_ntabi::seh::arm64::CONTEXT_FULL;
-use nk_pe::DataDir;
-use nk_unwind::UnwindError;
-use nk_unwind::arm64;
 
-pub(crate) use nk_unwind::arm64::Regs;
+pub(crate) use crate::lib::unwind::arm64::Regs;
 
 /// `ContextFlags` populated by [`nk_rtl_capture_context`].
 pub(crate) const CAPTURE_CONTEXT_FLAGS: u32 = CONTEXT_FULL;
@@ -213,7 +213,7 @@ pub(crate) fn step(
     // An arm64 record names one handler for both passes.
     let handler = unwound
         .handler
-        .filter(|_| unwound.place == nk_unwind::Place::Body)
+        .filter(|_| unwound.place == crate::lib::unwind::Place::Body)
         .map(|h| Handler {
             rva: h.rva,
             data_rva: h.data_rva,

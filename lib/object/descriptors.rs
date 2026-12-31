@@ -18,6 +18,7 @@ use core::sync::atomic::{AtomicIsize, Ordering};
 pub const BUCKETS: usize = 256;
 
 /// A hash of a descriptor's bytes (FNV-1a). Equal bytes, equal hash.
+#[cfg(test)]
 pub fn hash(descriptor: &[u8]) -> u64 {
     hash_iter(descriptor.iter().copied())
 }
@@ -155,6 +156,11 @@ pub struct Store {
 unsafe impl Send for Store {}
 
 impl Store {
+    #[cfg(test)]
+    pub fn is_empty(&self) -> bool {
+        self.buckets.iter().all(|head| head.is_null())
+    }
+
     pub const fn new() -> Self {
         Self {
             buckets: [core::ptr::null_mut(); BUCKETS],
@@ -255,6 +261,7 @@ impl Store {
     }
 
     /// Descriptors stored.
+    #[cfg(any(test, feature = "selftest"))]
     pub fn len(&self) -> usize {
         let mut entries = 0;
         for &head in &self.buckets {
@@ -266,10 +273,6 @@ impl Store {
             }
         }
         entries
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.buckets.iter().all(|head| head.is_null())
     }
 }
 

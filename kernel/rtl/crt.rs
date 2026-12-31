@@ -1,6 +1,6 @@
 //! The C runtime's string functions, as the kernel exports them. The
-//! comparisons and searches are `nk_rtl::crt`, which reads a string one
-//! character at a time and no further than its answer needs: here each
+//! comparisons and searches are `crate::lib::rtl::crt`, which reads a string
+//! one character at a time and no further than its answer needs: here each
 //! character comes straight from the caller's memory.
 
 #![allow(non_snake_case)]

@@ -387,6 +387,7 @@ impl NlsIndex {
     }
 
     /// Heap `(blocks, bytes)` owned by this index (for kernel leak accounting).
+    #[cfg(any(test, feature = "selftest"))]
     pub fn storage(&self) -> (usize, usize) {
         let blocks =
             usize::from(self.names.capacity() != 0) + usize::from(self.entries.capacity() != 0);
@@ -585,6 +586,7 @@ pub fn interface_language(installed: &[Installed<'_>], install: u16) -> u16 {
 /// What `NtGetMUIRegistryInfo` returns for the languages of `installed` on a
 /// system whose interface is in `install`, the information having been made
 /// `generation` times.
+#[cfg(test)]
 pub fn registry_info(
     installed: &[Installed<'_>],
     install: u16,

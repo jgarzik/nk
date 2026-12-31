@@ -191,7 +191,7 @@ impl CodePage {
 
     /// The byte of `unit`: its own in the page, else its best fit, else
     /// `?`.
-    pub fn from_unicode(&self, unit: u16) -> u8 {
+    pub fn encode(&self, unit: u16) -> u8 {
         if unit < 0x80 {
             return unit as u8;
         }
@@ -260,7 +260,7 @@ impl CodePage {
     /// `RtlUpperChar`: the upper case of a byte, which is the byte of
     /// the upper case of its unit.
     pub fn upper(&self, byte: u8) -> u8 {
-        self.from_unicode(crate::upcase_char(self.to_unicode(byte)))
+        self.encode(crate::lib::rtl::upcase_char(self.to_unicode(byte)))
     }
 }
 
@@ -457,15 +457,15 @@ mod tests {
     #[test]
     fn oem_437_maps_every_byte_both_ways() {
         for byte in 0..=255u8 {
-            assert_eq!(OEM_437.from_unicode(OEM_437.to_unicode(byte)), byte);
+            assert_eq!(OEM_437.encode(OEM_437.to_unicode(byte)), byte);
         }
         assert_eq!(OEM_437.to_unicode(0x41), 0x41);
         assert_eq!(OEM_437.to_unicode(0x80), 0x00C7);
         assert_eq!(OEM_437.to_unicode(0xE1), 0x00DF);
         assert_eq!(OEM_437.to_unicode(0xFF), 0x00A0);
         // A unit 437 lacks, and one it has that 1252 puts elsewhere.
-        assert_eq!(OEM_437.from_unicode(0x20AC), b'?');
-        assert_eq!(OEM_437.from_unicode(0x00E9), 0x82);
+        assert_eq!(OEM_437.encode(0x20AC), b'?');
+        assert_eq!(OEM_437.encode(0x00E9), 0x82);
     }
 
     use super::*;
@@ -475,7 +475,7 @@ mod tests {
         let page = &ANSI_1252;
         for byte in 0..0x80u8 {
             assert_eq!(page.to_unicode(byte), u16::from(byte));
-            assert_eq!(page.from_unicode(u16::from(byte)), byte);
+            assert_eq!(page.encode(u16::from(byte)), byte);
         }
     }
 
@@ -483,7 +483,7 @@ mod tests {
     fn every_byte_survives_the_round_trip() {
         let page = &ANSI_1252;
         for byte in 0..=u8::MAX {
-            assert_eq!(page.from_unicode(page.to_unicode(byte)), byte, "{byte:02X}");
+            assert_eq!(page.encode(page.to_unicode(byte)), byte, "{byte:02X}");
         }
     }
 
@@ -539,11 +539,11 @@ mod tests {
     fn a_unit_the_page_lacks_is_its_best_fit_or_a_question_mark() {
         // The euro sign is in 1252; theta is not, and 1252 makes do
         // with a `T`.
-        assert_eq!(ANSI_1252.from_unicode(0x20AC), 0x80);
-        assert_eq!(ANSI_1252.from_unicode(0x0398), b'T');
+        assert_eq!(ANSI_1252.encode(0x20AC), 0x80);
+        assert_eq!(ANSI_1252.encode(0x0398), b'T');
         // C1 controls: only the five 1252 leaves undefined.
-        assert_eq!(ANSI_1252.from_unicode(0x0081), 0x81);
-        assert_eq!(ANSI_1252.from_unicode(0x0080), b'?');
+        assert_eq!(ANSI_1252.encode(0x0081), 0x81);
+        assert_eq!(ANSI_1252.encode(0x0080), b'?');
         for (unit, byte) in [
             (0x0100, b'A'), // A macron: the first best fit
             (0x0141, b'L'), // L stroke
@@ -558,21 +558,21 @@ mod tests {
             (0xD800, b'?'),
             (0xFFFF, b'?'),
         ] {
-            assert_eq!(ANSI_1252.from_unicode(unit), byte, "{unit:04X}");
+            assert_eq!(ANSI_1252.encode(unit), byte, "{unit:04X}");
         }
     }
 
     #[test]
     fn the_ansi_page_is_the_one_recorded_on_windows() {
-        let to_unicode = crate::recorded::to_unicode();
+        let to_unicode = crate::lib::rtl::recorded::to_unicode();
         assert_eq!(to_unicode.len(), 256);
         for (byte, &unit) in (0..=u8::MAX).zip(&to_unicode) {
             assert_eq!(ANSI_1252.to_unicode(byte), unit, "{byte:02X}");
         }
-        let to_ansi = crate::recorded::to_ansi();
+        let to_ansi = crate::lib::rtl::recorded::to_ansi();
         assert_eq!(to_ansi.len(), 0x1_0000);
         for (unit, &byte) in (0..=u16::MAX).zip(&to_ansi) {
-            assert_eq!(ANSI_1252.from_unicode(unit), byte, "{unit:04X}");
+            assert_eq!(ANSI_1252.encode(unit), byte, "{unit:04X}");
         }
     }
 
@@ -593,7 +593,7 @@ mod tests {
             assert_ne!(byte, b'?', "{unit:04X}");
         }
         let hash = (0..=u16::MAX).fold(2_166_136_261u32, |hash, unit| {
-            (hash ^ u32::from(ANSI_1252.from_unicode(unit))).wrapping_mul(16_777_619)
+            (hash ^ u32::from(ANSI_1252.encode(unit))).wrapping_mul(16_777_619)
         });
         assert_eq!(hash, 0xCE2B1F5D);
     }

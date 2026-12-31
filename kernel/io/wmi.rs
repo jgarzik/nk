@@ -1,7 +1,7 @@
 //! WMI device registration, GUID tracking, and IRP_MJ_SYSTEM_CONTROL query
 //! delivery (`IoWMIRegistrationControl`, `IoWMI*`, `IoWMIWriteEvent`).
 //!
-//! The bookkeeping is `nk_tracing::wmi::Registry`, under one lock. The
+//! The bookkeeping is `crate::lib::tracing::wmi::Registry`, under one lock. The
 //! registration request is sent from a system worker thread through the
 //! ordinary IRP path. What is and is not done is in
 //! `doc/design/tracing.md`.
@@ -11,6 +11,7 @@
 use super::{device, irp};
 pub(super) use crate::executive::work;
 pub(super) use crate::kcore::{Rank, SpinLock, wait};
+use crate::lib::tracing::wmi::{self as rules, Deregistered, Registered, Registry};
 pub(super) use crate::memory::pool::{self, PoolBox};
 pub(super) use crate::object;
 pub(super) use crate::object::object::{ObRef, Opaque};
@@ -21,7 +22,6 @@ pub(super) use nk_ntabi::ex::{DELAYED_WORK_QUEUE, WORK_QUEUE_ITEM};
 pub(super) use nk_ntabi::io::*;
 pub(super) use nk_ntabi::ke::LIST_ENTRY;
 pub(super) use nk_ntabi::status::*;
-use nk_tracing::wmi::{self as rules, Deregistered, Registered, Registry};
 
 /// Registered WMI devices and their owned OB references, kept under [`WMI`].
 pub(super) struct WmiState {
@@ -1083,7 +1083,8 @@ const WMI_DATA_DEVICE_SDDL: &str =
 const WMI_GUID_DEFAULT_SDDL: &str = "O:BAG:BAD:(A;;0x121fff;;;SY)(A;;0x800;;;BU)(A;;0x121fff;;;BA)(A;;0x121fff;;;LS)(A;;0x121fff;;;NS)";
 
 /// Cached self-relative default security descriptor for `WmiGuid` objects.
-static WMI_GUID_DEFAULT_SD: nk_kcore::BootOnce<Vec<u8>> = nk_kcore::BootOnce::new();
+static WMI_GUID_DEFAULT_SD: crate::lib::kcore::BootOnce<Vec<u8>> =
+    crate::lib::kcore::BootOnce::new();
 
 /// Create the kernel's built-in `\Driver\WMIxWDM`, `\Device\WMIDataDevice`,
 /// and `\GLOBAL??\WMIDataDevice` symbolic link, matching Windows 10 19045.2006.
@@ -1092,7 +1093,7 @@ pub(crate) fn init_data_device() -> Result<(), &'static str> {
     const FILE_DEVICE_SECURE_OPEN: u32 = 0x100;
     const OWNER_GROUP_DACL: u32 = 0x7;
 
-    let guid_sd = nk_security::sddl::parse(WMI_GUID_DEFAULT_SDDL)
+    let guid_sd = crate::lib::security::sddl::parse(WMI_GUID_DEFAULT_SDDL)
         .map_err(|_| "WMI_GUID_DEFAULT_SDDL failed to parse")?;
     let _ = WMI_GUID_DEFAULT_SD.init(guid_sd);
 
@@ -1118,7 +1119,7 @@ pub(crate) fn init_data_device() -> Result<(), &'static str> {
     }
     .map_err(|_| "\\Device\\WMIDataDevice could not be made")?;
 
-    let sd = nk_security::sddl::parse(WMI_DATA_DEVICE_SDDL)
+    let sd = crate::lib::security::sddl::parse(WMI_DATA_DEVICE_SDDL)
         .map_err(|_| "WMI_DATA_DEVICE_SDDL failed to parse")?;
     // SAFETY: `dev` is live and `sd` is a valid self-relative security descriptor.
     let st = unsafe {
@@ -1222,13 +1223,13 @@ fn parse_wmi_guid_name(name: &[u16]) -> Option<[u8; 16]> {
     }
     let tail = &name[PREFIX.len()..];
     let parsed = if tail.len() == 36 {
-        nk_rtl::convert::guid_from_text(
+        crate::lib::rtl::convert::guid_from_text(
             core::iter::once(u16::from(b'{'))
                 .chain(tail.iter().copied())
                 .chain(core::iter::once(u16::from(b'}'))),
         )?
     } else if tail.len() == 38 {
-        nk_rtl::convert::guid_from_text(tail.iter().copied())?
+        crate::lib::rtl::convert::guid_from_text(tail.iter().copied())?
     } else {
         return None;
     };
@@ -1288,7 +1289,7 @@ fn registry_guid_sd(guid: &[u8; 16]) -> Result<Option<Vec<u8>>, NtError> {
     };
     match crate::registry::read(WMI_SECURITY_KEY, name) {
         Ok((kind, bytes)) => Ok((kind == REG_BINARY
-            && nk_security::parse_relative(&bytes).is_some())
+            && crate::lib::security::parse_relative(&bytes).is_some())
         .then_some(bytes)),
         Err(err)
             if err == nk_ntabi::nt_err!(STATUS_OBJECT_NAME_NOT_FOUND)
@@ -1371,7 +1372,8 @@ fn open_guid_ioctl(
     let Some(obj) = WmiGuidBlock::create(guid) else {
         return (STATUS_INSUFFICIENT_RESOURCES, 0);
     };
-    let has_sacl = nk_security::parse_relative(sd_bytes).is_some_and(|d| d.sacl().is_some());
+    let has_sacl =
+        crate::lib::security::parse_relative(sd_bytes).is_some_and(|d| d.sacl().is_some());
     let sd_info = OWNER_GROUP_DACL
         | if has_sacl {
             SACL_SECURITY_INFORMATION
@@ -1399,7 +1401,7 @@ fn open_guid_ioctl(
             )
         };
     }
-    let attrs = nk_object::handles::Attributes::requested(captured.attributes());
+    let attrs = crate::lib::object::handles::Attributes::requested(captured.attributes());
     let kernel_handle =
         !mode.is_user() && (captured.attributes() & nk_ntabi::ob::OBJ_KERNEL_HANDLE != 0);
     // Register for event buffering only when the caller was actually granted

@@ -50,11 +50,11 @@ pub(crate) fn line_controller_ioapic_id(ctrl: &LineController, gsi: u32) -> Opti
 
 pub(crate) fn line_controller_route(
     ctrl: &mut LineController,
-    line: nk_hal::interrupt::Line,
+    line: crate::lib::hal::interrupt::Line,
     vector: u32,
     level: u8,
     processor: usize,
-    remapping: nk_hal::interrupt::LineRemapping,
+    remapping: crate::lib::hal::interrupt::LineRemapping,
 ) -> bool {
     ctrl.line_route(line, vector, level, processor, remapping)
 }
@@ -73,7 +73,7 @@ pub(crate) fn iommu_ir_uses_remappable_format(hw: &iommu::HwIommu) -> bool {
     hw.ir_uses_remappable_format()
 }
 
-pub(crate) fn iommu_ir_prepare(hw: &mut iommu::HwIommu, bdf: nk_hal::iommu::PciBdf) {
+pub(crate) fn iommu_ir_prepare(hw: &mut iommu::HwIommu, bdf: crate::lib::hal::iommu::PciBdf) {
     hw.ir_prepare(bdf);
 }
 
@@ -93,7 +93,7 @@ pub(crate) fn iommu_ir_alloc_ioapic(
 
 pub(crate) fn iommu_ir_alloc_msi(
     hw: &mut iommu::HwIommu,
-    bdf: Option<nk_hal::iommu::PciBdf>,
+    bdf: Option<crate::lib::hal::iommu::PciBdf>,
     vector: u8,
     dest_apic_id: u32,
 ) -> Option<u16> {
@@ -102,7 +102,7 @@ pub(crate) fn iommu_ir_alloc_msi(
 
 pub(crate) fn iommu_ir_alloc_msi_block(
     hw: &mut iommu::HwIommu,
-    bdf: Option<nk_hal::iommu::PciBdf>,
+    bdf: Option<crate::lib::hal::iommu::PciBdf>,
     first_vector: u8,
     count: usize,
     dest_apic_id: u32,
@@ -113,7 +113,7 @@ pub(crate) fn iommu_ir_alloc_msi_block(
 pub(crate) fn iommu_ir_alloc_raw_sid(
     hw: &mut iommu::HwIommu,
     sid: u16,
-    svt: nk_hal::iommu::vtd::SidVerify,
+    svt: crate::lib::hal::iommu::vtd::SidVerify,
     vector: u8,
     dest_apic_id: u32,
 ) -> Option<u16> {
@@ -160,7 +160,7 @@ pub(crate) use trap::driver_breakpoint;
 #[cfg(feature = "selftest")]
 pub(crate) use trap::{breakpoint, breakpoints, fp_trap_test, simd_exception_code};
 
-use nk_bootinfo::{BootInfo, Serial};
+use crate::lib::bootinfo::{BootInfo, Serial};
 
 pub(crate) const NAME: &str = "x86_64";
 
@@ -381,7 +381,8 @@ pub(crate) fn mm_init(_info: &BootInfo) {}
 /// Physical address of the System process's PML4: holds firmware's runtime
 /// regions in the low half and pre-allocated kernel PDPTs in every high-half
 /// slot (`256..512`).
-static SYSTEM_CR3: nk_kcore::BootOnce<nk_memory::Pa> = nk_kcore::BootOnce::new();
+static SYSTEM_CR3: crate::lib::kcore::BootOnce<crate::lib::memory::Pa> =
+    crate::lib::kcore::BootOnce::new();
 
 /// Record the System PML4, rebuild its low half (`0..256`) from the final
 /// post-`ExitBootServices` firmware runtime regions (removing the loader's
@@ -394,9 +395,9 @@ static SYSTEM_CR3: nk_kcore::BootOnce<nk_memory::Pa> = nk_kcore::BootOnce::new()
 /// Must be called once during single-threaded boot on the System PML4 after
 /// the kernel is running in the high half on its own stack.
 pub(crate) unsafe fn low_half_init() -> Result<(), &'static str> {
+    use crate::lib::bootinfo::FirmwareUse;
+    use crate::lib::memory::pt::{self, Arch, Prot, TableMem};
     use crate::memory::map::Tables;
-    use nk_bootinfo::FirmwareUse;
-    use nk_memory::pt::{self, Arch, Prot, TableMem};
 
     let root = pt_root();
     SYSTEM_CR3.init(root);
@@ -421,7 +422,7 @@ pub(crate) unsafe fn low_half_init() -> Result<(), &'static str> {
             &arch_pt,
             root,
             region.phys,
-            nk_memory::Pa::new(region.phys),
+            crate::lib::memory::Pa::new(region.phys),
             len,
             0,
             prot,
@@ -454,8 +455,8 @@ pub(crate) fn kernel_address_space() -> Option<super::PageTableRoot> {
 
 /// Physical address of the System process's root page table, or `Pa::ZERO`
 /// before [`low_half_init`].
-pub(crate) fn kernel_address_space_pa() -> nk_memory::Pa {
-    kernel_address_space().map_or(nk_memory::Pa::ZERO, super::PageTableRoot::pa)
+pub(crate) fn kernel_address_space_pa() -> crate::lib::memory::Pa {
+    kernel_address_space().map_or(crate::lib::memory::Pa::ZERO, super::PageTableRoot::pa)
 }
 
 /// Root page-table capability of the active address space (`CR3`).
@@ -516,8 +517,11 @@ pub(crate) const SESSION_PML4_SLOT: usize = 498;
 /// # Safety
 /// `root` must name a live process PML4, and `pdpt` must be `0` or a live PDPT
 /// physical address that remains valid until detached.
-pub(crate) unsafe fn set_session_pdpt(root: super::PageTableRoot, pdpt: Option<nk_memory::Pa>) {
-    use nk_memory::pt::Arch;
+pub(crate) unsafe fn set_session_pdpt(
+    root: super::PageTableRoot,
+    pdpt: Option<crate::lib::memory::Pa>,
+) {
+    use crate::lib::memory::pt::Arch;
     let pa = root.pa();
     assert!(!pa.is_zero(), "set_session_pdpt with null root");
     let entry = pdpt.map_or(0, |p| pt_arch().table(p));
@@ -599,7 +603,7 @@ pub(crate) fn sweep_local_caches() {
 
 /// Physical address of the root of the table tree that translates `va`:
 /// one tree holds both halves.
-pub(crate) fn pt_root_of(_va: u64) -> nk_memory::Pa {
+pub(crate) fn pt_root_of(_va: u64) -> crate::lib::memory::Pa {
     pt_root()
 }
 
@@ -660,16 +664,16 @@ nk_sqrtf:
 );
 
 /// Page-table entry encoding for this CPU.
-pub(crate) fn pt_arch() -> nk_memory::pt::X86_64 {
-    nk_memory::pt::X86_64
+pub(crate) fn pt_arch() -> crate::lib::memory::pt::X86_64 {
+    crate::lib::memory::pt::X86_64
 }
 
 /// Physical address of the root page table.
-pub(crate) fn pt_root() -> nk_memory::Pa {
+pub(crate) fn pt_root() -> crate::lib::memory::Pa {
     let cr3: u64;
     // SAFETY: reading CR3 has no side effects.
     unsafe { core::arch::asm!("mov {}, cr3", out(reg) cr3, options(nomem, nostack)) };
-    nk_memory::Pa::new(cr3 & 0x000F_FFFF_FFFF_F000)
+    crate::lib::memory::Pa::new(cr3 & 0x000F_FFFF_FFFF_F000)
 }
 
 /// Drop any cached translation for the page at `va`, on every processor:
@@ -863,7 +867,8 @@ pub(crate) fn dma_alignment() -> u32 {
 /// Architecture cache maintenance for DMA transfers over RAM (no-op on
 /// cache-coherent x86-64).
 #[inline]
-pub(crate) fn dma_cache_sync_ram(_pa: nk_memory::Pa, _len: usize, _write_to_device: bool) {}
+pub(crate) fn dma_cache_sync_ram(_pa: crate::lib::memory::Pa, _len: usize, _write_to_device: bool) {
+}
 
 /// Arm hardware SMAP (`clac`) on entry to an NK kernel export from a driver
 /// and return the caller's saved `AC` and entry-IRQL state.

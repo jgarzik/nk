@@ -8,8 +8,8 @@
 //! Levels are numbered from the leaf: level 0 maps 4 KiB pages, level 1
 //! 2 MiB, level 2 1 GiB, level 3 is the root table.
 
-use crate::PAGE_SIZE;
-use crate::addr::{Pa, PageCount, Pfn};
+use crate::lib::memory::PAGE_SIZE;
+use crate::lib::memory::addr::{Pa, PageCount, Pfn};
 
 /// Memory caching attribute for a page-table mapping.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -31,6 +31,7 @@ pub enum Cache {
 ///
 /// Entries 4..7 mirror 0..3 so the `PAT` bit behaves identically at 4 KiB and
 /// huge-page levels.
+#[cfg_attr(target_arch = "aarch64", allow(dead_code, reason = "x86-64's"))]
 pub const IA32_PAT_VALUE: u64 = 0x0007_0106_0007_0106;
 
 /// What a mapping allows.
@@ -58,6 +59,7 @@ impl Prot {
         user: false,
         cache: Cache::Cached,
     };
+    #[cfg_attr(target_arch = "x86_64", allow(dead_code, reason = "arm64's"))]
     pub const RX: Self = Self {
         write: false,
         exec: true,
@@ -94,6 +96,7 @@ impl Prot {
         user: true,
         cache: Cache::Cached,
     };
+    #[allow(dead_code, reason = "the loader maps firmware's memory with it")]
     pub const WC: Self = Self {
         write: true,
         exec: false,
@@ -178,6 +181,7 @@ pub trait Arch {
     fn set_cache(&self, entry: u64, level: u8, cache: Cache) -> u64;
 }
 
+#[cfg_attr(target_arch = "aarch64", allow(dead_code, reason = "x86-64's"))]
 pub struct X86_64;
 
 impl Arch for X86_64 {
@@ -254,7 +258,7 @@ impl Arch for X86_64 {
     }
 
     fn cow_bit(&self) -> u64 {
-        crate::pte::X64_COW_BIT
+        crate::lib::memory::pte::X64_COW_BIT
     }
 
     /// The processor sets the dirty bit (6) on the first write.
@@ -291,6 +295,7 @@ impl Arch for X86_64 {
 
 /// arm64 stage-1 EL1 encoding. The memory-attribute indices depend on what
 /// `MAIR_EL1` holds, which the loader inherits from firmware.
+#[cfg_attr(target_arch = "x86_64", allow(dead_code, reason = "arm64's"))]
 pub struct Aarch64 {
     pub mair_normal: u8,
     pub mair_wc: u8,
@@ -298,6 +303,7 @@ pub struct Aarch64 {
 }
 
 /// What `MAIR_EL1`, as firmware left it, lacks.
+#[cfg_attr(target_arch = "x86_64", allow(dead_code, reason = "arm64's"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MairError {
     /// No attribute for write-back cacheable normal memory.
@@ -307,9 +313,13 @@ pub enum MairError {
 }
 
 /// `MAIR` attribute encodings.
+#[cfg_attr(target_arch = "x86_64", allow(dead_code, reason = "arm64's"))]
 const ATTR_NORMAL_WB: u8 = 0xFF;
+#[cfg_attr(target_arch = "x86_64", allow(dead_code, reason = "arm64's"))]
 const ATTR_NORMAL_NC: u8 = 0x44;
+#[cfg_attr(target_arch = "x86_64", allow(dead_code, reason = "arm64's"))]
 const ATTR_DEVICE_NGNRNE: u8 = 0x00;
+#[cfg_attr(target_arch = "x86_64", allow(dead_code, reason = "arm64's"))]
 const ATTR_DEVICE_NGNRE: u8 = 0x04;
 
 impl Aarch64 {
@@ -319,6 +329,7 @@ impl Aarch64 {
     /// non-cacheable (`0x44`) when present, else falls back to device memory;
     /// device memory is the strictest kind the register offers (nGnRnE, else
     /// nGnRE).
+    #[cfg_attr(target_arch = "x86_64", allow(dead_code, reason = "arm64's"))]
     pub fn from_mair(mair: u64) -> Result<Self, MairError> {
         let find = |attr: u8| mair.to_le_bytes().iter().position(|&a| a == attr);
         let normal = find(ATTR_NORMAL_WB).ok_or(MairError::NoNormal)?;
@@ -392,7 +403,7 @@ impl Arch for Aarch64 {
     }
 
     fn logical_writable(&self, entry: u64) -> bool {
-        self.writable(entry) || (entry & crate::pte::ARM64_WW_BIT) != 0
+        self.writable(entry) || (entry & crate::lib::memory::pte::ARM64_WW_BIT) != 0
     }
 
     fn user(&self, entry: u64) -> bool {
@@ -409,7 +420,7 @@ impl Arch for Aarch64 {
     }
 
     fn cow_bit(&self) -> u64 {
-        crate::pte::ARM64_COW_BIT
+        crate::lib::memory::pte::ARM64_COW_BIT
     }
 
     /// NK does not turn on the processor's dirty-state management, so
@@ -426,19 +437,19 @@ impl Arch for Aarch64 {
     }
 
     fn is_write_watch_armed(&self, entry: u64) -> bool {
-        (entry & crate::pte::ARM64_WW_BIT) != 0
+        (entry & crate::lib::memory::pte::ARM64_WW_BIT) != 0
     }
 
     fn arm_write_watch(&self, entry: u64) -> u64 {
         if self.writable(entry) {
-            entry | (1 << 7) | crate::pte::ARM64_WW_BIT
+            entry | (1 << 7) | crate::lib::memory::pte::ARM64_WW_BIT
         } else {
             entry
         }
     }
 
     fn disarm_write_watch(&self, entry: u64) -> u64 {
-        entry & !((1 << 7) | crate::pte::ARM64_WW_BIT)
+        entry & !((1 << 7) | crate::lib::memory::pte::ARM64_WW_BIT)
     }
 
     fn cache(&self, entry: u64) -> Cache {
@@ -660,6 +671,7 @@ pub fn leaf_table_for(
 }
 
 /// The memory caching attribute of the present mapping covering `va`, if any.
+#[cfg(any(test, feature = "selftest"))]
 pub fn lookup_cache(mem: &impl TableMem, arch: &impl Arch, root: Pa, va: u64) -> Option<Cache> {
     let mut table = root;
     for l in (0..=3u8).rev() {
@@ -877,10 +889,12 @@ impl CacheOverrides {
         }
     }
 
+    #[cfg(test)]
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
 
+    #[cfg(test)]
     pub fn get(&self, pfn: Pfn) -> Option<Cache> {
         let idx = self.entries.binary_search_by_key(&pfn, |e| e.pfn).ok()?;
         Some(self.entries[idx].cache)
@@ -949,6 +963,7 @@ impl CacheOverrides {
     }
 
     /// Acquire a `cache` override with an infallible activation hook.
+    #[cfg(test)]
     pub fn acquire(
         &mut self,
         first_pfn: Pfn,
@@ -1385,14 +1400,14 @@ mod tests {
         assert!(!x.executable(x.leaf(pa(0x5000), 0, Prot::RW)));
         assert!(x.executable(x.leaf(pa(0x5000), 0, Prot::USER_RX)));
         assert!(!x.executable(x.leaf(pa(0x5000), 0, Prot::USER_RO)));
-        assert_eq!(x.cow_bit(), crate::pte::X64_COW_BIT);
+        assert_eq!(x.cow_bit(), crate::lib::memory::pte::X64_COW_BIT);
 
         let a = ARM;
         assert!(a.executable(a.leaf(pa(0x5000), 0, Prot::RX)));
         assert!(!a.executable(a.leaf(pa(0x5000), 0, Prot::RW)));
         assert!(a.executable(a.leaf(pa(0x5000), 0, Prot::USER_RX)));
         assert!(!a.executable(a.leaf(pa(0x5000), 0, Prot::USER_RW)));
-        assert_eq!(a.cow_bit(), crate::pte::ARM64_COW_BIT);
+        assert_eq!(a.cow_bit(), crate::lib::memory::pte::ARM64_COW_BIT);
         let arm_rw = a.leaf(pa(0x5000), 0, Prot::RW);
         assert_eq!(a.clean(arm_rw), arm_rw);
         assert_eq!(a.user_table_bit(), 0);

@@ -120,49 +120,23 @@ impl Line {
     }
 }
 
-/// The processor an interrupt is sent to: one of those `allowed` (a
-/// bit per processor) names, chosen by `seed` so that different
-/// interrupts go to different processors. `None` if none is allowed.
-pub const fn target(allowed: u64, seed: u32) -> Option<u8> {
-    if allowed == 0 {
-        return None;
-    }
-    let mut skip = seed % allowed.count_ones();
-    let mut rest = allowed;
-    loop {
-        let bit = rest.trailing_zeros();
-        if skip == 0 {
-            return Some(bit as u8);
-        }
-        skip -= 1;
-        rest &= rest - 1;
-    }
-}
-
 /// `HalGetMessageRoutingInfo`'s destination mode in which a message
 /// names its target by the processor's own identifier. The others are
 /// the local APIC's logical modes, which NK does not use.
 pub const DESTINATION_PHYSICAL: u32 = 1;
 
-/// Multi-group check for `HalGetMessageRoutingInfo`: whether a message of
-/// `kind` can be routed in physical destination mode to `mask` within a group
-/// whose active processors are `group_online`.
+/// Whether `HalGetMessageRoutingInfo` can route a message of `kind` to
+/// the processors `mask` of a group in destination mode `mode`, where the
+/// processors `group_online` of that group run. As the pinned kernel
+/// decides it for a machine whose processors are addressed physically:
+/// the kind is one it knows (0 or 1), the mode is physical, and the target
+/// is one running processor or all of them.
 pub const fn message_routable_in_group(kind: u32, mask: u64, mode: u32, group_online: u64) -> bool {
     kind <= 1
         && mode == DESTINATION_PHYSICAL
         && group_online != 0
         && mask & group_online != 0
         && (mask.is_power_of_two() || mask == group_online)
-}
-
-/// Whether `HalGetMessageRoutingInfo` can route a message of `kind` to
-/// the processors `mask` of `group` in destination mode `mode`, where
-/// the processors `online` run. As the pinned kernel decides it for a
-/// machine whose processors are addressed physically: the kind is one
-/// it knows (0 or 1), the mode is physical, and the target is one
-/// running processor or all of them.
-pub const fn message_routable(kind: u32, mask: u64, group: u16, mode: u32, online: u64) -> bool {
-    group == 0 && message_routable_in_group(kind, mask, mode, online)
 }
 
 /// What Windows' HAL answers `acpi.sys` for the version register of
@@ -233,31 +207,26 @@ mod tests {
     fn a_message_goes_to_one_running_processor_or_to_all() {
         let online = 0b1111;
         for kind in [0, 1] {
-            assert!(message_routable(kind, 0b0100, 0, 1, online));
-            assert!(message_routable(kind, online, 0, 1, online));
-            assert!(message_routable(kind, 1, 0, 1, 1));
+            assert!(message_routable_in_group(kind, 0b0100, 1, online));
+            assert!(message_routable_in_group(kind, online, 1, online));
+            assert!(message_routable_in_group(kind, 1, 1, 1));
             // Several, but not all.
-            assert!(!message_routable(kind, 0b0110, 0, 1, online));
-            assert!(!message_routable(kind, 0b1_1111, 0, 1, online));
+            assert!(!message_routable_in_group(kind, 0b0110, 1, online));
+            assert!(!message_routable_in_group(kind, 0b1_1111, 1, online));
             // None, or one that does not run.
-            assert!(!message_routable(kind, 0, 0, 1, online));
-            assert!(!message_routable(kind, 0b1_0000, 0, 1, online));
-            // Another group.
-            assert!(!message_routable(kind, 0b0100, 1, 1, online));
-            assert!(!message_routable(kind, online, 1, 1, online));
+            assert!(!message_routable_in_group(kind, 0, 1, online));
+            assert!(!message_routable_in_group(kind, 0b1_0000, 1, online));
+            // A group of which no processor runs.
+            assert!(!message_routable_in_group(kind, 0b0100, 1, 0));
             // The logical modes, and no mode at all.
             for mode in [0, 2, 3, 4, u32::MAX] {
-                assert!(!message_routable(kind, 0b0100, 0, mode, online));
-                assert!(!message_routable(kind, online, 0, mode, online));
+                assert!(!message_routable_in_group(kind, 0b0100, mode, online));
+                assert!(!message_routable_in_group(kind, online, mode, online));
             }
         }
         for kind in [2, 3, u32::MAX] {
-            assert!(!message_routable(kind, 0b0100, 0, 1, online));
+            assert!(!message_routable_in_group(kind, 0b0100, 1, online));
         }
-        // Multi-group physical routing checks against the target group's mask.
-        assert!(message_routable_in_group(0, 0b01, 1, 0b11));
-        assert!(message_routable_in_group(1, 0b11, 1, 0b11));
-        assert!(!message_routable_in_group(0, 0b01, 1, 0));
     }
 
     #[test]
@@ -269,25 +238,5 @@ mod tests {
         assert_eq!(Trigger::from_mode(2), None);
         assert_eq!(Polarity::High.value(), 1);
         assert_eq!(Polarity::Low.value(), 2);
-    }
-
-    #[test]
-    fn a_target_is_an_allowed_processor() {
-        assert_eq!(target(0, 5), None);
-        assert_eq!(target(1, 0), Some(0));
-        assert_eq!(target(1, 77), Some(0));
-        assert_eq!(target(0b1111, 0), Some(0));
-        assert_eq!(target(0b1111, 1), Some(1));
-        assert_eq!(target(0b1111, 6), Some(2));
-        assert_eq!(target(0b1010_0100, 0), Some(2));
-        assert_eq!(target(0b1010_0100, 1), Some(5));
-        assert_eq!(target(0b1010_0100, 2), Some(7));
-        assert_eq!(target(0b1010_0100, 3), Some(2));
-        assert_eq!(target(1 << 63, 9), Some(63));
-        assert_eq!(target(u64::MAX, 63), Some(63));
-        for seed in 0..200 {
-            let cpu = target(0x8000_0000_0000_F0F1, seed).unwrap();
-            assert!(0x8000_0000_0000_F0F1u64 & 1 << cpu != 0);
-        }
     }
 }

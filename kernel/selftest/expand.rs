@@ -4,10 +4,10 @@
 
 use super::except;
 use crate::kcore::{expand, thread};
+use crate::lib::bootinfo::BootInfo;
 use crate::test::{Group, Report};
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicU32, Ordering};
-use nk_bootinfo::BootInfo;
 
 pub(super) static GROUP: Group = Group {
     names: &[

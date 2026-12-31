@@ -1,7 +1,7 @@
 //! Tests of threads and the dispatcher.
 
+use crate::lib::bootinfo::BootInfo;
 use crate::test::{Group, Report};
-use nk_bootinfo::BootInfo;
 
 pub(super) static GROUP: Group = Group {
     names: &[
@@ -646,7 +646,7 @@ pub(super) fn set_other_priority_test() -> Result<u32, &'static str> {
     if steps != [n - 2, n - 1, low, 1] || parked_ran != 0x12 {
         return Err("a ready thread moved below the running one ran, or lost its priority");
     }
-    if QUANTUM_AFTER.load(Ordering::Acquire) != u32::from(nk_kcore::QUANTUM_TICKS) {
+    if QUANTUM_AFTER.load(Ordering::Acquire) != u32::from(crate::lib::kcore::QUANTUM_TICKS) {
         return Err("changing another thread's priority did not refill its quantum");
     }
     if !gave_way {

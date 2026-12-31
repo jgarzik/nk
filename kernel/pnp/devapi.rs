@@ -7,6 +7,7 @@ use super::node::{self, Node, State};
 use super::{engine, export, interface, registry};
 use crate::executive::pushlock::PushLock;
 use crate::io::{device, driver, irp};
+use crate::lib::pnp::ids;
 use crate::syscall::capture;
 use alloc::format;
 use alloc::string::String;
@@ -20,7 +21,6 @@ use nk_ntabi::status::{
     NTSTATUS, STATUS_BUFFER_TOO_SMALL, STATUS_INVALID_PARAMETER, STATUS_NO_MORE_ENTRIES,
     STATUS_NO_SUCH_DEVICE, STATUS_NOT_FOUND, STATUS_NOT_SUPPORTED, STATUS_SUCCESS, nt_success,
 };
-use nk_pnp::ids;
 
 const FILE_DEVICE_UNKNOWN: u32 = 0x0000_0022;
 
@@ -119,9 +119,9 @@ fn caller_can_mutate(rq: &capture::Requestor<'_>) -> bool {
     let Some(tok) = crate::security::token::snapshot_current_effective() else {
         return false;
     };
-    tok.has_sid(&nk_security::token::LOCAL_SYSTEM, false)
-        || tok.has_sid(&nk_security::token::ADMINISTRATORS, false)
-        || tok.privilege_enabled(nk_security::token::SE_LOAD_DRIVER_PRIVILEGE)
+    tok.has_sid(&crate::lib::security::token::LOCAL_SYSTEM, false)
+        || tok.has_sid(&crate::lib::security::token::ADMINISTRATORS, false)
+        || tok.privilege_enabled(crate::lib::security::token::SE_LOAD_DRIVER_PRIVILEGE)
 }
 
 fn valid_object_id(id: &str) -> bool {

@@ -1,12 +1,12 @@
 //! arm64 reading of the ACPI MADT: the GIC.
 
 use crate::hal::platform::MAX_CPUS;
-use nk_hal::arm::MPIDR_AFFINITY;
-pub(crate) use nk_hal::arm::usable_cpu;
+use crate::lib::hal::arm::MPIDR_AFFINITY;
+pub(crate) use crate::lib::hal::arm::usable_cpu;
 
-/// Where the interrupt controllers are (`nk_hal::arm`): room for one
+/// Where the interrupt controllers are (`crate::lib::hal::arm`): room for one
 /// stretch of redistributors per processor.
-pub(crate) type Controllers = nk_hal::arm::Controllers<MAX_CPUS>;
+pub(crate) type Controllers = crate::lib::hal::arm::Controllers<MAX_CPUS>;
 
 /// MPIDR affinity of the processor running this code.
 pub(crate) fn current_cpu_id() -> u64 {
@@ -34,7 +34,7 @@ pub(crate) struct Firmware {
     /// names one.
     pub virtual_timer: Option<u32>,
     /// How to ask firmware to start a processor.
-    pub psci: Option<nk_acpi::Psci>,
+    pub psci: Option<crate::lib::acpi::Psci>,
     /// The console UART, where firmware says it is a PL011 in memory
     /// with an interrupt: the physical address of its registers, and
     /// the interrupt.
@@ -67,13 +67,13 @@ pub(crate) fn controller_mmio_ranges(
 /// Read it from the ACPI tables `find` returns.
 pub(crate) fn firmware(find: impl Fn(&[u8; 4]) -> Option<alloc::vec::Vec<u8>>) -> Firmware {
     Firmware {
-        virtual_timer: find(b"GTDT").and_then(|t| nk_acpi::virtual_timer_interrupt(&t)),
-        psci: find(b"FACP").and_then(|t| nk_acpi::psci(&t)),
+        virtual_timer: find(b"GTDT").and_then(|t| crate::lib::acpi::virtual_timer_interrupt(&t)),
+        psci: find(b"FACP").and_then(|t| crate::lib::acpi::psci(&t)),
         console: find(b"SPCR").and_then(|table| {
             /// SPCR interface type: ARM PL011.
             const PL011: u8 = 3;
-            let uart = nk_acpi::spcr(&table).filter(|s| s.mmio && s.interface == PL011)?;
-            Some((uart.address, nk_acpi::spcr_interrupt(&table)?))
+            let uart = crate::lib::acpi::spcr(&table).filter(|s| s.mmio && s.interface == PL011)?;
+            Some((uart.address, crate::lib::acpi::spcr_interrupt(&table)?))
         }),
     }
 }

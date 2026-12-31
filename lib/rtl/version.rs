@@ -301,6 +301,7 @@ impl Sha1 {
 /// `(Data1, Data2, Data3, Data4)` and an iterator of input byte chunks.
 ///
 /// Returns `(Data1, Data2, Data3, Data4)` with zero heap allocation.
+#[cfg(test)]
 pub fn generate_class5_guid(
     namespace: (u32, u16, u16, [u8; 8]),
     input: &[u8],

@@ -49,7 +49,7 @@ pub(crate) struct ProcessConfig {
     /// `ProcessPriorityClass`: low byte = Foreground (`0`/`1`), high byte = PriorityClass (`1..=6`, default `2`).
     pub priority_class: u16,
     /// `ProcessDefaultHardErrorMode` (class 12); a child starts with its
-    /// parent's. `nk_executive::harderror` says which bits matter.
+    /// parent's. `crate::lib::executive::harderror` says which bits matter.
     pub default_hard_error_mode: u32,
     /// `ProcessBreakOnTermination` (class 29).
     pub break_on_termination: u32,
@@ -94,7 +94,7 @@ pub(crate) struct Process {
     space: Option<AddressSpace>,
     /// Per-process user-mode metadata (`BootOnce` written at most once during
     /// user-process setup; dropped automatically by `Process`'s `Drop` glue).
-    user: nk_kcore::BootOnce<alloc::boxed::Box<super::user::UserProcessState>>,
+    user: crate::lib::kcore::BootOnce<alloc::boxed::Box<super::user::UserProcessState>>,
     /// Process Win32 callout state (`0` = uninitialized, `1` = in progress,
     /// `2` = initialized, `3` = exited). Distinct from `EPROCESS.Win32Process`,
     /// which `win32kfull!NtUserNotifyProcessCreate` may pre-populate with a
@@ -154,11 +154,12 @@ impl Process {
         self.primary_group
     }
 
-    /// Default [`nk_kcore::topology::GroupAffinity`] for threads created in this process.
+    /// Default [`crate::lib::kcore::topology::GroupAffinity`] for threads
+    /// created in this process.
     #[inline]
-    pub(crate) fn primary_group_affinity(&self) -> nk_kcore::topology::GroupAffinity {
+    pub(crate) fn primary_group_affinity(&self) -> crate::lib::kcore::topology::GroupAffinity {
         let g = self.primary_group;
-        nk_kcore::topology::GroupAffinity::new(g, crate::kcore::smp::online_group(g))
+        crate::lib::kcore::topology::GroupAffinity::new(g, crate::kcore::smp::online_group(g))
     }
 
     /// Take an owned [`object::ObRef<Process>`] on this live `Process`.
@@ -815,9 +816,9 @@ impl Drop for EmptyTableGuard {
 
 pub(crate) fn init(time: u64, winpe: bool) -> Result<(), &'static str> {
     let sys_token = if winpe {
-        nk_security::token::Token::system_winpe()
+        crate::lib::security::token::Token::system_winpe()
     } else {
-        nk_security::token::Token::system()
+        crate::lib::security::token::Token::system()
     };
     let token = crate::security::token::create(sys_token)
         .ok_or("no memory for the System process's token")?;
@@ -829,7 +830,7 @@ pub(crate) fn init(time: u64, winpe: bool) -> Result<(), &'static str> {
         Process {
             object: object::Opaque::zeroed(),
             space: Some(crate::memory::space::AddressSpace::for_system()),
-            user: nk_kcore::BootOnce::new(),
+            user: crate::lib::kcore::BootOnce::new(),
             win32_callout_state: core::sync::atomic::AtomicU8::new(0),
             win32_init_owner: AtomicPtr::new(core::ptr::null_mut()),
             seq,
@@ -929,7 +930,7 @@ pub(crate) fn create_minimal_unpublished(
         Process {
             object: object::Opaque::zeroed(),
             space: Some(space),
-            user: nk_kcore::BootOnce::new(),
+            user: crate::lib::kcore::BootOnce::new(),
             win32_callout_state: core::sync::atomic::AtomicU8::new(0),
             win32_init_owner: AtomicPtr::new(core::ptr::null_mut()),
             seq,
@@ -1720,8 +1721,8 @@ mod embedded_tests {
         // F4: per-process handle table isolation, OBJ_INHERIT duplication, and
         // clean process teardown with zero pool leak.
         {
+            use crate::lib::object::handles::Attributes;
             use crate::memory::pool;
-            use nk_object::handles::Attributes;
 
             let blocks = || pool::usage().blocks - handle::storage().0;
             let before = blocks();
@@ -2006,9 +2007,9 @@ mod embedded_tests {
 
         // F7: two isolated address spaces mapped at the same low-half VA, nested
         // attach/detach, firmware CR3 save/restore, and leak-free teardown.
+        use crate::lib::memory::pt::Prot;
         use crate::memory::{self, pool};
         use crate::object::handle;
-        use nk_memory::pt::Prot;
 
         const TEST_VA: u64 = 0x2000_0000;
         let frames_before = memory::free_frame_count();

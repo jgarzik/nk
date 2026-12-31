@@ -5,8 +5,8 @@
 //! `_CM_KEY_SECURITY` (`sk`), and `_CM_BIG_DATA` (`db`). Every bin is a
 //! 4 KiB multiple and cells never cross bin boundaries.
 
-use crate::regf::{BASE_BLOCK, BIG_SEGMENT, KEY_SYM_LINK, checksum, lh_hash};
-use crate::{Error, Hive, KeyId};
+use crate::lib::registry::regf::{BASE_BLOCK, BIG_SEGMENT, KEY_SYM_LINK, checksum, lh_hash};
+use crate::lib::registry::{Error, Hive, KeyId};
 use alloc::vec::Vec;
 
 const NIL: u32 = u32::MAX;
@@ -513,9 +513,9 @@ pub fn save(hive: &Hive, root: KeyId, sequence: u32) -> Result<Vec<u8>, SaveErro
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::import;
-    use crate::regf::Regf;
-    use crate::writer::{big_data, sample, w};
+    use crate::lib::registry::import;
+    use crate::lib::registry::regf::Regf;
+    use crate::lib::registry::writer::{big_data, sample, w};
 
     fn snapshot_tree(hive: &Hive, key: KeyId, indent: usize, out: &mut Vec<alloc::string::String>) {
         let info = hive.info(key).unwrap();
@@ -597,7 +597,6 @@ mod tests {
     fn roundtrip_system_hiv_fixture() {
         let fixture_path: std::path::PathBuf = [
             env!("CARGO_MANIFEST_DIR"),
-            "..",
             "..",
             "target",
             "fixtures",

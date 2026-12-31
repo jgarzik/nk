@@ -2,11 +2,11 @@
 
 #![allow(non_snake_case)]
 use super::super::string::Wide;
+use crate::lib::rtl::gen83;
 use alloc::vec::Vec;
 use nk_ntabi::io::UNICODE_STRING;
 use nk_ntabi::rtl::GENERATE_NAME_CONTEXT;
 use nk_ntabi::status::*;
-use nk_rtl::gen83;
 
 /// `RtlGenerate8dot3Name`: the context, which the caller zeroed before
 /// its first call for this long name, carries the base, the extension

@@ -4,8 +4,8 @@
 //! level 0 in bits 0-7, level 1 in 8-15, level 2 in 16-23 and level 3 in
 //! bits 32-39.
 
+use crate::lib::acpi::{Cpu, Madt, MadtEntry};
 use core::fmt;
-use nk_acpi::{Cpu, Madt, MadtEntry};
 
 /// The priority of interrupts that run at IRQL `level` (0 to 15), which
 /// is also the mask value that holds them back. A higher IRQL is a
@@ -234,8 +234,8 @@ mod tests {
         assert_eq!(route_to(0x12_0034_5678), 0x12_0034_5678);
     }
 
-    use crate::table;
-    use nk_acpi::madt;
+    use crate::lib::acpi::madt;
+    use crate::lib::hal::table;
 
     fn controllers<const N: usize>(entries: &[Vec<u8>]) -> Controllers<N> {
         let bytes = table::madt(0, entries);

@@ -12,13 +12,13 @@
 
 use crate::arch;
 use crate::io::{device, driver, irp};
+use crate::lib::kcore::BootOncePtr;
+use crate::lib::pnp::resources::{IoDescriptor, IoList, Partial, Requirements, ResourceList};
 use crate::memory::pool;
 use crate::pnp::root::{complete, complete_unchanged, pool_string, relations_of_raw};
-use nk_kcore::BootOncePtr;
 use nk_ntabi::io::*;
 use nk_ntabi::pnp::*;
 use nk_ntabi::status::*;
-use nk_pnp::resources::{IoDescriptor, IoList, Partial, Requirements, ResourceList};
 
 /// The service name of the HAL's driver, as Windows names it.
 const SERVICE: &str = "ACPI_HAL";

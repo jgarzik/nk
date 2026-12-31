@@ -16,7 +16,7 @@
 //!   set, bits 16-63 the address of its subsection;
 //! - protection, in the invalid forms: bits 5-9.
 
-use crate::addr::{Pfn, ProtoPte};
+use crate::lib::memory::addr::{Pfn, ProtoPte};
 
 /// Windows' protection code for read-write pages (`MM_READWRITE`).
 pub const MM_READWRITE: u64 = 4;
@@ -36,11 +36,14 @@ const PROT_MASK: u64 = 0x1F << PROT_SHIFT;
 
 /// Software-available Copy-on-Write bit in a valid hardware PTE:
 /// bit 9 (AVL) on x86-64, bit 55 (SW) on arm64 (checked via `pt::Arch`).
+#[cfg_attr(target_arch = "aarch64", allow(dead_code, reason = "x86-64's"))]
 pub const X64_COW_BIT: u64 = 1 << 9;
+#[cfg_attr(target_arch = "x86_64", allow(dead_code, reason = "arm64's"))]
 pub const ARM64_COW_BIT: u64 = 1 << 55;
 /// Software-available write-watch bit in a valid arm64 leaf PTE (bit 56).
 /// Set together with `AP_RO` on clean writable pages in a `MEM_WRITE_WATCH`
 /// VAD so the next write faults, records the page, and restores write access.
+#[cfg_attr(target_arch = "x86_64", allow(dead_code, reason = "arm64's"))]
 pub const ARM64_WW_BIT: u64 = 1 << 56;
 
 /// Decoded state of a user-mode leaf PTE when bit 0 (`VALID`) is clear.

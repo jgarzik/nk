@@ -4,8 +4,8 @@
 
 use super::super::resource::*;
 use crate::kcore::thread;
+use crate::lib::executive::resource::Shared;
 use core::mem::MaybeUninit;
-use nk_executive::resource::Shared;
 use nk_ntabi::ex::ERESOURCE;
 use nk_ntabi::status::{NTSTATUS, STATUS_SUCCESS};
 

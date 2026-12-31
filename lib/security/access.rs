@@ -55,16 +55,16 @@
 //! ["How DACLs control access to an object"]: https://learn.microsoft.com/en-us/windows/win32/secauthz/how-dacls-control-access-to-an-object
 //! [SeAccessCheck]: https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-seaccesscheck
 
-use crate::acl::{
+use crate::lib::security::acl::{
     ACCESS_DENIED_ACE, INHERIT_ONLY_ACE, SYSTEM_MANDATORY_LABEL_NO_EXECUTE_UP,
     SYSTEM_MANDATORY_LABEL_NO_READ_UP, SYSTEM_MANDATORY_LABEL_NO_WRITE_UP,
     SYSTEM_MANDATORY_LABEL_VALID_MASK, aces,
 };
-use crate::token::{
+use crate::lib::security::token::{
     Luid, OWNER_RIGHTS, SE_SECURITY_PRIVILEGE, SE_TAKE_OWNERSHIP_PRIVILEGE, SECURITY_IMPERSONATION,
     SECURITY_MANDATORY_MEDIUM_RID, TOKEN_MANDATORY_POLICY_NO_WRITE_UP, Token,
 };
-use crate::{ACCESS_ALLOWED_ACE, Parts, acl_used};
+use crate::lib::security::{ACCESS_ALLOWED_ACE, Parts, acl_used};
 use alloc::vec::Vec;
 
 /// Access rights every object type has (`ACCESS_MASK`).
@@ -125,7 +125,8 @@ pub enum Status {
 /// One question for the access check.
 #[derive(Debug, Clone, Copy)]
 pub struct Request<'a> {
-    /// The token that asks: see `subject_token`.
+    /// The token that asks: the client's while the subject impersonates
+    /// one, else its process's.
     pub token: &'a Token,
     /// The level at which the subject impersonates
     /// (`SECURITY_SUBJECT_CONTEXT.ImpersonationLevel`), when `token` is
@@ -151,12 +152,6 @@ pub struct Outcome {
     /// The privileges that granted a right, for the caller's
     /// `PRIVILEGE_SET`.
     pub privileges: Vec<Luid>,
-}
-
-/// The token an access check is made against: the client's while a
-/// thread impersonates, else the process's (`SECURITY_SUBJECT_CONTEXT`).
-pub fn subject_token<'a>(client: Option<&'a Token>, primary: &'a Token) -> &'a Token {
-    client.unwrap_or(primary)
 }
 
 /// Extract the effective mandatory integrity `(level_rid, policy_mask)` of
@@ -232,7 +227,7 @@ fn mandatory_allowed_mask(token: &Token, descriptor: &Parts<'_>, mapping: &Gener
 pub fn access_check_mapped(request: &Request<'_>) -> Outcome {
     let descriptor = request.descriptor.present();
     let mapped_dacl = match descriptor.dacl {
-        Some(dacl) => match crate::acl::applied(dacl, &request.mapping) {
+        Some(dacl) => match crate::lib::security::acl::applied(dacl, &request.mapping) {
             Some(acl) => Some(acl),
             None => {
                 return Outcome {
@@ -505,9 +500,9 @@ pub fn access_check(request: &Request<'_>) -> Outcome {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::SE_DACL_PRESENT;
-    use crate::acl::tests::{entry, list};
-    use crate::token::{
+    use crate::lib::security::SE_DACL_PRESENT;
+    use crate::lib::security::acl::tests::{entry, list};
+    use crate::lib::security::token::{
         Privilege, SE_GROUP_ENABLED, SE_GROUP_MANDATORY, SE_GROUP_USE_FOR_DENY_ONLY,
         SE_PRIVILEGE_ENABLED, SECURITY_IDENTIFICATION, SidAndAttributes, WORLD,
     };
@@ -545,7 +540,7 @@ mod tests {
 
     /// S-1-5-21-1-2-3-`rid`.
     const fn account(rid: u32) -> [u8; 28] {
-        let (bytes, _) = crate::sid(5, &[21, 1, 2, 3, rid]);
+        let (bytes, _) = crate::lib::security::sid(5, &[21, 1, 2, 3, rid]);
         let mut out = [0u8; 28];
         let mut i = 0;
         while i < 28 {
@@ -1257,14 +1252,14 @@ mod tests {
     fn token(who: &Who) -> Token {
         let mut token = Token::system();
         token.user = SidAndAttributes {
-            sid: crate::Sid::from_slice(who.user).unwrap(),
+            sid: crate::lib::security::Sid::from_slice(who.user).unwrap(),
             attributes: 0,
         };
         token.groups = who
             .groups
             .iter()
             .map(|&(sid, attributes)| SidAndAttributes {
-                sid: crate::Sid::from_slice(sid).unwrap(),
+                sid: crate::lib::security::Sid::from_slice(sid).unwrap(),
                 attributes,
             })
             .collect();
@@ -1274,7 +1269,7 @@ mod tests {
             .map(|&(luid, attributes)| Privilege { luid, attributes })
             .collect();
         if let Some(level) = who.impersonation {
-            token.token_type = crate::token::TokenType::Impersonation;
+            token.token_type = crate::lib::security::token::TokenType::Impersonation;
             token.impersonation_level = level;
         }
         token
@@ -1378,18 +1373,11 @@ mod tests {
     fn the_accounts_of_the_table_are_sids() {
         assert_eq!(&account(1001)[..], ALICE);
         for sid in [ALICE, BOB, STAFF, DISABLED, DENY_ONLY] {
-            assert_eq!(crate::valid_sid(sid), Some(28));
+            assert_eq!(crate::lib::security::valid_sid(sid), Some(28));
         }
         // S-1-5-21-1-2-3-1002.
         assert_eq!(BOB[..12], [1, 5, 0, 0, 0, 0, 0, 5, 21, 0, 0, 0]);
         assert_eq!(BOB[24..], [0xEA, 3, 0, 0]);
-    }
-
-    #[test]
-    fn the_subject_is_the_client_while_impersonating() {
-        let (primary, client) = (Token::system(), token(IMPERSONATED));
-        assert_eq!(subject_token(None, &primary), &primary);
-        assert_eq!(subject_token(Some(&client), &primary), &client);
     }
 
     #[test]
@@ -1409,7 +1397,7 @@ mod tests {
     fn restricted_token_dual_pass_and_write_restricted() {
         let mut restricted = token(PLAIN);
         restricted.restricted_sids.push(SidAndAttributes {
-            sid: crate::Sid::from_slice(STAFF).unwrap(),
+            sid: crate::lib::security::Sid::from_slice(STAFF).unwrap(),
             attributes: SE_GROUP_ENABLED,
         });
         // DACL grants ALICE read(1)|write(2), STAFF read(1) only.
@@ -1498,14 +1486,14 @@ mod tests {
         let mut disjoint = token(PLAIN);
         disjoint.apply_restricted_sids(
             vec![SidAndAttributes {
-                sid: crate::Sid::from_slice(STAFF).unwrap(),
+                sid: crate::lib::security::Sid::from_slice(STAFF).unwrap(),
                 attributes: SE_GROUP_ENABLED,
             }],
             false,
         );
         disjoint.apply_restricted_sids(
             vec![SidAndAttributes {
-                sid: crate::Sid::from_slice(BOB).unwrap(),
+                sid: crate::lib::security::Sid::from_slice(BOB).unwrap(),
                 attributes: SE_GROUP_ENABLED,
             }],
             false,
@@ -1517,12 +1505,12 @@ mod tests {
 
     #[test]
     fn mandatory_integrity_control_enforces_policies() {
-        use crate::SE_SACL_PRESENT;
-        use crate::acl::{
+        use crate::lib::security::SE_SACL_PRESENT;
+        use crate::lib::security::acl::{
             SYSTEM_MANDATORY_LABEL_ACE, SYSTEM_MANDATORY_LABEL_NO_EXECUTE_UP,
             SYSTEM_MANDATORY_LABEL_NO_READ_UP, SYSTEM_MANDATORY_LABEL_NO_WRITE_UP,
         };
-        use crate::token::{
+        use crate::lib::security::token::{
             HIGH_LABEL, LOW_LABEL, SECURITY_MANDATORY_HIGH_RID, SECURITY_MANDATORY_LOW_RID,
             SECURITY_MANDATORY_MEDIUM_RID, SYSTEM_LABEL, TOKEN_MANDATORY_POLICY_NO_WRITE_UP,
             TOKEN_MANDATORY_POLICY_OFF,
@@ -1735,17 +1723,25 @@ mod tests {
 
     #[test]
     fn appcontainer_sandbox_enforces_package_parent_and_capabilities() {
-        use crate::SE_SACL_PRESENT;
-        use crate::acl::{SYSTEM_MANDATORY_LABEL_ACE, SYSTEM_MANDATORY_LABEL_NO_WRITE_UP};
-        use crate::token::{ALL_APPLICATION_PACKAGES, LOW_LABEL, SECURITY_MANDATORY_LOW_RID};
+        use crate::lib::security::SE_SACL_PRESENT;
+        use crate::lib::security::acl::{
+            SYSTEM_MANDATORY_LABEL_ACE, SYSTEM_MANDATORY_LABEL_NO_WRITE_UP,
+        };
+        use crate::lib::security::token::{
+            ALL_APPLICATION_PACKAGES, LOW_LABEL, SECURITY_MANDATORY_LOW_RID,
+        };
 
-        let parent_pkg = crate::Sid::new(15, &[2, 10, 20, 30, 40, 50, 60, 70]).unwrap();
-        let child_pkg = crate::Sid::new(15, &[2, 10, 20, 30, 40, 50, 60, 70, 1, 2, 3, 4]).unwrap();
-        let other_pkg = crate::Sid::new(15, &[2, 99, 20, 30, 40, 50, 60, 70]).unwrap();
-        let cap_net = crate::Sid::new(15, &[3, 1]).unwrap();
-        let cap_disabled = crate::Sid::new(15, &[3, 2]).unwrap();
+        let parent_pkg =
+            crate::lib::security::Sid::new(15, &[2, 10, 20, 30, 40, 50, 60, 70]).unwrap();
+        let child_pkg =
+            crate::lib::security::Sid::new(15, &[2, 10, 20, 30, 40, 50, 60, 70, 1, 2, 3, 4])
+                .unwrap();
+        let other_pkg =
+            crate::lib::security::Sid::new(15, &[2, 99, 20, 30, 40, 50, 60, 70]).unwrap();
+        let cap_net = crate::lib::security::Sid::new(15, &[3, 1]).unwrap();
+        let cap_disabled = crate::lib::security::Sid::new(15, &[3, 2]).unwrap();
 
-        let make_ac = |pkg: &crate::Sid, caps: Vec<SidAndAttributes>| {
+        let make_ac = |pkg: &crate::lib::security::Sid, caps: Vec<SidAndAttributes>| {
             let mut t = token(PLAIN);
             t.set_integrity_level(SECURITY_MANDATORY_LOW_RID);
             t.is_appcontainer = true;
@@ -1934,7 +1930,7 @@ mod tests {
             all: 0x001F_0003,
         };
         let mut tok = token(PLAIN);
-        tok.set_integrity_level(crate::token::SECURITY_MANDATORY_SYSTEM_RID);
+        tok.set_integrity_level(crate::lib::security::token::SECURITY_MANDATORY_SYSTEM_RID);
 
         let check_mask = |ace_mask: u32, mapped: bool| {
             let acl = dacl(&[(0, 0, ace_mask, ALICE)]);

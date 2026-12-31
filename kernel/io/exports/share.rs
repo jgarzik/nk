@@ -3,7 +3,7 @@
 #![allow(non_snake_case)]
 
 use super::super::share::*;
-use nk_io::share::{self, Counts, LinkCounts, Open};
+use crate::lib::io::share::{self, Counts, LinkCounts, Open};
 use nk_ntabi::io::{FILE_OBJECT, LINK_SHARE_ACCESS, SHARE_ACCESS};
 use nk_ntabi::status::{
     NTSTATUS, STATUS_INVALID_PARAMETER, STATUS_SHARING_VIOLATION, STATUS_SUCCESS,

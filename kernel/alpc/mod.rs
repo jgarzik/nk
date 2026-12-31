@@ -1,7 +1,7 @@
 //! Kernel Advanced Local Procedure Call (ALPC) and legacy LPC subsystem.
 //!
 //! Backs `ALPC_PORT_TYPE` ("ALPC Port") objects on top of the parameterized
-//! [`nk_alpc::Engine`], integrates with `kernel/io/completion.rs` for
+//! [`crate::lib::alpc::Engine`], integrates with `kernel/io/completion.rs` for
 //! `ntdll!TpAllocAlpcCompletion` (`AlpcAssociateCompletionPortInformation`),
 //! and provides all 23 `NtAlpc*` and legacy `Nt*Port` / `Lpc*` services.
 //!
@@ -67,15 +67,15 @@ impl Drop for KernelPort {
         close_port(self.obj.id);
     }
 }
+use crate::lib::alpc::{AlpcError, Engine, PortId, RemovedPort, Wake};
+use crate::lib::object::handles::Attributes;
 use crate::rt::TryArc;
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::vec::Vec;
 use core::ffi::c_void;
-use nk_alpc::{AlpcError, Engine, PortId, RemovedPort, Wake};
 use nk_ntabi::ke::KSEMAPHORE;
 use nk_ntabi::ob::{Handle, OBJ_INHERIT};
 use nk_ntabi::status::*;
-use nk_object::handles::Attributes;
 
 pub(super) const PAGE_READWRITE: u32 = 0x04;
 pub(super) const SECTION_MAP_WRITE: u32 = 0x0002;
@@ -119,9 +119,10 @@ pub(super) type KernelEngine = Engine<
     IocpTarget,
     CallbackTarget,
 >;
-pub(super) type KernelMessage = nk_alpc::Message<Option<CapturedSender>, OwnedTransfer>;
+pub(super) type KernelMessage = crate::lib::alpc::Message<Option<CapturedSender>, OwnedTransfer>;
 pub(super) type KernelWake = Wake<TryArc<WaiterEvent>, IocpTarget, CallbackTarget>;
-pub(super) type KernelReplyOutcome = nk_alpc::ReplyOutcome<Option<CapturedSender>, OwnedTransfer>;
+pub(super) type KernelReplyOutcome =
+    crate::lib::alpc::ReplyOutcome<Option<CapturedSender>, OwnedTransfer>;
 pub(super) type KernelRemovedPort = RemovedPort<
     PortMeta,
     Option<CapturedSender>,
@@ -158,7 +159,7 @@ impl WaiterEvent {
             if due == 0 {
                 0
             } else {
-                nk_kcore::wait::deadline(due, crate::kcore::time::system_time())
+                crate::lib::kcore::wait::deadline(due, crate::kcore::time::system_time())
             }
         });
         self.ev.as_ref().wait_as(deadline, mode, alertable) as NTSTATUS
@@ -184,7 +185,7 @@ pub(crate) struct AlpcPort {
     pub(super) id: PortId,
     pub(super) owner_pid: usize,
     owner_sid_len: u8,
-    owner_sid: [u8; nk_security::SID_MAX_SIZE],
+    owner_sid: [u8; crate::lib::security::SID_MAX_SIZE],
     /// Creator's effective token captured at port creation for evaluating
     /// `NtAlpcConnectPortEx`'s `ServerSecurityRequirements` DACL.
     creator_token: Option<ObRef<crate::security::token::TokenBody>>,
@@ -204,7 +205,7 @@ impl AlpcPort {
             .creator_token
             .as_ref()
             .map(|t| t.snapshot())
-            .unwrap_or_else(nk_security::token::Token::system);
+            .unwrap_or_else(crate::lib::security::token::Token::system);
         server_meets(snap, &sd.parts())
     }
 }
@@ -219,15 +220,16 @@ impl AlpcPort {
 /// `GENERIC_WRITE` or `GENERIC_ALL` is enough, one granting
 /// `GENERIC_EXECUTE` is not.
 pub(crate) fn server_meets(
-    server: nk_security::token::Token,
-    requirements: &nk_security::Parts<'_>,
+    server: crate::lib::security::token::Token,
+    requirements: &crate::lib::security::Parts<'_>,
 ) -> bool {
-    const MAPPING: nk_security::access::GenericMapping = nk_security::access::GenericMapping {
-        read: 0x0002_0001,
-        write: 0x0001_0001,
-        execute: 0x0002_0000,
-        all: PORT_ALL_ACCESS,
-    };
+    const MAPPING: crate::lib::security::access::GenericMapping =
+        crate::lib::security::access::GenericMapping {
+            read: 0x0002_0001,
+            write: 0x0001_0001,
+            execute: 0x0002_0000,
+            all: PORT_ALL_ACCESS,
+        };
     let Ok(dacl) = requirements
         .dacl()
         .map(|dacl| mapped_acl(dacl, &MAPPING))
@@ -235,7 +237,7 @@ pub(crate) fn server_meets(
     else {
         return false;
     };
-    let Ok(judged) = nk_security::Parts::try_from_slices(
+    let Ok(judged) = crate::lib::security::Parts::try_from_slices(
         requirements.control(),
         requirements.owner(),
         requirements.group(),
@@ -244,16 +246,17 @@ pub(crate) fn server_meets(
     ) else {
         return false;
     };
-    let outcome = nk_security::access::access_check(&nk_security::access::Request {
-        token: &server,
-        impersonation_level: None,
-        descriptor: &judged,
-        desired: PORT_CONNECT,
-        previously_granted: 0,
-        mapping: MAPPING,
-        kernel_mode: false,
-    });
-    outcome.status == nk_security::access::Status::Success
+    let outcome =
+        crate::lib::security::access::access_check(&crate::lib::security::access::Request {
+            token: &server,
+            impersonation_level: None,
+            descriptor: &judged,
+            desired: PORT_CONNECT,
+            previously_granted: 0,
+            mapping: MAPPING,
+            kernel_mode: false,
+        });
+    outcome.status == crate::lib::security::access::Status::Success
 }
 
 /// A copy of the access control list `acl` in which no allow or deny entry
@@ -261,18 +264,18 @@ pub(crate) fn server_meets(
 /// stands for.
 fn mapped_acl(
     acl: &[u8],
-    mapping: &nk_security::access::GenericMapping,
+    mapping: &crate::lib::security::access::GenericMapping,
 ) -> Result<Vec<u8>, NtError> {
     /// The mask's place in an entry, after the entry's four-byte header.
     const MASK: core::ops::Range<usize> = 4..8;
     let mut copy = crate::rt::try_clone_slice(acl)?;
     // The entries follow the list's eight-byte header.
     let mut at = size_of::<u64>();
-    for ace in nk_security::acl::aces(acl) {
+    for ace in crate::lib::security::acl::aces(acl) {
         if let Some((mask, _)) = ace.basic()
             && let Some(slot) = copy.get_mut(at + MASK.start..at + MASK.end)
         {
-            let mapped = nk_security::access::map_generic(mask, mapping);
+            let mapped = crate::lib::security::access::map_generic(mask, mapping);
             slot.copy_from_slice(&mapped.to_le_bytes());
         }
         at += ace.bytes.len();
@@ -357,7 +360,8 @@ pub(super) struct SecCtx {
     pub(super) impersonation_level: u32,
 }
 
-/// Kernel metadata owned directly by each [`nk_alpc::Engine`] port entry.
+/// Kernel metadata owned directly by each [`crate::lib::alpc::Engine`] port
+/// entry.
 ///
 /// Returned by [`Engine::remove_port`] on port deletion so every `ObRef`
 /// (sections, security contexts, IOCP, callback) drops outside `STATE.lock()`.
@@ -945,7 +949,6 @@ pub(super) fn alpc_err(e: AlpcError) -> NtError {
         AlpcError::MessageNotFound => nk_ntabi::nt_err!(STATUS_MESSAGE_NOT_FOUND),
         AlpcError::MessageTooLong => nk_ntabi::nt_err!(STATUS_PORT_MESSAGE_TOO_LONG),
         AlpcError::ReplyMismatch => nk_ntabi::nt_err!(STATUS_REPLY_MESSAGE_MISMATCH),
-        AlpcError::NotFound => nk_ntabi::nt_err!(STATUS_NOT_FOUND),
         AlpcError::NoMemory | AlpcError::QuotaExceeded => {
             nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES)
         }
@@ -1156,7 +1159,7 @@ pub(super) fn finish_removed_port(removed: KernelRemovedPort, ready_wakes: Vec<R
 
 /// Remove `port_id` from `STATE` and drain all owned references and wakes
 /// cleanly outside `STATE.lock()`.
-pub(super) fn rollback_port(port_id: PortId, pending_msg_id: Option<nk_alpc::MessageId>) {
+pub(super) fn rollback_port(port_id: PortId, pending_msg_id: Option<crate::lib::alpc::MessageId>) {
     let (removed, ready_wakes, abandoned) = {
         let mut st = STATE.lock();
         let ab = pending_msg_id.map(|mid| st.engine.abandon_pending(mid));
@@ -1185,7 +1188,7 @@ pub(super) fn alloc_port_object(
     waitable: bool,
 ) -> Result<ObRef<AlpcPort>, NtError> {
     let pid = process::process::current_pid();
-    let mut owner_sid = [0u8; nk_security::SID_MAX_SIZE];
+    let mut owner_sid = [0u8; crate::lib::security::SID_MAX_SIZE];
     // Use the server process's primary token rather than any thread
     // impersonation token so an unprivileged server impersonating a client at
     // `SecurityIdentification` / `SecurityAnonymous` cannot spoof its identity.
@@ -1193,8 +1196,8 @@ pub(super) fn alloc_port_object(
     let sid_src = creator_token
         .as_ref()
         .map(|tok| tok.token().user.sid.clone())
-        .unwrap_or_else(|| nk_security::token::Token::system().user.sid);
-    let sid_len = sid_src.len().min(nk_security::SID_MAX_SIZE);
+        .unwrap_or_else(|| crate::lib::security::token::Token::system().user.sid);
+    let sid_len = sid_src.len().min(crate::lib::security::SID_MAX_SIZE);
     owner_sid[..sid_len].copy_from_slice(&sid_src[..sid_len]);
     let ready = crate::kcore::Event::try_boxed(crate::kcore::EventKind::Notification, false)?;
     let init = object::InitPinned::infallible(

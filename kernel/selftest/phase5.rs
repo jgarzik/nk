@@ -6,9 +6,9 @@
 
 #![deny(unsafe_code)]
 
+use crate::lib::bootinfo::BootInfo;
 use crate::loader;
 use crate::test::{Group, Report};
-use nk_bootinfo::BootInfo;
 
 pub(super) static GROUP: Group = Group {
     names: &["phase5.nvme", "phase5.serial", "phase5.usb"],

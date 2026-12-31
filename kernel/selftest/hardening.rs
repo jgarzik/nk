@@ -7,8 +7,8 @@
 //! teardown + handle-table closure, exact-slot handle inheritance, and persisted
 //! process/thread/file information classes.
 
+use crate::lib::bootinfo::BootInfo;
 use crate::test::{Group, Report};
-use nk_bootinfo::BootInfo;
 
 pub(super) static GROUP: Group = Group {
     names: &["user.hardening"],
@@ -104,6 +104,10 @@ mod x64 {
     use crate::arch;
     use crate::io::{irp, mdl};
     use crate::kcore::{thread, wait};
+    use crate::lib::memory::pfn::Location;
+    use crate::lib::memory::protect::*;
+    use crate::lib::memory::pt::Prot;
+    use crate::lib::object::handles::Attributes;
     use crate::memory;
     use crate::object::{handle, object};
     use crate::process::{process, user as ps_user};
@@ -114,9 +118,6 @@ mod x64 {
     use core::ffi::c_void;
     use core::mem::{MaybeUninit, size_of};
     use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
-    use nk_memory::pfn::Location;
-    use nk_memory::protect::*;
-    use nk_memory::pt::Prot;
     use nk_ntabi::io::*;
     use nk_ntabi::ke::KAPC_STATE;
     use nk_ntabi::mm::{
@@ -126,7 +127,6 @@ mod x64 {
     use nk_ntabi::seh::x64::{CONTEXT, CONTEXT_CONTROL};
     use nk_ntabi::status::*;
     use nk_ntabi::user::*;
-    use nk_object::handles::Attributes;
 
     const CODE_VA: u64 = 0x0040_0000;
     const DATA_VA: u64 = 0x0041_0000;
@@ -4665,7 +4665,7 @@ nk_harden_ss_end:
                     handle::open_with(
                         sec_obj.as_ptr().cast(),
                         0x0001,
-                        nk_object::handles::Attributes::default(),
+                        crate::lib::object::handles::Attributes::default(),
                         false,
                     )
                 }
@@ -4707,7 +4707,12 @@ nk_harden_ss_end:
                 )
                 .map_err(|_| "ref uport failed")?;
                 let no_access_port = uport_ob
-                    .open_handle_with_reason(0, nk_object::handles::Attributes::default(), false, 1)
+                    .open_handle_with_reason(
+                        0,
+                        crate::lib::object::handles::Attributes::default(),
+                        false,
+                        1,
+                    )
                     .map_err(|_| "open zero-access port handle failed")?;
                 let st_no_port = as_user_mode(|| {
                     crate::syscall::nt::NtAlpcDisconnectPort(
@@ -4751,7 +4756,7 @@ nk_harden_ss_end:
                 let ro_iocp = iocp_ob
                     .open_handle_with_reason(
                         crate::io::completion::IO_COMPLETION_QUERY_STATE,
-                        nk_object::handles::Attributes::default(),
+                        crate::lib::object::handles::Attributes::default(),
                         false,
                         1,
                     )
@@ -4850,7 +4855,7 @@ nk_harden_ss_end:
                     .ok_or("zero ALPC_PORT_ATTRIBUTES")?;
                 pa.SecurityQos.Length =
                     size_of::<nk_ntabi::se::SECURITY_QUALITY_OF_SERVICE>() as u32;
-                pa.SecurityQos.ImpersonationLevel = nk_alpc::SECURITY_IMPERSONATION;
+                pa.SecurityQos.ImpersonationLevel = crate::lib::alpc::SECURITY_IMPERSONATION;
                 pa.MaxMessageLength = 256;
                 let mut cli_port = nk_ntabi::ob::Handle::NULL;
                 // SAFETY: kernel-mode async connect (flags = 0 -> no SYNC_REQUEST).
@@ -5001,7 +5006,7 @@ nk_harden_ss_end:
                             let qos = nk_ntabi::se::SECURITY_QUALITY_OF_SERVICE {
                                 Length: size_of::<nk_ntabi::se::SECURITY_QUALITY_OF_SERVICE>()
                                     as u32,
-                                ImpersonationLevel: nk_alpc::SECURITY_IMPERSONATION,
+                                ImpersonationLevel: crate::lib::alpc::SECURITY_IMPERSONATION,
                                 ContextTrackingMode: 0,
                                 EffectiveOnly: 0,
                             };
@@ -5207,7 +5212,7 @@ nk_harden_ss_end:
                 };
                 let qos = nk_ntabi::se::SECURITY_QUALITY_OF_SERVICE {
                     Length: size_of::<nk_ntabi::se::SECURITY_QUALITY_OF_SERVICE>() as u32,
-                    ImpersonationLevel: nk_alpc::SECURITY_IMPERSONATION,
+                    ImpersonationLevel: crate::lib::alpc::SECURITY_IMPERSONATION,
                     ContextTrackingMode: 0,
                     EffectiveOnly: 0,
                 };
@@ -6165,7 +6170,7 @@ nk_harden_ss_end:
 
                     let qos = nk_ntabi::se::SECURITY_QUALITY_OF_SERVICE {
                         Length: size_of::<nk_ntabi::se::SECURITY_QUALITY_OF_SERVICE>() as u32,
-                        ImpersonationLevel: nk_alpc::SECURITY_IMPERSONATION,
+                        ImpersonationLevel: crate::lib::alpc::SECURITY_IMPERSONATION,
                         ContextTrackingMode: 1,
                         EffectiveOnly: 0,
                     };
@@ -6349,8 +6354,10 @@ nk_harden_ss_end:
     ///     `SeBackupPrivilege` + `FILE_WRITE_DATA` on `NtSaveKey`, exact mount-root
     ///     check on `NtUnloadKey2`, and live `NtAdjustPrivilegesToken` toggling.
     pub(super) fn check_registry_hardening() -> Result<(), &'static str> {
+        use crate::lib::security::token::{
+            SE_BACKUP_PRIVILEGE, SE_PRIVILEGE_ENABLED, SE_RESTORE_PRIVILEGE,
+        };
         use nk_ntabi::se::{LUID, LUID_AND_ATTRIBUTES};
-        use nk_security::token::{SE_BACKUP_PRIVILEGE, SE_PRIVILEGE_ENABLED, SE_RESTORE_PRIVILEGE};
 
         with_attached_proc(b"reg-hard", |_proc| {
             let ubuf = alloc_user_buf(4096)?;
@@ -6847,7 +6854,7 @@ nk_harden_ss_end:
                 crate::object::handle::open_with(
                     parent_proc.cast(),
                     0x0010_0000, // SYNCHRONIZE only
-                    nk_object::handles::Attributes::default(),
+                    crate::lib::object::handles::Attributes::default(),
                     false,
                 )
             } {
@@ -6931,7 +6938,7 @@ nk_harden_ss_end:
                 handle::open_with(
                     child_body,
                     0x0400, // PROCESS_QUERY_INFORMATION only
-                    nk_object::handles::Attributes::default(),
+                    crate::lib::object::handles::Attributes::default(),
                     false,
                 )
             }
@@ -6950,7 +6957,7 @@ nk_harden_ss_end:
                 handle::open_with(
                     child_body,
                     0x001F_FFFF,
-                    nk_object::handles::Attributes::default(),
+                    crate::lib::object::handles::Attributes::default(),
                     false,
                 )
             }
@@ -6996,7 +7003,7 @@ nk_harden_ss_end:
                 handle::open_with(
                     child_tok,
                     0x0008, // TOKEN_QUERY only (no TOKEN_ADJUST_SESSIONID)
-                    nk_object::handles::Attributes::default(),
+                    crate::lib::object::handles::Attributes::default(),
                     false,
                 )
             }
@@ -7006,7 +7013,7 @@ nk_harden_ss_end:
                 handle::open_with(
                     child_tok,
                     0x0108, // TOKEN_QUERY | TOKEN_ADJUST_SESSIONID
-                    nk_object::handles::Attributes::default(),
+                    crate::lib::object::handles::Attributes::default(),
                     false,
                 )
             }
@@ -7222,14 +7229,14 @@ nk_harden_ss_end:
             // SAFETY: readable user memory.
             let ev_h = unsafe { ev_slot.read() };
             let anon_tok =
-                crate::security::token::create(nk_security::token::Token::anonymous())
+                crate::security::token::create(crate::lib::security::token::Token::anonymous())
                     .ok_or("failed to create anonymous token for duplicate escalation test")?;
             let cur_thr = crate::kcore::thread::CurrentThread::current();
             crate::security::impersonate::set(
                 &cur_thr,
                 Some(crate::security::impersonate::Worn {
                     token: anon_tok.clone(),
-                    level: nk_security::token::SECURITY_IMPERSONATION,
+                    level: crate::lib::security::token::SECURITY_IMPERSONATION,
                     effective_only: false,
                     copy_on_open: false,
                 }),
@@ -7295,7 +7302,7 @@ nk_harden_ss_end:
                 }
             });
             let Some(anon_tok_sess) =
-                crate::security::token::create(nk_security::token::Token::anonymous())
+                crate::security::token::create(crate::lib::security::token::Token::anonymous())
             else {
                 let _ = as_user_mode(|| crate::syscall::nt::NtClose(dir_h));
                 return Err("create_anonymous for NtSetInformationObject failed");
@@ -7304,7 +7311,7 @@ nk_harden_ss_end:
                 &cur_thr,
                 Some(crate::security::impersonate::Worn {
                     token: anon_tok_sess.clone(),
-                    level: nk_security::token::SECURITY_IMPERSONATION,
+                    level: crate::lib::security::token::SECURITY_IMPERSONATION,
                     effective_only: false,
                     copy_on_open: false,
                 }),
@@ -7708,7 +7715,7 @@ nk_harden_ss_end:
                     Control: 1, // PRIVILEGE_SET_ALL_NECESSARY
                     Privilege: [LUID_AND_ATTRIBUTES {
                         Luid: LUID {
-                            LowPart: nk_security::token::SE_CHANGE_NOTIFY_PRIVILEGE as u32,
+                            LowPart: crate::lib::security::token::SE_CHANGE_NOTIFY_PRIVILEGE as u32,
                             HighPart: 0,
                         },
                         Attributes: 0,
@@ -7831,7 +7838,8 @@ nk_harden_ss_end:
             //     permissive SD allows upgrading SYNCHRONIZE -> EVENT_ALL_ACCESS,
             //     while restrictive SD denies it with `STATUS_ACCESS_DENIED`.
             let test_dup_sd = |sddl: &str, expect_ok: bool| -> Result<(), &'static str> {
-                let sd_bytes = nk_security::sddl::parse(sddl).map_err(|_| "sddl parse failed")?;
+                let sd_bytes =
+                    crate::lib::security::sddl::parse(sddl).map_err(|_| "sddl parse failed")?;
                 let sd_ptr = ubuf.wrapping_add(0x500);
                 let oa_ptr = ubuf.wrapping_add(0x600).cast::<OBJECT_ATTRIBUTES>();
                 let ev_out = ubuf.wrapping_add(0x640).cast::<nk_ntabi::ob::Handle>();
@@ -7891,7 +7899,7 @@ nk_harden_ss_end:
             // 12. `OBJ_OPENIF` on existing named Job, IoCompletion, and Timer
             //     objects must check caller access against the object's SD.
             {
-                let sd_bytes = nk_security::sddl::parse("O:SYG:SYD:P(A;;0x00100000;;;WD)")
+                let sd_bytes = crate::lib::security::sddl::parse("O:SYG:SYD:P(A;;0x00100000;;;WD)")
                     .map_err(|_| "sddl parse failed")?;
                 let sd_ptr = ubuf.wrapping_add(0x500);
                 let oa_ptr = ubuf.wrapping_add(0x600).cast::<OBJECT_ATTRIBUTES>();
@@ -8051,13 +8059,14 @@ nk_harden_ss_end:
                 unsafe { &*proc }.set_user_state(crate::testhooks::minimal_user_process_state());
                 let cur_thr = crate::kcore::thread::CurrentThread::current().ptr();
                 let unpriv_tok =
-                    crate::security::token::create(nk_security::token::Token::anonymous())
+                    crate::security::token::create(crate::lib::security::token::Token::anonymous())
                         .ok_or("failed to create anonymous token for hardening test")?;
                 // Prepare a SYSTEM-only directory + symlink to `\Device\Null` so we
                 // can verify an unprivileged UserMode `NtCreateTransactionManager`
                 // cannot open a privileged log path as KernelMode.
-                let tm_dir_sd = nk_security::sddl::parse("O:SYG:SYD:P(A;;0x000F000F;;;SY)")
-                    .map_err(|_| "sddl parse for TM log ACL test failed")?;
+                let tm_dir_sd =
+                    crate::lib::security::sddl::parse("O:SYG:SYD:P(A;;0x000F000F;;;SY)")
+                        .map_err(|_| "sddl parse for TM log ACL test failed")?;
                 let tm_dir_name: alloc::vec::Vec<u16> =
                     "\\BaseNamedObjects\\nk_tm_priv".encode_utf16().collect();
                 let tm_link_name: alloc::vec::Vec<u16> = "\\BaseNamedObjects\\nk_tm_priv\\log"
@@ -8216,7 +8225,7 @@ nk_harden_ss_end:
                         &*cur_thr,
                         Some(crate::security::impersonate::Worn {
                             token: unpriv_tok.clone(),
-                            level: nk_security::token::SECURITY_IMPERSONATION,
+                            level: crate::lib::security::token::SECURITY_IMPERSONATION,
                             effective_only: false,
                             copy_on_open: false,
                         }),
@@ -8296,7 +8305,7 @@ nk_harden_ss_end:
                     unsafe {
                         crate::syscall::nt::NtSetInformationThread(
                             nk_ntabi::ob::Handle::CURRENT_THREAD,
-                            nk_process::info::THREAD_PRIORITY,
+                            crate::lib::process::info::THREAD_PRIORITY,
                             prio_ptr.cast(),
                             4,
                         )
@@ -8396,7 +8405,7 @@ nk_harden_ss_end:
                     crate::object::handle::open_with(
                         process::system().cast(),
                         0x001F_FFFF,
-                        nk_object::handles::Attributes::default(),
+                        crate::lib::object::handles::Attributes::default(),
                         false,
                     )
                 }
@@ -8826,11 +8835,11 @@ nk_harden_ss_end:
                 // Before accepting, verify mismatched `RequiredServerSid` and
                 // `ServerSecurityRequirements` are rejected with `STATUS_SERVER_SID_MISMATCH`.
                 {
-                    let bad_sid = nk_security::token::Token::anonymous().user.sid;
+                    let bad_sid = crate::lib::security::token::Token::anonymous().user.sid;
                     // `NtAlpcConnectPortEx` evaluates `ServerSecurityRequirements`
                     // as a DACL access check against the server port's creator token
                     // (`PORT_CONNECT`): allowing only Anonymous denies our SYSTEM port.
-                    let bad_sd = nk_security::sddl::parse("O:SYG:SYD:(A;;0x1;;;AN)")
+                    let bad_sd = crate::lib::security::sddl::parse("O:SYG:SYD:(A;;0x1;;;AN)")
                         .map_err(|_| "sddl parse D:(A;;0x1;;;AN) failed")?;
                     let mut conn_oa = OBJECT_ATTRIBUTES {
                         Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
@@ -8849,9 +8858,10 @@ nk_harden_ss_end:
                         ContextTrackingMode: 0,
                         EffectiveOnly: 0,
                     };
-                    let anon_tok =
-                        crate::security::token::create(nk_security::token::Token::anonymous())
-                            .ok_or("failed to create anonymous token for ALPC spoof test")?;
+                    let anon_tok = crate::security::token::create(
+                        crate::lib::security::token::Token::anonymous(),
+                    )
+                    .ok_or("failed to create anonymous token for ALPC spoof test")?;
                     let spoof_name: Vec<u16> = "\\NkAlpcImpSpoofTest".encode_utf16().collect();
                     let spoof_us = nk_ntabi::io::UNICODE_STRING {
                         Length: (spoof_name.len() * 2) as u16,
@@ -9949,8 +9959,8 @@ nk_harden_ss_end:
             };
 
             // The caller: SYSTEM's token at the medium integrity level.
-            let mut medium = nk_security::token::Token::system();
-            medium.set_integrity_level(nk_security::token::SECURITY_MANDATORY_MEDIUM_RID);
+            let mut medium = crate::lib::security::token::Token::system();
+            medium.set_integrity_level(crate::lib::security::token::SECURITY_MANDATORY_MEDIUM_RID);
             let token = crate::security::token::create(medium)
                 .ok_or("failed to create a medium-integrity token")?;
             let thread = crate::kcore::thread::CurrentThread::current();
@@ -9958,7 +9968,7 @@ nk_harden_ss_end:
                 &thread,
                 Some(crate::security::impersonate::Worn {
                     token: token.clone(),
-                    level: nk_security::token::SECURITY_IMPERSONATION,
+                    level: crate::lib::security::token::SECURITY_IMPERSONATION,
                     effective_only: false,
                     copy_on_open: false,
                 }),
@@ -10213,9 +10223,9 @@ nk_harden_ss_end:
             // 1c. Boundary flags bit 0 (BOUNDARY_DESCRIPTOR_ADD_APPCONTAINER_SID).
             let everyone: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0];
             let pkg_sid_bytes: [u8; 16] = [1, 2, 0, 0, 0, 0, 0, 15, 2, 0, 0, 0, 77, 0, 0, 0];
-            let mut ac_tok = nk_security::token::Token::system();
+            let mut ac_tok = crate::lib::security::token::Token::system();
             ac_tok.is_appcontainer = true;
-            ac_tok.package_sid = nk_security::Sid::from_slice(&pkg_sid_bytes);
+            ac_tok.package_sid = crate::lib::security::Sid::from_slice(&pkg_sid_bytes);
             let ac_tok_ref = crate::security::token::create(ac_tok)
                 .ok_or("phase7: create AppContainer token failed")?;
             let thread = crate::kcore::thread::CurrentThread::current();
@@ -10223,13 +10233,14 @@ nk_harden_ss_end:
                 &thread,
                 Some(crate::security::impersonate::Worn {
                     token: ac_tok_ref.clone(),
-                    level: nk_security::token::SECURITY_IMPERSONATION,
+                    level: crate::lib::security::token::SECURITY_IMPERSONATION,
                     effective_only: false,
                     copy_on_open: false,
                 }),
             );
-            let ac_sd = nk_security::sddl::parse("D:(A;;0x000F000F;;;SY)(A;;0x000F000F;;;AC)")
-                .map_err(|_| "phase7: parse AppContainer SD failed")?;
+            let ac_sd =
+                crate::lib::security::sddl::parse("D:(A;;0x000F000F;;;SY)(A;;0x000F000F;;;AC)")
+                    .map_err(|_| "phase7: parse AppContainer SD failed")?;
             let sd_ubuf = ubuf.wrapping_add(2048);
             // SAFETY: `sd_ubuf` has room for `ac_sd` in the user page.
             unsafe { sd_ubuf.copy_from_nonoverlapping(ac_sd.as_ptr(), ac_sd.len()) };
@@ -10470,7 +10481,7 @@ nk_harden_ss_end:
             // SAFETY: written by syscall above.
             let h_sym = unsafe { slot.read() };
             // Impersonate a token without SeTcbPrivilege.
-            let mut no_tcb = nk_security::token::Token::system();
+            let mut no_tcb = crate::lib::security::token::Token::system();
             no_tcb.privileges.clear();
             let no_tcb_ref = crate::security::token::create(no_tcb)
                 .ok_or("phase7: create unprivileged token failed")?;
@@ -10478,7 +10489,7 @@ nk_harden_ss_end:
                 &thread,
                 Some(crate::security::impersonate::Worn {
                     token: no_tcb_ref.clone(),
-                    level: nk_security::token::SECURITY_IMPERSONATION,
+                    level: crate::lib::security::token::SECURITY_IMPERSONATION,
                     effective_only: false,
                     copy_on_open: false,
                 }),
@@ -10954,7 +10965,7 @@ nk_harden_ss_end:
                     dead.as_ptr(),
                     dead.as_ptr().cast(),
                     0x001F_FFFF,
-                    nk_object::handles::Attributes::default(),
+                    crate::lib::object::handles::Attributes::default(),
                     false,
                     0,
                 )
@@ -11334,7 +11345,7 @@ nk_harden_ss_end:
                         SD_NOTIFY_OBSERVED.store(if ok { 1 } else { 2 }, Ordering::Release);
                     }
 
-                    let empty_dacl_sd = nk_security::sddl::parse("O:SYG:SYD:P")
+                    let empty_dacl_sd = crate::lib::security::sddl::parse("O:SYG:SYD:P")
                         .map_err(|_| "SDDL parse failed for empty DACL")?;
                     SD_NOTIFY_TARGET_PID.store(
                         crate::process::exports::PsGetProcessId(proc).addr(),

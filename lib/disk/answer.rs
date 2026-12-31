@@ -93,7 +93,7 @@ impl Geometry {
         if self.media_type != FIXED_MEDIA {
             return Err("the disk's media type is not that of a fixed disk");
         }
-        if self.bytes_per_sector as usize != crate::pattern::SECTOR {
+        if self.bytes_per_sector as usize != crate::lib::disk::pattern::SECTOR {
             return Err("the disk's sectors are not 512 bytes");
         }
         let sector = i64::from(self.bytes_per_sector);
@@ -249,7 +249,7 @@ impl Adapter {
         }
         let pages = (self.maximum_physical_pages as usize).checked_mul(page)?;
         let bytes = (self.maximum_transfer_length as usize).min(pages.checked_sub(page_offset)?);
-        let whole = bytes - bytes % crate::pattern::SECTOR;
+        let whole = bytes - bytes % crate::lib::disk::pattern::SECTOR;
         (whole != 0).then_some(whole)
     }
 }

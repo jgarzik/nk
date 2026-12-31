@@ -1,7 +1,7 @@
 //! The table of loaded images: which image an address is in, and where
 //! that image keeps its function table.
 
-use crate::DataDir;
+use crate::lib::pe::DataDir;
 
 /// The longest image name kept, in bytes.
 pub const NAME_MAX: usize = 47;
@@ -136,6 +136,7 @@ impl<const N: usize> Modules<N> {
         }
     }
 
+    #[cfg(any(test, feature = "selftest"))]
     pub fn insert(&mut self, module: Module) -> Result<(), InsertError> {
         self.insert_with_exec(module, [(0, 0); MAX_EXEC_RANGES])
     }
@@ -171,6 +172,7 @@ impl<const N: usize> Modules<N> {
     }
 
     /// Take out the image loaded at `base`.
+    #[cfg(any(test, feature = "selftest"))]
     pub fn remove(&mut self, base: u64) -> Option<Module> {
         let (idx, slot) = self
             .slots

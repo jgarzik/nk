@@ -28,14 +28,14 @@ use super::section::{self, Subsection, SubsectionHold};
 use super::{PAGE_SIZE, PageCount, Pfn, ProtoPte, phys_to_virt, pool};
 use crate::io::paging;
 use crate::kcore::wait;
+use crate::lib::kcore::LockedCell;
+use crate::lib::memory::pfn::flag;
+use crate::lib::memory::pt::Arch as _;
+use crate::lib::memory::pte::Proto;
+use crate::lib::memory::section::SUBSECTION_PAGES;
 use crate::object::object::Opaque;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering};
-use nk_kcore::LockedCell;
-use nk_memory::pfn::flag;
-use nk_memory::pt::Arch as _;
-use nk_memory::pte::Proto;
-use nk_memory::section::SUBSECTION_PAGES;
 use nk_ntabi::io::{
     IO_STATUS_BLOCK, MDL, MDL_IO_PAGE_READ, MDL_MAPPED_TO_SYSTEM_VA, MDL_PAGES_LOCKED,
 };
@@ -86,9 +86,9 @@ pub(crate) fn page_fault(
         return None;
     }
     let access = match access {
-        ACCESS_WRITE => nk_memory::pte::Access::Write,
-        ACCESS_EXECUTE => nk_memory::pte::Access::Execute,
-        _ => nk_memory::pte::Access::Read,
+        ACCESS_WRITE => crate::lib::memory::pte::Access::Write,
+        ACCESS_EXECUTE => crate::lib::memory::pte::Access::Execute,
+        _ => crate::lib::memory::pte::Access::Read,
     };
     // Run a fault resolver with interrupts re-enabled (safe because the fault
     // arrived below DISPATCH_LEVEL with interrupts previously enabled).
@@ -402,7 +402,7 @@ fn resolve_inner(
         let mut g = pfn::lock();
         let a = crate::arch::pt_arch();
         if let ResolveTarget::CacheView(v) = target
-            && nk_memory::pt::Arch::present(&a, v.load(Ordering::Acquire))
+            && crate::lib::memory::pt::Arch::present(&a, v.load(Ordering::Acquire))
         {
             break Ok(Got::Resident);
         }
@@ -541,7 +541,10 @@ fn zero_fill(
     // SAFETY: `proto` is a live prototype PTE inside `ss`, whose `original`
     // descriptor encodes `ss` and stays live while this frame is resident.
     let backing = unsafe {
-        nk_memory::pfn::ProtoBacking::new(core::ptr::from_ref(proto).addr() as u64, original)
+        crate::lib::memory::pfn::ProtoBacking::new(
+            core::ptr::from_ref(proto).addr() as u64,
+            original,
+        )
     };
     pfn::frames(g).db.allocate(frame, backing, false);
     proto.set(g, Proto::Valid(frame).encode());
@@ -596,7 +599,7 @@ fn hard_fault(
             // SAFETY: `proto` is a live prototype PTE inside `ss`, whose
             // `original` descriptor encodes `ss` and stays live while resident.
             let backing = unsafe {
-                nk_memory::pfn::ProtoBacking::new(
+                crate::lib::memory::pfn::ProtoBacking::new(
                     core::ptr::from_ref(proto).addr() as u64,
                     original,
                 )

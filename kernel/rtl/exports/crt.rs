@@ -5,8 +5,8 @@
 use super::super::crt::*;
 use super::super::print::characters;
 use crate::kcore::seh::{self, Guard};
+use crate::lib::rtl::crt;
 use core::sync::atomic::Ordering;
-use nk_rtl::crt;
 
 // IEEE-754 `nk_sqrt` / `nk_sqrtf` assembly symbols are defined in `kernel/arch/`.
 unsafe extern "C" {
@@ -199,7 +199,7 @@ pub(crate) extern "C" fn rand() -> i32 {
 }
 
 /// [`_strtoui64`](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/strtoui64-wcstoui64-strtoui64-l-wcstoui64-l).
-/// The details are stated at `nk_rtl::crt::strtoui64`.
+/// The details are stated at `crate::lib::rtl::crt::strtoui64`.
 ///
 /// # Safety
 /// `string` is NUL-terminated; `end` is null or writable.
@@ -802,9 +802,9 @@ pub(crate) unsafe extern "C" fn _wcsupr(s: *mut u16) -> *mut u16 {
 }
 
 /// `iswspace`: the space flag (8) for a wide character the kernel's
-/// table calls a space (`iorate.sys`); see [`nk_rtl::crt::iswspace`].
+/// table calls a space (`iorate.sys`); see [`crate::lib::rtl::crt::iswspace`].
 pub(crate) extern "C" fn iswspace(c: u16) -> i32 {
-    nk_rtl::crt::iswspace(c)
+    crate::lib::rtl::crt::iswspace(c)
 }
 
 /// `iswdigit`: nonzero if `c` is an ASCII decimal digit `'0'..='9'`.
@@ -1007,7 +1007,7 @@ pub(crate) unsafe extern "C" fn atol(s: *const u8) -> i32 {
     if let Some(view) = unsafe { crate::foreign::ForeignSlice::from_raw(s, len) } {
         let _ = view.copy_elements_at(0, &mut buf[..len]);
     }
-    nk_rtl::crt::parse_atol(&buf[..len])
+    crate::lib::rtl::crt::parse_atol(&buf[..len])
 }
 
 /// `atoi`: parse a NUL-terminated ASCII decimal integer.

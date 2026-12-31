@@ -7,7 +7,7 @@
 //! after [`LONG`] writes one `sys-wait:` line with all of that, the stack
 //! words as `image+offset`, and a `sys-wait-text:` line for each string of
 //! text that its stack points to then: what a thread that waits in a
-//! message box is saying. The table of calls is `nk_kcore::calltrace`.
+//! message box is saying. The table of calls is `crate::lib::kcore::calltrace`.
 //!
 //! So a process that stops making progress shows what each of its threads
 //! waits in and which of its code asked, which the misses of `trace=miss`
@@ -36,16 +36,16 @@
 #![deny(unsafe_code)]
 
 use crate::kcore::spinlock::{Rank, SpinLock};
+use crate::lib::bootinfo::BootInfo;
+use crate::lib::kcore::calltrace::{Call, Calls, DEPTH, FOLLOW, LONG, same_image};
+use crate::lib::memory::vad::VadKind;
 use crate::process::process::{self, CurrentProcess};
 use crate::syscall::capture::UserHalf;
-use nk_bootinfo::BootInfo;
-use nk_kcore::calltrace::{Call, Calls, DEPTH, FOLLOW, LONG, same_image};
-use nk_memory::vad::VadKind;
 
 /// The image name asked for, in lower case and NUL-padded: what
 /// `EPROCESS.ImageFileName` holds of it is compared (`same_image`), so a
 /// name longer than the field is known by the characters the field keeps.
-static IMAGE: nk_kcore::BootOnce<[u8; 32]> = nk_kcore::BootOnce::new();
+static IMAGE: crate::lib::kcore::BootOnce<[u8; 32]> = crate::lib::kcore::BootOnce::new();
 
 /// Stack words read for a call.
 const WORDS: usize = 512;
@@ -58,7 +58,7 @@ const TOLD: [&str; 4] = [
 ];
 /// One more such service, named on the command line (`trace-call=`): its
 /// length and name.
-static ASKED: nk_kcore::BootOnce<(usize, [u8; 48])> = nk_kcore::BootOnce::new();
+static ASKED: crate::lib::kcore::BootOnce<(usize, [u8; 48])> = crate::lib::kcore::BootOnce::new();
 /// Strings of text written for a long call.
 const TEXTS: usize = 8;
 /// The most characters of each, and the fewest that make one.
@@ -291,8 +291,9 @@ fn write_images(pc: u64) {
         };
         // Held across `mapped_filename`, as in `write`.
         let inner = space.read();
-        let is_image =
-            |vad: &nk_memory::vad::Vad| matches!(vad.kind, VadKind::Mapped { is_image: true, .. });
+        let is_image = |vad: &crate::lib::memory::vad::Vad| {
+            matches!(vad.kind, VadKind::Mapped { is_image: true, .. })
+        };
         if inner.vad_containing(pc).is_some_and(is_image) {
             return false;
         }

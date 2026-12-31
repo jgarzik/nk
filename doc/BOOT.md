@@ -54,7 +54,7 @@ When `\NK\drivers` and `\NK\SYSTEM` are absent on the boot volume:
   BOOT_FLAG_WINPE`):** If `\sources\boot.wim` and `\boot\boot.sdi` exist,
   `nkload` allocates one contiguous `EfiLoaderData` buffer for both, patches
   the `$SDI0001` `WIM` TOC size, records the physical layout in
-  `BootInfo::ramdisk`, and uses `nk-wim` to extract `SYSTEM` and the
+  `BootInfo::ramdisk`, and uses `boot/logic/wim` to extract `SYSTEM` and the
   `Start=0` driver closure directly from the untouched WIM.
 - **UEFI Secure Boot (`BootInfo::secure_boot`):** Before `ExitBootServices`,
   `nkload` captures `SecureBoot`, `SetupMode`, and bounded copies of `db`/`dbx`

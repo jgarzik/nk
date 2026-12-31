@@ -129,13 +129,13 @@ impl SmapSaved {
 /// arbitrary integer to [`switch_address_space`], [`copy_kernel_half`], or
 /// [`set_session_pdpt`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) struct PageTableRoot(nk_memory::Pa);
+pub(crate) struct PageTableRoot(crate::lib::memory::Pa);
 
 impl PageTableRoot {
     /// Mint a root capability from an architecture-verified non-zero,
     /// page-aligned root page-table physical address.
     #[inline]
-    pub(super) const fn from_arch_phys(pa: nk_memory::Pa) -> Self {
+    pub(super) const fn from_arch_phys(pa: crate::lib::memory::Pa) -> Self {
         Self(pa)
     }
 
@@ -148,7 +148,7 @@ impl PageTableRoot {
 
     /// Physical address of the root page-table frame (page-aligned, non-zero).
     #[inline]
-    pub(crate) const fn pa(self) -> nk_memory::Pa {
+    pub(crate) const fn pa(self) -> crate::lib::memory::Pa {
         self.0
     }
 }

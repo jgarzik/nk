@@ -29,7 +29,7 @@
     )
 )]
 
-use crate::regf::{BASE_BLOCK, checksum};
+use crate::lib::registry::regf::{BASE_BLOCK, checksum};
 use alloc::vec::Vec;
 
 /// Windows registry log Marvin32 seed (`SymCryptMarvin32ExpandSeed` in `ntoskrnl.exe`).
@@ -459,6 +459,7 @@ fn parse_log_entries<'a>(log: &'a [u8]) -> Result<Vec<ParsedEntry<'a>>, LogError
 ///   contiguous chain starting at `SecondarySequence + 1`, updates
 ///   `PrimarySequence`, `SecondarySequence`, `HiveBinsDataSize`, and
 ///   `HeaderChecksum`, and returns the number of replayed entries.
+#[cfg(test)]
 pub fn replay(
     primary: &mut Vec<u8>,
     log1: Option<&[u8]>,
@@ -618,10 +619,10 @@ pub fn replay_with_slot_capped(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::regf::{Regf, RegfError};
-    use crate::save::save;
-    use crate::writer::w;
-    use crate::{Hive, import};
+    use crate::lib::registry::regf::{Regf, RegfError};
+    use crate::lib::registry::save::save;
+    use crate::lib::registry::writer::w;
+    use crate::lib::registry::{Hive, import};
 
     #[test]
     fn marvin32_deterministic_and_sensitive() {

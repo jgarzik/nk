@@ -7,7 +7,7 @@
 //! BCBs may overlap: a pin of a range no BCB wholly covers gets a BCB of
 //! its own, as on Windows.
 
-use crate::{FileOffset, FileRange};
+use crate::lib::cache::{FileOffset, FileRange};
 
 /// `NodeTypeCode` of a BCB.
 pub const BCB_NODE: u16 = 0x2FD;
@@ -55,11 +55,6 @@ pub struct Entry {
 /// temporary heap allocations under the BCB mutex.
 pub trait BcbList {
     fn len(&self) -> usize;
-
-    #[inline]
-    fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
 
     fn get(&self, index: usize) -> Entry;
 }
@@ -167,6 +162,7 @@ pub fn dirty_run_into<L: BcbList + ?Sized>(
 /// starts there or later, and the dirty BCBs that overlap or adjoin
 /// what is gathered, while the run stays within `most` bytes. Returns
 /// the run's range and the indexes of its BCBs.
+#[cfg(test)]
 pub fn dirty_run<L: BcbList + ?Sized>(
     list: &L,
     from: FileOffset,
@@ -268,8 +264,6 @@ mod tests {
     fn dirty_run_into_aborts_cleanly_when_emitter_declines() {
         let list = [e(0x1000, 0x1200, true), e(0x1200, 0x1400, true)];
         let slice: &[Entry] = &list;
-        assert!(!BcbList::is_empty(slice));
-        assert!(BcbList::is_empty(&[][..]));
         assert_eq!(find(slice, r(0x1000, 0x1200)), Ok(0));
         assert_eq!(
             dirty_run_into(&list, FileOffset::ZERO, 0x1000, |_| false),

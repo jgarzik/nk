@@ -3,5 +3,5 @@
 scenario: x86_64
 fails: alpc.connect.requirements
 file: kernel/alpc/mod.rs
-replace:             let mapped = nk_security::access::map_generic(mask, mapping);
+replace:             let mapped = crate::lib::security::access::map_generic(mask, mapping);
 with:             let mapped = mask;

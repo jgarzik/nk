@@ -130,8 +130,8 @@ const SYSTEM: [&str; 3] = [
 
 /// Pointers to the permanent system callback objects created by [`init`],
 /// scanned by the driver unload sweep.
-static SYSTEM_OBJECTS: [nk_kcore::BootOncePtr<Callback>; SYSTEM.len()] =
-    [const { nk_kcore::BootOncePtr::new() }; SYSTEM.len()];
+static SYSTEM_OBJECTS: [crate::lib::kcore::BootOncePtr<Callback>; SYSTEM.len()] =
+    [const { crate::lib::kcore::BootOncePtr::new() }; SYSTEM.len()];
 
 fn wide(text: &str) -> alloc::vec::Vec<u16> {
     text.encode_utf16().collect()

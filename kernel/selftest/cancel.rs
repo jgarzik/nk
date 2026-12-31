@@ -12,9 +12,9 @@
 use super::resources;
 use crate::io::file::{self, IoResult};
 use crate::io::service;
+use crate::lib::bootinfo::BootInfo;
 use crate::loader;
 use crate::test::{Group, Report};
-use nk_bootinfo::BootInfo;
 use nk_ntabi::status::*;
 
 pub(super) static GROUP: Group = Group {

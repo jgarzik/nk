@@ -10,11 +10,11 @@ pub(super) use super::{
 };
 pub(super) use crate::arch::seh::{Context, fourth_argument};
 pub(super) use crate::kcore::seh;
+use crate::lib::cache::VIEW_BYTES;
 pub(super) use crate::memory::cache::{self, Resident};
 pub(super) use crate::memory::pool::PoolBox;
 pub(super) use crate::memory::section::Sop;
 pub(super) use crate::memory::{PAGE_SIZE, flush};
-use nk_cache::VIEW_BYTES;
 use nk_ntabi::cc::CC_FILE_SIZES;
 use nk_ntabi::io::{FILE_OBJECT, IO_STATUS_BLOCK};
 use nk_ntabi::status::*;
@@ -158,7 +158,7 @@ pub(crate) fn purge(sop: Sop, range: Option<(u64, u32)>, uninitialize: bool) -> 
                 });
             }
         }
-        let pr = nk_cache::range::purge_range(range);
+        let pr = crate::lib::cache::range::purge_range(range);
         let (offset, end) = (pr.bytes.start().raw(), pr.bytes.end().raw());
         if pr.end_page.is_none() && !flush::can_file_be_truncated(sop, range.map(|(o, _)| o)) {
             return false;
@@ -318,14 +318,14 @@ unsafe fn zero_data_on_disk(
     let sector_len = crate::rt::usize_from_u64(sector);
     let mut buf_box = PoolBox::<[u8; CHUNK]>::try_new_zeroed(u32::from_le_bytes(*b"CcZd"))?;
     let buf = buf_box.as_mut_ptr().cast::<u8>();
-    let zero_range = nk_cache::FileRange::new(
-        nk_cache::FileOffset::new(start),
-        nk_cache::FileOffset::new(end),
+    let zero_range = crate::lib::cache::FileRange::new(
+        crate::lib::cache::FileOffset::new(start),
+        crate::lib::cache::FileOffset::new(end),
     )
     .expect("non-empty zero range");
-    let plan = nk_cache::range::sector_zero_plan(zero_range, sector);
+    let plan = crate::lib::cache::range::sector_zero_plan(zero_range, sector);
 
-    let rmw_partial = |p: nk_cache::range::PartialSector| -> Result<(), NTSTATUS> {
+    let rmw_partial = |p: crate::lib::cache::range::PartialSector| -> Result<(), NTSTATUS> {
         // SAFETY: `buf` has `CHUNK >= sector` bytes.
         let rd = unsafe { paging_io_sync(file, buf, p.sector_offset.raw(), sector_len, false) };
         if !nt_success(rd) && rd != STATUS_END_OF_FILE {
@@ -342,8 +342,8 @@ unsafe fn zero_data_on_disk(
     };
 
     match plan {
-        nk_cache::range::SectorZeroPlan::SinglePartial(p) => rmw_partial(p).map(|()| true),
-        nk_cache::range::SectorZeroPlan::Multi {
+        crate::lib::cache::range::SectorZeroPlan::SinglePartial(p) => rmw_partial(p).map(|()| true),
+        crate::lib::cache::range::SectorZeroPlan::Multi {
             lead,
             middle,
             trail,

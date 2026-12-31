@@ -17,6 +17,8 @@
 
 use crate::hal::pci::{self, Function};
 use crate::io::driver;
+use crate::lib::pnp::ids;
+use crate::lib::pnp::resources::*;
 use crate::pnp::root::{complete, complete_unchanged, pool_string, relations_of_raw};
 use crate::pnp::{self, registry};
 use alloc::format;
@@ -28,8 +30,6 @@ use nk_ntabi::dma::{DEVICE_DESCRIPTION, DMA_ADAPTER};
 use nk_ntabi::io::*;
 use nk_ntabi::pnp::*;
 use nk_ntabi::status::*;
-use nk_pnp::ids;
-use nk_pnp::resources::*;
 
 /// The bus driver's service: its device is `ROOT\NkAhciBus\0000`.
 pub(super) const BUS: &str = "NkAhciBus";
@@ -143,15 +143,15 @@ pub(super) fn find() -> Option<Function> {
         .find(|function| {
             let mut header = [0xFFu8; 16];
             let present = pci::read(*function, 0, &mut header) == 16
-                && nk_hal::pci::present(
+                && crate::lib::hal::pci::present(
                     function.function,
                     u16::from_le_bytes([header[0], header[1]]),
-                    read8(function.first(), nk_hal::pci::HEADER_TYPE),
+                    read8(function.first(), crate::lib::hal::pci::HEADER_TYPE),
                 );
             // A general device's header, with the controller's class.
             present
                 && [header[11], header[10], header[9]] == AHCI_CLASS
-                && read8(*function, nk_hal::pci::HEADER_TYPE) & 0x7F == 0
+                && read8(*function, crate::lib::hal::pci::HEADER_TYPE) & 0x7F == 0
         })
 }
 
@@ -424,7 +424,7 @@ fn requirements(function: Function, pdo: *mut DEVICE_OBJECT) -> Option<Requireme
     Some(Requirements {
         interface: PCI_BUS,
         bus: u32::from(function.bus),
-        slot: nk_hal::pci::slot_number(function.device, function.function),
+        slot: crate::lib::hal::pci::slot_number(function.device, function.function),
         lists: alloc::vec![IoList {
             version: 1,
             revision: 1,

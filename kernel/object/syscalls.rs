@@ -317,8 +317,8 @@ pub(crate) fn query_mutant(
 
 /// `NtCreateDirectoryObjectEx`: a directory in which a name it lacks is
 /// looked for in the directory `shadow_directory_handle` is a handle to
-/// (`nk_object::tree`). Bit 0 of `flags` is accepted, and nothing was seen to
-/// differ with it on Windows.
+/// (`crate::lib::object::tree`). Bit 0 of `flags` is accepted, and nothing was
+/// seen to differ with it on Windows.
 pub(crate) fn create_directory_object_ex(
     rq: &Requestor<'_>,
     directory_handle: UserOut<'_, Handle>,
@@ -732,7 +732,7 @@ pub(crate) fn wait_for_keyed_event(
     keyed_event::meet(
         rq,
         event_handle,
-        nk_object::keyed::Side::Waits,
+        crate::lib::object::keyed::Side::Waits,
         key.addr(),
         alertable != 0,
         || timeout.read_opt(),
@@ -750,7 +750,7 @@ pub(crate) fn release_keyed_event(
     keyed_event::meet(
         rq,
         event_handle,
-        nk_object::keyed::Side::Releases,
+        crate::lib::object::keyed::Side::Releases,
         key.addr(),
         alertable != 0,
         || timeout.read_opt(),

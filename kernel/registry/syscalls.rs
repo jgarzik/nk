@@ -17,6 +17,8 @@ use super::{
     KeyEnumerateSubKeys, KeyInfoClass, KeyQueryValue, KeySetInfoClass, KeySetValue,
     KeyValueInfoClass, hive, key_of, notify,
 };
+use crate::lib::registry::Fit;
+use crate::lib::security::token::SE_RESTORE_PRIVILEGE;
 use crate::object::handle;
 use crate::syscall::capture::{
     KernelOnlyPtr, Requestor, Unsupported, UserIn, UserInBuf, UserInOutBuf, UserOut, UserOutBuf,
@@ -26,8 +28,6 @@ use alloc::vec::Vec;
 use nk_ntabi::io::{IO_STATUS_BLOCK, UNICODE_STRING};
 use nk_ntabi::ob::{Handle, OBJECT_ATTRIBUTES};
 use nk_ntabi::status::*;
-use nk_registry::Fit;
-use nk_security::token::SE_RESTORE_PRIVILEGE;
 
 /// Convert an optional `UNICODE_STRING` class parameter into raw UTF-16LE bytes.
 fn class_of(class: UserIn<'_, UNICODE_STRING>) -> Result<Vec<u8>, NtError> {

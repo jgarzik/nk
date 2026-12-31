@@ -6,7 +6,7 @@
 //! no new page tables. Every range is followed by a page that is never
 //! handed out, so running off the end of one mapping faults.
 
-use crate::PAGE_SIZE;
+use crate::lib::memory::PAGE_SIZE;
 
 /// Freed ranges kept for reuse.
 pub const FREE_SLOTS: usize = 32;

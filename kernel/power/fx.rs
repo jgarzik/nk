@@ -2,12 +2,12 @@
 //! components, each active or idle.
 //!
 //! The counting and the order of what a driver is told are
-//! `nk_power::fx`'s. NK never puts a component in a low-power F-state and
-//! never powers a device down for being idle, so the callbacks that
-//! ask a driver for either (`ComponentIdleStateCallback`,
+//! `crate::lib::power::fx`'s. NK never puts a component in a low-power F-state
+//! and never powers a device down for being idle, so the callbacks that ask a
+//! driver for either (`ComponentIdleStateCallback`,
 //! `DevicePowerNotRequiredCallback`, `DevicePowerRequiredCallback`, the
-//! directed ones) are recorded and never called, and there is no
-//! platform extension (PEP) behind any of it (`doc/design/power.md`).
+//! directed ones) are recorded and never called, and there is no platform
+//! extension (PEP) behind any of it (`doc/design/power.md`).
 
 use super::{POWER, Power, dope, existing_dope};
 pub(super) use crate::executive::work;
@@ -15,6 +15,9 @@ pub(super) use crate::io::device;
 pub(super) use crate::kcore::bugcheck;
 pub(super) use crate::kcore::seh::{self, Guard};
 pub(super) use crate::kcore::{self, irql};
+pub(super) use crate::lib::power::fx::{
+    Component, Described, FLAG_ASYNC_ONLY, FLAG_BLOCKING, Tell, registration,
+};
 pub(super) use crate::memory::pool::PoolBox;
 pub(super) use crate::object::object::{ObRef, Opaque};
 use alloc::vec::Vec;
@@ -25,9 +28,6 @@ use nk_ntabi::io::DEVICE_OBJECT;
 use nk_ntabi::ke::{KEVENT, LIST_ENTRY};
 use nk_ntabi::po::*;
 use nk_ntabi::status::*;
-pub(super) use nk_power::fx::{
-    Component, Described, FLAG_ASYNC_ONLY, FLAG_BLOCKING, Tell, registration,
-};
 
 /// Pool tag of a registered device.
 pub(super) const TAG_FX: u32 = u32::from_le_bytes(*b"PoFx");
@@ -546,7 +546,7 @@ pub(super) unsafe fn read(described: *const c_void) -> Result<Read, NTSTATUS> {
 }
 
 /// Whether the pinned kernel accepts what was read
-/// (`nk_power::fx::registration`).
+/// (`crate::lib::power::fx::registration`).
 pub(super) fn accepted(read: &Read) -> Result<bool, NTSTATUS> {
     let mut described = Vec::new();
     described

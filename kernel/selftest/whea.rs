@@ -2,11 +2,11 @@
 
 use super::except;
 use crate::hwerror::exports as hwerror;
+use crate::lib::bootinfo::BootInfo;
 use crate::memory::pool;
 use crate::test::{Group, Report};
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicI32, AtomicU32, AtomicUsize, Ordering};
-use nk_bootinfo::BootInfo;
 use nk_ntabi::driver_fn::DriverFn;
 use nk_ntabi::ex::GUID;
 use nk_ntabi::status::{
@@ -151,7 +151,7 @@ fn device_driver_source() -> Result<(), &'static str> {
         || found.MaxSectionsPerRecord != 3
         || found.MaxRawDataLength != 3 * 0x464
         || driver.PacketCount != 1
-        || driver.PacketLength != nk_hwerror::packet_length(3 * 0x464, 3).unwrap_or(0)
+        || driver.PacketLength != crate::lib::hwerror::packet_length(3 * 0x464, 3).unwrap_or(0)
         || driver.PacketBuffer.is_null()
         || driver.PacketStateBuffer.is_null()
         || driver.LogTag != u16::from_le_bytes(*b"NK")
@@ -424,8 +424,8 @@ fn configured_source() -> Result<(), &'static str> {
 /// memory, and removing the source leaves them alone.
 fn callers_packets() -> Result<(), &'static str> {
     const TAG: u32 = u32::from_le_bytes(*b"NkWt");
-    let v2 = nk_hwerror::v2_of_v1(&config(), 0x464).map_err(|_| "no configuration")?;
-    let (mut descriptor, _) = nk_hwerror::device_driver_descriptor(&v2, 1, DriverFn::NULL)
+    let v2 = crate::lib::hwerror::v2_of_v1(&config(), 0x464).map_err(|_| "no configuration")?;
+    let (mut descriptor, _) = crate::lib::hwerror::device_driver_descriptor(&v2, 1, DriverFn::NULL)
         .map_err(|_| "no descriptor")?;
     let buffer = pool::alloc(0x40, TAG);
     let states = pool::alloc(0x40, TAG);

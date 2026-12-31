@@ -6,7 +6,7 @@
 //! handle table (handles tagged with `OBJ_KERNEL_HANDLE` / high bit set).
 //! Every handle holds a pointer reference and a handle count on its target
 //! object until closed, and records its granted access mask and attributes
-//! (`nk_object::handles`).
+//! (`crate::lib::object::handles`).
 //!
 //! `UserMode` references are rejected for kernel handles (`STATUS_INVALID_HANDLE`)
 //! and enforced against the handle's granted access mask (matching Windows'
@@ -20,11 +20,11 @@
 pub(super) use super::object::{self, ObRef, ObjectType};
 pub(super) use crate::executive::pushlock::PushLock;
 pub(super) use crate::kcore::seh::{DriverCall, Guard};
+use crate::lib::object::handles::{Attributes, HandleError, Handles, Mode};
 pub(super) use crate::memory::pool;
 pub(super) use crate::syscall::capture::Requestor;
 pub(super) use nk_ntabi::ob::{handle_index, kernel_handle, process_handle};
 pub(super) use nk_ntabi::status::*;
-use nk_object::handles::{Attributes, HandleError, Handles, Mode};
 
 /// `NtCurrentThread()` and `NtCurrentProcess()`: not entries of any
 /// table, they name whichever thread uses them and its process.
@@ -472,7 +472,6 @@ pub(crate) fn process_handle_count(process: &crate::process::process::Process) -
 pub(super) fn status(error: HandleError) -> NtError {
     match error {
         HandleError::Invalid => nk_ntabi::nt_err!(STATUS_INVALID_HANDLE),
-        HandleError::Denied => nk_ntabi::nt_err!(STATUS_ACCESS_DENIED),
         HandleError::Protected => nk_ntabi::nt_err!(STATUS_HANDLE_NOT_CLOSABLE),
         HandleError::NoMemory => nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES),
     }

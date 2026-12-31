@@ -14,14 +14,14 @@
 #![allow(non_snake_case)]
 
 pub(super) use super::interrupt;
-pub(super) use crate::{arch, memory};
-pub(super) use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use nk_bootinfo::BootInfo;
-use nk_kcore::{
+use crate::lib::bootinfo::BootInfo;
+use crate::lib::kcore::{
     BootOnce, TICK_MULTIPLIER, TIME_INCREMENT, counter_to_time, micros_to_counter,
     plausible_frequency, ticks_in,
 };
-use nk_memory::pt::Prot;
+use crate::lib::memory::pt::Prot;
+pub(super) use crate::{arch, memory};
+pub(super) use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use nk_ntabi::ke::{
     SHARED_ACTIVE_GROUP_COUNT, SHARED_ACTIVE_PROCESSOR_COUNT, SHARED_COOKIE,
     SHARED_CYCLES_PER_YIELD, SHARED_DATA, SHARED_DATA_FLAG_ELEVATION_ENABLED,
@@ -106,14 +106,14 @@ static CLOCK_LOCK: super::SpinLock<ClockState> =
     super::SpinLock::new(super::Rank::Clock, ClockState);
 
 // SAFETY: `CLOCK_LOCK` is the singleton lock for `ClockLock`.
-unsafe impl nk_kcore::LockRead<ClockLock> for super::spinlock::Guard<'_, ClockState> {}
+unsafe impl crate::lib::kcore::LockRead<ClockLock> for super::spinlock::Guard<'_, ClockState> {}
 // SAFETY: as above.
-unsafe impl nk_kcore::LockWrite<ClockLock> for super::spinlock::Guard<'_, ClockState> {}
+unsafe impl crate::lib::kcore::LockWrite<ClockLock> for super::spinlock::Guard<'_, ClockState> {}
 
 /// Wall-clock time at the epoch, 100 ns units since 1601 (updated under
 /// [`CLOCK_LOCK`], lock-free peekable on wall-clock reads and bugcheck
 /// callbacks).
-static BOOT_TIME: nk_kcore::PeekU64<ClockLock> = nk_kcore::PeekU64::new(0);
+static BOOT_TIME: crate::lib::kcore::PeekU64<ClockLock> = crate::lib::kcore::PeekU64::new(0);
 
 /// The counter's ticks per second.
 pub(crate) fn frequency() -> u64 {
@@ -160,7 +160,7 @@ pub(crate) fn spin_until(micros: u64, done: impl FnMut() -> bool) -> bool {
         crate::debug::bugcheck(format_args!("a timed wait before the clock is calibrated"));
     };
     let wanted = micros_to_counter(micros, clock.frequency);
-    nk_hal::iommu::poll::poll_until(wanted, arch::counter, done).is_completed()
+    crate::lib::hal::iommu::poll::poll_until(wanted, arch::counter, done).is_completed()
 }
 
 /// Write a `KSYSTEM_TIME` into `KUSER_SHARED_DATA` using Windows' seqlock
@@ -370,12 +370,16 @@ pub(super) fn set_system_time_captured(target: u64) {
     // Serialize `BOOT_TIME` + `SHARED_SYSTEM_TIME` update on CPU 0 at
     // `IPI_LEVEL` (> `CLOCK_LEVEL`) so it never races CPU 0's `tick()`
     // `update()` or concurrent `NtSetSystemTime` callers.
-    super::ipi::call_ref(nk_kcore::topology::CpuSet::single(0), &target, |&wanted| {
-        let elapsed = interrupt_time();
-        let mut clock = CLOCK_LOCK.lock();
-        BOOT_TIME.set(&mut clock, wanted.saturating_sub(elapsed));
-        publish(SHARED_SYSTEM_TIME, wanted);
-    });
+    super::ipi::call_ref(
+        crate::lib::kcore::topology::CpuSet::single(0),
+        &target,
+        |&wanted| {
+            let elapsed = interrupt_time();
+            let mut clock = CLOCK_LOCK.lock();
+            BOOT_TIME.set(&mut clock, wanted.saturating_sub(elapsed));
+            publish(SHARED_SYSTEM_TIME, wanted);
+        },
+    );
 }
 
 /// Read the monotonic performance counter value and its tick frequency (Hz).

@@ -3,6 +3,7 @@
 //! writes a watcher is told of.
 
 use crate::kcore::wait;
+use crate::lib::bootinfo::BootInfo;
 use crate::memory::pool;
 use crate::object::handle;
 use crate::registry::{self, notify};
@@ -10,7 +11,6 @@ use crate::test::{Group, Report};
 use alloc::vec::Vec;
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicU32, Ordering};
-use nk_bootinfo::BootInfo;
 use nk_ntabi::ex::WORK_QUEUE_ITEM;
 use nk_ntabi::io::{IO_STATUS_BLOCK, UNICODE_STRING};
 use nk_ntabi::ke::KEVENT;

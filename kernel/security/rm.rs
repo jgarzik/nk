@@ -13,12 +13,12 @@ pub(super) use crate::alpc;
 pub(super) use crate::executive::rundown;
 pub(super) use crate::kcore::seh::{self, Guard};
 pub(super) use crate::kcore::{Rank, SpinLock};
+use crate::lib::kcore::BootOnce;
 pub(super) use crate::object::{handle, object};
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 pub(super) use core::ffi::c_void;
-use nk_kcore::BootOnce;
 use nk_ntabi::alpc::PORT_MESSAGE;
 use nk_ntabi::ob::{OBJ_CASE_INSENSITIVE, OBJ_KERNEL_HANDLE, OBJ_PERMANENT};
 use nk_ntabi::se::LUID;
@@ -227,7 +227,8 @@ pub(crate) fn init() -> Result<(), &'static str> {
     // 1. Create permanent `\SECURITY` object directory.
     let sec_dir_name: Vec<u16> = "\\SECURITY".encode_utf16().collect();
     let dir_sd =
-        nk_security::sddl::parse("O:SYG:SYD:(A;;0x000F000F;;;SY)(A;;0x00020003;;;WD)").ok();
+        crate::lib::security::sddl::parse("O:SYG:SYD:(A;;0x000F000F;;;SY)(A;;0x00020003;;;WD)")
+            .ok();
     let _ = crate::object::create_kernel_directory_with_sd_ref(
         None,
         &sec_dir_name,
@@ -258,7 +259,9 @@ pub(crate) fn init() -> Result<(), &'static str> {
             false,
         );
     }
-    if let Ok(sd) = nk_security::sddl::parse("O:SYG:SYD:(A;;0x001F0003;;;SY)(A;;0x00100001;;;WD)") {
+    if let Ok(sd) =
+        crate::lib::security::sddl::parse("O:SYG:SYD:(A;;0x001F0003;;;SY)(A;;0x00100001;;;WD)")
+    {
         // SAFETY: `ev_ref` owns a live `EVENT_TYPE` object body.
         let _ = unsafe { crate::object::security::set(ev_ref.cast(), &sd) };
     }
@@ -313,7 +316,7 @@ fn try_connect_lsa_port() {
         return;
     }
     let lsa_name_buf: Vec<u16> = "\\SeLsaCommandPort".encode_utf16().collect();
-    match alpc::connect_kernel_port(&lsa_name_buf, nk_alpc::SECURITY_IMPERSONATION) {
+    match alpc::connect_kernel_port(&lsa_name_buf, crate::lib::alpc::SECURITY_IMPERSONATION) {
         Ok(client_port) => {
             if crate::debug::trace_miss() {
                 kprintln!("se-rm: connect \\SeLsaCommandPort -> 0x0");

@@ -4,12 +4,12 @@
 
 use super::super::device::DevPtr;
 use super::super::partition::*;
+use crate::lib::disk::partition::{
+    build_gpt_layout_ex, build_mbr_layout_ex_with_reader, is_protective_mbr, parse_gpt_header,
+};
 use crate::memory::pool;
 use alloc::vec;
 use core::ffi::c_void;
-use nk_disk::partition::{
-    build_gpt_layout_ex, build_mbr_layout_ex_with_reader, is_protective_mbr, parse_gpt_header,
-};
 use nk_ntabi::io::DEVICE_OBJECT;
 use nk_ntabi::status::{
     NTSTATUS, STATUS_INSUFFICIENT_RESOURCES, STATUS_INVALID_PARAMETER, STATUS_SUCCESS,

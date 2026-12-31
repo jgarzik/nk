@@ -255,7 +255,7 @@ pub(crate) unsafe extern "C" fn FsRtlGetIoAtEof(
         return STATUS_SUCCESS;
     }
     // Contended: if I/O stays strictly within existing ValidDataLength, no EOF lock needed.
-    if !nk_fsrtl::fastio::eof_needs_lock(starting_offset, length, vdl) || wait_flag == 0 {
+    if !crate::lib::fsrtl::fastio::eof_needs_lock(starting_offset, length, vdl) || wait_flag == 0 {
         // SAFETY: `acquired` is a non-null writable output pointer supplied by the caller.
         unsafe { acquired.write(0) };
         return STATUS_SUCCESS;

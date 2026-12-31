@@ -4,12 +4,12 @@
 
 use crate::hal::interrupt::{self as hal_int, Raw};
 use crate::kcore::{ipi, pcr, smp, spinlock, thread};
+use crate::lib::bootinfo::BootInfo;
+use crate::lib::kcore::topology::GroupAffinity;
 use crate::process::process;
 use crate::test::{Group, Report};
 use core::fmt::Display;
 use core::sync::atomic::{AtomicU32, Ordering};
-use nk_bootinfo::BootInfo;
-use nk_kcore::topology::GroupAffinity;
 use nk_ntabi::interrupt::GROUP_AFFINITY;
 use nk_ntabi::ke::PROCESSOR_NUMBER;
 
@@ -97,7 +97,7 @@ fn multigroup_test() -> Result<u16, &'static str> {
     {
         return Err("active/maximum group count mismatch");
     }
-    if smp::active_processor_count(nk_kcore::topology::ALL_GROUPS) != online_total {
+    if smp::active_processor_count(crate::lib::kcore::topology::ALL_GROUPS) != online_total {
         return Err("ALL_PROCESSOR_GROUPS count does not match online total");
     }
     let g0_mask = smp::online_group(0);

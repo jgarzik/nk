@@ -38,15 +38,15 @@ pub(crate) mod vacb;
 use crate::arch::seh::Context;
 use crate::kcore::seh::{self, EXCEPTION_NONCONTINUABLE, Guard, raise};
 use crate::kcore::spinlock::{Guard as SpinGuard, Rank, SpinLock};
+use crate::lib::cache::mbcb::Mbcb;
+use crate::lib::cache::vacbidx::VacbIndex;
+use crate::lib::kcore::{LockRead, LockWrite, LockedCell, PeekI64, PeekPtr, PeekU32, PeekU64};
 use crate::memory::pool;
 use crate::memory::section::{SectionRef, Sop};
 use crate::object::object::ObRef;
 use core::cell::UnsafeCell;
 use core::mem::{ManuallyDrop, MaybeUninit};
 use core::ptr::NonNull;
-use nk_cache::mbcb::Mbcb;
-use nk_cache::vacbidx::VacbIndex;
-use nk_kcore::{LockRead, LockWrite, LockedCell, PeekI64, PeekPtr, PeekU32, PeekU64};
 use nk_ntabi::cc::CACHE_UNINITIALIZE_EVENT;
 use nk_ntabi::io::{FILE_OBJECT, SECTION_OBJECT_POINTERS};
 use nk_ntabi::ke::KEVENT;
@@ -105,7 +105,7 @@ pub(crate) struct Pcm {
     pub read_ahead_mask: LockedCell<u32, CcMasterLock>,
     pub file_object: LockedCell<*mut FILE_OBJECT, CcMasterLock>,
     /// The last two reads, under [`MASTER`].
-    pub history: LockedCell<nk_cache::readahead::History, CcMasterLock>,
+    pub history: LockedCell<crate::lib::cache::readahead::History, CcMasterLock>,
     _abi_pad: [u8; 72],
     pub scm: LockedCell<*mut Scm, CcMasterLock>,
     /// The next on the shared cache map's list, under [`MASTER`].
@@ -170,7 +170,7 @@ pub(crate) struct Scm {
     pub(super) flush_waiters: LockedCell<*mut flush::FlushWaiter, CcMasterLock>,
     /// Per-map shutdown drain retry/terminal state, independent of dirty
     /// bits; under [`MASTER`].
-    pub(super) drain: LockedCell<nk_cache::drain::MapDrainState, CcMasterLock>,
+    pub(super) drain: LockedCell<crate::lib::cache::drain::MapDrainState, CcMasterLock>,
     /// Optional volume log handle + WAL flush-to-LSN callback (`CcSetLogHandleForFileEx`),
     /// guarded by [`MASTER`].
     pub log_handle: LockedCell<*mut core::ffi::c_void, CcMasterLock>,
@@ -442,7 +442,7 @@ fn dirty_logged_pages(log_handle: usize) -> u64 {
 /// An I/O status as the cache manager raises it: itself if a file
 /// system expects it, else `STATUS_UNEXPECTED_IO_ERROR`.
 pub(crate) fn io_status(status: NTSTATUS) -> NTSTATUS {
-    nk_fsrtl::status::normalize(
+    crate::lib::fsrtl::status::normalize(
         status.cast_unsigned(),
         STATUS_UNEXPECTED_IO_ERROR.cast_unsigned(),
     ) as NTSTATUS

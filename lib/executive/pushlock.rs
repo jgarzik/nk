@@ -60,10 +60,12 @@ pub const LOCKED: u64 = 1 << 0;
 pub const WAITING: u64 = 1 << 1;
 /// A releaser is on its way to wake waiters.
 pub const WAKING: u64 = 1 << 2;
-/// Windows' mark for several shared holders with waiters. Never set.
-pub const MULTIPLE_SHARED: u64 = 1 << 3;
 /// The count of shared holders starts at this bit.
 pub const SHARE_SHIFT: u32 = 4;
+
+/// Windows' mark for several shared holders with waiters. Never set.
+#[allow(dead_code, reason = "Windows' bit, which NK never sets")]
+pub const MULTIPLE_SHARED: u64 = 1 << 3;
 
 const ONE_SHARE: u64 = 1 << SHARE_SHIFT;
 
@@ -220,7 +222,7 @@ pub fn update<T>(lock: &AtomicU64, step: impl Fn(u64) -> (u64, T)) -> T {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::explore;
+    use crate::lib::executive::model::explore;
 
     const X: u64 = LOCKED;
     const S1: u64 = LOCKED | ONE_SHARE;

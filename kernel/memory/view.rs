@@ -14,25 +14,27 @@ pub(super) use super::vm::{UserFault, resolve_target_process};
 pub(super) use super::{OwnedFrame, PAGE_SIZE, Pa, Pfn, ProtoPte, free_frames, phys_to_virt};
 pub(super) use crate::arch;
 pub(super) use crate::io::file;
-pub(super) use crate::object::{handle, object};
-pub(super) use crate::syscall::capture::{CapturedObjectAttributes, Requestor, UserVa};
-pub(super) use alloc::vec::Vec;
-pub(super) use core::sync::atomic::Ordering;
-use nk_memory::image::{
+use crate::lib::memory::image::{
     ImageLayoutError, ImagePageDesc, ImageReadError, SectionSlice, build_image_page_descs,
     read_unrelocated_image,
 };
-use nk_memory::protect::{
+use crate::lib::memory::protect::{
     MEM_LARGE_PAGES, MEM_TOP_DOWN, MM_PROT_EXECUTE_READ, MM_PROT_EXECUTE_WRITECOPY,
     MM_PROT_READONLY, MM_PROT_READWRITE, MM_PROT_WRITECOPY, PAGE_EXECUTE, PAGE_EXECUTE_READ,
     PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE,
     PAGE_WRITECOPY, mm_break_cow, mm_is_cow, mm_to_user_hw, mm_to_win32, win32_to_mm,
 };
-use nk_memory::pt::Arch;
-use nk_memory::pte::{Access, Proto, UserSwPte};
-use nk_memory::reloc::{RelocIndex, apply_page_relocs_indexed, validate_reloc_dir};
-use nk_memory::section::SUBSECTION_PAGES;
-use nk_memory::vad::{ALLOC_GRANULARITY, MIN_USER_VA, USER_PROBE_VA, Vad, VadKind};
+use crate::lib::memory::pt::Arch;
+use crate::lib::memory::pte::{Access, Proto, UserSwPte};
+use crate::lib::memory::reloc::{RelocIndex, apply_page_relocs_indexed, validate_reloc_dir};
+use crate::lib::memory::section::SUBSECTION_PAGES;
+use crate::lib::memory::vad::{ALLOC_GRANULARITY, MIN_USER_VA, USER_PROBE_VA, Vad, VadKind};
+use crate::lib::object::handles::Attributes;
+use crate::lib::pe::{DIR_BASERELOC, MACHINE_NATIVE, Pe};
+pub(super) use crate::object::{handle, object};
+pub(super) use crate::syscall::capture::{CapturedObjectAttributes, Requestor, UserVa};
+pub(super) use alloc::vec::Vec;
+pub(super) use core::sync::atomic::Ordering;
 pub(super) use nk_ntabi::io::{FILE_OBJECT, IO_STATUS_BLOCK};
 pub(super) use nk_ntabi::mm::{
     SEC_BASED, SEC_COMMIT, SEC_FILE, SEC_IMAGE, SEC_IMAGE_NO_EXECUTE, SEC_LARGE_PAGES,
@@ -42,8 +44,6 @@ pub(super) use nk_ntabi::mm::{
 };
 pub(super) use nk_ntabi::ob::{OBJ_INHERIT, OBJ_OPENIF};
 pub(super) use nk_ntabi::status::*;
-use nk_object::handles::Attributes;
-use nk_pe::{DIR_BASERELOC, MACHINE_NATIVE, Pe};
 
 const PAGE_MASK: u64 = PAGE_SIZE as u64 - 1;
 const SUBSECTION_BYTES: u64 = (SUBSECTION_PAGES * PAGE_SIZE) as u64;
@@ -59,9 +59,9 @@ pub(super) struct PagefileBacking {
     /// Standalone backing `ControlArea` (`flags = NO_MODIFIED_WRITING`,
     /// `file == None`, `sop == None`). Always `Some` until `Drop`.
     ca: Option<CaRef>,
-    max_size: nk_kcore::PeekU64<pfn::PfnLock>,
+    max_size: crate::lib::kcore::PeekU64<pfn::PfnLock>,
     /// Global commit pages charged by this section (`0` for `SEC_RESERVE`).
-    committed_charge: nk_kcore::LockedCell<u64, pfn::PfnLock>,
+    committed_charge: crate::lib::kcore::LockedCell<u64, pfn::PfnLock>,
     protect: u32,
     alloc_attrs: u32,
 }
@@ -178,8 +178,9 @@ impl PagefileBacking {
                             let original = Proto::Subsection(ss_addr).encode();
                             // SAFETY: `proto_addr` points to a live prototype PTE inside
                             // `ss`, whose `original` descriptor encodes `ss`.
-                            let backing =
-                                unsafe { nk_memory::pfn::ProtoBacking::new(proto_addr, original) };
+                            let backing = unsafe {
+                                crate::lib::memory::pfn::ProtoBacking::new(proto_addr, original)
+                            };
                             {
                                 let db = &mut pfn::frames(&mut g).db;
                                 db.allocate(frame, backing, false);
@@ -244,8 +245,9 @@ impl PagefileBacking {
                             let original = Proto::Subsection(ss_addr).encode();
                             // SAFETY: `proto_addr` points to a live prototype PTE inside
                             // `ss`, whose `original` descriptor encodes `ss`.
-                            let backing =
-                                unsafe { nk_memory::pfn::ProtoBacking::new(proto_addr, original) };
+                            let backing = unsafe {
+                                crate::lib::memory::pfn::ProtoBacking::new(proto_addr, original)
+                            };
                             {
                                 let db = &mut pfn::frames(&mut g).db;
                                 db.allocate(frame, backing, false);
@@ -517,7 +519,7 @@ impl ImageBacking {
                     // SAFETY: `proto_addr` points to a live prototype PTE inside
                     // `ss`, whose `original` descriptor encodes `ss`.
                     let backing =
-                        unsafe { nk_memory::pfn::ProtoBacking::new(proto_addr, original) };
+                        unsafe { crate::lib::memory::pfn::ProtoBacking::new(proto_addr, original) };
                     pfn::frames(&mut g).db.allocate(frame, backing, false);
                     proto.set(&mut g, Proto::Valid(frame).encode());
                     ss.resident.update(&mut g, |r| r + 1);
@@ -692,8 +694,11 @@ fn parse_image_backing_from_source(
     }
     file_name.extend_from_slice(name);
 
-    let ca =
-        section::create_backing_control_area(image_size, nk_memory::section::flag::IMAGE, false)?;
+    let ca = section::create_backing_control_area(
+        image_size,
+        crate::lib::memory::section::flag::IMAGE,
+        false,
+    )?;
 
     let info = build_image_info(&h, u32::try_from(file_size).unwrap_or(u32::MAX));
     PoolArc::try_new(
@@ -731,7 +736,7 @@ fn parse_image_backing(
     )
 }
 
-fn build_image_info(h: &nk_pe::Headers, file_size: u32) -> SECTION_IMAGE_INFORMATION {
+fn build_image_info(h: &crate::lib::pe::Headers, file_size: u32) -> SECTION_IMAGE_INFORMATION {
     SECTION_IMAGE_INFORMATION {
         TransferAddress: h.image_base.wrapping_add(u64::from(h.entry_rva)),
         ZeroBits: 0,
@@ -805,8 +810,8 @@ pub(crate) fn create_pagefile_section_from_bytes(
         u32::from_le_bytes(*b"MmPb"),
         PagefileBacking {
             ca: Some(ca),
-            max_size: nk_kcore::PeekU64::new(size),
-            committed_charge: nk_kcore::LockedCell::new(npages),
+            max_size: crate::lib::kcore::PeekU64::new(size),
+            committed_charge: crate::lib::kcore::LockedCell::new(npages),
             protect,
             alloc_attrs: SEC_COMMIT,
         },
@@ -873,8 +878,8 @@ fn create_pagefile_section_named(
         u32::from_le_bytes(*b"MmPb"),
         PagefileBacking {
             ca: Some(ca),
-            max_size: nk_kcore::PeekU64::new(size),
-            committed_charge: nk_kcore::LockedCell::new(charge),
+            max_size: crate::lib::kcore::PeekU64::new(size),
+            committed_charge: crate::lib::kcore::LockedCell::new(charge),
             protect,
             alloc_attrs,
         },
@@ -931,7 +936,7 @@ unsafe fn read_image_headers_object(file_obj: *mut FILE_OBJECT) -> Result<(Vec<u
     hdr_buf.resize(init_len, 0);
     // SAFETY: per the contract.
     unsafe { paging_read_file_range(file_obj, 0, &mut hdr_buf) }?;
-    if let Ok(h) = nk_pe::image_headers(&hdr_buf) {
+    if let Ok(h) = crate::lib::pe::image_headers(&hdr_buf) {
         let want =
             crate::rt::usize_from_u64(u64::from(h.size_of_headers).min(file_size)).min(64 * 1024);
         if want > hdr_buf.len() {
@@ -1783,15 +1788,15 @@ pub(super) unsafe fn trim_proto_page(
         db.unshare(frame, no_write, false)
     };
     match unshared {
-        Ok(nk_memory::pfn::Unshared::Listed(loc)) => {
+        Ok(crate::lib::memory::pfn::Unshared::Listed(loc)) => {
             proto_slot.set(&mut g, Proto::Transition(frame).encode());
-            loc == nk_memory::pfn::Location::Modified
+            loc == crate::lib::memory::pfn::Location::Modified
         }
-        Ok(nk_memory::pfn::Unshared::Transition) => {
+        Ok(crate::lib::memory::pfn::Unshared::Transition) => {
             proto_slot.set(&mut g, Proto::Transition(frame).encode());
             false
         }
-        Ok(nk_memory::pfn::Unshared::StillMapped) => false,
+        Ok(crate::lib::memory::pfn::Unshared::StillMapped) => false,
         Err(e) => crate::debug::bugcheck(format_args!("mm: trimming user section page: {}", e.0)),
     }
 }
@@ -1835,20 +1840,20 @@ unsafe fn release_proto_page(ca: Option<&CaRef>, page_idx: u64, pa: Pa, dirty: b
                 db.unshare(frame, no_write, false)
             };
             match unshared {
-                Ok(nk_memory::pfn::Unshared::Listed(loc)) => {
+                Ok(crate::lib::memory::pfn::Unshared::Listed(loc)) => {
                     // SAFETY: `ss` is non-null and valid under PFN lock.
                     unsafe {
                         (*ss).protos[pg_idx].set(&mut g, Proto::Transition(frame).encode());
                     }
-                    kick = loc == nk_memory::pfn::Location::Modified;
+                    kick = loc == crate::lib::memory::pfn::Location::Modified;
                 }
-                Ok(nk_memory::pfn::Unshared::Transition) => {
+                Ok(crate::lib::memory::pfn::Unshared::Transition) => {
                     // SAFETY: `ss` is non-null and valid under PFN lock.
                     unsafe {
                         (*ss).protos[pg_idx].set(&mut g, Proto::Transition(frame).encode());
                     }
                 }
-                Ok(nk_memory::pfn::Unshared::StillMapped) => {}
+                Ok(crate::lib::memory::pfn::Unshared::StillMapped) => {}
                 Err(e) => {
                     crate::debug::bugcheck(format_args!(
                         "mm: unmapping user section page: {}",
@@ -2020,7 +2025,7 @@ fn access_ok(mm_prot: u8, access: Access) -> bool {
         MM_PROT_READONLY => access == Access::Read,
         MM_PROT_READWRITE | MM_PROT_WRITECOPY => matches!(access, Access::Read | Access::Write),
         MM_PROT_EXECUTE_READ => matches!(access, Access::Read | Access::Execute),
-        MM_PROT_EXECUTE_WRITECOPY | nk_memory::protect::MM_PROT_EXECUTE_READWRITE => true,
+        MM_PROT_EXECUTE_WRITECOPY | crate::lib::memory::protect::MM_PROT_EXECUTE_READWRITE => true,
         _ => false,
     }
 }
@@ -2085,8 +2090,8 @@ pub(crate) fn fault_mapped_page(
 
     // Handle one-shot `PAGE_GUARD` stored on a prototype PTE before performing
     // any backing I/O.
-    if override_mm_prot != 0 && nk_memory::protect::mm_is_guard(override_mm_prot) {
-        let base_prot = override_mm_prot & !nk_memory::protect::MM_PROT_GUARD;
+    if override_mm_prot != 0 && crate::lib::memory::protect::mm_is_guard(override_mm_prot) {
+        let base_prot = override_mm_prot & !crate::lib::memory::protect::MM_PROT_GUARD;
         let mut inner = space.lock();
         if !vad_still_expected(&inner, vad, page, expected_raw) {
             return UserFault::Resolved;
@@ -3130,7 +3135,7 @@ pub(crate) fn init_physical_memory_section() {
     let body = sec_ref.as_ptr().cast::<u8>();
     // Restrict `\Device\PhysicalMemory` to `LOCAL_SYSTEM` only (matches
     // Windows' default kernel-only SD; denies unprivileged Ring 3 opens).
-    if let Ok(sd) = nk_security::sddl::parse("O:SYG:SYD:P(A;;0x000F001F;;;SY)") {
+    if let Ok(sd) = crate::lib::security::sddl::parse("O:SYG:SYD:P(A;;0x000F001F;;;SY)") {
         // SAFETY: `sec_ref` holds a live reference to `body`.
         let _ = unsafe { crate::object::security::set(body, &sd) };
     }

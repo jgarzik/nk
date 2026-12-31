@@ -3,10 +3,10 @@
 #![allow(non_snake_case)]
 
 use super::super::atom::*;
+use crate::lib::rtl::atom::{MIN_STRING_ATOM, parse_integer_atom_addr, parse_integer_atom_str};
 use crate::memory::pool::PoolBox;
 use core::ffi::c_void;
 use nk_ntabi::status::*;
-use nk_rtl::atom::{MIN_STRING_ATOM, parse_integer_atom_addr, parse_integer_atom_str};
 
 /// [`RtlGetIntegerAtom`](https://learn.microsoft.com/en-us/windows-hardware/drivers/):
 /// parse an integer atom (`IS_INTRESOURCE` pointer `1..=0xBFFF` or string `#<num>`).

@@ -1,5 +1,5 @@
 //! Tunnel caches in a file system's volume control block: the exports
-//! over `nk_fsrtl::tunnel`.
+//! over `crate::lib::fsrtl::tunnel`.
 //!
 //! The `TUNNEL` is the file system's memory: its fast mutex serialises
 //! the routines, its `NumEntries` counts the entries, and `Cache` points
@@ -13,10 +13,10 @@
 
 pub(super) use super::limits;
 pub(super) use crate::kcore::time;
+use crate::lib::fsrtl::tunnel::{Case, Entry, Tunnel};
 pub(super) use crate::memory::pool;
 pub(super) use crate::rtl::string::Wide;
 pub(super) use alloc::vec::Vec;
-use nk_fsrtl::tunnel::{Case, Entry, Tunnel};
 pub(super) use nk_ntabi::fsrtl::{TUNNEL, TUNNEL_FLAG_KEY_SHORT, TUNNEL_FLAG_MATCH_CASE};
 pub(super) use nk_ntabi::io::UNICODE_STRING;
 
@@ -81,7 +81,7 @@ fn now() -> i64 {
 
 fn copy_units_to_unicode(dst: &mut UNICODE_STRING, units: &[u16]) {
     let byte_len = u16::try_from(units.len().saturating_mul(2)).unwrap_or(u16::MAX);
-    let (copy_bytes, terminate) = nk_rtl::counted::copy(byte_len, dst.MaximumLength);
+    let (copy_bytes, terminate) = crate::lib::rtl::counted::copy(byte_len, dst.MaximumLength);
     dst.Length = copy_bytes;
     if !dst.Buffer.is_null() {
         if copy_bytes > 0 {

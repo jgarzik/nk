@@ -4,7 +4,7 @@
 //!
 //! As in Windows, the policy is the `ProductPolicy` value of the SYSTEM
 //! hive's `Control\ProductOptions`, read once the registry is up
-//! ([`init`]); [`nk_executive::license`] reads the blob. A boot whose
+//! ([`init`]); [`crate::lib::executive::license`] reads the blob. A boot whose
 //! hive has no policy, or one that does not hold together, knows no
 //! names, which is what Windows answers for a value its policy lacks.
 //! With `trace=miss`, each name the policy does not hold is printed.
@@ -12,9 +12,9 @@
 #![allow(non_snake_case)]
 #![deny(unsafe_code)]
 
+use crate::lib::executive::license::ProductPolicy;
+use crate::lib::kcore::BootOnce;
 use alloc::vec::Vec;
-use nk_executive::license::ProductPolicy;
-use nk_kcore::BootOnce;
 use nk_ntabi::status::{NtError, STATUS_OBJECT_NAME_NOT_FOUND};
 
 const REG_BINARY: u32 = 3;

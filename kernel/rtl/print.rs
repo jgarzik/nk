@@ -3,20 +3,19 @@
 //!
 //! `DbgPrint` and `_snwprintf` take a variable number of arguments. Each
 //! is entered through an assembly stub (`arch::variadic`) that passes
-//! the arguments here as an array; `nk_rtl::format` does the formatting.
-//! A `va_list` is the address of such an array (`doc/ABI.md`), so
-//! `_vsnwprintf` is an ordinary function and `_snwprintf` is a call of
-//! it.
+//! the arguments here as an array; `crate::lib::rtl::format` does the
+//! formatting. A `va_list` is the address of such an array (`doc/ABI.md`), so
+//! `_vsnwprintf` is an ordinary function and `_snwprintf` is a call of it.
 
 #![allow(non_snake_case)]
 
+pub(super) use crate::lib::rtl::dbgfilter;
+pub(super) use crate::lib::rtl::format::format;
 pub(super) use core::sync::atomic::{AtomicU32, Ordering};
 pub(super) use nk_ntabi::status::{NTSTATUS, STATUS_SUCCESS};
-pub(super) use nk_rtl::dbgfilter;
-pub(super) use nk_rtl::format::format;
 
 pub(super) mod adapter {
-    use nk_rtl::format::Arguments;
+    use crate::lib::rtl::format::Arguments;
 
     /// Opaque string-buffer handle produced exclusively from a [`Passed`]
     /// argument stream.
@@ -166,7 +165,7 @@ unsafe extern "C" fn nk_dbg_print(args: *const u64) -> u32 {
     0
 }
 
-/// The filter masks of the components (`nk_rtl::dbgfilter`), and the
+/// The filter masks of the components (`crate::lib::rtl::dbgfilter`), and the
 /// one that applies to all of them.
 // ATOMIC(stat): per-component DbgPrintEx filter masks
 static COMPONENT_MASKS: [AtomicU32; dbgfilter::COMPONENTS] =
@@ -539,12 +538,12 @@ unsafe extern "C" fn nk_sscanf_s(args: *const u64) -> i32 {
         let (Some(input), Some(fmt)) = (iv.try_to_vec(), fv.try_to_vec()) else {
             return -1;
         };
-        nk_rtl::crt::scan_s(&input, &fmt, |write| {
+        crate::lib::rtl::crt::scan_s(&input, &fmt, |write| {
             // SAFETY: caller passes destination pointers matching `format`.
             let dst = unsafe { out_args.read() };
             out_args = out_args.wrapping_add(1);
             match write {
-                nk_rtl::crt::ScanWrite::Int { bits, value } => {
+                crate::lib::rtl::crt::ScanWrite::Int { bits, value } => {
                     if dst == 0 {
                         return false;
                     }
@@ -572,7 +571,7 @@ unsafe extern "C" fn nk_sscanf_s(args: *const u64) -> i32 {
                     }
                     true
                 }
-                nk_rtl::crt::ScanWrite::Bytes(bytes) => {
+                crate::lib::rtl::crt::ScanWrite::Bytes(bytes) => {
                     // Per MSVC/WDK ABI on x64/ARM64, `sscanf_s` takes a 32-bit
                     // `unsigned int` buffer size (upper 32 bits of the slot are undefined).
                     // SAFETY: caller passed buffer size argument after `%s` destination pointer.
@@ -593,7 +592,7 @@ unsafe extern "C" fn nk_sscanf_s(args: *const u64) -> i32 {
                     unsafe { buf.wrapping_add(bytes.len()).write(0) };
                     true
                 }
-                nk_rtl::crt::ScanWrite::Chars(bytes) => {
+                crate::lib::rtl::crt::ScanWrite::Chars(bytes) => {
                     // 32-bit `unsigned int` capacity per MSVC/WDK `sscanf_s` ABI.
                     // SAFETY: caller passed buffer size argument after `%c` destination pointer.
                     let cap = slot_u32(unsafe { out_args.read() }) as usize;

@@ -3,7 +3,7 @@
 //! A walk starts from a register set (`arch::unwind::capture`) and
 //! undoes one frame at a time: find the image the program counter is
 //! in, find the function's entry in that image's `.pdata`, and let
-//! `nk_unwind` compute the registers of the frame beneath. It crosses
+//! `crate::lib::unwind` compute the registers of the frame beneath. It crosses
 //! whatever the tables describe: compiled functions, the assembly
 //! stubs, the change of stack around DPC routines, interrupt frames.
 //!
@@ -31,11 +31,11 @@
 
 use super::irql;
 pub(super) use crate::arch::unwind::{self, Regs};
+use crate::lib::pe::modules::Module;
+use crate::lib::unwind::UnwindError;
 pub(super) use crate::memory::stack::StackBounds;
 pub(super) use crate::{arch, loader};
 pub(super) use core::fmt;
-use nk_pe::modules::Module;
-use nk_unwind::UnwindError;
 
 /// Frames a walk visits before it gives up: more than fit on two stacks.
 const MAX_FRAMES: usize = 4096;

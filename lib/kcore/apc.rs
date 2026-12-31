@@ -42,9 +42,6 @@ pub enum Place {
     Running,
     /// It waits, having entered the wait at this IRQL.
     Waiting(u8),
-    /// Ready, being created, or anything else: it looks at its APCs when
-    /// it next gets a processor.
-    Elsewhere,
 }
 
 /// What queueing a kernel APC does to its thread.
@@ -81,7 +78,7 @@ pub fn signal(d: Disables, special: bool, place: Place) -> Signal {
         {
             Signal::Unwait
         }
-        Place::Waiting(_) | Place::Elsewhere => Signal::Pending,
+        Place::Waiting(_) => Signal::Pending,
     }
 }
 
@@ -155,7 +152,6 @@ mod tests {
             signal(GUARDED, false, Place::Running),
             Signal::InterruptOther
         );
-        assert_eq!(signal(FREE, false, Place::Elsewhere), Signal::Pending);
         assert_eq!(signal(FREE, false, Place::Waiting(0)), Signal::Unwait);
         assert_eq!(signal(FREE, true, Place::Waiting(0)), Signal::Unwait);
         // A wait entered at APC_LEVEL is not interrupted.

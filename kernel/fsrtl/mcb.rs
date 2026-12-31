@@ -1,5 +1,5 @@
 //! The large mapping control block (`LARGE_MCB`): the exports, over the
-//! rules of `nk_fsrtl::mcb`.
+//! rules of `crate::lib::fsrtl::mcb`.
 //!
 //! The control block is the file system's memory; the array of pairs and
 //! the mutex it points to are the kernel's, from the pool, as on
@@ -16,10 +16,10 @@
 pub(super) use crate::arch::seh::{Context, fourth_argument};
 pub(super) use crate::kcore::mutex::{FastMutexGuard, init_fast_mutex};
 pub(super) use crate::kcore::seh::{EXCEPTION_NONCONTINUABLE, raise};
+use crate::lib::fsrtl::mcb::{self, Lbn, McbPairs, Pair, Vbn};
 pub(super) use crate::memory::pool;
 use alloc::vec::Vec;
 pub(super) use core::mem::size_of;
-use nk_fsrtl::mcb::{self, Lbn, McbPairs, Pair, Vbn};
 use nk_ntabi::fsrtl::{BASE_MCB, LARGE_MCB};
 use nk_ntabi::ke::FAST_MUTEX;
 use nk_ntabi::status::{

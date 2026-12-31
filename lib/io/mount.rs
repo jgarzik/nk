@@ -99,7 +99,7 @@ pub enum Next {
     /// send it `IRP_MN_LOAD_FILE_SYSTEM` and restart the walk.
     LoadFileSystem,
     /// Ask the next one.
-    Next,
+    Continue,
     /// File systems registered or went meanwhile: from the head again.
     Restart,
 }
@@ -115,7 +115,7 @@ pub fn next(status: u32, changed: bool) -> Next {
     } else if changed {
         Next::Restart
     } else {
-        Next::Next
+        Next::Continue
     }
 }
 
@@ -158,7 +158,7 @@ mod tests {
         assert_eq!(next(0, false), Next::Mounted);
         assert_eq!(next(0, true), Next::Mounted);
         for status in [STATUS_UNRECOGNIZED_VOLUME, STATUS_NO_MEDIA_IN_DEVICE] {
-            assert_eq!(next(status, false), Next::Next);
+            assert_eq!(next(status, false), Next::Continue);
             assert_eq!(next(status, true), Next::Restart);
         }
         assert_eq!(next(STATUS_FS_DRIVER_REQUIRED, false), Next::LoadFileSystem);

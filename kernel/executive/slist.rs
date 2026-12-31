@@ -2,8 +2,8 @@
 //! whose 16-byte head is the driver's memory.
 //! <https://learn.microsoft.com/en-us/windows-hardware/drivers/kernel/singly-and-doubly-linked-lists>
 //!
-//! The header's fields and transitions are `nk_executive::slist`'s. Here each
-//! transition is stored with one 16-byte compare-and-swap
+//! The header's fields and transitions are `crate::lib::executive::slist`'s.
+//! Here each transition is stored with one 16-byte compare-and-swap
 //! (`arch::swap_pair`) and started over if the header changed meanwhile.
 //!
 //! The header is read as two quadwords, one after the other, so what is
@@ -28,8 +28,8 @@
 #![allow(non_snake_case)]
 
 pub(super) use crate::arch;
+use crate::lib::executive::slist::{self, Header};
 pub(super) use core::sync::atomic::Ordering;
-use nk_executive::slist::{self, Header};
 use nk_ntabi::ex::{SLIST_ENTRY, SLIST_HEADER};
 
 /// The header as its two quadwords are now.

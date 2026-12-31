@@ -3,7 +3,7 @@
 //! `FsRtlDoesNameContainWildCards` and its byte-string form, and
 //! `FsRtlIsFatDbcsLegal` for a single-byte OEM page.
 
-use crate::legal::{FAT_LEGAL, LEGAL_ANSI_CHARACTERS, WILD_CHARACTER};
+use crate::lib::rtl::legal::{FAT_LEGAL, LEGAL_ANSI_CHARACTERS, WILD_CHARACTER};
 use core::ops::Range;
 
 const BACKSLASH: u16 = b'\\' as u16;

@@ -3,8 +3,8 @@
 #![deny(unsafe_code)]
 
 use crate::kcore::timer;
+use crate::lib::bootinfo::BootInfo;
 use crate::test::{Group, Report};
-use nk_bootinfo::BootInfo;
 
 pub(super) static GROUP: Group = Group {
     names: &[

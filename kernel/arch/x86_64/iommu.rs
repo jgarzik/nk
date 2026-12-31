@@ -6,9 +6,9 @@
 
 use super::{amdvi, vtd};
 use crate::hal::iommu::{HwDomainId, HwFault, IrStatus, ReservedRegion};
+use crate::lib::hal::iommu::{IommuMapError, MappingGroup, PciBdf, vtd::SidVerify};
 use crate::memory::Pa;
 use alloc::vec::Vec;
-use nk_hal::iommu::{IommuMapError, MappingGroup, PciBdf, vtd::SidVerify};
 
 pub(crate) enum HwIommu {
     Vtd(vtd::HwIommu),

@@ -5,13 +5,13 @@
 use super::super::impersonate::*;
 use super::super::token;
 use crate::kcore::thread::{self};
+use crate::lib::security::token::{SECURITY_DELEGATION, SECURITY_IMPERSONATION, TokenType};
 use crate::object::object;
 use core::ffi::c_void;
 use nk_ntabi::se::{
     SECURITY_CLIENT_CONTEXT, SECURITY_QUALITY_OF_SERVICE, SECURITY_SUBJECT_CONTEXT,
 };
 use nk_ntabi::status::*;
-use nk_security::token::{SECURITY_DELEGATION, SECURITY_IMPERSONATION, TokenType};
 
 /// [`PsReferenceImpersonationToken`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-psreferenceimpersonationtoken):
 /// the token `thread` impersonates, with a reference the caller gives

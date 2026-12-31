@@ -17,18 +17,18 @@ use super::{USER_INPUT, USER_OUTPUT, UserMemory};
 use crate::io::file::{self, Buffer, IoResult, Kind, OpenRequest};
 use crate::io::service::{self, ServiceError};
 use crate::kcore::seh::system_service;
+use crate::lib::bootinfo::BootInfo;
+use crate::lib::oracle::{Checker, Dump, FILL, Input, Mismatch, Outcome, Output, Step};
 use crate::loader;
 use crate::test::{Group, Report};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
-use nk_bootinfo::BootInfo;
 use nk_ntabi::io::{
     FILE_OPEN, IRP_MJ_DEVICE_CONTROL, IRP_MJ_FILE_SYSTEM_CONTROL, IRP_MJ_READ, IRP_MJ_WRITE,
     MAILSLOT_CREATE_PARAMETERS, NAMED_PIPE_CREATE_PARAMETERS,
 };
-use nk_oracle::{Checker, Dump, FILL, Input, Mismatch, Outcome, Output, Step};
 
 /// What a script has open and loaded while it runs.
 struct Replay<'a> {
@@ -292,7 +292,7 @@ impl<'a> Replay<'a> {
         output: Output<'_>,
     ) -> Result<String, String> {
         let file = self.file(handle)?;
-        let at = |at: nk_oracle::At<'_>| {
+        let at = |at: crate::lib::oracle::At<'_>| {
             // SAFETY: oracle test constructs user-mode probe buffer addresses.
             unsafe {
                 Buffer::from_raw(
@@ -346,7 +346,7 @@ fn replay(name: &str, script: &str, windows: &str) -> Result<usize, String> {
     };
     let mut checker = Checker::new(windows);
     let mut run = || -> Result<(), String> {
-        for step in nk_oracle::steps(script) {
+        for step in crate::lib::oracle::steps(script) {
             let step = step.map_err(|why| format!("script: {why}"))?;
             if let Some(stop) = checker.stops_at(&format!("{step}")) {
                 // Windows did not survive this step. NK must not

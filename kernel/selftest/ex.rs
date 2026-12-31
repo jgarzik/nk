@@ -2,9 +2,9 @@
 //! driver calls them: through the exports, on memory of the caller's.
 
 use crate::executive::{lookaside, pushlock, resource, slist, timer, uuid};
+use crate::lib::bootinfo::BootInfo;
 use crate::test::{Group, Report};
 use core::fmt::Display;
-use nk_bootinfo::BootInfo;
 
 pub(super) static GROUP: Group = Group {
     names: &[

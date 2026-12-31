@@ -7,7 +7,9 @@
 //! Microsoft's description of the parts:
 //! <https://learn.microsoft.com/en-us/windows/win32/secauthz/access-tokens>
 
-use crate::{ACL_HEADER, ACL_REVISION, Acl, SID_MAX_SIZE, Sid, add_access_allowed, sid};
+use crate::lib::security::{
+    ACL_HEADER, ACL_REVISION, Acl, SID_MAX_SIZE, Sid, add_access_allowed, sid,
+};
 use alloc::vec::Vec;
 
 /// A locally unique identifier: `LUID`, low part first, as one number.
@@ -133,30 +135,30 @@ pub const ADMINISTRATORS: [u8; 16] = known(5, &[32, 544]);
 pub const SECURITY_MANDATORY_UNTRUSTED_RID: u32 = 0x0000;
 pub const SECURITY_MANDATORY_LOW_RID: u32 = 0x1000;
 pub const SECURITY_MANDATORY_MEDIUM_RID: u32 = 0x2000;
-pub const SECURITY_MANDATORY_MEDIUM_PLUS_RID: u32 = 0x2100;
+#[cfg(any(test, feature = "selftest"))]
 pub const SECURITY_MANDATORY_HIGH_RID: u32 = 0x3000;
 pub const SECURITY_MANDATORY_SYSTEM_RID: u32 = 0x4000;
-pub const SECURITY_MANDATORY_PROTECTED_PROCESS_RID: u32 = 0x5000;
 
 /// `TOKEN_MANDATORY_POLICY_*` flags (`TokenMandatoryPolicy`).
+#[cfg(test)]
 pub const TOKEN_MANDATORY_POLICY_OFF: u32 = 0x0;
+
 pub const TOKEN_MANDATORY_POLICY_NO_WRITE_UP: u32 = 0x1;
-pub const TOKEN_MANDATORY_POLICY_NEW_PROCESS_MIN: u32 = 0x2;
+
+/// S-1-16-4096, the low integrity level.
+#[cfg(test)]
+pub const LOW_LABEL: [u8; 12] = known(16, &[SECURITY_MANDATORY_LOW_RID]);
+
+/// S-1-16-12288, the high integrity level.
+#[cfg(test)]
+pub const HIGH_LABEL: [u8; 12] = known(16, &[SECURITY_MANDATORY_HIGH_RID]);
 
 /// S-1-16-0, the untrusted integrity level.
 pub const UNTRUSTED_LABEL: [u8; 12] = known(16, &[SECURITY_MANDATORY_UNTRUSTED_RID]);
-/// S-1-16-4096, the low integrity level.
-pub const LOW_LABEL: [u8; 12] = known(16, &[SECURITY_MANDATORY_LOW_RID]);
-/// S-1-16-8192, the medium integrity level.
-pub const MEDIUM_LABEL: [u8; 12] = known(16, &[SECURITY_MANDATORY_MEDIUM_RID]);
-/// S-1-16-12288, the high integrity level.
-pub const HIGH_LABEL: [u8; 12] = known(16, &[SECURITY_MANDATORY_HIGH_RID]);
 /// S-1-16-16384, the system integrity level.
 pub const SYSTEM_LABEL: [u8; 12] = known(16, &[SECURITY_MANDATORY_SYSTEM_RID]);
 /// S-1-15-2-1 (`SECURITY_BUILTIN_PACKAGE_ANY_PACKAGE`, `ALL APPLICATION PACKAGES`).
 pub const ALL_APPLICATION_PACKAGES: [u8; 16] = known(15, &[2, 1]);
-/// S-1-15-2-2 (`SECURITY_BUILTIN_PACKAGE_ANY_RESTRICTED_PACKAGE`, `ALL RESTRICTED APPLICATION PACKAGES`).
-pub const ALL_RESTRICTED_APPLICATION_PACKAGES: [u8; 16] = known(15, &[2, 2]);
 
 /// A SID with attributes: the user, or one group (`SID_AND_ATTRIBUTES`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -500,7 +502,8 @@ impl Token {
             if pkg.as_slice() == sid {
                 return true;
             }
-            if let Some((parent, len)) = crate::sid::app_container_parent(pkg.as_slice())
+            if let Some((parent, len)) =
+                crate::lib::security::sid::app_container_parent(pkg.as_slice())
                 && &parent[..len] == sid
             {
                 return true;
@@ -714,7 +717,7 @@ fn mandatory_label_rid(sid: &Sid) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{acl_used, valid_sid};
+    use crate::lib::security::{acl_used, valid_sid};
 
     #[test]
     fn the_well_known_sids_are_what_they_say() {

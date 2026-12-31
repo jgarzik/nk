@@ -17,7 +17,7 @@
     )
 )]
 
-use crate::PAGE_SIZE;
+use crate::lib::memory::PAGE_SIZE;
 use alloc::vec::Vec;
 
 /// Windows' virtual memory allocation granularity (64 KiB).
@@ -52,11 +52,11 @@ impl VadKind {
     /// Windows `MEMORY_BASIC_INFORMATION.Type` (`MEM_PRIVATE`, `MEM_MAPPED`, `MEM_IMAGE`).
     pub const fn mem_type(self) -> u32 {
         match self {
-            Self::Private => crate::protect::MEM_PRIVATE,
-            Self::Mapped { is_image: true, .. } => crate::protect::MEM_IMAGE,
+            Self::Private => crate::lib::memory::protect::MEM_PRIVATE,
+            Self::Mapped { is_image: true, .. } => crate::lib::memory::protect::MEM_IMAGE,
             Self::Mapped {
                 is_image: false, ..
-            } => crate::protect::MEM_MAPPED,
+            } => crate::lib::memory::protect::MEM_MAPPED,
         }
     }
 }
@@ -107,7 +107,7 @@ impl SecureRange {
     /// True if changing the range's Win32 protection to `new_protect` satisfies
     /// the minimum access guarantee of `self.probe_mode`.
     pub const fn allows_protect(&self, new_protect: u32) -> bool {
-        use crate::protect::{
+        use crate::lib::memory::protect::{
             PAGE_EXECUTE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY,
             PAGE_GUARD, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE, PAGE_WRITECOPY,
         };
@@ -145,14 +145,6 @@ impl SecureRange {
 impl Vad {
     pub const fn len(&self) -> u64 {
         self.end.saturating_sub(self.start)
-    }
-
-    pub const fn is_empty(&self) -> bool {
-        self.start >= self.end
-    }
-
-    pub const fn pages(&self) -> u64 {
-        self.len() >> 12
     }
 
     pub const fn contains(&self, va: u64) -> bool {
@@ -207,10 +199,6 @@ impl VadTree {
 
     pub fn len(&self) -> usize {
         self.nodes.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.nodes.is_empty()
     }
 
     /// Fallibly reserve room for `additional` extra VAD entries before
@@ -582,7 +570,7 @@ fn try_gap_above(floor: u64, ceiling: u64, size: u64, align: u64, min_start: u64
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protect::PAGE_READWRITE;
+    use crate::lib::memory::protect::PAGE_READWRITE;
 
     fn priv_vad(start: u64, end: u64) -> Vad {
         Vad {
@@ -599,7 +587,7 @@ mod tests {
 
     #[test]
     fn secure_range_overlap_and_protect_rules() {
-        use crate::protect::{
+        use crate::lib::memory::protect::{
             PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_GUARD, PAGE_NOACCESS, PAGE_READONLY,
             PAGE_READWRITE,
         };
@@ -757,7 +745,7 @@ mod tests {
 
     #[test]
     fn vad_kind_helpers_accessors_and_drain() {
-        use crate::protect::{
+        use crate::lib::memory::protect::{
             MEM_IMAGE, MEM_MAPPED, MEM_PRIVATE, PAGE_EXECUTE, PAGE_EXECUTE_READ,
             PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY, PAGE_NOACCESS, PAGE_READONLY,
             PAGE_READWRITE, PAGE_WRITECOPY,
@@ -787,10 +775,6 @@ mod tests {
 
         let v = priv_vad(0x10_0000, 0x10_4000);
         assert_eq!(v.len(), 0x4000);
-        assert!(!v.is_empty());
-        assert_eq!(v.pages(), 4);
-        let empty = priv_vad(0x10_0000, 0x10_0000);
-        assert!(empty.is_empty());
 
         // SecureRange::allows_protect across all probe modes.
         let sr = |mode| SecureRange {
@@ -810,12 +794,12 @@ mod tests {
         assert!(sr(PAGE_WRITECOPY).allows_protect(PAGE_READONLY));
         assert!(!sr(PAGE_WRITECOPY).allows_protect(PAGE_NOACCESS));
 
-        // Tree helpers: is_empty, get, named mutators, overlaps(empty), iter, drain_all.
+        // Tree helpers: get, named mutators, overlaps(empty), iter, drain_all.
         let mut tree = VadTree::new();
-        assert!(tree.is_empty());
+        assert_eq!(tree.len(), 0);
         assert!(tree.overlaps(0x20_0000, 0x20_0000));
         tree.insert(v).unwrap();
-        assert!(!tree.is_empty());
+        assert_eq!(tree.len(), 1);
         assert_eq!(tree.get(0x10_0000), Some(&Vad { generation: 1, ..v }));
         assert_eq!(tree.get(0x10_1000), None);
         assert!(tree.add_committed_pages(0x10_2000, 2));
@@ -838,7 +822,7 @@ mod tests {
         assert_eq!(tree.iter().count(), 1);
         let drained = tree.drain_all();
         assert_eq!(drained.len(), 1);
-        assert!(tree.is_empty());
+        assert_eq!(tree.len(), 0);
     }
 
     #[test]
@@ -1009,6 +993,6 @@ mod tests {
             .unwrap();
         assert_eq!(tree.len(), 1);
         assert_eq!(tree.drain_all().len(), 1);
-        assert!(tree.is_empty());
+        assert_eq!(tree.len(), 0);
     }
 }

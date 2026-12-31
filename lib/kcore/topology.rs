@@ -55,6 +55,7 @@ impl CpuSet {
     }
 
     /// Set containing every flat processor index `0..count` (clamped to capacity).
+    #[cfg(test)]
     #[inline]
     pub const fn all_up_to(count: usize) -> Self {
         let mut set = Self::EMPTY;
@@ -86,14 +87,6 @@ impl CpuSet {
     #[inline]
     pub const fn from_words(words: [u64; MAXIMUM_GROUPS]) -> Self {
         Self(words)
-    }
-
-    /// Insert flat processor index `index` (no-op if out of bounds).
-    #[inline]
-    pub fn set(&mut self, index: usize) {
-        if let Some(word) = self.0.get_mut(index / 64) {
-            *word |= 1u64 << (index % 64);
-        }
     }
 
     /// True if flat processor index `index` is present.
@@ -166,18 +159,6 @@ impl CpuSet {
         let mut i = 0;
         while i < MAXIMUM_GROUPS {
             out[i] = self.0[i] & other.0[i];
-            i += 1;
-        }
-        Self(out)
-    }
-
-    /// Set difference (`self & !other`).
-    #[inline]
-    pub const fn difference(self, other: Self) -> Self {
-        let mut out = [0u64; MAXIMUM_GROUPS];
-        let mut i = 0;
-        while i < MAXIMUM_GROUPS {
-            out[i] = self.0[i] & !other.0[i];
             i += 1;
         }
         Self(out)
@@ -426,25 +407,13 @@ impl GroupTopology {
     }
 
     /// First flat system processor index belonging to `group`.
+    #[cfg(any(test, feature = "selftest"))]
     #[inline]
     pub const fn group_start(&self, group: u16) -> u32 {
         if (group as usize) < self.group_count as usize {
             self.group_starts[group as usize]
         } else {
             self.total_cpus
-        }
-    }
-
-    /// Full configured bitmask for `group` (`(1 << size) - 1`, or `0` if absent).
-    #[inline]
-    pub const fn group_full_mask(&self, group: u16) -> u64 {
-        let sz = self.group_size(group);
-        if sz == 0 {
-            0
-        } else if sz >= 64 {
-            u64::MAX
-        } else {
-            (1u64 << sz) - 1
         }
     }
 
@@ -552,12 +521,6 @@ impl GroupTopology {
     pub const fn clamp_group_affinity(&self, ga: GroupAffinity, online: &CpuSet) -> GroupAffinity {
         let mask = ga.mask & self.group_affinity(ga.group, online);
         GroupAffinity::new(ga.group, mask)
-    }
-
-    /// Highest valid NUMA node number (`group_count - 1`).
-    #[inline]
-    pub const fn highest_node(&self) -> u16 {
-        self.group_count.saturating_sub(1)
     }
 }
 
@@ -757,7 +720,7 @@ mod tests {
 
     #[test]
     fn cpuset_operations_across_multiple_words() {
-        let mut s = CpuSet::EMPTY;
+        let s = CpuSet::EMPTY;
         assert!(s.is_empty());
         assert_eq!(s.count(), 0);
         assert_eq!(s.first(), None);
@@ -768,17 +731,15 @@ mod tests {
             CpuSet::all_up_to(MAXIMUM_GROUPS * 64 + 10).count(),
             (MAXIMUM_GROUPS * 64) as u32
         );
-        s.set(0);
-        s.set(63);
-        s.set(64);
-        s.set(127);
-        s.set(255);
-        s.set(MAXIMUM_GROUPS * 64); // out of bounds is no-op
+        let mut words = [0; MAXIMUM_GROUPS];
+        words[..2].fill(1 | 1 << 63);
+        words[3] = 1 << 63;
+        let s = CpuSet::from_words(words);
         assert!(!s.is_empty());
         assert_eq!(s.count(), 5);
         assert_eq!(s.first(), Some(0));
         assert_eq!(s.last(), Some(255));
-        assert_eq!(CpuSet::from_words(*s.words()), s);
+        assert_eq!(*s.words(), words);
         assert!(s.contains(64));
         assert!(s.contains(255));
         assert!(!s.contains(65));
@@ -796,7 +757,6 @@ mod tests {
             all68.intersection(s).iter().collect::<Vec<_>>(),
             vec![0, 63, 64]
         );
-        assert_eq!(all68.difference(CpuSet::all_up_to(64)).count(), 4);
 
         // GroupAffinity conversions and edge cases.
         let ga = GroupAffinity::single(2, 5);
@@ -824,9 +784,6 @@ mod tests {
         assert_eq!(t1.group_size(1), 0);
         assert_eq!(t1.group_start(0), 0);
         assert_eq!(t1.group_start(1), 4);
-        assert_eq!(t1.group_full_mask(0), 0b1111);
-        assert_eq!(t1.group_full_mask(1), 0);
-        assert_eq!(t1.highest_node(), 0);
         assert_eq!(t1.max_count_in_group(0), 4);
         assert_eq!(t1.max_count_in_group(ALL_GROUPS), 4);
         assert_eq!(t1.number_from_index(3), Some((0, 3)));
@@ -837,7 +794,6 @@ mod tests {
         // 4 CPUs with groupsize=2 -> 2 groups of 2 CPUs each.
         let t2 = GroupTopology::new(4, 2);
         assert_eq!(t2.group_count(), 2);
-        assert_eq!(t2.highest_node(), 1);
         assert_eq!(t2.group_size(0), 2);
         assert_eq!(t2.group_size(1), 2);
         assert_eq!(t2.group_start(1), 2);
@@ -890,7 +846,6 @@ mod tests {
         assert_eq!(t256.group_count(), 4);
         for g in 0..4u16 {
             assert_eq!(t256.group_size(g), 64);
-            assert_eq!(t256.group_full_mask(g), u64::MAX);
         }
         assert_eq!(t256.number_from_index(255), Some((3, 63)));
         assert_eq!(t256.index_from_number(3, 63, 0), 255);

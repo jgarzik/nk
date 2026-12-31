@@ -6,13 +6,13 @@
 
 use super::handle::{self, OBJ_KERNEL_HANDLE};
 use super::object::{self, ObRef};
+use crate::lib::object::handles::Attributes;
 pub(super) use crate::syscall::capture::{CapturedObjectAttributes, Requestor};
 #[cfg(feature = "selftest")]
 use core::ffi::c_void;
 use nk_ntabi::io::UNICODE_STRING;
 use nk_ntabi::ob::Handle;
 use nk_ntabi::status::*;
-use nk_object::handles::Attributes;
 
 use nk_ntabi::ob::{OBJ_EXCLUSIVE, OBJ_INHERIT, OBJ_OPENIF};
 /// Object attributes (`wdm.h`).
@@ -183,7 +183,7 @@ pub(crate) fn make_temporary_object(rq: &Requestor<'_>, handle: Handle) -> NtRes
 pub(crate) fn make_permanent_object(rq: &Requestor<'_>, handle: Handle) -> NtResult {
     if rq.is_user()
         && !crate::security::access::has_privilege_id(
-            nk_security::token::SE_CREATE_PERMANENT_PRIVILEGE,
+            crate::lib::security::token::SE_CREATE_PERMANENT_PRIVILEGE,
             rq,
         )
     {
@@ -226,7 +226,7 @@ pub(super) fn set_session_information(
     is_session_object: bool,
 ) -> NtResult {
     let tcb = nk_ntabi::se::LUID {
-        LowPart: u32::try_from(nk_security::token::SE_TCB_PRIVILEGE).unwrap_or(u32::MAX),
+        LowPart: u32::try_from(crate::lib::security::token::SE_TCB_PRIVILEGE).unwrap_or(u32::MAX),
         HighPart: 0,
     };
     if !crate::security::access::single_privilege_check(tcb, rq.mode()) {
@@ -391,7 +391,7 @@ pub(super) fn set_information_symbolic_link_core(
         link_handle,
         rq,
     )?;
-    rq.require_privilege(nk_security::token::SE_TCB_PRIVILEGE)?;
+    rq.require_privilege(crate::lib::security::token::SE_TCB_PRIVILEGE)?;
     let sl = held.as_ptr();
     match link_information_class {
         SYMBOLIC_LINK_GLOBAL_INFORMATION => Ok(NtSuccess::SUCCESS),
@@ -676,7 +676,8 @@ pub(super) unsafe fn duplicate_object_in(
             }
             // On Windows, `MAXIMUM_ALLOWED` does not expand on duplicate and
             // yields 0 access when passed alone.
-            let mapped = ty.map_generic(desired_access & !nk_security::access::MAXIMUM_ALLOWED);
+            let mapped =
+                ty.map_generic(desired_access & !crate::lib::security::access::MAXIMUM_ALLOWED);
             if rq.is_user() {
                 let extra = mapped & !info.granted;
                 if extra != 0 {
@@ -785,9 +786,11 @@ pub(super) fn duplicate_object_core(
 
 /// What `NtQueryObject` says of the type `ty`. NK keeps no count of a
 /// type's objects and handles, so those are zero.
-fn type_information(ty: &'static object::ObjectType) -> nk_object::query::TypeInformation<'static> {
+fn type_information(
+    ty: &'static object::ObjectType,
+) -> crate::lib::object::query::TypeInformation<'static> {
     let made = ty.initializer();
-    nk_object::query::TypeInformation {
+    crate::lib::object::query::TypeInformation {
         name: ty.name(),
         objects: 0,
         handles: 0,
@@ -811,14 +814,14 @@ fn type_information(ty: &'static object::ObjectType) -> nk_object::query::TypeIn
     }
 }
 
-/// The status for a structure `nk_object::query` would not write. A
+/// The status for a structure `crate::lib::object::query` would not write. A
 /// buffer whose address leaves no room for the structure below the end
 /// of the address space is one that cannot be addressed: Windows refuses
 /// a user-mode caller's with `STATUS_ACCESS_VIOLATION` when it probes it.
-fn refused(why: nk_object::query::Refused) -> NtError {
+fn refused(why: crate::lib::object::query::Refused) -> NtError {
     match why {
-        nk_object::query::Refused::NameTooLong => nk_ntabi::nt_err!(STATUS_NAME_TOO_LONG),
-        nk_object::query::Refused::Address => nk_ntabi::nt_err!(STATUS_ACCESS_VIOLATION),
+        crate::lib::object::query::Refused::NameTooLong => nk_ntabi::nt_err!(STATUS_NAME_TOO_LONG),
+        crate::lib::object::query::Refused::Address => nk_ntabi::nt_err!(STATUS_ACCESS_VIOLATION),
     }
 }
 
@@ -840,15 +843,15 @@ fn query_types(
     }
     let length = length as usize;
     if length < size_of::<u32>() {
-        write_return_length(nk_object::query::TYPES_HEADER)?;
+        write_return_length(crate::lib::object::query::TYPES_HEADER)?;
         return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
     }
-    let mut out = crate::rt::try_zeroed_bytes(nk_object::query::types_size(&all))?;
-    nk_object::query::write_types(&mut out, &all, info_va as u64).map_err(refused)?;
+    let mut out = crate::rt::try_zeroed_bytes(crate::lib::object::query::types_size(&all))?;
+    crate::lib::object::query::write_types(&mut out, &all, info_va as u64).map_err(refused)?;
     let needed =
         u32::try_from(out.len()).map_err(|_| nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES))?;
     if length < out.len() {
-        let fits = nk_object::query::types_prefix(&all, length);
+        let fits = crate::lib::object::query::types_prefix(&all, length);
         write_info(&out[..fits])?;
         write_return_length(needed)?;
         return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
@@ -868,7 +871,7 @@ pub(super) fn query_object_core(
     write_info: impl FnOnce(&[u8]) -> Result<(), NtError>,
     write_return_length: impl FnOnce(u32) -> Result<(), NtError>,
 ) -> NtResult {
-    use nk_object::query;
+    use crate::lib::object::query;
     const OBJECT_BASIC_INFORMATION: u32 = 0;
     const OBJECT_NAME_INFORMATION: u32 = 1;
     const OBJECT_TYPE_INFORMATION: u32 = 2;

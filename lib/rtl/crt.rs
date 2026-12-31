@@ -32,6 +32,7 @@
 
 /// The characters of the string in `string`: up to its first NUL, or
 /// all of the slice if it has none.
+#[cfg(test)]
 pub fn of<T: Copy + Into<u16>>(string: &[T]) -> impl Iterator<Item = u16> + '_ {
     string.iter().map(|&c| c.into()).take_while(|&c| c != 0)
 }
@@ -144,13 +145,6 @@ pub fn strchr(string: impl Iterator<Item = u16>, c: u8) -> Option<usize> {
         length += 1;
     }
     (c == 0).then_some(length)
-}
-
-/// [`strnlen`](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/strnlen-strnlen-s):
-/// the length of the string, or `max` if it has no terminator within
-/// `max` characters.
-pub fn strnlen(string: impl Iterator<Item = u16>, max: usize) -> usize {
-    string.take(max).count()
 }
 
 /// [`isspace`](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/isspace-iswspace-isspace-l-iswspace-l)
@@ -475,7 +469,7 @@ pub fn parse_atol(bytes: &[u8]) -> i32 {
 }
 
 /// Output target of one scanned conversion in [`scan_s`].
-pub use crate::scan::{ScanWrite, scan_s};
+pub use crate::lib::rtl::scan::{ScanWrite, scan_s};
 
 fn heapsort_sift_down(
     mut root: usize,
@@ -581,7 +575,7 @@ mod tests {
     }
 
     #[test]
-    fn first_occurrence_and_bounded_length() {
+    fn first_occurrence() {
         for (string, c, expected) in [
             (&b"a/b/c\0"[..], b'/', Some(1)),
             (b"a/b/c\0", b'a', Some(0)),
@@ -593,17 +587,6 @@ mod tests {
         ] {
             assert_eq!(strchr(of(string), c), expected, "{string:?} {c}");
         }
-        assert_eq!(strnlen(of(b"abc\0"), 10), 3);
-        assert_eq!(strnlen(of(b"abc\0"), 3), 3);
-        assert_eq!(strnlen(of(b"abc\0"), 2), 2);
-        assert_eq!(strnlen(of(b"abc\0"), 0), 0);
-        assert_eq!(strnlen(of(b"\0"), 5), 0);
-        // Nothing past the count is read.
-        let unterminated = b"ab"
-            .iter()
-            .map(|&c| u16::from(c))
-            .chain(core::iter::from_fn(|| panic!("read past the count")));
-        assert_eq!(strnlen(unterminated, 2), 2);
     }
 
     #[test]

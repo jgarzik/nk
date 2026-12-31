@@ -5,12 +5,12 @@
 use super::super::silo::*;
 use crate::kcore::seh::{self};
 use crate::kcore::thread;
+use crate::lib::process::silo::Slots;
 use crate::memory::pool;
 use crate::object::object;
 use core::ffi::c_void;
 use nk_ntabi::silo::{SILO_MONITOR_REGISTRATION, THREAD_NOT_ATTACHED};
 use nk_ntabi::status::*;
-use nk_process::silo::Slots;
 
 /// [`PsAttachSiloToCurrentThread`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-psattachsilotocurrentthread):
 /// attach the calling thread to `silo` and return what it was attached

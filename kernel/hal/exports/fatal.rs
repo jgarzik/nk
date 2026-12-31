@@ -3,7 +3,7 @@
 #![allow(non_snake_case)]
 
 use crate::kcore::bugcheck;
-use nk_hwerror::FatalSection;
+use crate::lib::hwerror::FatalSection;
 use nk_ntabi::whea::{
     NMI_SECTION_GUID, WHEA_ERROR_RECORD_HEADER, WHEA_ERROR_RECORD_SECTION_DESCRIPTOR,
     WHEA_ERROR_SOURCE_DESCRIPTOR, WHEA_NMI_ERROR_SECTION_FLAGS, WHEA_XPF_MCA_SECTION_STATUS,
@@ -64,6 +64,6 @@ pub(crate) unsafe extern "C" fn HalBugCheckSystem(
             FatalSection::Other
         }
     });
-    let (code, parameters) = nk_hwerror::fatal_stop(kind, record.addr(), sections);
+    let (code, parameters) = crate::lib::hwerror::fatal_stop(kind, record.addr(), sections);
     bugcheck::stop(code, parameters)
 }

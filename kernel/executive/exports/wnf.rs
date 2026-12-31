@@ -3,10 +3,10 @@
 #![allow(non_snake_case)]
 
 use super::super::wnf::*;
+use crate::lib::executive::wnf;
 use crate::memory::pool;
 use core::ffi::c_void;
 use core::mem::size_of;
-use nk_executive::wnf;
 use nk_ntabi::status::{
     NTSTATUS, STATUS_INSUFFICIENT_RESOURCES, STATUS_INVALID_PARAMETER,
     STATUS_OBJECT_NAME_NOT_FOUND, STATUS_SUCCESS,

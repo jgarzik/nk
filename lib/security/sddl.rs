@@ -14,13 +14,13 @@
 //! the kernel stops the system then rather than guess. A string that is not
 //! SDDL is [`SddlError::Invalid`].
 
-use crate::acl::{
+use crate::lib::security::acl::{
     ACCESS_DENIED_ACE, CONTAINER_INHERIT_ACE, INHERIT_ONLY_ACE, INHERITED_ACE,
     NO_PROPAGATE_INHERIT_ACE, OBJECT_INHERIT_ACE, SYSTEM_MANDATORY_LABEL_ACE,
     SYSTEM_MANDATORY_LABEL_NO_EXECUTE_UP, SYSTEM_MANDATORY_LABEL_NO_READ_UP,
     SYSTEM_MANDATORY_LABEL_NO_WRITE_UP,
 };
-use crate::{
+use crate::lib::security::{
     Parts, SE_DACL_AUTO_INHERIT_REQ, SE_DACL_AUTO_INHERITED, SE_DACL_PRESENT, SE_DACL_PROTECTED,
     SE_SACL_AUTO_INHERIT_REQ, SE_SACL_AUTO_INHERITED, SE_SACL_PRESENT, SE_SACL_PROTECTED,
     SE_SELF_RELATIVE,
@@ -116,7 +116,7 @@ pub fn try_sid_string(
     sid: &[u8],
 ) -> Result<Option<alloc::string::String>, alloc::collections::TryReserveError> {
     use core::fmt::Write;
-    let Some(len) = crate::valid_sid(sid) else {
+    let Some(len) = crate::lib::security::valid_sid(sid) else {
         return Ok(None);
     };
     let authority = sid[2..8].iter().fold(0u64, |a, &b| (a << 8) | u64::from(b));
@@ -306,7 +306,7 @@ fn parse_acl(text: &str, is_sacl: bool) -> Result<(u16, Vec<u8>), SddlError<'_>>
         aces.push(parse_ace(&body[..close], is_sacl)?);
         aces_text = &body[close + 1..];
     }
-    let acl = crate::acl::build(ACL_REVISION, &aces).ok_or(SddlError::Invalid)?;
+    let acl = crate::lib::security::acl::build(ACL_REVISION, &aces).ok_or(SddlError::Invalid)?;
     Ok((control, acl))
 }
 
@@ -361,7 +361,7 @@ pub fn parse(text: &str) -> Result<Vec<u8>, SddlError<'_>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::parse_relative;
+    use crate::lib::security::parse_relative;
 
     #[test]
     fn sid_strings_read_back() {
@@ -381,7 +381,7 @@ mod tests {
     fn what_is_made_can_be_its_creators() {
         let sd = parse("O:BAG:SYD:(A;OICI;0xF000F;;;SY)(A;OICIIO;GA;;;CO)").unwrap();
         let parts = parse_relative(&sd).unwrap();
-        let aces: Vec<_> = crate::acl::aces(parts.dacl.unwrap()).collect();
+        let aces: Vec<_> = crate::lib::security::acl::aces(parts.dacl.unwrap()).collect();
         let (mask, sid) = aces[1].basic().unwrap();
         assert_eq!(mask, 0x1000_0000);
         assert_eq!(sid, parse_sid("S-1-3-0").unwrap());
@@ -400,7 +400,7 @@ mod tests {
             SE_SELF_RELATIVE | SE_DACL_PRESENT | SE_DACL_PROTECTED
         );
         assert!(parts.owner.is_none() && parts.group.is_none());
-        let aces: Vec<_> = crate::acl::aces(parts.dacl.unwrap()).collect();
+        let aces: Vec<_> = crate::lib::security::acl::aces(parts.dacl.unwrap()).collect();
         assert_eq!(aces.len(), 4);
         let (mask, sid) = aces[0].basic().unwrap();
         assert_eq!((aces[0].kind, mask), (0, 0x1000_0000));
@@ -418,7 +418,9 @@ mod tests {
         let parts = parse_relative(&sd).unwrap();
         assert_eq!(parts.owner.unwrap()[8..], [32, 0, 0, 0, 0x20, 2, 0, 0]);
         assert_eq!(parts.group.unwrap()[8..], [18, 0, 0, 0]);
-        let ace = crate::acl::aces(parts.dacl.unwrap()).next().unwrap();
+        let ace = crate::lib::security::acl::aces(parts.dacl.unwrap())
+            .next()
+            .unwrap();
         assert_eq!(
             (ace.kind, ace.flags),
             (
@@ -438,7 +440,10 @@ mod tests {
         // An empty DACL is present and denies everything.
         let parts_empty = parse("D:").unwrap();
         let parts_empty = parse_relative(&parts_empty).unwrap();
-        assert_eq!(crate::acl::aces(parts_empty.dacl.unwrap()).count(), 0);
+        assert_eq!(
+            crate::lib::security::acl::aces(parts_empty.dacl.unwrap()).count(),
+            0
+        );
     }
 
     #[test]
@@ -480,7 +485,7 @@ mod tests {
             SE_SACL_PRESENT | SE_SACL_PROTECTED | SE_SACL_AUTO_INHERITED
         );
         let sacl = parts.sacl.unwrap();
-        let ace = crate::acl::aces(sacl).next().unwrap();
+        let ace = crate::lib::security::acl::aces(sacl).next().unwrap();
         assert_eq!(ace.kind, SYSTEM_MANDATORY_LABEL_ACE);
         assert_eq!(ace.flags, OBJECT_INHERIT_ACE);
         assert_eq!(
@@ -502,7 +507,7 @@ mod tests {
             let s = alloc::format!("S:(ML;;NWNX;;;{alias})");
             let parsed = parse(&s).unwrap();
             let p = parse_relative(&parsed).unwrap();
-            let ml = crate::acl::aces(p.sacl.unwrap())
+            let ml = crate::lib::security::acl::aces(p.sacl.unwrap())
                 .next()
                 .unwrap()
                 .mandatory_label();

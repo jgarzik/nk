@@ -1,6 +1,6 @@
 //! Structured exception handling on x86-64: the assembly the dispatcher
 //! (`ke::seh`) stands on, and the conversions between Windows' `CONTEXT`
-//! and the register set `nk_unwind` works on.
+//! and the register set `crate::lib::unwind` works on.
 //!
 //! Four routines, each with unwind information and, where the dispatcher
 //! must recognise the frame, a language handler of NK's own:
@@ -21,11 +21,11 @@
 //! but an error it returns, because the trap handler knows the
 //! instruction ([`fixup`]) and resumes the routine at its way out.
 
+use crate::lib::unwind::x64::Regs;
 use core::arch::global_asm;
 use core::ffi::c_void;
 use nk_ntabi::seh::x64::{CONTEXT, CONTEXT_FULL, CONTEXT_SEGMENTS, DISPATCHER_CONTEXT};
 use nk_ntabi::seh::{EXCEPTION_RECORD, M128A};
-use nk_unwind::x64::Regs;
 
 pub(crate) type Context = CONTEXT;
 pub(crate) type DispatcherContext = DISPATCHER_CONTEXT;

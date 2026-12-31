@@ -2,7 +2,7 @@
 //! bin and leaves every link to the caller, so that a test can also
 //! write a file that is wrong.
 
-use crate::regf::{BASE_BLOCK, BIG_SEGMENT, checksum, lh_hash};
+use crate::lib::registry::regf::{BASE_BLOCK, BIG_SEGMENT, checksum, lh_hash};
 
 /// No cell.
 pub(crate) const NIL: u32 = u32::MAX;

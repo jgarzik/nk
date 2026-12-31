@@ -30,7 +30,6 @@ use nk_ntabi::status::{
 /// the state to unknown before it looks at its arguments' rule; a rule
 /// whose conditions do not hold is false.
 pub const STATE_FALSE: u32 = 0;
-pub const STATE_UNKNOWN: u32 = 1;
 
 /// How many rules asked about are remembered, so that each is logged
 /// once.
@@ -161,6 +160,7 @@ impl Database {
     }
 
     /// The routine and context registered for the callback `guid`.
+    #[cfg(any(test, feature = "selftest"))]
     pub fn callback(&self, guid: &GUID) -> Option<(usize, usize)> {
         self.callbacks
             .iter()
@@ -183,6 +183,7 @@ impl Database {
     }
 
     /// How many providers supply entries of the type `guid`.
+    #[cfg(any(test, feature = "selftest"))]
     pub fn suppliers(&self, guid: &GUID) -> usize {
         self.entries.iter().filter(|e| e.guid == *guid).count()
     }
@@ -312,7 +313,6 @@ mod tests {
     fn no_rule_applies() {
         assert_eq!(rule(true), (STATUS_SUCCESS, Some(STATE_FALSE)));
         assert_eq!(rule(false), (STATUS_INVALID_PARAMETER, None));
-        assert_ne!(STATE_FALSE, STATE_UNKNOWN);
     }
 
     #[test]

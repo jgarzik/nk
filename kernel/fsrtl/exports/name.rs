@@ -1,12 +1,13 @@
-//! WDK driver DDI exports for file name helpers over `nk_rtl::fatname` and `nk_rtl::wildcard`.
+//! WDK driver DDI exports for file name helpers over
+//! `crate::lib::rtl::fatname` and `crate::lib::rtl::wildcard`.
 
 #![allow(non_snake_case)]
+use crate::lib::rtl::fatname;
 use crate::rtl::counted::Narrow;
 use crate::rtl::string::Wide;
 use alloc::vec::Vec;
 use nk_ntabi::io::UNICODE_STRING;
 use nk_ntabi::rtl::STRING;
-use nk_rtl::fatname;
 
 /// [`FsRtlDissectName`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtldissectname):
 /// the first component of `path` and the rest, each pointing into the
@@ -75,7 +76,7 @@ pub(crate) unsafe extern "C" fn FsRtlAreNamesEqual(
         if ignore_case == 0 {
             c
         } else if table.is_null() {
-            nk_rtl::upcase_char(c)
+            crate::lib::rtl::upcase_char(c)
         } else {
             // SAFETY: `table` is a non-null 65536-entry upcase table covering every `u16`.
             unsafe { table.wrapping_add(usize::from(c)).read_unaligned() }
@@ -109,7 +110,7 @@ pub(crate) unsafe extern "C" fn FsRtlIsFatDbcsLegal(
 ) -> u8 {
     // SAFETY: `name` is a caller-supplied counted ANSI/OEM string.
     let bytes: Vec<u8> = unsafe { Narrow::of(&raw const name) }.bytes().collect();
-    u8::from(nk_fsrtl::name::is_fat_dbcs_legal(
+    u8::from(crate::lib::fsrtl::name::is_fat_dbcs_legal(
         &bytes,
         wildcards != 0,
         path != 0,
@@ -140,7 +141,7 @@ pub(crate) unsafe extern "C" fn FsRtlIsNameInUnUpcasedExpression(
         if ignore_case == 0 {
             c
         } else if table.is_null() {
-            nk_rtl::upcase_char(c)
+            crate::lib::rtl::upcase_char(c)
         } else {
             // SAFETY: `table` is a non-null 65536-entry upcase table covering every `u16`.
             unsafe { table.wrapping_add(usize::from(c)).read_unaligned() }
@@ -148,7 +149,8 @@ pub(crate) unsafe extern "C" fn FsRtlIsNameInUnUpcasedExpression(
     };
     let up_expr: Vec<u16> = expr_units.into_iter().map(fold).collect();
     u8::from(
-        nk_rtl::wildcard::is_name_in_expression(&up_expr[..], &name_units[..], fold) == Some(true),
+        crate::lib::rtl::wildcard::is_name_in_expression(&up_expr[..], &name_units[..], fold)
+            == Some(true),
     )
 }
 
@@ -168,6 +170,7 @@ pub(crate) unsafe extern "C" fn FsRtlIsDbcsInExpression(
     // SAFETY: `name` is a caller-supplied counted `STRING`.
     let name: Vec<u8> = unsafe { Narrow::of(name) }.bytes().collect();
     u8::from(
-        nk_rtl::wildcard::is_name_in_expression(&expression[..], &name[..], |c| c) == Some(true),
+        crate::lib::rtl::wildcard::is_name_in_expression(&expression[..], &name[..], |c| c)
+            == Some(true),
     )
 }

@@ -3,9 +3,9 @@
 
 use crate::hal::exports::{HalGetBusDataByOffset, HalSetBusDataByOffset};
 use crate::hal::pci::{self, Function};
+use crate::lib::bootinfo::BootInfo;
+use crate::lib::hal::pci::{PCI_CONFIGURATION, slot_number};
 use crate::test::{Group, Report};
-use nk_bootinfo::BootInfo;
-use nk_hal::pci::{PCI_CONFIGURATION, slot_number};
 
 pub(super) static GROUP: Group = Group {
     names: &[

@@ -13,9 +13,9 @@
 use super::{inb, outb};
 use crate::hal::platform;
 use crate::kcore::interrupt;
+use crate::lib::hal::x86::{irql_of_vector, timer_counts, x2apic_msr};
+use crate::lib::kcore::BootOnce;
 use crate::memory::{self, io::MmioRegion};
-use nk_hal::x86::{irql_of_vector, timer_counts, x2apic_msr};
-use nk_kcore::BootOnce;
 
 /// `(vector, IRQL)` pairs the interrupt self-test uses. The IRQL of a
 /// vector is its upper four bits.

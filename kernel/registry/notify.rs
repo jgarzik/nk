@@ -2,20 +2,21 @@
 //!
 //! The registry lives in memory and changes there: drivers and NK set
 //! and delete values and make and delete keys. A driver that watches a
-//! key (`nk_registry::notify`) is told once, by the change that meets its
-//! watch; the watch ends when the handle it was made through is closed.
-//! For asynchronous kernel-mode watches (`PostAsyncKernel`), Windows
-//! signals the event and queues the caller's work item without storing
-//! or asynchronously writing `IoStatusBlock` (drivers like `ntfs.sys`
-//! pass a stack-allocated `IO_STATUS_BLOCK` and return on
-//! `STATUS_PENDING`). Synchronous watches (`asynchronous == 0`) write
-//! `IoStatusBlock` before returning.
+//! key (`crate::lib::registry::notify`) is told once, by the change that meets
+//! its watch; the watch ends when the handle it was made through is closed. For
+//! asynchronous kernel-mode watches (`PostAsyncKernel`), Windows signals the
+//! event and queues the caller's work item without storing or asynchronously
+//! writing `IoStatusBlock` (drivers like `ntfs.sys` pass a stack-allocated
+//! `IO_STATUS_BLOCK` and return on `STATUS_PENDING`). Synchronous watches
+//! (`asynchronous == 0`) write `IoStatusBlock` before returning.
 
 #![allow(non_snake_case)]
 
 use super::{HIVE, key_of};
 use crate::executive::work;
 use crate::kcore::{Rank, SpinLock};
+use crate::lib::registry::notify::{self, Watch, Watches};
+use crate::lib::registry::{Hive, KeyId};
 use crate::memory::pool::PoolArc;
 use crate::object::{handle, object};
 use crate::syscall::capture::{DeferredUserOut, Requestor, UserVa};
@@ -29,8 +30,6 @@ use nk_ntabi::status::{
     STATUS_INVALID_PARAMETER, STATUS_KEY_DELETED, STATUS_NOTIFY_CLEANUP, STATUS_NOTIFY_ENUM_DIR,
     STATUS_PENDING,
 };
-use nk_registry::notify::{self, Watch, Watches};
-use nk_registry::{Hive, KeyId};
 
 pub(super) const TAG_HIVE_NOTIFY: u32 = u32::from_le_bytes(*b"CmHn");
 const TAG_SYNC_NOTIFY: u32 = u32::from_le_bytes(*b"CmSn");

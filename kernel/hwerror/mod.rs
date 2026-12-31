@@ -4,7 +4,7 @@
 //! drivers are handed and may read, and an entry in `SOURCES.table`, which is
 //! NK's and says what state the source is really in. An error a source reports
 //! becomes an error record, whose summary goes to the boot log; a fatal one
-//! stops the system. The rules and the numbers are `nk_hwerror`'s;
+//! stops the system. The rules and the numbers are `crate::lib::hwerror`'s;
 //! `doc/design/system.md` ("Hardware errors") says what NK does.
 
 #![allow(non_snake_case)]
@@ -14,13 +14,13 @@ pub(crate) mod exports;
 use crate::foreign::ForeignSlice;
 use crate::kcore::seh::{self, DriverCall, DriverFn, Guard};
 use crate::kcore::{Rank, SpinLock, bugcheck, irql, time, wait};
+use crate::lib::hwerror::{Configurations, InsertError, Report, Retire, Source, Table};
 use crate::memory::pool;
 use crate::object::object::Opaque;
 use alloc::vec::Vec;
 use core::cell::{Cell, UnsafeCell};
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicU64, Ordering};
-use nk_hwerror::{Configurations, InsertError, Report, Retire, Source, Table};
 use nk_ntabi::ex::GUID;
 use nk_ntabi::status::{
     NTSTATUS, STATUS_INSUFFICIENT_RESOURCES, STATUS_INVALID_PARAMETER, STATUS_NOT_SUPPORTED,
@@ -269,7 +269,9 @@ unsafe extern "C" fn correct_device_driver(
     // SAFETY: `descriptor` is non-null and readable per `Correct` callback contract.
     let raw = unsafe { max_raw_ptr.read_unaligned() };
     // SAFETY: `section_length` is non-null and writable per `Correct` callback contract.
-    unsafe { section_length.write_unaligned(nk_hwerror::device_driver_section_length(raw)) };
+    unsafe {
+        section_length.write_unaligned(crate::lib::hwerror::device_driver_section_length(raw))
+    };
     STATUS_SUCCESS
 }
 
@@ -327,7 +329,7 @@ fn add(
     packets: Option<PacketStorage>,
 ) -> NTSTATUS {
     let kind = descriptor.Type;
-    if !nk_hwerror::is_non_hest(kind) {
+    if !crate::lib::hwerror::is_non_hest(kind) {
         return STATUS_NOT_SUPPORTED;
     }
     if kind > WHEA_ERR_SRC_TYPE_DEVICE_DRIVER {
@@ -442,7 +444,7 @@ pub(super) fn add_device_driver(
 ) -> NTSTATUS {
     let correct = DriverFn::some(correct_device_driver as WheaCorrectFn);
     let (mut descriptor, packets) =
-        match nk_hwerror::device_driver_descriptor(config, buffers, correct) {
+        match crate::lib::hwerror::device_driver_descriptor(config, buffers, correct) {
             Ok(built) => built,
             Err(status) => return status,
         };
@@ -583,13 +585,13 @@ pub(super) fn prepare_device_driver_report(
     if kind != WHEA_ERR_SRC_TYPE_DEVICE_DRIVER {
         return Err(STATUS_INSUFFICIENT_RESOURCES);
     }
-    if log_length > nk_hwerror::MAX_LOG_DATA {
+    if log_length > crate::lib::hwerror::MAX_LOG_DATA {
         // Windows' routine copies the log data to nowhere then.
         bugcheck::stop(0x50, [0, 1, 0, 0]);
     }
     let driver = desc.read_driver();
     let max_raw = desc.read_max_raw();
-    if !nk_hwerror::device_driver_report_fits(&driver, max_raw, data_length, log_length) {
+    if !crate::lib::hwerror::device_driver_report_fits(&driver, max_raw, data_length, log_length) {
         return Err(STATUS_INSUFFICIENT_RESOURCES);
     }
     Ok((desc, driver, pin))
@@ -614,7 +616,7 @@ pub(super) fn finish_device_driver_report(
     let record = if irql::current() > irql::DISPATCH_LEVEL {
         None
     } else {
-        let Some(built) = nk_hwerror::device_driver_record(&Report {
+        let Some(built) = crate::lib::hwerror::device_driver_record(&Report {
             driver,
             severity,
             section_type,

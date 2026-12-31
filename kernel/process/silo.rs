@@ -30,12 +30,12 @@
 pub(super) use crate::executive::pushlock::{PassiveRank, RankedMutex};
 pub(super) use crate::kcore::seh::{self, Guard};
 pub(super) use crate::kcore::{Rank, SpinLock, thread};
+use crate::lib::process::silo::{SLOTS, Slots};
 pub(super) use crate::object::object;
 pub(super) use core::ffi::c_void;
 pub(super) use nk_ntabi::silo::THREAD_NOT_ATTACHED;
 pub(super) use nk_ntabi::status::*;
 pub(super) use nk_ntabi::thread as thread_layout;
-use nk_process::silo::{SLOTS, Slots};
 
 /// Pool tag of silo monitors, Windows' own for them.
 pub(super) const MONITOR_TAG: u32 = u32::from_le_bytes(*b"SilM");

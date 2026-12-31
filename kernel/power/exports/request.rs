@@ -6,12 +6,12 @@ use super::super::request::*;
 use super::super::{POWER, dope, has_device_node};
 use crate::io::{device, irp};
 use crate::kcore::seh::{self, Guard};
+use crate::lib::power::request::{Kind, kind};
 use crate::memory::pool::PoolBox;
 use core::ffi::c_void;
 use nk_ntabi::io::*;
 use nk_ntabi::pnp::*;
 use nk_ntabi::status::*;
-use nk_power::request::{Kind, kind};
 
 /// [`PoRequestPowerIrp`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-porequestpowerirp):
 /// make a power request and send it to the top of the stack `device`
@@ -179,7 +179,7 @@ pub(crate) extern "C" fn PoGetSystemWake(request: *mut IRP) -> u8 {
 /// [`PoSetPowerState`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-posetpowerstate):
 /// record the power state a driver reports for its device, and return
 /// the one recorded before. The record is the device object's own
-/// (`PowerFlags`, `nk_power::state`, per WDK `PoSetPowerState`).
+/// (`PowerFlags`, `crate::lib::power::state`, per WDK `PoSetPowerState`).
 ///
 /// # Safety
 /// `device` is a live device object.
@@ -197,7 +197,7 @@ pub(crate) unsafe extern "C" fn PoSetPowerState(
         .cast::<u32>();
     // SAFETY: `ext` is live and `PowerFlags` is read and written under `POWER`.
     let prev = unsafe { flags.read() };
-    let (now, before) = nk_power::state::record(prev, state_type, state);
+    let (now, before) = crate::lib::power::state::record(prev, state_type, state);
     // SAFETY: `ext` is live and `PowerFlags` is owned by `POWER`.
     unsafe { flags.write(now) };
     before

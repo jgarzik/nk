@@ -7,6 +7,7 @@ use super::win32::{self, JobChange};
 pub(super) use crate::executive::pushlock::PushLock;
 pub(super) use crate::io::completion;
 pub(super) use crate::kcore::wait;
+use crate::lib::object::handles::Attributes;
 pub(super) use crate::object::object::ObRef;
 pub(super) use crate::object::{handle, object};
 pub(super) use crate::syscall::capture::{CapturedObjectAttributes, Requestor};
@@ -16,7 +17,6 @@ pub(super) use core::mem::size_of;
 pub(super) use nk_ntabi::ke::KEVENT;
 pub(super) use nk_ntabi::ob::OBJ_INHERIT;
 pub(super) use nk_ntabi::status::*;
-use nk_object::handles::Attributes;
 
 const JOB_OBJECT_ASSIGN_PROCESS: u32 = 0x0001;
 const JOB_OBJECT_SET_ATTRIBUTES: u32 = 0x0002;

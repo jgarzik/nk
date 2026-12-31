@@ -2,7 +2,7 @@
 //! `ntdll.dll`; `oracle/user/rtl-more.txt` holds what it answered, a call
 //! and its answer on each line.
 
-use crate::{bitmap, convert, correlation, counted, crc, crt, ip};
+use crate::lib::rtl::{bitmap, convert, correlation, counted, crc, crt, ip};
 
 const TRANSCRIPT: &str = include_str!("../../oracle/user/rtl-more.txt");
 

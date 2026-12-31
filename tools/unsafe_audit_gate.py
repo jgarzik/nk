@@ -307,7 +307,7 @@ MODE_ESCAPE_RE = re.compile(
     r"|\bcapture::(?:mode|is_user|handle_mode)\s*\()"
 )
 HANDLE_MODE_TYPE_RE = re.compile(
-    r"(?:\bnk_object::handles::(?:Mode\b|\{(?:\{[^{}]*\}|[^{}])*\bMode\b)"
+    r"(?:\blib::object::handles::(?:Mode\b|\{(?:\{[^{}]*\}|[^{}])*\bMode\b)"
     r"|\bMode::(?:Kernel|User)\b)"
 )
 TRANSMUTE_RE = re.compile(r"\btransmute(?:_copy)?\b")
@@ -1062,8 +1062,9 @@ def parent_covers_deny(repo: pathlib.Path, rel: pathlib.Path) -> bool:
         return False
 
     if len(parts) >= 3 and parts[0] == "lib":
-        if _parent_denies(repo / "lib" / parts[1] / "lib.rs"):
-            return True
+        for root in ("lib.rs", "mod.rs"):
+            if _parent_denies(repo / "lib" / parts[1] / root):
+                return True
     if parts[0] == "kernel" and len(parts) >= 3:
         parent_dir = (repo / rel).parent
         for cand in (parent_dir.with_suffix(".rs"), parent_dir / "mod.rs"):
@@ -1597,7 +1598,7 @@ def check_no_interior_svc_thunks(repo: pathlib.Path) -> list[str]:
 
 
 def check_no_mode_escape_hatches(repo: pathlib.Path) -> list[str]:
-    """Forbid deleted mode-lowering escape hatches and `nk_object::handles::Mode` outside `object/handle.rs`."""
+    """Forbid deleted mode-lowering escape hatches and `lib::object::handles::Mode` outside `object/handle.rs`."""
     errors: list[str] = []
     kernel_dir = repo / "kernel"
     if not kernel_dir.exists():
@@ -2357,7 +2358,7 @@ def infer_tcb_category(rel_str: str) -> str:
     ):
         return "mm-alloc"
     if rel_str in (
-        "lib/kcore/lib.rs",
+        "lib/kcore/mod.rs",
         "kernel/executive/pushlock.rs",
         "kernel/executive/resource.rs",
         "kernel/executive/rundown.rs",

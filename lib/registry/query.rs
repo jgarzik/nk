@@ -550,7 +550,7 @@ impl Query {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::writer::{w, wide};
+    use crate::lib::registry::writer::{w, wide};
 
     const REG_BINARY: u32 = 3;
     const REG_DWORD: u32 = 4;

@@ -7,7 +7,7 @@
 //! implicit `From<u64>` or `Into<u64>`: every conversion crosses a named
 //! boundary method.
 
-use crate::PAGE_SIZE;
+use crate::lib::memory::PAGE_SIZE;
 use core::fmt;
 
 /// Physical byte address.
@@ -39,11 +39,6 @@ impl Pa {
     }
 
     #[inline]
-    pub const fn page_offset(self) -> u64 {
-        self.0 & (PAGE_SIZE - 1)
-    }
-
-    #[inline]
     pub const fn is_page_aligned(self) -> bool {
         self.0 & (PAGE_SIZE - 1) == 0
     }
@@ -71,14 +66,7 @@ impl Pa {
         }
     }
 
-    #[inline]
-    pub const fn checked_sub(self, bytes: u64) -> Option<Self> {
-        match self.0.checked_sub(bytes) {
-            Some(v) => Some(Self(v)),
-            None => None,
-        }
-    }
-
+    #[cfg(any(test, feature = "selftest"))]
     #[inline]
     pub const fn checked_add_pages(self, pages: PageCount) -> Option<Self> {
         match pages.checked_bytes() {
@@ -99,21 +87,9 @@ impl fmt::Debug for Pa {
     }
 }
 
-impl fmt::Display for Pa {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{:#x}", self.0)
-    }
-}
-
 impl fmt::LowerHex for Pa {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt::LowerHex::fmt(&self.0, f)
-    }
-}
-
-impl fmt::UpperHex for Pa {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::UpperHex::fmt(&self.0, f)
     }
 }
 
@@ -124,7 +100,6 @@ pub struct Pfn(u64);
 
 impl Pfn {
     pub const ZERO: Self = Self(0);
-    pub const MAX: Self = Self(u64::MAX);
 
     #[inline]
     pub const fn new(raw: u64) -> Self {
@@ -139,11 +114,6 @@ impl Pfn {
     #[inline]
     pub const fn as_usize(self) -> usize {
         self.0 as usize
-    }
-
-    #[inline]
-    pub const fn is_zero(self) -> bool {
-        self.0 == 0
     }
 
     #[inline]
@@ -167,19 +137,6 @@ impl Pfn {
         }
     }
 
-    #[inline]
-    pub const fn checked_sub(self, count: PageCount) -> Option<Self> {
-        match self.0.checked_sub(count.0) {
-            Some(v) => Some(Self(v)),
-            None => None,
-        }
-    }
-
-    #[inline]
-    pub const fn saturating_add(self, count: PageCount) -> Self {
-        Self(self.0.saturating_add(count.0))
-    }
-
     /// Iterate `count` consecutive frame numbers starting at `self`.
     #[inline]
     pub fn range(self, count: PageCount) -> impl Iterator<Item = Self> {
@@ -195,21 +152,9 @@ impl fmt::Debug for Pfn {
     }
 }
 
-impl fmt::Display for Pfn {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{:#x}", self.0)
-    }
-}
-
 impl fmt::LowerHex for Pfn {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt::LowerHex::fmt(&self.0, f)
-    }
-}
-
-impl fmt::UpperHex for Pfn {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::UpperHex::fmt(&self.0, f)
     }
 }
 
@@ -262,35 +207,10 @@ impl PageCount {
         self.0 * PAGE_SIZE
     }
 
+    #[cfg(any(test, feature = "selftest"))]
     #[inline]
     pub const fn checked_bytes(self) -> Option<u64> {
         self.0.checked_mul(PAGE_SIZE)
-    }
-
-    #[inline]
-    pub const fn checked_add(self, rhs: Self) -> Option<Self> {
-        match self.0.checked_add(rhs.0) {
-            Some(v) => Some(Self(v)),
-            None => None,
-        }
-    }
-
-    #[inline]
-    pub const fn checked_sub(self, rhs: Self) -> Option<Self> {
-        match self.0.checked_sub(rhs.0) {
-            Some(v) => Some(Self(v)),
-            None => None,
-        }
-    }
-
-    #[inline]
-    pub const fn saturating_add(self, rhs: Self) -> Self {
-        Self(self.0.saturating_add(rhs.0))
-    }
-
-    #[inline]
-    pub const fn saturating_sub(self, rhs: Self) -> Self {
-        Self(self.0.saturating_sub(rhs.0))
     }
 }
 
@@ -300,17 +220,11 @@ impl fmt::Debug for PageCount {
     }
 }
 
-impl fmt::Display for PageCount {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Display::fmt(&self.0, f)
-    }
-}
-
 /// An encoded prototype PTE word inside a section's subsection array.
 ///
 /// Prototype PTEs are never walked by hardware and use NK's architecture-neutral
-/// encoding ([`crate::pte::Proto`]), keeping them type-distinct from hardware
-/// PTE words.
+/// encoding ([`crate::lib::memory::pte::Proto`]), keeping them type-distinct
+/// from hardware PTE words.
 #[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
 #[repr(transparent)]
 pub struct ProtoPte(u64);
@@ -327,21 +241,6 @@ impl ProtoPte {
     pub const fn raw(self) -> u64 {
         self.0
     }
-
-    #[inline]
-    pub const fn is_valid(self) -> bool {
-        self.0 & 1 != 0
-    }
-
-    #[inline]
-    pub fn encode(proto: crate::pte::Proto) -> Self {
-        proto.encode()
-    }
-
-    #[inline]
-    pub fn decode(self) -> crate::pte::Proto {
-        crate::pte::Proto::decode(self)
-    }
 }
 
 impl fmt::Debug for ProtoPte {
@@ -353,52 +252,37 @@ impl fmt::Debug for ProtoPte {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pte::Proto;
+    use crate::lib::memory::pte::Proto;
 
     #[test]
     fn pa_pfn_page_count_conversions_and_checked_math() {
         let pfn = Pfn::new(0x123);
         let pa = pfn.pa();
         assert_eq!(pa, Pa::new(0x123_000));
-        assert!(!pa.is_zero());
-        assert!(Pa::ZERO.is_zero());
         assert_eq!(pa.pfn(), pfn);
         assert!(pa.is_page_aligned());
         assert!(pa.is_aligned(PAGE_SIZE));
         let inside = pa.checked_add(0x456).unwrap();
         assert!(!inside.is_page_aligned());
-        assert_eq!(inside.page_offset(), 0x456);
         assert_eq!(inside.page_floor(), pa);
         assert_eq!(inside.align_down(0x100), Pa::new(0x123_400));
         assert_eq!(inside.pfn(), pfn);
-        assert_eq!(inside.checked_sub(0x456), Some(pa));
-        assert_eq!(Pa::ZERO.checked_sub(1), None);
         assert_eq!(
             pa.checked_add_pages(PageCount::new(2)),
             Some(Pa::new(0x125_000))
         );
         assert_eq!(pa.checked_add_pages(PageCount::new(u64::MAX)), None);
         assert_eq!(Pa::new(u64::MAX).checked_add(1), None);
-        assert_eq!(Pa::new(u64::MAX).saturating_add(10), Pa::new(u64::MAX));
         assert_eq!(alloc::format!("{pa:?}"), "Pa(0x123000)");
-        assert_eq!(alloc::format!("{pa}"), "0x123000");
         assert_eq!(alloc::format!("{pa:x}"), "123000");
-        assert_eq!(alloc::format!("{pa:X}"), "123000");
 
-        assert!(Pfn::ZERO.is_zero());
-        assert!(!pfn.is_zero());
         assert_eq!(pfn.as_usize(), 0x123);
         assert_eq!(pfn.checked_pa(), Some(pa));
-        assert_eq!(Pfn::MAX.checked_pa(), None);
+        assert_eq!(Pfn::new(u64::MAX).checked_pa(), None);
         assert_eq!(pfn.checked_add(PageCount::ONE), Some(Pfn::new(0x124)));
-        assert_eq!(Pfn::MAX.checked_add(PageCount::ONE), None);
-        assert_eq!(pfn.checked_sub(PageCount::ONE), Some(Pfn::new(0x122)));
-        assert_eq!(Pfn::ZERO.checked_sub(PageCount::ONE), None);
-        assert_eq!(Pfn::MAX.saturating_add(PageCount::ONE), Pfn::MAX);
+        assert_eq!(Pfn::new(u64::MAX).checked_add(PageCount::ONE), None);
         assert_eq!(alloc::format!("{pfn:?}"), "Pfn(0x123)");
-        assert_eq!(alloc::format!("{pfn}"), "0x123");
         assert_eq!(alloc::format!("{pfn:x}"), "123");
-        assert_eq!(alloc::format!("{pfn:X}"), "123");
 
         assert!(PageCount::ZERO.is_zero());
         assert!(!PageCount::ONE.is_zero());
@@ -414,26 +298,7 @@ mod tests {
         assert_eq!(PageCount::new(2).bytes(), 2 * PAGE_SIZE);
         assert_eq!(PageCount::new(2).checked_bytes(), Some(2 * PAGE_SIZE));
         assert_eq!(PageCount::new(u64::MAX).checked_bytes(), None);
-        assert_eq!(
-            PageCount::ONE.checked_add(PageCount::ONE),
-            Some(PageCount::new(2))
-        );
-        assert_eq!(PageCount::new(u64::MAX).checked_add(PageCount::ONE), None);
-        assert_eq!(
-            PageCount::ONE.checked_sub(PageCount::ONE),
-            Some(PageCount::ZERO)
-        );
-        assert_eq!(PageCount::ZERO.checked_sub(PageCount::ONE), None);
-        assert_eq!(
-            PageCount::new(u64::MAX).saturating_add(PageCount::ONE),
-            PageCount::new(u64::MAX)
-        );
-        assert_eq!(
-            PageCount::ZERO.saturating_sub(PageCount::ONE),
-            PageCount::ZERO
-        );
         assert_eq!(alloc::format!("{:?}", PageCount::new(5)), "PageCount(5)");
-        assert_eq!(alloc::format!("{}", PageCount::new(5)), "5");
         assert_eq!(
             Pfn::new(10)
                 .range(PageCount::new(3))
@@ -444,9 +309,8 @@ mod tests {
 
     #[test]
     fn proto_pte_encode_decode_and_debug() {
-        let proto = ProtoPte::encode(Proto::Valid(Pfn::new(0x77)));
-        assert!(proto.is_valid());
-        assert_eq!(proto.decode(), Proto::Valid(Pfn::new(0x77)));
+        let proto = Proto::Valid(Pfn::new(0x77)).encode();
+        assert_eq!(Proto::decode(proto), Proto::Valid(Pfn::new(0x77)));
         assert_eq!(ProtoPte::from_raw(proto.raw()), proto);
         assert!(alloc::format!("{proto:?}").starts_with("ProtoPte(0x"));
     }

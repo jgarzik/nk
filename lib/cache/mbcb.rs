@@ -44,23 +44,20 @@ pub struct Mbcb {
 }
 
 impl Mbcb {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
     /// Dirty pages in all.
+    #[cfg(test)]
     pub fn dirty_pages(&self) -> u64 {
         self.dirty_pages
     }
 
-    /// The page the lazy writer starts its next pass at.
-    pub fn resume_page(&self) -> u64 {
-        self.resume_page
-    }
-
     /// The last page dirtied.
+    #[cfg(test)]
     pub fn most_recent_page(&self) -> u64 {
         self.most_recent_page
+    }
+
+    pub fn new() -> Self {
+        Self::default()
     }
 
     /// The bitmap ranges the pages of `[page, page + pages)` need that
@@ -79,8 +76,8 @@ impl Mbcb {
         if len == 0 {
             return Ok(0);
         }
-        let page = offset / crate::PAGE_SIZE;
-        let end = (offset + len).div_ceil(crate::PAGE_SIZE);
+        let page = offset / crate::lib::cache::PAGE_SIZE;
+        let end = (offset + len).div_ceil(crate::lib::cache::PAGE_SIZE);
         let missing: Vec<u64> = self.missing(page, end - page).collect();
         self.ranges
             .try_reserve(missing.len())
@@ -196,7 +193,10 @@ impl Mbcb {
 
     /// Mark a run dirty again after its write failed.
     pub fn redirty(&mut self, run: Run) -> Result<u64, NoMemory> {
-        self.set_dirty(run.page * crate::PAGE_SIZE, run.pages * crate::PAGE_SIZE)
+        self.set_dirty(
+            run.page * crate::lib::cache::PAGE_SIZE,
+            run.pages * crate::lib::cache::PAGE_SIZE,
+        )
     }
 
     /// Forget every dirty page at or after `page` (a file cut there).
@@ -216,7 +216,7 @@ impl Mbcb {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::PAGE_SIZE;
+    use crate::lib::cache::PAGE_SIZE;
 
     #[test]
     fn dirtying_counts_pages_once() {

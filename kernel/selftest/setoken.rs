@@ -3,6 +3,7 @@
 //! driver's own structures, and reads back what a driver would read.
 
 use crate::kcore::mutex::apcs_disabled;
+use crate::lib::bootinfo::BootInfo;
 use crate::memory::pool;
 use crate::object::object;
 use crate::process::process;
@@ -16,7 +17,6 @@ use crate::syscall::zw::{
 use crate::test::{Group, Report};
 use alloc::vec::Vec;
 use core::ffi::c_void;
-use nk_bootinfo::BootInfo;
 use nk_ntabi::io::FILE_GENERIC_MAPPING;
 use nk_ntabi::ob::OBJECT_ATTRIBUTES;
 use nk_ntabi::se::{
@@ -220,7 +220,7 @@ fn access_state() -> Result<(), &'static str> {
 struct Sid([u8; 16]);
 
 const fn sid(authority: u8, sub_authorities: &[u32]) -> Sid {
-    let (bytes, _) = nk_security::sid(authority, sub_authorities);
+    let (bytes, _) = crate::lib::security::sid(authority, sub_authorities);
     let mut out = [0; 16];
     let mut i = 0;
     while i < 16 {
@@ -240,7 +240,7 @@ static NULL_SID: Sid = sid(0, &[0]);
 
 impl Sid {
     fn bytes(&self) -> &[u8] {
-        &self.0[..nk_security::sid_length(usize::from(self.0[1]))]
+        &self.0[..crate::lib::security::sid_length(usize::from(self.0[1]))]
     }
 }
 
@@ -253,7 +253,7 @@ type Ace = (u8, u8, u32, &'static Sid);
 /// An access list of these entries, exactly as long as they are.
 fn acl(aces: &[Ace]) -> Vec<u8> {
     let mut list = alloc::vec![
-        nk_security::ACL_REVISION,
+        crate::lib::security::ACL_REVISION,
         0,
         0,
         0,
@@ -310,12 +310,12 @@ impl Absolute {
             })
         };
         let sd = SECURITY_DESCRIPTOR {
-            Revision: nk_security::SECURITY_DESCRIPTOR_REVISION,
+            Revision: crate::lib::security::SECURITY_DESCRIPTOR_REVISION,
             Sbz1: 0,
             Control: control
                 | match dacl {
                     Dacl::Absent => 0,
-                    _ => nk_security::SE_DACL_PRESENT,
+                    _ => crate::lib::security::SE_DACL_PRESENT,
                 },
             Owner: pointer(owner),
             Group: pointer(group),
@@ -736,7 +736,7 @@ impl Drop for Subject {
 /// A token like the System process's with `SeSecurityPrivilege` and
 /// `SeTakeOwnershipPrivilege` enabled, as an object.
 fn privileged_token() -> Result<*mut u8, &'static str> {
-    use nk_security::token::{
+    use crate::lib::security::token::{
         SE_PRIVILEGE_ENABLED, SE_SECURITY_PRIVILEGE, SE_TAKE_OWNERSHIP_PRIVILEGE, Token,
     };
     let mut token = Token::system();
@@ -1016,9 +1016,9 @@ unsafe fn dump(descriptor: *mut c_void) -> Option<Dump> {
         let length = crate::security::exports::RtlLengthSecurityDescriptor(descriptor) as usize;
         core::slice::from_raw_parts(descriptor.cast::<u8>(), length)
     };
-    let parts = nk_security::parse_relative(block)?;
+    let parts = crate::lib::security::parse_relative(block)?;
     let entries = parts.dacl().map(|dacl| {
-        nk_security::acl::aces(dacl)
+        crate::lib::security::acl::aces(dacl)
             .filter_map(|ace| {
                 let (mask, sid) = ace.basic()?;
                 Some((ace.kind, ace.flags, mask, sid.to_vec()))
@@ -1458,7 +1458,7 @@ fn token_query() -> Result<(), &'static str> {
                 return Err("a class there is not was answered");
             }
             // Mutating a token must advance `ModifiedId` in snapshots.
-            let fresh = create(nk_security::token::Token::system())
+            let fresh = create(crate::lib::security::token::Token::system())
                 .ok_or("failed to allocate temporary token for ModifiedId check")?;
             let m0 = fresh.snapshot().modified_id;
             if m0 == 0 {
@@ -2227,23 +2227,24 @@ static DEVICE_DACL: [Ace; 2] = [
 ];
 
 fn make_non_system_token() -> Result<*mut u8, &'static str> {
-    use nk_security::token::{
+    use crate::lib::security::token::{
         DYNAMIC_CHARGE, SE_GROUP_ENABLED, SE_GROUP_ENABLED_BY_DEFAULT, SE_GROUP_MANDATORY,
         SECURITY_IMPERSONATION, SYSTEM_TOKEN_EXPIRATION, SidAndAttributes, Token, TokenType,
     };
     let group_attrs = SE_GROUP_MANDATORY | SE_GROUP_ENABLED | SE_GROUP_ENABLED_BY_DEFAULT;
     let tok = Token {
         user: SidAndAttributes {
-            sid: nk_security::Sid::from_slice(TEST_USER.bytes()).expect("valid test SID"),
+            sid: crate::lib::security::Sid::from_slice(TEST_USER.bytes()).expect("valid test SID"),
             attributes: 0,
         },
         groups: alloc::vec![
             SidAndAttributes {
-                sid: nk_security::Sid::from_slice(WORLD.bytes()).expect("valid well-known SID"),
+                sid: crate::lib::security::Sid::from_slice(WORLD.bytes())
+                    .expect("valid well-known SID"),
                 attributes: group_attrs,
             },
             SidAndAttributes {
-                sid: nk_security::Sid::from_slice(AUTHENTICATED.bytes())
+                sid: crate::lib::security::Sid::from_slice(AUTHENTICATED.bytes())
                     .expect("valid well-known SID"),
                 attributes: group_attrs,
             },
@@ -2261,8 +2262,9 @@ fn make_non_system_token() -> Result<*mut u8, &'static str> {
         package_sid: None,
         capabilities: Vec::new(),
         privileges: Vec::new(),
-        owner: nk_security::Sid::from_slice(TEST_USER.bytes()).expect("valid test SID"),
-        primary_group: nk_security::Sid::from_slice(TEST_USER.bytes()).expect("valid test SID"),
+        owner: crate::lib::security::Sid::from_slice(TEST_USER.bytes()).expect("valid test SID"),
+        primary_group: crate::lib::security::Sid::from_slice(TEST_USER.bytes())
+            .expect("valid test SID"),
         default_dacl: None,
         token_type: TokenType::Impersonation,
         impersonation_level: SECURITY_IMPERSONATION,
@@ -2297,6 +2299,7 @@ unsafe extern "C" fn acl_dev_ok(
 fn acl_enforcement_on_thread() -> Result<(), &'static str> {
     use crate::io::irp;
     use crate::kcore::thread;
+    use crate::lib::security::token::SECURITY_IMPERSONATION;
     use crate::security::exports::ObSetSecurityObjectByPointer;
     use crate::syscall::nt::{NtCreateSection, NtOpenSection};
     use crate::syscall::zw::ZwClose;
@@ -2308,7 +2311,6 @@ fn acl_enforcement_on_thread() -> Result<(), &'static str> {
         IRP_MJ_CREATE, IRP_MJ_MAXIMUM_FUNCTION, UNICODE_STRING,
     };
     use nk_ntabi::status::*;
-    use nk_security::token::SECURITY_IMPERSONATION;
 
     const OBJ_CASE_INSENSITIVE: u32 = 0x40;
     const OBJ_OPENIF: u32 = 0x80;
@@ -3368,11 +3370,12 @@ fn acl_enforcement_on_thread() -> Result<(), &'static str> {
             const KEY_READ: u32 = 0x0002_0019;
 
             let hi_nw_sd =
-                nk_security::sddl::parse("O:SYG:SYD:(A;;0x001F0003;;;WD)S:(ML;;NW;;;HI)")
+                crate::lib::security::sddl::parse("O:SYG:SYD:(A;;0x001F0003;;;WD)S:(ML;;NW;;;HI)")
                     .map_err(|_| "se.acl: failed to parse HI NW SDDL")?;
-            let hi_nwnr_sd =
-                nk_security::sddl::parse("O:SYG:SYD:(A;;0x001F0003;;;WD)S:(ML;;NWNR;;;HI)")
-                    .map_err(|_| "se.acl: failed to parse HI NWNR SDDL")?;
+            let hi_nwnr_sd = crate::lib::security::sddl::parse(
+                "O:SYG:SYD:(A;;0x001F0003;;;WD)S:(ML;;NWNR;;;HI)",
+            )
+            .map_err(|_| "se.acl: failed to parse HI NWNR SDDL")?;
 
             let nw_h = create_ev_sd("\\BaseNamedObjects\\NkSeMicHiNw", &hi_nw_sd)?;
             let nwnr_h = match create_ev_sd("\\BaseNamedObjects\\NkSeMicHiNwNr", &hi_nwnr_sd) {
@@ -3452,7 +3455,7 @@ fn acl_enforcement_on_thread() -> Result<(), &'static str> {
                 MaximumLength: (key_w.len() * 2) as u16,
                 Buffer: key_w.as_ptr().cast_mut(),
             };
-            let key_dacl_sd = nk_security::sddl::parse("O:SYG:SYD:(A;;KA;;;WD)")
+            let key_dacl_sd = crate::lib::security::sddl::parse("O:SYG:SYD:(A;;KA;;;WD)")
                 .map_err(|_| "se.acl: failed to parse key Everyone SDDL")?;
             let key_create_oa = OBJECT_ATTRIBUTES {
                 Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
@@ -3479,7 +3482,7 @@ fn acl_enforcement_on_thread() -> Result<(), &'static str> {
             {
                 return Err("se.acl: ZwCreateKey (MIC) failed");
             }
-            let hi_label_sd = nk_security::sddl::parse("S:(ML;;NW;;;HI)")
+            let hi_label_sd = crate::lib::security::sddl::parse("S:(ML;;NW;;;HI)")
                 .map_err(|_| "se.acl: failed to parse HI label SDDL")?;
             // SAFETY: valid kernel handle and self-relative SD.
             if unsafe {
@@ -3514,12 +3517,12 @@ fn acl_enforcement_on_thread() -> Result<(), &'static str> {
 
         // ---- 9. AppContainer LowBox tokens, capabilities, parent/child, and SeAccessCheckFromState ----
         {
-            use nk_ntabi::se::SID_AND_ATTRIBUTES;
-            use nk_security::information::{
+            use crate::lib::security::information::{
                 TOKEN_ACCESS_INFORMATION_CLASS, TOKEN_APP_CONTAINER_NUMBER,
                 TOKEN_APP_CONTAINER_SID, TOKEN_CAPABILITIES, TOKEN_INTEGRITY_LEVEL,
                 TOKEN_IS_APP_CONTAINER, TOKEN_IS_SANDBOXED,
             };
+            use nk_ntabi::se::SID_AND_ATTRIBUTES;
 
             let make_lowbox = |src: nk_ntabi::ob::Handle,
                                pkg: &[u8],
@@ -3627,13 +3630,15 @@ fn acl_enforcement_on_thread() -> Result<(), &'static str> {
                 return Err("se.acl: ZwOpenProcessTokenEx failed");
             }
 
-            let parent_pkg = nk_security::Sid::new(15, &[2, 10, 20, 30, 40, 50, 60, 70])
+            let parent_pkg = crate::lib::security::Sid::new(15, &[2, 10, 20, 30, 40, 50, 60, 70])
                 .expect("valid parent pkg SID");
-            let child_pkg = nk_security::Sid::new(15, &[2, 10, 20, 30, 40, 50, 60, 70, 1, 2, 3, 4])
-                .expect("valid child pkg SID");
-            let other_pkg = nk_security::Sid::new(15, &[2, 99, 20, 30, 40, 50, 60, 70])
+            let child_pkg =
+                crate::lib::security::Sid::new(15, &[2, 10, 20, 30, 40, 50, 60, 70, 1, 2, 3, 4])
+                    .expect("valid child pkg SID");
+            let other_pkg = crate::lib::security::Sid::new(15, &[2, 99, 20, 30, 40, 50, 60, 70])
                 .expect("valid other pkg SID");
-            let cap_inet = nk_security::Sid::new(15, &[3, 1]).expect("valid internetClient SID");
+            let cap_inet =
+                crate::lib::security::Sid::new(15, &[3, 1]).expect("valid internetClient SID");
 
             if is_parent_ac(parent_pkg.as_slice(), child_pkg.as_slice()) != 1
                 || is_parent_ac(child_pkg.as_slice(), parent_pkg.as_slice()) != 0
@@ -3645,8 +3650,11 @@ fn acl_enforcement_on_thread() -> Result<(), &'static str> {
 
             // NtCreateLowBoxToken rejects non-capability SIDs.
             let bad_cap = [SID_AND_ATTRIBUTES {
-                Sid: nk_security::token::LOCAL_SYSTEM.as_ptr().cast_mut().cast(),
-                Attributes: nk_security::token::SE_GROUP_ENABLED,
+                Sid: crate::lib::security::token::LOCAL_SYSTEM
+                    .as_ptr()
+                    .cast_mut()
+                    .cast(),
+                Attributes: crate::lib::security::token::SE_GROUP_ENABLED,
             }];
             let (st_bad_cap, h_bad) = make_lowbox(h_sys, parent_pkg.as_slice(), &bad_cap);
             if st_bad_cap != STATUS_INVALID_PARAMETER {
@@ -3659,7 +3667,7 @@ fn acl_enforcement_on_thread() -> Result<(), &'static str> {
 
             let good_cap = [SID_AND_ATTRIBUTES {
                 Sid: cap_inet.as_ptr().cast_mut().cast(),
-                Attributes: nk_security::token::SE_GROUP_ENABLED,
+                Attributes: crate::lib::security::token::SE_GROUP_ENABLED,
             }];
             let (st_ac, h_ac) = make_lowbox(h_sys, parent_pkg.as_slice(), &good_cap);
             if st_ac != STATUS_SUCCESS {
@@ -3713,7 +3721,7 @@ fn acl_enforcement_on_thread() -> Result<(), &'static str> {
             let mut pkg_buf = [0u8; 128];
             let (st_pkg, _) = query_tok(h_ac, TOKEN_APP_CONTAINER_SID, &mut pkg_buf);
             let pkg_out_ptr = usize::from_le_bytes(pkg_buf[0..8].try_into().unwrap());
-            if il_rid != nk_security::token::SECURITY_MANDATORY_LOW_RID
+            if il_rid != crate::lib::security::token::SECURITY_MANDATORY_LOW_RID
                 || st_caps != STATUS_SUCCESS
                 || caps_count != 1
                 || st_pkg != STATUS_SUCCESS
@@ -3737,17 +3745,18 @@ fn acl_enforcement_on_thread() -> Result<(), &'static str> {
                 return Err("se.acl: RtlCapabilityCheck mismatch");
             }
 
-            let sd_wd = nk_security::sddl::parse("O:SYG:SYD:(A;;0x001F0003;;;WD)S:(ML;;NW;;;LW)")
-                .map_err(|_| "se.acl: sd_wd parse failed")?;
-            let sd_ac = nk_security::sddl::parse(
+            let sd_wd =
+                crate::lib::security::sddl::parse("O:SYG:SYD:(A;;0x001F0003;;;WD)S:(ML;;NW;;;LW)")
+                    .map_err(|_| "se.acl: sd_wd parse failed")?;
+            let sd_ac = crate::lib::security::sddl::parse(
                 "O:SYG:SYD:(A;;0x001F0003;;;WD)(A;;0x00000001;;;AC)S:(ML;;NW;;;LW)",
             )
             .map_err(|_| "se.acl: sd_ac parse failed")?;
-            let sd_cap = nk_security::sddl::parse(
+            let sd_cap = crate::lib::security::sddl::parse(
                 "O:SYG:SYD:(A;;0x001F0003;;;WD)(A;;0x00000003;;;S-1-15-3-1)S:(ML;;NW;;;LW)",
             )
             .map_err(|_| "se.acl: sd_cap parse failed")?;
-            let sd_par = nk_security::sddl::parse(
+            let sd_par = crate::lib::security::sddl::parse(
                 "O:SYG:SYD:(A;;0x001F0003;;;WD)(A;;0x00000003;;;S-1-15-2-10-20-30-40-50-60-70)S:(ML;;NW;;;LW)",
             )
             .map_err(|_| "se.acl: sd_par parse failed")?;
@@ -3862,20 +3871,22 @@ fn acl_enforcement_on_thread() -> Result<(), &'static str> {
         //     `S-1-5-90-0-1`), the child token's descriptor comes from the
         //     token defaults. The source object's DACL is independent.
         {
-            use crate::security::token;
-            use nk_security::token::{
+            use crate::lib::security::token::{
                 SECURITY_MANDATORY_SYSTEM_RID, SidAndAttributes, Token, TokenType,
             };
+            use crate::security::token;
             const TOKEN_ADJUST_SESSIONID: u32 = 0x0000_0100;
-            let dwm_sid = nk_security::Sid::new(5, &[90, 0, 1]).ok_or("se.acl: invalid DWM SID")?;
-            let il_sid = nk_security::Sid::new(16, &[SECURITY_MANDATORY_SYSTEM_RID])
+            let dwm_sid =
+                crate::lib::security::Sid::new(5, &[90, 0, 1]).ok_or("se.acl: invalid DWM SID")?;
+            let il_sid = crate::lib::security::Sid::new(16, &[SECURITY_MANDATORY_SYSTEM_RID])
                 .ok_or("se.acl: invalid integrity SID")?;
-            let defaults =
-                nk_security::sddl::parse("D:(A;;0x0000000A;;;S-1-5-90-0-1)(A;;0x000F01FF;;;SY)")
-                    .map_err(|_| "se.acl: failed to parse DWM token default DACL")?;
-            let default_dacl = nk_security::parse_relative(&defaults)
+            let defaults = crate::lib::security::sddl::parse(
+                "D:(A;;0x0000000A;;;S-1-5-90-0-1)(A;;0x000F01FF;;;SY)",
+            )
+            .map_err(|_| "se.acl: failed to parse DWM token default DACL")?;
+            let default_dacl = crate::lib::security::parse_relative(&defaults)
                 .and_then(|parts| parts.present().dacl())
-                .and_then(nk_security::Acl::from_slice)
+                .and_then(crate::lib::security::Acl::from_slice)
                 .ok_or("se.acl: missing DWM token default DACL")?;
             let dwm_raw = Token {
                 user: SidAndAttributes {
@@ -3884,14 +3895,14 @@ fn acl_enforcement_on_thread() -> Result<(), &'static str> {
                 },
                 groups: alloc::vec![SidAndAttributes {
                     sid: il_sid,
-                    attributes: nk_security::token::SE_GROUP_INTEGRITY
-                        | nk_security::token::SE_GROUP_INTEGRITY_ENABLED,
+                    attributes: crate::lib::security::token::SE_GROUP_INTEGRITY
+                        | crate::lib::security::token::SE_GROUP_INTEGRITY_ENABLED,
                 }],
                 restricted_sids: alloc::vec::Vec::new(),
                 restricted: false,
                 write_restricted: false,
                 origin: 0,
-                mandatory_policy: nk_security::token::TOKEN_MANDATORY_POLICY_NO_WRITE_UP,
+                mandatory_policy: crate::lib::security::token::TOKEN_MANDATORY_POLICY_NO_WRITE_UP,
                 ui_access: 0,
                 virtualization_allowed: 0,
                 virtualization_enabled: 0,
@@ -3910,12 +3921,13 @@ fn acl_enforcement_on_thread() -> Result<(), &'static str> {
                 modified_id: token::allocate_luid(),
                 expiration_time: i64::MAX,
                 session_id: 1,
-                dynamic_charged: nk_security::token::DYNAMIC_CHARGE,
+                dynamic_charged: crate::lib::security::token::DYNAMIC_CHARGE,
                 dynamic_available: 0,
             };
             let dwm_tok = token::create(dwm_raw).ok_or("se.acl: failed to create DWM token")?;
-            let dwm_sd = nk_security::sddl::parse("O:SYG:SYD:(A;;0x000F01FF;;;SY)S:(ML;;NW;;;SI)")
-                .map_err(|_| "se.acl: failed to parse DWM token SDDL")?;
+            let dwm_sd =
+                crate::lib::security::sddl::parse("O:SYG:SYD:(A;;0x000F01FF;;;SY)S:(ML;;NW;;;SI)")
+                    .map_err(|_| "se.acl: failed to parse DWM token SDDL")?;
             if !crate::object::security::set_typed(&dwm_tok, &dwm_sd) {
                 return Err("se.acl: failed to attach explicit SD to DWM token");
             }

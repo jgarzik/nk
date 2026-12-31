@@ -24,7 +24,7 @@ const SERVICES: &str = "Machine\\System\\CurrentControlSet\\Services";
 
 /// Whether the boot-start and system-start drivers have all been
 /// started: Windows' second phase of initialisation has begun.
-pub(super) static STARTED: nk_kcore::BootOnce<()> = nk_kcore::BootOnce::new();
+pub(super) static STARTED: crate::lib::kcore::BootOnce<()> = crate::lib::kcore::BootOnce::new();
 
 /// Bytes of `BOOTDISK_INFORMATION_LITE` before its entries: the number
 /// of entries.
@@ -123,7 +123,7 @@ fn image_spec(name: &str) -> Result<(String, String), ServiceError> {
         Some(n) => &units[..n],
         None => &units,
     };
-    let file = match String::from_utf16(nk_rtl::image_file(trimmed)) {
+    let file = match String::from_utf16(crate::lib::rtl::image_file(trimmed)) {
         Ok(file) if !file.is_empty() => file,
         _ => return Err(ServiceError::NoKey),
     };
@@ -132,7 +132,7 @@ fn image_spec(name: &str) -> Result<(String, String), ServiceError> {
     let full = if trimmed_str.starts_with('\\') {
         String::from(trimmed_str)
     } else {
-        let rel = nk_registry::regf::normalize_windows_relative(trimmed_str);
+        let rel = crate::lib::registry::regf::normalize_windows_relative(trimmed_str);
         format!("\\SystemRoot\\{rel}")
     };
     Ok((full, file))
@@ -216,7 +216,7 @@ const UMDF_PORTS_SDDL: &str = "D:(A;CI;GA;;;SY)\
 /// `\UMDFCommunicationPorts\WUDF` in it and exits if it cannot.
 fn create_umdf_directory() -> Result<(), &'static str> {
     const FAILED: &str = "the UMDF ports directory could not be made";
-    let explicit = nk_security::sddl::parse(UMDF_PORTS_SDDL)
+    let explicit = crate::lib::security::sddl::parse(UMDF_PORTS_SDDL)
         .ok()
         .and_then(|bytes| crate::security::Copies::from_relative(&bytes))
         .ok_or(FAILED)?;
@@ -239,7 +239,9 @@ fn create_umdf_directory() -> Result<(), &'static str> {
 /// `Start=1` system drivers directly from `\SystemRoot` (honoring `ImagePath`,
 /// including `DriverStore\FileRepository\...`). Legacy `\NK\drivers` images
 /// keep the single-pass boot order before any volume is mounted.
-pub(crate) fn start_boot_services(info: &nk_bootinfo::BootInfo) -> Result<(), &'static str> {
+pub(crate) fn start_boot_services(
+    info: &crate::lib::bootinfo::BootInfo,
+) -> Result<(), &'static str> {
     create_umdf_directory()?;
     if info.is_flat() {
         let phase0 = registry::boot_start_phase(0)?;
@@ -294,7 +296,7 @@ pub(crate) fn start_boot_services(info: &nk_bootinfo::BootInfo) -> Result<(), &'
 /// issuing `FSCTL_CREATE_RAM_DISK` (`DiskType = 3`, `RAMDISK_TYPE_BOOT_DISK`)
 /// backed by the physical `$SDI0001` + `boot.wim` buffer in `BootInfo::ramdisk`,
 /// matching Windows `IopStartRamdiskBootstrap`.
-fn start_boot_ramdisk(info: &nk_bootinfo::BootInfo) {
+fn start_boot_ramdisk(info: &crate::lib::bootinfo::BootInfo) {
     use crate::io::file::{KernelFile, OpenRequest};
 
     const FSCTL_CREATE_RAM_DISK: u32 = 0x0024_0000;
@@ -384,7 +386,7 @@ fn parse_service_key_path(
     let name = rest
         .split_at_checked(services.len())
         .filter(|(prefix, name)| {
-            nk_rtl::names_equal(prefix, &services)
+            crate::lib::rtl::names_equal(prefix, &services)
                 && !name.is_empty()
                 && !name.contains(&u16::from(b'\\'))
         })
@@ -409,8 +411,10 @@ pub(super) fn require_load_driver_privilege(rq: &Requestor<'_>) -> Result<(), Nt
     if !rq.is_user() {
         return Ok(());
     }
-    if !crate::security::access::has_privilege_id(nk_security::token::SE_LOAD_DRIVER_PRIVILEGE, rq)
-    {
+    if !crate::security::access::has_privilege_id(
+        crate::lib::security::token::SE_LOAD_DRIVER_PRIVILEGE,
+        rq,
+    ) {
         return Err(nk_ntabi::nt_err!(STATUS_PRIVILEGE_NOT_HELD));
     }
     Ok(())

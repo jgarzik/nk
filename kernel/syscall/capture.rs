@@ -2,9 +2,10 @@
 //!
 //! Rules:
 //! - When `PreviousMode == UserMode`, every caller pointer is probed against
-//!   `MmUserProbeAddress` (`nk_memory::probe`) and copied through `mm::user::copy`
-//!   (fault-protected). A fault returns `STATUS_ACCESS_VIOLATION`; misalignment
-//!   returns `STATUS_DATATYPE_MISALIGNMENT`.
+//!   `MmUserProbeAddress` (`crate::lib::memory::probe`) and copied through
+//!   `mm::user::copy` (fault-protected). A fault returns
+//!   `STATUS_ACCESS_VIOLATION`; misalignment returns
+//!   `STATUS_DATATYPE_MISALIGNMENT`.
 //! - When `PreviousMode == KernelMode`, caller pointers are trusted directly,
 //!   matching Windows' `PreviousMode` contract.
 //! - NK never creates a Rust reference (`&T` / `&mut T`) into user memory and
@@ -20,12 +21,12 @@
 
 use super::pod::{FromBytes, IntoBytes};
 use crate::kcore::thread;
+use crate::lib::memory::probe::{self, ProbeError};
 use crate::memory::user::{self, USER_PROBE_ADDRESS};
 use alloc::vec::Vec;
 use core::ffi::c_void;
 use core::marker::PhantomData;
 use core::mem::{offset_of, size_of};
-use nk_memory::probe::{self, ProbeError};
 use nk_ntabi::io::{IO_STATUS_BLOCK, KERNEL_MODE, UNICODE_STRING};
 use nk_ntabi::ob::{
     OBJ_EXCLUSIVE, OBJ_INHERIT, OBJ_KERNEL_HANDLE, OBJ_VALID_ATTRIBUTES, OBJECT_ATTRIBUTES,
@@ -2064,7 +2065,7 @@ impl<'s> UserSelfDelimited<'s> {
 
     /// Consuming capture of a binary Windows SID with post-capture
     /// re-validation to eliminate TOCTOU double-fetch races.
-    pub(crate) fn capture_sid(self) -> Result<nk_security::Sid, NtError> {
+    pub(crate) fn capture_sid(self) -> Result<crate::lib::security::Sid, NtError> {
         let _ = self.rq.access_mode()?;
         if self.ptr.is_null() {
             return Err(nk_ntabi::nt_err!(STATUS_INVALID_SID));
@@ -2091,12 +2092,12 @@ impl<'s> UserSelfDelimited<'s> {
             rq: self.rq,
         }
         .copy_to_slice(&mut buf)?;
-        nk_security::Sid::from_vec(buf).ok_or(nk_ntabi::nt_err!(STATUS_INVALID_SID))
+        crate::lib::security::Sid::from_vec(buf).ok_or(nk_ntabi::nt_err!(STATUS_INVALID_SID))
     }
 
     /// Consuming capture of an `ACL` with post-capture re-validation to
     /// eliminate TOCTOU double-fetch races.
-    pub(crate) fn capture_acl(self) -> Result<nk_security::Acl, NtError> {
+    pub(crate) fn capture_acl(self) -> Result<crate::lib::security::Acl, NtError> {
         let _ = self.rq.access_mode()?;
         if self.ptr.is_null() {
             return Err(nk_ntabi::nt_err!(STATUS_INVALID_ACL));
@@ -2123,7 +2124,7 @@ impl<'s> UserSelfDelimited<'s> {
             rq: self.rq,
         }
         .copy_to_slice(&mut buf)?;
-        nk_security::Acl::from_vec(buf).ok_or(nk_ntabi::nt_err!(STATUS_INVALID_ACL))
+        crate::lib::security::Acl::from_vec(buf).ok_or(nk_ntabi::nt_err!(STATUS_INVALID_ACL))
     }
 
     /// Consuming capture of a caller-supplied security descriptor, validating
@@ -2339,7 +2340,7 @@ impl<'s> UserInBuf<'s> {
     /// read or not: whoever is told of the error reads them.
     pub(crate) fn capture_hard_error(
         self,
-        error: &mut nk_executive::harderror::HardError,
+        error: &mut crate::lib::executive::harderror::HardError,
     ) -> Result<HardErrorStrings, NtError> {
         let rq = self.rq;
         let mut strings = HardErrorStrings::default();
@@ -3385,12 +3386,12 @@ impl CountedSpec for PrivilegeSetSpec {
     }
 }
 
-/// A boundary descriptor (`nk_object::boundary`): four 32-bit words, the
-/// third of them the size of the whole descriptor, then its items.
+/// A boundary descriptor (`crate::lib::object::boundary`): four 32-bit words,
+/// the third of them the size of the whole descriptor, then its items.
 pub(crate) struct BoundarySpec;
 impl CountedSpec for BoundarySpec {
     type Header = [u32; 4];
-    const TAIL_OFFSET: usize = nk_object::boundary::HEADER;
+    const TAIL_OFFSET: usize = crate::lib::object::boundary::HEADER;
     #[inline]
     fn tail_len(header: &[u32; 4]) -> Result<usize, NtError> {
         (header[2] as usize)
@@ -3867,13 +3868,15 @@ pub(crate) struct CapturedProcessParams {
     pub show_window_flags: u32,
 }
 
-fn map_params_err(e: nk_process::params::ParamsError) -> NtError {
+fn map_params_err(e: crate::lib::process::params::ParamsError) -> NtError {
     match e {
-        nk_process::params::ParamsError::InvalidParameter => {
+        crate::lib::process::params::ParamsError::InvalidParameter => {
             nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER)
         }
-        nk_process::params::ParamsError::OutOfBounds => nk_ntabi::nt_err!(STATUS_ACCESS_VIOLATION),
-        nk_process::params::ParamsError::NoMemory => {
+        crate::lib::process::params::ParamsError::OutOfBounds => {
+            nk_ntabi::nt_err!(STATUS_ACCESS_VIOLATION)
+        }
+        crate::lib::process::params::ParamsError::NoMemory => {
             nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES)
         }
     }
@@ -3890,16 +3893,16 @@ fn read_param_string(
     }
     if normalized {
         let (_units, byte_len) =
-            nk_process::params::validated_string_len(us.Length).map_err(map_params_err)?;
+            crate::lib::process::params::validated_string_len(us.Length).map_err(map_params_err)?;
         let raw = UserInBuf {
             ptr: us.Buffer.cast(),
             len: Ok(byte_len),
             rq,
         }
         .capture_all()?;
-        nk_process::params::decode_utf16_nul(&raw).map_err(map_params_err)
+        crate::lib::process::params::decode_utf16_nul(&raw).map_err(map_params_err)
     } else {
-        nk_process::params::extract_inline_string(raw_block, us.Buffer.addr(), us.Length)
+        crate::lib::process::params::extract_inline_string(raw_block, us.Buffer.addr(), us.Length)
             .map_err(map_params_err)
     }
 }
@@ -3933,10 +3936,14 @@ fn decode_process_params_bytes(
         let env_raw = pp.Environment.addr();
         let env_abs = normalized || env_raw > 0x10000;
         if !env_abs {
-            nk_process::params::extract_inline_environment(raw_block, env_raw, pp.EnvironmentSize)
-                .map_err(map_params_err)?
+            crate::lib::process::params::extract_inline_environment(
+                raw_block,
+                env_raw,
+                pp.EnvironmentSize,
+            )
+            .map_err(map_params_err)?
         } else if pp.EnvironmentSize > 0
-            && pp.EnvironmentSize <= nk_process::params::MAX_EXPLICIT_ENV_BYTES
+            && pp.EnvironmentSize <= crate::lib::process::params::MAX_EXPLICIT_ENV_BYTES
         {
             let bytes_len = pp.EnvironmentSize & !1;
             let raw = UserInBuf {
@@ -3945,9 +3952,10 @@ fn decode_process_params_bytes(
                 rq,
             }
             .capture_all()?;
-            nk_process::params::decode_environment_bytes(&raw).map_err(map_params_err)?
+            crate::lib::process::params::decode_environment_bytes(&raw).map_err(map_params_err)?
         } else {
-            const MAX_ENV_UNITS: usize = nk_process::params::MAX_SCAN_ENV_BYTES / size_of::<u16>();
+            const MAX_ENV_UNITS: usize =
+                crate::lib::process::params::MAX_SCAN_ENV_BYTES / size_of::<u16>();
             let max_units = MAX_ENV_UNITS;
             let mut env = Vec::new();
             let mut prev_nul = false;
@@ -3973,7 +3981,7 @@ fn decode_process_params_bytes(
                     prev_nul = false;
                 }
             }
-            nk_process::params::ensure_double_nul(&mut env).map_err(map_params_err)?;
+            crate::lib::process::params::ensure_double_nul(&mut env).map_err(map_params_err)?;
             env
         }
     };
@@ -4007,7 +4015,7 @@ impl UserCounted<'_, BoundarySpec> {
     /// larger than Windows takes is refused unread.
     pub(crate) fn capture_descriptor(self) -> Result<Option<Vec<u8>>, NtError> {
         let Some((header, items)) = self.capture_tail_capped(
-            nk_object::boundary::MOST_ITEMS,
+            crate::lib::object::boundary::MOST_ITEMS,
             nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER),
         )?
         else {
@@ -4332,7 +4340,7 @@ pub(crate) mod ddi {
                 rq,
             }
             .read()?;
-            if rev != nk_security::SECURITY_DESCRIPTOR_REVISION {
+            if rev != crate::lib::security::SECURITY_DESCRIPTOR_REVISION {
                 return Err(nk_ntabi::nt_err!(STATUS_UNKNOWN_REVISION));
             }
             // SAFETY: kernel-mode contract guarantees `descriptor` is a valid kernel SD.
@@ -4396,10 +4404,10 @@ pub(crate) mod ddi {
                 }
                 ptrs
             };
-            if control & nk_security::SE_SACL_PRESENT == 0 {
+            if control & crate::lib::security::SE_SACL_PRESENT == 0 {
                 part_ptrs[2] = core::ptr::null();
             }
-            if control & nk_security::SE_DACL_PRESENT == 0 {
+            if control & crate::lib::security::SE_DACL_PRESENT == 0 {
                 part_ptrs[3] = core::ptr::null();
             }
             let owner = (!part_ptrs[0].is_null())
@@ -5003,8 +5011,9 @@ pub(crate) fn self_test() -> Result<(), &'static str> {
                 let (other_va, _) = crate::memory::vm::allocate_in_current_process(
                     0,
                     crate::memory::PAGE_SIZE as u64,
-                    nk_memory::protect::MEM_COMMIT | nk_memory::protect::MEM_RESERVE,
-                    nk_memory::protect::PAGE_READWRITE,
+                    crate::lib::memory::protect::MEM_COMMIT
+                        | crate::lib::memory::protect::MEM_RESERVE,
+                    crate::lib::memory::protect::PAGE_READWRITE,
                 )
                 .map_err(|_| "allocate in attached process failed")?;
                 let other_u = usize::try_from(other_va).map_err(|_| "other_va usize overflow")?;

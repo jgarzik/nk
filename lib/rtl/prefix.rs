@@ -61,8 +61,8 @@
 //! - which rotations rebalance a tree, and so the exact shape of the
 //!   links, which no routine returns.
 
-use crate::Text;
-use crate::upcase::upcase_char;
+use crate::lib::rtl::Text;
+use crate::lib::rtl::upcase::upcase_char;
 
 const SEPARATOR: u16 = b'\\' as u16;
 

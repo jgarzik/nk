@@ -1,8 +1,8 @@
 //! [Run-down protection](https://learn.microsoft.com/en-us/windows-hardware/drivers/kernel/run-down-protection):
 //! a word of the driver's memory that counts the threads using an
 //! object and lets its owner wait for them to be done. The word's
-//! values are `nk_executive::rundown`'s, Windows' own; here each change is one
-//! atomic operation through the driver's pointer.
+//! values are `crate::lib::executive::rundown`'s, Windows' own; here each
+//! change is one atomic operation through the driver's pointer.
 //!
 //! The thread that runs an object down while it has holders sleeps on
 //! an event in a block on its own stack, whose address the word then
@@ -17,10 +17,10 @@
 #![allow(non_snake_case)]
 
 pub(super) use crate::kcore::{pcr, smp, wait};
+use crate::lib::executive::rundown::{self, Release};
 pub(super) use core::ffi::c_void;
 pub(super) use core::mem::MaybeUninit;
 pub(super) use core::sync::atomic::{AtomicUsize, Ordering};
-use nk_executive::rundown::{self, Release};
 pub(super) use nk_ntabi::ex::{EX_RUNDOWN_REF, EX_RUNDOWN_REF_CACHE_AWARE};
 pub(super) use nk_ntabi::ke::KEVENT;
 
@@ -132,7 +132,7 @@ pub(super) unsafe fn sleep(block: *mut Block) {
 }
 
 /// Owned kernel-internal run-down protection backed by one `AtomicUsize`
-/// using the exact [`nk_executive::rundown`] encoding.
+/// using the exact [`crate::lib::executive::rundown`] encoding.
 // ATOMIC(lock): owned kernel-internal rundown refcount and wait-block pointer
 pub(crate) struct Rundown(AtomicUsize);
 

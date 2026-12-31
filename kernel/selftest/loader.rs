@@ -3,13 +3,13 @@
 
 use super::resources;
 use crate::io::{driver, file, service};
+use crate::lib::bootinfo::BootInfo;
+use crate::lib::pe::{PeError, SCN_MEM_EXECUTE, SCN_MEM_READ, SCN_MEM_WRITE};
 use crate::loader::{self, LoadError};
 use crate::test::{Group, Report};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
-use nk_bootinfo::BootInfo;
 use nk_ntabi::io::{DRIVER_OBJECT, DRIVER_UNLOAD};
-use nk_pe::{PeError, SCN_MEM_EXECUTE, SCN_MEM_READ, SCN_MEM_WRITE};
 
 /// Load `file`, expecting a refusal that `expected` recognises, and
 /// expecting the failed load to give back everything it allocated.
@@ -68,7 +68,7 @@ fn kernel_module() -> Result<(), &'static str> {
     if module.name() != b"ntoskrnl.exe" {
         return Err("the kernel's image is not called ntoskrnl.exe");
     }
-    if module.base != nk_bootinfo::KERNEL_BASE {
+    if module.base != crate::lib::bootinfo::KERNEL_BASE {
         return Err("the kernel's image is not at the kernel's base");
     }
     if loader::module_containing(module.base + module.size).is_some_and(|m| m.base == module.base) {
@@ -242,7 +242,7 @@ fn minimal_native_pe(section_alignment: u32, size_of_image: u32, text_flags: u32
     buf[0x3C..0x40].copy_from_slice(&0x80u32.to_le_bytes());
     buf[0x80..0x84].copy_from_slice(b"PE\0\0");
     let coff = 0x84;
-    buf[coff..coff + 2].copy_from_slice(&nk_pe::MACHINE_NATIVE.to_le_bytes());
+    buf[coff..coff + 2].copy_from_slice(&crate::lib::pe::MACHINE_NATIVE.to_le_bytes());
     buf[coff + 2..coff + 4].copy_from_slice(&1u16.to_le_bytes()); // 1 section
     buf[coff + 16..coff + 18].copy_from_slice(&240u16.to_le_bytes()); // opt header size
     let opt = coff + 20;
@@ -255,9 +255,10 @@ fn minimal_native_pe(section_alignment: u32, size_of_image: u32, text_flags: u32
     buf[opt + 60..opt + 64].copy_from_slice(&0x400u32.to_le_bytes()); // SizeOfHeaders
     buf[opt + 68..opt + 70].copy_from_slice(&1u16.to_le_bytes()); // IMAGE_SUBSYSTEM_NATIVE
     buf[opt + 108..opt + 112].copy_from_slice(&16u32.to_le_bytes()); // NumberOfRvaAndSizes
-    // Empty valid base-relocation block at RVA 0x1000 (size 8) so `nk_pe::relocate`
-    // can relocate the image to its allocated kernel VA.
-    let dir_reloc = opt + 112 + nk_pe::DIR_BASERELOC * 8;
+    // Empty valid base-relocation block at RVA 0x1000 (size 8) so
+    // `crate::lib::pe::relocate` can relocate the image to its allocated kernel
+    // VA.
+    let dir_reloc = opt + 112 + crate::lib::pe::DIR_BASERELOC * 8;
     buf[dir_reloc..dir_reloc + 4].copy_from_slice(&0x1000u32.to_le_bytes());
     buf[dir_reloc + 4..dir_reloc + 8].copy_from_slice(&8u32.to_le_bytes());
     let sec = opt + 240;
@@ -281,7 +282,7 @@ fn minimal_subpage_pe() -> Vec<u8> {
     buf[0x3C..0x40].copy_from_slice(&0x80u32.to_le_bytes());
     buf[0x80..0x84].copy_from_slice(b"PE\0\0");
     let coff = 0x84;
-    buf[coff..coff + 2].copy_from_slice(&nk_pe::MACHINE_NATIVE.to_le_bytes());
+    buf[coff..coff + 2].copy_from_slice(&crate::lib::pe::MACHINE_NATIVE.to_le_bytes());
     buf[coff + 2..coff + 4].copy_from_slice(&2u16.to_le_bytes()); // 2 sections
     buf[coff + 16..coff + 18].copy_from_slice(&240u16.to_le_bytes());
     let opt = coff + 20;
@@ -294,7 +295,7 @@ fn minimal_subpage_pe() -> Vec<u8> {
     buf[opt + 60..opt + 64].copy_from_slice(&0x300u32.to_le_bytes()); // SizeOfHeaders
     buf[opt + 68..opt + 70].copy_from_slice(&1u16.to_le_bytes()); // IMAGE_SUBSYSTEM_NATIVE
     buf[opt + 108..opt + 112].copy_from_slice(&16u32.to_le_bytes());
-    let dir_reloc = opt + 112 + nk_pe::DIR_BASERELOC * 8;
+    let dir_reloc = opt + 112 + crate::lib::pe::DIR_BASERELOC * 8;
     buf[dir_reloc..dir_reloc + 4].copy_from_slice(&0x380u32.to_le_bytes());
     buf[dir_reloc + 4..dir_reloc + 8].copy_from_slice(&8u32.to_le_bytes());
     let sec0 = opt + 240;

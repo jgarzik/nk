@@ -13,10 +13,10 @@
 pub(super) use super::{PAGE_SIZE, Pa, PageCount, map, phys_to_virt};
 pub(super) use crate::arch;
 pub(super) use crate::kcore::{Rank, SpinLock};
+use crate::lib::memory::protect::{self, Protection};
+use crate::lib::memory::pt::{Cache, CacheOverrides, Prot};
 use alloc::vec::Vec;
 pub(super) use core::ffi::c_void;
-use nk_memory::protect::{self, Protection};
-use nk_memory::pt::{Cache, CacheOverrides, Prot};
 
 const MAX_IO_RANGES: usize = 256;
 

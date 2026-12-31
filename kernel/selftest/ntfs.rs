@@ -23,11 +23,11 @@
 //!   teardown.
 
 use crate::io::file::{self, OpenRequest};
+use crate::lib::bootinfo::BootInfo;
+use crate::lib::disk::pattern::{self, ORIGINAL, SECTOR};
 use crate::test::{Group, Report};
 use alloc::vec;
 use alloc::vec::Vec;
-use nk_bootinfo::BootInfo;
-use nk_disk::pattern::{self, ORIGINAL, SECTOR};
 use nk_ntabi::status::*;
 
 pub(super) static READ: Group = Group {
@@ -819,11 +819,11 @@ fn recovery_proof() -> Result<(), &'static str> {
 }
 
 fn pagefile_proof() -> Result<(), &'static str> {
+    use crate::lib::memory::protect::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE};
     use crate::memory;
     use crate::process::process;
     use crate::syscall::zw;
     use core::ffi::c_void;
-    use nk_memory::protect::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE};
     use nk_ntabi::io::UNICODE_STRING;
 
     const PF_SIZE: i64 = 16 * 1024 * 1024;

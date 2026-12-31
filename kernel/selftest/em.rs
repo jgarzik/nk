@@ -1,9 +1,9 @@
 //! The errata manager, through the routines drivers import.
 
 use crate::executive::em;
+use crate::lib::bootinfo::BootInfo;
 use crate::test::{Group, Report};
 use core::ffi::c_void;
-use nk_bootinfo::BootInfo;
 use nk_ntabi::em::{EM_CALLBACK_REGISTRATION, EM_ENTRY_REGISTRATION};
 use nk_ntabi::ex::GUID;
 use nk_ntabi::status::{STATUS_INVALID_PARAMETER, STATUS_OBJECT_NAME_COLLISION, STATUS_SUCCESS};

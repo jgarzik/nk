@@ -3,22 +3,22 @@
 //! list of loaded modules, the version, whether the verifier watches a
 //! driver, and whether a live dump can be taken.
 //!
-//! The length rules are `nk_executive::sysinfo`. `query_system_information`
-//! builds its answer into a kernel staging slice and copies back through
-//! `UserInOutBuf` (only `RtlQueryModuleInformation` writes directly into
-//! the caller's kernel buffer); nothing is written that Windows does not
-//! write.
+//! The length rules are `crate::lib::executive::sysinfo`.
+//! `query_system_information` builds its answer into a kernel staging slice and
+//! copies back through `UserInOutBuf` (only `RtlQueryModuleInformation` writes
+//! directly into the caller's kernel buffer); nothing is written that Windows
+//! does not write.
 
 #![allow(non_snake_case)]
 
 pub(super) use crate::kcore::{smp, time};
+use crate::lib::executive::sysinfo::{self as rules, Fixed, Origin};
 pub(super) use crate::memory::{LOWEST_USER_ADDRESS, USER_PROBE_ADDRESS};
 pub(super) use crate::syscall::capture::Requestor;
 pub(super) use crate::{debug, loader, memory};
 use alloc::vec::Vec;
 pub(super) use core::ffi::c_void;
 pub(super) use core::mem::offset_of;
-use nk_executive::sysinfo::{self as rules, Fixed, Origin};
 pub(super) use nk_ntabi::io::UNICODE_STRING;
 pub(super) use nk_ntabi::status::*;
 pub(super) use nk_ntabi::sysinfo::*;
@@ -657,7 +657,9 @@ pub(super) fn query_system_information_core(
             }
         }
         SYSTEM_BOOT_GRAPHICS_INFORMATION_CLASS => {
-            if let Err(st) = require_set_privilege(nk_security::token::SE_TCB_PRIVILEGE, rq) {
+            if let Err(st) =
+                require_set_privilege(crate::lib::security::token::SE_TCB_PRIVILEGE, rq)
+            {
                 (st.as_raw(), 0)
             } else {
                 let size = const { size_u32(SYSTEM_BOOT_GRAPHICS_INFORMATION_SIZE) };
@@ -809,7 +811,7 @@ pub(super) fn query_system_information_core(
         }
         // `SystemRangeStartInformation` (50): 8-byte canonical system start.
         50 => fixed(staged, Fixed::Exactly(8), &|out| {
-            put_u64(out, 0, nk_bootinfo::HHDM_BASE);
+            put_u64(out, 0, crate::lib::bootinfo::HHDM_BASE);
         }),
         // `SystemFlushInformation` (192): 32 bytes (`ProcessorCacheFlushSize = 64`).
         192 => fixed(staged, Fixed::AtLeast(32), &|out| {
@@ -1425,7 +1427,7 @@ pub(super) fn load_gdi_driver_core(
                 if module.base != base_addr {
                     return None;
                 }
-                let entry_va = nk_pe::image_headers(image)
+                let entry_va = crate::lib::pe::image_headers(image)
                     .ok()
                     .filter(|h| h.entry_rva != 0)
                     .map(|h| module.base + u64::from(h.entry_rva));
@@ -1495,8 +1497,8 @@ pub(super) fn set_thread_priority_cid_core(
 /// Core implementation of `SystemConsoleInformation` (132).
 pub(super) fn set_console_information_core(rq: &Requestor<'_>) -> NtResult {
     if rq.is_user()
-        && require_set_privilege(nk_security::token::SE_TCB_PRIVILEGE, rq).is_err()
-        && require_set_privilege(nk_security::token::SE_LOAD_DRIVER_PRIVILEGE, rq).is_err()
+        && require_set_privilege(crate::lib::security::token::SE_TCB_PRIVILEGE, rq).is_err()
+        && require_set_privilege(crate::lib::security::token::SE_LOAD_DRIVER_PRIVILEGE, rq).is_err()
     {
         return Err(nk_ntabi::nt_err!(STATUS_PRIVILEGE_NOT_HELD));
     }
@@ -1523,7 +1525,7 @@ pub(super) fn session_create_core() -> Result<u32, NtError> {
 
 /// Core implementation of `SystemSessionDetach` (48).
 pub(super) fn session_detach_core(rq: &Requestor<'_>) -> NtResult {
-    require_set_privilege(nk_security::token::SE_TCB_PRIVILEGE, rq)?;
+    require_set_privilege(crate::lib::security::token::SE_TCB_PRIVILEGE, rq)?;
     if let Some(cp) = crate::process::process::CurrentProcess::get() {
         let proc_ref = cp.reference();
         crate::process::session::detach_process_session(&proc_ref);

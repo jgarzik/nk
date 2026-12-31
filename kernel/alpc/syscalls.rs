@@ -23,6 +23,8 @@ use super::{
     PORT_ALL_ACCESS, attach_delivered_handles, current_ids, lookup_delivered_sender,
     port_max_message_total, record_delivered_sender, ref_port, reserve_port_handle, rollback_port,
 };
+use crate::lib::alpc::{PortId, ViewTransfer};
+use crate::lib::object::handles::Attributes;
 use crate::memory::view;
 use crate::object::handle;
 use crate::syscall::capture::{
@@ -32,13 +34,11 @@ use crate::syscall::capture::{
 use crate::syscall::pod::FromBytes;
 use alloc::vec::Vec;
 use core::mem::size_of;
-use nk_alpc::{PortId, ViewTransfer};
 use nk_ntabi::alpc::*;
 use nk_ntabi::io::UNICODE_STRING;
 use nk_ntabi::ob::{Handle, OBJECT_ATTRIBUTES};
 use nk_ntabi::se::SECURITY_QUALITY_OF_SERVICE;
 use nk_ntabi::status::*;
-use nk_object::handles::Attributes;
 
 // ---- Shared wire capture/writeback helpers ------------------------------
 
@@ -56,7 +56,7 @@ fn read_pod_at<T: FromBytes>(bytes: &[u8], off: usize) -> Result<T, NtError> {
 /// Capture an incoming read-only `PORT_MESSAGE` + payload bytes from caller memory.
 fn capture_port_message(
     msg: UserIn<'_, PORT_MESSAGE>,
-    kind: nk_alpc::PortKind,
+    kind: crate::lib::alpc::PortKind,
 ) -> Result<(PORT_MESSAGE, Vec<u8>), NtError> {
     let (hdr, payload) = msg.capture_port_message(MAX_INLINE_MSG)?;
     msg::validate_port_message_header(&hdr, kind)?;
@@ -68,7 +68,7 @@ fn capture_port_message(
 /// reply.
 fn capture_port_message_for_write<'s>(
     msg: UserInOut<'s, PORT_MESSAGE>,
-    kind: nk_alpc::PortKind,
+    kind: crate::lib::alpc::PortKind,
 ) -> Result<(PORT_MESSAGE, Vec<u8>, UserMsgOut<'s>), NtError> {
     let (hdr, payload, out) = msg.capture_port_message_for_write(MAX_INLINE_MSG)?;
     msg::validate_port_message_header(&hdr, kind)?;
@@ -111,7 +111,7 @@ struct SendContextOut<'s> {
 }
 
 impl SendContextOut<'_> {
-    fn write_info(mut self, info: nk_alpc::SendInfo) {
+    fn write_info(mut self, info: crate::lib::alpc::SendInfo) {
         let ca = ALPC_CONTEXT_ATTR {
             PortContext: UserVa::from_usize(info.port_context),
             MessageContext: UserVa::from_usize(self.msg_ctx),
@@ -384,7 +384,7 @@ fn create_port_with_params(
     oa: Option<CapturedObjectAttributes>,
     flags: u32,
     max_len: usize,
-    kind: nk_alpc::PortKind,
+    kind: crate::lib::alpc::PortKind,
 ) -> NtResult {
     let (pending, pending_name, existed) = port::create_port_core(rq, oa, flags, max_len, kind)?;
     pending.publish_to(port_handle)?;
@@ -421,18 +421,18 @@ fn connect_port_common<'s>(
             let imp = if pa.SecurityQos.Length >= 8 {
                 pa.SecurityQos.ImpersonationLevel
             } else {
-                nk_alpc::SECURITY_IMPERSONATION
+                crate::lib::alpc::SECURITY_IMPERSONATION
             };
             (pa.Flags, pa.MaxMessageLength, imp)
         }
-        None => (0u32, 0usize, nk_alpc::SECURITY_IMPERSONATION),
+        None => (0u32, 0usize, crate::lib::alpc::SECURITY_IMPERSONATION),
     };
     let timeout_val = timeout.read_opt()?;
     let (conn_payload, conn_out_buf, conn_total_len) = if connection_message.is_null() {
         (Vec::new(), None, 0usize)
     } else {
         let (h, p, out_buf) =
-            capture_port_message_for_write(connection_message, nk_alpc::PortKind::Alpc)?;
+            capture_port_message_for_write(connection_message, crate::lib::alpc::PortKind::Alpc)?;
         (p, Some(out_buf), usize::from(h.TotalLength))
     };
 
@@ -485,7 +485,7 @@ fn connect_port_common<'s>(
             return Err(st);
         }
         if let Some(ctx_out) = send_ctx_out {
-            ctx_out.write_info(nk_alpc::SendInfo {
+            ctx_out.write_info(crate::lib::alpc::SendInfo {
                 msg_id: connected.msg_id,
                 callback_id: connected.callback_id,
                 sequence: connected.sequence,
@@ -511,7 +511,7 @@ fn connect_port_common<'s>(
                 port_context: 0,
                 message_context: 0,
                 sequence: 0,
-                impersonation_level: nk_alpc::SECURITY_IMPERSONATION,
+                impersonation_level: crate::lib::alpc::SECURITY_IMPERSONATION,
                 source_port: connected.conn_id,
                 expects_reply: false,
                 payload,
@@ -550,7 +550,7 @@ fn connect_port_common<'s>(
                     port_context: 0,
                     message_context: 0,
                     sequence: 0,
-                    impersonation_level: nk_alpc::SECURITY_IMPERSONATION,
+                    impersonation_level: crate::lib::alpc::SECURITY_IMPERSONATION,
                     source_port: connected.conn_id,
                     expects_reply: false,
                     payload,
@@ -584,7 +584,7 @@ fn connect_port_inner(
 ) -> NtResult {
     let qos_imp = match security_qos.read_opt()? {
         Some(q) if q.Length >= 8 => q.ImpersonationLevel,
-        _ => nk_alpc::SECURITY_IMPERSONATION,
+        _ => crate::lib::alpc::SECURITY_IMPERSONATION,
     };
     let name = port_name.capture_unicode_string()?;
     let (conn_len, conn_payload, mut conn_info_out) =
@@ -718,7 +718,14 @@ fn create_lpc_port(
         .max(conn_total)
         .clamp(size_of::<PORT_MESSAGE>(), MAX_INLINE_MSG);
     let oa = object_attributes.capture_oa()?;
-    create_port_with_params(rq, port_handle, oa, flags, max_len, nk_alpc::PortKind::Lpc)
+    create_port_with_params(
+        rq,
+        port_handle,
+        oa,
+        flags,
+        max_len,
+        crate::lib::alpc::PortKind::Lpc,
+    )
 }
 
 // ---- ALPC port lifecycle services ---------------------------------------
@@ -738,7 +745,14 @@ pub(crate) fn alpc_create_port(
         }
         None => (0u32, 65536usize),
     };
-    create_port_with_params(rq, port_handle, oa, flags, max_len, nk_alpc::PortKind::Alpc)
+    create_port_with_params(
+        rq,
+        port_handle,
+        oa,
+        flags,
+        max_len,
+        crate::lib::alpc::PortKind::Alpc,
+    )
 }
 
 /// `NtAlpcConnectPort`.
@@ -919,7 +933,7 @@ pub(crate) fn alpc_set_information(
             let imp = if pa.SecurityQos.Length >= 8 {
                 pa.SecurityQos.ImpersonationLevel
             } else {
-                nk_alpc::SECURITY_IMPERSONATION
+                crate::lib::alpc::SECURITY_IMPERSONATION
             };
             port::set_port_attributes(port_id, pa.MaxMessageLength, imp)
         }
@@ -1411,7 +1425,7 @@ pub(crate) fn alpc_create_security_context<'s>(
     }
     let (attr_cap, attr_out) = security_attribute.capture_for_write()?;
     let req_imp = if attr_cap.QoS.is_null() {
-        nk_alpc::SECURITY_IMPERSONATION
+        crate::lib::alpc::SECURITY_IMPERSONATION
     } else {
         attr_cap
             .nested_user_in(fields::ALPC_SECURITY_ATTR_QOS)
@@ -1709,7 +1723,8 @@ pub(crate) fn accept_connect_port(
     if connection_request.is_null() {
         return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     }
-    let (hdr, reply_payload) = capture_port_message(connection_request, nk_alpc::PortKind::Lpc)?;
+    let (hdr, reply_payload) =
+        capture_port_message(connection_request, crate::lib::alpc::PortKind::Lpc)?;
     let accept = accept_connection != 0;
     let (sv_opt, server_view_out) = server_view.read_opt_for_write()?;
     let mut mapped_srv_view: Option<(PORT_VIEW, view::PendingProcessView)> = None;
