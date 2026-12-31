@@ -289,9 +289,10 @@ fn start_test() {
 }
 
 /// A device is registered only once the Plug and Play manager has
-/// begun to start it, and only as components the pinned kernel
-/// accepts; each version of the description is read; a registration
-/// left behind goes when the device is removed. Returns the facts
+/// begun to start it, and only with valid `PO_FX_DEVICE` component
+/// descriptions (`crate::lib::power::fx::registration`); each version of
+/// the description is read; a registration left behind goes when the
+/// device is removed. Returns the facts
 /// checked.
 fn register() -> Result<u32, &'static str> {
     start_test();

@@ -19,8 +19,9 @@ unsafe fn text(string: *const UNICODE_STRING) -> String {
 
 /// `IoResolveDependency` (exported, not documented): bind the string
 /// `id` to `device`, so that dependencies reserved by that string name
-/// the device. `acpi.sys` binds each device to its firmware name. A
-/// string bound before is bound anew, as the pinned kernel does it.
+/// the device. `acpi.sys` binds each device to its firmware name; re-binding
+/// an already-bound string replaces its target (observed from `acpi.sys`;
+/// undocumented kernel-only contract, `doc/BUGS.md`).
 ///
 /// Windows also takes a null device (the string then names a provider
 /// that has no device yet); NK refuses one (`STATUS_INVALID_PARAMETER`).
@@ -45,11 +46,10 @@ pub(crate) unsafe extern "C" fn IoResolveDependency(
     }
 }
 
-/// `IoReserveDependency` (exported, not documented): `dependent` needs
-/// the device the string `id` is or will be bound to. The arguments
-/// are checked as the pinned kernel checks them: a device, a string
-/// that is not empty, and flags that are one or both of the two low
-/// bits and nothing else (`STATUS_INVALID_PARAMETER`).
+/// `IoReserveDependency` (exported, undocumented; observed from `acpi.sys`,
+/// `doc/BUGS.md`): `dependent` needs the device the string `id` is or will
+/// be bound to. Parameter validation: a device, a non-empty string, and
+/// flags using only the low two bits (`STATUS_INVALID_PARAMETER`).
 ///
 /// INFERRED: what the two flag bits tell apart. NK treats a dependency
 /// of either kind alike.
@@ -77,10 +77,10 @@ pub(crate) unsafe extern "C" fn IoReserveDependency(
     }
 }
 
-/// `IoSetDependency` (exported, not documented): `dependent` needs
-/// `provider`. Checked as the pinned kernel checks it: two devices and
-/// valid flags (`STATUS_INVALID_PARAMETER`); a device cannot depend on
-/// itself (`STATUS_UNSUCCESSFUL`).
+/// `IoSetDependency` (exported, undocumented; observed from `acpi.sys`,
+/// `doc/BUGS.md`): `dependent` needs `provider`. Parameter validation:
+/// two devices and valid flags (`STATUS_INVALID_PARAMETER`); a device
+/// cannot depend on itself (`STATUS_UNSUCCESSFUL`).
 ///
 /// # Safety
 /// Both are null or live device objects.

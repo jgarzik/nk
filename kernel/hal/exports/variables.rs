@@ -189,9 +189,10 @@ pub(crate) unsafe extern "C" fn HalEnumerateEnvironmentVariablesEx(
 /// `HalSetEnvironmentVariableEx`: write the firmware variable `name`
 /// of vendor `vendor_guid`, or with no value delete it. The attributes
 /// must say non-volatile (`STATUS_INVALID_PARAMETER`); Windows adds
-/// the two access bits. As the pinned kernel does it: unless the
-/// value is to be appended, the variable is deleted first; then, if
-/// there is a value, it is written, and the status is that write's.
+/// the two access bits. Unless `EFI_VARIABLE_APPEND_WRITE` is set, the
+/// variable is deleted first before writing a non-empty value (per UEFI
+/// `SetVariable` semantics; unmeasured kernel-only edge cases in
+/// `doc/BUGS.md`).
 /// With no value the status is the deletion's
 /// (`STATUS_VARIABLE_NOT_FOUND` if there was none), or
 /// `STATUS_INVALID_PARAMETER` if appending was asked for.

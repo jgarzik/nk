@@ -197,9 +197,9 @@ pub(crate) unsafe extern "C" fn CcSetAdditionalCacheAttributes(
 
 /// [`CcSetAdditionalCacheAttributesEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ccsetadditionalcacheattributesex):
 /// read-ahead and write-behind from bits 1 and 2 of `flags`, as
-/// [`CcSetAdditionalCacheAttributes`], then the map's other attributes
-/// recorded as the pinned kernel records them (bits 0, 3, 4 and 5 of
-/// `flags`). NK acts on none of those.
+/// [`CcSetAdditionalCacheAttributes`], plus the remaining `CC_ENABLE_*` /
+/// `CC_DISABLE_*` flag bits defined in `ntifs.h` (bits 0, 3, 4 and 5).
+/// NK records them and acts on none of those extra hints.
 ///
 /// # Safety
 /// As [`CcSetReadAheadGranularity`].

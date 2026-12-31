@@ -1045,8 +1045,8 @@ unsafe fn detach_routine(device: *mut DEVICE_OBJECT) -> Option<usize> {
 /// With nothing attached to it, it is freed. Otherwise the driver of
 /// the device attached to it is told through its
 /// [`FastIoDetachDevice`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nc-wdm-fast_io_detach_device)
-/// routine, if it has one, as the pinned kernel tells it; the device is
-/// freed if that driver detached, and stays, deletion pending, until
+/// routine, if it has one (per WDK `IoDeleteDevice` semantics); the device
+/// is freed if that driver detached, and stays, deletion pending, until
 /// [`IoDetachDevice`] if not.
 ///
 /// # Safety
@@ -1186,9 +1186,10 @@ pub(crate) unsafe fn mark_driver_devices_initialized(driver: *mut DRIVER_OBJECT)
 /// still initialising, is going away, or has as deep a stack as an IRP
 /// can serve.
 ///
-/// What the pinned kernel hands on is handed on: `source` gets a
-/// `StackSize` one more than the device it is attached to, that
-/// device's `AlignmentRequirement` and `SectorSize`, its
+/// Propagates device-stack attributes per WDK `IoAttachDeviceToDeviceStack`
+/// documentation: `source` gets a `StackSize` one more than the device it
+/// is attached to, that device's `AlignmentRequirement` and `SectorSize`,
+/// its
 /// `DO_DEVICE_IRP_REQUIRES_EXTENSION` flag and its start-pending mark;
 /// the device attached to counts the attachment in `Spare1`.
 ///

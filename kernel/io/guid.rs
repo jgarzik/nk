@@ -1,6 +1,6 @@
 //! A volume's GUID name, as the mount point manager knows it:
-//! `IoVolumeDeviceToGuidPath` and `IoVolumeDeviceToGuid`, done as the
-//! pinned kernel does them. The volume device is asked its name
+//! `IoVolumeDeviceToGuidPath` and `IoVolumeDeviceToGuid` (WDK `wdm.h` /
+//! `mountmgr.h`). The volume device is asked its name
 //! (`IOCTL_MOUNTDEV_QUERY_DEVICE_NAME`), the mount point manager the
 //! mount points of that name (`IOCTL_MOUNTMGR_QUERY_POINTS`), and the
 //! first link of the form `\??\Volume...` is the answer. Without the

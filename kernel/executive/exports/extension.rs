@@ -7,13 +7,13 @@ use core::ffi::c_void;
 use core::sync::atomic::Ordering;
 use nk_ntabi::status::*;
 
-/// `ExRegisterExtension` (exported, not documented): plug the
-/// registration's table of routines into the host it names, and give
-/// the caller the host, as its handle, and the host's interface (none
-/// for NK's hosts). As the pinned kernel checks: a registration version
-/// other than 1, or a table missing where routines are counted, is
-/// `STATUS_INVALID_PARAMETER`; no such host, `STATUS_NOT_FOUND`; fewer
-/// routines than the host takes, `STATUS_INVALID_PARAMETER`; a null
+/// `ExRegisterExtension` (exported, undocumented; observed via `pcw.sys` and
+/// `iorate.sys`, `doc/BUGS.md`): plug the registration's table of routines
+/// into the host it names, and give the caller the host, as its handle, and
+/// the host's interface (none for NK's hosts). Parameter validation rules: a
+/// registration version other than 1, or a table missing where routines are
+/// counted, is `STATUS_INVALID_PARAMETER`; no such host, `STATUS_NOT_FOUND`;
+/// fewer routines than the host takes, `STATUS_INVALID_PARAMETER`; a null
 /// routine, `STATUS_ACCESS_DENIED`; a host with a table already,
 /// `STATUS_OBJECT_NAME_COLLISION`.
 ///

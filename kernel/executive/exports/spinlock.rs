@@ -39,9 +39,9 @@ pub(crate) unsafe extern "C" fn ExAcquireSpinLockExclusiveAtDpcLevel(lock: *mut 
 
 /// `ExTryAcquireSpinLockExclusiveAtDpcLevel` (declared in the WDK's
 /// `wdm.h`): take `lock` exclusive only if it is wholly free, without
-/// waiting (`iorate.sys`, `rdyboost.sys`). Returns nonzero if taken. The
-/// pinned kernel claims the word with one compare-exchange from zero, so a
-/// reader, a writer or a waiting writer's contention mark all make it fail.
+/// waiting (`iorate.sys`, `rdyboost.sys`). Returns nonzero if taken. Claims
+/// the word with one compare-exchange from zero, so a reader, a writer, or a
+/// waiting writer's contention mark all make it fail.
 ///
 /// # Safety
 /// `lock` points to a live `EX_SPIN_LOCK`; the caller is at

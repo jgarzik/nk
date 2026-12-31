@@ -119,8 +119,8 @@ pub(super) fn open_of(file: &SharePtr<'_, FILE_OBJECT>) -> Open {
     }
 }
 
-/// Record `open` in `file`'s fields: its access always, what it shares
-/// only if it has access that counts, as the pinned kernel does.
+/// Record `open` in `file`'s fields (per WDK `IoSetShareAccess` semantics):
+/// access bits always, share bits only when access bits are present.
 pub(super) fn set_fields(file: &mut SharePtr<'_, FILE_OBJECT>, open: &Open) {
     let base = file.raw.as_ptr();
     let read_slot = base

@@ -179,7 +179,7 @@ pub(crate) unsafe extern "C" fn IoQueueWorkItem(
 
 /// [`IoQueueWorkItemEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-ioqueueworkitemex):
 /// as [`IoQueueWorkItem`], for a routine that is handed the work item.
-/// As in the pinned kernel, which kind of routine an item has is
+/// Per WDK `IO_WORKITEM` usage, which kind of routine an item has is
 /// decided by `IoQueueWorkItem` alone: an item once queued by it stays
 /// one whose routine is not handed the item.
 ///

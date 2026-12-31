@@ -213,9 +213,9 @@ pub(crate) extern "C" fn PoQueryWatchdogTime(_pdo: *mut DEVICE_OBJECT, _seconds:
 
 /// `PoDirectedDripsSetDeviceFlags` (exported, not documented): how a device is to be treated when
 /// the platform is put into its low-power idle state. The flags are
-/// recorded and never acted on: NK has no such state. Refused with
-/// `STATUS_INVALID_PARAMETER`, as by the pinned kernel, for no device,
-/// a device with no device node, or a flag beyond the six defined.
+/// recorded and never acted on: NK has no such state. Refuses with
+/// `STATUS_INVALID_PARAMETER` for no device, a device with no device node,
+/// or an unknown flag bit (`doc/BUGS.md`).
 ///
 /// # Safety
 /// `device` is null or a live device object.

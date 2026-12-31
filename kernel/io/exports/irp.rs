@@ -225,9 +225,10 @@ pub(crate) unsafe extern "C" fn IoInitializeIrp(irp: *mut IRP, packet_size: u16,
 
 /// [`IoReuseIrp`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-ioreuseirp):
 /// make an IRP of the caller's ready to be sent again, with `status` as
-/// its status. It keeps its size, its stack locations, the
-/// allocation flags the pinned kernel keeps ([`REUSE_KEEPS`]), and of
-/// its extensions the block and the activity id (`irpext`).
+/// its status. It keeps its size, its stack locations, its allocation flags
+/// ([`REUSE_KEEPS`], per WDK `IoReuseIrp` / inbox driver observation,
+/// `doc/BUGS.md`), and of its extensions the block and the activity id
+/// (`irpext`).
 ///
 /// # Safety
 /// `irp` is an IRP of the caller's that no driver holds.
@@ -287,7 +288,8 @@ pub(crate) unsafe extern "C" fn IoCleanupIrp(irp: *mut IRP) {
 /// [`IoGetRequestorProcess`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-iogetrequestorprocess):
 /// the process of the thread that made the request, or null for a
 /// request no thread made (`Tail.Overlay.Thread` null: an IRP a driver
-/// allocated itself). Read as the pinned kernel reads it:
+/// allocated itself). Resolution rules (per WDK `IoGetRequestorProcess`
+/// and `_IRP` / `_KTHREAD` layouts in `ntkrnlmp.pdb`):
 ///
 /// | The IRP | Answer |
 /// | --- | --- |

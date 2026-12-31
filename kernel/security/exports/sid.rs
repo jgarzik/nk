@@ -212,11 +212,11 @@ pub(crate) extern "C" fn RtlSubAuthorityCountSid(sid: PSID) -> *mut u8 {
     sid.wrapping_add(1).cast_mut()
 }
 
-/// `SeConvertSidToStringSid` (exported, not documented; `filecrypt.sys`):
-/// a SID's text, `S-1-5-18`, terminated, in paged pool the caller frees
-/// with `ExFreePool`. As the pinned kernel: a null argument is
-/// `STATUS_INVALID_PARAMETER`, an invalid SID `STATUS_INVALID_SID`, and
-/// with no memory `*string_sid` is null and the status `STATUS_NO_MEMORY`.
+/// `SeConvertSidToStringSid` (exported, undocumented; observed via
+/// `filecrypt.sys`, `doc/BUGS.md`): a SID's text (`S-1-5-18`), NUL-terminated,
+/// in paged pool freed with `ExFreePool`. Parameter checks: null argument ->
+/// `STATUS_INVALID_PARAMETER`, invalid SID -> `STATUS_INVALID_SID`, OOM ->
+/// null `*string_sid` and `STATUS_NO_MEMORY`.
 ///
 /// # Safety
 /// `sid` is null or points to a readable SID; `string_sid` is null or

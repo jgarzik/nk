@@ -8,10 +8,10 @@
 //! when they no longer fit. The array is never made smaller; Windows
 //! shrinks one that has become mostly empty, which no caller sees.
 //!
-//! The routines that may need memory raise `STATUS_INSUFFICIENT_RESOURCES`
-//! in their caller when there is none, as the pinned kernel does for a
-//! large MCB: they are entered through `nk_with_caller_context`, and give
-//! up the mutex before raising.
+//! Per WDK `FsRtlAddLargeMcbEntry` documentation, routines that may need
+//! memory raise `STATUS_INSUFFICIENT_RESOURCES` in their caller on OOM:
+//! they enter through `nk_with_caller_context` and release the mutex
+//! before raising.
 
 pub(super) use crate::arch::seh::{Context, fourth_argument};
 pub(super) use crate::kcore::mutex::{FastMutexGuard, init_fast_mutex};
@@ -221,7 +221,8 @@ unsafe fn try_update<R>(
 }
 
 /// Write a 64-bit VBN, LBN, or count where the caller asked for one: 32-bit
-/// values zero-extended, a hole's LBN as -1, as the pinned kernel writes them.
+/// values zero-extended, and a hole's LBN as `-1` (`-1i64`, per WDK
+/// `FsRtlLookupLargeMcbEntry` / `fastfat.sys` and `ntfs.sys`).
 ///
 /// # Safety
 /// `to` is null or writable.

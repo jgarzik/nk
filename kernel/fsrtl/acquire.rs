@@ -3,9 +3,9 @@
 //! `FsRtlReleaseFileForCcFlush`) and the lazy writer's deletion of a
 //! cache map (`FsRtlAcquireFileExclusive`, `FsRtlReleaseFile`).
 //!
-//! As the pinned kernel does it: inside a critical region kept until
-//! the release, first the file system's own filter callback for the
-//! operation (the copy `fsrtl::filter` keeps), whose
+//! Per WDK `ntifs.h` filter-callback ordering: inside a critical region
+//! kept until release, first the file system's own filter callback for
+//! the operation (the copy `fsrtl::filter` keeps), whose
 //! `STATUS_FSFILTER_OP_COMPLETED_SUCCESSFULLY` means it did the work;
 //! then the routine of its fast-I/O dispatch table, if the table is long
 //! enough to hold it; and when there is none, or a flush's routine

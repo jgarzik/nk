@@ -289,11 +289,11 @@ pub(crate) unsafe extern "C" fn FsRtlNotifyFilterReportChange(
     }
 }
 
-/// `FsRtlNotifyFilterReportChangeLiteEx` (undocumented; Win10 `ntfs.sys`):
-/// report a change to the watches on one directory's Lite list. Its
-/// arguments, as the pinned kernel reads them: the address of the file
-/// system's `PNOTIFY_SYNC` ([`lite_sync`]), the list, the target's own name
-/// and its stream name (records carry `name[:stream]`), `filter_match`,
+/// `FsRtlNotifyFilterReportChangeLiteEx` (undocumented; observed from Win10
+/// `ntfs.sys`): report a change to the watches on one directory's Lite list.
+/// Arguments: the address of the file system's `PNOTIFY_SYNC`
+/// ([`lite_sync`]), the list, the target's own name and its stream name
+/// (records carry `name[:stream]`), `filter_match`,
 /// `action`, `target_context`, `filter_context`, `flags` (bit 0: the target
 /// is in this directory, not below a child), and extended information that
 /// only extended watches use; NK makes none

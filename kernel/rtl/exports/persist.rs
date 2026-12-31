@@ -14,8 +14,8 @@ use nk_ntabi::status::*;
 /// `custom_value`, else `TargetNtPath`, of the component's entry, a
 /// `REG_SZ`); where the map does not exist, or has no entry for it,
 /// `default_path`, or `STATUS_OBJECT_NAME_NOT_FOUND` without one. A
-/// buffer too small is `STATUS_BUFFER_OVERFLOW` with the length
-/// needed, as the pinned kernel answers.
+/// buffer too small returns `STATUS_BUFFER_OVERFLOW` with the required
+/// byte length (per WDK `RtlGetPersistedStateLocation` documentation).
 ///
 /// # Safety
 /// `source_id`, and `custom_value` and `default_path` where not null,

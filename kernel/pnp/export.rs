@@ -148,8 +148,8 @@ pub(super) fn property_key(found: &Node, key: &DEVPROPKEY) -> String {
 /// the property `key` of the device whose physical device object is
 /// `device`: its type, its size, and, if `size` bytes are room enough,
 /// its value (else `STATUS_BUFFER_TOO_SMALL`). A property the device
-/// was not given is not found (`STATUS_OBJECT_NAME_NOT_FOUND`, as the
-/// pinned kernel answers).
+/// was not given is not found (`STATUS_OBJECT_NAME_NOT_FOUND`, per WDK
+/// `IoGetDevicePropertyData` documentation).
 ///
 /// A property that was set is found as it was set. Of the properties
 /// Windows derives from what it knows of a device, NK computes the ones

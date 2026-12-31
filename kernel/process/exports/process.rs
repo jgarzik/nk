@@ -328,9 +328,9 @@ pub(crate) unsafe extern "C" fn PsGetProcessSessionIdEx(process: *mut Process) -
     unsafe { &*process }.session_id_opt().unwrap_or(u32::MAX)
 }
 
-/// `PsGetProcessProtection` (exported, not documented; `SgrmAgent.sys`,
-/// `ahcache.sys`, `mssecflt.sys`): the process's `PS_PROTECTION`, read
-/// from `EPROCESS.Protection` as the pinned kernel reads it.
+/// `PsGetProcessProtection` (exported, undocumented; called by
+/// `SgrmAgent.sys`, `ahcache.sys`, `mssecflt.sys`): returns the process's
+/// `PS_PROTECTION` byte from `EPROCESS.Protection` (`ntkrnlmp.pdb`).
 ///
 /// # Safety
 /// `process` is a live `EPROCESS`.

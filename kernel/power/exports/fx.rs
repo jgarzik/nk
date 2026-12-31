@@ -21,9 +21,10 @@ use nk_ntabi::status::*;
 /// framework. Each component starts active, with one activation that
 /// `PoFxStartDevicePowerManagement` gives up.
 ///
-/// Refused as by the pinned kernel: `STATUS_INVALID_PARAMETER` for no
-/// device, a version other than 1, 2 or 3, one directed callback
-/// without the other, a stack whose bottom device has no device node,
+/// Parameter validation (per WDK `PoFxRegisterDevice` documentation and
+/// `crate::lib::power::fx::registration`): `STATUS_INVALID_PARAMETER` for
+/// no device, a version other than 1, 2 or 3, one directed callback without
+/// the other, a stack whose bottom device has no device node,
 /// or components the kernel does not accept
 /// (`crate::lib::power::fx::registration`); `STATUS_DEVICE_NOT_READY` for a
 /// device the Plug and Play manager has not begun to start. A second
@@ -180,9 +181,9 @@ pub(crate) unsafe extern "C" fn PoFxUnregisterDevice(handle: *mut c_void) {
 /// has finished. `PO_FX_FLAG_BLOCKING` waits until the component is
 /// active.
 ///
-/// Stops the system as the pinned kernel does for both flags at once,
-/// a blocking call at `DISPATCH_LEVEL`, or a component the device
-/// does not have.
+/// Bugchecks (`INTERNAL_POWER_ERROR`, per WDK `PoFxActivateComponent`
+/// rules) for both flags at once, a blocking call at `DISPATCH_LEVEL`, or a
+/// component index out of range.
 ///
 /// # Safety
 /// `handle` came from `PoFxRegisterDevice`.
@@ -249,9 +250,9 @@ pub(crate) unsafe extern "C" fn PoFxCompleteIdleCondition(handle: *mut c_void, i
 }
 
 /// [`PoFxStartDevicePowerManagement`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-pofxstartdevicepowermanagement):
-/// registration is complete. As the pinned kernel does, this gives up
-/// the activation each component was registered with, waiting for
-/// each: a component the driver has not activated becomes idle, and
+/// registration is complete. Per WDK documentation, this gives up the
+/// initial activation each component was registered with, waiting for each:
+/// a component the driver has not activated becomes idle, and
 /// the driver is told.
 ///
 /// # Safety
@@ -273,8 +274,8 @@ pub(crate) unsafe extern "C" fn PoFxStartDevicePowerManagement(handle: *mut c_vo
 /// [`PoFxCompleteIdleState`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-pofxcompleteidlestate):
 /// the driver has finished a change of F-state. NK never asks for one
 /// (`ComponentIdleStateCallback` is never called), so there is nothing
-/// to finish; the pinned kernel does nothing either when none is
-/// pending.
+/// to finish; this is a no-op when none is pending (per WDK
+/// `PoFxCompleteIdleState` contract).
 ///
 /// # Safety
 /// `handle` came from `PoFxRegisterDevice`.
@@ -387,10 +388,10 @@ pub(crate) unsafe extern "C" fn PoFxPowerControl(
 }
 
 /// [`PoFxRegisterComponentPerfStates`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-pofxregistercomponentperfstates):
-/// register a component's performance states. With no platform
-/// extension the pinned kernel answers `STATUS_NOT_IMPLEMENTED` when
-/// the extension is asked for the states (no `input`) or must handle
-/// them (no `PO_FX_FLAG_PERF_PEP_OPTIONAL`), and
+/// register a component's performance states. With no platform extension,
+/// returns `STATUS_NOT_IMPLEMENTED` when the extension is asked for the
+/// states (no `input`) or must handle them (no
+/// `PO_FX_FLAG_PERF_PEP_OPTIONAL`, WDK `wdm.h`), and
 /// `STATUS_INVALID_PARAMETER` for both or neither of `input` and
 /// `output`, or states that are no sets at all.
 ///
@@ -527,8 +528,9 @@ pub(crate) unsafe extern "C" fn PoFxIssueComponentPerfStateChange(
 
 /// [`PoFxRegisterCrashdumpDevice`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-pofxregistercrashdumpdevice):
 /// ask that the platform extension can power the device up for a crash
-/// dump. With no extension for the device the pinned kernel answers
-/// `STATUS_NOT_SUPPORTED`; with no handle, `STATUS_INVALID_PARAMETER`.
+/// dump. With no platform extension for the device, returns
+/// `STATUS_NOT_SUPPORTED`; with no handle, `STATUS_INVALID_PARAMETER` (per
+/// WDK documentation).
 ///
 /// # Safety
 /// `handle` is null or came from `PoFxRegisterDevice`.

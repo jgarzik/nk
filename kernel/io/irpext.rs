@@ -697,9 +697,9 @@ pub(crate) use embedded_tests::*;
 const DRIVER_FLAG_NOT_KERNEL_PAGING_READ: u64 = 1 << 32;
 
 /// `IoIsKernelPagingRead` (not exported; slot 7 of the I/O rate control
-/// host's interface, which `iorate.sys` calls): whether `irp` counts as
-/// the kernel's own paging read. As the pinned kernel answers: yes,
-/// unless the IRP carries driver flags with bit 32 set.
+/// host's interface, called by `iorate.sys`; undocumented kernel-only
+/// contract, `doc/BUGS.md`): whether `irp` counts as the kernel's own
+/// paging read (true unless the IRP carries driver flags with bit 32 set).
 ///
 /// # Safety
 /// `irp` is a live IRP.

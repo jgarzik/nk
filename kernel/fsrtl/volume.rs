@@ -1,8 +1,8 @@
 //! A file system's report of an event on its volume
-//! ([`FsRtlNotifyVolumeEvent`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtlnotifyvolumeevent)),
-//! as the pinned kernel makes it: a target-device change of the volume's
-//! physical device object, reported with the event's GUID to whoever
-//! registered for the volume (the mount manager, among others). A mount
+//! ([`FsRtlNotifyVolumeEvent`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtlnotifyvolumeevent)):
+//! a target-device change of the volume's physical device object, reported
+//! with the event's GUID to whoever registered for the volume (`mountmgr`,
+//! among others). A mount
 //! is reported from a worker; a dismount, a lock and an unlock before
 //! the routine returns. The status is that of finding the device: the
 //! report's own is not passed on, as on Windows.
@@ -25,7 +25,7 @@ const NEEDS_CHKDSK: u32 = 7;
 const WORM_NEAR_FULL: u32 = 8;
 const WEARING_OUT: u32 = 9;
 
-/// The events' GUIDs, as `GUID_IO_VOLUME_*` in the pinned kernel.
+/// Volume-event GUIDs (`GUID_IO_VOLUME_*` from WDK `ioevent.h`).
 const GUID_IO_VOLUME_DISMOUNT: [u8; 16] = guid(
     0xd16a55e8,
     0x1059,

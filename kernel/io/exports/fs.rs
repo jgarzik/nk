@@ -272,9 +272,9 @@ pub(crate) unsafe extern "C" fn IoIsSystemThread(thread: *mut kcore::thread::Thr
 }
 
 /// [`IoIsOperationSynchronous`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-iooperationsynchronous):
-/// as the pinned kernel decides it: a file opened for synchronous I/O
-/// or a synchronous call, unless the request is asynchronous paging
-/// I/O; or synchronous paging I/O.
+/// per WDK documentation, true for a file opened for synchronous I/O or a
+/// synchronous call unless the request is asynchronous paging I/O, or for
+/// synchronous paging I/O.
 ///
 /// # Safety
 /// `request` is a live IRP whose current location has a file object.

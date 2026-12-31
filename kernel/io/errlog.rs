@@ -7,9 +7,9 @@
 //! there for bringing a driver up: it says what a Microsoft driver
 //! complained about.
 //!
-//! A packet is allocated as the pinned kernel allocates it: behind a
-//! header of the I/O manager's (`ERROR_LOG_ENTRY`), within Windows'
-//! size limits, counted against Windows' limit on the bytes of packets
+//! A packet is allocated behind an I/O manager header (`ERROR_LOG_ENTRY`,
+//! `ntkrnlmp.pdb`), within WDK `ERROR_LOG_MAXIMUM_SIZE` limits and counted
+//! against Windows' limit on the bytes of packets
 //! outstanding, and holding a reference on its device and its driver
 //! object until it is written.
 

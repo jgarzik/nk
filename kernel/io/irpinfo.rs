@@ -386,9 +386,9 @@ mod embedded_tests {
 pub(crate) use embedded_tests::*;
 
 /// `IoIsIoPriorityBoostActive` (not exported; slot 3 of the I/O rate
-/// control host's interface, which `iorate.sys` calls): nonzero while
-/// `thread` holds an I/O quality-of-service boost, read from
-/// `ETHREAD.IoQoSBoostCount` as the pinned kernel reads it.
+/// control host's interface, called by `iorate.sys`; `doc/BUGS.md`):
+/// nonzero while `thread` holds an I/O quality-of-service boost, read from
+/// `ETHREAD.IoQoSBoostCount` (`ntkrnlmp.pdb`).
 ///
 /// # Safety
 /// `thread` is a live thread.

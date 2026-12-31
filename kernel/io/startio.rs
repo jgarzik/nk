@@ -13,10 +13,10 @@
 //!
 //! What the driver chose with `IoSetStartIoAttributes` is kept where
 //! Windows keeps it, in the device object extension's `StartIoFlags`.
-//! With deferred start, a call of `IoStartNextPacket` made while one is
-//! already running for the device (from `StartIo` itself, say) is
-//! noted there and carried out by the outer call when it gets back,
-//! as the pinned kernel does it: `StartIo` does not recurse.
+//! With deferred start (WDK `IoSetStartIoAttributes`), a call of
+//! `IoStartNextPacket` made while one is already running for the device
+//! (from `StartIo` itself, say) is noted there and carried out by the
+//! outer call when it returns so `StartIo` does not recurse.
 
 #![allow(non_snake_case)]
 

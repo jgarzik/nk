@@ -22,9 +22,9 @@ pub(crate) unsafe extern "C" fn IoGetIoPriorityHint(irp: *mut IRP) -> u32 {
 }
 
 /// [`IoGetPagingIoPriority`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iogetpagingiopriority):
-/// the priority of a paging request, read out of the IRP's flags as
-/// the pinned kernel reads it; invalid for a request that is not
-/// paging I/O, which is every request while NK pages nothing.
+/// the priority of a paging request, decoded from `IRP.Flags` per WDK
+/// `IO_PAGING_PRIORITY` documentation (`IoPagingPriorityInvalid` for
+/// non-paging requests).
 ///
 /// # Safety
 /// `irp` is a live IRP.

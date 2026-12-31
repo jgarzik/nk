@@ -193,8 +193,9 @@ pub(crate) unsafe extern "C" fn RtlUnicodeStringToInteger(
 /// [`RtlAppendUnicodeToString`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-rtlappendunicodetostring):
 /// append the NUL-terminated `source` (nothing if it is null), with a
 /// terminator if there is room for one. A source too long for a counted
-/// string, or one the destination cannot hold, is
-/// `STATUS_BUFFER_TOO_SMALL`, as the pinned kernel answers both.
+/// string, or one the destination cannot hold, returns
+/// `STATUS_BUFFER_TOO_SMALL` (per WDK `RtlAppendUnicodeToString` and
+/// `oracle/user/rtl.txt`).
 ///
 /// # Safety
 /// `destination` points to a counted string whose buffer has

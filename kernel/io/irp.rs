@@ -2309,9 +2309,9 @@ pub(crate) unsafe fn call_driver(
 
 /// The dispatch routine every driver starts with for every request type:
 /// fail the request as invalid for the device. Plug and Play and power
-/// requests are no exception: the pinned kernel fills a new driver
-/// object's whole table with one routine, which completes the request
-/// with this status whatever its major function.
+/// requests are no exception: per WDK `DRIVER_OBJECT` documentation, a new
+/// driver object's entire `MajorFunction` table starts filled with one
+/// default routine that completes requests with `STATUS_INVALID_DEVICE_REQUEST`.
 ///
 /// # Safety
 /// `irp` must be a live IRP being dispatched.

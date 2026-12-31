@@ -95,9 +95,9 @@ pub(crate) unsafe extern "C" fn IoBuildDeviceIoControlRequest(
 /// send `request` to `device` and wait until the drivers below are done
 /// with it. The request comes back to the caller uncompleted, as from a
 /// completion routine that answers `STATUS_MORE_PROCESSING_REQUIRED`:
-/// it is the caller's to complete or free. Returns the status the
-/// request was completed with if it was pended, and what the dispatch
-/// routine returned if not, as the pinned kernel does.
+/// it is the caller's to complete or free. Per WDK `IoForwardIrpSynchronously`
+/// documentation, returns the status the request was completed with if it
+/// was pended, and what the dispatch routine returned if not.
 ///
 /// # Safety
 /// As `IoCallDriver`; the caller has set no completion routine in the

@@ -2,9 +2,10 @@
 //! `FsRtlCopyRead`, `FsRtlCopyWrite`, `FsRtlMdlReadDev`,
 //! `FsRtlPrepareMdlWriteDev` and their completions.
 //!
-//! As the pinned kernel does them: FALSE (take the IRP path) when a
-//! top-level IRP is set; the FCB header's main resource, shared, or
-//! exclusive for a write that appends or passes the valid data length,
+//! Per WDK `FsRtlCopyRead`/`FsRtlPrepareMdlWriteDev` semantics: return
+//! `FALSE` (take the IRP path) when a top-level IRP is set; acquire the FCB
+//! header's main resource, shared, or exclusive for a write that appends or
+//! passes the valid data length,
 //! inside a critical region; FALSE unless the file is cached and fast
 //! I/O is possible; reads clamped to the file size; writes refused past
 //! the allocation size or more than 8 KiB beyond the valid data length,

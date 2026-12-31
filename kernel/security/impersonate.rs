@@ -232,8 +232,9 @@ pub(crate) fn cap_impersonation_level(
 /// `ZwImpersonateAnonymousToken` (`NtImpersonateAnonymousToken`): make
 /// the thread a handle names impersonate the anonymous logon
 /// (`token::anonymous`), at `SecurityImpersonation`, so that opening
-/// its token copies it: so the pinned kernel. Refuses a user-mode
-/// process whose own primary token is restricted (`STATUS_ACCESS_DENIED`).
+/// its token copies it (per Windows `NtImpersonateAnonymousToken` /
+/// `oracle/user/nkt.txt`). Refuses a user-mode process whose own primary
+/// token is restricted (`STATUS_ACCESS_DENIED`).
 pub(crate) fn impersonate_anonymous_token(
     rq: &crate::syscall::capture::Requestor<'_>,
     thread_handle: nk_ntabi::ob::Handle,
