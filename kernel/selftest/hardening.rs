@@ -77,6 +77,10 @@ fn run(r: &mut Report, _info: &BootInfo) {
             "system-view-and-decommit",
             x64::check_system_view_and_decommit,
         ),
+        (
+            "exports-that-read-user-memory",
+            x64::check_exports_that_read_user_memory,
+        ),
     ];
     for &(name, check) in checks {
         if let Err(why) = check() {
@@ -199,6 +203,65 @@ mod x64 {
             return Err("ZwAllocateVirtualMemory failed");
         }
         Ok(base.cast())
+    }
+
+    /// Routines a driver may call on user memory it has probed, inside
+    /// `__try`, called where a driver's imports lead: an export that is not
+    /// `leaf` turns SMAP on and stops the machine at the first read.
+    pub(super) fn check_exports_that_read_user_memory() -> Result<(), &'static str> {
+        type HeaderEx = unsafe extern "C" fn(u32, *mut c_void, u64, *mut *mut c_void) -> NTSTATUS;
+        type Validate = unsafe extern "C" fn(u32, *const UNICODE_STRING) -> NTSTATUS;
+        type Substring =
+            unsafe extern "C" fn(*const UNICODE_STRING, *const UNICODE_STRING, u8) -> *mut u16;
+        let import = |name: &[u8]| {
+            let address = crate::export::resolve(b"ntoskrnl.exe", name);
+            address.ok_or("a routine is not exported")
+        };
+        let header_ex = import(b"RtlImageNtHeaderEx")?;
+        let validate = import(b"RtlValidateUnicodeString")?;
+        let substring = import(b"RtlFindUnicodeSubstring")?;
+        // SAFETY: the export of that name has this signature.
+        let header_ex = unsafe { core::mem::transmute::<u64, HeaderEx>(header_ex) };
+        // SAFETY: as above.
+        let validate = unsafe { core::mem::transmute::<u64, Validate>(validate) };
+        // SAFETY: as above.
+        let substring = unsafe { core::mem::transmute::<u64, Substring>(substring) };
+        with_attached_proc(b"h-leaf.exe", |_proc| -> Result<(), &'static str> {
+            let page = alloc_user_buf(memory::PAGE_SIZE)?;
+            // SAFETY: the page is mapped, writable and zero.
+            unsafe {
+                page.cast::<[u8; 2]>().write(*b"MZ");
+                page.wrapping_add(0x3C).cast::<u32>().write(0x80);
+                page.wrapping_add(0x80).cast::<[u8; 4]>().write(*b"PE\0\0");
+            }
+            let mut header = core::ptr::null_mut();
+            // SAFETY: an image of a page, and a local for the result.
+            let status =
+                unsafe { header_ex(0, page.cast(), memory::PAGE_SIZE as u64, &raw mut header) };
+            if status != STATUS_SUCCESS || header != page.wrapping_add(0x80).cast() {
+                return Err("RtlImageNtHeaderEx did not find a user image's headers");
+            }
+            let text = page.wrapping_add(0x200).cast::<u16>();
+            let string = page.wrapping_add(0x100).cast::<UNICODE_STRING>();
+            // SAFETY: both lie within the page.
+            unsafe {
+                text.cast::<[u16; 2]>().write([0x61, 0x62]);
+                string.write(UNICODE_STRING {
+                    Length: 4,
+                    MaximumLength: 4,
+                    Buffer: text,
+                });
+            }
+            // SAFETY: a counted string in the page.
+            if unsafe { validate(0, string) } != STATUS_SUCCESS {
+                return Err("RtlValidateUnicodeString refused a user string");
+            }
+            // SAFETY: as above.
+            if unsafe { substring(string, string, 0) } != text {
+                return Err("RtlFindUnicodeSubstring did not find a user string");
+            }
+            Ok(())
+        })?
     }
 
     /// 1. Finding 1 + Cut #6: PreviousMode enforcement on security, registry,

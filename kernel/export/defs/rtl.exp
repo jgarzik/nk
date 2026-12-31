@@ -373,8 +373,8 @@ impl unsafe RtlInterlockedSetBitRunEx(*mut nk_ntabi::rtl::RTL_BITMAP_EX, u64, u6
 impl unsafe RtlInterlockedClearBitRunEx(*mut nk_ntabi::rtl::RTL_BITMAP_EX, u64, u64) => rtl::exports::RtlInterlockedClearBitRunEx
 impl unsafe RtlCrc32(*const u8, usize, u32) -> u32 => rtl::exports::RtlCrc32
 impl unsafe RtlTimeToSecondsSince1980(*const i64, *mut u32) -> u8 => rtl::exports::RtlTimeToSecondsSince1980
-impl unsafe RtlValidateUnicodeString(u32, *const nk_ntabi::io::UNICODE_STRING) -> nk_ntabi::status::NTSTATUS => rtl::exports::RtlValidateUnicodeString
-impl unsafe RtlFindUnicodeSubstring(*const nk_ntabi::io::UNICODE_STRING, *const nk_ntabi::io::UNICODE_STRING, u8) -> *mut u16 => rtl::exports::RtlFindUnicodeSubstring
+impl leaf unsafe RtlValidateUnicodeString(u32, *const nk_ntabi::io::UNICODE_STRING) -> nk_ntabi::status::NTSTATUS => rtl::exports::RtlValidateUnicodeString
+impl leaf unsafe RtlFindUnicodeSubstring(*const nk_ntabi::io::UNICODE_STRING, *const nk_ntabi::io::UNICODE_STRING, u8) -> *mut u16 => rtl::exports::RtlFindUnicodeSubstring
 impl unsafe _ultow_s(u32, *mut u16, usize, i32) -> i32 => rtl::exports::_ultow_s
 impl unsafe RtlIpv4AddressToStringA(*const [u8; 4], *mut u8) -> *mut u8 => rtl::exports::RtlIpv4AddressToStringA
 impl unsafe RtlIpv6AddressToStringA(*const [u8; 16], *mut u8) -> *mut u8 => rtl::exports::RtlIpv6AddressToStringA
@@ -386,5 +386,5 @@ impl unsafe RtlIsGenericTableEmpty(*mut nk_ntabi::rtl::RTL_GENERIC_TABLE) -> u8 
 impl unsafe RtlRealSuccessor(*mut nk_ntabi::rtl::RTL_SPLAY_LINKS) -> *mut nk_ntabi::rtl::RTL_SPLAY_LINKS => rtl::exports::RtlRealSuccessor
 impl unsafe RtlRealPredecessor(*mut nk_ntabi::rtl::RTL_SPLAY_LINKS) -> *mut nk_ntabi::rtl::RTL_SPLAY_LINKS => rtl::exports::RtlRealPredecessor
 impl unsafe RtlRbReplaceNode(*mut nk_ntabi::rtl::RTL_RB_TREE, *mut nk_ntabi::rtl::RTL_BALANCED_NODE, *mut nk_ntabi::rtl::RTL_BALANCED_NODE) => rtl::exports::RtlRbReplaceNode
-impl unsafe RtlImageNtHeaderEx(u32, *mut core::ffi::c_void, u64, *mut *mut core::ffi::c_void) -> nk_ntabi::status::NTSTATUS => rtl::exports::RtlImageNtHeaderEx
+impl leaf unsafe RtlImageNtHeaderEx(u32, *mut core::ffi::c_void, u64, *mut *mut core::ffi::c_void) -> nk_ntabi::status::NTSTATUS => rtl::exports::RtlImageNtHeaderEx
 impl leaf safe isdigit(i32) -> i32 => rtl::exports::isdigit
