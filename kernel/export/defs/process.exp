@@ -174,3 +174,4 @@ impl unsafe PsCreateSystemThreadEx(*mut *mut core::ffi::c_void, u32, *mut core::
 impl safe_key PsGetEffectiveServerSilo(*mut core::ffi::c_void) -> *mut core::ffi::c_void => process::exports::PsGetEffectiveServerSilo
 impl safe_key PsGetThreadServerSilo(*mut crate::kcore::thread::Thread) -> *mut core::ffi::c_void => process::exports::PsGetThreadServerSilo
 impl safe_key PsGetSiloContainerId(*mut core::ffi::c_void) -> *const [u8; 16] => process::exports::PsGetSiloContainerId
+partial svc NtQueryInformationThread => syscall::nt_export::NtQueryInformationThread

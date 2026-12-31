@@ -134,3 +134,6 @@ impl unsafe LsaFreeReturnBuffer(*mut core::ffi::c_void) -> nk_ntabi::status::NTS
 impl unsafe SeMarkLogonSessionForTerminationNotification(*const nk_ntabi::se::LUID) -> nk_ntabi::status::NTSTATUS => security::exports::SeMarkLogonSessionForTerminationNotification
 impl unsafe SeRegisterLogonSessionTerminatedRoutineEx(*mut core::ffi::c_void, *mut core::ffi::c_void) -> nk_ntabi::status::NTSTATUS => security::exports::SeRegisterLogonSessionTerminatedRoutineEx
 impl safe_key SeUnregisterLogonSessionTerminatedRoutineEx(*mut core::ffi::c_void, *mut core::ffi::c_void) -> nk_ntabi::status::NTSTATUS => security::exports::SeUnregisterLogonSessionTerminatedRoutineEx
+impl svc NtQuerySecurityObject => syscall::nt_export::NtQuerySecurityObject
+impl svc NtSetSecurityObject => syscall::nt_export::NtSetSecurityObject
+impl svc ZwOpenProcessToken => syscall::zw_export::ZwOpenProcessToken

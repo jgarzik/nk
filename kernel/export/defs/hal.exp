@@ -22,3 +22,4 @@ partial safe x86BiosFreeBuffer(u16, u16) -> nk_ntabi::status::NTSTATUS => hal::e
 partial safe_key x86BiosReadMemory(u16, u16, *mut core::ffi::c_void, u32) -> nk_ntabi::status::NTSTATUS => hal::exports::x86BiosReadMemory
 partial safe_key x86BiosWriteMemory(u16, u16, *const core::ffi::c_void, u32) -> nk_ntabi::status::NTSTATUS => hal::exports::x86BiosWriteMemory
 partial safe_key x86BiosCall(u32, *mut core::ffi::c_void) -> u8 => hal::exports::x86BiosCall
+impl svc ZwQuerySystemEnvironmentValueEx => syscall::zw_export::ZwQuerySystemEnvironmentValueEx

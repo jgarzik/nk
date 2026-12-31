@@ -13,3 +13,4 @@ impl safe_key EtwWriteTransfer(nk_ntabi::etw::REGHANDLE, *const nk_ntabi::etw::E
 impl unsafe WmiQueryTraceInformation(u32, *mut core::ffi::c_void, u32, *mut u32, *mut core::ffi::c_void) -> nk_ntabi::status::NTSTATUS => tracing::exports::WmiQueryTraceInformation
 impl safe_key WmiTraceMessage(u64, u32, *const nk_ntabi::etw::GUID, u16) -> nk_ntabi::status::NTSTATUS => tracing::exports::WmiTraceMessage
 impl safe_key WmiTraceMessageVa(u64, u32, *const nk_ntabi::etw::GUID, u16, *const u64) -> nk_ntabi::status::NTSTATUS => tracing::exports::WmiTraceMessageVa
+partial svc ZwTraceControl => syscall::zw_export::ZwTraceControl
