@@ -129,9 +129,14 @@ pub(crate) unsafe extern "C" fn KeGenericCallDpc(
     };
     seh::drop_on_unwind(frame, |frame| {
         let old_irql = irql::raise(irql::DISPATCH_LEVEL);
-        while GENERIC_CALL_ACTIVE.swap(true, Ordering::Acquire) {
-            drain_local_at_dispatch();
-            core::hint::spin_loop();
+        loop {
+            if !GENERIC_CALL_ACTIVE.swap(true, Ordering::Acquire) {
+                break;
+            }
+            while GENERIC_CALL_ACTIVE.load(Ordering::Relaxed) {
+                drain_local_at_dispatch();
+                core::hint::spin_loop();
+            }
         }
         frame.old_irql.set(Some(old_irql));
         let me = super::super::pcr::current_processor() as usize;

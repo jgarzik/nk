@@ -136,7 +136,7 @@ pub(crate) use apic::{
 pub(super) use apic::{interrupts_off_raw, interrupts_restore_raw};
 
 pub(crate) use cpu::{
-    current_thread, irql, pcr, percpu, percpu_of, prepare as cpu_prepare, set_irql,
+    current_thread, irql, pcr, percpu, percpu_of, prepare as cpu_prepare, raise_irql, set_irql,
     set_kernel_stack, set_user_gs_base,
 };
 pub(crate) use smp::{finish as smp_finish, prepare as smp_prepare};

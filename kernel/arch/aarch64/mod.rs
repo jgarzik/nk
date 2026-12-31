@@ -168,7 +168,7 @@ pub(crate) fn interrupt_processor(number: usize, vector: u32) {
 }
 
 pub(crate) use cpu::{
-    current_thread, irql, pcr, percpu, percpu_of, prepare as cpu_prepare, set_irql,
+    current_thread, irql, pcr, percpu, percpu_of, prepare as cpu_prepare, raise_irql, set_irql,
 };
 pub(crate) use smp::{prepare as smp_prepare, start as cpu_start};
 #[cfg(feature = "selftest")]

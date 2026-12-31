@@ -155,8 +155,26 @@ fn find_redistributor() -> Option<Mmio<'static>> {
     None
 }
 
-/// Set the priority mask for IRQL `level`. Not `nomem`, as x86-64's
-/// IRQL write is not: memory accesses stay on their side of the change.
+/// Tighten the priority mask when raising IRQL to `level`. Per ARM GICv3
+/// §12.1.6, tightening `ICC_PMR_EL1` only requires `isb` (no `dsb sy`).
+#[inline]
+pub(super) fn raise_mask(level: u8) {
+    // SAFETY: tightening the priority mask only masks lower-priority interrupts;
+    // omitting `nomem` keeps critical-section accesses ordered after the raise.
+    unsafe {
+        asm!(
+            "msr icc_pmr_el1, {}",
+            "isb",
+            in(reg) u64::from(priority(level)),
+            options(nostack)
+        );
+    }
+}
+
+/// Set the priority mask for IRQL `level` (used when lowering or initializing).
+/// Not `nomem`, as x86-64's IRQL write is not: memory accesses stay on their
+/// side of the change.
+#[inline]
 pub(super) fn set_mask(level: u8) {
     // SAFETY: writing the priority mask only changes which interrupts
     // this processor accepts; `dsb sy` guarantees Redistributor visibility

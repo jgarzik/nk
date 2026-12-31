@@ -19,22 +19,25 @@ pub(crate) fn current() -> u8 {
 ///
 /// Restricted to `crate::kcore` for scheduler/lock internals that sleep or manage
 /// guard stacks; all other kernel code must use [`raise_to`] or [`at`].
+#[inline]
 pub(in crate::kcore) fn raise(new: u8) -> u8 {
     let old = current();
     if let Err(v) = crate::lib::kcore::check_raise(old, new) {
         violation(v);
     }
-    // SAFETY: `check_raise` verified `new >= old`.
-    unsafe { arch::set_irql(new) };
+    if new != old {
+        // SAFETY: `check_raise` verified `new >= old`.
+        unsafe { arch::raise_irql(new) };
+    }
     old
 }
 
-/// Lower IRQL from `>= DISPATCH_LEVEL` to `new` (`< DISPATCH_LEVEL`),
-/// flushing this processor's deferred-ready list first when local interrupts
-/// are enabled and no spinlocks are held.
-pub(in crate::kcore) fn lower_below_dispatch(new: u8) {
+/// Core of [`lower_below_dispatch`] starting from an already-held
+/// `InterruptsOff` witness so `SpinLock::drop` and `Raised::drop` avoid a
+/// second `cli`/`sti` (or `daif; isb`) cycle on the common empty-deferred path.
+#[inline]
+fn lower_below_dispatch_masked(mut irq: arch::InterruptsOff, new: u8) {
     loop {
-        let irq = arch::InterruptsOff::new();
         if super::thread::has_deferred_ready(&irq) {
             if irq.were_enabled() && super::percpu::PerCpu::held_depth(&irq) == 0 {
                 if current() > DISPATCH_LEVEL {
@@ -43,6 +46,7 @@ pub(in crate::kcore) fn lower_below_dispatch(new: u8) {
                 }
                 drop(irq);
                 super::thread::flush_deferred_ready();
+                irq = arch::InterruptsOff::new();
                 continue;
             }
             // Interrupts are masked or a spinlock is still held: pend the
@@ -59,7 +63,35 @@ pub(in crate::kcore) fn lower_below_dispatch(new: u8) {
         }
         // SAFETY: caller verified `new <= current()`.
         unsafe { arch::set_irql(new) };
+        drop(irq);
         break;
+    }
+}
+
+/// Lower IRQL from `>= DISPATCH_LEVEL` to `new` (`< DISPATCH_LEVEL`),
+/// flushing this processor's deferred-ready list first when local interrupts
+/// are enabled and no spinlocks are held.
+#[inline]
+pub(in crate::kcore) fn lower_below_dispatch(new: u8) {
+    lower_below_dispatch_masked(arch::InterruptsOff::new(), new);
+}
+
+/// Lower IRQL from `cur` to `new` while already holding `irq`, avoiding an
+/// extra `InterruptsOff` cycle for `SpinLock::drop` and `Raised::drop`.
+#[inline]
+pub(in crate::kcore) fn lower_masked(irq: arch::InterruptsOff, cur: u8, new: u8) {
+    if cur >= DISPATCH_LEVEL && new < DISPATCH_LEVEL {
+        lower_below_dispatch_masked(irq, new);
+    } else {
+        if new != cur {
+            // SAFETY: caller verified `new <= cur`.
+            unsafe { arch::set_irql(new) };
+        }
+        let notify = new >= DISPATCH_LEVEL && super::thread::should_notify_deferred_masked(&irq);
+        drop(irq);
+        if notify {
+            arch::self_interrupt(arch::DPC.0);
+        }
     }
 }
 
@@ -68,6 +100,7 @@ pub(in crate::kcore) fn lower_below_dispatch(new: u8) {
 ///
 /// Restricted to `crate::kcore`; all other kernel code lowers IRQL by dropping
 /// [`Raised`] or returning from [`at`].
+#[inline]
 pub(in crate::kcore) fn lower(new: u8) {
     let cur = current();
     if let Err(v) = crate::lib::kcore::check_lower(cur, new) {
@@ -76,8 +109,10 @@ pub(in crate::kcore) fn lower(new: u8) {
     if cur >= DISPATCH_LEVEL && new < DISPATCH_LEVEL {
         lower_below_dispatch(new);
     } else {
-        // SAFETY: `check_lower` verified `new <= cur`.
-        unsafe { arch::set_irql(new) };
+        if new != cur {
+            // SAFETY: `check_lower` verified `new <= cur`.
+            unsafe { arch::set_irql(new) };
+        }
         if new >= DISPATCH_LEVEL {
             super::thread::notify_deferred_if_unguarded();
         }
@@ -120,8 +155,10 @@ pub(crate) fn raise_to(level: u8) -> Raised {
                     u8::try_from(super::percpu::PerCpu::held_depth(&irq)).unwrap_or(u8::MAX);
                 match super::percpu::PerCpu::irql_push(&irq, old) {
                     Ok(token) => {
-                        // SAFETY: `check_raise` verified `level >= old`.
-                        unsafe { arch::set_irql(level) };
+                        if level != old {
+                            // SAFETY: `check_raise` verified `level >= old`.
+                            unsafe { arch::raise_irql(level) };
+                        }
                         super::percpu::PerCpu::spin_guard_enter_masked(&irq);
                         Ok((token, held_depth))
                     }
@@ -147,8 +184,10 @@ pub(crate) fn raise_to(level: u8) -> Raised {
     }
     match super::thread::with_apc_irql_stack(|s| s.push(old)) {
         Some(Ok(token)) => {
-            // SAFETY: `check_raise` verified `level >= old`.
-            unsafe { arch::set_irql(level) };
+            if level != old {
+                // SAFETY: `check_raise` verified `level >= old`.
+                unsafe { arch::raise_irql(level) };
+            }
             super::thread::guard_enter();
             Raised {
                 token,
@@ -166,8 +205,10 @@ pub(crate) fn raise_to(level: u8) -> Raised {
                     u8::try_from(super::percpu::PerCpu::held_depth(&irq)).unwrap_or(u8::MAX);
                 match super::percpu::PerCpu::irql_push(&irq, old) {
                     Ok(token) => {
-                        // SAFETY: `check_raise` verified `level >= old`.
-                        unsafe { arch::set_irql(level) };
+                        if level != old {
+                            // SAFETY: `check_raise` verified `level >= old`.
+                            unsafe { arch::raise_irql(level) };
+                        }
                         super::percpu::PerCpu::spin_guard_enter_masked(&irq);
                         Ok((token, held_depth))
                     }
@@ -197,43 +238,29 @@ pub(crate) fn at<R>(level: u8, f: impl FnOnce() -> R) -> R {
 }
 
 impl Drop for Raised {
+    #[inline]
     fn drop(&mut self) {
         if self.per_cpu {
-            let outcome = {
-                let irq = arch::InterruptsOff::new();
-                let held = super::percpu::PerCpu::held_depth(&irq);
-                if held != usize::from(self.held_depth) {
-                    Err(Violation::NotInnermost)
-                } else {
-                    match super::percpu::PerCpu::irql_pop(&irq, self.token) {
-                        Ok(old) => {
-                            let cur = current();
-                            if let Err(v) = crate::lib::kcore::check_lower(cur, old) {
-                                Err(v)
-                            } else {
-                                super::percpu::PerCpu::spin_guard_leave_masked(&irq);
-                                if cur >= DISPATCH_LEVEL && old < DISPATCH_LEVEL {
-                                    Ok(Some(old))
-                                } else {
-                                    // SAFETY: `check_lower` verified `old <= cur`.
-                                    unsafe { arch::set_irql(old) };
-                                    Ok(None)
-                                }
-                            }
-                        }
-                        Err(v) => Err(v),
-                    }
+            let irq = arch::InterruptsOff::new();
+            let held = super::percpu::PerCpu::held_depth(&irq);
+            if held != usize::from(self.held_depth) {
+                drop(irq);
+                violation(Violation::NotInnermost);
+            }
+            let old = match super::percpu::PerCpu::irql_pop(&irq, self.token) {
+                Ok(old) => old,
+                Err(v) => {
+                    drop(irq);
+                    violation(v);
                 }
             };
-            match outcome {
-                Ok(Some(old)) => lower_below_dispatch(old),
-                Ok(None) => {
-                    if current() >= DISPATCH_LEVEL {
-                        super::thread::notify_deferred_if_unguarded();
-                    }
-                }
-                Err(v) => violation(v),
+            let cur = current();
+            if let Err(v) = crate::lib::kcore::check_lower(cur, old) {
+                drop(irq);
+                violation(v);
             }
+            super::percpu::PerCpu::spin_guard_leave_masked(&irq);
+            lower_masked(irq, cur, old);
         } else {
             if super::spinlock::held_depth() != usize::from(self.held_depth)
                 || cpu_stack_depth() != 0

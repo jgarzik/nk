@@ -22,11 +22,9 @@ pub(super) const LOCK_QUEUE_MAX: usize = 17;
 pub(super) const LOCK_QUEUE_IO_CANCEL_LOCK: usize = 7;
 
 /// Pre-allocated system queued spin locks indexed by `KSPIN_LOCK_QUEUE_NUMBER`.
-/// Driver-kind locks (acquired here, released there, like `io::irp::CANCEL_LOCK`),
-/// backed by the same [`KSPIN_LOCK`] acquire/release helpers as every other
-/// driver spin lock.
-pub(super) static QUEUED_LOCKS: [KSPIN_LOCK; LOCK_QUEUE_MAX] =
-    [const { KSPIN_LOCK::new(0) }; LOCK_QUEUE_MAX];
+/// Cache-line padded so unrelated system locks never false-share a 64 B line.
+pub(super) static QUEUED_LOCKS: [crate::lib::kcore::CachePadded<KSPIN_LOCK>; LOCK_QUEUE_MAX] =
+    [const { crate::lib::kcore::CachePadded::new(KSPIN_LOCK::new(0)) }; LOCK_QUEUE_MAX];
 
 /// The word of a driver's lock.
 ///
@@ -37,21 +35,30 @@ pub(crate) unsafe fn word<'a>(lock: *mut KSPIN_LOCK) -> &'a AtomicUsize {
     unsafe { &*lock }
 }
 
-/// Spin until `lock` is acquired.
+/// Spin until `lock` is acquired (TTAS: read-only inner loop avoids RFO storms).
+#[inline]
 pub(super) fn acquire_ref(lock: &KSPIN_LOCK) {
-    while lock
-        .compare_exchange_weak(0, 1, Ordering::Acquire, Ordering::Relaxed)
-        .is_err()
-    {
-        core::hint::spin_loop();
+    loop {
+        if lock
+            .compare_exchange_weak(0, 1, Ordering::Acquire, Ordering::Relaxed)
+            .is_ok()
+        {
+            return;
+        }
+        while lock.load(Ordering::Relaxed) != 0 {
+            core::hint::spin_loop();
+        }
     }
 }
 
 /// Release `lock`, reporting via `kd::verify` if it was not held.
+#[inline]
 pub(super) fn release_ref(lock: &KSPIN_LOCK, name: &'static str) {
-    if lock.swap(0, Ordering::Release) == 0 {
+    if lock.load(Ordering::Relaxed) == 0 {
         crate::debug::verify(format_args!("{name} released while not held"));
+        return;
     }
+    lock.store(0, Ordering::Release);
 }
 
 /// Spin until the lock is taken.
@@ -85,8 +92,15 @@ pub(super) fn set_irql(new: KIRQL, raising: bool) -> KIRQL {
     if !raising && old >= irql::DISPATCH_LEVEL && new < irql::DISPATCH_LEVEL {
         irql::lower_below_dispatch(new);
     } else {
-        // SAFETY: `new <= HIGH_LEVEL` clamped above and verify checks ran.
-        unsafe { crate::arch::set_irql(new) };
+        if new != old {
+            if raising && new > old {
+                // SAFETY: `new <= HIGH_LEVEL` clamped above and raising.
+                unsafe { crate::arch::raise_irql(new) };
+            } else {
+                // SAFETY: `new <= HIGH_LEVEL` clamped above and verify checks ran.
+                unsafe { crate::arch::set_irql(new) };
+            }
+        }
         if !raising && new >= irql::DISPATCH_LEVEL {
             super::thread::notify_deferred_if_unguarded();
         }
@@ -232,7 +246,9 @@ pub(super) unsafe fn release_queued(handle: *mut KLOCK_QUEUE_HANDLE) {
     let next = unsafe { queue_field(next_slot) };
     // SAFETY: `handle` was filled by the matching acquire and remains live while held.
     let mine_lock = unsafe { queue_field(lock_slot) };
-    let lock_bits = mine_lock.swap(0, Ordering::AcqRel);
+    // Once this CPU holds the lock, no other CPU writes `mine_lock` until this
+    // release finishes, so a plain load + store avoids an unnecessary `lock xchg`.
+    let lock_bits = mine_lock.load(Ordering::Relaxed);
     let lock = (lock_bits & !QUEUE_WAIT) as *mut KSPIN_LOCK;
     if lock.is_null() {
         crate::debug::verify(format_args!(
@@ -240,6 +256,7 @@ pub(super) unsafe fn release_queued(handle: *mut KLOCK_QUEUE_HANDLE) {
         ));
         return;
     }
+    mine_lock.store(0, Ordering::Relaxed);
     let mut behind = next.load(Ordering::Acquire);
     if behind == 0 {
         // Nobody behind, unless somebody is just joining: then the
@@ -267,9 +284,11 @@ pub(super) unsafe fn release_queued(handle: *mut KLOCK_QUEUE_HANDLE) {
     let behind_lock_slot = behind
         .wrapping_byte_add(core::mem::offset_of!(KSPIN_LOCK_QUEUE, Lock))
         .cast::<*mut KSPIN_LOCK>();
-    // SAFETY: `behind` is the next waiter's live queue node spinning on `QUEUE_WAIT`.
+    // SAFETY: `behind` is the next waiter's live queue node spinning on `QUEUE_WAIT`,
+    // whose `Lock` word holds `lock.addr() | QUEUE_WAIT`. Writing `lock.addr()`
+    // with `Release` clears `QUEUE_WAIT` with a plain store (`mov` / `stlr`).
     let behind_lock = unsafe { queue_field(behind_lock_slot) };
-    behind_lock.fetch_and(!QUEUE_WAIT, Ordering::Release);
+    behind_lock.store(lock.addr(), Ordering::Release);
 }
 
 #[cfg(feature = "selftest")]

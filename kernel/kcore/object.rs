@@ -71,8 +71,13 @@ impl ObjectLock {
         let (old_irql, irql_depth) = spinlock::enter_object_lock(object.addr());
         // SAFETY: `object` stays live for the duration of `Self`.
         let byte = unsafe { type_byte(object) };
-        while byte.fetch_or(OBJECT_LOCK, Ordering::Acquire) & OBJECT_LOCK != 0 {
-            core::hint::spin_loop();
+        loop {
+            if byte.fetch_or(OBJECT_LOCK, Ordering::Acquire) & OBJECT_LOCK == 0 {
+                break;
+            }
+            while byte.load(Ordering::Relaxed) & OBJECT_LOCK != 0 {
+                core::hint::spin_loop();
+            }
         }
         Self {
             object,
@@ -93,8 +98,13 @@ impl ObjectLock {
         let (old_irql, prev_id, irql_depth) = spinlock::enter_object_lock_sorted(object.addr());
         // SAFETY: `object` stays live for the duration of `Self`.
         let byte = unsafe { type_byte(object) };
-        while byte.fetch_or(OBJECT_LOCK, Ordering::Acquire) & OBJECT_LOCK != 0 {
-            core::hint::spin_loop();
+        loop {
+            if byte.fetch_or(OBJECT_LOCK, Ordering::Acquire) & OBJECT_LOCK == 0 {
+                break;
+            }
+            while byte.load(Ordering::Relaxed) & OBJECT_LOCK != 0 {
+                core::hint::spin_loop();
+            }
         }
         Self {
             object,
