@@ -1,0 +1,7 @@
+# KeGetEffectiveIrql ignores masked hardware interrupts instead of returning
+# HIGH_LEVEL when interrupts are disabled below HIGH_LEVEL.
+scenario: aarch64
+fails: ke.queued-lock
+file: kernel/kcore/exports/kspin.rs
+replace:     if !irq.were_enabled() {
+with:     if false {

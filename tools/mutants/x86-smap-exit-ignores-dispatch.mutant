@@ -1,0 +1,7 @@
+# x86-64 smap_exit ignores raised IRQL and re-opens RFLAGS.AC even when the
+# export raised IRQL to DISPATCH_LEVEL.
+scenario: x86_64
+fails: seh.probe
+file: kernel/arch/x86_64/mod.rs
+replace:     if irql() >= 2 {
+with:     if false {

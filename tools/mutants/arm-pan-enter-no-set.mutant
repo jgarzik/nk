@@ -1,0 +1,6 @@
+# arm64 smap_enter omits `msr pan, #1`, leaving PSTATE.PAN open when an armed
+# NK export enters from a driver caller.
+scenario: aarch64
+fails: seh.probe
+file: kernel/arch/aarch64/mod.rs
+remove:             ".inst 0xd500419f",

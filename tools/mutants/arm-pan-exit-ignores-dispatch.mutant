@@ -1,0 +1,7 @@
+# arm64 smap_exit ignores raised IRQL and clears PSTATE.PAN even when the
+# export raised IRQL to DISPATCH_LEVEL.
+scenario: aarch64
+fails: seh.probe
+file: kernel/arch/aarch64/mod.rs
+replace:     if irql() >= 2 {
+with:     if false {

@@ -28,11 +28,12 @@ sleeps 30 ms via `KeDelayExecutionThread` on the single CPU, entering
 `idle_loop` -> `wfi`). At `120.000 s` when `tools/boot_test.py` timed out and
 queried QMP `info registers -a`, the guest woke up 3 ms later (`120.003 s`),
 immediately passed `po.setting-unregister:OK`, `po.coalescing:OK`, and
-`po.power-action:OK`, and entered `po.fx-register` (`pofx::logged`). This
-points to a missed/stalled virtual timer (`CNTV`, PPI 27) wakeup across `wfi`
-under heavy QEMU TCG host load (`kernel/arch/aarch64/clock.rs`,
-`kernel/arch/aarch64/switch.rs`). Keep an eye on `aarch64-soak-smp1` under
-QEMU TCG; capture `-d trace:arm_gt*` if it reproduces.
+`po.power-action:OK`, and entered `po.fx-register` (`pofx::logged`). The Ring 0
+arm64 audit hardened `CNTVCT_EL0`, `CNTV_CVAL_EL0`, `DAIF`, and `WFI` barriers
+plus `next_tick` early-tick clamping (`kernel/arch/aarch64/{mod,clock,gic,switch}.rs`,
+`lib/hal/arm.rs`), passing 60/60 subsequent `aarch64-soak-smp1` boots with zero
+stalls. Keep watching under heavy QEMU TCG host load and capture
+`-d trace:arm_gt*` if it ever reproduces.
 
 ## Installed Windows 10 boot (`x86_64-win10-ntfs`)
 

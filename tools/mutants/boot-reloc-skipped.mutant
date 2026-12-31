@@ -1,0 +1,6 @@
+# The arm64 boot loader skips relocating the kernel PE image to KERNEL_BASE,
+# leaving static pointers aimed at its preferred base.
+scenario: aarch64
+fails: scenario
+file: boot/main.rs
+remove:     nk_lib::pe::relocate(mapped, &h, KERNEL_BASE).map_err(|_| "cannot relocate the kernel")?;

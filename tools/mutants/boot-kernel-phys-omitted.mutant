@@ -1,0 +1,6 @@
+# The boot loader leaves BootInfo::kernel_phys zero despite non-zero
+# kernel_size; BootInfo::is_valid must reject the malformed handoff.
+scenario: x86_64
+fails: scenario
+file: boot/main.rs
+remove:     info.kernel_phys = image_phys;
