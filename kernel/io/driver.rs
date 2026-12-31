@@ -1118,6 +1118,14 @@ pub(crate) unsafe extern "C" fn deleted(body: *mut c_void) {
     if let Some(image) = image {
         let mut pin_image = false;
         if !image.shared && image.size != 0 {
+            // `DRIVER_TYPE` has `delete_at_dispatch: false`, so `deleted` runs
+            // at `PASSIVE_LEVEL`. Flush DPCs twice before sweeping: the first
+            // drains any in-flight `timer::expire()` batch whose popped timers
+            // are temporarily unlisted while queueing their DPCs, and the
+            // second drains any DPCs that batch queued (re-armed timers are
+            // then back in their buckets for `check_range_unused`).
+            crate::kcore::dpc::flush();
+            crate::kcore::dpc::flush();
             let base = image.base;
             let end = base.saturating_add(image.size as u64);
             let reinit = check_reinitialize_range(base, end);

@@ -758,6 +758,10 @@ pub(crate) fn invalidate_cache_range(base: usize, length: usize) {
 /// (no locks, no IPIs).
 pub(crate) fn sweep_local_caches() {
     let _irq = super::InterruptsOff::new();
+    // Drain all prior stores into the cache hierarchy before starting set/way
+    // clean+invalidate so no in-flight write lands in a set after it is swept.
+    // SAFETY: full-system data synchronization barrier orders prior stores.
+    unsafe { core::arch::asm!("dsb sy", options(nostack, preserves_flags)) };
     let clidr: u64;
     let mmfr2: u64;
     // SAFETY: reading `CLIDR_EL1` and `ID_AA64MMFR2_EL1` has no side effects.
@@ -813,10 +817,11 @@ pub(crate) fn sweep_local_caches() {
             }
         }
     }
-    // SAFETY: complete D-cache set/way maintenance and broadcast I-cache invalidation.
+    // SAFETY: complete D-cache set/way maintenance to PoC (`dsb sy`, visible
+    // to non-coherent/outer-shareable devices) and broadcast I-cache invalidation.
     unsafe {
         core::arch::asm!(
-            "dsb ish",
+            "dsb sy",
             "ic ialluis",
             "dsb ish",
             "isb",

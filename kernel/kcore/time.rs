@@ -202,30 +202,32 @@ fn publish(offset: usize, value: u64) {
     }
 }
 
-/// Bring the shared page up to date from `now` (100 ns since boot).
-fn update(now: u64) {
-    publish(SHARED_INTERRUPT_TIME, now);
-    // Hold `CLOCK_LOCK` at `HIGH_LEVEL` across the read + `publish(SHARED_SYSTEM_TIME)`
-    // so `NtSetSystemTime`'s CPU-0 IPI cannot interleave and have this tick
-    // overwrite the newly set system time with the old `BOOT_TIME`.
-    {
+/// Bring the shared page up to date from the counter.
+fn update() {
+    // Hold `CLOCK_LOCK` at `HIGH_LEVEL` across `interrupt_time()`, reading
+    // `BOOT_TIME`, and `publish(SHARED_SYSTEM_TIME)` so `NtSetSystemTime`'s
+    // CPU-0 IPI cannot nest between capturing the counter and publishing
+    // `SystemTime` (which would otherwise step `SystemTime` backwards).
+    let now = {
         let clock = CLOCK_LOCK.lock();
+        let now = interrupt_time();
         let boot = BOOT_TIME.get(&clock);
         let sys = boot.wrapping_add(now);
         publish(SHARED_SYSTEM_TIME, sys);
-    }
+        now
+    };
+    publish(SHARED_INTERRUPT_TIME, now);
     publish(SHARED_TICK_COUNT, ticks_in(now));
 }
 
 pub(super) fn tick(_: u32) {
     arch::percpu().tick();
     super::dpc::watchdog();
-    let now = interrupt_time();
-    super::timer::tick(now);
+    super::timer::tick(interrupt_time());
     super::thread::tick();
     // Every processor takes the tick; one of them keeps the time.
     if super::pcr::current_processor() == 0 {
-        update(now);
+        update();
     }
     arch::clock_next(CLOCK.get().period);
 }
@@ -328,7 +330,7 @@ pub(crate) fn init(info: &BootInfo) -> Result<(), &'static str> {
     kusd.write_u16::<SHARED_QPC_DATA>(0);
     arch::write_kusd_features(kusd);
     arch::write_kusd_xstate(kusd);
-    update(interrupt_time());
+    update();
 
     let (vector, level) = arch::CLOCK;
     interrupt::register(vector, level, tick);
