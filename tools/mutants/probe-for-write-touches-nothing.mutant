@@ -3,5 +3,5 @@
 scenario: aarch64
 fails: seh.probe
 file: kernel/memory/user.rs
-replace:         probe_one_byte(UserRange { addr: at, len: 1 })?;
-with:         let _ = at;
+replace:         unsafe { crate::arch::seh::fault_copy(ptr, ptr, 1) }
+with:         { let _ = ptr; Ok::<(), (u64, u64)>(()) }

@@ -474,8 +474,10 @@ fn cross_test(kind: usize) -> Result<(), &'static str> {
         let covered_inside = {
             let irq = crate::arch::InterruptsOff::new();
             crate::kcore::percpu::PerCpu::spin_guard_enter_masked(&irq);
-            let seen =
-                seh::drop_on_unwind((), |()| crate::kcore::percpu::PerCpu::spin_guard_covered());
+            let seen = seh::drop_on_unwind((), |()| {
+                let irq = crate::arch::InterruptsOff::new();
+                crate::kcore::percpu::PerCpu::spin_guard_covered_masked(&irq)
+            });
             crate::kcore::percpu::PerCpu::spin_guard_leave_masked(&irq);
             seen
         };
@@ -507,7 +509,8 @@ fn cross_test(kind: usize) -> Result<(), &'static str> {
             }
             let inner = TestSpinGuard;
             seh::drop_on_unwind(inner, |_| {});
-            crate::kcore::percpu::PerCpu::spin_guard_covered()
+            let irq = crate::arch::InterruptsOff::new();
+            crate::kcore::percpu::PerCpu::spin_guard_covered_masked(&irq)
         });
         crate::kcore::exports::KeLowerIrql(old);
         if covered_after > 1 {

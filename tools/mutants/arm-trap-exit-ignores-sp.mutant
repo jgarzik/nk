@@ -4,5 +4,5 @@
 scenario: aarch64
 fails: seh.fault.continue
 file: kernel/arch/aarch64/trap.rs
-replace:     ldr x29, [sp, #{sp_off}]
-with:     add x29, sp, #{frame_size}
+replace:     ldr x18, [sp, #{sp_off}]
+with:     add x18, sp, #{frame_size}

@@ -3,4 +3,4 @@
 scenario: aarch64
 fails: seh.probe
 file: kernel/arch/aarch64/mod.rs
-remove:             ".inst 0xd500419f",
+remove:             core::arch::asm!(".inst 0xd500419f", options(nostack));

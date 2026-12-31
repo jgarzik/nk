@@ -3,5 +3,5 @@
 scenario: aarch64
 fails: clock.tick
 file: kernel/kcore/time.rs
-replace:         update();
-with:         let _ = update;
+replace:         update(now);
+with:         let _ = (update, now);

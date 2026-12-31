@@ -227,14 +227,6 @@ impl PerCpu {
         arch::percpu().nk_spin_covered.get(irq)
     }
 
-    /// Current SEH-covered spinlock guard baseline on the current processor.
-    #[cfg(feature = "selftest")]
-    #[inline]
-    pub(crate) fn spin_guard_covered() -> u32 {
-        let irq = arch::InterruptsOff::new();
-        Self::spin_guard_covered_masked(&irq)
-    }
-
     /// Replace the SEH-covered spinlock guard baseline on the current processor
     /// using an already-held `InterruptsOff` witness, returning the previous value.
     #[inline]

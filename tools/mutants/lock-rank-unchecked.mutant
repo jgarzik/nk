@@ -3,5 +3,5 @@
 scenario: aarch64-neg-lock-order
 fails: scenario
 file: lib/kcore/mod.rs
-replace:             && rank <= top
-with:             && rank == top
+replace:             if rank <= top {
+with:             if rank == top {

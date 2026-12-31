@@ -4,5 +4,5 @@
 scenario: aarch64
 fails: scenario
 file: kernel/arch/aarch64/clock.rs
-replace:     arm(due);
-with:     let _ = due;
+replace:             "msr cntv_cval_el0, {due}",
+with:             "orr xzr, xzr, {due}",

@@ -3,4 +3,4 @@
 scenario: x86_64
 fails: seh.probe
 file: kernel/arch/x86_64/mod.rs
-remove:             "clac",
+remove:             core::arch::asm!("clac", options(nostack));
