@@ -23,7 +23,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use logic::firmware::{BlockRam, block_ram_kind, has_firmware_mem, has_ram, ram_top, windows_time};
+use logic::firmware::{BlockRam, block_ram_kind, page_ram_kind, ram_top, windows_time};
 use logic::wim;
 use nk_lib::bootinfo::{
     BOOT_FLAG_FLAT, BOOT_FLAG_RAMDISK, BOOT_FLAG_WINPE, BootInfo, FirmwareUse, HHDM_BASE,
@@ -258,6 +258,7 @@ fn load_flat_modules(
                     && !is_virtual_kernel_import(name)
                     && !has_module_ci(info, name)
                     && !seen.iter().any(|s| s.eq_ignore_ascii_case(name))
+                    && !queue.iter().any(|q| basename(q).eq_ignore_ascii_case(name))
                     && queue.len() < MAX_MODULES * 4
                 {
                     queue.push(String::from(name));
@@ -429,6 +430,7 @@ fn load_wim_modules(
                     && !is_virtual_kernel_import(name)
                     && !has_module_ci(info, name)
                     && !seen.iter().any(|s| s.eq_ignore_ascii_case(name))
+                    && !queue.iter().any(|q| basename(q).eq_ignore_ascii_case(name))
                     && queue.len() < MAX_MODULES * 4
                 {
                     queue.push(String::from(name));
@@ -549,15 +551,13 @@ fn build_tables(
             }
             BlockRam::Mixed => {
                 for page in (block..block + BLOCK_2M).step_by(4096) {
-                    let prot = if has_ram(map, desc_size, page, 4096) {
-                        Prot::RW
-                    } else if has_firmware_mem(map, desc_size, page, 4096) {
+                    let prot = match page_ram_kind(map, desc_size, page) {
+                        BlockRam::AllRam => Prot::RW,
                         // Normal Non-Cacheable on arm64: avoids speculative WB
                         // cache fills while permitting unaligned firmware/ACPI
                         // table reads without alignment faults.
-                        Prot::WC
-                    } else {
-                        Prot::DEVICE
+                        BlockRam::AllFirmwareMem => Prot::WC,
+                        BlockRam::NoRam | BlockRam::Mixed => Prot::DEVICE,
                     };
                     pt::map(&mut t, arch, root, HHDM_BASE + page, Pa::new(page), 0, prot)
                         .map_err(fail)?;

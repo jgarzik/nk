@@ -673,7 +673,8 @@ const PROBES: &[Probe] = &[
     probe(true, MAPPED + 0xFF0, 0x1000, 1, 0, 0),
     // The second page of the range is the one that is not there.
     probe(true, MAPPED + 0x1FF0, 0x20, 1, VIOLATION, 2),
-    // Non-power-of-two alignment is rejected as misaligned even on an even VA.
+    // Non-power-of-two alignments (0 and 3) are rejected as misaligned.
+    probe(false, LOW, 4, 0, MISALIGNED, 0),
     probe(false, LOW, 4, 3, MISALIGNED, 0),
 ];
 

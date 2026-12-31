@@ -79,7 +79,7 @@ fn init_pan(is_bsp: bool) {
             "0x0000005D UNSUPPORTED_PROCESSOR: secondary CPU lacks FEAT_PAN enabled on BSP"
         ));
     }
-    if supported {
+    if has_pan() {
         const SCTLR_SPAN: u64 = 1 << 23;
         // SAFETY: CPU reports `FEAT_PAN`; clearing `SCTLR_EL1.SPAN` and setting
         // `PSTATE.PAN = 1` (`0xD500_419F`) enforces PAN on all EL1 accesses.

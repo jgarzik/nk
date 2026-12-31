@@ -740,26 +740,39 @@ mod tests {
 
     #[test]
     fn synthetic_verbatim_aligned_and_truncated_lzx_blocks() {
-        // Build a synthetic verbatim block (type 1) emitting 8 bytes:
-        // literals 'A', 'B', 'C', 'D' (syms 65..=68, len 2 -> codes 00, 01, 10, 11)
-        // wait: also include a match symbol! Use 4 symbols of len 2:
-        //   sym 65 ('A') -> code 00
-        //   sym 66 ('B') -> code 01
-        //   sym 256 + (pos_slot=0)*8 + (len-2=2) = 258 (repeat R0=1, match_len=4) -> code 10
-        //   sym 256 + (pos_slot=10)*8 + (len-2=1) = 337 (explicit extra=4 bits) -> code 11
-        let mut main = [0u8; NUM_MAIN_SYMS];
-        main[65] = 2; // 'A' = 00
-        main[66] = 2; // 'B' = 01
-        main[258] = 2; // R0 match len 4 = 10
-        main[337] = 2; // pos_slot 10 (base 32, extra 4) match len 3 = 11
         let len_tbl = [0u8; NUM_SECONDARY_LENGTHS];
 
-        // 1. Verbatim block (type 1), default_size=0, block_len=10:
-        //    'A', 'B', R0(1)x4 -> "ABBBBB", then pos_slot 10? Wait: offset <= out_pos!
-        //    Use pos_slot=4 (base 4, extra 1 -> footer 0 -> off = 2) instead:
-        //    sym = 256 + 4*8 + 1 = 289 (match_len=3, off=2).
-        main[337] = 0;
-        main[289] = 2; // pos_slot 4, match_len 3 = 11
+        // 1. Verbatim block (type 1) exercising RLE sym 19 (4 consecutive len-2
+        //    literals 'A'..='D' -> codes 00, 01, 10, 11).
+        let mut lit_main = [0u8; NUM_MAIN_SYMS];
+        lit_main[65] = 2;
+        lit_main[66] = 2;
+        lit_main[67] = 2;
+        lit_main[68] = 2;
+        let mut bw_lit = BitWriter::new();
+        bw_lit.write(1, 3); // block_type = 1 (verbatim)
+        bw_lit.write(0, 1); // default_size = 0
+        bw_lit.write(4, 16); // block_len = 4
+        write_lengths_0_or_2(&mut bw_lit, &lit_main[..256]);
+        write_lengths_0_or_2(&mut bw_lit, &lit_main[256..]);
+        write_lengths_0_or_2(&mut bw_lit, &len_tbl);
+        bw_lit.write(0b00, 2); // 'A'
+        bw_lit.write(0b01, 2); // 'B'
+        bw_lit.write(0b10, 2); // 'C'
+        bw_lit.write(0b11, 2); // 'D'
+        let lit_stream = bw_lit.finish();
+        let mut lit_out = [0u8; 4];
+        decompress_chunk(&lit_stream, &mut lit_out).unwrap();
+        assert_eq!(&lit_out, b"ABCD");
+
+        // 2. Verbatim block (type 1) with R0 repeat match and explicit offset:
+        //    'A' (00), 'B' (01), sym 258 (R0=1, len 4 -> 10),
+        //    sym 289 (pos_slot 4, base 4, extra 1, len 3 -> 11).
+        let mut main = [0u8; NUM_MAIN_SYMS];
+        main[65] = 2;
+        main[66] = 2;
+        main[258] = 2;
+        main[289] = 2;
         let mut bw = BitWriter::new();
         bw.write(1, 3); // block_type = 1 (verbatim)
         bw.write(0, 1); // default_size = 0
@@ -777,21 +790,17 @@ mod tests {
         decompress_chunk(&stream, &mut out).unwrap();
         assert_eq!(&out, b"ABBBBBBBB");
 
-        // Truncating the stream must fail with Truncated, never silently decode zeros!
+        // Truncating the stream must fail with Truncated, never silently decode zeros.
         let mut bad_out = [0u8; 9];
         assert_eq!(
             decompress_chunk(&stream[..stream.len() - 2], &mut bad_out),
             Err(LzxError::Truncated)
         );
 
-        // 2. Aligned-offset block (type 2) with aligned table (all 8 syms len 3)
-        //    and pos_slot=8 (base 16, extra 3 -> verbatim=0 bits, aligned=3 bits).
-        //    Also exercise RLE sym 19 (4 consecutive len-2 literals 'A'..'D').
+        // 3. Aligned-offset block (type 2) with 3-bit aligned table and
+        //    pos_slot=8 (base 16, extra 3 -> aligned=3 bits):
+        //    'A' (00), 'B' (01), sym 258 (R0 x 4 -> 10), sym 321 (pos_slot 8, len 3 -> 11).
         let mut main2 = [0u8; NUM_MAIN_SYMS];
-        // Wait: Kraft sum with 4 len-2 syms is already 1.0, so use 20-byte output
-        // starting with 16 'A's + 1 'B' via two blocks or len-3 syms? Even simpler:
-        // Exercise aligned block with 4 len-2 syms: 'A' (65), 'B' (66),
-        // sym 258 (R0 x 4 -> 10), sym 256 + 8*8 + 1 = 321 (pos_slot 8, extra 3, len 3 -> 11).
         main2[65] = 2;
         main2[66] = 2;
         main2[258] = 2;
@@ -800,7 +809,6 @@ mod tests {
         bw2.write(2, 3); // block_type = 2 (aligned-offset)
         bw2.write(0, 1); // default_size = 0
         bw2.write(21, 16); // block_len = 21
-        // 8 aligned-table code lengths, all 3 bits -> sym k has 3-bit code k.
         for _ in 0..NUM_ALIGNED_SYMS {
             bw2.write(3, 3);
         }
@@ -812,16 +820,15 @@ mod tests {
         for _ in 0..4 {
             bw2.write(0b10, 2); // 4 x R0(1) x 4 = 16 'B's (pos 2..18)
         }
-        // Now out_pos = 18: emit pos_slot=8 (base 16, extra 3), aligned=4 -> off = 16+4-2 = 18 -> "ABB"
-        bw2.write(0b11, 2); // sym 321
-        bw2.write(0b100, 3); // aligned sym 4
+        // At out_pos = 18: pos_slot=8 (base 16, extra 3), aligned=4 -> off = 18 -> "ABB".
+        bw2.write(0b11, 2);
+        bw2.write(0b100, 3);
         let stream2 = bw2.finish();
         let mut out2 = [0u8; 21];
         decompress_chunk(&stream2, &mut out2).unwrap();
         assert_eq!(&out2[..2], b"AB");
         assert_eq!(&out2[2..18], &[b'B'; 16]);
         assert_eq!(&out2[18..21], b"ABB");
-        // Truncating aligned block must also return Truncated.
         let mut bad2 = [0u8; 21];
         assert_eq!(
             decompress_chunk(&stream2[..stream2.len() - 2], &mut bad2),

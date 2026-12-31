@@ -1183,7 +1183,7 @@ impl<'a> File<'a> {
                 info.as_mut_ptr().cast(),
             )
         };
-        if s == SUCCESS {
+        if s == SUCCESS && len >= INFO_FILE_SIZE + 8 {
             return Some(crate::usize_from_u64(info[INFO_FILE_SIZE / 8]));
         }
         if s == BUFFER_TOO_SMALL && len > size_of_val(&info) && len <= 65_536 {

@@ -368,9 +368,10 @@ pub(crate) fn queued_test() -> Result<u32, &'static str> {
     if eff_masked != irql::HIGH_LEVEL {
         return Err("KeGetEffectiveIrql did not return HIGH_LEVEL with interrupts masked");
     }
-    // Real multi-CPU contention on MCS queued spinlock when >= 2 CPUs are online.
-    let cpus = super::smp::online_count();
-    if cpus >= 2 {
+    // Real multi-CPU contention on MCS queued spinlock across online Group 0 CPUs.
+    let group0_mask = super::smp::online_group(0);
+    let workers = (group0_mask.count_ones() as usize).min(4);
+    if workers >= 2 {
         use core::sync::atomic::AtomicU64;
         static SMP_LOCK: KSPIN_LOCK = KSPIN_LOCK::new(0);
         static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -393,10 +394,16 @@ pub(crate) fn queued_test() -> Result<u32, &'static str> {
                 unsafe { super::exports::KeReleaseInStackQueuedSpinLock(&raw mut h) };
             }
         }
-        let workers = cpus.min(4);
         let before = super::thread::count();
-        for cpu in 0..workers {
-            super::thread::create(worker, 0, super::thread::NORMAL_PRIORITY, 1u64 << cpu)?;
+        let mut spawned = 0usize;
+        for bit in 0..64 {
+            if group0_mask & (1u64 << bit) != 0 {
+                super::thread::create(worker, 0, super::thread::NORMAL_PRIORITY, 1u64 << bit)?;
+                spawned += 1;
+                if spawned == workers {
+                    break;
+                }
+            }
         }
         super::thread::settle(before);
         if COUNTER.load(Ordering::Acquire) != (workers as u64) * ITERS

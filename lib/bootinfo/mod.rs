@@ -686,7 +686,7 @@ impl MemRegion {
 
     /// Whether any of the `len` bytes at `start` lie in this region.
     pub fn overlaps(&self, start: u64, len: u64) -> bool {
-        if len == 0 {
+        if len == 0 || self.pages == 0 {
             return false;
         }
         let end = start.saturating_add(len);
@@ -833,12 +833,12 @@ mod tests {
         assert!(!info.is_valid());
         info.framebuffer.phys = 0xE000_0000;
         info.framebuffer.size = 800 * 600 * 4;
-        info.framebuffer.format = 2; // BGRX
+        info.framebuffer.format = Framebuffer::PIXEL_FORMAT_RGBX;
         assert!(info.is_valid());
         info.framebuffer.size = 800 * 600 * 4 - 4;
         assert!(!info.is_valid());
 
-        // Overflowing `stack_top_in`, `MemRegion::end`, and zero-len `overlaps`.
+        // Overflowing `stack_top_in`, `MemRegion::end`, and zero-len/zero-page `overlaps`.
         assert_eq!(stack_top_in(u64::MAX - 0x100, 0x200), None);
         let hi = MemRegion {
             kind: EFI_CONVENTIONAL,
@@ -848,6 +848,13 @@ mod tests {
         };
         assert_eq!(hi.end(), u64::MAX);
         assert!(!hi.overlaps(u64::MAX - 0x800, 0));
+        let empty = MemRegion {
+            kind: EFI_CONVENTIONAL,
+            phys: 0x20_1000,
+            pages: 0,
+            attr: 0,
+        };
+        assert!(!empty.overlaps(0x20_0000, 0x20_0000));
     }
 
     #[test]

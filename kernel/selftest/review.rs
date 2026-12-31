@@ -380,6 +380,33 @@ fn wake_at_dispatch() -> Result<(), &'static str> {
             "a higher-priority thread made ready during DISPATCH_LEVEL did not run when the IRQL came down",
         );
     }
+    // Same-CPU deferred wake: waking a higher-priority thread pinned to this
+    // CPU while already at `DISPATCH_LEVEL` must flush synchronously when
+    // `irql::at` lowers below `DISPATCH_LEVEL`, before returning to the caller.
+    if !alone {
+        WOKEN.store(false, Ordering::Release);
+        // SAFETY: static storage, used by this test's threads only.
+        unsafe {
+            wait::init_event_raw(EVENT.ptr(), crate::kcore::EventKind::Synchronization, false);
+        }
+        thread::create(sleeper, 0, thread::NORMAL_PRIORITY + 4, 1 << me)
+            .map_err(|_| "no thread")?;
+        let self_early = irql::at(irql::DISPATCH_LEVEL, || {
+            // SAFETY: as in `sleeper`.
+            unsafe { wait::set_event_raw(EVENT.ptr(), 0) };
+            WOKEN.load(Ordering::Acquire)
+        });
+        let self_ran = WOKEN.load(Ordering::Acquire);
+        while thread::count() != threads {
+            thread::yield_now();
+        }
+        if self_early {
+            return Err("same-CPU deferred wake ran while still at DISPATCH_LEVEL");
+        }
+        if !self_ran {
+            return Err("same-CPU deferred wake did not flush synchronously on IRQL lower");
+        }
+    }
     // Cross-CPU DISPATCH_LEVEL wake deferral (the hidusb.sys race):
     // when CPU A wakes a thread pinned to CPU B at DISPATCH_LEVEL and then
     // queues a special kernel APC to that thread before lowering IRQL, the

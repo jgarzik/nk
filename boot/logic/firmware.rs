@@ -121,6 +121,35 @@ pub fn has_firmware_mem(map: &[u8], desc_size: usize, start: u64, len: u64) -> b
     regions(map, desc_size).any(|r| r.is_firmware_mem() && r.overlaps(start, len))
 }
 
+/// Classify a single 4 KiB page with conservative precedence for overlapping
+/// firmware descriptors: any non-RAM, non-firmware-mem (MMIO/unusable) overlap
+/// yields `NoRam` (`Prot::DEVICE`), else any firmware-reserved overlap yields
+/// `AllFirmwareMem` (`Prot::WC`), else any RAM overlap yields `AllRam`
+/// (`Prot::RW`), else `NoRam` (`Prot::DEVICE`).
+pub fn page_ram_kind(map: &[u8], desc_size: usize, page: u64) -> BlockRam {
+    let mut saw_ram = false;
+    let mut saw_fw = false;
+    for r in regions(map, desc_size) {
+        if !r.overlaps(page, 4096) {
+            continue;
+        }
+        if r.is_ram() {
+            saw_ram = true;
+        } else if r.is_firmware_mem() {
+            saw_fw = true;
+        } else {
+            return BlockRam::NoRam;
+        }
+    }
+    if saw_fw {
+        BlockRam::AllFirmwareMem
+    } else if saw_ram {
+        BlockRam::AllRam
+    } else {
+        BlockRam::NoRam
+    }
+}
+
 /// Classify `[start, start + len)` as all cacheable RAM, all firmware-reserved
 /// memory, pure non-memory (MMIO/holes), or mixed (requiring 4 KiB page
 /// splitting in the direct map).
@@ -460,6 +489,10 @@ mod tests {
             block_ram_kind(&map, 48, 0x20_0000, 0x20_0000),
             BlockRam::Mixed
         );
+        // Overlapping RAM + Reserved 4 KiB page falls back conservatively to WC.
+        assert_eq!(page_ram_kind(&map, 48, 0x20_0000), BlockRam::AllFirmwareMem);
+        // Non-overlapping RAM page in the same block remains RAM.
+        assert_eq!(page_ram_kind(&map, 48, 0x20_1000), BlockRam::AllRam);
 
         let mut fw_dev = Vec::new();
         fw_dev.extend_from_slice(&desc(EFI_RESERVED, 0x40_0000, 512, 0, 48));
@@ -468,5 +501,9 @@ mod tests {
             block_ram_kind(&fw_dev, 48, 0x40_0000, 0x20_0000),
             BlockRam::Mixed
         );
+        // Overlapping FirmwareMem + MMIO 4 KiB page falls back conservatively to DEVICE.
+        assert_eq!(page_ram_kind(&fw_dev, 48, 0x40_0000), BlockRam::NoRam);
+        // Unmapped hole defaults to DEVICE.
+        assert_eq!(page_ram_kind(&fw_dev, 48, 0x80_0000), BlockRam::NoRam);
     }
 }

@@ -1,7 +1,7 @@
 # seh::probe omits the power-of-two alignment check so ProbeForRead accepts
-# non-power-of-two alignments such as 3 on even user addresses.
+# non-power-of-two alignments such as 0 and 3.
 scenario: x86_64
 fails: seh.probe
 file: kernel/kcore/seh.rs
-replace:     if alignment > 1 && (!alignment.is_power_of_two() || address & (alignment as usize - 1) != 0) {
-with:     if alignment > 1 && address & (alignment as usize - 1) != 0 {
+replace:     if !alignment.is_power_of_two() || (address & (alignment as usize - 1)) != 0 {
+with:     if alignment > 1 && (address & (alignment as usize - 1)) != 0 {
