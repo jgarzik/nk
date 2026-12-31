@@ -222,7 +222,11 @@ impl Uart {
         const DATA: usize = 0x00;
         const FLAGS: usize = 0x18;
         const TX_FULL: u32 = 1 << 5;
-        while self.mmio.read32(FLAGS) & TX_FULL != 0 {
+        const MAX_TX_SPINS: usize = 100_000;
+        for _ in 0..MAX_TX_SPINS {
+            if self.mmio.read32(FLAGS) & TX_FULL == 0 {
+                break;
+            }
             core::hint::spin_loop();
         }
         self.mmio.write32(DATA, u32::from(byte));
@@ -376,13 +380,17 @@ pub(crate) unsafe fn low_half_init() -> Result<(), &'static str> {
             FirmwareUse::RuntimeData if region.is_ram() => Prot::RW,
             _ => Prot::DEVICE,
         };
+        let len = region.pages.saturating_mul(4096);
+        if len == 0 || region.phys >= (1u64 << 48) {
+            continue;
+        }
         pt::map_range(
             &mut Tables,
             &arch_pt,
             root,
             region.phys,
             crate::lib::memory::Pa::new(region.phys),
-            region.pages * 4096,
+            len,
             0,
             prot,
         )
@@ -733,26 +741,87 @@ pub(crate) fn invalidate_cache_range(base: usize, length: usize) {
     }
 }
 
-/// Clean/invalidate caches across all processors on arm64.
-pub(crate) fn invalidate_all_caches() {
-    // SAFETY: broadcast instruction cache invalidation and inner-shareable memory barrier.
+/// Clean and invalidate all data/unified caches up to Point of Coherency on
+/// the current processor by set/way (`CLIDR_EL1`/`CSSELR_EL1`/`CCSIDR_EL1`),
+/// then invalidate the instruction cache (`ic ialluis`). Sound at any IRQL
+/// (no locks, no IPIs).
+pub(crate) fn sweep_local_caches() {
+    let _irq = super::InterruptsOff::new();
+    let clidr: u64;
+    let mmfr2: u64;
+    // SAFETY: reading `CLIDR_EL1` and `ID_AA64MMFR2_EL1` has no side effects.
+    unsafe {
+        core::arch::asm!(
+            "mrs {}, clidr_el1",
+            "mrs {}, id_aa64mmfr2_el1",
+            out(reg) clidr,
+            out(reg) mmfr2,
+            options(nomem, nostack),
+        );
+    }
+    let ccidx = ((mmfr2 >> 20) & 0xF) != 0;
+    let loc = (clidr >> 24) & 0x7;
+    for level in 0..loc {
+        let ctype = (clidr >> (level * 3)) & 0x7;
+        // 2 = data only, 3 = separate I+D, 4 = unified.
+        if !(2..=4).contains(&ctype) {
+            continue;
+        }
+        let csselr = level << 1;
+        let ccsidr: u64;
+        // SAFETY: selecting cache level in `CSSELR_EL1` with interrupts masked
+        // and reading `CCSIDR_EL1` describes this processor's cache geometry.
+        unsafe {
+            core::arch::asm!(
+                "msr csselr_el1, {sel}",
+                "isb",
+                "mrs {id}, ccsidr_el1",
+                sel = in(reg) csselr,
+                id = out(reg) ccsidr,
+                options(nomem, nostack),
+            );
+        }
+        let line_shift = (ccsidr & 0x7) + 4;
+        let (max_way, max_set) = if ccidx {
+            ((ccsidr >> 3) & 0x1F_FFFF, (ccsidr >> 32) & 0xFF_FFFF)
+        } else {
+            ((ccsidr >> 3) & 0x3FF, (ccsidr >> 13) & 0x7FFF)
+        };
+        let way_shift = u32::try_from(max_way).unwrap_or(0).leading_zeros();
+        for way in 0..=max_way {
+            for set in 0..=max_set {
+                let sw = (way << way_shift) | (set << line_shift) | csselr;
+                // SAFETY: `dc cisw` cleans and invalidates one cache line by set/way.
+                unsafe {
+                    core::arch::asm!(
+                        "dc cisw, {}",
+                        in(reg) sw,
+                        options(nostack, preserves_flags),
+                    );
+                }
+            }
+        }
+    }
+    // SAFETY: complete D-cache set/way maintenance and broadcast I-cache invalidation.
     unsafe {
         core::arch::asm!(
             "dsb ish",
             "ic ialluis",
             "dsb ish",
             "isb",
-            options(nostack, preserves_flags)
+            options(nostack, preserves_flags),
         );
     }
 }
 
-/// `KeSweepLocalCaches` on this processor: the inner-shareable broadcast
-/// invalidation of [`invalidate_all_caches`] covers it and is one
-/// instruction sequence, with no lock and no interprocessor interrupt, so it
-/// is sound at any IRQL, `HIGH_LEVEL` in a bugcheck callback included.
-pub(crate) fn sweep_local_caches() {
-    invalidate_all_caches();
+/// Clean/invalidate data and instruction caches across all online processors
+/// on arm64 (matching x86-64's `wbinvd` IPI broadcast).
+pub(crate) fn invalidate_all_caches() {
+    if crate::kcore::smp::online_count() > 1 && irql() < crate::kcore::irql::HIGH_LEVEL {
+        crate::kcore::ipi::call_all(|_| sweep_local_caches(), 0);
+    } else {
+        sweep_local_caches();
+    }
 }
 
 /// Page-table entry encoding for this CPU.

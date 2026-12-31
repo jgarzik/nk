@@ -131,7 +131,7 @@ pub(crate) fn interrupt_time() -> u64 {
 
 /// The wall clock now: 100 ns units since 1601, UTC.
 pub(crate) fn system_time() -> u64 {
-    boot_time() + interrupt_time()
+    boot_time().wrapping_add(interrupt_time())
 }
 
 /// The wall clock when interrupt time was zero.

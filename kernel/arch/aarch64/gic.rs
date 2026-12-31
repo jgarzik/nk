@@ -58,7 +58,20 @@ pub(super) fn wait_distributor_rwp(distributor: Mmio<'_>) {
     }
 }
 // Redistributor: a control frame, then the frame for private interrupts.
+const GICR_CTLR: usize = 0x0;
+const GICR_CTLR_RWP: u32 = 1 << 3;
 const GICR_TYPER: usize = 0x8;
+
+fn wait_redistributor_rwp(redistributor: Mmio<'_>) {
+    let mut tries = 0u32;
+    while redistributor.read32(GICR_CTLR) & GICR_CTLR_RWP != 0 {
+        tries += 1;
+        if tries > 1_000_000 {
+            break;
+        }
+        core::hint::spin_loop();
+    }
+}
 const GICR_WAKER: usize = 0x14;
 const GICR_FRAME: usize = 0x1_0000;
 const GICR_STRIDE: u64 = 0x2_0000;
@@ -207,7 +220,9 @@ pub(crate) fn init() -> Result<(), &'static str> {
     for word in 1..lines.div_ceil(32) {
         distributor.write32(GICD_ICENABLER + 4 * word as usize, u32::MAX);
     }
+    wait_distributor_rwp(distributor);
     distributor.write32(GICD_CTLR, GICD_CTLR_ARE_NS | GICD_CTLR_GROUP1NS);
+    wait_distributor_rwp(distributor);
     crate::hal::interrupt::init_line_controller();
 
     // Pre-allocate redistributor slots for all boot-discovered CPUs before
@@ -241,6 +256,7 @@ pub(super) fn init_cpu(number: usize) -> Result<(), &'static str> {
     // Private interrupts: all disabled (firmware's timer among them), all
     // in group 1, the group this interface takes as ordinary interrupts.
     redistributor.write32(SGI_ICENABLER0, u32::MAX);
+    wait_redistributor_rwp(redistributor);
     redistributor.write32(SGI_IGROUPR0, u32::MAX);
 
     // SAFETY: programming this processor's GIC interface: finest

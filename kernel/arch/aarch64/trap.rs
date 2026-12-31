@@ -440,7 +440,7 @@ nk_trap_common:
     msr fpcr, xzr
     mov x0, sp
     bl {handler}
-    msr daifset, #2
+    msr daifset, #0xf
     // Disposition 2: `NtCallbackReturn` or terminating callback unwind.
     // All Rust frames have returned cleanly; hand
     // `(saved_sp, status)` from `frame.x[0..2]` directly to `nk_callback_return`.
@@ -487,25 +487,19 @@ nk_trap_common:
     ldp x16, x17, [sp, #128]
     // x18 names the processor, not the thread: the thread being
     // resumed may have been taken by another processor since this
-    // frame was saved. It comes from the processor, never the frame.
+    // frame was saved. It comes from `tpidr_el1`, never the frame, so
+    // it also serves as a safe scratch register for switching `sp` without
+    // writing below the target stack pointer (which could overlap the trap
+    // frame or touch a guard page when SEH modifies `frame.sp`).
     ldr x19, [sp, #152]
-    mrs x18, tpidr_el1
     ldp x20, x21, [sp, #160]
     ldp x22, x23, [sp, #176]
     ldp x24, x25, [sp, #192]
     ldp x26, x27, [sp, #208]
-    // The stack pointer comes from the frame: an exception handler may
-    // have changed it. Nothing can be loaded into it from memory, and no
-    // register is free, so x28 and x29 make the trip through the two
-    // words below where it will point: the frame's last, already used,
-    // unless it was changed.
-    ldr x29, [sp, #{sp_off}]
-    ldr x28, [sp, #224]
-    str x28, [x29, #-16]
-    ldr x28, [sp, #232]
-    str x28, [x29, #-8]
-    mov sp, x29
-    ldp x28, x29, [sp, #-16]
+    ldr x18, [sp, #{sp_off}]
+    ldp x28, x29, [sp, #224]
+    mov sp, x18
+    mrs x18, tpidr_el1
     eret
 2:
     // Returning to EL0: restore SP_EL0 from frame.sp, user x18 (TEB) from

@@ -24,6 +24,7 @@ const FEAT_SMAP: u8 = 1 << 0;
 const FEAT_SMEP: u8 = 1 << 1;
 const FEAT_XSAVE: u8 = 1 << 2;
 const FEAT_XSAVEOPT: u8 = 1 << 3;
+const FEAT_AVX: u8 = 1 << 4;
 
 /// Immutable CPU XSAVE/CPUID capability record discovered once on the BSP
 /// during `detect_and_enable(true)`.
@@ -261,6 +262,9 @@ pub(crate) fn detect_and_enable(is_bsp: bool) {
     }
     if use_xsaveopt {
         feat |= FEAT_XSAVEOPT;
+    }
+    if (enabled_mask & XSTATE_MASK_AVX) != 0 {
+        feat |= FEAT_AVX;
     }
     NK_SMAP_ENABLED.store(feat, Ordering::Release);
 }

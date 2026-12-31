@@ -770,8 +770,17 @@ pub(crate) fn clock_start(period: u64) {
 /// The time counter: the processor's time-stamp counter.
 pub(crate) fn counter() -> u64 {
     let (lo, hi): (u32, u32);
-    // SAFETY: rdtsc reads a counter and touches no memory.
-    unsafe { core::arch::asm!("rdtsc", out("eax") lo, out("edx") hi, options(nomem, nostack)) };
+    // SAFETY: `lfence; rdtsc` serializes prior instructions before reading the
+    // timestamp counter so OoO execution cannot observe backward time steps.
+    unsafe {
+        core::arch::asm!(
+            "lfence",
+            "rdtsc",
+            out("eax") lo,
+            out("edx") hi,
+            options(nostack),
+        )
+    };
     u64::from(hi) << 32 | u64::from(lo)
 }
 
