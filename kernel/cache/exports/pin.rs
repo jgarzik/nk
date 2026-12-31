@@ -5,10 +5,10 @@
 use super::super::pin::*;
 use super::super::vacb::{self};
 use super::super::{TAG_BCB, alloc_in_pool, cache_manager_bugcheck};
+use crate::lib::cache::bcblist::{Handle, OBCB_NODE};
 use alloc::vec::Vec;
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicU32, Ordering};
-use nk_cache::bcblist::{Handle, OBCB_NODE};
 use nk_ntabi::io::{FILE_OBJECT, IO_STATUS_BLOCK};
 use nk_ntabi::status::*;
 

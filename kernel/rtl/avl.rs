@@ -4,7 +4,7 @@
 //! routine returns (each an `RTL_BALANCED_LINKS` with the element after
 //! it) and the order its compare routine defines. The kernel only links
 //! nodes, through raw reads and writes of the driver's memory; the
-//! balancing is `nk_rtl::avl`. The caller serialises the calls on one
+//! balancing is `crate::lib::rtl::avl`. The caller serialises the calls on one
 //! table and calls at the IRQL its own routines allow, as on Windows.
 
 #![allow(non_snake_case)]
@@ -21,12 +21,12 @@ pub(super) mod adapter {
     use core::mem::offset_of;
 
     use crate::kcore::seh::{DriverCall, Guard};
+    use crate::lib::rtl::avl::{self, Links, Search};
+    use crate::lib::rtl::rb::RbTree;
     use nk_ntabi::rtl::{
         GENERIC_GREATER_THAN, GENERIC_LESS_THAN, RTL_AVL_TABLE, RTL_AVL_TREE, RTL_BALANCED_LINKS,
         RTL_BALANCED_NODE, RTL_RB_TREE,
     };
-    use nk_rtl::avl::{self, Links, Search};
-    use nk_rtl::rb::RbTree;
 
     use super::{BALANCED_HEAD, HEADER};
 

@@ -3,7 +3,7 @@
 //!
 //! Each file system embeds an opaque `OPLOCK` (`*mut c_void`) in its FCB,
 //! initially null. On the first oplock request, NK allocates a heap-owned
-//! [`OplockObject`] containing the pure [`nk_fsrtl::oplock::OplockMachine`] and
+//! [`OplockObject`] containing the pure [`crate::lib::fsrtl::oplock::OplockMachine`] and
 //! pending IRP/waiter lists, storing its pointer in `*oplock`. All oplock
 //! state transitions and IRP list mutations run under [`OPLOCK_LOCK`]
 //! (`Rank::TableLeaf`, `DISPATCH_LEVEL`); IRP completions, event signals, and
@@ -15,6 +15,11 @@ pub(super) use crate::io::irp;
 pub(super) use crate::kcore::seh::{self, Guard};
 pub(super) use crate::kcore::wait;
 pub(super) use crate::kcore::{Rank, SpinLock};
+use crate::lib::fsrtl::oplock::{
+    AckKind, AckOutcome, BreakCompletion, CheckOp, CheckOutcome, FILE_OPLOCK_BROKEN_TO_LEVEL_2,
+    FILE_OPLOCK_BROKEN_TO_NONE, FLAG_OPLOCK_KEY_CHECK_ONLY, LEVEL_R, OUTPUT_FLAG_ACK_REQUIRED,
+    OplockKey, OplockKind, OplockMachine, RejectReason, RequestOutcome, RequestParams,
+};
 pub(super) use crate::object::object::ObRef;
 pub(super) use crate::process::process;
 pub(super) use crate::process::process::Process;
@@ -23,11 +28,6 @@ use alloc::collections::BTreeSet;
 use alloc::vec::Vec;
 pub(super) use core::ffi::c_void;
 pub(super) use core::mem::{MaybeUninit, size_of};
-use nk_fsrtl::oplock::{
-    AckKind, AckOutcome, BreakCompletion, CheckOp, CheckOutcome, FILE_OPLOCK_BROKEN_TO_LEVEL_2,
-    FILE_OPLOCK_BROKEN_TO_NONE, FLAG_OPLOCK_KEY_CHECK_ONLY, LEVEL_R, OUTPUT_FLAG_ACK_REQUIRED,
-    OplockKey, OplockKind, OplockMachine, RejectReason, RequestOutcome, RequestParams,
-};
 use nk_ntabi::io::{
     DEVICE_OBJECT, FILE_OBJECT, IO_SECURITY_CONTEXT, IO_STACK_LOCATION, IO_STATUS_BLOCK, IRP,
     IRP_MJ_CLEANUP, IRP_MJ_CLOSE, IRP_MJ_CREATE, IRP_MJ_LOCK_CONTROL, IRP_MJ_READ,
@@ -1112,7 +1112,7 @@ pub(super) unsafe fn check_or_break_impl(
     };
 
     let file_id = file_obj as usize as u64;
-    let is_parent = (flags & nk_fsrtl::oplock::FLAG_PARENT_OBJECT) != 0;
+    let is_parent = (flags & crate::lib::fsrtl::oplock::FLAG_PARENT_OBJECT) != 0;
 
     // Key-check-only flag: record any ECP oplock key on `file_obj` and return immediately.
     if (flags & FLAG_OPLOCK_KEY_CHECK_ONLY) != 0 {

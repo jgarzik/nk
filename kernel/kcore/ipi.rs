@@ -13,8 +13,8 @@
 
 use super::{Rank, SpinLock, irql, pcr, seh, smp, time};
 pub(super) use crate::arch;
+use crate::lib::kcore::topology::CpuSet;
 use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use nk_kcore::topology::CpuSet;
 use nk_ntabi::ke::{KIPI_BROADCAST_WORKER, MAXIMUM_GROUPS};
 
 /// What a call runs on each processor.
@@ -323,8 +323,8 @@ mod embedded_tests {
     /// After a page is unmapped and another mapped in its place, no
     /// processor still sees the old one. Returns the processors checked.
     pub(crate) fn tlb_test() -> Result<usize, &'static str> {
+        use crate::lib::memory::pt::Prot;
         use crate::memory::{self, map};
-        use nk_memory::pt::Prot;
         const OLD: u64 = 0x1111_1111_1111_1111;
         const NEW: u64 = 0x2222_2222_2222_2222;
         let cpus = smp::online_count();

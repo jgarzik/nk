@@ -12,8 +12,8 @@
 
 use super::EfiGuid as Guid;
 use super::variables::{self, NAME_UNITS};
+use crate::lib::hal::variables as rules;
 use crate::syscall::capture::{Requestor, Unsupported, UserIn, UserOut, UserOutBuf};
-use nk_hal::variables as rules;
 use nk_ntabi::io::UNICODE_STRING;
 use nk_ntabi::status::{
     NtResult, NtSuccess, STATUS_INVALID_PARAMETER, STATUS_NOT_IMPLEMENTED, STATUS_NOT_SUPPORTED,
@@ -33,7 +33,7 @@ pub(crate) fn query_system_environment_value_ex(
 ) -> NtResult {
     if rq.is_user()
         && !crate::security::access::has_privilege_id(
-            nk_security::token::SE_SYSTEM_ENVIRONMENT_PRIVILEGE,
+            crate::lib::security::token::SE_SYSTEM_ENVIRONMENT_PRIVILEGE,
             rq,
         )
     {
@@ -93,7 +93,7 @@ pub(crate) fn set_system_environment_value(
     variable_value.ignore("legacy ARC environment write is unsupported on UEFI");
     if rq.is_user()
         && !crate::security::access::has_privilege_id(
-            nk_security::token::SE_SYSTEM_ENVIRONMENT_PRIVILEGE,
+            crate::lib::security::token::SE_SYSTEM_ENVIRONMENT_PRIVILEGE,
             rq,
         )
     {

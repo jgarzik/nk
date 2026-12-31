@@ -4,9 +4,9 @@
 
 use super::super::prefix::*;
 use super::super::string::Wide;
+use crate::lib::rtl::prefix::{self};
 use nk_ntabi::io::UNICODE_STRING;
 use nk_ntabi::rtl::{UNICODE_PREFIX_TABLE, UNICODE_PREFIX_TABLE_ENTRY};
-use nk_rtl::prefix::{self};
 
 /// [`RtlInitializeUnicodePrefix`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-rtlinitializeunicodeprefix):
 /// make `table` an empty table.

@@ -1120,7 +1120,7 @@ impl KernelFile {
         let (handle, prev_flags) = install_file_handle(
             granted,
             access,
-            nk_object::handles::Attributes::default(),
+            crate::lib::object::handles::Attributes::default(),
             true,
         )?;
         Ok(Self {
@@ -1318,7 +1318,7 @@ impl PendingFileHandle {
     fn reserve(
         file_ob: ObRef<FILE_OBJECT>,
         granted: u32,
-        attributes: nk_object::handles::Attributes,
+        attributes: crate::lib::object::handles::Attributes,
         kernel: bool,
     ) -> Result<Self, NtError> {
         let pending = handle::PendingHandle::reserve_typed(&file_ob, granted, attributes, kernel)?;
@@ -1374,7 +1374,7 @@ pub(crate) fn open_pending_as(
 fn install_file_handle(
     file_ob: &ObRef<FILE_OBJECT>,
     granted: u32,
-    attributes: nk_object::handles::Attributes,
+    attributes: crate::lib::object::handles::Attributes,
     kernel: bool,
 ) -> Result<(u64, u32), NtError> {
     PendingFileHandle::reserve(file_ob.clone(), granted, attributes, kernel)?.publish()
@@ -1393,7 +1393,7 @@ fn open_pending_inner(
         .map_err(|_| nk_ntabi::nt_err!(STATUS_OBJECT_TYPE_MISMATCH))?;
     let kernel =
         force_kernel || extra.force_kernel_handle || (rq.is_kernel() && !extra.process_handle);
-    let attributes = nk_object::handles::Attributes::inheritable(extra.inherit);
+    let attributes = crate::lib::object::handles::Attributes::inheritable(extra.inherit);
     let pending = PendingFileHandle::reserve(file_ob, granted, attributes, kernel)?;
     Ok((pending, granted, r))
 }

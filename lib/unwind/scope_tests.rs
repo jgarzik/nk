@@ -1,8 +1,8 @@
 //! Tests of the scope-table search and of the dispatch decisions.
 
-use crate::UnwindError;
-use crate::dispatch::*;
-use crate::scope::{Action, Phase, ScopeRecord, count, next, record};
+use crate::lib::unwind::UnwindError;
+use crate::lib::unwind::dispatch::*;
+use crate::lib::unwind::scope::{Action, Phase, ScopeRecord, count, next, record};
 
 fn table(records: &[[u32; 4]]) -> Vec<u8> {
     let mut t = (records.len() as u32).to_le_bytes().to_vec();
@@ -300,7 +300,7 @@ fn search_dispositions_map_to_the_next_step() {
     );
     assert_eq!(
         after_search_handler(EXCEPTION_CONTINUE_SEARCH, EXCEPTION_NONCONTINUABLE),
-        Next::NextFrame
+        Next::Search
     );
     assert_eq!(
         after_search_handler(EXCEPTION_NESTED_EXCEPTION, 0),
@@ -324,7 +324,7 @@ fn search_dispositions_map_to_the_next_step() {
 fn unwind_dispositions_map_to_the_next_step() {
     assert_eq!(
         after_unwind_handler(EXCEPTION_CONTINUE_SEARCH),
-        Next::NextFrame
+        Next::Search
     );
     assert_eq!(
         after_unwind_handler(EXCEPTION_COLLIDED_UNWIND_DISPOSITION),

@@ -1,4 +1,4 @@
-//! The page-frame-number database (`nk_memory::pfn`) and the frame bitmap
+//! The page-frame-number database (`crate::lib::memory::pfn`) and the frame bitmap
 //! beside it, behind one lock.
 //!
 //! The bitmap hands out frames, contiguous runs included; the database
@@ -14,9 +14,9 @@
 use super::{Pa, PageCount, Pfn, phys_to_virt};
 use crate::kcore::spinlock::Guard as LockGuard;
 use crate::kcore::{Rank, SpinLock};
-use nk_memory::frames::{FrameBitmap, Within};
-use nk_memory::pfn::{Location, PfnDb, PfnEntry};
-use nk_memory::pt::Arch as _;
+use crate::lib::memory::frames::{FrameBitmap, Within};
+use crate::lib::memory::pfn::{Location, PfnDb, PfnEntry};
+use crate::lib::memory::pt::Arch as _;
 
 /// The allocator and the database.
 pub(crate) struct Frames {
@@ -56,9 +56,9 @@ impl core::ops::DerefMut for Guard {
 
 // SAFETY: `Guard` can only be constructed by [`lock`], which exclusively locks
 // the private singleton `PFN`.
-unsafe impl nk_kcore::LockRead<PfnLock> for Guard {}
+unsafe impl crate::lib::kcore::LockRead<PfnLock> for Guard {}
 // SAFETY: as above.
-unsafe impl nk_kcore::LockWrite<PfnLock> for Guard {}
+unsafe impl crate::lib::kcore::LockWrite<PfnLock> for Guard {}
 
 /// Take the PFN lock. Stops the system if called before [`init`].
 pub(crate) fn lock() -> Guard {
@@ -410,7 +410,7 @@ pub(crate) fn mark_modified_if_prototype(pfn: Pfn) {
     let kick_writer = {
         let mut guard = lock();
         let db = &mut frames(&mut guard).db;
-        if pfn.raw() < db.len().raw() && db.get(pfn).has(nk_memory::pfn::flag::PROTOTYPE) {
+        if pfn.raw() < db.len().raw() && db.get(pfn).has(crate::lib::memory::pfn::flag::PROTOTYPE) {
             db.mark_modified_relist(pfn, false)
         } else {
             false

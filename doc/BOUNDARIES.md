@@ -93,7 +93,7 @@ edge**; interior code is safe Rust (`#![deny(unsafe_code)]` in `kernel/`,
 3. **Hardware or `KUSER_SHARED_DATA`:** Use `MmioRegion`/`Mmio`, `PciPorts`,
    `hal::dma`, or `KuserShared` — never raw volatile pointers or scattered
    `cfg(target_arch)`.
-4. **Pure algorithm or wire parser:** Put it in `lib/<crate>/`
+4. **Pure algorithm or wire parser:** Put it in `lib/<subsys>/`
    (`#![forbid(unsafe_code)]`) with host unit tests.
 5. **Preserve safe files:** Keep `#![deny(unsafe_code)]` on every non-TCB file;
    never grow `tools/unsafe_tcb.txt` or `tools/unsafe_ratchet.toml`.

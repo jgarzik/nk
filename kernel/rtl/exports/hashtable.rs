@@ -4,6 +4,7 @@
 
 use super::super::hashtable::*;
 use crate::executive::list;
+use crate::lib::rtl::hashtable::{self};
 use crate::memory::pool::PoolBox;
 use core::ffi::c_void;
 use core::mem::offset_of;
@@ -13,7 +14,6 @@ use nk_ntabi::rtl::{
     RTL_DYNAMIC_HASH_TABLE, RTL_DYNAMIC_HASH_TABLE_CONTEXT, RTL_DYNAMIC_HASH_TABLE_ENTRY,
     RTL_DYNAMIC_HASH_TABLE_ENUMERATOR, RTL_HASH_ALLOCATED_HEADER, RTL_HASH_RESERVED_SIGNATURE,
 };
-use nk_rtl::hashtable::{self};
 
 /// [`RtlCreateHashTableEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-rtlcreatehashtableex):
 /// initialise a dynamic hash table, allocating the header if `*hash_table`

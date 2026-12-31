@@ -15,8 +15,8 @@
     )
 )]
 
-use crate::PAGE_SIZE;
-use crate::protect::{
+use crate::lib::memory::PAGE_SIZE;
+use crate::lib::memory::protect::{
     MM_PROT_EXECUTE_READ, MM_PROT_EXECUTE_WRITECOPY, MM_PROT_NOACCESS, MM_PROT_READONLY,
     MM_PROT_WRITECOPY,
 };

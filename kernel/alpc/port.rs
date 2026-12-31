@@ -11,11 +11,11 @@ use super::{
     reserve_port_handle, rollback_port,
 };
 use crate::io::completion;
+use crate::lib::alpc::{MessageId, PortId, ViewTransfer};
 use crate::object::object::ObRef;
 use crate::object::{handle, object};
 use crate::syscall::capture::{CapturedObjectAttributes, Requestor, UserVa};
 use alloc::vec::Vec;
-use nk_alpc::{MessageId, PortId, ViewTransfer};
 use nk_ntabi::alpc::*;
 use nk_ntabi::ob::{Handle, OBJ_OPENIF, OBJ_PERMANENT};
 use nk_ntabi::status::*;
@@ -47,7 +47,7 @@ fn trace_server_mismatch(name: &[u16], server: &AlpcPort, required: &ServerIdent
     if !crate::debug::trace_miss() {
         return;
     }
-    let sid = |sid: &[u8]| nk_security::sddl::sid_string(sid).unwrap_or_default();
+    let sid = |sid: &[u8]| crate::lib::security::sddl::sid_string(sid).unwrap_or_default();
     kprintln!(
         "alpc-miss: pid={} connect(\"{}\") -> server pid {} user {} is not the server required:",
         crate::process::process::current_pid(),
@@ -61,7 +61,7 @@ fn trace_server_mismatch(name: &[u16], server: &AlpcPort, required: &ServerIdent
         ServerIdentityCheck::SecurityDescriptor(sd) => match sd.parts().present().dacl() {
             None => kprintln!("alpc-miss:   no dacl"),
             Some(dacl) => {
-                for ace in nk_security::acl::aces(dacl) {
+                for ace in crate::lib::security::acl::aces(dacl) {
                     let (mask, who) = ace.basic().unwrap_or((0, &[]));
                     kprintln!(
                         "alpc-miss:   ace type {} mask {mask:#x} {}",
@@ -243,7 +243,7 @@ pub(super) fn create_port_core(
     oa: Option<CapturedObjectAttributes>,
     flags: u32,
     max_len: usize,
-    kind: nk_alpc::PortKind,
+    kind: crate::lib::alpc::PortKind,
 ) -> Result<
     (
         handle::PendingHandle,

@@ -3,7 +3,7 @@
 //! Implements Windows' Litwin linear-hashing table (`RTL_DYNAMIC_HASH_TABLE`)
 //! shared by `ndis.sys`, `netio.sys`, `tcpip.sys`, `fwpkclnt.sys`, and
 //! `ntfs.sys`. Bucket index arithmetic and expand/contract transitions live
-//! in `nk_rtl::hashtable`.
+//! in `crate::lib::rtl::hashtable`.
 //!
 //! Bucket heads are allocated in fixed-address chunks of `CHUNK_SIZE` (128)
 //! `LIST_ENTRY` heads behind an opaque `Directory` block so `ChainHead`
@@ -16,6 +16,7 @@
 #![allow(non_snake_case)]
 
 pub(super) use crate::executive::list;
+use crate::lib::rtl::hashtable::{self, CHUNK_SIZE};
 pub(super) use crate::memory::pool::{self, PoolBox};
 use alloc::vec::Vec;
 use core::ffi::c_void;
@@ -25,7 +26,6 @@ use nk_ntabi::rtl::{
     RTL_DYNAMIC_HASH_TABLE, RTL_DYNAMIC_HASH_TABLE_ENTRY, RTL_HASH_ALLOCATED_HEADER,
     RTL_HASH_RESERVED_SIGNATURE,
 };
-use nk_rtl::hashtable::{self, CHUNK_SIZE};
 
 const TAG: u32 = u32::from_le_bytes(*b"RtlH");
 

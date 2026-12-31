@@ -6,7 +6,7 @@
 //! and its siblings); drivers of this Windows import the `Ex...Ex`
 //! routines here, whose second argument, flags, is zero.
 //!
-//! The word's transitions are `nk_executive::pushlock`'s, which also states the
+//! The word's transitions are `crate::lib::executive::pushlock`'s, which also states the
 //! protocol and checks its every interleaving. This file makes each
 //! transition one compare-and-swap on the driver's word and supplies
 //! what the logic leaves to the kernel:
@@ -28,11 +28,11 @@
 #![allow(non_snake_case)]
 
 pub(super) use crate::kcore::{Rank, SpinLock, wait};
+use crate::lib::executive::pushlock::{self, Access, Acquire, NotHeld, Release, Wake};
 pub(super) use core::cell::UnsafeCell;
 pub(super) use core::mem::MaybeUninit;
 pub(super) use core::ops::{Deref, DerefMut};
 pub(super) use core::sync::atomic::{AtomicU64, Ordering};
-use nk_executive::pushlock::{self, Access, Acquire, NotHeld, Release, Wake};
 pub(super) use nk_ntabi::ex::EX_PUSH_LOCK;
 pub(super) use nk_ntabi::ke::{FAST_MUTEX, KEVENT, KMUTANT};
 
@@ -620,7 +620,7 @@ impl<T> PushLock<T> {
 
 // SAFETY: holding `&WriteGuard<'_, T>` proves the `PushLock<T>` at `self.lock`
 // is held exclusively for the borrow lifetime.
-unsafe impl<T> nk_kcore::LockGuard<T> for WriteGuard<'_, T> {
+unsafe impl<T> crate::lib::kcore::LockGuard<T> for WriteGuard<'_, T> {
     #[inline]
     fn lock_id(&self) -> usize {
         core::ptr::from_ref(self.lock).addr()
@@ -628,22 +628,22 @@ unsafe impl<T> nk_kcore::LockGuard<T> for WriteGuard<'_, T> {
 }
 
 impl<T> WriteGuard<'_, T> {
-    /// Borrow a [`nk_kcore::LockWitness`] proving this `PushLock<T>` instance is held.
+    /// Borrow a [`crate::lib::kcore::LockWitness`] proving this `PushLock<T>` instance is held.
     #[inline]
-    pub(crate) fn witness(&self) -> nk_kcore::LockWitness<'_, T> {
-        nk_kcore::LockWitness::from_guard(self)
+    pub(crate) fn witness(&self) -> crate::lib::kcore::LockWitness<'_, T> {
+        crate::lib::kcore::LockWitness::from_guard(self)
     }
 
     /// Split a mutable guard into `(&mut T, LockWitness<'_, T>)` so callers
     /// can mutate the payload while passing the lock witness to weak upgrades.
     #[inline]
-    pub(crate) fn split_mut(&mut self) -> (&mut T, nk_kcore::LockWitness<'_, T>) {
+    pub(crate) fn split_mut(&mut self) -> (&mut T, crate::lib::kcore::LockWitness<'_, T>) {
         let id = core::ptr::from_ref(self.lock).addr();
         // SAFETY: exclusive hold prevents concurrent readers and writers for
         // the returned borrow lifetime.
         let value = unsafe { &mut *self.lock.value.get() };
         // SAFETY: holding `&mut WriteGuard` proves this `PushLock` (`id`) is held.
-        let witness = unsafe { nk_kcore::LockWitness::from_raw_id(id) };
+        let witness = unsafe { crate::lib::kcore::LockWitness::from_raw_id(id) };
         (value, witness)
     }
 }
@@ -1121,9 +1121,9 @@ mod embedded_tests {
     use super::super::stress;
     use crate::kcore::mutex::{enter_critical_region, leave_critical_region};
     use crate::kcore::thread;
+    use crate::lib::executive::pushlock::{LOCKED, SHARE_SHIFT, WAITING};
     use crate::test::Slot;
     use core::sync::atomic::AtomicU32;
-    use nk_executive::pushlock::{LOCKED, SHARE_SHIFT, WAITING};
 
     /// The lock under test, as a driver would keep it: a word of its own.
     static LOCK: Slot<EX_PUSH_LOCK> = Slot::new();

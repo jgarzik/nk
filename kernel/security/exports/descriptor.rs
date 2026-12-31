@@ -88,7 +88,7 @@ pub(crate) unsafe extern "C" fn SeQuerySecurityDescriptorInfo(
 /// [`SeSetSecurityDescriptorInfo`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-sesetsecuritydescriptorinfo):
 /// replace the parts of an object's descriptor that `information`
 /// names with those of `modification`, by the rules of
-/// `nk_security::descriptor`.
+/// `crate::lib::security::descriptor`.
 ///
 /// # Safety
 /// `information` points to a 32-bit value; `modification` is a

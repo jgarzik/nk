@@ -7,11 +7,11 @@
 //! `\PowerPort` to exchange power-setting and policy notifications with the
 //! kernel power manager.
 
+use crate::lib::kcore::BootOnce;
 use crate::object::handle;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::ffi::c_void;
-use nk_kcore::BootOnce;
 use nk_ntabi::alpc::{LPC_CONNECTION_REQUEST, LPC_PORT_CLOSED, LPC_REQUEST, PORT_MESSAGE};
 use nk_ntabi::ob::{OBJ_CASE_INSENSITIVE, OBJ_KERNEL_HANDLE, OBJ_PERMANENT};
 use nk_ntabi::status::*;

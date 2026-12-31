@@ -6,6 +6,7 @@
 #![deny(unsafe_code)]
 
 use super::{job, process, session, user};
+use crate::lib::object::handles::Attributes;
 pub(super) use crate::object::handle;
 pub(super) use crate::object::object::ObRef;
 pub(super) use crate::syscall::capture;
@@ -14,7 +15,6 @@ use alloc::vec::Vec;
 pub(super) use core::mem::size_of;
 use nk_ntabi::ob::OBJ_INHERIT;
 use nk_ntabi::status::*;
-use nk_object::handles::Attributes;
 
 const PROCESS_CREATE_FLAGS_INHERIT_HANDLES: u32 = 0x0000_0004;
 /// Windows `PROCESS_CREATE_FLAGS_CREATE_SESSION` (`ntdll!RtlCreateUserProcessEx`
@@ -199,10 +199,11 @@ pub(super) fn create_user_process_core(
             crate::security::token::TokenAssignPrimary,
         >(nk_ntabi::ob::Handle::from_u64(th), rq)?
         .into_inner();
-        if r.token().token_type != nk_security::token::TokenType::Primary {
+        if r.token().token_type != crate::lib::security::token::TokenType::Primary {
             return Err(nk_ntabi::nt_err!(STATUS_BAD_TOKEN_TYPE));
         }
-        let priv_ok = rq.has_privilege(nk_security::token::SE_ASSIGNPRIMARYTOKEN_PRIVILEGE);
+        let priv_ok =
+            rq.has_privilege(crate::lib::security::token::SE_ASSIGNPRIMARYTOKEN_PRIVILEGE);
         if !priv_ok {
             let assignable = crate::kcore::thread::CurrentThread::get()
                 .and_then(|t| t.effective_token())
@@ -238,7 +239,7 @@ pub(super) fn create_user_process_core(
     }
 
     let initial_session_id = if (process_flags & PROCESS_CREATE_FLAGS_CREATE_SESSION) != 0 {
-        rq.require_privilege(nk_security::token::SE_TCB_PRIVILEGE)?;
+        rq.require_privilege(crate::lib::security::token::SE_TCB_PRIVILEGE)?;
         session::alloc_session_id()
     } else if let Some(ref tr) = token_ref {
         tr.session_id()

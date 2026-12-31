@@ -4,8 +4,8 @@
 
 use super::super::harderror;
 use crate::kcore::thread::CurrentThread;
+use crate::lib::executive::harderror::HardError;
 use crate::syscall::capture::{HardErrorStrings, PreviousMode, Requestor, ddi};
-use nk_executive::harderror::HardError;
 use nk_ntabi::harderror::MAXIMUM_HARDERROR_PARAMETERS;
 use nk_ntabi::io::UNICODE_STRING;
 use nk_ntabi::status::{NTSTATUS, STATUS_INVALID_PARAMETER_2, STATUS_SUCCESS, into_status};

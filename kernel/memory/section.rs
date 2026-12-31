@@ -24,13 +24,13 @@
 use super::pfn::{self, Guard, PfnLock};
 use super::pool::PoolArc;
 use super::{PAGE_SIZE, Pfn, ProtoPte, pool};
+use crate::lib::kcore::{LockedCell, PeekPtr, PeekU64};
+use crate::lib::memory::pte::Proto;
+use crate::lib::memory::section::{self as rule, SUBSECTION_PAGES, flag};
 use crate::object::object::{self, ObRef, SECTION_TYPE};
 use core::ffi::c_void;
 use core::mem::ManuallyDrop;
 use core::ptr::NonNull;
-use nk_kcore::{LockedCell, PeekPtr, PeekU64};
-use nk_memory::pte::Proto;
-use nk_memory::section::{self as rule, SUBSECTION_PAGES, flag};
 use nk_ntabi::io::{FILE_OBJECT, SECTION_OBJECT_POINTERS};
 use nk_ntabi::status::*;
 
@@ -667,10 +667,10 @@ pub(super) fn purge_backing_control_area(ca: CaRef) {
                             let loc = pfn::frames(&mut g).db.get(frame).location();
                             let listed = matches!(
                                 loc,
-                                nk_memory::pfn::Location::Standby
-                                    | nk_memory::pfn::Location::Modified
-                                    | nk_memory::pfn::Location::ModifiedNoWrite
-                                    | nk_memory::pfn::Location::Bad
+                                crate::lib::memory::pfn::Location::Standby
+                                    | crate::lib::memory::pfn::Location::Modified
+                                    | crate::lib::memory::pfn::Location::ModifiedNoWrite
+                                    | crate::lib::memory::pfn::Location::Bad
                             );
                             if listed && let Ok((_, orig)) = pfn::frames(&mut g).db.release(frame) {
                                 pfn::give_back_released(&mut g, frame);
@@ -1162,7 +1162,9 @@ pub(crate) fn subsection_or<'g>(
 
 /// The subsection whose prototype PTE array holds `backing`, and the
 /// index in it.
-pub(super) fn locate_proto(backing: nk_memory::pfn::ProtoBacking) -> (*mut Subsection, usize) {
+pub(super) fn locate_proto(
+    backing: crate::lib::memory::pfn::ProtoBacking,
+) -> (*mut Subsection, usize) {
     let original = backing.original_pte();
     let proto = backing.pte();
     let Proto::Subsection(ss) = Proto::decode(original) else {

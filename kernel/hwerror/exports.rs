@@ -8,8 +8,8 @@ use super::{
 };
 use crate::foreign::ForeignSlice;
 use crate::kcore::{bugcheck, time};
+use crate::lib::hwerror::{Packet, Routines};
 use core::ffi::c_void;
-use nk_hwerror::{Packet, Routines};
 use nk_ntabi::ex::GUID;
 use nk_ntabi::status::{NTSTATUS, STATUS_INVALID_PARAMETER, STATUS_SUCCESS};
 use nk_ntabi::whea::{
@@ -33,7 +33,7 @@ pub(crate) unsafe extern "C" fn WheaAddErrorSourceDeviceDriverV1(
     }
     // SAFETY: `config` is non-null and readable per caller contract; copy by value.
     let v1 = unsafe { config.read_unaligned() };
-    match nk_hwerror::v2_of_v1(&v1, max_data_length) {
+    match crate::lib::hwerror::v2_of_v1(&v1, max_data_length) {
         Ok(v2) => add_device_driver(DriverContext(context), &v2, num_buffers),
         Err(status) => status,
     }
@@ -121,7 +121,7 @@ pub(crate) unsafe extern "C" fn WheaInitializeRecordHeader(
     if header.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    let fresh = nk_hwerror::record_header(time::system_time(), next_record_id());
+    let fresh = crate::lib::hwerror::record_header(time::system_time(), next_record_id());
     // SAFETY: `header` is non-null and writable per caller contract.
     unsafe { header.write_unaligned(fresh) };
     STATUS_SUCCESS
@@ -273,7 +273,7 @@ pub(crate) unsafe extern "C" fn WheaReportHwError(packet: *const WHEA_ERROR_PACK
     let head = unsafe { packet.read_unaligned() };
     let (id, kind) = (head.ErrorSourceId, head.ErrorSourceType);
     let found_kind = SOURCES.lock().table.started(id).map(|s| s.kind);
-    match nk_hwerror::packet(head.ErrorSeverity, head.Flags, found_kind.is_some()) {
+    match crate::lib::hwerror::packet(head.ErrorSeverity, head.Flags, found_kind.is_some()) {
         Packet::Status(status) => status,
         Packet::NoSourceStop => bugcheck::stop(
             0x122,

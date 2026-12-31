@@ -23,7 +23,7 @@ pub(crate) unsafe extern "C" fn _local_unwind(frame: u64, target: u64) -> ! {
 /// around the frame's program counter, innermost first, and unwinds to
 /// the block of the first that accepts. Unwinding, it runs the
 /// `__finally` blocks of the scopes being left. The scope table and its
-/// search are `nk_unwind::scope`.
+/// search are `crate::lib::unwind::scope`.
 ///
 /// # Safety
 /// Called by the dispatcher, or by a driver's own handler passing on

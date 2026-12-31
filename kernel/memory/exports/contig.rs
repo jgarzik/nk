@@ -4,8 +4,8 @@
 
 use super::super::PAGE_SIZE;
 use super::super::contig::*;
+use crate::lib::memory::protect;
 use core::ffi::c_void;
-use nk_memory::protect;
 
 /// [`MmAllocateContiguousNodeMemory`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-mmallocatecontiguousnodememory).
 /// `protect` is `PAGE_READWRITE`, alone or with a caching modifier; an
@@ -97,7 +97,7 @@ pub(crate) extern "C" fn MmAllocateNonCachedMemory(number_of_bytes: usize) -> *m
     let Some(mapping) = super::super::map::KernelMapping::map_contiguous(
         frames.pa(),
         pages,
-        nk_memory::pt::Prot::DEVICE,
+        crate::lib::memory::pt::Prot::DEVICE,
     ) else {
         return core::ptr::null_mut();
     };

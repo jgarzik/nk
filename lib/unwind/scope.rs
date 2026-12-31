@@ -7,7 +7,7 @@
 //! only decides which records apply and what each asks for; calling the
 //! filter or the `__finally` block is the kernel's business.
 
-use crate::{UnwindError, u32_at};
+use crate::lib::unwind::{UnwindError, u32_at};
 
 /// Size of one scope record.
 pub const RECORD_SIZE: usize = 16;

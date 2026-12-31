@@ -4,6 +4,7 @@
 //! The services run here with kernel previous mode: no access check is
 //! made and the handles are the system process's.
 
+use crate::lib::bootinfo::BootInfo;
 use crate::syscall::nt::{
     NtAlpcAcceptConnectPort, NtAlpcConnectPort, NtAlpcConnectPortEx, NtAlpcCreatePort,
     NtAlpcSendWaitReceivePort, NtAlpcSetInformation, NtClose, NtCreateIoCompletion,
@@ -14,7 +15,6 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::ffi::c_void;
 use core::ptr::{null, null_mut};
-use nk_bootinfo::BootInfo;
 use nk_ntabi::alpc::{
     ALPC_ASSOCIATE_COMPLETION_PORT_INFORMATION, ALPC_MSGFLG_RELEASE_MESSAGE,
     ALPC_MSGFLG_SYNC_REQUEST, ALPC_PORFLG_WAITABLE_PORT, ALPC_PORT_ASSOCIATE_COMPLETION_PORT,
@@ -790,7 +790,7 @@ fn pending_request() -> Result<(), &'static str> {
 /// specific right names it. The server here is the system's token at
 /// high integrity, as the measured server was.
 fn requirements() -> Result<(), &'static str> {
-    use nk_security::token::{SECURITY_MANDATORY_HIGH_RID, Token};
+    use crate::lib::security::token::{SECURITY_MANDATORY_HIGH_RID, Token};
     const MET: &[&str] = &[
         "D:(A;;0x1;;;SY)",
         "D:(A;;0x1;;;WD)",
@@ -822,11 +822,11 @@ fn requirements() -> Result<(), &'static str> {
         "D:(D;;0x1;;;BA)(A;;0x1;;;SY)",
     ];
     let judge = |sddl: &str| -> Result<bool, &'static str> {
-        let block = nk_security::sddl::parse(sddl).map_err(|_| {
+        let block = crate::lib::security::sddl::parse(sddl).map_err(|_| {
             kprintln!("alpc.connect.requirements: {sddl} does not parse");
             "the SDDL does not parse"
         })?;
-        let parts = nk_security::parse_relative(&block).ok_or("no descriptor")?;
+        let parts = crate::lib::security::parse_relative(&block).ok_or("no descriptor")?;
         let mut server = Token::system();
         server.set_integrity_level(SECURITY_MANDATORY_HIGH_RID);
         Ok(crate::alpc::server_meets(server, &parts))
@@ -849,10 +849,10 @@ fn requirements() -> Result<(), &'static str> {
     // right), whereas `NO_READ_UP` against Medium IL denies it.
     {
         let judge_low = |sddl: &str| -> Result<bool, &'static str> {
-            let block = nk_security::sddl::parse(sddl).map_err(|_| "low SDDL parse")?;
-            let parts = nk_security::parse_relative(&block).ok_or("no low descriptor")?;
+            let block = crate::lib::security::sddl::parse(sddl).map_err(|_| "low SDDL parse")?;
+            let parts = crate::lib::security::parse_relative(&block).ok_or("no low descriptor")?;
             let mut server = Token::system();
-            server.set_integrity_level(nk_security::token::SECURITY_MANDATORY_LOW_RID);
+            server.set_integrity_level(crate::lib::security::token::SECURITY_MANDATORY_LOW_RID);
             Ok(crate::alpc::server_meets(server, &parts))
         };
         for sddl in [
@@ -874,12 +874,13 @@ fn requirements() -> Result<(), &'static str> {
     // AppContainer server token (measured on Windows 10 19045.2006):
     // requires BOTH Pass 1 (user/group) and Pass 2 (`AC` or package SID).
     {
-        let pkg_sid_raw = nk_security::sddl::parse_sid("S-1-15-2-100-200-300-400-500-600-700")
-            .map_err(|_| "pkg sid parse")?;
-        let pkg_sid = nk_security::Sid::from_vec(pkg_sid_raw).ok_or("pkg sid valid")?;
+        let pkg_sid_raw =
+            crate::lib::security::sddl::parse_sid("S-1-15-2-100-200-300-400-500-600-700")
+                .map_err(|_| "pkg sid parse")?;
+        let pkg_sid = crate::lib::security::Sid::from_vec(pkg_sid_raw).ok_or("pkg sid valid")?;
         let judge_ac = |sddl: &str| -> Result<bool, &'static str> {
-            let block = nk_security::sddl::parse(sddl).map_err(|_| "ac SDDL parse")?;
-            let parts = nk_security::parse_relative(&block).ok_or("no ac descriptor")?;
+            let block = crate::lib::security::sddl::parse(sddl).map_err(|_| "ac SDDL parse")?;
+            let parts = crate::lib::security::parse_relative(&block).ok_or("no ac descriptor")?;
             let mut server = Token::system();
             server.is_appcontainer = true;
             server.package_sid = Some(pkg_sid.clone());
@@ -920,8 +921,10 @@ fn requirements() -> Result<(), &'static str> {
         if unsafe { NtAlpcCreatePort(&raw mut srv, &raw const poa, null()) } != STATUS_SUCCESS {
             return Err("NtAlpcCreatePort(ConnExReqTest) failed");
         }
-        let sd_ok = nk_security::sddl::parse("D:(A;;0x1;;;SY)").map_err(|_| "sd_ok parse")?;
-        let sd_bad = nk_security::sddl::parse("D:(A;;0x1;;;LS)").map_err(|_| "sd_bad parse")?;
+        let sd_ok =
+            crate::lib::security::sddl::parse("D:(A;;0x1;;;SY)").map_err(|_| "sd_ok parse")?;
+        let sd_bad =
+            crate::lib::security::sddl::parse("D:(A;;0x1;;;LS)").map_err(|_| "sd_bad parse")?;
         let mut cli_bad = Handle::NULL;
         // SAFETY: kernel stack pointers; async connect (`flags = 0`).
         let st_bad = unsafe {

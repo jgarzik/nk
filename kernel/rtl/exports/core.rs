@@ -45,8 +45,9 @@ pub(crate) unsafe extern "C" fn RtlInitUnicodeString(
     } else {
         // The scan stops at the longest length the function can report.
         // SAFETY: the caller guarantees a terminator, and every unit before it is readable.
-        let chars = unsafe { crate::arch::bytes::scan16(source, 0, nk_rtl::MAX_INIT_LENGTH / 2) };
-        nk_rtl::init_unicode_lengths(chars)
+        let chars =
+            unsafe { crate::arch::bytes::scan16(source, 0, crate::lib::rtl::MAX_INIT_LENGTH / 2) };
+        crate::lib::rtl::init_unicode_lengths(chars)
     };
     // SAFETY: the caller guarantees `destination` is writable.
     unsafe {
@@ -132,9 +133,9 @@ pub(crate) unsafe extern "C" fn RtlGetVersion(info: *mut RTL_OSVERSIONINFOEXW) -
 
 /// [`RtlNtStatusToDosErrorNoTeb`](https://learn.microsoft.com/en-us/windows/win32/api/winternl/nf-winternl-rtlntstatustodoserror):
 /// the Windows error code for `status`, verified across all 2^32 status codes
-/// against Windows 10 19045.2006 (`oracle/user/doserror.txt`, `nk_rtl::doserror`).
+/// against Windows 10 19045.2006 (`oracle/user/doserror.txt`, `crate::lib::rtl::doserror`).
 pub(crate) extern "C" fn RtlNtStatusToDosErrorNoTeb(status: NTSTATUS) -> u32 {
-    nk_rtl::doserror::dos_error(status.cast_unsigned())
+    crate::lib::rtl::doserror::dos_error(status.cast_unsigned())
 }
 
 /// [`RtlIsStateSeparationEnabled`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-rtlisstateseparationenabled):
@@ -184,7 +185,7 @@ pub(crate) extern "C" fn VerSetConditionMask(
     type_mask: u32,
     condition: u8,
 ) -> u64 {
-    nk_rtl::version::set_condition_mask(condition_mask, type_mask, condition)
+    crate::lib::rtl::version::set_condition_mask(condition_mask, type_mask, condition)
 }
 
 /// [`RtlVerifyVersionInfo`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-rtlverifyversioninfo):
@@ -203,7 +204,7 @@ pub(crate) unsafe extern "C" fn RtlVerifyVersionInfo(
     }
     // SAFETY: checked non-null; per the contract.
     let info = unsafe { version_info.read_unaligned() };
-    let asked = nk_rtl::version::OsVersion {
+    let asked = crate::lib::rtl::version::OsVersion {
         major: info.dwMajorVersion,
         minor: info.dwMinorVersion,
         build: info.dwBuildNumber,
@@ -213,8 +214,8 @@ pub(crate) unsafe extern "C" fn RtlVerifyVersionInfo(
         suite_mask: info.wSuiteMask,
         product_type: info.wProductType,
     };
-    if nk_rtl::version::verify_version_info(
-        nk_rtl::version::NK_OS_VERSION,
+    if crate::lib::rtl::version::verify_version_info(
+        crate::lib::rtl::version::NK_OS_VERSION,
         asked,
         type_mask,
         condition_mask,
@@ -227,7 +228,7 @@ pub(crate) unsafe extern "C" fn RtlVerifyVersionInfo(
 
 /// `RtlDeriveCapabilitySidsFromName` (exported, not documented): the
 /// group SID and the capability SID of the capability named `name`
-/// (`nk_security::capability`), written into the caller's buffers. A missing
+/// (`crate::lib::security::capability`), written into the caller's buffers. A missing
 /// argument is a fast fail, as on Windows.
 ///
 /// # Safety
@@ -246,9 +247,9 @@ pub(crate) unsafe extern "C" fn RtlDeriveCapabilitySidsFromName(
     // SAFETY: per the contract.
     let upper: alloc::vec::Vec<u16> = unsafe { copy_unicode(name) }
         .into_iter()
-        .map(nk_rtl::upcase::upcase_char)
+        .map(crate::lib::rtl::upcase::upcase_char)
         .collect();
-    let (group, capability) = nk_security::capability::derive(&upper);
+    let (group, capability) = crate::lib::security::capability::derive(&upper);
     // SAFETY: caller guarantees `group_sid` is writable for `GROUP_SID_ROOM` bytes.
     unsafe { group_sid.write_bytes(0, GROUP_SID_ROOM) };
     // SAFETY: caller guarantees `capability_sid` is writable for `CAPABILITY_SID_ROOM` bytes.
@@ -452,7 +453,7 @@ pub(crate) unsafe extern "C" fn RtlGenerateClass5Guid(
     }
     // SAFETY: per the contract.
     let ns = unsafe { namespace_guid.read_unaligned() };
-    let mut hasher = nk_rtl::version::Sha1::new();
+    let mut hasher = crate::lib::rtl::version::Sha1::new();
     hasher.update(&ns.Data1.to_be_bytes());
     hasher.update(&ns.Data2.to_be_bytes());
     hasher.update(&ns.Data3.to_be_bytes());
@@ -472,7 +473,8 @@ pub(crate) unsafe extern "C" fn RtlGenerateClass5Guid(
             off += take;
         }
     }
-    let (data1, data2, data3, data4) = nk_rtl::version::finish_class5_guid(hasher.finalize());
+    let (data1, data2, data3, data4) =
+        crate::lib::rtl::version::finish_class5_guid(hasher.finalize());
     // SAFETY: per the contract.
     unsafe {
         guid_out.write_unaligned(nk_ntabi::rtl::GUID {
@@ -755,7 +757,7 @@ pub(crate) unsafe extern "C" fn RtlCopyMemoryNonTemporal(
 pub(crate) unsafe extern "C" fn RtlCrc32(buffer: *const u8, size: usize, initial_crc: u32) -> u32 {
     // SAFETY: per the contract.
     let bytes = (0..size).map(|at| unsafe { buffer.wrapping_add(at).read() });
-    nk_rtl::crc::crc32c(bytes, initial_crc)
+    crate::lib::rtl::crc::crc32c(bytes, initial_crc)
 }
 
 /// [`RtlCrc64`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-rtlcrc64):
@@ -771,7 +773,7 @@ pub(crate) unsafe extern "C" fn RtlCrc64(buffer: *const u8, size: usize, initial
     let Some(view) = (unsafe { crate::foreign::ForeignSlice::from_raw(buffer, size) }) else {
         return initial_crc;
     };
-    nk_rtl::crc::crc64(&view, initial_crc)
+    crate::lib::rtl::crc::crc64(&view, initial_crc)
 }
 
 /// [`RtlCopyString`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-rtlcopystring):
@@ -878,7 +880,7 @@ pub(crate) unsafe extern "C" fn RtlFormatMessage(
     };
     let _ = arguments_are_an_array;
     let mut oom = false;
-    nk_rtl::message::format_message(
+    crate::lib::rtl::message::format_message(
         &src_units,
         ignore_inserts != 0 || arguments.is_null(),
         |idx, sink| {
@@ -959,7 +961,7 @@ pub(crate) unsafe extern "C" fn RtlFormatMessage(
 /// `RtlIsNonEmptyDirectoryReparsePointAllowed` (`ntifs.h`): whether a
 /// non-empty directory may carry `reparse_tag`.
 pub(crate) extern "C" fn RtlIsNonEmptyDirectoryReparsePointAllowed(reparse_tag: u32) -> u8 {
-    u8::from(nk_rtl::tag_allowed_when_not_empty(reparse_tag))
+    u8::from(crate::lib::rtl::tag_allowed_when_not_empty(reparse_tag))
 }
 
 /// [`RtlGetNonVolatileToken`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-rtlgetnonvolatiletoken):
@@ -1020,7 +1022,7 @@ pub(crate) unsafe extern "C" fn RtlFillNonVolatileMemory(
 /// translate a `SECURITY_STATUS` (`SEC_E_*` / `SEC_I_*`) code to its
 /// `NTSTATUS` equivalent (`ksecdd.sys`).
 pub(crate) extern "C" fn RtlMapSecurityErrorToNtStatus(security_error: i32) -> NTSTATUS {
-    nk_rtl::doserror::map_security_error(security_error)
+    crate::lib::rtl::doserror::map_security_error(security_error)
 }
 
 /// [`RtlUnicodeStringToInt64`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-rtlunicodestringtoint64):
@@ -1049,7 +1051,7 @@ pub(crate) unsafe extern "C" fn RtlUnicodeStringToInt64(
         // SAFETY: `at` is below `length`, within the caller's buffer.
         unsafe { us.Buffer.wrapping_add(at).read_unaligned() }
     };
-    match nk_rtl::convert::unicode_to_int64(length, unit, base) {
+    match crate::lib::rtl::convert::unicode_to_int64(length, unit, base) {
         Some((v, consumed)) => {
             // SAFETY: caller guarantees `value` is writable.
             unsafe { value.write_unaligned(v) };
@@ -1111,29 +1113,29 @@ pub(crate) unsafe extern "C" fn RtlCreateSystemVolumeInformationFolder(
     // Build a SECURITY_DESCRIPTOR granting FILE_ALL_ACCESS (0x001F_01FF) to
     // NT AUTHORITY\SYSTEM with OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE (0x03).
     let mut dacl = [0u8; 64];
-    dacl[0] = nk_security::ACL_REVISION;
+    dacl[0] = crate::lib::security::ACL_REVISION;
     #[expect(
         clippy::cast_possible_truncation,
         reason = "dacl is a 64-byte stack buffer"
     )]
     let dacl_size = dacl.len() as u16;
     dacl[2..4].copy_from_slice(&dacl_size.to_le_bytes());
-    if nk_security::add_access_allowed_ex(
+    if crate::lib::security::add_access_allowed_ex(
         &mut dacl,
-        u32::from(nk_security::ACL_REVISION),
+        u32::from(crate::lib::security::ACL_REVISION),
         0x03,
         0x001F_01FF,
-        &nk_security::token::LOCAL_SYSTEM,
+        &crate::lib::security::token::LOCAL_SYSTEM,
     )
     .is_err()
     {
         return nk_ntabi::status::STATUS_INVALID_ACL;
     }
-    let Some(acl) = nk_security::Acl::from_vec(dacl.to_vec()) else {
+    let Some(acl) = crate::lib::security::Acl::from_vec(dacl.to_vec()) else {
         return nk_ntabi::status::STATUS_INVALID_ACL;
     };
     let sd_copies = crate::security::Copies {
-        control: nk_security::SE_DACL_PRESENT,
+        control: crate::lib::security::SE_DACL_PRESENT,
         owner: None,
         group: None,
         sacl: None,

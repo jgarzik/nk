@@ -1,5 +1,5 @@
 //! Bitmaps. The header and the buffer are the driver's memory; the
-//! rules are `nk_rtl::bitmap`, which is handed the buffer to read and
+//! rules are `crate::lib::rtl::bitmap`, which is handed the buffer to read and
 //! write through raw pointers ([`Driver`]). Nothing is kept here. The
 //! caller serialises the calls on one bitmap, as on Windows, except the
 //! interlocked ones, which change a `ULONG` at a time atomically.
@@ -10,7 +10,7 @@ use core::sync::atomic::{AtomicU32, AtomicU64};
 use nk_ntabi::rtl::{RTL_BITMAP, RTL_BITMAP_EX};
 
 pub(super) mod adapter {
-    use nk_rtl::bitmap::{Bits, Bits64};
+    use crate::lib::rtl::bitmap::{Bits, Bits64};
 
     /// A driver's 32-bit bitmap buffer with a hard byte bound.
     ///
@@ -70,7 +70,7 @@ pub(super) mod adapter {
         }
     }
 
-    /// Thin `nk_rtl::bitmap::Bits64` adapter over a driver-owned `RTL_BITMAP_EX` buffer.
+    /// Thin `crate::lib::rtl::bitmap::Bits64` adapter over a driver-owned `RTL_BITMAP_EX` buffer.
     ///
     /// # Invariants
     /// - `ptr` is valid for unaligned `u64` reads/writes of `len_words` elements

@@ -19,7 +19,7 @@
 //! - Message-signalled interrupts are not claimed: the vectors are the
 //!   hardware layer's to give out.
 
-use crate::resources::*;
+use crate::lib::pnp::resources::*;
 use alloc::vec::Vec;
 
 /// The kinds of numbers devices compete for.

@@ -6,7 +6,7 @@
 //! bounds) so downstream security code operates on structurally sound values
 //! without re-validating or panicking on short slices.
 
-use crate::{
+use crate::lib::security::{
     Invalid, Parts, SID_MAX_SUB_AUTHORITIES, acl_header, acl_used, parse_relative, sid, valid_sid,
 };
 use alloc::vec;
@@ -66,7 +66,7 @@ impl<'a> SidRef<'a> {
     }
 
     /// Clone into an owned [`Sid`].
-    pub fn to_owned_sid(&self) -> Sid {
+    pub fn to_owned_sid(self) -> Sid {
         Sid(self.0.to_vec())
     }
 }
@@ -267,7 +267,7 @@ impl<'a> AclRef<'a> {
     }
 
     /// Clone into an owned [`Acl`].
-    pub fn to_owned_acl(&self) -> Acl {
+    pub fn to_owned_acl(self) -> Acl {
         Acl(self.0.to_vec())
     }
 }
@@ -392,7 +392,7 @@ pub struct SecurityDescriptor(Vec<u8>);
 impl SecurityDescriptor {
     /// Validate and adopt a self-relative security descriptor byte buffer.
     pub fn from_vec(bytes: Vec<u8>) -> Option<Self> {
-        if !crate::valid_relative_sd(&bytes, 0) {
+        if !crate::lib::security::valid_relative_sd(&bytes, 0) {
             return None;
         }
         let parts = parse_relative(&bytes)?;
@@ -402,7 +402,7 @@ impl SecurityDescriptor {
 
     /// Validate and clone a self-relative security descriptor from `bytes`.
     pub fn from_slice(bytes: &[u8]) -> Option<Self> {
-        if !crate::valid_relative_sd(bytes, 0) {
+        if !crate::lib::security::valid_relative_sd(bytes, 0) {
             return None;
         }
         let parts = parse_relative(bytes)?;
@@ -468,7 +468,7 @@ impl TryFrom<&[u8]> for SecurityDescriptor {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{RELATIVE_HEADER, SE_SELF_RELATIVE, SECURITY_DESCRIPTOR_REVISION};
+    use crate::lib::security::{RELATIVE_HEADER, SE_SELF_RELATIVE, SECURITY_DESCRIPTOR_REVISION};
 
     #[test]
     fn security_descriptor_rejects_header_overlapping_and_unaligned_offsets() {
@@ -543,8 +543,8 @@ mod tests {
         assert_eq!(sid.clone().into_bytes(), raw_sid);
 
         // Acl / AclRef constructors, accessors, Deref, AsRef, TryFrom, PartialEq.
-        let mut raw_acl = [0u8; crate::ACL_HEADER];
-        raw_acl[0] = crate::ACL_REVISION;
+        let mut raw_acl = [0u8; crate::lib::security::ACL_HEADER];
+        raw_acl[0] = crate::lib::security::ACL_REVISION;
         raw_acl[2] = raw_acl.len() as u8;
         let acl_ref = AclRef::try_from(raw_acl.as_slice()).unwrap();
         assert_eq!(acl_ref.as_bytes(), raw_acl.as_slice());
@@ -569,7 +569,7 @@ mod tests {
 
         // SecurityDescriptor constructors, accessors, Deref, AsRef, TryFrom.
         let parts = Parts::new(
-            crate::SE_DACL_PRESENT,
+            crate::lib::security::SE_DACL_PRESENT,
             Some(sid.as_sid_ref()),
             Some(sid.as_sid_ref()),
             None,

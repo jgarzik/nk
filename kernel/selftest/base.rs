@@ -3,9 +3,9 @@
 
 #![deny(unsafe_code)]
 
+use crate::lib::bootinfo::BootInfo;
 use crate::test::{Group, Report};
 use crate::{arch, hal, kcore, memory};
-use nk_bootinfo::BootInfo;
 
 pub(super) static GROUP: Group = Group {
     names: &[

@@ -49,13 +49,13 @@ pub(super) fn start(period: u64, _frequency: u64) {
 }
 
 /// The clock interrupt was taken: set the next one
-/// (`nk_hal::arm::next_tick`).
+/// (`crate::lib::hal::arm::next_tick`).
 pub(crate) fn next(period: u64) {
     let now = super::counter();
     let last: u64;
     // SAFETY: reading this processor's timer compare value: when the
     // interrupt being handled was due.
     unsafe { asm!("mrs {}, cntv_cval_el0", out(reg) last, options(nomem, nostack)) };
-    let due = nk_hal::arm::next_tick(last, period, now);
+    let due = crate::lib::hal::arm::next_tick(last, period, now);
     arm(due);
 }

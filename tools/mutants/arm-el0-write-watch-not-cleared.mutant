@@ -2,5 +2,5 @@
 scenario: aarch64
 fails: user.vm
 file: lib/memory/pt.rs
-replace:             entry | (1 << 7) | crate::pte::ARM64_WW_BIT
+replace:             entry | (1 << 7) | crate::lib::memory::pte::ARM64_WW_BIT
 with:             entry

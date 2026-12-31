@@ -2,10 +2,10 @@
 //! same calls as the conformance driver `nkc-rtl` makes, and the values
 //! its source predicts of Windows.
 
+use crate::lib::bootinfo::BootInfo;
 use crate::test::{Group, Report};
 use alloc::vec::Vec;
 use core::ffi::CStr;
-use nk_bootinfo::BootInfo;
 use nk_ntabi::io::UNICODE_STRING;
 use nk_ntabi::rtl::{ANSI_STRING, UNICODE_PREFIX_TABLE, UNICODE_PREFIX_TABLE_ENTRY};
 
@@ -678,13 +678,13 @@ fn guid() -> Result<(), &'static str> {
 
 /// Room for the largest SID, aligned as one is.
 #[repr(C, align(4))]
-struct SidRoom([u8; nk_security::SID_MAX_SIZE]);
+struct SidRoom([u8; crate::lib::security::SID_MAX_SIZE]);
 
 impl SidRoom {
     /// S-1-`authority`-`subs`, built the way a driver builds one.
     fn new(authority: u8, subs: &[u32]) -> Self {
         use crate::security::exports::{RtlInitializeSid, RtlSubAuthoritySid};
-        let mut room = Self([0xEE; nk_security::SID_MAX_SIZE]);
+        let mut room = Self([0xEE; crate::lib::security::SID_MAX_SIZE]);
         let value = [0, 0, 0, 0, 0, authority];
         // SAFETY: the room holds the largest SID; no caller passes more
         // than fifteen sub-authorities.
@@ -711,7 +711,7 @@ fn sid() -> Result<(), &'static str> {
     // SAFETY: every SID is in room for the largest one, or is one of
     // the kernel's own.
     unsafe {
-        let mut room = SidRoom([0xEE; nk_security::SID_MAX_SIZE]);
+        let mut room = SidRoom([0xEE; crate::lib::security::SID_MAX_SIZE]);
         let nt = [0u8, 0, 0, 0, 0, 5];
         let one = room.0.as_mut_ptr();
         if RtlLengthRequiredSid(2) != 16 || RtlInitializeSid(one, nt.as_ptr(), 2) != 0 {
@@ -758,7 +758,7 @@ fn sid() -> Result<(), &'static str> {
         if valid != [1, 0, 0, 1, 0] {
             return Err("RtlValidSid judged a SID wrongly");
         }
-        let mut copy = SidRoom([0xEE; nk_security::SID_MAX_SIZE]);
+        let mut copy = SidRoom([0xEE; crate::lib::security::SID_MAX_SIZE]);
         if RtlCopySid(16, copy.0.as_mut_ptr(), one) != 0
             || RtlEqualSid(copy.at(), one) != 1
             || copy.0[16] != 0xEE

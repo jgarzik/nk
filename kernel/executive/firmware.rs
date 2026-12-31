@@ -8,8 +8,8 @@
 #![allow(non_snake_case)]
 
 pub(super) use crate::kcore::spinlock::{Rank, SpinLock};
+use crate::lib::executive::firmware::{Changed, Provider, Providers};
 pub(super) use crate::object::object::ObRef;
-use nk_executive::firmware::{Changed, Provider, Providers};
 pub(super) use nk_ntabi::status::*;
 pub(super) use nk_ntabi::sysinfo::SYSTEM_FIRMWARE_TABLE_HANDLER;
 

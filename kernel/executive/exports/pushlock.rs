@@ -3,9 +3,9 @@
 #![allow(non_snake_case)]
 
 use super::super::pushlock::*;
+use crate::lib::executive::pushlock::{self, Access};
 use core::cell::UnsafeCell;
 use core::sync::atomic::Ordering;
-use nk_executive::pushlock::{self, Access};
 use nk_ntabi::ex::EX_PUSH_LOCK;
 
 /// `ExAcquirePushLockExclusiveEx`: take the lock for the caller alone,

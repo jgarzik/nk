@@ -2,6 +2,6 @@
 # pool that was told of the port's messages hears no more of them.
 scenario: x86_64
 fails: alpc.completion.associate
-file: lib/alpc/lib.rs
+file: lib/alpc/mod.rs
 replace:         let has_one = p.iocp.is_some();
 with:         let has_one = false;

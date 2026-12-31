@@ -1,14 +1,14 @@
 //! `NtQuerySystemInformationEx` core logic: processor topology relationships,
 //! NUMA node distances, supported processor architectures, and interrupt
-//! steering (`nk_executive::sysinfo_ex`).
+//! steering (`crate::lib::executive::sysinfo_ex`).
 
 #![allow(non_snake_case)]
 #![deny(unsafe_code)]
 
 use crate::kcore::smp;
+use crate::lib::executive::sysinfo_ex::{self as rules, Answer};
 use crate::syscall::capture::Requestor;
 use alloc::vec::Vec;
-use nk_executive::sysinfo_ex::{self as rules, Answer};
 use nk_ntabi::ob::Handle;
 use nk_ntabi::status::{
     NTSTATUS, NtError, STATUS_BUFFER_TOO_SMALL, STATUS_INFO_LENGTH_MISMATCH,
@@ -59,21 +59,21 @@ pub(super) fn query_logical_processor_and_group(
     let topo = smp::topology();
     let online = smp::online_set();
     let mut staged = Vec::new();
-    let (status, needed) = nk_kcore::topology::relationships_multi(
+    let (status, needed) = crate::lib::kcore::topology::relationships_multi(
         &topo,
         &online,
         None,
         relationship,
         output_length,
         |_at, record| match *record {
-            nk_kcore::topology::MultiRecord::NumaNode(e) => {
+            crate::lib::kcore::topology::MultiRecord::NumaNode(e) => {
                 staged.extend_from_slice(nk_pod::as_bytes_slice(core::slice::from_ref(&e)));
             }
-            nk_kcore::topology::MultiRecord::Group { header, infos } => {
+            crate::lib::kcore::topology::MultiRecord::Group { header, infos } => {
                 staged.extend_from_slice(nk_pod::as_bytes_slice(core::slice::from_ref(&header)));
                 staged.extend_from_slice(nk_pod::as_bytes_slice(infos));
             }
-            nk_kcore::topology::MultiRecord::Processor(_) => {}
+            crate::lib::kcore::topology::MultiRecord::Processor(_) => {}
         },
     );
     if status != STATUS_SUCCESS {

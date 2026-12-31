@@ -3,9 +3,9 @@
 #![allow(non_snake_case)]
 
 use super::super::print::*;
+use crate::lib::rtl::format::{format, snprintf_result};
 use adapter::Passed;
 use nk_ntabi::status::{NTSTATUS, STATUS_SUCCESS};
-use nk_rtl::format::{format, snprintf_result};
 
 unsafe extern "C" {
     /// [`DbgPrint`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-dbgprint).
@@ -215,7 +215,7 @@ pub(crate) unsafe extern "C" fn _vsnprintf_s(
         buffer.is_null(),
         format_string.is_null(),
         |i, c| {
-            let b = nk_rtl::codepage::ANSI_1252.from_unicode(c);
+            let b = crate::lib::rtl::codepage::ANSI_1252.encode(c);
             // SAFETY: `print_s` only writes indices `< size` into the caller's buffer.
             unsafe { buffer.wrapping_add(i).write(b) };
         },
@@ -288,7 +288,7 @@ pub(crate) unsafe extern "C" fn _vsnprintf(
     let mut produced = 0;
     format(&mut fmt_chars, false, &mut passed, &mut |c| {
         if produced < count {
-            let b = nk_rtl::codepage::ANSI_1252.from_unicode(c);
+            let b = crate::lib::rtl::codepage::ANSI_1252.encode(c);
             // SAFETY: `produced < count`, within caller's writable `buffer`.
             unsafe { buffer.wrapping_add(produced).write(b) };
         }
@@ -369,7 +369,7 @@ pub(crate) unsafe extern "C" fn vsprintf(
     let mut fmt_chars = unsafe { characters(format_string) };
     let mut produced = 0usize;
     format(&mut fmt_chars, false, &mut passed, &mut |c| {
-        let b = nk_rtl::codepage::ANSI_1252.from_unicode(c);
+        let b = crate::lib::rtl::codepage::ANSI_1252.encode(c);
         // SAFETY: caller guarantees `buffer` is writable for the formatted output plus NUL.
         unsafe { buffer.wrapping_add(produced).write(b) };
         produced += 1;

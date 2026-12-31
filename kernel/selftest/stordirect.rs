@@ -12,19 +12,19 @@
 
 use super::ahcibus::{self, Bus};
 use super::{diskio, storage};
+use crate::lib::bootinfo::BootInfo;
+use crate::lib::disk::answer::Adapter;
+use crate::lib::pnp::resources::{
+    INTERRUPT_LATCHED, INTERRUPT_MESSAGE, MESSAGE_TOKEN, ResourceList, TYPE_INTERRUPT, TYPE_MEMORY,
+    TYPE_PORT,
+};
 use crate::loader;
 use crate::pnp::node::{self, Node, State};
 use crate::pnp::{self, registry};
 use crate::test::{Group, Report};
 use alloc::format;
 use alloc::string::String;
-use nk_bootinfo::BootInfo;
-use nk_disk::answer::Adapter;
 use nk_ntabi::io::DEVICE_OBJECT;
-use nk_pnp::resources::{
-    INTERRUPT_LATCHED, INTERRUPT_MESSAGE, MESSAGE_TOKEN, ResourceList, TYPE_INTERRUPT, TYPE_MEMORY,
-    TYPE_PORT,
-};
 
 pub(super) static GROUP: Group = Group {
     names: &[

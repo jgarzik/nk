@@ -13,7 +13,7 @@
 //! fallback order (exact match, neutral sublanguage, neutral language,
 //! English US, first available).
 
-use crate::DataDir;
+use crate::lib::pe::DataDir;
 
 /// The resource directory's index among the data directories.
 pub const DIR_RESOURCE: usize = 2;

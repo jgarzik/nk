@@ -3,8 +3,8 @@
 
 #![deny(unsafe_code)]
 
+use crate::lib::bootinfo::BootInfo;
 use crate::test::{Group, Report};
-use nk_bootinfo::BootInfo;
 
 static GROUP: Group = Group {
     names: &["ex.callback", "rtl.run-once"],

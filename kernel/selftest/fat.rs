@@ -4,10 +4,10 @@
 //! (`tools/fatdisk.py`) read back as written.
 
 use crate::io::file::{self, OpenRequest};
+use crate::lib::bootinfo::BootInfo;
+use crate::lib::disk::pattern::{self, ORIGINAL, SECTOR};
 use crate::test::{Group, Report};
 use alloc::vec;
-use nk_bootinfo::BootInfo;
-use nk_disk::pattern::{self, ORIGINAL, SECTOR};
 use nk_ntabi::status::*;
 
 pub(super) static GROUP: Group = Group {
@@ -334,7 +334,7 @@ pub(super) fn write() -> Result<(), &'static str> {
                 &raw mut sd_need,
             )
         };
-        let dacl = nk_security::sddl::parse("D:P(A;;FA;;;WD)")
+        let dacl = crate::lib::security::sddl::parse("D:P(A;;FA;;;WD)")
             .map_err(|_| "failed to parse test DACL SDDL")?;
         // SAFETY: `sd_h` is a live kernel handle and `dacl` is a valid self-relative SD.
         let sst = unsafe {
@@ -391,9 +391,10 @@ fn hive() -> Result<(), &'static str> {
     const FILE_NON_DIRECTORY: u32 = 0x60;
     let wide = |text: &str| -> alloc::vec::Vec<u16> { text.encode_utf16().collect() };
     let image = {
-        let mut hive = nk_registry::Hive::new();
+        let mut hive = crate::lib::registry::Hive::new();
         let root = hive.root().map_err(|_| "no hive")?;
-        nk_registry::save::save(&hive, root, 1).map_err(|_| "a hive could not be written")?
+        crate::lib::registry::save::save(&hive, root, 1)
+            .map_err(|_| "a hive could not be written")?
     };
     let directory = |name: &str| {
         let request = OpenRequest {
@@ -614,11 +615,13 @@ pub(crate) fn verify_pagefile_fsrtl_recognized() -> bool {
 ///    `UserSwPte::Pagefile` entries, fault back in and verify modified bytes.
 /// 5. Free memory and tear down cleanly so `fsck.fat` finds the volume clean.
 fn pagefile_proof() -> Result<(), &'static str> {
+    use crate::lib::memory::protect::{
+        MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READONLY, PAGE_READWRITE,
+    };
     use crate::memory;
     use crate::process::process;
     use crate::syscall::zw;
     use core::ffi::c_void;
-    use nk_memory::protect::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READONLY, PAGE_READWRITE};
     use nk_ntabi::io::UNICODE_STRING;
 
     const PF_MIN: i64 = 8 * 1024 * 1024;
@@ -1977,6 +1980,10 @@ fn run_clfs_ktm(r: &mut Report, _info: &BootInfo) {
 
 #[cfg(target_arch = "x86_64")]
 fn clfs_ktm_proof() -> Result<(), &'static str> {
+    use crate::lib::transaction::state::{
+        Outcome, TRANSACTION_NOTIFY_COMMIT, TRANSACTION_NOTIFY_LAST_RECOVER,
+        TRANSACTION_NOTIFY_PREPARE, TRANSACTION_NOTIFY_PREPREPARE, TRANSACTION_NOTIFY_ROLLBACK,
+    };
     use crate::object::object;
     use crate::syscall::zw;
     use crate::transaction;
@@ -1984,10 +1991,6 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
     use core::sync::atomic::{AtomicU32, Ordering};
     use nk_ntabi::etw::GUID;
     use nk_ntabi::ob::OBJECT_ATTRIBUTES;
-    use nk_transaction::state::{
-        Outcome, TRANSACTION_NOTIFY_COMMIT, TRANSACTION_NOTIFY_LAST_RECOVER,
-        TRANSACTION_NOTIFY_PREPARE, TRANSACTION_NOTIFY_PREPREPARE, TRANSACTION_NOTIFY_ROLLBACK,
-    };
 
     const OBJ_KERNEL_HANDLE: u32 = 0x200;
     const ALL_ACCESS: u32 = 0x001F_003F;
@@ -3156,38 +3159,38 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
             let tx_b2 = [0xB2u8; 16];
 
             let recs_a = [
-                nk_transaction::log::Record::Enlist {
+                crate::lib::transaction::log::Record::Enlist {
                     rm_guid: guid_bytes(&RM_A_GUID),
                     tx_guid: tx_a,
                     en_guid: en_shared,
                     notification_mask: TRANSACTION_NOTIFY_COMMIT | TRANSACTION_NOTIFY_ROLLBACK,
                     recovery_info: b"A".to_vec(),
                 },
-                nk_transaction::log::Record::Commit {
+                crate::lib::transaction::log::Record::Commit {
                     tx_guid: tx_a,
                     virtual_clock: 1,
                 },
             ];
             let recs_b = [
-                nk_transaction::log::Record::Enlist {
+                crate::lib::transaction::log::Record::Enlist {
                     rm_guid: guid_bytes(&RM_B_GUID),
                     tx_guid: tx_b1,
                     en_guid: en_first,
                     notification_mask: TRANSACTION_NOTIFY_COMMIT | TRANSACTION_NOTIFY_ROLLBACK,
                     recovery_info: b"B1".to_vec(),
                 },
-                nk_transaction::log::Record::Commit {
+                crate::lib::transaction::log::Record::Commit {
                     tx_guid: tx_b1,
                     virtual_clock: 2,
                 },
-                nk_transaction::log::Record::Enlist {
+                crate::lib::transaction::log::Record::Enlist {
                     rm_guid: guid_bytes(&RM_B_GUID),
                     tx_guid: tx_b2,
                     en_guid: en_shared,
                     notification_mask: TRANSACTION_NOTIFY_COMMIT | TRANSACTION_NOTIFY_ROLLBACK,
                     recovery_info: b"B2".to_vec(),
                 },
-                nk_transaction::log::Record::Commit {
+                crate::lib::transaction::log::Record::Commit {
                     tx_guid: tx_b2,
                     virtual_clock: 3,
                 },
@@ -3207,14 +3210,14 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
             };
 
             let seed_clfs_wal = |path_w: &[u16],
-                                 recs: &[nk_transaction::log::Record]|
+                                 recs: &[crate::lib::transaction::log::Record]|
              -> Result<(), &'static str> {
                 let (api, pin) = transaction::clfs::ClfsApi::resolve()
                     .ok_or("partial-fail test: clfs.sys exports unavailable")?;
                 let (log, _, _) = transaction::clfs::ClfsLog::open(api, pin, None, path_w)
                     .map_err(|_| "partial-fail test: ClfsLog::open failed")?;
                 for rec in recs {
-                    let frame = nk_transaction::log::encode_record(rec);
+                    let frame = crate::lib::transaction::log::encode_record(rec);
                     log.append_bytes(&frame)
                         .map_err(|_| "partial-fail test: ClfsLog::append_bytes failed")?;
                 }

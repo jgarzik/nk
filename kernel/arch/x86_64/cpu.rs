@@ -403,7 +403,7 @@ pub(super) fn init(number: u32) {
         super::apic::wrmsr(MSR_SYSENTER_CS, 0);
     }
     if pat_edx & (1 << 16) != 0 {
-        super::apic::wrmsr(MSR_PAT, nk_memory::pt::IA32_PAT_VALUE);
+        super::apic::wrmsr(MSR_PAT, crate::lib::memory::pt::IA32_PAT_VALUE);
         // Flush all TLB entries (including global entries) after modifying
         // `IA32_PAT`, per Intel SDM Vol. 3A §11.12.4.
         // SAFETY: toggling CR4.PGE flushes all TLB entries during early CPU init.

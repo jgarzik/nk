@@ -59,7 +59,7 @@ Pinned ntkrnlmp.pdb (Windows 10 10.0.19041.2006, x86-64) --------> lib/ntabi
 1. **WDK ABI probe (`lib/ntabi/probe.rs`):** `nk-fixtures` compiles a C table
    of `sizeof` and `FIELD_OFFSET` values with Microsoft's WDK for x86-64 and
    arm64; `make test` checks every public NK struct against it.
-2. **Public kernel PDB (`lib/ntabi/pdb.rs`, `lib/pdb`):** Inbox drivers read
+2. **Public kernel PDB (`lib/ntabi/pdb.rs`, `tools/pdb`):** Inbox drivers read
    private kernel fields (`KPCR`/`KPRCB`, `ETHREAD`, `EPROCESS`, `KAPC_STATE`,
    `DEVOBJ_EXTENSION`, `DRIVER_EXTENSION`, `FSRTL_ADVANCED_FCB_HEADER`,
    `DMA_OPERATIONS`, `_EX_PUSH_LOCK`, etc.). `make test` parses the pinned

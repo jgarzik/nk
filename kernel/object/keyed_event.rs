@@ -1,6 +1,6 @@
 //! Keyed events (`KEYED_EVENT_TYPE`): where two threads meet at a key.
 //!
-//! `nk_object::keyed` says who meets whom. Every thread that stands in line
+//! `crate::lib::object::keyed` says who meets whom. Every thread that stands in line
 //! brings an event of its own, which the one it is met by signals, so a
 //! handle closed in the meantime takes nobody's wait away.
 
@@ -9,13 +9,13 @@ use super::object::{self, ObRef};
 use super::{handle, named};
 use crate::kcore::spinlock::Rank;
 use crate::kcore::{Event, EventKind, SpinLock};
+use crate::lib::object::keyed::{Came, Key, Line, Side};
 use crate::memory::pool::PoolArc;
 use crate::syscall::capture::{CapturedObjectAttributes, Requestor};
 use alloc::boxed::Box;
 use core::pin::Pin;
 use nk_ntabi::ob::Handle;
 use nk_ntabi::status::*;
-use nk_object::keyed::{Came, Key, Line, Side};
 
 const TAG_KEYED_EVENT: u32 = u32::from_le_bytes(*b"KeyE");
 
@@ -39,7 +39,8 @@ crate::define_right!(KeyedEvent =>
 
 /// The keyed event of whoever gives no handle: a critical section whose
 /// process has no memory for an event of its own.
-static OUT_OF_MEMORY: nk_kcore::BootOnce<ObRef<KeyedEvent>> = nk_kcore::BootOnce::new();
+static OUT_OF_MEMORY: crate::lib::kcore::BootOnce<ObRef<KeyedEvent>> =
+    crate::lib::kcore::BootOnce::new();
 const OUT_OF_MEMORY_NAME: &str = "\\KernelObjects\\CritSecOutOfMemoryEvent";
 const OUT_OF_MEMORY_SDDL: &str = "O:BAG:SYD:(A;;0x20003;;;WD)(A;;0xF0003;;;BA)(A;;0xF0003;;;SY)";
 
@@ -99,7 +100,7 @@ pub(super) fn init() -> Result<(), NtError> {
     let name = super::wide(OUT_OF_MEMORY_NAME);
     let event = KeyedEvent::make(Some(super::leaf(&name)))
         .ok_or(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES))?;
-    let access = nk_security::sddl::parse(OUT_OF_MEMORY_SDDL)
+    let access = crate::lib::security::sddl::parse(OUT_OF_MEMORY_SDDL)
         .map_err(|_| nk_ntabi::nt_err!(STATUS_INVALID_SECURITY_DESCR))?;
     if !super::security::set_typed(&event, &access) {
         return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));

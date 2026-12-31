@@ -12,7 +12,7 @@
 //!   x64 epilog table against the epilog's instructions, the arm64
 //!   unwind codes against the instructions they stand for.
 
-use crate::{Place, arm64, x64};
+use crate::lib::unwind::{Place, arm64, x64};
 use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 
@@ -29,7 +29,7 @@ struct Image {
 /// Every image for `machine` among the fixtures and, if asked, the
 /// corpus, mapped as a loader would.
 fn images(machine: u16, corpus: bool) -> Vec<Image> {
-    let fixtures: PathBuf = [env!("CARGO_MANIFEST_DIR"), "..", "..", "target", "fixtures"]
+    let fixtures: PathBuf = [env!("CARGO_MANIFEST_DIR"), "..", "target", "fixtures"]
         .iter()
         .collect();
     let cache = match std::env::var_os("NK_CACHE") {
@@ -44,7 +44,7 @@ fn images(machine: u16, corpus: bool) -> Vec<Image> {
             let Some(file) = std::fs::read(&path).ok() else {
                 continue;
             };
-            let Ok(pe) = nk_pe::Pe::parse(&file) else {
+            let Ok(pe) = crate::lib::pe::Pe::parse(&file) else {
                 continue;
             };
             let h = pe.headers();
@@ -53,7 +53,7 @@ fn images(machine: u16, corpus: bool) -> Vec<Image> {
             }
             let mut bytes = vec![0; h.size_of_image as usize];
             pe.map_into(&mut bytes).expect("a fixture maps");
-            let dir = h.dir(nk_pe::DIR_EXCEPTION);
+            let dir = h.dir(crate::lib::pe::DIR_EXCEPTION);
             out.push(Image {
                 name: path.file_name().unwrap().to_string_lossy().into_owned(),
                 bytes,

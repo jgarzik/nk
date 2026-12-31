@@ -22,16 +22,16 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use nk_bootinfo::{
+use nk_lib::bootinfo::{
     BOOT_FLAG_FLAT, BOOT_FLAG_RAMDISK, BOOT_FLAG_WINPE, BlockRam, BootInfo, FirmwareUse, HHDM_BASE,
     HIVE_MODULE, KERNEL_BASE, KERNEL_STACK_SIZE, MAX_MODULES, MODULE_NAME_LEN, Module,
     OVERLAY_MODULE, Ramdisk, Serial, block_ram_kind, has_firmware_mem, has_ram, ram_top, regions,
     stack_top_in, windows_time,
 };
-use nk_memory::Pa;
-use nk_memory::pt::{self, Prot, TableMem};
-use nk_pe::Pe;
-use nk_registry::regf::Regf;
+use nk_lib::memory::Pa;
+use nk_lib::memory::pt::{self, Prot, TableMem};
+use nk_lib::pe::Pe;
+use nk_lib::registry::regf::Regf;
 
 #[global_allocator]
 static POOL: efi::Pool = efi::Pool;
@@ -104,7 +104,7 @@ impl TableMem for Tables<'_> {
 
 struct Identity;
 
-impl nk_acpi::PhysMem for Identity {
+impl nk_lib::acpi::PhysMem for Identity {
     fn read(&self, addr: u64, dst: &mut [u8]) -> bool {
         if addr == 0 {
             return false;
@@ -122,8 +122,8 @@ impl nk_acpi::PhysMem for Identity {
 fn page_prot(pe: &Pe<'_>, rva: u32) -> Option<Prot> {
     let flags = pe.page_flags(rva)?;
     Some(Prot {
-        write: flags & nk_pe::SCN_MEM_WRITE != 0,
-        exec: flags & nk_pe::SCN_MEM_EXECUTE != 0,
+        write: flags & nk_lib::pe::SCN_MEM_WRITE != 0,
+        exec: flags & nk_lib::pe::SCN_MEM_EXECUTE != 0,
         user: false,
         cache: pt::Cache::Cached,
     })
@@ -614,13 +614,13 @@ fn build_tables(
 
 fn serial(boot: &efi::Boot) -> Serial {
     let mut spcr_buf = [0u8; 256];
-    let spcr = nk_acpi::find_table(&Identity, boot.rsdp(), b"SPCR").and_then(|t| {
+    let spcr = nk_lib::acpi::find_table(&Identity, boot.rsdp(), b"SPCR").and_then(|t| {
         if t.len > spcr_buf.len()
-            || !<Identity as nk_acpi::PhysMem>::read(&Identity, t.addr, &mut spcr_buf[..t.len])
+            || !<Identity as nk_lib::acpi::PhysMem>::read(&Identity, t.addr, &mut spcr_buf[..t.len])
         {
             return None;
         }
-        nk_acpi::spcr(&spcr_buf[..t.len])
+        nk_lib::acpi::spcr(&spcr_buf[..t.len])
     });
     spcr.and_then(|s| Serial::from_spcr(s.mmio, s.interface, s.address))
         .unwrap_or(arch::DEFAULT_SERIAL)
@@ -674,15 +674,15 @@ fn prepare(boot: &efi::Boot, image: efi::Handle) -> Result<Prepared, &'static st
         } else {
             &[]
         };
-        let store = nk_security::ci::TrustStore {
+        let store = nk_lib::security::ci::TrustStore {
             builtin_roots: &[],
             uefi_db,
             uefi_dbx,
         };
-        match nk_security::ci::verify_pe_image(
+        match nk_lib::security::ci::verify_pe_image(
             file,
             &store,
-            nk_security::ci::CiPolicy::UefiSecureBoot,
+            nk_lib::security::ci::CiPolicy::UefiSecureBoot,
         ) {
             Ok(v) => {
                 println!(
@@ -712,7 +712,7 @@ fn prepare(boot: &efi::Boot, image: efi::Handle) -> Result<Prepared, &'static st
     let mapped = unsafe { efi::page_slice(image_phys, size) };
     pe.map_into(mapped)
         .map_err(|_| "cannot map the kernel image")?;
-    nk_pe::relocate(mapped, &h, KERNEL_BASE).map_err(|_| "cannot relocate the kernel")?;
+    nk_lib::pe::relocate(mapped, &h, KERNEL_BASE).map_err(|_| "cannot relocate the kernel")?;
     println!(
         boot,
         "nkload: kernel {size:#x} bytes at {image_phys:#x} -> {KERNEL_BASE:#x}"
@@ -797,9 +797,9 @@ fn prepare(boot: &efi::Boot, image: efi::Handle) -> Result<Prepared, &'static st
             unsafe { efi::page_slice(m.phys, usize_from_u64(m.size)) as &[u8] }
         });
     let mut oem0_buf = [0u8; 256];
-    let oem0 = nk_acpi::find_table(&Identity, info.rsdp, b"OEM0").and_then(|t| {
+    let oem0 = nk_lib::acpi::find_table(&Identity, info.rsdp, b"OEM0").and_then(|t| {
         if t.len > oem0_buf.len()
-            || !<Identity as nk_acpi::PhysMem>::read(&Identity, t.addr, &mut oem0_buf[..t.len])
+            || !<Identity as nk_lib::acpi::PhysMem>::read(&Identity, t.addr, &mut oem0_buf[..t.len])
         {
             return None;
         }

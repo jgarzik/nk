@@ -149,7 +149,9 @@ pub fn find_substring(
     case_insensitive: bool,
 ) -> Option<usize> {
     let same = |a: u16, b: u16| {
-        a == b || case_insensitive && crate::upcase_char(a) == crate::upcase_char(b)
+        a == b
+            || case_insensitive
+                && crate::lib::rtl::upcase_char(a) == crate::lib::rtl::upcase_char(b)
     };
     (0..=full.0.checked_sub(search.0)?)
         .find(|&start| (0..search.0).all(|at| same(full.1(start + at), search.1(at))))

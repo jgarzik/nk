@@ -4,9 +4,9 @@
 
 use super::super::sysinfo::*;
 use crate::kcore::irql;
+use crate::lib::executive::sysinfo::{self as rules, AuxAnswer};
 use crate::rtl;
 use core::ffi::c_void;
-use nk_executive::sysinfo::{self as rules, AuxAnswer};
 use nk_ntabi::io::{DRIVER_OBJECT, UNICODE_STRING};
 use nk_ntabi::status::*;
 use nk_ntabi::sysinfo::*;

@@ -1,7 +1,7 @@
 //! The table of loaded images: which image an address is in, and where
 //! that image keeps its function table.
 
-use crate::DataDir;
+use crate::lib::pe::DataDir;
 
 /// The longest image name kept, in bytes.
 pub const NAME_MAX: usize = 47;

@@ -18,7 +18,7 @@
     )
 )]
 
-use crate::PAGE_SIZE;
+use crate::lib::memory::PAGE_SIZE;
 use alloc::vec::Vec;
 
 const REL_ABSOLUTE: u16 = 0;

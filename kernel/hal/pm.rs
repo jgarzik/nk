@@ -1,7 +1,7 @@
 //! ACPI's fixed hardware for `acpi.sys`: the HAL's ACPI table has
 //! routines that say whether a register block exists and read and
 //! write it, and one that gives the driver the FACS. Windows' HAL sets
-//! the blocks up from the FADT once (`nk_acpi::pm_registers` has its
+//! the blocks up from the FADT once (`crate::lib::acpi::pm_registers` has its
 //! rules); `acpi.sys` names a block by its number there.
 
 #![allow(non_snake_case)]
@@ -9,10 +9,10 @@
 use super::dispatch::{HalAcpiDispatchTable, acpi_slot};
 use super::platform;
 use crate::arch;
+use crate::lib::acpi::{PM_REGISTERS, RegisterSpace};
+use crate::lib::kcore::BootOnce;
 use crate::memory::io::IoMapping;
 use core::ffi::c_void;
-use nk_acpi::{PM_REGISTERS, RegisterSpace};
-use nk_kcore::BootOnce;
 use nk_ntabi::status::{
     NTSTATUS, STATUS_BUFFER_TOO_SMALL, STATUS_INVALID_PARAMETER, STATUS_NOT_SUPPORTED,
     STATUS_SUCCESS,
@@ -39,7 +39,7 @@ static BLOCKS: [BootOnce<Block>; PM_REGISTERS] = [const { BootOnce::new() }; PM_
 /// before any driver runs.
 pub(crate) fn init() {
     if let Some(fadt) = platform::acpi_table(b"FACP", None, None) {
-        for (slot, register) in BLOCKS.iter().zip(nk_acpi::pm_registers(&fadt)) {
+        for (slot, register) in BLOCKS.iter().zip(crate::lib::acpi::pm_registers(&fadt)) {
             let Some(register) = register else { continue };
             let mapped_len = register.length.max(8);
             let target = match register.space {
@@ -139,11 +139,11 @@ fn access(block: &Block, offset: u32, write: Option<u32>) -> u32 {
 /// block when available so shutdown never synthesizes raw MMIO pointers.
 pub(super) fn write_s5_control(
     index: usize,
-    reg: nk_acpi::PmRegister,
+    reg: crate::lib::acpi::PmRegister,
     slp_typ_mask: u16,
     sleep_bits: u16,
 ) {
-    // In `nk_acpi::pm_registers`, PM1a_CNT is block 1 and PM1b_CNT is block 4.
+    // In `crate::lib::acpi::pm_registers`, PM1a_CNT is block 1 and PM1b_CNT is block 4.
     if let Some(&block_idx) = [1, 4].get(index)
         && let Some(block) = BLOCKS.get(block_idx).and_then(|s| s.try_get())
         && block.length >= 2
@@ -275,7 +275,7 @@ pub(crate) unsafe extern "C" fn HalAcpiPmRegisterWrite(
 /// map of physical memory.
 pub(crate) extern "C" fn HalAcpiGetFacsMapping() -> *mut c_void {
     let Some(at) =
-        platform::acpi_table(b"FACP", None, None).and_then(|f| nk_acpi::facs_address(&f))
+        platform::acpi_table(b"FACP", None, None).and_then(|f| crate::lib::acpi::facs_address(&f))
     else {
         return core::ptr::null_mut();
     };
@@ -305,7 +305,7 @@ pub(crate) extern "C" fn HalAcpiGetFacsMapping() -> *mut c_void {
 pub(crate) fn test() -> Result<(), &'static str> {
     const TIMER: i32 = 2;
     let fadt = platform::acpi_table(b"FACP", None, None).ok_or("no FADT")?;
-    let described = nk_acpi::pm_registers(&fadt);
+    let described = crate::lib::acpi::pm_registers(&fadt);
     for (number, register) in described.iter().enumerate() {
         let number = i32::try_from(number).map_err(|_| "register index overflow")?;
         let available = HalAcpiPmRegisterAvailable(number) == STATUS_SUCCESS;
@@ -360,7 +360,7 @@ pub(crate) fn test() -> Result<(), &'static str> {
         }
     }
     let facs = HalAcpiGetFacsMapping();
-    let expected = nk_acpi::facs_address(&fadt).is_some();
+    let expected = crate::lib::acpi::facs_address(&fadt).is_some();
     // SAFETY: a mapping given starts with the table's signature.
     let signed = !facs.is_null() && unsafe { facs.cast::<[u8; 4]>().read() } == *b"FACS";
     if signed != expected {

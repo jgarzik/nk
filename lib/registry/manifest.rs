@@ -11,7 +11,7 @@
 //! character anywhere in a line is refused, a carriage return
 //! included.
 
-use crate::{Error, Hive, KeyId, components, same};
+use crate::lib::registry::{Error, Hive, KeyId, components, same};
 use alloc::vec::Vec;
 use core::fmt;
 

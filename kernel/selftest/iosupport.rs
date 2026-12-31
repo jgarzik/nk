@@ -6,11 +6,11 @@
 
 use super::stack;
 use crate::kcore::wait;
+use crate::lib::bootinfo::BootInfo;
 use crate::memory::pool;
 use crate::test::{Group, Report, Slot};
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicUsize, Ordering};
-use nk_bootinfo::BootInfo;
 use nk_ntabi::ex::IO_WORKITEM;
 use nk_ntabi::io::*;
 use nk_ntabi::status::*;

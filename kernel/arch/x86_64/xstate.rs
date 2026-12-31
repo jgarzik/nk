@@ -1,8 +1,8 @@
 //! Extended processor state (x87, SSE, AVX via XSAVE/XRSTOR with FXSAVE fallback)
 //! and CPUID feature discovery for `KUSER_SHARED_DATA`.
 
+use crate::lib::kcore::BootOnce;
 use core::sync::atomic::{AtomicU8, Ordering};
-use nk_kcore::BootOnce;
 use nk_ntabi::ke::{SHARED_XSTATE, XSTATE_MASK_AVX, XSTATE_MASK_LEGACY, pf};
 use nk_ntabi::seh::x64::{XSTATE_CONFIGURATION, XSTATE_FEATURE};
 
@@ -822,7 +822,10 @@ pub(crate) fn self_test() -> Result<(), &'static str> {
             avx_clobber_thread,
             0,
             crate::kcore::thread::NORMAL_PRIORITY + 1,
-            nk_kcore::topology::GroupAffinity::single(u16::from(info.group), info.group_index),
+            crate::lib::kcore::topology::GroupAffinity::single(
+                u16::from(info.group),
+                info.group_index,
+            ),
         )?;
         crate::kcore::thread::Thread::publish_cid(&other);
         crate::kcore::thread::Thread::begin(&other);

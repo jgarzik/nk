@@ -140,7 +140,7 @@ pub fn checksum(base: &[u8]) -> u32 {
 pub fn lh_hash(name: impl Iterator<Item = u16>) -> u32 {
     name.fold(0u32, |hash, unit| {
         hash.wrapping_mul(37)
-            .wrapping_add(u32::from(nk_rtl::upcase_char(unit)))
+            .wrapping_add(u32::from(crate::lib::rtl::upcase_char(unit)))
     })
 }
 
@@ -196,7 +196,7 @@ pub struct KeyNode<'a> {
     pub last_write: u64,
     /// The longest subkey name, subkey class, value name and value
     /// data the key says it has held.
-    pub longest: crate::Longest,
+    pub longest: crate::lib::registry::Longest,
     pub name: Name<'a>,
     record: &'a [u8],
 }
@@ -356,7 +356,7 @@ impl<'a> Regf<'a> {
                 .iter()
                 .rev()
                 .fold(0, |value, &byte| value << 8 | u64::from(byte)),
-            longest: crate::Longest {
+            longest: crate::lib::registry::Longest {
                 name: u32::from(u16_at(record, NK_MAX_NAME)?),
                 class: u32_at(record, NK_MAX_CLASS)?,
                 value_name: u32_at(record, NK_MAX_VALUE_NAME)?,

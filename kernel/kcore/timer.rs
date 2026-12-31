@@ -1,6 +1,6 @@
 //! Kernel timers.
 //!
-//! Each processor has a table of pending timers (`nk_kcore::TimerBuckets`).
+//! Each processor has a table of pending timers (`crate::lib::kcore::TimerBuckets`).
 //! A timer goes into the table of the processor that set it. The clock
 //! tick looks, without taking a lock, at the published earliest due time
 //! of each bucket whose tick has come; if one is due it queues that
@@ -29,11 +29,13 @@ use super::irql;
 use super::object::{self, ObjectLock};
 use super::{Rank, SpinLock, dpc, pcr, time};
 pub(super) use crate::arch;
+use crate::lib::kcore::{
+    ListEntry, TIMER_BUCKETS, TimerBuckets, hands_to_check, ticks_in, timer_hand,
+};
 pub(super) use core::cell::UnsafeCell;
 pub(super) use core::ffi::c_void;
 pub(super) use core::mem::offset_of;
 pub(super) use core::sync::atomic::{AtomicI32, AtomicU8, AtomicU64, Ordering};
-use nk_kcore::{ListEntry, TIMER_BUCKETS, TimerBuckets, hands_to_check, ticks_in, timer_hand};
 use nk_ntabi::ke::{
     DISPATCHER_HEADER, KDPC, KTIMER, LIST_ENTRY, TIMER_EXPIRED, TIMER_INSERTED,
     TIMER_NOTIFICATION_OBJECT, TIMER_SYNCHRONIZATION_OBJECT,
@@ -352,7 +354,7 @@ pub(super) unsafe extern "C" fn expire(
                         .cast::<u64>();
                     // SAFETY: `timer` was just popped under `buckets` lock.
                     let due = unsafe { due_slot.read() };
-                    let next = nk_kcore::wait::next_period(due, period, now);
+                    let next = crate::lib::kcore::wait::next_period(due, period, now);
                     // SAFETY: `timer` is unlinked and re-armed under `buckets` lock.
                     unsafe { insert(table, &mut buckets, timer, next) };
                 }
@@ -500,11 +502,11 @@ pub(crate) unsafe fn set(
     // SAFETY: `timer_lock` is held, timer is in no table, and no expiry is in flight.
     unsafe { dpc_slot.write(timer_dpc) };
     // SAFETY: `timer_lock` is held, timer is in no table, and no expiry is in flight.
-    unsafe { period_slot.write(nk_kcore::wait::period_ms(period)) };
+    unsafe { period_slot.write(crate::lib::kcore::wait::period_ms(period)) };
     timer_lock.set_signal_state(0);
 
     let now = time::interrupt_time();
-    let due = nk_kcore::wait::timer_due(due_time, now, time::boot_time());
+    let due = crate::lib::kcore::wait::timer_due(due_time, now, time::boot_time());
     let table = arch::percpu().timers();
     if due > now {
         let mut buckets = table.buckets.lock();
@@ -603,8 +605,8 @@ pub(crate) unsafe fn cancel(timer: *mut KTIMER) -> bool {
 mod embedded_tests {
     use super::*;
 
+    use crate::lib::kcore::TIME_INCREMENT;
     use core::sync::atomic::AtomicU32;
-    use nk_kcore::TIME_INCREMENT;
 
     /// A timer and its DPC, the kernel's own, for the tests.
     struct TestTimer(UnsafeCell<core::mem::MaybeUninit<(KTIMER, KDPC)>>);
@@ -738,7 +740,7 @@ mod embedded_tests {
     /// Two timers a whole turn of the table apart share a bucket. When the
     /// first is due the second, four seconds off, must stay where it is.
     pub(crate) fn shared_bucket_test() -> Result<(), &'static str> {
-        use nk_kcore::TIMER_BUCKETS;
+        use crate::lib::kcore::TIMER_BUCKETS;
         let second = SECOND.0.get().cast::<KTIMER>();
         // SAFETY: the offset of the second field of the static pair.
         let second_dpc = unsafe { &raw mut (*SECOND.0.get().cast::<(KTIMER, KDPC)>()).1 };

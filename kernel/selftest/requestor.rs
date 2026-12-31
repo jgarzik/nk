@@ -11,12 +11,12 @@ use super::USER_OUTPUT;
 use crate::io::file::{self, IoError, IoResult, OpenRequest};
 use crate::io::irp;
 use crate::kcore::{thread, time};
+use crate::lib::bootinfo::BootInfo;
 use crate::memory::{self, pool, user};
 use crate::test::{Group, Report, Slot};
 use alloc::vec::Vec;
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
-use nk_bootinfo::BootInfo;
 use nk_ntabi::io::*;
 use nk_ntabi::ke::{KDPC, KTIMER};
 use nk_ntabi::status::*;
@@ -509,7 +509,7 @@ fn access() -> Result<u32, &'static str> {
         let pending_dup = crate::object::handle::PendingHandle::reserve_typed(
             &granted_live,
             FILE_READ_DATA,
-            nk_object::handles::Attributes::default(),
+            crate::lib::object::handles::Attributes::default(),
             false,
         )
         .map_err(|_| {
@@ -803,7 +803,7 @@ fn copy_out_fault() -> Result<u32, &'static str> {
                 SMAP_USER_VA,
                 smap_frame.pa(),
                 1,
-                nk_memory::pt::Prot::USER_RW,
+                crate::lib::memory::pt::Prot::USER_RW,
             )
             .map_err(|_| "cannot map Prot::USER_RW page for KernelMode IO test")?;
             let smap_ptr: *mut u8 = out_ptr.wrapping_add(0x4000);

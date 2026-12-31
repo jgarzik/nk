@@ -4,6 +4,8 @@
 
 use super::super::access::*;
 use super::super::token;
+use crate::lib::security::privilege::privilege_check;
+use crate::lib::security::token::Privilege;
 use crate::memory::pool;
 use alloc::vec::Vec;
 use core::ffi::c_void;
@@ -14,12 +16,10 @@ use nk_ntabi::se::{
     PRIVILEGE_SET, SECURITY_SUBJECT_CONTEXT, TOKEN_ACCESS_INFORMATION,
 };
 use nk_ntabi::status::*;
-use nk_security::privilege::privilege_check;
-use nk_security::token::Privilege;
 
 /// [`SeAccessCheck`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-seaccesscheck):
 /// whether the subject may have `desired` access to an object with
-/// this security descriptor, by the rules of `nk_security::access`.
+/// this security descriptor, by the rules of `crate::lib::security::access`.
 ///
 /// # Safety
 /// `sd` is null or a security descriptor whose parts are where it
@@ -78,7 +78,7 @@ pub(crate) unsafe extern "C" fn RtlMapGenericMask(
     // SAFETY: caller guarantees `mapping` points to a readable `GENERIC_MAPPING`.
     let map = mapping_of_ref(&unsafe { mapping.read_unaligned() });
     // SAFETY: caller guarantees `access_mask` is writable.
-    unsafe { access_mask.write_unaligned(nk_security::access::map_generic(mask, &map)) };
+    unsafe { access_mask.write_unaligned(crate::lib::security::access::map_generic(mask, &map)) };
 }
 
 /// [`SeAccessCheckFromState`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-seaccesscheckfromstate):
@@ -197,7 +197,7 @@ pub(crate) unsafe extern "C" fn SeAccessCheckFromStateEx(
 
 /// [`SePrivilegeCheck`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-seprivilegecheck):
 /// whether the captured subject holds the privileges of the set,
-/// enabled, by the rules of `nk_security::privilege`. Each privilege's
+/// enabled, by the rules of `crate::lib::security::privilege`. Each privilege's
 /// attributes are written back with what the check found.
 ///
 /// # Safety

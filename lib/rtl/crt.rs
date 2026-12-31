@@ -475,7 +475,7 @@ pub fn parse_atol(bytes: &[u8]) -> i32 {
 }
 
 /// Output target of one scanned conversion in [`scan_s`].
-pub use crate::scan::{ScanWrite, scan_s};
+pub use crate::lib::rtl::scan::{ScanWrite, scan_s};
 
 fn heapsort_sift_down(
     mut root: usize,

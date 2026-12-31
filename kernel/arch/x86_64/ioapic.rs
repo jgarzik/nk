@@ -17,18 +17,18 @@
 
 use super::smp;
 use crate::hal::platform;
+use crate::lib::hal::interrupt::{Line, LineRemapping};
 #[cfg(feature = "selftest")]
-use crate::memory::io::IoMapping;
-use crate::memory::{self, io::MmioRegion};
-use nk_hal::interrupt::{Line, LineRemapping};
-#[cfg(feature = "selftest")]
-use nk_hal::interrupt::{Polarity, Trigger};
-use nk_hal::x86::{
+use crate::lib::hal::interrupt::{Polarity, Trigger};
+use crate::lib::hal::x86::{
     DEVICE_VECTORS, MAX_IO_APICS, REDIRECTION_MASKED, VectorMap, device_irql_of_vector,
     io_apic_has_eoi_register, io_apic_inputs, irql_of_vector, message, message_remappable,
     redirection, redirection_remappable, redirection_target,
 };
-use nk_kcore::BootOnce;
+use crate::lib::kcore::BootOnce;
+#[cfg(feature = "selftest")]
+use crate::memory::io::IoMapping;
+use crate::memory::{self, io::MmioRegion};
 
 const INDEX: usize = 0x00;
 const DATA: usize = 0x10;
@@ -227,8 +227,8 @@ pub(crate) fn isa_line(irq: u8) -> Option<Line> {
 /// How a level-triggered line that is not an ISA interrupt signals,
 /// when all that is known of it is a resource descriptor, which does
 /// not say: active low, as PCI's interrupt lines are.
-pub(crate) fn level_line_polarity() -> nk_hal::interrupt::Polarity {
-    nk_hal::interrupt::Polarity::Low
+pub(crate) fn level_line_polarity() -> crate::lib::hal::interrupt::Polarity {
+    crate::lib::hal::interrupt::Polarity::Low
 }
 
 /// The hardware identifier of the HAL's own device, as Windows' HAL
@@ -240,7 +240,7 @@ pub(crate) fn hal_hardware_id() -> Option<&'static str> {
 /// The interrupts the HAL offers the ACPI driver's device, as runs of
 /// numbers.
 pub(crate) fn acpi_device_interrupts() -> &'static [(u32, u32)] {
-    const RUNS: [(u32, u32); 2] = nk_hal::x86::acpi_device_interrupts();
+    const RUNS: [(u32, u32); 2] = crate::lib::hal::x86::acpi_device_interrupts();
     &RUNS
 }
 
@@ -394,8 +394,8 @@ impl TestSource {
     /// timer that can be routed to an input above the ISA interrupts.
     pub(crate) fn find() -> Option<Self> {
         let address = platform::get().firmware.hpet?;
-        let prot = nk_memory::protect::protection(
-            nk_memory::protect::PAGE_READWRITE | nk_memory::protect::PAGE_NOCACHE,
+        let prot = crate::lib::memory::protect::protection(
+            crate::lib::memory::protect::PAGE_READWRITE | crate::lib::memory::protect::PAGE_NOCACHE,
         )?;
         // SAFETY: ACPI HPET table describes this MMIO register block.
         let registers =

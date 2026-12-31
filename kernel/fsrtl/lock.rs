@@ -3,7 +3,7 @@
 //! Each initialized `FILE_LOCK` lazily allocates a pool-owned [`LockRecord`]
 //! stored in `FILE_LOCK.LockInformation` on the first lock acquisition and
 //! frees it on [`FsRtlUninitializeFileLock`]. Granted byte-range locks live in
-//! `nk_fsrtl::lock::LockTable` behind a per-file `SpinLock` (`Rank::FsRtlLock`),
+//! `crate::lib::fsrtl::lock::LockTable` behind a per-file `SpinLock` (`Rank::FsRtlLock`),
 //! while armed cancel-routine IRPs and blocked wait queues live in
 //! `FILE_LOCK_SPIN` (`Rank::TableLeaf`, strictly inner to `Rank::FsRtlLock`) so
 //! read/write lock checks and non-conflicting locks never contend globally and
@@ -14,11 +14,11 @@
 pub(super) use crate::io::irp;
 pub(super) use crate::kcore::seh::{self, Guard};
 pub(super) use crate::kcore::{Rank, SpinLock};
+use crate::lib::fsrtl::lock::{LockError, LockTable, RangeLock};
 pub(super) use crate::memory::pool::PoolBox;
 use alloc::vec::Vec;
 pub(super) use core::ffi::c_void;
 pub(super) use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
-use nk_fsrtl::lock::{LockError, LockTable, RangeLock};
 pub(super) use nk_ntabi::fsrtl::FILE_LOCK;
 pub(super) use nk_ntabi::io::{DEVICE_OBJECT, IO_STATUS_BLOCK, IRP, SL_PENDING_RETURNED};
 pub(super) use nk_ntabi::status::{

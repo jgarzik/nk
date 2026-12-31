@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Unit-test coverage of the library crates, with a floor.
+"""Unit-test coverage of the host-testable code, with a floor.
 
 Pure logic lives in lib/ so the host can test it; this checks that it is.
 Runs the host unit tests under `cargo llvm-cov` and fails if any file in
-lib/ has fewer than FLOOR percent of its lines executed.
+lib/, or in the crates the loader and tools have for themselves, has fewer than FLOOR percent of its lines executed.
 
 Not part of the gate: it needs the `cargo-llvm-cov` tool, which the gate
 does not otherwise require. Run it when a library changes and at the end
@@ -20,6 +20,7 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+MEASURED = ("lib/", "boot/wim/", "tools/pdb/")
 FLOOR = 95.0
 SKIP = {"lib/ntabi/pdb.rs", "lib/ntabi/probe.rs"}
 
@@ -34,7 +35,7 @@ def main():
     low = []
     for entry in json.loads(out.stdout)["data"][0]["files"]:
         name = str(Path(entry["filename"]).relative_to(ROOT))
-        if not name.startswith("lib/") or name in SKIP:
+        if not name.startswith(MEASURED) or name in SKIP:
             continue
         lines = entry["summary"]["lines"]
         print(f"{lines['percent']:6.2f}%  {lines['covered']:5}/{lines['count']:<5} {name}")

@@ -6,7 +6,7 @@
 //! be waited on. So NK's begins with a `KTIMER`, and the rest is NK's
 //! own: the DPC that calls the driver's callback at `DISPATCH_LEVEL`,
 //! and what deleting needs. Setting, cancelling, expiring and waiting
-//! are the kernel timer's (`ke::timer`); `nk_executive::timer` reads the
+//! are the kernel timer's (`ke::timer`); `crate::lib::executive::timer` reads the
 //! arguments.
 //!
 //! # Deleting
@@ -40,11 +40,11 @@
 use super::work;
 pub(super) use crate::kcore::seh::{DriverCall, DriverFn, Guard, Unhandled};
 pub(super) use crate::kcore::{dpc, timer};
+pub(super) use crate::lib::executive::timer::{BadAttributes, Kind};
 pub(super) use crate::memory::pool;
 pub(super) use core::ffi::c_void;
 pub(super) use core::mem::offset_of;
 pub(super) use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-pub(super) use nk_executive::timer::{BadAttributes, Kind};
 use nk_ntabi::ex::{DELAYED_WORK_QUEUE, EXT_DELETE_CALLBACK, WORK_QUEUE_ITEM};
 use nk_ntabi::ke::{KDPC, KTIMER};
 
@@ -203,7 +203,7 @@ pub(super) unsafe fn allocate_timer(
     context: *mut c_void,
     attributes: u32,
 ) -> *mut ExTimer {
-    let kind = match nk_executive::timer::kind(attributes) {
+    let kind = match crate::lib::executive::timer::kind(attributes) {
         Ok(kind) => kind,
         Err(BadAttributes::Unknown) => return core::ptr::null_mut(),
         Err(BadAttributes::Conflict) => crate::debug::bugcheck(format_args!(
@@ -257,7 +257,7 @@ pub(crate) fn internal_test() -> Result<(), &'static str> {
             None,
             core::ptr::null_mut(),
             parameters.as_ptr().cast(),
-            IDLE_RESILIENT | nk_executive::timer::HIGH_RESOLUTION,
+            IDLE_RESILIENT | crate::lib::executive::timer::HIGH_RESOLUTION,
         )
     };
     if timer.is_null() {
@@ -569,7 +569,7 @@ mod embedded_tests {
         };
         for notification in [false, true] {
             let attributes = if notification {
-                nk_executive::timer::NOTIFICATION
+                crate::lib::executive::timer::NOTIFICATION
             } else {
                 0
             };
@@ -606,7 +606,7 @@ mod embedded_tests {
             }
         }
         // A high-resolution timer is a timer; an unknown attribute is not.
-        let timer = allocate(nk_executive::timer::HIGH_RESOLUTION)?;
+        let timer = allocate(crate::lib::executive::timer::HIGH_RESOLUTION)?;
         if delete(timer) {
             return Err("an unset high-resolution timer was cancelled");
         }

@@ -15,7 +15,7 @@
 //! larger index) is made beforehand, with the lock dropped, and handed
 //! in.
 
-use crate::VIEW_BYTES;
+use crate::lib::cache::VIEW_BYTES;
 use alloc::vec::Vec;
 
 /// Entries kept inside the shared cache map.

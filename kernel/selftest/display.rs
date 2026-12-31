@@ -3,12 +3,12 @@
 //! `-vga std` `PCI\CC_0300`), and `BasicRender.sys` (`ROOT\BasicRender`).
 
 use crate::io::driver;
+use crate::lib::bootinfo::BootInfo;
 use crate::loader;
 use crate::pnp::node::{self, State};
 use crate::syscall::zw::{ZwQuerySystemInformation, ZwSetSystemInformation};
 use crate::test::{Group, Report};
 use alloc::vec::Vec;
-use nk_bootinfo::BootInfo;
 use nk_ntabi::io::UNICODE_STRING;
 use nk_ntabi::status::STATUS_SUCCESS;
 use nk_ntabi::sysinfo::{SYSTEM_BOOT_GRAPHICS_INFORMATION, SYSTEM_BOOT_GRAPHICS_INFORMATION_CLASS};

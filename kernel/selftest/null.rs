@@ -6,10 +6,10 @@
 use super::resources;
 use crate::io::file::{self, IoResult};
 use crate::io::service::{self, ServiceError};
+use crate::lib::bootinfo::BootInfo;
 use crate::loader;
 use crate::object;
 use crate::test::{Group, Report};
-use nk_bootinfo::BootInfo;
 use nk_ntabi::status::*;
 
 const DEVICE: &str = "\\Device\\Null";

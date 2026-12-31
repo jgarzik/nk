@@ -7,7 +7,7 @@
 //! BCBs may overlap: a pin of a range no BCB wholly covers gets a BCB of
 //! its own, as on Windows.
 
-use crate::{FileOffset, FileRange};
+use crate::lib::cache::{FileOffset, FileRange};
 
 /// `NodeTypeCode` of a BCB.
 pub const BCB_NODE: u16 = 0x2FD;

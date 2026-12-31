@@ -4,7 +4,7 @@
 
 use super::super::mcb::*;
 use crate::kcore::mutex::FastMutexGuard;
-use nk_fsrtl::mcb::{self, Lbn, Vbn};
+use crate::lib::fsrtl::mcb::{self, Lbn, Vbn};
 use nk_ntabi::fsrtl::{BASE_MCB, LARGE_MCB};
 use nk_ntabi::status::{NTSTATUS, STATUS_INVALID_PARAMETER};
 

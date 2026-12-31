@@ -23,8 +23,8 @@ pub(crate) mod overflow;
 pub(crate) mod tunnel;
 pub(crate) mod volume;
 
+use crate::lib::fsrtl::tunnel::Limits;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use nk_fsrtl::tunnel::Limits;
 
 /// Whether a short name's extension of more than three characters ends
 /// in `~` (`RtlGenerate8dot3Name`): Windows' `FsRtlSafeExtensions`, true

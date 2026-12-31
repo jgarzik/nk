@@ -4,13 +4,13 @@
 
 use super::super::generic_table::*;
 use crate::kcore::seh::{DriverCall, DriverFn, Guard};
+use crate::lib::rtl::generic_table::{self as core_gt, Search};
 use adapter::RawSplayLinks;
 use core::ffi::c_void;
 use core::mem::offset_of;
 use core::ptr::null_mut;
 use nk_ntabi::ke::LIST_ENTRY;
 use nk_ntabi::rtl::{RTL_GENERIC_TABLE, RTL_SPLAY_LINKS};
-use nk_rtl::generic_table::{self as core_gt, Search};
 
 /// [`RtlInitializeGenericTable`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-rtlinitializegenerictable).
 ///
@@ -66,7 +66,7 @@ pub(crate) unsafe extern "C" fn RtlInsertElementGenericTable(
     if let Search::Found(existing) = pos {
         // SAFETY: `existing` belongs to `table`'s live splay tree.
         let (mut links, node, _) = unsafe { RawSplayLinks::new(existing.as_ptr(), null_mut()) };
-        let new_root = nk_rtl::splay::splay(&mut links, node).as_ptr();
+        let new_root = crate::lib::rtl::splay::splay(&mut links, node).as_ptr();
         // SAFETY: caller guarantees `table` is writable.
         unsafe { (*table).TableRoot = new_root };
         if !new_element.is_null() {
@@ -152,7 +152,7 @@ pub(crate) unsafe extern "C" fn RtlLookupElementGenericTable(
     if let Search::Found(node) = unsafe { find_node(table, buffer) } {
         // SAFETY: per the contract; `node` belongs to `table`'s splay tree.
         let (mut links, splay_node, _) = unsafe { RawSplayLinks::new(node.as_ptr(), null_mut()) };
-        let new_root = nk_rtl::splay::splay(&mut links, splay_node).as_ptr();
+        let new_root = crate::lib::rtl::splay::splay(&mut links, splay_node).as_ptr();
         // SAFETY: per the contract; `table` is writable.
         unsafe { (*table).TableRoot = new_root };
         elem_ptr!(node.as_ptr().cast::<EntryHeader>())
@@ -180,7 +180,7 @@ pub(crate) unsafe extern "C" fn RtlDeleteElementGenericTable(
     let node = splay_node.cast::<EntryHeader>();
     // SAFETY: `splay_node` belongs to `table`'s live splay tree.
     let (mut links, del_node, _) = unsafe { RawSplayLinks::new(splay_node, null_mut()) };
-    let new_root = nk_rtl::splay::delete(&mut links, del_node).as_ptr();
+    let new_root = crate::lib::rtl::splay::delete(&mut links, del_node).as_ptr();
     // SAFETY: caller guarantees `table` is writable.
     unsafe { (*table).TableRoot = new_root };
     // Unlink from `InsertOrderList`.
@@ -291,7 +291,7 @@ pub(crate) unsafe extern "C" fn RtlEnumerateGenericTable(
     }
     // SAFETY: `next` is a live node in `table`'s splay tree.
     let (mut links, next_node, _) = unsafe { RawSplayLinks::new(next.as_ptr(), null_mut()) };
-    let new_root = nk_rtl::splay::splay(&mut links, next_node).as_ptr();
+    let new_root = crate::lib::rtl::splay::splay(&mut links, next_node).as_ptr();
     // SAFETY: caller guarantees `table` is writable.
     unsafe { (*table).TableRoot = new_root };
     elem_ptr!(next.as_ptr().cast::<EntryHeader>())
@@ -354,7 +354,7 @@ pub(crate) unsafe extern "C" fn RtlLookupElementGenericTableFull(
             let node = node.as_ptr();
             // SAFETY: `node` belongs to `table`'s live splay tree.
             let (mut links, splay_node, _) = unsafe { RawSplayLinks::new(node, null_mut()) };
-            let new_root = nk_rtl::splay::splay(&mut links, splay_node).as_ptr();
+            let new_root = crate::lib::rtl::splay::splay(&mut links, splay_node).as_ptr();
             // SAFETY: caller guarantees `table` is writable.
             unsafe { (*table).TableRoot = new_root };
             (
@@ -402,7 +402,7 @@ pub(crate) unsafe extern "C" fn RtlInsertElementGenericTableFull(
         let node = node_or_parent.cast::<RTL_SPLAY_LINKS>();
         // SAFETY: `node` belongs to `table`'s live splay tree per lookup contract.
         let (mut links, splay_node, _) = unsafe { RawSplayLinks::new(node, null_mut()) };
-        let new_root = nk_rtl::splay::splay(&mut links, splay_node).as_ptr();
+        let new_root = crate::lib::rtl::splay::splay(&mut links, splay_node).as_ptr();
         // SAFETY: caller guarantees `table` is writable.
         unsafe { (*table).TableRoot = new_root };
         return elem_ptr!(node.cast::<EntryHeader>());

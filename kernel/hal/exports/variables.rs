@@ -4,9 +4,9 @@
 
 use super::super::variables::*;
 use super::super::{EfiGuid as Guid, runtime_services};
+use crate::lib::hal::variables::{self as rules};
 use alloc::vec::Vec;
 use core::ffi::c_void;
-use nk_hal::variables::{self as rules};
 use nk_ntabi::status::*;
 
 /// `NtGetEnvironmentVariableEx`: read the firmware variable `name` of
@@ -14,7 +14,7 @@ use nk_ntabi::status::*;
 /// size and is given the variable's (with `STATUS_BUFFER_TOO_SMALL`,
 /// the size needed); `attributes`, if asked for, the variable's.
 /// A variable that is not there is `STATUS_VARIABLE_NOT_FOUND`; other
-/// UEFI firmware statuses are mapped per `nk_hal::variables` (WDK
+/// UEFI firmware statuses are mapped per `crate::lib::hal::variables` (WDK
 /// `ExGetFirmwareEnvironmentVariable` / UEFI status mapping).
 ///
 /// When firmware does not return attributes, `*attributes` receives the
@@ -137,7 +137,7 @@ pub(crate) unsafe extern "C" fn NtQueryEnvironmentVariableInfoEx(
 /// a list of `VARIABLE_NAME` (class 1) or `VARIABLE_NAME_AND_VALUE`
 /// (class 2) in `buffer`, which must start at a multiple of four.
 /// `buffer_length` is the buffer's size and is given the bytes used,
-/// or with `STATUS_BUFFER_TOO_SMALL` the bytes needed (`nk_hal::variables`,
+/// or with `STATUS_BUFFER_TOO_SMALL` the bytes needed (`crate::lib::hal::variables`,
 /// `VARIABLE_NAME` / `VARIABLE_NAME_AND_VALUE` layout).
 ///
 /// The list is built in memory of the kernel's and copied out, so the

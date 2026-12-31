@@ -3,10 +3,10 @@
 #![allow(non_snake_case)]
 
 use super::super::em::*;
+use crate::lib::executive::em::{Callback, Entry};
 use crate::memory::pool::PoolBox;
 use crate::object::object::ObRef;
 use core::ffi::c_void;
-use nk_executive::em::{Callback, Entry};
 use nk_ntabi::em::{EM_CALLBACK_REGISTRATION, EM_ENTRY_REGISTRATION};
 use nk_ntabi::ex::GUID;
 use nk_ntabi::status::{

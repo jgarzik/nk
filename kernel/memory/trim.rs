@@ -9,13 +9,13 @@ use super::view::{self, UserSection};
 use super::writer;
 use super::{PAGE_SIZE, Pa, Pfn, free_frames, pagefile, pfn, section};
 use crate::arch;
+use crate::lib::memory::pfn::{Location, flag};
+use crate::lib::memory::protect::user_hw_to_mm;
+use crate::lib::memory::pt::Arch;
+use crate::lib::memory::pte::{Proto, UserSwPte};
+use crate::lib::memory::vad::VadKind;
 use crate::process::cid;
 use core::sync::atomic::{AtomicU64, Ordering};
-use nk_memory::pfn::{Location, flag};
-use nk_memory::protect::user_hw_to_mm;
-use nk_memory::pt::Arch;
-use nk_memory::pte::{Proto, UserSwPte};
-use nk_memory::vad::VadKind;
 use nk_ntabi::status::nt_error;
 
 /// Low-water threshold (`free + standby` frames) that triggers active trimming.
@@ -51,7 +51,7 @@ struct EvictEntry<'a> {
 }
 
 static TRIM_EVENT: crate::kcore::StaticEvent = crate::kcore::StaticEvent::new();
-static STARTED: nk_kcore::BootOnce<()> = nk_kcore::BootOnce::new();
+static STARTED: crate::lib::kcore::BootOnce<()> = crate::lib::kcore::BootOnce::new();
 // ATOMIC(stat): cumulative trimmed page counter
 static TRIMMED_PAGES: AtomicU64 = AtomicU64::new(0);
 

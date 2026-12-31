@@ -19,7 +19,9 @@
 //! [SePrivilegeCheck]: https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-seprivilegecheck
 //! [SeSinglePrivilegeCheck]: https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-sesingleprivilegecheck
 
-use crate::token::{Luid, Privilege, SE_PRIVILEGE_USED_FOR_ACCESS, SECURITY_IMPERSONATION, Token};
+use crate::lib::security::token::{
+    Luid, Privilege, SE_PRIVILEGE_USED_FOR_ACCESS, SECURITY_IMPERSONATION, Token,
+};
 
 /// `PRIVILEGE_SET.Control`: every privilege of the set is needed. Zero:
 /// any one will do.
@@ -81,7 +83,7 @@ pub fn single_privilege_check(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::token::{
+    use crate::lib::security::token::{
         SE_CHANGE_NOTIFY_PRIVILEGE, SE_DEBUG_PRIVILEGE, SE_SECURITY_PRIVILEGE, SE_TCB_PRIVILEGE,
         SECURITY_IDENTIFICATION,
     };

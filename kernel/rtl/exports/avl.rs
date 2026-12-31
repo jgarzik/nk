@@ -4,13 +4,13 @@
 
 use super::super::avl::*;
 use crate::kcore::seh::{self, DriverCall, DriverFn, Guard};
+use crate::lib::rtl::avl::{self, Links, Search};
+use crate::lib::rtl::rb;
 use adapter::{AvlNode, BalancedNode, BalancedTree, RawRbTree, Table};
 use core::cmp::Ordering;
 use core::ffi::c_void;
 use core::mem::offset_of;
 use core::ptr::null_mut;
-use nk_rtl::avl::{self, Links, Search};
-use nk_rtl::rb;
 
 /// [`RtlInitializeGenericTableAvl`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-rtlinitializegenerictableavl):
 /// an empty table with the driver's routines. Allocates nothing.

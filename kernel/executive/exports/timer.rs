@@ -78,14 +78,14 @@ pub(crate) unsafe extern "C" fn ExSetTimer(
     period: i64,
     _parameters: *mut c_void,
 ) -> u8 {
-    let Ok(period_ms) = nk_executive::timer::period_ms(period) else {
+    let Ok(period_ms) = crate::lib::executive::timer::period_ms(period) else {
         crate::debug::bugcheck(format_args!(
             "ExSetTimer: a period of {period} is negative or more than MAXLONG"
         ));
     };
     // SAFETY: caller guarantees `timer` is a live `ExTimer`; `kind` is immutable after init.
     let kind = unsafe { (*timer).kind };
-    if !nk_executive::timer::due_time_allowed(kind, due_time) {
+    if !crate::lib::executive::timer::due_time_allowed(kind, due_time) {
         crate::debug::bugcheck(format_args!(
             "ExSetTimer: a high-resolution timer set for a system time ({due_time:#x})"
         ));

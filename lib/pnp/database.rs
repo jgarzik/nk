@@ -161,7 +161,7 @@ mod tests {
         ];
         let class = package_class(&version).unwrap();
         assert_eq!(
-            crate::ids::guid_text(&class),
+            crate::lib::pnp::ids::guid_text(&class),
             "{4d36e967-e325-11ce-bfc1-08002be10318}"
         );
         assert_eq!(package_class(&version[..23]), None);

@@ -5,11 +5,11 @@
 use super::super::dpc::*;
 use super::super::seh::{self, DriverFn, Guard};
 use super::super::{irql, time};
+use crate::lib::kcore::{Link, TIME_INCREMENT};
 use alloc::boxed::Box;
 use core::ffi::c_void;
 use core::mem::{MaybeUninit, offset_of};
 use core::sync::atomic::Ordering;
-use nk_kcore::{Link, TIME_INCREMENT};
 use nk_ntabi::ke::{HIGH_IMPORTANCE, KDEFERRED_ROUTINE, KDPC, PROCESSOR_NUMBER};
 use nk_ntabi::status::{NTSTATUS, STATUS_INVALID_PARAMETER, STATUS_SUCCESS};
 

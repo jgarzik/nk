@@ -3,8 +3,8 @@
 #![allow(non_snake_case)]
 
 use super::super::slist::*;
+use crate::lib::executive::slist::{self};
 use core::sync::atomic::{AtomicU64, Ordering};
-use nk_executive::slist::{self};
 use nk_ntabi::ex::{SLIST_ENTRY, SLIST_HEADER};
 
 /// [`InitializeSListHead`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-initializeslisthead):

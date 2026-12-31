@@ -531,7 +531,7 @@ pub(crate) unsafe extern "C" fn FsRtlInitExtraCreateParameterLookasideList(
                 list,
                 None,
                 None,
-                nk_executive::lookaside::npaged(0, total, tag),
+                crate::lib::executive::lookaside::npaged(0, total, tag),
             );
         }
     } else {
@@ -541,7 +541,7 @@ pub(crate) unsafe extern "C" fn FsRtlInitExtraCreateParameterLookasideList(
                 list,
                 None,
                 None,
-                nk_executive::lookaside::paged(0, total, tag),
+                crate::lib::executive::lookaside::paged(0, total, tag),
             );
         }
     }

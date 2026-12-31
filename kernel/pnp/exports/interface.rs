@@ -4,6 +4,7 @@
 
 use super::super::interface::*;
 use super::super::node::{self};
+use crate::lib::pnp::{ids, interface as names};
 use crate::memory::pool;
 use crate::registry;
 use alloc::format;
@@ -11,7 +12,6 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use nk_ntabi::io::{DEVICE_OBJECT, UNICODE_STRING};
 use nk_ntabi::status::*;
-use nk_pnp::{ids, interface as names};
 
 /// [`IoRegisterDeviceInterface`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-ioregisterdeviceinterface):
 /// register the device whose physical device object is `device` as

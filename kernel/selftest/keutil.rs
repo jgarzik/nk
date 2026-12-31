@@ -2,10 +2,10 @@
 //! locks, guarded mutexes, the processor queries and the precise times.
 
 use crate::kcore::{dpc, irql, kspin, smp, time, wait};
+use crate::lib::bootinfo::BootInfo;
 use crate::test::{Group, Report};
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicU32, Ordering};
-use nk_bootinfo::BootInfo;
 use nk_ntabi::ke::{FAST_MUTEX, KDPC, KEVENT, KTIMER};
 
 static GROUP: Group = Group {

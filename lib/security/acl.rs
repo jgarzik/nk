@@ -7,9 +7,9 @@
 //! label) are walked over by their size and never interpreted here.
 //! Layouts: <https://learn.microsoft.com/en-us/windows/win32/secauthz/ace>
 
-use crate::access::{GenericMapping, map_generic};
-use crate::token::{CREATOR_GROUP, CREATOR_OWNER};
-use crate::{ACL_HEADER, acl_used, u16_at, valid_sid};
+use crate::lib::security::access::{GenericMapping, map_generic};
+use crate::lib::security::token::{CREATOR_GROUP, CREATOR_OWNER};
+use crate::lib::security::{ACL_HEADER, acl_used, u16_at, valid_sid};
 use alloc::vec::Vec;
 
 /// ACE types with a mask and a SID and nothing else. `ACCESS_ALLOWED_ACE`
@@ -252,10 +252,10 @@ pub(crate) mod tests {
 
     #[test]
     fn an_entry_takes_effect_mapped_and_with_the_creator_named() {
-        use crate::access::{GENERIC_READ, GENERIC_WRITE};
+        use crate::lib::security::access::{GENERIC_READ, GENERIC_WRITE};
         let (owner, group) = (
-            &crate::token::ADMINISTRATORS[..],
-            &crate::token::LOCAL_SYSTEM[..],
+            &crate::lib::security::token::ADMINISTRATORS[..],
+            &crate::lib::security::token::LOCAL_SYSTEM[..],
         );
         let acl = list(&[
             entry(0, 3, GENERIC_READ | 0x100, &WORLD),
@@ -296,11 +296,11 @@ pub(crate) mod tests {
         }
     }
 
-    const WORLD: [u8; 12] = crate::token::WORLD;
+    const WORLD: [u8; 12] = crate::lib::security::token::WORLD;
 
     #[test]
     fn a_list_is_applied_whole_with_its_effective_masks_mapped() {
-        use crate::access::{GENERIC_ALL, GENERIC_READ, GENERIC_WRITE};
+        use crate::lib::security::access::{GENERIC_ALL, GENERIC_READ, GENERIC_WRITE};
         const ASS: u32 = 0x0100_0000;
         let mut acl = list(&[
             // Mapped, and kept within "generic all" (7).
@@ -365,7 +365,12 @@ pub(crate) mod tests {
         let acl = list(&[
             entry(ACCESS_DENIED_ACE, INHERIT_ONLY_ACE, 0x10, &WORLD),
             object.clone(),
-            entry(0, 0, 0x1234_5678, &crate::token::ADMINISTRATORS),
+            entry(
+                0,
+                0,
+                0x1234_5678,
+                &crate::lib::security::token::ADMINISTRATORS,
+            ),
         ]);
         let seen: Vec<Ace<'_>> = aces(&acl).collect();
         assert_eq!(seen.len(), 3);
@@ -375,7 +380,10 @@ pub(crate) mod tests {
         assert_eq!(seen[1].basic(), None, "not a basic type");
         assert_eq!(
             seen[2].basic(),
-            Some((0x1234_5678, &crate::token::ADMINISTRATORS[..]))
+            Some((
+                0x1234_5678,
+                &crate::lib::security::token::ADMINISTRATORS[..]
+            ))
         );
         assert_eq!(aces(&list(&[])).count(), 0);
         assert_eq!(ace_offset(&acl, 0), Some(8));

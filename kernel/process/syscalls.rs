@@ -162,7 +162,7 @@ pub(crate) fn set_information_thread(
     information: UserInBuf<'_>,
     length: u32,
 ) -> NtResult {
-    use nk_process::info::{self as proc_info, ThreadSet};
+    use crate::lib::process::info::{self as proc_info, ThreadSet};
     let Some(tset) = ThreadSet::from_raw(class) else {
         return if !proc_info::can_be_set(class) {
             Err(nk_ntabi::nt_err!(STATUS_INVALID_INFO_CLASS))
@@ -411,11 +411,11 @@ pub(crate) fn set_information_process(
     if information.is_null() && length != 0 {
         return Err(nk_ntabi::nt_err!(STATUS_ACCESS_VIOLATION));
     }
-    let Some(set_class) = nk_process::info::ProcessSet::from_raw(class) else {
+    let Some(set_class) = crate::lib::process::info::ProcessSet::from_raw(class) else {
         return Err(nk_ntabi::nt_err!(STATUS_NOT_IMPLEMENTED));
     };
     let cmd = match set_class {
-        nk_process::info::ProcessSet::DeviceMap => {
+        crate::lib::process::info::ProcessSet::DeviceMap => {
             // The query's form of the structure is longer; its first member
             // here is a handle, and is all there is.
             if length != 8 {
@@ -427,39 +427,39 @@ pub(crate) fn set_information_process(
             >(information.read::<Handle>()?, rq)?;
             info::ProcSetCommand::DeviceMap(super::object::ObRef::clone(&directory))
         }
-        nk_process::info::ProcessSet::DefaultHardErrorMode => {
+        crate::lib::process::info::ProcessSet::DefaultHardErrorMode => {
             if length != 4 {
                 return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
             }
             info::ProcSetCommand::DefaultHardErrorMode(information.read::<u32>()?)
         }
-        nk_process::info::ProcessSet::PriorityClass => {
+        crate::lib::process::info::ProcessSet::PriorityClass => {
             if length != 2 {
                 return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
             }
             info::ProcSetCommand::PriorityClass(information.read::<[u8; 2]>()?)
         }
-        nk_process::info::ProcessSet::BreakOnTermination => {
-            rq.require_privilege(nk_security::token::SE_DEBUG_PRIVILEGE)?;
+        crate::lib::process::info::ProcessSet::BreakOnTermination => {
+            rq.require_privilege(crate::lib::security::token::SE_DEBUG_PRIVILEGE)?;
             if length != 4 {
                 return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
             }
             info::ProcSetCommand::BreakOnTermination(information.read::<u32>()?)
         }
-        nk_process::info::ProcessSet::SessionInformation => {
-            rq.require_privilege(nk_security::token::SE_TCB_PRIVILEGE)?;
+        crate::lib::process::info::ProcessSet::SessionInformation => {
+            rq.require_privilege(crate::lib::security::token::SE_TCB_PRIVILEGE)?;
             if length != 4 {
                 return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
             }
             info::ProcSetCommand::SessionInformation(information.read::<u32>()?)
         }
-        nk_process::info::ProcessSet::ExecuteFlags => {
+        crate::lib::process::info::ProcessSet::ExecuteFlags => {
             if length != 4 {
                 return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
             }
             info::ProcSetCommand::ExecuteFlags(information.read::<u32>()?)
         }
-        nk_process::info::ProcessSet::MitigationPolicy => {
+        crate::lib::process::info::ProcessSet::MitigationPolicy => {
             if !(8..=64).contains(&length) {
                 return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
             }
@@ -491,13 +491,13 @@ pub(crate) fn set_information_process(
                 new_val: u64::from_le_bytes(payload),
             }
         }
-        nk_process::info::ProcessSet::BasePriority => {
+        crate::lib::process::info::ProcessSet::BasePriority => {
             if length != 4 {
                 return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
             }
             info::ProcSetCommand::BasePriority(information.read::<i32>()?)
         }
-        nk_process::info::ProcessSet::ExceptionPort => {
+        crate::lib::process::info::ProcessSet::ExceptionPort => {
             const PTR_SZ: usize = size_of::<*mut c_void>();
             const DOUBLE_PTR_SZ: usize = PTR_SZ.saturating_mul(2);
             if length as usize != PTR_SZ && length as usize != DOUBLE_PTR_SZ {
@@ -505,15 +505,15 @@ pub(crate) fn set_information_process(
             }
             info::ProcSetCommand::ExceptionPort(information.read::<nk_ntabi::ob::Handle>()?)
         }
-        nk_process::info::ProcessSet::PriorityBoost => {
+        crate::lib::process::info::ProcessSet::PriorityBoost => {
             if length < 1 {
                 return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
             }
             let _ = information.read::<u8>()?;
             info::ProcSetCommand::NoOp
         }
-        nk_process::info::ProcessSet::TlsInformation => {
-            use nk_process::tls::{TlsError, TlsRequestHeader};
+        crate::lib::process::info::ProcessSet::TlsInformation => {
+            use crate::lib::process::tls::{TlsError, TlsRequestHeader};
             let map_tls_err = |e: TlsError| match e {
                 TlsError::InfoLengthMismatch => nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH),
                 TlsError::InsufficientResources => nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES),
@@ -531,21 +531,21 @@ pub(crate) fn set_information_process(
             out_buf.copy_from_slice(&buf)?;
             return Ok(NtSuccess::SUCCESS);
         }
-        nk_process::info::ProcessSet::ConsoleHostProcess => {
+        crate::lib::process::info::ProcessSet::ConsoleHostProcess => {
             if length as usize != size_of::<u64>() {
                 return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
             }
             info::ProcSetCommand::ConsoleHostProcess(information.read::<u64>()?)
         }
-        nk_process::info::ProcessSet::FaultInformation => {
+        crate::lib::process::info::ProcessSet::FaultInformation => {
             if length != 4 {
                 return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
             }
             let _ = information.read::<u32>()?;
             info::ProcSetCommand::NoOp
         }
-        nk_process::info::ProcessSet::TelemetryCoverage => info::ProcSetCommand::NoOp,
-        nk_process::info::ProcessSet::RaiseOnInvalidHandleClose => {
+        crate::lib::process::info::ProcessSet::TelemetryCoverage => info::ProcSetCommand::NoOp,
+        crate::lib::process::info::ProcessSet::RaiseOnInvalidHandleClose => {
             if length != 4 {
                 return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
             }
@@ -1096,7 +1096,7 @@ pub(crate) fn notify_change_session(
     payload: UserInBuf<'_>,
     payload_size: u32,
 ) -> NtResult {
-    rq.require_privilege(nk_security::token::SE_TCB_PRIVILEGE)?;
+    rq.require_privilege(crate::lib::security::token::SE_TCB_PRIVILEGE)?;
     let _ = change_time_stamp.read_opt()?;
     if payload_size > 0 {
         if payload.is_null() || payload_size > 65536 {

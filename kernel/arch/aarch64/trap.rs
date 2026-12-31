@@ -88,7 +88,7 @@ pub(crate) fn breakpoints() -> u32 {
 // Exceptions are taken on the stack that was current, so before storing
 // anything an entry checks that the frame it just made room for is still
 // on a stack. Every kernel stack has one address bit set throughout and
-// clear in the stretch below it (`nk_bootinfo::KERNEL_STACK_SIZE`); the
+// clear in the stretch below it (`crate::lib::bootinfo::KERNEL_STACK_SIZE`); the
 // stack pointer cannot be tested directly, so it is swapped into x0 and
 // back with three additions. An overflow goes to `nk_stack_overflow`,
 // which reports it from the processor's overflow stack.
@@ -651,7 +651,7 @@ nk_fp_clobber:
     handler = sym trap_handler,
     overflow = sym stack_overflow,
     overflow_top = const super::cpu::OVERFLOW_TOP,
-    stack_shift = const nk_bootinfo::KERNEL_STACK_SHIFT,
+    stack_shift = const crate::lib::bootinfo::KERNEL_STACK_SHIFT,
     frame_size = const size_of::<Frame>(),
     spsr_off = const core::mem::offset_of!(Frame, spsr),
     q_off = const core::mem::offset_of!(Frame, q),

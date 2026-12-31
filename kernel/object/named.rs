@@ -7,11 +7,11 @@
 use super::handle::{self, PendingHandle};
 use super::object::{ObRef, TypedBody};
 use super::{Inserted, insert_named_typed, open_by_name_typed, resolve_namespace_root, security};
+use crate::lib::object::handles::Attributes;
 use crate::syscall::capture::{CapturedObjectAttributes, Requestor};
 use alloc::vec::Vec;
 use nk_ntabi::ob::{Handle, OBJ_INHERIT};
 use nk_ntabi::status::*;
-use nk_object::handles::Attributes;
 
 /// Make a `T` with `make`, which is given the name to keep in the object's
 /// header, if there is one, and `publish` a handle to it, or to the one of

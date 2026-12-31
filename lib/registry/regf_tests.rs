@@ -1,7 +1,7 @@
 //! Tests of the hive-file walker, on files the test writer makes.
 
-use crate::regf::*;
-use crate::writer::{NIL, Sample, Writer, big_data, sample, seal, wide};
+use crate::lib::registry::regf::*;
+use crate::lib::registry::writer::{NIL, Sample, Writer, big_data, sample, seal, wide};
 
 /// A key as the walker reports it.
 #[derive(Debug, PartialEq)]
@@ -525,9 +525,9 @@ fn regf_parser_and_import_survive_truncation_corruption_and_prng_sweep() {
 
     let exercise = |bytes: &[u8]| {
         if let Ok(regf) = Regf::parse(bytes) {
-            let mut dst = crate::Hive::new();
+            let mut dst = crate::lib::registry::Hive::new();
             let root_id = dst.root().expect("fresh hive root");
-            crate::import::import(&mut dst, root_id, &regf).ok();
+            crate::lib::registry::import::import(&mut dst, root_id, &regf).ok();
             let mut out = [0u8; 64];
             regf.read_value(&["sub"], "val", &mut out).ok();
             regf.for_each_boot_start_driver(|_, _| {}).ok();

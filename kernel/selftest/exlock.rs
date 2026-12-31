@@ -1,12 +1,12 @@
 //! Run-down protection, the reader/writer spin lock and the lists a
 //! spin lock guards, through the routines drivers call. The words'
-//! rules are tested on the host (`nk_executive::rundown`, `nk_executive::spinlock`).
+//! rules are tested on the host (`crate::lib::executive::rundown`, `crate::lib::executive::spinlock`).
 
 #![deny(unsafe_code)]
 
 use crate::executive::{rundown, spinlock};
+use crate::lib::bootinfo::BootInfo;
 use crate::test::{Group, Report};
-use nk_bootinfo::BootInfo;
 
 static GROUP: Group = Group {
     names: &["ex.rundown", "ex.spin-lock"],

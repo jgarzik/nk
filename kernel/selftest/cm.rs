@@ -2,6 +2,7 @@
 
 use super::{except, resources};
 use crate::kcore::thread;
+use crate::lib::bootinfo::BootInfo;
 use crate::registry::exports::{RtlQueryRegistryValues, RtlQueryRegistryValuesEx};
 use crate::syscall::zw::ZwClose;
 use crate::syscall::zw::{
@@ -12,7 +13,6 @@ use crate::test::{Group, Report};
 use alloc::vec::Vec;
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
-use nk_bootinfo::BootInfo;
 use nk_ntabi::cm::RTL_QUERY_REGISTRY_TABLE;
 use nk_ntabi::io::UNICODE_STRING;
 use nk_ntabi::ob::OBJECT_ATTRIBUTES;
@@ -2487,13 +2487,13 @@ fn run(r: &mut Report, _: &BootInfo) {
     r.check("cm.namespace", namespace);
     r.check("cm.control-set", control_set);
     r.check("cm.volatile-link", volatile_link);
-    let Some(hive) = crate::loader::boot_file(nk_bootinfo::HIVE_MODULE) else {
+    let Some(hive) = crate::loader::boot_file(crate::lib::bootinfo::HIVE_MODULE) else {
         return r.skip_rest(format_args!("no SYSTEM hive provided"));
     };
     r.check("cm.hive.values", hive_values);
     r.check("cm.hive.names", hive_names);
     r.check("cm.hive.refused", || crate::registry::refused_test(hive));
-    if crate::loader::boot_file(nk_bootinfo::OVERLAY_MODULE).is_none() {
+    if crate::loader::boot_file(crate::lib::bootinfo::OVERLAY_MODULE).is_none() {
         return r.skip_rest(format_args!("no registry overlay provided"));
     }
     r.check("cm.overlay", overlay);

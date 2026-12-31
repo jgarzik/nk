@@ -36,23 +36,23 @@ use crate::io::exports::{IoFreeMdl, MmAllocatePagesForMdlEx, MmFreePagesFromMdl}
 use crate::kcore::time::stall;
 #[cfg(target_arch = "x86_64")]
 use crate::kcore::{Rank, SpinLock, interrupt as kint};
+use crate::lib::bootinfo::BootInfo;
+use crate::lib::disk::pattern::{self, ORIGINAL, SECTOR};
+use crate::lib::hal::iommu::PciBdf;
+#[cfg(target_arch = "x86_64")]
+use crate::lib::hal::iommu::amdvi;
+#[cfg(target_arch = "x86_64")]
+use crate::lib::hal::iommu::vtd::{
+    FAULT_IR_INDEX_OUT_OF_RANGE, FAULT_IR_NOT_PRESENT, FAULT_IR_SID_MISMATCH, IRT_ENTRIES,
+    SidVerify,
+};
+use crate::lib::memory::protect::MM_CACHED;
 use crate::memory::{OwnedFrame, PAGE_SIZE, Pa, io::IoMapping};
 use crate::test::{Group, Report};
 use core::ffi::c_void;
 use core::mem::{MaybeUninit, size_of};
 #[cfg(target_arch = "x86_64")]
 use core::sync::atomic::{AtomicU32, Ordering};
-use nk_bootinfo::BootInfo;
-use nk_disk::pattern::{self, ORIGINAL, SECTOR};
-use nk_hal::iommu::PciBdf;
-#[cfg(target_arch = "x86_64")]
-use nk_hal::iommu::amdvi;
-#[cfg(target_arch = "x86_64")]
-use nk_hal::iommu::vtd::{
-    FAULT_IR_INDEX_OUT_OF_RANGE, FAULT_IR_NOT_PRESENT, FAULT_IR_SID_MISMATCH, IRT_ENTRIES,
-    SidVerify,
-};
-use nk_memory::protect::MM_CACHED;
 use nk_ntabi::dma::*;
 use nk_ntabi::io::{DEVICE_OBJECT, MDL};
 use nk_ntabi::status::{
@@ -131,7 +131,7 @@ type FreeCommonBufFn = unsafe extern "C" fn(*mut DMA_ADAPTER, u32, i64, *mut c_v
 /// `HalQueryIommuReservedRegionsInformation` (`HAL_QUERY_INFORMATION_CLASS = 40`).
 const HAL_QUERY_IOMMU_RESERVED_REGIONS: u32 = 40;
 
-/// Non-identity dynamic IOVA lower bound enforced by `nk_hal::iommu::IovaAllocator`.
+/// Non-identity dynamic IOVA lower bound enforced by `crate::lib::hal::iommu::IovaAllocator`.
 const IOVA_BASE: u64 = 0x8000_0000;
 /// WDK `IOMMU_ACCESS_READ | IOMMU_ACCESS_WRITE` permissions mask.
 const IOMMU_ACCESS_RW: u32 = 0x1 | 0x2;
@@ -826,7 +826,7 @@ fn verify_ahci_msi_ir_and_faults(harness: &mut AhciHarness) -> Result<(), &'stat
         // 2. Non-present IRTE (P=0) must be blocked and logged with reason 0x22.
         let unused = iommu::ir_find_unused_handle()
             .ok_or("no unused IRTE handle available for non-present fault proof")?;
-        let (np_addr, np_data) = nk_hal::x86::message_remappable(unused, false, 0);
+        let (np_addr, np_data) = crate::lib::hal::x86::message_remappable(unused, false, 0);
         let _ = iommu::drain_faults();
         MSI_IR_HITS.store(0, Ordering::Release);
         harness.program_msi(cap, np_addr, np_data);
@@ -851,7 +851,7 @@ fn verify_ahci_msi_ir_and_faults(harness: &mut AhciHarness) -> Result<(), &'stat
         let wrong_handle =
             iommu::ir_alloc_raw_sid(wrong_sid, SidVerify::AllBits, tr.vector as u8, apic_id)
                 .ok_or("ir_alloc_raw_sid failed for SID mismatch proof")?;
-        let (sid_addr, sid_data) = nk_hal::x86::message_remappable(wrong_handle, false, 0);
+        let (sid_addr, sid_data) = crate::lib::hal::x86::message_remappable(wrong_handle, false, 0);
         let _ = iommu::drain_faults();
         MSI_IR_HITS.store(0, Ordering::Release);
         harness.program_msi(cap, sid_addr, sid_data);
@@ -876,7 +876,7 @@ fn verify_ahci_msi_ir_and_faults(harness: &mut AhciHarness) -> Result<(), &'stat
         //    (GSTS.CFIS=0 is also verified in `iommu.hw.active`; QEMU's `intel-iommu`
         //    strictly enforces 0x21/0x22/0x26 while bypassing CFIS on compat MSIs.)
         let oob_handle = IRT_ENTRIES as u16 + 7;
-        let (oob_addr, oob_data) = nk_hal::x86::message_remappable(oob_handle, false, 0);
+        let (oob_addr, oob_data) = crate::lib::hal::x86::message_remappable(oob_handle, false, 0);
         let _ = iommu::drain_faults();
         MSI_IR_HITS.store(0, Ordering::Release);
         harness.program_msi(cap, oob_addr, oob_data);

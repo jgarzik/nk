@@ -512,19 +512,21 @@ pub(super) fn caller_can_control_etw(rq: &Requestor<'_>) -> bool {
         return true;
     }
     if crate::security::access::has_privilege_id(
-        nk_security::token::SE_SYSTEM_PROFILE_PRIVILEGE,
+        crate::lib::security::token::SE_SYSTEM_PROFILE_PRIVILEGE,
         rq,
-    ) || crate::security::access::has_privilege_id(nk_security::token::SE_TCB_PRIVILEGE, rq)
-    {
+    ) || crate::security::access::has_privilege_id(
+        crate::lib::security::token::SE_TCB_PRIVILEGE,
+        rq,
+    ) {
         return true;
     }
     // Check effective token for SYSTEM or enabled Administrators group.
     crate::security::token::snapshot_current_effective().is_some_and(|tok| {
-        tok.user.sid.as_slice() == nk_security::token::LOCAL_SYSTEM
+        tok.user.sid.as_slice() == crate::lib::security::token::LOCAL_SYSTEM
             || tok.groups.iter().any(|g| {
-                (g.attributes & nk_security::token::SE_GROUP_ENABLED) != 0
-                    && (g.sid.as_slice() == nk_security::token::ADMINISTRATORS
-                        || g.sid.as_slice() == nk_security::token::LOCAL_SYSTEM)
+                (g.attributes & crate::lib::security::token::SE_GROUP_ENABLED) != 0
+                    && (g.sid.as_slice() == crate::lib::security::token::ADMINISTRATORS
+                        || g.sid.as_slice() == crate::lib::security::token::LOCAL_SYSTEM)
             })
     })
 }
@@ -823,7 +825,7 @@ pub(super) fn handle_realtime_connect_captured(
     let pending = match handle::PendingHandle::reserve_typed(
         &obj_ref,
         object::ETW_CONSUMER_TYPE.generic_all(),
-        nk_object::handles::Attributes::default(),
+        crate::lib::object::handles::Attributes::default(),
         kernel_handle,
     ) {
         Ok(p) => p,
@@ -1040,7 +1042,7 @@ pub(super) fn handle_register_um_guid_captured(
     let pending = handle::PendingHandle::reserve_typed(
         &obj_ref,
         object::ETW_REG_TYPE.generic_all(),
-        nk_object::handles::Attributes::default(),
+        crate::lib::object::handles::Attributes::default(),
         kernel_handle,
     )?;
     let h = pending.handle().as_u64();

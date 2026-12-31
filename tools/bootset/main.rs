@@ -4,11 +4,11 @@
 //! boot <service> <path relative to \Windows\>
 //! ```
 //!
-//! It goes through `nk_registry::regf`, the same code `nkload` reads a flat
+//! It goes through `nk_lib::registry::regf`, the same code `nkload` reads a flat
 //! or bundled SYSTEM hive with, so `tools/win10.py` copies into a boot bundle
 //! exactly the drivers the loader will look for.
 
-use nk_registry::regf::Regf;
+use nk_lib::registry::regf::Regf;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {

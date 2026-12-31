@@ -1224,13 +1224,13 @@ impl SyncWait {
 
 /// Dynamic per-request limit on unavoidable buffered I/O kernel bounce buffers
 /// (`DO_BUFFERED_IO`, `METHOD_BUFFERED`, information queries), scaled to
-/// installed physical RAM via `nk_io::budget::system_buffer_limits`.
+/// installed physical RAM via `crate::lib::io::budget::system_buffer_limits`.
 #[allow(dead_code)] // Called by x86-64-only selftests.
 pub(crate) fn max_system_buffer() -> usize {
     let total_bytes = crate::memory::physical_memory()
         .0
         .saturating_mul(crate::memory::PAGE_SIZE as u64);
-    nk_io::budget::system_buffer_limits(total_bytes).0
+    crate::lib::io::budget::system_buffer_limits(total_bytes).0
 }
 
 /// Dynamic aggregate limit across all concurrent in-flight buffered I/O system
@@ -1240,7 +1240,7 @@ pub(crate) fn max_aggregate_system_buffers() -> usize {
     let total_bytes = crate::memory::physical_memory()
         .0
         .saturating_mul(crate::memory::PAGE_SIZE as u64);
-    nk_io::budget::system_buffer_limits(total_bytes).1
+    crate::lib::io::budget::system_buffer_limits(total_bytes).1
 }
 
 // ATOMIC(stat): diagnostic counter of allocated IRP SystemBuffer bytes
@@ -1263,7 +1263,7 @@ pub(crate) unsafe fn alloc_system_buffer(irp: *mut IRP, len: usize) -> *mut u8 {
     let total_bytes = crate::memory::physical_memory()
         .0
         .saturating_mul(crate::memory::PAGE_SIZE as u64);
-    let (max_single, max_agg) = nk_io::budget::system_buffer_limits(total_bytes);
+    let (max_single, max_agg) = crate::lib::io::budget::system_buffer_limits(total_bytes);
     if len == 0 || len > max_single {
         return core::ptr::null_mut();
     }

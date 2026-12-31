@@ -4,11 +4,11 @@
 
 use super::super::mdl::*;
 use crate::debug;
+use crate::lib::memory::protect;
+use crate::lib::memory::pt::Prot;
 use crate::memory::{self, PAGE_SIZE, map};
 use crate::syscall::capture::PreviousMode;
 use core::ffi::c_void;
-use nk_memory::protect;
-use nk_memory::pt::Prot;
 use nk_ntabi::io::*;
 use nk_ntabi::status::{
     NTSTATUS, STATUS_ACCESS_VIOLATION, STATUS_INSUFFICIENT_RESOURCES,
@@ -667,10 +667,10 @@ pub(crate) unsafe extern "C" fn MmProbeAndLockSelectedPages(
         Some(crate::arch::current_address_space()) != crate::arch::kernel_address_space();
     let any_user = segs
         .iter()
-        .any(|&va| (va as u64) < nk_memory::probe::USER_PROBE_ADDRESS);
+        .any(|&va| (va as u64) < crate::lib::memory::probe::USER_PROBE_ADDRESS);
     let all_user = segs
         .iter()
-        .all(|&va| (va as u64) < nk_memory::probe::USER_PROBE_ADDRESS);
+        .all(|&va| (va as u64) < crate::lib::memory::probe::USER_PROBE_ADDRESS);
     let res = if mode.is_user() && !all_user {
         Err(STATUS_ACCESS_VIOLATION)
     } else if in_user_process && any_user && !all_user {
@@ -763,7 +763,7 @@ pub(crate) unsafe extern "C" fn MmMapMdl(
     } else {
         1 // MmCached
     };
-    let cache = protect::cache_type(cache_type).unwrap_or(nk_memory::pt::Cache::Cached);
+    let cache = protect::cache_type(cache_type).unwrap_or(crate::lib::memory::pt::Cache::Cached);
     let write = protect & (0x04 | 0x08 | 0x40 | 0x80) != 0;
     let prot = Prot {
         write,

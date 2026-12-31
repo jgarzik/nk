@@ -3,10 +3,10 @@
 #![allow(non_snake_case)]
 
 use super::super::bitmap::*;
+use crate::lib::rtl::bitmap;
 use adapter::RawBits64;
 use core::sync::atomic::Ordering;
 use nk_ntabi::rtl::{RTL_BITMAP, RTL_BITMAP_EX};
-use nk_rtl::bitmap;
 
 /// [`RtlInitializeBitMap`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-rtlinitializebitmap).
 /// The buffer's bits are left as they are.

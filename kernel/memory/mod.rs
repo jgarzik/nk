@@ -29,11 +29,11 @@ pub(crate) mod view;
 pub(crate) mod vm;
 pub(crate) mod writer;
 
+use crate::lib::bootinfo::{BootInfo, EFI_CONVENTIONAL, FirmwareUse, MemRegion};
+use crate::lib::kcore::BootOnce;
+use crate::lib::memory::frames::{Layout, LayoutError, Within};
+pub(crate) use crate::lib::memory::{Pa, PageCount, Pfn, ProtoPte};
 use core::sync::atomic::{AtomicU64, Ordering};
-use nk_bootinfo::{BootInfo, EFI_CONVENTIONAL, FirmwareUse, MemRegion};
-use nk_kcore::BootOnce;
-use nk_memory::frames::{Layout, LayoutError, Within};
-pub(crate) use nk_memory::{Pa, PageCount, Pfn, ProtoPte};
 
 pub(crate) const PAGE_SIZE: usize = 4096;
 pub(crate) use user::{LOWEST_USER_ADDRESS, USER_PROBE_ADDRESS};
@@ -181,7 +181,7 @@ fn memory_map() -> impl Iterator<Item = MemRegion> {
         )
     }
     .unwrap_or_else(crate::foreign::ForeignSlice::empty);
-    nk_bootinfo::regions_source(map, crate::rt::usize_from_u64(bm.mmap_desc_size))
+    crate::lib::bootinfo::regions_source(map, crate::rt::usize_from_u64(bm.mmap_desc_size))
 }
 
 /// The memory firmware's runtime services use, code and data: what the
@@ -736,7 +736,7 @@ pub(crate) fn frames_self_test() -> Result<(), &'static str> {
     }
     // The database knows them as the kernel's.
     if pfn::state(b.checked_add_pages(PageCount::new(15)).unwrap())
-        != (nk_memory::pfn::Location::Active, 1, 0)
+        != (crate::lib::memory::pfn::Location::Active, 1, 0)
     {
         return Err("an allocated frame is not active in the PFN database");
     }
@@ -747,7 +747,7 @@ pub(crate) fn frames_self_test() -> Result<(), &'static str> {
     if free_frame_count() != before {
         return Err("frames leaked");
     }
-    if pfn::state(a).0 != nk_memory::pfn::Location::Free {
+    if pfn::state(a).0 != crate::lib::memory::pfn::Location::Free {
         return Err("a freed frame is not free in the PFN database");
     }
     pfn::check()

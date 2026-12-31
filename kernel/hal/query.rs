@@ -55,7 +55,7 @@ pub(crate) fn test() -> Result<(), &'static str> {
             Group: last_group,
             Reserved: [0; 3],
         },
-        DestinationMode: nk_hal::interrupt::DESTINATION_PHYSICAL,
+        DestinationMode: crate::lib::hal::interrupt::DESTINATION_PHYSICAL,
         Unread2: 0,
         AddressHigh: 0x1234_5678,
         AddressLow: 0xFEE0_1000,

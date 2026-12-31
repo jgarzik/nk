@@ -7,7 +7,7 @@
 //! implicit `From<u64>` or `Into<u64>`: every conversion crosses a named
 //! boundary method.
 
-use crate::PAGE_SIZE;
+use crate::lib::memory::PAGE_SIZE;
 use core::fmt;
 
 /// Physical byte address.
@@ -309,7 +309,7 @@ impl fmt::Display for PageCount {
 /// An encoded prototype PTE word inside a section's subsection array.
 ///
 /// Prototype PTEs are never walked by hardware and use NK's architecture-neutral
-/// encoding ([`crate::pte::Proto`]), keeping them type-distinct from hardware
+/// encoding ([`crate::lib::memory::pte::Proto`]), keeping them type-distinct from hardware
 /// PTE words.
 #[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
 #[repr(transparent)]
@@ -334,13 +334,13 @@ impl ProtoPte {
     }
 
     #[inline]
-    pub fn encode(proto: crate::pte::Proto) -> Self {
+    pub fn encode(proto: crate::lib::memory::pte::Proto) -> Self {
         proto.encode()
     }
 
     #[inline]
-    pub fn decode(self) -> crate::pte::Proto {
-        crate::pte::Proto::decode(self)
+    pub fn decode(self) -> crate::lib::memory::pte::Proto {
+        crate::lib::memory::pte::Proto::decode(self)
     }
 }
 
@@ -353,7 +353,7 @@ impl fmt::Debug for ProtoPte {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pte::Proto;
+    use crate::lib::memory::pte::Proto;
 
     #[test]
     fn pa_pfn_page_count_conversions_and_checked_math() {

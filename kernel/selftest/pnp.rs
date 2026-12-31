@@ -13,6 +13,9 @@ use crate::arch::InterruptTestSource;
 use crate::hal::interrupt as routing;
 use crate::io::{driver, file};
 use crate::kcore::{thread, time};
+use crate::lib::bootinfo::BootInfo;
+use crate::lib::pnp::ids;
+use crate::lib::pnp::resources::*;
 use crate::pnp::node::{self, State};
 use crate::pnp::root::{complete, complete_unchanged, pool_string, relations_of_raw};
 use crate::pnp::{self, query, registry};
@@ -23,12 +26,9 @@ use alloc::vec::Vec;
 use core::sync::atomic::{
     AtomicBool, AtomicI32, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering,
 };
-use nk_bootinfo::BootInfo;
 use nk_ntabi::io::*;
 use nk_ntabi::pnp::*;
 use nk_ntabi::status::*;
-use nk_pnp::ids;
-use nk_pnp::resources::*;
 
 pub(super) static GROUP: Group = Group {
     names: &[
@@ -1667,8 +1667,8 @@ fn start_resources() -> Result<(u32, u32), &'static str> {
     // delivered: one controller input, the line's number, the vector.
     let property = registry::property_key(
         &found.instance,
-        &nk_pnp::connection::CONNECTION_DATA_CATEGORY,
-        nk_pnp::connection::CONNECTION_DATA_NUMBER,
+        &crate::lib::pnp::connection::CONNECTION_DATA_CATEGORY,
+        crate::lib::pnp::connection::CONNECTION_DATA_NUMBER,
     );
     let Ok((_, data)) = crate::registry::read(&property, "") else {
         return Err("the device has no interrupt connection data");
@@ -1874,8 +1874,8 @@ fn run(r: &mut Report, _: &BootInfo) {
         }
         let property = registry::property_key(
             &found.instance,
-            &nk_pnp::connection::CONNECTION_DATA_CATEGORY,
-            nk_pnp::connection::CONNECTION_DATA_NUMBER,
+            &crate::lib::pnp::connection::CONNECTION_DATA_CATEGORY,
+            crate::lib::pnp::connection::CONNECTION_DATA_NUMBER,
         );
         if crate::registry::exists(&property) {
             return Err("the failed device still has interrupt connection data");

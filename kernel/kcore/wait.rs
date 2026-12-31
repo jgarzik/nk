@@ -5,7 +5,7 @@
 //! second block on that, whose key is `STATUS_TIMEOUT`: a time limit is
 //! just another object, and whichever is signalled first ends the wait.
 //! The race between the thread going to sleep and its wakers is the wait
-//! register's (`nk_kcore::WaitRegister`).
+//! register's (`crate::lib::kcore::WaitRegister`).
 //!
 //! The order of a wait:
 //!
@@ -36,10 +36,10 @@
 use super::object::{self, ObjectLock};
 use super::{dpc, irql, thread, time, timer};
 pub(super) use crate::arch;
+pub(super) use crate::lib::kcore::wait::MAXIMUM_WAIT_OBJECTS;
 pub(super) use crate::syscall::capture::PreviousMode;
 pub(super) use core::ffi::c_void;
 pub(super) use core::sync::atomic::{AtomicI32, AtomicU8, Ordering};
-pub(super) use nk_kcore::wait::MAXIMUM_WAIT_OBJECTS;
 pub(super) use nk_ntabi::ke::{
     DISPATCHER_HEADER, EVENT_NOTIFICATION_OBJECT, EVENT_SYNCHRONIZATION_OBJECT, KEVENT, KSEMAPHORE,
     KWAIT_BLOCK, LIST_ENTRY, SEMAPHORE_OBJECT, WAIT_BLOCK_INACTIVE,
@@ -330,7 +330,7 @@ pub(crate) unsafe fn wait_objects(
 /// `me` is the live running thread; every element of `locks` is `Some` and
 /// available for `me`.
 unsafe fn satisfy_wait_all(
-    register: &nk_kcore::WaitRegister,
+    register: &crate::lib::kcore::WaitRegister,
     locks: &[Option<ObjectLock>],
     me: *mut thread::Thread,
 ) {
@@ -392,7 +392,7 @@ pub(crate) unsafe fn wait_objects_as(
     let my_timer = cur.timer();
     // A time limit is fixed once, as a system time, however often a
     // wait for all has to look again.
-    let deadline = timeout.map(|due| nk_kcore::wait::deadline(due, time::system_time()));
+    let deadline = timeout.map(|due| crate::lib::kcore::wait::deadline(due, time::system_time()));
     // The order in which a wait for all locks its objects.
     let mut by_address = [0usize; MAXIMUM_WAIT_OBJECTS];
     for (slot, index) in by_address.iter_mut().zip(0..objects.len()) {
@@ -844,7 +844,7 @@ impl Drop for EventSlot {
 }
 
 /// Static or `SafeBody`-embedded pinned [`Event`] initialized once via
-/// [`nk_kcore::BootOnce`].
+/// [`crate::lib::kcore::BootOnce`].
 ///
 /// # Invariants
 /// - `raw` holds an initialized `KEVENT` at this pinned address once `init`
@@ -853,7 +853,7 @@ impl Drop for EventSlot {
 ///   can never move after its `WaitListHead` is initialized.
 pub(crate) struct StaticEvent {
     raw: crate::object::object::Opaque<KEVENT>,
-    init: nk_kcore::BootOnce<()>,
+    init: crate::lib::kcore::BootOnce<()>,
 }
 
 impl Default for StaticEvent {
@@ -867,7 +867,7 @@ impl StaticEvent {
     pub(crate) const fn new() -> Self {
         Self {
             raw: crate::object::object::Opaque::zeroed(),
-            init: nk_kcore::BootOnce::new(),
+            init: crate::lib::kcore::BootOnce::new(),
         }
     }
 
@@ -1099,7 +1099,8 @@ pub(crate) unsafe fn try_release_semaphore(
         let previous = lock.signal_state();
         // SAFETY: `lock` holds `semaphore`'s `ObjectLock`.
         let limit = unsafe { limit_slot.read() };
-        let Some(count) = nk_kcore::wait::semaphore_release(previous, adjustment, limit) else {
+        let Some(count) = crate::lib::kcore::wait::semaphore_release(previous, adjustment, limit)
+        else {
             return Err(nk_ntabi::nt_err!(
                 nk_ntabi::status::STATUS_SEMAPHORE_LIMIT_EXCEEDED
             ));
@@ -1148,10 +1149,10 @@ mod embedded_tests {
     use super::*;
 
     use super::super::{pcr, smp};
+    use crate::lib::kcore::TIME_INCREMENT;
     use crate::test::Slot;
     use core::mem::MaybeUninit;
     use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64};
-    use nk_kcore::TIME_INCREMENT;
 
     static EVENT: Slot<KEVENT> = Slot::new();
     static REPLY: Slot<KEVENT> = Slot::new();
@@ -2157,7 +2158,7 @@ mod embedded_tests {
         init_events();
         set_event(0);
         set_event(1);
-        let reg = nk_kcore::WaitRegister::new();
+        let reg = crate::lib::kcore::WaitRegister::new();
         reg.begin();
         let _ = reg.claim_self(STATUS_KERNEL_APC);
         let objs: [*mut DISPATCHER_HEADER; 2] = [EVENTS[0].ptr().cast(), EVENTS[1].ptr().cast()];

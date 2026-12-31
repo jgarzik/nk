@@ -1,4 +1,4 @@
-//! Strings in the OEM code page (437, `nk_rtl::codepage::OEM_437`), in
+//! Strings in the OEM code page (437, `crate::lib::rtl::codepage::OEM_437`), in
 //! which FAT keeps short names: conversion to and from UTF-16, as the
 //! pinned kernel does it.
 //!
@@ -11,12 +11,12 @@
 #![allow(non_snake_case)]
 
 use super::string::{Wide, buffer};
+pub(super) use crate::lib::rtl::codepage::OEM_437;
 pub(super) use crate::memory::pool;
 pub(super) use core::mem::offset_of;
 use nk_ntabi::io::UNICODE_STRING;
 use nk_ntabi::rtl::STRING;
 use nk_ntabi::status::*;
-pub(super) use nk_rtl::codepage::OEM_437;
 
 /// The OEM page's default character, which a unit it lacks becomes.
 const DEFAULT: u8 = b'?';
@@ -115,8 +115,8 @@ pub(super) unsafe fn to_counted_oem(
     };
     let mut status = STATUS_SUCCESS;
     for (at, unit) in from.units().enumerate() {
-        let byte = OEM_437.from_unicode(if upper {
-            nk_rtl::upcase_char(unit)
+        let byte = OEM_437.encode(if upper {
+            crate::lib::rtl::upcase_char(unit)
         } else {
             unit
         });
@@ -211,8 +211,8 @@ pub(super) unsafe fn to_oem_terminated(
     // SAFETY: caller guarantees `destination` is writable.
     unsafe { len_slot.write_unaligned(len16) };
     for (at, unit) in from.units().enumerate() {
-        let byte = OEM_437.from_unicode(if upper {
-            nk_rtl::upcase_char(unit)
+        let byte = OEM_437.encode(if upper {
+            crate::lib::rtl::upcase_char(unit)
         } else {
             unit
         });

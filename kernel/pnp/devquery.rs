@@ -165,14 +165,14 @@ fn u32_at(buf: &[u8], off: usize) -> u32 {
 fn device_class_guid(instance: &str) -> Option<[u8; 16]> {
     let key = registry::enum_key(instance);
     if let Some(text) = registry::string(&key, "ClassGUID")
-        && let Some(g) = nk_pnp::ids::guid_from_text(&text)
+        && let Some(g) = crate::lib::pnp::ids::guid_from_text(&text)
     {
         return Some(g);
     }
     node::by_instance(instance)
         .and_then(node::get)
         .and_then(|n| n.class)
-        .and_then(|text| nk_pnp::ids::guid_from_text(&text))
+        .and_then(|text| crate::lib::pnp::ids::guid_from_text(&text))
 }
 
 fn matches_class_filter(class_guids: &[[u8; 16]], dev_class: Option<[u8; 16]>) -> bool {

@@ -5,9 +5,9 @@
 use super::super::session::*;
 use super::super::{PAGE_SIZE, view};
 use crate::arch;
+use crate::lib::memory::pt::Prot;
 use core::ffi::c_void;
 use core::sync::atomic::Ordering;
-use nk_memory::pt::Prot;
 use nk_ntabi::status::*;
 
 /// [`MmMapViewInSessionSpaceEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-mmmapviewinsessionspaceex):

@@ -10,12 +10,12 @@
 use super::{cpu, gic, trap};
 use crate::hal::platform;
 use crate::kcore::smp;
+use crate::lib::acpi::Psci;
+use crate::lib::bootinfo::BootInfo;
+use crate::lib::kcore::BootOnce;
+use crate::lib::memory::pt::{self, Prot};
 use crate::memory::{self, map::Tables};
 use core::arch::{asm, global_asm};
-use nk_acpi::Psci;
-use nk_bootinfo::BootInfo;
-use nk_kcore::BootOnce;
-use nk_memory::pt::{self, Prot};
 
 /// PSCI `CPU_ON`, 64-bit calling convention.
 const CPU_ON: u64 = 0xC400_0003;

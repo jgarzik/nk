@@ -13,6 +13,10 @@
 
 use crate::kcore;
 use crate::kcore::seh::Reg;
+use crate::lib::transaction::log::{
+    clfs_blf_path, clfs_container_path, clfs_is_multiplexed, clfs_log_stream_name,
+    clfs_validate_stream_name,
+};
 use alloc::vec::Vec;
 use core::cell::{Cell, RefCell};
 use nk_ntabi::clfs::{
@@ -22,10 +26,6 @@ use nk_ntabi::clfs::{
 };
 use nk_ntabi::io::UNICODE_STRING;
 use nk_ntabi::status::*;
-use nk_transaction::log::{
-    clfs_blf_path, clfs_container_path, clfs_is_multiplexed, clfs_log_stream_name,
-    clfs_validate_stream_name,
-};
 
 /// Minimum container size for a dedicated CLFS log (512 KiB, per WDK).
 const DEDICATED_CONTAINER_BYTES: u64 = 512 * 1024;

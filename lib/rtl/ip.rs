@@ -432,7 +432,7 @@ pub fn hash_unicode_x65599(units: impl Iterator<Item = u16>, case_insensitive: b
     let mut hash = 0u32;
     for unit in units {
         let ch = if case_insensitive {
-            crate::upcase_char(unit)
+            crate::lib::rtl::upcase_char(unit)
         } else {
             unit
         };

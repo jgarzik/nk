@@ -3,7 +3,7 @@
 //! on. The kernel supplies the facts (the thread's priority, which
 //! processors are idle) and acts on the answers.
 
-use crate::topology::{CpuSet, GroupAffinity, GroupTopology};
+use crate::lib::kcore::topology::{CpuSet, GroupAffinity, GroupTopology};
 
 /// Why the running thread is calling the dispatcher.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -378,7 +378,7 @@ pub fn steal_order(me: usize, processors: usize) -> impl Iterator<Item = usize> 
 mod tests {
     use super::Leaving::{Exit, Preempt, Wait, Yield};
     use super::*;
-    use crate::{ListEntry, ReadyQueues};
+    use crate::lib::kcore::{ListEntry, ReadyQueues};
 
     #[test]
     fn what_a_thread_is_set_to() {

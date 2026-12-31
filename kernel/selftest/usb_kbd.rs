@@ -16,13 +16,13 @@
 use crate::io::file::{self, OpenRequest};
 use crate::io::service;
 use crate::kcore::{thread, time};
+use crate::lib::bootinfo::BootInfo;
 use crate::loader;
 use crate::pnp::interface;
 use crate::pnp::node::{self, State};
 use crate::pnp::registry;
 use crate::test::{Group, Report};
 use alloc::vec::Vec;
-use nk_bootinfo::BootInfo;
 use nk_ntabi::io::KEYBOARD_INPUT_DATA;
 use nk_ntabi::status::{STATUS_CANCELLED, STATUS_SUCCESS};
 

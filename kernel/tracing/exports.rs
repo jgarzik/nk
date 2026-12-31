@@ -7,6 +7,10 @@ use super::{
     register,
 };
 use crate::kcore::bugcheck;
+use crate::lib::tracing::activity;
+use crate::lib::tracing::logger::{self, Input, Output, Query};
+use crate::lib::tracing::provider::{Kind, TraitsError};
+use crate::lib::tracing::traits;
 use core::ffi::c_void;
 use nk_ntabi::etw::{
     ETW_CLASSIC_CALLBACK, ETW_ENABLE_CALLBACK, EVENT_DATA_DESCRIPTOR, EVENT_DESCRIPTOR,
@@ -14,10 +18,6 @@ use nk_ntabi::etw::{
 };
 use nk_ntabi::io::UNICODE_STRING;
 use nk_ntabi::status::*;
-use nk_tracing::activity;
-use nk_tracing::logger::{self, Input, Output, Query};
-use nk_tracing::provider::{Kind, TraitsError};
-use nk_tracing::traits;
 
 /// [`EtwRegister`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-etwregister):
 /// register a provider. The callback is kept by nobody: no session
@@ -303,7 +303,7 @@ pub(crate) unsafe extern "C" fn EtwActivityIdControl(
 /// [`WmiQueryTraceInformation`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-wmiquerytraceinformation):
 /// what a provider asks about the session that enabled it. With no
 /// kernel session, the classes that only take a session's handle apart answer
-/// as ever, and the rest find nothing (`nk_tracing::logger`).
+/// as ever, and the rest find nothing (`crate::lib::tracing::logger`).
 ///
 /// # Safety
 /// `information` is null or writable for `length` bytes, `required` is

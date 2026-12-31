@@ -9,7 +9,7 @@
 //! NK does not enable pointer authentication, so `pac_sign_lr` undoes
 //! nothing: the return address in `lr` is already plain.
 
-use crate::{Place, UnwindError, bytes_at, last_at_or_below, slot, u32_at};
+use crate::lib::unwind::{Place, UnwindError, bytes_at, last_at_or_below, slot, u32_at};
 
 /// Size of a `.pdata` entry.
 pub const ENTRY_SIZE: usize = 8;

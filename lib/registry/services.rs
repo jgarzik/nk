@@ -10,7 +10,7 @@
 //! (`DependOnService`) or on a group (`DependOnGroup`) starts after it.
 //! See [`Services` registry tree](https://learn.microsoft.com/en-us/windows-hardware/drivers/install/hklm-system-currentcontrolset-services-registry-tree).
 
-use crate::{Hive, KeyId};
+use crate::lib::registry::{Hive, KeyId};
 use alloc::vec::Vec;
 
 /// `SERVICE_BOOT_START` and `SERVICE_SYSTEM_START`.
@@ -51,7 +51,7 @@ fn rank(
     group_order: &[&[u16]],
     tag_order: &[(&[u16], &[u32])],
 ) -> (usize, usize) {
-    let same = nk_rtl::names_equal;
+    let same = crate::lib::rtl::names_equal;
     let listed = |group: &&[u16]| !service.group.is_empty() && same(group, service.group);
     if same(service.group, &CORE) {
         return (0, service.tag.map_or(usize::MAX, |tag| tag as usize));
@@ -75,7 +75,7 @@ fn rank(
 
 /// Whether `service` must start after `other`.
 fn waits_for(service: &Service<'_>, other: &Service<'_>) -> bool {
-    let same = nk_rtl::names_equal;
+    let same = crate::lib::rtl::names_equal;
     let named = service
         .depend_on_service
         .iter()
@@ -336,7 +336,7 @@ pub fn services_for_start(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::writer::w;
+    use crate::lib::registry::writer::w;
 
     type Names<'a> = Vec<&'a [u16]>;
 
@@ -550,7 +550,7 @@ mod tests {
         let multi = |names: &[&str]| -> Vec<u8> {
             let mut text: String = names.iter().map(|name| format!("{name}\0")).collect();
             text.push('\0');
-            crate::writer::wide(&text)
+            crate::lib::registry::writer::wide(&text)
         };
         for line in lines {
             let fields: Vec<&str> = line.split(' ').collect();
@@ -566,7 +566,10 @@ mod tests {
                 }
             }
             if fields[3] != "-" {
-                let group = crate::writer::wide(&format!("{}\0", fields[3].replace('_', " ")));
+                let group = crate::lib::registry::writer::wide(&format!(
+                    "{}\0",
+                    fields[3].replace('_', " ")
+                ));
                 hive.set_value(key, &w("Group"), 1, &group).unwrap();
             }
             for (name, field) in [("DependOnService", fields[5]), ("DependOnGroup", fields[6])] {

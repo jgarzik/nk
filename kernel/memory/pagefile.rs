@@ -1,5 +1,5 @@
 //! Disk-backed paging files (`NtCreatePagingFile`): manages up to 16 OS
-//! paging files, coordinates swap slot allocation via [`nk_memory::pagefile`], and
+//! paging files, coordinates swap slot allocation via [`crate::lib::memory::pagefile`], and
 //! performs synchronous cluster writes (`MiModifiedPageWriter`) and demand
 //! single-page reads (`mm::vm`) via `IRP_PAGING_IO | IRP_NOCACHE`.
 
@@ -7,10 +7,10 @@ use super::fault::PagingMdl;
 use super::{PAGE_SIZE, Pa, Pfn};
 use crate::executive::pushlock::PushLock;
 use crate::io::{file, paging};
+use crate::lib::memory::pagefile::{MAX_PAGEFILES, PagefileError, PagefilePool, PagefileStats};
 use crate::object::object::ObRef;
 use core::mem::MaybeUninit;
 use core::sync::atomic::{AtomicU64, Ordering};
-use nk_memory::pagefile::{MAX_PAGEFILES, PagefileError, PagefilePool, PagefileStats};
 use nk_ntabi::fsrtl::FSRTL_COMMON_FCB_HEADER;
 use nk_ntabi::io::{FILE_OBJECT, IO_STATUS_BLOCK};
 use nk_ntabi::ke::KEVENT;

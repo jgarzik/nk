@@ -3,7 +3,7 @@
 #![allow(non_snake_case)]
 
 use super::super::uuid::*;
-use nk_executive::uuid::RPC_NT_UUID_LOCAL_ONLY;
+use crate::lib::executive::uuid::RPC_NT_UUID_LOCAL_ONLY;
 use nk_ntabi::ex::GUID;
 use nk_ntabi::status::NTSTATUS;
 

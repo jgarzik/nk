@@ -545,7 +545,8 @@ mod tests {
             Some((u32::MAX, u16::MAX, u16::MAX, [0xFF; 8]))
         );
         // What `guid_text` prints reads back.
-        let text = crate::string::guid_text(expected.0, expected.1, expected.2, &expected.3);
+        let text =
+            crate::lib::rtl::string::guid_text(expected.0, expected.1, expected.2, &expected.3);
         assert_eq!(guid_from_text(text.into_iter()), Some(expected));
     }
 

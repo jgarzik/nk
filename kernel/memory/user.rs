@@ -18,7 +18,7 @@
 use super::{OwnedFrame, Pa, free_frames};
 use super::{PAGE_SIZE, map};
 #[cfg(feature = "selftest")]
-use nk_memory::pt::{MapError, Prot};
+use crate::lib::memory::pt::{MapError, Prot};
 
 /// Windows' `MmUserProbeAddress`: the first address beyond the user
 /// range. The same value on both architectures; either's low half is

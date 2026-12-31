@@ -1,12 +1,12 @@
 //! Boot entropy: read each source as winload reads it and hand the
-//! kernel the `BOOT_ENTROPY_LDR_RESULT` (`nk_bootinfo::entropy` holds
+//! kernel the `BOOT_ENTROPY_LDR_RESULT` (`nk_lib::bootinfo::entropy` holds
 //! the rules; `doc/BOOT.md`, Boot entropy, the sources NK has).
 
 use crate::{arch, efi};
-use nk_bootinfo::entropy::{self, Outcome};
+use nk_lib::bootinfo::entropy::{self, Outcome};
+use nk_lib::registry::regf::{Lookup, Regf};
 use nk_ntabi::status::*;
 use nk_ntabi::sysinfo::*;
-use nk_registry::regf::{Lookup, Regf};
 
 /// The value `RNG\<name>` of the SYSTEM hive, read into `out`, or the
 /// status winload's look-up gives for its absence.

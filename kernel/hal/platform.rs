@@ -5,21 +5,21 @@
 //! processor 0, as Windows does, and the rest in table order.
 
 use crate::arch::platform::{self as arch_platform, Controllers};
+use crate::lib::acpi::{CensusError, PhysMem};
+use crate::lib::bootinfo::BootInfo;
+use crate::lib::kcore::BootOnce;
+use crate::lib::kcore::topology::GroupTopology;
 use crate::memory;
 use alloc::boxed::Box;
-use nk_acpi::{CensusError, PhysMem};
-use nk_bootinfo::BootInfo;
-use nk_kcore::BootOnce;
-use nk_kcore::topology::GroupTopology;
 
 /// Maximum logical processors NK supports (4 full 64-CPU groups; `CpuSet`
 /// covers all 20 Windows 10 ABI groups).
-pub(crate) const MAX_CPUS: usize = nk_kcore::topology::MAX_CPUS;
+pub(crate) const MAX_CPUS: usize = crate::lib::kcore::topology::MAX_CPUS;
 
 /// How many stretches of memory-mapped PCI configuration space are kept.
 pub(crate) const MAX_ECAM: usize = 16;
 
-pub(crate) use nk_acpi::Cpu;
+pub(crate) use crate::lib::acpi::Cpu;
 
 pub(crate) struct Platform {
     cpus: Box<[Cpu]>,
@@ -28,7 +28,7 @@ pub(crate) struct Platform {
     /// What else firmware says that this architecture needs.
     pub firmware: arch_platform::Firmware,
     /// Memory-mapped PCI configuration space, from the ACPI MCFG.
-    ecam: [Option<nk_acpi::Ecam>; MAX_ECAM],
+    ecam: [Option<crate::lib::acpi::Ecam>; MAX_ECAM],
 }
 
 impl Platform {
@@ -44,7 +44,7 @@ impl Platform {
     }
 
     /// The stretches of memory-mapped PCI configuration space.
-    pub(crate) fn ecam(&self) -> impl Iterator<Item = (usize, nk_acpi::Ecam)> + '_ {
+    pub(crate) fn ecam(&self) -> impl Iterator<Item = (usize, crate::lib::acpi::Ecam)> + '_ {
         self.ecam
             .iter()
             .enumerate()
@@ -68,7 +68,7 @@ pub(crate) fn boot_info() -> Option<&'static BootInfo> {
 /// so power-off needs no allocation or ACPI table walks at arbitrary IRQL.
 #[derive(Clone, Copy)]
 pub(crate) struct AcpiS5 {
-    pub pm1_cnt: [Option<nk_acpi::PmRegister>; 2],
+    pub pm1_cnt: [Option<crate::lib::acpi::PmRegister>; 2],
     pub slp_typ: (u8, u8),
 }
 
@@ -101,7 +101,7 @@ fn mmap_view(info: &BootInfo) -> Option<crate::foreign::ForeignSlice<'_, u8>> {
 pub(crate) unsafe fn firmware_memory_ptr(at: u64, length: usize) -> Option<*mut u8> {
     let info = boot_info()?;
     let map = mmap_view(info)?;
-    nk_bootinfo::described_source(
+    crate::lib::bootinfo::described_source(
         &map,
         crate::rt::usize_from_u64(info.mmap_desc_size),
         at,
@@ -113,16 +113,16 @@ pub(crate) unsafe fn firmware_memory_ptr(at: u64, length: usize) -> Option<*mut 
 /// The physical address of the firmware's root ACPI table.
 pub(crate) fn acpi_root() -> Option<u64> {
     let info = boot_info()?;
-    nk_acpi::root_address(&DirectMap(info), info.rsdp)
+    crate::lib::acpi::root_address(&DirectMap(info), info.rsdp)
 }
 
 /// Every ACPI table a HAL hands an ACPI driver that asks for all of
-/// them (`nk_acpi::all_tables`), as validated physical spans.
-pub(crate) fn acpi_table_spans() -> impl Iterator<Item = nk_acpi::TableRef> {
+/// them (`crate::lib::acpi::all_tables`), as validated physical spans.
+pub(crate) fn acpi_table_spans() -> impl Iterator<Item = crate::lib::acpi::TableRef> {
     boot_info().into_iter().flat_map(|info| {
         let memory = DirectMap(info);
-        let tables: alloc::vec::Vec<nk_acpi::TableRef> =
-            nk_acpi::all_tables(&memory, info.rsdp).collect();
+        let tables: alloc::vec::Vec<crate::lib::acpi::TableRef> =
+            crate::lib::acpi::all_tables(&memory, info.rsdp).collect();
         tables.into_iter()
     })
 }
@@ -133,9 +133,9 @@ pub(crate) fn acpi_table_span(
     signature: &[u8; 4],
     oem_id: Option<&[u8; 6]>,
     oem_table_id: Option<&[u8; 8]>,
-) -> Option<nk_acpi::TableRef> {
+) -> Option<crate::lib::acpi::TableRef> {
     let info = boot_info()?;
-    nk_acpi::lookup(&DirectMap(info), info.rsdp, signature, oem_id, oem_table_id)
+    crate::lib::acpi::lookup(&DirectMap(info), info.rsdp, signature, oem_id, oem_table_id)
 }
 
 /// Owned copy of the firmware ACPI table matching `signature` (and optional
@@ -150,7 +150,7 @@ pub(crate) fn acpi_table(
 }
 
 /// Copy a validated firmware ACPI table into an owned kernel `Vec<u8>`.
-fn copy_table(span: nk_acpi::TableRef) -> Option<alloc::vec::Vec<u8>> {
+fn copy_table(span: crate::lib::acpi::TableRef) -> Option<alloc::vec::Vec<u8>> {
     // SAFETY: `DirectMap` already verified `[span.addr, span.addr + span.len)`
     // lies within a mapped firmware region.
     unsafe {
@@ -165,11 +165,11 @@ fn copy_table(span: nk_acpi::TableRef) -> Option<alloc::vec::Vec<u8>> {
 /// Map a validated ACPI-described hardware MMIO register block (such as FADT
 /// PM registers, VT-d `DRHD` units, or ARM `SMMUv3` blocks) uncached RW+NX.
 pub(crate) fn map_acpi_mmio(pa: memory::Pa, bytes: usize) -> Option<memory::io::IoMapping> {
-    let protection = nk_memory::protect::Protection {
+    let protection = crate::lib::memory::protect::Protection {
         access: true,
         write: true,
         exec: false,
-        cache: nk_memory::pt::Cache::Uncached,
+        cache: crate::lib::memory::pt::Cache::Uncached,
     };
     // SAFETY: `pa` was validated from a checksummed firmware ACPI table and
     // `IoMapping::map_device` refuses RAM ranges.
@@ -192,7 +192,10 @@ pub(crate) fn reserved_physical_ranges() -> ReservedPhysicalRanges {
     if let Some(info) = boot_info()
         && let Some(map) = mmap_view(info)
     {
-        for r in nk_bootinfo::regions_source(&map, crate::rt::usize_from_u64(info.mmap_desc_size)) {
+        for r in crate::lib::bootinfo::regions_source(
+            &map,
+            crate::rt::usize_from_u64(info.mmap_desc_size),
+        ) {
             let len = r.pages.saturating_mul(4096);
             if len == 0 {
                 continue;
@@ -218,14 +221,14 @@ pub(crate) fn reserved_physical_ranges() -> ReservedPhysicalRanges {
         &p.firmware,
     ));
     if let Some(dmar_bytes) = acpi_table(b"DMAR", None, None)
-        && let Some(dmar) = nk_acpi::dmar::parse_dmar(&dmar_bytes)
+        && let Some(dmar) = crate::lib::acpi::dmar::parse_dmar(&dmar_bytes)
     {
         for drhd in dmar.drhds() {
             mmio.push((drhd.register_base, memory::PAGE_SIZE as u64));
         }
     }
     if let Some(ivrs_bytes) = acpi_table(b"IVRS", None, None)
-        && let Some(ivrs) = nk_acpi::ivrs::parse_ivrs(&ivrs_bytes)
+        && let Some(ivrs) = crate::lib::acpi::ivrs::parse_ivrs(&ivrs_bytes)
     {
         for unit in ivrs.units() {
             mmio.push((
@@ -235,7 +238,7 @@ pub(crate) fn reserved_physical_ranges() -> ReservedPhysicalRanges {
         }
     }
     if let Some(iort_bytes) = acpi_table(b"IORT", None, None)
-        && let Some(iort) = nk_acpi::iort::parse_iort(&iort_bytes)
+        && let Some(iort) = crate::lib::acpi::iort::parse_iort(&iort_bytes)
     {
         for smmu in iort.smmuv3_nodes() {
             mmio.push((smmu.base_address, 0x20000));
@@ -263,7 +266,7 @@ impl PhysMem for DirectMap<'_> {
         let Some(map) = mmap_view(self.0) else {
             return false;
         };
-        if !nk_bootinfo::described_source(
+        if !crate::lib::bootinfo::described_source(
             &map,
             crate::rt::usize_from_u64(self.0.mmap_desc_size),
             addr,
@@ -288,18 +291,20 @@ impl PhysMem for DirectMap<'_> {
 pub(crate) fn init(info: &'static BootInfo) -> Result<(), &'static str> {
     BOOT.init(info);
     let mem = DirectMap(info);
-    let madt_ref = nk_acpi::find_table(&mem, info.rsdp, b"APIC").ok_or("no ACPI MADT")?;
+    let madt_ref = crate::lib::acpi::find_table(&mem, info.rsdp, b"APIC").ok_or("no ACPI MADT")?;
     let madt_bytes = copy_table(madt_ref).ok_or("no memory for ACPI MADT")?;
-    let madt = nk_acpi::madt(&madt_bytes).ok_or("the ACPI MADT is malformed")?;
+    let madt = crate::lib::acpi::madt(&madt_bytes).ok_or("the ACPI MADT is malformed")?;
 
     let mut cpus_buf = alloc::vec![Cpu { hw_id: 0, uid: 0 }; MAX_CPUS];
     let listed = madt.entries().filter_map(|e| arch_platform::usable_cpu(&e));
-    let (n, more) = nk_acpi::census(arch_platform::current_cpu_id(), listed, &mut cpus_buf)
-        .map_err(|e| match e {
-            CensusError::NoBootProcessor => "the MADT does not list the boot processor",
-            CensusError::BootProcessorTwice => "the MADT lists the boot processor twice",
-            CensusError::ProcessorTwice => "the MADT lists a processor twice",
-        })?;
+    let (n, more) =
+        crate::lib::acpi::census(arch_platform::current_cpu_id(), listed, &mut cpus_buf).map_err(
+            |e| match e {
+                CensusError::NoBootProcessor => "the MADT does not list the boot processor",
+                CensusError::BootProcessorTwice => "the MADT lists the boot processor twice",
+                CensusError::ProcessorTwice => "the MADT lists a processor twice",
+            },
+        )?;
     if more {
         kprintln!("hal: more than {MAX_CPUS} processors; the rest stay off");
     }
@@ -308,20 +313,20 @@ pub(crate) fn init(info: &'static BootInfo) -> Result<(), &'static str> {
     let groupsize = info.groupsize();
     let topology = GroupTopology::new(n, groupsize);
     let mut ecam = [None; MAX_ECAM];
-    if let Some(mcfg_ref) = nk_acpi::find_table(&mem, info.rsdp, b"MCFG")
+    if let Some(mcfg_ref) = crate::lib::acpi::find_table(&mem, info.rsdp, b"MCFG")
         && let Some(mcfg_bytes) = copy_table(mcfg_ref)
     {
-        for (slot, entry) in ecam.iter_mut().zip(nk_acpi::mcfg(&mcfg_bytes)) {
+        for (slot, entry) in ecam.iter_mut().zip(crate::lib::acpi::mcfg(&mcfg_bytes)) {
             *slot = Some(entry);
         }
     }
-    let s5 = nk_acpi::lookup(&mem, info.rsdp, b"FACP", None, None)
+    let s5 = crate::lib::acpi::lookup(&mem, info.rsdp, b"FACP", None, None)
         .and_then(copy_table)
         .and_then(|fadt| {
-            let dsdt =
-                nk_acpi::lookup(&mem, info.rsdp, b"DSDT", None, None).and_then(copy_table)?;
-            let slp_typ = nk_acpi::s5_sleep_type(&dsdt)?;
-            let regs = nk_acpi::pm_registers(&fadt);
+            let dsdt = crate::lib::acpi::lookup(&mem, info.rsdp, b"DSDT", None, None)
+                .and_then(copy_table)?;
+            let slp_typ = crate::lib::acpi::s5_sleep_type(&dsdt)?;
+            let regs = crate::lib::acpi::pm_registers(&fadt);
             Some(AcpiS5 {
                 pm1_cnt: [regs[3], regs[4]],
                 slp_typ,
@@ -333,7 +338,7 @@ pub(crate) fn init(info: &'static BootInfo) -> Result<(), &'static str> {
         topology,
         controllers: Controllers::from_madt(&madt),
         firmware: arch_platform::firmware(|signature| {
-            nk_acpi::find_table(&mem, info.rsdp, signature).and_then(copy_table)
+            crate::lib::acpi::find_table(&mem, info.rsdp, signature).and_then(copy_table)
         }),
         ecam,
     });

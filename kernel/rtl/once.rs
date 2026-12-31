@@ -1,5 +1,5 @@
 //! One-time initialisation: `RtlRunOnceExecuteOnce`. The word is the
-//! driver's and its values are `nk_rtl::once`'s; here the driver's
+//! driver's and its values are `crate::lib::rtl::once`'s; here the driver's
 //! initialisation routine is called, once, and the threads that arrive
 //! meanwhile wait.
 //!
@@ -9,10 +9,10 @@
 
 #![allow(non_snake_case)]
 
+use crate::lib::rtl::once::{self};
 pub(super) use core::ffi::c_void;
 pub(super) use core::sync::atomic::{AtomicUsize, Ordering};
 use nk_ntabi::rtl::RTL_RUN_ONCE;
-use nk_rtl::once::{self};
 
 /// The word of a driver's `RTL_RUN_ONCE`.
 ///

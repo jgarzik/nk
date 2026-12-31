@@ -4,6 +4,7 @@
 
 use super::node::{self, Node};
 use super::registry;
+use crate::lib::pnp::{database, ids};
 pub(super) use alloc::format;
 pub(super) use alloc::string::String;
 pub(super) use alloc::vec::Vec;
@@ -13,7 +14,6 @@ pub(super) use nk_ntabi::pnp::{
     CONFIGURATION_INFORMATION, DEVICE_CAPABILITY_REMOVABLE, DEVPROPKEY,
 };
 pub(super) use nk_ntabi::status::*;
-use nk_pnp::{database, ids};
 
 /// The node of `device`, which must be a physical device object the
 /// manager knows: Windows refuses any other device

@@ -516,8 +516,8 @@ impl Drop for ObjectLock {
 /// making "claim the wait register, then take the object" the only order that
 /// compiles.
 pub(crate) enum TakeReason<'a> {
-    /// A waiting thread whose [`nk_kcore::WaitRegister`] was just claimed.
-    Waiter(*mut thread::Thread, &'a nk_kcore::WaitClaim),
+    /// A waiting thread whose [`crate::lib::kcore::WaitRegister`] was just claimed.
+    Waiter(*mut thread::Thread, &'a crate::lib::kcore::WaitClaim),
     /// A wait completion packet (`WAIT_WCP`), which has no waiting thread and
     /// never acquires mutants.
     Wcp,

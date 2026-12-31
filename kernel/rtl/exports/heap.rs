@@ -5,12 +5,12 @@
 use super::super::heap::*;
 use crate::executive::pushlock::PushLock;
 use crate::kcore::seh::{DriverCall, DriverFn, Guard};
+use crate::lib::rtl::heap::{ALIGN, AllocAction, RegionSpans, align_up};
 use crate::memory::pool::{self, PoolBox};
 use alloc::vec::Vec;
 use core::cell::UnsafeCell;
 use core::ffi::c_void;
 use nk_ntabi::status::nt_success;
-use nk_rtl::heap::{ALIGN, AllocAction, RegionSpans, align_up};
 
 /// [`RtlCreateHeap`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-rtlcreateheap):
 /// create a kernel heap (pool-backed or in-place region-backed).

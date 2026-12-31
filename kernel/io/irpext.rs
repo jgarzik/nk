@@ -268,7 +268,7 @@ pub(super) fn set_activity_id(view: &DrvIrp<'_>, guid: Option<GUID>) -> NTSTATUS
         return STATUS_SUCCESS;
     }
     let status = if view.thread().addr() == thread::current_id() {
-        nk_tracing::activity::without_teb(nk_tracing::activity::GET_ID)
+        crate::lib::tracing::activity::without_teb(crate::lib::tracing::activity::GET_ID)
     } else {
         STATUS_NOT_SUPPORTED
     };

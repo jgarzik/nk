@@ -4,11 +4,11 @@
 
 use super::super::compress::*;
 use crate::foreign::{ForeignSlice, ForeignSliceMut};
+use crate::lib::rtl::compress::{self};
 use core::ffi::c_void;
 use nk_ntabi::status::{
     NTSTATUS, STATUS_BUFFER_ALL_ZEROS, STATUS_INVALID_PARAMETER, STATUS_SUCCESS,
 };
-use nk_rtl::compress::{self};
 
 /// `RtlGetCompressionWorkSpaceSize`: query required workspace sizes for a
 /// compression format and engine.

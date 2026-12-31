@@ -6,12 +6,12 @@
 #![deny(unsafe_code)]
 #![allow(non_snake_case)]
 
+use crate::lib::rtl::compress::{self, CompressError};
 use nk_ntabi::status::{
     NTSTATUS, STATUS_BAD_COMPRESSION_BUFFER, STATUS_BUFFER_TOO_SMALL,
     STATUS_INSUFFICIENT_RESOURCES, STATUS_INVALID_PARAMETER, STATUS_NOT_SUPPORTED,
     STATUS_UNSUPPORTED_COMPRESSION,
 };
-use nk_rtl::compress::{self, CompressError};
 
 #[expect(
     clippy::cast_possible_truncation,

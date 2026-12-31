@@ -1,8 +1,8 @@
 //! Intel VT-d (DMAR) hardware IOMMU backend for x86-64.
 //!
 //! 100% safe Rust (`#![forbid(unsafe_code)]`) built on NK's RAII `IoMapping`
-//! and `OwnedFrame` capabilities and the host-tested `nk_acpi::dmar` and
-//! `nk_hal::iommu::vtd` cores.
+//! and `OwnedFrame` capabilities and the host-tested `crate::lib::acpi::dmar` and
+//! `crate::lib::hal::iommu::vtd` cores.
 
 #![forbid(unsafe_code)]
 
@@ -10,11 +10,8 @@ use crate::hal::iommu::{FrameTablePool, HwDomainId, HwFault, IrStatus, ReservedR
 use crate::hal::pci;
 use crate::hal::platform;
 use crate::kcore::time::spin_until;
-use crate::memory::{OwnedFrame, PAGE_SIZE, Pa, io::IoMapping};
-use alloc::collections::BTreeMap;
-use alloc::vec::Vec;
-use nk_acpi::dmar::{DeviceScope, DeviceScopeKind, parse_dmar};
-use nk_hal::iommu::{
+use crate::lib::acpi::dmar::{DeviceScope, DeviceScopeKind, parse_dmar};
+use crate::lib::hal::iommu::{
     IommuMapError, IommuTableMem, MappingGroup, PciBdf,
     poll::{ANSWER_MICROS, StallAction, UnitWatchdog, WaitResult, start_all_units},
     vtd::{
@@ -25,6 +22,9 @@ use nk_hal::iommu::{
         REG_IQA, REG_IQT, REG_IRTA, REG_RTADDR, SidVerify, VtdCaps, VtdFaultRecord,
     },
 };
+use crate::memory::{OwnedFrame, PAGE_SIZE, Pa, io::IoMapping};
+use alloc::collections::BTreeMap;
+use alloc::vec::Vec;
 
 /// Flush one 4 KiB page-table/root/context frame to DRAM for non-coherent
 /// VT-d hardware (`ECAP.C == 0`).

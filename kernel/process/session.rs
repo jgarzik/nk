@@ -40,17 +40,17 @@ struct SessionsLock;
 struct SessionsTable(Vec<(u32, SessionRef)>);
 
 // SAFETY: `SESSIONS` is the singleton `PushLock<SessionsTable>` for `SessionsLock`.
-unsafe impl nk_kcore::LockRead<SessionsLock>
+unsafe impl crate::lib::kcore::LockRead<SessionsLock>
     for crate::executive::pushlock::ReadGuard<'_, SessionsTable>
 {
 }
 // SAFETY: `SESSIONS` is the singleton `PushLock<SessionsTable>` for `SessionsLock`.
-unsafe impl nk_kcore::LockRead<SessionsLock>
+unsafe impl crate::lib::kcore::LockRead<SessionsLock>
     for crate::executive::pushlock::WriteGuard<'_, SessionsTable>
 {
 }
 // SAFETY: as above.
-unsafe impl nk_kcore::LockWrite<SessionsLock>
+unsafe impl crate::lib::kcore::LockWrite<SessionsLock>
     for crate::executive::pushlock::WriteGuard<'_, SessionsTable>
 {
 }
@@ -69,7 +69,7 @@ pub(crate) struct Session {
     /// Exact `_MM_SESSION_SPACE.SessionId` offset (8).
     pub session_id: u32,
     /// Member process count mutated exclusively under [`SESSIONS`].
-    process_refs: nk_kcore::LockedCell<u32, SessionsLock>,
+    process_refs: crate::lib::kcore::LockedCell<u32, SessionsLock>,
     /// Physical address of this session's PDPT frame (installed at x86-64
     /// PML4 slot 498 for every process in this session).
     pub pdpt: crate::memory::Pa,
@@ -249,7 +249,7 @@ fn acquire_session_for_process(session_id: u32) -> Result<*mut Session, NtError>
         reference_count: AtomicU32::new(1),
         flags: 0,
         session_id,
-        process_refs: nk_kcore::LockedCell::new(1),
+        process_refs: crate::lib::kcore::LockedCell::new(1),
         pdpt: pdpt.into_pa(),
         views: PushLock::ranked(
             crate::executive::pushlock::PassiveRank::SessionViews,
@@ -574,7 +574,7 @@ pub(super) fn open_session_core(
     let (held, granted) = match found {
         Ok((obj, granted)) => (crate::object::PendingName::untracked(obj), granted),
         Err(e) if e == nk_ntabi::nt_err!(STATUS_OBJECT_NAME_NOT_FOUND) => {
-            if !rq.has_privilege(nk_security::token::SE_CREATE_PERMANENT_PRIVILEGE) {
+            if !rq.has_privilege(crate::lib::security::token::SE_CREATE_PERMANENT_PRIVILEGE) {
                 return Err(nk_ntabi::nt_err!(STATUS_OBJECT_NAME_NOT_FOUND));
             }
             const KERNEL_OBJECTS_PREFIX: &str = "\\KernelObjects\\";
@@ -582,7 +582,7 @@ pub(super) fn open_session_core(
             let under_kernel_objects = root.is_null()
                 && wide
                     .get(..prefix.len())
-                    .is_some_and(|head| nk_rtl::names_equal(head, &prefix));
+                    .is_some_and(|head| crate::lib::rtl::names_equal(head, &prefix));
             if !under_kernel_objects {
                 return Err(nk_ntabi::nt_err!(STATUS_OBJECT_NAME_NOT_FOUND));
             }
@@ -614,7 +614,7 @@ pub(super) fn open_session_core(
     let pending = crate::object::handle::PendingHandle::reserve_typed(
         &held,
         granted,
-        nk_object::handles::Attributes::inheritable((oa_attrs & OBJ_INHERIT) != 0),
+        crate::lib::object::handles::Attributes::inheritable((oa_attrs & OBJ_INHERIT) != 0),
         kernel_handle,
     )?;
     Ok((pending, held))

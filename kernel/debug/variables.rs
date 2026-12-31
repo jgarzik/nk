@@ -4,8 +4,8 @@
 
 #![allow(non_upper_case_globals)]
 
+use crate::lib::bootinfo::{BootInfo, Serial};
 use core::sync::atomic::{AtomicU8, AtomicU32, AtomicUsize, Ordering};
-use nk_bootinfo::{BootInfo, Serial};
 
 pub(crate) use crate::export::Variable;
 

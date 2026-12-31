@@ -5,7 +5,7 @@
 //! Flush follows Windows 10's four-step atomic protocol using `.LOG1`/`.LOG2`
 //! (`HvLE`) transaction logs so a power loss at any point leaves either the
 //! previous clean sequence or a dirty primary hive recoverable by
-//! [`nk_registry::log::replay`].
+//! [`crate::lib::registry::log::replay`].
 
 #![deny(unsafe_code)]
 #![allow(non_snake_case)]
@@ -14,6 +14,11 @@ use super::{HIVE, key_of, now, status, try_wide, wide};
 use crate::executive::pushlock::PushLock;
 use crate::io::file::{IoError, KernelFile, OpenRequest};
 use crate::kcore::seh;
+use crate::lib::registry::log::{self, LogError, LogSlot};
+use crate::lib::registry::regf::{BASE_BLOCK, Regf, checksum};
+use crate::lib::registry::save::{self, SaveError};
+use crate::lib::registry::{ImportError, KeyId};
+use crate::lib::security::token::{SE_BACKUP_PRIVILEGE, SE_TCB_PRIVILEGE};
 use crate::memory::pool::PoolArc;
 use crate::object::{Whose, handle, object};
 use crate::syscall::capture::{CapturedObjectAttributes, Requestor};
@@ -23,11 +28,6 @@ use core::cell::{Cell, RefCell};
 use core::sync::atomic::{AtomicU64, Ordering};
 use nk_ntabi::ob::Handle;
 use nk_ntabi::status::*;
-use nk_registry::log::{self, LogError, LogSlot};
-use nk_registry::regf::{BASE_BLOCK, Regf, checksum};
-use nk_registry::save::{self, SaveError};
-use nk_registry::{ImportError, KeyId};
-use nk_security::token::{SE_BACKUP_PRIVILEGE, SE_TCB_PRIVILEGE};
 
 const TAG_HIVE_IMAGE: u32 = u32::from_le_bytes(*b"CmHv");
 
@@ -63,7 +63,7 @@ struct HiveFiles {
     read_only: bool,
     /// `.LOG1` and `.LOG2`, as far as they are open. One that is not is tried
     /// again by the next flush.
-    logs: [nk_kcore::BootOnce<KernelFile>; 2],
+    logs: [crate::lib::kcore::BootOnce<KernelFile>; 2],
     /// Where `primary` is, by its device.
     path: Vec<u16>,
 }
@@ -152,8 +152,8 @@ static MOUNTS: PushLock<Vec<MountedHive>> = PushLock::ranked(
 );
 // ATOMIC(stat): monotonic mount ID generator
 static NEXT_MOUNT_ID: AtomicU64 = AtomicU64::new(1);
-static REGISTRY_INIT_STARTED: nk_kcore::BootOnce<()> = nk_kcore::BootOnce::new();
-static REGISTRY_HIVES_LOADED: nk_kcore::BootOnce<()> = nk_kcore::BootOnce::new();
+static REGISTRY_INIT_STARTED: crate::lib::kcore::BootOnce<()> = crate::lib::kcore::BootOnce::new();
+static REGISTRY_HIVES_LOADED: crate::lib::kcore::BootOnce<()> = crate::lib::kcore::BootOnce::new();
 
 /// Whether `NtInitializeRegistry` has finished loading the boot/default hives.
 pub(crate) fn is_initialized() -> bool {
@@ -325,7 +325,7 @@ impl HiveFiles {
         Ok(Self {
             primary,
             read_only,
-            logs: [const { nk_kcore::BootOnce::new() }; 2],
+            logs: [const { crate::lib::kcore::BootOnce::new() }; 2],
             path,
         })
     }
@@ -719,11 +719,11 @@ fn recover_hive(files: &HiveFiles) -> Result<Recovered, NtError> {
 
 /// Validate and stage a REGF image into a standalone temporary `Hive` so
 /// corrupt hives fail before any live `HIVE` mutation.
-fn stage_regf_image(primary: &[u8]) -> Result<(nk_registry::Hive, KeyId), NtError> {
+fn stage_regf_image(primary: &[u8]) -> Result<(crate::lib::registry::Hive, KeyId), NtError> {
     let regf = Regf::parse(primary).map_err(|_| nk_ntabi::nt_err!(STATUS_REGISTRY_CORRUPT))?;
-    let mut staged = nk_registry::Hive::new();
+    let mut staged = crate::lib::registry::Hive::new();
     let staged_root = staged.root().map_err(status)?;
-    nk_registry::import(&mut staged, staged_root, &regf).map_err(import_err)?;
+    crate::lib::registry::import(&mut staged, staged_root, &regf).map_err(import_err)?;
     Ok((staged, staged_root))
 }
 
@@ -1022,7 +1022,7 @@ fn flush_mount_by_key(key: KeyId) -> Result<(), NtError> {
 }
 
 /// True once `\Registry\Machine\DRIVERS` has been loaded from `\SystemRoot`.
-static DRIVERS_HIVE_LOADED: nk_kcore::BootOnce<()> = nk_kcore::BootOnce::new();
+static DRIVERS_HIVE_LOADED: crate::lib::kcore::BootOnce<()> = crate::lib::kcore::BootOnce::new();
 
 /// Load `\SystemRoot\System32\Config\DRIVERS` onto `\Registry\Machine\DRIVERS`
 /// once `\SystemRoot` is mounted so PnP can match non-boot inbox drivers (VGA,
@@ -1224,7 +1224,7 @@ fn link_key_to_hive(link: &str, target: &str) {
     let Ok(root) = HIVE.lock().root() else {
         return;
     };
-    let system = nk_security::token::Token::system();
+    let system = crate::lib::security::token::Token::system();
     let made = super::create_below_id(
         root,
         &wide(link),
@@ -1244,7 +1244,7 @@ fn link_key_to_hive(link: &str, target: &str) {
             super::set_value(
                 key.id(),
                 &wide("SymbolicLinkValue"),
-                nk_registry::REG_LINK,
+                crate::lib::registry::REG_LINK,
                 &bytes,
             )
         }

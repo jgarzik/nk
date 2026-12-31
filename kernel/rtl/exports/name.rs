@@ -31,12 +31,14 @@ pub(crate) unsafe extern "C" fn FsRtlIsNameInExpression(
         if ignore_case == 0 {
             c
         } else if upcase_table.is_null() {
-            nk_rtl::upcase_char(c)
+            crate::lib::rtl::upcase_char(c)
         } else {
             // SAFETY: caller guarantees `upcase_table` has a `u16` entry for every `c`.
             unsafe { upcase_table.wrapping_add(usize::from(c)).read_unaligned() }
         }
     };
     // A counted string is never longer than the longest expression.
-    u8::from(nk_rtl::wildcard::is_name_in_expression(&expression, &name, fold) == Some(true))
+    u8::from(
+        crate::lib::rtl::wildcard::is_name_in_expression(&expression, &name, fold) == Some(true),
+    )
 }

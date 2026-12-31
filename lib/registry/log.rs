@@ -29,7 +29,7 @@
     )
 )]
 
-use crate::regf::{BASE_BLOCK, checksum};
+use crate::lib::registry::regf::{BASE_BLOCK, checksum};
 use alloc::vec::Vec;
 
 /// Windows registry log Marvin32 seed (`SymCryptMarvin32ExpandSeed` in `ntoskrnl.exe`).
@@ -618,10 +618,10 @@ pub fn replay_with_slot_capped(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::regf::{Regf, RegfError};
-    use crate::save::save;
-    use crate::writer::w;
-    use crate::{Hive, import};
+    use crate::lib::registry::regf::{Regf, RegfError};
+    use crate::lib::registry::save::save;
+    use crate::lib::registry::writer::w;
+    use crate::lib::registry::{Hive, import};
 
     #[test]
     fn marvin32_deterministic_and_sensitive() {

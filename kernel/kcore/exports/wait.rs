@@ -5,9 +5,9 @@
 use super::super::object::{self, ObjectLock};
 use super::super::thread;
 use super::super::wait::*;
+use crate::lib::kcore::wait::MAXIMUM_WAIT_OBJECTS;
 use crate::syscall::capture::PreviousMode;
 use core::ffi::c_void;
-use nk_kcore::wait::MAXIMUM_WAIT_OBJECTS;
 use nk_ntabi::ke::{DISPATCHER_HEADER, KEVENT, KSEMAPHORE, KWAIT_BLOCK};
 
 /// [`KeInitializeEvent`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-keinitializeevent).
@@ -136,7 +136,7 @@ pub(crate) unsafe extern "C" fn KeReleaseSemaphore(
         let previous = lock.signal_state();
         // SAFETY: `lock` holds `semaphore`'s `ObjectLock`.
         let limit = unsafe { limit_slot.read() };
-        match nk_kcore::wait::semaphore_release(previous, adjustment, limit) {
+        match crate::lib::kcore::wait::semaphore_release(previous, adjustment, limit) {
             Some(count) => {
                 lock.set_signal_state(count);
             }
@@ -218,7 +218,7 @@ pub(crate) unsafe extern "C" fn KeWaitForMultipleObjects(
     wait_block_array: *mut KWAIT_BLOCK,
 ) -> i32 {
     let count = count as usize;
-    if !nk_kcore::wait::count_allowed(count, !wait_block_array.is_null()) {
+    if !crate::lib::kcore::wait::count_allowed(count, !wait_block_array.is_null()) {
         crate::debug::bugcheck(format_args!(
             "0x0000000C MAXIMUM_WAIT_OBJECTS_EXCEEDED: a wait on {count} objects"
         ));
@@ -230,7 +230,7 @@ pub(crate) unsafe extern "C" fn KeWaitForMultipleObjects(
         // SAFETY: caller guarantees `object` points to `count` readable object pointers.
         *slot = unsafe { elem.read_unaligned() }.cast();
     }
-    if all && nk_kcore::wait::repeated(&objects[..count]) {
+    if all && crate::lib::kcore::wait::repeated(&objects[..count]) {
         return nk_ntabi::status::STATUS_INVALID_PARAMETER;
     }
     let timeout = (!timeout.is_null()).then(|| {

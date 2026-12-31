@@ -93,8 +93,9 @@ fn reserve_ktm_handle<T: object::TypedBody>(
     oa_attrs: u32,
 ) -> Result<handle::PendingHandle, NtError> {
     let kernel_handle = handle::is_kernel_handle_open(rq, oa_attrs);
-    let h_attrs =
-        nk_object::handles::Attributes::inheritable((oa_attrs & nk_ntabi::ob::OBJ_INHERIT) != 0);
+    let h_attrs = crate::lib::object::handles::Attributes::inheritable(
+        (oa_attrs & nk_ntabi::ob::OBJ_INHERIT) != 0,
+    );
     let access = T::TYPE.resolve_access(desired_access);
     handle::PendingHandle::reserve_typed(ob, access, h_attrs, kernel_handle)
         .map_err(|_| nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES))
@@ -563,7 +564,7 @@ pub(crate) fn commit_transaction(rq: &Requestor<'_>, tx_handle: Handle, wait: u8
                     NtSuccess::from_status(wst as NTSTATUS)
                 } else {
                     let outcome = tx.state.lock().machine.outcome();
-                    if outcome == nk_transaction::state::Outcome::Aborted {
+                    if outcome == crate::lib::transaction::state::Outcome::Aborted {
                         Err(nk_ntabi::nt_err!(STATUS_TRANSACTION_ALREADY_ABORTED))
                     } else {
                         Ok(NtSuccess::SUCCESS)

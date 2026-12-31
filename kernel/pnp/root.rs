@@ -13,14 +13,14 @@
 use super::node::{self, Node, Pdo};
 use super::registry::{self, REG_DWORD, REG_MULTI_SZ, REG_SZ};
 pub(super) use crate::io::{device, driver, irp};
+use crate::lib::kcore::BootOncePtr;
+use crate::lib::pnp::ids;
 pub(super) use crate::memory::pool;
 pub(super) use alloc::format;
 pub(super) use alloc::vec::Vec;
-use nk_kcore::BootOncePtr;
 pub(super) use nk_ntabi::io::*;
 pub(super) use nk_ntabi::pnp::*;
 pub(super) use nk_ntabi::status::*;
-use nk_pnp::ids;
 
 /// The instance path of the root.
 pub(crate) const ROOT_INSTANCE: &str = "HTREE\\ROOT\\0";

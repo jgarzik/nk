@@ -7,11 +7,11 @@
 //! that fault as a stack overflow.
 //!
 //! The top of a stack is a multiple of twice its size; see
-//! `nk_bootinfo::KERNEL_STACK_SIZE` for why.
+//! `crate::lib::bootinfo::KERNEL_STACK_SIZE` for why.
 
 use super::{OwnedFrame, PAGE_SIZE, free_frames, map};
-use nk_bootinfo::KERNEL_STACK_SIZE;
-use nk_memory::pt::Prot;
+use crate::lib::bootinfo::KERNEL_STACK_SIZE;
+use crate::lib::memory::pt::Prot;
 
 pub(crate) const STACK_PAGES: usize = crate::rt::usize_from_u64(KERNEL_STACK_SIZE) / PAGE_SIZE;
 
@@ -138,7 +138,7 @@ pub(crate) unsafe fn free(stack: KernelStack) {
 /// Whether `address` is in the unmapped stretch below the stack whose
 /// lowest address is `base`: where an overflowing stack lands.
 pub(crate) fn is_overflow(base: u64, address: u64) -> bool {
-    nk_bootinfo::below_stack(base, address)
+    crate::lib::bootinfo::below_stack(base, address)
 }
 
 #[cfg(feature = "selftest")]

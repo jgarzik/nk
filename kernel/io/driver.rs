@@ -219,7 +219,7 @@ pub(crate) fn running(name: &str) -> Option<*mut DRIVER_OBJECT> {
             r.ready && !r.unloading && {
                 // `\Driver\<name>` or `\FileSystem\<name>` and its terminator.
                 let service = object::leaf(&r._driver_name[..r._driver_name.len() - 1]);
-                nk_rtl::names_equal(service, &name.encode_utf16().collect::<Vec<u16>>())
+                crate::lib::rtl::names_equal(service, &name.encode_utf16().collect::<Vec<u16>>())
             }
         })
         .map(|r| r.object.as_ptr())
@@ -871,7 +871,7 @@ pub(super) fn claim_unload(name: &str) -> Result<UnloadClaim, &'static str> {
         let Some(record) = drivers.iter_mut().find(|r| {
             r.ready && {
                 let service = object::leaf(&r._driver_name[..r._driver_name.len() - 1]);
-                nk_rtl::names_equal(service, &needle)
+                crate::lib::rtl::names_equal(service, &needle)
             }
         }) else {
             return Err("the service is not running");

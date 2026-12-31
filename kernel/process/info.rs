@@ -5,6 +5,7 @@
 
 use super::{process, user};
 use crate::kcore::thread;
+use crate::lib::object::handles::Attributes;
 use crate::object::object::ObRef;
 use crate::object::{handle, object};
 use crate::syscall::capture;
@@ -15,7 +16,6 @@ use nk_ntabi::process as proc_layout;
 use nk_ntabi::status::*;
 use nk_ntabi::thread as thread_layout;
 use nk_ntabi::user::*;
-use nk_object::handles::Attributes;
 
 const THREAD_CREATE_FLAGS_CREATE_SUSPENDED: u32 = 0x1;
 
@@ -177,7 +177,7 @@ pub(super) fn query_information_process_core(
     let target =
         handle::lookup_any::<process::Process, process::ProcessQueryAny>(process_handle, rq)?;
     let lock_cfg = || target.lock_config();
-    let Some(query) = nk_process::info::ProcessQuery::from_raw(class) else {
+    let Some(query) = crate::lib::process::info::ProcessQuery::from_raw(class) else {
         return Err(nk_ntabi::nt_err!(STATUS_INVALID_INFO_CLASS));
     };
     let inline = |bytes: &[u8]| -> ProcQueryOutput {
@@ -189,7 +189,7 @@ pub(super) fn query_information_process_core(
         }
     };
     match query {
-        nk_process::info::ProcessQuery::Basic => {
+        crate::lib::process::info::ProcessQuery::Basic => {
             const { assert!(size_of::<PROCESS_BASIC_INFORMATION>() <= u32::MAX as usize) };
             #[expect(
                 clippy::cast_possible_truncation,
@@ -218,27 +218,31 @@ pub(super) fn query_information_process_core(
                 Ok(ProcQueryOutput::Basic(pbi))
             }
         }
-        nk_process::info::ProcessQuery::Times => {
+        crate::lib::process::info::ProcessQuery::Times => {
             Ok(ProcQueryOutput::Times([target.create_time(), 0, 0, 0]))
         }
-        nk_process::info::ProcessQuery::DebugPort
-        | nk_process::info::ProcessQuery::Wow64Information => Ok(inline(&0u64.to_le_bytes())),
-        nk_process::info::ProcessQuery::DebugObjectHandle => {
+        crate::lib::process::info::ProcessQuery::DebugPort
+        | crate::lib::process::info::ProcessQuery::Wow64Information => {
+            Ok(inline(&0u64.to_le_bytes()))
+        }
+        crate::lib::process::info::ProcessQuery::DebugObjectHandle => {
             Err(nk_ntabi::nt_err!(STATUS_PORT_NOT_SET))
         }
-        nk_process::info::ProcessQuery::DebugFlags => Ok(inline(&1u32.to_le_bytes())),
-        nk_process::info::ProcessQuery::DefaultHardErrorMode => {
+        crate::lib::process::info::ProcessQuery::DebugFlags => Ok(inline(&1u32.to_le_bytes())),
+        crate::lib::process::info::ProcessQuery::DefaultHardErrorMode => {
             Ok(inline(&lock_cfg().default_hard_error_mode.to_le_bytes()))
         }
-        nk_process::info::ProcessQuery::BreakOnTermination => {
+        crate::lib::process::info::ProcessQuery::BreakOnTermination => {
             Ok(inline(&lock_cfg().break_on_termination.to_le_bytes()))
         }
-        nk_process::info::ProcessQuery::SessionInformation => {
+        crate::lib::process::info::ProcessQuery::SessionInformation => {
             let sid = target.session_id_opt().unwrap_or(0);
             Ok(inline(&sid.to_le_bytes()))
         }
-        nk_process::info::ProcessQuery::SubsystemInformation => Ok(inline(&0u32.to_le_bytes())),
-        nk_process::info::ProcessQuery::DeviceMap => {
+        crate::lib::process::info::ProcessQuery::SubsystemInformation => {
+            Ok(inline(&0u32.to_le_bytes()))
+        }
+        crate::lib::process::info::ProcessQuery::DeviceMap => {
             // Windows tells a process of no drives but its own.
             if !process::CurrentProcess::get().is_some_and(|own| own.ptr_eq(&target)) {
                 return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
@@ -249,24 +253,28 @@ pub(super) fn query_information_process_core(
             dm[4..36].copy_from_slice(&drive_type);
             Ok(inline(&dm))
         }
-        nk_process::info::ProcessQuery::LuidDeviceMapsEnabled => Ok(inline(&1u32.to_le_bytes())),
-        nk_process::info::ProcessQuery::ExecuteFlags => {
+        crate::lib::process::info::ProcessQuery::LuidDeviceMapsEnabled => {
+            Ok(inline(&1u32.to_le_bytes()))
+        }
+        crate::lib::process::info::ProcessQuery::ExecuteFlags => {
             Ok(inline(&lock_cfg().execute_flags.to_le_bytes()))
         }
-        nk_process::info::ProcessQuery::PriorityClass => {
+        crate::lib::process::info::ProcessQuery::PriorityClass => {
             Ok(inline(&lock_cfg().priority_class.to_le_bytes()))
         }
-        nk_process::info::ProcessQuery::HandleCount => {
+        crate::lib::process::info::ProcessQuery::HandleCount => {
             Ok(inline(&handle::process_handle_count(&target).to_le_bytes()))
         }
-        nk_process::info::ProcessQuery::ConsoleHostProcess => {
+        crate::lib::process::info::ProcessQuery::ConsoleHostProcess => {
             Ok(inline(&lock_cfg().console_host_process.to_le_bytes()))
         }
-        nk_process::info::ProcessQuery::RaiseOnInvalidHandleClose => Ok(inline(
+        crate::lib::process::info::ProcessQuery::RaiseOnInvalidHandleClose => Ok(inline(
             &lock_cfg().raise_on_invalid_handle_close.to_le_bytes(),
         )),
-        nk_process::info::ProcessQuery::SequenceNumber => Ok(inline(&target.pid().to_le_bytes())),
-        nk_process::info::ProcessQuery::QuotaLimits => {
+        crate::lib::process::info::ProcessQuery::SequenceNumber => {
+            Ok(inline(&target.pid().to_le_bytes()))
+        }
+        crate::lib::process::info::ProcessQuery::QuotaLimits => {
             if length != 48 && length != 88 {
                 return Ok(ProcQueryOutput::LengthMismatchBestEffort(48));
             }
@@ -282,7 +290,7 @@ pub(super) fn query_information_process_core(
             out[32..40].copy_from_slice(&pf_lim.to_le_bytes());
             Ok(inline(&out[..length as usize]))
         }
-        nk_process::info::ProcessQuery::VmCounters => {
+        crate::lib::process::info::ProcessQuery::VmCounters => {
             if length != 88 && length != 96 && length != 112 {
                 return Ok(ProcQueryOutput::LengthMismatchBestEffort(88));
             }
@@ -298,29 +306,29 @@ pub(super) fn query_information_process_core(
             out[88..96].copy_from_slice(&ws.to_le_bytes());
             Ok(inline(&out[..length as usize]))
         }
-        nk_process::info::ProcessQuery::Cookie => {
+        crate::lib::process::info::ProcessQuery::Cookie => {
             if rq.is_user() && !process::in_address_space(&target) {
                 return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
             }
             let cookie = target.user_state().map_or(0x4E4B_0001u32, |s| s.cookie);
             Ok(inline(&cookie.to_le_bytes()))
         }
-        nk_process::info::ProcessQuery::ImageInformation => {
+        crate::lib::process::info::ProcessQuery::ImageInformation => {
             let info = target
                 .user_state()
                 .map(|s| s.image_info)
                 .ok_or(nk_ntabi::nt_err!(STATUS_INVALID_INFO_CLASS))?;
             Ok(ProcQueryOutput::ImageInfo(info))
         }
-        nk_process::info::ProcessQuery::ImageFileName
-        | nk_process::info::ProcessQuery::ImageFileNameWin32 => {
+        crate::lib::process::info::ProcessQuery::ImageFileName
+        | crate::lib::process::info::ProcessQuery::ImageFileNameWin32 => {
             let path = target
                 .user_state()
                 .map(|s| s.image_path.clone())
                 .unwrap_or_default();
             Ok(ProcQueryOutput::ImageFileName(path))
         }
-        nk_process::info::ProcessQuery::MitigationPolicy => {
+        crate::lib::process::info::ProcessQuery::MitigationPolicy => {
             if !(8..=64).contains(&length) {
                 return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
             }
@@ -336,10 +344,10 @@ pub(super) fn query_information_process_core(
             buf[4..4 + payload_len].copy_from_slice(&stored.to_le_bytes()[..payload_len]);
             Ok(inline(&buf[..length as usize]))
         }
-        nk_process::info::ProcessQuery::GroupInformation => {
+        crate::lib::process::info::ProcessQuery::GroupInformation => {
             Ok(inline(&target.primary_group().to_le_bytes()))
         }
-        nk_process::info::ProcessQuery::ProtectionInformation => {
+        crate::lib::process::info::ProcessQuery::ProtectionInformation => {
             if length != 1 {
                 return Ok(ProcQueryOutput::LengthMismatchBestEffort(1));
             }
@@ -392,12 +400,13 @@ pub(super) fn apply_process_set(
             Ok(NtSuccess::SUCCESS)
         }
         ProcSetCommand::PriorityClass(bytes) => {
-            let Some((packed, needs_priv)) = nk_process::info::validate_priority_class(bytes)
+            let Some((packed, needs_priv)) =
+                crate::lib::process::info::validate_priority_class(bytes)
             else {
                 return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
             };
             if needs_priv {
-                rq.require_privilege(nk_security::token::SE_INC_BASE_PRIORITY_PRIVILEGE)?;
+                rq.require_privilege(crate::lib::security::token::SE_INC_BASE_PRIORITY_PRIVILEGE)?;
             }
             lock_cfg().priority_class = packed;
             Ok(NtSuccess::SUCCESS)
@@ -424,7 +433,7 @@ pub(super) fn apply_process_set(
             }
             let mut cfg = lock_cfg();
             let old = cfg.mitigation_policies[policy];
-            if !nk_process::info::mitigation_update_allowed(old, new_val, rq.is_user()) {
+            if !crate::lib::process::info::mitigation_update_allowed(old, new_val, rq.is_user()) {
                 return Err(nk_ntabi::nt_err!(STATUS_ACCESS_DENIED));
             }
             cfg.mitigation_policies[policy] = new_val;
@@ -432,7 +441,8 @@ pub(super) fn apply_process_set(
         }
         ProcSetCommand::BasePriority(prio) => {
             let clamped = u8::try_from(prio.clamp(1, 31)).expect("clamped to 1..=31");
-            let allow_raise = rq.has_privilege(nk_security::token::SE_INC_BASE_PRIORITY_PRIVILEGE);
+            let allow_raise =
+                rq.has_privilege(crate::lib::security::token::SE_INC_BASE_PRIORITY_PRIVILEGE);
             let atom = target.base_priority_atomic();
             if allow_raise {
                 atom.store(clamped, core::sync::atomic::Ordering::Release);
@@ -456,7 +466,7 @@ pub(super) fn apply_process_set(
             Ok(NtSuccess::SUCCESS)
         }
         ProcSetCommand::ExceptionPort(port_h) => {
-            rq.require_privilege(nk_security::token::SE_TCB_PRIVILEGE)?;
+            rq.require_privilege(crate::lib::security::token::SE_TCB_PRIVILEGE)?;
             let port = crate::alpc::harderror::reference_port(rq, port_h)?;
             if let Some(before) = target.set_exception_port(port) {
                 crate::alpc::harderror::unregistered(&before, target.pid());
@@ -486,10 +496,10 @@ pub(super) fn check_process_tls_access(proc: &process::Process) -> Result<(), Nt
 /// Execute `ProcessTlsInformation` on the single-fetched buffer `buf`.
 pub(super) fn apply_process_tls(
     proc: &process::Process,
-    hdr: nk_process::tls::TlsRequestHeader,
+    hdr: crate::lib::process::tls::TlsRequestHeader,
     buf: &mut [u8],
 ) -> Result<(), NtError> {
-    use nk_process::tls::{self, ThreadTlsStep};
+    use crate::lib::process::tls::{self, ThreadTlsStep};
 
     let pid = proc.pid();
     let threads = super::cid::snapshot_process_threads(pid);
@@ -640,7 +650,7 @@ pub(super) fn query_information_thread_core(
     class: u32,
 ) -> Result<ThreadQueryOutput, NtError> {
     let target = handle::lookup_any::<thread::Thread, thread::ThreadQueryAny>(thread_handle, rq)?;
-    let Some(tquery) = nk_process::info::ThreadQuery::from_raw(class) else {
+    let Some(tquery) = crate::lib::process::info::ThreadQuery::from_raw(class) else {
         return Err(nk_ntabi::nt_err!(STATUS_INVALID_INFO_CLASS));
     };
     let inline = |bytes: &[u8]| -> ThreadQueryOutput {
@@ -652,7 +662,7 @@ pub(super) fn query_information_thread_core(
         }
     };
     match tquery {
-        nk_process::info::ThreadQuery::Basic => {
+        crate::lib::process::info::ThreadQuery::Basic => {
             let state = target.state();
             let cid = target.cid();
             let teb = target
@@ -683,23 +693,23 @@ pub(super) fn query_information_thread_core(
                 BasePriority: i32::from(target.base_priority() as i8),
             }))
         }
-        nk_process::info::ThreadQuery::Times => {
+        crate::lib::process::info::ThreadQuery::Times => {
             let mut times = [0u8; 32];
             times[0..8].copy_from_slice(&target.create_time().to_le_bytes());
             Ok(inline(&times))
         }
-        nk_process::info::ThreadQuery::QuerySetWin32StartAddress => {
+        crate::lib::process::info::ThreadQuery::QuerySetWin32StartAddress => {
             // SAFETY: `target` keeps the `ETHREAD` live; `START_ADDRESS` is initialized before start.
             let addr = unsafe { target.field_ptr(thread_layout::field::START_ADDRESS).read() };
             Ok(inline(&addr.to_le_bytes()))
         }
-        nk_process::info::ThreadQuery::IsIoPending => Ok(inline(&0u32.to_le_bytes())),
-        nk_process::info::ThreadQuery::IsTerminated => {
+        crate::lib::process::info::ThreadQuery::IsIoPending => Ok(inline(&0u32.to_le_bytes())),
+        crate::lib::process::info::ThreadQuery::IsTerminated => {
             let term =
                 target.state() == thread_layout::state::TERMINATED || target.is_terminating();
             Ok(inline(&u32::from(term).to_le_bytes()))
         }
-        nk_process::info::ThreadQuery::AmILastThread => {
+        crate::lib::process::info::ThreadQuery::AmILastThread => {
             let proc = target
                 .atomic_ptr(thread_layout::field::PROCESS)
                 .load(core::sync::atomic::Ordering::Acquire)
@@ -715,29 +725,29 @@ pub(super) fn query_information_thread_core(
             };
             Ok(inline(&is_last.to_le_bytes()))
         }
-        nk_process::info::ThreadQuery::HideFromDebugger => {
+        crate::lib::process::info::ThreadQuery::HideFromDebugger => {
             Ok(inline(&[u8::from(target.hide_from_debugger())]))
         }
-        nk_process::info::ThreadQuery::IdealProcessor => {
+        crate::lib::process::info::ThreadQuery::IdealProcessor => {
             let flat = target.ideal_processor();
             let in_group = crate::kcore::smp::topology()
                 .number_from_index(flat)
                 .map_or(0, |(_, n)| u32::from(n));
             Ok(inline(&in_group.to_le_bytes()))
         }
-        nk_process::info::ThreadQuery::IoPriority => {
+        crate::lib::process::info::ThreadQuery::IoPriority => {
             Ok(inline(&target.io_priority().to_le_bytes()))
         }
-        nk_process::info::ThreadQuery::PagePriority => {
+        crate::lib::process::info::ThreadQuery::PagePriority => {
             Ok(inline(&target.page_priority().to_le_bytes()))
         }
-        nk_process::info::ThreadQuery::ActualBasePriority => Ok(inline(
+        crate::lib::process::info::ThreadQuery::ActualBasePriority => Ok(inline(
             &i32::from(target.base_priority() as i8).to_le_bytes(),
         )),
-        nk_process::info::ThreadQuery::GroupInformation => {
+        crate::lib::process::info::ThreadQuery::GroupInformation => {
             Ok(ThreadQueryOutput::Group(target.affinity().to_abi()))
         }
-        nk_process::info::ThreadQuery::IdealProcessorEx => {
+        crate::lib::process::info::ThreadQuery::IdealProcessorEx => {
             let flat = target.ideal_processor();
             let (group, num) = crate::kcore::smp::topology()
                 .number_from_index(flat)
@@ -745,7 +755,7 @@ pub(super) fn query_information_thread_core(
             let g = group.to_le_bytes();
             Ok(inline(&[g[0], g[1], num, 0]))
         }
-        nk_process::info::ThreadQuery::NameInformation => {
+        crate::lib::process::info::ThreadQuery::NameInformation => {
             Ok(ThreadQueryOutput::Name(target.name()))
         }
     }

@@ -3,7 +3,7 @@
 #![allow(non_snake_case)]
 
 use super::super::*;
-use nk_memory::Pa;
+use crate::lib::memory::Pa;
 
 /// `MmGetPhysicalMemoryRangesEx`: extended wrapper over
 /// [`MmGetPhysicalMemoryRanges`] (imported by `dxgmms2.sys`).

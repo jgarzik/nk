@@ -11,7 +11,7 @@
 //!
 //! [`MmCanFileBeTruncated`]: https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-mmcanfilebetruncated
 
-use crate::{PAGE_SIZE, Pfn};
+use crate::lib::memory::{PAGE_SIZE, Pfn};
 
 /// Bytes of a file one subsection covers: one system-cache view.
 pub const SUBSECTION_BYTES: u64 = 256 * 1024;

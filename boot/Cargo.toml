@@ -14,14 +14,9 @@ test = false
 bench = false
 
 [dependencies]
-nk-acpi = { path = "../lib/acpi" }
-nk-bootinfo = { path = "../lib/bootinfo" }
-nk-registry = { path = "../lib/registry" }
-nk-memory = { path = "../lib/memory" }
+nk-lib = { path = "../lib" }
 nk-ntabi = { path = "../lib/ntabi" }
-nk-pe = { path = "../lib/pe" }
-nk-security = { path = "../lib/security" }
-nk-wim = { path = "../lib/wim" }
+nk-wim = { path = "wim" }
 
 [lints]
 workspace = true

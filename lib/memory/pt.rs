@@ -8,8 +8,8 @@
 //! Levels are numbered from the leaf: level 0 maps 4 KiB pages, level 1
 //! 2 MiB, level 2 1 GiB, level 3 is the root table.
 
-use crate::PAGE_SIZE;
-use crate::addr::{Pa, PageCount, Pfn};
+use crate::lib::memory::PAGE_SIZE;
+use crate::lib::memory::addr::{Pa, PageCount, Pfn};
 
 /// Memory caching attribute for a page-table mapping.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -254,7 +254,7 @@ impl Arch for X86_64 {
     }
 
     fn cow_bit(&self) -> u64 {
-        crate::pte::X64_COW_BIT
+        crate::lib::memory::pte::X64_COW_BIT
     }
 
     /// The processor sets the dirty bit (6) on the first write.
@@ -392,7 +392,7 @@ impl Arch for Aarch64 {
     }
 
     fn logical_writable(&self, entry: u64) -> bool {
-        self.writable(entry) || (entry & crate::pte::ARM64_WW_BIT) != 0
+        self.writable(entry) || (entry & crate::lib::memory::pte::ARM64_WW_BIT) != 0
     }
 
     fn user(&self, entry: u64) -> bool {
@@ -409,7 +409,7 @@ impl Arch for Aarch64 {
     }
 
     fn cow_bit(&self) -> u64 {
-        crate::pte::ARM64_COW_BIT
+        crate::lib::memory::pte::ARM64_COW_BIT
     }
 
     /// NK does not turn on the processor's dirty-state management, so
@@ -426,19 +426,19 @@ impl Arch for Aarch64 {
     }
 
     fn is_write_watch_armed(&self, entry: u64) -> bool {
-        (entry & crate::pte::ARM64_WW_BIT) != 0
+        (entry & crate::lib::memory::pte::ARM64_WW_BIT) != 0
     }
 
     fn arm_write_watch(&self, entry: u64) -> u64 {
         if self.writable(entry) {
-            entry | (1 << 7) | crate::pte::ARM64_WW_BIT
+            entry | (1 << 7) | crate::lib::memory::pte::ARM64_WW_BIT
         } else {
             entry
         }
     }
 
     fn disarm_write_watch(&self, entry: u64) -> u64 {
-        entry & !((1 << 7) | crate::pte::ARM64_WW_BIT)
+        entry & !((1 << 7) | crate::lib::memory::pte::ARM64_WW_BIT)
     }
 
     fn cache(&self, entry: u64) -> Cache {
@@ -1385,14 +1385,14 @@ mod tests {
         assert!(!x.executable(x.leaf(pa(0x5000), 0, Prot::RW)));
         assert!(x.executable(x.leaf(pa(0x5000), 0, Prot::USER_RX)));
         assert!(!x.executable(x.leaf(pa(0x5000), 0, Prot::USER_RO)));
-        assert_eq!(x.cow_bit(), crate::pte::X64_COW_BIT);
+        assert_eq!(x.cow_bit(), crate::lib::memory::pte::X64_COW_BIT);
 
         let a = ARM;
         assert!(a.executable(a.leaf(pa(0x5000), 0, Prot::RX)));
         assert!(!a.executable(a.leaf(pa(0x5000), 0, Prot::RW)));
         assert!(a.executable(a.leaf(pa(0x5000), 0, Prot::USER_RX)));
         assert!(!a.executable(a.leaf(pa(0x5000), 0, Prot::USER_RW)));
-        assert_eq!(a.cow_bit(), crate::pte::ARM64_COW_BIT);
+        assert_eq!(a.cow_bit(), crate::lib::memory::pte::ARM64_COW_BIT);
         let arm_rw = a.leaf(pa(0x5000), 0, Prot::RW);
         assert_eq!(a.clean(arm_rw), arm_rw);
         assert_eq!(a.user_table_bit(), 0);

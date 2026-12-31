@@ -62,13 +62,15 @@
 //! [MS-DTYP]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-dtyp/98267ad6-66db-4a2c-972e-efb7d4603da1
 //! ["ACE inheritance rules"]: https://learn.microsoft.com/en-us/windows/win32/secauthz/ace-inheritance-rules
 
-use crate::access::GenericMapping;
-use crate::acl::{
+use crate::lib::security::access::GenericMapping;
+use crate::lib::security::acl::{
     Ace, CONTAINER_INHERIT_ACE, INHERIT_ONLY_ACE, INHERITED_ACE, NO_PROPAGATE_INHERIT_ACE,
     OBJECT_INHERIT_ACE, aces, applied, build, object_specific, resolved, with_flags,
 };
-use crate::token::{SE_RELABEL_PRIVILEGE, SE_SECURITY_PRIVILEGE, SE_TCB_PRIVILEGE, Token};
-use crate::{
+use crate::lib::security::token::{
+    SE_RELABEL_PRIVILEGE, SE_SECURITY_PRIVILEGE, SE_TCB_PRIVILEGE, Token,
+};
+use crate::lib::security::{
     Parts, SE_DACL_DEFAULTED, SE_DACL_PRESENT, SE_SACL_AUTO_INHERITED, SE_SACL_DEFAULTED,
     SE_SACL_PRESENT, acl_used,
 };
@@ -216,11 +218,11 @@ pub fn assign_sub_process_token_security(
         let mapped = applied(default_dacl, &mapping).ok_or(AssignError::InvalidAcl)?;
         if aces(&mapped).any(|ace| {
             ace.basic()
-                .is_some_and(|(_, sid)| sid == crate::token::ADMINISTRATORS)
+                .is_some_and(|(_, sid)| sid == crate::lib::security::token::ADMINISTRATORS)
         }) {
             Some(mapped)
         } else {
-            let ba = &crate::token::ADMINISTRATORS;
+            let ba = &crate::lib::security::token::ADMINISTRATORS;
             let mut ace = vec![0; 8 + ba.len()];
             let ace_size = ace.len() as u16;
             ace[0] = ACCESS_ALLOWED_ACE;
@@ -235,13 +237,15 @@ pub fn assign_sub_process_token_security(
         None
     };
 
-    let il_sid = crate::Sid::new(16, &[token.effective_integrity_level()])
+    let il_sid = crate::lib::security::Sid::new(16, &[token.effective_integrity_level()])
         .expect("an integrity SID has one sub-authority");
     let mut label_ace = vec![0; 8 + il_sid.len()];
     let ace_size = label_ace.len() as u16;
-    label_ace[0] = crate::acl::SYSTEM_MANDATORY_LABEL_ACE;
+    label_ace[0] = crate::lib::security::acl::SYSTEM_MANDATORY_LABEL_ACE;
     label_ace[2..4].copy_from_slice(&ace_size.to_le_bytes());
-    label_ace[4..8].copy_from_slice(&crate::acl::SYSTEM_MANDATORY_LABEL_NO_WRITE_UP.to_le_bytes());
+    label_ace[4..8].copy_from_slice(
+        &crate::lib::security::acl::SYSTEM_MANDATORY_LABEL_NO_WRITE_UP.to_le_bytes(),
+    );
     label_ace[8..].copy_from_slice(il_sid.as_slice());
     let sacl = build(2, &[label_ace]).ok_or(AssignError::InvalidAcl)?;
 
@@ -358,13 +362,13 @@ impl Object<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::access::{GENERIC_ALL, GENERIC_READ};
-    use crate::acl::tests::{entry, list};
-    use crate::token::{
+    use crate::lib::security::access::{GENERIC_ALL, GENERIC_READ};
+    use crate::lib::security::acl::tests::{entry, list};
+    use crate::lib::security::token::{
         ADMINISTRATORS, CREATOR_GROUP, CREATOR_OWNER, LOCAL_SYSTEM, Privilege,
         SE_PRIVILEGE_ENABLED, WORLD,
     };
-    use crate::{SE_SELF_RELATIVE, parse_relative};
+    use crate::lib::security::{SE_SELF_RELATIVE, parse_relative};
 
     const MAPPING: GenericMapping = GenericMapping {
         read: 0x0012_0089,
@@ -824,7 +828,7 @@ mod tests {
         }
         // The restore privilege, enabled, allows any owner.
         for held in &mut token.privileges {
-            if held.luid == crate::token::SE_RESTORE_PRIVILEGE {
+            if held.luid == crate::lib::security::token::SE_RESTORE_PRIVILEGE {
                 held.attributes = SE_PRIVILEGE_ENABLED;
             }
         }
@@ -927,7 +931,7 @@ mod tests {
         );
         // Inherited, with a longer SID for each creator owner: too long.
         let mut long = Token::system();
-        long.owner = crate::Sid::new(5, &[21; 15]).unwrap();
+        long.owner = crate::lib::security::Sid::new(5, &[21; 15]).unwrap();
         let many = acl(&vec![(ALLOW, CI | NP, 1, CREATOR); 3000]);
         assert_eq!(
             assign(Some(&with_dacl(&many)), None, &long, true, true),
@@ -939,7 +943,8 @@ mod tests {
     fn mandatory_label_sacl_does_not_require_security_privilege() {
         let token = Token::system();
         // SYSTEM_MANDATORY_LABEL_ACE (type 0x11, NO_WRITE_UP = 1, S-1-16-16384).
-        const LABEL_SID: ([u8; crate::SID_MAX_SIZE], usize) = crate::sid(16, &[0x4000]);
+        const LABEL_SID: ([u8; crate::lib::security::SID_MAX_SIZE], usize) =
+            crate::lib::security::sid(16, &[0x4000]);
         let label = acl(&[(0x11, 0, 1, &LABEL_SID.0[..LABEL_SID.1])]);
         let explicit = Parts {
             control: SE_SACL_PRESENT,
@@ -958,14 +963,17 @@ mod tests {
         // A Medium-IL (0x2000) user token cannot attach a System-IL (0x4000)
         // mandatory label without SeRelabelPrivilege, nor a Process Trust Label
         // (0x14) without SeSecurityPrivilege.
-        const MED_SID: ([u8; crate::SID_MAX_SIZE], usize) = crate::sid(16, &[0x2000]);
+        const MED_SID: ([u8; crate::lib::security::SID_MAX_SIZE], usize) =
+            crate::lib::security::sid(16, &[0x2000]);
         let mut med_token = Token::system();
         med_token.privileges.clear();
         med_token.groups.retain(|g| g.attributes & 0x20 == 0);
-        med_token.groups.push(crate::token::SidAndAttributes {
-            sid: crate::Sid::from_slice(&MED_SID.0[..MED_SID.1]).unwrap(),
-            attributes: 0x60,
-        });
+        med_token
+            .groups
+            .push(crate::lib::security::token::SidAndAttributes {
+                sid: crate::lib::security::Sid::from_slice(&MED_SID.0[..MED_SID.1]).unwrap(),
+                attributes: 0x60,
+            });
         assert_eq!(med_token.integrity_level(), 0x2000);
 
         // Medium label on Medium token -> allowed without privilege.
@@ -986,7 +994,7 @@ mod tests {
         // With SeRelabelPrivilege enabled -> allowed.
         let mut relabel_token = med_token.clone();
         relabel_token.privileges.push(Privilege {
-            luid: crate::token::SE_RELABEL_PRIVILEGE,
+            luid: crate::lib::security::token::SE_RELABEL_PRIVILEGE,
             attributes: SE_PRIVILEGE_ENABLED,
         });
         assert!(assign(None, Some(&explicit), &relabel_token, false, false).is_ok());
@@ -994,7 +1002,8 @@ mod tests {
         // SYSTEM_PROCESS_TRUST_LABEL_ACE (0x14) without SeTcbPrivilege or
         // SeSecurityPrivilege -> refused on unprivileged user token, allowed on
         // SYSTEM (which holds SeTcbPrivilege enabled, as smss.exe does).
-        const TRUST_SID: ([u8; crate::SID_MAX_SIZE], usize) = crate::sid(19, &[1024, 8192]);
+        const TRUST_SID: ([u8; crate::lib::security::SID_MAX_SIZE], usize) =
+            crate::lib::security::sid(19, &[1024, 8192]);
         let trust = acl(&[(0x14, 0, 0, &TRUST_SID.0[..TRUST_SID.1])]);
         let trust_explicit = Parts {
             control: SE_SACL_PRESENT,
@@ -1027,8 +1036,12 @@ mod tests {
             execute: 0x0002_0005,
             all: 0x000F_01FF,
         };
-        let dwm_sid = crate::Sid::new(5, &[90, 0, 1]).unwrap();
-        let il_sid = crate::Sid::new(16, &[crate::token::SECURITY_MANDATORY_SYSTEM_RID]).unwrap();
+        let dwm_sid = crate::lib::security::Sid::new(5, &[90, 0, 1]).unwrap();
+        let il_sid = crate::lib::security::Sid::new(
+            16,
+            &[crate::lib::security::token::SECURITY_MANDATORY_SYSTEM_RID],
+        )
+        .unwrap();
         let default_dacl = list(&[
             entry(0, 0, GENERIC_ALL, dwm_sid.as_slice()),
             entry(0, 0, GENERIC_READ, &WORLD),
@@ -1037,10 +1050,11 @@ mod tests {
         tok.user.sid = dwm_sid.clone();
         tok.owner = dwm_sid.clone();
         tok.primary_group = dwm_sid.clone();
-        tok.default_dacl = Some(crate::Acl::from_slice(&default_dacl).unwrap());
-        tok.groups = vec![crate::token::SidAndAttributes {
+        tok.default_dacl = Some(crate::lib::security::Acl::from_slice(&default_dacl).unwrap());
+        tok.groups = vec![crate::lib::security::token::SidAndAttributes {
             sid: il_sid,
-            attributes: crate::token::SE_GROUP_INTEGRITY | crate::token::SE_GROUP_INTEGRITY_ENABLED,
+            attributes: crate::lib::security::token::SE_GROUP_INTEGRITY
+                | crate::lib::security::token::SE_GROUP_INTEGRITY_ENABLED,
         }];
 
         let sd = assign_sub_process_token_security(&tok, TOKEN_MAPPING).unwrap();
@@ -1065,8 +1079,11 @@ mod tests {
             ]
         );
         assert_eq!(
-            crate::access::mandatory_label(&pres),
-            (crate::token::SECURITY_MANDATORY_SYSTEM_RID, 1)
+            crate::lib::security::access::mandatory_label(&pres),
+            (
+                crate::lib::security::token::SECURITY_MANDATORY_SYSTEM_RID,
+                1
+            )
         );
 
         // When Administrators is already in default_dacl, do not duplicate it.

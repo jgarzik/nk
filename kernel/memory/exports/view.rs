@@ -4,10 +4,10 @@
 
 use super::super::section::{self};
 use super::super::view::*;
+use crate::lib::memory::vad::ALLOC_GRANULARITY;
 use crate::object::object;
 use crate::syscall::capture::Requestor;
 use core::ffi::c_void;
-use nk_memory::vad::ALLOC_GRANULARITY;
 use nk_ntabi::io::FILE_OBJECT;
 use nk_ntabi::mm::{SEC_IMAGE, SEC_IMAGE_NO_EXECUTE, VIEW_SHARE, VIEW_UNMAP};
 use nk_ntabi::ob::OBJECT_ATTRIBUTES;

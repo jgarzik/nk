@@ -86,7 +86,7 @@
 //! through a link; so a path may be read without saying
 //! ([`DosDevices::Unsaid`]), and again if it turns out to matter.
 
-use crate::MAX_LINK_DEPTH;
+use crate::lib::object::MAX_LINK_DEPTH;
 use alloc::vec::Vec;
 
 const SEPARATOR: u16 = 0x5C;
@@ -315,7 +315,7 @@ fn copy(text: &[u16]) -> Result<Vec<u16>, Error> {
 fn find<T>(entries: &[Entry<T>], name: &[u16], case_insensitive: bool) -> Option<usize> {
     entries.iter().position(|e| {
         if case_insensitive {
-            nk_rtl::names_equal(&e.name, name)
+            crate::lib::rtl::names_equal(&e.name, name)
         } else {
             e.name == name
         }
@@ -374,7 +374,9 @@ impl<T> Tree<T> {
             DosDevices::Unsaid => return Err(Error::DosDevicesUnsaid),
             DosDevices::At(dir) => self.entries_of(dir).map(|_| dir),
             DosDevices::Global => self.root.iter().find_map(|e| match e.node {
-                Node::Directory(dir) if nk_rtl::names_equal(&e.name, &GLOBAL_DOS_DEVICES) => {
+                Node::Directory(dir)
+                    if crate::lib::rtl::names_equal(&e.name, &GLOBAL_DOS_DEVICES) =>
+                {
                     Some(dir)
                 }
                 _ => None,

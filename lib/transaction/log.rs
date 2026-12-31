@@ -8,7 +8,7 @@
 //! (`Committed` vs `Aborted` for rolled-back or in-doubt transactions) along
 //! with its persisted `recovery_info` payload and virtual clock.
 
-use crate::state::Outcome;
+use crate::lib::transaction::state::Outcome;
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 

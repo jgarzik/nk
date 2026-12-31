@@ -4,7 +4,7 @@
 //! As everywhere in this crate the image is one laid out in memory, the
 //! input is untrusted, and a malformed table is an `Err`.
 
-use crate::{DataDir, PeError, cstr_at, u16_at, u32_at};
+use crate::lib::pe::{DataDir, PeError, cstr_at, u16_at, u32_at};
 
 /// Size of `IMAGE_EXPORT_DIRECTORY`.
 const DIRECTORY_SIZE: u32 = 40;

@@ -4,7 +4,7 @@
 //! `RTL_GENERIC_TABLE` / `EntryHeader` nodes while host unit tests run against
 //! an in-memory arena.
 
-use crate::splay::{self, Links};
+use crate::lib::rtl::splay::{self, Links};
 use core::cmp::Ordering;
 
 /// Search outcome for inserting/looking up a key in a splay tree.

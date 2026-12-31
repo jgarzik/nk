@@ -5,7 +5,7 @@
 //! program gives one; the kernel knows the descriptor and the directory.
 //!
 //! The three services answer as Windows 10 19045 was measured to
-//! (`ob.private-namespace`, and `nk_object::boundary` for what a
+//! (`ob.private-namespace`, and `crate::lib::object::boundary` for what a
 //! descriptor may hold). The list of namespaces is the namespace's, under
 //! its lock (`super::register_private`).
 //!
@@ -18,12 +18,12 @@
 
 use super::handle;
 use super::object;
+use crate::lib::object::boundary::{self, Kind};
+use crate::lib::object::handles::Attributes;
 use crate::syscall::capture::{CapturedObjectAttributes, Requestor};
 use alloc::vec::Vec;
 use nk_ntabi::ob::{Handle, OBJ_INHERIT};
 use nk_ntabi::status::*;
-use nk_object::boundary::{self, Kind};
-use nk_object::handles::Attributes;
 
 /// Parse a captured boundary descriptor into its canonical namespace key.
 /// With `holder`, the caller must also hold every SID in it and stand no

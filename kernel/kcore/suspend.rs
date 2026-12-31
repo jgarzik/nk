@@ -16,12 +16,12 @@
 use super::{apc, irql, thread, wait};
 use crate::arch;
 use crate::arch::seh::Context;
+use crate::lib::kcore::OwnerCell;
 use crate::memory::pool::PoolBox;
 use crate::object::object::Opaque;
 use crate::syscall::capture::PreviousMode;
 use core::cell::Cell;
 use core::ffi::c_void;
-use nk_kcore::OwnerCell;
 use nk_ntabi::driver_fn::DriverFn;
 use nk_ntabi::ke::{KAPC, KEVENT, PKNORMAL_ROUTINE};
 use nk_ntabi::pcr::APC_LEVEL;

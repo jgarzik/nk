@@ -30,10 +30,10 @@ pub(super) use super::seh::{self, DriverCall, DriverFn};
 pub(super) use super::{Rank, SpinLock, interrupt, irql, kspin};
 pub(super) use crate::arch;
 pub(super) use crate::hal;
+use crate::lib::hal::interrupt::{Polarity, Trigger};
 pub(super) use crate::memory::pool;
 pub(super) use core::ffi::c_void;
 pub(super) use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering};
-use nk_hal::interrupt::{Polarity, Trigger};
 use nk_ntabi::interrupt::{
     INTERRUPT_OBJECT, KINTERRUPT, KMESSAGE_SERVICE_ROUTINE, KSERVICE_ROUTINE,
 };

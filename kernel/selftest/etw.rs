@@ -16,6 +16,7 @@ use crate::io::exports::{
 };
 use crate::kcore::bugcheck::{self, KiBugCheckData};
 use crate::kcore::exports::{KeDeregisterBugCheckReasonCallback, KeRegisterBugCheckReasonCallback};
+use crate::lib::bootinfo::BootInfo;
 use crate::syscall::nt::NtQuerySystemInformation;
 use crate::test::{Group, Report, Slot};
 use crate::tracing::exports::{
@@ -24,7 +25,6 @@ use crate::tracing::exports::{
 };
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use nk_bootinfo::BootInfo;
 use nk_ntabi::etw::*;
 use nk_ntabi::io::{
     DEVICE_OBJECT, DRIVER_EXTENSION, DRIVER_OBJECT, IRP, IRP_MJ_SYSTEM_CONTROL, IRP_MN_REGINFO,
@@ -596,7 +596,8 @@ fn modules() -> Result<(), &'static str> {
         return Err("the first module is not ntoskrnl.exe");
     }
     let here = modules as *const () as u64;
-    if base != nk_bootinfo::KERNEL_BASE || !(base..base + u64::from(size)).contains(&here) {
+    if base != crate::lib::bootinfo::KERNEL_BASE || !(base..base + u64::from(size)).contains(&here)
+    {
         return Err("the kernel's entry is not where the kernel is");
     }
     if &list[HEADER + 0x28..HEADER + 0x28 + 34] != b"\\SystemRoot\\system32\\ntoskrnl.exe\0" {
@@ -1446,7 +1447,7 @@ fn trace_query(class: u32, length: u32, context: Option<u64>) -> (NTSTATUS, u32,
 /// A session's handle is taken apart; a provider never enabled has
 /// none; questions about sessions find none.
 fn trace_information() -> Result<(), &'static str> {
-    use nk_tracing::logger::{
+    use crate::lib::tracing::logger::{
         ALL_LOGGER_HANDLES, DISK_IO_NOTIFY_ROUTINES, TRACE_ENABLE_FLAGS, TRACE_ENABLE_LEVEL,
         TRACE_HANDLE, TRACE_ID,
     };
@@ -1790,7 +1791,7 @@ unsafe extern "C" fn system_control(device: *mut DEVICE_OBJECT, irp: *mut IRP) -
                 let info = empty(1);
                 let entry = (&raw mut (*info).WmiRegGuid).cast::<WMIREGGUIDW>();
                 (&raw mut (*entry).Guid).write(PROVIDER);
-                (&raw mut (*entry).Flags).write(nk_tracing::wmi::WMIREG_FLAG_INSTANCE_PDO);
+                (&raw mut (*entry).Flags).write(crate::lib::tracing::wmi::WMIREG_FLAG_INSTANCE_PDO);
                 let pdo = PDO_DEVICE.load(Ordering::Relaxed);
                 (&raw mut (*entry).Pdo).write(pdo as *mut c_void);
                 if minor == IRP_MN_REGINFO_EX {

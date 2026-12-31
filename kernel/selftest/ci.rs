@@ -15,18 +15,18 @@
 
 #![deny(unsafe_code)]
 
+use crate::lib::bootinfo::BootInfo;
+use crate::lib::security::ci::{
+    CiError, CiPolicy, EFI_CERT_SHA256_GUID, TrustStore, VerifiedBy, parse_x509,
+    pe_authenticode_sha256, verify_pe_image,
+};
 use crate::loader::{self, LoadError};
 use crate::security::ci::{self, CODEINTEGRITY_OPTION_ENABLED};
 use crate::syscall::capture::{UserInOutBuf, UserOut};
 use crate::test::{Group, Report};
 use alloc::vec;
 use alloc::vec::Vec;
-use nk_bootinfo::BootInfo;
 use nk_ntabi::status::{STATUS_INVALID_IMAGE_HASH, STATUS_SUCCESS};
-use nk_security::ci::{
-    CiError, CiPolicy, EFI_CERT_SHA256_GUID, TrustStore, VerifiedBy, parse_x509,
-    pe_authenticode_sha256, verify_pe_image,
-};
 
 pub(super) static GROUP: Group = Group {
     names: &["ci.verify", "ci.verify.test-signed"],
@@ -60,7 +60,7 @@ fn build_efi_sha256_list(hash: &[u8; 32]) -> Vec<u8> {
 }
 
 /// Build a structurally valid native PE32+ driver image (unsigned) that passes
-/// `nk_pe::Pe::parse`, `check_machine(MACHINE_NATIVE)`, and `loader::validate_headers`.
+/// `crate::lib::pe::Pe::parse`, `check_machine(MACHINE_NATIVE)`, and `loader::validate_headers`.
 fn synthetic_native_pe32_plus() -> Vec<u8> {
     let mut pe = vec![0u8; 0x400];
     pe[0] = b'M';
@@ -68,7 +68,7 @@ fn synthetic_native_pe32_plus() -> Vec<u8> {
     pe[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
     pe[0x80..0x84].copy_from_slice(b"PE\0\0");
     // COFF FileHeader at 0x84: Machine, NumberOfSections=1, SizeOfOptionalHeader=0xF0.
-    pe[0x84..0x86].copy_from_slice(&nk_pe::MACHINE_NATIVE.to_le_bytes());
+    pe[0x84..0x86].copy_from_slice(&crate::lib::pe::MACHINE_NATIVE.to_le_bytes());
     pe[0x86..0x88].copy_from_slice(&1u16.to_le_bytes());
     pe[0x94..0x96].copy_from_slice(&0xF0u16.to_le_bytes());
     // OptionalHeader (PE32+) at 0x98.
@@ -155,7 +155,7 @@ fn verify_ci_core() -> Result<(), &'static str> {
     }
 
     // 2. Verify built-in Microsoft Root CA 2010 parses cleanly on the kernel stack.
-    let root = parse_x509(nk_security::ci_roots::MS_ROOT_CA_2010_DER)
+    let root = parse_x509(crate::lib::security::ci_roots::MS_ROOT_CA_2010_DER)
         .map_err(|_| "failed to parse built-in MS Root CA 2010")?;
     if !root.is_ca || !root.ku_key_cert_sign {
         return Err("built-in MS Root CA 2010 missing CA/keyCertSign");

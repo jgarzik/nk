@@ -4,10 +4,10 @@
 
 use super::super::object;
 use super::super::security::*;
+use crate::lib::object::descriptors::Entry;
 use crate::memory::pool;
 use core::ffi::c_void;
 use nk_ntabi::status::*;
-use nk_object::descriptors::Entry;
 
 /// `ObLogSecurityDescriptor` (`ntoskrnl.exe` exports it; the kit's
 /// headers do not declare it): the stored copy of a self-relative

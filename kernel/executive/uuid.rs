@@ -1,7 +1,7 @@
 //! `ExUuidCreate`: time-based UUIDs.
 //! <https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-exuuidcreate>
 //!
-//! The layout and the choice of each UUID's time are `nk_executive::uuid`'s.
+//! The layout and the choice of each UUID's time are `crate::lib::executive::uuid`'s.
 //! The kernel keeps what one boot's UUIDs share, under a lock
 //! (`doc/LOCKING.md`): the time of the last one, the clock sequence and
 //! the node.
@@ -21,8 +21,8 @@
 
 pub(super) use crate::arch;
 pub(super) use crate::kcore::{Rank, SpinLock, time};
+use crate::lib::executive::uuid::{self, Sequencer};
 pub(super) use crate::syscall::capture::Requestor;
-use nk_executive::uuid::{self, Sequencer};
 use nk_ntabi::ex::GUID;
 use nk_ntabi::status::{NtError, NtResult, NtSuccess, STATUS_ACCESS_DENIED};
 
@@ -84,7 +84,7 @@ pub(super) fn check_uuid_seed_access(rq: &Requestor<'_>) -> Result<(), NtError> 
             .and_then(|t| t.effective_token())
             .map_or(0, |(tok, _)| tok.authentication_id());
         const NETWORK_SERVICE_LUID: u64 = 0x3E4;
-        if auth_id != nk_security::token::SYSTEM_LUID && auth_id != NETWORK_SERVICE_LUID {
+        if auth_id != crate::lib::security::token::SYSTEM_LUID && auth_id != NETWORK_SERVICE_LUID {
             return Err(nk_ntabi::nt_err!(STATUS_ACCESS_DENIED));
         }
     }
@@ -112,7 +112,7 @@ pub(super) fn set_uuid_seed_core(node: [u8; 6]) -> NtResult {
 #[allow(deprecated)]
 mod embedded_tests {
     use super::*;
-    use nk_executive::uuid::RPC_NT_UUID_LOCAL_ONLY;
+    use crate::lib::executive::uuid::RPC_NT_UUID_LOCAL_ONLY;
     use nk_ntabi::status::NTSTATUS;
 
     use super::super::stress;

@@ -5,7 +5,7 @@
 //! A record is the driver's memory, linked into one list of the
 //! kernel's through its first field. The rules of a record (its states,
 //! its checksum, which the stop looks at before it calls anything) are
-//! `nk_kcore::bugcheck`. What NK calls when it stops, and what it never
+//! `crate::lib::kcore::bugcheck`. What NK calls when it stops, and what it never
 //! calls, is in `doc/design/system.md`, "Stopping the system".
 
 #![allow(non_snake_case, non_upper_case_globals)]
@@ -13,9 +13,9 @@
 use super::seh::{DriverCall, DriverFn, Guard, Unhandled};
 use super::{Rank, SpinLock};
 pub(super) use crate::debug;
+use crate::lib::kcore::bugcheck::{self as rules, Walk};
 pub(super) use core::ffi::c_void;
 pub(super) use core::sync::atomic::{AtomicUsize, Ordering};
-use nk_kcore::bugcheck::{self as rules, Walk};
 use nk_ntabi::ke::{
     BUFFER_FINISHED, BUFFER_INCOMPLETE, BUFFER_INSERTED, KB_CALLBACK_RESERVED1,
     KB_CALLBACK_TRIAGE_DUMP_DATA, KBUGCHECK_CALLBACK_RECORD, KBUGCHECK_CALLBACK_ROUTINE,

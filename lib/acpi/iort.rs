@@ -16,7 +16,7 @@
     )
 )]
 
-use crate::{u16_at, u32_at, u64_at};
+use crate::lib::acpi::{u16_at, u32_at, u64_at};
 
 /// Fixed `IORT` table header length (36-byte SDT header + count + offset + 4 reserved).
 pub const IORT_HEADER: usize = 48;

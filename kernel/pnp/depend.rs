@@ -1,6 +1,6 @@
 //! Dependencies between devices, as drivers state them
 //! (`IoReserveDependency`, `IoResolveDependency`, `IoSetDependency`).
-//! The rules are `nk_pnp::depend`; what follows from them here is that
+//! The rules are `crate::lib::pnp::depend`; what follows from them here is that
 //! a device's drivers are not added while a device it depends on has
 //! not started ([`blocked`]).
 
@@ -9,7 +9,7 @@
 
 pub(super) use super::node::{self, State};
 pub(super) use crate::kcore::{Rank, SpinLock};
-use nk_pnp::depend::Dependencies;
+use crate::lib::pnp::depend::Dependencies;
 
 pub(super) static DEPENDENCIES: SpinLock<Dependencies> =
     SpinLock::new(Rank::TableLeaf, Dependencies::new());

@@ -9,12 +9,12 @@ use crate::arch;
 use crate::kcore::exports::{KeInitializeDpc, KeInsertQueueDpc};
 use crate::kcore::unwind::{Frame, WalkError, walk};
 use crate::kcore::{interrupt, irql, thread};
+use crate::lib::bootinfo::BootInfo;
 use crate::memory::stack::StackBounds;
 use crate::test::{Group, Report, Slot};
 use core::ffi::c_void;
 use core::hint::black_box;
 use core::sync::atomic::{AtomicBool, Ordering};
-use nk_bootinfo::BootInfo;
 use nk_ntabi::ke::{KDEFERRED_ROUTINE, KDPC};
 
 pub(super) static GROUP: Group = Group {

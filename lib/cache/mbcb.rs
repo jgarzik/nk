@@ -79,8 +79,8 @@ impl Mbcb {
         if len == 0 {
             return Ok(0);
         }
-        let page = offset / crate::PAGE_SIZE;
-        let end = (offset + len).div_ceil(crate::PAGE_SIZE);
+        let page = offset / crate::lib::cache::PAGE_SIZE;
+        let end = (offset + len).div_ceil(crate::lib::cache::PAGE_SIZE);
         let missing: Vec<u64> = self.missing(page, end - page).collect();
         self.ranges
             .try_reserve(missing.len())
@@ -196,7 +196,10 @@ impl Mbcb {
 
     /// Mark a run dirty again after its write failed.
     pub fn redirty(&mut self, run: Run) -> Result<u64, NoMemory> {
-        self.set_dirty(run.page * crate::PAGE_SIZE, run.pages * crate::PAGE_SIZE)
+        self.set_dirty(
+            run.page * crate::lib::cache::PAGE_SIZE,
+            run.pages * crate::lib::cache::PAGE_SIZE,
+        )
     }
 
     /// Forget every dirty page at or after `page` (a file cut there).
@@ -216,7 +219,7 @@ impl Mbcb {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::PAGE_SIZE;
+    use crate::lib::cache::PAGE_SIZE;
 
     #[test]
     fn dirtying_counts_pages_once() {

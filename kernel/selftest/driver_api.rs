@@ -4,10 +4,10 @@
 
 use crate::io::exports::*;
 use crate::kcore::{thread, time, wait};
+use crate::lib::bootinfo::BootInfo;
 use crate::memory::pool;
 use crate::test::{Group, Report, Slot};
 use core::sync::atomic::{AtomicU32, Ordering};
-use nk_bootinfo::BootInfo;
 use nk_ntabi::io::{IO_REMOVE_LOCK, OSVERSIONINFO_SIZE, RTL_OSVERSIONINFOEXW, UNICODE_STRING};
 use nk_ntabi::status::STATUS_SUCCESS;
 

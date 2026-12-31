@@ -877,7 +877,7 @@ pub(crate) extern "C" fn PsGetProcessWow64Process(_process: *mut Process) -> *mu
 
 /// `PsWow64GetProcessMachine`: native machine type (`IMAGE_FILE_MACHINE_AMD64` / `ARM64`).
 pub(crate) extern "C" fn PsWow64GetProcessMachine(_process: *mut Process) -> u16 {
-    nk_pe::MACHINE_NATIVE
+    crate::lib::pe::MACHINE_NATIVE
 }
 
 /// `PsGetServerSiloServiceSessionId`: services session ID for a silo (0 in host silo).

@@ -16,7 +16,7 @@
     )
 )]
 
-use crate::{u16_at, u32_at, u64_at};
+use crate::lib::acpi::{u16_at, u32_at, u64_at};
 
 /// Fixed `DMAR` table header length (36-byte SDT header + HAW + Flags + 10 reserved).
 pub const DMAR_HEADER: usize = 48;

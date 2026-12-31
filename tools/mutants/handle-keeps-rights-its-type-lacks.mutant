@@ -3,5 +3,5 @@
 scenario: x86_64
 fails: ob.valid-access
 file: kernel/object/object.rs
-replace:             & (self.initializer().ValidAccessMask | nk_security::access::ACCESS_SYSTEM_SECURITY)
-with:             & (u32::MAX | nk_security::access::ACCESS_SYSTEM_SECURITY)
+replace:             & (self.initializer().ValidAccessMask
+with:             & (u32::MAX

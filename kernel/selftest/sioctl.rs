@@ -14,10 +14,10 @@
 use super::resources;
 use crate::io::file::{self, IoError, IoResult};
 use crate::io::service;
+use crate::lib::bootinfo::BootInfo;
 use crate::loader;
 use crate::memory::{PAGE_SIZE, pool};
 use crate::test::{Group, Report};
-use nk_bootinfo::BootInfo;
 use nk_ntabi::io::*;
 use nk_ntabi::status::*;
 

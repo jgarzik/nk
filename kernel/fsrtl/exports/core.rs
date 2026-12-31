@@ -289,19 +289,19 @@ pub(crate) unsafe extern "C" fn FsRtlCancellableWaitForMultipleObjects(
     _irp: *mut nk_ntabi::io::IRP,
 ) -> nk_ntabi::status::NTSTATUS {
     let n = count as usize;
-    if !nk_kcore::wait::count_allowed(n, !wait_blocks.is_null()) {
+    if !crate::lib::kcore::wait::count_allowed(n, !wait_blocks.is_null()) {
         crate::debug::bugcheck(format_args!(
             "0x0000000C MAXIMUM_WAIT_OBJECTS_EXCEEDED: a wait on {n} objects"
         ));
     }
     let mut ptrs = [core::ptr::null_mut::<nk_ntabi::ke::DISPATCHER_HEADER>();
-        nk_kcore::wait::MAXIMUM_WAIT_OBJECTS];
+        crate::lib::kcore::wait::MAXIMUM_WAIT_OBJECTS];
     let all = wait_type == 0;
     for (i, slot) in ptrs.iter_mut().enumerate().take(n) {
         // SAFETY: per the contract, `objects` has `count` readable dispatcher pointers.
         *slot = unsafe { objects.wrapping_add(i).read_unaligned() }.cast();
     }
-    if all && nk_kcore::wait::repeated(&ptrs[..n]) {
+    if all && crate::lib::kcore::wait::repeated(&ptrs[..n]) {
         return nk_ntabi::status::STATUS_INVALID_PARAMETER;
     }
     let timeout_val = (!timeout.is_null()).then(|| {
@@ -345,7 +345,7 @@ pub(crate) extern "C" fn FsRtlIsMobileOS() -> u8 {
 
 /// [`FsRtlIsNonEmptyDirectoryReparsePointAllowed`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtlisnonemptydirectoryreparsepointallowed).
 pub(crate) extern "C" fn FsRtlIsNonEmptyDirectoryReparsePointAllowed(reparse_tag: u32) -> u8 {
-    u8::from(nk_rtl::tag_allowed_when_not_empty(reparse_tag))
+    u8::from(crate::lib::rtl::tag_allowed_when_not_empty(reparse_tag))
 }
 
 /// `FsRtlSetDriverBacking`: report driver backing flags accepted.

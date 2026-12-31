@@ -4,14 +4,14 @@
 
 use crate::io::file::{self, OpenRequest};
 use crate::io::service;
+use crate::lib::bootinfo::BootInfo;
+use crate::lib::pnp::resources::{ResourceList, TYPE_PORT};
 use crate::loader;
 use crate::pnp::interface;
 use crate::pnp::node::{self, State};
 use crate::pnp::registry;
 use crate::test::{Group, Report};
-use nk_bootinfo::BootInfo;
 use nk_ntabi::status::*;
-use nk_pnp::resources::{ResourceList, TYPE_PORT};
 
 pub(super) static GROUP: Group = Group {
     names: &["serial.load", "serial.io"],

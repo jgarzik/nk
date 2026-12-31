@@ -9,9 +9,9 @@
 #![deny(unsafe_code)]
 #![allow(non_snake_case)]
 
+use crate::lib::bootinfo::{BootInfo, Framebuffer};
+use crate::lib::kcore::BootOnce;
 use core::sync::atomic::{AtomicBool, Ordering};
-use nk_bootinfo::{BootInfo, Framebuffer};
-use nk_kcore::BootOnce;
 
 static BOOT_FB: BootOnce<Framebuffer> = BootOnce::new();
 

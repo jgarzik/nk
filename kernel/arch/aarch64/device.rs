@@ -14,11 +14,11 @@
 
 use super::gic;
 use crate::hal::platform;
+use crate::lib::hal::arm::{SPI_BASE, bit_of, config_of, priority, route_to, spi_level};
+use crate::lib::hal::interrupt::{Line, Polarity, Trigger};
 #[cfg(feature = "selftest")]
 use crate::memory::io::IoMapping;
 use crate::memory::io::Mmio;
-use nk_hal::arm::{SPI_BASE, bit_of, config_of, priority, route_to, spi_level};
-use nk_hal::interrupt::{Line, Polarity, Trigger};
 
 const GICD_IGROUPR: usize = 0x080;
 const GICD_ISENABLER: usize = 0x100;
@@ -130,8 +130,8 @@ pub(crate) fn isa_line(_irq: u8) -> Option<Line> {
 
 /// How a level-triggered line signals when all that is known of it is
 /// a resource descriptor: active high, the only kind the GIC takes.
-pub(crate) fn level_line_polarity() -> nk_hal::interrupt::Polarity {
-    nk_hal::interrupt::Polarity::High
+pub(crate) fn level_line_polarity() -> crate::lib::hal::interrupt::Polarity {
+    crate::lib::hal::interrupt::Polarity::High
 }
 
 /// The hardware identifier of the HAL's own device: what Windows' arm64
@@ -238,8 +238,8 @@ impl TestSource {
     /// The console UART, if firmware describes it with its interrupt.
     pub(crate) fn find() -> Option<Self> {
         let (address, gsi) = platform::get().firmware.console?;
-        let prot = nk_memory::protect::protection(
-            nk_memory::protect::PAGE_READWRITE | nk_memory::protect::PAGE_NOCACHE,
+        let prot = crate::lib::memory::protect::protection(
+            crate::lib::memory::protect::PAGE_READWRITE | crate::lib::memory::protect::PAGE_NOCACHE,
         )?;
         // SAFETY: ACPI SPCR describes this PL011 MMIO register page.
         let registers =

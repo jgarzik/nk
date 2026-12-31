@@ -27,7 +27,7 @@
     )
 )]
 
-use crate::{u16_at, u32_at, u64_at};
+use crate::lib::acpi::{u16_at, u32_at, u64_at};
 
 /// Length of the `IVRS` header: the ACPI table header, `IVinfo`, 8 reserved bytes.
 pub const IVRS_HEADER: usize = 48;

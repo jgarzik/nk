@@ -4,9 +4,9 @@
 
 use super::super::vm::*;
 use super::super::{PAGE_SIZE, phys_to_virt};
+use crate::lib::memory::vad::USER_PROBE_VA;
 use crate::process::process;
 use core::ffi::c_void;
-use nk_memory::vad::USER_PROBE_VA;
 use nk_ntabi::status::*;
 
 /// [`MmCopyVirtualMemory`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/):
@@ -178,7 +178,7 @@ pub(crate) extern "C" fn MmSecureVirtualMemory(
         if inner.torn_down {
             return core::ptr::null_mut();
         }
-        let probe_check = nk_memory::vad::SecureRange {
+        let probe_check = crate::lib::memory::vad::SecureRange {
             id: 0,
             start,
             end,

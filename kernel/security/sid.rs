@@ -2,9 +2,9 @@
 //! driver's memory: its two header bytes say whether it is one and how
 //! long it is, so they are read first and the rest only then.
 
+pub(super) use crate::lib::security::SID_MAX_SIZE;
 pub(super) use nk_ntabi::se::PSID;
 pub(super) use nk_ntabi::status::*;
-pub(super) use nk_security::SID_MAX_SIZE;
 
 /// Pool tag of the SIDs these routines allocate.
 pub(super) const TAG: u32 = u32::from_le_bytes(*b"SeSi");
@@ -21,7 +21,7 @@ pub(super) unsafe fn valid(sid: PSID) -> bool {
     let rev = unsafe { sid.read() };
     // SAFETY: second header byte of a non-null SID pointer is readable.
     let sub_count = unsafe { sid.wrapping_add(1).read() };
-    nk_security::sid::valid_header(rev, sub_count)
+    crate::lib::security::sid::valid_header(rev, sub_count)
 }
 
 /// A copy of the SID at `sid`, and its length; `None` if it is not a
@@ -71,13 +71,13 @@ unsafe fn init_sid_ex_inner(args: *const u64) -> NTSTATUS {
     if sid.is_null() || authority.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    if usize::from(count) > nk_security::SID_MAX_SUB_AUTHORITIES {
+    if usize::from(count) > crate::lib::security::SID_MAX_SUB_AUTHORITIES {
         return STATUS_INVALID_PARAMETER;
     }
     // SAFETY: caller guarantees `authority` is readable for 6 bytes.
     let auth = unsafe { authority.cast::<[u8; 6]>().read_unaligned() };
     let hdr = [
-        nk_security::SID_REVISION,
+        crate::lib::security::SID_REVISION,
         count,
         auth[0],
         auth[1],
@@ -122,19 +122,24 @@ unsafe extern "C" fn nk_rtl_initialize_sid_ex(args: *const u64) -> NTSTATUS {
 ///
 /// # Safety
 /// `sid` points to a readable SID.
-pub(super) unsafe fn text_of(sid: PSID) -> Option<([u16; nk_rtl::string::SID_TEXT_MAX], usize)> {
+pub(super) unsafe fn text_of(
+    sid: PSID,
+) -> Option<([u16; crate::lib::rtl::string::SID_TEXT_MAX], usize)> {
     // SAFETY: the caller guarantees `sid` points to a readable SID.
     let (bytes, length) = unsafe { copy(sid) }?;
     let sid = &bytes[..length];
-    let mut subs = [0u32; nk_security::SID_MAX_SUB_AUTHORITIES];
+    let mut subs = [0u32; crate::lib::security::SID_MAX_SUB_AUTHORITIES];
     let count = usize::from(sid[1]);
-    for (slot, sub) in subs.iter_mut().zip(nk_security::sid::sub_authorities(sid)) {
+    for (slot, sub) in subs
+        .iter_mut()
+        .zip(crate::lib::security::sid::sub_authorities(sid))
+    {
         *slot = sub;
     }
-    let mut out = [0u16; nk_rtl::string::SID_TEXT_MAX];
-    let chars = nk_rtl::string::sid_text(
+    let mut out = [0u16; crate::lib::rtl::string::SID_TEXT_MAX];
+    let chars = crate::lib::rtl::string::sid_text(
         sid[0],
-        &nk_security::sid::authority(sid),
+        &crate::lib::security::sid::authority(sid),
         &subs[..count],
         &mut out,
     )?;

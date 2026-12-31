@@ -51,9 +51,9 @@
 //! [Query]: https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-sequerysecuritydescriptorinfo
 //! [Set]: https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-sesetsecuritydescriptorinfo
 
-use crate::access::GenericMapping;
-use crate::acl::{SYSTEM_MANDATORY_LABEL_ACE, aces, applied, build};
-use crate::{
+use crate::lib::security::access::GenericMapping;
+use crate::lib::security::acl::{SYSTEM_MANDATORY_LABEL_ACE, aces, applied, build};
+use crate::lib::security::{
     ACL_REVISION, DACL_SECURITY_INFORMATION, GROUP_SECURITY_INFORMATION,
     LABEL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, Parts, SACL_SECURITY_INFORMATION,
     SE_DACL_AUTO_INHERIT_REQ, SE_DACL_AUTO_INHERITED, SE_DACL_DEFAULTED, SE_DACL_PRESENT,
@@ -381,11 +381,11 @@ pub fn set_security(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::access::GENERIC_READ;
-    use crate::acl::INHERIT_ONLY_ACE;
-    use crate::acl::tests::{entry, list};
-    use crate::token::{ADMINISTRATORS, CREATOR_OWNER, LOCAL_SYSTEM, WORLD};
-    use crate::{
+    use crate::lib::security::access::GENERIC_READ;
+    use crate::lib::security::acl::INHERIT_ONLY_ACE;
+    use crate::lib::security::acl::tests::{entry, list};
+    use crate::lib::security::token::{ADMINISTRATORS, CREATOR_OWNER, LOCAL_SYSTEM, WORLD};
+    use crate::lib::security::{
         SE_DACL_AUTO_INHERITED, SE_DACL_DEFAULTED, SE_DACL_PRESENT, SE_DACL_PROTECTED,
         SE_GROUP_DEFAULTED, SE_OWNER_DEFAULTED, SE_SACL_AUTO_INHERITED, SE_SACL_DEFAULTED,
         SE_SACL_PRESENT, SE_SACL_PROTECTED, SE_SELF_RELATIVE,
@@ -815,8 +815,8 @@ mod tests {
 
     #[test]
     fn label_security_information_merges_without_dropping_audit_aces() {
-        use crate::acl::{SYSTEM_AUDIT_ACE, SYSTEM_MANDATORY_LABEL_NO_WRITE_UP};
-        use crate::token::{HIGH_LABEL, LOW_LABEL};
+        use crate::lib::security::acl::{SYSTEM_AUDIT_ACE, SYSTEM_MANDATORY_LABEL_NO_WRITE_UP};
+        use crate::lib::security::token::{HIGH_LABEL, LOW_LABEL};
 
         let audit_ace = entry(SYSTEM_AUDIT_ACE, 0, 1, &WORLD);
         let low_ml = entry(
@@ -886,7 +886,7 @@ mod tests {
             SYSTEM_MANDATORY_LABEL_ACE,
             0,
             SYSTEM_MANDATORY_LABEL_NO_WRITE_UP,
-            &crate::token::SYSTEM_LABEL,
+            &crate::lib::security::token::SYSTEM_LABEL,
         );
         let sacl_update = list(&[audit2, bogus_sys_ml]);
         let sacl_mod = Parts {

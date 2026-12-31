@@ -1,8 +1,8 @@
 //! x86-64: the local APIC and the I/O APICs.
 
-use crate::interrupt::{Line, Polarity, Trigger};
+use crate::lib::acpi::{Cpu, Madt, MadtEntry, Signal, SourceOverride};
+use crate::lib::hal::interrupt::{Line, Polarity, Trigger};
 use core::fmt;
-use nk_acpi::{Cpu, Madt, MadtEntry, Signal, SourceOverride};
 
 /// The IRQL an interrupt vector runs at: its upper four bits, which is
 /// also how the APIC itself ranks vectors.
@@ -432,8 +432,8 @@ mod tests {
         assert!(!hypervisor_is_microsoft(0));
     }
 
-    use crate::table;
-    use nk_acpi::madt;
+    use crate::lib::acpi::madt;
+    use crate::lib::hal::table;
 
     fn controllers(local_apic: u32, entries: &[Vec<u8>]) -> Controllers {
         let bytes = table::madt(local_apic, entries);

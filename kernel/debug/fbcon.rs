@@ -11,14 +11,14 @@
 
 use super::console::ConsoleSink;
 use crate::executive::bootgfx;
+use crate::lib::bootinfo::Framebuffer;
+use crate::lib::bootinfo::fbcon::{
+    BUGCHECK_BG, FbConsole, PixelSink, fill_screen, pack_pixel, write_bugcheck_text,
+};
 use crate::memory::io::{IoMapping, Mmio};
 use alloc::boxed::Box;
 use alloc::vec;
 use core::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
-use nk_bootinfo::Framebuffer;
-use nk_bootinfo::fbcon::{
-    BUGCHECK_BG, FbConsole, PixelSink, fill_screen, pack_pixel, write_bugcheck_text,
-};
 
 /// Command-line policy for the GOP framebuffer console (`fbcon=on|off`).
 #[derive(Clone, Copy, PartialEq, Eq)]

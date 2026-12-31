@@ -21,7 +21,7 @@ and `kernel/rtl/image.rs`.
 Driver PE import (module, name or ordinal)
   |-- ntoskrnl.exe / HAL.dll -> Compile-time sorted export table (.exp DSL)
   |                               (Implemented / Partial / Traps; SMAP thunks)
-  |-- api-ms-* / ext-ms-*    -> API-Set Schema v6 (nk_apiset -> host image)
+  |-- api-ms-* / ext-ms-*    -> API-Set Schema v6 (lib::apiset -> host image)
   +-- Other .sys / .dll      -> Resident module or demand-loaded export driver
   Missing symbol on any path -> Reject load and name the missing symbol
 ```

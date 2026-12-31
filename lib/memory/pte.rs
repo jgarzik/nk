@@ -16,7 +16,7 @@
 //!   set, bits 16-63 the address of its subsection;
 //! - protection, in the invalid forms: bits 5-9.
 
-use crate::addr::{Pfn, ProtoPte};
+use crate::lib::memory::addr::{Pfn, ProtoPte};
 
 /// Windows' protection code for read-write pages (`MM_READWRITE`).
 pub const MM_READWRITE: u64 = 4;

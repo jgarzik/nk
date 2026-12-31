@@ -2,7 +2,7 @@
 //! Windows' `ntdll.dll`; `oracle/user/security.txt` holds what Windows 10
 //! 19045.2006 answered, a call and its answer on each line.
 
-use crate::{
+use crate::lib::security::{
     AclError, SYSTEM_PROCESS_TRUST_LABEL_ACE, add_process_trust_label_ace, capability,
     is_process_trust_label_sid, sid,
 };

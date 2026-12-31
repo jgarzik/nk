@@ -13,13 +13,13 @@
 use crate::hal::platform;
 use crate::kcore::interrupt;
 use crate::kcore::irql::HIGH_LEVEL;
+use crate::lib::hal::arm::{
+    acknowledged, distributor_lines, level_of, priority, redistributor_affinity, sgi,
+};
+use crate::lib::kcore::BootOnce;
 use crate::memory::{self, io::Mmio};
 use core::arch::asm;
 use core::sync::atomic::{AtomicU8, Ordering};
-use nk_hal::arm::{
-    acknowledged, distributor_lines, level_of, priority, redistributor_affinity, sgi,
-};
-use nk_kcore::BootOnce;
 
 #[cfg(feature = "selftest")]
 /// `(interrupt id, IRQL)` pairs the interrupt self-test uses: software

@@ -10,7 +10,7 @@
 //! random bytes no binary can tell from any others; NK makes them its own
 //! way ([`finish`]).
 
-use crate::sha512::{self, Sha512};
+use crate::lib::bootinfo::sha512::{self, Sha512};
 use nk_ntabi::status::*;
 use nk_ntabi::sysinfo::*;
 
@@ -147,7 +147,7 @@ pub fn time_fields(clock: [u16; 6], nanosecond: u32, time_zone: i16) -> [u16; 8]
     if !(-MAX_TIME_ZONE..=MAX_TIME_ZONE).contains(&time_zone) {
         return local;
     }
-    let Some(time) = crate::windows_time(
+    let Some(time) = crate::lib::bootinfo::windows_time(
         year.into(),
         month.into(),
         day.into(),

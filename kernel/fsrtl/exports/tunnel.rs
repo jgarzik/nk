@@ -5,7 +5,7 @@
 use super::super::limits;
 use super::super::tunnel::*;
 use crate::kcore::mutex::init_fast_mutex;
-use nk_fsrtl::tunnel::Tunnel;
+use crate::lib::fsrtl::tunnel::Tunnel;
 use nk_ntabi::fsrtl::{TUNNEL, TUNNEL_FLAG_KEY_SHORT};
 use nk_ntabi::io::UNICODE_STRING;
 use nk_ntabi::ke::LIST_ENTRY;

@@ -7,10 +7,10 @@
 #![allow(non_snake_case)]
 
 pub(super) use crate::debug;
+use crate::lib::kcore::BootOnce;
 pub(super) use crate::memory::pool;
 pub(super) use crate::object::object::ObRef;
 use alloc::vec::Vec;
-use nk_kcore::BootOnce;
 pub(super) use nk_ntabi::io::{DEVICE_OBJECT, IO_STATUS_BLOCK, IRP, KEVENT};
 pub(super) use nk_ntabi::status::*;
 

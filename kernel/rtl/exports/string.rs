@@ -3,13 +3,13 @@
 #![allow(non_snake_case)]
 
 use super::super::string::*;
+use crate::lib::rtl::codepage::{self, ANSI_1252};
 use crate::memory::pool;
 use core::ffi::c_void;
 use core::mem::offset_of;
 use nk_ntabi::io::UNICODE_STRING;
 use nk_ntabi::rtl::{ANSI_STRING, GUID};
 use nk_ntabi::status::*;
-use nk_rtl::codepage::{self, ANSI_1252};
 
 /// [`RtlCompareMemory`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-rtlcomparememory):
 /// how many bytes, from the start, two blocks have in common.
@@ -42,7 +42,7 @@ pub(crate) unsafe extern "C" fn RtlPrefixUnicodeString(
     let prefix = unsafe { Wide::of(prefix) };
     // SAFETY: caller guarantees `string` points to a valid `UNICODE_STRING`.
     let string = unsafe { Wide::of(string) };
-    u8::from(nk_rtl::upcase::prefix_units(
+    u8::from(crate::lib::rtl::upcase::prefix_units(
         prefix.units(),
         string.units(),
         ignore_case != 0,
@@ -51,7 +51,7 @@ pub(crate) unsafe extern "C" fn RtlPrefixUnicodeString(
 
 /// [`RtlUpcaseUnicodeChar`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-rtlupcaseunicodechar).
 pub(crate) extern "C" fn RtlUpcaseUnicodeChar(character: u16) -> u16 {
-    nk_rtl::upcase_char(character)
+    crate::lib::rtl::upcase_char(character)
 }
 
 /// BMP 1-to-1 lowercase conversion (`RtlDowncaseUnicodeChar`).
@@ -96,7 +96,7 @@ pub(crate) unsafe extern "C" fn RtlDowncaseUnicodeString(
             .cast::<u16>();
         // SAFETY: caller guarantees `destination` points to a valid `UNICODE_STRING`.
         let maximum = unsafe { max_slot.read_unaligned() };
-        if nk_rtl::upcase::upcase_string_length(length, maximum).is_none() {
+        if crate::lib::rtl::upcase::upcase_string_length(length, maximum).is_none() {
             return STATUS_BUFFER_OVERFLOW;
         }
         let buf_slot = destination
@@ -158,7 +158,7 @@ pub(crate) unsafe extern "C" fn RtlUpcaseUnicodeString(
             .cast::<u16>();
         // SAFETY: caller guarantees `destination` points to a valid `UNICODE_STRING`.
         let maximum = unsafe { max_slot.read_unaligned() };
-        if nk_rtl::upcase::upcase_string_length(length, maximum).is_none() {
+        if crate::lib::rtl::upcase::upcase_string_length(length, maximum).is_none() {
             return STATUS_BUFFER_OVERFLOW;
         }
         let buf_slot = destination
@@ -168,7 +168,7 @@ pub(crate) unsafe extern "C" fn RtlUpcaseUnicodeString(
         unsafe { buf_slot.read_unaligned() }
     };
     for at in 0..from.len() {
-        let ch = nk_rtl::upcase_char(from.unit(at));
+        let ch = crate::lib::rtl::upcase_char(from.unit(at));
         // SAFETY: `to` holds at least `from.len()` writable `u16` units; each unit
         // is read before writing the same index so `source` and `destination` may alias.
         unsafe { to.wrapping_add(at).write_unaligned(ch) };
@@ -233,11 +233,7 @@ pub(crate) unsafe extern "C" fn RtlUnicodeToMultiByteN(
         // SAFETY: caller guarantees `unicode` is readable for `chars` `u16` units.
         let unit = unsafe { unicode.wrapping_add(at).read_unaligned() };
         // SAFETY: caller guarantees `multibyte` is writable for `chars` bytes.
-        unsafe {
-            multibyte
-                .wrapping_add(at)
-                .write(ANSI_1252.from_unicode(unit))
-        };
+        unsafe { multibyte.wrapping_add(at).write(ANSI_1252.encode(unit)) };
     }
     if !converted.is_null() {
         // SAFETY: caller guarantees non-null `converted` is writable.
@@ -300,7 +296,7 @@ pub(crate) unsafe extern "C" fn RtlUnicodeStringToAnsiString(
         (buf, length, all)
     };
     for at in 0..usize::from(length) {
-        let byte = ANSI_1252.from_unicode(from.unit(at));
+        let byte = ANSI_1252.encode(from.unit(at));
         // SAFETY: `to` is writable for at least `length + 1` bytes.
         unsafe { to.wrapping_add(at).write(byte) };
     }
@@ -354,7 +350,7 @@ pub(crate) unsafe extern "C" fn RtlStringFromGUID(
 ) -> NTSTATUS {
     // SAFETY: caller guarantees `guid` points to a readable `GUID`.
     let guid = unsafe { guid.read_unaligned() };
-    let text = nk_rtl::string::guid_text(guid.Data1, guid.Data2, guid.Data3, &guid.Data4);
+    let text = crate::lib::rtl::string::guid_text(guid.Data1, guid.Data2, guid.Data3, &guid.Data4);
     // SAFETY: caller guarantees `string` is writable.
     unsafe { allocated(string, &text) }
 }

@@ -1,12 +1,12 @@
 //! Counted strings, conversions and the C runtime's string functions
 //! through the routines drivers call. The rules themselves are tested
-//! on the host (`nk_rtl::counted`, `nk_rtl::convert`, `nk_rtl::crt`).
+//! on the host (`crate::lib::rtl::counted`, `crate::lib::rtl::convert`, `crate::lib::rtl::crt`).
 
+use crate::lib::bootinfo::BootInfo;
 use crate::rtl::exports::*;
 use crate::test::{Group, Report};
 use alloc::vec::Vec;
 use core::ffi::CStr;
-use nk_bootinfo::BootInfo;
 use nk_ntabi::io::UNICODE_STRING;
 use nk_ntabi::rtl::{GUID, STRING, TIME_FIELDS};
 use nk_ntabi::status::*;

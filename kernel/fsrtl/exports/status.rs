@@ -1,8 +1,8 @@
-//! WDK driver DDI exports for status filters over `nk_fsrtl::status`.
+//! WDK driver DDI exports for status filters over `crate::lib::fsrtl::status`.
 
 #![allow(non_snake_case)]
 #![deny(unsafe_code)]
-use nk_fsrtl::status;
+use crate::lib::fsrtl::status;
 
 /// [`FsRtlIsNtstatusExpected`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtlisntstatusexpected).
 pub(crate) extern "C" fn FsRtlIsNtstatusExpected(status: u32) -> u8 {

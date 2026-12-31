@@ -4,6 +4,6 @@
 scenario: x86_64
 # Binary search in `lib/registry` breaks immediately at boot (`hal.description`) when subkeys are unsorted.
 fails: scenario
-file: lib/registry/lib.rs
+file: lib/registry/mod.rs
 replace:         self.keys[key].children.insert(at, new);
 with:         self.keys[key].children.push(new);

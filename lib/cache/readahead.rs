@@ -93,7 +93,7 @@ pub fn pattern(h: &History, offset: u64, fo_flags: u32) -> Pattern {
 /// length, or nothing.
 pub fn plan(h: &History, p: Pattern, offset: u64, len: u64, mask: u64) -> Option<(u64, u64)> {
     let size = (len + mask) & !mask;
-    let page = |at: u64| at & !(crate::PAGE_SIZE - 1);
+    let page = |at: u64| at & !(crate::lib::cache::PAGE_SIZE - 1);
     match p {
         Pattern::None => None,
         Pattern::Sequential => Some((page(offset + len), size)),

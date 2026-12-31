@@ -4,8 +4,8 @@
 
 use super::super::spinlock::*;
 use crate::kcore::{irql, kspin};
+use crate::lib::executive::spinlock;
 use core::sync::atomic::Ordering;
-use nk_executive::spinlock;
 use nk_ntabi::ex::EX_SPIN_LOCK;
 use nk_ntabi::ke::{KIRQL, KSPIN_LOCK, LIST_ENTRY, SINGLE_LIST_ENTRY};
 

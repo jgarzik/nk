@@ -149,7 +149,7 @@ pub(crate) unsafe extern "C" fn KeQueryRuntimeThread(
 /// is lowered below a ready thread gives way, and one raised above a
 /// running thread takes its processor. The thread's base priority is
 /// not changed. What is asked for is adjusted as Windows adjusts it
-/// (`nk_kcore::sched::priority_to_set`).
+/// (`crate::lib::kcore::sched::priority_to_set`).
 ///
 /// # Safety
 /// `thread` is a thread object.
@@ -239,7 +239,8 @@ pub(crate) unsafe extern "C" fn KeSetIdealProcessorThread(
         .filter(|&num| num < 64 && (ga.mask & (1u64 << num)) != 0)
         .map(|num| topo.index_from_number(ga.group, num, 0))
         .filter(|&idx| {
-            idx != nk_kcore::topology::INVALID_INDEX && super::super::smp::is_online(idx as usize)
+            idx != crate::lib::kcore::topology::INVALID_INDEX
+                && super::super::smp::is_online(idx as usize)
         })
         .unwrap_or_else(|| u32::try_from(allowed.first().unwrap_or(0)).unwrap_or(0));
     let prev_flat = thread_ref.set_ideal_processor(target);

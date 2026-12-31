@@ -2,7 +2,7 @@
 //!
 //! An exception is an `EXCEPTION_RECORD` and the `CONTEXT` of the code
 //! it was raised in. [`dispatch`] walks the stack from that context,
-//! frame by frame (`nk_unwind`), and calls the language handler of each
+//! frame by frame (`crate::lib::unwind`), and calls the language handler of each
 //! function that names one, innermost first, until one takes the
 //! exception. Taking it means unwinding: [`unwind`] walks the same
 //! frames again, calls their handlers a second time so that `__finally`
@@ -24,18 +24,18 @@ use super::unwind::{self, WalkError};
 pub(crate) use crate::arch::seh::Context;
 pub(super) use crate::arch::seh::{self as cpu, DispatcherContext, Handler};
 pub(super) use crate::arch::unwind as frames;
-pub(super) use crate::{debug, loader};
-pub(super) use core::ffi::c_void;
-pub(super) use core::fmt;
-use nk_ntabi::seh::{EXCEPTION_MAXIMUM_PARAMETERS, EXCEPTION_POINTERS, EXCEPTION_RECORD};
-pub(crate) use nk_unwind::dispatch::EXCEPTION_NONCONTINUABLE;
-pub(super) use nk_unwind::dispatch::{
+pub(crate) use crate::lib::unwind::dispatch::EXCEPTION_NONCONTINUABLE;
+pub(super) use crate::lib::unwind::dispatch::{
     EXCEPTION_COLLIDED_UNWIND, EXCEPTION_COLLIDED_UNWIND_DISPOSITION, EXCEPTION_CONTINUE_EXECUTION,
     EXCEPTION_CONTINUE_SEARCH, EXCEPTION_NESTED_CALL, EXCEPTION_NESTED_EXCEPTION,
     EXCEPTION_TARGET_UNWIND, EXCEPTION_UNWIND, FilterResult, MemoryFault, Next, STATUS_UNWIND,
     after_filter, after_search_handler, after_unwind_handler, unwind_flags,
 };
-pub(super) use nk_unwind::scope::{self, Action, Phase};
+pub(super) use crate::lib::unwind::scope::{self, Action, Phase};
+pub(super) use crate::{debug, loader};
+pub(super) use core::ffi::c_void;
+pub(super) use core::fmt;
+use nk_ntabi::seh::{EXCEPTION_MAXIMUM_PARAMETERS, EXCEPTION_POINTERS, EXCEPTION_RECORD};
 
 pub(crate) const STATUS_DATATYPE_MISALIGNMENT: u32 = 0x8000_0002;
 pub(crate) const STATUS_BREAKPOINT: u32 = 0x8000_0003;
@@ -1128,7 +1128,7 @@ pub(crate) unsafe fn dispatch(
             }
             match after_search_handler(disposition, flags) {
                 Next::Resume => return,
-                Next::NextFrame => break,
+                Next::Search => break,
                 Next::Nested => {
                     flags |= EXCEPTION_NESTED_CALL;
                     nested_frame = nested_frame.max(dispatcher.EstablisherFrame);
@@ -1251,7 +1251,7 @@ pub(crate) unsafe fn unwind(
                         }
                     };
                 }
-                Next::NextFrame => break,
+                Next::Search => break,
                 _ => debug::bugcheck(format_args!(
                     "0xC0000026 STATUS_INVALID_DISPOSITION: a handler answered {disposition} to an unwind"
                 )),
@@ -1280,7 +1280,7 @@ pub(super) fn next_scope_entry(
     pc: u32,
     phase: Phase,
     index: u32,
-) -> Result<Option<(u32, Action, usize)>, nk_unwind::UnwindError> {
+) -> Result<Option<(u32, Action, usize)>, crate::lib::unwind::UnwindError> {
     let Some(view) = loader::pin_module(address) else {
         debug::bugcheck(format_args!(
             "a language handler's data at {address:#x} is in no image"
@@ -1575,7 +1575,8 @@ impl fmt::Display for StopLine {
 /// is an access violation to deliver, else why the system stops.
 pub(crate) fn memory_fault(address: u64, access: u64, pc: u64) -> Option<FaultStop> {
     let level = super::irql::current();
-    let verdict = nk_unwind::dispatch::memory_fault(address, level >= super::irql::DISPATCH_LEVEL);
+    let verdict =
+        crate::lib::unwind::dispatch::memory_fault(address, level >= super::irql::DISPATCH_LEVEL);
     (verdict != MemoryFault::Exception).then(|| FaultStop {
         verdict,
         address,

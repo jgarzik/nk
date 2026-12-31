@@ -36,7 +36,7 @@ pub enum Next {
     /// Resume the interrupted code with the context record.
     Resume,
     /// Go on to the next frame.
-    NextFrame,
+    Search,
     /// An exception was raised inside a handler of this dispatch: set
     /// [`EXCEPTION_NESTED_CALL`] until the walk passes the frame the
     /// handler named, then go on.
@@ -56,7 +56,7 @@ pub fn after_search_handler(disposition: u32, flags: u32) -> Next {
             Next::Raise(STATUS_NONCONTINUABLE_EXCEPTION)
         }
         EXCEPTION_CONTINUE_EXECUTION => Next::Resume,
-        EXCEPTION_CONTINUE_SEARCH => Next::NextFrame,
+        EXCEPTION_CONTINUE_SEARCH => Next::Search,
         EXCEPTION_NESTED_EXCEPTION => Next::Nested,
         EXCEPTION_COLLIDED_UNWIND_DISPOSITION => Next::Collided,
         _ => Next::Raise(STATUS_INVALID_DISPOSITION),
@@ -67,7 +67,7 @@ pub fn after_search_handler(disposition: u32, flags: u32) -> Next {
 /// to go on, or report a collision.
 pub fn after_unwind_handler(disposition: u32) -> Next {
     match disposition {
-        EXCEPTION_CONTINUE_SEARCH => Next::NextFrame,
+        EXCEPTION_CONTINUE_SEARCH => Next::Search,
         EXCEPTION_COLLIDED_UNWIND_DISPOSITION => Next::Collided,
         _ => Next::Raise(STATUS_INVALID_DISPOSITION),
     }

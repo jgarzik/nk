@@ -15,8 +15,8 @@
 //! seed ([`wipe`]).
 
 use crate::kcore::{Rank, SpinLock};
+use crate::lib::bootinfo::BootInfo;
 use core::sync::atomic::{AtomicPtr, Ordering};
-use nk_bootinfo::BootInfo;
 use nk_ntabi::status::*;
 use nk_ntabi::sysinfo::{BOOT_ENTROPY_LDR_RESULT, SYSTEM_BOOT_ENTROPY_INFORMATION_SIZE};
 

@@ -3,8 +3,8 @@
 //! verifier, the headless terminal, a hypervisor's interface.
 
 #![allow(non_snake_case)]
+use crate::lib::executive::headless::{self, Verdict};
 use core::ffi::c_void;
-use nk_executive::headless::{self, Verdict};
 use nk_ntabi::status::{NTSTATUS, STATUS_SUCCESS};
 
 /// `VfIsVerificationEnabled` (undocumented): whether the driver
@@ -48,7 +48,7 @@ pub(crate) extern "C" fn VfCheckNxPoolType(
 /// `HeadlessDispatch` (undocumented; `HEADLESS_CMD` in the WDK's
 /// `ntddk.h` of old): one command to the headless terminal. NK has
 /// none, and answers as Windows does while headless operation is not
-/// set up (`nk_executive::headless`): the terminal cannot be enabled, a
+/// set up (`crate::lib::executive::headless`): the terminal cannot be enabled, a
 /// question is answered with zeros, and output has nowhere to go and
 /// succeeds.
 ///

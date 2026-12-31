@@ -5,8 +5,8 @@
 
 use crate::debug::variables;
 use crate::hal::dispatch;
+use crate::lib::bootinfo::BootInfo;
 use crate::test::{Group, Report};
-use nk_bootinfo::BootInfo;
 
 pub(super) static GROUP: Group = Group {
     names: &[

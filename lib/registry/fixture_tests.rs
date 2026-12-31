@@ -2,8 +2,8 @@
 //! `system.hiv`, whose content is nk-fixtures' `hive/system.hive.txt`.
 //! Without the fixture the tests say so on stderr and pass.
 
-use crate::regf::Regf;
-use crate::{Hive, KeyId, import};
+use crate::lib::registry::regf::Regf;
+use crate::lib::registry::{Hive, KeyId, import};
 use std::path::PathBuf;
 
 const REG_SZ: u32 = 1;
@@ -12,7 +12,7 @@ const REG_DWORD: u32 = 4;
 const REG_MULTI_SZ: u32 = 7;
 
 fn fixture() -> Option<Vec<u8>> {
-    let path: PathBuf = [env!("CARGO_MANIFEST_DIR"), "..", "..", "target", "fixtures"]
+    let path: PathBuf = [env!("CARGO_MANIFEST_DIR"), "..", "target", "fixtures"]
         .iter()
         .collect();
     let file = std::fs::read(path.join("system.hiv")).ok();
@@ -98,7 +98,7 @@ fn the_boot_start_services_come_in_group_order() {
     let Some(file) = fixture() else { return };
     let (hive, root) = tree(&file);
     let set = hive.open(root, &wide("ControlSet001")).unwrap();
-    let names: Vec<String> = crate::services::boot_start(&hive, set)
+    let names: Vec<String> = crate::lib::registry::services::boot_start(&hive, set)
         .unwrap()
         .into_iter()
         .map(|key| String::from_utf16(hive.info(key).unwrap().name).unwrap())

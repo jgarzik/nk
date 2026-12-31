@@ -1,8 +1,8 @@
 //! Ring 3 transition, `SYSCALL`/`SYSRETQ`, `KUSER_SHARED_DATA` read-only user
 //! alias, user GS (`TEB`), and Ring 3 privilege-isolation self-tests.
 
+use crate::lib::bootinfo::BootInfo;
 use crate::test::{Group, Report};
-use nk_bootinfo::BootInfo;
 
 fn user_read_pod<T: crate::syscall::pod::FromBytes>(
     addr: usize,
@@ -203,11 +203,11 @@ mod x64 {
     use super::{user_read_pod, user_write_pod};
     use crate::arch;
     use crate::kcore::{thread, wait};
+    use crate::lib::memory::pt::Prot;
     use crate::memory;
     use crate::object::object;
     use crate::process::process;
     use core::arch::global_asm;
-    use nk_memory::pt::Prot;
     #[cfg(target_arch = "x86_64")]
     use nk_ntabi::ke::XSTATE_MASK_AVX;
     use nk_ntabi::status::{
@@ -1270,7 +1270,7 @@ nk_user_stub_arm_ctx_end:
         let h1 = crate::object::handle::PendingHandle::reserve_typed(
             &t1,
             0x001F_FFFF,
-            nk_object::handles::Attributes::requested(nk_ntabi::ob::OBJ_KERNEL_HANDLE),
+            crate::lib::object::handles::Attributes::requested(nk_ntabi::ob::OBJ_KERNEL_HANDLE),
             true,
         )
         .and_then(|p| p.publish())
@@ -1382,7 +1382,7 @@ nk_user_stub_arm_ctx_end:
         let h2 = crate::object::handle::PendingHandle::reserve_typed(
             &t2,
             0x001F_FFFF,
-            nk_object::handles::Attributes::requested(nk_ntabi::ob::OBJ_KERNEL_HANDLE),
+            crate::lib::object::handles::Attributes::requested(nk_ntabi::ob::OBJ_KERNEL_HANDLE),
             true,
         )
         .and_then(|p| p.publish())
@@ -1488,7 +1488,7 @@ nk_user_stub_arm_ctx_end:
         let h4 = crate::object::handle::PendingHandle::reserve_typed(
             &t4,
             0x001F_FFFF,
-            nk_object::handles::Attributes::requested(nk_ntabi::ob::OBJ_KERNEL_HANDLE),
+            crate::lib::object::handles::Attributes::requested(nk_ntabi::ob::OBJ_KERNEL_HANDLE),
             true,
         )
         .and_then(|p| p.publish())
@@ -1560,7 +1560,7 @@ nk_user_stub_arm_ctx_end:
         let h5 = crate::object::handle::PendingHandle::reserve_typed(
             &t5,
             0x001F_FFFF,
-            nk_object::handles::Attributes::requested(nk_ntabi::ob::OBJ_KERNEL_HANDLE),
+            crate::lib::object::handles::Attributes::requested(nk_ntabi::ob::OBJ_KERNEL_HANDLE),
             true,
         )
         .and_then(|p| p.publish())
@@ -1689,7 +1689,7 @@ nk_user_stub_arm_ctx_end:
         let hx = crate::object::handle::PendingHandle::reserve_typed(
             &tx,
             0x001F_FFFF,
-            nk_object::handles::Attributes::requested(nk_ntabi::ob::OBJ_KERNEL_HANDLE),
+            crate::lib::object::handles::Attributes::requested(nk_ntabi::ob::OBJ_KERNEL_HANDLE),
             true,
         )
         .and_then(|p| p.publish())
@@ -1831,7 +1831,7 @@ nk_user_stub_arm_ctx_end:
         let user_h_res = crate::object::handle::PendingHandle::reserve_typed(
             &target,
             0x001F_FFFF,
-            nk_object::handles::Attributes::requested(0),
+            crate::lib::object::handles::Attributes::requested(0),
             false,
         )
         .and_then(|p| p.publish());
@@ -2199,8 +2199,10 @@ nk_user_stub_arm_ctx_end:
                         &raw mut guard_base,
                         0,
                         &raw mut guard_size,
-                        nk_memory::protect::MEM_COMMIT | nk_memory::protect::MEM_RESERVE,
-                        nk_memory::protect::PAGE_READWRITE | nk_memory::protect::PAGE_GUARD,
+                        crate::lib::memory::protect::MEM_COMMIT
+                            | crate::lib::memory::protect::MEM_RESERVE,
+                        crate::lib::memory::protect::PAGE_READWRITE
+                            | crate::lib::memory::protect::PAGE_GUARD,
                     )
                 };
                 // SAFETY: valid user address for instruction cache flush.
@@ -2335,9 +2337,9 @@ nk_user_stub_arm_ctx_end:
     pub(super) fn run_vm() -> Result<(), &'static str> {
         use crate::io::exports::{IoAllocateMdl, IoFreeMdl, MmUnlockPages};
         use crate::io::mdl::probe_and_lock;
+        use crate::lib::memory::protect::*;
         use crate::syscall::zw;
         use core::ffi::c_void;
-        use nk_memory::protect::*;
         use nk_ntabi::io::IO_WRITE_ACCESS;
         use nk_ntabi::ke::KAPC_STATE;
         use nk_ntabi::mm::{
@@ -2522,7 +2524,7 @@ nk_user_stub_arm_ctx_end:
                 // First fault via `handle_fault` returns GuardViolation and clears PAGE_GUARD.
                 let first = memory::vm::handle_fault(
                     cbase.addr() as u64,
-                    nk_memory::pte::Access::Read,
+                    crate::lib::memory::pte::Access::Read,
                     true,
                 );
                 if first != memory::vm::UserFault::GuardViolation {
@@ -2719,7 +2721,7 @@ nk_user_stub_arm_ctx_end:
                             .space()
                             .ok_or("no address space in lock residency check")?;
                         let g = sp.lock();
-                        Ok(nk_memory::pt::Arch::present(
+                        Ok(crate::lib::memory::pt::Arch::present(
                             &crate::arch::pt_arch(),
                             g.read_pte(dz_base.addr() as u64),
                         ))
@@ -2805,7 +2807,7 @@ nk_user_stub_arm_ctx_end:
                     &raw mut ww_base,
                     0,
                     &raw mut ww_size,
-                    MEM_RESERVE | MEM_COMMIT | nk_memory::protect::MEM_WRITE_WATCH,
+                    MEM_RESERVE | MEM_COMMIT | crate::lib::memory::protect::MEM_WRITE_WATCH,
                     PAGE_READWRITE,
                 );
                 if st_ww != STATUS_SUCCESS || ww_base.is_null() {
@@ -3014,7 +3016,7 @@ nk_user_stub_arm_ctx_end:
         put32(&mut img, 0x3C, 0x80);
         // PE signature + COFF header at 0x80
         img[0x80..0x84].copy_from_slice(b"PE\0\0");
-        put16(&mut img, 0x84, nk_pe::MACHINE_NATIVE);
+        put16(&mut img, 0x84, crate::lib::pe::MACHINE_NATIVE);
         put16(&mut img, 0x86, 3); // 3 sections: .text, .data, .reloc
         put16(&mut img, 0x94, 0xF0); // SizeOfOptionalHeader
         put16(&mut img, 0x96, 0x0022); // EXECUTABLE_IMAGE | LARGE_ADDRESS_AWARE
@@ -3053,16 +3055,22 @@ nk_user_stub_arm_ctx_end:
             b".text\0\0\0",
             0x1000,
             0x400,
-            nk_pe::SCN_MEM_READ | nk_pe::SCN_MEM_EXECUTE,
+            crate::lib::pe::SCN_MEM_READ | crate::lib::pe::SCN_MEM_EXECUTE,
         );
         write_sec(
             1,
             b".data\0\0\0",
             0x2000,
             0x600,
-            nk_pe::SCN_MEM_READ | nk_pe::SCN_MEM_WRITE,
+            crate::lib::pe::SCN_MEM_READ | crate::lib::pe::SCN_MEM_WRITE,
         );
-        write_sec(2, b".reloc\0\0", 0x3000, 0x800, nk_pe::SCN_MEM_READ);
+        write_sec(
+            2,
+            b".reloc\0\0",
+            0x3000,
+            0x800,
+            crate::lib::pe::SCN_MEM_READ,
+        );
 
         // .text byte at 0x400: `ret` (0xC3)
         img[0x400] = 0xC3;
@@ -3077,9 +3085,9 @@ nk_user_stub_arm_ctx_end:
     }
 
     pub(super) fn run_section() -> Result<(), &'static str> {
+        use crate::lib::memory::protect::*;
         use crate::syscall::zw;
         use core::ffi::c_void;
-        use nk_memory::protect::*;
         use nk_ntabi::io::UNICODE_STRING;
         use nk_ntabi::ke::KAPC_STATE;
         use nk_ntabi::mm::{
@@ -3288,7 +3296,7 @@ nk_user_stub_arm_ctx_end:
                     0,
                     0,
                     PAGE_EXECUTE_READ,
-                    nk_memory::vad::USER_PROBE_VA,
+                    crate::lib::memory::vad::USER_PROBE_VA,
                 )
                 .map_err(|_| "map image view #1 failed")?;
                 if st1 != STATUS_SUCCESS || base1 != pref || sz1 != 0x4000 {
@@ -3303,7 +3311,7 @@ nk_user_stub_arm_ctx_end:
                     0,
                     0,
                     PAGE_EXECUTE_READ,
-                    nk_memory::vad::USER_PROBE_VA,
+                    crate::lib::memory::vad::USER_PROBE_VA,
                 )
                 .map_err(|_| "map image view #2 failed")?;
                 if st2 != STATUS_IMAGE_NOT_AT_BASE || base2 == pref || sz2 != 0x4000 {
@@ -3346,7 +3354,7 @@ nk_user_stub_arm_ctx_end:
     /// uncontested view, AND does not unmap a replacement view mapped at the
     /// same VA after a concurrent unmap + remap.
     fn check_pending_view_generation() -> Result<(), &'static str> {
-        use nk_memory::protect::PAGE_READWRITE;
+        use crate::lib::memory::protect::PAGE_READWRITE;
 
         let mut space = memory::space::AddressSpace::new()
             .ok_or("AddressSpace::new failed for PendingView test")?;
@@ -3368,7 +3376,7 @@ nk_user_stub_arm_ctx_end:
             0,
             0,
             PAGE_READWRITE,
-            nk_memory::vad::USER_PROBE_VA,
+            crate::lib::memory::vad::USER_PROBE_VA,
         )
         .map_err(|_| "PendingView uncontested map failed")?;
         drop(pending_uncontested);
@@ -3392,7 +3400,7 @@ nk_user_stub_arm_ctx_end:
             0,
             0,
             PAGE_READWRITE,
-            nk_memory::vad::USER_PROBE_VA,
+            crate::lib::memory::vad::USER_PROBE_VA,
         )
         .map_err(|_| "PendingView map A failed")?;
         if memory::view::unmap_view_in_space(&space, TARGET_VA) != STATUS_SUCCESS {
@@ -3409,7 +3417,7 @@ nk_user_stub_arm_ctx_end:
             0,
             0,
             PAGE_READWRITE,
-            nk_memory::vad::USER_PROBE_VA,
+            crate::lib::memory::vad::USER_PROBE_VA,
         )
         .map_err(|_| "PendingView map B at same VA failed")?;
         let gen_b = pending_b.generation();
@@ -3430,6 +3438,7 @@ nk_user_stub_arm_ctx_end:
 
     #[cfg(target_arch = "x86_64")]
     pub(super) fn run_session() -> Result<(), &'static str> {
+        use crate::lib::memory::protect::PAGE_READWRITE;
         use crate::memory::exports::MmCreateSection;
         use crate::memory::exports::{
             MmCommitSessionMappedView, MmMapViewInSessionSpace, MmUnmapViewInSessionSpace,
@@ -3439,7 +3448,6 @@ nk_user_stub_arm_ctx_end:
         use crate::process::session as ps_session;
         use crate::rtl::exports::{RtlGetActiveConsoleId, RtlSetActiveConsoleId};
         use core::ffi::c_void;
-        use nk_memory::protect::PAGE_READWRITE;
         use nk_ntabi::ke::KAPC_STATE;
         use nk_ntabi::mm::{SEC_COMMIT, SEC_RESERVE};
         use nk_ntabi::status::STATUS_SUCCESS;
@@ -4133,13 +4141,13 @@ nk_user_stub_arm_ctx_end:
     ///   and `NtProtectVirtualMemory` enforces section max protection;
     /// - `MmIsIoSpaceActive` tracks real `MmMapIoSpaceEx`/`MmUnmapIoSpace` state.
     pub(super) fn run_mm_hardening() -> Result<(), &'static str> {
+        use crate::lib::memory::protect::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE,
+        };
         use crate::memory::exports::MmCreateSection;
         use crate::syscall::zw;
         use core::ffi::c_void;
         use core::mem::MaybeUninit;
-        use nk_memory::protect::{
-            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE,
-        };
         use nk_ntabi::ke::KAPC_STATE;
         use nk_ntabi::mm::{
             MEMORY_BASIC_INFORMATION, MEMORY_BASIC_INFORMATION_CLASS, SEC_COMMIT, VIEW_UNMAP,
@@ -4671,8 +4679,8 @@ nk_user_stub_arm_ctx_end:
         //    live on PFN prototype subsections, trim cleanly to `Standby` /
         //    `ModifiedNoWrite`, and soft-fault back to the same physical frame.
         {
-            use nk_memory::pfn::Location;
-            use nk_memory::protect::PAGE_EXECUTE_READ;
+            use crate::lib::memory::pfn::Location;
+            use crate::lib::memory::protect::PAGE_EXECUTE_READ;
             use nk_ntabi::mm::SECTION_ALL_ACCESS;
 
             let p_ref = process::create_minimal(b"mmproto", process::system_ref(), false)
@@ -4705,7 +4713,7 @@ nk_user_stub_arm_ctx_end:
                         0,
                         0,
                         PAGE_EXECUTE_READ,
-                        nk_memory::vad::USER_PROBE_VA,
+                        crate::lib::memory::vad::USER_PROBE_VA,
                     )
                 }
                 .map_err(|_| "map preferred SEC_IMAGE for PFN trim test failed")?;
@@ -6027,11 +6035,11 @@ fn run_svc_trap(r: &mut Report, _info: &BootInfo) {
     use crate::arch;
     use crate::kcore::thread;
     use crate::kcore::wait;
+    use crate::lib::memory::pt::Prot;
     use crate::memory;
     use crate::process::process;
     use crate::syscall::{self, MAX_SYSCALL_ARGS, SERVICE_COUNT};
     use crate::testhooks::with_user_previous_mode;
-    use nk_memory::pt::Prot;
     use nk_ntabi::status::{STATUS_INVALID_SYSTEM_SERVICE, STATUS_NOT_IMPLEMENTED};
 
     // Assemble a minimal Ring 3 stub that invokes SSDT slot #0x47 (`NtAddAtom`,
@@ -6193,11 +6201,11 @@ fn run_svc_trap(r: &mut Report, _info: &BootInfo) {
 #[cfg(target_arch = "x86_64")]
 fn run_lowmem(r: &mut Report, _info: &BootInfo) {
     use super::nkfs::{self, LARGE_DEVICE, LargeVolume, large_word};
+    use crate::lib::memory::protect::{PAGE_READONLY, PAGE_READWRITE};
     use crate::memory;
     use crate::process::process;
     use crate::syscall::zw;
     use core::ffi::c_void;
-    use nk_memory::protect::{PAGE_READONLY, PAGE_READWRITE};
     use nk_ntabi::io::{IO_STATUS_BLOCK, UNICODE_STRING};
     use nk_ntabi::ke::KAPC_STATE;
     use nk_ntabi::mm::{SEC_COMMIT, SECTION_ALL_ACCESS, VIEW_UNMAP};

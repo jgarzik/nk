@@ -6,11 +6,11 @@ use super::super::node::{self, Node, Pdo};
 use super::super::registry::{self, REG_MULTI_SZ};
 use super::super::root::*;
 use crate::io::device;
+use crate::lib::pnp::ids;
 use alloc::format;
 use alloc::vec::Vec;
 use nk_ntabi::io::*;
 use nk_ntabi::status::*;
-use nk_pnp::ids;
 
 /// [`IoReportDetectedDevice`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-ioreportdetecteddevice):
 /// report a device `driver` detected itself: [`report_detected_device`]

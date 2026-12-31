@@ -40,7 +40,7 @@ CPUs). Exceeding 16 nested guards bugchecks (`TooDeep`).
 
 `kcore::SpinLock<T>` is a fair ticket lock that raises IRQL to its rank's
 level and checks strict ascending rank against the per-CPU held-lock stack
-(`nk_kcore::Held` in `arch::percpu()`, a fixed 16-entry stack updated with
+(`lib::kcore::Held` in `arch::percpu()`, a fixed 16-entry stack updated with
 interrupts masked so an ISR never sees a torn stack). Two locks of the same
 rank never nest (except `WaitAll`'s address-ordered `DispatcherObject` set,
 coalesced into one slot via `Held::acquire_same_sorted`).
@@ -148,7 +148,7 @@ No spin lock or `irql::Raised` guard is held across a context switch
 
 ### Waiting and waking
 
-One CAS word per thread (`nk_kcore::WaitRegister`, model-checked in
+One CAS word per thread (`lib::kcore::WaitRegister`, model-checked in
 `lib/kcore`) resolves races between sleeping and concurrent wakers (signal,
 timeout, alert, APC):
 

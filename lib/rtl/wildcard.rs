@@ -42,7 +42,7 @@
 //!   whether a unit is a period for `>` and `"` is asked of the
 //!   upper-cased unit.
 
-use crate::Text;
+use crate::lib::rtl::Text;
 
 const STAR: u16 = b'*' as u16;
 const QUESTION: u16 = b'?' as u16;
@@ -146,7 +146,7 @@ pub fn is_name_in_expression(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::upcase::upcase_char;
+    use crate::lib::rtl::upcase::upcase_char;
 
     fn w(s: &str) -> Vec<u16> {
         s.encode_utf16().collect()

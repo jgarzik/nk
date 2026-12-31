@@ -7,13 +7,13 @@
 pub(super) use super::{irql, thread, time};
 pub(super) use crate::executive::callback;
 pub(super) use crate::hal::platform;
+use crate::lib::bootinfo::BootInfo;
+use crate::lib::kcore::topology::{self, CpuSet, GroupTopology};
 pub(super) use crate::memory::stack::{KernelStack, StackBounds};
 pub(super) use crate::{arch, memory};
 use alloc::vec::Vec;
 pub(super) use core::ffi::c_void;
 pub(super) use core::sync::atomic::{AtomicU8, AtomicU64, Ordering};
-use nk_bootinfo::BootInfo;
-use nk_kcore::topology::{self, CpuSet, GroupTopology};
 pub(super) use nk_ntabi::ke::{
     KE_PROCESSOR_CHANGE_NOTIFY_CONTEXT, MAXIMUM_GROUPS, PROCESSOR_CALLBACK_FUNCTION,
     PROCESSOR_NUMBER,

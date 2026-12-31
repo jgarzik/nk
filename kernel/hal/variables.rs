@@ -3,7 +3,7 @@
 //! `HalEnumerateEnvironmentVariablesEx`, `HalSetEnvironmentVariableEx`.
 //! `pshed.dll` keeps hardware error records there.
 //!
-//! Each bridges UEFI Runtime Services variable calls (`nk_hal::variables`
+//! Each bridges UEFI Runtime Services variable calls (`crate::lib::hal::variables`
 //! holds the UEFI-to-NTSTATUS mapping and enumeration packing). The firmware
 //! is called as for a shutdown (`hal::firmware_call`), with the caller's own
 //! buffers: firmware
@@ -20,9 +20,9 @@
 
 use super::{EFI_RUNTIME, EfiGuid as Guid, GetNextVariableName, firmware_call, runtime_services};
 pub(super) use crate::executive::pushlock::PushLock;
+pub(super) use crate::lib::hal::variables::NAME_UNITS;
+pub(super) use crate::lib::hal::variables::{self as rules, Variables};
 pub(super) use core::ffi::c_void;
-pub(super) use nk_hal::variables::NAME_UNITS;
-pub(super) use nk_hal::variables::{self as rules, Variables};
 pub(super) use nk_ntabi::interrupt::GROUP_AFFINITY;
 pub(super) use nk_ntabi::status::*;
 

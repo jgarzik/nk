@@ -3,8 +3,8 @@
 #![allow(non_snake_case)]
 
 use super::super::pci::*;
+use crate::lib::hal::pci::{self};
 use core::ffi::c_void;
-use nk_hal::pci::{self};
 
 /// [`HalGetBusDataByOffset`](https://learn.microsoft.com/en-us/previous-versions/windows/hardware/drivers/ff546599(v=vs.85)):
 /// read a function's PCI configuration space. Returns the bytes read; 0

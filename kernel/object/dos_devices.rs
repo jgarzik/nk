@@ -17,14 +17,14 @@
 use super::handle::KernelHandle;
 use super::object::{self, DirectoryBody, ObRef};
 use super::{NAMESPACE, Namespace};
+use crate::lib::object::handles::Attributes;
+use crate::lib::object::tree::{self, Found, Options};
 use crate::process::process::{CurrentProcess, Process};
 use crate::security::rm;
 use crate::security::token::TokenBody;
 use alloc::vec::Vec;
 use nk_ntabi::ob::{OBJ_IGNORE_IMPERSONATED_DEVICEMAP, OBJ_OPENIF};
 use nk_ntabi::status::*;
-use nk_object::handles::Attributes;
-use nk_object::tree::{self, Found, Options};
 
 /// Whose `\??` a path is read with.
 #[derive(Clone, Copy)]
@@ -160,7 +160,7 @@ fn of_caller(ignore_impersonation: bool) -> Result<Option<ObRef<DirectoryBody>>,
         .filter(|_| !ignore_impersonation)
         .and_then(crate::kcore::thread::CurrentThread::impersonation_token);
     if let Some((token, level)) = worn {
-        if level < nk_security::token::SECURITY_IMPERSONATION {
+        if level < crate::lib::security::token::SECURITY_IMPERSONATION {
             return Err(nk_ntabi::nt_err!(STATUS_BAD_IMPERSONATION_LEVEL));
         }
         return of_session(&token);
@@ -279,7 +279,7 @@ fn make(session: u64, token: &TokenBody) -> Result<SessionMap, NtError> {
         .map_err(|_| nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES))?;
     let mut keep = |handle| handles.push(handle);
     for (path, permanent, access) in ON_THE_WAY {
-        let access = nk_security::sddl::parse(access)
+        let access = crate::lib::security::sddl::parse(access)
             .map_err(|_| nk_ntabi::nt_err!(STATUS_INVALID_SECURITY_DESCR))?;
         let (directory, _) = super::create_kernel_directory_with_sd_ref(
             None,
@@ -414,7 +414,7 @@ fn letters_of(directory: &ObRef<DirectoryBody>, letters: &mut [Option<Vec<u16>>;
         return;
     };
     for (name, found) in entries {
-        let Some(index) = nk_object::drives::letter(name) else {
+        let Some(index) = crate::lib::object::drives::letter(name) else {
             continue;
         };
         if let (Found::SymbolicLink(target, _), None) = (found, &letters[index]) {
@@ -448,7 +448,7 @@ pub(crate) fn drives() -> Result<(u32, [u8; 32]), NtError> {
 /// letter, and no other link on the way is followed: a drive that is a name
 /// for another has no root directory.
 fn drive_type(target: &[u16]) -> Option<u8> {
-    use nk_object::drives;
+    use crate::lib::object::drives;
     if target.is_empty() {
         return None;
     }

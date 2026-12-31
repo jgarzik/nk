@@ -20,12 +20,12 @@ use super::except;
 use crate::io::file::{self, OpenRequest};
 use crate::io::{fs, irp};
 use crate::kcore::{self, expand};
+use crate::lib::bootinfo::BootInfo;
 use crate::memory::pool;
 use crate::object::object;
 use crate::test::{Group, Report};
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use nk_bootinfo::BootInfo;
 use nk_ntabi::io::*;
 use nk_ntabi::status::*;
 

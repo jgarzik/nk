@@ -17,7 +17,7 @@
 //! instruction forms for version 1. Either way the rest of an epilog is
 //! undone by simulating its instructions.
 
-use crate::{
+use crate::lib::unwind::{
     MAX_CHAIN, Place, UnwindError, bytes_at, last_at_or_below, slot, u8_at, u16_at, u32_at,
 };
 

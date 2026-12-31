@@ -2,7 +2,7 @@
 //! `ntdll.dll`; `oracle/user/rtl.txt` holds what it answered, a call and
 //! its answer on each line.
 
-use crate::{bitmap, convert, counted, crt, gen83, resource};
+use crate::lib::rtl::{bitmap, convert, counted, crt, gen83, resource};
 
 const TRANSCRIPT: &str = include_str!("../../oracle/user/rtl.txt");
 
@@ -102,7 +102,10 @@ fn answer(line: &str) -> String {
         "time" => convert::time_fields(hex(args[1]).cast_signed())
             .map(|field| format!("{field:x}"))
             .join(" "),
-        "reparse" => format!("{:x}", u8::from(crate::tag_allowed_when_not_empty(n(1)))),
+        "reparse" => format!(
+            "{:x}",
+            u8::from(crate::lib::rtl::tag_allowed_when_not_empty(n(1)))
+        ),
         "init" => {
             let (length, maximum) = counted::init_string_lengths(hex(args[1]) as usize);
             format!("{length:x} {maximum:x}")

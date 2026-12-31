@@ -12,7 +12,7 @@
 #![allow(non_snake_case)]
 
 pub(super) use super::{PAGE_SIZE, Pa, pool};
-pub(super) use nk_memory::frames::Within;
+pub(super) use crate::lib::memory::frames::Within;
 
 const TAG: u32 = u32::from_le_bytes(*b"MmCm");
 

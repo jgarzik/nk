@@ -60,7 +60,7 @@ impl OverflowQueue {
 
 pub(super) static NORMAL_QUEUE: OverflowQueue = OverflowQueue::new();
 pub(super) static PAGING_QUEUE: OverflowQueue = OverflowQueue::new();
-static STARTED: nk_kcore::BootOnce<()> = nk_kcore::BootOnce::new();
+static STARTED: crate::lib::kcore::BootOnce<()> = crate::lib::kcore::BootOnce::new();
 
 fn worker_loop(queue_idx: usize) {
     let queue = if queue_idx == 0 {

@@ -58,7 +58,7 @@ object::open_by_name(path, root_handle, access, mode)
   objects in wait-all in Windows 10's order and reject self process/thread
   pseudo-handles or IOCPs in wait-all.
 - **Keyed events** (`kernel/object/keyed_event.rs`): a thread that waits and
-  one that releases meet at a key of their process; `nk_object::keyed` keeps
+  one that releases meet at a key of their process; `lib::object::keyed` keeps
   the line of those who came first. Each brings its own event, so nothing is
   waited for in the object, whose handle is always signalled. A caller
   without a handle meets at `\KernelObjects\CritSecOutOfMemoryEvent`.
@@ -139,7 +139,7 @@ object::open_by_name(path, root_handle, access, mode)
 
 | Area | NK behavior vs. Windows 10 |
 | --- | --- |
-| Chains of shadow directories | Any number can be put behind one another, as on Windows, but one look-up looks in `nk_object::tree::MAX_SHADOW_STEPS` shadows at most and then fails with `STATUS_INSUFFICIENT_RESOURCES`, so that the namespace is not locked for as long as a caller likes. Windows goes on to the end. |
+| Chains of shadow directories | Any number can be put behind one another, as on Windows, but one look-up looks in `lib::object::tree::MAX_SHADOW_STEPS` shadows at most and then fails with `STATUS_INSUFFICIENT_RESOURCES`, so that the namespace is not locked for as long as a caller likes. Windows goes on to the end. |
 | Case sensitivity | Attribute-bearing OB operations honor `OBJ_CASE_INSENSITIVE` and `OB_TYPE_CASE_INSENSITIVE` (`Device`, `Key`, `Directory`, `SymbolicLink`, `Driver`, `File`) gated on `ObCaseInsensitive` (matching Windows 10); kernel-internal helpers without caller attributes compare case-insensitively. |
 | Type statistics & object lists | `OBJECT_TYPE` counts and global object lists are zeroed; `OBJECT_TYPE` instances live forever once created. |
 | Type indices | Each type's index is its slot in NK's table rather than Windows' fixed index. |

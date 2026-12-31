@@ -125,9 +125,9 @@ fn set_attributes(name: &[u16], attributes: u32) -> Result<(), &'static str> {
 
 /// A clean hive with nothing in it.
 fn image() -> Result<Vec<u8>, &'static str> {
-    let mut hive = nk_registry::Hive::new();
+    let mut hive = crate::lib::registry::Hive::new();
     let root = hive.root().map_err(|_| "no hive")?;
-    nk_registry::save::save(&hive, root, 1).map_err(|_| "a hive could not be written")
+    crate::lib::registry::save::save(&hive, root, 1).map_err(|_| "a hive could not be written")
 }
 
 fn with<R>(name: &[u16], f: impl FnOnce(*const OBJECT_ATTRIBUTES) -> R) -> R {
@@ -309,7 +309,8 @@ pub(super) fn access() -> Result<(), &'static str> {
     const DACL_SECURITY_INFORMATION: u32 = 4;
     let hive = wide("\\??\\C:\\NKDENY.DAT");
     make(&hive, &image()?)?;
-    let denied = nk_security::sddl::parse("D:P(D;;FA;;;WD)").map_err(|_| "a bad descriptor")?;
+    let denied =
+        crate::lib::security::sddl::parse("D:P(D;;FA;;;WD)").map_err(|_| "a bad descriptor")?;
     let (file, _) = file::open(&OpenRequest {
         desired_access: ALL,
         ..OpenRequest::new("\\??\\C:\\NKDENY.DAT")
@@ -578,7 +579,7 @@ pub(super) fn bind() -> Result<(), &'static str> {
     delete_hive(&hive)?;
     let mut dirty = clean.clone();
     dirty[4] = dirty[8].wrapping_add(1);
-    let sum = nk_registry::regf::checksum(&dirty);
+    let sum = crate::lib::registry::regf::checksum(&dirty);
     dirty[0x1FC..0x200].copy_from_slice(&sum.to_le_bytes());
     // The log's entry has the sequence after the file's.
     make(&hive, &dirty)?;

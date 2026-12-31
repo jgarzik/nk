@@ -35,7 +35,10 @@ pub(super) fn shutdown_system(rq: &Requestor<'_>, action: u32) -> NtResult {
     if action > 2 {
         return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     }
-    if !crate::security::access::check_privilege(rq, nk_security::token::SE_SHUTDOWN_PRIVILEGE) {
+    if !crate::security::access::check_privilege(
+        rq,
+        crate::lib::security::token::SE_SHUTDOWN_PRIVILEGE,
+    ) {
         return Err(nk_ntabi::nt_err!(STATUS_PRIVILEGE_NOT_HELD));
     }
     crate::cache::lazy::shutdown_flush();

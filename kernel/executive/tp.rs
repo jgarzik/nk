@@ -12,6 +12,7 @@ use crate::io::completion::{self, FileIoCompletionInformation};
 use crate::kcore::object::{self as ke_obj, ObjectLock, WAIT_WCP};
 use crate::kcore::spinlock::{Rank, SpinLock};
 use crate::kcore::timer2;
+use crate::lib::object::handles::Attributes;
 use crate::object::{
     handle,
     object::{self, ObRef},
@@ -25,7 +26,6 @@ use nk_ntabi::ke::{
 };
 use nk_ntabi::ob::{Handle, OBJ_EXCLUSIVE, OBJ_INHERIT};
 use nk_ntabi::status::*;
-use nk_object::handles::Attributes;
 
 /// Register wait-completion-packet, Timer2, and worker-factory delete
 /// procedures with the object manager.
@@ -611,7 +611,7 @@ pub(super) fn set_timer2_core(
 ) -> NtResult {
     // Validate `period` before calling `KeSetTimer2`, which bugchecks on
     // negative or out-of-range periods from trusted kernel callers.
-    if nk_executive::timer::period_ms(per).is_err() {
+    if crate::lib::executive::timer::period_ms(per).is_err() {
         return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     }
     let held = handle::lookup::<UserTimer2, TimerModifyState>(timer_handle, rq)?;
@@ -639,7 +639,12 @@ pub(super) fn create_ir_timer_core(
     desired_access: u32,
 ) -> Result<handle::PendingHandle, NtError> {
     check_ir_timer_access(id, rq.is_kernel())?;
-    create_timer2_core(rq, None, nk_executive::timer::NOTIFICATION, desired_access)
+    create_timer2_core(
+        rq,
+        None,
+        crate::lib::executive::timer::NOTIFICATION,
+        desired_access,
+    )
 }
 
 /// Core implementation of `NtSetIRTimer` (set).
@@ -678,7 +683,7 @@ pub(super) fn cancel_ir_timer_core(
 /// instance the kind has. A kernel-mode caller naming a kind with a service
 /// SID, or an instance the kind does not have, is a fast fail.
 fn check_ir_timer_access(id: u32, kernel_mode: bool) -> Result<(), nk_ntabi::status::NtError> {
-    let (kind, instance_ok) = nk_executive::timer::ir_timer(id)
+    let (kind, instance_ok) = crate::lib::executive::timer::ir_timer(id)
         .map_err(|_| nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER))?;
     if kernel_mode {
         if kind.service_sid.is_some() || !instance_ok {
@@ -694,7 +699,7 @@ fn check_ir_timer_access(id: u32, kernel_mode: bool) -> Result<(), nk_ntabi::sta
         return Err(nk_ntabi::nt_err!(STATUS_ACCESS_DENIED));
     };
     let allowed = match kind.service_sid {
-        Some(text) => nk_security::sddl::parse_sid(text)
+        Some(text) => crate::lib::security::sddl::parse_sid(text)
             .is_ok_and(|sid| crate::security::token_is_member(&token, &sid)),
         None => instance_ok && may_set_wake_timers(&token),
     };
@@ -706,31 +711,35 @@ fn check_ir_timer_access(id: u32, kernel_mode: bool) -> Result<(), nk_ntabi::sta
 }
 
 /// Windows' `ExpCheckWakeTimerAccess` for a user-mode caller: access 1
-/// against [`nk_executive::timer::WAKE_TIMER_SDDL`].
-fn may_set_wake_timers(token: &nk_security::token::Token) -> bool {
-    let Ok(bytes) = nk_security::sddl::parse(nk_executive::timer::WAKE_TIMER_SDDL) else {
+/// against [`crate::lib::executive::timer::WAKE_TIMER_SDDL`].
+fn may_set_wake_timers(token: &crate::lib::security::token::Token) -> bool {
+    let Ok(bytes) =
+        crate::lib::security::sddl::parse(crate::lib::executive::timer::WAKE_TIMER_SDDL)
+    else {
         return false;
     };
-    let Some(descriptor) = nk_security::parse_relative(&bytes) else {
+    let Some(descriptor) = crate::lib::security::parse_relative(&bytes) else {
         return false;
     };
     let gm = object::TIMER_TYPE.generic_mapping_copy();
-    let outcome = nk_security::access::access_check(&nk_security::access::Request {
-        token,
-        impersonation_level: (token.token_type == nk_security::token::TokenType::Impersonation)
-            .then_some(token.impersonation_level),
-        descriptor: &descriptor,
-        desired: 1,
-        previously_granted: 0,
-        mapping: nk_security::access::GenericMapping {
-            read: gm.GenericRead,
-            write: gm.GenericWrite,
-            execute: gm.GenericExecute,
-            all: gm.GenericAll,
-        },
-        kernel_mode: false,
-    });
-    outcome.status == nk_security::access::Status::Success
+    let outcome =
+        crate::lib::security::access::access_check(&crate::lib::security::access::Request {
+            token,
+            impersonation_level: (token.token_type
+                == crate::lib::security::token::TokenType::Impersonation)
+                .then_some(token.impersonation_level),
+            descriptor: &descriptor,
+            desired: 1,
+            previously_granted: 0,
+            mapping: crate::lib::security::access::GenericMapping {
+                read: gm.GenericRead,
+                write: gm.GenericWrite,
+                execute: gm.GenericExecute,
+                all: gm.GenericAll,
+            },
+            kernel_mode: false,
+        });
+    outcome.status == crate::lib::security::access::Status::Success
 }
 
 /// Core implementation of `NtCreateTimer`.
@@ -773,7 +782,7 @@ pub(super) fn create_timer_core(
         rq,
     )?;
     let t2_attrs = if timer_type == 0 {
-        nk_executive::timer::NOTIFICATION
+        crate::lib::executive::timer::NOTIFICATION
     } else {
         0
     };
@@ -1548,7 +1557,7 @@ pub(super) fn wait_for_work_via_worker_factory_core(
         st.timeout
     };
     let deadline = (timeout != 0)
-        .then(|| nk_kcore::wait::deadline(timeout, crate::kcore::time::system_time()));
+        .then(|| crate::lib::kcore::wait::deadline(timeout, crate::kcore::time::system_time()));
     let objs = [
         wf.iocp.ready_event(),
         wf.wake.as_ptr().cast::<nk_ntabi::ke::DISPATCHER_HEADER>(),

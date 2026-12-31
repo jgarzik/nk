@@ -268,7 +268,7 @@ unsafe fn run(file: *mut FILE_OBJECT, op: &Operation, parameters: [u64; 5]) -> N
 /// `header` is null or a file's FCB header.
 unsafe fn take_for_flush(header: *mut FSRTL_COMMON_FCB_HEADER) {
     use crate::executive::resource::{self, ResourceGuard};
-    use nk_executive::resource::Shared;
+    use crate::lib::executive::resource::Shared;
     if header.is_null() {
         return;
     }
@@ -604,7 +604,7 @@ impl ModWriteAcquired {
                             crate::executive::resource::ResourceGuard::acquire(
                                 res,
                                 true,
-                                Some(nk_executive::resource::Shared::Plain),
+                                Some(crate::lib::executive::resource::Shared::Plain),
                                 &crit,
                             )
                         } {

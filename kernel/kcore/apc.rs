@@ -8,7 +8,7 @@
 //! been removed.
 //!
 //! The rules (the decisions themselves, and where each comes from, are
-//! `nk_kcore::apc`, where the host tests them):
+//! `crate::lib::kcore::apc`, where the host tests them):
 //!
 //! - A special kernel APC (no normal routine) is queued after the last
 //!   special one, ahead of every normal one; a normal APC at the tail.
@@ -33,10 +33,10 @@
 use super::seh::{DriverCall, DriverFn, Guard, Unhandled};
 use super::{irql, thread};
 pub(super) use crate::arch;
+use crate::lib::kcore::apc::{self as rules, Disables, Place, Signal, Step};
 pub(super) use crate::syscall::capture::PreviousMode;
 pub(super) use core::ffi::c_void;
 pub(super) use core::sync::atomic::{AtomicI16, AtomicU8, AtomicU32, Ordering, fence};
-use nk_kcore::apc::{self as rules, Disables, Place, Signal, Step};
 use nk_ntabi::io::{KERNEL_MODE, USER_MODE};
 use nk_ntabi::ke::{
     APC_OBJECT, KAPC, KAPC_STATE, KERNEL_APC_IN_PROGRESS, LIST_ENTRY, PKKERNEL_ROUTINE,
@@ -146,7 +146,7 @@ pub(crate) fn user_queue_empty() -> bool {
 /// alertable `UserMode` wait.
 pub(super) unsafe fn claim_user_apc_wait(
     target: *mut thread::Thread,
-) -> Option<nk_kcore::WaitClaim> {
+) -> Option<crate::lib::kcore::WaitClaim> {
     // SAFETY: caller guarantees `target` is a live `Thread` with `ObjectLock` held.
     let target_ref = unsafe { &*target };
     let _apc_lock = target_ref.apc_lock().lock();

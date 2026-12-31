@@ -3,7 +3,7 @@
 //! The first dirt arms the scan timer for 3 s (`CcFirstDelay`); while
 //! dirt remains it is armed again every second (`CcIdleDelay`). Its DPC
 //! wakes a worker to run a scan (`CcLazyWriteScan`): how many pages to
-//! write (`nk_cache::pages`), and a write-behind queued for each map with
+//! write (`crate::lib::cache::pages`), and a write-behind queued for each map with
 //! dirty data that is not already queued, and for each that no file
 //! object has open any more. A write-behind (`CcWriteBehind`) takes the
 //! file through the file system's `AcquireForLazyWrite`, flushes its
@@ -26,6 +26,9 @@ use super::flush::flush_scm;
 use super::{DIRTY, MASTER, Scm, ScmRef, flag, map, trace};
 pub(super) use crate::kcore::seh::{DriverCall, DriverFn, Guard, Unhandled};
 pub(super) use crate::kcore::wait;
+use crate::lib::cache::drain::{Attempt, DrainSummary, Outcome};
+use crate::lib::cache::pages::{self, Scan};
+use crate::lib::kcore::BootOnce;
 pub(super) use crate::memory::pool;
 pub(super) use crate::object::object::{ObRef, Opaque};
 pub(super) use core::cell::Cell;
@@ -33,9 +36,6 @@ pub(super) use core::ffi::c_void;
 pub(super) use core::mem::{ManuallyDrop, MaybeUninit};
 pub(super) use core::ptr::NonNull;
 pub(super) use core::sync::atomic::Ordering;
-use nk_cache::drain::{Attempt, DrainSummary, Outcome};
-use nk_cache::pages::{self, Scan};
-use nk_kcore::BootOnce;
 use nk_ntabi::ex::{CRITICAL_WORK_QUEUE, WORK_QUEUE_ITEM};
 use nk_ntabi::io::FILE_OBJECT;
 use nk_ntabi::ke::{KDPC, KEVENT, KTIMER};
@@ -51,7 +51,7 @@ const SCAN_ROOM: usize = 64;
 const MAX_WORKERS: usize = 8;
 const TAG_WORK: u32 = u32::from_le_bytes(*b"CcWk");
 
-/// The dirty-page threshold and target (`nk_cache::pages::thresholds`).
+/// The dirty-page threshold and target (`crate::lib::cache::pages::thresholds`).
 #[derive(Clone, Copy)]
 struct DirtyLimits {
     threshold: u64,
@@ -919,7 +919,11 @@ fn write_behind(scm_ref: ScmRef) {
                         scm.dirty_pages.get(&d)
                     };
                     let fatal = nt_error(result.Status)
-                        && nk_memory::section::is_write_error_fatal(true, false, result.Status);
+                        && crate::lib::memory::section::is_write_error_fatal(
+                            true,
+                            false,
+                            result.Status,
+                        );
                     let pages_written =
                         (result.Information as u64).div_ceil(crate::memory::PAGE_SIZE as u64);
                     record_drain_attempt(
@@ -1041,12 +1045,12 @@ fn read_ahead(scm: &Scm, offset: u64, length: u32) {
 pub(crate) unsafe fn schedule_read_ahead(
     file: *mut FILE_OBJECT,
     scm: &Scm,
-    before: nk_cache::readahead::History,
+    before: crate::lib::cache::readahead::History,
     offset: u64,
     length: u32,
     mask: u32,
 ) {
-    use nk_cache::readahead::{pattern, plan};
+    use crate::lib::cache::readahead::{pattern, plan};
     if scm.flags() & flag::DISABLE_READ_AHEAD != 0 {
         return;
     }

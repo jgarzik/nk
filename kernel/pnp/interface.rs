@@ -6,7 +6,7 @@
 //!
 //! The link's name and the registry record are Windows'
 //! (`Control\DeviceClasses\{class}\##?#<device>#{class}`); the names
-//! are built in `nk_pnp::interface`.
+//! are built in `crate::lib::pnp::interface`.
 
 #![allow(non_snake_case)]
 #![deny(unsafe_code)]
@@ -14,12 +14,12 @@
 pub(super) use super::node::{self, Pdo, State};
 pub(super) use super::notify;
 pub(super) use crate::executive::pushlock::{PassiveRank, PushLock};
+use crate::lib::pnp::{ids, interface as names};
 pub(super) use crate::registry;
 pub(super) use alloc::format;
 pub(super) use alloc::string::String;
 pub(super) use alloc::vec::Vec;
 pub(super) use nk_ntabi::status::*;
-use nk_pnp::{ids, interface as names};
 
 const CLASSES: &str = "Machine\\System\\CurrentControlSet\\Control\\DeviceClasses";
 

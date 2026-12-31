@@ -1,12 +1,12 @@
 //! Range lists through the routines drivers call, with a conflict
 //! callback as a driver has one. The rules themselves are tested on the
-//! host (`nk_rtl::range`).
+//! host (`crate::lib::rtl::range`).
 
+use crate::lib::bootinfo::BootInfo;
 use crate::rtl::exports::*;
 use crate::test::{Group, Report};
 use alloc::vec::Vec;
 use core::ffi::c_void;
-use nk_bootinfo::BootInfo;
 use nk_ntabi::rtl::{RTL_RANGE, RTL_RANGE_LIST, RTL_RANGE_LIST_ITERATOR};
 use nk_ntabi::status::*;
 

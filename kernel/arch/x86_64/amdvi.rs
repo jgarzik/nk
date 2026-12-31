@@ -1,8 +1,8 @@
 //! AMD-Vi (ACPI `IVRS`) hardware IOMMU backend for x86-64.
 //!
 //! Safe Rust (`#![forbid(unsafe_code)]`) over NK's `IoMapping` and
-//! `OwnedFrame` capabilities and the host-tested `nk_acpi::ivrs` and
-//! `nk_hal::iommu::amdvi` cores. It follows the AMD I/O Virtualization
+//! `OwnedFrame` capabilities and the host-tested `crate::lib::acpi::ivrs` and
+//! `crate::lib::hal::iommu::amdvi` cores. It follows the AMD I/O Virtualization
 //! Technology (IOMMU) Specification (publication 48882).
 //!
 //! NK's decisions:
@@ -24,7 +24,7 @@
 //! - No exclusion range: both registers are cleared when a unit starts,
 //!   whatever firmware left in them.
 //! - A source's `DTE setting` is what every `IVHD` entry naming it lets
-//!   through (`nk_acpi::ivrs::dte_setting_for`).
+//!   through (`crate::lib::acpi::ivrs::dte_setting_for`).
 //! - `Coherent` is always set: NK writes tables through the processor's
 //!   cache. The other transport settings are firmware's, from the `IVHD`.
 //! - Page tables have 4 levels, which every unit has.
@@ -52,11 +52,8 @@ use crate::hal::iommu::{FrameTablePool, HwDomainId, HwFault, IrStatus, ReservedR
 use crate::hal::pci;
 use crate::hal::platform;
 use crate::kcore::time::spin_until;
-use crate::memory::{OwnedFrame, OwnedFrames, PAGE_SIZE, Pa, io::IoMapping};
-use alloc::collections::BTreeMap;
-use alloc::vec::Vec;
-use nk_acpi::ivrs::{self, DeviceRange, Ivhd, Ivmd, SpecialDevice, parse_ivrs};
-use nk_hal::iommu::{
+use crate::lib::acpi::ivrs::{self, DeviceRange, Ivhd, Ivmd, SpecialDevice, parse_ivrs};
+use crate::lib::hal::iommu::{
     IommuMapError, IommuTableMem, MappingGroup, PciBdf,
     amdvi::{
         self, CAP_EFR_SUP, CAP_NP_CACHE, CTRL_CMD_BUF_EN, CTRL_COHERENT, CTRL_EVENT_LOG_EN,
@@ -71,6 +68,9 @@ use nk_hal::iommu::{
     poll::{ANSWER_MICROS, StallAction, UnitWatchdog, WaitResult, start_all_units},
     vtd::IrteAllocator,
 };
+use crate::memory::{OwnedFrame, OwnedFrames, PAGE_SIZE, Pa, io::IoMapping};
+use alloc::collections::BTreeMap;
+use alloc::vec::Vec;
 
 /// The domain number a blocked device table entry carries
 /// ([`amdvi::Dte::encode`] with no translation); no domain is given it.

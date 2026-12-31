@@ -3,10 +3,10 @@
 
 use crate::executive::exports as absent;
 use crate::executive::exports as vsl;
+use crate::lib::bootinfo::BootInfo;
 use crate::rtl::{exports as rtl_exports, print};
 use crate::test::{Group, Report};
 use core::sync::atomic::{AtomicU32, Ordering};
-use nk_bootinfo::BootInfo;
 use nk_ntabi::status::{
     STATUS_DEBUGGER_INACTIVE, STATUS_DEVICE_NOT_CONNECTED, STATUS_INFO_LENGTH_MISMATCH,
     STATUS_INVALID_PARAMETER, STATUS_NOT_FOUND, STATUS_SUCCESS, STATUS_UNSUCCESSFUL,

@@ -7,9 +7,9 @@
 //! disk's, which `doc/TESTING.md` states.
 
 use crate::io::file::{self, OpenRequest};
+use crate::lib::bootinfo::BootInfo;
 use crate::loader;
 use crate::test::{Group, Report};
-use nk_bootinfo::BootInfo;
 use nk_ntabi::disk::*;
 use nk_ntabi::status::*;
 

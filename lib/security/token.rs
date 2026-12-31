@@ -7,7 +7,9 @@
 //! Microsoft's description of the parts:
 //! <https://learn.microsoft.com/en-us/windows/win32/secauthz/access-tokens>
 
-use crate::{ACL_HEADER, ACL_REVISION, Acl, SID_MAX_SIZE, Sid, add_access_allowed, sid};
+use crate::lib::security::{
+    ACL_HEADER, ACL_REVISION, Acl, SID_MAX_SIZE, Sid, add_access_allowed, sid,
+};
 use alloc::vec::Vec;
 
 /// A locally unique identifier: `LUID`, low part first, as one number.
@@ -500,7 +502,8 @@ impl Token {
             if pkg.as_slice() == sid {
                 return true;
             }
-            if let Some((parent, len)) = crate::sid::app_container_parent(pkg.as_slice())
+            if let Some((parent, len)) =
+                crate::lib::security::sid::app_container_parent(pkg.as_slice())
                 && &parent[..len] == sid
             {
                 return true;
@@ -714,7 +717,7 @@ fn mandatory_label_rid(sid: &Sid) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{acl_used, valid_sid};
+    use crate::lib::security::{acl_used, valid_sid};
 
     #[test]
     fn the_well_known_sids_are_what_they_say() {

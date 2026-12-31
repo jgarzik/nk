@@ -23,8 +23,8 @@
 //! The OEM page has no double-byte characters (`codepage::OEM_437`), so
 //! Windows' double-byte handling never applies.
 
-use crate::codepage::OEM_437;
-use crate::upcase_char;
+use crate::lib::rtl::codepage::OEM_437;
+use crate::lib::rtl::upcase_char;
 use nk_ntabi::rtl::GENERATE_NAME_CONTEXT;
 
 /// Characters FAT forbids in a short name, among the ASCII ones, a bit per
@@ -61,8 +61,8 @@ fn hex(value: u16) -> u16 {
 /// `RtlIsValidOemCharacter` for a single-byte OEM page: the upper case
 /// of `c` if the page has it, else none.
 fn valid_oem(c: u16) -> Option<u16> {
-    let upper = upcase_char(OEM_437.to_unicode(OEM_437.from_unicode(c)));
-    (OEM_437.from_unicode(upper) != b'?').then_some(upper)
+    let upper = upcase_char(OEM_437.to_unicode(OEM_437.encode(c)));
+    (OEM_437.encode(upper) != b'?').then_some(upper)
 }
 
 /// The next character of `name` from `*at` for a short name, `*at`

@@ -32,7 +32,7 @@ use nk_ntabi::ke::{KDPC, KTIMER, KTIMER2};
 /// `KE_TIMER2_NOTIFICATION`... the attribute bit, shared with
 /// `EX_TIMER_NOTIFICATION`, that makes a timer stay signalled until it
 /// is set again.
-const NOTIFICATION: u32 = nk_executive::timer::NOTIFICATION;
+const NOTIFICATION: u32 = crate::lib::executive::timer::NOTIFICATION;
 
 /// How NK uses a driver's `KTIMER2`.
 #[repr(C)]
@@ -118,7 +118,7 @@ pub(crate) unsafe fn initialize(
 /// # Safety
 /// `timer` was initialized by [`initialize`] and stays valid while pending.
 pub(crate) unsafe fn set(timer: *mut KTIMER2, due_time: i64, period: i64) -> bool {
-    let Ok(period_ms) = nk_executive::timer::period_ms(period) else {
+    let Ok(period_ms) = crate::lib::executive::timer::period_ms(period) else {
         crate::debug::bugcheck(format_args!(
             "KeSetTimer2: a period of {period} is negative or more than MAXLONG"
         ));

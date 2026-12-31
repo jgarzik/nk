@@ -2,8 +2,8 @@
 //! unwind records laid out as a loader would map them, and a stack that
 //! is a map from address to value.
 
-use crate::x64::*;
-use crate::{Place, UnwindError};
+use crate::lib::unwind::x64::*;
+use crate::lib::unwind::{Place, UnwindError};
 use std::collections::HashMap;
 
 const PDATA: u32 = 0x2000;

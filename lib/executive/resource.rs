@@ -398,7 +398,7 @@ impl Resource {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::explore;
+    use crate::lib::executive::model::explore;
 
     const A: usize = 0x1000;
     const B: usize = 0x2000;

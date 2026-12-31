@@ -17,7 +17,7 @@
     )
 )]
 
-use crate::PAGE_SIZE;
+use crate::lib::memory::PAGE_SIZE;
 use alloc::vec::Vec;
 
 /// Windows' virtual memory allocation granularity (64 KiB).
@@ -52,11 +52,11 @@ impl VadKind {
     /// Windows `MEMORY_BASIC_INFORMATION.Type` (`MEM_PRIVATE`, `MEM_MAPPED`, `MEM_IMAGE`).
     pub const fn mem_type(self) -> u32 {
         match self {
-            Self::Private => crate::protect::MEM_PRIVATE,
-            Self::Mapped { is_image: true, .. } => crate::protect::MEM_IMAGE,
+            Self::Private => crate::lib::memory::protect::MEM_PRIVATE,
+            Self::Mapped { is_image: true, .. } => crate::lib::memory::protect::MEM_IMAGE,
             Self::Mapped {
                 is_image: false, ..
-            } => crate::protect::MEM_MAPPED,
+            } => crate::lib::memory::protect::MEM_MAPPED,
         }
     }
 }
@@ -107,7 +107,7 @@ impl SecureRange {
     /// True if changing the range's Win32 protection to `new_protect` satisfies
     /// the minimum access guarantee of `self.probe_mode`.
     pub const fn allows_protect(&self, new_protect: u32) -> bool {
-        use crate::protect::{
+        use crate::lib::memory::protect::{
             PAGE_EXECUTE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY,
             PAGE_GUARD, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE, PAGE_WRITECOPY,
         };
@@ -582,7 +582,7 @@ fn try_gap_above(floor: u64, ceiling: u64, size: u64, align: u64, min_start: u64
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protect::PAGE_READWRITE;
+    use crate::lib::memory::protect::PAGE_READWRITE;
 
     fn priv_vad(start: u64, end: u64) -> Vad {
         Vad {
@@ -599,7 +599,7 @@ mod tests {
 
     #[test]
     fn secure_range_overlap_and_protect_rules() {
-        use crate::protect::{
+        use crate::lib::memory::protect::{
             PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_GUARD, PAGE_NOACCESS, PAGE_READONLY,
             PAGE_READWRITE,
         };
@@ -757,7 +757,7 @@ mod tests {
 
     #[test]
     fn vad_kind_helpers_accessors_and_drain() {
-        use crate::protect::{
+        use crate::lib::memory::protect::{
             MEM_IMAGE, MEM_MAPPED, MEM_PRIVATE, PAGE_EXECUTE, PAGE_EXECUTE_READ,
             PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY, PAGE_NOACCESS, PAGE_READONLY,
             PAGE_READWRITE, PAGE_WRITECOPY,

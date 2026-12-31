@@ -3,12 +3,14 @@
 //! An error goes to the exception port of the process that raises it, or
 //! else to the default hard-error port, which is `csrss.exe`'s, and the
 //! raising thread waits for the answer; `alpc::harderror` is that leg, and
-//! [`nk_executive::harderror`] holds the rules. An error raised to shut the
+//! [`crate::lib::executive::harderror`] holds the rules. An error raised to shut the
 //! system down stops it here, whatever the process's error mode is and
 //! before any port is asked.
 
 use crate::alpc::harderror as ports;
 use crate::kcore::spinlock::{Rank, SpinLock};
+use crate::lib::executive::harderror::{HardError, Refused, check, response};
+use crate::lib::memory::protect::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE};
 use crate::memory::vm;
 use crate::object::object::Opaque;
 use crate::process::process;
@@ -19,8 +21,6 @@ use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::ffi::c_void;
-use nk_executive::harderror::{HardError, Refused, check, response};
-use nk_memory::protect::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE};
 use nk_ntabi::ex::{DELAYED_WORK_QUEUE, WORK_QUEUE_ITEM};
 use nk_ntabi::harderror::{
     MAXIMUM_HARDERROR_PARAMETERS, OPTION_OK_NO_WAIT, OPTION_SHUTDOWN_SYSTEM,
@@ -61,7 +61,8 @@ pub(super) fn raise(
 ) -> (NtResult, u32) {
     let unanswered = |outcome| (outcome, RESPONSE_RETURN_TO_CALLER);
     if error.options == OPTION_SHUTDOWN_SYSTEM
-        && let Err(refused) = rq.require_privilege(nk_security::token::SE_SHUTDOWN_PRIVILEGE)
+        && let Err(refused) =
+            rq.require_privilege(crate::lib::security::token::SE_SHUTDOWN_PRIVILEGE)
     {
         return unanswered(Err(refused));
     }
@@ -154,7 +155,7 @@ fn texts(strings: &HardErrorStrings) -> String {
     let mut all = String::new();
     for text in strings.iter().flatten() {
         let head = &text[..text.len().min(256)];
-        if nk_executive::harderror::append_escaped_log(head, &mut all).is_err() {
+        if crate::lib::executive::harderror::append_escaped_log(head, &mut all).is_err() {
             break;
         }
     }

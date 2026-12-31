@@ -28,13 +28,13 @@
 pub(super) use super::seh::{DriverCall, DriverFn, Guard, Unhandled};
 pub(super) use super::{Rank, SpinLock, interrupt, irql, time};
 pub(super) use crate::arch;
+use crate::lib::bootinfo::BootInfo;
+use crate::lib::kcore::{DPC_TIME_LIMIT_TICKS, Fifo, Link, TIME_INCREMENT, topology};
 pub(super) use crate::memory::stack::{self, StackBounds};
 use alloc::boxed::Box;
 pub(super) use core::ffi::c_void;
 pub(super) use core::mem::{MaybeUninit, offset_of};
 pub(super) use core::sync::atomic::{AtomicPtr, AtomicU16, AtomicU32, AtomicU64, Ordering};
-use nk_bootinfo::BootInfo;
-use nk_kcore::{DPC_TIME_LIMIT_TICKS, Fifo, Link, TIME_INCREMENT, topology};
 pub(super) use nk_ntabi::ke::{
     DPC_OBJECT, HIGH_IMPORTANCE, KDEFERRED_ROUTINE, KDPC, MEDIUM_IMPORTANCE,
 };
@@ -45,14 +45,14 @@ pub(crate) struct Queue {
     pub(super) list: SpinLock<Fifo>,
     /// Lowest address of the stack the routines run on. Set once, before
     /// the processor can take the DPC interrupt, and kept for good.
-    stack: nk_kcore::BootOnce<u64>,
+    stack: crate::lib::kcore::BootOnce<u64>,
 }
 
 impl Queue {
     pub(crate) const fn new() -> Self {
         Self {
             list: SpinLock::new(Rank::DpcQueue, Fifo::new()),
-            stack: nk_kcore::BootOnce::new(),
+            stack: crate::lib::kcore::BootOnce::new(),
         }
     }
 
@@ -61,7 +61,7 @@ impl Queue {
         let base = self.stack.try_get().copied().unwrap_or(0);
         StackBounds {
             base,
-            top: base + nk_bootinfo::KERNEL_STACK_SIZE,
+            top: base + crate::lib::bootinfo::KERNEL_STACK_SIZE,
         }
     }
 }

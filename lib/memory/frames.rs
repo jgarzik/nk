@@ -5,8 +5,8 @@
 //! runs for callers that need them (page tables need one frame; driver
 //! images and pool arenas need many).
 
-use crate::PAGE_SIZE;
-use crate::addr::{Pa, PageCount, Pfn};
+use crate::lib::memory::PAGE_SIZE;
+use crate::lib::memory::addr::{Pa, PageCount, Pfn};
 
 /// A bitmap over frames `0..nframes`. A set bit means "in use".
 pub struct FrameBitmap<'a> {

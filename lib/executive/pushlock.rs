@@ -220,7 +220,7 @@ pub fn update<T>(lock: &AtomicU64, step: impl Fn(u64) -> (u64, T)) -> T {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::explore;
+    use crate::lib::executive::model::explore;
 
     const X: u64 = LOCKED;
     const S1: u64 = LOCKED | ONE_SHARE;

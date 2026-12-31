@@ -3,8 +3,8 @@
 #![allow(non_snake_case)]
 
 use super::super::splay::*;
+use crate::lib::rtl::splay;
 use adapter::Tree;
-use nk_rtl::splay;
 
 /// [`RtlSplay`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-rtlsplay):
 /// make `links` the root of its tree; returns it.

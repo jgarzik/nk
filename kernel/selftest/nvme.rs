@@ -6,11 +6,11 @@
 #![deny(unsafe_code)]
 
 use crate::io::service;
+use crate::lib::bootinfo::BootInfo;
 use crate::loader;
 use crate::pnp::node::{self, State};
 use crate::pnp::registry;
 use crate::test::{Group, Report};
-use nk_bootinfo::BootInfo;
 
 pub(super) static GROUP: Group = Group {
     names: &["nvme.load", "nvme.enumerate", "nvme.fat"],
@@ -137,9 +137,9 @@ fn verify_bridge_and_msix() -> Result<(), &'static str> {
     use crate::hal::pci::{self as hal_pci, Function};
     use crate::io::interrupt as io_int;
     use crate::kcore::{kinterrupt, smp};
+    use crate::lib::hal::pci::BridgeWindows;
+    use crate::lib::pnp::assign::Space;
     use crate::pnp::engine;
-    use nk_hal::pci::BridgeWindows;
-    use nk_pnp::assign::Space;
 
     load()?;
 

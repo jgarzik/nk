@@ -3317,12 +3317,12 @@ pub(crate) fn self_test() -> Result<(), &'static str> {
             .map_err(|_| "\\REGISTRY was not found in the namespace")?;
         let expected_all = crate::object::object::KEY_TYPE.generic_all();
         let max_user = reg.check_access(
-            nk_security::access::MAXIMUM_ALLOWED,
+            crate::lib::security::access::MAXIMUM_ALLOWED,
             capture::PreviousMode::User,
             false,
         );
         let max_kern = reg.check_access(
-            nk_security::access::MAXIMUM_ALLOWED,
+            crate::lib::security::access::MAXIMUM_ALLOWED,
             capture::PreviousMode::Kernel,
             false,
         );

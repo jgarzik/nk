@@ -9,10 +9,10 @@ pub(crate) mod variables;
 
 use crate::arch::{self, Uart};
 use crate::kcore::{Rank, SpinLock};
+use crate::lib::bootinfo::BootInfo;
 use alloc::boxed::Box;
 use core::fmt;
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
-use nk_bootinfo::BootInfo;
 
 static CONSOLE: SpinLock<console::ConsoleHub> =
     SpinLock::new(Rank::Console, console::ConsoleHub::new());
@@ -20,7 +20,7 @@ static CONSOLE: SpinLock<console::ConsoleHub> =
 /// Lock-free copy of the boot UART used if `kd::stop()` times out waiting for
 /// peer CPUs to halt (for example on arm64 when a peer has DAIF masked) so
 /// fatal reporting never calls `force_lock()` while another CPU may still run.
-static PANIC_UART: nk_kcore::BootOnce<Uart> = nk_kcore::BootOnce::new();
+static PANIC_UART: crate::lib::kcore::BootOnce<Uart> = crate::lib::kcore::BootOnce::new();
 
 /// GOP framebuffer console policy parsed from `fbcon=on|off` (default: auto).
 // ATOMIC(stat): boot command-line framebuffer console policy knob
@@ -251,8 +251,9 @@ pub(crate) fn init_framebuffer() {
     }
     let sink = fbcon::FbSink::visible_bytes(fb)
         .and_then(|bytes| {
-            let prot = nk_memory::protect::protection(
-                nk_memory::protect::PAGE_READWRITE | nk_memory::protect::PAGE_WRITECOMBINE,
+            let prot = crate::lib::memory::protect::protection(
+                crate::lib::memory::protect::PAGE_READWRITE
+                    | crate::lib::memory::protect::PAGE_WRITECOMBINE,
             )?;
             // SAFETY: `fb` came from firmware's validated GOP `BootInfo` via `bootgfx`.
             unsafe {

@@ -8,7 +8,7 @@
 //! Each formatter answers as the value formatters in the crate root do:
 //! how much fitted ([`Fit`]) and the length that holds everything.
 
-use crate::{Error, Fit, Hive, KeyId, Longest, exact, same};
+use crate::lib::registry::{Error, Fit, Hive, KeyId, Longest, exact, same};
 use alloc::vec::Vec;
 
 /// What the key information structures are made from.
@@ -216,7 +216,12 @@ impl Hive {
             .try_reserve_exact(target.len() * 2)
             .map_err(|_| Error::NoMemory)?;
         bytes.extend(target.iter().flat_map(|unit| unit.to_le_bytes()));
-        self.set_value(key, crate::LINK_VALUE, crate::REG_LINK, &bytes)?;
+        self.set_value(
+            key,
+            crate::lib::registry::LINK_VALUE,
+            crate::lib::registry::REG_LINK,
+            &bytes,
+        )?;
         self.set_link(key, true)
     }
 }
@@ -429,7 +434,7 @@ pub fn value_basic_information(name: &[u16], kind: u32, out: &mut [u8]) -> (Fit,
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::writer::w;
+    use crate::lib::registry::writer::w;
 
     /// A hive with `\Registry\K`.
     fn hive() -> (Hive, KeyId) {

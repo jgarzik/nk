@@ -1,12 +1,12 @@
 //! Pure `no_std`, write-only linear GOP framebuffer text console.
 //!
-//! Renders ASCII text through [`PixelSink`] using [`crate::font8x16`] and a
+//! Renders ASCII text through [`PixelSink`] using [`crate::lib::bootinfo::font8x16`] and a
 //! caller-provided RAM cell shadow buffer so scrolling never reads from VRAM
 //! (critical on uncached/Write-Combined bare-metal framebuffers) and skips
 //! unchanged cells when scrolling.
 
-use crate::Framebuffer;
-use crate::font8x16::{self, GLYPH_HEIGHT, GLYPH_WIDTH};
+use crate::lib::bootinfo::Framebuffer;
+use crate::lib::bootinfo::font8x16::{self, GLYPH_HEIGHT, GLYPH_WIDTH};
 
 /// Normal boot console palette: light grey text on dark charcoal background.
 pub const NORMAL_FG: (u8, u8, u8) = (0xE0, 0xE0, 0xE0);

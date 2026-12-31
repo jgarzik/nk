@@ -7,7 +7,7 @@ use super::super::cache::*;
 use super::super::pfn::{self};
 use super::super::section::{self};
 use crate::arch;
-use nk_memory::pt::Arch;
+use crate::lib::memory::pt::Arch;
 
 /// [`MmSetAddressRangeModified`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-mmsetaddressrangemodified):
 /// mark currently valid pages in `[address, address + length)` as modified in
@@ -26,7 +26,7 @@ pub(crate) extern "C" fn MmSetAddressRangeModified(
     }
     // Also support user-space mapped views in the current process; reject
     // non-cache kernel addresses and any wraparound before walking user PTEs.
-    let user_limit = nk_memory::probe::USER_PROBE_ADDRESS;
+    let user_limit = crate::lib::memory::probe::USER_PROBE_ADDRESS;
     let va_u64 = va as u64;
     let Some(raw_end) = va_u64.checked_add(length as u64) else {
         return 0;

@@ -1,6 +1,6 @@
 //! Kernel Transaction Manager (KTM): real Transaction Manager (`TmTm`),
 //! Resource Manager (`TmRm`), Transaction (`TmTx`), and Enlistment (`TmEn`)
-//! kernel objects, 2-Phase Commit (2PC) coordinator built on `nk_transaction::state`,
+//! kernel objects, 2-Phase Commit (2PC) coordinator built on `crate::lib::transaction::state`,
 //! and all `Tm*` kernel exports.
 
 #![allow(non_snake_case)]
@@ -11,6 +11,11 @@ pub(crate) mod syscalls;
 
 use crate::kcore::seh::Reg;
 use crate::kcore::{self, Rank, SpinLock};
+use crate::lib::transaction::log::{self, Record, RecoveredEnlistment};
+use crate::lib::transaction::state::{
+    NotifyAction, Outcome, TRANSACTION_NOTIFY_COMMIT, TRANSACTION_NOTIFY_LAST_RECOVER,
+    TRANSACTION_NOTIFY_PREPARE, TRANSACTION_NOTIFY_ROLLBACK, TransactionMachine, TxError,
+};
 use crate::object::{handle, object};
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::vec::Vec;
@@ -20,11 +25,6 @@ use nk_ntabi::clfs::{CLFS_CONTEXT_MODE, CLFS_LSN};
 use nk_ntabi::etw::GUID;
 use nk_ntabi::ke::KEVENT;
 use nk_ntabi::status::*;
-use nk_transaction::log::{self, Record, RecoveredEnlistment};
-use nk_transaction::state::{
-    NotifyAction, Outcome, TRANSACTION_NOTIFY_COMMIT, TRANSACTION_NOTIFY_LAST_RECOVER,
-    TRANSACTION_NOTIFY_PREPARE, TRANSACTION_NOTIFY_ROLLBACK, TransactionMachine, TxError,
-};
 
 /// `PTM_RM_NOTIFICATION` callback registered by `exports::TmEnableCallbacks`.
 pub(crate) type TmRmNotification = unsafe extern "C" fn(
@@ -1177,7 +1177,7 @@ pub(crate) unsafe extern "C" fn tx_closed(
     let tx = unsafe { &*body.cast::<Transaction>() };
     let actions = {
         let mut st = tx.state.lock();
-        if st.machine.phase() == nk_transaction::state::Phase::Active {
+        if st.machine.phase() == crate::lib::transaction::state::Phase::Active {
             st.machine.begin_rollback().ok()
         } else {
             None
@@ -1680,8 +1680,8 @@ impl Transaction {
                     st_tx.machine.outcome() == Outcome::Aborted
                         || matches!(
                             st_tx.machine.phase(),
-                            nk_transaction::state::Phase::RollingBack
-                                | nk_transaction::state::Phase::RolledBack
+                            crate::lib::transaction::state::Phase::RollingBack
+                                | crate::lib::transaction::state::Phase::RolledBack
                         ),
                 )
             };
@@ -1693,7 +1693,7 @@ impl Transaction {
                 // concurrent rollback already transitioned `self` to RollingBack/Aborted.
                 let stale_prepare = already_aborted
                     && (*mask
-                        & (nk_transaction::state::TRANSACTION_NOTIFY_PREPREPARE
+                        & (crate::lib::transaction::state::TRANSACTION_NOTIFY_PREPREPARE
                             | TRANSACTION_NOTIFY_PREPARE))
                         != 0;
                 if !stale_prepare {
@@ -2382,7 +2382,7 @@ fn create_enlistment_inner(
                     }
                 }
                 let kernel_handle = handle::is_kernel_handle_open(rq, attrs);
-                let h_attrs = nk_object::handles::Attributes::inheritable(
+                let h_attrs = crate::lib::object::handles::Attributes::inheritable(
                     (attrs & nk_ntabi::ob::OBJ_INHERIT) != 0,
                 );
                 let access = object::EN_TYPE.resolve_access(desired_access);

@@ -12,7 +12,7 @@ name = "peinfo"
 path = "main.rs"
 
 [dependencies]
-nk-pe = { path = "../../lib/pe" }
+nk-lib = { path = "../../lib" }
 
 [lints]
 workspace = true

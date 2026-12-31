@@ -8,19 +8,19 @@
 use super::stack::{self, FDO, PDO, layer};
 use crate::io::irp;
 use crate::kcore::wait;
+use crate::lib::bootinfo::BootInfo;
+use crate::lib::power::setting::{GUID_ACDC_POWER_SOURCE, GUID_CONSOLE_DISPLAY_STATE};
 use crate::memory::pool;
 use crate::power::{exports as po_exp, request, setting};
 use crate::test::{Group, Report, Slot};
 use alloc::vec::Vec;
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicUsize, Ordering};
-use nk_bootinfo::BootInfo;
 use nk_ntabi::ex::GUID;
 use nk_ntabi::io::*;
 use nk_ntabi::ke::KEVENT;
 use nk_ntabi::pnp::*;
 use nk_ntabi::status::*;
-use nk_power::setting::{GUID_ACDC_POWER_SOURCE, GUID_CONSOLE_DISPLAY_STATE};
 
 pub(super) static GROUP: Group = Group {
     names: &[

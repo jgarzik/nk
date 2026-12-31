@@ -21,8 +21,10 @@
 //! or invalid) and `STATUS_NOT_APPCONTAINER`; asked for its parent,
 //! every SID but a child's is `STATUS_INVALID_PARAMETER`.
 
-use crate::{ACL_HEADER, ACL_REVISION, ACL_REVISION4, SID_MAX_SIZE, SID_MAX_SUB_AUTHORITIES};
-use crate::{SID_REVISION, sid_length};
+use crate::lib::security::{
+    ACL_HEADER, ACL_REVISION, ACL_REVISION4, SID_MAX_SIZE, SID_MAX_SUB_AUTHORITIES,
+};
+use crate::lib::security::{SID_REVISION, sid_length};
 
 /// [`RtlValidSid`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-rtlvalidsid)
 /// by a SID's first two bytes, which is all that can be wrong with one:
@@ -119,7 +121,7 @@ const CHILD_PACKAGE_RID_COUNT: usize = 12;
 
 /// What kind of app-container SID `sid` is (`Invalid` if `sid` is malformed).
 pub fn app_container_sid_type(sid: &[u8]) -> AppContainerSidType {
-    if crate::valid_sid(sid).is_none() {
+    if crate::lib::security::valid_sid(sid).is_none() {
         return AppContainerSidType::Invalid;
     }
     if authority(sid) != APP_PACKAGE_AUTHORITY
@@ -151,7 +153,7 @@ pub fn app_container_parent(sid: &[u8]) -> Option<([u8; SID_MAX_SIZE], usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sid;
+    use crate::lib::security::sid;
 
     /// The bytes of S-1-`authority`-`subs`.
     fn bytes(authority: u8, subs: &[u32]) -> Vec<u8> {

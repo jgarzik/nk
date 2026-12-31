@@ -3,7 +3,7 @@
 //! Prevent mixing byte offsets with byte lengths, page indexes, or view
 //! indexes across `nk-cache` and `kernel/cache`.
 
-use crate::{PAGE_SIZE, VIEW_BYTES};
+use crate::lib::cache::{PAGE_SIZE, VIEW_BYTES};
 use core::fmt;
 
 /// Byte offset within a cached file stream (`>= 0`).

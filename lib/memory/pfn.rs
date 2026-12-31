@@ -18,7 +18,7 @@
 //! The database is memory, reached through a slice, so the host tests
 //! drive every transition.
 
-use crate::addr::{PageCount, Pfn, ProtoPte};
+use crate::lib::memory::addr::{PageCount, Pfn, ProtoPte};
 
 /// No entry: the end of a list.
 pub const NONE: u32 = u32::MAX;

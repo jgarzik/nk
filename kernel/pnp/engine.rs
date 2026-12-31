@@ -25,6 +25,12 @@ use crate::executive::pushlock::{PassiveRank, RankedMutex};
 use crate::io::{self, device, service};
 use crate::kcore::seh::{self, Guard, Unhandled};
 use crate::kcore::{Rank, SpinLock};
+use crate::lib::pnp::assign::{self, Claims};
+use crate::lib::pnp::connection::{Delivery, Source, connection_data};
+use crate::lib::pnp::resources::{
+    INTERRUPT_MESSAGE, Partial, Requirements, ResourceList, TYPE_INTERRUPT,
+};
+use crate::lib::pnp::{database, ids, relations};
 #[cfg(feature = "selftest")]
 use crate::object::object::ObRef;
 use alloc::string::String;
@@ -35,10 +41,6 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use nk_ntabi::io::*;
 use nk_ntabi::pnp::*;
 use nk_ntabi::status::*;
-use nk_pnp::assign::{self, Claims};
-use nk_pnp::connection::{Delivery, Source, connection_data};
-use nk_pnp::resources::{INTERRUPT_MESSAGE, Partial, Requirements, ResourceList, TYPE_INTERRUPT};
-use nk_pnp::{database, ids, relations};
 
 /// `DO_BUS_ENUMERATED_DEVICE`: the device was reported by a bus driver.
 const DO_BUS_ENUMERATED_DEVICE: u32 = 0x1000;
@@ -111,7 +113,7 @@ static ENGINE: Engine = Engine {
 
 /// Set once every boot-start driver has had its turn: from then on a
 /// device's driver is loaded when the device needs it.
-static BOOT_DRIVERS_LOADED: nk_kcore::BootOnce<()> = nk_kcore::BootOnce::new();
+static BOOT_DRIVERS_LOADED: crate::lib::kcore::BootOnce<()> = crate::lib::kcore::BootOnce::new();
 
 /// Called by `io::device::dereference` when a device's `ReferenceCount` drops
 /// to zero: if any deferred-removal device is awaiting final removal, wake the
@@ -1494,7 +1496,7 @@ fn parent_bridge_windows(
         prefix.eq_ignore_ascii_case("ACPI\\PNP0A08") || prefix.eq_ignore_ascii_case("ACPI\\PNP0A03")
     });
     let is_bridge = (is_pci_svc && (is_pci_node || is_root_bridge))
-        || child_interface == nk_pnp::prt::INTERFACE_TYPE_PCI_BUS;
+        || child_interface == crate::lib::pnp::prt::INTERFACE_TYPE_PCI_BUS;
     if !is_bridge {
         return Vec::new();
     }
@@ -1507,7 +1509,7 @@ fn finalize_given(
     found: &Node,
     requirements: &Requirements,
     assignment: assign::Assignment,
-    pci_routed_irq: Option<nk_pnp::prt::PrtIrq>,
+    pci_routed_irq: Option<crate::lib::pnp::prt::PrtIrq>,
 ) -> Result<Given, (u32, &'static str)> {
     let nothing = Given {
         raw: Vec::new(),
@@ -1583,13 +1585,15 @@ fn finalize_given(
 
 /// Resolve PCI `_PRT` routing for `found` if `requirements` asks for a line
 /// interrupt on a PCI bus.
-fn pci_irq_for(found: &Node, requirements: &Requirements) -> Option<nk_pnp::prt::PrtIrq> {
+fn pci_irq_for(found: &Node, requirements: &Requirements) -> Option<crate::lib::pnp::prt::PrtIrq> {
     let wants_line_interrupt = requirements.lists.iter().any(|list| {
         list.descriptors
             .iter()
             .any(|d| d.kind == TYPE_INTERRUPT && d.flags & INTERRUPT_MESSAGE == 0)
     });
-    if requirements.interface == nk_pnp::prt::INTERFACE_TYPE_PCI_BUS && wants_line_interrupt {
+    if requirements.interface == crate::lib::pnp::prt::INTERFACE_TYPE_PCI_BUS
+        && wants_line_interrupt
+    {
         route_pci_interrupt(found)
     } else {
         None
@@ -1621,7 +1625,7 @@ fn give(eng: &EngineHeld, found: &Node, filtered: &[u8]) -> Result<Given, (u32, 
         .unwrap_or_default();
     let pci_routed_irq = pci_irq_for(found, &requirements);
     if let Some(irq) = pci_routed_irq {
-        nk_pnp::prt::apply_routed_gsi(&mut boot, irq.gsi);
+        crate::lib::pnp::prt::apply_routed_gsi(&mut boot, irq.gsi);
     }
     // Its ancestors do not stand in its way, nor what was kept for it.
     // When the immediate parent is a PCIe/PCI bridge with assigned forwarding
@@ -1676,8 +1680,8 @@ fn delivery(resource: &io::interrupt::Resource) -> Option<Delivery> {
 /// needed). Supports both direct-GSI `_PRT` entries (`Source = 0`) and PCI
 /// Interrupt Link Device entries (`Source = "<link>"`, evaluated via
 /// `IOCTL_ACPI_EVAL_METHOD_EX("<link>._CRS")`).
-fn route_pci_interrupt(found: &Node) -> Option<nk_pnp::prt::PrtIrq> {
-    use nk_pnp::prt::{PrtIrq, PrtRoute};
+fn route_pci_interrupt(found: &Node) -> Option<crate::lib::pnp::prt::PrtIrq> {
+    use crate::lib::pnp::prt::{PrtIrq, PrtRoute};
     if found.address == u32::MAX {
         return None;
     }
@@ -1691,7 +1695,7 @@ fn route_pci_interrupt(found: &Node) -> Option<nk_pnp::prt::PrtIrq> {
         let parent_pdo = node::find_pdo(parent)?;
         let prt = query::acpi_eval_method(&parent_pdo, *b"_PRT");
         if let Some(prt) = prt
-            && let Some(route) = nk_pnp::prt::lookup_route(&prt, slot, pin)
+            && let Some(route) = crate::lib::pnp::prt::lookup_route(&prt, slot, pin)
         {
             let irq = match route {
                 PrtRoute::Direct(gsi) => Some(PrtIrq {
@@ -1720,7 +1724,7 @@ fn route_pci_interrupt(found: &Node) -> Option<nk_pnp::prt::PrtIrq> {
                             .iter()
                             .find_map(|p| query::acpi_eval_method_ex(&gp_pdo, p))
                     });
-                    crs.and_then(|bytes| nk_pnp::prt::parse_crs_irq(&bytes, index))
+                    crs.and_then(|bytes| crate::lib::pnp::prt::parse_crs_irq(&bytes, index))
                 }
             };
             if let Some(irq) = irq {
@@ -1739,7 +1743,7 @@ fn route_pci_interrupt(found: &Node) -> Option<nk_pnp::prt::PrtIrq> {
         if parent_node.address == u32::MAX || parent_node.parent == 0 {
             return None;
         }
-        pin = nk_pnp::prt::swizzle_pin(pin, slot)?;
+        pin = crate::lib::pnp::prt::swizzle_pin(pin, slot)?;
         slot = ((parent_node.address >> 16) & 0x1F) as u8;
         parent = parent_node.parent;
     }
@@ -1750,15 +1754,15 @@ fn route_pci_interrupt(found: &Node) -> Option<nk_pnp::prt::PrtIrq> {
 /// of it, the translated descriptors, and the vector to give back.
 fn translate_interrupt(
     partial: &Partial,
-    pci_irq: Option<nk_pnp::prt::PrtIrq>,
+    pci_irq: Option<crate::lib::pnp::prt::PrtIrq>,
     spread: bool,
-    pci_bdf: Option<nk_hal::iommu::PciBdf>,
+    pci_bdf: Option<crate::lib::hal::iommu::PciBdf>,
 ) -> Result<(Vec<io::interrupt::Resource>, Vec<Partial>, u32), NTSTATUS> {
     use crate::hal::interrupt::{self as hal, Line, Polarity, Raw, Trigger};
     let (_, count, number, raw_affinity) =
         partial.as_interrupt().ok_or(STATUS_INVALID_PARAMETER)?;
     let message = partial.is_message();
-    let shared = partial.share == nk_pnp::resources::SHARE_SHARED;
+    let shared = partial.share == crate::lib::pnp::resources::SHARE_SHARED;
     let raw = if message {
         if spread {
             Raw::MessagesSpread(u32::from(count))
@@ -1785,7 +1789,7 @@ fn translate_interrupt(
         // polarity to the architecture's convention.
         let isa = u8::try_from(number).ok().and_then(hal::isa);
         Raw::Line(isa.unwrap_or_else(|| {
-            let edge = partial.flags & nk_pnp::resources::INTERRUPT_LATCHED != 0;
+            let edge = partial.flags & crate::lib::pnp::resources::INTERRUPT_LATCHED != 0;
             Line {
                 gsi: number,
                 trigger: if edge { Trigger::Edge } else { Trigger::Level },
@@ -1898,7 +1902,7 @@ fn peer_descriptor(
         .map(|(list, _)| list.partials().cloned().collect())
         .unwrap_or_default();
     if let Some(irq) = pci_irq_for(found, &requirements) {
-        nk_pnp::prt::apply_routed_gsi(&mut boot, irq.gsi);
+        crate::lib::pnp::prt::apply_routed_gsi(&mut boot, irq.gsi);
     }
     let parent_windows = parent_bridge_windows(eng, found.parent, requirements.interface);
     let peer = assign::RebalancePeer {

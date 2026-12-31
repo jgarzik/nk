@@ -2,11 +2,11 @@
 //! `fastfat.sys`) verification.
 
 use crate::io::file::{self, OpenRequest};
+use crate::lib::bootinfo::BootInfo;
 use crate::object::handle;
 use crate::rtl::exports::_wcsupr;
 use crate::test::{Group, Report};
 use alloc::vec::Vec;
-use nk_bootinfo::BootInfo;
 use nk_ntabi::io::{FILE_OPEN, FILE_READ_DATA};
 use nk_ntabi::status::STATUS_SUCCESS;
 

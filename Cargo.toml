@@ -1,9 +1,9 @@
 [workspace]
 resolver = "2"
-members = ["lib/pe", "lib/pdb", "lib/unwind", "lib/oracle", "lib/kcore", "lib/selftest", "lib/bootinfo", "lib/acpi", "lib/hal", "lib/memory", "lib/ntabi", "lib/pod", "lib/rtl", "lib/security", "lib/registry", "lib/object", "lib/executive", "lib/tracing", "lib/process", "lib/hwerror", "lib/pnp", "lib/power", "lib/disk", "lib/fsrtl", "lib/io", "lib/nls", "lib/apiset", "lib/alpc", "lib/transaction", "lib/wim", "lib/export", "tools/peinfo", "tools/pdbinfo", "tools/bootset", "boot", "kernel", "user/nkt", "user/nkwin", "user/nkws", "user/nkgui", "user/nkcon", "lib/cache"]
+members = ["lib", "lib/ntabi", "lib/pod", "lib/export", "boot/wim", "tools/pdb", "tools/peinfo", "tools/pdbinfo", "tools/bootset", "boot", "kernel", "user/nkt", "user/nkwin", "user/nkws", "user/nkgui", "user/nkcon"]
 # Bare `cargo test` / `cargo clippy` cover the host-testable crates. The
 # loader and kernel only build for the UEFI targets: use the Makefile.
-default-members = ["lib/pe", "lib/pdb", "lib/unwind", "lib/oracle", "lib/kcore", "lib/selftest", "lib/bootinfo", "lib/acpi", "lib/hal", "lib/memory", "lib/ntabi", "lib/pod", "lib/rtl", "lib/security", "lib/registry", "lib/object", "lib/executive", "lib/tracing", "lib/process", "lib/hwerror", "lib/pnp", "lib/power", "lib/disk", "lib/fsrtl", "lib/io", "lib/nls", "lib/apiset", "lib/alpc", "lib/transaction", "lib/wim", "lib/export", "tools/peinfo", "tools/pdbinfo", "tools/bootset", "boot", "kernel", "lib/cache"]
+default-members = ["lib", "lib/ntabi", "lib/pod", "lib/export", "boot/wim", "tools/pdb", "tools/peinfo", "tools/pdbinfo", "tools/bootset", "boot", "kernel"]
 
 [workspace.package]
 version = "0.11.0"
@@ -56,8 +56,8 @@ panic = "abort"
 overflow-checks = true
 debug-assertions = true
 opt-level = 2
-# The kernel is one image: whole-program optimisation lets the small
-# functions of `lib/` crates inline into their kernel callers.
+# The kernel is one image: whole-program optimisation takes in `core`,
+# `alloc` and the crates it links.
 lto = "fat"
 codegen-units = 1
 

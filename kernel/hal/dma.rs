@@ -28,13 +28,13 @@
 #![allow(non_snake_case)]
 
 pub(super) use crate::kcore::{Rank, SpinLock, irql, seh};
+use crate::lib::hal::dma::{
+    self, AllocFailDisposition, ChannelLease, ChannelQueue, Description, Limits, Runs,
+};
+use crate::lib::memory::frames::Within;
 pub(super) use crate::memory::{self, PAGE_SIZE, contig, pool};
 pub(super) use core::ffi::c_void;
 pub(super) use core::sync::atomic::{AtomicU64, Ordering};
-use nk_hal::dma::{
-    self, AllocFailDisposition, ChannelLease, ChannelQueue, Description, Limits, Runs,
-};
-use nk_memory::frames::Within;
 use nk_ntabi::dma::*;
 use nk_ntabi::io::{DEVICE_OBJECT, MDL, MDL_PARTIAL};
 use nk_ntabi::status::{
@@ -173,7 +173,7 @@ struct Own {
     magic: u32,
     limits: Limits,
     /// Governing PCI `(segment, bus, device, function)` resolved from the PDO, if any.
-    bdf: Option<nk_hal::iommu::PciBdf>,
+    bdf: Option<crate::lib::hal::iommu::PciBdf>,
     /// Active IOMMU domain binding and tracked IOVA mappings.
     iommu: SpinLock<AdapterIommu>,
     /// Synchronized adapter channel state and pending waiter queue.
@@ -243,7 +243,7 @@ fn may_bounce(limits: &Limits) -> bool {
 /// Make an adapter for the device a description describes, optionally bound to
 /// a PCI `(segment, bus, dev, func)` for hardware IOMMU isolation, and say how
 /// many map registers it has: the pages a transfer may span, plus one.
-/// `None` for a description NK makes no adapter for (`nk_hal::dma`) or
+/// `None` for a description NK makes no adapter for (`crate::lib::hal::dma`) or
 /// when there is no memory.
 pub(crate) fn get_adapter(description: &Description) -> Option<(*mut DMA_ADAPTER, u32)> {
     get_adapter_for_bdf(description, None)
@@ -251,7 +251,7 @@ pub(crate) fn get_adapter(description: &Description) -> Option<(*mut DMA_ADAPTER
 
 pub(crate) fn get_adapter_for_bdf(
     description: &Description,
-    bdf: Option<nk_hal::iommu::PciBdf>,
+    bdf: Option<crate::lib::hal::iommu::PciBdf>,
 ) -> Option<(*mut DMA_ADAPTER, u32)> {
     let limits = dma::limits(description)?;
     let version = u16::try_from(description.version).ok()?;
@@ -438,12 +438,12 @@ unsafe fn common_buffer(
             u32::try_from(pages * PAGE_SIZE).unwrap_or(u32::MAX),
             false,
         );
-        let prot = nk_memory::pt::Prot {
+        let prot = crate::lib::memory::pt::Prot {
             write: true,
             exec: false,
             user: false,
             // On aarch64, `Cache::WriteCombine` maps to MAIR Normal Non-Cacheable (0x44).
-            cache: nk_memory::pt::Cache::WriteCombine,
+            cache: crate::lib::memory::pt::Cache::WriteCombine,
         };
         let Some(mapping) = memory::map::KernelMapping::map_contiguous(pa, pages, prot) else {
             if let Some(m) = iommu_entry {
@@ -2838,7 +2838,9 @@ unsafe fn iommu_mdl_op(domain: PIOMMU_DMA_DOMAIN, mdl: *mut MDL, op: MdlDomainOp
             }
             match super::iommu::map_explicit_pages(dom, logical_address, &pages, read, write) {
                 Ok(()) => STATUS_SUCCESS,
-                Err(nk_hal::iommu::IommuMapError::OutOfMemory) => STATUS_INSUFFICIENT_RESOURCES,
+                Err(crate::lib::hal::iommu::IommuMapError::OutOfMemory) => {
+                    STATUS_INSUFFICIENT_RESOURCES
+                }
                 Err(_) => STATUS_INVALID_PARAMETER,
             }
         }
@@ -2855,7 +2857,9 @@ unsafe fn iommu_mdl_op(domain: PIOMMU_DMA_DOMAIN, mdl: *mut MDL, op: MdlDomainOp
                         let _ = super::iommu::unmap_explicit_range(dom, prev.raw(), 1);
                     }
                     return match e {
-                        nk_hal::iommu::IommuMapError::OutOfMemory => STATUS_INSUFFICIENT_RESOURCES,
+                        crate::lib::hal::iommu::IommuMapError::OutOfMemory => {
+                            STATUS_INSUFFICIENT_RESOURCES
+                        }
                         _ => STATUS_INVALID_PARAMETER,
                     };
                 }

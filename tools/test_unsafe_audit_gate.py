@@ -358,12 +358,12 @@ class UnsafeAuditGateTests(unittest.TestCase):
                         "fn b(rq: &R) { let _ = rq.handle_mode(); }\n"
                         "fn c() { let _ = capture::mode(); }\n"
                         "fn d(m: i8) { let _ = capture::is_user(m); }\n"
-                        "fn e() { let _ = nk_object::handles::Mode::Kernel; }\n"
+                        "fn e() { let _ = crate::lib::object::handles::Mode::Kernel; }\n"
                         "fn f() { let _ = Mode::User; }\n"
-                        "use nk_object::handles::{Attributes, Mode as HMode};\n"
+                        "use crate::lib::object::handles::{Attributes, Mode as HMode};\n"
                     ),
                     "kernel/object/handle.rs": (
-                        "use nk_object::handles::Mode;\n"
+                        "use crate::lib::object::handles::Mode;\n"
                         "fn ok() -> Mode { Mode::Kernel }\n"
                     ),
                 },

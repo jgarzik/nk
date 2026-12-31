@@ -1,13 +1,13 @@
 //! Correlation vectors (`cldflt.sys`): the driver's `CORRELATION_VECTOR`
-//! handed to the rules of `nk_rtl::correlation`.
+//! handed to the rules of `crate::lib::rtl::correlation`.
 
 #![allow(non_snake_case)]
 
+use crate::lib::rtl::correlation;
 use nk_ntabi::rtl::CORRELATION_VECTOR;
 use nk_ntabi::status::{
     NTSTATUS, STATUS_BUFFER_OVERFLOW, STATUS_INVALID_PARAMETER, STATUS_SUCCESS,
 };
-use nk_rtl::correlation;
 
 /// [`RtlInitializeCorrelationVector`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-rtlinitializecorrelationvector).
 ///

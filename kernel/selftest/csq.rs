@@ -5,10 +5,10 @@ use crate::io::exports::{
     IoCsqInitialize, IoCsqInsertIrp, IoCsqRemoveNextIrp, IoIsWdmVersionAvailable,
 };
 use crate::io::irp;
+use crate::lib::bootinfo::BootInfo;
 use crate::test::{Group, Report};
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
-use nk_bootinfo::BootInfo;
 use nk_ntabi::io::{IO_CSQ, IO_CSQ_IRP_CONTEXT, IRP, SL_PENDING_RETURNED};
 
 pub(super) static GROUP: Group = Group {

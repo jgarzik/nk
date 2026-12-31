@@ -2,19 +2,19 @@
 //!
 //! As in Windows, the registry is their home and the kernel answers from
 //! what it last read or wrote there: the system locale is one for the
-//! machine, a user's is one for the session. [`nk_executive::locale`] reads
+//! machine, a user's is one for the session. [`crate::lib::executive::locale`] reads
 //! the values and lays out what `NtGetMUIRegistryInfo` returns.
 
 #![deny(unsafe_code)]
 
 use crate::kcore::spinlock::{Rank, SpinLock};
+use crate::lib::executive::locale::{self, EN_US, InfoError, Installed, NlsIndex};
 use crate::process::session;
 use crate::registry::{self, CallerKey, KEY_QUERY_VALUE, KEY_SET_VALUE};
 use crate::rt::TryArc;
 use crate::syscall::capture::Requestor;
 use alloc::string::String;
 use alloc::vec::Vec;
-use nk_executive::locale::{self, EN_US, InfoError, Installed, NlsIndex};
 use nk_ntabi::status::*;
 
 const LANGUAGE: &str = "Machine\\System\\CurrentControlSet\\Control\\Nls\\Language";
@@ -273,7 +273,7 @@ pub(super) fn set_ui_language(language: u16) -> NtResult {
 /// `NtFlushInstallUILanguage`: confirm the language the system is installed
 /// in, the only one that can be. The whole of the argument counts.
 pub(super) fn confirm(rq: &Requestor<'_>, language: u32) -> NtResult {
-    if !rq.has_privilege(nk_security::token::SE_TCB_PRIVILEGE) {
+    if !rq.has_privilege(crate::lib::security::token::SE_TCB_PRIVILEGE) {
         return Err(nk_ntabi::nt_err!(STATUS_ACCESS_DENIED));
     }
     if language != u32::from(interface_language()) {

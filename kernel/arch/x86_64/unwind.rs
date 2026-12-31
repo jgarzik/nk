@@ -1,17 +1,17 @@
 //! Stack walking on x86-64: capturing a register set to start from, and
-//! one step of the walk, over `nk_unwind::x64`.
+//! one step of the walk, over `crate::lib::unwind::x64`.
 
+use crate::lib::pe::DataDir;
+use crate::lib::unwind::UnwindError;
+use crate::lib::unwind::x64::{self, RSP};
 use core::arch::global_asm;
 use core::ffi::c_void;
 use core::mem::MaybeUninit;
 #[cfg(feature = "selftest")]
 use nk_ntabi::seh::x64::CONTEXT;
 use nk_ntabi::seh::x64::{CONTEXT_FULL, CONTEXT_SEGMENTS};
-use nk_pe::DataDir;
-use nk_unwind::UnwindError;
-use nk_unwind::x64::{self, RSP};
 
-pub(crate) use nk_unwind::x64::Regs;
+pub(crate) use crate::lib::unwind::x64::Regs;
 
 /// `ContextFlags` populated by [`nk_rtl_capture_context`].
 pub(crate) const CAPTURE_CONTEXT_FLAGS: u32 = CONTEXT_FULL | CONTEXT_SEGMENTS;

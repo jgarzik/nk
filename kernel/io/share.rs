@@ -1,14 +1,14 @@
 //! Share access: the routines a file system keeps its `SHARE_ACCESS`
-//! counts with. The rules are `nk_io::share`; this reads and writes the
+//! counts with. The rules are `crate::lib::io::share`; this reads and writes the
 //! file object's fields and the file system's counts through its
 //! pointers.
 
 #![allow(non_snake_case)]
 
+use crate::lib::io::share::{self, Counts, LinkCounts, Open};
 use core::marker::PhantomData;
 use core::mem::offset_of;
 use core::ptr::NonNull;
-use nk_io::share::{self, Counts, LinkCounts, Open};
 use nk_ntabi::io::{FILE_OBJECT, LINK_SHARE_ACCESS, SHARE_ACCESS};
 use nk_ntabi::status::{NTSTATUS, STATUS_SHARING_VIOLATION, STATUS_SUCCESS};
 

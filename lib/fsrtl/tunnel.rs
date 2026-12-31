@@ -14,8 +14,8 @@
 //! and then while there are more than the maximum number. A look-up
 //! leaves the entry where it is.
 
+use crate::lib::rtl::upcase_char;
 use alloc::vec::Vec;
-use nk_rtl::upcase_char;
 
 /// One remembered file.
 #[derive(Clone, Debug, PartialEq, Eq)]

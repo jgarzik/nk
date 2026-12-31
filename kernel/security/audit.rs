@@ -22,7 +22,9 @@ pub(super) fn check_audit_privilege(
     if rq.is_user() {
         let held = crate::process::process::CurrentProcess::get()
             .and_then(|p| p.primary_token())
-            .is_some_and(|tok| tok.privilege_enabled(nk_security::token::SE_AUDIT_PRIVILEGE));
+            .is_some_and(|tok| {
+                tok.privilege_enabled(crate::lib::security::token::SE_AUDIT_PRIVILEGE)
+            });
         if !held {
             return Err(nk_ntabi::nt_err!(
                 nk_ntabi::status::STATUS_PRIVILEGE_NOT_HELD

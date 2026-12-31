@@ -182,7 +182,7 @@ mod tests {
     #[test]
     fn the_property_is_windows() {
         assert_eq!(
-            crate::ids::guid_text(&CONNECTION_DATA_CATEGORY),
+            crate::lib::pnp::ids::guid_text(&CONNECTION_DATA_CATEGORY),
             "{f0e20f09-d97a-49a9-8046-bb6e22e6bb2e}"
         );
         assert_eq!(CONNECTION_DATA_NUMBER, 2);

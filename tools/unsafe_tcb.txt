@@ -407,7 +407,7 @@ kernel/tracing/exports.rs  # export-boundary
 kernel/tracing/trace.rs  # foreign-abi
 kernel/transaction/exports.rs  # export-boundary
 kernel/transaction/mod.rs  # foreign-abi
-lib/kcore/lib.rs  # sync-seh
+lib/kcore/mod.rs  # sync-seh
 lib/memory/heap.rs  # mm-alloc
 lib/object/descriptors.rs  # abi-view
 lib/pod/lib.rs  # abi-view

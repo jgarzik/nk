@@ -8,8 +8,8 @@
 #![deny(unsafe_code)]
 
 use crate::kcore::spinlock::{Rank, SpinLock};
+use crate::lib::kcore::BootOnce;
 use crate::memory::{PAGE_SIZE, io::MmioRegion};
-use nk_kcore::BootOnce;
 use nk_ntabi::ke::{
     SHARED_ACTIVE_GROUP_COUNT, SHARED_ACTIVE_PROCESSOR_COUNT, SHARED_IMAGE_FILE_EXECUTION_OPTIONS,
     SHARED_PROCESSOR_FEATURES, SHARED_UNPARKED_PROCESSOR_COUNT, SHARED_XSTATE_ENABLED,
