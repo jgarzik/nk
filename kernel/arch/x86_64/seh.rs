@@ -129,9 +129,8 @@ nk_with_caller_context:
     .globl nk_guarded_call
 // rcx: a routine. rdx, r8, r9 and the fifth argument: its arguments.
 // The sixth argument: the caller's guard record, kept in the frame for
-// this routine's handler. The seventh argument: non-zero when calling an
-// external driver (disarm SMAP for the call), zero for NK thunks (re-arm
-// SMAP even when entered from driver context).
+// this routine's handler. The seventh argument (`UserAccess`): 0 re-arms
+// SMAP (`clac`), 1 disarms SMAP (`stac`), 2 preserves the caller's AC bit.
 // The `nop` keeps the return address in the body: an unwinder takes one
 // that is followed by `add rsp; ret` to be in the epilogue, where no
 // handler is called.
@@ -148,8 +147,9 @@ nk_guarded_call:
     mov [rsp + 0x28], rax
     test byte ptr [rip + NK_SMAP_ENABLED], 1
     jz 1f
-    cmp qword ptr [rsp + 0x70], 0
-    jz 0f
+    cmp qword ptr [rsp + 0x70], 1
+    ja 1f
+    jb 0f
     stac
     jmp 1f
 0:
@@ -418,9 +418,9 @@ pub(crate) unsafe fn guarded_call(
     routine: usize,
     args: [usize; 4],
     guard: *const c_void,
-    allow_user: bool,
+    user_access: crate::kcore::seh::UserAccess,
 ) -> usize {
-    let allow = u64::from(allow_user);
+    let allow = user_access as u64;
     // SAFETY: per the contract.
     unsafe { nk_guarded_call(routine, args[0], args[1], args[2], args[3], guard, allow) }
 }

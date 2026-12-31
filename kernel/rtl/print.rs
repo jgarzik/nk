@@ -523,89 +523,109 @@ unsafe extern "C" fn nk_sscanf_s(args: *const u64) -> i32 {
             return -1;
         }
         const MAX_SCAN: usize = 64 * 1024;
-        // SAFETY: caller provides NUL-terminated `input_ptr`.
-        let ilen = unsafe { crate::arch::bytes::scan8(input_ptr, 0, MAX_SCAN) };
-        // SAFETY: caller provides NUL-terminated `format_ptr`.
-        let flen = unsafe { crate::arch::bytes::scan8(format_ptr, 0, MAX_SCAN) };
-        // SAFETY: `input_ptr` is readable for `ilen` bytes before its NUL terminator.
-        let Some(iv) = (unsafe { crate::foreign::ForeignSlice::from_raw(input_ptr, ilen) }) else {
-            return -1;
-        };
-        // SAFETY: `format_ptr` is readable for `flen` bytes before its NUL terminator.
-        let Some(fv) = (unsafe { crate::foreign::ForeignSlice::from_raw(format_ptr, flen) }) else {
-            return -1;
-        };
-        let (Some(input), Some(fmt)) = (iv.try_to_vec(), fv.try_to_vec()) else {
-            return -1;
-        };
-        crate::lib::rtl::crt::scan_s(&input, &fmt, |write| {
-            // SAFETY: caller passes destination pointers matching `format`.
-            let dst = unsafe { out_args.read() };
-            out_args = out_args.wrapping_add(1);
-            match write {
-                crate::lib::rtl::crt::ScanWrite::Int { bits, value } => {
-                    if dst == 0 {
-                        return false;
+        // Wrap the temporary heap copies in an SEH unwind guard that preserves
+        // the caller's SMAP/PAN state so faults reading `format_ptr` or writing
+        // through `out_args` inside a driver's `__try` never leak either copy.
+        let holders = (
+            core::cell::RefCell::new(alloc::vec::Vec::<u8>::new()),
+            core::cell::RefCell::new(alloc::vec::Vec::<u8>::new()),
+        );
+        crate::kcore::seh::drop_on_unwind_preserving_user(holders, |(input_cell, fmt_cell)| {
+            // SAFETY: caller provides NUL-terminated `input_ptr`.
+            let ilen = unsafe { crate::arch::bytes::scan8(input_ptr, 0, MAX_SCAN) };
+            // SAFETY: `input_ptr` is readable for `ilen` bytes before its NUL terminator.
+            let Some(iv) = (unsafe { crate::foreign::ForeignSlice::from_raw(input_ptr, ilen) })
+            else {
+                return -1;
+            };
+            let Some(input) = iv.try_to_vec() else {
+                return -1;
+            };
+            *input_cell.borrow_mut() = input;
+
+            // SAFETY: caller provides NUL-terminated `format_ptr`.
+            let flen = unsafe { crate::arch::bytes::scan8(format_ptr, 0, MAX_SCAN) };
+            // SAFETY: `format_ptr` is readable for `flen` bytes before its NUL terminator.
+            let Some(fv) = (unsafe { crate::foreign::ForeignSlice::from_raw(format_ptr, flen) })
+            else {
+                return -1;
+            };
+            let Some(fmt) = fv.try_to_vec() else {
+                return -1;
+            };
+            *fmt_cell.borrow_mut() = fmt;
+
+            let input = input_cell.borrow();
+            let fmt = fmt_cell.borrow();
+            crate::lib::rtl::crt::scan_s(&input, &fmt, |write| {
+                // SAFETY: caller passes destination pointers matching `format`.
+                let dst = unsafe { out_args.read() };
+                out_args = out_args.wrapping_add(1);
+                match write {
+                    crate::lib::rtl::crt::ScanWrite::Int { bits, value } => {
+                        if dst == 0 {
+                            return false;
+                        }
+                        #[expect(
+                            clippy::cast_possible_truncation,
+                            reason = "sscanf integer conversion writes the target width's low bits"
+                        )]
+                        match bits {
+                            8 => {
+                                // SAFETY: caller passed writable `*mut u8` matching format specifier.
+                                unsafe { (dst as *mut u8).write_unaligned(value as u8) };
+                            }
+                            16 => {
+                                // SAFETY: caller passed writable `*mut u16` matching format specifier.
+                                unsafe { (dst as *mut u16).write_unaligned(value as u16) };
+                            }
+                            64 => {
+                                // SAFETY: caller passed writable `*mut u64` matching format specifier.
+                                unsafe { (dst as *mut u64).write_unaligned(value) };
+                            }
+                            _ => {
+                                // SAFETY: caller passed writable `*mut u32` matching format specifier.
+                                unsafe { (dst as *mut u32).write_unaligned(value as u32) };
+                            }
+                        }
+                        true
                     }
-                    #[expect(
-                        clippy::cast_possible_truncation,
-                        reason = "sscanf integer conversion writes the target width's low bits"
-                    )]
-                    match bits {
-                        8 => {
-                            // SAFETY: caller passed writable `*mut u8` matching format specifier.
-                            unsafe { (dst as *mut u8).write_unaligned(value as u8) };
+                    crate::lib::rtl::crt::ScanWrite::Bytes(bytes) => {
+                        // Per MSVC/WDK ABI on x64/ARM64, `sscanf_s` takes a 32-bit
+                        // `unsigned int` buffer size (upper 32 bits of the slot are undefined).
+                        // SAFETY: caller passed buffer size argument after `%s` destination pointer.
+                        let cap = slot_u32(unsafe { out_args.read() }) as usize;
+                        out_args = out_args.wrapping_add(1);
+                        let buf = dst as *mut u8;
+                        if buf.is_null() || cap == 0 {
+                            return false;
                         }
-                        16 => {
-                            // SAFETY: caller passed writable `*mut u16` matching format specifier.
-                            unsafe { (dst as *mut u16).write_unaligned(value as u16) };
+                        if bytes.len() + 1 > cap {
+                            // SAFETY: `buf` is non-null with `cap >= 1` writable bytes.
+                            unsafe { buf.write(0) };
+                            return false;
                         }
-                        64 => {
-                            // SAFETY: caller passed writable `*mut u64` matching format specifier.
-                            unsafe { (dst as *mut u64).write_unaligned(value) };
-                        }
-                        _ => {
-                            // SAFETY: caller passed writable `*mut u32` matching format specifier.
-                            unsafe { (dst as *mut u32).write_unaligned(value as u32) };
-                        }
+                        // SAFETY: `bytes.len() + 1 <= cap`, within caller's writable `buf`.
+                        unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), buf, bytes.len()) };
+                        // SAFETY: `bytes.len() < cap`, within caller's writable `buf`.
+                        unsafe { buf.wrapping_add(bytes.len()).write(0) };
+                        true
                     }
-                    true
+                    crate::lib::rtl::crt::ScanWrite::Chars(bytes) => {
+                        // 32-bit `unsigned int` capacity per MSVC/WDK `sscanf_s` ABI.
+                        // SAFETY: caller passed buffer size argument after `%c` destination pointer.
+                        let cap = slot_u32(unsafe { out_args.read() }) as usize;
+                        out_args = out_args.wrapping_add(1);
+                        let buf = dst as *mut u8;
+                        if buf.is_null() || cap < bytes.len() {
+                            return false;
+                        }
+                        // SAFETY: `bytes.len() <= cap`, within caller's writable `buf`.
+                        unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), buf, bytes.len()) };
+                        true
+                    }
                 }
-                crate::lib::rtl::crt::ScanWrite::Bytes(bytes) => {
-                    // Per MSVC/WDK ABI on x64/ARM64, `sscanf_s` takes a 32-bit
-                    // `unsigned int` buffer size (upper 32 bits of the slot are undefined).
-                    // SAFETY: caller passed buffer size argument after `%s` destination pointer.
-                    let cap = slot_u32(unsafe { out_args.read() }) as usize;
-                    out_args = out_args.wrapping_add(1);
-                    let buf = dst as *mut u8;
-                    if buf.is_null() || cap == 0 {
-                        return false;
-                    }
-                    if bytes.len() + 1 > cap {
-                        // SAFETY: `buf` is non-null with `cap >= 1` writable bytes.
-                        unsafe { buf.write(0) };
-                        return false;
-                    }
-                    // SAFETY: `bytes.len() + 1 <= cap`, within caller's writable `buf`.
-                    unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), buf, bytes.len()) };
-                    // SAFETY: `bytes.len() < cap`, within caller's writable `buf`.
-                    unsafe { buf.wrapping_add(bytes.len()).write(0) };
-                    true
-                }
-                crate::lib::rtl::crt::ScanWrite::Chars(bytes) => {
-                    // 32-bit `unsigned int` capacity per MSVC/WDK `sscanf_s` ABI.
-                    // SAFETY: caller passed buffer size argument after `%c` destination pointer.
-                    let cap = slot_u32(unsafe { out_args.read() }) as usize;
-                    out_args = out_args.wrapping_add(1);
-                    let buf = dst as *mut u8;
-                    if buf.is_null() || cap < bytes.len() {
-                        return false;
-                    }
-                    // SAFETY: `bytes.len() <= cap`, within caller's writable `buf`.
-                    unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), buf, bytes.len()) };
-                    true
-                }
-            }
+            })
         })
     }
     // SAFETY: variadic stub provides the 2 named arguments `(input, format)`.

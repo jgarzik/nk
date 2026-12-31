@@ -126,6 +126,20 @@ macro_rules! impl_call_args_array {
 
 impl_call_args_array!(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12);
 
+/// SMAP/PAN policy across a `cpu::guarded_call` frame.
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u64)]
+pub(crate) enum UserAccess {
+    /// Re-arm SMAP/PAN (`clac` / `PAN=1`) for NK internal thunks.
+    Disallow = 0,
+    /// Disarm SMAP/PAN (`stac` / `PAN=0`) for external driver callbacks.
+    Allow = 1,
+    /// Keep caller's SMAP/PAN state untouched (for leaf RTL exports entered
+    /// from driver context that need unwind cleanup while touching caller
+    /// memory; unwind handlers still run with SMAP/PAN armed).
+    Preserve = 2,
+}
+
 /// Stack packet forwarded through `cpu::guarded_call` to [`dispatch_many`].
 #[repr(C)]
 struct ManyArgs {
@@ -219,7 +233,7 @@ pub(crate) unsafe fn call(routine: usize, args: impl CallArgs, guard: &Guard) ->
             len: slice.len(),
             args: padded,
         };
-        // Route through `cpu::guarded_call(..., allow_user = false)` with
+        // Route through `cpu::guarded_call(..., UserAccess::Disallow)` with
         // `Guard::Builtin` (ignored by `guard_handler`) so SMAP/PAN is
         // re-armed when entered from driver context and restored on return.
         // SAFETY: verified inside `ntoskrnl.exe`; `pkt` and `guard` outlive the call.
@@ -228,7 +242,7 @@ pub(crate) unsafe fn call(routine: usize, args: impl CallArgs, guard: &Guard) ->
                 (dispatch_many as *const ()).addr(),
                 [core::ptr::from_ref(&pkt).to_reg(), 0, 0, 0],
                 core::ptr::from_ref(guard).cast(),
-                false,
+                UserAccess::Disallow,
             )
         };
     }
@@ -238,7 +252,14 @@ pub(crate) unsafe fn call(routine: usize, args: impl CallArgs, guard: &Guard) ->
         return with_guard_accounting(routine, guard, || {
             // SAFETY: per caller contract; the guard outlives the call and
             // external driver calls disarm SMAP/PAN across the callback.
-            unsafe { cpu::guarded_call(routine, buf, core::ptr::from_ref(guard).cast(), true) }
+            unsafe {
+                cpu::guarded_call(
+                    routine,
+                    buf,
+                    core::ptr::from_ref(guard).cast(),
+                    UserAccess::Allow,
+                )
+            }
         });
     }
     let mut padded = [0usize; 12];
@@ -250,14 +271,14 @@ pub(crate) unsafe fn call(routine: usize, args: impl CallArgs, guard: &Guard) ->
     };
     with_guard_accounting(routine, guard, || {
         // SAFETY: `pkt` and `guard` outlive the call; `dispatch_many` holds no
-        // Rust destructors and `allow_user = true` disarms SMAP/PAN across the
+        // Rust destructors and `UserAccess::Allow` disarms SMAP/PAN across the
         // driver callback.
         unsafe {
             cpu::guarded_call(
                 (dispatch_many as *const ()).addr(),
                 [core::ptr::from_ref(&pkt).to_reg(), 0, 0, 0],
                 core::ptr::from_ref(guard).cast(),
-                true,
+                UserAccess::Allow,
             )
         }
     })
@@ -341,13 +362,13 @@ fn call_nk_thunk<T>(thunk: extern "C" fn(&mut T), slot: &mut T, guard: &Guard) {
     with_guard_accounting(routine, guard, || {
         // SAFETY: `thunk` is a safe `extern "C" fn(&mut T)` and `slot` stays
         // live on this stack frame for the duration of the call; `guard`
-        // outlives the call and `allow_user = false` preserves SMAP/PAN.
+        // outlives the call and `UserAccess::Disallow` keeps SMAP/PAN armed.
         unsafe {
             cpu::guarded_call(
                 routine,
                 [slot_addr, 0, 0, 0],
                 core::ptr::from_ref(guard).cast(),
-                false,
+                UserAccess::Disallow,
             )
         }
     });
@@ -522,6 +543,21 @@ pub(crate) unsafe fn call_base<A: CallArgs>(
 /// RAII guards inside `guards` are marked SEH-covered for the duration of `work`.
 #[cfg_attr(feature = "unwind_audit", inline(never))]
 pub(crate) fn drop_on_unwind<G, R, F: FnOnce(&G) -> R>(guards: G, work: F) -> R {
+    drop_on_unwind_with(guards, work, UserAccess::Disallow)
+}
+
+/// Like [`drop_on_unwind`], but preserves the caller's SMAP/PAN state across
+/// `work` instead of re-arming it. Used by leaf RTL exports that allocate
+/// kernel pool/heap state while reading or writing caller-supplied memory
+/// inside a driver's `__try`. Unwind cleanup (`undo`) still runs with SMAP/PAN
+/// armed via the internal `guard_handler`.
+#[cfg_attr(feature = "unwind_audit", inline(never))]
+pub(crate) fn drop_on_unwind_preserving_user<G, R, F: FnOnce(&G) -> R>(guards: G, work: F) -> R {
+    drop_on_unwind_with(guards, work, UserAccess::Preserve)
+}
+
+#[cfg_attr(feature = "unwind_audit", inline(never))]
+fn drop_on_unwind_with<G, R, F: FnOnce(&G) -> R>(guards: G, work: F, user_access: UserAccess) -> R {
     struct Slot<G, F, R> {
         guards: core::cell::UnsafeCell<core::mem::ManuallyDrop<G>>,
         work: core::cell::Cell<Option<F>>,
@@ -629,13 +665,13 @@ pub(crate) fn drop_on_unwind<G, R, F: FnOnce(&G) -> R>(guards: G, work: F) -> R 
     let routine = (run::<G, F, R> as *const ()).addr();
     // SAFETY: `run` receives `slot_ptr` (the same raw pointer stored in
     // `guard.context`, with exposed provenance via `Reg::to_reg`), `slot`
-    // and `guard` outlive the call, and `allow_user = false` keeps SMAP/PAN armed.
+    // and `guard` outlive the call, and `user_access` selects SMAP/PAN policy.
     unsafe {
         cpu::guarded_call(
             routine,
             [slot_ptr.to_reg(), 0, 0, 0],
             core::ptr::from_ref(&guard).cast(),
-            false,
+            user_access,
         );
     }
     let before_thread = super::thread::live_guards();

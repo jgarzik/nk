@@ -184,12 +184,6 @@ driver may hand them user text inside `__try`; if a read of it raises, the
 block is never freed. `seh::drop_on_unwind` cannot cover the copy as it is,
 for it turns SMAP on for what it runs, which then may not read user memory.
 
-### `sscanf_s` loses its copies when a result cannot be stored
-
-`nk_sscanf_s` (`kernel/rtl/print.rs`) holds heap copies of the input and the
-format while it writes through the caller's pointers. If such a write to
-user memory raises, in a driver's `__try`, both are lost.
-
 ### An atom is added although its value cannot be stored
 
 `RtlAddAtomToAtomTable` and `RtlAddAtomToAtomTableEx` add the atom, or a

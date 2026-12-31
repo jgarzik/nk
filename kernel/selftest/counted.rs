@@ -348,12 +348,49 @@ fn crt_strings() -> Result<(), &'static str> {
             return Err("_vsnprintf did not report text that does not fit");
         }
     }
+    // `sscanf_s` must free its temporary input/format copies if writing a
+    // parsed output faults inside a driver's `__try`.
+    sscanf_fault_no_leak()?;
     // Microsoft's generator: its numbers are 15 bits wide, and two in a
     // row are not the same. The seed is the system's, so other callers
     // may have drawn from it.
     let (a, b) = (rand(), rand());
     if !(0..=0x7FFF).contains(&a) || !(0..=0x7FFF).contains(&b) || a == b {
         return Err("rand is not Microsoft's generator");
+    }
+    Ok(())
+}
+
+fn sscanf_fault_no_leak() -> Result<(), &'static str> {
+    use crate::arch::seh_test::nk_seh_try;
+    use crate::kcore::seh::{self, Guard};
+    use crate::memory::pool;
+
+    /// # Safety
+    /// Invoked inside `nk_seh_try` from driver context with SMAP/PAN disarmed.
+    unsafe extern "C" fn call_sscanf_fault(_: usize) {
+        let bad_dst = 0x0000_0000_0001_0000usize as *mut u32;
+        // SAFETY: intentional write fault into unmapped user memory caught by `nk_seh_try`.
+        let _ = unsafe { nk_variadic_sscanf_s(narrow(c"42"), narrow(c"%d"), bad_dst) };
+    }
+
+    extern "C" fn driver_try(_: usize) -> usize {
+        super::except::arm([super::except::ACCEPT, super::except::DECLINE]);
+        // SAFETY: `nk_seh_try` catches the access violation raised by `call_sscanf_fault`.
+        usize::from(
+            unsafe { nk_seh_try(call_sscanf_fault, 0, 0x55AA) } as u32
+                == STATUS_ACCESS_VIOLATION.cast_unsigned(),
+        )
+    }
+
+    let blocks_before = pool::usage().blocks;
+    // SAFETY: `driver_try` runs inside a guarded driver-context call and catches the fault.
+    let caught = unsafe { seh::call(driver_try as *const () as usize, [0; 4], &Guard::Nothing) };
+    if caught != 1 {
+        return Err("sscanf_s fault was not caught by driver __try");
+    }
+    if pool::usage().blocks != blocks_before {
+        return Err("sscanf_s leaked heap copies on user-output fault");
     }
     Ok(())
 }
