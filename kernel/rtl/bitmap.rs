@@ -108,6 +108,26 @@ pub(super) mod adapter {
             // SAFETY: `RawBits64::new` guarantees `ptr` covers `len_words` writable words.
             unsafe { self.ptr.wrapping_add(index).write_unaligned(value) }
         }
+
+        fn byte64(&self, index: usize) -> u8 {
+            assert!(
+                index / 8 < self.len_words,
+                "bitmap::RawBits64::byte64 index {index} out of bounds for {} words",
+                self.len_words
+            );
+            // SAFETY: `RawBits64::new` guarantees `ptr` covers `len_words` words.
+            unsafe { self.ptr.cast::<u8>().wrapping_add(index).read() }
+        }
+
+        fn set_byte64(&mut self, index: usize, value: u8) {
+            assert!(
+                index / 8 < self.len_words,
+                "bitmap::RawBits64::set_byte64 index {index} out of bounds for {} words",
+                self.len_words
+            );
+            // SAFETY: `RawBits64::new` guarantees `ptr` covers `len_words` writable words.
+            unsafe { self.ptr.cast::<u8>().wrapping_add(index).write(value) }
+        }
     }
 }
 

@@ -90,17 +90,27 @@ pub fn test<B: Bits + ?Sized>(bits: &B, index: u32) -> bool {
 /// `RtlClearBit`: make `count` bits from `start` equal `value`. The run
 /// is not held to the bitmap's size.
 pub fn set_run<B: Bits + ?Sized>(bits: &mut B, start: u32, count: u32, value: bool) {
-    let (mut at, end) = (u64::from(start), u64::from(start) + u64::from(count));
-    while at < end {
-        // The part of the run in this byte.
-        let low = (at % 8) as u32;
-        let width = (8 - low).min((end - at) as u32);
-        let mask = (((1u32 << width) - 1) << low) as u8;
-        let index = (at / 8) as usize;
+    for (index, mask) in run_bytes(start.into(), count.into()) {
         let byte = if mask == 0xFF { 0 } else { bits.byte(index) };
         bits.set_byte(index, if value { byte | mask } else { byte & !mask });
-        at += u64::from(width);
     }
+}
+
+/// The parts of a run of `count` bits from `start`, byte by byte: the
+/// index of each and the run's bits in it.
+fn run_bytes(start: u64, count: u64) -> impl Iterator<Item = (usize, u8)> {
+    let (mut at, mut left) = (start, count);
+    core::iter::from_fn(move || {
+        if left == 0 {
+            return None;
+        }
+        let low = at % 8;
+        let width = (8 - low).min(left);
+        let part = ((at / 8) as usize, (0xFF_u8 >> (8 - width)) << low);
+        at = at.wrapping_add(width);
+        left -= width;
+        Some(part)
+    })
 }
 
 /// The first index in `from..end` whose bit is `value`, or `end`.
@@ -456,6 +466,10 @@ pub trait Bits64 {
     fn word64(&self, index: usize) -> u64;
     /// Write the `index`th 64-bit word.
     fn set_word64(&mut self, index: usize, value: u64);
+    /// Read byte `index` of the buffer.
+    fn byte64(&self, index: usize) -> u8;
+    /// Write byte `index` of the buffer and no other.
+    fn set_byte64(&mut self, index: usize, value: u8);
 }
 
 impl Bits64 for [u64] {
@@ -465,6 +479,14 @@ impl Bits64 for [u64] {
     fn set_word64(&mut self, index: usize, value: u64) {
         self[index] = value;
     }
+    fn byte64(&self, index: usize) -> u8 {
+        self[index / 8].to_le_bytes()[index % 8]
+    }
+    fn set_byte64(&mut self, index: usize, value: u8) {
+        let mut word = self[index / 8].to_le_bytes();
+        word[index % 8] = value;
+        self[index / 8] = u64::from_le_bytes(word);
+    }
 }
 
 /// `RtlTestBitEx`: test bit `bit_number`.
@@ -472,7 +494,9 @@ pub fn test_ex<B: Bits64 + ?Sized>(bits: &B, bit_number: u64) -> bool {
     (bits.word64((bit_number >> 6) as usize) & (1u64 << (bit_number & 63))) != 0
 }
 
-/// `RtlSetBitEx`: set bit `bit_number`.
+/// `RtlSetBitEx`: set bit `bit_number`. Unlike the routines for a run of
+/// bits, this and [`clear_ex`] write the whole 64-bit word, as Windows
+/// does (the `width` lines of `oracle/user/rtl-more.txt`).
 pub fn set_ex<B: Bits64 + ?Sized>(bits: &mut B, bit_number: u64) {
     let idx = (bit_number >> 6) as usize;
     let w = bits.word64(idx) | (1u64 << (bit_number & 63));
@@ -493,11 +517,12 @@ pub fn fill_ex<B: Bits64 + ?Sized>(bits: &mut B, size: u64, value: bool) {
     set_run_ex(bits, 0, size.div_ceil(32) * 32, value);
 }
 
-/// `RtlSetBitsEx`, `RtlClearBitsEx`: make a run of bits `value`.
+/// `RtlSetBitsEx`, `RtlClearBitsEx`: make a run of bits `value`, writing
+/// the bytes that hold it and no others, as [`set_run`].
 pub fn set_run_ex<B: Bits64 + ?Sized>(bits: &mut B, start: u64, count: u64, value: bool) {
-    for (index, mask) in words_ex(start, count) {
-        let word = bits.word64(index);
-        bits.set_word64(index, if value { word | mask } else { word & !mask });
+    for (index, mask) in run_bytes(start, count) {
+        let byte = if mask == 0xFF { 0 } else { bits.byte64(index) };
+        bits.set_byte64(index, if value { byte | mask } else { byte & !mask });
     }
 }
 
@@ -581,11 +606,7 @@ pub fn copy_ex<S: Bits64 + ?Sized, D: Bits64 + ?Sized>(
 ) {
     let count = src_size.min(dst_size.saturating_sub(target_bit));
     for i in 0..count {
-        if test_ex(src, i) {
-            set_ex(dst, target_bit + i);
-        } else {
-            clear_ex(dst, target_bit + i);
-        }
+        set_run_ex(dst, target_bit + i, 1, test_ex(src, i));
     }
 }
 
@@ -677,9 +698,7 @@ pub fn find_clear_and_set_ex<B: Bits64 + ?Sized>(
     hint: u64,
 ) -> Option<u64> {
     let pos = find_run_ex(bits, size, count, hint, false)?;
-    for bit in pos..pos + count {
-        set_ex(bits, bit);
-    }
+    set_run_ex(bits, pos, count, true);
     Some(pos)
 }
 

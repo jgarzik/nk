@@ -64,28 +64,32 @@ pub fn format_ipv4(addr: [u8; 4], port_be: u16) -> ([u16; IPV4_TEXT_MAX], usize)
     (buf, pos)
 }
 
-/// Parse an IPv4 address from UTF-16 text.
+/// The value of `unit` as a digit in `radix`.
+fn digit(unit: u16, radix: u32) -> Option<u32> {
+    char::from_u32(unit.into())?.to_digit(radix)
+}
+
+/// Parse an IPv4 address from UTF-16 text: `units` gives the unit at an
+/// index, and 0 at the end of the text, past which it is not asked.
 /// Returns `Ok((addr, consumed_units))` or `Err(stopped_at_units)`.
 ///
 /// With `strict == true`, requires 4 decimal octets (`0..=255`, no leading
 /// zeros except `"0"`). With `strict == false`, accepts 1–4 parts in decimal,
 /// octal (`0...`), or hex (`0x...`) per `RtlIpv4StringToAddressW`.
-pub fn parse_ipv4(units: &[u16], strict: bool) -> Result<([u8; 4], usize), usize> {
+pub fn parse_ipv4(units: impl Fn(usize) -> u16, strict: bool) -> Result<([u8; 4], usize), usize> {
+    const DOT: u16 = b'.' as u16;
     let mut parts = [0u64; 4];
     let mut count = 0usize;
     let mut i = 0usize;
     loop {
-        if i >= units.len() {
-            return Err(i);
-        }
         let mut base = 10;
-        if units[i] == u16::from(b'0') {
-            match units.get(i + 1) {
-                Some(0x58 | 0x78) => {
+        if units(i) == u16::from(b'0') {
+            match units(i + 1) {
+                0x58 | 0x78 => {
                     base = 16;
                     i += 2;
                 }
-                Some(0x30..=0x39) => {
+                0x30..=0x39 => {
                     base = 8;
                     i += 1;
                 }
@@ -97,23 +101,12 @@ pub fn parse_ipv4(units: &[u16], strict: bool) -> Result<([u8; 4], usize), usize
         }
         let digit_start = i;
         let mut val = 0u64;
-        while i < units.len() {
-            let d = match units[i] {
-                c if (u16::from(b'0')..=u16::from(b'9')).contains(&c) => {
-                    u64::from(c - u16::from(b'0'))
-                }
-                c if base == 16 && (u16::from(b'a')..=u16::from(b'f')).contains(&c) => {
-                    u64::from(c - u16::from(b'a') + 10)
-                }
-                c if base == 16 && (u16::from(b'A')..=u16::from(b'F')).contains(&c) => {
-                    u64::from(c - u16::from(b'A') + 10)
-                }
-                _ => break,
-            };
+        // An 8 or a 9 in an octal number is an error, not its end.
+        while let Some(d) = digit(units(i), base.max(10)) {
             if d >= base {
                 return Err(i);
             }
-            val = val.saturating_mul(base).saturating_add(d);
+            val = val * u64::from(base) + u64::from(d);
             if val > u64::from(u32::MAX) {
                 return Err(i);
             }
@@ -121,12 +114,11 @@ pub fn parse_ipv4(units: &[u16], strict: bool) -> Result<([u8; 4], usize), usize
         }
         if i == digit_start {
             // A `.` in a number's place is passed over.
-            let dot = units.get(i) == Some(&u16::from(b'.'));
-            return Err(i + usize::from(dot));
+            return Err(i + usize::from(units(i) == DOT));
         }
         parts[count] = val;
         count += 1;
-        if units.get(i) != Some(&u16::from(b'.')) {
+        if units(i) != DOT {
             break;
         }
         if count == 4 {
@@ -254,19 +246,17 @@ pub fn format_ipv6(addr: [u8; 16], scope_id: u32, port_be: u16) -> ([u16; IPV6_T
     (buf, pos)
 }
 
-/// Parse the IPv6 address at the start of `units`: the address and how many
-/// units it takes. What follows an address that is whole is not looked at.
+/// Parse the IPv6 address at the start of the text `units` gives, as for
+/// [`parse_ipv4`]: the address and how many units it takes. What follows an address that is whole is not looked at.
 /// The error is where the text stopped being one. It is `None`, and Windows
 /// leaves the caller's terminator alone, for a number too large that has
 /// after it the separator the next number would follow
 /// (`oracle/user/rtl-more.txt`).
-pub fn parse_ipv6(units: &[u16]) -> Result<([u8; 16], usize), Option<usize>> {
+pub fn parse_ipv6(units: impl Fn(usize) -> u16) -> Result<([u8; 16], usize), Option<usize>> {
     const COLON: u16 = b':' as u16;
-    let is = |at: usize, unit: u16| units.get(at) == Some(&unit);
     let digits = |from: usize, radix: u32| {
-        let rest = units.get(from..).unwrap_or_default().iter();
-        rest.take_while(|&&unit| char::from_u32(unit.into()).is_some_and(|c| c.is_digit(radix)))
-            .count()
+        let is_digit = |&at: &usize| digit(units(at), radix).is_some();
+        (from..).take_while(is_digit).count()
     };
     let mut groups = [0u16; 8];
     let mut count = 0;
@@ -275,8 +265,8 @@ pub fn parse_ipv6(units: &[u16]) -> Result<([u8; 16], usize), Option<usize>> {
     let mut gap = None;
     let mut room = 8;
     let mut i = 0;
-    if is(0, COLON) {
-        if !is(1, COLON) {
+    if units(0) == COLON {
+        if units(1) != COLON {
             return Err(Some(0));
         }
         (gap, room, i) = (Some(0), 6, 2);
@@ -290,8 +280,8 @@ pub fn parse_ipv6(units: &[u16]) -> Result<([u8; 16], usize), Option<usize>> {
             }
             return Err(Some(i));
         }
-        if room >= 2 && digits(i, 10) == length && is(i + length, b'.'.into()) {
-            let (address, end) = parse_ipv4_tail(units, i, digits)?;
+        if room >= 2 && digits(i, 10) == length && units(i + length) == u16::from(b'.') {
+            let (address, end) = parse_ipv4_tail(&units, i)?;
             groups[count] = u16::from_be_bytes([address[0], address[1]]);
             groups[count + 1] = u16::from_be_bytes([address[2], address[3]]);
             count += 2;
@@ -301,19 +291,18 @@ pub fn parse_ipv6(units: &[u16]) -> Result<([u8; 16], usize), Option<usize>> {
         }
         let end = i + length;
         if length > 4 {
-            return Err((room == 1 || !is(end, COLON)).then_some(end));
+            return Err((room == 1 || units(end) != COLON).then_some(end));
         }
-        groups[count] = units[i..end].iter().fold(0, |value, &unit| {
-            let digit = char::from_u32(unit.into()).and_then(|c| c.to_digit(16));
-            value << 4 | digit.unwrap_or(0) as u16
+        groups[count] = (i..end).fold(0, |value, at| {
+            value << 4 | digit(units(at), 16).unwrap_or(0) as u16
         });
         count += 1;
         room -= 1;
         i = end;
-        if room == 0 || !is(i, COLON) {
+        if room == 0 || units(i) != COLON {
             break;
         }
-        after_gap = is(i + 1, COLON);
+        after_gap = units(i + 1) == COLON;
         if !after_gap {
             i += 1;
         } else if gap.is_some() {
@@ -342,22 +331,21 @@ pub fn parse_ipv6(units: &[u16]) -> Result<([u8; 16], usize), Option<usize>> {
 /// The IPv4 address that ends an IPv6 one, from unit `i` on: four numbers of
 /// one to three digits, all decimal. The results are [`parse_ipv6`]'s.
 fn parse_ipv4_tail(
-    units: &[u16],
+    units: impl Fn(usize) -> u16,
     mut i: usize,
-    digits: impl Fn(usize, u32) -> usize,
 ) -> Result<([u8; 4], usize), Option<usize>> {
     let mut address = [0u8; 4];
     for (at, octet) in address.iter_mut().enumerate() {
         let start = i;
-        i += digits(i, 10);
+        let mut value = 0u32;
+        while let Some(digit) = digit(units(i), 10) {
+            value = value.saturating_mul(10).saturating_add(digit);
+            i += 1;
+        }
         if i == start {
             return Err(Some(i));
         }
-        let more = at < 3 && units.get(i) == Some(&u16::from(b'.'));
-        let value = units[start..i].iter().fold(0u32, |value, &unit| {
-            let digit = u32::from(unit - u16::from(b'0'));
-            value.saturating_mul(10).saturating_add(digit)
-        });
+        let more = at < 3 && units(i) == u16::from(b'.');
         *octet = match u8::try_from(value) {
             Ok(value) if i - start <= 3 => value,
             _ => return Err((!more).then_some(i)),
@@ -371,68 +359,49 @@ fn parse_ipv4_tail(
     Ok((address, i))
 }
 
-/// Parse an unsigned 16-bit port number (decimal or `0x` hex) into big-endian
-/// network byte order, matching Windows `RtlIpv{4,6}StringToAddressExW`.
-fn parse_port_be(units: &[u16]) -> Option<u16> {
-    if units.is_empty() {
-        return None;
+/// Parse an unsigned 16-bit port number (decimal or `0x` hex) from unit `i`
+/// to the end of the text into big-endian network byte order, matching
+/// Windows `RtlIpv{4,6}StringToAddressExW`.
+fn parse_port_be(units: impl Fn(usize) -> u16, mut i: usize) -> Option<u16> {
+    let mut radix = 10;
+    if units(i) == u16::from(b'0') && matches!(units(i + 1), 0x58 | 0x78) {
+        radix = 16;
+        i += 2;
     }
-    let (radix, digits) = if units.len() > 2
-        && units[0] == u16::from(b'0')
-        && (units[1] == u16::from(b'x') || units[1] == u16::from(b'X'))
-    {
-        (16u32, &units[2..])
-    } else {
-        (10u32, units)
-    };
-    if digits.is_empty() {
-        return None;
-    }
+    let start = i;
     let mut val = 0u32;
-    for &u in digits {
-        let d = match u {
-            0x30..=0x39 => u32::from(u - 0x30),
-            0x41..=0x46 if radix == 16 => u32::from(u - 0x41 + 10),
-            0x61..=0x66 if radix == 16 => u32::from(u - 0x61 + 10),
-            _ => return None,
-        };
-        val = val.checked_mul(radix)?.checked_add(d)?;
+    while units(i) != 0 {
+        val = val * radix + digit(units(i), radix)?;
         if val > u32::from(u16::MAX) {
             return None;
         }
+        i += 1;
     }
-    Some((val as u16).to_be())
+    (i > start).then_some((val as u16).to_be())
 }
 
 /// `RtlIpv4StringToAddressExW`: parse `a.b.c.d[:port]` into `(addr, port_be)`.
-pub fn parse_ipv4_ex(units: &[u16], strict: bool) -> Option<([u8; 4], u16)> {
-    let (addr, used) = parse_ipv4(units, strict).ok()?;
-    if used == units.len() {
-        return Some((addr, 0));
-    }
-    if units[used] == u16::from(b':') {
-        let port = parse_port_be(&units[used + 1..])?;
-        Some((addr, port))
-    } else {
-        None
-    }
+pub fn parse_ipv4_ex(units: impl Fn(usize) -> u16, strict: bool) -> Option<([u8; 4], u16)> {
+    let (addr, used) = parse_ipv4(&units, strict).ok()?;
+    let port = match units(used) {
+        0 => 0,
+        0x3A => parse_port_be(&units, used + 1)?,
+        _ => return None,
+    };
+    Some((addr, port))
 }
 
 /// `RtlIpv6StringToAddressExW`: parse `addr[%scope]` or `[addr[%scope]][:port]`
 /// into `(addr, scope_id, port_be)`.
-pub fn parse_ipv6_ex(units: &[u16]) -> Option<([u8; 16], u32, u16)> {
-    if units.is_empty() {
-        return None;
-    }
-    let bracketed = units[0] == u16::from(b'[');
-    let inner = if bracketed { &units[1..] } else { units };
+pub fn parse_ipv6_ex(units: impl Fn(usize) -> u16) -> Option<([u8; 16], u32, u16)> {
+    let bracketed = units(0) == u16::from(b'[');
+    let inner = |at: usize| units(at + usize::from(bracketed));
     let (addr, mut pos) = parse_ipv6(inner).ok()?;
     let mut scope_id = 0u32;
-    if pos < inner.len() && inner[pos] == u16::from(b'%') {
+    if inner(pos) == u16::from(b'%') {
         pos += 1;
         let start = pos;
-        while pos < inner.len() && (0x30..=0x39).contains(&inner[pos]) {
-            let d = u32::from(inner[pos] - 0x30);
+        while let Some(d) = digit(inner(pos), 10) {
             scope_id = scope_id.checked_mul(10)?.checked_add(d)?;
             pos += 1;
         }
@@ -442,17 +411,16 @@ pub fn parse_ipv6_ex(units: &[u16]) -> Option<([u8; 16], u32, u16)> {
     }
     let mut port = 0u16;
     if bracketed {
-        if pos >= inner.len() || inner[pos] != u16::from(b']') {
+        if inner(pos) != u16::from(b']') {
             return None;
         }
         pos += 1;
-        if pos < inner.len() {
-            if inner[pos] != u16::from(b':') {
-                return None;
-            }
-            port = parse_port_be(&inner[pos + 1..])?;
-        }
-    } else if pos != inner.len() {
+        port = match inner(pos) {
+            0 => 0,
+            0x3A => parse_port_be(inner, pos + 1)?,
+            _ => return None,
+        };
+    } else if inner(pos) != 0 {
         return None;
     }
     Some((addr, scope_id, port))
@@ -519,6 +487,11 @@ mod tests {
         s.encode_utf16().collect()
     }
 
+    /// A text as the parsers are given one; asked past its end, it panics.
+    fn t(s: &str) -> impl Fn(usize) -> u16 {
+        |at| (s.bytes().chain([0]).nth(at)).expect("past the end").into()
+    }
+
     fn s(u: &[u16]) -> String {
         String::from_utf16_lossy(u)
     }
@@ -531,17 +504,14 @@ mod tests {
         assert_eq!(s(&buf[..len]), "127.0.0.1:8080");
 
         assert_eq!(
-            parse_ipv4(&w("192.168.1.42/24"), true),
+            parse_ipv4(t("192.168.1.42/24"), true),
             Ok(([192, 168, 1, 42], 12))
         );
-        assert!(parse_ipv4(&w("010.0.0.1"), true).is_err());
-        assert_eq!(parse_ipv4(&w("010.0.0.1"), false), Ok(([8, 0, 0, 1], 9)));
-        assert_eq!(
-            parse_ipv4(&w("0x7f000001"), false),
-            Ok(([127, 0, 0, 1], 10))
-        );
-        assert!(parse_ipv4(&w("127.1"), true).is_err());
-        assert_eq!(parse_ipv4(&w("127.1"), false), Ok(([127, 0, 0, 1], 5)));
+        assert!(parse_ipv4(t("010.0.0.1"), true).is_err());
+        assert_eq!(parse_ipv4(t("010.0.0.1"), false), Ok(([8, 0, 0, 1], 9)));
+        assert_eq!(parse_ipv4(t("0x7f000001"), false), Ok(([127, 0, 0, 1], 10)));
+        assert!(parse_ipv4(t("127.1"), true).is_err());
+        assert_eq!(parse_ipv4(t("127.1"), false), Ok(([127, 0, 0, 1], 5)));
     }
 
     #[test]
@@ -565,7 +535,7 @@ mod tests {
         for &(addr, expected) in cases {
             let (buf, len) = format_ipv6(addr, 0, 0);
             assert_eq!(s(&buf[..len]), expected);
-            let (parsed, used) = parse_ipv6(&w(expected)).unwrap();
+            let (parsed, used) = parse_ipv6(t(expected)).unwrap();
             assert_eq!((parsed, used), (addr, expected.len()));
         }
         let (buf, len) = format_ipv6(
@@ -596,95 +566,95 @@ mod tests {
     #[test]
     fn ipv4_and_ipv6_ex_parse_ports_and_scopes() {
         assert_eq!(
-            parse_ipv4_ex(&w("10.0.2.15"), true),
+            parse_ipv4_ex(t("10.0.2.15"), true),
             Some(([10, 0, 2, 15], 0))
         );
         assert_eq!(
-            parse_ipv4_ex(&w("10.0.2.15:8080"), true),
+            parse_ipv4_ex(t("10.0.2.15:8080"), true),
             Some(([10, 0, 2, 15], 8080u16.to_be()))
         );
         assert_eq!(
-            parse_ipv4_ex(&w("10.0.2.15:0x1F90"), true),
+            parse_ipv4_ex(t("10.0.2.15:0x1F90"), true),
             Some(([10, 0, 2, 15], 8080u16.to_be()))
         );
-        assert!(parse_ipv4_ex(&w("10.0.2.15:99999"), true).is_none());
-        assert!(parse_ipv4_ex(&w("10.0.2.15/24"), true).is_none());
+        assert!(parse_ipv4_ex(t("10.0.2.15:99999"), true).is_none());
+        assert!(parse_ipv4_ex(t("10.0.2.15/24"), true).is_none());
 
         let mut want6 = [0u8; 16];
         want6[0] = 0xfe;
         want6[1] = 0x80;
         want6[15] = 1;
-        assert_eq!(parse_ipv6_ex(&w("fe80::1")), Some((want6, 0, 0)));
-        assert_eq!(parse_ipv6_ex(&w("fe80::1%7")), Some((want6, 7, 0)));
+        assert_eq!(parse_ipv6_ex(t("fe80::1")), Some((want6, 0, 0)));
+        assert_eq!(parse_ipv6_ex(t("fe80::1%7")), Some((want6, 7, 0)));
         assert_eq!(
-            parse_ipv6_ex(&w("[fe80::1%7]:443")),
+            parse_ipv6_ex(t("[fe80::1%7]:443")),
             Some((want6, 7, 443u16.to_be()))
         );
         assert_eq!(
-            parse_ipv6_ex(&w("[::1]:53")),
+            parse_ipv6_ex(t("[::1]:53")),
             Some((
                 [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
                 0,
                 53u16.to_be()
             ))
         );
-        assert!(parse_ipv6_ex(&w("[fe80::1")).is_none());
-        assert!(parse_ipv6_ex(&w("fe80::1%")).is_none());
-        assert!(parse_ipv6_ex(&w("")).is_none());
-        assert!(parse_ipv6_ex(&w("[::1]junk")).is_none());
-        assert!(parse_ipv6_ex(&w("fe80::1/64")).is_none());
-        assert!(parse_ipv4_ex(&w("10.0.2.15:"), true).is_none());
+        assert!(parse_ipv6_ex(t("[fe80::1")).is_none());
+        assert!(parse_ipv6_ex(t("fe80::1%")).is_none());
+        assert!(parse_ipv6_ex(t("")).is_none());
+        assert!(parse_ipv6_ex(t("[::1]junk")).is_none());
+        assert!(parse_ipv6_ex(t("fe80::1/64")).is_none());
+        assert!(parse_ipv4_ex(t("10.0.2.15:"), true).is_none());
         assert_eq!(
-            parse_ipv4_ex(&w("10.0.2.15:0x1f90"), true),
+            parse_ipv4_ex(t("10.0.2.15:0x1f90"), true),
             Some(([10, 0, 2, 15], 8080u16.to_be()))
         );
-        assert!(parse_ipv4_ex(&w("10.0.2.15:80a"), true).is_none());
+        assert!(parse_ipv4_ex(t("10.0.2.15:80a"), true).is_none());
     }
 
     #[test]
     fn ipv4_ipv6_and_altitude_edge_cases() {
         // IPv4: empty, trailing dot, uppercase hex, bad octal digit, overflow, 3-part, 2/3/4-part range errors.
-        assert!(parse_ipv4(&w(""), true).is_err());
-        assert!(parse_ipv4(&w("1.2.3.4."), true).is_err());
+        assert!(parse_ipv4(t(""), true).is_err());
+        assert!(parse_ipv4(t("1.2.3.4."), true).is_err());
         assert_eq!(
-            parse_ipv4(&w("0xAB.0.0.1"), false),
+            parse_ipv4(t("0xAB.0.0.1"), false),
             Ok(([0xAB, 0, 0, 1], 10))
         );
-        assert!(parse_ipv4(&w("08.0.0.1"), false).is_err());
-        assert!(parse_ipv4(&w("4294967296"), false).is_err());
-        assert!(parse_ipv4(&w("0x"), false).is_err());
-        assert!(parse_ipv4(&w("256.1"), false).is_err());
-        assert!(parse_ipv4(&w("1.16777216"), false).is_err());
-        assert_eq!(parse_ipv4(&w("10.1.258"), false), Ok(([10, 1, 1, 2], 8)));
-        assert!(parse_ipv4(&w("10.1.70000"), false).is_err());
-        assert!(parse_ipv4(&w("256.0.0.1"), true).is_err());
+        assert!(parse_ipv4(t("08.0.0.1"), false).is_err());
+        assert!(parse_ipv4(t("4294967296"), false).is_err());
+        assert!(parse_ipv4(t("0x"), false).is_err());
+        assert!(parse_ipv4(t("256.1"), false).is_err());
+        assert!(parse_ipv4(t("1.16777216"), false).is_err());
+        assert_eq!(parse_ipv4(t("10.1.258"), false), Ok(([10, 1, 1, 2], 8)));
+        assert!(parse_ipv4(t("10.1.70000"), false).is_err());
+        assert!(parse_ipv4(t("256.0.0.1"), true).is_err());
 
         // IPv6: leading single colon, full embedded IPv4 (no ::), uppercase hex,
         // :: followed by non-hex, bad group, >4 hex digits, 8 groups + ':',
         // trailing single ':', wrong group count.
-        assert_eq!(parse_ipv6(&w(":1::2")), Err(Some(0)));
+        assert_eq!(parse_ipv6(t(":1::2")), Err(Some(0)));
         assert_eq!(
-            parse_ipv6(&w("0:0:0:0:0:ffff:10.0.2.15")),
+            parse_ipv6(t("0:0:0:0:0:ffff:10.0.2.15")),
             Ok(([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 10, 0, 2, 15], 24))
         );
         assert_eq!(
-            parse_ipv6(&w("FE80::ABCD")),
+            parse_ipv6(t("FE80::ABCD")),
             Ok((
                 [0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xab, 0xcd],
                 10
             ))
         );
-        assert_eq!(parse_ipv6(&w("::/64")), Ok(([0; 16], 2)));
-        assert!(parse_ipv6(&w("1:g")).is_err());
-        assert!(parse_ipv6(&w("12345::1")).is_err());
-        assert!(parse_ipv6(&w("1:2:")).is_err());
-        assert!(parse_ipv6(&w("1:2:3")).is_err());
+        assert_eq!(parse_ipv6(t("::/64")), Ok(([0; 16], 2)));
+        assert!(parse_ipv6(t("1:g")).is_err());
+        assert!(parse_ipv6(t("12345::1")).is_err());
+        assert!(parse_ipv6(t("1:2:")).is_err());
+        assert!(parse_ipv6(t("1:2:3")).is_err());
         // 8 full groups stop at trailing ':'.
         let full = "1:2:3:4:5:6:7:8:9";
-        let (addr, used) = parse_ipv6(&w(full)).unwrap();
+        let (addr, used) = parse_ipv6(t(full)).unwrap();
         assert_eq!(used, 15);
         assert_eq!(addr[15], 8);
-        let (addr2, used2) = parse_ipv6(&w("1:2:3:4:5:6:7:8/64")).unwrap();
+        let (addr2, used2) = parse_ipv6(t("1:2:3:4:5:6:7:8/64")).unwrap();
         assert_eq!(used2, 15);
         assert_eq!(addr2, addr);
 

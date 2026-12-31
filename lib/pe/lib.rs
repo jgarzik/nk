@@ -1020,7 +1020,7 @@ pub fn nt_header_place(dos: &[u8; 0x40], size: Option<u64>) -> Option<usize> {
 
 /// Validate DOS + `PE\0\0` signatures and return the byte offset of
 /// `IMAGE_NT_HEADERS` (`e_lfanew`) inside `bytes`, matching
-/// `RtlImageNtHeader` (`0x40 <= e_lfanew < 0x1000_0000`).
+/// `RtlImageNtHeader` (`e_lfanew` < [`NT_HEADER_LIMIT`]).
 pub fn nt_header_offset(bytes: &[u8]) -> Option<usize> {
     if bytes.get(..2) != Some(b"MZ") {
         return None;
@@ -1068,6 +1068,10 @@ pub fn directory_entry_offset(
         return None;
     }
     if mapped_as_image {
+        return Some((rva as usize, dir_size));
+    }
+    // The headers lie in the file as they do in memory.
+    if rva < u32_at(bytes, opt.checked_add(60)?).ok()? {
         return Some((rva as usize, dir_size));
     }
     // Raw file mapping: translate RVA via section headers.

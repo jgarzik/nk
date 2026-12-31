@@ -980,3 +980,46 @@ fn headers_are_found_where_windows_finds_them() {
     }
     assert!(lines > 200);
 }
+
+/// The `RtlImageDirectoryEntryToData` lines of `oracle/user/rtl-more.txt`.
+#[test]
+fn directories_are_found_where_windows_finds_them() {
+    let transcript = include_str!("../../oracle/user/rtl-more.txt");
+    let mut lines = 0;
+    for line in transcript.lines().filter(|l| l.starts_with("directory ")) {
+        let (call, windows) = line.split_once(" = ").unwrap();
+        let args: Vec<&str> = call.split(' ').collect();
+        let (kind, mapped) = (args[1], args[3] == "1");
+        let at = usize::from_str_radix(args[2], 16).unwrap();
+        let optional = at + 24;
+        let mut image = vec![0u8; 0x2000];
+        let mut put = |at: usize, value: u32, size: usize| {
+            image[at..at + size].copy_from_slice(&value.to_le_bytes()[..size]);
+        };
+        put(at + 4, 0x8664, 2);
+        put(at + 20, 240, 2);
+        put(optional, 0x20B, 2);
+        put(optional + 56, 0x2000, 4);
+        put(optional + 60, 0x400, 4);
+        put(optional + 108, if kind == "few" { 1 } else { 16 }, 4);
+        if kind != "empty" {
+            put(optional + 120, 0x300, 4);
+            put(optional + 124, 0x30, 4);
+        }
+        if kind != "no_mz" {
+            put(0, 0x5A4D, 2);
+        }
+        put(0x3C, at as u32, 4);
+        if kind != "unsigned" {
+            put(at, 0x4550, 4);
+        }
+        // Without one, the caller's size keeps what it had.
+        let answer = match directory_entry_offset(&image, mapped, 1) {
+            Some((offset, size)) => format!("{offset:x} {size:x}"),
+            None => String::from("- eeeeeeee"),
+        };
+        assert_eq!(answer, windows, "{line}");
+        lines += 1;
+    }
+    assert_eq!(lines, 40);
+}

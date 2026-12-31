@@ -359,7 +359,8 @@ pub(crate) unsafe extern "C" fn RtlImageNtHeader(base: *mut c_void) -> *mut c_vo
 /// [`RtlImageDirectoryEntryToData`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntimage/nf-ntimage-rtlimagedirectoryentrytodata):
 /// return a pointer to data directory `directory_entry` inside PE image
 /// `base` (either mapped at virtual RVA when `mapped_as_image != 0`, or raw
-/// file layout when `0`) and write its byte size to `*size`.
+/// file layout when `0`) and write its byte size to `*size`, which is left
+/// alone when there is no such directory (`oracle/user/rtl-more.txt`).
 ///
 /// # Safety
 /// `base` points to a readable PE image; `size` is writable.
@@ -369,10 +370,6 @@ pub(crate) unsafe extern "C" fn RtlImageDirectoryEntryToData(
     directory_entry: u16,
     size: *mut u32,
 ) -> *mut c_void {
-    if !size.is_null() {
-        // SAFETY: per the contract.
-        unsafe { size.write_unaligned(0) };
-    }
     if base.is_null() {
         return core::ptr::null_mut();
     }
@@ -399,13 +396,10 @@ pub(crate) unsafe extern "C" fn RtlImageDirectoryEntryToData(
     let bytes = base.cast::<u8>();
     // SAFETY: per the contract, 64-byte DOS header is readable at `base`.
     let dos = unsafe { bytes.cast::<[u8; 0x40]>().read_unaligned() };
-    if dos[0] != b'M' || dos[1] != b'Z' {
+    let place = nk_pe::nt_header_place(&dos, None);
+    let Some(lfanew) = place.filter(|&at| at <= MAX_PE_HEADER_BYTES) else {
         return core::ptr::null_mut();
-    }
-    let lfanew = u32::from_le_bytes([dos[0x3C], dos[0x3D], dos[0x3E], dos[0x3F]]) as usize;
-    if !(0x40..=MAX_PE_HEADER_BYTES).contains(&lfanew) {
-        return core::ptr::null_mut();
-    }
+    };
     // SAFETY: `lfanew` points to COFF header (`PE\0\0` + 20-byte file header).
     let coff = unsafe {
         bytes

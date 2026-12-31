@@ -8,45 +8,41 @@ use nk_ntabi::io::UNICODE_STRING;
 use nk_ntabi::status::{NTSTATUS, STATUS_INVALID_PARAMETER, STATUS_SUCCESS};
 use nk_rtl::ip;
 
-/// Maximum UTF-16 input scanned for an IP address literal.
-const MAX_IP_SCAN: usize = 128;
-
-/// Copy up to `MAX_IP_SCAN` UTF-16 units up to NUL from a caller string.
+/// The caller's text as `nk_rtl::ip` reads it: a unit at a time, where it
+/// lies, and nothing past its terminator.
 ///
 /// # Safety
-/// `s` points to a NUL-terminated UTF-16 string.
-unsafe fn scan_wstr(s: *const u16) -> ([u16; MAX_IP_SCAN], usize) {
-    let mut buf = [0u16; MAX_IP_SCAN];
-    let mut len = 0;
-    while len < MAX_IP_SCAN {
-        // SAFETY: caller guarantees `s` is a readable NUL-terminated UTF-16 string.
-        let ch = unsafe { s.wrapping_add(len).read_unaligned() };
-        if ch == 0 {
-            break;
-        }
-        buf[len] = ch;
-        len += 1;
-    }
-    (buf, len)
+/// `s` points to a NUL-terminated string that outlives the result.
+unsafe fn text<T: Copy + Into<u16>>(s: *const T) -> impl Fn(usize) -> u16 {
+    // SAFETY: the parsers ask for no unit past the terminator.
+    move |at| unsafe { s.wrapping_add(at).read_unaligned() }.into()
 }
 
-/// [`scan_wstr`] for a string of bytes.
+/// Store what a parser made of the string `s`.
 ///
 /// # Safety
-/// `s` points to a NUL-terminated string.
-unsafe fn scan_str(s: *const u8) -> ([u16; MAX_IP_SCAN], usize) {
-    let mut buf = [0u16; MAX_IP_SCAN];
-    let mut len = 0;
-    while len < MAX_IP_SCAN {
-        // SAFETY: the caller guarantees a terminator.
-        let ch = unsafe { s.wrapping_add(len).read() };
-        if ch == 0 {
-            break;
+/// `addr` is writable; `terminator` is null or writable.
+unsafe fn store_parsed<T, const N: usize>(
+    s: *const T,
+    parsed: Result<([u8; N], usize), Option<usize>>,
+    terminator: *mut *const T,
+    addr: *mut [u8; N],
+) -> NTSTATUS {
+    let (stopped, status) = match parsed {
+        Ok((bytes, used)) => {
+            // SAFETY: per the contract.
+            unsafe { addr.write_unaligned(bytes) };
+            (Some(used), STATUS_SUCCESS)
         }
-        buf[len] = u16::from(ch);
-        len += 1;
+        Err(stopped) => (stopped, STATUS_INVALID_PARAMETER),
+    };
+    if let Some(stopped) = stopped
+        && !terminator.is_null()
+    {
+        // SAFETY: not null, so writable per the contract.
+        unsafe { terminator.write_unaligned(s.wrapping_add(stopped)) };
     }
-    (buf, len)
+    status
 }
 
 /// Store the text of an address, which is ASCII, and its terminator;
@@ -110,22 +106,9 @@ pub(crate) unsafe extern "C" fn RtlIpv6StringToAddressA(
         return STATUS_INVALID_PARAMETER;
     }
     // SAFETY: the caller guarantees `s` is NUL-terminated.
-    let (buf, len) = unsafe { scan_str(s) };
-    let (stopped, status) = match ip::parse_ipv6(&buf[..len]) {
-        Ok((bytes, used)) => {
-            // SAFETY: the caller guarantees `addr` is writable.
-            unsafe { addr.write_unaligned(bytes) };
-            (Some(used), STATUS_SUCCESS)
-        }
-        Err(stopped) => (stopped, STATUS_INVALID_PARAMETER),
-    };
-    if let Some(stopped) = stopped
-        && !terminator.is_null()
-    {
-        // SAFETY: the caller guarantees a non-null `terminator` is writable.
-        unsafe { terminator.write_unaligned(s.wrapping_add(stopped)) };
-    }
-    status
+    let parsed = ip::parse_ipv6(unsafe { text(s) });
+    // SAFETY: per the contract.
+    unsafe { store_parsed(s, parsed, terminator, addr) }
 }
 
 /// [`RtlIpv4AddressToStringW`](https://learn.microsoft.com/en-us/windows/win32/api/ip2string/nf-ip2string-rtlipv4addresstostringw):
@@ -209,26 +192,10 @@ pub(crate) unsafe extern "C" fn RtlIpv4StringToAddressW(
         }
         return STATUS_INVALID_PARAMETER;
     }
+    // SAFETY: the caller guarantees `s` is NUL-terminated.
+    let parsed = ip::parse_ipv4(unsafe { text(s) }, strict != 0).map_err(Some);
     // SAFETY: per the contract.
-    let (buf, len) = unsafe { scan_wstr(s) };
-    match ip::parse_ipv4(&buf[..len], strict != 0) {
-        Ok((bytes, used)) => {
-            // SAFETY: caller guarantees `addr` is writable.
-            unsafe { addr.write_unaligned(bytes) };
-            if !terminator.is_null() {
-                // SAFETY: caller guarantees non-null `terminator` is writable.
-                unsafe { terminator.write_unaligned(s.wrapping_add(used)) };
-            }
-            STATUS_SUCCESS
-        }
-        Err(stopped) => {
-            if !terminator.is_null() {
-                // SAFETY: caller guarantees non-null `terminator` is writable.
-                unsafe { terminator.write_unaligned(s.wrapping_add(stopped)) };
-            }
-            STATUS_INVALID_PARAMETER
-        }
-    }
+    unsafe { store_parsed(s, parsed, terminator, addr) }
 }
 
 /// [`RtlIpv4StringToAddressA`](https://learn.microsoft.com/en-us/windows/win32/api/ip2string/nf-ip2string-rtlipv4stringtoaddressa):
@@ -250,25 +217,9 @@ pub(crate) unsafe extern "C" fn RtlIpv4StringToAddressA(
         return STATUS_INVALID_PARAMETER;
     }
     // SAFETY: the caller guarantees `s` is NUL-terminated.
-    let (buf, len) = unsafe { scan_str(s) };
-    match ip::parse_ipv4(&buf[..len], strict != 0) {
-        Ok((bytes, used)) => {
-            // SAFETY: caller guarantees `addr` is writable.
-            unsafe { addr.write_unaligned(bytes) };
-            if !terminator.is_null() {
-                // SAFETY: caller guarantees non-null `terminator` is writable.
-                unsafe { terminator.write_unaligned(s.wrapping_add(used)) };
-            }
-            STATUS_SUCCESS
-        }
-        Err(stopped) => {
-            if !terminator.is_null() {
-                // SAFETY: caller guarantees non-null `terminator` is writable.
-                unsafe { terminator.write_unaligned(s.wrapping_add(stopped)) };
-            }
-            STATUS_INVALID_PARAMETER
-        }
-    }
+    let parsed = ip::parse_ipv4(unsafe { text(s) }, strict != 0).map_err(Some);
+    // SAFETY: per the contract.
+    unsafe { store_parsed(s, parsed, terminator, addr) }
 }
 
 /// [`RtlIpv6AddressToStringW`](https://learn.microsoft.com/en-us/windows/win32/api/ip2string/nf-ip2string-rtlipv6addresstostringw):
@@ -348,28 +299,10 @@ pub(crate) unsafe extern "C" fn RtlIpv6StringToAddressW(
         }
         return STATUS_INVALID_PARAMETER;
     }
+    // SAFETY: the caller guarantees `s` is NUL-terminated.
+    let parsed = ip::parse_ipv6(unsafe { text(s) });
     // SAFETY: per the contract.
-    let (buf, len) = unsafe { scan_wstr(s) };
-    match ip::parse_ipv6(&buf[..len]) {
-        Ok((bytes, used)) => {
-            // SAFETY: caller guarantees `addr` is writable.
-            unsafe { addr.write_unaligned(bytes) };
-            if !terminator.is_null() {
-                // SAFETY: caller guarantees non-null `terminator` is writable.
-                unsafe { terminator.write_unaligned(s.wrapping_add(used)) };
-            }
-            STATUS_SUCCESS
-        }
-        Err(stopped) => {
-            if let Some(stopped) = stopped
-                && !terminator.is_null()
-            {
-                // SAFETY: caller guarantees non-null `terminator` is writable.
-                unsafe { terminator.write_unaligned(s.wrapping_add(stopped)) };
-            }
-            STATUS_INVALID_PARAMETER
-        }
-    }
+    unsafe { store_parsed(s, parsed, terminator, addr) }
 }
 
 /// [`RtlIpv4StringToAddressExW`](https://learn.microsoft.com/en-us/windows/win32/api/ip2string/nf-ip2string-rtlipv4stringtoaddressexw)
@@ -386,9 +319,8 @@ pub(crate) unsafe extern "C" fn RtlIpv4StringToAddressExW(
     if address_string.is_null() || address.is_null() || port.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    // SAFETY: per the contract.
-    let (buf, len) = unsafe { scan_wstr(address_string) };
-    match ip::parse_ipv4_ex(&buf[..len], strict != 0) {
+    // SAFETY: the caller guarantees a NUL-terminated string.
+    match ip::parse_ipv4_ex(unsafe { text(address_string) }, strict != 0) {
         Some((bytes, p)) => {
             // SAFETY: caller guarantees `address` is writable.
             unsafe { address.write_unaligned(bytes) };
@@ -414,9 +346,8 @@ pub(crate) unsafe extern "C" fn RtlIpv6StringToAddressExW(
     if address_string.is_null() || address.is_null() || scope_id.is_null() || port.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    // SAFETY: per the contract.
-    let (buf, len) = unsafe { scan_wstr(address_string) };
-    match ip::parse_ipv6_ex(&buf[..len]) {
+    // SAFETY: the caller guarantees a NUL-terminated string.
+    match ip::parse_ipv6_ex(unsafe { text(address_string) }) {
         Some((bytes, scope, p)) => {
             // SAFETY: caller guarantees `address` is writable.
             unsafe { address.write_unaligned(bytes) };

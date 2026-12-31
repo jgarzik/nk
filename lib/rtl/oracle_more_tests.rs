@@ -48,6 +48,51 @@ fn dump(bytes: impl IntoIterator<Item = u8>) -> String {
         .collect()
 }
 
+/// A text as the address parsers are given one.
+fn text(units: &str) -> impl Fn(usize) -> u16 {
+    let units = self::units(units);
+    move |at| *units.iter().chain(&[0]).nth(at).expect("past the end")
+}
+
+/// A bitmap that says whether a byte from `writable` on was written.
+struct Guarded {
+    bits: Vec<u64>,
+    writable: usize,
+    faulted: bool,
+}
+
+impl bitmap::Bits64 for Guarded {
+    fn word64(&self, index: usize) -> u64 {
+        self.bits[index]
+    }
+    fn set_word64(&mut self, index: usize, value: u64) {
+        self.faulted |= index * 8 + 8 > self.writable;
+        self.bits[index] = value;
+    }
+    fn byte64(&self, index: usize) -> u8 {
+        self.bits[..].byte64(index)
+    }
+    fn set_byte64(&mut self, index: usize, value: u8) {
+        self.faulted |= index >= self.writable;
+        self.bits[..].set_byte64(index, value);
+    }
+}
+
+/// With 1 to 9 writable bytes at a bitmap's start, whether `call` writes
+/// past them.
+fn width(call: impl Fn(&mut Guarded)) -> String {
+    let faults = (1..10).map(|writable| {
+        let mut guarded = Guarded {
+            bits: vec![0; 2],
+            writable,
+            faulted: false,
+        };
+        call(&mut guarded);
+        if guarded.faulted { 'x' } else { '-' }
+    });
+    faults.collect()
+}
+
 /// The text of an address in a buffer of 0xEE, with the units NK stores
 /// after it.
 fn address(text: &[u16], stored: &[(usize, u8)], room: usize) -> Vec<u8> {
@@ -91,6 +136,21 @@ fn answer(line: &str) -> Option<String> {
             bitmap::fill_ex(&mut bits[..], n(2), verb == "set_all");
             words(&bits)
         }
+        "width" => {
+            let numbers: Vec<u64> = args[1].split('_').filter_map(|n| n.parse().ok()).collect();
+            match (
+                args[1].trim_end_matches(|c| char::is_ascii_digit(&c) || c == '_'),
+                &numbers[..],
+            ) {
+                ("set", &[start, count]) => width(|b| bitmap::set_run_ex(b, start, count, true)),
+                ("clear", &[start, count]) => width(|b| bitmap::set_run_ex(b, start, count, false)),
+                ("set_bit", &[bit]) => width(|b| bitmap::set_ex(b, bit)),
+                ("clear_bit", &[bit]) => width(|b| bitmap::clear_ex(b, bit)),
+                ("set_all", &[size]) => width(|b| bitmap::fill_ex(b, size, true)),
+                ("clear_all", &[size]) => width(|b| bitmap::fill_ex(b, size, false)),
+                other => panic!("no operation {other:?}"),
+            }
+        }
         "crc32" => format!("{:x}", crc::crc32c(bytes(args[1]).into_iter(), n(2) as u32)),
         "crc64" => format!("{:x}", crc::crc64(&bytes(args[1])[..], n(2))),
         "since1980" => match convert::seconds_since_1980(n(1).cast_signed()) {
@@ -129,11 +189,11 @@ fn answer(line: &str) -> Option<String> {
             let shown = address(&text[..length], &[(length, 0)], length + 2);
             format!("{length:x} {}", dump(shown))
         }
-        "ipv4_from_w" => match ip::parse_ipv4(&units(args[2]), args[1] == "1") {
+        "ipv4_from_w" => match ip::parse_ipv4(text(args[2]), args[1] == "1") {
             Ok((address, used)) => format!("{SUCCESS:08x} {used:x} {}", dump(address)),
             Err(stopped) => format!("{INVALID_PARAMETER:08x} {stopped:x} -"),
         },
-        "ipv6_from_a" | "ipv6_from_w" => match ip::parse_ipv6(&units(args[1])) {
+        "ipv6_from_a" | "ipv6_from_w" => match ip::parse_ipv6(text(args[1])) {
             Ok((address, used)) => format!("{SUCCESS:08x} {used:x} {}", dump(address)),
             Err(Some(stopped)) => format!("{INVALID_PARAMETER:08x} {stopped:x}"),
             Err(None) => format!("{INVALID_PARAMETER:08x} -"),
@@ -193,6 +253,7 @@ fn answer(line: &str) -> Option<String> {
             )
         }
         // `lib/pe`, `lib/security` and `kernel/selftest/rtl_more.rs`.
+        "directory" | "token_access" | "token_hash" | "time_of_day" => return None,
         "nt_header" | "nt_header_old" | "nt_header_at" | "sid_hash" | "sid_hash_null_sids"
         | "sid_hash_null_hash" | "copy_sids" | "copy_luids" => return None,
         other => panic!("no routine {other}"),

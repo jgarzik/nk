@@ -45,6 +45,15 @@ public static class More {
   [DllImport(N, CallingConvention=CallingConvention.Cdecl)] static extern int _i64tow_s(long v, byte[] b, UIntPtr size, int radix);
   [DllImport(N, CallingConvention=CallingConvention.Cdecl)] static extern int isdigit(int c);
 
+  [DllImport(N)] static extern void RtlSetBitEx(ref BM m, ulong bit);
+  [DllImport(N)] static extern void RtlClearBitEx(ref BM m, ulong bit);
+  [DllImport(N)] static extern IntPtr RtlImageDirectoryEntryToData(IntPtr b, byte mapped, ushort entry, ref uint size);
+  [DllImport(N)] static extern uint NtQueryInformationToken(IntPtr token, int kind, IntPtr buffer, uint length, out uint needed);
+  [DllImport(N)] static extern uint NtQuerySystemInformation(int kind, byte[] buffer, uint length, out uint needed);
+  [DllImport("kernel32.dll")] static extern IntPtr VirtualAlloc(IntPtr at, UIntPtr size, uint type, uint protect);
+  [DllImport("kernel32.dll")] static extern bool VirtualProtect(IntPtr at, UIntPtr size, uint protect, out uint old);
+  [DllImport("advapi32.dll", SetLastError=true)] static extern bool CreateRestrictedToken(IntPtr token, uint flags, uint n, IntPtr disable, uint m, IntPtr privileges, uint k, IntPtr restrict, out IntPtr made);
+
   static void Out(string f, params object[] a) { Console.WriteLine(String.Format(f, a)); }
   static string Hex(ulong[] w) { return String.Join(",", w.Select(x => x.ToString("x")).ToArray()); }
   static string Bytes(byte[] b) { return b.Length == 0 ? "-" : BitConverter.ToString(b).Replace("-", "").ToLower(); }
@@ -125,7 +134,7 @@ public static class More {
       n = RtlIpv4AddressToStringW(a, p).ToInt64() - p.ToInt64(); Out("ipv4_w {0} = {1:x} {2}", Bytes(a), n / 2, Bytes(Read(p, 34)));
     }
     foreach (byte strict in new byte[] { 0, 1 })
-      foreach (var t in new string[] { "1.2.3.4", "01.2.3.4", "1.2.3.04", "1.2.3.010", "1.2.3.08", "0x1.2.3.4", "00.0.0.0", "0.0.0.0", "1.2.3.0004", "1.2.3.256", "1.2.3", "1.2.3.", "1.2.3.4.", "1.2.3.4.5", "1.2.3.4 ", "1.2.3.4x", "1.2.3.4:5", "1", "4294967295", "4294967296", "1.16777215", "1.16777216", "1.2.65535", "1.2.65536", "256.1", "", ".", "1..2", "x", "0x", "0xg", "1.2.3.0x", "09", "1.2.3.4a", "0X7f.1" }) {
+      foreach (var t in new string[] { "1.2.3.4", "01.2.3.4", "1.2.3.04", "1.2.3.010", "1.2.3.08", "0x1.2.3.4", "00.0.0.0", "0.0.0.0", "1.2.3.0004", "1.2.3.256", "1.2.3", "1.2.3.", "1.2.3.4.", "1.2.3.4.5", "1.2.3.4 ", "1.2.3.4x", "1.2.3.4:5", "1", "4294967295", "4294967296", "1.16777215", "1.16777216", "1.2.65535", "1.2.65536", "256.1", "", ".", "1..2", "x", "0x", "0xg", "1.2.3.0x", "09", "1.2.3.4a", "0X7f.1", new String('0', 130) + "1.2.3.4" }) {
         byte[] a = Enumerable.Repeat((byte)0xee, 4).ToArray(); IntPtr p = Marshal.StringToHGlobalUni(t), e = IntPtr.Zero;
         uint st = RtlIpv4StringToAddressW(p, strict, ref e, a);
         Out("ipv4_from_w {0} {1} = {2:x8} {3} {4}", strict, Units(t), st, e == IntPtr.Zero ? "-" : ((e.ToInt64() - p.ToInt64()) / 2).ToString("x"), st == 0 ? Bytes(a) : "-");
@@ -141,7 +150,7 @@ public static class More {
         "1:2:3:4:5:6:1.2.3.4", "1:2:3:4:5:6:7:1.2.3.4", "::1:", "1:", "ABCD::ef", "::00001", "::01.2.3.4", "::1.2.3.04", "\u00ff::", "::1\u00ff",
         "::1.2.3.010", "::1.2.3.08", "::1.2.3.0x4", "::0001.2.3.4", "::1.2.3.0004", "::1.2.3.00004", "::1234.2.3.4", "::1.2.3.4x", "::1.2.3.", "::1.2..4", "::1.2.3:4", "::.1", "1::2:", "1::2::", "1::2:g", "::1.2.3.4:5", "::1.2.3.4::", "::ffff:1.2", "::a.2.3.4", "::1.a.3.4", "::1a.2.3.4", "1.2.3.4",
         "1:2:3:4:5:6:7::", "::2:3:4:5:6:7:8", "1::3:4:5:6:7:8", "1:2:3:4:5:6:7:8::", "1:2:3:4:5:6:7::8", "::1:2:3:4:5:6:7:8", "1:2:3:4:5:6:7:8:", "1:2:3:4:5:6:7:8.", "1:2:3:4:5:6:7:8.1", "1:2:3:4:5::1.2.3.4", "1:2:3:4::6:1.2.3.4", "1:2:3:4:5:6::1.2.3.4", "1:2:3:4:5:1.2.3.4", "1:2:3:4:5:6:7:89abc", "::12345", "::1g", "1:g", "1:2:3:4:5:6:7:", "1::2.", "1:::2",
-        "::1.256.3.4", "::256.2.3.4", "::1.2.0003.4", "::12a45.1", "::12345g", "::12345%", "::12345:1", "::1.2.3.256:", "::1.2.3.256.1", "::1.2.3.256x", "::1.256x", "::1.2.3.0004x", "1:2:3:4:5:6:7:12345:", "1:2:3:4:5:6:7:12345.", "::123456789:1", "::1.99999999999.3.4" }) {
+        "::1.256.3.4", "::256.2.3.4", "::1.2.0003.4", "::12a45.1", "::12345g", "::12345%", "::12345:1", "::1.2.3.256:", "::1.2.3.256.1", "::1.2.3.256x", "::1.256x", "::1.2.3.0004x", "1:2:3:4:5:6:7:12345:", "1:2:3:4:5:6:7:12345.", "::123456789:1", "::1.99999999999.3.4", "::" + new String('1', 130) + ":1", "::" + new String('1', 130), "::1." + new String('2', 130) + ".3.4" }) {
       byte[] a = Enumerable.Repeat((byte)0xee, 16).ToArray(), w = Enumerable.Repeat((byte)0xee, 16).ToArray(); IntPtr none = (IntPtr)1, e = none;
       byte[] raw = t.Select(c => (byte)c).Concat(new byte[]{0}).ToArray(); IntPtr p = Marshal.AllocHGlobal(raw.Length); Marshal.Copy(raw, 0, p, raw.Length);
       uint st = RtlIpv6StringToAddressA(p, ref e, a); if (st == 0) Out("ipv6_from_a {0} = {1:x8} {2:x} {3}", Units(t), st, e.ToInt64() - p.ToInt64(), Bytes(a)); else Out("ipv6_from_a {0} = {1:x8} {2}", Units(t), st, e == none ? "-" : (e.ToInt64() - p.ToInt64()).ToString("x"));
@@ -202,6 +211,75 @@ public static class More {
         }
     foreach (string s in new string[] { "", "ABC.1", "ABCDEFGHIJKLMNO!.1", "ABCDEFGHIJKLMNO=.1" }) { byte[] v = Made(1, s); uint st = RtlIncrementCorrelationVector(v); Out("cv_inc 1 {0} = {1:x8} {2}", s == "" ? "-" : s, st, Vec(v)); v = Made(1, s); st = RtlExtendCorrelationVector(v); Out("cv_ext 1 {0} = {1:x8} {2}", s == "" ? "-" : s, st, Vec(v)); }
   }
+  // Whether an operation writes past the first `k` bytes of a bitmap: the
+  // rest of its first words can be read and not written.
+  [System.Runtime.ExceptionServices.HandleProcessCorruptedStateExceptions, System.Security.SecurityCritical]
+  static bool Faults(Action a) { try { a(); return false; } catch (AccessViolationException) { return true; } }
+  delegate void BitmapCall(ref BM m);
+  static void Width(string name, ulong size, int most, BitmapCall call) {
+    string wrote = "";
+    for (int k = 1; k <= most; k++) {
+      IntPtr p = VirtualAlloc(IntPtr.Zero, (UIntPtr)0x2000u, 0x3000, 4); uint old;
+      VirtualProtect(new IntPtr(p.ToInt64() + 0x1000), (UIntPtr)0x1000u, 2, out old);
+      BM m = new BM(); m.Size = size; m.Buffer = new IntPtr(p.ToInt64() + 0x1000 - k);
+      wrote += Faults(() => call(ref m)) ? "x" : "-";
+    }
+    Out("width {0} = {1}", name, wrote);
+  }
+  public static void Widths() {
+    Width("set_0_8", 128, 9, (ref BM m) => RtlSetBitsEx(ref m, 0, 8));
+    Width("set_1_3", 128, 9, (ref BM m) => RtlSetBitsEx(ref m, 1, 3));
+    Width("set_4_8", 128, 9, (ref BM m) => RtlSetBitsEx(ref m, 4, 8));
+    Width("set_0_32", 128, 9, (ref BM m) => RtlSetBitsEx(ref m, 0, 32));
+    Width("set_0_40", 128, 9, (ref BM m) => RtlSetBitsEx(ref m, 0, 40));
+    Width("clear_0_8", 128, 9, (ref BM m) => RtlClearBitsEx(ref m, 0, 8));
+    Width("clear_1_3", 128, 9, (ref BM m) => RtlClearBitsEx(ref m, 1, 3));
+    Width("clear_4_8", 128, 9, (ref BM m) => RtlClearBitsEx(ref m, 4, 8));
+    Width("clear_0_40", 128, 9, (ref BM m) => RtlClearBitsEx(ref m, 0, 40));
+    Width("set_bit_0", 128, 9, (ref BM m) => RtlSetBitEx(ref m, 0));
+    Width("clear_bit_0", 128, 9, (ref BM m) => RtlClearBitEx(ref m, 0));
+    Width("set_all_8", 8, 9, (ref BM m) => RtlSetAllBitsEx(ref m));
+    Width("set_all_40", 40, 9, (ref BM m) => RtlSetAllBitsEx(ref m));
+    Width("clear_all_8", 8, 9, (ref BM m) => RtlClearAllBitsEx(ref m));
+  }
+  public static void Directories() {
+    // A PE32+ image whose headers start at `at`, as `kind` says: whole,
+    // without its signature, or its directory 1 (0x30 bytes at 0x300)
+    // empty or past the directories it says it has.
+    foreach (string kind in new string[] { "whole", "unsigned", "empty", "few", "no_mz" })
+      foreach (int at in new int[] { 4, 0x20, 0x40, 0x80 })
+        foreach (byte mapped in new byte[] { 0, 1 }) {
+          IntPtr p = VirtualAlloc(IntPtr.Zero, (UIntPtr)0x2000u, 0x3000, 4); int o = at + 24;
+          Marshal.WriteInt16(p, at + 4, unchecked((short)0x8664)); Marshal.WriteInt16(p, at + 20, 240); Marshal.WriteInt16(p, o, 0x20b);
+          Marshal.WriteInt32(p, o + 56, 0x2000); Marshal.WriteInt32(p, o + 60, 0x400); Marshal.WriteInt32(p, o + 108, kind == "few" ? 1 : 16);
+          if (kind != "empty") { Marshal.WriteInt32(p, o + 120, 0x300); Marshal.WriteInt32(p, o + 124, 0x30); }
+          if (kind != "no_mz") Marshal.WriteInt16(p, 0, 0x5a4d);
+          Marshal.WriteInt32(p, 0x3c, at); if (kind != "unsigned") Marshal.WriteInt32(p, at, 0x4550);
+          uint size = 0xeeeeeeee; long d = RtlImageDirectoryEntryToData(p, mapped, 1, ref size).ToInt64();
+          Out("directory {0} {1:x} {2} = {3} {4:x}", kind, at, mapped, d == 0 ? "-" : (d - p.ToInt64()).ToString("x"), size);
+        }
+  }
+  static void Hash(string which, IntPtr h) {
+    uint n = unchecked((uint)Marshal.ReadInt32(h)); IntPtr sids = Marshal.ReadIntPtr(h, 8), made = Marshal.AllocHGlobal(0x110);
+    RtlSidHashInitialize(sids, n, made);
+    Out("token_hash {0} = {1} {2} {3}", which, n == 0 ? "none" : "some", sids == IntPtr.Zero ? "null" : "array", Bytes(Read(h, 0x110).Skip(16).ToArray()) == Bytes(Read(made, 0x110).Skip(16).ToArray()) ? "same" : "differs");
+  }
+  public static void Tokens() {
+    IntPtr own = System.Security.Principal.WindowsIdentity.GetCurrent(System.Security.Principal.TokenAccessLevels.AllAccess).Token, tight, mem;
+    IntPtr limit = Pairs(new string[] { "S-1-1-0", "S-1-5-32-545" }, out mem); Marshal.WriteInt64(limit, 8, 0); Marshal.WriteInt64(limit, 24, 0);
+    if (!CreateRestrictedToken(own, 0, 0, IntPtr.Zero, 0, IntPtr.Zero, 2, limit, out tight)) { Out("token_restricted = {0:x}", Marshal.GetLastWin32Error()); return; }
+    foreach (IntPtr t in new IntPtr[] { own, tight }) {
+      IntPtr b = Marshal.AllocHGlobal(0x10000); uint needed; uint st = NtQueryInformationToken(t, 22, b, 0x10000, out needed); string name = t == own ? "own" : "restricted";
+      Out("token_access {0} = {1:x8}", name, st);
+      Hash(name + "_sids", Marshal.ReadIntPtr(b, 0)); Hash(name + "_restricted", Marshal.ReadIntPtr(b, 8));
+      if (Marshal.ReadIntPtr(b, 64) == IntPtr.Zero) Out("token_hash {0}_capabilities = absent", name); else Hash(name + "_capabilities", Marshal.ReadIntPtr(b, 64));
+    }
+  }
+  public static void TimeZone() {
+    byte[] b = new byte[48]; uint needed; uint st = NtQuerySystemInformation(3, b, 48, out needed);
+    IntPtr shared = new IntPtr(0x7ffe0000); long bias = BitConverter.ToInt64(b, 16);
+    Out("time_of_day = {0:x8} {1} {2} {3}", st, bias == Marshal.ReadInt64(shared, 0x20) ? "shared bias" : "other bias", bias == 0 ? "zero" : "not zero", BitConverter.ToInt32(b, 24) == Marshal.ReadInt32(shared, 0x240) ? "shared id" : "other id");
+  }
   static byte[] Sid(string s) { var x = new System.Security.Principal.SecurityIdentifier(s); byte[] b = new byte[x.BinaryLength]; x.GetBinaryForm(b, 0); return b; }
   static IntPtr Pairs(string[] sids, out IntPtr mem) {
     IntPtr p = Marshal.AllocHGlobal(16 * sids.Length + 16); mem = Marshal.AllocHGlobal(80 * sids.Length + 80);
@@ -236,3 +314,7 @@ public static class More {
 [More]::Images()
 [More]::Vectors()
 [More]::Sids()
+[More]::Widths()
+[More]::Directories()
+[More]::Tokens()
+[More]::TimeZone()
