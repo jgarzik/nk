@@ -1,0 +1,4 @@
+create = 0x00000000
+new_noaccess = 0xc0000005 lookup=0x00000000 atom=0xc000
+new_readonly = 0xc0000005 lookup=0x00000000 atom=0xc001
+existing_readonly = 0x00000000 refs_before=1 fault=0xc0000005 refs_after=2

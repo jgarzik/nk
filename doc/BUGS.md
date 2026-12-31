@@ -175,13 +175,6 @@ read too, and what Windows returns for them measured. No boot scenario has
 a bias: the arithmetic is unit-tested (`lib/executive/timezone.rs`), and
 that each routine uses it is not.
 
-### An atom is added although its value cannot be stored
-
-`RtlAddAtomToAtomTable` and `RtlAddAtomToAtomTableEx` add the atom, or a
-reference to it, before they store its value. If the store to user memory
-raises, the caller never learns the atom and cannot delete it, and repeated
-requests fill the table. What Windows leaves behind is not measured.
-
 ### `KfLowerIrql` is exported on x86-64
 
 Only the arm64 kernel exports it by that name. An export definition
