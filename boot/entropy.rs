@@ -38,12 +38,22 @@ fn tpm(boot: &efi::Boot) -> Outcome {
     }
 }
 
+/// Wipe a temporary secret buffer using volatile writes so the compiler cannot
+/// elide zeroization of dead stack entropy buffers.
+fn zeroize(buf: &mut [u8]) {
+    for b in buf.iter_mut() {
+        // SAFETY: `b` is a valid, uniquely borrowed stack byte.
+        unsafe { core::ptr::write_volatile(b, 0) };
+    }
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+}
+
 /// How many counts the counter advances in a second: measured against
 /// firmware's stall, a millisecond long.
 fn frequency(boot: &efi::Boot) -> u64 {
     let start = arch::cycles();
     boot.stall(1000);
-    arch::cycles().wrapping_sub(start) * 1000
+    arch::cycles().wrapping_sub(start).saturating_mul(1000)
 }
 
 /// Gather every source in winload's order and make the block, in pages
@@ -68,11 +78,15 @@ pub(crate) fn gather(
         let outcome = match id {
             BOOT_ENTROPY_SOURCE_SEEDFILE => {
                 let mut value = [0u8; entropy::SEED_FILE_SIZE];
-                entropy::seed_file(hive_value(hive, "Seed", &mut value))
+                let outcome = entropy::seed_file(hive_value(hive, "Seed", &mut value));
+                zeroize(&mut value);
+                outcome
             }
             BOOT_ENTROPY_SOURCE_EXTERNAL => {
                 let mut value = [0u8; entropy::EXTERNAL_ENTROPY_SIZE];
-                entropy::external(hive_value(hive, "ExternalEntropy", &mut value))
+                let outcome = entropy::external(hive_value(hive, "ExternalEntropy", &mut value));
+                zeroize(&mut value);
+                outcome
             }
             BOOT_ENTROPY_SOURCE_TPM => tpm(boot),
             BOOT_ENTROPY_SOURCE_TIME => {
@@ -91,10 +105,11 @@ pub(crate) fn gather(
             BOOT_ENTROPY_SOURCE_RDRAND => {
                 let mut seed = [0u8; entropy::RDSEED_BYTES];
                 let mut rdrand = [0u8; entropy::RDRAND_BYTES];
-                let outcome = entropy::rdrand(arch::draw_random(&mut seed, &mut rdrand)?);
-                seed.fill(0);
-                rdrand.fill(0);
-                outcome
+                let res = arch::draw_random(&mut seed, &mut rdrand);
+                let outcome = res.map(entropy::rdrand);
+                zeroize(&mut seed);
+                zeroize(&mut rdrand);
+                outcome?
             }
             BOOT_ENTROPY_SOURCE_UEFI => {
                 let mut bytes = [0u8; entropy::UEFI_BYTES];
@@ -103,7 +118,7 @@ pub(crate) fn gather(
                     efi::Rng::Failed(s) => Outcome::error(entropy::efi_status(s)),
                     efi::Rng::Filled => Outcome::success(STATUS_SUCCESS, &bytes),
                 };
-                bytes.fill(0);
+                zeroize(&mut bytes);
                 outcome
             }
             _ => continue,

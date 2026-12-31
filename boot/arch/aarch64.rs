@@ -61,8 +61,9 @@ pub(crate) fn pt_arch(info: &mut BootInfo) -> Result<PtArch, &'static str> {
 }
 
 /// TCR_EL1 fields for the TTBR1 half: 48-bit addresses (T1SZ=16), 4 KiB
-/// granule, write-back cacheable inner-shareable table walks.
-const TCR_T1_MASK: u64 = 0xFFFF_0000;
+/// granule, write-back cacheable inner-shareable table walks, and TBI1=0 so
+/// firmware cannot leave top-byte-ignore enabled on kernel addresses.
+const TCR_T1_MASK: u64 = 0xFFFF_0000 | (1 << 38);
 const TCR_T1: u64 = (16 << 16) | (1 << 24) | (1 << 26) | (3 << 28) | (2 << 30);
 
 /// ARMv8 `SCTLR_EL1` RES1 bits (LSMAOE, nTLSMD, SPAN, EIS, TSCXT, EOS).
@@ -119,6 +120,16 @@ pub(crate) unsafe fn enter(root: Pa, entry: u64, stack: u64, info: u64) -> ! {
                 "msr cptr_el2, xzr",
                 "mov x9, #(3 << 20)",
                 "msr cpacr_el1, x9",
+                // If GICv3 system registers exist (`ID_AA64PFR0_EL1.GIC != 0`),
+                // ensure EL1 GICv3 SRE access is enabled before dropping from EL2.
+                "mrs x9, id_aa64pfr0_el1",
+                "ubfx x9, x9, #24, #4",
+                "cbz x9, 2f",
+                "mrs x9, S3_4_C12_C9_5",
+                "orr x9, x9, #1",
+                "orr x9, x9, #8",
+                "msr S3_4_C12_C9_5, x9",
+                "2:",
                 "msr sp_el1, x2",
                 "msr elr_el2, x3",
                 "msr spsr_el2, x4",
@@ -169,7 +180,7 @@ pub(crate) unsafe fn enter(root: Pa, entry: u64, stack: u64, info: u64) -> ! {
 /// Write `s` directly to the identity-mapped PL011 UART without UEFI boot
 /// services (used by the loader's panic handler after `ExitBootServices`).
 pub(crate) fn panic_uart_write(serial: Serial, s: &str) {
-    if serial.kind != Serial::MMIO_PL011 || serial.base == 0 {
+    if serial.kind != Serial::MMIO_PL011 || serial.base == 0 || (serial.base & 3) != 0 {
         return;
     }
     let base = serial.base as *mut u32;
