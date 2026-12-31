@@ -91,9 +91,11 @@ nk_context_switch:
     ldr x10, [sp, #{pan}]
     cbnz x10, 2f
     .inst 0xd500419f
+    isb
     b 3f
 2:
     .inst 0xd500409f
+    isb
 3:
     .seh_startepilogue
     ldp x19, x20, [sp, #{x19}]

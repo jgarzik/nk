@@ -239,10 +239,10 @@ nk_trap_common:
     lea rcx, [rip + nk_call_user_mode_iret]
     cmp rax, rcx
     je 1f
-    // For `#DB` (vector 1), NMI (vector 2), or `#DF` (vector 8), also check
-    // `IA32_GS_BASE` bit 63 directly so any Ring 0 `swapgs` window (including
-    // `mov ss; int3` firing `#DB` at a trap stub before `swapgs`) enters with
-    // kernel GS.
+    // For `#DB` (vector 1), NMI (vector 2), `#DF` (vector 8), or `#MC`
+    // (vector 18), also check `IA32_GS_BASE` bit 63 directly so any Ring 0
+    // `swapgs` window (including `mov ss; int3` firing `#DB` at a trap stub
+    // before `swapgs`) enters with kernel GS.
     mov rax, [rbp + {stub_off}]
     lea rcx, [rip + nk_trap_stubs]
     sub rax, rcx
@@ -252,6 +252,8 @@ nk_trap_common:
     cmp rax, 2
     je 6f
     cmp rax, 8
+    je 6f
+    cmp rax, 18
     jne 2f
 6:
     mov ecx, 0xC0000101
@@ -797,10 +799,12 @@ fn exception(frame: &mut Frame, vector: u64, from_user: bool) -> u8 {
             crate::memory::user::UserRange::new(crate::rt::usize_from_u64(frame.rip), 1)
                 .and_then(|r| crate::memory::user::copy_from_user(&mut next, r).ok())
                 .is_some()
-        } else {
-            // SAFETY: kernel `rip` points to executable code.
+        } else if frame.rip >= crate::lib::bootinfo::HHDM_BASE {
+            // SAFETY: canonical kernel `rip` points to executable code.
             next[0] = unsafe { (frame.rip as *const u8).read() };
             true
+        } else {
+            false
         };
         if next_ok && next[0] == 0xCC {
             frame.rip = frame.rip.wrapping_add(1);
@@ -822,8 +826,10 @@ fn exception(frame: &mut Frame, vector: u64, from_user: bool) -> u8 {
                     crate::memory::user::UserRange::new(ptr, len)
                         .and_then(|r| crate::memory::user::copy_from_user(&mut buf[..len], r).ok())
                         .is_some()
-                } else if ptr != 0 {
-                    // SAFETY: non-null kernel `BREAKPOINT_PRINT` caller buffer.
+                } else if (ptr as u64) >= crate::lib::bootinfo::HHDM_BASE
+                    && ptr.checked_add(len).is_some()
+                {
+                    // SAFETY: canonical kernel `BREAKPOINT_PRINT` caller buffer.
                     unsafe {
                         core::ptr::copy_nonoverlapping(ptr as *const u8, buf.as_mut_ptr(), len);
                     }

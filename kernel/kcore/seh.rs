@@ -251,7 +251,9 @@ pub(crate) unsafe fn call(routine: usize, args: impl CallArgs, guard: &Guard) ->
         buf[..slice.len()].copy_from_slice(slice);
         return with_guard_accounting(routine, guard, || {
             // SAFETY: per caller contract; the guard outlives the call and
-            // external driver calls disarm SMAP/PAN across the callback.
+            // external driver calls (including `StartIo`/completion/DPC) disarm
+            // SMAP/PAN so resident locked user VAs work as on Windows, re-arming
+            // on return to NK.
             unsafe {
                 cpu::guarded_call(
                     routine,
@@ -272,7 +274,7 @@ pub(crate) unsafe fn call(routine: usize, args: impl CallArgs, guard: &Guard) ->
     with_guard_accounting(routine, guard, || {
         // SAFETY: `pkt` and `guard` outlive the call; `dispatch_many` holds no
         // Rust destructors and `UserAccess::Allow` disarms SMAP/PAN across the
-        // driver callback.
+        // driver callback, re-arming on return to NK.
         unsafe {
             cpu::guarded_call(
                 (dispatch_many as *const ()).addr(),
@@ -1791,7 +1793,7 @@ fn probe(
     if length == 0 {
         return Ok(crate::memory::user::UserRange::new(0, 0));
     }
-    if alignment > 1 && address & (alignment as usize - 1) != 0 {
+    if alignment > 1 && (!alignment.is_power_of_two() || address & (alignment as usize - 1) != 0) {
         return Err(STATUS_DATATYPE_MISALIGNMENT);
     }
     Ok(crate::memory::user::UserRange::new(address, length))

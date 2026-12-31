@@ -74,6 +74,10 @@ fn init_pan(is_bsp: bool) {
     let supported = ((mmfr1 >> 20) & 0xF) != 0;
     if is_bsp {
         NK_PAN_ENABLED.store(u8::from(supported), Ordering::Release);
+    } else if has_pan() && !supported {
+        crate::debug::bugcheck(format_args!(
+            "0x0000005D UNSUPPORTED_PROCESSOR: secondary CPU lacks FEAT_PAN enabled on BSP"
+        ));
     }
     if supported {
         const SCTLR_SPAN: u64 = 1 << 23;
