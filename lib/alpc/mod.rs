@@ -204,7 +204,6 @@ pub enum AlpcError {
     MessageNotFound,
     MessageTooLong,
     ReplyMismatch,
-    NotFound,
     NoMemory,
     QuotaExceeded,
     /// The port has a completion port already.
@@ -289,6 +288,10 @@ struct PendingSlot<S, W, H> {
 
 /// Resources drained by [`Engine::close_port`] so the caller drops kernel
 /// references and fires wakes strictly outside the engine lock.
+#[allow(
+    dead_code,
+    reason = "held for the caller to drop outside the engine lock"
+)]
 pub struct ClosedPort<W = (), H = HandleTransfer, S = (), I = (usize, usize), C = (usize, usize)> {
     pub wakes: Vec<Wake<W, I, C>>,
     pub dropped_handles: Vec<H>,
@@ -298,6 +301,10 @@ pub struct ClosedPort<W = (), H = HandleTransfer, S = (), I = (usize, usize), C 
 
 /// Resources returned by [`Engine::abandon_pending`] so the caller drops
 /// kernel references outside the engine lock.
+#[allow(
+    dead_code,
+    reason = "held for the caller to drop outside the engine lock"
+)]
 pub struct AbandonedPending<S = (), W = (), H = HandleTransfer> {
     pub outcome: Option<ReplyOutcome<S, H>>,
     pub waiter: Option<W>,
@@ -332,6 +339,10 @@ impl<W, I, C> Wake<W, I, C> {
 
 /// Resources drained by [`Engine::remove_port`] so the caller can drop all
 /// kernel object references and fire wakes outside the engine lock.
+#[allow(
+    dead_code,
+    reason = "held for the caller to drop outside the engine lock"
+)]
 pub struct RemovedPort<
     P = (),
     S = (),
@@ -352,7 +363,7 @@ pub struct RemovedPort<
 /// Return type of [`Engine::begin_connect`].
 pub type ConnectResult<W, I, C> = Result<(PortId, MessageId, Wake<W, I, C>), AlpcError>;
 
-/// Return type of [`Engine::accept_connect`] and [`Engine::accept_connect_any`].
+/// Return type of [`Engine::accept_connect`].
 pub type AcceptResult<W, I, C> = Result<(Option<PortId>, Wake<W, I, C>), AlpcError>;
 
 /// Pure ALPC state machine parameterized over per-port metadata `P`,
@@ -543,6 +554,7 @@ impl<P: Default, S: Default, W, H, I: Clone, C: Clone> Engine<P, S, W, H, I, C> 
     }
 
     /// Create a listening ALPC connection port with explicit inbox limits.
+    #[cfg(test)]
     pub fn create_connection_port_with_limits(
         &mut self,
         flags: u32,
@@ -695,6 +707,7 @@ impl<P: Default, S: Default, W, H, I: Clone, C: Clone> Engine<P, S, W, H, I, C> 
     }
 
     /// Set the permitted client impersonation level for `port_id` (clamped to `0..=3`).
+    #[cfg(test)]
     pub fn set_impersonation_level(&mut self, port_id: PortId, level: u32) {
         if let Some(p) = self.port_mut(port_id) {
             p.impersonation_level = level.min(3);
@@ -723,11 +736,13 @@ impl<P: Default, S: Default, W, H, I: Clone, C: Clone> Engine<P, S, W, H, I, C> 
     }
 
     /// Whether `port_id` has been marked disconnected.
+    #[cfg(test)]
     pub fn is_disconnected(&self, port_id: PortId) -> bool {
         self.port(port_id).is_none_or(|p| p.disconnected)
     }
 
     /// Whether `port_id`'s last handle has closed (`STATUS_PORT_CLOSED`).
+    #[cfg(test)]
     pub fn is_closed(&self, port_id: PortId) -> bool {
         self.port(port_id).is_none_or(|p| p.closed)
     }
@@ -1046,38 +1061,6 @@ impl<P: Default, S: Default, W, H, I: Clone, C: Clone> Engine<P, S, W, H, I, C> 
             .position(|s| {
                 s.id == msg_id && s.is_connect && s.holder_port == conn_port && s.outcome.is_none()
             })
-            .ok_or(AlpcError::ReplyMismatch)?;
-        if self.pending[slot_idx].phase == SlotPhase::Canceled {
-            return Err(AlpcError::RequestCanceled);
-        }
-        self.accept_connect_slot(
-            slot_idx,
-            accept,
-            port_context,
-            reply_payload,
-            reply_view,
-            flags,
-            max_message_len,
-        )
-    }
-
-    /// Accept or refuse a pending `LPC_CONNECTION_REQUEST` without knowing the
-    /// listening connection port handle (legacy `NtAcceptConnectPort`).
-    #[allow(clippy::too_many_arguments)]
-    pub fn accept_connect_any(
-        &mut self,
-        msg_id: MessageId,
-        accept: bool,
-        port_context: usize,
-        reply_payload: Vec<u8>,
-        reply_view: Option<ViewTransfer>,
-        flags: u32,
-        max_message_len: usize,
-    ) -> AcceptResult<W, I, C> {
-        let slot_idx = self
-            .pending
-            .iter()
-            .position(|s| s.id == msg_id && s.is_connect && s.outcome.is_none())
             .ok_or(AlpcError::ReplyMismatch)?;
         if self.pending[slot_idx].phase == SlotPhase::Canceled {
             return Err(AlpcError::RequestCanceled);
@@ -1606,6 +1589,7 @@ impl<P: Default, S: Default, W, H, I: Clone, C: Clone> Engine<P, S, W, H, I, C> 
 
     /// Check whether `msg_id` currently matches an unanswered non-connect
     /// pending request answerable by `sender_port`.
+    #[cfg(test)]
     pub fn is_pending_reply(&self, sender_port: PortId, msg_id: MessageId) -> bool {
         if self.port(sender_port).is_none() {
             return false;
@@ -3850,7 +3834,7 @@ mod tests {
             .unwrap();
         let _ = eng.try_receive(conn2).unwrap();
         let (s2, _) = eng
-            .accept_connect_any(m2, true, 0, vec![], None, 0, 64)
+            .accept_connect(conn2, m2, true, 0, vec![], None, 0, 64)
             .unwrap();
         let s2 = s2.unwrap();
         let _ = eng.take_reply(m2);
@@ -4248,7 +4232,7 @@ mod tests {
         assert_eq!(req.sender, SenderMeta(Some(0x1234)));
 
         let (srv, w) = eng
-            .accept_connect_any(cmid, true, 0, vec![], None, 0, 256)
+            .accept_connect(conn, cmid, true, 0, vec![], None, 0, 256)
             .unwrap();
         assert_eq!(w.waiter, Some(901));
         let _srv = srv.unwrap();

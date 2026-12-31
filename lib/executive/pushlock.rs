@@ -60,10 +60,12 @@ pub const LOCKED: u64 = 1 << 0;
 pub const WAITING: u64 = 1 << 1;
 /// A releaser is on its way to wake waiters.
 pub const WAKING: u64 = 1 << 2;
-/// Windows' mark for several shared holders with waiters. Never set.
-pub const MULTIPLE_SHARED: u64 = 1 << 3;
 /// The count of shared holders starts at this bit.
 pub const SHARE_SHIFT: u32 = 4;
+
+/// Windows' mark for several shared holders with waiters. Never set.
+#[allow(dead_code, reason = "Windows' bit, which NK never sets")]
+pub const MULTIPLE_SHARED: u64 = 1 << 3;
 
 const ONE_SHARE: u64 = 1 << SHARE_SHIFT;
 

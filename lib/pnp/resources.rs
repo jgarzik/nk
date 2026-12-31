@@ -10,11 +10,13 @@
 
 use alloc::vec::Vec;
 
+#[cfg(test)]
+pub const TYPE_DMA: u8 = 4;
+
 pub const TYPE_NULL: u8 = 0;
 pub const TYPE_PORT: u8 = 1;
 pub const TYPE_INTERRUPT: u8 = 2;
 pub const TYPE_MEMORY: u8 = 3;
-pub const TYPE_DMA: u8 = 4;
 pub const TYPE_DEVICE_SPECIFIC: u8 = 5;
 pub const TYPE_BUS_NUMBER: u8 = 6;
 pub const TYPE_MEMORY_LARGE: u8 = 7;

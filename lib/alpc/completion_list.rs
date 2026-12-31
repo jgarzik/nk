@@ -27,6 +27,9 @@ use nk_ntabi::alpc::{
     ALPC_COMPLETION_LIST_START_MAGIC, alpc_header_size,
 };
 
+#[cfg(test)]
+pub const CL_BITMAP_WORDS: usize = CL_BITMAP_SIZE / 4;
+
 /// Page size (4 KiB) used for completion-list region alignment.
 pub const CL_PAGE_SIZE: usize = 0x1000;
 /// Byte offset of the `List` ring array (`2048 * 4 = 0x2000` bytes).
@@ -36,7 +39,6 @@ pub const CL_LIST_ENTRIES: usize = CL_LIST_SIZE / 4;
 /// Byte offset of the 64-byte-chunk allocation bitmap (`0x1000` bytes = 32,768 bits).
 pub const CL_BITMAP_OFFSET: usize = 0x3000;
 pub const CL_BITMAP_SIZE: usize = 0x1000;
-pub const CL_BITMAP_WORDS: usize = CL_BITMAP_SIZE / 4;
 /// Byte offset of the message `Data` region.
 pub const CL_DATA_OFFSET: usize = 0x4000;
 /// Minimum total completion-list buffer size (4 metadata pages + at least 1 data page).
@@ -91,7 +93,6 @@ pub enum ClError {
 pub trait CompletionListStorage {
     fn len_bytes(&self) -> usize;
     fn write_bytes(&self, off: usize, src: &[u8]) -> bool;
-    fn read_bytes(&self, off: usize, dst: &mut [u8]) -> bool;
     fn zero_range(&self, off: usize, len: usize) -> bool;
     fn fill_u32(&self, off: usize, count: usize, val: u32) -> bool;
     fn load_u64(&self, off: usize) -> Option<u64>;
@@ -402,6 +403,18 @@ mod tests {
             Self(RefCell::new(vec![0xAA; size]))
         }
 
+        fn read_bytes(&self, off: usize, dst: &mut [u8]) -> bool {
+            let buf = self.0.borrow();
+            let Some(end) = off.checked_add(dst.len()) else {
+                return false;
+            };
+            let Some(src) = buf.get(off..end) else {
+                return false;
+            };
+            dst.copy_from_slice(src);
+            true
+        }
+
         fn read_u32(&self, off: usize) -> u32 {
             let mut b = [0u8; 4];
             assert!(self.read_bytes(off, &mut b));
@@ -426,18 +439,6 @@ mod tests {
                 return false;
             };
             let Some(dst) = buf.get_mut(off..end) else {
-                return false;
-            };
-            dst.copy_from_slice(src);
-            true
-        }
-
-        fn read_bytes(&self, off: usize, dst: &mut [u8]) -> bool {
-            let buf = self.0.borrow();
-            let Some(end) = off.checked_add(dst.len()) else {
-                return false;
-            };
-            let Some(src) = buf.get(off..end) else {
                 return false;
             };
             dst.copy_from_slice(src);
@@ -769,9 +770,6 @@ mod tests {
                 }
                 self.inner.write_bytes(off, src)
             }
-            fn read_bytes(&self, off: usize, dst: &mut [u8]) -> bool {
-                self.inner.read_bytes(off, dst)
-            }
             fn zero_range(&self, off: usize, len: usize) -> bool {
                 if self.fail_zero_at == Some(off) {
                     return false;
@@ -873,7 +871,7 @@ mod tests {
         );
         fs.fail_write_at_hdr = false;
         init_completion_list(&fs, sz, 0).unwrap();
-        assert!(fs.read_bytes(0, &mut scratch));
+        assert!(fs.inner.read_bytes(0, &mut scratch));
         assert!(fs.fetch_add_u32(OFF_POST_COUNT, 0).is_some());
 
         // Data write, list write, load_u64, and cas_u64 None failures roll back claimed bitmap bits.

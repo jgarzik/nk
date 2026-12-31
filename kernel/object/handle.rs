@@ -472,7 +472,6 @@ pub(crate) fn process_handle_count(process: &crate::process::process::Process) -
 pub(super) fn status(error: HandleError) -> NtError {
     match error {
         HandleError::Invalid => nk_ntabi::nt_err!(STATUS_INVALID_HANDLE),
-        HandleError::Denied => nk_ntabi::nt_err!(STATUS_ACCESS_DENIED),
         HandleError::Protected => nk_ntabi::nt_err!(STATUS_HANDLE_NOT_CLOSABLE),
         HandleError::NoMemory => nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES),
     }

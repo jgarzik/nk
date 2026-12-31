@@ -948,7 +948,6 @@ pub(super) fn alpc_err(e: AlpcError) -> NtError {
         AlpcError::MessageNotFound => nk_ntabi::nt_err!(STATUS_MESSAGE_NOT_FOUND),
         AlpcError::MessageTooLong => nk_ntabi::nt_err!(STATUS_PORT_MESSAGE_TOO_LONG),
         AlpcError::ReplyMismatch => nk_ntabi::nt_err!(STATUS_REPLY_MESSAGE_MISMATCH),
-        AlpcError::NotFound => nk_ntabi::nt_err!(STATUS_NOT_FOUND),
         AlpcError::NoMemory | AlpcError::QuotaExceeded => {
             nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES)
         }

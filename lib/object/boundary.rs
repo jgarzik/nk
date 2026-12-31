@@ -183,6 +183,7 @@ pub fn total_size(header: &[u8]) -> Option<usize> {
 
 impl<'a> Boundary<'a> {
     /// Raw header `Flags` word (offset 12).
+    #[cfg(test)]
     pub fn flags(&self) -> u32 {
         self.flags
     }

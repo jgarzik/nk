@@ -153,11 +153,6 @@ impl Claims {
         before - self.held.len()
     }
 
-    /// How many claims `holder` has.
-    pub fn count(&self, holder: usize) -> usize {
-        self.held.iter().filter(|(h, _, _)| *h == holder).count()
-    }
-
     /// Assigned (non-kept) ranges currently held by `holder`: used to constrain
     /// child allocations behind a PCI-to-PCI bridge to the bridge's decoded
     /// forwarding windows.
@@ -270,6 +265,7 @@ impl Choice<'_> {
 /// device with (its boot configuration), `claims` what the machine's
 /// devices hold, and `exempt` says which holders do not stand in this
 /// device's way (its ancestors, and itself).
+#[cfg(test)]
 pub fn assign(
     list: &IoList,
     boot: &[Partial],
@@ -1169,7 +1165,6 @@ mod tests {
         // Unless the holder is one that does not count.
         let assignment = assign(&ahci(), &[], &claims, &|holder| holder == 7).unwrap();
         assert_eq!(assignment.partials[0].as_range(), Some((0x6040, 0x20)));
-        assert_eq!(claims.count(7), 1);
         assert_eq!(claims.release(7), 1);
         assert_eq!(claims.release(7), 0);
     }

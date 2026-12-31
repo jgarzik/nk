@@ -58,6 +58,7 @@
 pub const RESOURCE_OWNED_EXCLUSIVE: u16 = 0x80;
 
 /// The bug check for releasing a resource the thread does not own.
+#[cfg(test)]
 pub const RESOURCE_NOT_OWNED: u32 = 0xE3;
 
 /// One owner and how many times it has acquired: `OWNER_ENTRY`. A free

@@ -36,10 +36,6 @@ impl CompletionListStorage for PinnedClStorage<'_> {
         self.0.write_bytes(off, src)
     }
 
-    fn read_bytes(&self, off: usize, dst: &mut [u8]) -> bool {
-        self.0.read_bytes(off, dst)
-    }
-
     fn zero_range(&self, off: usize, len: usize) -> bool {
         self.0.zero_range(off, len)
     }

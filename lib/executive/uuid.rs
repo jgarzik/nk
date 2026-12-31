@@ -71,6 +71,7 @@ pub const fn identity(entropy: [u64; 3]) -> (u16, [u8; 6]) {
 /// Whether a node is a universally administered card address, and so a
 /// UUID built on it unique everywhere: neither the multicast bit nor
 /// the locally-administered bit is set.
+#[cfg(test)]
 pub const fn is_universal(node: [u8; 6]) -> bool {
     node[0] & 3 == 0
 }

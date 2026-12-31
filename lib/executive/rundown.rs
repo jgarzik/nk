@@ -28,6 +28,7 @@ pub const HOLD: usize = 2;
 
 /// `ExAcquireRundownProtection`: the word with one more holder; `None`
 /// if the object is being run down, when the routine returns `FALSE`.
+#[cfg(test)]
 pub fn acquire(word: usize) -> Option<usize> {
     acquire_ex(word, 1)
 }
@@ -52,6 +53,7 @@ pub enum Release {
 }
 
 /// `ExReleaseRundownProtection`.
+#[cfg(test)]
 pub fn release(word: usize) -> Release {
     release_ex(word, 1)
 }

@@ -36,6 +36,7 @@ impl Pool {
     }
 
     /// Current live worker count.
+    #[cfg(any(test, feature = "selftest"))]
     pub const fn workers(&self) -> u32 {
         self.workers
     }

@@ -234,13 +234,9 @@ pub struct Counts {
 
 impl Counts {
     /// Every entry.
+    #[cfg(any(test, feature = "selftest"))]
     pub fn total(&self) -> usize {
         self.directories + self.symbolic_links + self.objects
-    }
-
-    /// Entries that are not directories.
-    pub fn leaves(&self) -> usize {
-        self.symbolic_links + self.objects
     }
 }
 
@@ -893,6 +889,7 @@ impl<T> Tree<T> {
 
     /// Take every name of `object` out of the tree, and say how many
     /// there were. Links that led to those names stay, and lead nowhere.
+    #[cfg(test)]
     pub fn remove_object(&mut self, object: &T) -> usize
     where
         T: PartialEq,
@@ -902,6 +899,7 @@ impl<T> Tree<T> {
 
     /// Take every symbolic-link entry whose object is `object` out of the
     /// tree, and return how many were removed.
+    #[cfg(test)]
     pub fn remove_link_object(&mut self, object: &T) -> usize
     where
         T: PartialEq,
@@ -1486,11 +1484,10 @@ mod tests {
         };
         assert_eq!(counts, expected);
         assert_eq!(counts.total(), 13);
-        assert_eq!(counts.leaves(), 10);
         dir(&mut tree, "\\Device\\Sub");
         object(&mut tree, "\\Device\\Sub\\X", 1);
         let counts = tree.counts();
-        assert_eq!((counts.total(), counts.leaves()), (15, 11));
+        assert_eq!(counts.total(), 15);
         assert_eq!(counts.directories, 4);
     }
 

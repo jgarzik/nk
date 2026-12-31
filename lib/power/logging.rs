@@ -57,6 +57,7 @@ impl Reasons {
 
     /// Drop the entry for `reason`, and the memory of a list left
     /// empty.
+    #[cfg(any(test, feature = "selftest"))]
     pub fn forget(&mut self, reason: u32) {
         self.entries.retain(|entry| entry.0 != reason);
         if self.entries.is_empty() {

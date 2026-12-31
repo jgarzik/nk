@@ -48,12 +48,6 @@ impl State {
     pub const fn needs_query_remove_teardown(self) -> bool {
         matches!(self, Self::Started | Self::Stacked | Self::Stopped)
     }
-
-    /// True if this node is in a stop/rebalance transition (`QueryStopped` or `Stopped`).
-    #[inline]
-    pub const fn is_stopping_or_stopped(self) -> bool {
-        matches!(self, Self::QueryStopped | Self::Stopped)
-    }
 }
 
 /// An event driving a device node's lifecycle [`Machine`].
@@ -368,18 +362,15 @@ mod tests {
         let tq = m.on(Event::QueryStop).unwrap();
         assert_eq!(tq.to, State::QueryStopped);
         assert_eq!(tq.pending_delta, 0);
-        assert!(m.state().is_stopping_or_stopped());
         assert!(m.on(Event::QueryRemoveComplete).is_err());
         assert!(m.on(Event::Restarted).is_err());
 
         let tc = m.on(Event::CancelStop).unwrap();
         assert_eq!(tc.to, State::Started);
-        assert!(!m.state().is_stopping_or_stopped());
 
         // Started -> QueryStopped -> Stopped -> Started (commit & restart).
         assert_eq!(m.on(Event::QueryStop).unwrap().to, State::QueryStopped);
         assert_eq!(m.on(Event::Stop).unwrap().to, State::Stopped);
-        assert!(m.state().is_stopping_or_stopped());
         assert!(m.state().needs_query_remove_teardown());
         assert!(m.on(Event::CancelStop).is_err());
         assert_eq!(m.on(Event::Restarted).unwrap().to, State::Started);

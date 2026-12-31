@@ -1970,36 +1970,6 @@ impl PinnedUserPages {
         true
     }
 
-    /// Read `dst.len()` bytes starting at byte offset `off` across pinned pages.
-    pub(crate) fn read_bytes(&self, off: usize, dst: &mut [u8]) -> bool {
-        let Some(end) = off.checked_add(dst.len()) else {
-            return false;
-        };
-        if end > self.len_bytes() {
-            return false;
-        }
-        let mut cur = off;
-        let mut copied = 0usize;
-        while copied < dst.len() {
-            let Some((pa, page_off)) = self.resolve(cur) else {
-                return false;
-            };
-            let chunk = (dst.len() - copied).min(PAGE_SIZE - page_off);
-            let src = phys_to_virt(pa.saturating_add(page_off as u64));
-            // SAFETY: `pa` is PFN-pinned for `PAGE_SIZE` bytes; `page_off + chunk <= PAGE_SIZE`.
-            unsafe {
-                core::ptr::copy_nonoverlapping(
-                    src,
-                    dst[copied..copied + chunk].as_mut_ptr(),
-                    chunk,
-                );
-            }
-            cur += chunk;
-            copied += chunk;
-        }
-        true
-    }
-
     /// Zero `len` bytes starting at byte offset `off`.
     pub(crate) fn zero_range(&self, off: usize, len: usize) -> bool {
         if !self.writable {

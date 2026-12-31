@@ -149,6 +149,7 @@ impl<const N: usize> Registrations<N> {
     }
 
     /// How many providers are registered now.
+    #[cfg(any(test, feature = "selftest"))]
     pub fn count(&self) -> usize {
         self.slots
             .iter()

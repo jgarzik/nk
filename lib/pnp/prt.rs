@@ -200,6 +200,7 @@ pub fn lookup_route(output: &[u8], device_slot: u8, pci_pin: u8) -> Option<PrtRo
 }
 
 /// Convenience wrapper for direct-GSI `_PRT` lookups.
+#[cfg(test)]
 pub fn lookup_gsi(output: &[u8], device_slot: u8, pci_pin: u8) -> Option<u32> {
     match lookup_route(output, device_slot, pci_pin)? {
         PrtRoute::Direct(gsi) => Some(gsi),

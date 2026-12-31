@@ -86,6 +86,7 @@ pub struct ReplayResult {
     pub pending: Vec<RecoveredEnlistment>,
 }
 
+#[cfg(test)]
 impl ReplayResult {
     /// Return all pending recovered enlistments owned by `rm_guid`.
     pub fn for_rm(&self, rm_guid: &[u8; 16]) -> Vec<RecoveredEnlistment> {

@@ -26,8 +26,7 @@ use core::cell::UnsafeCell;
 use core::marker::PhantomData;
 use core::mem::MaybeUninit;
 use core::sync::atomic::{
-    AtomicBool, AtomicI32, AtomicI64, AtomicPtr, AtomicU8, AtomicU16, AtomicU32, AtomicU64,
-    AtomicUsize, Ordering,
+    AtomicBool, AtomicI64, AtomicPtr, AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering,
 };
 
 /// A rule broken. Each is a kernel bug; the kernel stops on it.
@@ -449,15 +448,16 @@ impl TicketLock {
         self.serving.fetch_add(1, Ordering::Release);
     }
 
+    #[cfg(test)]
+    pub fn is_locked(&self) -> bool {
+        self.next.load(Ordering::Relaxed) != self.serving.load(Ordering::Relaxed)
+    }
+
     /// Take the lock whoever holds it. For the path that stops the
     /// system, where the holder will never run again.
     pub fn force(&self) {
         let serving = self.serving.load(Ordering::Relaxed);
         self.next.store(serving.wrapping_add(1), Ordering::Relaxed);
-    }
-
-    pub fn is_locked(&self) -> bool {
-        self.next.load(Ordering::Relaxed) != self.serving.load(Ordering::Relaxed)
     }
 }
 
@@ -490,6 +490,7 @@ impl Fifo {
         }
     }
 
+    #[cfg(test)]
     pub fn is_empty(&self) -> bool {
         self.head.is_null()
     }
@@ -643,11 +644,6 @@ pub struct WaitClaim {
 }
 
 impl WaitClaim {
-    /// Whether the thread was still running (`BeforeSleep`) or committed (`Asleep`).
-    pub fn kind(&self) -> Claimed {
-        self.found
-    }
-
     /// `true` if the thread had committed to sleep and must be made ready.
     pub fn is_asleep(&self) -> bool {
         self.found == Claimed::Asleep
@@ -946,12 +942,6 @@ impl<T, L> LockedCell<T, L> {
     pub fn get_mut_unshared(&mut self) -> &mut T {
         self.value.get_mut()
     }
-
-    /// Consume the cell and return the inner value.
-    #[inline]
-    pub fn into_inner(self) -> T {
-        self.value.into_inner()
-    }
 }
 
 impl<T: Default, L> Default for LockedCell<T, L> {
@@ -1009,12 +999,9 @@ macro_rules! impl_atomic_scalar {
 }
 
 impl_atomic_scalar!(AtomicBool, bool);
-impl_atomic_scalar!(AtomicU8, u8);
 impl_atomic_scalar!(AtomicU16, u16);
 impl_atomic_scalar!(AtomicU32, u32);
 impl_atomic_scalar!(AtomicU64, u64);
-impl_atomic_scalar!(AtomicUsize, usize);
-impl_atomic_scalar!(AtomicI32, i32);
 impl_atomic_scalar!(AtomicI64, i64);
 
 impl<T> sealed::Sealed for AtomicPtr<T> {}
@@ -1078,12 +1065,9 @@ pub struct PeekCell<A, L> {
 }
 
 pub type PeekBool<L> = PeekCell<AtomicBool, L>;
-pub type PeekU8<L> = PeekCell<AtomicU8, L>;
 pub type PeekU16<L> = PeekCell<AtomicU16, L>;
 pub type PeekU32<L> = PeekCell<AtomicU32, L>;
 pub type PeekU64<L> = PeekCell<AtomicU64, L>;
-pub type PeekUsize<L> = PeekCell<AtomicUsize, L>;
-pub type PeekI32<L> = PeekCell<AtomicI32, L>;
 pub type PeekI64<L> = PeekCell<AtomicI64, L>;
 pub type PeekPtr<T, L> = PeekCell<AtomicPtr<T>, L>;
 
@@ -2111,13 +2095,13 @@ mod tests {
         assert!(!r.commit(), "nothing to commit before a wait begins");
         r.begin();
         assert_eq!(r.status(), None);
-        assert_eq!(r.claim(0x102).map(|c| c.kind()), Some(Claimed::BeforeSleep));
+        assert_eq!(r.claim(0x102).map(|c| c.found), Some(Claimed::BeforeSleep));
         assert_eq!(r.status(), Some(0x102));
         assert!(!r.commit());
         r.finish();
         r.begin();
         assert!(r.commit());
-        assert_eq!(r.claim(0).map(|c| c.kind()), Some(Claimed::Asleep));
+        assert_eq!(r.claim(0).map(|c| c.found), Some(Claimed::Asleep));
         assert_eq!(r.status(), Some(0));
         assert_eq!(r.claim(0xC0), None);
         r.finish();
@@ -2148,7 +2132,7 @@ mod tests {
         assert_eq!(*lc.get(&w), 13);
         assert_eq!(lc.replace(&mut w, 19), 13);
         *lc.get_mut_unshared() = 23;
-        assert_eq!(lc.into_inner(), 23);
+        assert_eq!(lc.read(&r), 23);
 
         let pc: PeekU32<TestLock> = PeekU32::new(3);
         assert_eq!(pc.peek(), 3);
