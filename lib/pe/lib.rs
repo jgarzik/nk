@@ -1045,25 +1045,47 @@ pub fn directory_entry_offset(
     mapped_as_image: bool,
     directory_entry: u16,
 ) -> Option<(usize, u32)> {
-    let nt = nt_header_offset(bytes)?;
-    let num_sections = u16_at(bytes, nt.checked_add(6)?).ok()? as usize;
-    let opt_size = u16_at(bytes, nt.checked_add(20)?).ok()? as usize;
+    let byte = |at: usize| bytes.get(at).copied();
+    directory_entry_offset_in(byte, mapped_as_image, directory_entry)
+}
+
+/// [`directory_entry_offset`] of an image whose bytes `byte` gives by
+/// offset, `None` past the end: for one that is read where it lies.
+pub fn directory_entry_offset_in(
+    byte: impl Fn(usize) -> Option<u8>,
+    mapped_as_image: bool,
+    directory_entry: u16,
+) -> Option<(usize, u32)> {
+    let word = |at: usize| Some(u16::from_le_bytes([byte(at)?, byte(at.checked_add(1)?)?]));
+    let long = |at: usize| {
+        let high = word(at.checked_add(2)?)?;
+        Some(u32::from(word(at)?) | u32::from(high) << 16)
+    };
+    if word(0)? != u16::from_le_bytes(*b"MZ") {
+        return None;
+    }
+    let nt = usize::try_from(long(0x3C)?).ok()?;
+    if nt >= NT_HEADER_LIMIT || long(nt)? != u32::from_le_bytes(*b"PE\0\0") {
+        return None;
+    }
+    let num_sections = word(nt.checked_add(6)?)? as usize;
+    let opt_size = word(nt.checked_add(20)?)? as usize;
     let opt = nt.checked_add(24)?;
-    let magic = u16_at(bytes, opt).ok()?;
+    let magic = word(opt)?;
     let (count_off, dir_off) = match magic {
         0x10B => (92usize, 96usize),
         0x20B => (108usize, 112usize),
         _ => return None,
     };
-    let num_dirs = u32_at(bytes, opt.checked_add(count_off)?).ok()?;
+    let num_dirs = long(opt.checked_add(count_off)?)?;
     if u32::from(directory_entry) >= num_dirs {
         return None;
     }
     let entry_off = opt
         .checked_add(dir_off)?
         .checked_add(usize::from(directory_entry).checked_mul(8)?)?;
-    let rva = u32_at(bytes, entry_off).ok()?;
-    let dir_size = u32_at(bytes, entry_off.checked_add(4)?).ok()?;
+    let rva = long(entry_off)?;
+    let dir_size = long(entry_off.checked_add(4)?)?;
     if rva == 0 || dir_size == 0 {
         return None;
     }
@@ -1071,16 +1093,16 @@ pub fn directory_entry_offset(
         return Some((rva as usize, dir_size));
     }
     // The headers lie in the file as they do in memory.
-    if rva < u32_at(bytes, opt.checked_add(60)?).ok()? {
+    if rva < long(opt.checked_add(60)?)? {
         return Some((rva as usize, dir_size));
     }
     // Raw file mapping: translate RVA via section headers.
     let sections = opt.checked_add(opt_size)?;
     for i in 0..num_sections {
         let sec = sections.checked_add(i.checked_mul(SECTION_HEADER_SIZE)?)?;
-        let virt_addr = u32_at(bytes, sec.checked_add(12)?).ok()?;
-        let raw_size = u32_at(bytes, sec.checked_add(16)?).ok()?;
-        let raw_ptr = u32_at(bytes, sec.checked_add(20)?).ok()?;
+        let virt_addr = long(sec.checked_add(12)?)?;
+        let raw_size = long(sec.checked_add(16)?)?;
+        let raw_ptr = long(sec.checked_add(20)?)?;
         if rva >= virt_addr && rva < virt_addr.saturating_add(raw_size) {
             let offset = rva.checked_sub(virt_addr)?.checked_add(raw_ptr)?;
             return Some((offset as usize, dir_size));

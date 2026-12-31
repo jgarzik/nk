@@ -391,46 +391,16 @@ pub(crate) unsafe extern "C" fn RtlImageDirectoryEntryToData(
             None => core::ptr::null_mut(),
         };
     }
-    // Caller-supplied non-module PE buffer: copy bounded headers into a local
-    // buffer and delegate parsing + RVA translation to total `nk_pe`.
-    let bytes = base.cast::<u8>();
-    // SAFETY: per the contract, 64-byte DOS header is readable at `base`.
-    let dos = unsafe { bytes.cast::<[u8; 0x40]>().read_unaligned() };
-    let place = nk_pe::nt_header_place(&dos, None);
-    let Some(lfanew) = place.filter(|&at| at <= MAX_PE_HEADER_BYTES) else {
-        return core::ptr::null_mut();
+    // An image that is no module: its headers are read where they lie, for
+    // it may be in user memory, where a read can raise.
+    let byte = |at: usize| {
+        (at < MAX_PE_HEADER_BYTES).then(|| {
+            // SAFETY: the caller's image holds its headers, and only they
+            // are asked for.
+            unsafe { base.cast::<u8>().wrapping_add(at).read() }
+        })
     };
-    // SAFETY: `lfanew` points to COFF header (`PE\0\0` + 20-byte file header).
-    let coff = unsafe {
-        bytes
-            .wrapping_add(lfanew)
-            .cast::<[u8; 24]>()
-            .read_unaligned()
-    };
-    if &coff[..4] != b"PE\0\0" {
-        return core::ptr::null_mut();
-    }
-    let num_sections = u16::from_le_bytes([coff[6], coff[7]]) as usize;
-    let opt_size = u16::from_le_bytes([coff[20], coff[21]]) as usize;
-    let Some(hdr_len) = lfanew
-        .checked_add(24)
-        .and_then(|v| v.checked_add(opt_size))
-        .and_then(|v| v.checked_add(num_sections.checked_mul(40)?))
-        .filter(|&len| len <= MAX_PE_HEADER_BYTES)
-    else {
-        return core::ptr::null_mut();
-    };
-    let Ok(mut hdrs) = crate::rt::try_zeroed_bytes(hdr_len) else {
-        return core::ptr::null_mut();
-    };
-    // SAFETY: caller's PE image has `hdr_len` readable header bytes.
-    let Some(view) =
-        (unsafe { crate::foreign::ForeignSlice::from_raw(base.cast::<u8>(), hdr_len) })
-    else {
-        return core::ptr::null_mut();
-    };
-    let _ = view.copy_elements_at(0, &mut hdrs);
-    match nk_pe::directory_entry_offset(&hdrs, mapped_as_image != 0, directory_entry) {
+    match nk_pe::directory_entry_offset_in(byte, mapped_as_image != 0, directory_entry) {
         Some((off, dir_size)) => {
             if !size.is_null() {
                 // SAFETY: per the contract.

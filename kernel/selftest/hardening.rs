@@ -260,8 +260,143 @@ mod x64 {
             if unsafe { substring(string, string, 0) } != text {
                 return Err("RtlFindUnicodeSubstring did not find a user string");
             }
-            call_on_user_memory(page)
+            call_on_user_memory(page)?;
+            fault_on_user_memory(page)
         })?
+    }
+
+    /// A routine that must hold a copy of a user's data, or once did, and
+    /// what to call it with.
+    struct Faulting {
+        name: &'static str,
+        /// What fills the end of the page, over and over.
+        fill: [u8; 2],
+        args: [u64; 4],
+    }
+
+    /// Have routines read off the end of a user's page, in a driver's
+    /// `__try`: the driver must see the access violation, and nothing the
+    /// routine allocated may outlive it.
+    fn fault_on_user_memory(page: *mut u8) -> Result<(), &'static str> {
+        const TAIL: usize = 0x200;
+        const ROUNDS: usize = 16;
+        const DIGITS: [u8; 2] = *b"11";
+        const WIDE_DIGITS: [u8; 2] = [b'1', 0];
+        let tail = page.wrapping_add(memory::PAGE_SIZE - TAIL);
+        let (string, out) = (page as u64, page as u64 + 0x100);
+        let long = UNICODE_STRING {
+            Length: 2 * TAIL as u16,
+            MaximumLength: 2 * TAIL as u16,
+            Buffer: tail.cast(),
+        };
+        // SAFETY: the page is mapped and writable.
+        unsafe { page.cast::<UNICODE_STRING>().write(long) };
+        let image = tail as u64;
+        let cases = [
+            Faulting {
+                name: "RtlCharToInteger",
+                fill: DIGITS,
+                args: [tail as u64, 10, out, 0],
+            },
+            Faulting {
+                name: "RtlUnicodeStringToInt64",
+                fill: WIDE_DIGITS,
+                args: [string, 10, out, 0],
+            },
+            Faulting {
+                name: "RtlCompareAltitudes",
+                fill: WIDE_DIGITS,
+                args: [string, string, 0, 0],
+            },
+            Faulting {
+                name: "RtlHashUnicodeString",
+                fill: WIDE_DIGITS,
+                args: [string, 1, 0, out],
+            },
+            // Near enough the end for a name of the greatest length.
+            Faulting {
+                name: "RtlGetIntegerAtom",
+                fill: WIDE_DIGITS,
+                args: [tail as u64 + TAIL as u64 / 2, out, 0, 0],
+            },
+            // An image laid out as a file, whose section headers, none of
+            // which has the directory, run off the page.
+            Faulting {
+                name: "RtlImageDirectoryEntryToData",
+                fill: [0; 2],
+                args: [image, 0, 1, out],
+            },
+        ];
+        for case in &cases {
+            for at in 0..TAIL {
+                // SAFETY: the tail lies within the page.
+                unsafe { tail.wrapping_add(at).write(case.fill[at % 2]) };
+            }
+            if case.args[0] == image && case.fill == [0; 2] {
+                let put = |at: usize, value: u32| {
+                    // SAFETY: every offset below lies within the tail.
+                    unsafe { tail.wrapping_add(at).cast::<u32>().write(value) };
+                };
+                put(0, u32::from(u16::from_le_bytes(*b"MZ")));
+                put(0x3C, 0x40);
+                put(0x40, u32::from_le_bytes(*b"PE\0\0"));
+                put(0x44, 0x40 << 16 | 0x8664);
+                put(0x54, 240);
+                put(0x58, 0x20B);
+                put(0x58 + 108, 16);
+                put(0x58 + 120, 0x1000);
+                put(0x58 + 124, 0x30);
+            }
+            let address = crate::export::resolve(b"ntoskrnl.exe", case.name.as_bytes());
+            let call = (address.ok_or(case.name)?, case.args);
+            // The first round may allocate what stays, such as page tables.
+            let mut before = 0;
+            for round in 0..=ROUNDS {
+                // SAFETY: the routine takes the pointer, which outlives it.
+                let raised = unsafe {
+                    crate::kcore::seh::call(
+                        raises_access_violation as *const () as usize,
+                        [(&raw const call) as usize, 0, 0, 0],
+                        &crate::kcore::seh::Guard::Nothing,
+                    )
+                };
+                if raised == 0 {
+                    return Err(case.name);
+                }
+                if round == 0 {
+                    before = memory::pool::usage_excluding_workers().blocks;
+                }
+            }
+            let after = memory::pool::usage_excluding_workers().blocks;
+            if after >= before + ROUNDS {
+                kprintln!("hardening: {} left {} blocks", case.name, after - before);
+                return Err("a routine that faulted on user memory leaked its copy");
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether what `call` points at raises an access violation. Called in
+    /// a driver's role each time, for after an exception NK's own frames
+    /// go on without access to user memory.
+    extern "C" fn raises_access_violation(call: usize) -> usize {
+        let code = STATUS_ACCESS_VIOLATION as u32;
+        super::super::except::raises(call_faulting, call, code)
+            .is_ok()
+            .into()
+    }
+
+    /// The body of `fault_on_user_memory`'s `__try`: call the routine
+    /// `call` points at with its arguments.
+    extern "C" fn call_faulting(call: usize) {
+        type Any = unsafe extern "C" fn(u64, u64, u64, u64) -> u64;
+        // SAFETY: the caller passes a pointer to such a pair on its stack.
+        let (address, [a, b, c, d]) = unsafe { (call as *const (u64, [u64; 4])).read() };
+        // SAFETY: the export's parameters are the ones given, by `Any`'s
+        // convention.
+        let routine = unsafe { core::mem::transmute::<u64, Any>(address) };
+        // SAFETY: what the routine cannot read raises, into the `__try`.
+        unsafe { routine(a, b, c, d) };
     }
 
     /// Call each other routine whose data may be a user's with nothing but

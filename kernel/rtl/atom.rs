@@ -68,16 +68,18 @@ pub(super) unsafe fn read_wstr(ptr: *const u16) -> Option<Vec<u16>> {
     if ptr.is_null() {
         return None;
     }
-    let mut out = Vec::new();
+    // Kept on the stack until all is read: a read of user memory can raise,
+    // and an allocation would be lost.
+    let mut units = [0u16; MAX_ATOM_CHARS];
     for i in 0..=MAX_ATOM_CHARS {
         // SAFETY: caller guarantees `ptr` is a readable NUL-terminated UTF-16 string.
         let ch = unsafe { ptr.wrapping_add(i).read_unaligned() };
         if ch == 0 {
-            return Some(out);
+            let mut name = crate::rt::try_vec_with_capacity(i).ok()?;
+            name.extend_from_slice(&units[..i]);
+            return Some(name);
         }
-        if crate::rt::try_push(&mut out, ch).is_err() {
-            return None;
-        }
+        *units.get_mut(i)? = ch;
     }
     None
 }

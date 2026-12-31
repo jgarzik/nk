@@ -749,23 +749,17 @@ pub(crate) unsafe extern "C" fn RtlCharToInteger(
     if string.is_null() || value.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    let mut units = alloc::vec::Vec::new();
-    let mut p = string;
-    while units.len() < usize::from(u16::MAX / 2) {
-        // SAFETY: per the contract.
-        let b = unsafe { p.read() };
-        if b == 0 {
-            break;
-        }
-        units.push(u16::from(b));
-        p = p.wrapping_add(1);
-    }
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "units.len() is bounded by u16::MAX / 2"
-    )]
-    let byte_len = (units.len() * 2) as u16;
-    match convert::unicode_to_integer(byte_len, units.into_iter(), base) {
+    // Read where it lies: a read of user memory can raise.
+    let units = (0..)
+        .map(|at| {
+            // SAFETY: no unit past the terminator is asked for.
+            unsafe { string.wrapping_add(at).read() }
+        })
+        .take_while(|&unit| unit != 0)
+        .map(u16::from);
+    // Only whether the string is empty matters of its length.
+    let byte_len = if units.clone().next().is_some() { 2 } else { 0 };
+    match convert::unicode_to_integer(byte_len, units, base) {
         Some(v) => {
             // SAFETY: checked non-null; per the contract.
             unsafe { value.write_unaligned(v) };

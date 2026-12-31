@@ -376,8 +376,8 @@ pub(crate) unsafe extern "C" fn RtlHashUnicodeString(
         return STATUS_INVALID_PARAMETER;
     }
     // SAFETY: per the contract.
-    let units = unsafe { super::super::copy_unicode(string) };
-    let h = ip::hash_unicode_x65599(units.into_iter(), case_insensitive != 0);
+    let units = unsafe { super::super::caller_units(string) };
+    let h = ip::hash_unicode_x65599(units, case_insensitive != 0);
     // SAFETY: checked non-null; per the contract.
     unsafe { hash_value.write_unaligned(h) };
     STATUS_SUCCESS
@@ -393,8 +393,8 @@ pub(crate) unsafe extern "C" fn RtlCompareAltitudes(
     altitude2: *const UNICODE_STRING,
 ) -> i32 {
     // SAFETY: caller guarantees `altitude1` points to a valid `UNICODE_STRING`.
-    let a = unsafe { super::super::copy_unicode(altitude1) };
+    let a = unsafe { super::super::caller_units(altitude1) };
     // SAFETY: caller guarantees `altitude2` points to a valid `UNICODE_STRING`.
-    let b = unsafe { super::super::copy_unicode(altitude2) };
-    ip::compare_altitudes(&a, &b)
+    let b = unsafe { super::super::caller_units(altitude2) };
+    ip::compare_altitudes(a, b)
 }

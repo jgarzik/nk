@@ -1040,9 +1040,16 @@ pub(crate) unsafe extern "C" fn RtlUnicodeStringToInt64(
     }
     // SAFETY: per the contract.
     let us = unsafe { string.read_unaligned() };
-    // SAFETY: per the contract.
-    let units = unsafe { copy_unicode(string) };
-    match nk_rtl::convert::unicode_to_int64(&units, base) {
+    let length = if us.Buffer.is_null() {
+        0
+    } else {
+        usize::from(us.Length) / 2
+    };
+    let unit = |at: usize| {
+        // SAFETY: `at` is below `length`, within the caller's buffer.
+        unsafe { us.Buffer.wrapping_add(at).read_unaligned() }
+    };
+    match nk_rtl::convert::unicode_to_int64(length, unit, base) {
         Some((v, consumed)) => {
             // SAFETY: caller guarantees `value` is writable.
             unsafe { value.write_unaligned(v) };

@@ -159,6 +159,15 @@ read too, and what Windows returns for them measured. No boot scenario has
 a bias: the arithmetic is unit-tested (`lib/executive/timezone.rs`), and
 that each routine uses it is not.
 
+### A string allocated for the caller is lost when its source faults
+
+`RtlCreateUnicodeString`, `RtlAnsiStringToUnicodeString` and the other
+conversions that allocate their result (`counted_target` in
+`kernel/rtl/counted.rs`) take the pool block first and then copy into it. A
+driver may hand them user text inside `__try`; if a read of it raises, the
+block is never freed. `seh::drop_on_unwind` cannot cover the copy as it is,
+for it turns SMAP on for what it runs, which then may not read user memory.
+
 ### `KfLowerIrql` is exported on x86-64
 
 Only the arm64 kernel exports it by that name. An export definition

@@ -443,40 +443,39 @@ pub fn hash_unicode_x65599(units: impl Iterator<Item = u16>, case_insensitive: b
 
 /// `RtlCompareAltitudes`: compare two numeric minifilter altitude strings
 /// (`integer[.fraction]`). Returns -1, 0, or 1.
-pub fn compare_altitudes(a: &[u16], b: &[u16]) -> i32 {
-    fn split(s: &[u16]) -> (&[u16], &[u16]) {
-        match s.iter().position(|&c| c == u16::from(b'.')) {
-            Some(dot) => (&s[..dot], &s[dot + 1..]),
-            None => (s, &[]),
+pub fn compare_altitudes(
+    a: impl Iterator<Item = u16> + Clone,
+    b: impl Iterator<Item = u16> + Clone,
+) -> i32 {
+    const DOT: u16 = b'.' as u16;
+    const ZERO: u16 = b'0' as u16;
+    fn integer(s: impl Iterator<Item = u16>) -> impl Iterator<Item = u16> {
+        s.take_while(|&c| c != DOT).skip_while(|&c| c == ZERO)
+    }
+    fn fraction(s: impl Iterator<Item = u16>) -> impl Iterator<Item = u16> {
+        s.skip_while(|&c| c != DOT).skip(1).fuse()
+    }
+    // Of two integers without leading zeros the longer is the greater.
+    let lengths = integer(a.clone()).count().cmp(&integer(b.clone()).count());
+    let integers = lengths.then_with(|| integer(a.clone()).cmp(integer(b.clone())));
+    integers.then_with(|| compare_fractions(fraction(a), fraction(b))) as i32
+}
+
+/// Compare the digits after two decimal points; a missing one is a zero.
+fn compare_fractions(
+    mut a: impl Iterator<Item = u16>,
+    mut b: impl Iterator<Item = u16>,
+) -> core::cmp::Ordering {
+    loop {
+        let (x, y) = (a.next(), b.next());
+        if x.is_none() && y.is_none() {
+            return core::cmp::Ordering::Equal;
+        }
+        let order = x.unwrap_or(b'0'.into()).cmp(&y.unwrap_or(b'0'.into()));
+        if order.is_ne() {
+            return order;
         }
     }
-    fn strip_leading_zeros(s: &[u16]) -> &[u16] {
-        let first = s
-            .iter()
-            .position(|&c| c != u16::from(b'0'))
-            .unwrap_or(s.len());
-        &s[first..]
-    }
-    let (ai, af) = split(a);
-    let (bi, bf) = split(b);
-    let (ai, bi) = (strip_leading_zeros(ai), strip_leading_zeros(bi));
-    if ai.len() != bi.len() {
-        return if ai.len() < bi.len() { -1 } else { 1 };
-    }
-    for (&x, &y) in ai.iter().zip(bi.iter()) {
-        if x != y {
-            return if x < y { -1 } else { 1 };
-        }
-    }
-    let max_frac = af.len().max(bf.len());
-    for idx in 0..max_frac {
-        let x = af.get(idx).copied().unwrap_or(u16::from(b'0'));
-        let y = bf.get(idx).copied().unwrap_or(u16::from(b'0'));
-        if x != y {
-            return if x < y { -1 } else { 1 };
-        }
-    }
-    0
 }
 
 #[cfg(test)]
@@ -548,10 +547,22 @@ mod tests {
 
     #[test]
     fn altitudes_compare_numerically() {
-        assert_eq!(compare_altitudes(&w("320000"), &w("320000.00")), 0);
-        assert_eq!(compare_altitudes(&w("040000"), &w("320000")), -1);
-        assert_eq!(compare_altitudes(&w("320000.5"), &w("320000.49")), 1);
-        assert_eq!(compare_altitudes(&w("1000000"), &w("999999")), 1);
+        assert_eq!(
+            compare_altitudes("320000".encode_utf16(), "320000.00".encode_utf16()),
+            0
+        );
+        assert_eq!(
+            compare_altitudes("040000".encode_utf16(), "320000".encode_utf16()),
+            -1
+        );
+        assert_eq!(
+            compare_altitudes("320000.5".encode_utf16(), "320000.49".encode_utf16()),
+            1
+        );
+        assert_eq!(
+            compare_altitudes("1000000".encode_utf16(), "999999".encode_utf16()),
+            1
+        );
     }
 
     #[test]
@@ -659,7 +670,13 @@ mod tests {
         assert_eq!(addr2, addr);
 
         // Altitudes with equal integer length but different digits.
-        assert_eq!(compare_altitudes(&w("310000"), &w("320000")), -1);
-        assert_eq!(compare_altitudes(&w("320000"), &w("310000")), 1);
+        assert_eq!(
+            compare_altitudes("310000".encode_utf16(), "320000".encode_utf16()),
+            -1
+        );
+        assert_eq!(
+            compare_altitudes("320000".encode_utf16(), "310000".encode_utf16()),
+            1
+        );
     }
 }
