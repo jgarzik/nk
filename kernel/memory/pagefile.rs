@@ -8,10 +8,14 @@ use super::fault::PagingMdl;
 use super::{PAGE_SIZE, Pa, Pfn};
 use crate::executive::pushlock::PushLock;
 use crate::io::{file, paging};
-use crate::lib::memory::pagefile::{MAX_PAGEFILES, PagefileError, PagefilePool, PagefileStats};
+use crate::kcore::EventKind;
+use crate::kcore::wait::StaticEvent;
+use crate::lib::memory::pagefile::{
+    MAX_PAGEFILES, PagefileError, PagefilePool, PagefileStats, halve_growth_target,
+};
 use crate::object::object::ObRef;
 use core::mem::MaybeUninit;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering};
 use nk_ntabi::fsrtl::FSRTL_COMMON_FCB_HEADER;
 use nk_ntabi::io::{FILE_OBJECT, IO_STATUS_BLOCK};
 use nk_ntabi::ke::KEVENT;
@@ -56,6 +60,8 @@ pub(crate) struct PagefileInfo {
 struct PagefileState {
     pool: PagefilePool,
     files: [Option<ActivePagefile>; MAX_PAGEFILES],
+    /// Thread ID currently performing lock-free EOF expansion, if any.
+    extending_tid: Option<usize>,
 }
 
 static PAGEFILES: PushLock<PagefileState> = PushLock::ranked(
@@ -63,8 +69,13 @@ static PAGEFILES: PushLock<PagefileState> = PushLock::ranked(
     PagefileState {
         pool: PagefilePool::new(),
         files: [const { None }; MAX_PAGEFILES],
+        extending_tid: None,
     },
 );
+
+/// Signaled whenever an in-flight paging-file EOF expansion finishes so
+/// concurrent non-recursive callers wait and retry instead of failing early.
+static EXTEND_DONE: StaticEvent = StaticEvent::new();
 
 // ATOMIC(stat): total configured pagefile page count for commit limit
 static TOTAL_PAGEFILE_PAGES: AtomicU64 = AtomicU64::new(0);
@@ -72,14 +83,14 @@ static TOTAL_PAGEFILE_PAGES: AtomicU64 = AtomicU64::new(0);
 static PAGES_SWAPPED_OUT: AtomicU64 = AtomicU64::new(0);
 // ATOMIC(stat): cumulative swapped-in page counter
 static PAGES_SWAPPED_IN: AtomicU64 = AtomicU64::new(0);
-// ATOMIC(protocol(Lock-Free Publication and Claims)): serializes lock-free EOF expansion and blocks re-entrant trim recursion
-static EXTENDING: AtomicBool = AtomicBool::new(false);
 
 struct ExtendGuard;
 
 impl Drop for ExtendGuard {
     fn drop(&mut self) {
-        EXTENDING.store(false, Ordering::Release);
+        let mut state = PAGEFILES.lock();
+        state.extending_tid = None;
+        EXTEND_DONE.get_or_init(EventKind::Notification, true).set();
     }
 }
 
@@ -263,61 +274,96 @@ pub(crate) fn alloc_cluster(max_count: usize) -> Option<(u8, u32, usize)> {
     }
     // Extending EOF sends a synchronous `IRP_MJ_SET_INFORMATION` to the file
     // system, which requires `PASSIVE_LEVEL` and must not re-enter recursively
-    // if the file system triggers a trim during expansion.
+    // if the file system triggers a trim during expansion. Non-recursive
+    // threads wait for the active expansion to finish and then retry.
     if crate::kcore::irql::current() != crate::kcore::irql::PASSIVE_LEVEL {
         return None;
     }
-    if EXTENDING
-        .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-        .is_err()
-    {
-        return None;
+    let my_tid = crate::kcore::thread::current_id();
+    let done_event = EXTEND_DONE.get_or_init(EventKind::Notification, true);
+    loop {
+        let wait_needed = {
+            let mut state = PAGEFILES.lock();
+            if let Some(hit) = state.pool.alloc_cluster(max_count) {
+                return Some(hit);
+            }
+            match state.extending_tid {
+                Some(tid) if tid == my_tid => return None,
+                Some(_) => true,
+                None => {
+                    state.extending_tid = Some(my_tid);
+                    done_event.reset();
+                    false
+                }
+            }
+        };
+        if wait_needed {
+            let _ = done_event.wait(None);
+            continue;
+        }
+        break;
     }
     let _extending = ExtendGuard;
     let needed = u32::try_from(max_count).unwrap_or(u32::MAX);
     let mut failed_mask = 0u16;
 
     loop {
-        let (pf_idx, target_pages, file_ref) = {
+        let (pf_idx, current_pages, mut target_pages, file_ref) = {
             let mut state = PAGEFILES.lock();
             if let Some(hit) = state.pool.alloc_cluster(max_count) {
                 return Some(hit);
             }
-            let (pf_idx, target_pages) = state.pool.plan_extend(needed, failed_mask)?;
+            let (pf_idx, current_pages, target_pages) =
+                state.pool.plan_extend(needed, failed_mask)?;
             let file_ref = state.files[pf_idx as usize].as_ref()?.file.clone();
-            (pf_idx, target_pages, file_ref)
+            (pf_idx, current_pages, target_pages, file_ref)
         };
 
-        let Some(new_eof) = u64::from(target_pages).checked_mul(PAGE_SIZE as u64) else {
+        // If a large growth chunk fails (e.g., volume has less free space than
+        // 25% of the current file size), halve the step down to `needed`
+        // before masking this file out and trying the next paging file.
+        let mut extended_to = None;
+        loop {
+            let io_ok = u64::from(target_pages)
+                .checked_mul(PAGE_SIZE as u64)
+                .is_some_and(|new_eof| {
+                    let eof_bytes = (new_eof as i64).to_le_bytes();
+                    let res =
+                        // SAFETY: `file_ref` holds a live `FILE_OBJECT` reference and `PAGEFILES` lock is dropped.
+                        unsafe {
+                            file::set_information_object(
+                                file_ref.as_ptr(),
+                                FILE_END_OF_FILE_INFORMATION,
+                                &eof_bytes,
+                            )
+                        };
+                    matches!(res, Ok(r) if !nt_error(r.status))
+                });
+            if io_ok {
+                extended_to = Some(target_pages);
+                break;
+            }
+            let Some(smaller) = halve_growth_target(current_pages, target_pages, needed) else {
+                break;
+            };
+            target_pages = smaller;
+        }
+        let Some(new_pages) = extended_to else {
             failed_mask |= 1u16 << pf_idx;
             continue;
         };
-        let eof_bytes = (new_eof as i64).to_le_bytes();
-        // SAFETY: `file_ref` holds a live `FILE_OBJECT` reference and `PAGEFILES` lock is dropped.
-        let io_ok = matches!(
-            unsafe {
-                file::set_information_object(
-                    file_ref.as_ptr(),
-                    FILE_END_OF_FILE_INFORMATION,
-                    &eof_bytes,
-                )
-            },
-            Ok(res) if !nt_error(res.status)
-        );
-        if !io_ok {
-            // Fall back to the next growable paging file if this volume is full.
-            failed_mask |= 1u16 << pf_idx;
-            continue;
-        }
 
-        let mut state = PAGEFILES.lock();
-        let still_same = state.files[pf_idx as usize]
-            .as_ref()
-            .is_some_and(|pf| pf.file.as_ptr() == file_ref.as_ptr());
-        if still_same && state.pool.extend_pagefile(pf_idx, target_pages).is_ok() {
-            TOTAL_PAGEFILE_PAGES.store(state.pool.stats().total_pages, Ordering::Release);
-        }
-        return state.pool.alloc_cluster(max_count);
+        let result = {
+            let mut state = PAGEFILES.lock();
+            let still_same = state.files[pf_idx as usize]
+                .as_ref()
+                .is_some_and(|pf| pf.file.as_ptr() == file_ref.as_ptr());
+            if still_same && state.pool.extend_pagefile(pf_idx, new_pages).is_ok() {
+                TOTAL_PAGEFILE_PAGES.store(state.pool.stats().total_pages, Ordering::Release);
+            }
+            state.pool.alloc_cluster(max_count)
+        };
+        return result;
     }
 }
 

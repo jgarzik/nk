@@ -255,6 +255,25 @@ impl Default for PagefilePool {
     }
 }
 
+/// Back off a failed paging-file growth target (`attempted_pages`) by halving
+/// the delta above `current_pages` down to `min_needed_pages.max(1)`.
+///
+/// Returns `None` once the smallest useful step has already been tried so the
+/// caller can fall back to the next paging file.
+pub fn halve_growth_target(
+    current_pages: u32,
+    attempted_pages: u32,
+    min_needed_pages: u32,
+) -> Option<u32> {
+    let min_step = min_needed_pages.max(1);
+    let step = attempted_pages.saturating_sub(current_pages);
+    if step <= min_step {
+        return None;
+    }
+    let next_step = (step / 2).max(min_step);
+    Some(current_pages.saturating_add(next_step))
+}
+
 impl PagefilePool {
     pub const fn new() -> Self {
         Self {
@@ -286,10 +305,10 @@ impl PagefilePool {
     }
 
     /// Select the best paging file below its `max_pages` limit (excluding any
-    /// indices set in `skip_mask`) and compute its next target size in 4 KiB
-    /// pages (`(pf_index, target_total_pages)`). Prefers lower priority
-    /// number, then greater remaining growth headroom.
-    pub fn plan_extend(&self, needed_pages: u32, skip_mask: u16) -> Option<(u8, u32)> {
+    /// indices set in `skip_mask`) and compute its current and next target
+    /// sizes in 4 KiB pages: `(pf_index, current_pages, target_total_pages)`.
+    /// Prefers lower priority number, then greater remaining growth headroom.
+    pub fn plan_extend(&self, needed_pages: u32, skip_mask: u16) -> Option<(u8, u32, u32)> {
         let mut best: Option<(usize, u32, u32)> = None;
         for (i, slot) in self.slots.iter().enumerate() {
             if skip_mask & (1u16 << i) != 0 {
@@ -312,8 +331,9 @@ impl PagefilePool {
             }
         }
         let (idx, _, _) = best?;
-        let target = self.slots[idx].as_ref()?.next_growth_target(needed_pages)?;
-        Some((idx as u8, target))
+        let map = self.slots[idx].as_ref()?;
+        let target = map.next_growth_target(needed_pages)?;
+        Some((idx as u8, map.total_pages, target))
     }
 
     /// Extend paging file `pf_index`'s slot bitmap to `new_total_pages`
@@ -584,12 +604,20 @@ mod tests {
 
         // pf0 cannot grow; pf2 beats pf1 at same priority due to larger headroom.
         // 25% of 512 = 128 < MIN_GROW_PAGES (256), so chunk is 256 -> 768.
-        assert_eq!(pool.plan_extend(16, 0), Some((pf2, 512 + MIN_GROW_PAGES)));
+        assert_eq!(
+            pool.plan_extend(16, 0),
+            Some((pf2, 512, 512 + MIN_GROW_PAGES))
+        );
         // Skipping pf2 falls back to pf1 (e.g. when pf2's volume is full).
         assert_eq!(
             pool.plan_extend(16, 1u16 << pf2),
-            Some((pf1, 512 + MIN_GROW_PAGES))
+            Some((pf1, 512, 512 + MIN_GROW_PAGES))
         );
+        // Halving a failed step shrinks delta down to needed before giving up.
+        assert_eq!(halve_growth_target(2000, 2500, 16), Some(2250));
+        assert_eq!(halve_growth_target(2000, 2020, 16), Some(2016));
+        assert_eq!(halve_growth_target(2000, 2016, 16), None);
+        assert_eq!(halve_growth_target(2000, 2001, 0), None);
         assert_eq!(pool.extend_pagefile(pf2, 768), Ok(256));
         // Idempotent if another caller already reached >= target.
         assert_eq!(pool.extend_pagefile(pf2, 768), Ok(0));
@@ -610,7 +638,7 @@ mod tests {
         assert_eq!((off, len), (1, 63));
         assert_eq!(single.alloc_cluster(1), None);
         // Growth clamped to max_pages (160).
-        assert_eq!(single.plan_extend(16, 0), Some((pf, 160)));
+        assert_eq!(single.plan_extend(16, 0), Some((pf, 64, 160)));
         assert_eq!(single.extend_pagefile(pf, 160), Ok(96));
         assert_eq!(single.stats().total_pages, 159);
         let (p_ext, off_ext, len_ext) = single.alloc_cluster(16).unwrap();
@@ -620,9 +648,9 @@ mod tests {
         // Larger file (> 1024 pages): 25% beats MIN_GROW_PAGES.
         let mut big = PagefilePool::new();
         let pfb = big.add_pagefile(2000, 10000, 0).unwrap();
-        assert_eq!(big.plan_extend(16, 0), Some((pfb, 2500)));
+        assert_eq!(big.plan_extend(16, 0), Some((pfb, 2000, 2500)));
         // Requested cluster larger than 25% and MIN_GROW_PAGES drives delta.
-        assert_eq!(big.plan_extend(800, 0), Some((pfb, 2800)));
+        assert_eq!(big.plan_extend(800, 0), Some((pfb, 2000, 2800)));
         let _ = (pf0, pf1, pf2);
     }
 }
