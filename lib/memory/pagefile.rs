@@ -12,6 +12,10 @@ use alloc::vec::Vec;
 /// Maximum simultaneous paging files supported by Windows x64 PTE encoding.
 pub const MAX_PAGEFILES: usize = 16;
 
+/// Minimum growth increment when extending a paging file past its current size
+/// (1 MiB = 256 × 4 KiB pages, clamped to `max_pages`).
+pub const MIN_GROW_PAGES: u32 = 256;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PagefileError {
     TooManyFiles,
@@ -19,6 +23,7 @@ pub enum PagefileError {
     InvalidRange,
     InUse,
     NotFound,
+    OutOfMemory,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -41,6 +46,7 @@ pub struct PagefileEntryStats {
 /// Bitmap allocator for one paging file. Bit = 1 means allocated/reserved.
 struct SlotMap {
     total_pages: u32,
+    max_pages: u32,
     used_pages: u32,
     peak_used_pages: u32,
     priority: u32,
@@ -55,7 +61,7 @@ struct SlotMap {
 }
 
 impl SlotMap {
-    fn new(initial_pages: u32, priority: u32) -> Self {
+    fn new(initial_pages: u32, max_pages: u32, priority: u32) -> Self {
         let nwords = (initial_pages as usize).div_ceil(64);
         let mut words = vec![0u64; nwords];
         // Reserve page 0 permanently so every allocated slot has offset >= 1.
@@ -64,6 +70,7 @@ impl SlotMap {
         }
         Self {
             total_pages: initial_pages,
+            max_pages,
             used_pages: 0,
             peak_used_pages: 0,
             priority,
@@ -71,6 +78,48 @@ impl SlotMap {
             words,
             pins: BTreeMap::new(),
         }
+    }
+
+    /// Remaining growth headroom in 4 KiB pages (`max_pages - total_pages`).
+    fn growable_pages(&self) -> u32 {
+        self.max_pages.saturating_sub(self.total_pages)
+    }
+
+    /// Compute the next target total size (in 4 KiB pages) when extending for
+    /// at least `needed_pages`, using chunked growth (`max(needed_pages,
+    /// total_pages / 4, MIN_GROW_PAGES)`) clamped to `max_pages`.
+    fn next_growth_target(&self, needed_pages: u32) -> Option<u32> {
+        if self.total_pages >= self.max_pages {
+            return None;
+        }
+        let delta = needed_pages.max(self.total_pages / 4).max(MIN_GROW_PAGES);
+        let target = self.total_pages.saturating_add(delta).min(self.max_pages);
+        (target > self.total_pages).then_some(target)
+    }
+
+    /// Extend the bitmap up to `new_total_pages` (<= `max_pages`), returning
+    /// the number of newly added pages. Idempotent if `new_total_pages <=
+    /// total_pages`.
+    fn extend(&mut self, new_total_pages: u32) -> Result<u32, PagefileError> {
+        if new_total_pages > self.max_pages {
+            return Err(PagefileError::InvalidRange);
+        }
+        if new_total_pages <= self.total_pages {
+            return Ok(0);
+        }
+        let nwords = (new_total_pages as usize).div_ceil(64);
+        if nwords > self.words.len() {
+            self.words
+                .try_reserve(nwords - self.words.len())
+                .map_err(|_| PagefileError::OutOfMemory)?;
+            self.words.resize(nwords, 0);
+        }
+        let old_total = self.total_pages;
+        self.total_pages = new_total_pages;
+        if self.free_pages() == new_total_pages - old_total {
+            self.hint = old_total;
+        }
+        Ok(new_total_pages - old_total)
     }
 
     fn is_set(&self, page: u32) -> bool {
@@ -232,8 +281,48 @@ impl PagefilePool {
         let Some(idx) = self.slots.iter().position(Option::is_none) else {
             return Err(PagefileError::TooManyFiles);
         };
-        self.slots[idx] = Some(SlotMap::new(initial_pages, priority));
+        self.slots[idx] = Some(SlotMap::new(initial_pages, max_pages, priority));
         Ok(idx as u8)
+    }
+
+    /// Select the best paging file below its `max_pages` limit and compute its
+    /// next target size in 4 KiB pages (`(pf_index, target_total_pages)`).
+    /// Prefers lower priority number, then greater remaining growth headroom.
+    pub fn plan_extend(&self, needed_pages: u32) -> Option<(u8, u32)> {
+        let mut best: Option<(usize, u32, u32)> = None;
+        for (i, slot) in self.slots.iter().enumerate() {
+            if let Some(m) = slot {
+                let headroom = m.growable_pages();
+                if headroom == 0 {
+                    continue;
+                }
+                let better = match best {
+                    None => true,
+                    Some((_, b_prio, b_headroom)) => {
+                        m.priority < b_prio || (m.priority == b_prio && headroom > b_headroom)
+                    }
+                };
+                if better {
+                    best = Some((i, m.priority, headroom));
+                }
+            }
+        }
+        let (idx, _, _) = best?;
+        let target = self.slots[idx].as_ref()?.next_growth_target(needed_pages)?;
+        Some((idx as u8, target))
+    }
+
+    /// Extend paging file `pf_index`'s slot bitmap to `new_total_pages`
+    /// (called after the backing file's EOF has been extended on disk).
+    pub fn extend_pagefile(
+        &mut self,
+        pf_index: u8,
+        new_total_pages: u32,
+    ) -> Result<u32, PagefileError> {
+        let Some(Some(map)) = self.slots.get_mut(pf_index as usize) else {
+            return Err(PagefileError::NotFound);
+        };
+        map.extend(new_total_pages)
     }
 
     /// Remove a paging file when none of its slots are in use.
@@ -478,5 +567,53 @@ mod tests {
         let st1_after = pool.entry_stats(pf1).unwrap();
         assert_eq!(st1_after.used_pages, 2);
         assert_eq!(st1_after.peak_used_pages, 3);
+    }
+
+    #[test]
+    fn dynamic_extension_grows_in_chunks_up_to_max() {
+        let mut pool = PagefilePool::new();
+        // Two pagefiles: pf0 (prio 1, 10..=10, fixed), pf1 (prio 2, 512..=2048),
+        // pf2 (prio 2, 512..=4096, more headroom than pf1).
+        let pf0 = pool.add_pagefile(10, 10, 1).unwrap();
+        let pf1 = pool.add_pagefile(512, 2048, 2).unwrap();
+        let pf2 = pool.add_pagefile(512, 4096, 2).unwrap();
+
+        // pf0 cannot grow; pf2 beats pf1 at same priority due to larger headroom.
+        // 25% of 512 = 128 < MIN_GROW_PAGES (256), so chunk is 256 -> 768.
+        assert_eq!(pool.plan_extend(16), Some((pf2, 512 + MIN_GROW_PAGES)));
+        assert_eq!(pool.extend_pagefile(pf2, 768), Ok(256));
+        // Idempotent if another caller already reached >= target.
+        assert_eq!(pool.extend_pagefile(pf2, 768), Ok(0));
+        assert_eq!(pool.extend_pagefile(pf2, 600), Ok(0));
+        // Rejects growth beyond max_pages and unknown indices.
+        assert_eq!(
+            pool.extend_pagefile(pf0, 11),
+            Err(PagefileError::InvalidRange)
+        );
+        assert_eq!(pool.extend_pagefile(15, 100), Err(PagefileError::NotFound));
+        assert_eq!(pool.extend_pagefile(99, 100), Err(PagefileError::NotFound));
+
+        // Exhaust pf0, then grow pf1 via a single-file pool and allocate across
+        // the old/new boundary (crossing 64-page bitmap word boundaries).
+        let mut single = PagefilePool::new();
+        let pf = single.add_pagefile(64, 160, 0).unwrap();
+        let (_, off, len) = single.alloc_cluster(64).unwrap();
+        assert_eq!((off, len), (1, 63));
+        assert_eq!(single.alloc_cluster(1), None);
+        // Growth clamped to max_pages (160).
+        assert_eq!(single.plan_extend(16), Some((pf, 160)));
+        assert_eq!(single.extend_pagefile(pf, 160), Ok(96));
+        assert_eq!(single.stats().total_pages, 159);
+        let (p_ext, off_ext, len_ext) = single.alloc_cluster(16).unwrap();
+        assert_eq!((p_ext, off_ext, len_ext), (pf, 64, 16));
+        // Once at max_pages, plan_extend returns None.
+        assert_eq!(single.plan_extend(1), None);
+        // Larger file (> 1024 pages): 25% beats MIN_GROW_PAGES.
+        let mut big = PagefilePool::new();
+        let pfb = big.add_pagefile(2000, 10000, 0).unwrap();
+        assert_eq!(big.plan_extend(16), Some((pfb, 2500)));
+        // Requested cluster larger than 25% and MIN_GROW_PAGES drives delta.
+        assert_eq!(big.plan_extend(800), Some((pfb, 2800)));
+        let _ = (pf0, pf1, pf2);
     }
 }

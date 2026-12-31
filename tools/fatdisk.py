@@ -717,10 +717,14 @@ def verify(path, expect, console_nonce=None):
         except subprocess.CalledProcessError:
             problems.append("FAT disk: PAGEFILE.SYS was not created")
             return problems
-        if len(pf) != 8 * 1024 * 1024:
-            problems.append(f"FAT disk: PAGEFILE.SYS length {len(pf)} != 8 MiB")
-        elif not any(pf):
-            problems.append("FAT disk: PAGEFILE.SYS is all zeros (no pages swapped to disk)")
+        if not (4 * 1024 * 1024 <= len(pf) <= 8 * 1024 * 1024):
+            problems.append(
+                f"FAT disk: PAGEFILE.SYS length {len(pf)} not in [4 MiB, 8 MiB]"
+            )
+        elif not any(pf) or not any(pf[2 * 1024 * 1024:]):
+            problems.append(
+                "FAT disk: PAGEFILE.SYS has no swapped data past its 2 MiB minimum"
+            )
         return problems
     if expect == "win32-gui":
         volume = _volume(path)

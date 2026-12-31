@@ -11,7 +11,7 @@ use crate::io::{file, paging};
 use crate::lib::memory::pagefile::{MAX_PAGEFILES, PagefileError, PagefilePool, PagefileStats};
 use crate::object::object::ObRef;
 use core::mem::MaybeUninit;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use nk_ntabi::fsrtl::FSRTL_COMMON_FCB_HEADER;
 use nk_ntabi::io::{FILE_OBJECT, IO_STATUS_BLOCK};
 use nk_ntabi::ke::KEVENT;
@@ -72,6 +72,16 @@ static TOTAL_PAGEFILE_PAGES: AtomicU64 = AtomicU64::new(0);
 static PAGES_SWAPPED_OUT: AtomicU64 = AtomicU64::new(0);
 // ATOMIC(stat): cumulative swapped-in page counter
 static PAGES_SWAPPED_IN: AtomicU64 = AtomicU64::new(0);
+// ATOMIC(protocol(Lock-Free Publication and Claims)): serializes lock-free EOF expansion and blocks re-entrant trim recursion
+static EXTENDING: AtomicBool = AtomicBool::new(false);
+
+struct ExtendGuard;
+
+impl Drop for ExtendGuard {
+    fn drop(&mut self) {
+        EXTENDING.store(false, Ordering::Release);
+    }
+}
 
 /// Fast lock-free check whether at least one paging file is active.
 pub(crate) fn has_pagefile() -> bool {
@@ -239,11 +249,68 @@ pub(crate) fn create_paging_file(
 
 /// Allocate a contiguous run of `1..=max_count` swap slots:
 /// `(pf_index, first_page_offset, count)`.
+///
+/// When every active paging file is full and at least one sits below its
+/// configured `max_pages` limit, extends that file's EOF on disk with no
+/// pagefile lock held, updates the slot bitmap and `TOTAL_PAGEFILE_PAGES`,
+/// and retries the allocation.
 pub(crate) fn alloc_cluster(max_count: usize) -> Option<(u8, u32, usize)> {
-    if !has_pagefile() {
+    if !has_pagefile() || max_count == 0 {
         return None;
     }
-    PAGEFILES.lock().pool.alloc_cluster(max_count)
+    if let Some(hit) = PAGEFILES.lock().pool.alloc_cluster(max_count) {
+        return Some(hit);
+    }
+    // Extending EOF sends a synchronous `IRP_MJ_SET_INFORMATION` to the file
+    // system, which requires `PASSIVE_LEVEL` and must not re-enter recursively
+    // if the file system triggers a trim during expansion.
+    if crate::kcore::irql::current() != crate::kcore::irql::PASSIVE_LEVEL {
+        return None;
+    }
+    if EXTENDING
+        .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
+        return None;
+    }
+    let _extending = ExtendGuard;
+
+    let (pf_idx, target_pages, file_ref) = {
+        let mut state = PAGEFILES.lock();
+        if let Some(hit) = state.pool.alloc_cluster(max_count) {
+            return Some(hit);
+        }
+        let needed = u32::try_from(max_count).unwrap_or(u32::MAX);
+        let (pf_idx, target_pages) = state.pool.plan_extend(needed)?;
+        let file_ref = state.files[pf_idx as usize].as_ref()?.file.clone();
+        (pf_idx, target_pages, file_ref)
+    };
+
+    let new_eof = u64::from(target_pages).checked_mul(PAGE_SIZE as u64)?;
+    let eof_bytes = (new_eof as i64).to_le_bytes();
+    // SAFETY: `file_ref` holds a live `FILE_OBJECT` reference and `PAGEFILES` lock is dropped.
+    let io_ok = matches!(
+        unsafe {
+            file::set_information_object(
+                file_ref.as_ptr(),
+                FILE_END_OF_FILE_INFORMATION,
+                &eof_bytes,
+            )
+        },
+        Ok(res) if !nt_error(res.status)
+    );
+    if !io_ok {
+        return None;
+    }
+
+    let mut state = PAGEFILES.lock();
+    let still_same = state.files[pf_idx as usize]
+        .as_ref()
+        .is_some_and(|pf| pf.file.as_ptr() == file_ref.as_ptr());
+    if still_same && state.pool.extend_pagefile(pf_idx, target_pages).is_ok() {
+        TOTAL_PAGEFILE_PAGES.store(state.pool.stats().total_pages, Ordering::Release);
+    }
+    state.pool.alloc_cluster(max_count)
 }
 
 /// Pin a swap slot for the duration of an in-flight disk page-in read so
