@@ -62,8 +62,14 @@ pub const KERNEL_STACK_SHIFT: u32 = 16;
 /// has room for none; three stack sizes always do.
 #[cfg_attr(target_arch = "x86_64", allow(dead_code, reason = "arm64's"))]
 pub const fn stack_top_in(start: u64, len: u64) -> Option<u64> {
-    let top = (start + len) & !(2 * KERNEL_STACK_SIZE - 1);
-    if top >= start + KERNEL_STACK_SIZE && len >= KERNEL_STACK_SIZE {
+    let Some(end) = start.checked_add(len) else {
+        return None;
+    };
+    let Some(min_top) = start.checked_add(KERNEL_STACK_SIZE) else {
+        return None;
+    };
+    let top = end & !(2 * KERNEL_STACK_SIZE - 1);
+    if top >= min_top && len >= KERNEL_STACK_SIZE {
         Some(top)
     } else {
         None
@@ -558,14 +564,31 @@ impl BootInfo {
         if (self.nmodules as usize) > MAX_MODULES {
             return false;
         }
-        if self.mmap_len != 0 && (self.mmap_desc_size < 40 || (self.mmap_len as usize) > (1 << 20))
+        if self.mair_normal >= 8 || self.mair_device >= 8 {
+            return false;
+        }
+        if self.kernel_size != 0
+            && (self.kernel_phys == 0 || self.kernel_phys.checked_add(self.kernel_size).is_none())
         {
             return false;
         }
-        if self.framebuffer.width != 0
-            && (self.framebuffer.phys == 0
-                || self.framebuffer.height == 0
-                || self.framebuffer.stride < self.framebuffer.width)
+        if self.mmap_len != 0
+            && (self.mmap_phys == 0
+                || self.mmap_desc_size < 40
+                || (self.mmap_len as usize) > (1 << 20)
+                || self.mmap_phys.checked_add(self.mmap_len).is_none())
+        {
+            return false;
+        }
+        for m in self.modules() {
+            if m.size != 0 && (m.phys == 0 || m.phys.checked_add(m.size).is_none()) {
+                return false;
+            }
+        }
+        let fb = self.framebuffer;
+        if (fb.phys != 0 || fb.width != 0 || fb.height != 0)
+            && Framebuffer::validate(fb.phys, fb.size, fb.width, fb.height, fb.stride, fb.format)
+                .is_none()
         {
             return false;
         }
@@ -625,7 +648,7 @@ pub struct MemRegion {
 
 impl MemRegion {
     pub fn end(&self) -> u64 {
-        self.phys + self.pages * 4096
+        self.phys.saturating_add(self.pages.saturating_mul(4096))
     }
 
     /// Cacheable ordinary RAM: excludes device MMIO, reserved, unusable,
@@ -663,7 +686,11 @@ impl MemRegion {
 
     /// Whether any of the `len` bytes at `start` lie in this region.
     pub fn overlaps(&self, start: u64, len: u64) -> bool {
-        self.phys < start + len && self.end() > start
+        if len == 0 {
+            return false;
+        }
+        let end = start.saturating_add(len);
+        self.phys < end && self.end() > start
     }
 
     /// What firmware still needs this region for once the kernel runs,
@@ -780,10 +807,24 @@ mod tests {
         info.nmodules = (MAX_MODULES + 1) as u32;
         assert!(!info.is_valid());
         info.nmodules = 0;
+        info.mair_normal = 8;
+        assert!(!info.is_valid());
+        info.mair_normal = 0;
+        info.kernel_size = 0x1000;
+        assert!(!info.is_valid());
+        info.kernel_phys = 0x10_0000;
+        assert!(info.is_valid());
         info.mmap_len = 48;
         info.mmap_desc_size = 16;
         assert!(!info.is_valid());
         info.mmap_desc_size = 48;
+        assert!(!info.is_valid()); // mmap_phys == 0
+        info.mmap_phys = 0x20_0000;
+        assert!(info.is_valid());
+        info.nmodules = 1;
+        info.modules[0].size = 0x1000;
+        assert!(!info.is_valid()); // module phys == 0
+        info.modules[0].phys = 0x30_0000;
         assert!(info.is_valid());
         info.framebuffer.width = 800;
         info.framebuffer.height = 600;
@@ -791,7 +832,22 @@ mod tests {
         info.framebuffer.phys = 0;
         assert!(!info.is_valid());
         info.framebuffer.phys = 0xE000_0000;
+        info.framebuffer.size = 800 * 600 * 4;
+        info.framebuffer.format = 2; // BGRX
         assert!(info.is_valid());
+        info.framebuffer.size = 800 * 600 * 4 - 4;
+        assert!(!info.is_valid());
+
+        // Overflowing `stack_top_in`, `MemRegion::end`, and zero-len `overlaps`.
+        assert_eq!(stack_top_in(u64::MAX - 0x100, 0x200), None);
+        let hi = MemRegion {
+            kind: EFI_CONVENTIONAL,
+            phys: u64::MAX - 0x1000,
+            pages: 100,
+            attr: 0,
+        };
+        assert_eq!(hi.end(), u64::MAX);
+        assert!(!hi.overlaps(u64::MAX - 0x800, 0));
     }
 
     #[test]

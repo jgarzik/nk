@@ -8,7 +8,6 @@
 pub mod lzx;
 pub mod sdi;
 
-use alloc::vec;
 use alloc::vec::Vec;
 use nk_lib::rtl::compress::{COMPRESSION_FORMAT_XPRESS_HUFF, decompress_buffer_io};
 
@@ -360,7 +359,16 @@ fn read_resource_raw(
     }
     let data_base = &slice[table_bytes..];
 
-    let mut out = vec![0u8; orig_len];
+    // Bound untrusted WIM resource decompression allocations to 512 MiB and
+    // allocate fallibly so a corrupt header cannot OOM-abort the loader.
+    const MAX_RESOURCE_BYTES: usize = 512 * 1024 * 1024;
+    if orig_len > MAX_RESOURCE_BYTES {
+        return Err(WimError::Corrupt);
+    }
+    let mut out = Vec::new();
+    out.try_reserve_exact(orig_len)
+        .map_err(|_| WimError::Corrupt)?;
+    out.resize(orig_len, 0);
     let mut prev_off = 0usize;
     for chunk_idx in 0..n_chunks {
         let next_off = if chunk_idx + 1 < n_chunks {

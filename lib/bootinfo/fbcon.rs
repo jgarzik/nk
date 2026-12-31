@@ -60,19 +60,30 @@ pub struct FbConsole {
     cleared: bool,
 }
 
+const fn fb_geometry_valid(fb: Framebuffer) -> bool {
+    if !fb.is_present() || fb.stride < fb.width {
+        return false;
+    }
+    let Some(pixels) = (fb.stride as u64).checked_mul(fb.height as u64) else {
+        return false;
+    };
+    let Some(bytes) = pixels.checked_mul(4) else {
+        return false;
+    };
+    fb.size >= bytes
+}
+
 impl FbConsole {
-    /// Construct a console for `fb`, returning `None` if `fb` is absent or too
-    /// small to hold even one 8×16 character cell.
+    /// Construct a console for `fb`, returning `None` if `fb` is absent,
+    /// undersized for its stride/height, or too small to hold even one 8×16
+    /// character cell.
     pub const fn new(fb: Framebuffer) -> Option<Self> {
-        if !fb.is_present() {
+        if !fb_geometry_valid(fb) {
             return None;
         }
         let width = fb.width as usize;
         let height = fb.height as usize;
         let stride = fb.stride as usize;
-        if stride < width {
-            return None;
-        }
         let raw_cols = width / GLYPH_WIDTH;
         let raw_rows = height / GLYPH_HEIGHT;
         if raw_cols == 0 || raw_rows == 0 {
@@ -280,7 +291,7 @@ pub fn draw_glyph<S: PixelSink>(
 
 /// Fill the visible framebuffer `(width x height)` with solid pixel `bg`.
 pub fn fill_screen<S: PixelSink>(sink: &mut S, fb: Framebuffer, bg: u32) {
-    if !fb.is_present() || fb.stride < fb.width {
+    if !fb_geometry_valid(fb) {
         return;
     }
     let width = fb.width as usize;
@@ -307,7 +318,7 @@ pub fn write_bugcheck_text<S: PixelSink>(
     row: &mut usize,
     text: &str,
 ) {
-    if !fb.is_present() || fb.stride < fb.width {
+    if !fb_geometry_valid(fb) {
         return;
     }
     let cols = (fb.width as usize / GLYPH_WIDTH).min(MAX_COLS);
