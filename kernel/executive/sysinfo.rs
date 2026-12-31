@@ -803,6 +803,7 @@ pub(super) fn query_system_information_core(
             let mut raw = [0u8; 48];
             raw[0..8].copy_from_slice(&boot.to_le_bytes());
             raw[8..16].copy_from_slice(&now.to_le_bytes());
+            raw[16..24].copy_from_slice(&super::timezone::bias().to_le_bytes());
             staged[..n as usize].copy_from_slice(&raw[..n as usize]);
             (STATUS_SUCCESS, n)
         }
