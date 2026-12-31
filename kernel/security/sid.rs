@@ -30,15 +30,21 @@ pub(super) unsafe fn valid(sid: PSID) -> bool {
 /// # Safety
 /// `sid` is null or points to a SID.
 pub(super) unsafe fn copy(sid: PSID) -> Option<([u8; SID_MAX_SIZE], usize)> {
-    // SAFETY: per the contract; `sid` is null or its first two bytes are readable.
-    if !unsafe { valid(sid) } {
+    if sid.is_null() {
         return None;
     }
-    // SAFETY: `valid(sid)` confirmed `sid` points to a valid SID header.
-    let length = unsafe { super::sid_length(sid) };
+    // Read once: in memory another thread can write, a second read could
+    // give a count nobody checked, and a length past the end of `bytes`.
+    // SAFETY: a SID's two header bytes are readable.
+    let [revision, count] = unsafe { sid.cast::<[u8; 2]>().read() };
+    if !crate::lib::security::sid::valid_header(revision, count) {
+        return None;
+    }
+    let length = crate::lib::security::sid_length(usize::from(count));
     let mut bytes = [0u8; SID_MAX_SIZE];
     // SAFETY: a valid SID is readable for `length <= SID_MAX_SIZE` bytes; `bytes` is local.
     unsafe { core::ptr::copy_nonoverlapping(sid, bytes.as_mut_ptr(), length) };
+    [bytes[0], bytes[1]] = [revision, count];
     Some((bytes, length))
 }
 
