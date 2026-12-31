@@ -521,17 +521,28 @@ pub(crate) fn irql() -> u8 {
     }
 }
 
-/// Set the IRQL. The caller has checked the change is legal. Not
-/// `nomem`: what is done at a raised IRQL (a lock's record, a
-/// processor's own state) must not be moved across the change by the
-/// compiler.
-/// Set the current processor's hardware IRQL (`CR8`) without checking direction
-/// or guard ordering.
+/// Raise the current processor's hardware IRQL (`CR8`) without checking
+/// direction or guard ordering. Not `nomem`: operations at raised IRQL must
+/// not be reordered across the IRQL change by the compiler.
 ///
 /// # Safety
 /// Direct calls bypass `ke::irql`'s direction and LIFO guard checks; callers
 /// must use `ke::irql::{raise_to, at, raise, lower}` unless implementing the
 /// `ke` IRQL/dispatcher/wait core or fatal bugcheck stop.
+#[inline]
+pub(crate) unsafe fn raise_irql(level: u8) {
+    // SAFETY: per caller contract; x86-64 CR8 writes use the same instruction.
+    unsafe { set_irql(level) };
+}
+
+/// Set the current processor's hardware IRQL (`CR8`) without checking
+/// direction or guard ordering.
+///
+/// # Safety
+/// Direct calls bypass `ke::irql`'s direction and LIFO guard checks; callers
+/// must use `ke::irql::{raise_to, at, raise, lower}` unless implementing the
+/// `ke` IRQL/dispatcher/wait core or fatal bugcheck stop.
+#[inline]
 pub(crate) unsafe fn set_irql(level: u8) {
     // SAFETY: CR8 only holds the task priority; any value up to 15 is
     // valid.

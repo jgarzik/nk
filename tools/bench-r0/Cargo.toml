@@ -1,0 +1,19 @@
+[package]
+name = "nk-bench-r0"
+description = "Host-side microbenchmarks for pure Ring 0 library and boot logic"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "nk-bench-r0"
+path = "main.rs"
+
+[dependencies]
+nk-boot-logic = { path = "../../boot/logic" }
+nk-lib = { path = "../../lib" }
+
+[lints]
+workspace = true

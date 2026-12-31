@@ -352,28 +352,42 @@ pub(crate) fn held_depth() -> usize {
 /// the IRQL to go back to. Not generic, so one copy serves every
 /// `SpinLock<T>`.
 fn enter(id: usize, rank: Rank) -> u8 {
-    let old_irql = irql::raise(rank.level());
+    let level = rank.level();
     let res = {
         let irq = arch::InterruptsOff::new();
-        super::percpu::PerCpu::held_acquire(&irq, id, rank as u8)
+        let old_irql = irql::current();
+        if let Err(v) = crate::lib::kcore::check_raise(old_irql, level) {
+            Err(v)
+        } else {
+            super::percpu::PerCpu::held_acquire(&irq, id, rank as u8).map(|()| {
+                if level != old_irql {
+                    // SAFETY: `check_raise` verified `level >= old_irql`.
+                    unsafe { arch::raise_irql(level) };
+                }
+                old_irql
+            })
+        }
     };
-    if let Err(v) = res {
-        irql::violation(v);
+    match res {
+        Ok(old_irql) => old_irql,
+        Err(v) => irql::violation(v),
     }
-    old_irql
 }
 
 /// Strike the lock `id` from the record and go back to `old_irql`: the
 /// reverse of [`enter`], once the lock's word is free.
 fn leave(id: usize, old_irql: u8) {
-    let res = {
-        let irq = arch::InterruptsOff::new();
-        super::percpu::PerCpu::held_release(&irq, id)
-    };
-    if let Err(v) = res {
+    let irq = arch::InterruptsOff::new();
+    if let Err(v) = super::percpu::PerCpu::held_release(&irq, id) {
+        drop(irq);
         irql::violation(v);
     }
-    irql::lower(old_irql);
+    let cur = irql::current();
+    if let Err(v) = crate::lib::kcore::check_lower(cur, old_irql) {
+        drop(irq);
+        irql::violation(v);
+    }
+    irql::lower_masked(irq, cur, old_irql);
 }
 
 /// Record entering a single dispatcher [`ObjectLock`](super::object::ObjectLock)
@@ -391,43 +405,59 @@ pub(super) fn leave_object_lock(id: usize, old_irql: u8, irql_depth: u8) {
 /// Record entering one lock in a strictly ascending address-ordered `WaitAll`
 /// set of dispatcher [`ObjectLock`](super::object::ObjectLock)s.
 pub(super) fn enter_object_lock_sorted(id: usize) -> (u8, usize, u8) {
-    let old_irql = irql::raise(Rank::DispatcherObject.level());
+    let level = Rank::DispatcherObject.level();
     let res = {
         let irq = arch::InterruptsOff::new();
-        let r =
-            super::percpu::PerCpu::held_acquire_same_sorted(&irq, id, Rank::DispatcherObject as u8)
-                .map(|prev_id| {
-                    (
-                        prev_id,
-                        u8::try_from(super::percpu::PerCpu::irql_depth(&irq)).unwrap_or(u8::MAX),
-                    )
-                });
-        if r.is_ok() {
-            super::percpu::PerCpu::spin_guard_enter_masked(&irq);
+        let old_irql = irql::current();
+        if let Err(v) = crate::lib::kcore::check_raise(old_irql, level) {
+            Err(v)
+        } else {
+            let r = super::percpu::PerCpu::held_acquire_same_sorted(
+                &irq,
+                id,
+                Rank::DispatcherObject as u8,
+            )
+            .map(|prev_id| {
+                (
+                    old_irql,
+                    prev_id,
+                    u8::try_from(super::percpu::PerCpu::irql_depth(&irq)).unwrap_or(u8::MAX),
+                )
+            });
+            if r.is_ok() {
+                if level != old_irql {
+                    // SAFETY: `check_raise` verified `level >= old_irql`.
+                    unsafe { arch::raise_irql(level) };
+                }
+                super::percpu::PerCpu::spin_guard_enter_masked(&irq);
+            }
+            r
         }
-        r
     };
     match res {
-        Ok((prev_id, irql_depth)) => (old_irql, prev_id, irql_depth),
+        Ok(triple) => triple,
         Err(v) => irql::violation(v),
     }
 }
 
 /// Undo [`enter_object_lock_sorted`].
 pub(super) fn leave_object_lock_sorted(id: usize, prev_id: usize, old_irql: u8, irql_depth: u8) {
-    let err = {
-        let irq = arch::InterruptsOff::new();
-        if super::percpu::PerCpu::irql_depth(&irq) != usize::from(irql_depth) {
-            Some(crate::lib::kcore::Violation::NotInnermost)
-        } else {
-            super::percpu::PerCpu::spin_guard_leave_masked(&irq);
-            super::percpu::PerCpu::held_release_same_sorted(&irq, id, prev_id).err()
-        }
-    };
-    if let Some(v) = err {
+    let irq = arch::InterruptsOff::new();
+    if super::percpu::PerCpu::irql_depth(&irq) != usize::from(irql_depth) {
+        drop(irq);
+        irql::violation(crate::lib::kcore::Violation::NotInnermost);
+    }
+    super::percpu::PerCpu::spin_guard_leave_masked(&irq);
+    if let Err(v) = super::percpu::PerCpu::held_release_same_sorted(&irq, id, prev_id) {
+        drop(irq);
         irql::violation(v);
     }
-    irql::lower(old_irql);
+    let cur = irql::current();
+    if let Err(v) = crate::lib::kcore::check_lower(cur, old_irql) {
+        drop(irq);
+        irql::violation(v);
+    }
+    irql::lower_masked(irq, cur, old_irql);
 }
 
 /// Take `lock`, known by `id`, of `rank`: what [`SpinLock::acquire_split`] does.
@@ -459,43 +489,60 @@ pub(crate) struct Ranked {
 /// Raise to the level of `rank`, record `id` in the held-lock stack, record
 /// RAII guard entry, and snapshot the per-CPU `IrqlStack` depth — all under
 /// a single `InterruptsOff` scope.
+#[inline]
 fn enter_guard(id: usize, rank: Rank) -> (u8, u8) {
-    let old_irql = irql::raise(rank.level());
+    let level = rank.level();
     let res = {
         let irq = arch::InterruptsOff::new();
-        let r = super::percpu::PerCpu::held_acquire(&irq, id, rank as u8)
-            .map(|()| u8::try_from(super::percpu::PerCpu::irql_depth(&irq)).unwrap_or(u8::MAX));
-        if r.is_ok() {
-            super::percpu::PerCpu::spin_guard_enter_masked(&irq);
+        let old_irql = irql::current();
+        if let Err(v) = crate::lib::kcore::check_raise(old_irql, level) {
+            Err(v)
+        } else {
+            let r = super::percpu::PerCpu::held_acquire(&irq, id, rank as u8).map(|()| {
+                (
+                    old_irql,
+                    u8::try_from(super::percpu::PerCpu::irql_depth(&irq)).unwrap_or(u8::MAX),
+                )
+            });
+            if r.is_ok() {
+                if level != old_irql {
+                    // SAFETY: `check_raise` verified `level >= old_irql`.
+                    unsafe { arch::raise_irql(level) };
+                }
+                super::percpu::PerCpu::spin_guard_enter_masked(&irq);
+            }
+            r
         }
-        r
     };
     match res {
-        Ok(irql_depth) => (old_irql, irql_depth),
+        Ok(pair) => pair,
         Err(v) => irql::violation(v),
     }
 }
 
 /// Verify optional `expected_irql_depth`, record RAII guard exit, release `id`
-/// from the held-lock stack — all under a single `InterruptsOff` scope — then
-/// lower IRQL back to `old_irql`.
+/// from the held-lock stack, and lower IRQL back to `old_irql` — all under a
+/// single `InterruptsOff` scope on the common empty-deferred path.
+#[inline]
 fn leave_guard(id: usize, old_irql: u8, expected_irql_depth: Option<u8>) {
-    let err = {
-        let irq = arch::InterruptsOff::new();
-        let depth_mismatch = expected_irql_depth.is_some_and(|expected| {
-            super::percpu::PerCpu::irql_depth(&irq) != usize::from(expected)
-        });
-        if depth_mismatch {
-            Some(crate::lib::kcore::Violation::NotInnermost)
-        } else {
-            super::percpu::PerCpu::spin_guard_leave_masked(&irq);
-            super::percpu::PerCpu::held_release(&irq, id).err()
-        }
-    };
-    if let Some(v) = err {
+    let irq = arch::InterruptsOff::new();
+    let depth_mismatch = expected_irql_depth
+        .is_some_and(|expected| super::percpu::PerCpu::irql_depth(&irq) != usize::from(expected));
+    if depth_mismatch {
+        drop(irq);
+        irql::violation(crate::lib::kcore::Violation::NotInnermost);
+    }
+    super::percpu::PerCpu::spin_guard_leave_masked(&irq);
+    if let Err(v) = super::percpu::PerCpu::held_release(&irq, id) {
+        drop(irq);
         irql::violation(v);
     }
-    irql::lower(old_irql);
+    let cur = irql::current();
+    if let Err(v) = crate::lib::kcore::check_lower(cur, old_irql) {
+        drop(irq);
+        irql::violation(v);
+    }
+    irql::lower_masked(irq, cur, old_irql);
 }
 
 impl Ranked {

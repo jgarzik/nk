@@ -440,7 +440,7 @@ nk_trap_common:
     msr fpcr, xzr
     mov x0, sp
     bl {handler}
-    msr daifset, #2
+    msr daifset, #0xf
     // Disposition 2: `NtCallbackReturn` or terminating callback unwind.
     // All Rust frames have returned cleanly; hand
     // `(saved_sp, status)` from `frame.x[0..2]` directly to `nk_callback_return`.
@@ -487,25 +487,19 @@ nk_trap_common:
     ldp x16, x17, [sp, #128]
     // x18 names the processor, not the thread: the thread being
     // resumed may have been taken by another processor since this
-    // frame was saved. It comes from the processor, never the frame.
+    // frame was saved. It comes from `tpidr_el1`, never the frame, so
+    // it also serves as a safe scratch register for switching `sp` without
+    // writing below the target stack pointer (which could overlap the trap
+    // frame or touch a guard page when SEH modifies `frame.sp`).
     ldr x19, [sp, #152]
-    mrs x18, tpidr_el1
     ldp x20, x21, [sp, #160]
     ldp x22, x23, [sp, #176]
     ldp x24, x25, [sp, #192]
     ldp x26, x27, [sp, #208]
-    // The stack pointer comes from the frame: an exception handler may
-    // have changed it. Nothing can be loaded into it from memory, and no
-    // register is free, so x28 and x29 make the trip through the two
-    // words below where it will point: the frame's last, already used,
-    // unless it was changed.
-    ldr x29, [sp, #{sp_off}]
-    ldr x28, [sp, #224]
-    str x28, [x29, #-16]
-    ldr x28, [sp, #232]
-    str x28, [x29, #-8]
-    mov sp, x29
-    ldp x28, x29, [sp, #-16]
+    ldr x18, [sp, #{sp_off}]
+    ldp x28, x29, [sp, #224]
+    mov sp, x18
+    mrs x18, tpidr_el1
     eret
 2:
     // Returning to EL0: restore SP_EL0 from frame.sp, user x18 (TEB) from
@@ -987,17 +981,17 @@ fn exception(frame: &mut Frame, vector: u64) -> u8 {
         Some(abort @ (EC_DATA_ABORT | EC_INSTRUCTION_ABORT))
             if frame.esr & ABORT_STATUS < ABORT_BY_TABLES =>
         {
-            // An EL1 permission fault (`DFSC` 0b001100..=0b001111) on a user-half
-            // VA with `PSTATE.PAN == 1` outside the user-copy leaf is a PAN
-            // violation: fail immediately with an attributable bugcheck.
+            // An EL1 data abort on a user-half VA with `PSTATE.PAN == 1`
+            // outside the user-copy leaf is a PAN violation: fail immediately
+            // on permission faults (`DFSC` 0b001100..=0b001111) and refuse
+            // demand-paging / `PAGE_GUARD` side effects on translation faults.
             const SPSR_PAN: u64 = 1 << 22;
-            if abort == EC_DATA_ABORT
-                && (frame.esr & 0x3C) == 0x0C
+            let pan_blocked_user_fault = abort == EC_DATA_ABORT
                 && frame.far < crate::memory::user::USER_PROBE_ADDRESS
                 && (frame.spsr & SPSR_PAN) != 0
                 && super::cpu::has_pan()
-                && seh::fixup(frame.elr).is_none()
-            {
+                && seh::fixup(frame.elr).is_none();
+            if pan_blocked_user_fault && (frame.esr & 0x3C) == 0x0C {
                 crate::debug::bugcheck(format_args!(
                     "PAN violation: kernel access to user address {:#018x} at pc={:#018x} (esr={:#x})",
                     frame.far, frame.elr, frame.esr
@@ -1009,15 +1003,19 @@ fn exception(frame: &mut Frame, vector: u64) -> u8 {
                 _ => ACCESS_READ,
             };
             // A page of a file the memory manager can bring in.
-            let in_page = match crate::memory::fault::page_fault(
-                frame.far,
-                access,
-                frame.spsr & SPSR_M == 0,
-                frame.spsr & SPSR_I == 0,
-            ) {
-                Some(Ok(())) => return 0,
-                Some(Err(status)) => Some(status),
-                None => None,
+            let in_page = if pan_blocked_user_fault {
+                None
+            } else {
+                match crate::memory::fault::page_fault(
+                    frame.far,
+                    access,
+                    frame.spsr & SPSR_M == 0,
+                    frame.spsr & SPSR_I == 0,
+                ) {
+                    Some(Ok(())) => return 0,
+                    Some(Err(status)) => Some(status),
+                    None => None,
+                }
             };
             // The kernel's own access to user memory that may not be there:
             // return an error for a user VA, and bugcheck on a kernel VA.

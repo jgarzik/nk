@@ -67,6 +67,34 @@ pub fn check_lower(current: u8, new: u8) -> Result<(), Violation> {
 /// Most locks one processor may hold at once.
 pub const MAX_HELD: usize = 16;
 
+/// Cache-line-aligned wrapper (`64` bytes) to prevent false sharing between
+/// independent hot locks and CPU-local vs remotely-contended state.
+#[derive(Debug)]
+#[repr(align(64))]
+pub struct CachePadded<T>(pub T);
+
+impl<T> CachePadded<T> {
+    /// Wrap `value` on its own 64-byte cache line.
+    pub const fn new(value: T) -> Self {
+        Self(value)
+    }
+}
+
+impl<T> core::ops::Deref for CachePadded<T> {
+    type Target = T;
+    #[inline(always)]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl<T> core::ops::DerefMut for CachePadded<T> {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
 /// The locks one processor holds, innermost last. Locks are taken in
 /// strictly rising rank and released in the reverse order.
 ///
@@ -77,9 +105,12 @@ pub const MAX_HELD: usize = 16;
 /// LIFO release.
 #[derive(Debug)]
 pub struct Held {
-    /// `(identity, rank)` of each lock; for a coalesced same-rank sorted set,
-    /// `identity` is the highest (most recently acquired) address.
-    locks: [(usize, u8); MAX_HELD],
+    /// Identity of each held lock (for a coalesced same-rank sorted set, the
+    /// highest / most recently acquired address). Split from `ranks` to avoid
+    /// 7 bytes of per-entry struct padding.
+    ids: [usize; MAX_HELD],
+    /// Rank of each held lock.
+    ranks: [u8; MAX_HELD],
     /// Multiplicity of each slot (`1` for ordinary locks, `>= 1` for sorted
     /// same-rank sets).
     counts: [u8; MAX_HELD],
@@ -89,7 +120,8 @@ pub struct Held {
 impl Held {
     pub const fn new() -> Self {
         Self {
-            locks: [(0, 0); MAX_HELD],
+            ids: [0; MAX_HELD],
+            ranks: [0; MAX_HELD],
             counts: [0; MAX_HELD],
             depth: 0,
         }
@@ -100,25 +132,28 @@ impl Held {
     }
 
     /// Record that the lock `id` of rank `rank` is about to be taken.
+    #[inline]
     pub fn acquire(&mut self, id: usize, rank: u8) -> Result<(), Violation> {
-        let held = &self.locks[..self.depth];
-        if held.iter().any(|&(other, _)| other == id) {
-            return Err(Violation::Recursive);
+        let depth = self.depth;
+        if depth > 0 {
+            if self.ids[..depth].contains(&id) {
+                return Err(Violation::Recursive);
+            }
+            let top = self.ranks[depth - 1];
+            if rank <= top {
+                return Err(Violation::Order {
+                    held: top,
+                    wanted: rank,
+                });
+            }
+            if depth == MAX_HELD {
+                return Err(Violation::TooDeep);
+            }
         }
-        if let Some(&(_, top)) = held.last()
-            && rank <= top
-        {
-            return Err(Violation::Order {
-                held: top,
-                wanted: rank,
-            });
-        }
-        if self.depth == MAX_HELD {
-            return Err(Violation::TooDeep);
-        }
-        self.locks[self.depth] = (id, rank);
-        self.counts[self.depth] = 1;
-        self.depth += 1;
+        self.ids[depth] = id;
+        self.ranks[depth] = rank;
+        self.counts[depth] = 1;
+        self.depth = depth + 1;
         Ok(())
     }
 
@@ -128,11 +163,13 @@ impl Held {
     /// Returns the previous top identity to pass back to
     /// [`release_same_sorted`](Self::release_same_sorted) (`0` when this
     /// opened a new slot).
+    #[inline]
     pub fn acquire_same_sorted(&mut self, id: usize, rank: u8) -> Result<usize, Violation> {
         if self.depth > 0 {
             let top_idx = self.depth - 1;
-            let (top_id, top_rank) = self.locks[top_idx];
+            let top_rank = self.ranks[top_idx];
             if top_rank == rank {
+                let top_id = self.ids[top_idx];
                 if id == top_id {
                     return Err(Violation::Recursive);
                 }
@@ -145,7 +182,7 @@ impl Held {
                 let Some(next_count) = self.counts[top_idx].checked_add(1) else {
                     return Err(Violation::TooDeep);
                 };
-                self.locks[top_idx].0 = id;
+                self.ids[top_idx] = id;
                 self.counts[top_idx] = next_count;
                 return Ok(top_id);
             }
@@ -155,37 +192,37 @@ impl Held {
     }
 
     /// Record that the lock `id` is being released.
+    #[inline]
     pub fn release(&mut self, id: usize) -> Result<(), Violation> {
-        match self.locks[..self.depth]
-            .iter()
-            .rposition(|&(other, _)| other == id)
-        {
-            None => Err(Violation::NotHeld),
-            Some(i) if i + 1 != self.depth => Err(Violation::NotInnermost),
-            Some(i) => {
-                if self.counts[i] > 1 {
+        if self.depth > 0 {
+            let top = self.depth - 1;
+            if self.ids[top] == id {
+                if self.counts[top] > 1 {
                     return Err(Violation::NotInnermost);
                 }
-                self.depth -= 1;
-                self.counts[self.depth] = 0;
-                Ok(())
+                self.depth = top;
+                self.counts[top] = 0;
+                return Ok(());
             }
+        }
+        if self.ids[..self.depth].contains(&id) {
+            Err(Violation::NotInnermost)
+        } else {
+            Err(Violation::NotHeld)
         }
     }
 
     /// Record release of a lock acquired via
     /// [`acquire_same_sorted`](Self::acquire_same_sorted), restoring `prev_id`
     /// when earlier locks in the same sorted set remain held.
+    #[inline]
     pub fn release_same_sorted(&mut self, id: usize, prev_id: usize) -> Result<(), Violation> {
         if self.depth == 0 {
             return Err(Violation::NotHeld);
         }
         let top_idx = self.depth - 1;
-        if self.locks[top_idx].0 != id {
-            return if self.locks[..self.depth]
-                .iter()
-                .any(|&(other, _)| other == id)
-            {
+        if self.ids[top_idx] != id {
+            return if self.ids[..self.depth].contains(&id) {
                 Err(Violation::NotInnermost)
             } else {
                 Err(Violation::NotHeld)
@@ -196,7 +233,7 @@ impl Held {
                 return Err(Violation::NotInnermost);
             }
             self.counts[top_idx] -= 1;
-            self.locks[top_idx].0 = prev_id;
+            self.ids[top_idx] = prev_id;
             Ok(())
         } else {
             if prev_id != 0 {
@@ -442,10 +479,12 @@ impl TicketLock {
     }
 
     /// Release the lock. Only its holder may call this.
+    #[inline]
     pub fn unlock(&self) {
-        // Only the holder writes `serving`, so a plain add would do; the
-        // atomic one costs nothing here.
-        self.serving.fetch_add(1, Ordering::Release);
+        // Only the holder writes `serving`, so a relaxed load + Release store
+        // avoids a locked RMW (`lock xadd` / `ldaddal`) on every spinlock drop.
+        let next = self.serving.load(Ordering::Relaxed).wrapping_add(1);
+        self.serving.store(next, Ordering::Release);
     }
 
     #[cfg(test)]
@@ -1878,6 +1917,42 @@ pub const fn counter_to_time(count: u64, frequency: u64) -> u64 {
     (count as u128 * 10_000_000 / frequency as u128) as u64
 }
 
+/// Precomputed Q48 fixed-point reciprocal multiplier for converting raw
+/// counter ticks to 100 ns units without a 128-bit division (`__udivti3`)
+/// on the hot `interrupt_time()` path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CounterScale {
+    frequency: u64,
+    mul_q48: u64,
+}
+
+impl CounterScale {
+    /// Minimum frequency (1 kHz) for which `(10_000_000 << 48) / frequency`
+    /// fits in `u64` without overflow.
+    const MIN_FAST_HZ: u64 = 1_000;
+
+    /// Build a [`CounterScale`] for a counter ticking at `frequency` Hz.
+    pub const fn new(frequency: u64) -> Self {
+        let mul_q48 = if frequency >= Self::MIN_FAST_HZ {
+            let f = frequency as u128;
+            (((10_000_000u128 << 48) + f / 2) / f) as u64
+        } else {
+            0
+        };
+        Self { frequency, mul_q48 }
+    }
+
+    /// Convert `count` counter ticks to 100 ns units.
+    #[inline]
+    pub const fn to_time(self, count: u64) -> u64 {
+        if self.mul_q48 != 0 {
+            ((count as u128 * self.mul_q48 as u128) >> 48) as u64
+        } else {
+            counter_to_time(count, self.frequency)
+        }
+    }
+}
+
 /// Counter ticks in `micros` microseconds, rounded up: a wait must never
 /// come out short.
 pub const fn micros_to_counter(micros: u64, frequency: u64) -> u64 {
@@ -2989,5 +3064,44 @@ mod tests {
         let w2 = w;
         assert_eq!(w.lock_id(), 0xDEAD_BEE0);
         assert_eq!(w2.lock_id(), 0xDEAD_BEE0);
+    }
+
+    #[test]
+    fn counter_scale_matches_exact_division_and_is_monotonic() {
+        for freq in [
+            1_000u64,
+            10_000_000,
+            24_000_000,
+            62_500_000,
+            2_400_000_000,
+            3_686_400_000,
+            5_000_000_000,
+        ] {
+            let scale = CounterScale::new(freq);
+            let mut counts = [
+                0u64,
+                1,
+                123,
+                freq / 1000,
+                freq,
+                freq.saturating_mul(3600),
+                freq.saturating_mul(86_400),
+            ];
+            counts.sort_unstable();
+            let mut prev = 0u64;
+            for count in counts {
+                let fast = scale.to_time(count);
+                let exact = counter_to_time(count, freq);
+                assert!(
+                    fast.abs_diff(exact) <= 1,
+                    "freq={freq} count={count} fast={fast} exact={exact}"
+                );
+                assert!(fast >= prev);
+                prev = fast;
+            }
+        }
+        // Sub-kHz fallback delegates to exact division.
+        let slow = CounterScale::new(500);
+        assert_eq!(slow.to_time(500), 10_000_000);
     }
 }

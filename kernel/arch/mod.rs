@@ -180,8 +180,6 @@ macro_rules! for_each_caller_context_export {
             (nk_entry_ExRaiseAccessViolation, nk_raise_access_violation, () -> ()),
             (nk_entry_ExRaiseDatatypeMisalignment, nk_raise_datatype_misalignment, () -> ()),
             (nk_entry_RtlRaiseException, nk_rtl_raise_exception, (record: *const nk_ntabi::seh::EXCEPTION_RECORD) -> ()),
-            (nk_entry_ProbeForRead, nk_probe_for_read, (address: *const core::ffi::c_void, length: usize, alignment: u32) -> ()),
-            (nk_entry_ProbeForWrite, nk_probe_for_write, (address: *mut core::ffi::c_void, length: usize, alignment: u32) -> ()),
             (nk_entry_MmProbeAndLockPages, nk_probe_and_lock_pages, (mdl: *mut core::ffi::c_void, access_mode: nk_ntabi::io::KPROCESSOR_MODE, operation: u32) -> ()),
             (nk_entry_FsRtlInitializeLargeMcb, nk_fsrtl_initialize_large_mcb, (mcb: *mut core::ffi::c_void, pool_type: u32) -> ()),
             (nk_entry_FsRtlAddLargeMcbEntry, nk_fsrtl_add_large_mcb_entry, (mcb: *mut core::ffi::c_void, vbn: i64, lbn: i64, count: i64) -> u8),

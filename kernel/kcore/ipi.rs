@@ -13,9 +13,9 @@
 
 use super::{Rank, SpinLock, irql, pcr, seh, smp, time};
 pub(super) use crate::arch;
-use crate::lib::kcore::topology::CpuSet;
-use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use nk_ntabi::ke::{KIPI_BROADCAST_WORKER, MAXIMUM_GROUPS};
+use crate::lib::kcore::{CachePadded, micros_to_counter, topology::CpuSet};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicUsize, Ordering};
+use nk_ntabi::ke::KIPI_BROADCAST_WORKER;
 
 /// What a call runs on each processor.
 pub(crate) type Routine = fn(argument: usize);
@@ -24,36 +24,39 @@ pub(crate) type Routine = fn(argument: usize);
 /// writes to [`ROUTINE`], [`ARGUMENT`], and [`PENDING`].
 struct IpiCaller;
 
-/// Serialises calls.
-static CALL: SpinLock<IpiCaller> = SpinLock::new(Rank::Ipi, IpiCaller);
-// ATOMIC(protocol(IPI and Cross-CPU Barriers)): IPI target routine published before setting PENDING bits
+/// Serialises calls (padded onto its own cache line away from per-CPU acks).
+static CALL: CachePadded<SpinLock<IpiCaller>> =
+    CachePadded::new(SpinLock::new(Rank::Ipi, IpiCaller));
+// ATOMIC(protocol(IPI and Cross-CPU Barriers)): IPI target routine published before setting PENDING flags
 static ROUTINE: AtomicPtr<()> = AtomicPtr::new(core::ptr::null_mut());
-// ATOMIC(protocol(IPI and Cross-CPU Barriers)): IPI target argument published before setting PENDING bits
+// ATOMIC(protocol(IPI and Cross-CPU Barriers)): IPI target argument published before setting PENDING flags
 static ARGUMENT: AtomicUsize = AtomicUsize::new(0);
-/// Bit `n % 64` in word `n / 64`: flat processor `n` has yet to run the routine.
-// ATOMIC(protocol(IPI and Cross-CPU Barriers)): per-CPU pending IPI bitmask synchronized Release/Acquire
-static PENDING: [AtomicU64; MAXIMUM_GROUPS] = [const { AtomicU64::new(0) }; MAXIMUM_GROUPS];
+/// Per-CPU pending IPI flag, each on its own 64-byte cache line so target CPUs
+/// acknowledge with a plain Release store without contending on a shared word.
+// ATOMIC(protocol(IPI and Cross-CPU Barriers)): per-CPU pending IPI flag synchronized Release/Acquire
+static PENDING: [CachePadded<AtomicBool>; crate::hal::platform::MAX_CPUS] =
+    [const { CachePadded::new(AtomicBool::new(false)) }; crate::hal::platform::MAX_CPUS];
 
-/// How long a processor gets to answer, in 100 ns units.
-const TIMEOUT: u64 = 5 * 10_000_000;
+/// How long a processor gets to answer, in microseconds (5 seconds).
+const TIMEOUT_US: u64 = 5_000_000;
+/// Check the raw time counter once every this many spin iterations.
+const POLL_MASK: u32 = 63;
 
 fn interrupt(_: u32) {
     let me = pcr::current_processor() as usize;
-    let word = me / 64;
-    let bit = 1u64 << (me % 64);
-    let Some(slot) = PENDING.get(word) else {
+    let Some(slot) = PENDING.get(me) else {
         return;
     };
-    if slot.load(Ordering::Acquire) & bit == 0 {
+    if !slot.load(Ordering::Acquire) {
         return;
     }
     let routine = ROUTINE.load(Ordering::Acquire);
     // SAFETY: the only values stored are `unsafe fn(usize)` routines, and one
-    // is stored with `ARGUMENT` before any bit of `PENDING` is set.
+    // is stored with `ARGUMENT` before any `PENDING` flag is set.
     let routine: unsafe fn(usize) = unsafe { core::mem::transmute(routine) };
-    // SAFETY: `CALL` keeps `ARGUMENT` valid until this CPU clears its `PENDING` bit.
+    // SAFETY: `CALL` keeps `ARGUMENT` valid until this CPU clears its `PENDING` flag.
     unsafe { routine(ARGUMENT.load(Ordering::Acquire)) };
-    slot.fetch_and(!bit, Ordering::Release);
+    slot.store(false, Ordering::Release);
 }
 
 /// Take the interprocessor interrupt. Before any other processor starts.
@@ -68,14 +71,22 @@ impl IpiCaller {
     /// processor at `IPI_LEVEL` until this method returns.
     unsafe fn run(&mut self, processors: CpuSet, routine: unsafe fn(usize), argument: usize) {
         let me = pcr::current_processor() as usize;
-        let others = processors.intersection(smp::online_set()).without(me);
-        ROUTINE.store(routine as *mut (), Ordering::Release);
-        ARGUMENT.store(argument, Ordering::Release);
-        for (dst, &w) in PENDING.iter().zip(others.words()) {
-            dst.store(w, Ordering::Release);
-        }
-        for number in others.iter() {
-            arch::ipi_send(number);
+        let online = smp::online_set();
+        let all_others = online.without(me);
+        let others = processors.intersection(online).without(me);
+        if !others.is_empty() {
+            ROUTINE.store(routine as *mut (), Ordering::Release);
+            ARGUMENT.store(argument, Ordering::Release);
+            for number in others.iter() {
+                PENDING[number].store(true, Ordering::Release);
+            }
+            if others == all_others {
+                arch::ipi_send_others();
+            } else {
+                for number in others.iter() {
+                    arch::ipi_send(number);
+                }
+            }
         }
         if processors.contains(me) {
             // SAFETY: caller guarantees `routine(argument)` is sound at `IPI_LEVEL`.
@@ -84,25 +95,19 @@ impl IpiCaller {
         if others.is_empty() {
             return;
         }
-        let deadline = time::interrupt_time() + TIMEOUT;
-        loop {
-            let mut first_pending = None;
-            for (word_idx, slot) in PENDING.iter().enumerate() {
-                let pending = slot.load(Ordering::Acquire);
-                if pending != 0 {
-                    first_pending = Some(word_idx * 64 + pending.trailing_zeros() as usize);
-                    break;
+        let start = arch::counter();
+        let limit = micros_to_counter(TIMEOUT_US, time::frequency());
+        let mut spins = 0u32;
+        for number in others.iter() {
+            while PENDING[number].load(Ordering::Acquire) {
+                spins = spins.wrapping_add(1);
+                if (spins & POLL_MASK) == 0 && arch::counter().wrapping_sub(start) > limit {
+                    crate::debug::bugcheck(format_args!(
+                        "processor {number} did not answer an interprocessor interrupt",
+                    ));
                 }
+                core::hint::spin_loop();
             }
-            let Some(stuck_cpu) = first_pending else {
-                return;
-            };
-            if time::interrupt_time() > deadline {
-                crate::debug::bugcheck(format_args!(
-                    "processor {stuck_cpu} did not answer an interprocessor interrupt",
-                ));
-            }
-            core::hint::spin_loop();
         }
     }
 }
@@ -172,9 +177,12 @@ pub(super) struct Broadcast {
 pub(super) fn broadcast(packet: &Broadcast) {
     let caller = pcr::current_processor() == packet.caller;
     if caller {
-        let deadline = time::interrupt_time() + TIMEOUT;
+        let start = arch::counter();
+        let limit = micros_to_counter(TIMEOUT_US, time::frequency());
+        let mut spins = 0u32;
         while packet.waiting.load(Ordering::Acquire) != 1 {
-            if time::interrupt_time() > deadline {
+            spins = spins.wrapping_add(1);
+            if (spins & POLL_MASK) == 0 && arch::counter().wrapping_sub(start) > limit {
                 crate::debug::bugcheck(format_args!(
                     "KeIpiGenericCall timed out waiting for {} remote processor(s) at IPI_LEVEL",
                     packet.waiting.load(Ordering::Acquire).saturating_sub(1)
@@ -211,6 +219,7 @@ pub(super) fn broadcast(packet: &Broadcast) {
 #[cfg(feature = "selftest")]
 mod embedded_tests {
     use super::*;
+    use core::sync::atomic::AtomicU64;
 
     const CPUS: usize = crate::hal::platform::MAX_CPUS;
     /// What each processor recorded, by its own number.

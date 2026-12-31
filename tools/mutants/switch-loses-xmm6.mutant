@@ -3,5 +3,5 @@
 scenario: x86_64
 fails: thread.registers
 file: kernel/kcore/thread.rs
-replace:     unsafe { arch::xstate_restore(restore_area) };
-with:     let _ = restore_area;
+replace:         unsafe { arch::xstate_restore(restore_area) };
+with:         let _ = restore_area;

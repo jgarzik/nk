@@ -258,16 +258,36 @@ nk_fault_copy:
     mov x11, #0
     adrp x12, NK_PAN_ENABLED
     ldrb w12, [x12, :lo12:NK_PAN_ENABLED]
-    cbz w12, 2f
+    cbz w12, 5f
     mrs x11, s3_0_c4_c2_3
     .inst 0xd500409f
 nk_fault_copy_access:
+5:  and x12, x0, #0xFFF
+    and x13, x1, #0xFFF
+    cmp x12, x13
+    csel x12, x12, x13, hi
+    mov x13, #0x1000
+    sub x12, x13, x12
+    cmp x12, x2
+    csel x12, x2, x12, hi
+    cmp x12, #16
+    b.lo 6f
+    lsr x13, x12, #4
+    sub x2, x2, x13, lsl #4
+7:  ldp x9, x10, [x1], #16
+    stp x9, x10, [x0], #16
+    subs x13, x13, #1
+    b.ne 7b
+    cbnz x2, 5b
+    b 8f
+6:  sub x2, x2, x12
 2:  ldrb w9, [x1], #1
     strb w9, [x0], #1
-nk_fault_copy_access_end:
-    subs x2, x2, #1
+    subs x12, x12, #1
     b.ne 2b
-    tbz x11, #22, 3f
+    cbnz x2, 5b
+nk_fault_copy_access_end:
+8:  tbz x11, #22, 3f
     .inst 0xd500419f
 3:  mov x0, #0
     ret
@@ -396,6 +416,108 @@ macro_rules! caller_context_exports {
 }
 
 crate::arch::for_each_caller_context_export!(caller_context_exports);
+
+global_asm!(
+    r#"
+    .text
+    .globl nk_entry_ProbeForRead
+// Fast-path ProbeForRead avoiding the CONTEXT + Q0-Q31 spill on valid buffers.
+nk_entry_ProbeForRead:
+    .seh_proc nk_entry_ProbeForRead
+    stp x29, x30, [sp, #-48]!
+    .seh_save_fplr_x 48
+    .seh_endprologue
+    stp x0, x1, [sp, #16]
+    str x2, [sp, #32]
+    mov x11, #0
+    adrp x12, NK_PAN_ENABLED
+    ldrb w12, [x12, :lo12:NK_PAN_ENABLED]
+    cbz w12, 2f
+    mrs x11, s3_0_c4_c2_3
+    .inst 0xd500419f
+2:  str x11, [sp, #40]
+    bl nk_probe_for_read_fast
+    ldr x11, [sp, #40]
+    adrp x12, NK_PAN_ENABLED
+    ldrb w12, [x12, :lo12:NK_PAN_ENABLED]
+    cbz w12, 3f
+    tbnz x11, #22, 3f
+    .inst 0xd500409f
+3:  cbnz w0, 1f
+    .seh_startepilogue
+    ldp x29, x30, [sp], #48
+    .seh_save_fplr_x 48
+    .seh_endepilogue
+    ret
+1:  ldp x0, x1, [sp, #16]
+    ldr x2, [sp, #32]
+    ldp x29, x30, [sp], #48
+    adrp x16, nk_probe_for_read
+    add x16, x16, :lo12:nk_probe_for_read
+    b nk_with_caller_context
+    .seh_endproc
+
+    .globl nk_entry_ProbeForWrite
+// Fast-path ProbeForWrite avoiding the CONTEXT + Q0-Q31 spill on writable buffers.
+nk_entry_ProbeForWrite:
+    .seh_proc nk_entry_ProbeForWrite
+    stp x29, x30, [sp, #-64]!
+    .seh_save_fplr_x 64
+    .seh_endprologue
+    stp x0, x1, [sp, #16]
+    str x2, [sp, #32]
+    mov x11, #0
+    adrp x12, NK_PAN_ENABLED
+    ldrb w12, [x12, :lo12:NK_PAN_ENABLED]
+    cbz w12, 2f
+    mrs x11, s3_0_c4_c2_3
+    .inst 0xd500419f
+2:  str x11, [sp, #40]
+    add x3, sp, #48
+    bl nk_probe_for_write_fast
+    ldr x11, [sp, #40]
+    adrp x12, NK_PAN_ENABLED
+    ldrb w12, [x12, :lo12:NK_PAN_ENABLED]
+    cbz w12, 3f
+    tbnz x11, #22, 3f
+    .inst 0xd500409f
+3:  cbnz w0, 1f
+    .seh_startepilogue
+    ldp x29, x30, [sp], #64
+    .seh_save_fplr_x 64
+    .seh_endepilogue
+    ret
+1:  cmp w0, #2
+    b.eq 4f
+    ldp x0, x1, [sp, #16]
+    ldr x2, [sp, #32]
+    ldp x29, x30, [sp], #64
+    adrp x16, nk_probe_for_write
+    add x16, x16, :lo12:nk_probe_for_write
+    b nk_with_caller_context
+4:  ldp x9, x10, [sp, #16]
+    add x2, x9, x10
+    ldp x0, x1, [sp, #48]
+    ldp x29, x30, [sp], #64
+    adrp x16, nk_probe_for_write_fault
+    add x16, x16, :lo12:nk_probe_for_write_fault
+    b nk_with_caller_context
+    .seh_endproc
+"#
+);
+
+unsafe extern "C" {
+    pub(crate) fn nk_entry_ProbeForRead(
+        address: *const core::ffi::c_void,
+        length: usize,
+        alignment: u32,
+    );
+    pub(crate) fn nk_entry_ProbeForWrite(
+        address: *mut core::ffi::c_void,
+        length: usize,
+        alignment: u32,
+    );
+}
 
 /// The fourth argument of a routine entered through
 /// `nk_with_caller_context`, which passes only the first three: the

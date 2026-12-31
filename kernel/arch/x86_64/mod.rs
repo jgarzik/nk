@@ -136,7 +136,7 @@ pub(crate) use apic::{
 pub(super) use apic::{interrupts_off_raw, interrupts_restore_raw};
 
 pub(crate) use cpu::{
-    current_thread, irql, pcr, percpu, percpu_of, prepare as cpu_prepare, set_irql,
+    current_thread, irql, pcr, percpu, percpu_of, prepare as cpu_prepare, raise_irql, set_irql,
     set_kernel_stack, set_user_gs_base,
 };
 pub(crate) use smp::{finish as smp_finish, prepare as smp_prepare};
@@ -314,6 +314,12 @@ pub(crate) const IPI: (u32, u8) = (0xE1, 14);
 /// Interrupt processor `number` on the interprocessor vector.
 pub(crate) fn ipi_send(number: usize) {
     interrupt_processor(number, IPI.0);
+}
+
+/// Broadcast the interprocessor interrupt to every other processor in a
+/// single `ICR_ALL_BUT_SELF` write.
+pub(crate) fn ipi_send_others() {
+    apic::send_interrupt_others(IPI.0);
 }
 
 /// Interrupt processor `number` on `vector`.
@@ -679,6 +685,10 @@ pub(crate) fn pt_root() -> crate::lib::memory::Pa {
 /// Drop any cached translation for the page at `va`, on every processor:
 /// each has to be asked.
 pub(crate) fn flush_tlb_page(va: u64) {
+    if crate::kcore::smp::online_count() <= 1 {
+        flush_local(crate::rt::usize_from_u64(va));
+        return;
+    }
     crate::kcore::ipi::call_all(flush_local, crate::rt::usize_from_u64(va));
 }
 
@@ -697,6 +707,10 @@ pub(crate) fn flush_tlb_range(va: u64, pages: usize) {
         return;
     }
     let range = [va, pages as u64];
+    if crate::kcore::smp::online_count() <= 1 {
+        flush_range_local(&range);
+        return;
+    }
     crate::kcore::ipi::call_ref(crate::kcore::smp::online_set(), &range, flush_range_local);
 }
 
@@ -770,8 +784,17 @@ pub(crate) fn clock_start(period: u64) {
 /// The time counter: the processor's time-stamp counter.
 pub(crate) fn counter() -> u64 {
     let (lo, hi): (u32, u32);
-    // SAFETY: rdtsc reads a counter and touches no memory.
-    unsafe { core::arch::asm!("rdtsc", out("eax") lo, out("edx") hi, options(nomem, nostack)) };
+    // SAFETY: `lfence; rdtsc` serializes prior instructions before reading the
+    // timestamp counter so OoO execution cannot observe backward time steps.
+    unsafe {
+        core::arch::asm!(
+            "lfence",
+            "rdtsc",
+            out("eax") lo,
+            out("edx") hi,
+            options(nostack),
+        )
+    };
     u64::from(hi) << 32 | u64::from(lo)
 }
 
@@ -874,24 +897,31 @@ pub(crate) fn dma_cache_sync_ram(_pa: crate::lib::memory::Pa, _len: usize, _writ
 /// and return the caller's saved `AC` and entry-IRQL state.
 #[inline(always)]
 pub(crate) fn smap_enter() -> super::SmapSaved {
-    let entered_at_dispatch = irql() >= 2;
     if !xstate::has_smap() {
-        return super::SmapSaved::new(false, entered_at_dispatch);
+        return super::SmapSaved::new(false, false);
     }
     let rflags: u64;
     // SAFETY: `CR4.SMAP` is active; reading `RFLAGS` and clearing `AC` (`clac`)
-    // arms supervisor user-page access prevention for NK code. Omitting `nomem`
-    // acts as a compiler memory barrier so user accesses cannot hoist/sink
-    // across the SMAP boundary.
+    // when open arms supervisor user-page access prevention for NK code.
+    // Omitting `nomem` acts as a compiler memory barrier so user accesses
+    // cannot hoist/sink across the SMAP boundary.
     unsafe {
         core::arch::asm!(
             "pushfq",
             "pop {}",
-            "clac",
             out(reg) rflags,
         );
     }
-    super::SmapSaved::new((rflags & (1 << 18)) != 0, entered_at_dispatch)
+    let was_open = (rflags & (1 << 18)) != 0;
+    if was_open {
+        // SAFETY: `CR4.SMAP` is active; `clac` clears `RFLAGS.AC`.
+        unsafe {
+            core::arch::asm!("clac", options(nostack));
+        }
+        return super::SmapSaved::new(true, false);
+    }
+    let entered_at_dispatch = irql() >= 2 && crate::kcore::thread::in_driver_call();
+    super::SmapSaved::new(false, entered_at_dispatch)
 }
 
 /// Restore hardware SMAP (`RFLAGS.AC`) on exit from an armed NK kernel export

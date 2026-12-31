@@ -285,6 +285,10 @@ pub(crate) struct Thread {
     /// Baseline of `live_guards` covered by the innermost enclosing SEH
     /// `Guard::Base` / `Guard::Undo` / `drop_on_unwind` frame.
     unwind_covered: crate::lib::kcore::OwnerCell<u16, CurrentThread>,
+    /// Nesting depth of active external-driver `seh::call` / `__C_specific_handler`
+    /// frames on this thread; gates `smap_exit` IRQL-lower restoration so NK
+    /// internal callers never have SMAP/PAN disarmed.
+    driver_call_depth: crate::lib::kcore::OwnerCell<u16, CurrentThread>,
     /// Still on its stack, though already marked as not running.
     // ATOMIC(protocol(Lock-Free Context Switch)): stack-in-use flag cleared by next thread after switch
     swap_busy: AtomicBool,
@@ -1299,14 +1303,10 @@ const fn unpack_running_state(packed: u16) -> (bool, u8) {
     ((packed >> 8) != 0, packed.to_le_bytes()[0])
 }
 
-/// One processor's dispatcher state.
-pub(crate) struct Dispatcher {
-    ready: SpinLock<ReadyState>,
-    /// Packed `(idling, running_priority)` written under this CPU's `ready`
-    /// lock and read lock-free via `peek_acquire()` during thread placement.
-    running_state: crate::lib::kcore::PeekU16<ReadyLock>,
-    // ATOMIC(protocol(Lock-Free Context Switch)): per-CPU idle thread pointer published at CPU init
-    idle: AtomicPtr<Thread>,
+/// CPU-local dispatcher fields touched only by the owning processor (most with
+/// interrupts masked), isolated on their own cache line from remote wake/steal
+/// traffic on `ready` and `switch_wanted`.
+struct LocalDispatcher {
     /// The thread this processor just switched away from, until the
     /// thread it switched to has cleaned up after it.
     // ATOMIC(protocol(Lock-Free Context Switch)): departing thread retired by successor in after_switch
@@ -1314,9 +1314,6 @@ pub(crate) struct Dispatcher {
     /// Switches made here.
     // ATOMIC(stat): per-CPU context-switch diagnostic counter
     switches: AtomicU64,
-    /// Something happened that may call for a different thread here.
-    // ATOMIC(protocol(Lock-Free Context Switch)): cross-CPU preemption request latch paired with reschedule
-    switch_wanted: AtomicBool,
     /// Clock ticks since the last ready-queue anti-starvation scan.
     age_ticks: crate::lib::kcore::OwnerCell<u32, super::percpu::ThisCpu>,
     /// Set by `tick()` when the dispatcher should scan for starved ready threads.
@@ -1333,20 +1330,37 @@ pub(crate) struct Dispatcher {
     deferred_notified: crate::lib::kcore::OwnerCell<bool, super::percpu::ThisCpu>,
 }
 
+/// One processor's dispatcher state.
+#[repr(C)]
+pub(crate) struct Dispatcher {
+    ready: SpinLock<ReadyState>,
+    /// Packed `(idling, running_priority)` written under this CPU's `ready`
+    /// lock and read lock-free via `peek_acquire()` during thread placement.
+    running_state: crate::lib::kcore::PeekU16<ReadyLock>,
+    // ATOMIC(protocol(Lock-Free Context Switch)): per-CPU idle thread pointer published at CPU init
+    idle: AtomicPtr<Thread>,
+    /// Something happened that may call for a different thread here.
+    // ATOMIC(protocol(Lock-Free Context Switch)): cross-CPU preemption request latch paired with reschedule
+    switch_wanted: AtomicBool,
+    local: crate::lib::kcore::CachePadded<LocalDispatcher>,
+}
+
 impl Dispatcher {
     pub(crate) const fn new() -> Self {
         Self {
             ready: SpinLock::new(Rank::Ready, ReadyState::new()),
             running_state: crate::lib::kcore::PeekU16::new(pack_running_state(true, 0)),
             idle: AtomicPtr::new(core::ptr::null_mut()),
-            previous: AtomicPtr::new(core::ptr::null_mut()),
-            switches: AtomicU64::new(0),
             switch_wanted: AtomicBool::new(false),
-            age_ticks: crate::lib::kcore::OwnerCell::new(0),
-            age_wanted: crate::lib::kcore::OwnerCell::new(false),
-            deferred_head: crate::lib::kcore::OwnerCell::new(core::ptr::null_mut()),
-            deferred_tail: crate::lib::kcore::OwnerCell::new(core::ptr::null_mut()),
-            deferred_notified: crate::lib::kcore::OwnerCell::new(false),
+            local: crate::lib::kcore::CachePadded::new(LocalDispatcher {
+                previous: AtomicPtr::new(core::ptr::null_mut()),
+                switches: AtomicU64::new(0),
+                age_ticks: crate::lib::kcore::OwnerCell::new(0),
+                age_wanted: crate::lib::kcore::OwnerCell::new(false),
+                deferred_head: crate::lib::kcore::OwnerCell::new(core::ptr::null_mut()),
+                deferred_tail: crate::lib::kcore::OwnerCell::new(core::ptr::null_mut()),
+                deferred_notified: crate::lib::kcore::OwnerCell::new(false),
+            }),
         }
     }
 }
@@ -2015,6 +2029,7 @@ fn allocate(
             held_passive_ranks: core::cell::UnsafeCell::new(crate::lib::kcore::PassiveHeld::new()),
             live_guards: crate::lib::kcore::OwnerCell::new(0),
             unwind_covered: crate::lib::kcore::OwnerCell::new(0),
+            driver_call_depth: crate::lib::kcore::OwnerCell::new(0),
             irp_list: SpinLock::new(Rank::ThreadIrps, object::object::Opaque::zeroed()),
             open_packet_head: crate::lib::kcore::OwnerCell::new(core::ptr::null()),
             shadow_pin_head: core::cell::UnsafeCell::new(core::ptr::null_mut()),
@@ -2689,43 +2704,115 @@ pub(crate) fn guard_leave() {
     }
 }
 
+/// Current number of live thread-affine NK Rust RAII guards on the current
+/// thread, using an already-held `InterruptsOff` witness.
+#[inline]
+pub(crate) fn live_guards_masked(irq: &arch::InterruptsOff) -> u32 {
+    let me = current();
+    if me.is_null() {
+        0
+    } else {
+        // SAFETY: `me` is the live running `Thread` on this CPU with interrupts masked.
+        u32::from(unsafe { (*me).live_guards.get(irq) })
+    }
+}
+
 /// Current number of live thread-affine NK Rust RAII guards on the current thread.
 #[inline]
 pub(crate) fn live_guards() -> u32 {
     let irq = arch::InterruptsOff::new();
+    live_guards_masked(&irq)
+}
+
+/// Current SEH-covered RAII guard baseline on the current thread, using an
+/// already-held `InterruptsOff` witness.
+#[inline]
+pub(crate) fn unwind_covered_masked(irq: &arch::InterruptsOff) -> u32 {
     let me = current();
     if me.is_null() {
         0
     } else {
         // SAFETY: `me` is the live running `Thread` on this CPU with interrupts masked.
-        u32::from(unsafe { (*me).live_guards.get(&irq) })
+        u32::from(unsafe { (*me).unwind_covered.get(irq) })
     }
 }
 
-/// Current SEH-covered RAII guard baseline on the current thread.
+/// Snapshot the current thread's live RAII guard count and advance
+/// `unwind_covered` to match it in one `InterruptsOff` lookup, returning
+/// `(live, prev_covered)`.
 #[inline]
-pub(crate) fn unwind_covered() -> u32 {
-    let irq = arch::InterruptsOff::new();
+pub(crate) fn cover_live_guards_masked(irq: &arch::InterruptsOff) -> (u32, u32) {
     let me = current();
     if me.is_null() {
-        0
+        (0, 0)
     } else {
         // SAFETY: `me` is the live running `Thread` on this CPU with interrupts masked.
-        u32::from(unsafe { (*me).unwind_covered.get(&irq) })
+        let thread = unsafe { &*me };
+        let live = thread.live_guards.get(irq);
+        let prev = thread.unwind_covered.replace(irq, live);
+        (u32::from(live), u32::from(prev))
     }
 }
 
-/// Replace the current thread's SEH-covered RAII guard baseline, returning the previous value.
+/// Clamp and restore the current thread's `unwind_covered` baseline to
+/// `prev.min(live)` in one `InterruptsOff` lookup, returning `live`.
 #[inline]
-pub(crate) fn swap_unwind_covered(val: u32) -> u32 {
-    let irq = arch::InterruptsOff::new();
+pub(crate) fn restore_unwind_covered_masked(irq: &arch::InterruptsOff, prev: u32) -> u32 {
     let me = current();
     if me.is_null() {
         0
     } else {
-        let val = u16::try_from(val).expect("Thread::unwind_covered overflow");
         // SAFETY: `me` is the live running `Thread` on this CPU with interrupts masked.
-        u32::from(unsafe { (*me).unwind_covered.replace(&irq, val) })
+        let thread = unsafe { &*me };
+        let live = thread.live_guards.get(irq);
+        let clamped = u16::try_from(prev).unwrap_or(u16::MAX).min(live);
+        thread.unwind_covered.set(irq, clamped);
+        u32::from(live)
+    }
+}
+
+/// Record entry into an external driver callback (`seh::call` or driver SEH
+/// filter/finally) on the current thread.
+#[inline]
+pub(crate) fn enter_driver_call() {
+    let irq = arch::InterruptsOff::new();
+    let me = current();
+    if !me.is_null() {
+        // SAFETY: `me` is the live running `Thread` on this CPU with interrupts masked.
+        unsafe {
+            (*me)
+                .driver_call_depth
+                .update(&irq, |n| n.saturating_add(1))
+        };
+    }
+}
+
+/// Record normal or unwind exit from an external driver callback on the
+/// current thread.
+#[inline]
+pub(crate) fn leave_driver_call() {
+    let irq = arch::InterruptsOff::new();
+    let me = current();
+    if !me.is_null() {
+        // SAFETY: `me` is the live running `Thread` on this CPU with interrupts masked.
+        unsafe {
+            (*me)
+                .driver_call_depth
+                .update(&irq, |n| n.saturating_sub(1))
+        };
+    }
+}
+
+/// Whether the current thread is executing inside an external driver callback.
+#[inline]
+pub(crate) fn in_driver_call() -> bool {
+    let irq = arch::InterruptsOff::new();
+    let me = current();
+    if me.is_null() {
+        false
+    } else {
+        // SAFETY: `me` is the live running `Thread` on this CPU with interrupts masked.
+        unsafe { (*me).driver_call_depth.get(&irq) != 0 }
     }
 }
 
@@ -3048,7 +3135,12 @@ pub(crate) fn sleep() {
 /// Whether this processor has threads waiting in its deferred-ready list.
 #[inline]
 pub(super) fn has_deferred_ready(irq: &arch::InterruptsOff) -> bool {
-    !arch::percpu().dispatcher().deferred_head.get(irq).is_null()
+    !arch::percpu()
+        .dispatcher()
+        .local
+        .deferred_head
+        .get(irq)
+        .is_null()
 }
 
 /// Immediately enqueue `thread` onto its chosen processor's ready queue and
@@ -3109,12 +3201,16 @@ pub(super) fn flush_deferred_ready() {
         let head = {
             let irq = arch::InterruptsOff::new();
             let head = dispatcher
+                .local
                 .deferred_head
                 .replace(&irq, core::ptr::null_mut());
             if !head.is_null() {
-                dispatcher.deferred_tail.set(&irq, core::ptr::null_mut());
+                dispatcher
+                    .local
+                    .deferred_tail
+                    .set(&irq, core::ptr::null_mut());
             }
-            dispatcher.deferred_notified.set(&irq, false);
+            dispatcher.local.deferred_notified.set(&irq, false);
             head
         };
         if head.is_null() {
@@ -3140,11 +3236,29 @@ pub(super) fn flush_deferred_ready() {
 /// `DISPATCH_LEVEL` self-interrupt.
 #[inline]
 pub(super) fn arm_deferred_notify(irq: &arch::InterruptsOff) -> bool {
-    let dispatcher = arch::percpu().dispatcher();
-    !dispatcher.deferred_notified.get(irq) && {
-        dispatcher.deferred_notified.set(irq, true);
+    let local = &arch::percpu().dispatcher().local;
+    !local.deferred_notified.get(irq) && {
+        local.deferred_notified.set(irq, true);
         true
     }
+}
+
+/// Check under an existing `InterruptsOff` window whether this processor has
+/// deferred-ready threads and is returning to an unguarded `>= DISPATCH_LEVEL`
+/// caller outside a DPC; arms `deferred_notified` and returns `true` when the
+/// caller should issue `arch::self_interrupt(arch::DPC.0)` after unmasking.
+#[inline]
+pub(super) fn should_notify_deferred_masked(irq: &arch::InterruptsOff) -> bool {
+    let local = &arch::percpu().dispatcher().local;
+    !local.deferred_head.get(irq).is_null()
+        && !local.deferred_notified.get(irq)
+        && !super::dpc::running_masked(irq)
+        && super::percpu::PerCpu::held_depth(irq) == 0
+        && super::percpu::PerCpu::irql_depth(irq) == 0
+        && {
+            local.deferred_notified.set(irq, true);
+            true
+        }
 }
 
 /// If this processor has deferred-ready threads and is returning to an
@@ -3156,16 +3270,7 @@ pub(super) fn arm_deferred_notify(irq: &arch::InterruptsOff) -> bool {
 pub(super) fn notify_deferred_if_unguarded() {
     let notify = {
         let irq = arch::InterruptsOff::new();
-        let dispatcher = arch::percpu().dispatcher();
-        !dispatcher.deferred_head.get(&irq).is_null()
-            && !dispatcher.deferred_notified.get(&irq)
-            && !super::dpc::running()
-            && super::percpu::PerCpu::held_depth(&irq) == 0
-            && super::percpu::PerCpu::irql_depth(&irq) == 0
-            && {
-                dispatcher.deferred_notified.set(&irq, true);
-                true
-            }
+        should_notify_deferred_masked(&irq)
     };
     if notify {
         arch::self_interrupt(arch::DPC.0);
@@ -3187,35 +3292,35 @@ pub(super) fn notify_deferred_if_unguarded() {
 /// `swap_busy` set).
 pub(crate) unsafe fn make_ready(thread: *mut Thread) {
     if irql::current() >= irql::DISPATCH_LEVEL {
-        let dispatcher = arch::percpu().dispatcher();
+        let local = &arch::percpu().dispatcher().local;
         let notify = {
             let irq = arch::InterruptsOff::new();
             // SAFETY: caller guarantees `thread` is live and on no queue.
             let thread_slot = unsafe { (*thread).deferred_next.get() };
             // SAFETY: caller exclusively owns `thread` until published.
             unsafe { thread_slot.write(core::ptr::null_mut()) };
-            let tail = dispatcher.deferred_tail.get(&irq);
+            let tail = local.deferred_tail.get(&irq);
             if tail.is_null() {
-                dispatcher.deferred_head.set(&irq, thread);
+                local.deferred_head.set(&irq, thread);
             } else {
                 // SAFETY: `tail` is the live last node on this CPU's deferred list.
                 let tail_slot = unsafe { (*tail).deferred_next.get() };
                 // SAFETY: interrupts are masked on the owning CPU.
                 unsafe { tail_slot.write(thread) };
             }
-            dispatcher.deferred_tail.set(&irq, thread);
+            local.deferred_tail.set(&irq, thread);
             // Kernel spinlocks and `irql::Raised` guards flush synchronously
             // when dropping below `DISPATCH_LEVEL` (or arm this interrupt when
             // dropping back to an unguarded `>= DISPATCH_LEVEL` caller), and
             // `dpc::drain` flushes after each DPC routine. Only arm a DPC
             // self-interrupt directly here when no kernel guard or DPC owns
             // the current `>= DISPATCH_LEVEL` window.
-            !dispatcher.deferred_notified.get(&irq)
-                && !super::dpc::running()
+            !local.deferred_notified.get(&irq)
+                && !super::dpc::running_masked(&irq)
                 && super::percpu::PerCpu::held_depth(&irq) == 0
                 && super::percpu::PerCpu::irql_depth(&irq) == 0
                 && {
-                    dispatcher.deferred_notified.set(&irq, true);
+                    local.deferred_notified.set(&irq, true);
                     true
                 }
         };
@@ -3273,11 +3378,11 @@ pub(crate) fn tick() {
     } else {
         me_ref.quantum.update(&irq, |q| q.saturating_sub(1))
     };
-    let age = dispatcher.age_ticks.update(&irq, |a| a + 1);
+    let age = dispatcher.local.age_ticks.update(&irq, |a| a + 1);
     let trigger_age = age >= AGE_SCAN_TICKS;
     if trigger_age {
-        dispatcher.age_ticks.set(&irq, 0);
-        dispatcher.age_wanted.set(&irq, true);
+        dispatcher.local.age_ticks.set(&irq, 0);
+        dispatcher.local.age_wanted.set(&irq, true);
     }
     if left == 0 || trigger_age {
         dispatcher.switch_wanted.store(true, Ordering::Release);
@@ -3332,24 +3437,25 @@ fn dispatch(leaving: Leaving) {
     flush_deferred_ready();
     let me = current();
     let dispatcher = arch::percpu().dispatcher();
-    let age_due = {
+    // SAFETY: `me` is the live running thread on this processor.
+    let me_ref = unsafe { &*me };
+    let idle_thread = me_ref.idle;
+    // Fuse `age_wanted` and `quantum_expired` checks into one `InterruptsOff`
+    // window.
+    let (age_due, quantum_expired) = {
         let irq = arch::InterruptsOff::new();
-        dispatcher.age_wanted.replace(&irq, false)
+        let age_due = dispatcher.local.age_wanted.replace(&irq, false);
+        let quantum_expired =
+            !idle_thread && !me_ref.consume_quantum_reset(&irq) && me_ref.quantum.get(&irq) == 0;
+        (age_due, quantum_expired)
     };
     if age_due {
         age_starved_ready(dispatcher);
     }
-    // SAFETY: `me` is the live running thread on this processor.
-    let me_ref = unsafe { &*me };
-    let idle_thread = me_ref.idle;
     // Decay any active dynamic priority boost by 1 when a thread's quantum
     // expires or when it voluntarily yields (`Leaving::Yield`, matching Windows'
     // `NtYieldExecution`), before taking the ready-queue lock (maintaining lock
     // rank order).
-    let quantum_expired = {
-        let irq = arch::InterruptsOff::new();
-        !me_ref.consume_quantum_reset(&irq) && me_ref.quantum.get(&irq) == 0
-    };
     if !idle_thread && (leaving == Leaving::Yield || quantum_expired) {
         // Fast atomic peek avoids taking `ObjectLock` when no boost is active;
         // mutation always happens under `ObjectLock`.
@@ -3599,21 +3705,34 @@ unsafe fn switch_to(me: *mut Thread, next: *mut Thread) {
     if new_teb != 0 || old_teb != 0 {
         arch::set_user_gs_base(new_teb);
     }
-    dispatcher.previous.store(me, Ordering::Release);
-    dispatcher.switches.fetch_add(1, Ordering::Relaxed);
-    // SAFETY: `me` is live and its `StateSaveArea` was initialized at allocation.
-    let save_area = unsafe { object_field!(me, layout::STATE_SAVE_AREA, *mut u8).read() };
-    // SAFETY: `save_area` is `me`'s aligned XSTATE save buffer.
-    unsafe { arch::xstate_save(save_area) };
+    dispatcher.local.previous.store(me, Ordering::Release);
+    let switches = dispatcher
+        .local
+        .switches
+        .load(Ordering::Relaxed)
+        .wrapping_add(1);
+    dispatcher.local.switches.store(switches, Ordering::Relaxed);
+    // Idle threads never execute floating-point or SIMD instructions; skip
+    // saving and restoring their XSTATE area across context switches.
+    // SAFETY: `me` is the live departing thread.
+    let me_idle = unsafe { (*me).idle };
+    if !me_idle {
+        // SAFETY: `me` is live and its `StateSaveArea` was initialized at allocation.
+        let save_area = unsafe { object_field!(me, layout::STATE_SAVE_AREA, *mut u8).read() };
+        // SAFETY: `save_area` is `me`'s aligned XSTATE save buffer.
+        unsafe { arch::xstate_save(save_area) };
+    }
     // SAFETY: `next` is live and its saved kernel stack pointer is valid.
     let next_sp = unsafe { object_field!(next, layout::KERNEL_STACK, u64).read() };
     // SAFETY: switching from `me`'s kernel stack to `next_sp` with interrupts masked.
     unsafe { arch::context_switch(object_field!(me, layout::KERNEL_STACK), next_sp) };
     // Running again, on whatever processor took this thread.
-    // SAFETY: `me` is live and its `StateSaveArea` was initialized at allocation.
-    let restore_area = unsafe { object_field!(me, layout::STATE_SAVE_AREA, *mut u8).read() };
-    // SAFETY: `restore_area` is `me`'s aligned XSTATE save buffer.
-    unsafe { arch::xstate_restore(restore_area) };
+    if !me_idle {
+        // SAFETY: `me` is live and its `StateSaveArea` was initialized at allocation.
+        let restore_area = unsafe { object_field!(me, layout::STATE_SAVE_AREA, *mut u8).read() };
+        // SAFETY: `restore_area` is `me`'s aligned XSTATE save buffer.
+        unsafe { arch::xstate_restore(restore_area) };
+    }
     arch::interrupts_restore(saved);
     after_switch();
     super::apc::switched_in();
@@ -3624,6 +3743,7 @@ unsafe fn switch_to(me: *mut Thread, next: *mut Thread) {
 fn after_switch() {
     let previous = arch::percpu()
         .dispatcher()
+        .local
         .previous
         .swap(core::ptr::null_mut(), Ordering::AcqRel);
     if previous.is_null() {
@@ -4208,7 +4328,11 @@ pub(crate) fn reconsider_selftest(number: usize) {
 #[cfg(feature = "selftest")]
 /// Read this processor's context-switch counter (for `selftest::thread`).
 pub(crate) fn switches_here() -> u64 {
-    arch::percpu().dispatcher().switches.load(Ordering::Relaxed)
+    arch::percpu()
+        .dispatcher()
+        .local
+        .switches
+        .load(Ordering::Relaxed)
 }
 
 #[cfg(feature = "selftest")]

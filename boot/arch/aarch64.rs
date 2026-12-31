@@ -18,10 +18,11 @@ pub(crate) type PtArch = pt::Aarch64;
 /// QEMU `virt` PL011, used only if firmware has no SPCR table.
 pub(crate) const DEFAULT_SERIAL: Serial = Serial::new(Serial::MMIO_PL011, 0x0900_0000);
 
-/// How far the direct map reaches: all of RAM. Devices on the `virt`
-/// machine sit below RAM, so they are covered too.
+/// How far the direct map reaches: all of RAM, and at least the first 4 GiB
+/// so low MMIO windows (GIC Distributor/Redistributors, PL011 UART) are
+/// covered even on configurations with less than 4 GiB of RAM.
 pub(crate) fn map_top(ram_top: u64) -> u64 {
-    ram_top
+    ram_top.max(4 << 30)
 }
 pub(crate) const NEEDS_IDENTITY_MAP: bool = false;
 
@@ -61,10 +62,14 @@ pub(crate) fn pt_arch(info: &mut BootInfo) -> Result<PtArch, &'static str> {
 }
 
 /// TCR_EL1 fields for the TTBR1 half: 48-bit addresses (T1SZ=16), 4 KiB
-/// granule, write-back cacheable inner-shareable table walks, and TBI1=0 so
-/// firmware cannot leave top-byte-ignore enabled on kernel addresses.
-const TCR_T1_MASK: u64 = 0xFFFF_0000 | (1 << 38);
+/// granule, write-back cacheable inner-shareable table walks, and clear
+/// firmware-left TBI1 (bit 38), HPD1 (bit 42), and E0PD1 (bit 56).
+const TCR_T1_MASK: u64 = 0xFFFF_0000 | (1 << 38) | (1 << 42) | (1 << 56);
 const TCR_T1: u64 = (16 << 16) | (1 << 24) | (1 << 26) | (3 << 28) | (2 << 30);
+
+/// `SCTLR_EL1` bits cleared on EL1 handoff so firmware cannot leave WXN (19),
+/// E0E (24), or EE (25) enabled.
+const SCTLR_EL1_CLEAR_MASK: u64 = (1 << 19) | (1 << 24) | (1 << 25);
 
 /// ARMv8 `SCTLR_EL1` RES1 bits (LSMAOE, nTLSMD, SPAN, EIS, TSCXT, EOS).
 const SCTLR_EL1_RES1: u64 = 0x30D0_0800;
@@ -151,7 +156,9 @@ pub(crate) unsafe fn enter(root: Pa, entry: u64, stack: u64, info: u64) -> ! {
         }
     }
     // SAFETY: per the contract above. Only the TTBR1 half of TCR changes,
-    // so the firmware identity map this code runs from is undisturbed.
+    // so the firmware identity map this code runs from is undisturbed; also
+    // ensure FP/SIMD access is enabled for EL0/EL1 (`CPACR_EL1.FPEN = 0b11`)
+    // and firmware cannot leave WXN/EE/E0E set in `SCTLR_EL1`.
     unsafe {
         core::arch::asm!(
             "msr daifset, #0xf",
@@ -160,6 +167,12 @@ pub(crate) unsafe fn enter(root: Pa, entry: u64, stack: u64, info: u64) -> ! {
             "bic x9, x9, x5",
             "orr x9, x9, x6",
             "msr tcr_el1, x9",
+            "mrs x9, sctlr_el1",
+            "bic x9, x9, x7",
+            "msr sctlr_el1, x9",
+            "mrs x9, cpacr_el1",
+            "orr x9, x9, #(3 << 20)",
+            "msr cpacr_el1, x9",
             "isb",
             "tlbi vmalle1",
             "dsb nsh",
@@ -172,6 +185,7 @@ pub(crate) unsafe fn enter(root: Pa, entry: u64, stack: u64, info: u64) -> ! {
             in("x3") entry,
             in("x5") TCR_T1_MASK,
             in("x6") TCR_T1,
+            in("x7") SCTLR_EL1_CLEAR_MASK,
             options(noreturn),
         )
     }

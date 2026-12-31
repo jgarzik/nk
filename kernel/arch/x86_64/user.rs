@@ -282,10 +282,14 @@ nk_enter_user_mode:
     xor r13d, r13d
     xor r14d, r14d
     xor r15d, r15d
-    // Sanitize SIMD/MXCSR state before entering Ring 3 so kernel XMM contents
-    // never leak to user mode.
+    // Sanitize SIMD/MXCSR state before entering Ring 3 so kernel XMM/YMM
+    // contents never leak to user mode.
     mov dword ptr [rsp - 4], 0x1F80
     ldmxcsr dword ptr [rsp - 4]
+    test byte ptr [rip + NK_SMAP_ENABLED], 16
+    jz 9f
+    .byte 0xc5, 0xf8, 0x77              // vzeroupper
+9:
     xorps xmm0, xmm0
     xorps xmm1, xmm1
     xorps xmm2, xmm2
@@ -382,6 +386,10 @@ nk_call_user_mode:
     // callee-saved XMM6..XMM15 and MXCSR were saved in our frame above.
     mov dword ptr [rsp - 4], 0x1F80
     ldmxcsr dword ptr [rsp - 4]
+    test byte ptr [rip + NK_SMAP_ENABLED], 16
+    jz 9f
+    .byte 0xc5, 0xf8, 0x77              // vzeroupper
+9:
     xorps xmm0, xmm0
     xorps xmm1, xmm1
     xorps xmm2, xmm2
@@ -852,6 +860,9 @@ pub(crate) fn write_user_context(
     from: &CONTEXT,
     xstate: Option<&super::xstate::ContextXState>,
 ) -> bool {
+    // Windows 10 canonicalizes `Rip` only (`oracle/user/nkt.txt`: `context.rsp`
+    // keeps non-canonical `Rsp` values intact and `context.control` masks
+    // `EFlags` with `SET_CONTEXT_EFLAGS | 0x200`).
     let from = &CONTEXT {
         Rip: canonical(from.Rip),
         ..*from

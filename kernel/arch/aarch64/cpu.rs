@@ -225,8 +225,18 @@ pub(crate) fn irql() -> u8 {
     super::gic::mask_level()
 }
 
-/// Set the IRQL: have the interrupt controller hold back everything at
-/// or below it. The caller has checked the change is legal.
+/// Raise the current processor's hardware IRQL (`ICC_PMR_EL1`) without
+/// checking direction or guard ordering.
+///
+/// # Safety
+/// Direct calls bypass `ke::irql`'s direction and LIFO guard checks; callers
+/// must use `ke::irql::{raise_to, at, raise, lower}` unless implementing the
+/// `ke` IRQL/dispatcher/wait core or fatal bugcheck stop.
+#[inline]
+pub(crate) unsafe fn raise_irql(level: u8) {
+    super::gic::raise_mask(level);
+}
+
 /// Set the current processor's hardware IRQL (`ICC_PMR_EL1`) without checking
 /// direction or guard ordering.
 ///
@@ -234,6 +244,7 @@ pub(crate) fn irql() -> u8 {
 /// Direct calls bypass `ke::irql`'s direction and LIFO guard checks; callers
 /// must use `ke::irql::{raise_to, at, raise, lower}` unless implementing the
 /// `ke` IRQL/dispatcher/wait core or fatal bugcheck stop.
+#[inline]
 pub(crate) unsafe fn set_irql(level: u8) {
     super::gic::set_mask(level);
 }

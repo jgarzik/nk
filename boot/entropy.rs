@@ -75,7 +75,7 @@ pub(crate) fn gather(
     let result = unsafe { &mut *(phys as *mut BOOT_ENTROPY_LDR_RESULT) };
     for id in entropy::SLOTS {
         let start = arch::cycles();
-        let outcome = match id {
+        let mut outcome = match id {
             BOOT_ENTROPY_SOURCE_SEEDFILE => {
                 let mut value = [0u8; entropy::SEED_FILE_SIZE];
                 let outcome = entropy::seed_file(hive_value(hive, "Seed", &mut value));
@@ -131,6 +131,7 @@ pub(crate) fn gather(
             outcome.length
         );
         entropy::put(result, id, &outcome, arch::cycles().wrapping_sub(start));
+        zeroize(&mut outcome.data);
     }
     entropy::finish(result);
     Ok(phys)

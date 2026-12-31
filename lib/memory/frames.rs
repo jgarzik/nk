@@ -41,16 +41,6 @@ impl<'a> FrameBitmap<'a> {
         self.bits[(raw / 64) as usize] & 1 << (raw % 64) != 0
     }
 
-    fn set(&mut self, pfn: Pfn, used: bool) {
-        let raw = pfn.raw();
-        let (word, bit) = ((raw / 64) as usize, 1 << (raw % 64));
-        if used {
-            self.bits[word] |= bit;
-        } else {
-            self.bits[word] &= !bit;
-        }
-    }
-
     pub fn free_frames(&self) -> PageCount {
         self.free
     }
@@ -60,18 +50,50 @@ impl<'a> FrameBitmap<'a> {
         pfn.raw() < self.nframes.raw() && !self.used(pfn)
     }
 
+    /// Build a bitmask covering `[lo_bit, hi_bit_excl)` inside one 64-bit word.
+    #[inline]
+    fn word_mask(lo_bit: u32, hi_bit_excl: u32) -> u64 {
+        let hi = if hi_bit_excl == 64 {
+            u64::MAX
+        } else {
+            (1u64 << hi_bit_excl) - 1
+        };
+        hi & !((1u64 << lo_bit) - 1)
+    }
+
     /// Mark `count` frames starting at `pfn` free. Frames beyond the
     /// bitmap, and frames already free, are ignored.
     pub fn release(&mut self, pfn: Pfn, count: PageCount) {
         let start = pfn.raw();
         let end = start.saturating_add(count.raw()).min(self.nframes.raw());
-        for raw in start..end {
-            let p = Pfn::new(raw);
-            if self.used(p) {
-                self.set(p, false);
-                self.free = PageCount::new(self.free.raw() + 1);
-            }
+        if start >= end {
+            return;
         }
+        let first_w = (start / 64) as usize;
+        let last_w = ((end - 1) / 64) as usize;
+        let lo_bit = (start % 64) as u32;
+        let hi_bit = ((end - 1) % 64) as u32 + 1;
+        let mut freed = 0u64;
+        if first_w == last_w {
+            let mask = Self::word_mask(lo_bit, hi_bit);
+            let old = self.bits[first_w];
+            freed = u64::from((old & mask).count_ones());
+            self.bits[first_w] = old & !mask;
+        } else {
+            let first_mask = Self::word_mask(lo_bit, 64);
+            let old_first = self.bits[first_w];
+            freed += u64::from((old_first & first_mask).count_ones());
+            self.bits[first_w] = old_first & !first_mask;
+            for word in &mut self.bits[first_w + 1..last_w] {
+                freed += u64::from(word.count_ones());
+                *word = 0;
+            }
+            let last_mask = Self::word_mask(0, hi_bit);
+            let old_last = self.bits[last_w];
+            freed += u64::from((old_last & last_mask).count_ones());
+            self.bits[last_w] = old_last & !last_mask;
+        }
+        self.free = PageCount::new(self.free.raw() + freed);
     }
 
     /// Mark `count` frames starting at `pfn` in use (for memory someone
@@ -79,13 +101,34 @@ impl<'a> FrameBitmap<'a> {
     pub fn reserve(&mut self, pfn: Pfn, count: PageCount) {
         let start = pfn.raw();
         let end = start.saturating_add(count.raw()).min(self.nframes.raw());
-        for raw in start..end {
-            let p = Pfn::new(raw);
-            if !self.used(p) {
-                self.set(p, true);
-                self.free = PageCount::new(self.free.raw() - 1);
-            }
+        if start >= end {
+            return;
         }
+        let first_w = (start / 64) as usize;
+        let last_w = ((end - 1) / 64) as usize;
+        let lo_bit = (start % 64) as u32;
+        let hi_bit = ((end - 1) % 64) as u32 + 1;
+        let mut taken = 0u64;
+        if first_w == last_w {
+            let mask = Self::word_mask(lo_bit, hi_bit);
+            let old = self.bits[first_w];
+            taken = u64::from(((!old) & mask).count_ones());
+            self.bits[first_w] = old | mask;
+        } else {
+            let first_mask = Self::word_mask(lo_bit, 64);
+            let old_first = self.bits[first_w];
+            taken += u64::from(((!old_first) & first_mask).count_ones());
+            self.bits[first_w] = old_first | first_mask;
+            for word in &mut self.bits[first_w + 1..last_w] {
+                taken += u64::from((!*word).count_ones());
+                *word = u64::MAX;
+            }
+            let last_mask = Self::word_mask(0, hi_bit);
+            let old_last = self.bits[last_w];
+            taken += u64::from(((!old_last) & last_mask).count_ones());
+            self.bits[last_w] = old_last | last_mask;
+        }
+        self.free = PageCount::new(self.free.raw() - taken);
     }
 
     /// Allocate `count` contiguous frames using next-fit from `next_hint`.
@@ -181,6 +224,10 @@ impl<'a> FrameBitmap<'a> {
             if boundary != 0 && start / boundary != last / boundary {
                 // The run would cross a boundary: begin at it instead.
                 start = (last / boundary * boundary).checked_next_multiple_of(align)?;
+                continue;
+            }
+            if start.is_multiple_of(64) && self.bits[(start / 64) as usize] == u64::MAX {
+                start = (start + 64).checked_next_multiple_of(align)?;
                 continue;
             }
             match (start..=last).find(|&p| self.used(Pfn::new(p))) {
@@ -291,6 +338,8 @@ where
     E: Fn() -> J,
     F: FnMut(Pa, PageCount),
 {
+    const MAX_STACK_EXCLUDED: usize = 256;
+
     let excluded_bounds = |phys: Pa, pages: PageCount| -> Option<(u64, u64)> {
         if pages.raw() == 0 {
             return None;
@@ -301,6 +350,64 @@ where
         (ex_end > ex_start).then_some((ex_start, ex_end))
     };
 
+    // Fast path: collect, sort, and merge up to `MAX_STACK_EXCLUDED` excluded
+    // ranges on the stack once (zero heap allocation), turning the per-usable
+    // scan from O(U * E^2) into O(E log E + U log E).
+    let mut stack = [(0u64, 0u64); MAX_STACK_EXCLUDED];
+    let mut len = 0usize;
+    let mut overflow = false;
+    for (ex_phys, ex_pages) in excluded() {
+        let Some(bounds) = excluded_bounds(ex_phys, ex_pages) else {
+            continue;
+        };
+        if len == MAX_STACK_EXCLUDED {
+            overflow = true;
+            break;
+        }
+        stack[len] = bounds;
+        len += 1;
+    }
+
+    if !overflow {
+        stack[..len].sort_unstable_by_key(|&(s, _)| s);
+        let mut merged_len = 0usize;
+        for i in 0..len {
+            let (s, e) = stack[i];
+            if merged_len > 0 && s <= stack[merged_len - 1].1 {
+                stack[merged_len - 1].1 = stack[merged_len - 1].1.max(e);
+            } else {
+                stack[merged_len] = (s, e);
+                merged_len += 1;
+            }
+        }
+        let merged = &stack[..merged_len];
+        for (phys, pages) in usable {
+            let start = phys.pfn().raw();
+            let end = start.saturating_add(pages.raw());
+            let mut cursor = start;
+            let mut idx = merged.partition_point(|&(_, ex_end)| ex_end <= cursor);
+            while cursor < end {
+                while idx < merged.len() && merged[idx].1 <= cursor {
+                    idx += 1;
+                }
+                if idx < merged.len() && merged[idx].0 <= cursor {
+                    cursor = merged[idx].1;
+                    idx += 1;
+                    continue;
+                }
+                let next_cut = if idx < merged.len() && merged[idx].0 < end {
+                    merged[idx].0
+                } else {
+                    end
+                };
+                visit(Pfn::new(cursor).pa(), PageCount::new(next_cut - cursor));
+                cursor = next_cut;
+            }
+        }
+        return;
+    }
+
+    // Fallback when more than `MAX_STACK_EXCLUDED` excluded ranges exist.
     for (phys, pages) in usable {
         let start = phys.pfn().raw();
         let end = start.saturating_add(pages.raw());
@@ -864,5 +971,46 @@ mod tests {
             count += 1;
         }
         assert_eq!(count, 199 + 292 - layout.bitmap_frames.raw());
+    }
+
+    #[test]
+    fn for_each_clean_run_overflow_fallback_matches_many_exclusions() {
+        // 260 non-empty excluded descriptors exceed the 256-entry stack fast path
+        // and exercise the zero-allocation streaming fallback, including a
+        // trailing exclusion that spans past `end` and adjacent/overlapping runs.
+        let usable = [
+            (Pa::new(0x10_0000), PageCount::new(1024)),
+            (Pa::new(0x50_0000), PageCount::new(4)),
+        ];
+        let mut excluded = Vec::new();
+        excluded.push((Pa::new(0x10_0000), PageCount::new(0)));
+        for i in 0..260u64 {
+            excluded.push((Pa::new(0x10_0000 + i * 2 * PAGE_SIZE), PageCount::new(1)));
+        }
+        // Cover the entire second usable run and extend past its end.
+        excluded.push((Pa::new(0x50_0000), PageCount::new(8)));
+        let mut clean_pages = 0u64;
+        for_each_clean_run(
+            usable.iter().copied(),
+            || excluded.iter().copied(),
+            |_, pages| clean_pages += pages.raw(),
+        );
+        assert_eq!(clean_pages, 1024 - 260);
+
+        // Multi-word release/reserve edge cases: empty, single-word, multi-word.
+        let mut bits = [0u64; 4];
+        let mut f = FrameBitmap::new(&mut bits, c(256));
+        f.release(p(0), c(0));
+        f.reserve(p(0), c(0));
+        assert_eq!(f.free_frames(), c(0));
+        f.release(p(10), c(20));
+        assert_eq!(f.free_frames(), c(20));
+        f.reserve(p(15), c(10));
+        assert_eq!(f.free_frames(), c(10));
+        f.release(p(0), c(256));
+        assert_eq!(f.free_frames(), c(256));
+        // Reserve full word 0 so `alloc_within` exercises its full-word skip.
+        f.reserve(p(0), c(64));
+        assert_eq!(f.alloc_within(c(4), &Within::ANYWHERE), Some(p(64)));
     }
 }

@@ -19,23 +19,14 @@ pub(crate) struct ThisCpu;
 // is `!Send`, preventing preemption, migration, and re-entrant ISR/DPC access.
 unsafe impl OwnerWitness<ThisCpu> for arch::InterruptsOff {}
 
+#[repr(C)]
 pub(crate) struct PerCpu {
+    // ---- CPU-local hot fields (never written by remote CPUs) ----
     /// The spin locks this processor holds.
     held: UnsafeCell<Held>,
     /// LIFO stack of `DISPATCH_LEVEL`+ `ke::irql::Raised` guards held on this
     /// processor.
     irql_stack: UnsafeCell<IrqlStack<16>>,
-    /// Clock interrupts this processor has taken.
-    // ATOMIC(stat): per-CPU clock tick counter read for timing diagnostics
-    ticks: AtomicU64,
-    /// Deferred procedure calls waiting to run here.
-    dpcs: Queue,
-    /// Timers set here and not yet due.
-    timers: Table,
-    /// The threads ready to run here, and the idle thread.
-    dispatcher: Dispatcher,
-    /// The times of this processor's device interrupts, for entropy.
-    entropy: Timing,
     /// Number of live NK Rust RAII spinlock guards (`SpinLock::Guard` / `Ranked`)
     /// currently held on this processor.
     nk_spin_guards: OwnerCell<u32, ThisCpu>,
@@ -45,6 +36,18 @@ pub(crate) struct PerCpu {
     /// Interrupt-time timestamp when the DPC currently executing on this CPU
     /// began (`0` when no DPC is active); read by the local clock watchdog.
     dpc_running_since: OwnerCell<u64, ThisCpu>,
+    /// Clock interrupts this processor has taken.
+    // ATOMIC(stat): per-CPU clock tick counter read for timing diagnostics
+    ticks: AtomicU64,
+    // ---- Remotely-contended queues & locks (separated onto own cache lines) ----
+    /// Deferred procedure calls waiting to run here.
+    dpcs: crate::lib::kcore::CachePadded<Queue>,
+    /// Timers set here and not yet due.
+    timers: crate::lib::kcore::CachePadded<Table>,
+    /// The threads ready to run here, and the idle thread.
+    dispatcher: crate::lib::kcore::CachePadded<Dispatcher>,
+    /// The times of this processor's device interrupts, for entropy.
+    entropy: Timing,
 }
 
 // SAFETY: every non-atomic field of `PerCpu` is either interior-synchronized by
@@ -58,14 +61,14 @@ impl PerCpu {
         Self {
             held: UnsafeCell::new(Held::new()),
             irql_stack: UnsafeCell::new(IrqlStack::new()),
-            ticks: AtomicU64::new(0),
-            dpcs: Queue::new(),
-            timers: Table::new(),
-            dispatcher: Dispatcher::new(),
-            entropy: Timing::new(),
             nk_spin_guards: OwnerCell::new(0),
             nk_spin_covered: OwnerCell::new(0),
             dpc_running_since: OwnerCell::new(0),
+            ticks: AtomicU64::new(0),
+            dpcs: crate::lib::kcore::CachePadded::new(Queue::new()),
+            timers: crate::lib::kcore::CachePadded::new(Table::new()),
+            dispatcher: crate::lib::kcore::CachePadded::new(Dispatcher::new()),
+            entropy: Timing::new(),
         }
     }
 
@@ -94,9 +97,11 @@ impl PerCpu {
         &self.timers
     }
 
-    /// Count a clock interrupt on this processor.
+    /// Count a clock interrupt on this processor (single writer with IRQs masked).
+    #[inline]
     pub(crate) fn tick(&self) {
-        self.ticks.fetch_add(1, Ordering::Relaxed);
+        let n = self.ticks.load(Ordering::Relaxed);
+        self.ticks.store(n.wrapping_add(1), Ordering::Relaxed);
     }
 
     /// Depth of the held-spinlock stack on the current processor.
@@ -201,26 +206,39 @@ impl PerCpu {
         cpu.nk_spin_covered.update(irq, |c| c.min(new_depth));
     }
 
+    /// Current count of live NK Rust RAII spinlock guards on the current
+    /// processor, using an already-held `InterruptsOff` witness.
+    #[inline]
+    pub(crate) fn spin_guard_depth_masked(irq: &arch::InterruptsOff) -> u32 {
+        arch::percpu().nk_spin_guards.get(irq)
+    }
+
     /// Current count of live NK Rust RAII spinlock guards on the current processor.
     #[inline]
     pub(crate) fn spin_guard_depth() -> u32 {
         let irq = arch::InterruptsOff::new();
-        arch::percpu().nk_spin_guards.get(&irq)
+        Self::spin_guard_depth_masked(&irq)
     }
 
-    /// Current SEH-covered spinlock guard baseline on the current processor.
+    /// Current SEH-covered spinlock guard baseline on the current processor,
+    /// using an already-held `InterruptsOff` witness.
     #[inline]
-    pub(crate) fn spin_guard_covered() -> u32 {
-        let irq = arch::InterruptsOff::new();
-        arch::percpu().nk_spin_covered.get(&irq)
+    pub(crate) fn spin_guard_covered_masked(irq: &arch::InterruptsOff) -> u32 {
+        arch::percpu().nk_spin_covered.get(irq)
     }
 
-    /// Replace the SEH-covered spinlock guard baseline on the current processor,
-    /// returning the previous value.
+    /// Replace the SEH-covered spinlock guard baseline on the current processor
+    /// using an already-held `InterruptsOff` witness, returning the previous value.
     #[inline]
-    pub(crate) fn swap_spin_guard_covered(val: u32) -> u32 {
-        let irq = arch::InterruptsOff::new();
-        arch::percpu().nk_spin_covered.replace(&irq, val)
+    pub(crate) fn swap_spin_guard_covered_masked(irq: &arch::InterruptsOff, val: u32) -> u32 {
+        arch::percpu().nk_spin_covered.replace(irq, val)
+    }
+
+    /// Interrupt-time timestamp when the DPC currently executing on this CPU
+    /// began, or `0` when no DPC is active (using an already-held `InterruptsOff`).
+    #[inline]
+    pub(crate) fn dpc_running_since_masked(irq: &arch::InterruptsOff) -> u64 {
+        arch::percpu().dpc_running_since.get(irq)
     }
 
     /// Interrupt-time timestamp when the DPC currently executing on this CPU
@@ -228,7 +246,7 @@ impl PerCpu {
     #[inline]
     pub(crate) fn dpc_running_since() -> u64 {
         let irq = arch::InterruptsOff::new();
-        arch::percpu().dpc_running_since.get(&irq)
+        Self::dpc_running_since_masked(&irq)
     }
 
     /// Record the start timestamp (or `0` on completion) of the DPC executing

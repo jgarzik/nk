@@ -58,7 +58,20 @@ pub(super) fn wait_distributor_rwp(distributor: Mmio<'_>) {
     }
 }
 // Redistributor: a control frame, then the frame for private interrupts.
+const GICR_CTLR: usize = 0x0;
+const GICR_CTLR_RWP: u32 = 1 << 3;
 const GICR_TYPER: usize = 0x8;
+
+fn wait_redistributor_rwp(redistributor: Mmio<'_>) {
+    let mut tries = 0u32;
+    while redistributor.read32(GICR_CTLR) & GICR_CTLR_RWP != 0 {
+        tries += 1;
+        if tries > 1_000_000 {
+            break;
+        }
+        core::hint::spin_loop();
+    }
+}
 const GICR_WAKER: usize = 0x14;
 const GICR_FRAME: usize = 0x1_0000;
 const GICR_STRIDE: u64 = 0x2_0000;
@@ -142,8 +155,26 @@ fn find_redistributor() -> Option<Mmio<'static>> {
     None
 }
 
-/// Set the priority mask for IRQL `level`. Not `nomem`, as x86-64's
-/// IRQL write is not: memory accesses stay on their side of the change.
+/// Tighten the priority mask when raising IRQL to `level`. Per ARM GICv3
+/// §12.1.6, tightening `ICC_PMR_EL1` only requires `isb` (no `dsb sy`).
+#[inline]
+pub(super) fn raise_mask(level: u8) {
+    // SAFETY: tightening the priority mask only masks lower-priority interrupts;
+    // omitting `nomem` keeps critical-section accesses ordered after the raise.
+    unsafe {
+        asm!(
+            "msr icc_pmr_el1, {}",
+            "isb",
+            in(reg) u64::from(priority(level)),
+            options(nostack)
+        );
+    }
+}
+
+/// Set the priority mask for IRQL `level` (used when lowering or initializing).
+/// Not `nomem`, as x86-64's IRQL write is not: memory accesses stay on their
+/// side of the change.
+#[inline]
 pub(super) fn set_mask(level: u8) {
     // SAFETY: writing the priority mask only changes which interrupts
     // this processor accepts; `dsb sy` guarantees Redistributor visibility
@@ -207,7 +238,9 @@ pub(crate) fn init() -> Result<(), &'static str> {
     for word in 1..lines.div_ceil(32) {
         distributor.write32(GICD_ICENABLER + 4 * word as usize, u32::MAX);
     }
+    wait_distributor_rwp(distributor);
     distributor.write32(GICD_CTLR, GICD_CTLR_ARE_NS | GICD_CTLR_GROUP1NS);
+    wait_distributor_rwp(distributor);
     crate::hal::interrupt::init_line_controller();
 
     // Pre-allocate redistributor slots for all boot-discovered CPUs before
@@ -241,6 +274,7 @@ pub(super) fn init_cpu(number: usize) -> Result<(), &'static str> {
     // Private interrupts: all disabled (firmware's timer among them), all
     // in group 1, the group this interface takes as ordinary interrupts.
     redistributor.write32(SGI_ICENABLER0, u32::MAX);
+    wait_redistributor_rwp(redistributor);
     redistributor.write32(SGI_IGROUPR0, u32::MAX);
 
     // SAFETY: programming this processor's GIC interface: finest
@@ -327,6 +361,14 @@ pub(crate) fn self_interrupt(vector: u32) {
 /// Send software-generated interrupt `vector` to processor `number`.
 pub(super) fn send_interrupt(number: usize, vector: u32) {
     send(platform::get().cpus()[number].hw_id, vector);
+}
+
+/// Broadcast software-generated interrupt `vector` to every other processor
+/// using a single `ICC_SGI1R_EL1` write with `IRM = 1`.
+pub(super) fn send_interrupt_others(vector: u32) {
+    let value = crate::lib::hal::arm::sgi_others(vector).expect("SGI vector must be 0..=15");
+    // SAFETY: `dsb ish` orders prior memory writes before broadcasting the SGI.
+    unsafe { asm!("dsb ish", "msr icc_sgi1r_el1, {}", "isb", in(reg) value, options(nostack)) };
 }
 
 /// Send every other running processor the interrupt that stops it. One

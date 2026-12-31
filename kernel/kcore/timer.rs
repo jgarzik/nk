@@ -310,77 +310,91 @@ pub(super) unsafe extern "C" fn expire(
     _: *mut c_void,
     _: *mut c_void,
 ) {
+    const EXPIRE_BATCH: usize = 16;
     let table = arch::percpu().timers();
     let now = time::interrupt_time();
     let now_tick = ticks_in(now);
     let checked = table.checked.load(Ordering::Relaxed);
     for hand in hands_to_check(checked, now_tick) {
         loop {
-            let (timer_dpc, expired);
+            let mut batch = [(
+                core::ptr::null_mut::<KTIMER>(),
+                core::ptr::null_mut::<KDPC>(),
+            ); EXPIRE_BATCH];
+            let mut count = 0usize;
             {
                 let mut buckets = table.buckets.lock();
                 let due_fn = |l| {
                     // SAFETY: listed timers are kept valid by their owners.
                     unsafe { due_of(l) }
                 };
-                // SAFETY: listed timers are kept valid by their owners.
-                let Some((link, earliest)) = (unsafe { buckets.pop_due(hand, now, due_fn) }) else {
-                    break;
-                };
-                table.earliest[hand].store(earliest, Ordering::Release);
-                let timer = timer_of!(link);
-                let dpc_slot = timer
-                    .wrapping_byte_add(offset_of!(KTIMER, Dpc))
-                    .cast::<*mut KDPC>();
-                let period_slot = timer
-                    .wrapping_byte_add(offset_of!(KTIMER, Period))
-                    .cast::<u32>();
-                // The timer was in this table, so these fields are this lock's to read and write.
-                // SAFETY: listed timers stay valid until expired and settled.
-                timer_dpc = unsafe { dpc_slot.read() };
-                // SAFETY: listed timers stay valid until expired and settled.
-                let period = unsafe { period_slot.read() };
-                // It has gone off, and nobody has set it since.
-                // SAFETY: listed timers stay valid until in-flight expiry completes.
-                let flags = unsafe { misc_flags(timer) };
-                begin_in_flight_expiry(flags);
-                expired = timer;
-                if period == 0 {
-                    flags.fetch_and(!TIMER_INSERTED, Ordering::Release);
-                } else {
-                    // Before its DPC is queued: the DPC may cancel it.
-                    let due_slot = timer
-                        .wrapping_byte_add(offset_of!(KTIMER, DueTime))
-                        .cast::<u64>();
-                    // SAFETY: `timer` was just popped under `buckets` lock.
-                    let due = unsafe { due_slot.read() };
-                    let next = crate::lib::kcore::wait::next_period(due, period, now);
-                    // SAFETY: `timer` is unlinked and re-armed under `buckets` lock.
-                    unsafe { insert(table, &mut buckets, timer, next) };
+                while count < EXPIRE_BATCH {
+                    // SAFETY: listed timers are kept valid by their owners.
+                    let Some((link, earliest)) = (unsafe { buckets.pop_due(hand, now, due_fn) })
+                    else {
+                        break;
+                    };
+                    table.earliest[hand].store(earliest, Ordering::Release);
+                    let timer = timer_of!(link);
+                    let dpc_slot = timer
+                        .wrapping_byte_add(offset_of!(KTIMER, Dpc))
+                        .cast::<*mut KDPC>();
+                    let period_slot = timer
+                        .wrapping_byte_add(offset_of!(KTIMER, Period))
+                        .cast::<u32>();
+                    // The timer was in this table, so these fields are this lock's to read and write.
+                    // SAFETY: listed timers stay valid until expired and settled.
+                    let timer_dpc = unsafe { dpc_slot.read() };
+                    // SAFETY: listed timers stay valid until expired and settled.
+                    let period = unsafe { period_slot.read() };
+                    // It has gone off, and nobody has set it since.
+                    // SAFETY: listed timers stay valid until in-flight expiry completes.
+                    let flags = unsafe { misc_flags(timer) };
+                    begin_in_flight_expiry(flags);
+                    if period == 0 {
+                        flags.fetch_and(!TIMER_INSERTED, Ordering::Release);
+                    } else {
+                        // Before its DPC is queued: the DPC may cancel it.
+                        let due_slot = timer
+                            .wrapping_byte_add(offset_of!(KTIMER, DueTime))
+                            .cast::<u64>();
+                        // SAFETY: `timer` was just popped under `buckets` lock.
+                        let due = unsafe { due_slot.read() };
+                        let next = crate::lib::kcore::wait::next_period(due, period, now);
+                        // SAFETY: `timer` is unlinked and re-armed under `buckets` lock.
+                        unsafe { insert(table, &mut buckets, timer, next) };
+                    }
+                    batch[count] = (timer, timer_dpc);
+                    count += 1;
                 }
             }
-            // Signal it, wake its waiters, and queue its DPC under its own
-            // lock (`DispatcherObject` -> `DpcQueue` is strictly rank-ordered),
-            // unless it was set again in the meantime. Queueing the DPC before
-            // dropping `lock(expired)` guarantees that a concurrent
-            // `KeCancelTimer` followed by `KeFlushQueuedDpcs` cannot return
-            // before `timer_dpc` has been enqueued and drained.
-            let woken = {
-                // SAFETY: `expired` stays valid while in-flight expiry counter is non-zero.
-                let timer_lock = unsafe { lock(expired) };
-                // SAFETY: `expired` stays valid while `timer_lock` and in-flight count are held.
-                let flags = unsafe { misc_flags(expired) };
-                if finish_in_flight_expiry(flags) {
-                    timer_lock.set_signal_state(1);
-                    let woken = timer_lock.satisfy();
-                    // SAFETY: `timer_dpc` was read while `expired` was listed and stays valid while firing.
-                    unsafe { fire(timer_dpc) };
-                    woken
-                } else {
-                    object::Woken::none()
-                }
-            };
-            woken.ready();
+            if count == 0 {
+                break;
+            }
+            // Signal each expired timer, wake its waiters, and queue its DPC
+            // under its own lock (`DispatcherObject` -> `DpcQueue` is strictly
+            // rank-ordered), unless it was set again in the meantime.
+            for &(expired, timer_dpc) in &batch[..count] {
+                let woken = {
+                    // SAFETY: `expired` stays valid while in-flight expiry counter is non-zero.
+                    let timer_lock = unsafe { lock(expired) };
+                    // SAFETY: `expired` stays valid while `timer_lock` and in-flight count are held.
+                    let flags = unsafe { misc_flags(expired) };
+                    if finish_in_flight_expiry(flags) {
+                        timer_lock.set_signal_state(1);
+                        let woken = timer_lock.satisfy();
+                        // SAFETY: `timer_dpc` was read while `expired` was listed and stays valid while firing.
+                        unsafe { fire(timer_dpc) };
+                        woken
+                    } else {
+                        object::Woken::none()
+                    }
+                };
+                woken.ready();
+            }
+            if count < EXPIRE_BATCH {
+                break;
+            }
         }
     }
     table.checked.store(now_tick, Ordering::Relaxed);

@@ -1,6 +1,7 @@
 //! What the loader works out from firmware's tables: the memory map, device
 //! paths, directory entries and the clock.
 
+use alloc::vec::Vec;
 use nk_lib::bootinfo::{SystemPartition, regions};
 
 /// A calendar date and time (UTC, Gregorian) as Windows counts time:
@@ -83,9 +84,10 @@ pub fn parse_hd_device_path(path: &[u8]) -> Option<SystemPartition> {
 /// Where direct-mapped memory ends: the highest address of any cacheable RAM
 /// or firmware-reserved memory region (excludes device MMIO). Zero for a map
 /// with no such regions.
+#[cfg(test)]
 pub fn ram_top(map: &[u8], desc_size: usize) -> u64 {
     regions(map, desc_size)
-        .filter(|r| r.is_ram() || r.is_firmware_mem())
+        .filter(|r| r.pages != 0 && (r.is_ram() || r.is_firmware_mem()))
         .map(|r| r.end())
         .max()
         .unwrap_or(0)
@@ -111,12 +113,14 @@ pub enum BlockRam {
 }
 
 /// Whether any of the `len` bytes at `start` are cacheable RAM.
+#[cfg(test)]
 pub fn has_ram(map: &[u8], desc_size: usize, start: u64, len: u64) -> bool {
     regions(map, desc_size).any(|r| r.is_ram() && r.overlaps(start, len))
 }
 
 /// Whether any of the `len` bytes at `start` are firmware-reserved memory
 /// (`EFI_RESERVED`, `EFI_ACPI_NVS`, `EFI_PAL_CODE`).
+#[cfg(test)]
 pub fn has_firmware_mem(map: &[u8], desc_size: usize, start: u64, len: u64) -> bool {
     regions(map, desc_size).any(|r| r.is_firmware_mem() && r.overlaps(start, len))
 }
@@ -126,6 +130,7 @@ pub fn has_firmware_mem(map: &[u8], desc_size: usize, start: u64, len: u64) -> b
 /// yields `NoRam` (`Prot::DEVICE`), else any firmware-reserved overlap yields
 /// `AllFirmwareMem` (`Prot::WC`), else any RAM overlap yields `AllRam`
 /// (`Prot::RW`), else `NoRam` (`Prot::DEVICE`).
+#[cfg(test)]
 pub fn page_ram_kind(map: &[u8], desc_size: usize, page: u64) -> BlockRam {
     let mut saw_ram = false;
     let mut saw_fw = false;
@@ -153,6 +158,7 @@ pub fn page_ram_kind(map: &[u8], desc_size: usize, page: u64) -> BlockRam {
 /// Classify `[start, start + len)` as all cacheable RAM, all firmware-reserved
 /// memory, pure non-memory (MMIO/holes), or mixed (requiring 4 KiB page
 /// splitting in the direct map).
+#[cfg(test)]
 pub fn block_ram_kind(map: &[u8], desc_size: usize, start: u64, len: u64) -> BlockRam {
     let Some(end) = start.checked_add(len) else {
         return BlockRam::NoRam;
@@ -190,6 +196,144 @@ pub fn block_ram_kind(map: &[u8], desc_size: usize, start: u64, len: u64) -> Blo
         }
     }
     BlockRam::AllRam
+}
+
+/// Pre-indexed, sorted, merged UEFI physical memory map built once in
+/// `O(M log M)` so `ram_top`, `block_ram_kind`, and `page_ram_kind` run in
+/// `O(log M)` instead of scanning every raw descriptor per block or page.
+#[derive(Debug, Clone)]
+pub struct RamMap {
+    /// Sorted, merged cacheable RAM intervals `[start, end)`.
+    ram: Vec<(u64, u64)>,
+    /// Sorted, merged firmware-reserved memory intervals `[start, end)`.
+    fw_mem: Vec<(u64, u64)>,
+    /// Sorted, merged non-RAM, non-firmware (MMIO/unusable) intervals `[start, end)`.
+    device: Vec<(u64, u64)>,
+    /// Highest end address of any RAM or firmware-reserved region.
+    top: u64,
+}
+
+impl RamMap {
+    fn sort_and_merge(v: &mut Vec<(u64, u64)>) {
+        if v.is_empty() {
+            return;
+        }
+        v.sort_unstable_by_key(|&(s, _)| s);
+        let mut out = 1usize;
+        for i in 1..v.len() {
+            let (s, e) = v[i];
+            if s <= v[out - 1].1 {
+                v[out - 1].1 = v[out - 1].1.max(e);
+            } else {
+                v[out] = (s, e);
+                out += 1;
+            }
+        }
+        v.truncate(out);
+    }
+
+    #[inline]
+    fn overlaps_any(ranges: &[(u64, u64)], start: u64, end: u64) -> bool {
+        let pos = ranges.partition_point(|&(_, r_end)| r_end <= start);
+        pos < ranges.len() && ranges[pos].0 < end
+    }
+
+    #[inline]
+    fn covers_all(ranges: &[(u64, u64)], start: u64, end: u64) -> bool {
+        let pos = ranges.partition_point(|&(_, r_end)| r_end <= start);
+        pos < ranges.len() && ranges[pos].0 <= start && end <= ranges[pos].1
+    }
+
+    /// Parse and index all descriptors in `map` once.
+    pub fn from_uefi(map: &[u8], desc_size: usize) -> Self {
+        let mut ram = Vec::new();
+        let mut fw_mem = Vec::new();
+        let mut device = Vec::new();
+        for r in regions(map, desc_size) {
+            if r.pages == 0 {
+                continue;
+            }
+            let start = r.phys;
+            let end = r.end();
+            if end <= start {
+                continue;
+            }
+            if r.is_ram() {
+                ram.push((start, end));
+            } else if r.is_firmware_mem() {
+                fw_mem.push((start, end));
+            } else {
+                device.push((start, end));
+            }
+        }
+        Self::sort_and_merge(&mut ram);
+        Self::sort_and_merge(&mut fw_mem);
+        Self::sort_and_merge(&mut device);
+        let top = ram
+            .last()
+            .map_or(0, |&(_, e)| e)
+            .max(fw_mem.last().map_or(0, |&(_, e)| e));
+        Self {
+            ram,
+            fw_mem,
+            device,
+            top,
+        }
+    }
+
+    /// Highest end address of any cacheable RAM or firmware-reserved region.
+    #[inline]
+    pub fn ram_top(&self) -> u64 {
+        self.top
+    }
+
+    /// Classify a single 4 KiB page using the same conservative overlap
+    /// precedence as [`page_ram_kind`].
+    #[inline]
+    pub fn page_ram_kind(&self, page: u64) -> BlockRam {
+        let end = page.saturating_add(4096);
+        if Self::overlaps_any(&self.device, page, end) {
+            return BlockRam::NoRam;
+        }
+        if Self::overlaps_any(&self.fw_mem, page, end) {
+            return BlockRam::AllFirmwareMem;
+        }
+        if Self::overlaps_any(&self.ram, page, end) {
+            return BlockRam::AllRam;
+        }
+        BlockRam::NoRam
+    }
+
+    /// Classify `[start, start + len)` identically to [`block_ram_kind`].
+    #[inline]
+    pub fn block_ram_kind(&self, start: u64, len: u64) -> BlockRam {
+        let Some(end) = start.checked_add(len) else {
+            return BlockRam::NoRam;
+        };
+        let has_ram = len > 0 && Self::overlaps_any(&self.ram, start, end);
+        let has_fw = len > 0 && Self::overlaps_any(&self.fw_mem, start, end);
+        let has_dev = len > 0 && Self::overlaps_any(&self.device, start, end);
+        if !has_ram {
+            if !has_fw {
+                return BlockRam::NoRam;
+            }
+            if has_dev {
+                return BlockRam::Mixed;
+            }
+            if Self::covers_all(&self.fw_mem, start, end) {
+                return BlockRam::AllFirmwareMem;
+            }
+            return BlockRam::Mixed;
+        }
+        if has_fw || has_dev {
+            return BlockRam::Mixed;
+        }
+        if Self::covers_all(&self.ram, start, end) {
+            BlockRam::AllRam
+        } else {
+            BlockRam::Mixed
+        }
+    }
 }
 
 /// Offsets in `EFI_FILE_INFO`, which a directory read returns.
@@ -505,5 +649,45 @@ mod tests {
         assert_eq!(page_ram_kind(&fw_dev, 48, 0x40_0000), BlockRam::NoRam);
         // Unmapped hole defaults to DEVICE.
         assert_eq!(page_ram_kind(&fw_dev, 48, 0x80_0000), BlockRam::NoRam);
+    }
+
+    #[test]
+    fn ram_map_matches_linear_classification_on_all_cases() {
+        let m = machine();
+        let idx = RamMap::from_uefi(&m, 48);
+        assert_eq!(idx.ram_top(), ram_top(&m, 48));
+        for blk in 0..16u64 {
+            let addr = blk * 0x20_0000;
+            assert_eq!(
+                idx.block_ram_kind(addr, 0x20_0000),
+                block_ram_kind(&m, 48, addr, 0x20_0000),
+                "blk={blk}"
+            );
+        }
+        assert_eq!(idx.block_ram_kind(u64::MAX, 4096), BlockRam::NoRam);
+
+        let mut overlap = Vec::new();
+        overlap.extend_from_slice(&desc(EFI_CONVENTIONAL, 0x20_0000, 512, 0xF, 48));
+        overlap.extend_from_slice(&desc(EFI_RESERVED, 0x20_0000, 1, 0, 48));
+        overlap.extend_from_slice(&desc(EFI_RESERVED, 0x40_0000, 512, 0, 48));
+        overlap.extend_from_slice(&desc(EFI_MMIO, 0x40_0000, 1, 0, 48));
+        overlap.extend_from_slice(&desc(EFI_RESERVED, 0x60_0000, 512, 0, 48));
+        overlap.extend_from_slice(&desc(EFI_RESERVED, 0x80_0000, 16, 0, 48));
+        overlap.extend_from_slice(&desc(EFI_CONVENTIONAL, 0xA0_0000, 0, 0xF, 48));
+        let oidx = RamMap::from_uefi(&overlap, 48);
+        assert_eq!(oidx.ram_top(), ram_top(&overlap, 48));
+        for addr in [0x20_0000u64, 0x40_0000, 0x60_0000, 0x80_0000, 0xC0_0000] {
+            assert_eq!(
+                oidx.block_ram_kind(addr, 0x20_0000),
+                block_ram_kind(&overlap, 48, addr, 0x20_0000),
+                "addr={addr:#x}"
+            );
+        }
+        for pg in [0x20_0000u64, 0x20_1000, 0x40_0000, 0x60_0000, 0xC0_0000] {
+            assert_eq!(oidx.page_ram_kind(pg), page_ram_kind(&overlap, 48, pg));
+        }
+        let empty = RamMap::from_uefi(&[], 48);
+        assert_eq!(empty.ram_top(), 0);
+        assert_eq!(empty.page_ram_kind(0), BlockRam::NoRam);
     }
 }

@@ -3,4 +3,4 @@
 scenario: x86_64
 fails: ke.queued-lock
 file: kernel/kcore/kspin.rs
-remove:     behind_lock.fetch_and(!QUEUE_WAIT, Ordering::Release);
+remove:     behind_lock.store(lock.addr(), Ordering::Release);

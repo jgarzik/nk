@@ -162,13 +162,19 @@ pub(crate) fn ipi_send(number: usize) {
     interrupt_processor(number, IPI.0);
 }
 
+/// Broadcast the interprocessor interrupt to every other processor in a
+/// single `ICC_SGI1R_EL1` (`IRM=1`) write.
+pub(crate) fn ipi_send_others() {
+    gic::send_interrupt_others(IPI.0);
+}
+
 /// Send processor `number` the software-generated interrupt `vector`.
 pub(crate) fn interrupt_processor(number: usize, vector: u32) {
     gic::send_interrupt(number, vector);
 }
 
 pub(crate) use cpu::{
-    current_thread, irql, pcr, percpu, percpu_of, prepare as cpu_prepare, set_irql,
+    current_thread, irql, pcr, percpu, percpu_of, prepare as cpu_prepare, raise_irql, set_irql,
 };
 pub(crate) use smp::{prepare as smp_prepare, start as cpu_start};
 #[cfg(feature = "selftest")]
@@ -222,7 +228,11 @@ impl Uart {
         const DATA: usize = 0x00;
         const FLAGS: usize = 0x18;
         const TX_FULL: u32 = 1 << 5;
-        while self.mmio.read32(FLAGS) & TX_FULL != 0 {
+        const MAX_TX_SPINS: usize = 100_000;
+        for _ in 0..MAX_TX_SPINS {
+            if self.mmio.read32(FLAGS) & TX_FULL == 0 {
+                break;
+            }
             core::hint::spin_loop();
         }
         self.mmio.write32(DATA, u32::from(byte));
@@ -376,13 +386,22 @@ pub(crate) unsafe fn low_half_init() -> Result<(), &'static str> {
             FirmwareUse::RuntimeData if region.is_ram() => Prot::RW,
             _ => Prot::DEVICE,
         };
+        let Some(len) = region.pages.checked_mul(4096) else {
+            continue;
+        };
+        let Some(end) = region.phys.checked_add(len) else {
+            continue;
+        };
+        if len == 0 || end > (1u64 << 48) {
+            continue;
+        }
         pt::map_range(
             &mut Tables,
             &arch_pt,
             root,
             region.phys,
             crate::lib::memory::Pa::new(region.phys),
-            region.pages * 4096,
+            len,
             0,
             prot,
         )
@@ -733,26 +752,92 @@ pub(crate) fn invalidate_cache_range(base: usize, length: usize) {
     }
 }
 
-/// Clean/invalidate caches across all processors on arm64.
-pub(crate) fn invalidate_all_caches() {
-    // SAFETY: broadcast instruction cache invalidation and inner-shareable memory barrier.
+/// Clean and invalidate all data/unified caches up to Point of Coherency on
+/// the current processor by set/way (`CLIDR_EL1`/`CSSELR_EL1`/`CCSIDR_EL1`),
+/// then invalidate the instruction cache (`ic ialluis`). Sound at any IRQL
+/// (no locks, no IPIs).
+pub(crate) fn sweep_local_caches() {
+    let _irq = super::InterruptsOff::new();
+    // Drain all prior stores into the cache hierarchy before starting set/way
+    // clean+invalidate so no in-flight write lands in a set after it is swept.
+    // SAFETY: full-system data synchronization barrier orders prior stores.
+    unsafe { core::arch::asm!("dsb sy", options(nostack, preserves_flags)) };
+    let clidr: u64;
+    let mmfr2: u64;
+    // SAFETY: reading `CLIDR_EL1` and `ID_AA64MMFR2_EL1` has no side effects.
     unsafe {
         core::arch::asm!(
-            "dsb ish",
+            "mrs {}, clidr_el1",
+            "mrs {}, id_aa64mmfr2_el1",
+            out(reg) clidr,
+            out(reg) mmfr2,
+            options(nomem, nostack),
+        );
+    }
+    let ccidx = ((mmfr2 >> 20) & 0xF) != 0;
+    let loc = (clidr >> 24) & 0x7;
+    for level in 0..loc {
+        let ctype = (clidr >> (level * 3)) & 0x7;
+        // 2 = data only, 3 = separate I+D, 4 = unified.
+        if !(2..=4).contains(&ctype) {
+            continue;
+        }
+        let csselr = level << 1;
+        let ccsidr: u64;
+        // SAFETY: selecting cache level in `CSSELR_EL1` with interrupts masked
+        // and reading `CCSIDR_EL1` describes this processor's cache geometry.
+        unsafe {
+            core::arch::asm!(
+                "msr csselr_el1, {sel}",
+                "isb",
+                "mrs {id}, ccsidr_el1",
+                sel = in(reg) csselr,
+                id = out(reg) ccsidr,
+                options(nomem, nostack),
+            );
+        }
+        let line_shift = (ccsidr & 0x7) + 4;
+        let (max_way, max_set) = if ccidx {
+            ((ccsidr >> 3) & 0x1F_FFFF, (ccsidr >> 32) & 0xFF_FFFF)
+        } else {
+            ((ccsidr >> 3) & 0x3FF, (ccsidr >> 13) & 0x7FFF)
+        };
+        let way_shift = u32::try_from(max_way).unwrap_or(0).leading_zeros();
+        for way in 0..=max_way {
+            for set in 0..=max_set {
+                let sw = (way << way_shift) | (set << line_shift) | csselr;
+                // SAFETY: `dc cisw` cleans and invalidates one cache line by set/way.
+                unsafe {
+                    core::arch::asm!(
+                        "dc cisw, {}",
+                        in(reg) sw,
+                        options(nostack, preserves_flags),
+                    );
+                }
+            }
+        }
+    }
+    // SAFETY: complete D-cache set/way maintenance to PoC (`dsb sy`, visible
+    // to non-coherent/outer-shareable devices) and broadcast I-cache invalidation.
+    unsafe {
+        core::arch::asm!(
+            "dsb sy",
             "ic ialluis",
             "dsb ish",
             "isb",
-            options(nostack, preserves_flags)
+            options(nostack, preserves_flags),
         );
     }
 }
 
-/// `KeSweepLocalCaches` on this processor: the inner-shareable broadcast
-/// invalidation of [`invalidate_all_caches`] covers it and is one
-/// instruction sequence, with no lock and no interprocessor interrupt, so it
-/// is sound at any IRQL, `HIGH_LEVEL` in a bugcheck callback included.
-pub(crate) fn sweep_local_caches() {
-    invalidate_all_caches();
+/// Clean/invalidate data and instruction caches across all online processors
+/// on arm64 (matching x86-64's `wbinvd` IPI broadcast).
+pub(crate) fn invalidate_all_caches() {
+    if crate::kcore::smp::online_count() > 1 && irql() <= crate::kcore::irql::DISPATCH_LEVEL {
+        crate::kcore::ipi::call_all(|_| sweep_local_caches(), 0);
+    } else {
+        sweep_local_caches();
+    }
 }
 
 /// Page-table entry encoding for this CPU.
@@ -1014,25 +1099,30 @@ pub(crate) fn dma_cache_sync_ram(pa: crate::lib::memory::Pa, len: usize, write_t
 /// driver and return the caller's saved `PAN` and entry-IRQL state.
 #[inline(always)]
 pub(crate) fn smap_enter() -> super::SmapSaved {
-    let entered_at_dispatch = irql() >= 2;
     if !cpu::has_pan() {
-        return super::SmapSaved::new(false, entered_at_dispatch);
+        return super::SmapSaved::new(false, false);
     }
     let pan: u64;
-    // SAFETY: `FEAT_PAN` is active; reading `PAN` (`s3_0_c4_c2_3`) and setting
-    // `PAN = 1` (`msr pan, #1`, encoding `0xd500419f`) arms user-page access
-    // prevention for NK code. Omitting `nomem` acts as a compiler memory
-    // barrier so user accesses cannot hoist/sink across the PAN boundary.
+    // SAFETY: `FEAT_PAN` is active; reading `PAN` (`s3_0_c4_c2_3`) checks
+    // whether user-page access is currently open (`PAN == 0`).
     unsafe {
         core::arch::asm!(
             "mrs {}, s3_0_c4_c2_3",
-            ".inst 0xd500419f",
-            "isb",
             out(reg) pan,
             options(nostack),
         );
     }
-    super::SmapSaved::new((pan & (1 << 22)) == 0, entered_at_dispatch)
+    let was_open = (pan & (1 << 22)) == 0;
+    if was_open {
+        // SAFETY: `FEAT_PAN` is active; immediate `msr pan, #1` (`0xd500419f`)
+        // is self-synchronizing per ARMv8.1-PAN C5.2.11 and arms PAN for NK.
+        unsafe {
+            core::arch::asm!(".inst 0xd500419f", options(nostack));
+        }
+        return super::SmapSaved::new(true, false);
+    }
+    let entered_at_dispatch = irql() >= 2 && crate::kcore::thread::in_driver_call();
+    super::SmapSaved::new(false, entered_at_dispatch)
 }
 
 /// Restore hardware PAN (`PSTATE.PAN`) on exit from an armed NK kernel export
@@ -1051,10 +1141,11 @@ pub(crate) fn smap_exit(saved: super::SmapSaved) {
     }
     if saved.was_open() || saved.entered_at_dispatch() {
         // SAFETY: `FEAT_PAN` is active and we are returning to a driver caller
-        // below `DISPATCH_LEVEL` (`msr pan, #0`, encoding `0xd500409f`).
-        // Omitting `nomem` prevents memory reordering across `msr pan`.
+        // below `DISPATCH_LEVEL` (immediate `msr pan, #0`, `0xd500409f`, is
+        // self-synchronizing per ARMv8.1-PAN C5.2.11). Omitting `nomem`
+        // prevents memory reordering across `msr pan`.
         unsafe {
-            core::arch::asm!(".inst 0xd500409f", "isb", options(nostack));
+            core::arch::asm!(".inst 0xd500409f", options(nostack));
         }
     }
 }

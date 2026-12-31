@@ -388,6 +388,102 @@ macro_rules! caller_context_exports {
 
 crate::arch::for_each_caller_context_export!(caller_context_exports);
 
+global_asm!(
+    r#"
+    .text
+    .globl nk_entry_ProbeForRead
+// Fast-path ProbeForRead avoiding the 1.2 KiB CONTEXT spill on valid buffers.
+nk_entry_ProbeForRead:
+    .seh_proc nk_entry_ProbeForRead
+    sub rsp, 0x48
+    .seh_stackalloc 0x48
+    .seh_endprologue
+    mov [rsp + 0x20], rcx
+    mov [rsp + 0x28], rdx
+    mov [rsp + 0x30], r8
+    pushfq
+    pop rax
+    mov [rsp + 0x38], rax
+    test byte ptr [rip + NK_SMAP_ENABLED], 1
+    jz 2f
+    clac
+2:  call nk_probe_for_read_fast
+    test byte ptr [rip + NK_SMAP_ENABLED], 1
+    jz 3f
+    test dword ptr [rsp + 0x38], 0x40000
+    jz 3f
+    stac
+3:  test eax, eax
+    jnz 1f
+    add rsp, 0x48
+    ret
+1:  mov rcx, [rsp + 0x20]
+    mov rdx, [rsp + 0x28]
+    mov r8, [rsp + 0x30]
+    add rsp, 0x48
+    lea rax, [rip + nk_probe_for_read]
+    jmp nk_with_caller_context
+    .seh_endproc
+
+    .globl nk_entry_ProbeForWrite
+// Fast-path ProbeForWrite avoiding the 1.2 KiB CONTEXT spill on writable buffers.
+nk_entry_ProbeForWrite:
+    .seh_proc nk_entry_ProbeForWrite
+    sub rsp, 0x58
+    .seh_stackalloc 0x58
+    .seh_endprologue
+    mov [rsp + 0x20], rcx
+    mov [rsp + 0x28], rdx
+    mov [rsp + 0x30], r8
+    pushfq
+    pop rax
+    mov [rsp + 0x38], rax
+    test byte ptr [rip + NK_SMAP_ENABLED], 1
+    jz 2f
+    clac
+2:  lea r9, [rsp + 0x40]
+    call nk_probe_for_write_fast
+    test byte ptr [rip + NK_SMAP_ENABLED], 1
+    jz 3f
+    test dword ptr [rsp + 0x38], 0x40000
+    jz 3f
+    stac
+3:  test eax, eax
+    jnz 1f
+    add rsp, 0x58
+    ret
+1:  cmp eax, 2
+    je 4f
+    mov rcx, [rsp + 0x20]
+    mov rdx, [rsp + 0x28]
+    mov r8, [rsp + 0x30]
+    add rsp, 0x58
+    lea rax, [rip + nk_probe_for_write]
+    jmp nk_with_caller_context
+4:  mov r8, [rsp + 0x20]
+    add r8, [rsp + 0x28]
+    mov rcx, [rsp + 0x40]
+    mov rdx, [rsp + 0x48]
+    add rsp, 0x58
+    lea rax, [rip + nk_probe_for_write_fault]
+    jmp nk_with_caller_context
+    .seh_endproc
+"#
+);
+
+unsafe extern "C" {
+    pub(crate) fn nk_entry_ProbeForRead(
+        address: *const core::ffi::c_void,
+        length: usize,
+        alignment: u32,
+    );
+    pub(crate) fn nk_entry_ProbeForWrite(
+        address: *mut core::ffi::c_void,
+        length: usize,
+        alignment: u32,
+    );
+}
+
 /// The fourth argument of a routine entered through
 /// `nk_with_caller_context`, which passes only the first three: the
 /// register it arrived in, as the context records it.

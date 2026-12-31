@@ -552,7 +552,10 @@ pub fn virtual_unwind(
             } else {
                 (0, 0)
             };
-            let epilog_start = func.len.wrapping_sub(epilog_len);
+            let epilog_start = func
+                .len
+                .checked_sub(epilog_len)
+                .ok_or(UnwindError::BadUnwindInfo)?;
             let (place, seq, skip) = if offset < prolog_len {
                 (Place::Prolog, ops(prolog), (prolog_len - offset) / 4)
             } else if offset >= epilog_start && offset < func.len {
@@ -594,8 +597,11 @@ fn instructions(codes: impl Iterator<Item = Result<Op, UnwindError>>) -> Result<
 fn epilog_at(x: &Xdata<'_>, offset: u32) -> Result<Option<(u32, u32)>, UnwindError> {
     if let Some(index) = x.packed_epilog {
         let len = 4 * (instructions(x.codes(index))? + 1);
-        let start = x.function_len.wrapping_sub(len);
-        return Ok((offset.wrapping_sub(start) < len).then_some((start, index)));
+        let start = x
+            .function_len
+            .checked_sub(len)
+            .ok_or(UnwindError::BadUnwindInfo)?;
+        return Ok((offset >= start && offset - start < len).then_some((start, index)));
     }
     for (start, index) in x.epilog_scopes() {
         if offset >= start && offset - start < 4 * (instructions(x.codes(index))? + 1) {

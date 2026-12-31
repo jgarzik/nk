@@ -80,8 +80,9 @@ fn range_end(va: u64, pages: usize) -> Option<u64> {
 
 /// Whether any of the `len` bytes at `address`, a range that does not
 /// wrap, are memory firmware's runtime services use.
+#[inline]
 fn firmware(address: u64, len: u64) -> bool {
-    super::firmware_regions().any(|(region, _)| region.overlaps(address, len))
+    super::overlaps_firmware(address, len)
 }
 
 #[cfg(feature = "selftest")]
@@ -294,22 +295,22 @@ fn assert_copy_context() {
     );
 }
 
-fn probe_one_byte(page_r: UserRange) -> Result<(), Fault> {
-    let mut byte = [0u8; 1];
-    copy_from_user(&mut byte, page_r)?;
-    copy_to_user(page_r, &byte)
-}
-
 /// Read and write back one byte of every page of `range`: what Windows'
 /// `ProbeForWrite` does. `Err` is the first fault.
 pub(crate) fn probe_range(range: UserRange) -> Result<(), Fault> {
     if range.len == 0 {
         return Ok(());
     }
+    assert_copy_context();
     let end = range.addr + range.len;
     let mut at = range.addr;
     while at < end {
-        probe_one_byte(UserRange { addr: at, len: 1 })?;
+        let ptr = core::ptr::with_exposed_provenance_mut::<u8>(at);
+        // SAFETY: `range` is validated in user space; copying 1 byte to itself
+        // reads and writes back the byte in a single `nk_fault_copy` SMAP/PAN
+        // window and converts any unmapped/read-only fault into `Err(Fault)`.
+        unsafe { crate::arch::seh::fault_copy(ptr, ptr, 1) }
+            .map_err(|(address, access)| Fault { address, access })?;
         at = (at & !(PAGE_SIZE - 1)).saturating_add(PAGE_SIZE);
     }
     Ok(())

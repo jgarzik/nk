@@ -47,6 +47,16 @@ pub const fn sgi(id: u64, vector: u32) -> Option<u64> {
     )
 }
 
+/// The value of `ICC_SGI1R_EL1` with `IRM = 1` (bit 40) that broadcasts
+/// software-generated interrupt `vector` (`0..=15`) to all other PEs.
+/// Returns `None` if `vector >= 16`.
+pub const fn sgi_others(vector: u32) -> Option<u64> {
+    if vector >= 16 {
+        return None;
+    }
+    Some((1u64 << 40) | ((vector as u64) << 24))
+}
+
 /// Interrupt ids from here up are not interrupts: "nothing pending".
 const SPURIOUS: u32 = 1020;
 
@@ -530,5 +540,8 @@ mod tests {
         assert_eq!(priority(15), 0x00);
         assert_eq!(priority(16), 0x00);
         assert_eq!(priority(255), 0x00);
+        assert_eq!(sgi_others(1), Some((1u64 << 40) | (1u64 << 24)));
+        assert_eq!(sgi_others(15), Some((1u64 << 40) | (15u64 << 24)));
+        assert_eq!(sgi_others(16), None);
     }
 }
