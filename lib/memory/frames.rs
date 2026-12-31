@@ -976,13 +976,19 @@ mod tests {
     #[test]
     fn for_each_clean_run_overflow_fallback_matches_many_exclusions() {
         // 260 non-empty excluded descriptors exceed the 256-entry stack fast path
-        // and exercise the zero-allocation streaming fallback.
-        let usable = [(Pa::new(0x10_0000), PageCount::new(1024))];
+        // and exercise the zero-allocation streaming fallback, including a
+        // trailing exclusion that spans past `end` and adjacent/overlapping runs.
+        let usable = [
+            (Pa::new(0x10_0000), PageCount::new(1024)),
+            (Pa::new(0x50_0000), PageCount::new(4)),
+        ];
         let mut excluded = Vec::new();
         excluded.push((Pa::new(0x10_0000), PageCount::new(0)));
         for i in 0..260u64 {
             excluded.push((Pa::new(0x10_0000 + i * 2 * PAGE_SIZE), PageCount::new(1)));
         }
+        // Cover the entire second usable run and extend past its end.
+        excluded.push((Pa::new(0x50_0000), PageCount::new(8)));
         let mut clean_pages = 0u64;
         for_each_clean_run(
             usable.iter().copied(),

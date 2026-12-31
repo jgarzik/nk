@@ -386,8 +386,13 @@ pub(crate) unsafe fn low_half_init() -> Result<(), &'static str> {
             FirmwareUse::RuntimeData if region.is_ram() => Prot::RW,
             _ => Prot::DEVICE,
         };
-        let len = region.pages.saturating_mul(4096);
-        if len == 0 || region.phys >= (1u64 << 48) {
+        let Some(len) = region.pages.checked_mul(4096) else {
+            continue;
+        };
+        let Some(end) = region.phys.checked_add(len) else {
+            continue;
+        };
+        if len == 0 || end > (1u64 << 48) {
             continue;
         }
         pt::map_range(
@@ -823,7 +828,7 @@ pub(crate) fn sweep_local_caches() {
 /// Clean/invalidate data and instruction caches across all online processors
 /// on arm64 (matching x86-64's `wbinvd` IPI broadcast).
 pub(crate) fn invalidate_all_caches() {
-    if crate::kcore::smp::online_count() > 1 && irql() < crate::kcore::irql::HIGH_LEVEL {
+    if crate::kcore::smp::online_count() > 1 && irql() <= crate::kcore::irql::DISPATCH_LEVEL {
         crate::kcore::ipi::call_all(|_| sweep_local_caches(), 0);
     } else {
         sweep_local_caches();

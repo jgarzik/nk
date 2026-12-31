@@ -413,7 +413,7 @@ nk_entry_ProbeForRead:
     test dword ptr [rsp + 0x38], 0x40000
     jz 3f
     stac
-3:  test al, al
+3:  test eax, eax
     jnz 1f
     add rsp, 0x48
     ret

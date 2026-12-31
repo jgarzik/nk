@@ -208,7 +208,6 @@ extern "C" fn drain(_: usize) {
     }
 }
 
-/// Whether a DPC routine is running on this processor.
 /// Whether this processor is currently executing a DPC routine (using an
 /// already-held `InterruptsOff` witness).
 #[inline]
@@ -216,6 +215,7 @@ pub(super) fn running_masked(irq: &arch::InterruptsOff) -> bool {
     super::percpu::PerCpu::dpc_running_since_masked(irq) != 0
 }
 
+/// Whether a DPC routine is running on this processor.
 pub(crate) fn running() -> bool {
     super::percpu::PerCpu::dpc_running_since() != 0
 }

@@ -521,14 +521,9 @@ pub(crate) fn irql() -> u8 {
     }
 }
 
-/// Set the IRQL. The caller has checked the change is legal. Not
-/// `nomem`: what is done at a raised IRQL (a lock's record, a
-/// processor's own state) must not be moved across the change by the
-/// compiler.
-/// Set the current processor's hardware IRQL (`CR8`) without checking direction
-/// or guard ordering.
 /// Raise the current processor's hardware IRQL (`CR8`) without checking
-/// direction or guard ordering.
+/// direction or guard ordering. Not `nomem`: operations at raised IRQL must
+/// not be reordered across the IRQL change by the compiler.
 ///
 /// # Safety
 /// Direct calls bypass `ke::irql`'s direction and LIFO guard checks; callers

@@ -325,8 +325,12 @@ impl XSaveArea {
     /// Save the components in `mask` (clamped to [`enabled_mask()`]) into `self`.
     #[inline]
     pub(crate) fn save_mask(&mut self, mask: u64) {
+        // Temporary stack/pool `XSaveArea` buffers may reuse a linear address
+        // from a prior `XRSTOR` after being freshly zeroed; never use
+        // `xsaveopt64` here because modified optimization would skip writing
+        // unmodified non-init components and leave zeros in memory.
         // SAFETY: `self` is 64-byte aligned and `MAX_AREA_SIZE >= area_size()`.
-        unsafe { save_mask_raw(self.bytes.as_mut_ptr(), mask) };
+        unsafe { save_mask_raw(self.bytes.as_mut_ptr(), mask, false) };
     }
 
     /// Restore all enabled extended processor state from `self`.
@@ -375,13 +379,16 @@ pub(crate) unsafe fn init_area(area: *mut u8) {
     }
 }
 
-/// Save all enabled extended processor state into `area`.
+/// Save all enabled extended processor state into a thread's persistent `area`.
 ///
 /// # Safety
-/// `area` is 64-byte aligned and points to at least [`area_size()`] writable bytes.
+/// `area` is 64-byte aligned, points to at least [`area_size()`] writable
+/// bytes, and is a persistent per-thread save buffer whose contents remain
+/// intact between [`restore`] and the next [`save`] (required by `xsaveopt64`
+/// modified optimization per Intel SDM Vol. 1 §13.9).
 pub(crate) unsafe fn save(area: *mut u8) {
     // SAFETY: per the contract.
-    unsafe { save_mask_raw(area, enabled_mask()) };
+    unsafe { save_mask_raw(area, enabled_mask(), true) };
 }
 
 /// Restore all enabled extended processor state from `area`.
@@ -396,8 +403,10 @@ pub(crate) unsafe fn restore(area: *mut u8) {
 /// Save the components in `mask` (clamped to [`enabled_mask()`]) into `area`.
 ///
 /// # Safety
-/// `area` is 64-byte aligned and points to at least [`area_size()`] writable bytes.
-unsafe fn save_mask_raw(area: *mut u8, mask: u64) {
+/// `area` is 64-byte aligned and points to at least [`area_size()`] writable
+/// bytes. When `allow_opt` is `true`, `area` must be a persistent save buffer
+/// whose contents were not cleared since the last [`restore`] at that address.
+unsafe fn save_mask_raw(area: *mut u8, mask: u64, allow_opt: bool) {
     let rf = mask & enabled_mask();
     let feat = NK_SMAP_ENABLED.load(Ordering::Acquire);
     if (feat & FEAT_XSAVE) != 0 {
@@ -406,7 +415,7 @@ unsafe fn save_mask_raw(area: *mut u8, mask: u64) {
             reason = "xsave64/xsaveopt64 takes the low 32 bits of the RFBM mask in EAX"
         )]
         let lo = rf as u32;
-        if (feat & FEAT_XSAVEOPT) != 0 {
+        if allow_opt && (feat & FEAT_XSAVEOPT) != 0 {
             // SAFETY: caller guarantees `area` is 64-byte aligned and writable
             // for `area_size()` bytes; `FEAT_XSAVEOPT` was verified via CPUID 0Dh.1.
             unsafe {

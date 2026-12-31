@@ -220,7 +220,7 @@ unsafe extern "C" fn dispatch_many(pkt: &ManyArgs) -> usize {
 ///
 /// Invoke an external driver callback via `cpu::guarded_call` with
 /// `UserAccess::Allow`, maintaining the thread's `driver_call_depth` counter
-/// (matched on unwind in [`guard_handler`] for [`Guard::Nothing`]).
+/// (matched on unwind in [`guard_handler`] via [`Guard::DriverFrame`]).
 ///
 /// # Safety
 /// `routine` is a valid C/system-ABI entry point accepting `args` and `guard`
@@ -903,13 +903,13 @@ pub(crate) unsafe extern "C" fn guard_handler(
             // SAFETY: `dispatcher` is this frame's live `DispatcherContext`.
             unsafe { scope_slot.write(1) };
         }
+        if is_driver_frame {
+            super::thread::leave_driver_call();
+        }
         if let Some(Guard::Undo { undo, context }) = guard {
             // SAFETY: what the caller asked to have done once on unwind.
             unsafe { undo(*context) };
             assert_no_uncovered_guards("seh::guard_handler(Guard::Undo)", frame);
-        }
-        if is_driver_frame {
-            super::thread::leave_driver_call();
         }
     }
     EXCEPTION_CONTINUE_SEARCH
@@ -1965,8 +1965,8 @@ fn probe(
 /// path. Returns `0` when valid, or `1` to tail-call `nk_with_caller_context`
 /// -> [`nk_probe_for_read`].
 #[unsafe(no_mangle)]
-extern "C" fn nk_probe_for_read_fast(address: usize, length: usize, alignment: u32) -> u8 {
-    u8::from(!matches!(probe(address, length, alignment), Ok(Some(_))))
+extern "C" fn nk_probe_for_read_fast(address: usize, length: usize, alignment: u32) -> u32 {
+    u32::from(!matches!(probe(address, length, alignment), Ok(Some(_))))
 }
 
 /// Fast-path validation and page probing for [`ProbeForWrite`] avoiding
