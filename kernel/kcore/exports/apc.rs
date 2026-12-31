@@ -8,10 +8,7 @@ use crate::syscall::capture::PreviousMode;
 use core::ffi::c_void;
 use core::sync::atomic::Ordering;
 use nk_kcore::apc::{self as rules};
-use nk_ntabi::ke::{
-    KAPC, KAPC_STATE, LIST_ENTRY, PKKERNEL_ROUTINE, PKNORMAL_ROUTINE, PKRUNDOWN_ROUTINE,
-};
-use nk_ntabi::thread::{APC_STATE, SAVED_APC_STATE};
+use nk_ntabi::ke::{KAPC, PKKERNEL_ROUTINE, PKNORMAL_ROUTINE, PKRUNDOWN_ROUTINE};
 
 /// `KeInitializeApc`, which no header declares and ntoskrnl exports:
 /// fill in `apc` for `thread`. An APC without a normal routine is a
@@ -66,49 +63,6 @@ pub(crate) unsafe extern "C" fn KeInsertQueueApc(
 ) -> u8 {
     // SAFETY: per the contract.
     u8::from(unsafe { insert_queue_apc(apc, argument1, argument2, increment) })
-}
-
-/// `KeRemoveQueueApc`: take a queued APC off its thread's queue before
-/// it runs. `FALSE` if it was not queued.
-///
-/// # Safety
-/// `apc` was initialised by `KeInitializeApc` for a live thread. At or
-/// below `DISPATCH_LEVEL`.
-pub(crate) unsafe extern "C" fn KeRemoveQueueApc(apc: *mut KAPC) -> u8 {
-    let thread_slot = apc
-        .wrapping_byte_add(core::mem::offset_of!(KAPC, Thread))
-        .cast::<*mut c_void>();
-    let inserted_slot = apc
-        .wrapping_byte_add(core::mem::offset_of!(KAPC, Inserted))
-        .cast::<u8>();
-    let mode_slot = apc
-        .wrapping_byte_add(core::mem::offset_of!(KAPC, ApcMode))
-        .cast::<i8>();
-    // SAFETY: caller guarantees `apc` was initialized by `KeInitializeApc` for a live thread.
-    let target: *mut thread::Thread = unsafe { thread_slot.read() }.cast();
-    // SAFETY: `target` is a live `Thread`.
-    let target_ref = unsafe { &*target };
-    let _lock = target_ref.apc_lock().lock();
-    // SAFETY: `apc` is initialized and `target`'s APC lock is held.
-    if unsafe { inserted_slot.read() } == 0 {
-        return 0;
-    }
-    // SAFETY: `apc` is queued under `target`'s APC lock.
-    unsafe { inserted_slot.write(0) };
-    let entry = apc
-        .wrapping_byte_add(core::mem::offset_of!(KAPC, ApcListEntry))
-        .cast::<LIST_ENTRY>();
-    // SAFETY: `entry` is linked on `target`'s queue under `apc_lock`.
-    unsafe { unlink(entry) };
-    // The last kernel APC gone: none are pending.
-    // SAFETY: `apc` is live under `target`'s APC lock.
-    let mode = PreviousMode::from_raw(unsafe { mode_slot.read() });
-    let head = apc_queue!(apc_state!(target, 0), mode);
-    // SAFETY: `head` is `target`'s live queue head under `apc_lock`.
-    if mode.is_kernel() && unsafe { empty(head) } {
-        pending(target_ref).store(0, Ordering::Relaxed);
-    }
-    1
 }
 
 /// [`KeAreAllApcsDisabled`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-keareallapcsdisabled):

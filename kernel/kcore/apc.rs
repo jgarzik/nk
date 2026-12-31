@@ -72,7 +72,6 @@ macro_rules! apc_state {
         )
     }};
 }
-pub(super) use apc_state;
 
 /// The head of the queue of APCs of processor mode `mode` in `state`.
 macro_rules! apc_queue {
@@ -85,7 +84,6 @@ macro_rules! apc_queue {
             .wrapping_add(usize::from(mode.as_i8().cast_unsigned() & 1))
     }};
 }
-pub(super) use apc_queue;
 
 /// The current state's queue of kernel APCs.
 macro_rules! kernel_queue {
@@ -1509,6 +1507,49 @@ mod embedded_tests {
         Ok(())
     }
 
+    /// Take a queued APC off its thread's queue before it runs; whether it
+    /// was queued.
+    ///
+    /// # Safety
+    /// `apc` was initialised by `KeInitializeApc` for a live thread. At or
+    /// below `DISPATCH_LEVEL`.
+    pub(crate) unsafe fn take_back(apc: *mut KAPC) -> bool {
+        let thread_slot = apc
+            .wrapping_byte_add(core::mem::offset_of!(KAPC, Thread))
+            .cast::<*mut c_void>();
+        let inserted_slot = apc
+            .wrapping_byte_add(core::mem::offset_of!(KAPC, Inserted))
+            .cast::<u8>();
+        let mode_slot = apc
+            .wrapping_byte_add(core::mem::offset_of!(KAPC, ApcMode))
+            .cast::<i8>();
+        // SAFETY: caller guarantees `apc` was initialized by `KeInitializeApc` for a live thread.
+        let target: *mut thread::Thread = unsafe { thread_slot.read() }.cast();
+        // SAFETY: `target` is a live `Thread`.
+        let target_ref = unsafe { &*target };
+        let _lock = target_ref.apc_lock().lock();
+        // SAFETY: `apc` is initialized and `target`'s APC lock is held.
+        if unsafe { inserted_slot.read() } == 0 {
+            return false;
+        }
+        // SAFETY: `apc` is queued under `target`'s APC lock.
+        unsafe { inserted_slot.write(0) };
+        let entry = apc
+            .wrapping_byte_add(core::mem::offset_of!(KAPC, ApcListEntry))
+            .cast::<LIST_ENTRY>();
+        // SAFETY: `entry` is linked on `target`'s queue under `apc_lock`.
+        unsafe { unlink(entry) };
+        // The last kernel APC gone: none are pending.
+        // SAFETY: `apc` is live under `target`'s APC lock.
+        let mode = PreviousMode::from_raw(unsafe { mode_slot.read() });
+        let head = apc_queue!(apc_state!(target, 0), mode);
+        // SAFETY: `head` is `target`'s live queue head under `apc_lock`.
+        if mode.is_kernel() && unsafe { empty(head) } {
+            pending(target_ref).store(0, Ordering::Relaxed);
+        }
+        true
+    }
+
     /// A queued APC taken off its queue never runs and can be taken off
     /// only once; an ending thread takes no more APCs.
     pub(crate) fn remove_test() -> Result<(), &'static str> {
@@ -1518,13 +1559,13 @@ mod embedded_tests {
         let apc = prepare(0, me, true);
         queue_it(apc, 1);
         // SAFETY: an initialised APC in static storage.
-        let first = unsafe { crate::kcore::exports::KeRemoveQueueApc(apc) };
+        let first = unsafe { take_back(apc) };
         // SAFETY: an initialised APC in static storage.
-        let second = unsafe { crate::kcore::exports::KeRemoveQueueApc(apc) };
+        let second = unsafe { take_back(apc) };
         // SAFETY: the running thread.
         let left = pending(unsafe { &*me }).load(Ordering::Relaxed);
         leave_guarded_region();
-        if (first, second) != (1, 0) {
+        if (first, second) != (true, false) {
             return Err("a queued APC was not removed exactly once");
         }
         if TRACE.load(Ordering::Acquire) != 0 || left != 0 {

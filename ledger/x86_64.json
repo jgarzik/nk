@@ -66622,19 +66622,7 @@
    "forwarded": 0,
    "exported_by_nk": 1977,
    "nk_names_it_lacks": [
-    "ExAllocateTimerInternal2",
-    "KeRemoveQueueApc",
-    "KfLowerIrql",
-    "PsCaptureUserProcessParameters",
-    "ZwCreateUserProcess",
-    "ZwFreezeTransactions",
-    "ZwReadFileScatter",
-    "ZwRenameTransactionManager",
-    "ZwRollforwardTransactionManager",
-    "ZwSetInformationTransactionManager",
-    "ZwSinglePhaseReject",
-    "ZwThawTransactions",
-    "ZwWriteFileGather"
+    "KfLowerIrql"
    ]
   }
  }
