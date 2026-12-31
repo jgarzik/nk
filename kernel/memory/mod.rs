@@ -202,6 +202,121 @@ struct FirmwareIndex {
 
 static FIRMWARE_INDEX: BootOnce<FirmwareIndex> = BootOnce::new();
 
+/// Maximum merged pure-RAM intervals cached for O(log N) `is_ram` queries
+/// (falls back to a raw memory-map scan on overflow).
+const MAX_CACHED_RAM_RANGES: usize = 64;
+
+/// Sorted, merged physical RAM intervals with all overlapping non-RAM
+/// descriptors subtracted, built once in `mm::init`.
+struct RamIndex {
+    ranges: [(u64, u64); MAX_CACHED_RAM_RANGES],
+    len: usize,
+    overflow: bool,
+}
+
+static RAM_INDEX: BootOnce<RamIndex> = BootOnce::new();
+
+impl RamIndex {
+    fn build() -> Self {
+        let mut ranges = [(0u64, 0u64); MAX_CACHED_RAM_RANGES];
+        let mut len = 0usize;
+        let mut overflow = false;
+        for r in memory_map() {
+            if !r.is_ram() || r.pages == 0 {
+                continue;
+            }
+            let start = r.phys;
+            let end = r.end();
+            if end <= start {
+                continue;
+            }
+            // Subtract every overlapping non-RAM descriptor cleanly.
+            let mut cursor = start;
+            while cursor < end {
+                loop {
+                    let mut advanced = false;
+                    for ex in memory_map() {
+                        if ex.is_ram() || ex.pages == 0 {
+                            continue;
+                        }
+                        let ex_end = ex.end();
+                        if ex.phys <= cursor && cursor < ex_end {
+                            cursor = ex_end;
+                            advanced = true;
+                            if cursor >= end {
+                                break;
+                            }
+                        }
+                    }
+                    if !advanced || cursor >= end {
+                        break;
+                    }
+                }
+                if cursor >= end {
+                    break;
+                }
+                let mut next_cut = end;
+                for ex in memory_map() {
+                    if ex.is_ram() || ex.pages == 0 {
+                        continue;
+                    }
+                    if ex.phys > cursor && ex.phys < next_cut {
+                        next_cut = ex.phys;
+                    }
+                }
+                if len == MAX_CACHED_RAM_RANGES {
+                    overflow = true;
+                    break;
+                }
+                ranges[len] = (cursor, next_cut);
+                len += 1;
+                cursor = next_cut;
+            }
+            if overflow {
+                break;
+            }
+        }
+        if overflow || len == 0 {
+            return Self {
+                ranges,
+                len: 0,
+                overflow,
+            };
+        }
+        for i in 1..len {
+            let key = ranges[i];
+            let mut j = i;
+            while j > 0 && ranges[j - 1].0 > key.0 {
+                ranges[j] = ranges[j - 1];
+                j -= 1;
+            }
+            ranges[j] = key;
+        }
+        let mut out = 1usize;
+        for i in 1..len {
+            let (s, e) = ranges[i];
+            if s <= ranges[out - 1].1 {
+                ranges[out - 1].1 = ranges[out - 1].1.max(e);
+            } else {
+                ranges[out] = (s, e);
+                out += 1;
+            }
+        }
+        Self {
+            ranges,
+            len: out,
+            overflow: false,
+        }
+    }
+
+    #[inline]
+    fn contains(&self, start: u64, end: u64) -> bool {
+        let slice = &self.ranges[..self.len];
+        let pos = slice.partition_point(|&(_, r_end)| r_end <= start);
+        pos < slice.len() && slice[pos].0 <= start && end <= slice[pos].1
+    }
+}
+
 impl FirmwareIndex {
     fn build() -> Self {
         let mut ranges = [(0u64, 0u64); MAX_CACHED_FIRMWARE_RANGES];
@@ -345,6 +460,7 @@ pub(crate) fn init(info: &BootInfo) -> Result<(), &'static str> {
         total_usable_frames: bitmap.free_frames().raw(),
     });
     FIRMWARE_INDEX.init(FirmwareIndex::build());
+    RAM_INDEX.init(RamIndex::build());
     pfn::init(bitmap, layout.nframes)
 }
 
@@ -378,6 +494,14 @@ pub(crate) fn is_ram(pa: Pa, bytes: u64) -> bool {
     let Some(end) = pa.raw().checked_add(bytes) else {
         return false;
     };
+    if bytes == 0 {
+        return true;
+    }
+    if let Some(idx) = RAM_INDEX.try_get()
+        && !idx.overflow
+    {
+        return idx.contains(pa.raw(), end);
+    }
     if memory_map().any(|r| !r.is_ram() && r.overlaps(pa.raw(), bytes)) {
         return false;
     }

@@ -58,5 +58,15 @@ pub(crate) fn next(period: u64) {
     // interrupt being handled was due.
     unsafe { asm!("mrs {}, cntv_cval_el0", out(reg) last, options(nomem, nostack)) };
     let due = crate::lib::hal::arm::next_tick(last, period, now);
-    arm(due);
+    // `cntv_ctl_el0` was already enabled and unmasked by `start()`; only
+    // updating `cntv_cval_el0` avoids a redundant system-register write.
+    // SAFETY: programming this processor's virtual timer compare value.
+    unsafe {
+        asm!(
+            "msr cntv_cval_el0, {due}",
+            "isb",
+            due = in(reg) due,
+            options(nostack),
+        );
+    }
 }

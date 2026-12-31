@@ -16,7 +16,7 @@
 pub(super) use super::interrupt;
 use crate::lib::bootinfo::BootInfo;
 use crate::lib::kcore::{
-    BootOnce, TICK_MULTIPLIER, TIME_INCREMENT, counter_to_time, micros_to_counter,
+    BootOnce, CounterScale, TICK_MULTIPLIER, TIME_INCREMENT, micros_to_counter,
     plausible_frequency, ticks_in,
 };
 use crate::lib::memory::pt::Prot;
@@ -44,6 +44,8 @@ pub(super) struct ClockConfig {
     shared_data_frame: memory::Pa,
     /// The counter's ticks per second.
     frequency: u64,
+    /// Precomputed Q48 fixed-point reciprocal multiplier for `interrupt_time()`.
+    scale: CounterScale,
     /// The counter's value when time began (kernel start).
     pub(super) epoch: u64,
     /// Counter ticks between clock interrupts.
@@ -121,12 +123,13 @@ pub(crate) fn frequency() -> u64 {
 }
 
 /// Time since the kernel started, in 100 ns units, from the counter now.
+#[inline]
 pub(crate) fn interrupt_time() -> u64 {
     let Some(c) = CLOCK.try_get() else {
         return 0;
     };
     let count = arch::counter().wrapping_sub(c.epoch);
-    counter_to_time(count, c.frequency)
+    c.scale.to_time(count)
 }
 
 /// The wall clock now: 100 ns units since 1601, UTC.
@@ -181,7 +184,6 @@ fn publish(offset: usize, value: u64) {
     // `offset` is a 4-byte-aligned `KSYSTEM_TIME` inside it.
     let high2 = unsafe { AtomicU32::from_ptr(high2_ptr) };
     high2.store(hi, Ordering::Release);
-    core::sync::atomic::fence(Ordering::Release);
     if offset.is_multiple_of(8) {
         // 8-byte-aligned fields (`InterruptTime`, `TickCount`,
         // `TimeZoneBias`) can publish `LowPart` + `High1Time` in a single
@@ -193,7 +195,6 @@ fn publish(offset: usize, value: u64) {
         // SAFETY: the shared page is permanently mapped and `field` is 4-byte aligned.
         let low = unsafe { AtomicU32::from_ptr(field.cast()) };
         low.store(lo, Ordering::Release);
-        core::sync::atomic::fence(Ordering::Release);
         let high1_ptr = field.wrapping_add(4).cast::<u32>();
         // SAFETY: the shared page is permanently mapped and `high1_ptr` is 4-byte aligned.
         let high1 = unsafe { AtomicU32::from_ptr(high1_ptr) };
@@ -201,9 +202,8 @@ fn publish(offset: usize, value: u64) {
     }
 }
 
-/// Bring the shared page up to date from the counter.
-fn update() {
-    let now = interrupt_time();
+/// Bring the shared page up to date from `now` (100 ns since boot).
+fn update(now: u64) {
     publish(SHARED_INTERRUPT_TIME, now);
     // Hold `CLOCK_LOCK` at `HIGH_LEVEL` across the read + `publish(SHARED_SYSTEM_TIME)`
     // so `NtSetSystemTime`'s CPU-0 IPI cannot interleave and have this tick
@@ -220,11 +220,12 @@ fn update() {
 pub(super) fn tick(_: u32) {
     arch::percpu().tick();
     super::dpc::watchdog();
-    super::timer::tick(interrupt_time());
+    let now = interrupt_time();
+    super::timer::tick(now);
     super::thread::tick();
     // Every processor takes the tick; one of them keeps the time.
     if super::pcr::current_processor() == 0 {
-        update();
+        update(now);
     }
     arch::clock_next(CLOCK.get().period);
 }
@@ -255,6 +256,7 @@ pub(crate) fn init(info: &BootInfo) -> Result<(), &'static str> {
     CLOCK.init(ClockConfig {
         shared_data_frame: frame.into_pa(),
         frequency,
+        scale: CounterScale::new(frequency),
         epoch,
         period,
     });
@@ -326,7 +328,7 @@ pub(crate) fn init(info: &BootInfo) -> Result<(), &'static str> {
     kusd.write_u16::<SHARED_QPC_DATA>(0);
     arch::write_kusd_features(kusd);
     arch::write_kusd_xstate(kusd);
-    update();
+    update(interrupt_time());
 
     let (vector, level) = arch::CLOCK;
     interrupt::register(vector, level, tick);

@@ -316,6 +316,12 @@ pub(crate) fn ipi_send(number: usize) {
     interrupt_processor(number, IPI.0);
 }
 
+/// Broadcast the interprocessor interrupt to every other processor in a
+/// single `ICR_ALL_BUT_SELF` write.
+pub(crate) fn ipi_send_others() {
+    apic::send_interrupt_others(IPI.0);
+}
+
 /// Interrupt processor `number` on `vector`.
 pub(crate) fn interrupt_processor(number: usize, vector: u32) {
     let apic_id = u32::try_from(smp::hardware_id(number)).expect("x86-64 APIC ID exceeds u32");
@@ -679,6 +685,10 @@ pub(crate) fn pt_root() -> crate::lib::memory::Pa {
 /// Drop any cached translation for the page at `va`, on every processor:
 /// each has to be asked.
 pub(crate) fn flush_tlb_page(va: u64) {
+    if crate::kcore::smp::online_count() <= 1 {
+        flush_local(crate::rt::usize_from_u64(va));
+        return;
+    }
     crate::kcore::ipi::call_all(flush_local, crate::rt::usize_from_u64(va));
 }
 
@@ -697,6 +707,10 @@ pub(crate) fn flush_tlb_range(va: u64, pages: usize) {
         return;
     }
     let range = [va, pages as u64];
+    if crate::kcore::smp::online_count() <= 1 {
+        flush_range_local(&range);
+        return;
+    }
     crate::kcore::ipi::call_ref(crate::kcore::smp::online_set(), &range, flush_range_local);
 }
 

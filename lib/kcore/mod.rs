@@ -1917,6 +1917,42 @@ pub const fn counter_to_time(count: u64, frequency: u64) -> u64 {
     (count as u128 * 10_000_000 / frequency as u128) as u64
 }
 
+/// Precomputed Q48 fixed-point reciprocal multiplier for converting raw
+/// counter ticks to 100 ns units without a 128-bit division (`__udivti3`)
+/// on the hot `interrupt_time()` path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CounterScale {
+    frequency: u64,
+    mul_q48: u64,
+}
+
+impl CounterScale {
+    /// Minimum frequency (1 kHz) for which `(10_000_000 << 48) / frequency`
+    /// fits in `u64` without overflow.
+    const MIN_FAST_HZ: u64 = 1_000;
+
+    /// Build a [`CounterScale`] for a counter ticking at `frequency` Hz.
+    pub const fn new(frequency: u64) -> Self {
+        let mul_q48 = if frequency >= Self::MIN_FAST_HZ {
+            let f = frequency as u128;
+            (((10_000_000u128 << 48) + f / 2) / f) as u64
+        } else {
+            0
+        };
+        Self { frequency, mul_q48 }
+    }
+
+    /// Convert `count` counter ticks to 100 ns units.
+    #[inline]
+    pub const fn to_time(self, count: u64) -> u64 {
+        if self.mul_q48 != 0 {
+            ((count as u128 * self.mul_q48 as u128) >> 48) as u64
+        } else {
+            counter_to_time(count, self.frequency)
+        }
+    }
+}
+
 /// Counter ticks in `micros` microseconds, rounded up: a wait must never
 /// come out short.
 pub const fn micros_to_counter(micros: u64, frequency: u64) -> u64 {
@@ -3028,5 +3064,44 @@ mod tests {
         let w2 = w;
         assert_eq!(w.lock_id(), 0xDEAD_BEE0);
         assert_eq!(w2.lock_id(), 0xDEAD_BEE0);
+    }
+
+    #[test]
+    fn counter_scale_matches_exact_division_and_is_monotonic() {
+        for freq in [
+            1_000u64,
+            10_000_000,
+            24_000_000,
+            62_500_000,
+            2_400_000_000,
+            3_686_400_000,
+            5_000_000_000,
+        ] {
+            let scale = CounterScale::new(freq);
+            let mut counts = [
+                0u64,
+                1,
+                123,
+                freq / 1000,
+                freq,
+                freq.saturating_mul(3600),
+                freq.saturating_mul(86_400),
+            ];
+            counts.sort_unstable();
+            let mut prev = 0u64;
+            for count in counts {
+                let fast = scale.to_time(count);
+                let exact = counter_to_time(count, freq);
+                assert!(
+                    fast.abs_diff(exact) <= 1,
+                    "freq={freq} count={count} fast={fast} exact={exact}"
+                );
+                assert!(fast >= prev);
+                prev = fast;
+            }
+        }
+        // Sub-kHz fallback delegates to exact division.
+        let slow = CounterScale::new(500);
+        assert_eq!(slow.to_time(500), 10_000_000);
     }
 }

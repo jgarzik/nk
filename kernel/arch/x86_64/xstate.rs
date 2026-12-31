@@ -399,22 +399,37 @@ pub(crate) unsafe fn restore(area: *mut u8) {
 /// `area` is 64-byte aligned and points to at least [`area_size()`] writable bytes.
 unsafe fn save_mask_raw(area: *mut u8, mask: u64) {
     let rf = mask & enabled_mask();
-    if use_xsave() {
+    let feat = NK_SMAP_ENABLED.load(Ordering::Acquire);
+    if (feat & FEAT_XSAVE) != 0 {
         #[expect(
             clippy::cast_possible_truncation,
-            reason = "xsave64 takes the low 32 bits of the RFBM mask in EAX"
+            reason = "xsave64/xsaveopt64 takes the low 32 bits of the RFBM mask in EAX"
         )]
         let lo = rf as u32;
-        // SAFETY: caller guarantees `area` is 64-byte aligned and writable for `area_size()`
-        // bytes; `use_xsave()` is only true when `CR4.OSXSAVE` is set.
-        unsafe {
-            core::arch::asm!(
-                "xsave64 [{p}]",
-                p = in(reg) area,
-                in("eax") lo,
-                in("edx") (rf >> 32) as u32,
-                options(nostack),
-            );
+        if (feat & FEAT_XSAVEOPT) != 0 {
+            // SAFETY: caller guarantees `area` is 64-byte aligned and writable
+            // for `area_size()` bytes; `FEAT_XSAVEOPT` was verified via CPUID 0Dh.1.
+            unsafe {
+                core::arch::asm!(
+                    "xsaveopt64 [{p}]",
+                    p = in(reg) area,
+                    in("eax") lo,
+                    in("edx") (rf >> 32) as u32,
+                    options(nostack),
+                );
+            }
+        } else {
+            // SAFETY: caller guarantees `area` is 64-byte aligned and writable
+            // for `area_size()` bytes; `FEAT_XSAVE` implies `CR4.OSXSAVE` is set.
+            unsafe {
+                core::arch::asm!(
+                    "xsave64 [{p}]",
+                    p = in(reg) area,
+                    in("eax") lo,
+                    in("edx") (rf >> 32) as u32,
+                    options(nostack),
+                );
+            }
         }
     } else {
         // SAFETY: caller guarantees `area` is 64-byte aligned and writable for at least 512 bytes.

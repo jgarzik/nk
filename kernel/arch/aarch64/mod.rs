@@ -162,6 +162,12 @@ pub(crate) fn ipi_send(number: usize) {
     interrupt_processor(number, IPI.0);
 }
 
+/// Broadcast the interprocessor interrupt to every other processor in a
+/// single `ICC_SGI1R_EL1` (`IRM=1`) write.
+pub(crate) fn ipi_send_others() {
+    gic::send_interrupt_others(IPI.0);
+}
+
 /// Send processor `number` the software-generated interrupt `vector`.
 pub(crate) fn interrupt_processor(number: usize, vector: u32) {
     gic::send_interrupt(number, vector);

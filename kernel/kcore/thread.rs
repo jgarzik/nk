@@ -3437,24 +3437,25 @@ fn dispatch(leaving: Leaving) {
     flush_deferred_ready();
     let me = current();
     let dispatcher = arch::percpu().dispatcher();
-    let age_due = {
+    // SAFETY: `me` is the live running thread on this processor.
+    let me_ref = unsafe { &*me };
+    let idle_thread = me_ref.idle;
+    // Fuse `age_wanted` and `quantum_expired` checks into one `InterruptsOff`
+    // window.
+    let (age_due, quantum_expired) = {
         let irq = arch::InterruptsOff::new();
-        dispatcher.local.age_wanted.replace(&irq, false)
+        let age_due = dispatcher.local.age_wanted.replace(&irq, false);
+        let quantum_expired =
+            !idle_thread && !me_ref.consume_quantum_reset(&irq) && me_ref.quantum.get(&irq) == 0;
+        (age_due, quantum_expired)
     };
     if age_due {
         age_starved_ready(dispatcher);
     }
-    // SAFETY: `me` is the live running thread on this processor.
-    let me_ref = unsafe { &*me };
-    let idle_thread = me_ref.idle;
     // Decay any active dynamic priority boost by 1 when a thread's quantum
     // expires or when it voluntarily yields (`Leaving::Yield`, matching Windows'
     // `NtYieldExecution`), before taking the ready-queue lock (maintaining lock
     // rank order).
-    let quantum_expired = {
-        let irq = arch::InterruptsOff::new();
-        !me_ref.consume_quantum_reset(&irq) && me_ref.quantum.get(&irq) == 0
-    };
     if !idle_thread && (leaving == Leaving::Yield || quantum_expired) {
         // Fast atomic peek avoids taking `ObjectLock` when no boost is active;
         // mutation always happens under `ObjectLock`.
@@ -3711,19 +3712,27 @@ unsafe fn switch_to(me: *mut Thread, next: *mut Thread) {
         .load(Ordering::Relaxed)
         .wrapping_add(1);
     dispatcher.local.switches.store(switches, Ordering::Relaxed);
-    // SAFETY: `me` is live and its `StateSaveArea` was initialized at allocation.
-    let save_area = unsafe { object_field!(me, layout::STATE_SAVE_AREA, *mut u8).read() };
-    // SAFETY: `save_area` is `me`'s aligned XSTATE save buffer.
-    unsafe { arch::xstate_save(save_area) };
+    // Idle threads never execute floating-point or SIMD instructions; skip
+    // saving and restoring their XSTATE area across context switches.
+    // SAFETY: `me` is the live departing thread.
+    let me_idle = unsafe { (*me).idle };
+    if !me_idle {
+        // SAFETY: `me` is live and its `StateSaveArea` was initialized at allocation.
+        let save_area = unsafe { object_field!(me, layout::STATE_SAVE_AREA, *mut u8).read() };
+        // SAFETY: `save_area` is `me`'s aligned XSTATE save buffer.
+        unsafe { arch::xstate_save(save_area) };
+    }
     // SAFETY: `next` is live and its saved kernel stack pointer is valid.
     let next_sp = unsafe { object_field!(next, layout::KERNEL_STACK, u64).read() };
     // SAFETY: switching from `me`'s kernel stack to `next_sp` with interrupts masked.
     unsafe { arch::context_switch(object_field!(me, layout::KERNEL_STACK), next_sp) };
     // Running again, on whatever processor took this thread.
-    // SAFETY: `me` is live and its `StateSaveArea` was initialized at allocation.
-    let restore_area = unsafe { object_field!(me, layout::STATE_SAVE_AREA, *mut u8).read() };
-    // SAFETY: `restore_area` is `me`'s aligned XSTATE save buffer.
-    unsafe { arch::xstate_restore(restore_area) };
+    if !me_idle {
+        // SAFETY: `me` is live and its `StateSaveArea` was initialized at allocation.
+        let restore_area = unsafe { object_field!(me, layout::STATE_SAVE_AREA, *mut u8).read() };
+        // SAFETY: `restore_area` is `me`'s aligned XSTATE save buffer.
+        unsafe { arch::xstate_restore(restore_area) };
+    }
     arch::interrupts_restore(saved);
     after_switch();
     super::apc::switched_in();

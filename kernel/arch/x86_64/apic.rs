@@ -261,6 +261,11 @@ pub(super) fn send_interrupt(target: u32, vector: u32) {
     command(target, vector);
 }
 
+/// Broadcast `vector` to every other processor via `ICR_ALL_BUT_SELF`.
+pub(super) fn send_interrupt_others(vector: u32) {
+    command(0, ICR_ALL_BUT_SELF | vector);
+}
+
 /// Send every other processor a non-maskable interrupt.
 pub(super) fn send_nmi_to_others() {
     command(0, ICR_ALL_BUT_SELF | ICR_NMI);

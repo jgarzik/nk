@@ -363,6 +363,14 @@ pub(super) fn send_interrupt(number: usize, vector: u32) {
     send(platform::get().cpus()[number].hw_id, vector);
 }
 
+/// Broadcast software-generated interrupt `vector` to every other processor
+/// using a single `ICC_SGI1R_EL1` write with `IRM = 1`.
+pub(super) fn send_interrupt_others(vector: u32) {
+    let value = crate::lib::hal::arm::sgi_others(vector).expect("SGI vector must be 0..=15");
+    // SAFETY: `dsb ish` orders prior memory writes before broadcasting the SGI.
+    unsafe { asm!("dsb ish", "msr icc_sgi1r_el1, {}", "isb", in(reg) value, options(nostack)) };
+}
+
 /// Send every other running processor the interrupt that stops it. One
 /// that has interrupts masked altogether does not take it.
 pub(crate) fn stop_others() {
