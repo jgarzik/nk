@@ -8,7 +8,7 @@ use crate::memory::pool;
 use crate::rtl::string;
 use core::ffi::c_void;
 use nk_ntabi::io::UNICODE_STRING;
-use nk_ntabi::se::PSID;
+use nk_ntabi::se::{LUID_AND_ATTRIBUTES, PSID, SID_AND_ATTRIBUTES, SID_AND_ATTRIBUTES_HASH};
 use nk_ntabi::status::*;
 use nk_security::sid::AppContainerSidType;
 
@@ -368,5 +368,111 @@ pub(crate) unsafe extern "C" fn RtlCreateAcl(
         }
         Err(NewAclError::TooSmall) => STATUS_BUFFER_TOO_SMALL,
         Err(NewAclError::Invalid) => STATUS_INVALID_PARAMETER,
+    }
+}
+
+/// `RtlSidHashInitialize` (imported by `luafv.sys`): fill in the table by
+/// which an access check looks SIDs up.
+///
+/// # Safety
+/// `sids` has `count` entries that point to SIDs; `hash` is null or writable.
+pub(crate) unsafe extern "C" fn RtlSidHashInitialize(
+    sids: *mut SID_AND_ATTRIBUTES,
+    count: u32,
+    hash: *mut SID_AND_ATTRIBUTES_HASH,
+) -> NTSTATUS {
+    if hash.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let count = if sids.is_null() { 0 } else { count };
+    let last_bytes = (0..count as usize).map(|at| {
+        // SAFETY: per the contract.
+        let sid: PSID = unsafe { sids.wrapping_add(at).read_unaligned() }.Sid.cast();
+        // SAFETY: per the contract.
+        let length = unsafe { super::super::sid_length(sid) };
+        // SAFETY: the last sub-authority is within the SID.
+        unsafe { sid.wrapping_add(length - 4).read() }
+    });
+    let made = SID_AND_ATTRIBUTES_HASH {
+        SidCount: count,
+        SidAttr: if count == 0 {
+            core::ptr::null_mut()
+        } else {
+            sids
+        },
+        Hash: nk_security::sid::hash(last_bytes),
+    };
+    // SAFETY: not null, so writable per the contract.
+    unsafe { hash.write_unaligned(made) };
+    STATUS_SUCCESS
+}
+
+/// `RtlCopySidAndAttributesArray` (imported by `luafv.sys`): copy `count`
+/// entries to `destination` and their SIDs, one after another, to
+/// `sid_area`. When a SID does not fit, those before it stay copied and
+/// the two results are not stored.
+///
+/// # Safety
+/// `source` has `count` entries that point to SIDs; `destination` has room
+/// for as many, `sid_area` for `sid_area_size` bytes; the results are
+/// writable.
+pub(crate) unsafe extern "C" fn RtlCopySidAndAttributesArray(
+    count: u32,
+    source: *const SID_AND_ATTRIBUTES,
+    sid_area_size: u32,
+    destination: *mut SID_AND_ATTRIBUTES,
+    sid_area: *mut u8,
+    remaining_sid_area: *mut *mut u8,
+    remaining_sid_area_size: *mut u32,
+) -> NTSTATUS {
+    let (mut area, mut left) = (sid_area, sid_area_size);
+    for at in 0..count as usize {
+        // SAFETY: per the contract.
+        let from = unsafe { source.wrapping_add(at).read_unaligned() };
+        let sid: PSID = from.Sid.cast();
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "a one-byte count bounds a SID at 1028 bytes"
+        )]
+        // SAFETY: per the contract.
+        let length = unsafe { super::super::sid_length(sid) } as u32;
+        if left < length {
+            return STATUS_BUFFER_TOO_SMALL;
+        }
+        // SAFETY: the SID is readable and `area` has room for it.
+        unsafe { core::ptr::copy(sid, area, length as usize) };
+        let to = destination.wrapping_add(at);
+        // SAFETY: per the contract, `to` is in bounds.
+        let sid = unsafe { &raw mut (*to).Sid };
+        // SAFETY: as above.
+        let attributes = unsafe { &raw mut (*to).Attributes };
+        // SAFETY: writable per the contract.
+        unsafe { sid.write_unaligned(area.cast()) };
+        // SAFETY: as above. The padding after `Attributes` is left alone.
+        unsafe { attributes.write_unaligned(from.Attributes) };
+        area = area.wrapping_add(length as usize);
+        left -= length;
+    }
+    // SAFETY: per the contract.
+    unsafe { remaining_sid_area.write_unaligned(area) };
+    // SAFETY: per the contract.
+    unsafe { remaining_sid_area_size.write_unaligned(left) };
+    STATUS_SUCCESS
+}
+
+/// `RtlCopyLuidAndAttributesArray` (imported by `luafv.sys`).
+///
+/// # Safety
+/// `source` has `count` entries and `destination` room for as many.
+pub(crate) unsafe extern "C" fn RtlCopyLuidAndAttributesArray(
+    count: u32,
+    source: *const LUID_AND_ATTRIBUTES,
+    destination: *mut LUID_AND_ATTRIBUTES,
+) {
+    for at in 0..count as usize {
+        // SAFETY: per the contract.
+        let entry = unsafe { source.wrapping_add(at).read_unaligned() };
+        // SAFETY: per the contract.
+        unsafe { destination.wrapping_add(at).write_unaligned(entry) };
     }
 }

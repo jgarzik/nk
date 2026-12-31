@@ -17,6 +17,7 @@ rtl.feature-configuration ok
 rtl.find-message ok
 rtl.pc-to-file-name ok
 rtl.bitmap ok
+rtl.sid-arrays ok
 rtl.counted ok
 rtl.crt-strings ok
 rtl.range-list ok

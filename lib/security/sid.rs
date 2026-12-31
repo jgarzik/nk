@@ -59,6 +59,20 @@ pub fn sub_authorities(sid: &[u8]) -> impl Iterator<Item = u32> + '_ {
         .map(|sub| u32::from_le_bytes(*sub))
 }
 
+/// `RtlSidHashInitialize`: the table of a `SID_AND_ATTRIBUTES_HASH`, given
+/// the last sub-authority's low byte of each SID in order. The first 16
+/// words are indexed by that byte's low half and the others by its high
+/// half; bit `n` of a word stands for SID `n`. Only the first 64 SIDs are
+/// in the table (`oracle/user/rtl-more.txt`).
+pub fn hash(last_bytes: impl Iterator<Item = u8>) -> [u64; 32] {
+    let mut table = [0u64; 32];
+    for (at, byte) in last_bytes.take(64).enumerate() {
+        table[usize::from(byte & 15)] |= 1 << at;
+        table[usize::from(16 + (byte >> 4))] |= 1 << at;
+    }
+    table
+}
+
 /// Why [`new_acl`] refuses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NewAclError {

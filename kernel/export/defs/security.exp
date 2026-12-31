@@ -137,3 +137,6 @@ impl safe_key SeUnregisterLogonSessionTerminatedRoutineEx(*mut core::ffi::c_void
 impl svc NtQuerySecurityObject => syscall::nt_export::NtQuerySecurityObject
 impl svc NtSetSecurityObject => syscall::nt_export::NtSetSecurityObject
 impl svc ZwOpenProcessToken => syscall::zw_export::ZwOpenProcessToken
+impl unsafe RtlSidHashInitialize(*mut nk_ntabi::se::SID_AND_ATTRIBUTES, u32, *mut nk_ntabi::se::SID_AND_ATTRIBUTES_HASH) -> nk_ntabi::status::NTSTATUS => security::exports::RtlSidHashInitialize
+impl unsafe RtlCopySidAndAttributesArray(u32, *const nk_ntabi::se::SID_AND_ATTRIBUTES, u32, *mut nk_ntabi::se::SID_AND_ATTRIBUTES, *mut u8, *mut *mut u8, *mut u32) -> nk_ntabi::status::NTSTATUS => security::exports::RtlCopySidAndAttributesArray
+impl unsafe RtlCopyLuidAndAttributesArray(u32, *const nk_ntabi::se::LUID_AND_ATTRIBUTES, *mut nk_ntabi::se::LUID_AND_ATTRIBUTES) => security::exports::RtlCopyLuidAndAttributesArray
