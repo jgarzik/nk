@@ -25,8 +25,10 @@ pub mod modules;
 pub mod resources;
 
 /// `IMAGE_FILE_MACHINE_AMD64`
+#[cfg_attr(target_arch = "aarch64", allow(dead_code, reason = "x86-64's"))]
 pub const MACHINE_AMD64: u16 = 0x8664;
 /// `IMAGE_FILE_MACHINE_ARM64`
+#[cfg_attr(target_arch = "x86_64", allow(dead_code, reason = "arm64's"))]
 pub const MACHINE_ARM64: u16 = 0xAA64;
 
 /// The machine type of the architecture this crate was compiled for.
@@ -539,6 +541,7 @@ impl<'a> Pe<'a> {
 
     /// As [`page_flags`], excluding discardable initialization sections
     /// ([`is_discardable_init`]).
+    #[cfg(test)]
     pub fn page_flags_without_discardable_init(&self, rva: u32) -> Option<u32> {
         page_flags_filtered(&self.headers, self.sections(), rva, |s| {
             !is_discardable_init(s)
@@ -582,6 +585,7 @@ impl<'a> Pe<'a> {
     }
 
     /// Translate an image RVA to a raw file offset within `self.file`.
+    #[allow(dead_code, reason = "the loader's")]
     pub fn rva_to_offset(&self, rva: u32) -> Option<usize> {
         if rva < self.headers.size_of_headers {
             return Some(rva as usize);
@@ -598,6 +602,7 @@ impl<'a> Pe<'a> {
 
     /// Call `f(dll_name)` for each imported DLL named in the raw PE file's
     /// import directory without mapping the image into memory.
+    #[allow(dead_code, reason = "the loader's")]
     pub fn for_each_import_dll(&self, mut f: impl FnMut(&'a [u8])) -> Result<(), PeError> {
         let dir = self.headers.dir(DIR_IMPORT);
         if dir.rva == 0 || dir.size < 20 {
@@ -675,18 +680,16 @@ pub enum Symbol<'a> {
     Ordinal(u16),
 }
 
-/// Walks the import tables of a mapped image one symbol at a time. Holds
-/// offsets only, so the image can be written between steps.
+/// Walks the import tables of a mapped image one symbol at a time.
 struct ImportCursor {
     desc: usize,
     index: usize,
 }
 
-/// One import: RVAs of the DLL name and of the IAT slot, plus the raw thunk.
+/// One import: the RVA of the DLL name and the raw thunk.
 struct RawImport {
     dll_rva: u32,
     thunk: u64,
-    slot: u32,
 }
 
 impl ImportCursor {
@@ -728,17 +731,8 @@ impl ImportCursor {
                 self.index = 0;
                 continue;
             }
-            let off = self
-                .index
-                .checked_mul(8)
-                .and_then(|o| u32::try_from(o).ok())
-                .and_then(|o| iat.checked_add(o));
             self.index = self.index.checked_add(1).ok_or(PeError::OutOfBounds)?;
-            return Ok(Some(RawImport {
-                dll_rva,
-                thunk,
-                slot: off.ok_or(PeError::OutOfBounds)?,
-            }));
+            return Ok(Some(RawImport { dll_rva, thunk }));
         }
     }
 }
@@ -756,6 +750,7 @@ fn symbol(image: &[u8], thunk: u64) -> Result<Symbol<'_>, PeError> {
 }
 
 /// Call `f(dll, symbol)` for every import of a mapped image.
+#[allow(dead_code, reason = "tools/peinfo's")]
 pub fn for_each_import(
     image: &[u8],
     h: &Headers,
@@ -810,9 +805,15 @@ pub fn read_cstr_at(
     Err(PeError::OutOfBounds)
 }
 
-/// Fill the import address table of a mapped image through a
-/// [`nk_pod::ByteSource`] + [`nk_pod::ByteSink`] view without forming
-/// `&mut [u8]` over frames already mapped into a published read-only view.
+/// Fill the import address table of a mapped image that has been
+/// relocated to `loaded_base`. `resolve(dll, symbol)` says what to bind,
+/// or `None`; the first `None` aborts with [`PeError::Unresolved`]
+/// naming the symbol, and so does [`Bind::Own`] for a slot in which the
+/// image left no routine of its own. The first pass checks every symbol and
+/// the second writes, so nothing is bound unless everything resolves.
+///
+/// The image is a view, not a `&mut [u8]`: its frames may already be mapped
+/// into a published read-only view.
 pub fn bind_imports_foreign<M: nk_pod::ByteSource + nk_pod::ByteSink>(
     image: &mut M,
     h: &Headers,
@@ -903,64 +904,6 @@ pub fn bind_imports_foreign<M: nk_pod::ByteSource + nk_pod::ByteSink>(
         }
     }
     Ok(())
-}
-
-/// Fill the import address table of a mapped image that has been
-/// relocated to `loaded_base`. `resolve(dll, symbol)` says what to bind,
-/// or `None`; the first `None` aborts with [`PeError::Unresolved`]
-/// naming the symbol, and so does [`Bind::Own`] for a slot in which the
-/// image left no routine of its own. Nothing is bound unless everything
-/// resolves.
-pub fn bind_imports(
-    image: &mut [u8],
-    h: &Headers,
-    loaded_base: u64,
-    mut resolve: impl FnMut(&[u8], Symbol<'_>) -> Option<Bind>,
-) -> Result<(), PeError> {
-    // Pass 1 checks every symbol, pass 2 writes: no half-bound image.
-    for bind in [false, true] {
-        let Some(mut cur) = ImportCursor::new(h) else {
-            return Ok(());
-        };
-        while let Some(imp) = cur.next(image)? {
-            let dll = cstr_at(image, imp.dll_rva)?;
-            let sym = symbol(image, imp.thunk)?;
-            match resolve(dll, sym).ok_or_else(|| unresolved(image, dll, sym))? {
-                Bind::Address(addr) => {
-                    if bind {
-                        put_u64(image, imp.slot as usize, addr)?;
-                    }
-                }
-                Bind::Own => {
-                    let own = u64_at(image, imp.slot as usize)?;
-                    let inside = own
-                        .checked_sub(loaded_base)
-                        .is_some_and(|rva| rva < u64::from(h.size_of_image));
-                    if own == imp.thunk || !inside {
-                        return Err(unresolved(image, dll, sym));
-                    }
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
-fn unresolved(image: &[u8], dll: &[u8], sym: Symbol<'_>) -> PeError {
-    // Both names are subslices of `image`: recover their RVAs.
-    let rva = |s: &[u8]| (s.as_ptr() as usize).wrapping_sub(image.as_ptr() as usize) as u32;
-    match sym {
-        Symbol::Name(n) => PeError::Unresolved {
-            dll_rva: rva(dll),
-            name_rva: rva(n),
-            ordinal: 0,
-        },
-        Symbol::Ordinal(o) => PeError::Unresolved {
-            dll_rva: rva(dll),
-            name_rva: 0,
-            ordinal: o,
-        },
-    }
 }
 
 /// RVA of the stack-protector cookie (`__security_cookie`) named by the load

@@ -21,7 +21,6 @@
     clippy::len_without_is_empty,
     reason = "an `is_empty` the kernel does not call would be dead code"
 )]
-#![allow(dead_code)]
 
 pub mod acpi;
 pub mod alpc;

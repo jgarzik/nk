@@ -15,7 +15,6 @@
 
 mod contracts;
 
-use alloc::string::String;
 use alloc::vec::Vec;
 
 pub const VERSION: u32 = 6;
@@ -175,12 +174,6 @@ pub fn build(entries: &[Entry<'_>]) -> Vec<u8> {
     out
 }
 
-/// Default built-in API-set map for Windows 10 22H2 user-mode processes on NK
-/// (all 890 contracts and host-alias overrides from `contracts.rs`).
-pub fn default_map() -> Vec<u8> {
-    build(contracts::CONTRACTS)
-}
-
 /// Build the Windows 10 22H2 API-set v6 map, clearing host targets on
 /// `ext-ms-*` extension contracts whose host DLL is not present according to
 /// `has_host`.
@@ -267,160 +260,161 @@ pub fn resolve_default(contract: &str, parent: Option<&str>) -> Resolution<'stat
     }
 }
 
-/// Parsed view of a v6 API-set namespace blob.
-#[derive(Debug, Clone, Copy)]
-pub struct Namespace<'a> {
-    data: &'a [u8],
-    pub count: u32,
-    entry_offset: usize,
-    hash_offset: usize,
-    pub hash_factor: u32,
-}
-
-impl<'a> Namespace<'a> {
-    pub fn parse(data: &'a [u8]) -> Option<Self> {
-        if data.len() < HEADER_SIZE {
-            return None;
-        }
-        let u = |at: usize| -> Option<u32> {
-            Some(u32::from_le_bytes(data.get(at..at + 4)?.try_into().ok()?))
-        };
-        if u(0)? != VERSION {
-            return None;
-        }
-        let size = u(4)? as usize;
-        if size > data.len() {
-            return None;
-        }
-        let count = u(12)?;
-        let entry_offset = u(16)? as usize;
-        let hash_offset = u(20)? as usize;
-        let hash_factor = u(24)?;
-        entry_offset
-            .checked_add((count as usize).checked_mul(ENTRY_SIZE)?)
-            .filter(|&end| end <= size)?;
-        hash_offset
-            .checked_add((count as usize).checked_mul(HASH_SIZE)?)
-            .filter(|&end| end <= size)?;
-        Some(Self {
-            data: &data[..size],
-            count,
-            entry_offset,
-            hash_offset,
-            hash_factor,
-        })
-    }
-
-    fn u32_at(&self, at: usize) -> Option<u32> {
-        Some(u32::from_le_bytes(
-            self.data.get(at..at + 4)?.try_into().ok()?,
-        ))
-    }
-
-    fn utf16_eq_ignore_ascii_case(&self, off: usize, len: usize, needle: &str) -> bool {
-        let Some(slice) = self.data.get(off..off + len) else {
-            return false;
-        };
-        if len % 2 != 0 {
-            return false;
-        }
-        let mut units = slice
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|c| u16::from_le_bytes(*c));
-        let mut want = needle.encode_utf16();
-        loop {
-            match (units.next(), want.next()) {
-                (None, None) => return true,
-                (Some(a), Some(b)) => {
-                    if ascii_lower_u16(a) != ascii_lower_u16(b) {
-                        return false;
-                    }
-                }
-                _ => return false,
-            }
-        }
-    }
-
-    fn decode_utf16(&self, off: usize, len: usize) -> Option<String> {
-        let slice = self.data.get(off..off + len)?;
-        if len % 2 != 0 {
-            return None;
-        }
-        let units = slice
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|c| u16::from_le_bytes(*c));
-        char::decode_utf16(units)
-            .collect::<Result<String, _>>()
-            .ok()
-    }
-
-    /// Resolve `contract` (with or without `.dll`), optionally for importing
-    /// module `parent`, returning the target host DLL name if mapped.
-    pub fn resolve(&self, contract: &str, parent: Option<&str>) -> Option<String> {
-        if self.count == 0 {
-            return None;
-        }
-        let prefix = hashed_prefix(contract);
-        let target_hash = hash_name(contract, self.hash_factor);
-        // Binary search the sorted hash table for the first matching hash.
-        let mut lo = 0u32;
-        let mut hi = self.count;
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            let h = self.u32_at(self.hash_offset + mid as usize * HASH_SIZE)?;
-            if h < target_hash {
-                lo = mid + 1;
-            } else {
-                hi = mid;
-            }
-        }
-        let mut pos = lo;
-        while pos < self.count {
-            let h_at = self.hash_offset + pos as usize * HASH_SIZE;
-            if self.u32_at(h_at)? != target_hash {
-                break;
-            }
-            let idx = self.u32_at(h_at + 4)? as usize;
-            let e_at = self.entry_offset + idx * ENTRY_SIZE;
-            let name_off = self.u32_at(e_at + 4)? as usize;
-            let hashed_len = self.u32_at(e_at + 12)? as usize;
-            if self.utf16_eq_ignore_ascii_case(name_off, hashed_len, prefix) {
-                let val_off = self.u32_at(e_at + 16)? as usize;
-                let val_cnt = self.u32_at(e_at + 20)? as usize;
-                if val_cnt == 0 {
-                    return None;
-                }
-                // Check host-specific overrides (entries 1..val_cnt) first.
-                if let Some(parent_name) = parent {
-                    for k in 1..val_cnt {
-                        let v_at = val_off + k * VALUE_SIZE;
-                        let a_off = self.u32_at(v_at + 4)? as usize;
-                        let a_len = self.u32_at(v_at + 8)? as usize;
-                        if self.utf16_eq_ignore_ascii_case(a_off, a_len, parent_name) {
-                            let t_off = self.u32_at(v_at + 12)? as usize;
-                            let t_len = self.u32_at(v_at + 16)? as usize;
-                            return self.decode_utf16(t_off, t_len);
-                        }
-                    }
-                }
-                // Default host entry is index 0.
-                let t_off = self.u32_at(val_off + 12)? as usize;
-                let t_len = self.u32_at(val_off + 16)? as usize;
-                return self.decode_utf16(t_off, t_len);
-            }
-            pos += 1;
-        }
-        None
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::string::String;
+
+    /// Parsed view of a v6 API-set namespace blob.
+    #[derive(Debug, Clone, Copy)]
+    struct Namespace<'a> {
+        data: &'a [u8],
+        count: u32,
+        entry_offset: usize,
+        hash_offset: usize,
+        hash_factor: u32,
+    }
+
+    impl<'a> Namespace<'a> {
+        fn parse(data: &'a [u8]) -> Option<Self> {
+            if data.len() < HEADER_SIZE {
+                return None;
+            }
+            let u = |at: usize| -> Option<u32> {
+                Some(u32::from_le_bytes(data.get(at..at + 4)?.try_into().ok()?))
+            };
+            if u(0)? != VERSION {
+                return None;
+            }
+            let size = u(4)? as usize;
+            if size > data.len() {
+                return None;
+            }
+            let count = u(12)?;
+            let entry_offset = u(16)? as usize;
+            let hash_offset = u(20)? as usize;
+            let hash_factor = u(24)?;
+            entry_offset
+                .checked_add((count as usize).checked_mul(ENTRY_SIZE)?)
+                .filter(|&end| end <= size)?;
+            hash_offset
+                .checked_add((count as usize).checked_mul(HASH_SIZE)?)
+                .filter(|&end| end <= size)?;
+            Some(Self {
+                data: &data[..size],
+                count,
+                entry_offset,
+                hash_offset,
+                hash_factor,
+            })
+        }
+
+        fn u32_at(&self, at: usize) -> Option<u32> {
+            Some(u32::from_le_bytes(
+                self.data.get(at..at + 4)?.try_into().ok()?,
+            ))
+        }
+
+        fn utf16_eq_ignore_ascii_case(&self, off: usize, len: usize, needle: &str) -> bool {
+            let Some(slice) = self.data.get(off..off + len) else {
+                return false;
+            };
+            if len % 2 != 0 {
+                return false;
+            }
+            let mut units = slice
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| u16::from_le_bytes(*c));
+            let mut want = needle.encode_utf16();
+            loop {
+                match (units.next(), want.next()) {
+                    (None, None) => return true,
+                    (Some(a), Some(b)) => {
+                        if ascii_lower_u16(a) != ascii_lower_u16(b) {
+                            return false;
+                        }
+                    }
+                    _ => return false,
+                }
+            }
+        }
+
+        fn decode_utf16(&self, off: usize, len: usize) -> Option<String> {
+            let slice = self.data.get(off..off + len)?;
+            if len % 2 != 0 {
+                return None;
+            }
+            let units = slice
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| u16::from_le_bytes(*c));
+            char::decode_utf16(units)
+                .collect::<Result<String, _>>()
+                .ok()
+        }
+
+        /// Resolve `contract` (with or without `.dll`), optionally for importing
+        /// module `parent`, returning the target host DLL name if mapped.
+        fn resolve(&self, contract: &str, parent: Option<&str>) -> Option<String> {
+            if self.count == 0 {
+                return None;
+            }
+            let prefix = hashed_prefix(contract);
+            let target_hash = hash_name(contract, self.hash_factor);
+            // Binary search the sorted hash table for the first matching hash.
+            let mut lo = 0u32;
+            let mut hi = self.count;
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                let h = self.u32_at(self.hash_offset + mid as usize * HASH_SIZE)?;
+                if h < target_hash {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
+            }
+            let mut pos = lo;
+            while pos < self.count {
+                let h_at = self.hash_offset + pos as usize * HASH_SIZE;
+                if self.u32_at(h_at)? != target_hash {
+                    break;
+                }
+                let idx = self.u32_at(h_at + 4)? as usize;
+                let e_at = self.entry_offset + idx * ENTRY_SIZE;
+                let name_off = self.u32_at(e_at + 4)? as usize;
+                let hashed_len = self.u32_at(e_at + 12)? as usize;
+                if self.utf16_eq_ignore_ascii_case(name_off, hashed_len, prefix) {
+                    let val_off = self.u32_at(e_at + 16)? as usize;
+                    let val_cnt = self.u32_at(e_at + 20)? as usize;
+                    if val_cnt == 0 {
+                        return None;
+                    }
+                    // Check host-specific overrides (entries 1..val_cnt) first.
+                    if let Some(parent_name) = parent {
+                        for k in 1..val_cnt {
+                            let v_at = val_off + k * VALUE_SIZE;
+                            let a_off = self.u32_at(v_at + 4)? as usize;
+                            let a_len = self.u32_at(v_at + 8)? as usize;
+                            if self.utf16_eq_ignore_ascii_case(a_off, a_len, parent_name) {
+                                let t_off = self.u32_at(v_at + 12)? as usize;
+                                let t_len = self.u32_at(v_at + 16)? as usize;
+                                return self.decode_utf16(t_off, t_len);
+                            }
+                        }
+                    }
+                    // Default host entry is index 0.
+                    let t_off = self.u32_at(val_off + 12)? as usize;
+                    let t_len = self.u32_at(val_off + 16)? as usize;
+                    return self.decode_utf16(t_off, t_len);
+                }
+                pos += 1;
+            }
+            None
+        }
+    }
 
     #[test]
     fn build_and_resolve_round_trip() {
@@ -480,7 +474,7 @@ mod tests {
         assert_eq!(ns.count, 0);
         assert_eq!(ns.resolve("api-ms-win-core-crt-l1-1-0", None), None);
 
-        let def = default_map();
+        let def = build(contracts::CONTRACTS);
         let ns = Namespace::parse(&def).expect("default v6 namespace");
         assert_eq!(ns.count as usize, contracts::CONTRACTS.len());
         assert_eq!(
@@ -616,7 +610,7 @@ mod tests {
         }
         let section = apiset.expect(".apiset section");
         let ns = Namespace::parse(section).expect("parse reference apisetschema.dll");
-        let ours_blob = default_map();
+        let ours_blob = build(contracts::CONTRACTS);
         let ours = Namespace::parse(&ours_blob).expect("parse NK default_map");
         assert_eq!(ours.count, ns.count);
         // Verify every single hash entry resolves cleanly and matches our built map.

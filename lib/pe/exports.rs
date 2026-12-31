@@ -78,11 +78,13 @@ impl<'a> Exports<'a> {
     }
 
     /// How many names the image exports.
+    #[allow(dead_code, reason = "tools/peinfo lists them")]
     pub fn names(&self) -> u32 {
         self.names
     }
 
     /// The ordinals the address table covers, gaps included.
+    #[allow(dead_code, reason = "tools/peinfo lists them")]
     pub fn ordinals(&self) -> core::ops::Range<u32> {
         self.base..self.base.saturating_add(self.functions)
     }

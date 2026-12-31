@@ -229,6 +229,7 @@ pub fn l_intl() -> Vec<u8> {
 
 /// Look up `c` in a Windows 3-level case table (`UpperCaseTable` or
 /// `LowerCaseTable`, starting at its first `u16` word).
+#[cfg(test)]
 pub fn fold_char(table_bytes: &[u8], c: u16) -> u16 {
     let read_u16 = |word_idx: usize| -> u16 {
         let at = word_idx * 2;

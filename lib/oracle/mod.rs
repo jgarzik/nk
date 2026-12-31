@@ -325,10 +325,12 @@ impl<'a> Hex<'a> {
     }
 
     /// Number of bytes.
+    #[cfg(test)]
     pub fn len(&self) -> usize {
         self.0.len() / 2
     }
 
+    #[cfg(test)]
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }

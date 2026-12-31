@@ -180,6 +180,7 @@ pub fn is_valid_object_name(name: &[u16]) -> bool {
 
 /// Whether `text` matches `pattern`, where `*` in the pattern stands for
 /// any run of characters (including none) and everything else is literal.
+#[cfg(any(test, feature = "selftest"))]
 pub fn glob_match(pattern: &str, text: &str) -> bool {
     let (p, t) = (pattern.as_bytes(), text.as_bytes());
     // `star`: where the last `*` was, and how much text it has taken.

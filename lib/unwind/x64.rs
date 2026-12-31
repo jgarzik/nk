@@ -84,6 +84,7 @@ pub fn entry(image: &[u8], dir_rva: u32, index: usize) -> Result<RuntimeFunction
 ///
 /// An entry whose unwind RVA has bit 0 set points at another entry, which
 /// is returned in its place.
+#[cfg(test)]
 pub fn lookup(
     image: &[u8],
     dir_rva: u32,

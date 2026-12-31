@@ -78,6 +78,7 @@ pub fn entry(image: &[u8], dir_rva: u32, index: usize) -> Result<FunctionEntry, 
 /// The entry covering `rva`, from the exception directory (`dir_rva`,
 /// `dir_size`) of a mapped image. `Ok(None)` means no entry: a leaf
 /// function, which [`unwind_leaf`] undoes, or an address that is not code.
+#[cfg(test)]
 pub fn lookup(
     image: &[u8],
     dir_rva: u32,
@@ -329,6 +330,7 @@ impl<'a> Xdata<'a> {
     }
 
     /// The unwind code bytes, padding included.
+    #[cfg(test)]
     pub fn code_bytes(&self) -> &'a [u8] {
         self.codes
     }
@@ -362,6 +364,7 @@ pub struct Canonical {
 }
 
 impl Canonical {
+    #[cfg(test)]
     pub fn ops(&self) -> &[Op] {
         &self.ops[..self.len]
     }

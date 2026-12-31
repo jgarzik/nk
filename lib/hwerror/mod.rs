@@ -382,6 +382,7 @@ impl<M> Table<M> {
     }
 
     /// The bytes of memory the table itself holds.
+    #[cfg(any(test, feature = "selftest"))]
     pub fn storage(&self) -> usize {
         self.sources.capacity() * size_of::<Source<M>>()
     }

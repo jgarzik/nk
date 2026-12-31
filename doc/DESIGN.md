@@ -100,7 +100,17 @@ the host build would not compile. Four parts stay crates of their own:
 `ntabi`, a catalogue of Windows' ABI in which an unused constant is no fault;
 `pod`, whose macros expand to `unsafe` code that a file which forbids it takes
 only from another crate; `export`, which `kernel/build.rs` runs; and what the
-kernel does not use, which lives with its user (`boot/wim`, `tools/pdb`).
+kernel does not use, which lives with its user (`tools/pdb`). The loader's own
+logic is compiled two ways in the same manner: `boot/logic/mod.rs` is a private
+module of `nkload` and the crate `nk-boot-logic` for host tests.
+
+An item of `lib/` that a kernel build does not use is deleted, together with
+the tests that cover nothing else, unless it is one of these:
+
+- a test's way to look at live code: `#[cfg(test)]`;
+- the boot self-tests': `#[cfg(any(test, feature = "selftest"))]`;
+- the other architecture's, the loader's or a tool's: `allow(dead_code)` with
+  the reason, on the whole module where all of it is.
 
 ## Boot flow
 

@@ -16,9 +16,17 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg_attr(
+    target_arch = "x86_64",
+    allow(dead_code, reason = "arm64's: only its kernel uses it")
+)]
 pub mod arm64;
 pub mod dispatch;
 pub mod scope;
+#[cfg_attr(
+    target_arch = "aarch64",
+    allow(dead_code, reason = "x86-64's: only its kernel uses it")
+)]
 pub mod x64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,6 +41,7 @@ pub enum UnwindError {
     Unsupported(u8),
     /// Chained unwind records or `.pdata` indirections nest too deeply to
     /// be anything but a loop.
+    #[cfg_attr(target_arch = "aarch64", allow(dead_code, reason = "x86-64's"))]
     ChainTooDeep,
     /// The stack-read callback refused an address the unwind needs.
     BadStack,
@@ -50,6 +59,7 @@ pub enum Place {
 }
 
 /// Longest chain of unwind records followed before giving up.
+#[cfg_attr(target_arch = "aarch64", allow(dead_code, reason = "x86-64's"))]
 const MAX_CHAIN: usize = 32;
 
 fn bytes_at(d: &[u8], off: usize, len: usize) -> Result<&[u8], UnwindError> {
@@ -57,10 +67,12 @@ fn bytes_at(d: &[u8], off: usize, len: usize) -> Result<&[u8], UnwindError> {
     d.get(off..end).ok_or(UnwindError::OutOfBounds)
 }
 
+#[cfg_attr(target_arch = "aarch64", allow(dead_code, reason = "x86-64's"))]
 fn u8_at(d: &[u8], off: usize) -> Result<u8, UnwindError> {
     d.get(off).copied().ok_or(UnwindError::OutOfBounds)
 }
 
+#[cfg_attr(target_arch = "aarch64", allow(dead_code, reason = "x86-64's"))]
 fn u16_at(d: &[u8], off: usize) -> Result<u16, UnwindError> {
     bytes_at(d, off, 2).map(|b| u16::from_le_bytes([b[0], b[1]]))
 }

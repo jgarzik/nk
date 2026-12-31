@@ -17,8 +17,6 @@ use crate::lib::pe::DataDir;
 
 /// The resource directory's index among the data directories.
 pub const DIR_RESOURCE: usize = 2;
-/// `RT_MESSAGETABLE`.
-pub const RT_MESSAGETABLE: u32 = 11;
 /// `MAKELANGID(LANG_ENGLISH, SUBLANG_ENGLISH_US)`.
 pub const LANG_EN_US: u16 = 0x0409;
 
