@@ -361,3 +361,6 @@ impl unsafe RtlIpv4StringToAddressA(*const u8, u8, *mut *const u8, *mut [u8; 4])
 impl unsafe RtlTimeToElapsedTimeFields(*const i64, *mut nk_ntabi::rtl::TIME_FIELDS) => rtl::exports::RtlTimeToElapsedTimeFields
 impl safe_key RtlFlushNonVolatileMemory(*mut core::ffi::c_void, *mut core::ffi::c_void, usize, u32) -> nk_ntabi::status::NTSTATUS => rtl::exports::RtlFlushNonVolatileMemory
 impl unsafe RtlWriteNonVolatileMemory(*mut core::ffi::c_void, *mut core::ffi::c_void, *const core::ffi::c_void, usize, u32) -> nk_ntabi::status::NTSTATUS => rtl::exports::RtlWriteNonVolatileMemory
+impl unsafe RtlIpv4AddressToStringA(*const [u8; 4], *mut u8) -> *mut u8 => rtl::exports::RtlIpv4AddressToStringA
+impl unsafe RtlIpv6AddressToStringA(*const [u8; 16], *mut u8) -> *mut u8 => rtl::exports::RtlIpv6AddressToStringA
+impl unsafe RtlIpv6StringToAddressA(*const u8, *mut *const u8, *mut [u8; 16]) -> nk_ntabi::status::NTSTATUS => rtl::exports::RtlIpv6StringToAddressA

@@ -36,6 +36,8 @@ pub mod legal;
 pub mod message;
 pub mod once;
 #[cfg(test)]
+mod oracle_more_tests;
+#[cfg(test)]
 mod oracle_tests;
 pub mod prefix;
 pub mod range;
