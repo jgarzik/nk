@@ -1177,6 +1177,10 @@ pub(crate) unsafe extern "C" fn RtlReplaceSidInSd(
     if new_len > new_buf.len() || !new_view.copy_elements_at(0, &mut new_buf[..new_len]) {
         return STATUS_INVALID_PARAMETER;
     }
+    // Written only if it is still the SID that was measured.
+    if crate::lib::security::sid_length(usize::from(new_buf[1])) != new_len {
+        return STATUS_INVALID_PARAMETER;
+    }
     // SAFETY: caller guarantees `sd` points to a valid readable security descriptor.
     let (control, [owner, group, sacl, dacl]) = unsafe { parts_of(sd.cast()) };
     let mut changes = 0u32;

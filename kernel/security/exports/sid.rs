@@ -43,13 +43,13 @@ pub(crate) unsafe extern "C" fn RtlCopySid(
     source: PSID,
 ) -> NTSTATUS {
     // SAFETY: caller guarantees `source` points to a valid SID.
-    let needed = unsafe { super::super::sid_length(source) };
-    if (length as usize) < needed {
+    let header = unsafe { header(source) };
+    if (length as usize) < measured(header) {
         return STATUS_BUFFER_TOO_SMALL;
     }
     // The two may overlap, as with `RtlMoveMemory`.
-    // SAFETY: `source` is readable and `destination` is writable for `needed <= length` bytes.
-    unsafe { core::ptr::copy(source, destination, needed) };
+    // SAFETY: `source` is a SID, and `destination` has room for it.
+    unsafe { place(destination, source, header) };
     STATUS_SUCCESS
 }
 
@@ -430,17 +430,18 @@ pub(crate) unsafe extern "C" fn RtlCopySidAndAttributesArray(
         // SAFETY: per the contract.
         let from = unsafe { source.wrapping_add(at).read_unaligned() };
         let sid: PSID = from.Sid.cast();
+        // SAFETY: per the contract.
+        let header = unsafe { header(sid) };
         #[expect(
             clippy::cast_possible_truncation,
             reason = "a one-byte count bounds a SID at 1028 bytes"
         )]
-        // SAFETY: per the contract.
-        let length = unsafe { super::super::sid_length(sid) } as u32;
+        let length = measured(header) as u32;
         if left < length {
             return STATUS_BUFFER_TOO_SMALL;
         }
         // SAFETY: the SID is readable and `area` has room for it.
-        unsafe { core::ptr::copy(sid, area, length as usize) };
+        unsafe { place(area, sid, header) };
         let to = destination.wrapping_add(at);
         // SAFETY: per the contract, `to` is in bounds.
         let sid = unsafe { &raw mut (*to).Sid };

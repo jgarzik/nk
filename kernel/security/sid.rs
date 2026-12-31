@@ -24,6 +24,37 @@ pub(super) unsafe fn valid(sid: PSID) -> bool {
     crate::lib::security::sid::valid_header(rev, sub_count)
 }
 
+/// The revision and sub-authority count of the SID at `sid`, fetched once.
+/// Another thread may be able to write that memory, so what is checked,
+/// measured and stored has to come from one fetch: [`measured`] and
+/// [`place`] take it.
+///
+/// # Safety
+/// `sid`'s first two bytes are readable.
+pub(super) unsafe fn header(sid: PSID) -> [u8; 2] {
+    let mut header = [0u8; 2];
+    // SAFETY: per the contract; `header` is local.
+    unsafe { crate::arch::bytes::copy(header.as_mut_ptr(), sid, header.len()) };
+    header
+}
+
+/// How long a SID with this `header` is.
+pub(super) fn measured([_, count]: [u8; 2]) -> usize {
+    crate::lib::security::sid_length(usize::from(count))
+}
+
+/// Copy the SID at `sid`, whose `header` was fetched before, to `to`. The
+/// two may overlap.
+///
+/// # Safety
+/// `sid` is readable and `to` writable for `measured(header)` bytes.
+pub(super) unsafe fn place(to: *mut u8, sid: PSID, header: [u8; 2]) {
+    // SAFETY: per the contract.
+    unsafe { crate::arch::bytes::move_(to, sid, measured(header)) };
+    // SAFETY: per the contract; a SID is longer than its header.
+    unsafe { crate::arch::bytes::copy(to, header.as_ptr(), header.len()) };
+}
+
 /// A copy of the SID at `sid`, and its length; `None` if it is not a
 /// valid one.
 ///
@@ -33,19 +64,16 @@ pub(super) unsafe fn copy(sid: PSID) -> Option<([u8; SID_MAX_SIZE], usize)> {
     if sid.is_null() {
         return None;
     }
-    // Read once: in memory another thread can write, a second read could
-    // give a count nobody checked, and a length past the end of `bytes`.
     // SAFETY: a SID's two header bytes are readable.
-    let [revision, count] = unsafe { sid.cast::<[u8; 2]>().read() };
-    if !crate::lib::security::sid::valid_header(revision, count) {
+    let header = unsafe { header(sid) };
+    if !crate::lib::security::sid::valid_header(header[0], header[1]) {
         return None;
     }
-    let length = crate::lib::security::sid_length(usize::from(count));
     let mut bytes = [0u8; SID_MAX_SIZE];
-    // SAFETY: a valid SID is readable for `length <= SID_MAX_SIZE` bytes; `bytes` is local.
-    unsafe { core::ptr::copy_nonoverlapping(sid, bytes.as_mut_ptr(), length) };
-    [bytes[0], bytes[1]] = [revision, count];
-    Some((bytes, length))
+    // SAFETY: a valid header measures at most `SID_MAX_SIZE` bytes, which
+    // `sid` has; `bytes` is local.
+    unsafe { place(bytes.as_mut_ptr(), sid, header) };
+    Some((bytes, measured(header)))
 }
 
 unsafe extern "C" {
