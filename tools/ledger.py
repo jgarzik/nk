@@ -5,9 +5,9 @@ what the kernel does about each import.
 Imports are read from the fetched fixture binaries with `peinfo`, which uses
 the kernel's own PE loader. Export states come from the kernel itself: the
 boot test saves the `NK-EXPORT <module> <name> <state>` lines the kernel
-prints. With no boot log yet, every import is "missing". The names drivers
-looked up at run time (`MmGetSystemRoutineAddress`) and did not find come
-from the same boot, as `NK-LOOKUP <name> absent` lines.
+prints. An architecture with no boot log yet has nothing to say about its
+imports, so its ledger is not written. The names drivers looked up at run
+time (`MmGetSystemRoutineAddress`) and did not find come from the same boot, as `NK-LOOKUP <name> absent` lines.
 
 Usage: ledger.py [--check] [--arch x86_64|aarch64]
        ledger.py --missing <binary>...
@@ -578,15 +578,15 @@ def main():
         data = build(arch, [f for f in manifest if f["arch"] == arch])
         text = json.dumps(data, indent=1) + "\n"
         path = ROOT / "ledger" / f"{arch}.json"
-        if not check:
-            path.write_text(text)
-            print(f"wrote {path.relative_to(ROOT)}")
-        elif not data["export_states_from_boot_log"]:
+        if not data["export_states_from_boot_log"]:
             print(
                 f"ledger: no boot log for {arch} "
                 f"(target/qemu/exports-{arch}.txt missing; run boot test first)"
             )
             rc = 1
+        elif not check:
+            path.write_text(text)
+            print(f"wrote {path.relative_to(ROOT)}")
         elif not path.exists() or path.read_text() != text:
             print(f"ledger: {path.relative_to(ROOT)} is stale (run: make ledger)")
             rc = 1

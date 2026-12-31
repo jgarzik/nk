@@ -1,6 +1,9 @@
 """Unit tests for the corpus arithmetic of tools/ledger.py. Run by `make test`."""
 
+import pathlib
+import tempfile
 import unittest
+from unittest import mock
 
 import ledger
 
@@ -319,6 +322,24 @@ class GateAndArchSelection(unittest.TestCase):
                 boot_idx,
                 f"{line_prefix} must run {ledger_step} after {boot_step}: {line}",
             )
+
+
+class NoBootLog(unittest.TestCase):
+    def test_a_ledger_is_not_overwritten_without_a_boot_log(self):
+        with tempfile.TemporaryDirectory() as root:
+            root = pathlib.Path(root)
+            (root / "fixtures").mkdir()
+            (root / "fixtures" / "manifest.toml").write_text("fixture = []\n")
+            (root / "ledger").mkdir()
+            kept = root / "ledger" / "aarch64.json"
+            kept.write_text("kept")
+            unbooted = {"export_states_from_boot_log": False}
+            with mock.patch.object(ledger, "ROOT", root), \
+                    mock.patch.object(ledger, "build", return_value=unbooted), \
+                    mock.patch.object(ledger.subprocess, "run"), \
+                    mock.patch.object(ledger.sys, "argv", ["ledger.py", "--arch", "aarch64"]):
+                self.assertEqual(ledger.main(), 1)
+            self.assertEqual(kept.read_text(), "kept")
 
 
 if __name__ == "__main__":
