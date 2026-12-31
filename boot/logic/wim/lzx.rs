@@ -10,9 +10,6 @@
 //!   aligned-offset (8 symbols) trees.
 //! - Post-decompression E8 x86 CALL address inverse translation (`filesize = 12_000_000`).
 
-use alloc::vec;
-use alloc::vec::Vec;
-
 const NUM_PRIMARY_LENGTHS: usize = 7;
 const NUM_SECONDARY_LENGTHS: usize = 249;
 const NUM_PRETREE_SYMS: usize = 20;
@@ -45,11 +42,12 @@ pub enum LzxError {
     Corrupt,
 }
 
-/// 16-bit little-endian word bitstream reader (MSB-first within each 16-bit word).
+/// 16-bit little-endian word bitstream reader (MSB-first within each 16-bit word)
+/// backed by a 64-bit shift buffer so multiple symbols decode between refills.
 struct BitReader<'a> {
     data: &'a [u8],
     pos: usize,
-    buf: u32,
+    buf: u64,
     bits: u32,
     /// Synthetic zero bytes appended to `buf` past `data.len()`.
     eof_pad: u32,
@@ -68,13 +66,16 @@ impl<'a> BitReader<'a> {
 
     #[inline]
     fn ensure(&mut self, n: u32) {
-        while self.bits < n && self.bits <= 16 {
+        if self.bits >= n {
+            return;
+        }
+        while self.bits <= 48 {
             let word = if self.pos + 2 <= self.data.len() {
                 let w = u16::from_le_bytes([self.data[self.pos], self.data[self.pos + 1]]);
                 self.pos += 2;
-                u32::from(w)
+                u64::from(w)
             } else if self.pos < self.data.len() {
-                let w = u32::from(self.data[self.pos]);
+                let w = u64::from(self.data[self.pos]);
                 self.pos += 1;
                 self.eof_pad += 1;
                 w
@@ -82,8 +83,11 @@ impl<'a> BitReader<'a> {
                 self.eof_pad += 2;
                 0
             };
-            self.buf |= word << (16 - self.bits);
+            self.buf |= word << (48 - self.bits);
             self.bits += 16;
+            if self.bits >= n && self.pos + 2 > self.data.len() {
+                break;
+            }
         }
     }
 
@@ -93,7 +97,7 @@ impl<'a> BitReader<'a> {
             return 0;
         }
         self.ensure(n);
-        self.buf >> (32 - n)
+        (self.buf >> (64 - n)) as u32
     }
 
     #[inline]
@@ -188,8 +192,9 @@ impl<'a> BitReader<'a> {
     }
 }
 
-/// Canonical Huffman decoder for LZX (code lengths 1..=16).
-struct HuffTable {
+/// Canonical Huffman decoder for LZX (code lengths 1..=16) with inline
+/// fixed-capacity storage so chunk decompression performs zero heap allocations.
+struct HuffTable<const MAX_SYMS: usize, const FAST_BITS: u32, const FAST_SIZE: usize> {
     /// First canonical code of each bit length `1..=16`.
     first_code: [u32; MAX_CODE_LEN + 1],
     /// Index into `symbols` for the first symbol of each bit length `1..=16`.
@@ -197,47 +202,69 @@ struct HuffTable {
     /// Count of codes of each bit length `1..=16`.
     count: [u16; MAX_CODE_LEN + 1],
     /// Symbols sorted by `(code_len, symbol)`.
-    symbols: Vec<u16>,
+    symbols: [u16; MAX_SYMS],
     /// Fast lookup table for codes up to `FAST_BITS` bits: `(symbol << 5) | len`.
-    fast: Vec<u16>,
+    fast: [u16; FAST_SIZE],
     /// Maximum non-zero code length in this table (0 if empty).
     max_len: u8,
 }
 
-const FAST_BITS: u32 = 10;
-const FAST_SIZE: usize = 1 << FAST_BITS;
+const FAST_BITS_MAIN: u32 = 10;
+const FAST_SIZE_MAIN: usize = 1 << FAST_BITS_MAIN;
+const FAST_BITS_SMALL: u32 = 7;
+const FAST_SIZE_SMALL: usize = 1 << FAST_BITS_SMALL;
 
-impl HuffTable {
+type MainHuff = HuffTable<NUM_MAIN_SYMS, FAST_BITS_MAIN, FAST_SIZE_MAIN>;
+type LenHuff = HuffTable<NUM_SECONDARY_LENGTHS, FAST_BITS_MAIN, FAST_SIZE_MAIN>;
+type PreHuff = HuffTable<NUM_PRETREE_SYMS, FAST_BITS_SMALL, FAST_SIZE_SMALL>;
+type AlignedHuff = HuffTable<NUM_ALIGNED_SYMS, FAST_BITS_SMALL, FAST_SIZE_SMALL>;
+
+impl<const MAX_SYMS: usize, const FAST_BITS: u32, const FAST_SIZE: usize>
+    HuffTable<MAX_SYMS, FAST_BITS, FAST_SIZE>
+{
+    const fn empty() -> Self {
+        Self {
+            first_code: [0; MAX_CODE_LEN + 1],
+            first_sym: [0; MAX_CODE_LEN + 1],
+            count: [0; MAX_CODE_LEN + 1],
+            symbols: [0; MAX_SYMS],
+            fast: [0; FAST_SIZE],
+            max_len: 0,
+        }
+    }
+
+    #[cfg(test)]
     fn build(lengths: &[u8]) -> Result<Self, LzxError> {
-        let mut count = [0u16; MAX_CODE_LEN + 1];
-        let mut max_len = 0u8;
+        let mut t = Self::empty();
+        t.rebuild(lengths)?;
+        Ok(t)
+    }
+
+    fn rebuild(&mut self, lengths: &[u8]) -> Result<(), LzxError> {
+        self.count = [0u16; MAX_CODE_LEN + 1];
+        self.max_len = 0;
         let mut total = 0usize;
         for &len in lengths {
             if usize::from(len) > MAX_CODE_LEN {
                 return Err(LzxError::Corrupt);
             }
             if len > 0 {
-                count[usize::from(len)] += 1;
-                if len > max_len {
-                    max_len = len;
+                self.count[usize::from(len)] += 1;
+                if len > self.max_len {
+                    self.max_len = len;
                 }
                 total += 1;
             }
         }
-        let mut first_code = [0u32; MAX_CODE_LEN + 1];
-        let mut first_sym = [0u16; MAX_CODE_LEN + 1];
-        let mut symbols = vec![0u16; total];
-        let mut fast = vec![0u16; FAST_SIZE];
+        if total > MAX_SYMS {
+            return Err(LzxError::Corrupt);
+        }
+        self.first_code = [0u32; MAX_CODE_LEN + 1];
+        self.first_sym = [0u16; MAX_CODE_LEN + 1];
+        self.fast.fill(0);
 
         if total == 0 {
-            return Ok(Self {
-                first_code,
-                first_sym,
-                count,
-                symbols,
-                fast,
-                max_len: 0,
-            });
+            return Ok(());
         }
 
         // Verify Kraft inequality and assign canonical first codes.
@@ -245,51 +272,44 @@ impl HuffTable {
         let mut sym_idx = 0u16;
         for bits in 1..=MAX_CODE_LEN {
             code <<= 1;
-            first_code[bits] = code;
-            first_sym[bits] = sym_idx;
-            let c = u32::from(count[bits]);
+            self.first_code[bits] = code;
+            self.first_sym[bits] = sym_idx;
+            let c = u32::from(self.count[bits]);
             code = code.checked_add(c).ok_or(LzxError::Corrupt)?;
             if code > (1u32 << bits) {
                 return Err(LzxError::Corrupt);
             }
-            sym_idx = sym_idx.checked_add(count[bits]).ok_or(LzxError::Corrupt)?;
+            sym_idx = sym_idx
+                .checked_add(self.count[bits])
+                .ok_or(LzxError::Corrupt)?;
         }
 
-        let mut next_sym = first_sym;
+        let mut next_sym = self.first_sym;
         for (sym, &len) in lengths.iter().enumerate() {
             if len > 0 {
                 let b = usize::from(len);
                 let idx = usize::from(next_sym[b]);
-                symbols[idx] = sym as u16;
+                self.symbols[idx] = sym as u16;
                 next_sym[b] += 1;
             }
         }
 
         // Populate fast lookup table for code lengths <= FAST_BITS.
-        for bits in 1..=(FAST_BITS as usize).min(usize::from(max_len)) {
-            let cnt = usize::from(count[bits]);
-            let base_code = first_code[bits] as usize;
-            let base_sym = usize::from(first_sym[bits]);
+        for bits in 1..=(FAST_BITS as usize).min(usize::from(self.max_len)) {
+            let cnt = usize::from(self.count[bits]);
+            let base_code = self.first_code[bits] as usize;
+            let base_sym = usize::from(self.first_sym[bits]);
             let shift = (FAST_BITS as usize) - bits;
             let fill = 1usize << shift;
             for i in 0..cnt {
-                let sym = symbols[base_sym + i];
+                let sym = self.symbols[base_sym + i];
                 let entry = (sym << 5) | (bits as u16);
                 let start = (base_code + i) << shift;
-                for slot in &mut fast[start..start + fill] {
-                    *slot = entry;
-                }
+                self.fast[start..start + fill].fill(entry);
             }
         }
 
-        Ok(Self {
-            first_code,
-            first_sym,
-            count,
-            symbols,
-            fast,
-            max_len,
-        })
+        Ok(())
     }
 
     #[inline]
@@ -304,7 +324,7 @@ impl HuffTable {
             br.try_consume(len)?;
             return Ok(entry >> 5);
         }
-        // Slow path for codes longer than FAST_BITS (11..=16 bits).
+        // Slow path for codes longer than FAST_BITS (up to 16 bits).
         let peek16 = br.peek(16);
         for bits in (FAST_BITS as usize + 1)..=usize::from(self.max_len) {
             let c = peek16 >> (16 - bits);
@@ -320,12 +340,16 @@ impl HuffTable {
     }
 }
 
-fn read_lengths(br: &mut BitReader<'_>, lens: &mut [u8]) -> Result<(), LzxError> {
+fn read_lengths(
+    br: &mut BitReader<'_>,
+    pre: &mut PreHuff,
+    lens: &mut [u8],
+) -> Result<(), LzxError> {
     let mut pre_lens = [0u8; NUM_PRETREE_SYMS];
     for p in &mut pre_lens {
         *p = br.read_bits(4)? as u8;
     }
-    let pre = HuffTable::build(&pre_lens)?;
+    pre.rebuild(&pre_lens)?;
     let mut i = 0usize;
     while i < lens.len() {
         let sym = pre.decode(br)?;
@@ -431,6 +455,10 @@ pub fn decompress_chunk(src: &[u8], out: &mut [u8]) -> Result<(), LzxError> {
     let mut r2 = 1u32;
     let mut main_lens = [0u8; NUM_MAIN_SYMS];
     let mut length_lens = [0u8; NUM_SECONDARY_LENGTHS];
+    let mut pre_tree = PreHuff::empty();
+    let mut aligned_tree = AlignedHuff::empty();
+    let mut main_tree = MainHuff::empty();
+    let mut len_tree = LenHuff::empty();
 
     let mut out_pos = 0usize;
     while out_pos < out.len() {
@@ -451,22 +479,21 @@ pub fn decompress_chunk(src: &[u8], out: &mut [u8]) -> Result<(), LzxError> {
 
         match block_type {
             1 | 2 => {
-                let aligned_table = if block_type == 2 {
+                let has_aligned = block_type == 2;
+                if has_aligned {
                     let mut aligned_lens = [0u8; NUM_ALIGNED_SYMS];
                     for l in &mut aligned_lens {
                         *l = br.read_bits(3)? as u8;
                     }
-                    Some(HuffTable::build(&aligned_lens)?)
-                } else {
-                    None
-                };
+                    aligned_tree.rebuild(&aligned_lens)?;
+                }
 
-                read_lengths(&mut br, &mut main_lens[..256])?;
-                read_lengths(&mut br, &mut main_lens[256..NUM_MAIN_SYMS])?;
-                read_lengths(&mut br, &mut length_lens)?;
+                read_lengths(&mut br, &mut pre_tree, &mut main_lens[..256])?;
+                read_lengths(&mut br, &mut pre_tree, &mut main_lens[256..NUM_MAIN_SYMS])?;
+                read_lengths(&mut br, &mut pre_tree, &mut length_lens)?;
 
-                let main_tree = HuffTable::build(&main_lens)?;
-                let len_tree = HuffTable::build(&length_lens)?;
+                main_tree.rebuild(&main_lens)?;
+                len_tree.rebuild(&length_lens)?;
 
                 while out_pos < block_end {
                     let sym = usize::from(main_tree.decode(&mut br)?);
@@ -497,14 +524,10 @@ pub fn decompress_chunk(src: &[u8], out: &mut [u8]) -> Result<(), LzxError> {
                             }
                             _ => {
                                 let extra = u32::from(EXTRA_BITS[pos_slot]);
-                                let footer = if let Some(ref at) = aligned_table {
-                                    if extra >= 3 {
-                                        let verbatim = br.read_bits(extra - 3)? << 3;
-                                        let aligned = u32::from(at.decode(&mut br)?);
-                                        verbatim | aligned
-                                    } else {
-                                        br.read_bits(extra)?
-                                    }
+                                let footer = if has_aligned && extra >= 3 {
+                                    let verbatim = br.read_bits(extra - 3)? << 3;
+                                    let aligned = u32::from(aligned_tree.decode(&mut br)?);
+                                    verbatim | aligned
                                 } else {
                                     br.read_bits(extra)?
                                 };
@@ -521,8 +544,15 @@ pub fn decompress_chunk(src: &[u8], out: &mut [u8]) -> Result<(), LzxError> {
                             return Err(LzxError::Corrupt);
                         }
                         let src_start = out_pos - off;
-                        for k in 0..match_len {
-                            out[out_pos + k] = out[src_start + k];
+                        if off >= match_len {
+                            out.copy_within(src_start..src_start + match_len, out_pos);
+                        } else if off == 1 {
+                            let b = out[src_start];
+                            out[out_pos..out_pos + match_len].fill(b);
+                        } else {
+                            for k in 0..match_len {
+                                out[out_pos + k] = out[src_start + k];
+                            }
                         }
                         out_pos += match_len;
                     }
@@ -557,6 +587,8 @@ pub fn decompress_chunk(src: &[u8], out: &mut [u8]) -> Result<(), LzxError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::vec;
+    use alloc::vec::Vec;
 
     #[test]
     fn bitreader_hufftable_and_undo_e8_edge_cases() {
@@ -580,9 +612,9 @@ mod tests {
         assert_eq!(br_empty.align_for_uncompressed(), Err(LzxError::Truncated));
 
         // `HuffTable::build`: reject length > 16, Kraft overflow, and empty table decode.
-        assert_eq!(HuffTable::build(&[17]).err(), Some(LzxError::Corrupt));
-        assert_eq!(HuffTable::build(&[1, 1, 1]).err(), Some(LzxError::Corrupt));
-        let empty = HuffTable::build(&[0, 0]).unwrap();
+        assert_eq!(MainHuff::build(&[17]).err(), Some(LzxError::Corrupt));
+        assert_eq!(MainHuff::build(&[1, 1, 1]).err(), Some(LzxError::Corrupt));
+        let empty = MainHuff::build(&[0, 0]).unwrap();
         let mut br_e = BitReader::new(&[0, 0]);
         assert_eq!(empty.decode(&mut br_e), Err(LzxError::Corrupt));
 
@@ -592,13 +624,13 @@ mod tests {
             *slot = (i + 1) as u8;
         }
         lens[11] = 11;
-        let tbl = HuffTable::build(&lens).unwrap();
+        let tbl = MainHuff::build(&lens).unwrap();
         // Code for sym 10 (len 11) is 0b111_1111_1110 (0xFFC0); sym 11 is 0b111_1111_1111 (0xFFE0).
         let mut br_slow = BitReader::new(&[0xC0, 0xFF]);
         assert_eq!(tbl.decode(&mut br_slow), Ok(10));
         // Incomplete table leaves 0b111_1111_1111 unmapped -> Corrupt.
         lens[11] = 0;
-        let tbl_inc = HuffTable::build(&lens).unwrap();
+        let tbl_inc = MainHuff::build(&lens).unwrap();
         let mut br_bad = BitReader::new(&[0xFF, 0xFF]);
         assert_eq!(tbl_inc.decode(&mut br_bad), Err(LzxError::Corrupt));
 

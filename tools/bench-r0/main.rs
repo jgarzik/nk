@@ -5,7 +5,7 @@
 //! floating-point math). Driven by `tools/bench_r0.py` via `make bench-r0`.
 
 use core::hint::black_box;
-use nk_boot_logic::logic::firmware::{block_ram_kind, page_ram_kind};
+use nk_boot_logic::logic::firmware::RamMap;
 use nk_boot_logic::logic::wim::lzx;
 use nk_lib::bootinfo::{EFI_BOOT_DATA, EFI_CONVENTIONAL, EFI_MMIO, EFI_RESERVED};
 use nk_lib::kcore::{Held, IrqlStack, TicketLock, counter_to_time};
@@ -384,14 +384,15 @@ fn bench_boot_logic() {
         }
     }
     run_bench("host.boot.mmap_block_and_page_kind", 20, || {
+        let ram_map = RamMap::from_uefi(&map, 48);
         let mut acc = 0usize;
         for blk in 0..1024u64 {
-            let kind = block_ram_kind(&map, 48, blk << 21, 1 << 21);
+            let kind = ram_map.block_ram_kind(blk << 21, 1 << 21);
             acc += kind as usize;
         }
         // Mixed block at 0x00F0_0000..0x0110_0000 (straddles conventional + BS + reserved).
         for pg in 0..512u64 {
-            let kind = page_ram_kind(&map, 48, (7 << 21) + (pg << 12));
+            let kind = ram_map.page_ram_kind((7 << 21) + (pg << 12));
             acc += kind as usize;
         }
         black_box(acc);

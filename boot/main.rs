@@ -23,7 +23,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use logic::firmware::{BlockRam, block_ram_kind, page_ram_kind, ram_top, windows_time};
+use logic::firmware::{BlockRam, RamMap, windows_time};
 use logic::wim;
 use nk_lib::bootinfo::{
     BOOT_FLAG_FLAT, BOOT_FLAG_RAMDISK, BOOT_FLAG_WINPE, BootInfo, FirmwareUse, HHDM_BASE,
@@ -517,7 +517,8 @@ fn build_tables(
         .map(Pa::new)
         .or_else(|| t.alloc_table())
         .ok_or("out of memory for page tables")?;
-    let top = arch::map_top(ram_top(map, desc_size))
+    let ram_map = RamMap::from_uefi(map, desc_size);
+    let top = arch::map_top(ram_map.ram_top())
         .checked_next_multiple_of(BLOCK_2M)
         .ok_or("physical memory map overflows 2 MiB alignment")?;
     let fail = |_| "cannot build page tables";
@@ -528,7 +529,7 @@ fn build_tables(
     // mapped cached RW.
     for block in (0..top).step_by(usize_from_u64(BLOCK_2M)) {
         let block_pa = Pa::new(block);
-        match block_ram_kind(map, desc_size, block, BLOCK_2M) {
+        match ram_map.block_ram_kind(block, BLOCK_2M) {
             BlockRam::AllRam => {
                 pt::map(&mut t, arch, root, HHDM_BASE + block, block_pa, 1, Prot::RW)
                     .map_err(fail)?;
@@ -551,7 +552,7 @@ fn build_tables(
             }
             BlockRam::Mixed => {
                 for page in (block..block + BLOCK_2M).step_by(4096) {
-                    let prot = match page_ram_kind(map, desc_size, page) {
+                    let prot = match ram_map.page_ram_kind(page) {
                         BlockRam::AllRam => Prot::RW,
                         // Normal Non-Cacheable on arm64: avoids speculative WB
                         // cache fills while permitting unaligned firmware/ACPI
