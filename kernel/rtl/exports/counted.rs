@@ -343,14 +343,16 @@ pub(crate) unsafe extern "C" fn RtlDuplicateUnicodeString(
     if destination.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    let header = (!source.is_null()).then(|| {
+    // Read once: in user memory it can change, and the block allocated for
+    // one length would be too small for another.
+    let source = (!source.is_null()).then(|| {
         // SAFETY: caller guarantees non-null `source` points to a valid `UNICODE_STRING`.
-        let src = unsafe { source.read_unaligned() };
-        Header {
-            length: src.Length,
-            maximum: src.MaximumLength,
-            buffer_is_null: src.Buffer.is_null(),
-        }
+        unsafe { source.read_unaligned() }
+    });
+    let header = source.as_ref().map(|source| Header {
+        length: source.Length,
+        maximum: source.MaximumLength,
+        buffer_is_null: source.Buffer.is_null(),
     });
     let (length, maximum) = match counted::duplicate(flags, header) {
         Ok(lengths) => lengths,
@@ -363,12 +365,12 @@ pub(crate) unsafe extern "C" fn RtlDuplicateUnicodeString(
         if to.is_null() {
             return STATUS_NO_MEMORY;
         }
-        if length != 0 {
-            // SAFETY: `length != 0` implies `source` was non-null and valid.
-            let from = unsafe { Wide::of(source) };
-            for at in 0..from.len() {
+        if let Some(source) = source {
+            for at in 0..usize::from(length) / 2 {
+                // SAFETY: the source's buffer holds its `Length`, `length`.
+                let unit = unsafe { source.Buffer.wrapping_add(at).read_unaligned() };
                 // SAFETY: `to` is a fresh pool block of `maximum >= length` bytes.
-                unsafe { to.wrapping_add(at).write(from.unit(at)) };
+                unsafe { to.wrapping_add(at).write(unit) };
             }
         }
         if maximum > length {
