@@ -557,8 +557,7 @@ pub(crate) unsafe fn wait_objects_as(
             if old == irql::PASSIVE_LEVEL {
                 // Temporarily drop from `DISPATCH_LEVEL` to `APC_LEVEL` to
                 // deliver a kernel APC inside the wait loop, then raise back.
-                // SAFETY: `old == PASSIVE_LEVEL`, so dropping to `APC_LEVEL` is valid here.
-                unsafe { arch::set_irql(nk_ntabi::pcr::APC_LEVEL) };
+                irql::lower(nk_ntabi::pcr::APC_LEVEL);
                 super::apc::deliver();
                 // SAFETY: returning to `DISPATCH_LEVEL` for the wait loop.
                 unsafe { arch::set_irql(irql::DISPATCH_LEVEL) };
@@ -574,8 +573,7 @@ pub(crate) unsafe fn wait_objects_as(
     };
     // SAFETY: `me` is the running thread.
     unsafe { thread::set_wait_status(me, status) };
-    // SAFETY: restoring IRQL saved on entry to `wait`.
-    unsafe { arch::set_irql(old) };
+    irql::lower(old);
     status
 }
 

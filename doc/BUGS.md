@@ -127,22 +127,6 @@ faults. What Windows sends, and when, was not measured.
 
 ## Threads
 
-### A woken thread can leave before the request that woke it is finished
-
-`x86_64-win10-ntfs` can stop while `hidusb.sys` starts, with
-`ke::object::satisfy: bad wait entry`. The event of a request from
-`IoBuildDeviceIoControlRequest` is on `hidusb.sys`' stack. A driver's
-completion routine sets that event at `DISPATCH_LEVEL`, and NK sets it again
-when `IopCompleteRequest` runs in the thread. `thread::make_ready` lets another
-processor run the thread at once, so its wait can return, and the frame that
-holds the event be reused, before `io::irp::finish` has queued that APC, which
-then signals whatever is there now. In most boots the APC arrives after the
-wait has returned but while the frame is still whole.
-
-A thread woken at `DISPATCH_LEVEL` or above probably has to stay off every
-processor until the waking one lowers its IRQL: the APC is queued by then and
-runs before the wait returns. What Windows does here is to be measured first.
-
 ### Windows refuses some stack pointers in `NtSetContextThread`
 
 In a PowerShell process Windows 10 19045 refused, with

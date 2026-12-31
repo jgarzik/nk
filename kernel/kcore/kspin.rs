@@ -72,8 +72,12 @@ pub(super) fn set_irql(new: KIRQL, raising: bool) -> KIRQL {
     } else if !raising && new > old {
         crate::debug::verify(format_args!("IRQL lowered from {old} up to {new}"));
     }
-    // SAFETY: driver-facing `KeRaiseIrql`/`KeLowerIrql` already ran verify checks above.
-    unsafe { crate::arch::set_irql(new) };
+    if !raising && old >= irql::DISPATCH_LEVEL && new < irql::DISPATCH_LEVEL {
+        irql::lower_below_dispatch(new);
+    } else {
+        // SAFETY: driver-facing `KeRaiseIrql`/`KeLowerIrql` already ran verify checks above.
+        unsafe { crate::arch::set_irql(new) };
+    }
     old
 }
 

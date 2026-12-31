@@ -237,6 +237,10 @@ pub(crate) struct Thread {
     /// Interrupt-time timestamp when this thread was last enqueued on a ready
     /// queue, used for anti-starvation aging boosts.
     ready_since: crate::lib::kcore::LockedCell<u64, ReadyLock>,
+    /// Intrusive next pointer while this thread sits on a processor's
+    /// `deferred_ready` list (owned exclusively by the waking CPU with
+    /// interrupts masked until detached by `flush_deferred_ready`).
+    deferred_next: core::cell::UnsafeCell<*mut Thread>,
     /// Intrusive circular sentinel head of in-flight IRPs owned by this thread
     /// (`IRP.ThreadListEntry`), guarded at `Rank::ThreadIrps`.
     irp_list: SpinLock<object::object::Opaque<nk_ntabi::ke::LIST_ENTRY>>,
@@ -1317,6 +1321,13 @@ pub(crate) struct Dispatcher {
     age_ticks: crate::lib::kcore::OwnerCell<u32, super::percpu::ThisCpu>,
     /// Set by `tick()` when the dispatcher should scan for starved ready threads.
     age_wanted: crate::lib::kcore::OwnerCell<bool, super::percpu::ThisCpu>,
+    /// Head of this processor's FIFO deferred-ready list for threads woken at
+    /// `>= DISPATCH_LEVEL`. Mutated only on this processor with interrupts
+    /// masked and peeked lock-free before lowering IRQL below `DISPATCH_LEVEL`.
+    // ATOMIC(protocol(Lock-Free Context Switch)): per-CPU deferred ready list head
+    deferred_head: AtomicPtr<Thread>,
+    /// Tail of this processor's FIFO deferred-ready list.
+    deferred_tail: crate::lib::kcore::OwnerCell<*mut Thread, super::percpu::ThisCpu>,
 }
 
 impl Dispatcher {
@@ -1330,6 +1341,8 @@ impl Dispatcher {
             switch_wanted: AtomicBool::new(false),
             age_ticks: crate::lib::kcore::OwnerCell::new(0),
             age_wanted: crate::lib::kcore::OwnerCell::new(false),
+            deferred_head: AtomicPtr::new(core::ptr::null_mut()),
+            deferred_tail: crate::lib::kcore::OwnerCell::new(core::ptr::null_mut()),
         }
     }
 }
@@ -1981,6 +1994,7 @@ fn allocate(
             entry,
             argument,
             wake_link: core::cell::UnsafeCell::new(core::ptr::null_mut()),
+            deferred_next: core::cell::UnsafeCell::new(core::ptr::null_mut()),
             segments_state: crate::lib::kcore::OwnerCell::new(StackSegments::new()),
             xstate_buf: object::object::Opaque::zeroed(),
             active_ef: crate::lib::kcore::OwnerCell::new(0),
@@ -3027,14 +3041,24 @@ pub(crate) fn sleep() {
     dispatch(Leaving::Wait);
 }
 
-/// Put `thread` at the back of a processor's queue for its priority, and
-/// have that processor reconsider what it runs.
+/// Whether this processor has threads waiting in its deferred-ready list.
+#[inline]
+pub(super) fn has_deferred_ready() -> bool {
+    !arch::percpu()
+        .dispatcher()
+        .deferred_head
+        .load(Ordering::Relaxed)
+        .is_null()
+}
+
+/// Immediately enqueue `thread` onto its chosen processor's ready queue and
+/// notify that processor.
 ///
 /// # Safety
 /// `thread` is live, on no queue, and not running (or about to stop:
 /// `swap_busy` set).
-pub(crate) unsafe fn make_ready(thread: *mut Thread) {
-    // May already be above `DISPATCH_LEVEL` when called from an ISR.
+unsafe fn publish_ready(thread: *mut Thread) {
+    // May already be above `DISPATCH_LEVEL` when called from an ISR or flush.
     let _irql =
         (irql::current() < irql::DISPATCH_LEVEL).then(|| irql::raise_to(irql::DISPATCH_LEVEL));
     // SAFETY: caller guarantees `thread` is live and on no queue.
@@ -3074,6 +3098,86 @@ pub(crate) unsafe fn make_ready(thread: *mut Thread) {
         arch::ipi_send(processor);
     }
     drop(_irql);
+}
+
+/// Publish every thread deferred on this processor while it was at
+/// `>= DISPATCH_LEVEL`. Called at `DISPATCH_LEVEL` with interrupts enabled
+/// and no spinlocks held.
+pub(super) fn flush_deferred_ready() {
+    let dispatcher = arch::percpu().dispatcher();
+    loop {
+        let head = {
+            let irq = arch::InterruptsOff::new();
+            let head = dispatcher
+                .deferred_head
+                .swap(core::ptr::null_mut(), Ordering::Relaxed);
+            if !head.is_null() {
+                dispatcher.deferred_tail.set(&irq, core::ptr::null_mut());
+            }
+            head
+        };
+        if head.is_null() {
+            return;
+        }
+        let mut cur = head;
+        while !cur.is_null() {
+            // SAFETY: `cur` is a live `Thread` on this CPU's detached deferred list.
+            let slot = unsafe { (*cur).deferred_next.get() };
+            // SAFETY: `slot` is exclusively owned by this CPU until `publish_ready`.
+            let next = unsafe { slot.read() };
+            // SAFETY: clear link before publishing `cur` to another CPU.
+            unsafe { slot.write(core::ptr::null_mut()) };
+            // SAFETY: `cur` is live, on no queue, and not running.
+            unsafe { publish_ready(cur) };
+            cur = next;
+        }
+    }
+}
+
+/// Put `thread` on its target processor's ready queue (immediately when below
+/// `DISPATCH_LEVEL`, or deferred on this processor's FIFO `deferred_ready`
+/// list while at `>= DISPATCH_LEVEL` until IRQL drops below `DISPATCH_LEVEL`,
+/// the current DPC returns, or this processor switches threads).
+///
+/// Deferring wakes at `>= DISPATCH_LEVEL` ensures a driver completion routine
+/// that sets an event at `DISPATCH_LEVEL` cannot let the woken thread resume
+/// on another CPU and unwind its stack frame before `io::irp::finish` queues
+/// the completion special kernel APC.
+///
+/// # Safety
+/// `thread` is live, on no queue, and not running (or about to stop:
+/// `swap_busy` set).
+pub(crate) unsafe fn make_ready(thread: *mut Thread) {
+    if irql::current() >= irql::DISPATCH_LEVEL {
+        let dispatcher = arch::percpu().dispatcher();
+        let notify = {
+            let irq = arch::InterruptsOff::new();
+            // SAFETY: caller guarantees `thread` is live and on no queue.
+            let thread_slot = unsafe { (*thread).deferred_next.get() };
+            // SAFETY: caller exclusively owns `thread` until published.
+            unsafe { thread_slot.write(core::ptr::null_mut()) };
+            let tail = dispatcher.deferred_tail.get(&irq);
+            let was_empty = tail.is_null();
+            if was_empty {
+                dispatcher.deferred_head.store(thread, Ordering::Relaxed);
+            } else {
+                // SAFETY: `tail` is the live last node on this CPU's deferred list.
+                let tail_slot = unsafe { (*tail).deferred_next.get() };
+                // SAFETY: interrupts are masked on the owning CPU.
+                unsafe { tail_slot.write(thread) };
+            }
+            dispatcher.deferred_tail.set(&irq, thread);
+            was_empty && !super::dpc::running()
+        };
+        if notify {
+            // Ensure even a WDK driver that lowers `CR8` inline without calling
+            // `KeLowerIrql` triggers a `DISPATCH_LEVEL` interrupt to flush.
+            arch::self_interrupt(arch::DPC.0);
+        }
+        return;
+    }
+    // SAFETY: per caller contract.
+    unsafe { publish_ready(thread) };
 }
 
 /// Whether this processor has been asked to reconsider what it runs.
@@ -3177,6 +3281,7 @@ fn dispatch(leaving: Leaving) {
             ));
         }
     }
+    flush_deferred_ready();
     let me = current();
     let dispatcher = arch::percpu().dispatcher();
     let age_due = {
@@ -3366,7 +3471,7 @@ fn dispatch(leaving: Leaving) {
     if leaving == Leaving::Move {
         // SAFETY: `me` is on no queue and about to stop: `swap_busy` is
         // set, so the processor that takes it waits for the switch.
-        unsafe { make_ready(me) };
+        unsafe { publish_ready(me) };
     } else if !leaving.stops() && !idle_thread {
         // This thread is waiting now; a processor with nothing to do
         // may take it.
@@ -3671,8 +3776,7 @@ fn finish_affinity_change(affinity: Option<GroupAffinity>, old: u8) {
             }
         }
     }
-    // SAFETY: restoring IRQL saved by `hold_processor` after affinity transition.
-    unsafe { arch::set_irql(old) };
+    irql::lower(old);
 }
 
 /// Restrict the calling thread's system affinity to `given`, returning
@@ -3873,7 +3977,8 @@ pub(crate) fn idle_loop() -> ! {
         let mask = arch::interrupts_off();
         if let Some(ready) = dispatcher.ready.try_lock() {
             let halt = ready.queues.highest().is_none()
-                && !dispatcher.switch_wanted.load(Ordering::Acquire);
+                && !dispatcher.switch_wanted.load(Ordering::Acquire)
+                && !has_deferred_ready();
             drop(ready);
             if halt {
                 arch::wait_for_interrupt(mask);
@@ -3881,6 +3986,10 @@ pub(crate) fn idle_loop() -> ! {
             }
         }
         arch::interrupts_restore(mask);
+        if has_deferred_ready() {
+            let _d = irql::raise_to(irql::DISPATCH_LEVEL);
+            flush_deferred_ready();
+        }
     }
 }
 
