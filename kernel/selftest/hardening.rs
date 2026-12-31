@@ -77,6 +77,10 @@ fn run(r: &mut Report, _info: &BootInfo) {
             "system-view-and-decommit",
             x64::check_system_view_and_decommit,
         ),
+        (
+            "exports-that-read-user-memory",
+            x64::check_exports_that_read_user_memory,
+        ),
     ];
     for &(name, check) in checks {
         if let Err(why) = check() {
@@ -199,6 +203,331 @@ mod x64 {
             return Err("ZwAllocateVirtualMemory failed");
         }
         Ok(base.cast())
+    }
+
+    /// Routines a driver may call on user memory it has probed, inside
+    /// `__try`, called where a driver's imports lead: an export that is not
+    /// `leaf` turns SMAP on and stops the machine at the first read.
+    pub(super) fn check_exports_that_read_user_memory() -> Result<(), &'static str> {
+        type HeaderEx = unsafe extern "C" fn(u32, *mut c_void, u64, *mut *mut c_void) -> NTSTATUS;
+        type Validate = unsafe extern "C" fn(u32, *const UNICODE_STRING) -> NTSTATUS;
+        type Substring =
+            unsafe extern "C" fn(*const UNICODE_STRING, *const UNICODE_STRING, u8) -> *mut u16;
+        let import = |name: &[u8]| {
+            let address = crate::export::resolve(b"ntoskrnl.exe", name);
+            address.ok_or("a routine is not exported")
+        };
+        let header_ex = import(b"RtlImageNtHeaderEx")?;
+        let validate = import(b"RtlValidateUnicodeString")?;
+        let substring = import(b"RtlFindUnicodeSubstring")?;
+        // SAFETY: the export of that name has this signature.
+        let header_ex = unsafe { core::mem::transmute::<u64, HeaderEx>(header_ex) };
+        // SAFETY: as above.
+        let validate = unsafe { core::mem::transmute::<u64, Validate>(validate) };
+        // SAFETY: as above.
+        let substring = unsafe { core::mem::transmute::<u64, Substring>(substring) };
+        with_attached_proc(b"h-leaf.exe", |_proc| -> Result<(), &'static str> {
+            let page = alloc_user_buf(memory::PAGE_SIZE)?;
+            // SAFETY: the page is mapped, writable and zero.
+            unsafe {
+                page.cast::<[u8; 2]>().write(*b"MZ");
+                page.wrapping_add(0x3C).cast::<u32>().write(0x80);
+                page.wrapping_add(0x80).cast::<[u8; 4]>().write(*b"PE\0\0");
+            }
+            let mut header = core::ptr::null_mut();
+            // SAFETY: an image of a page, and a local for the result.
+            let status =
+                unsafe { header_ex(0, page.cast(), memory::PAGE_SIZE as u64, &raw mut header) };
+            if status != STATUS_SUCCESS || header != page.wrapping_add(0x80).cast() {
+                return Err("RtlImageNtHeaderEx did not find a user image's headers");
+            }
+            let text = page.wrapping_add(0x200).cast::<u16>();
+            let string = page.wrapping_add(0x100).cast::<UNICODE_STRING>();
+            // SAFETY: both lie within the page.
+            unsafe {
+                text.cast::<[u16; 2]>().write([0x61, 0x62]);
+                string.write(UNICODE_STRING {
+                    Length: 4,
+                    MaximumLength: 4,
+                    Buffer: text,
+                });
+            }
+            // SAFETY: a counted string in the page.
+            if unsafe { validate(0, string) } != STATUS_SUCCESS {
+                return Err("RtlValidateUnicodeString refused a user string");
+            }
+            // SAFETY: as above.
+            if unsafe { substring(string, string, 0) } != text {
+                return Err("RtlFindUnicodeSubstring did not find a user string");
+            }
+            call_on_user_memory(page)?;
+            fault_on_user_memory(page)
+        })?
+    }
+
+    /// A routine that must hold a copy of a user's data, or once did, and
+    /// what to call it with.
+    struct Faulting {
+        name: &'static str,
+        /// What fills the end of the page, over and over.
+        fill: [u8; 2],
+        args: [u64; 4],
+    }
+
+    /// Have routines read off the end of a user's page, in a driver's
+    /// `__try`: the driver must see the access violation, and nothing the
+    /// routine allocated may outlive it.
+    fn fault_on_user_memory(page: *mut u8) -> Result<(), &'static str> {
+        const TAIL: usize = 0x200;
+        const ROUNDS: usize = 16;
+        const DIGITS: [u8; 2] = *b"11";
+        const WIDE_DIGITS: [u8; 2] = [b'1', 0];
+        let tail = page.wrapping_add(memory::PAGE_SIZE - TAIL);
+        let (string, out) = (page as u64, page as u64 + 0x100);
+        let long = UNICODE_STRING {
+            Length: 2 * TAIL as u16,
+            MaximumLength: 2 * TAIL as u16,
+            Buffer: tail.cast(),
+        };
+        // SAFETY: the page is mapped and writable.
+        unsafe { page.cast::<UNICODE_STRING>().write(long) };
+        let image = tail as u64;
+        let cases = [
+            Faulting {
+                name: "RtlCharToInteger",
+                fill: DIGITS,
+                args: [tail as u64, 10, out, 0],
+            },
+            Faulting {
+                name: "RtlUnicodeStringToInt64",
+                fill: WIDE_DIGITS,
+                args: [string, 10, out, 0],
+            },
+            Faulting {
+                name: "RtlCompareAltitudes",
+                fill: WIDE_DIGITS,
+                args: [string, string, 0, 0],
+            },
+            Faulting {
+                name: "RtlHashUnicodeString",
+                fill: WIDE_DIGITS,
+                args: [string, 1, 0, out],
+            },
+            // Near enough the end for a name of the greatest length.
+            Faulting {
+                name: "RtlGetIntegerAtom",
+                fill: WIDE_DIGITS,
+                args: [tail as u64 + TAIL as u64 / 2, out, 0, 0],
+            },
+            // An image laid out as a file, whose section headers, none of
+            // which has the directory, run off the page.
+            Faulting {
+                name: "RtlImageDirectoryEntryToData",
+                fill: [0; 2],
+                args: [image, 0, 1, out],
+            },
+        ];
+        for case in &cases {
+            for at in 0..TAIL {
+                // SAFETY: the tail lies within the page.
+                unsafe { tail.wrapping_add(at).write(case.fill[at % 2]) };
+            }
+            if case.args[0] == image && case.fill == [0; 2] {
+                let put = |at: usize, value: u32| {
+                    // SAFETY: every offset below lies within the tail.
+                    unsafe { tail.wrapping_add(at).cast::<u32>().write(value) };
+                };
+                put(0, u32::from(u16::from_le_bytes(*b"MZ")));
+                put(0x3C, 0x40);
+                put(0x40, u32::from_le_bytes(*b"PE\0\0"));
+                put(0x44, 0x40 << 16 | 0x8664);
+                put(0x54, 240);
+                put(0x58, 0x20B);
+                put(0x58 + 108, 16);
+                put(0x58 + 120, 0x1000);
+                put(0x58 + 124, 0x30);
+            }
+            let address = crate::export::resolve(b"ntoskrnl.exe", case.name.as_bytes());
+            let call = (address.ok_or(case.name)?, case.args);
+            // The first round may allocate what stays, such as page tables.
+            let mut before = 0;
+            for round in 0..=ROUNDS {
+                // SAFETY: the routine takes the pointer, which outlives it.
+                let raised = unsafe {
+                    crate::kcore::seh::call(
+                        raises_access_violation as *const () as usize,
+                        [(&raw const call) as usize, 0, 0, 0],
+                        &crate::kcore::seh::Guard::Nothing,
+                    )
+                };
+                if raised == 0 {
+                    return Err(case.name);
+                }
+                if round == 0 {
+                    before = memory::pool::usage_excluding_workers().blocks;
+                }
+            }
+            let after = memory::pool::usage_excluding_workers().blocks;
+            if after >= before + ROUNDS {
+                kprintln!("hardening: {} left {} blocks", case.name, after - before);
+                return Err("a routine that faulted on user memory leaked its copy");
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether what `call` points at raises an access violation. Called in
+    /// a driver's role each time, for after an exception NK's own frames
+    /// go on without access to user memory.
+    extern "C" fn raises_access_violation(call: usize) -> usize {
+        let code = STATUS_ACCESS_VIOLATION as u32;
+        super::super::except::raises(call_faulting, call, code)
+            .is_ok()
+            .into()
+    }
+
+    /// The body of `fault_on_user_memory`'s `__try`: call the routine
+    /// `call` points at with its arguments.
+    extern "C" fn call_faulting(call: usize) {
+        type Any = unsafe extern "C" fn(u64, u64, u64, u64) -> u64;
+        // SAFETY: the caller passes a pointer to such a pair on its stack.
+        let (address, [a, b, c, d]) = unsafe { (call as *const (u64, [u64; 4])).read() };
+        // SAFETY: the export's parameters are the ones given, by `Any`'s
+        // convention.
+        let routine = unsafe { core::mem::transmute::<u64, Any>(address) };
+        // SAFETY: what the routine cannot read raises, into the `__try`.
+        unsafe { routine(a, b, c, d) };
+    }
+
+    /// Call each other routine whose data may be a user's with nothing but
+    /// pointers into `page`. That it returns is the proof; what it answers
+    /// is tested elsewhere, but for a few that show the calls are made right.
+    fn call_on_user_memory(page: *mut u8) -> Result<(), &'static str> {
+        /// Every parameter is an integer or a pointer and takes a register
+        /// or a stack slot of its own, whatever its size.
+        type Any = unsafe extern "C" fn(u64, u64, u64, u64, u64, u64, u64) -> u64;
+        // SAFETY: the page is mapped and writable.
+        unsafe { page.write_bytes(0, memory::PAGE_SIZE) };
+        let at = |offset: usize| page.wrapping_add(offset) as u64;
+        let put = |offset: usize, bytes: &[u8]| {
+            // SAFETY: every use below lies within the page.
+            unsafe {
+                page.wrapping_add(offset)
+                    .copy_from_nonoverlapping(bytes.as_ptr(), bytes.len());
+            }
+        };
+        let put_wide = |offset: usize, text: &str| {
+            for (i, unit) in text.encode_utf16().enumerate() {
+                put(offset + 2 * i, &unit.to_le_bytes());
+            }
+        };
+        let (v4, v4w, v6, v6w) = (at(0x000), at(0x020), at(0x040), at(0x050));
+        put(0x000, b"1.2.3.4");
+        put_wide(0x020, "1.2.3.4");
+        put(0x040, b"::1");
+        put_wide(0x050, "::1");
+        let (digits, word, wide) = (at(0x060), at(0x070), at(0x080));
+        put(0x060, b"123");
+        put(0x070, b"abc");
+        put_wide(0x080, "123");
+        // A counted string of the digits, and one with room for others.
+        let (counted, room) = (at(0x090), at(0x0A0));
+        put(0x090, &[6, 0, 6, 0]);
+        put(0x098, &wide.to_le_bytes());
+        put(0x0A0, &[0, 0, 0x40, 0]);
+        put(0x0A8, &at(0x100).to_le_bytes());
+        // A time and its fields: a day in 2001.
+        let (time, fields) = (at(0x0B0), at(0x0C0));
+        put(0x0B0, &0x01C0_7362_0000_0000_u64.to_le_bytes());
+        put(0x0C0, &[0xD1, 7, 1, 0, 1, 0]);
+        // S-1-5-18, and an array of it.
+        let (sid, sids) = (at(0x0D0), at(0x0E0));
+        put(0x0D0, &[1, 1, 0, 0, 0, 0, 0, 5, 18]);
+        put(0x0E0, &sid.to_le_bytes());
+        let guid = at(0x0F0);
+        // What the routines write, and the size of it.
+        let (out, more, size, vector) = (at(0x200), at(0x400), at(0x600), at(0x700));
+        let null = 0;
+        let calls: &[(&str, [u64; 7])] = &[
+            ("RtlComputeCrc32", [0, v4, 7, 0, 0, 0, 0]),
+            ("RtlCrc32", [v4, 7, 0, 0, 0, 0, 0]),
+            ("RtlCrc64", [v4, 7, 0, 0, 0, 0, 0]),
+            ("_strtoui64", [digits, out, 10, 0, 0, 0, 0]),
+            ("_strupr", [word, 0, 0, 0, 0, 0, 0]),
+            ("strtok_s", [word, digits, out, 0, 0, 0, 0]),
+            ("_wtoi", [wide, 0, 0, 0, 0, 0, 0]),
+            ("_wcslwr", [wide, 0, 0, 0, 0, 0, 0]),
+            ("_wcsupr", [wide, 0, 0, 0, 0, 0, 0]),
+            ("strncpy", [out, digits, 8, 0, 0, 0, 0]),
+            ("strncat", [out, digits, 8, 0, 0, 0, 0]),
+            ("wcsncpy", [out, wide, 8, 0, 0, 0, 0]),
+            ("vsprintf", [out, digits, more, 0, 0, 0, 0]),
+            ("_itoa_s", [7, out, 16, 10, 0, 0, 0]),
+            ("_i64tow_s", [7, out, 16, 10, 0, 0, 0]),
+            ("_ultow_s", [7, out, 16, 10, 0, 0, 0]),
+            ("RtlTimeToTimeFields", [time, out, 0, 0, 0, 0, 0]),
+            ("RtlTimeFieldsToTime", [fields, out, 0, 0, 0, 0, 0]),
+            ("RtlTimeToElapsedTimeFields", [time, out, 0, 0, 0, 0, 0]),
+            ("RtlSecondsSince1970ToTime", [7, out, 0, 0, 0, 0, 0]),
+            ("RtlTimeToSecondsSince1980", [time, out, 0, 0, 0, 0, 0]),
+            ("RtlSystemTimeToLocalTime", [time, out, 0, 0, 0, 0, 0]),
+            ("RtlIpv4AddressToStringA", [v4, out, 0, 0, 0, 0, 0]),
+            ("RtlIpv4AddressToStringW", [v4, out, 0, 0, 0, 0, 0]),
+            ("RtlIpv4AddressToStringExW", [v4, 0, out, size, 0, 0, 0]),
+            ("RtlIpv6AddressToStringA", [v6, out, 0, 0, 0, 0, 0]),
+            ("RtlIpv6AddressToStringW", [v6, out, 0, 0, 0, 0, 0]),
+            ("RtlIpv6AddressToStringExW", [v6, 0, 0, out, size, 0, 0]),
+            ("RtlIpv4StringToAddressA", [v4, 1, out, more, 0, 0, 0]),
+            ("RtlIpv4StringToAddressW", [v4w, 1, out, more, 0, 0, 0]),
+            ("RtlIpv4StringToAddressExW", [v4w, 1, more, out, 0, 0, 0]),
+            ("RtlIpv6StringToAddressA", [v6, out, more, 0, 0, 0, 0]),
+            ("RtlIpv6StringToAddressW", [v6w, out, more, 0, 0, 0, 0]),
+            ("RtlIpv6StringToAddressExW", [v6w, more, out, size, 0, 0, 0]),
+            ("RtlCharToInteger", [digits, 10, out, 0, 0, 0, 0]),
+            ("RtlInt64ToUnicodeString", [7, 10, room, 0, 0, 0, 0]),
+            ("RtlUnicodeStringToInt64", [counted, 10, out, null, 0, 0, 0]),
+            ("RtlIntegerToChar", [7, 10, 16, out, 0, 0, 0]),
+            ("RtlCompareAltitudes", [counted, counted, 0, 0, 0, 0, 0]),
+            ("RtlCopyLuid", [out, time, 0, 0, 0, 0, 0]),
+            ("RtlGenerateClass5Guid", [guid, digits, 3, out, 0, 0, 0]),
+            (
+                "RtlInitializeCorrelationVector",
+                [vector, 1, guid, 0, 0, 0, 0],
+            ),
+            ("RtlExtendCorrelationVector", [vector, 0, 0, 0, 0, 0, 0]),
+            ("RtlIncrementCorrelationVector", [vector, 0, 0, 0, 0, 0, 0]),
+            ("RtlCopySid", [68, out, sid, 0, 0, 0, 0]),
+            ("RtlEqualSid", [sid, sid, 0, 0, 0, 0, 0]),
+            ("RtlLengthSid", [sid, 0, 0, 0, 0, 0, 0]),
+            ("RtlValidSid", [sid, 0, 0, 0, 0, 0, 0]),
+            ("RtlInitializeSid", [out, sid + 2, 1, 0, 0, 0, 0]),
+            ("RtlSidHashInitialize", [sids, 1, out, 0, 0, 0, 0]),
+            (
+                "RtlCopySidAndAttributesArray",
+                [1, sids, 68, out, more, size, vector],
+            ),
+            ("RtlCopyLuidAndAttributesArray", [1, time, out, 0, 0, 0, 0]),
+        ];
+        for &(name, [a, b, c, d, e, f, g]) in calls {
+            put(0x600, &0x40_u32.to_le_bytes());
+            let address = crate::export::resolve(b"ntoskrnl.exe", name.as_bytes());
+            let address = address.ok_or(name)?;
+            // SAFETY: the export's parameters are the ones given, by `Any`'s
+            // convention.
+            let routine = unsafe { core::mem::transmute::<u64, Any>(address) };
+            // SAFETY: every pointer is into the page, with room for what the
+            // routine reads and writes.
+            let answer = unsafe { routine(a, b, c, d, e, f, g) };
+            let expected = match name {
+                "_wtoi" | "_strtoui64" => 123,
+                "RtlLengthSid" => 12,
+                _ => continue,
+            };
+            if answer as u32 != expected {
+                return Err(name);
+            }
+        }
+        Ok(())
     }
 
     /// 1. Finding 1 + Cut #6: PreviousMode enforcement on security, registry,

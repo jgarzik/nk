@@ -6,7 +6,7 @@
 
 #![allow(non_snake_case)]
 
-use core::sync::atomic::AtomicU32;
+use core::sync::atomic::{AtomicU32, AtomicU64};
 use nk_ntabi::rtl::{RTL_BITMAP, RTL_BITMAP_EX};
 
 pub(super) mod adapter {
@@ -108,6 +108,26 @@ pub(super) mod adapter {
             // SAFETY: `RawBits64::new` guarantees `ptr` covers `len_words` writable words.
             unsafe { self.ptr.wrapping_add(index).write_unaligned(value) }
         }
+
+        fn byte64(&self, index: usize) -> u8 {
+            assert!(
+                index / 8 < self.len_words,
+                "bitmap::RawBits64::byte64 index {index} out of bounds for {} words",
+                self.len_words
+            );
+            // SAFETY: `RawBits64::new` guarantees `ptr` covers `len_words` words.
+            unsafe { self.ptr.cast::<u8>().wrapping_add(index).read() }
+        }
+
+        fn set_byte64(&mut self, index: usize, value: u8) {
+            assert!(
+                index / 8 < self.len_words,
+                "bitmap::RawBits64::set_byte64 index {index} out of bounds for {} words",
+                self.len_words
+            );
+            // SAFETY: `RawBits64::new` guarantees `ptr` covers `len_words` writable words.
+            unsafe { self.ptr.cast::<u8>().wrapping_add(index).write(value) }
+        }
     }
 }
 
@@ -154,6 +174,18 @@ pub(super) unsafe fn atomic<'a>(header: *const RTL_BITMAP, index: usize) -> &'a 
     // SAFETY: caller guarantees `buf` is `u32`-aligned and covers `index`; an atomic
     // may be accessed concurrently while referenced.
     unsafe { AtomicU32::from_ptr(buf.wrapping_add(index)) }
+}
+
+/// The `index`th 64-bit word of the bitmap at `header`, as an atomic.
+///
+/// # Safety
+/// As [`atomic`], for 64-bit words.
+pub(super) unsafe fn atomic_ex<'a>(header: *const RTL_BITMAP_EX, index: usize) -> &'a AtomicU64 {
+    // SAFETY: caller guarantees `header` is an initialised `RTL_BITMAP_EX`.
+    let buffer = unsafe { header.read_unaligned() }.Buffer;
+    // SAFETY: caller guarantees the buffer is aligned and covers `index`; an
+    // atomic may be accessed concurrently while referenced.
+    unsafe { AtomicU64::from_ptr(buffer.wrapping_add(index)) }
 }
 
 /// Helper to construct a bounds-checked [`RawBits64`] from an `RTL_BITMAP_EX` header.

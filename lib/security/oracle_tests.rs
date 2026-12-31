@@ -171,3 +171,25 @@ fn every_security_routine_answers_as_windows_did() {
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+/// The SID-hash lines of `oracle/user/rtl-more.txt`, whose other lines
+/// `lib/rtl` and `lib/pe` answer.
+#[test]
+fn a_sid_hash_is_as_windows_made_it() {
+    let transcript = include_str!("../../oracle/user/rtl-more.txt");
+    let mut lines = 0;
+    for line in transcript.lines() {
+        let Some(line) = line.strip_prefix("sid_hash ") else {
+            continue;
+        };
+        let (sids, windows) = line.split_once(" = ").unwrap();
+        let last = sids.split(',').filter(|&sid| sid != "-").map(|sid| {
+            let number = sid.rsplit('-').next().unwrap();
+            number.parse::<u32>().unwrap() as u8
+        });
+        let table: Vec<String> = sid::hash(last).iter().map(|w| format!("{w:x}")).collect();
+        assert_eq!(windows.rsplit(' ').next(), Some(table.join(",").as_str()));
+        lines += 1;
+    }
+    assert_eq!(lines, 3);
+}

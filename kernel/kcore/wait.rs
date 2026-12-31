@@ -176,7 +176,7 @@ fn alertable_wait_over(me: &thread::Thread) {
 /// `target`'s `apc_lock` (`Rank::Apc` = 217) in ascending lock-rank order so
 /// the `MISC_FLAG_ALERTABLE`/`WAIT_MODE` check, active user-APC queue check,
 /// `UserApcPendingAll` store, and `WaitRegister::claim` are serialized with
-/// `alertable_wait_begins`, `alertable_wait_over`, `KeRemoveQueueApc`, and
+/// `alertable_wait_begins`, `alertable_wait_over`, `apc::take_back`, and
 /// `pop_user_apc`. Returns whether `target` was claimed asleep and requires
 /// `thread::make_ready`.
 ///
@@ -1704,7 +1704,7 @@ mod embedded_tests {
         /// Dummy normal routine so `KeInitializeApc` initializes a real `UserMode` APC.
         ///
         /// # Safety
-        /// Never invoked in this test; removed via `KeRemoveQueueApc`.
+        /// Never invoked in this test; removed via `apc::take_back`.
         unsafe extern "C" fn dummy_user_apc(
             _: *mut core::ffi::c_void,
             _: *mut core::ffi::c_void,
@@ -1791,7 +1791,7 @@ mod embedded_tests {
         // `interrupt_for_user_apc` (e.g. a late handoff after removal) must
         // NOT interrupt a new alertable UserMode wait.
         // SAFETY: `apc` was initialized and queued for `me` above.
-        let removed = unsafe { crate::kcore::exports::KeRemoveQueueApc(&raw mut apc) } != 0;
+        let removed = unsafe { crate::kcore::apc::take_back(&raw mut apc) };
         drop(old);
         let _ = crate::kcore::apc::pop_user_apc();
         let old2 = irql::raise_to(irql::DISPATCH_LEVEL);

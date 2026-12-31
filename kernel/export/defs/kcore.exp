@@ -73,7 +73,6 @@ impl unsafe KeExpandKernelStackAndCalloutEx(crate::kcore::expand::ExpandStackCal
 impl unsafe KeInitializeApc(*mut nk_ntabi::ke::KAPC, *mut crate::kcore::thread::Thread, u32, Option<nk_ntabi::ke::PKKERNEL_ROUTINE>, Option<nk_ntabi::ke::PKRUNDOWN_ROUTINE>, Option<nk_ntabi::ke::PKNORMAL_ROUTINE>, i8, *mut core::ffi::c_void) => kcore::exports::KeInitializeApc
 impl unsafe KeInsertQueueApc(*mut nk_ntabi::ke::KAPC, *mut core::ffi::c_void, *mut core::ffi::c_void, i32) -> u8 => kcore::exports::KeInsertQueueApc
 impl safe KeLeaveGuardedRegion() => export::shims::KeLeaveGuardedRegion
-impl unsafe KeRemoveQueueApc(*mut nk_ntabi::ke::KAPC) -> u8 => kcore::exports::KeRemoveQueueApc
 impl <=APC unsafe KeDelayExecutionThread(i8, u8, *const i64) -> i32 => kcore::exports::KeDelayExecutionThread
 impl safe KeEnterCriticalRegion() => export::shims::KeEnterCriticalRegion
 impl unsafe KeInitializeEvent(*mut nk_ntabi::ke::KEVENT, u32, u8) => kcore::exports::KeInitializeEvent

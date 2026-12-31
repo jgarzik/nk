@@ -67,3 +67,5 @@ partial svc ZwManagePartition => syscall::zw_export::ZwManagePartition
 impl <=DISPATCH safe MmMapIoSpace(i64, usize, u32) -> *mut core::ffi::c_void => memory::exports::MmMapIoSpace
 impl safe MmSetPermanentCacheAttribute(i64, usize, u32) -> nk_ntabi::status::NTSTATUS => memory::exports::MmSetPermanentCacheAttribute
 impl unsafe MmForceSectionClosedEx(*mut nk_ntabi::io::SECTION_OBJECT_POINTERS, u32) -> u8 => memory::exports::MmForceSectionClosedEx
+impl svc NtAllocateVirtualMemory => syscall::nt_export::NtAllocateVirtualMemory
+impl svc ZwLockVirtualMemory => syscall::zw_export::ZwLockVirtualMemory

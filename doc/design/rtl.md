@@ -22,9 +22,10 @@ glue live in `kernel/rtl/`.
   `RtlIsNameInExpression` use a bounded 4 KiB stack-allocated NFA instead of
   recursive backtracking or heap allocation — immune to exponential blowup on
   `*?*?*` patterns and never raising OOM.
-- **Byte-granular bitmaps:** `RTL_BITMAP` mutators touch only the exact bytes
-  or words containing the target run, preserving Windows' guarantee that
-  independent locks can guard disjoint ranges of one bitmap.
+- **Byte-granular bitmaps:** `RTL_BITMAP` and `RTL_BITMAP_EX` mutators touch
+  only the exact bytes or words containing the target run, preserving Windows'
+  guarantee that independent locks can guard disjoint ranges of one bitmap.
+  `RtlSetBitEx` and `RtlClearBitEx` write a whole 64-bit word, as Windows does.
 - **Strings, case folding, and FAT names:** Case-insensitive comparisons use
   Windows' exact upcase table (single-byte Windows-1252 / OEM-437).
   `FsRtlIsFatDbcsLegal` handles both bare filenames and backslash-delimited

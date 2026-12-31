@@ -343,14 +343,16 @@ pub(crate) unsafe extern "C" fn RtlDuplicateUnicodeString(
     if destination.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    let header = (!source.is_null()).then(|| {
+    // Read once: in user memory it can change, and the block allocated for
+    // one length would be too small for another.
+    let source = (!source.is_null()).then(|| {
         // SAFETY: caller guarantees non-null `source` points to a valid `UNICODE_STRING`.
-        let src = unsafe { source.read_unaligned() };
-        Header {
-            length: src.Length,
-            maximum: src.MaximumLength,
-            buffer_is_null: src.Buffer.is_null(),
-        }
+        unsafe { source.read_unaligned() }
+    });
+    let header = source.as_ref().map(|source| Header {
+        length: source.Length,
+        maximum: source.MaximumLength,
+        buffer_is_null: source.Buffer.is_null(),
     });
     let (length, maximum) = match counted::duplicate(flags, header) {
         Ok(lengths) => lengths,
@@ -363,12 +365,12 @@ pub(crate) unsafe extern "C" fn RtlDuplicateUnicodeString(
         if to.is_null() {
             return STATUS_NO_MEMORY;
         }
-        if length != 0 {
-            // SAFETY: `length != 0` implies `source` was non-null and valid.
-            let from = unsafe { Wide::of(source) };
-            for at in 0..from.len() {
+        if let Some(source) = source {
+            for at in 0..usize::from(length) / 2 {
+                // SAFETY: the source's buffer holds its `Length`, `length`.
+                let unit = unsafe { source.Buffer.wrapping_add(at).read_unaligned() };
                 // SAFETY: `to` is a fresh pool block of `maximum >= length` bytes.
-                unsafe { to.wrapping_add(at).write(from.unit(at)) };
+                unsafe { to.wrapping_add(at).write(unit) };
             }
         }
         if maximum > length {
@@ -749,23 +751,17 @@ pub(crate) unsafe extern "C" fn RtlCharToInteger(
     if string.is_null() || value.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    let mut units = alloc::vec::Vec::new();
-    let mut p = string;
-    while units.len() < usize::from(u16::MAX / 2) {
-        // SAFETY: per the contract.
-        let b = unsafe { p.read() };
-        if b == 0 {
-            break;
-        }
-        units.push(u16::from(b));
-        p = p.wrapping_add(1);
-    }
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "units.len() is bounded by u16::MAX / 2"
-    )]
-    let byte_len = (units.len() * 2) as u16;
-    match convert::unicode_to_integer(byte_len, units.into_iter(), base) {
+    // Read where it lies: a read of user memory can raise.
+    let units = (0..)
+        .map(|at| {
+            // SAFETY: no unit past the terminator is asked for.
+            unsafe { string.wrapping_add(at).read() }
+        })
+        .take_while(|&unit| unit != 0)
+        .map(u16::from);
+    // Only whether the string is empty matters of its length.
+    let byte_len = if units.clone().next().is_some() { 2 } else { 0 };
+    match convert::unicode_to_integer(byte_len, units, base) {
         Some(v) => {
             // SAFETY: checked non-null; per the contract.
             unsafe { value.write_unaligned(v) };
@@ -854,7 +850,7 @@ pub(crate) unsafe extern "C" fn RtlSecondsSince1970ToTime(elapsed_seconds: u32, 
 }
 
 /// [`RtlSystemTimeToLocalTime`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-rtlsystemtimetolocaltime):
-/// convert UTC system time to local time (NK runs UTC, bias 0).
+/// `ExSystemTimeToLocalTime` with a status.
 ///
 /// # Safety
 /// `system_time` is readable and `local_time` is writable.
@@ -863,9 +859,9 @@ pub(crate) unsafe extern "C" fn RtlSystemTimeToLocalTime(
     local_time: *mut i64,
 ) -> NTSTATUS {
     // SAFETY: caller guarantees `system_time` is readable.
-    let val = unsafe { system_time.read_unaligned() };
+    let utc = unsafe { system_time.read_unaligned() };
     // SAFETY: caller guarantees `local_time` is writable.
-    unsafe { local_time.write_unaligned(val) };
+    unsafe { local_time.write_unaligned(crate::executive::timezone::local_time(utc)) };
     STATUS_SUCCESS
 }
 
@@ -888,4 +884,68 @@ pub(crate) unsafe extern "C" fn RtlQueryPackageIdentity(
         unsafe { packaged.write_unaligned(0) };
     }
     STATUS_NOT_FOUND
+}
+
+/// [`RtlTimeToSecondsSince1980`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-rtltimetosecondssince1980).
+///
+/// # Safety
+/// `time` is readable and `elapsed_seconds` writable.
+pub(crate) unsafe extern "C" fn RtlTimeToSecondsSince1980(
+    time: *const i64,
+    elapsed_seconds: *mut u32,
+) -> u8 {
+    // SAFETY: per the contract.
+    let Some(seconds) = convert::seconds_since_1980(unsafe { time.read_unaligned() }) else {
+        return 0;
+    };
+    // SAFETY: per the contract.
+    unsafe { elapsed_seconds.write_unaligned(seconds) };
+    1
+}
+
+/// `RtlValidateUnicodeString` (`ntstrsafe.h`'s counterpart in the kernel,
+/// imported by `csc.sys`): whether a string's header is well formed.
+///
+/// # Safety
+/// `string` is null or a readable header.
+pub(crate) unsafe extern "C" fn RtlValidateUnicodeString(
+    flags: u32,
+    string: *const UNICODE_STRING,
+) -> NTSTATUS {
+    let header = (!string.is_null()).then(|| {
+        // SAFETY: not null, so readable per the contract.
+        let string = unsafe { string.read_unaligned() };
+        Header {
+            length: string.Length,
+            maximum: string.MaximumLength,
+            buffer_is_null: string.Buffer.is_null(),
+        }
+    });
+    if counted::valid(flags, header) {
+        STATUS_SUCCESS
+    } else {
+        STATUS_INVALID_PARAMETER
+    }
+}
+
+/// `RtlFindUnicodeSubstring` (imported by `ci.dll`): the first place
+/// `search` occurs in `full`, or null.
+///
+/// # Safety
+/// Both are counted strings.
+pub(crate) unsafe extern "C" fn RtlFindUnicodeSubstring(
+    full: *const UNICODE_STRING,
+    search: *const UNICODE_STRING,
+    case_insensitive: u8,
+) -> *mut u16 {
+    // SAFETY: per the contract.
+    let from = unsafe { Wide::of(full) };
+    // SAFETY: per the contract.
+    let wanted = unsafe { Wide::of(search) };
+    let found = counted::find_substring(
+        (from.len(), |at| from.unit(at)),
+        (wanted.len(), |at| wanted.unit(at)),
+        case_insensitive != 0,
+    );
+    found.map_or(core::ptr::null_mut(), |at| from.place(at).cast_mut())
 }

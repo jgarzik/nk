@@ -19,10 +19,34 @@ url = "https://msdl.microsoft.com/download/symbols/acpi.sys/CAFA7F8Bcc000/acpi.s
 sha256 = "546616469ee88d22c9b23cbcbedc5a5206a321a90cb246ac461b6eb595fb3478"
 
 [[binary]]
+file = "acpiex.sys"
+version = "10.0.19041.1"
+url = "https://msdl.microsoft.com/download/symbols/acpiex.sys/C8D60B4426000/acpiex.sys"
+sha256 = "4645fcbd5fda454c897ab478eaa05cdb2232d76c35eccc6260d5bb298afaade9"
+
+[[binary]]
 file = "afd.sys"
 version = "10.0.19041.1766"
 url = "https://msdl.microsoft.com/download/symbols/afd.sys/57314DA5a5000/afd.sys"
 sha256 = "7702901e50c0ac69f71f98aed1ef732a7c50c5915efd4dc4b9bf43301fc1798b"
+
+[[binary]]
+file = "afunix.sys"
+version = "10.0.19041.1865"
+url = "https://msdl.microsoft.com/download/symbols/afunix.sys/221DE71514000/afunix.sys"
+sha256 = "ec46b38a34c5b9cd61fe7b2869bda85ba97cce5a51ee101a0c6ba2aea86c215b"
+
+[[binary]]
+file = "ahcache.sys"
+version = "10.0.19041.928"
+url = "https://msdl.microsoft.com/download/symbols/ahcache.sys/20345F4C4e000/ahcache.sys"
+sha256 = "f2bbd6f46e55b64f0f5798a029dd51433e961712c1fed12999199fa49058776d"
+
+[[binary]]
+file = "bam.sys"
+version = "10.0.19041.1"
+url = "https://msdl.microsoft.com/download/symbols/bam.sys/4BADB6B817000/bam.sys"
+sha256 = "6cf049abde250693f943437a5ab26dd7fb7ec36a23e56c9aa617548eef483675"
 
 [[binary]]
 file = "basicdisplay.sys"
@@ -31,10 +55,40 @@ url = "https://msdl.microsoft.com/download/symbols/basicdisplay.sys/9AD415651600
 sha256 = "96247a99368036d1da897758c4368a55c2f5b8f5756563f66cb83ec813c7eedf"
 
 [[binary]]
+file = "basicrender.sys"
+version = "10.0.19041.2006"
+url = "https://msdl.microsoft.com/download/symbols/basicrender.sys/C818E6A111000/basicrender.sys"
+sha256 = "0b399c67ff63abab559b28cd0c4590300999796514466ae5d95df2619665269e"
+
+[[binary]]
+file = "beep.sys"
+version = "10.0.19041.1"
+url = "https://msdl.microsoft.com/download/symbols/beep.sys/E4AC8238a000/beep.sys"
+sha256 = "1574c8cbe51e118b7468fe8e531bd3795b81c28cae83ed8b11c9a4ad8b684309"
+
+[[binary]]
+file = "bindflt.sys"
+version = "10.0.19041.1766"
+url = "https://msdl.microsoft.com/download/symbols/bindflt.sys/3BECB23527000/bindflt.sys"
+sha256 = "9216911f306ca4efe4e930f566461af86cbb96aada135d27f3df2773e0e10679"
+
+[[binary]]
 file = "bootvid.dll"
 version = "10.0.19041.1"
 url = "https://msdl.microsoft.com/download/symbols/bootvid.dll/D13EE5B6b000/bootvid.dll"
 sha256 = "be118cd579b1a9e0eb96359072d4c471961178f8ed018bc4f286d576c2237f3b"
+
+[[binary]]
+file = "bowser.sys"
+version = "10.0.19041.1586"
+url = "https://msdl.microsoft.com/download/symbols/bowser.sys/A71F83E925000/bowser.sys"
+sha256 = "04b29147e2cfd7f05dc42edd0af26c798cf4f602f6416d1c65cd017c08f89fbe"
+
+[[binary]]
+file = "cdrom.sys"
+version = "10.0.19041.1266"
+url = "https://msdl.microsoft.com/download/symbols/cdrom.sys/5932F2B230000/cdrom.sys"
+sha256 = "492e4fd7a7cce38d5a7e51c7b069fc0497be3efd2eefeb6afa3ea81d2a11bc0f"
 
 [[binary]]
 file = "ci.dll"
@@ -49,6 +103,12 @@ url = "https://msdl.microsoft.com/download/symbols/classpnp.sys/9F3B3C5A6f000/cl
 sha256 = "bee09603b73f9293dd4f2fd921f8b45e41fb1a43b965fa4f63eaa00e4c6f30bc"
 
 [[binary]]
+file = "cldflt.sys"
+version = "10.0.19041.1949"
+url = "https://msdl.microsoft.com/download/symbols/cldflt.sys/B3BE35BF81000/cldflt.sys"
+sha256 = "fa13295af5b91f38b5cf3d036b890c10220b097083be7a086a98d1573be6bf40"
+
+[[binary]]
 file = "clfs.sys"
 version = "10.0.19041.2006"
 url = "https://msdl.microsoft.com/download/symbols/clfs.sys/7440E8906b000/clfs.sys"
@@ -61,10 +121,34 @@ url = "https://msdl.microsoft.com/download/symbols/cng.sys/24A2F192bb000/cng.sys
 sha256 = "087a998aa02b2bb2f57d57d8d48f285f939cc87346d5c3c34450671205a70408"
 
 [[binary]]
+file = "compositebus.sys"
+version = "10.0.19041.1"
+url = "https://msdl.microsoft.com/download/symbols/compositebus.sys/6AE1B30212000/compositebus.sys"
+sha256 = "90a147eae43ea3410a53fa6c724284d3a1b364e50b7d0cd41277573ba82b1f14"
+
+[[binary]]
 file = "condrv.sys"
 version = "10.0.19041.1110"
 url = "https://msdl.microsoft.com/download/symbols/condrv.sys/2E6C186F12000/condrv.sys"
 sha256 = "e4ae23eb73bb9f525822dfab09d3ded0e921255467fa1341267b6ae9bcaa01f7"
+
+[[binary]]
+file = "csc.sys"
+version = "10.0.19041.1949"
+url = "https://msdl.microsoft.com/download/symbols/csc.sys/74160C0195000/csc.sys"
+sha256 = "243f208e7fb34e5edc02fa66017e481c2626692a240e28cb11bfc717ebabba62"
+
+[[binary]]
+file = "dam.sys"
+version = "10.0.19041.1052"
+url = "https://msdl.microsoft.com/download/symbols/dam.sys/927C55461b000/dam.sys"
+sha256 = "7b34cd50996d7f1b9636c8cd6612991039c4806b7094cc66ceecbb28e5f8d3f3"
+
+[[binary]]
+file = "dfsc.sys"
+version = "10.0.19041.2006"
+url = "https://msdl.microsoft.com/download/symbols/dfsc.sys/000DEAD52c000/dfsc.sys"
+sha256 = "c88a948ca7e4c47982f6cb8da1cdffb6495a371a2d19c7ae98be48fe66455f7d"
 
 [[binary]]
 file = "disk.sys"
@@ -85,10 +169,28 @@ url = "https://msdl.microsoft.com/download/symbols/e1g6032e.sys/4BA92DC024080/e1
 sha256 = "3b0a51e1fc4d5bd3e7ec182799ad712aeeaf1dcd761d7e98bec8a0a67f7334af"
 
 [[binary]]
+file = "ehstorclass.sys"
+version = "10.0.19041.964"
+url = "https://msdl.microsoft.com/download/symbols/ehstorclass.sys/DA9273CC1c000/ehstorclass.sys"
+sha256 = "7f5e80b866baf62cd4a5667f91f05b6af094be2ebd4067bbbaba7a9c1c1e6ecb"
+
+[[binary]]
 file = "fastfat.sys"
 version = "10.0.19041.1826"
 url = "https://msdl.microsoft.com/download/symbols/fastfat.sys/473D1B046c000/fastfat.sys"
 sha256 = "f2666e697f43c525cd572fda5ef83ad1f427be1a60b4a4aeb75defde38096b89"
+
+[[binary]]
+file = "filecrypt.sys"
+version = "10.0.19041.1"
+url = "https://msdl.microsoft.com/download/symbols/filecrypt.sys/3C7F622A15000/filecrypt.sys"
+sha256 = "ab04d11d848d1924f16b05fd3f33385dd9d8a96d917a32685288476e1b6b38f7"
+
+[[binary]]
+file = "fileinfo.sys"
+version = "10.0.19041.1"
+url = "https://msdl.microsoft.com/download/symbols/fileinfo.sys/AEE275C21a000/fileinfo.sys"
+sha256 = "0bbf08fe6064783c9f3546866dbe507a49085f76ddb0382a9b43bcab0685414a"
 
 [[binary]]
 file = "fltmgr.sys"
@@ -103,10 +205,22 @@ url = "https://msdl.microsoft.com/download/symbols/fs_rec.sys/B9E5C55Cd000/fs_re
 sha256 = "178e1ff1dc6073c9ce7181e8b663bcd17e70480965047f8a9a47ecf6b4a931c4"
 
 [[binary]]
+file = "fvevol.sys"
+version = "10.0.19041.1949"
+url = "https://msdl.microsoft.com/download/symbols/fvevol.sys/9B3009BAc8000/fvevol.sys"
+sha256 = "7e1e3910c539a10be36f242d192a8ff70e906d02bd0c5f1e40b6be0f08008dd6"
+
+[[binary]]
 file = "fwpkclnt.sys"
 version = "10.0.19041.2006"
 url = "https://msdl.microsoft.com/download/symbols/fwpkclnt.sys/CCE2A0B17f000/fwpkclnt.sys"
 sha256 = "33eaae020ec4cdaf95b45004aa01ff9b2fbdab58487ae280969f838c05cc7211"
+
+[[binary]]
+file = "gpuenergydrv.sys"
+version = "10.0.19041.1"
+url = "https://msdl.microsoft.com/download/symbols/gpuenergydrv.sys/F10C03D8a000/gpuenergydrv.sys"
+sha256 = "ae62268d1ed858a4e9ce41bd6ce64615b96fe5aef0aa76f2b68e61b0304607c5"
 
 [[binary]]
 file = "hidclass.sys"
@@ -127,6 +241,12 @@ url = "https://msdl.microsoft.com/download/symbols/hidusb.sys/1B0E634F12000/hidu
 sha256 = "3d7e7bce4a5654aeec62482c850869e20a1ab505b16bd690ba63886c20f25d1d"
 
 [[binary]]
+file = "http.sys"
+version = "10.0.19041.1889"
+url = "https://msdl.microsoft.com/download/symbols/http.sys/0AB30356187000/http.sys"
+sha256 = "e5a7ccf276ecf7c3f820b722bfefacf6f6a635d84044e72477e0603b2be9224c"
+
+[[binary]]
 file = "i8042prt.sys"
 version = "10.0.19041.1"
 url = "https://msdl.microsoft.com/download/symbols/i8042prt.sys/515D28B121000/i8042prt.sys"
@@ -137,6 +257,24 @@ file = "intelpep.sys"
 version = "10.0.19041.1266"
 url = "https://msdl.microsoft.com/download/symbols/intelpep.sys/356F68F66b000/intelpep.sys"
 sha256 = "5d6958f2c527d465aed88b6604f9527b4612b4b5bc4f9f234e5200def7438bad"
+
+[[binary]]
+file = "intelppm.sys"
+version = "10.0.19041.1865"
+url = "https://msdl.microsoft.com/download/symbols/intelppm.sys/27C8CD9B41000/intelppm.sys"
+sha256 = "48268e8f0831e5393c78d02f12bfe386e04c9169408bec8760078b9d017dc4b0"
+
+[[binary]]
+file = "intelta.sys"
+version = "10.0.19041.546"
+url = "https://msdl.microsoft.com/download/symbols/intelta.sys/9D7941CEb000/intelta.sys"
+sha256 = "b2e02c5049357a2dff1cf4f6f64ac6e1dccedc245e96d5bc0585e88e7622d1b9"
+
+[[binary]]
+file = "iorate.sys"
+version = "10.0.19041.1052"
+url = "https://msdl.microsoft.com/download/symbols/iorate.sys/E3086CCD12000/iorate.sys"
+sha256 = "cd855142f264a9756ed8df075c044c82117c1c0eab84a1567ef3dc3b8e9ce1ff"
 
 [[binary]]
 file = "kbdclass.sys"
@@ -157,16 +295,76 @@ url = "https://msdl.microsoft.com/download/symbols/kdcom.dll/4A2C3F8Ce000/kdcom.
 sha256 = "65a2794d12aceeb14cbc6bafab6328d5f174b34d2e29ab20bdb194c3594a901c"
 
 [[binary]]
+file = "kdnic.sys"
+version = "6.01.00.0000"
+url = "https://msdl.microsoft.com/download/symbols/kdnic.sys/9401D3B8d000/kdnic.sys"
+sha256 = "1c093cb6566ad6d0403a9a2b992691d64f4d094d484483781d9d07ce99e7827b"
+
+[[binary]]
 file = "ksecdd.sys"
 version = "10.0.19041.1586"
 url = "https://msdl.microsoft.com/download/symbols/ksecdd.sys/A3C78A6829000/ksecdd.sys"
 sha256 = "99c567eb9316b0cfc2dbffecc4818b576f2286c0819dba7f5d2f3c0388e688fb"
 
 [[binary]]
+file = "ksecpkg.sys"
+version = "10.0.19041.2006"
+url = "https://msdl.microsoft.com/download/symbols/ksecpkg.sys/54CF43EB32000/ksecpkg.sys"
+sha256 = "218167f25504f92e46d02277ab5f0f8f80d98c981d0be762554e9aec23e54429"
+
+[[binary]]
+file = "lltdio.sys"
+version = "10.0.19041.1"
+url = "https://msdl.microsoft.com/download/symbols/lltdio.sys/D4D91B5718000/lltdio.sys"
+sha256 = "499d086eb650f7a1947914d638f66722f6d14854929de102c05cd97eb341f1c3"
+
+[[binary]]
+file = "luafv.sys"
+version = "10.0.19041.867"
+url = "https://msdl.microsoft.com/download/symbols/luafv.sys/86E5647D29000/luafv.sys"
+sha256 = "907efcd1ceb5ecafccf11dca8489e9c5335e876d0b6f422d9ea1ebe573c8707b"
+
+[[binary]]
+file = "mmcss.sys"
+version = "10.0.19041.546"
+url = "https://msdl.microsoft.com/download/symbols/mmcss.sys/07117A5A14000/mmcss.sys"
+sha256 = "56ac6f16b94e9bf9eb140b21c8397cbbe2db9d6c6b01d2879c5abee060631138"
+
+[[binary]]
+file = "monitor.sys"
+version = "10.0.19041.1151"
+url = "https://msdl.microsoft.com/download/symbols/monitor.sys/54752B1B1b000/monitor.sys"
+sha256 = "7c8f7839463ab2ed09f8d8aa2d2910624be18199fb197cf12d0d99bbddeddd57"
+
+[[binary]]
+file = "mouclass.sys"
+version = "10.0.19041.1"
+url = "https://msdl.microsoft.com/download/symbols/mouclass.sys/3E1AA9CC13000/mouclass.sys"
+sha256 = "843ca1121e18c085dd9450f29de90b582298d5d8bf4acf689374f47c2370dc56"
+
+[[binary]]
 file = "mountmgr.sys"
 version = "10.0.19041.1"
 url = "https://msdl.microsoft.com/download/symbols/mountmgr.sys/6FA7424A1e000/mountmgr.sys"
 sha256 = "1e1259530988e7c6147527b70bc9f641e7231a709cdc46d4eb26a27fd6640423"
+
+[[binary]]
+file = "mpsdrv.sys"
+version = "10.0.19041.1"
+url = "https://msdl.microsoft.com/download/symbols/mpsdrv.sys/0EBF3D281a000/mpsdrv.sys"
+sha256 = "b04baa5b943b1de5dc507ee5ee152576c3e30969e095b17c4b7be814bab4bd15"
+
+[[binary]]
+file = "mrxsmb.sys"
+version = "10.0.19041.1865"
+url = "https://msdl.microsoft.com/download/symbols/mrxsmb.sys/A05BD2BC95000/mrxsmb.sys"
+sha256 = "ec88511f07bb2e15600cde8e0ad93b210fd6629602d969dfe6229b1af317ab6b"
+
+[[binary]]
+file = "mrxsmb20.sys"
+version = "10.0.19041.1949"
+url = "https://msdl.microsoft.com/download/symbols/mrxsmb20.sys/62E6F83246000/mrxsmb20.sys"
+sha256 = "cb51bf39c53ba043eefe12595357de00e47a7917ebdb1144d8e5b0ca752f4ac5"
 
 [[binary]]
 file = "msfs.sys"
@@ -181,10 +379,34 @@ url = "https://msdl.microsoft.com/download/symbols/msisadrv.sys/1AAAEF93b000/msi
 sha256 = "46b2c56f21291d6375fbe33d8d48d0662bdd4770b8962d1d1aaa540893897a9a"
 
 [[binary]]
+file = "mslldp.sys"
+version = "10.0.19041.1"
+url = "https://msdl.microsoft.com/download/symbols/mslldp.sys/71FCC6F418000/mslldp.sys"
+sha256 = "5ed939d08fcbdfe02a7a178d0c1d430083235d01aba0c2a6883834c678fe2f56"
+
+[[binary]]
+file = "msquic.sys"
+version = "10.0.19041.488"
+url = "https://msdl.microsoft.com/download/symbols/msquic.sys/DE68830356000/msquic.sys"
+sha256 = "65739d981dfd66c092f781fe1cb1bf07fcf4cd0da969103e527d4982ca3a30ab"
+
+[[binary]]
 file = "msrpc.sys"
 version = "10.0.19041.1706"
 url = "https://msdl.microsoft.com/download/symbols/msrpc.sys/A79D353E61000/msrpc.sys"
 sha256 = "25ec79b44ff2f02a814d7c320fb27e2fa515403814069ecd0b6cb745f7d9389f"
+
+[[binary]]
+file = "mssecflt.sys"
+version = "10.0.19041.1949"
+url = "https://msdl.microsoft.com/download/symbols/mssecflt.sys/E8806C505f000/mssecflt.sys"
+sha256 = "5b0a659d85e06472c43f6a427b231f461d2c24e24f578ce8d14f286684bc1b0f"
+
+[[binary]]
+file = "mssmbios.sys"
+version = "10.0.19041.1"
+url = "https://msdl.microsoft.com/download/symbols/mssmbios.sys/6233611A10000/mssmbios.sys"
+sha256 = "b542b2a7ed9d808d05dacb7d70f85f2c18a8bbf3c00b0448deb2cfed62163a79"
 
 [[binary]]
 file = "mup.sys"
@@ -199,6 +421,36 @@ url = "https://msdl.microsoft.com/download/symbols/ndis.sys/2AE4B05116f000/ndis.
 sha256 = "9268405feacc07b4c64e7d913f41884bb925f15f6b6f56a2d5ee1fa4e9ace947"
 
 [[binary]]
+file = "ndiscap.sys"
+version = "10.0.19041.1"
+url = "https://msdl.microsoft.com/download/symbols/ndiscap.sys/DCEEC70E14000/ndiscap.sys"
+sha256 = "08619b34047f2017cbefc0746c9d580144fe7b26e200d1d2ef6311ee4bdaa789"
+
+[[binary]]
+file = "ndisvirtualbus.sys"
+version = "10.0.19041.1"
+url = "https://msdl.microsoft.com/download/symbols/ndisvirtualbus.sys/A7AE93D1d000/ndisvirtualbus.sys"
+sha256 = "ebe475b12183b7b64491517811bec3c59397e5a40955c8cf0de921137ac09def"
+
+[[binary]]
+file = "ndu.sys"
+version = "10.0.19041.1"
+url = "https://msdl.microsoft.com/download/symbols/ndu.sys/ABC6C89427000/ndu.sys"
+sha256 = "13e7c2394c47d5442d46aaf512406c9961462c24b66f645496170bf0d7262b6b"
+
+[[binary]]
+file = "netbios.sys"
+version = "10.0.19041.1"
+url = "https://msdl.microsoft.com/download/symbols/netbios.sys/618ED82E14000/netbios.sys"
+sha256 = "0a8157dd0b756a320e53a8ddaa62375157116275acd92c4718e3bcb281e36a4d"
+
+[[binary]]
+file = "netbt.sys"
+version = "10.0.19041.572"
+url = "https://msdl.microsoft.com/download/symbols/netbt.sys/45CF76EF5c000/netbt.sys"
+sha256 = "679a89e9078d5865c52fcae3a86d5ad252bf22b819901303f186d55ec976e1cd"
+
+[[binary]]
 file = "netio.sys"
 version = "10.0.19041.1682"
 url = "https://msdl.microsoft.com/download/symbols/netio.sys/9495D5BD98000/netio.sys"
@@ -209,6 +461,18 @@ file = "npfs.sys"
 version = "10.0.19041.1526"
 url = "https://msdl.microsoft.com/download/symbols/npfs.sys/733C49801c000/npfs.sys"
 sha256 = "9e3c3e5e7c33dacc77d347dad2cd37043f47e0dd93dbb6ee7710bd68aee0b30b"
+
+[[binary]]
+file = "npsvctrig.sys"
+version = "10.0.19041.1"
+url = "https://msdl.microsoft.com/download/symbols/npsvctrig.sys/677B42C8e000/npsvctrig.sys"
+sha256 = "8e81050fb6a03f9b54c3817fc29a618d6d64e97525b52f4c7ed059f4bf13f7b0"
+
+[[binary]]
+file = "nsiproxy.sys"
+version = "10.0.19041.546"
+url = "https://msdl.microsoft.com/download/symbols/nsiproxy.sys/F6E3177912000/nsiproxy.sys"
+sha256 = "4e6e391847b90c796bc7b208614f66f48bd0a6ce253295dc24dfa47e9d214151"
 
 [[binary]]
 file = "ntfs.sys"
@@ -223,6 +487,18 @@ url = "https://msdl.microsoft.com/download/symbols/null.sys/01FE6381a000/null.sy
 sha256 = "876185b0fc0e802ff7954d84d6255fd61eeff217ace56e61510e1fa1f56cdef1"
 
 [[binary]]
+file = "pacer.sys"
+version = "10.0.19041.546"
+url = "https://msdl.microsoft.com/download/symbols/pacer.sys/26BE44D42b000/pacer.sys"
+sha256 = "7906e70262f7d47a22cc18361749106e5b377660ef17a0f2aeb44b019f825a95"
+
+[[binary]]
+file = "parport.sys"
+version = "10.0.19041.1"
+url = "https://msdl.microsoft.com/download/symbols/parport.sys/CD00DBB31f000/parport.sys"
+sha256 = "165ae42c8e5a087b21a9d23f5e41ae72ecd9e850f6342c249d1544f5045998db"
+
+[[binary]]
 file = "partmgr.sys"
 version = "10.0.19041.1889"
 url = "https://msdl.microsoft.com/download/symbols/partmgr.sys/2D3C45FE31000/partmgr.sys"
@@ -233,6 +509,18 @@ file = "pci.sys"
 version = "10.0.19041.1949"
 url = "https://msdl.microsoft.com/download/symbols/pci.sys/F80BD6C577000/pci.sys"
 sha256 = "20363e0035d5788b89b416d6a41757715af4338aa91effb059fde73bc2b8eb2d"
+
+[[binary]]
+file = "pcw.sys"
+version = "10.0.19041.1826"
+url = "https://msdl.microsoft.com/download/symbols/pcw.sys/CD678B8914000/pcw.sys"
+sha256 = "e69fcbc80fc35618f9f96d0b43ca5a9e91f7b8b322e16a9f6f6440d1535e46b6"
+
+[[binary]]
+file = "pdc.sys"
+version = "10.0.19041.1052"
+url = "https://msdl.microsoft.com/download/symbols/pdc.sys/5A01FAEC2f000/pdc.sys"
+sha256 = "d9d4ec0ec8e7419263dc95f5cebc24fd5f19e9fe902e902d45fac46f4fa8e5e3"
 
 [[binary]]
 file = "pshed.dll"
@@ -247,6 +535,30 @@ url = "https://msdl.microsoft.com/download/symbols/ramdisk.sys/17C23E96f000/ramd
 sha256 = "9f977e8e317fdfc86de78d952db9cf51029a1e4b1962d7d327e4616320b8e0f8"
 
 [[binary]]
+file = "rdbss.sys"
+version = "10.0.19041.1806"
+url = "https://msdl.microsoft.com/download/symbols/rdbss.sys/BE086DD37b000/rdbss.sys"
+sha256 = "02c1a3f5006353bfccadb99b187d0253c4035b40f8897ab1277c0294f8062861"
+
+[[binary]]
+file = "rdpbus.sys"
+version = "10.0.19041.1"
+url = "https://msdl.microsoft.com/download/symbols/rdpbus.sys/84DFD52Ae000/rdpbus.sys"
+sha256 = "4dfafac46602890c3e6f0efc9bf4d0f1e384593df9c7e860727d45b33c5c1520"
+
+[[binary]]
+file = "rdyboost.sys"
+version = "10.0.19041.1"
+url = "https://msdl.microsoft.com/download/symbols/rdyboost.sys/76CA327050000/rdyboost.sys"
+sha256 = "c5d764d2f9fc59880a2f860687d4813431dadc87bd08b925f92220e365b04b87"
+
+[[binary]]
+file = "rspndr.sys"
+version = "10.0.19041.1"
+url = "https://msdl.microsoft.com/download/symbols/rspndr.sys/9E43BCCD1b000/rspndr.sys"
+sha256 = "d927c30aea9620d0a887a06ecad3e00e3b0d49754ffd36f6ef6d23f4ae6f34f3"
+
+[[binary]]
 file = "serenum.sys"
 version = "10.0.19041.1"
 url = "https://msdl.microsoft.com/download/symbols/serenum.sys/A5178D42f000/serenum.sys"
@@ -259,10 +571,34 @@ url = "https://msdl.microsoft.com/download/symbols/serial.sys/58F73A851c000/seri
 sha256 = "7e877f3a3001e3020fc80f73b60ef3f77b16443670a228616b5c69d3619b54ba"
 
 [[binary]]
+file = "sgrmagent.sys"
+version = "10.0.19041.1"
+url = "https://msdl.microsoft.com/download/symbols/sgrmagent.sys/A64747741a000/sgrmagent.sys"
+sha256 = "7d8decd0e6d06b96b263ba712059051779c59fb50d43200a2ae4c3e820befda0"
+
+[[binary]]
 file = "sleepstudyhelper.sys"
 version = "10.0.19041.1"
 url = "https://msdl.microsoft.com/download/symbols/sleepstudyhelper.sys/664F6ECBf000/sleepstudyhelper.sys"
 sha256 = "27780013f1a67ba895ff16c0420f32ee44c50ec088c1f43d5c415f79314c495f"
+
+[[binary]]
+file = "spaceport.sys"
+version = "10.0.19041.1949"
+url = "https://msdl.microsoft.com/download/symbols/spaceport.sys/AF4F9CB3ac000/spaceport.sys"
+sha256 = "3e5c41e3ade03e6d9fdbd80f4b2d2353af45985de273c01b748839042f62a07b"
+
+[[binary]]
+file = "srv2.sys"
+version = "10.0.19041.1865"
+url = "https://msdl.microsoft.com/download/symbols/srv2.sys/E7726544c7000/srv2.sys"
+sha256 = "3bf8d6c7567361a5e25a07f8883cabe4629c28f3fa4def2c97199ea648bad55e"
+
+[[binary]]
+file = "srvnet.sys"
+version = "10.0.19041.1865"
+url = "https://msdl.microsoft.com/download/symbols/srvnet.sys/FACCAA6056000/srvnet.sys"
+sha256 = "845fd59ce55546fa5d5cbd4d2254e5f5de3cadcac65ad7dc1c79e04740affa5b"
 
 [[binary]]
 file = "storahci.sys"
@@ -283,10 +619,28 @@ url = "https://msdl.microsoft.com/download/symbols/storport.sys/678B50D1b5000/st
 sha256 = "a127777bfb1c0d42e98f41f302171b16619bc81165ad009629052410c5a24541"
 
 [[binary]]
+file = "storqosflt.sys"
+version = "10.0.19041.1"
+url = "https://msdl.microsoft.com/download/symbols/storqosflt.sys/461A811E1a000/storqosflt.sys"
+sha256 = "1bfdca1d956e1a845e6846682d86528436dddeff5bbc3427eea885a3c28e44dc"
+
+[[binary]]
+file = "swenum.sys"
+version = "10.0.19041.1"
+url = "https://msdl.microsoft.com/download/symbols/swenum.sys/E117266Bc000/swenum.sys"
+sha256 = "f6dcfaf35121eff4fd8cbf8ac278162e8d110370d3cc6574b6b2028adaa7f212"
+
+[[binary]]
 file = "tcpip.sys"
 version = "10.0.19041.2006"
 url = "https://msdl.microsoft.com/download/symbols/tcpip.sys/A332AFFE2ec000/tcpip.sys"
 sha256 = "9c892873e544ae05d3d47b00e3e82ec79b0bb43b5c23e6678ed50b10544809d1"
+
+[[binary]]
+file = "tcpipreg.sys"
+version = "10.0.19041.1"
+url = "https://msdl.microsoft.com/download/symbols/tcpipreg.sys/0651E2F315000/tcpipreg.sys"
+sha256 = "f2ea1a1b3fdae7923c18ce60bcc81c6129670c15d16a16c698308c23fc41444f"
 
 [[binary]]
 file = "tdi.sys"
@@ -295,10 +649,22 @@ url = "https://msdl.microsoft.com/download/symbols/tdi.sys/D1AD2BD410000/tdi.sys
 sha256 = "7085329aa038a405583c776ecbab29153e54e91053e144d52c88ff95eb9a7817"
 
 [[binary]]
+file = "tdx.sys"
+version = "10.0.19041.1237"
+url = "https://msdl.microsoft.com/download/symbols/tdx.sys/5FEFAB8622000/tdx.sys"
+sha256 = "bb34dc5199de15f7d57ae52df427c39d2fd34fafa8136f783f2f089cdeba0130"
+
+[[binary]]
 file = "ucx01000.sys"
 version = "10.0.19041.1"
 url = "https://msdl.microsoft.com/download/symbols/ucx01000.sys/11447CC944000/ucx01000.sys"
 sha256 = "38b88e5075c4b04ae1db1834daddd61614b8641568ad103659b2a8a7697465f9"
+
+[[binary]]
+file = "umbus.sys"
+version = "10.0.19041.1"
+url = "https://msdl.microsoft.com/download/symbols/umbus.sys/E7B4847E15000/umbus.sys"
+sha256 = "563245cfb4aef50edba82f3715c53807c5e94c4f3d2738cb6ef72ab48ba565e4"
 
 [[binary]]
 file = "usbd.sys"
@@ -319,10 +685,34 @@ url = "https://msdl.microsoft.com/download/symbols/usbxhci.sys/53BEE7459e000/usb
 sha256 = "6a2161813473119912e75bdaf19033c8edaac2c2a946e1a82405fc7afae35d07"
 
 [[binary]]
+file = "vdrvroot.sys"
+version = "10.0.19041.1"
+url = "https://msdl.microsoft.com/download/symbols/vdrvroot.sys/E613EBA715000/vdrvroot.sys"
+sha256 = "98012c5703271a5b9a27d343348583784322642a1bfe009ce0756064390a38fb"
+
+[[binary]]
+file = "vid.sys"
+version = "10.0.19041.1466"
+url = "https://msdl.microsoft.com/download/symbols/vid.sys/30A26551a1000/vid.sys"
+sha256 = "bb313e7db32ac8ca3f3849e9cc71f6bc7a654adb46fbfb2414036a85ee31aad6"
+
+[[binary]]
 file = "volmgr.sys"
 version = "10.0.19041.1806"
 url = "https://msdl.microsoft.com/download/symbols/volmgr.sys/1177989B19000/volmgr.sys"
 sha256 = "e8e08c6a8682920e7e62def3c5681e0d30688106976e1baee71dab70fdc0e66c"
+
+[[binary]]
+file = "volmgrx.sys"
+version = "10.0.19041.1"
+url = "https://msdl.microsoft.com/download/symbols/volmgrx.sys/5298D71763000/volmgrx.sys"
+sha256 = "ffa728d853398fd9af986e30e9389ad7fc4444d6bb8c197a5dafd6d53f538cc2"
+
+[[binary]]
+file = "volsnap.sys"
+version = "10.0.19041.488"
+url = "https://msdl.microsoft.com/download/symbols/volsnap.sys/8AFD80F66d000/volsnap.sys"
+sha256 = "cfee4616c10eb0cda65d4fcc2488b879d577e0f95b5e9ab9b61258f249ed6ac6"
 
 [[binary]]
 file = "volume.sys"
@@ -331,10 +721,28 @@ url = "https://msdl.microsoft.com/download/symbols/volume.sys/83CF10C9b000/volum
 sha256 = "ba775f373bc80ca77e42578f689d87c961b6548777e10724fea192443f0c9839"
 
 [[binary]]
+file = "vwififlt.sys"
+version = "10.0.19041.1202"
+url = "https://msdl.microsoft.com/download/symbols/vwififlt.sys/034895831a000/vwififlt.sys"
+sha256 = "13c3b69a5d0179ed3cc2c999ff97edbaedd63da55ddb74427251c360706a3820"
+
+[[binary]]
 file = "watchdog.sys"
 version = "10.0.19041.868"
 url = "https://msdl.microsoft.com/download/symbols/watchdog.sys/F13839AB18000/watchdog.sys"
 sha256 = "98b7a6749634e93534e630eb3dc843b677200d5e1ce7dd9687896add6da534bf"
+
+[[binary]]
+file = "wcifs.sys"
+version = "10.0.19041.1348"
+url = "https://msdl.microsoft.com/download/symbols/wcifs.sys/249047FD36000/wcifs.sys"
+sha256 = "aeae4b987730ad269d73141ae10b23985fd2001fbbe9920c2eb5538c1793dc9c"
+
+[[binary]]
+file = "wdboot.sys"
+version = "4.18.1909.6"
+url = "https://msdl.microsoft.com/download/symbols/wdboot.sys/7DCCC7DA10000/wdboot.sys"
+sha256 = "0845344f7bfaa94af90920a5346078e6261eea3a1a77795dda5b70b38609348b"
 
 [[binary]]
 file = "wdf01000.sys"
@@ -343,10 +751,28 @@ url = "https://msdl.microsoft.com/download/symbols/wdf01000.sys/2F5B6E21d1000/wd
 sha256 = "d19d0aa162146f31117fef463629d77b23f1c21bb863a1249470723c28f4be70"
 
 [[binary]]
+file = "wdfilter.sys"
+version = "4.18.1909.6"
+url = "https://msdl.microsoft.com/download/symbols/wdfilter.sys/B5146B795a000/wdfilter.sys"
+sha256 = "0f4d31410401cc564a5d1fcef5ed2898dafb7418c1b39d746e88451cc3518aca"
+
+[[binary]]
 file = "wdfldr.sys"
 version = "1.31.19041.1151"
 url = "https://msdl.microsoft.com/download/symbols/wdfldr.sys/565B60B213000/wdfldr.sys"
 sha256 = "4e370cd1c8d17be2d6063daca9d4f148fc443eb35c44a8913473fc440f29fed1"
+
+[[binary]]
+file = "wdnisdrv.sys"
+version = "4.18.1909.6"
+url = "https://msdl.microsoft.com/download/symbols/wdnisdrv.sys/EFF8E24A12000/wdnisdrv.sys"
+sha256 = "67838896b7e04ebbe2aa089f09913789a5e8c4b7e7436397135f1f68bb86f03a"
+
+[[binary]]
+file = "wfplwfs.sys"
+version = "10.0.19041.2006"
+url = "https://msdl.microsoft.com/download/symbols/wfplwfs.sys/BBABA6B830000/wfplwfs.sys"
+sha256 = "4c415c50e057b21840bd9fc87cf0500cac228022755ba5fdb6e2b56ff11a0089"
 
 [[binary]]
 file = "wimmount.sys"
@@ -373,10 +799,28 @@ url = "https://msdl.microsoft.com/download/symbols/win32kfull.sys/8639F8523b5000
 sha256 = "268726d0255571132849cba3d3fe30c56d640c9fa1669a16fd39afc174259b5d"
 
 [[binary]]
+file = "windowstrustedrt.sys"
+version = "10.0.19041.1"
+url = "https://msdl.microsoft.com/download/symbols/windowstrustedrt.sys/7AF9978A17000/windowstrustedrt.sys"
+sha256 = "f49de5cfd70e09b7a344eca3b163225ec1ad2a2ef621cc96935545a89a5d622f"
+
+[[binary]]
+file = "windowstrustedrtproxy.sys"
+version = "10.0.19041.1"
+url = "https://msdl.microsoft.com/download/symbols/windowstrustedrtproxy.sys/AA5F5790b000/windowstrustedrtproxy.sys"
+sha256 = "d88e6d618c3031386116273c548b8333c79573c43b4640eb515f86d52569ff3c"
+
+[[binary]]
 file = "wmilib.sys"
 version = "10.0.19041.1"
 url = "https://msdl.microsoft.com/download/symbols/wmilib.sys/CD518505c000/wmilib.sys"
 sha256 = "0241160ae1e5635d8e12c517c50b327471ec9ae6af08538751892cbe467ba7ff"
+
+[[binary]]
+file = "wof.sys"
+version = "10.0.19041.928"
+url = "https://msdl.microsoft.com/download/symbols/wof.sys/66C89E3D40000/wof.sys"
+sha256 = "7626111256c3becd0ee9e299a41149a367a28bacee89cc2cdd46d7499b1b7d34"
 
 [[binary]]
 file = "wpprecorder.sys"

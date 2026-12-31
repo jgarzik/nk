@@ -108,19 +108,28 @@ fn all() -> core::slice::Iter<'static, Export> {
     GENERATED_EXPORTS.iter()
 }
 
-/// The address a driver's import of `module!name` binds to.
+/// The address a driver's import of `module!name` binds to. A routine
+/// exported by number alone ([`BY_ORDINAL`]) has no name to find.
 ///
 /// `hal.dll` is another name for the kernel here. In the Windows build NK
 /// follows, every export of `hal.dll` forwards to `ntoskrnl.exe`, and
 /// which of the two a driver names for a routine differs by architecture.
 pub(crate) fn resolve(module: &[u8], name: &[u8]) -> Option<u64> {
-    if !is_kernel(module) {
+    if !is_kernel(module)
+        || BY_ORDINAL
+            .iter()
+            .any(|(_, hidden)| hidden.as_bytes() == name)
+    {
         return None;
     }
+    find(name).map(|e| e.addr as u64)
+}
+
+fn find(name: &[u8]) -> Option<&'static Export> {
     GENERATED_EXPORTS
         .binary_search_by_key(&name, |e| e.name.as_bytes())
         .ok()
-        .map(|i| GENERATED_EXPORTS[i].addr as u64)
+        .map(|i| &GENERATED_EXPORTS[i])
 }
 
 /// The routines Microsoft's kernel exports by number alone that a
@@ -138,8 +147,11 @@ const BY_ORDINAL: &[(u16, &str)] = &[
 /// The address a driver's import of `module!#ordinal` binds to: that
 /// of the export NK has under the routine's name.
 pub(crate) fn resolve_ordinal(module: &[u8], ordinal: u16) -> Option<u64> {
+    if !is_kernel(module) {
+        return None;
+    }
     let (_, name) = BY_ORDINAL.iter().find(|(number, _)| *number == ordinal)?;
-    resolve(module, name.as_bytes())
+    find(name.as_bytes()).map(|e| e.addr as u64)
 }
 
 /// Whether `module` names an extension API set (`ext-ms-*`).
@@ -219,24 +231,17 @@ pub(crate) fn absent_lookups() -> usize {
 }
 
 /// Print the table for the ledger: `NK-EXPORT <module> <name> <state>`,
-/// plus any kernel exports bound by ordinal (`#<ordinal>`).
+/// with `#<ordinal>` for the name of a routine exported by number alone.
 pub(crate) fn print_all() {
     for e in all() {
-        crate::debug::print_serial(format_args!(
-            "NK-EXPORT {} {} {}\n",
-            e.module,
-            e.name,
-            e.state.name()
-        ));
-    }
-    for &(ordinal, target) in BY_ORDINAL {
-        if let Some(e) = all().find(|e| e.name == target) {
-            crate::debug::print_serial(format_args!(
-                "NK-EXPORT {} #{} {}\n",
-                e.module,
-                ordinal,
-                e.state.name()
-            ));
+        let (module, state) = (e.module, e.state.name());
+        match BY_ORDINAL.iter().find(|(_, name)| *name == e.name) {
+            Some((number, _)) => {
+                crate::debug::print_serial(format_args!("NK-EXPORT {module} #{number} {state}\n"))
+            }
+            None => {
+                crate::debug::print_serial(format_args!("NK-EXPORT {module} {} {state}\n", e.name))
+            }
         }
     }
 }

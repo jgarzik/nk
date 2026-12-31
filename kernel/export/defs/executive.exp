@@ -215,3 +215,4 @@ impl safe HvlInvokeHypercall(u64, u64, u64) -> u64 => executive::exports::HvlInv
 impl safe HvlPerformEndOfInterrupt() => executive::exports::HvlPerformEndOfInterrupt
 impl safe_key HvlRegisterInterruptCallback(u32, usize, *mut core::ffi::c_void) -> nk_ntabi::status::NTSTATUS => executive::exports::HvlRegisterInterruptCallback
 impl safe HvlUnregisterInterruptCallback(u32, usize) -> nk_ntabi::status::NTSTATUS => executive::exports::HvlUnregisterInterruptCallback
+impl svc NtAllocateLocallyUniqueId => syscall::nt_export::NtAllocateLocallyUniqueId

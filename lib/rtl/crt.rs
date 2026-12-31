@@ -161,6 +161,71 @@ pub fn isspace(c: i32) -> i32 {
     if matches!(c, 9..=13 | 32) { 8 } else { 0 }
 }
 
+/// [`isdigit`](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/isdigit-iswdigit-isdigit-l-iswdigit-l):
+/// the digit flag of Microsoft's character table (4) for `0` to `9`.
+pub fn isdigit(c: i32) -> i32 {
+    if matches!(c, 0x30..=0x39) { 4 } else { 0 }
+}
+
+/// The [`_itoa_s`](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/itoa-s-itow-s)
+/// family: write `value`, with a minus sign before it if `negative`, in
+/// `radix` to the `size` characters `put` stores into, and return 0 or
+/// the `errno_t`. The text is made last digit first in the caller's
+/// buffer and then turned round, and one that does not fit is cut off by
+/// a terminator in the first place: what was made of it stays behind, as
+/// it does on Windows (`oracle/user/rtl-more.txt`).
+pub fn integer_text_s(
+    value: u64,
+    negative: bool,
+    radix: i32,
+    size: usize,
+    mut put: impl FnMut(usize, u8),
+) -> i32 {
+    const EINVAL: i32 = 22;
+    const ERANGE: i32 = 34;
+    if size == 0 {
+        return EINVAL;
+    }
+    if size <= 1 + usize::from(negative) {
+        put(0, 0);
+        return ERANGE;
+    }
+    if !(2..=36).contains(&radix) {
+        put(0, 0);
+        return EINVAL;
+    }
+    // Sixty-four binary digits are the longest text.
+    let (mut digits, mut count, mut left) = ([0u8; 64], 0, value);
+    let radix = u64::from(radix.cast_unsigned());
+    loop {
+        digits[count] = match (left % radix) as u8 {
+            digit @ 0..=9 => b'0' + digit,
+            digit => b'a' + (digit - 10),
+        };
+        count += 1;
+        left /= radix;
+        if left == 0 {
+            break;
+        }
+    }
+    let sign = usize::from(negative);
+    if negative {
+        put(0, b'-');
+    }
+    if sign + count >= size {
+        for (at, &digit) in digits[..size - sign].iter().enumerate() {
+            put(sign + at, digit);
+        }
+        put(0, 0);
+        return ERANGE;
+    }
+    for (at, &digit) in digits[..count].iter().rev().enumerate() {
+        put(sign + at, digit);
+    }
+    put(sign + count, 0);
+    0
+}
+
 /// [`iswspace`](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/isspace-iswspace-isspace-l-iswspace-l):
 /// the space flag (8) of Windows' wide character table (`ntdll!iswspace` /
 /// `ntdll!iswctype(_, 8)`), measured across all 65,536 UTF-16 code units on

@@ -20,6 +20,7 @@ pub mod bitmap;
 pub mod codepage;
 pub mod compress;
 pub mod convert;
+pub mod correlation;
 pub mod counted;
 pub mod crc;
 pub mod crt;
@@ -35,6 +36,8 @@ pub mod ip;
 pub mod legal;
 pub mod message;
 pub mod once;
+#[cfg(test)]
+mod oracle_more_tests;
 #[cfg(test)]
 mod oracle_tests;
 pub mod prefix;

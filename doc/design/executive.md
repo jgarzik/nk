@@ -85,7 +85,7 @@ license-policy rules live in `lib/executive/`; kernel glue lives in
 | Callback objects | Named `\Callback\*` objects with busy-counted unregistration; callbacks run outside the list lock. |
 | `RtlRunOnceExecuteOnce` | Windows' word bits; contending threads sleep 1 ms and retry instead of queueing waiter chains. |
 | License values | `ZwQueryLicenseValue` parses `Control\ProductOptions\ProductPolicy` from the SYSTEM hive once at boot. |
-| Time zone | Always UTC (zero bias); a hive with a non-zero `TimeZoneInformation` bias fails loudly at boot. |
+| Time zone | The bias is `ActiveTimeBias`, or else `Bias`, of the SYSTEM hive's `TimeZoneInformation` key, read once at boot; without them it is zero. |
 
 ## Departures from Windows
 

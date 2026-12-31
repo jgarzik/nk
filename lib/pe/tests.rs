@@ -938,3 +938,89 @@ fn read_cstr_at_and_bind_imports_foreign_cover_all_paths() {
     h0.dirs[DIR_IMPORT] = DataDir::default();
     bind_imports_foreign(&mut img0.as_mut_slice(), &h0, BASE, |_, _| None).unwrap();
 }
+
+/// The `RtlImageNtHeader(Ex)` lines of `oracle/user/rtl-more.txt`. The
+/// kernel checks the flags and that a checked image holds a DOS header.
+#[test]
+fn headers_are_found_where_windows_finds_them() {
+    let transcript = include_str!("../../oracle/user/rtl-more.txt");
+    let hex = |text: &str| u64::from_str_radix(text, 16).unwrap();
+    let mut lines = 0;
+    for line in transcript.lines() {
+        let (call, windows) = line.split_once(" = ").unwrap();
+        let args: Vec<&str> = call.split(' ').collect();
+        let (flags, args) = match args[0] {
+            "nt_header" => (hex(args[1]), &args[2..]),
+            "nt_header_old" => (1, &args[1..]),
+            _ => continue,
+        };
+        if flags > 3 {
+            assert!(windows.starts_with("c000000d"));
+            continue;
+        }
+        let place = hex(args[1]) as usize;
+        let mut image = vec![0u8; 0x2000];
+        if args[0] == "1" {
+            image[..2].copy_from_slice(b"MZ");
+        }
+        image[0x3C..0x40].copy_from_slice(&(place as u32).to_le_bytes());
+        if args[2] == "1" {
+            image[place..place + 4].copy_from_slice(b"PE\0\0");
+        }
+        let size = (flags & 1 == 0).then(|| hex(args[3]));
+        let found = nt_header_place(image[..0x40].try_into().unwrap(), size)
+            .filter(|&at| &image[at..at + 4] == b"PE\0\0" && size.is_none_or(|size| size >= 0x40));
+        let expected = windows.rsplit(' ').next().unwrap();
+        assert_eq!(
+            found,
+            (expected != "-").then(|| hex(expected) as usize),
+            "{line}"
+        );
+        lines += 1;
+    }
+    assert!(lines > 200);
+}
+
+/// The `RtlImageDirectoryEntryToData` lines of `oracle/user/rtl-more.txt`.
+#[test]
+fn directories_are_found_where_windows_finds_them() {
+    let transcript = include_str!("../../oracle/user/rtl-more.txt");
+    let mut lines = 0;
+    for line in transcript.lines().filter(|l| l.starts_with("directory ")) {
+        let (call, windows) = line.split_once(" = ").unwrap();
+        let args: Vec<&str> = call.split(' ').collect();
+        let (kind, mapped) = (args[1], args[3] == "1");
+        let at = usize::from_str_radix(args[2], 16).unwrap();
+        let optional = at + 24;
+        let mut image = vec![0u8; 0x2000];
+        let mut put = |at: usize, value: u32, size: usize| {
+            image[at..at + size].copy_from_slice(&value.to_le_bytes()[..size]);
+        };
+        put(at + 4, 0x8664, 2);
+        let optional_size = kind.strip_prefix("optional_").unwrap_or("f0");
+        put(at + 20, u32::from_str_radix(optional_size, 16).unwrap(), 2);
+        put(optional, 0x20B, 2);
+        put(optional + 56, 0x2000, 4);
+        put(optional + 60, 0x400, 4);
+        put(optional + 108, if kind == "few" { 1 } else { 16 }, 4);
+        if kind != "empty" {
+            put(optional + 120, 0x300, 4);
+            put(optional + 124, 0x30, 4);
+        }
+        if kind != "no_mz" {
+            put(0, 0x5A4D, 2);
+        }
+        put(0x3C, at as u32, 4);
+        if kind != "unsigned" {
+            put(at, 0x4550, 4);
+        }
+        // Without one, the caller's size keeps what it had.
+        let answer = match directory_entry_offset(&image, mapped, 1) {
+            Some((offset, size)) => format!("{offset:x} {size:x}"),
+            None => String::from("- eeeeeeee"),
+        };
+        assert_eq!(answer, windows, "{line}");
+        lines += 1;
+    }
+    assert_eq!(lines, 72);
+}

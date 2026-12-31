@@ -201,9 +201,31 @@ fn kernel_names() -> Result<(), &'static str> {
     {
         return Err("the names of extension API sets are not told from other modules'");
     }
-    let by_number = resolve_ordinal(b"ntoskrnl.exe", 4);
-    if by_number.is_none() || by_number != resolve(b"ntoskrnl.exe", b"ExAllocateTimerInternal2") {
-        return Err("the routine imported by number was not bound to its export");
+    let by_number = [1, 2, 4].map(|number| resolve_ordinal(b"ntoskrnl.exe", number));
+    let [first, second, fourth] = by_number;
+    if by_number.contains(&None) || first == second || second == fourth || first == fourth {
+        return Err("a routine imported by number was not bound to its own export");
+    }
+    // Microsoft's kernel exports the first three by number alone and does
+    // not export the others, which it has for its own use or not at all
+    // (`ledger/ntoskrnl.x86_64.txt`).
+    for name in [
+        &b"PsCaptureUserProcessParameters"[..],
+        b"ZwCreateUserProcess",
+        b"ExAllocateTimerInternal2",
+        b"KeRemoveQueueApc",
+        b"ZwFreezeTransactions",
+        b"ZwReadFileScatter",
+        b"ZwRenameTransactionManager",
+        b"ZwRollforwardTransactionManager",
+        b"ZwSetInformationTransactionManager",
+        b"ZwSinglePhaseReject",
+        b"ZwThawTransactions",
+        b"ZwWriteFileGather",
+    ] {
+        if resolve(b"ntoskrnl.exe", name).is_some() {
+            return Err("a name Microsoft's kernel does not export was found");
+        }
     }
     if resolve_ordinal(b"ntoskrnl.exe", 5).is_some() || resolve_ordinal(b"nosuch.sys", 4).is_some()
     {

@@ -81,6 +81,7 @@ mod requestor;
 mod resource;
 mod review;
 mod rtl;
+mod rtl_more;
 mod se;
 mod seh;
 mod serial;
@@ -223,6 +224,7 @@ pub(crate) static GROUPS: &[&[&Group]] = &[
     ob::GROUPS,
     rtl::GROUPS,
     bitmap::GROUPS,
+    rtl_more::GROUPS,
     counted::GROUPS,
     range::GROUPS,
     resource::GROUPS,

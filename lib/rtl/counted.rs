@@ -128,6 +128,33 @@ pub fn unicode_string_clamped(units: &[u16]) -> nk_ntabi::io::UNICODE_STRING {
     }
 }
 
+/// `RtlValidateUnicodeString`: whether a string's header holds together:
+/// whole characters, no longer than their room, and a buffer if there is
+/// any room. No flag is defined. A null `string` is valid.
+pub fn valid(flags: u32, string: Option<Header>) -> bool {
+    flags == 0
+        && string.is_none_or(|s| {
+            s.length % 2 == 0
+                && s.maximum % 2 == 0
+                && s.length <= s.maximum
+                && (!s.buffer_is_null || s.maximum == 0)
+        })
+}
+
+/// `RtlFindUnicodeSubstring`: where, in characters, `search` first occurs
+/// in `full`, both given as their length and the character at an index.
+pub fn find_substring(
+    full: (usize, impl Fn(usize) -> u16),
+    search: (usize, impl Fn(usize) -> u16),
+    case_insensitive: bool,
+) -> Option<usize> {
+    let same = |a: u16, b: u16| {
+        a == b || case_insensitive && crate::upcase_char(a) == crate::upcase_char(b)
+    };
+    (0..=full.0.checked_sub(search.0)?)
+        .find(|&start| (0..search.0).all(|at| same(full.1(start + at), search.1(at))))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

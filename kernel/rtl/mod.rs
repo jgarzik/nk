@@ -28,27 +28,36 @@ pub(crate) mod syscalls;
 
 use nk_ntabi::io::UNICODE_STRING;
 
+/// The units of a caller's counted string, each read where it lies when
+/// it is asked for: for a routine that may be handed user memory, where a
+/// read can raise and what the routine has allocated would be lost.
+///
+/// # Safety
+/// `us` must be null or point to a `UNICODE_STRING` whose buffer holds
+/// `Length` bytes for as long as the result is used.
+pub(crate) unsafe fn caller_units(us: *const UNICODE_STRING) -> impl Iterator<Item = u16> + Clone {
+    let (buffer, length) = if us.is_null() {
+        (core::ptr::null_mut(), 0)
+    } else {
+        // SAFETY: not null, so readable per the contract; perhaps unaligned.
+        let header = unsafe { us.read_unaligned() };
+        (header.Buffer, usize::from(header.Length) / 2)
+    };
+    let length = if buffer.is_null() { 0 } else { length };
+    (0..length).map(move |at| {
+        // SAFETY: `at` is within the `Length` bytes of the buffer.
+        unsafe { buffer.wrapping_add(at).read_unaligned() }
+    })
+}
+
 /// Copy a driver's counted string out of its memory.
 ///
 /// # Safety
 /// `us` must be null or point to a `UNICODE_STRING` whose buffer holds
 /// `Length` bytes.
 pub(crate) unsafe fn copy_unicode(us: *const UNICODE_STRING) -> alloc::vec::Vec<u16> {
-    let mut out = alloc::vec::Vec::new();
-    if us.is_null() {
-        return out;
-    }
-    // SAFETY: caller guarantees `us` points to a readable `UNICODE_STRING`.
-    // Drivers may pack strings, so read unaligned.
-    let hdr = unsafe { us.read_unaligned() };
-    let (buf, len) = (hdr.Buffer, usize::from(hdr.Length) / 2);
-    if !buf.is_null() {
-        out.extend((0..len).map(|i| {
-            // SAFETY: caller guarantees `buf` holds at least `Length / 2` `u16` units.
-            unsafe { buf.wrapping_add(i).read_unaligned() }
-        }));
-    }
-    out
+    // SAFETY: per the contract.
+    unsafe { caller_units(us) }.collect()
 }
 
 /// The Windows version NK presents: 10.0, build 19045, the build its

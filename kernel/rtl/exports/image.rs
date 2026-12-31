@@ -273,6 +273,64 @@ pub(crate) unsafe extern "C" fn LdrResFindResourceDirectory(
     STATUS_SUCCESS
 }
 
+/// The headers of the image at `base`, in its first `size` bytes if that
+/// is given, or null.
+///
+/// # Safety
+/// `base` points to a DOS header, and the headers it leads to are readable.
+unsafe fn nt_header(base: *mut c_void, size: Option<u64>) -> *mut c_void {
+    // SAFETY: per the contract.
+    let dos = unsafe { base.cast::<[u8; 0x40]>().read_unaligned() };
+    let Some(place) = nk_pe::nt_header_place(&dos, size) else {
+        return core::ptr::null_mut();
+    };
+    let header = base.wrapping_byte_add(place);
+    // SAFETY: per the contract.
+    let signature = unsafe { header.cast::<[u8; 4]>().read_unaligned() };
+    if signature == *b"PE\0\0" {
+        header
+    } else {
+        core::ptr::null_mut()
+    }
+}
+
+/// `RtlImageNtHeaderEx` (imported by `ci.dll`): [`RtlImageNtHeader`] in an
+/// image of `size` bytes. Flag 1 asks for no range check; flag 2 changes
+/// nothing that was seen, and there is no other
+/// (`oracle/user/rtl-more.txt`).
+///
+/// # Safety
+/// `base` is null, -1, or an image readable for `size` bytes (with flag 1,
+/// to the end of its headers); `header` is null or writable.
+pub(crate) unsafe extern "C" fn RtlImageNtHeaderEx(
+    flags: u32,
+    base: *mut c_void,
+    size: u64,
+    header: *mut *mut c_void,
+) -> NTSTATUS {
+    if header.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    // SAFETY: not null, so writable per the contract.
+    unsafe { header.write_unaligned(core::ptr::null_mut()) };
+    if flags & !3 != 0 || base.is_null() || base.addr() == usize::MAX {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let checked = (flags & 1 == 0).then_some(size);
+    if checked.is_some_and(|size| size < 0x40) {
+        return STATUS_INVALID_IMAGE_FORMAT;
+    }
+    // SAFETY: per the contract; a checked image has its DOS header, and
+    // headers are only looked for within `size`.
+    let found = unsafe { nt_header(base, checked) };
+    if found.is_null() {
+        return STATUS_INVALID_IMAGE_FORMAT;
+    }
+    // SAFETY: as above.
+    unsafe { header.write_unaligned(found) };
+    STATUS_SUCCESS
+}
+
 /// [`RtlImageNtHeader`](https://learn.microsoft.com/en-us/windows/win32/api/winternl/nf-winternl-rtlimagentheader):
 /// locate the `IMAGE_NT_HEADERS` of a PE image mapped at `base`, or null.
 ///
@@ -294,42 +352,25 @@ pub(crate) unsafe extern "C" fn RtlImageNtHeader(base: *mut c_void) -> *mut c_vo
             None => core::ptr::null_mut(),
         };
     }
-    let bytes = base.cast::<u8>();
-    // SAFETY: per the contract, 64-byte DOS header is readable at `base`.
-    let dos = unsafe { bytes.cast::<[u8; 0x40]>().read_unaligned() };
-    if dos[0] != b'M' || dos[1] != b'Z' {
-        return core::ptr::null_mut();
-    }
-    let lfanew = u32::from_le_bytes([dos[0x3C], dos[0x3D], dos[0x3E], dos[0x3F]]) as usize;
-    if !(0x40..0x1000_0000).contains(&lfanew) {
-        return core::ptr::null_mut();
-    }
-    let nt = bytes.wrapping_add(lfanew);
-    // SAFETY: `lfanew` validated within caller's PE header.
-    let sig = unsafe { nt.cast::<u32>().read_unaligned() };
-    if sig != 0x0000_4550 {
-        return core::ptr::null_mut();
-    }
-    nt.cast()
+    // SAFETY: per the contract.
+    unsafe { nt_header(base, None) }
 }
 
 /// [`RtlImageDirectoryEntryToData`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntimage/nf-ntimage-rtlimagedirectoryentrytodata):
 /// return a pointer to data directory `directory_entry` inside PE image
 /// `base` (either mapped at virtual RVA when `mapped_as_image != 0`, or raw
-/// file layout when `0`) and write its byte size to `*size`.
+/// file layout when `0`) and write its byte size to `*size`, which is left
+/// alone when there is no such directory (`oracle/user/rtl-more.txt`).
 ///
 /// # Safety
-/// `base` points to a readable PE image; `size` is writable.
+/// `base` points to a readable PE image, which holds as many directories and
+/// section headers as it says; `size` is writable.
 pub(crate) unsafe extern "C" fn RtlImageDirectoryEntryToData(
     base: *mut c_void,
     mapped_as_image: u8,
     directory_entry: u16,
     size: *mut u32,
 ) -> *mut c_void {
-    if !size.is_null() {
-        // SAFETY: per the contract.
-        unsafe { size.write_unaligned(0) };
-    }
     if base.is_null() {
         return core::ptr::null_mut();
     }
@@ -351,49 +392,18 @@ pub(crate) unsafe extern "C" fn RtlImageDirectoryEntryToData(
             None => core::ptr::null_mut(),
         };
     }
-    // Caller-supplied non-module PE buffer: copy bounded headers into a local
-    // buffer and delegate parsing + RVA translation to total `nk_pe`.
-    let bytes = base.cast::<u8>();
-    // SAFETY: per the contract, 64-byte DOS header is readable at `base`.
-    let dos = unsafe { bytes.cast::<[u8; 0x40]>().read_unaligned() };
-    if dos[0] != b'M' || dos[1] != b'Z' {
-        return core::ptr::null_mut();
-    }
-    let lfanew = u32::from_le_bytes([dos[0x3C], dos[0x3D], dos[0x3E], dos[0x3F]]) as usize;
-    if !(0x40..=MAX_PE_HEADER_BYTES).contains(&lfanew) {
-        return core::ptr::null_mut();
-    }
-    // SAFETY: `lfanew` points to COFF header (`PE\0\0` + 20-byte file header).
-    let coff = unsafe {
-        bytes
-            .wrapping_add(lfanew)
-            .cast::<[u8; 24]>()
-            .read_unaligned()
+    // An image that is no module: its headers are read where they lie, for
+    // it may be in user memory, where a read can raise.
+    let byte = |at: usize| {
+        (at < MAX_PE_HEADER_BYTES).then(|| {
+            // SAFETY: the caller's image holds the headers it says it has:
+            // the fields every image has, as many directories as it counts,
+            // of which one is read, and its section headers. Nothing else
+            // is asked for.
+            unsafe { base.cast::<u8>().wrapping_add(at).read() }
+        })
     };
-    if &coff[..4] != b"PE\0\0" {
-        return core::ptr::null_mut();
-    }
-    let num_sections = u16::from_le_bytes([coff[6], coff[7]]) as usize;
-    let opt_size = u16::from_le_bytes([coff[20], coff[21]]) as usize;
-    let Some(hdr_len) = lfanew
-        .checked_add(24)
-        .and_then(|v| v.checked_add(opt_size))
-        .and_then(|v| v.checked_add(num_sections.checked_mul(40)?))
-        .filter(|&len| len <= MAX_PE_HEADER_BYTES)
-    else {
-        return core::ptr::null_mut();
-    };
-    let Ok(mut hdrs) = crate::rt::try_zeroed_bytes(hdr_len) else {
-        return core::ptr::null_mut();
-    };
-    // SAFETY: caller's PE image has `hdr_len` readable header bytes.
-    let Some(view) =
-        (unsafe { crate::foreign::ForeignSlice::from_raw(base.cast::<u8>(), hdr_len) })
-    else {
-        return core::ptr::null_mut();
-    };
-    let _ = view.copy_elements_at(0, &mut hdrs);
-    match nk_pe::directory_entry_offset(&hdrs, mapped_as_image != 0, directory_entry) {
+    match nk_pe::directory_entry_offset_in(byte, mapped_as_image != 0, directory_entry) {
         Some((off, dir_size)) => {
             if !size.is_null() {
                 // SAFETY: per the contract.

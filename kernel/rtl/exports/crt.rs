@@ -1044,49 +1044,19 @@ pub(crate) extern "C" fn toupper(c: i32) -> i32 {
 /// # Safety
 /// `buf` is null or writable for `size` bytes.
 pub(crate) unsafe extern "C" fn _itoa_s(value: i32, buf: *mut u8, size: usize, radix: i32) -> i32 {
-    const EINVAL: i32 = 22;
-    const ERANGE: i32 = 34;
-    if buf.is_null() || size == 0 || !(2..=36).contains(&radix) {
-        return EINVAL;
+    if buf.is_null() {
+        return 22; // EINVAL
     }
-    let radix_u = radix.cast_unsigned();
-    let neg = radix == 10 && value < 0;
-    let mut n = if neg {
+    let negative = radix == 10 && value < 0;
+    let magnitude = if negative {
         value.unsigned_abs()
     } else {
         value.cast_unsigned()
     };
-    let mut digits = [0u8; 34];
-    let mut len = 0usize;
-    loop {
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "radix_u <= 36 so remainder fits in u8"
-        )]
-        let d = (n % radix_u) as u8;
-        digits[len] = if d < 10 { b'0' + d } else { b'a' + (d - 10) };
-        len += 1;
-        n /= radix_u;
-        if n == 0 {
-            break;
-        }
-    }
-    if neg {
-        digits[len] = b'-';
-        len += 1;
-    }
-    if len + 1 > size {
-        // SAFETY: `size > 0` checked above.
-        unsafe { buf.write(0) };
-        return ERANGE;
-    }
-    for i in 0..len {
-        // SAFETY: `i < len < size`, within caller's writable `buf`.
-        unsafe { buf.wrapping_add(i).write(digits[len - 1 - i]) };
-    }
-    // SAFETY: `len + 1 <= size`, so the NUL slot at `len` is writable.
-    unsafe { buf.wrapping_add(len).write(0) };
-    0
+    crt::integer_text_s(magnitude.into(), negative, radix, size, |at, c| {
+        // SAFETY: `at < size`, within the caller's `buf`.
+        unsafe { buf.wrapping_add(at).write(c) }
+    })
 }
 
 /// `_i64tow_s`: convert signed 64-bit `value` in `radix` (2..=36) to a
@@ -1100,49 +1070,44 @@ pub(crate) unsafe extern "C" fn _i64tow_s(
     size: usize,
     radix: i32,
 ) -> i32 {
-    const EINVAL: i32 = 22;
-    const ERANGE: i32 = 34;
-    if buf.is_null() || size == 0 || !(2..=36).contains(&radix) {
-        return EINVAL;
+    if buf.is_null() {
+        return 22; // EINVAL
     }
-    let radix_u = u64::from(radix.cast_unsigned());
-    let neg = radix == 10 && value < 0;
-    let mut n = if neg {
+    let negative = radix == 10 && value < 0;
+    let magnitude = if negative {
         value.unsigned_abs()
     } else {
         value.cast_unsigned()
     };
-    let mut digits = [0u16; 66];
-    let mut len = 0usize;
-    loop {
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "radix_u <= 36 so remainder fits in u8"
-        )]
-        let d = (n % radix_u) as u8;
-        digits[len] = u16::from(if d < 10 { b'0' + d } else { b'a' + (d - 10) });
-        len += 1;
-        n /= radix_u;
-        if n == 0 {
-            break;
-        }
+    crt::integer_text_s(magnitude, negative, radix, size, |at, c| {
+        // SAFETY: `at < size`, within the caller's `buf`.
+        unsafe { buf.wrapping_add(at).write_unaligned(c.into()) }
+    })
+}
+
+/// `_ultow_s`: [`_i64tow_s`] for an unsigned 32-bit `value` (`ci.dll`).
+///
+/// # Safety
+/// `buf` is null or writable for `size` `u16` code units.
+pub(crate) unsafe extern "C" fn _ultow_s(
+    value: u32,
+    buf: *mut u16,
+    size: usize,
+    radix: i32,
+) -> i32 {
+    if buf.is_null() {
+        return 22; // EINVAL
     }
-    if neg {
-        digits[len] = u16::from(b'-');
-        len += 1;
-    }
-    if len + 1 > size {
-        // SAFETY: `size > 0` checked above.
-        unsafe { buf.write_unaligned(0) };
-        return ERANGE;
-    }
-    for i in 0..len {
-        // SAFETY: `i < len < size`, within caller's writable `buf`.
-        unsafe { buf.wrapping_add(i).write_unaligned(digits[len - 1 - i]) };
-    }
-    // SAFETY: `len + 1 <= size`, so the NUL slot at `len` is writable.
-    unsafe { buf.wrapping_add(len).write_unaligned(0) };
-    0
+    crt::integer_text_s(value.into(), false, radix, size, |at, c| {
+        // SAFETY: `at < size`, within the caller's `buf`.
+        unsafe { buf.wrapping_add(at).write_unaligned(c.into()) }
+    })
+}
+
+/// [`isdigit`](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/isdigit-iswdigit-isdigit-l-iswdigit-l),
+/// in the C locale.
+pub(crate) extern "C" fn isdigit(character: i32) -> i32 {
+    crt::isdigit(character)
 }
 
 /// [`strncpy`](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/strncpy-strncpy-l-wcsncpy-wcsncpy-l-mbsncpy-mbsncpy-l):

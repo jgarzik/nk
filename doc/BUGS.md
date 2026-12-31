@@ -104,7 +104,7 @@ Where an `ntdll.dll` user-mode twin exists (`iswspace`/`iswctype`,
 `RtlGenerate8dot3Name`, `RtlAddProcessTrustLabelAce`,
 `RtlIsValidProcessTrustLabelSid`, `RtlDeriveCapabilitySidsFromName`,
 `RtlNtStatusToDosErrorNoTeb`), behavior is measured directly against Windows 10
-19045.2006 (`oracle/user/{rtl,security,doserror}.txt`). Closing the remaining
+19045.2006 (`oracle/user/{rtl,rtl-more,security,doserror}.txt`). Closing the remaining
 kernel-only gaps requires a kernel conformance driver (`oracle/README.md`).
 
 ## ALPC and LPC
@@ -147,6 +147,44 @@ something in the object that NK's bodies do not have. NK answers
 `SYNCHRONIZE`, so only a driver can tell. The other types NK has no body
 for (the Etw types, the remaining Tm types, FilterConnectionPort and more)
 are refused the same way; what Windows does there is not measured.
+
+### The time zone is told in one place and denied in another
+
+`kernel/executive/timezone.rs` reads the bias at boot, and local times and
+`KUSER_SHARED_DATA.TimeZoneBias` follow it, as does
+`SystemTimeOfDayInformation`. `NtQuerySystemInformation` answers `SystemTimeZoneInformation` and `SystemDynamicTimeZoneInformation`
+with zeros all the same (`kernel/executive/sysinfo.rs`), so a user-mode
+clock shows UTC. The other values of the `TimeZoneInformation` key must be
+read too, and what Windows returns for them measured. No boot scenario has
+a bias: the arithmetic is unit-tested (`lib/executive/timezone.rs`), and
+that each routine uses it is not.
+
+### A string allocated for the caller is lost when its source faults
+
+`RtlCreateUnicodeString`, `RtlDuplicateUnicodeString`,
+`RtlAnsiStringToUnicodeString` and the other conversions that allocate their result (`counted_target` in
+`kernel/rtl/counted.rs`) take the pool block first and then copy into it. A
+driver may hand them user text inside `__try`; if a read of it raises, the
+block is never freed. `seh::drop_on_unwind` cannot cover the copy as it is,
+for it turns SMAP on for what it runs, which then may not read user memory.
+
+### `sscanf_s` loses its copies when a result cannot be stored
+
+`nk_sscanf_s` (`kernel/rtl/print.rs`) holds heap copies of the input and the
+format while it writes through the caller's pointers. If such a write to
+user memory raises, in a driver's `__try`, both are lost.
+
+### An atom is added although its value cannot be stored
+
+`RtlAddAtomToAtomTable` and `RtlAddAtomToAtomTableEx` add the atom, or a
+reference to it, before they store its value. If the store to user memory
+raises, the caller never learns the atom and cannot delete it, and repeated
+requests fill the table. What Windows leaves behind is not measured.
+
+### `KfLowerIrql` is exported on x86-64
+
+Only the arm64 kernel exports it by that name. An export definition
+(`kernel/export/defs/`) cannot say that it is for one architecture.
 
 ### Transacted registry changes take effect at once
 

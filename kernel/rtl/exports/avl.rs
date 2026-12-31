@@ -631,3 +631,18 @@ pub(crate) unsafe extern "C" fn RtlRbRemoveNode(
     let (mut t, node_id, _) = unsafe { RawRbTree::new(tree, node, null_mut()) };
     rb::remove(&mut t, node_id);
 }
+
+/// `RtlRbReplaceNode` (imported by `afunix.sys`): put `new_node`, which is
+/// in no tree, in the place of `node`.
+///
+/// # Safety
+/// `tree` is a live `RTL_RB_TREE` containing `node`; `new_node` is writable.
+pub(crate) unsafe extern "C" fn RtlRbReplaceNode(
+    tree: *mut RTL_RB_TREE,
+    node: *mut RTL_BALANCED_NODE,
+    new_node: *mut RTL_BALANCED_NODE,
+) {
+    // SAFETY: per the contract.
+    let (mut t, old, new) = unsafe { RawRbTree::new(tree, node, new_node) };
+    rb::replace(&mut t, old, new);
+}

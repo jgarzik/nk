@@ -10,10 +10,10 @@ impl unsafe RtlAddProcessTrustLabelAce(*mut u8, u32, u32, nk_ntabi::se::PSID, u8
 impl unsafe RtlConvertSidToUnicodeString(*mut nk_ntabi::io::UNICODE_STRING, nk_ntabi::se::PSID, u8) -> nk_ntabi::status::NTSTATUS => security::exports::RtlConvertSidToUnicodeString
 impl unsafe SeConvertSidToStringSid(nk_ntabi::se::PSID, *mut *mut u16) -> nk_ntabi::status::NTSTATUS => security::exports::SeConvertSidToStringSid
 trap SeConvertSecurityDescriptorToStringSecurityDescriptor
-impl unsafe RtlCopySid(u32, *mut u8, nk_ntabi::se::PSID) -> nk_ntabi::status::NTSTATUS => security::exports::RtlCopySid
+impl leaf unsafe RtlCopySid(u32, *mut u8, nk_ntabi::se::PSID) -> nk_ntabi::status::NTSTATUS => security::exports::RtlCopySid
 impl unsafe RtlCreateAcl(*mut core::ffi::c_void, u32, u32) -> nk_ntabi::status::NTSTATUS => security::exports::RtlCreateAcl
 impl unsafe RtlCreateSecurityDescriptor(*mut nk_ntabi::se::SECURITY_DESCRIPTOR, u32) -> nk_ntabi::status::NTSTATUS => security::exports::RtlCreateSecurityDescriptor
-impl unsafe RtlEqualSid(nk_ntabi::se::PSID, nk_ntabi::se::PSID) -> u8 => security::exports::RtlEqualSid
+impl leaf unsafe RtlEqualSid(nk_ntabi::se::PSID, nk_ntabi::se::PSID) -> u8 => security::exports::RtlEqualSid
 impl unsafe RtlGetAce(*const u8, u32, *mut *mut core::ffi::c_void) -> nk_ntabi::status::NTSTATUS => security::exports::RtlGetAce
 impl unsafe RtlGetAppContainerParent(nk_ntabi::se::PSID, *mut nk_ntabi::se::PSID) -> nk_ntabi::status::NTSTATUS => security::exports::RtlGetAppContainerParent
 impl unsafe RtlGetAppContainerSidType(nk_ntabi::se::PSID, *mut u32) -> nk_ntabi::status::NTSTATUS => security::exports::RtlGetAppContainerSidType
@@ -21,10 +21,10 @@ impl unsafe RtlGetDaclSecurityDescriptor(*const core::ffi::c_void, *mut u8, *mut
 impl unsafe RtlGetGroupSecurityDescriptor(*const core::ffi::c_void, *mut *mut core::ffi::c_void, *mut u8) -> nk_ntabi::status::NTSTATUS => security::exports::RtlGetGroupSecurityDescriptor
 impl unsafe RtlGetOwnerSecurityDescriptor(*const core::ffi::c_void, *mut *mut core::ffi::c_void, *mut u8) -> nk_ntabi::status::NTSTATUS => security::exports::RtlGetOwnerSecurityDescriptor
 impl unsafe RtlGetSaclSecurityDescriptor(*const core::ffi::c_void, *mut u8, *mut *mut core::ffi::c_void, *mut u8) -> nk_ntabi::status::NTSTATUS => security::exports::RtlGetSaclSecurityDescriptor
-impl unsafe RtlInitializeSid(*mut u8, *const u8, u8) -> nk_ntabi::status::NTSTATUS => security::exports::RtlInitializeSid
+impl leaf unsafe RtlInitializeSid(*mut u8, *const u8, u8) -> nk_ntabi::status::NTSTATUS => security::exports::RtlInitializeSid
 impl safe RtlLengthRequiredSid(u32) -> u32 => security::exports::RtlLengthRequiredSid
 impl unsafe RtlLengthSecurityDescriptor(*const core::ffi::c_void) -> u32 => security::exports::RtlLengthSecurityDescriptor
-impl unsafe RtlLengthSid(nk_ntabi::se::PSID) -> u32 => security::exports::RtlLengthSid
+impl leaf unsafe RtlLengthSid(nk_ntabi::se::PSID) -> u32 => security::exports::RtlLengthSid
 impl unsafe RtlMapGenericMask(*mut u32, *const nk_ntabi::ob::GENERIC_MAPPING) => security::exports::RtlMapGenericMask
 impl unsafe RtlSelfRelativeToAbsoluteSD(*const core::ffi::c_void, *mut nk_ntabi::se::SECURITY_DESCRIPTOR, *mut u32, *mut u8, *mut u32, *mut u8, *mut u32, *mut u8, *mut u32, *mut u8, *mut u32) -> nk_ntabi::status::NTSTATUS => security::exports::RtlSelfRelativeToAbsoluteSD
 impl unsafe RtlSetDaclSecurityDescriptor(*mut nk_ntabi::se::SECURITY_DESCRIPTOR, u8, *mut core::ffi::c_void, u8) -> nk_ntabi::status::NTSTATUS => security::exports::RtlSetDaclSecurityDescriptor
@@ -35,7 +35,7 @@ impl safe RtlSubAuthorityCountSid(nk_ntabi::se::PSID) -> *mut u8 => security::ex
 impl safe RtlSubAuthoritySid(nk_ntabi::se::PSID, u32) -> *mut u32 => security::exports::RtlSubAuthoritySid
 impl unsafe RtlValidRelativeSecurityDescriptor(*const core::ffi::c_void, u32, u32) -> u8 => security::exports::RtlValidRelativeSecurityDescriptor
 impl unsafe RtlValidSecurityDescriptor(*const core::ffi::c_void) -> u8 => security::exports::RtlValidSecurityDescriptor
-impl unsafe RtlValidSid(nk_ntabi::se::PSID) -> u8 => security::exports::RtlValidSid
+impl leaf unsafe RtlValidSid(nk_ntabi::se::PSID) -> u8 => security::exports::RtlValidSid
 impl unsafe SeAccessCheck(*mut core::ffi::c_void, *mut nk_ntabi::se::SECURITY_SUBJECT_CONTEXT, u8, u32, u32, *mut *mut nk_ntabi::se::PRIVILEGE_SET, *const nk_ntabi::ob::GENERIC_MAPPING, i8, *mut u32, *mut nk_ntabi::status::NTSTATUS) -> u8 => security::exports::SeAccessCheck
 impl unsafe SeAccessCheckFromState(*mut core::ffi::c_void, *const nk_ntabi::se::TOKEN_ACCESS_INFORMATION, *const nk_ntabi::se::TOKEN_ACCESS_INFORMATION, u32, u32, *mut *mut nk_ntabi::se::PRIVILEGE_SET, *const nk_ntabi::ob::GENERIC_MAPPING, i8, *mut u32, *mut nk_ntabi::status::NTSTATUS) -> u8 => security::exports::SeAccessCheckFromState
 impl unsafe SeAccessCheckFromStateEx(*mut core::ffi::c_void, *mut crate::security::token::DriverToken, *mut crate::security::token::DriverToken, u32, u32, *mut *mut nk_ntabi::se::PRIVILEGE_SET, *const nk_ntabi::ob::GENERIC_MAPPING, i8, *mut u32, *mut nk_ntabi::status::NTSTATUS) -> u8 => security::exports::SeAccessCheckFromStateEx
@@ -134,3 +134,9 @@ impl unsafe LsaFreeReturnBuffer(*mut core::ffi::c_void) -> nk_ntabi::status::NTS
 impl unsafe SeMarkLogonSessionForTerminationNotification(*const nk_ntabi::se::LUID) -> nk_ntabi::status::NTSTATUS => security::exports::SeMarkLogonSessionForTerminationNotification
 impl unsafe SeRegisterLogonSessionTerminatedRoutineEx(*mut core::ffi::c_void, *mut core::ffi::c_void) -> nk_ntabi::status::NTSTATUS => security::exports::SeRegisterLogonSessionTerminatedRoutineEx
 impl safe_key SeUnregisterLogonSessionTerminatedRoutineEx(*mut core::ffi::c_void, *mut core::ffi::c_void) -> nk_ntabi::status::NTSTATUS => security::exports::SeUnregisterLogonSessionTerminatedRoutineEx
+impl svc NtQuerySecurityObject => syscall::nt_export::NtQuerySecurityObject
+impl svc NtSetSecurityObject => syscall::nt_export::NtSetSecurityObject
+impl svc ZwOpenProcessToken => syscall::zw_export::ZwOpenProcessToken
+impl leaf unsafe RtlSidHashInitialize(*mut nk_ntabi::se::SID_AND_ATTRIBUTES, u32, *mut nk_ntabi::se::SID_AND_ATTRIBUTES_HASH) -> nk_ntabi::status::NTSTATUS => security::exports::RtlSidHashInitialize
+impl leaf unsafe RtlCopySidAndAttributesArray(u32, *const nk_ntabi::se::SID_AND_ATTRIBUTES, u32, *mut nk_ntabi::se::SID_AND_ATTRIBUTES, *mut u8, *mut *mut u8, *mut u32) -> nk_ntabi::status::NTSTATUS => security::exports::RtlCopySidAndAttributesArray
+impl leaf unsafe RtlCopyLuidAndAttributesArray(u32, *const nk_ntabi::se::LUID_AND_ATTRIBUTES, *mut nk_ntabi::se::LUID_AND_ATTRIBUTES) => security::exports::RtlCopyLuidAndAttributesArray
