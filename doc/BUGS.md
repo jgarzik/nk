@@ -180,25 +180,6 @@ that each routine uses it is not.
 Only the arm64 kernel exports it by that name. An export definition
 (`kernel/export/defs/`) cannot say that it is for one architecture.
 
-### A stored descriptor is not checked after it is copied
-
-`ObLogSecurityDescriptor` takes the lengths of a descriptor's parts together
-(`sd_length_raw` in `kernel/security/mod.rs`) and copies that many bytes in
-one run (`log` in `kernel/object/security.rs`). Two things can leave the
-store with a SID or an ACL that reaches past the end of its block, and an
-access check that uses it reads there:
-
-- The parts lie further apart than their lengths add up to. A valid
-  self-relative descriptor may: one that holds a SACL with
-  `SE_SACL_PRESENT` clear and its DACL behind it is measured without the
-  SACL, and the DACL is cut off.
-- Another thread writes the descriptor between the measuring and the copying.
-
-Found by reading. The length should reach the end of the furthest part, and
-the copy should be checked before it is stored. What Windows stores for a
-descriptor with a gap, and what it returns for one that does not hold
-together, is to be measured first.
-
 ### Transacted registry changes take effect at once
 
 `NtCreateKeyTransacted` and `NtOpenKeyTransacted(Ex)` check the

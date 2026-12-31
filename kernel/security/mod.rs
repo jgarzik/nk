@@ -621,6 +621,66 @@ pub(crate) unsafe fn sd_length_raw(sd: *const c_void) -> u32 {
     u32::try_from(length).unwrap_or(u32::MAX)
 }
 
+/// Compute the bounding byte span of a self-relative security descriptor from
+/// byte 0 through the furthest present part.
+///
+/// Reads the 20-byte header and each present part's header once so callers
+/// (such as `ObLogSecurityDescriptor`) do not truncate descriptors with gaps
+/// or hidden non-present SACLs. Callers must still validate the copied bytes
+/// against concurrent mutation.
+///
+/// # Safety
+/// `sd` points to a readable self-relative security descriptor.
+pub(crate) unsafe fn relative_sd_span_raw(sd: *const c_void) -> Option<usize> {
+    use crate::lib::security::{
+        ACL_HEADER, RELATIVE_HEADER, SE_DACL_PRESENT, SE_SACL_PRESENT, SE_SELF_RELATIVE,
+        SECURITY_DESCRIPTOR_REVISION, SID_MAX_SUB_AUTHORITIES, SID_REVISION, relative_sd_span,
+    };
+    let base = sd.cast::<u8>();
+    // SAFETY: caller guarantees `sd` points to a readable 20-byte header.
+    let hdr = unsafe { base.cast::<[u8; RELATIVE_HEADER]>().read_unaligned() };
+    if hdr[0] != SECURITY_DESCRIPTOR_REVISION {
+        return None;
+    }
+    let control = u16::from_le_bytes([hdr[2], hdr[3]]);
+    if control & SE_SELF_RELATIVE == 0 {
+        return None;
+    }
+    let offsets = [4usize, 8, 12, 16]
+        .map(|at| u32::from_le_bytes([hdr[at], hdr[at + 1], hdr[at + 2], hdr[at + 3]]) as usize);
+    let mut parts = [(0usize, 0usize); 4];
+    for (i, off) in offsets.into_iter().enumerate() {
+        if (i == 2 && control & SE_SACL_PRESENT == 0)
+            || (i == 3 && control & SE_DACL_PRESENT == 0)
+            || off == 0
+        {
+            continue;
+        }
+        if off < RELATIVE_HEADER || off % 4 != 0 || base.addr().checked_add(off).is_none() {
+            return None;
+        }
+        let part_ptr = base.wrapping_add(off);
+        let len = if i < 2 {
+            // SAFETY: present SID at `off` is readable for its 2-byte header.
+            let sid_hdr = unsafe { part_ptr.cast::<[u8; 2]>().read_unaligned() };
+            if sid_hdr[0] != SID_REVISION || usize::from(sid_hdr[1]) > SID_MAX_SUB_AUTHORITIES {
+                return None;
+            }
+            crate::lib::security::sid_length(usize::from(sid_hdr[1]))
+        } else {
+            // SAFETY: present ACL at `off` is readable for its 8-byte header.
+            let acl_size = unsafe { part_ptr.wrapping_add(2).cast::<u16>().read_unaligned() };
+            let acl_len = usize::from(acl_size);
+            if acl_len < ACL_HEADER {
+                return None;
+            }
+            acl_len
+        };
+        parts[i] = (off, len);
+    }
+    relative_sd_span(control, parts)
+}
+
 /// Append an access-allowed ACE with `flags` and `mask` for `sid` to `acl`.
 ///
 /// # Safety

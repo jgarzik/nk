@@ -785,7 +785,10 @@ pub(crate) unsafe fn copy_security(
         return Ok(None);
     }
     // SAFETY: `sd` is a valid self-relative security descriptor kept alive by `DATABASE`.
-    let len = unsafe { crate::security::sd_length_raw(sd.cast()) } as usize;
+    let len = unsafe { crate::security::relative_sd_span_raw(sd.cast()) }.unwrap_or_else(|| {
+        // SAFETY: fallback for non-self-relative descriptors under `DATABASE`.
+        (unsafe { crate::security::sd_length_raw(sd.cast()) }) as usize
+    });
     // SAFETY: `sd` is readable for `len` bytes under `DATABASE`.
     unsafe { crate::security::copied(sd, len) }
         .map(Some)
