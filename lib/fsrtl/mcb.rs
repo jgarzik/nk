@@ -90,9 +90,6 @@ impl fmt::Debug for Vbn {
 pub struct Lbn(u32);
 
 impl Lbn {
-    pub const ZERO: Self = Self(0);
-    pub const HOLE: Self = Self(HOLE);
-
     #[inline]
     pub const fn new(raw: u32) -> Self {
         Self(raw)
@@ -170,11 +167,6 @@ impl Pair {
 /// heap allocation.
 pub trait McbPairs {
     fn len(&self) -> usize;
-
-    #[inline]
-    fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
 
     fn get(&self, index: usize) -> Pair;
 }
@@ -531,16 +523,14 @@ mod tests {
                 self.0[index]
             }
         }
-        let t = Table([p(4, HOLE), p(10, 50)]);
-        assert!(!t.is_empty());
-        assert!(McbPairs::is_empty(&[][..]));
+        let t = Table([p(4, u32::MAX), p(10, 50)]);
         assert_eq!(lookup(&t, v(6)).unwrap().lbn, Some(l(52)));
         assert_eq!(last(&t), Some((v(9), Some(l(55)), 1)));
         assert_eq!(run(&t, 0), Some((v(0), None, 4)));
         assert_eq!(run(&t, 1), Some((v(4), Some(l(50)), 6)));
 
         // Slice McbPairs, truncation from i64, overflow, Debug, and adjacent hole merging.
-        let slice: &[Pair] = &[p(4, HOLE), p(10, 50)];
+        let slice: &[Pair] = &[p(4, u32::MAX), p(10, 50)];
         assert_eq!(lookup(slice, v(6)).unwrap().lbn, Some(l(52)));
         assert_eq!(Vbn::from_i64_trunc(0x1_0000_0005), v(5));
         assert_eq!(Lbn::from_i64_trunc(0x2_0000_0007), l(7));
@@ -551,7 +541,7 @@ mod tests {
         assert_eq!(add(slice, v(0), l(u32::MAX), 2), None);
         assert_eq!(alloc::format!("{:?}", v(0x10)), "Vbn(0x10)");
         assert_eq!(alloc::format!("{:?}", l(0x20)), "Lbn(0x20)");
-        assert_eq!(alloc::format!("{:?}", Lbn::HOLE), "Lbn(HOLE)");
+        assert_eq!(alloc::format!("{:?}", l(u32::MAX)), "Lbn(HOLE)");
         // Removing next to an existing hole merges the two holes.
         let merged_holes = remove(slice, v(4), 2);
         assert_eq!(merged_holes, [p(6, HOLE), p(10, 52)]);

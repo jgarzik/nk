@@ -114,6 +114,7 @@ impl VacbIndex {
         self.views
     }
 
+    #[cfg(test)]
     pub fn class(&self) -> Class {
         match self.storage {
             Storage::Inline(_) => Class::Inline,

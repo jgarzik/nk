@@ -44,23 +44,20 @@ pub struct Mbcb {
 }
 
 impl Mbcb {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
     /// Dirty pages in all.
+    #[cfg(test)]
     pub fn dirty_pages(&self) -> u64 {
         self.dirty_pages
     }
 
-    /// The page the lazy writer starts its next pass at.
-    pub fn resume_page(&self) -> u64 {
-        self.resume_page
-    }
-
     /// The last page dirtied.
+    #[cfg(test)]
     pub fn most_recent_page(&self) -> u64 {
         self.most_recent_page
+    }
+
+    pub fn new() -> Self {
+        Self::default()
     }
 
     /// The bitmap ranges the pages of `[page, page + pages)` need that

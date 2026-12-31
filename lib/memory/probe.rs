@@ -17,8 +17,6 @@
 
 /// Windows' `MmUserProbeAddress`: the first address beyond the user range.
 pub const USER_PROBE_ADDRESS: u64 = 0x7FFF_FFFF_0000;
-/// Lowest mappable user address (the bottom 64 KiB stay unmapped).
-pub const LOWEST_USER_ADDRESS: u64 = 0x1_0000;
 
 /// Why a user-mode probe or string header check failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -85,11 +85,13 @@ impl MapDrainState {
     }
 
     /// The last error status observed during the active drain.
+    #[cfg(test)]
     pub fn last_status(&self) -> i32 {
         self.last_status
     }
 
     /// Consecutive no-progress attempts recorded in the active drain.
+    #[cfg(test)]
     pub fn no_progress(&self) -> u8 {
         self.no_progress
     }

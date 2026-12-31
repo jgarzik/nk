@@ -194,6 +194,18 @@ the key is seen by everybody before the transaction is committed, and
 stays when it is rolled back, although `NtRollbackRegistryTransaction` and
 `NtRollbackTransaction` succeed.
 
+## Memory
+
+### A paging file never grows past its minimum size
+
+`NtCreatePagingFile` checks the maximum size and makes the file at the
+minimum, and nothing extends it later: once its slots are used, the trimmer
+finds none (`pagefile::alloc_cluster` in `kernel/memory/pagefile.rs`) and
+modified pages stay in memory. Windows extends the file up to the maximum.
+Seen by reading: the rule that extended the slot map had no caller. Start at
+`alloc_cluster`: when it finds no slot, set a larger end of file on a file
+below its maximum, with no lock held, and then add the slots.
+
 ## Rules that rest on no measurement
 
 NK's rules come from Microsoft's documentation, headers and samples, from

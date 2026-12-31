@@ -241,6 +241,7 @@ where
 /// `read_orig(rva, dst)` fills `dst` (4 or 8 bytes) with the original
 /// un-relocated image bytes at `rva` whenever a fixup straddles a 4 KiB page
 /// boundary.
+#[cfg(test)]
 pub fn apply_page_relocs<F>(
     relocs: &[u8],
     page_rva: u32,

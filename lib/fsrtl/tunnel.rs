@@ -90,12 +90,13 @@ pub struct Tunnel {
 }
 
 impl Tunnel {
-    pub fn len(&self) -> usize {
-        self.entries.len()
-    }
-
+    #[cfg(test)]
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
     }
 
     /// `FsRtlPruneTunnelCache`.

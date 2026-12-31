@@ -13,7 +13,6 @@ pub struct FileOffset(u64);
 
 impl FileOffset {
     pub const ZERO: Self = Self(0);
-    pub const MAX: Self = Self(u64::MAX);
 
     #[inline]
     pub const fn new(raw: u64) -> Self {
@@ -39,24 +38,6 @@ impl FileOffset {
     }
 
     #[inline]
-    pub const fn checked_sub(self, len: u64) -> Option<Self> {
-        match self.0.checked_sub(len) {
-            Some(v) => Some(Self(v)),
-            None => None,
-        }
-    }
-
-    #[inline]
-    pub const fn saturating_add(self, len: u64) -> Self {
-        Self(self.0.saturating_add(len))
-    }
-
-    #[inline]
-    pub const fn saturating_sub(self, len: u64) -> Self {
-        Self(self.0.saturating_sub(len))
-    }
-
-    #[inline]
     pub const fn checked_align_up(self, align: u64) -> Option<Self> {
         match self.0.checked_next_multiple_of(align) {
             Some(v) => Some(Self(v)),
@@ -70,21 +51,6 @@ impl FileOffset {
     }
 
     #[inline]
-    pub const fn page_index(self) -> u64 {
-        self.0 / PAGE_SIZE
-    }
-
-    #[inline]
-    pub const fn view_index(self) -> u64 {
-        self.0 / VIEW_BYTES
-    }
-
-    #[inline]
-    pub const fn in_view_offset(self) -> usize {
-        (self.0 % VIEW_BYTES) as usize
-    }
-
-    #[inline]
     pub const fn view_floor(self) -> Self {
         Self(self.0 & !(VIEW_BYTES - 1))
     }
@@ -93,12 +59,6 @@ impl FileOffset {
 impl fmt::Debug for FileOffset {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "FileOffset({:#x})", self.0)
-    }
-}
-
-impl fmt::LowerHex for FileOffset {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::LowerHex::fmt(&self.0, f)
     }
 }
 
@@ -147,12 +107,6 @@ impl FileRange {
     #[inline]
     pub const fn is_empty(self) -> bool {
         self.start.0 == self.end.0
-    }
-
-    /// True if `self` wholly covers `other` (`self.start <= other.start && other.end <= self.end`).
-    #[inline]
-    pub const fn covers(self, other: Self) -> bool {
-        self.start.0 <= other.start.0 && other.end.0 <= self.end.0
     }
 
     /// True if `self` and `other` share at least one byte.
@@ -426,26 +380,16 @@ mod tests {
     fn file_offset_and_range_checked_ops() {
         let a = FileOffset::new(0x1234);
         assert_eq!(a.page_floor(), FileOffset::new(0x1000));
-        assert_eq!(a.page_index(), 1);
-        assert_eq!(a.view_index(), 0);
-        assert_eq!(a.in_view_offset(), 0x1234);
         assert_eq!(a.view_floor(), FileOffset::ZERO);
         assert_eq!(a.as_i64(), 0x1234);
-        assert_eq!(a.checked_sub(0x234), Some(FileOffset::new(0x1000)));
-        assert_eq!(FileOffset::MAX.checked_add(1), None);
-        assert_eq!(FileOffset::ZERO.checked_sub(1), None);
-        assert_eq!(FileOffset::MAX.saturating_add(1), FileOffset::MAX);
-        assert_eq!(FileOffset::ZERO.saturating_sub(1), FileOffset::ZERO);
-        assert_eq!(FileOffset::MAX.checked_align_up(PAGE_SIZE), None);
+        assert_eq!(FileOffset::new(u64::MAX).checked_add(1), None);
+        assert_eq!(FileOffset::new(u64::MAX).checked_align_up(PAGE_SIZE), None);
         assert_eq!(alloc::format!("{a:?}"), "FileOffset(0x1234)");
-        assert_eq!(alloc::format!("{a:x}"), "1234");
-        assert_eq!(FileRange::from_len(FileOffset::MAX, 1), None);
+        assert_eq!(FileRange::from_len(FileOffset::new(u64::MAX), 1), None);
 
         let r1 = FileRange::from_len(FileOffset::new(0x1000), 0x2000).unwrap();
         let r2 = FileRange::from_len(FileOffset::new(0x1800), 0x400).unwrap();
         let r3 = FileRange::from_len(FileOffset::new(0x3000), 0x100).unwrap();
-        assert!(r1.covers(r2));
-        assert!(!r2.covers(r1));
         assert!(r1.overlaps(r2));
         assert!(!r1.overlaps(r3));
         assert_eq!(r1.touched_pages(), 2);
@@ -516,12 +460,13 @@ mod tests {
             bcb_extent(at_start, true),
             FileRange::new(FileOffset::ZERO, FileOffset::new(PAGE_SIZE)).unwrap()
         );
-        let at_max = FileRange::new(FileOffset::new(u64::MAX - 0x10), FileOffset::MAX).unwrap();
+        let at_max =
+            FileRange::new(FileOffset::new(u64::MAX - 0x10), FileOffset::new(u64::MAX)).unwrap();
         assert_eq!(
             bcb_extent(at_max, true),
             FileRange::new(
                 FileOffset::new(u64::MAX - 0x10).page_floor(),
-                FileOffset::MAX
+                FileOffset::new(u64::MAX)
             )
             .unwrap()
         );
@@ -532,7 +477,7 @@ mod tests {
     fn purge_range_modes() {
         let all = purge_range(None);
         assert_eq!(all.bytes.start(), FileOffset::ZERO);
-        assert_eq!(all.bytes.end(), FileOffset::MAX);
+        assert_eq!(all.bytes.end(), FileOffset::new(u64::MAX));
         assert_eq!(all.end_page, None);
 
         let trunc = purge_range(Some((VIEW_BYTES + 0x1000, 0)));

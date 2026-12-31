@@ -151,14 +151,16 @@ impl Arena {
         self.base
     }
 
-    pub fn len(&self) -> usize {
-        self.len
-    }
-
+    #[cfg(test)]
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }
 
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    #[cfg(any(test, feature = "selftest"))]
     pub fn usage(&self) -> Usage {
         self.usage
     }
@@ -492,6 +494,7 @@ impl Arena {
 
     /// Walk the whole arena, checking every header and guard, and call
     /// `each(tag, size)` for every live allocation.
+    #[cfg(any(test, feature = "selftest"))]
     pub fn walk(&self, mut each: impl FnMut(u32, usize)) -> Result<(), HeapError> {
         let (mut off, mut prev_units, mut seen) = (0, 0, Usage::default());
         let mut free_blocks = 0;

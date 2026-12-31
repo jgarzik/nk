@@ -147,14 +147,6 @@ impl Vad {
         self.end.saturating_sub(self.start)
     }
 
-    pub const fn is_empty(&self) -> bool {
-        self.start >= self.end
-    }
-
-    pub const fn pages(&self) -> u64 {
-        self.len() >> 12
-    }
-
     pub const fn contains(&self, va: u64) -> bool {
         va >= self.start && va < self.end
     }
@@ -207,10 +199,6 @@ impl VadTree {
 
     pub fn len(&self) -> usize {
         self.nodes.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.nodes.is_empty()
     }
 
     /// Fallibly reserve room for `additional` extra VAD entries before
@@ -787,10 +775,6 @@ mod tests {
 
         let v = priv_vad(0x10_0000, 0x10_4000);
         assert_eq!(v.len(), 0x4000);
-        assert!(!v.is_empty());
-        assert_eq!(v.pages(), 4);
-        let empty = priv_vad(0x10_0000, 0x10_0000);
-        assert!(empty.is_empty());
 
         // SecureRange::allows_protect across all probe modes.
         let sr = |mode| SecureRange {
@@ -810,12 +794,12 @@ mod tests {
         assert!(sr(PAGE_WRITECOPY).allows_protect(PAGE_READONLY));
         assert!(!sr(PAGE_WRITECOPY).allows_protect(PAGE_NOACCESS));
 
-        // Tree helpers: is_empty, get, named mutators, overlaps(empty), iter, drain_all.
+        // Tree helpers: get, named mutators, overlaps(empty), iter, drain_all.
         let mut tree = VadTree::new();
-        assert!(tree.is_empty());
+        assert_eq!(tree.len(), 0);
         assert!(tree.overlaps(0x20_0000, 0x20_0000));
         tree.insert(v).unwrap();
-        assert!(!tree.is_empty());
+        assert_eq!(tree.len(), 1);
         assert_eq!(tree.get(0x10_0000), Some(&Vad { generation: 1, ..v }));
         assert_eq!(tree.get(0x10_1000), None);
         assert!(tree.add_committed_pages(0x10_2000, 2));
@@ -838,7 +822,7 @@ mod tests {
         assert_eq!(tree.iter().count(), 1);
         let drained = tree.drain_all();
         assert_eq!(drained.len(), 1);
-        assert!(tree.is_empty());
+        assert_eq!(tree.len(), 0);
     }
 
     #[test]
@@ -1009,6 +993,6 @@ mod tests {
             .unwrap();
         assert_eq!(tree.len(), 1);
         assert_eq!(tree.drain_all().len(), 1);
-        assert!(tree.is_empty());
+        assert_eq!(tree.len(), 0);
     }
 }
