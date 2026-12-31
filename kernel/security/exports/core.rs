@@ -1177,8 +1177,23 @@ pub(crate) unsafe extern "C" fn RtlReplaceSidInSd(
     if new_len > new_buf.len() || !new_view.copy_elements_at(0, &mut new_buf[..new_len]) {
         return STATUS_INVALID_PARAMETER;
     }
-    // Written only if it is still the SID that was measured.
-    if crate::lib::security::sid_length(usize::from(new_buf[1])) != new_len {
+    // What is looked for is a copy too, or it could change on the way
+    // through the descriptor.
+    let mut old_buf = [0u8; crate::lib::security::SID_MAX_SIZE];
+    if !old_view.copy_elements_at(0, &mut old_buf[..new_len]) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    // SAFETY: `old_buf` is local and at least `old_len == new_len` long.
+    let Some(old_view) =
+        (unsafe { crate::foreign::ForeignSlice::from_raw(old_buf.as_ptr(), old_len) })
+    else {
+        return STATUS_INVALID_PARAMETER;
+    };
+    // Used only if they are still the SIDs that were measured.
+    if [&old_buf, &new_buf]
+        .iter()
+        .any(|sid| crate::lib::security::sid_length(usize::from(sid[1])) != new_len)
+    {
         return STATUS_INVALID_PARAMETER;
     }
     // SAFETY: caller guarantees `sd` points to a valid readable security descriptor.

@@ -202,6 +202,16 @@ requests fill the table. What Windows leaves behind is not measured.
 Only the arm64 kernel exports it by that name. An export definition
 (`kernel/export/defs/`) cannot say that it is for one architecture.
 
+### A stored descriptor is not checked after it is copied
+
+`ObLogSecurityDescriptor` measures the caller's descriptor and then copies it
+(`log` in `kernel/object/security.rs`). If another thread writes that memory in
+between, a SID or an ACL in the store can claim more bytes than the block has,
+and an access check that uses it reads past the end. Found by reading. The copy
+should be checked before it is stored; what Windows returns for a descriptor
+that does not hold together, or whose parts lie further apart than their
+lengths add up to, is to be measured first.
+
 ### Transacted registry changes take effect at once
 
 `NtCreateKeyTransacted` and `NtOpenKeyTransacted(Ex)` check the

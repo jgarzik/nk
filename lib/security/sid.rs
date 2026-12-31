@@ -36,9 +36,11 @@ pub const fn valid_header(revision: u8, sub_authorities: u8) -> bool {
 /// [`RtlEqualSid`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-rtlequalsid).
 /// Each SID is a function from an offset to the byte there. The
 /// revisions and counts are compared first, so that neither is read
-/// past the length its own count gives it.
+/// past the length its own count gives it. A count is asked for once:
+/// another thread may be able to change it.
 pub fn equal(a: impl Fn(usize) -> u8, b: impl Fn(usize) -> u8) -> bool {
-    a(0) == b(0) && a(1) == b(1) && (2..sid_length(usize::from(a(1)))).all(|at| a(at) == b(at))
+    let count = a(1);
+    a(0) == b(0) && count == b(1) && (2..sid_length(usize::from(count))).all(|at| a(at) == b(at))
 }
 
 /// The identifier authority of `sid`, most significant byte first
@@ -190,6 +192,22 @@ mod tests {
         other[0] = 2;
         assert!(!equal(at(&admins), at(&other)));
         assert!(equal(at(&bytes(5, &[])), at(&bytes(5, &[]))));
+    }
+
+    /// Another thread raises a SID's count after it was compared: neither
+    /// SID is read past the length that was agreed on.
+    #[test]
+    fn equality_reads_no_further_than_the_count_it_compared() {
+        let sid = bytes(5, &[18]);
+        let asked = core::cell::Cell::new(0);
+        let changing = |at: usize| {
+            if at == 1 {
+                asked.set(asked.get() + 1);
+                return if asked.get() == 1 { sid[1] } else { 255 };
+            }
+            sid[at]
+        };
+        assert!(equal(changing, |at| sid[at]));
     }
 
     #[test]

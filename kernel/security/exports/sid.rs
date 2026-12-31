@@ -26,9 +26,15 @@ pub(crate) unsafe extern "C" fn RtlValidSid(sid: PSID) -> u8 {
 /// # Safety
 /// Both point to SIDs.
 pub(crate) unsafe extern "C" fn RtlEqualSid(a: PSID, b: PSID) -> u8 {
-    // SAFETY: per the contract: the comparison reads neither SID past
-    // the length its own header gives it.
-    let byte = |sid: PSID| move |at: usize| unsafe { sid.wrapping_add(at).read() };
+    let byte = |sid: PSID| {
+        move |at: usize| {
+            let mut byte = 0u8;
+            // SAFETY: per the contract: the comparison reads neither SID past
+            // the length its own header gives it. `byte` is local.
+            unsafe { crate::arch::bytes::copy(&raw mut byte, sid.wrapping_add(at), 1) };
+            byte
+        }
+    };
     u8::from(crate::lib::security::sid::equal(byte(a), byte(b)))
 }
 
