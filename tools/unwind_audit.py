@@ -39,6 +39,8 @@ MACHINE_ARM64 = 0xAA64
 FH3_MAGIC = 0x19930522
 MAX_ABORT_PAD_BYTES = 0x28
 
+# `kcore::seh::call`, mangled: the path's parts, each after its length.
+SEH_CALL_RE = re.compile(r"5kcore3seh4call(?!_)")
 WRAPPER_RE = re.compile(
     r"^kcore::seh::(?:drop_on_unwind|with_undo|system_service)(?!::(?:run|undo)(?:$|::|<))(?:$|::|<)"
 )
@@ -317,6 +319,15 @@ def judge_allowlist(found: set[str], allowed: set[str]) -> tuple[list[str], list
     return sorted(found - allowed), sorted(allowed - found)
 
 
+def is_guarded_callee(name: str) -> bool:
+    """Whether calling the function of this mangled `name` is calling a driver."""
+    return not name.startswith("?") and (
+        name == "nk_guarded_call"
+        or SEH_CALL_RE.search(name) is not None
+        or "10DriverCall4call" in name
+    )
+
+
 def analyze_image(image_path: pathlib.Path, map_path: pathlib.Path) -> dict:
     pe = PE(image_path.read_bytes())
     names = parse_map(map_path.read_text(encoding="utf-8", errors="replace"), pe.base)
@@ -396,13 +407,12 @@ def analyze_image(image_path: pathlib.Path, map_path: pathlib.Path) -> dict:
     direct = {
         r
         for r, n in names.items()
-        if not n.startswith("?")
-        and (
-            n == "nk_guarded_call"
-            or re.search(r"2ke3seh4call(?!_)", n)
-            or "10DriverCall4call" in n
-        )
+        if is_guarded_callee(n)
     }
+    if not any(SEH_CALL_RE.search(names[r]) for r in direct):
+        raise RuntimeError(
+            "kcore::seh::call not found in link map: SEH_CALL_RE no longer names it"
+        )
 
     rev: dict[int, set[int]] = collections.defaultdict(set)
     for src, tgts in edges.items():
