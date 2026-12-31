@@ -1,8 +1,8 @@
 //! Kernel ALPC completion-list lifecycle and direct-to-user-ring delivery.
 //!
 //! Backed by PFN-pinned user pages ([`crate::memory::vm::PinnedUserPages`])
-//! and the pure protocol engine in [`crate::lib::alpc::completion_list`], keeping this
-//! module completely free of `unsafe`.
+//! and the pure protocol engine in [`crate::lib::alpc::completion_list`],
+//! keeping this module completely free of `unsafe`.
 
 #![forbid(unsafe_code)]
 

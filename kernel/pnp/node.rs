@@ -100,7 +100,8 @@ impl core::fmt::Debug for Pdo {
 
 /// Count of device nodes currently in a deferred-removal state
 /// (`State::SurpriseRemoved` or `State::RemovePending`), maintained exclusively
-/// from [`crate::lib::pnp::lifecycle::Machine`] transition deltas inside [`TREE`].
+/// from [`crate::lib::pnp::lifecycle::Machine`] transition deltas inside
+/// [`TREE`].
 // ATOMIC(stat): count of deferred-removal devnodes awaiting handle close
 static DEFERRED_REMOVALS: AtomicUsize = AtomicUsize::new(0);
 

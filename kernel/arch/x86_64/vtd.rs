@@ -1,8 +1,8 @@
 //! Intel VT-d (DMAR) hardware IOMMU backend for x86-64.
 //!
 //! 100% safe Rust (`#![forbid(unsafe_code)]`) built on NK's RAII `IoMapping`
-//! and `OwnedFrame` capabilities and the host-tested `crate::lib::acpi::dmar` and
-//! `crate::lib::hal::iommu::vtd` cores.
+//! and `OwnedFrame` capabilities and the host-tested `crate::lib::acpi::dmar`
+//! and `crate::lib::hal::iommu::vtd` cores.
 
 #![forbid(unsafe_code)]
 

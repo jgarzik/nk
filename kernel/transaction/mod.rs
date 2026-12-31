@@ -1,7 +1,7 @@
 //! Kernel Transaction Manager (KTM): real Transaction Manager (`TmTm`),
 //! Resource Manager (`TmRm`), Transaction (`TmTx`), and Enlistment (`TmEn`)
-//! kernel objects, 2-Phase Commit (2PC) coordinator built on `crate::lib::transaction::state`,
-//! and all `Tm*` kernel exports.
+//! kernel objects, 2-Phase Commit (2PC) coordinator built on
+//! `crate::lib::transaction::state`, and all `Tm*` kernel exports.
 
 #![allow(non_snake_case)]
 

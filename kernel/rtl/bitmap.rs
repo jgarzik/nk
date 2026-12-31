@@ -70,7 +70,8 @@ pub(super) mod adapter {
         }
     }
 
-    /// Thin `crate::lib::rtl::bitmap::Bits64` adapter over a driver-owned `RTL_BITMAP_EX` buffer.
+    /// Thin `crate::lib::rtl::bitmap::Bits64` adapter over a driver-owned
+    /// `RTL_BITMAP_EX` buffer.
     ///
     /// # Invariants
     /// - `ptr` is valid for unaligned `u64` reads/writes of `len_words` elements

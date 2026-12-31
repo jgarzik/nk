@@ -1,5 +1,5 @@
-//! The page-frame-number database (`crate::lib::memory::pfn`) and the frame bitmap
-//! beside it, behind one lock.
+//! The page-frame-number database (`crate::lib::memory::pfn`) and the frame
+//! bitmap beside it, behind one lock.
 //!
 //! The bitmap hands out frames, contiguous runs included; the database
 //! records what each frame is. A frame the kernel takes (pool, stacks,

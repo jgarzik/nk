@@ -3,13 +3,13 @@
 //! `HalEnumerateEnvironmentVariablesEx`, `HalSetEnvironmentVariableEx`.
 //! `pshed.dll` keeps hardware error records there.
 //!
-//! Each bridges UEFI Runtime Services variable calls (`crate::lib::hal::variables`
-//! holds the UEFI-to-NTSTATUS mapping and enumeration packing). The firmware
-//! is called as for a shutdown (`hal::firmware_call`), with the caller's own
-//! buffers: firmware
-//! runs in the kernel's address space. UEFI's runtime services are
-//! not to be entered twice at once, so one lock is held across each
-//! call; Windows keeps to the boot processor instead.
+//! Each bridges UEFI Runtime Services variable calls
+//! (`crate::lib::hal::variables` holds the UEFI-to-NTSTATUS mapping and
+//! enumeration packing). The firmware is called as for a shutdown
+//! (`hal::firmware_call`), with the caller's own buffers: firmware runs in the
+//! kernel's address space. UEFI's runtime services are not to be entered twice
+//! at once, so one lock is held across each call; Windows keeps to the boot
+//! processor instead.
 //!
 //! On Windows the two `Nt` routines are kernel-mode-only (`STATUS_PRIVILEGE_NOT_HELD`
 //! whenever `PreviousMode != KernelMode`), and NK follows that contract directly

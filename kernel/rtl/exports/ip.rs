@@ -8,8 +8,8 @@ use core::ptr::null;
 use nk_ntabi::io::UNICODE_STRING;
 use nk_ntabi::status::{NTSTATUS, STATUS_INVALID_PARAMETER, STATUS_SUCCESS};
 
-/// The caller's text as `crate::lib::rtl::ip` reads it: a unit at a time, where it
-/// lies, and nothing past its terminator.
+/// The caller's text as `crate::lib::rtl::ip` reads it: a unit at a time, where
+/// it lies, and nothing past its terminator.
 ///
 /// # Safety
 /// `s` points to a NUL-terminated string that outlives the result.

@@ -90,13 +90,15 @@ pub fn ram_top(map: &[u8], desc_size: usize) -> u64 {
 /// against the UEFI memory map.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BlockRam {
-    /// Every byte of `[start, start + len)` is covered by cacheable RAM regions.
+    /// Every byte of `[start, start + len)` is covered by cacheable RAM
+    /// regions.
     AllRam,
     /// Every byte of `[start, start + len)` is covered by firmware-reserved
     /// memory (`EFI_RESERVED`, `EFI_ACPI_NVS`, `EFI_PAL_CODE`), with no
     /// cacheable RAM or MMIO/holes.
     AllFirmwareMem,
-    /// Neither cacheable RAM nor firmware-reserved memory overlaps `[start, start + len)`.
+    /// Neither cacheable RAM nor firmware-reserved memory overlaps
+    /// `[start, start + len)`.
     NoRam,
     /// Mixed cacheable RAM, firmware-reserved memory, or non-RAM bytes lie in
     /// the block; callers must map at 4 KiB granularity.
@@ -351,7 +353,8 @@ mod tests {
 
     #[test]
     fn hd_device_path_parses_gpt_and_mbr() {
-        // Leading PCI node (6 bytes), then Media Hard Drive GPT node (42 bytes), then End (4 bytes).
+        // Leading PCI node (6 bytes), then Media Hard Drive GPT node (42
+        // bytes), then End (4 bytes).
         let mut dp = vec![1u8, 1, 6, 0, 0x00, 0x1F];
         let mut hd = [0u8; 42];
         hd[0] = 4; // Media

@@ -3178,10 +3178,11 @@ impl<T> Clone for ObRef<T> {
 ///
 /// # Safety
 /// Implementors must guarantee that for any [`Weak<Self, L>`] minted under a
-/// [`crate::lib::kcore::LockWitness<'_, L>`] with identity `lock_id`, `Self::TYPE`'s delete
-/// procedure acquires that exact lock instance (`lock_id`) and removes/drops
-/// the weak entry before returning (preventing the object's pool block from
-/// being freed while any holder possesses a witness for `lock_id`).
+/// [`crate::lib::kcore::LockWitness<'_, L>`] with identity `lock_id`,
+/// `Self::TYPE`'s delete procedure acquires that exact lock instance
+/// (`lock_id`) and removes/drops the weak entry before returning (preventing
+/// the object's pool block from being freed while any holder possesses a
+/// witness for `lock_id`).
 pub(crate) unsafe trait WeakGuarded<L>: TypedBody {}
 
 /// Non-owning weak reference to an OB object of type `T`, guarded against
@@ -3195,8 +3196,8 @@ pub(crate) unsafe trait WeakGuarded<L>: TypedBody {}
 ///   `lock_id` and removes/drops this weak entry from its registry before
 ///   freeing `ptr`. `Weak` is `Copy` so inline fixed-slot registries (such as
 ///   `PspCidTable`) can store and compact entries by value, while upgrading is
-///   `unsafe` and requires both a live [`crate::lib::kcore::LockWitness<L>`] matching
-///   `lock_id` and residency in that guarded registry.
+///   `unsafe` and requires both a live [`crate::lib::kcore::LockWitness<L>`]
+///   matching `lock_id` and residency in that guarded registry.
 pub(crate) struct Weak<T: TypedBody, L> {
     ptr: core::ptr::NonNull<T>,
     lock_id: usize,

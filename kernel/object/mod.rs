@@ -1,10 +1,10 @@
 //! The object namespace: the directories every Windows system has, and
 //! in them the named objects and the symbolic links.
 //!
-//! The tree and its rules for paths are `crate::lib::object::tree`, tested on the
-//! host; here are the lock around it, the objects and the references.
-//! Names compare case-insensitively, whatever the caller asks: Windows
-//! does the same unless it is configured otherwise.
+//! The tree and its rules for paths are `crate::lib::object::tree`, tested on
+//! the host; here are the lock around it, the objects and the references. Names
+//! compare case-insensitively, whatever the caller asks: Windows does the same
+//! unless it is configured otherwise.
 //!
 //! An entry does not keep its object alive, except a symbolic link's
 //! and a directory's, which nothing else holds. Whoever names an
@@ -94,8 +94,8 @@ struct Namespace {
     /// The DOS device directories of logon sessions.
     dos_maps: Vec<dos_devices::SessionMap>,
     /// The private namespaces: the key of the boundary descriptor each
-    /// is known by (`crate::lib::object::boundary`), and its directory, on which
-    /// the list holds a reference.
+    /// is known by (`crate::lib::object::boundary`), and its directory, on
+    /// which the list holds a reference.
     private: Vec<(Vec<u8>, ObRef<object::DirectoryBody>)>,
 }
 

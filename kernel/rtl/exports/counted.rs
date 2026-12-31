@@ -534,8 +534,8 @@ pub(crate) unsafe extern "C" fn RtlTimeToElapsedTimeFields(
 
 /// [`RtlTimeFieldsToTime`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-rtltimefieldstotime):
 /// the time the fields name; false, the time left alone, for fields
-/// Windows refuses (`crate::lib::rtl::convert::fields_time`). The weekday is not
-/// looked at. NK keeps no leap seconds, as Windows without them.
+/// Windows refuses (`crate::lib::rtl::convert::fields_time`). The weekday is
+/// not looked at. NK keeps no leap seconds, as Windows without them.
 ///
 /// # Safety
 /// `fields` is readable and `time` writable.

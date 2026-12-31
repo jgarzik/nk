@@ -223,8 +223,8 @@ impl fmt::Debug for PageCount {
 /// An encoded prototype PTE word inside a section's subsection array.
 ///
 /// Prototype PTEs are never walked by hardware and use NK's architecture-neutral
-/// encoding ([`crate::lib::memory::pte::Proto`]), keeping them type-distinct from hardware
-/// PTE words.
+/// encoding ([`crate::lib::memory::pte::Proto`]), keeping them type-distinct
+/// from hardware PTE words.
 #[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
 #[repr(transparent)]
 pub struct ProtoPte(u64);

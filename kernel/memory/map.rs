@@ -1,11 +1,11 @@
 //! Kernel virtual mappings above the image: driver images and mapped
 //! buffers live here, with real per-page protections.
 //!
-//! Address space is handed out by `crate::lib::memory::space`, which reuses freed
-//! ranges by exact size. That is enough for a driver loaded and
-//! unloaded repeatedly to land on the same addresses, so the cycle
-//! allocates no new page tables and leak checks can compare frame counts.
-//! Intermediate page tables are never freed.
+//! Address space is handed out by `crate::lib::memory::space`, which reuses
+//! freed ranges by exact size. That is enough for a driver loaded and unloaded
+//! repeatedly to land on the same addresses, so the cycle allocates no new page
+//! tables and leak checks can compare frame counts. Intermediate page tables
+//! are never freed.
 
 use super::{PAGE_SIZE, Pa, Pfn, alloc_frames, phys_to_virt};
 use crate::arch;

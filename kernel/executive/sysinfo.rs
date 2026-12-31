@@ -3,11 +3,11 @@
 //! list of loaded modules, the version, whether the verifier watches a
 //! driver, and whether a live dump can be taken.
 //!
-//! The length rules are `crate::lib::executive::sysinfo`. `query_system_information`
-//! builds its answer into a kernel staging slice and copies back through
-//! `UserInOutBuf` (only `RtlQueryModuleInformation` writes directly into
-//! the caller's kernel buffer); nothing is written that Windows does not
-//! write.
+//! The length rules are `crate::lib::executive::sysinfo`.
+//! `query_system_information` builds its answer into a kernel staging slice and
+//! copies back through `UserInOutBuf` (only `RtlQueryModuleInformation` writes
+//! directly into the caller's kernel buffer); nothing is written that Windows
+//! does not write.
 
 #![allow(non_snake_case)]
 

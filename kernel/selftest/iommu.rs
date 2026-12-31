@@ -131,7 +131,8 @@ type FreeCommonBufFn = unsafe extern "C" fn(*mut DMA_ADAPTER, u32, i64, *mut c_v
 /// `HalQueryIommuReservedRegionsInformation` (`HAL_QUERY_INFORMATION_CLASS = 40`).
 const HAL_QUERY_IOMMU_RESERVED_REGIONS: u32 = 40;
 
-/// Non-identity dynamic IOVA lower bound enforced by `crate::lib::hal::iommu::IovaAllocator`.
+/// Non-identity dynamic IOVA lower bound enforced by
+/// `crate::lib::hal::iommu::IovaAllocator`.
 const IOVA_BASE: u64 = 0x8000_0000;
 /// WDK `IOMMU_ACCESS_READ | IOMMU_ACCESS_WRITE` permissions mask.
 const IOMMU_ACCESS_RW: u32 = 0x1 | 0x2;

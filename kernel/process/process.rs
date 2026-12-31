@@ -154,7 +154,8 @@ impl Process {
         self.primary_group
     }
 
-    /// Default [`crate::lib::kcore::topology::GroupAffinity`] for threads created in this process.
+    /// Default [`crate::lib::kcore::topology::GroupAffinity`] for threads
+    /// created in this process.
     #[inline]
     pub(crate) fn primary_group_affinity(&self) -> crate::lib::kcore::topology::GroupAffinity {
         let g = self.primary_group;

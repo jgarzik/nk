@@ -125,7 +125,8 @@ pub enum Status {
 /// One question for the access check.
 #[derive(Debug, Clone, Copy)]
 pub struct Request<'a> {
-    /// The token that asks: see `subject_token`.
+    /// The token that asks: the client's while the subject impersonates
+    /// one, else its process's.
     pub token: &'a Token,
     /// The level at which the subject impersonates
     /// (`SECURITY_SUBJECT_CONTEXT.ImpersonationLevel`), when `token` is

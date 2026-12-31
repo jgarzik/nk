@@ -3,9 +3,9 @@
 //! port of a process.
 //!
 //! An error is a request the raising thread waits for the answer to, queued
-//! on the port as `LPC_ERROR_EVENT`; `crate::lib::executive::harderror` lays out its
-//! body and reads the answer, and `executive::harderror` decides which port
-//! is asked.
+//! on the port as `LPC_ERROR_EVENT`; `crate::lib::executive::harderror` lays
+//! out its body and reads the answer, and `executive::harderror` decides which
+//! port is asked.
 
 #![forbid(unsafe_code)]
 

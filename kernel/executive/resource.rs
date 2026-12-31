@@ -3,8 +3,8 @@
 //! <https://learn.microsoft.com/en-us/windows-hardware/drivers/kernel/introduction-to-eresource-routines>
 //!
 //! Who gets in, and who is let in next, is decided by
-//! `crate::lib::executive::resource`, one transition at a time. This file runs each
-//! transition on the driver's `ERESOURCE` under the resource's own spin
+//! `crate::lib::executive::resource`, one transition at a time. This file runs
+//! each transition on the driver's `ERESOURCE` under the resource's own spin
 //! lock (`ERESOURCE.SpinLock`), and supplies the rest:
 //!
 //! - **The state** is read from the Windows fields into the logic's

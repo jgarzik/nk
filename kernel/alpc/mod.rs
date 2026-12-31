@@ -360,7 +360,8 @@ pub(super) struct SecCtx {
     pub(super) impersonation_level: u32,
 }
 
-/// Kernel metadata owned directly by each [`crate::lib::alpc::Engine`] port entry.
+/// Kernel metadata owned directly by each [`crate::lib::alpc::Engine`] port
+/// entry.
 ///
 /// Returned by [`Engine::remove_port`] on port deletion so every `ObRef`
 /// (sections, security contexts, IOCP, callback) drops outside `STATE.lock()`.

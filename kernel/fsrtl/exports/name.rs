@@ -1,4 +1,5 @@
-//! WDK driver DDI exports for file name helpers over `crate::lib::rtl::fatname` and `crate::lib::rtl::wildcard`.
+//! WDK driver DDI exports for file name helpers over
+//! `crate::lib::rtl::fatname` and `crate::lib::rtl::wildcard`.
 
 #![allow(non_snake_case)]
 use crate::lib::rtl::fatname;

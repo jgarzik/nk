@@ -1,10 +1,10 @@
 //! `ExUuidCreate`: time-based UUIDs.
 //! <https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-exuuidcreate>
 //!
-//! The layout and the choice of each UUID's time are `crate::lib::executive::uuid`'s.
-//! The kernel keeps what one boot's UUIDs share, under a lock
-//! (`doc/LOCKING.md`): the time of the last one, the clock sequence and
-//! the node.
+//! The layout and the choice of each UUID's time are
+//! `crate::lib::executive::uuid`'s. The kernel keeps what one boot's UUIDs
+//! share, under a lock (`doc/LOCKING.md`): the time of the last one, the clock
+//! sequence and the node.
 //!
 //! NK has no network card, so the node is not a card's address: it is
 //! random, marked as such, and every call returns

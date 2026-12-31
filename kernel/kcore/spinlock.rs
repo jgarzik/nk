@@ -647,7 +647,8 @@ unsafe impl<T> crate::lib::kcore::LockGuard<T> for Guard<'_, T> {
 }
 
 impl<T> Guard<'_, T> {
-    /// Borrow a [`crate::lib::kcore::LockWitness`] proving this `SpinLock<T>` instance is held.
+    /// Borrow a [`crate::lib::kcore::LockWitness`] proving this `SpinLock<T>`
+    /// instance is held.
     #[inline]
     pub(crate) fn witness(&self) -> crate::lib::kcore::LockWitness<'_, T> {
         crate::lib::kcore::LockWitness::from_guard(self)

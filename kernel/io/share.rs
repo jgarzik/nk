@@ -1,7 +1,6 @@
 //! Share access: the routines a file system keeps its `SHARE_ACCESS`
-//! counts with. The rules are `crate::lib::io::share`; this reads and writes the
-//! file object's fields and the file system's counts through its
-//! pointers.
+//! counts with. The rules are `crate::lib::io::share`; this reads and writes
+//! the file object's fields and the file system's counts through its pointers.
 
 #![allow(non_snake_case)]
 

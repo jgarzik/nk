@@ -20,7 +20,8 @@ pub(super) use nk_ntabi::ke::{KQUEUE, LIST_ENTRY};
 pub(super) struct QueueAttachLock;
 
 /// Private payload inside [`QUEUE_ATTACH_LOCK`] so only holders of its
-/// [`super::spinlock::Guard`] can present a [`crate::lib::kcore::LockWrite<QueueAttachLock>`].
+/// [`super::spinlock::Guard`] can present a
+/// [`crate::lib::kcore::LockWrite<QueueAttachLock>`].
 pub(super) struct QueueAttachState(());
 
 // SAFETY: holding `QUEUE_ATTACH_LOCK`'s guard provides exclusive access to all

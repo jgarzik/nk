@@ -908,8 +908,8 @@ impl<T> Tree<T> {
     }
 
     /// The entries in the tree. The directories the kernel creates at
-    /// boot are entries like any other: leak accounting compares
-    /// [`Counts::leaves`], or the total before and after.
+    /// boot are entries like any other: leak accounting compares the
+    /// counts before and after.
     pub fn counts(&self) -> Counts {
         let mut counts = Counts {
             directories: 0,

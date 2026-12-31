@@ -1,10 +1,10 @@
 //! Query tables: `RtlQueryRegistryValues` and
 //! `RtlQueryRegistryValuesEx`.
 //!
-//! `crate::lib::registry::query` decides what a table asks for, one action at a time.
-//! This file copies the caller's table, reads the registry for the
-//! query, and does each action: calls the driver's routine, writes
-//! through an entry's pointer, deletes a value.
+//! `crate::lib::registry::query` decides what a table asks for, one action at a
+//! time. This file copies the caller's table, reads the registry for the query,
+//! and does each action: calls the driver's routine, writes through an entry's
+//! pointer, deletes a value.
 //!
 //! A routine may raise an exception that a handler beneath the caller
 //! takes; the call into it is then unwound and never returns here. So
@@ -238,8 +238,8 @@ impl CapturedQuery {
             // drivers routinely leave default fields uninitialized on `SUBKEY`,
             // `REQUIRED`, and unnamed enumeration/`NOVALUE` rows; clear the low
             // byte of `default_type` on those rows (preserving the upper
-            // `TYPECHECK` byte) so `crate::lib::registry::query::take` never mistakes an
-            // existing 0-byte value for a default fallback.
+            // `TYPECHECK` byte) so `crate::lib::registry::query::take` never
+            // mistakes an existing 0-byte value for a default fallback.
             let name = if name.is_null() {
                 None
             } else {

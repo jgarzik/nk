@@ -1,12 +1,12 @@
 //! Security: SIDs, ACLs, security descriptors, tokens, impersonation,
 //! privilege checks, and DACL access enforcement (`SeAccessCheck`).
 //!
-//! Pure byte-layout, validation, and access-evaluation rules live in `crate::lib::security`
-//! (host-tested). This module owns the kernel's `TOKEN_TYPE` objects,
-//! thread impersonation and `SeTokenCanImpersonate` enforcement,
-//! well-known SIDs and privileges (`SeExports`), and the `Nt*Token` /
-//! `NtAccessCheck*` system service interiors (with boundary capture in
-//! `syscall::capture` and `security::syscalls`).
+//! Pure byte-layout, validation, and access-evaluation rules live in
+//! `crate::lib::security` (host-tested). This module owns the kernel's
+//! `TOKEN_TYPE` objects, thread impersonation and `SeTokenCanImpersonate`
+//! enforcement, well-known SIDs and privileges (`SeExports`), and the
+//! `Nt*Token` / `NtAccessCheck*` system service interiors (with boundary
+//! capture in `syscall::capture` and `security::syscalls`).
 
 #![allow(non_snake_case, non_upper_case_globals)]
 
@@ -686,8 +686,8 @@ pub(crate) fn token_is_member(token: &crate::lib::security::token::Token, sid: &
 ///
 /// Non-AppContainer tokens (SYSTEM/standard desktop) grant capabilities
 /// (`Ok(true)`); AppContainer tokens derive `(group_sid, capability_sid)` via
-/// `crate::lib::security::capability::derive` and require an enabled matching capability
-/// or group SID.
+/// `crate::lib::security::capability::derive` and require an enabled matching
+/// capability or group SID.
 pub(crate) fn check_token_capability(
     token_handle: nk_ntabi::ob::Handle,
     capability_name: &[u16],

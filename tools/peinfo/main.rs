@@ -11,7 +11,7 @@
 //! export 13 - forward=HAL.#4
 //! ```
 //!
-//! It goes through `nk-pe`, the same code the kernel loads drivers with,
+//! It goes through `lib::pe`, the same code the kernel loads drivers with,
 //! so the ledger and the kernel cannot disagree about a binary.
 
 use nk_lib::pe::exports::{Export, Exports};

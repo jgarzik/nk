@@ -2,8 +2,8 @@
 //! whose 16-byte head is the driver's memory.
 //! <https://learn.microsoft.com/en-us/windows-hardware/drivers/kernel/singly-and-doubly-linked-lists>
 //!
-//! The header's fields and transitions are `crate::lib::executive::slist`'s. Here each
-//! transition is stored with one 16-byte compare-and-swap
+//! The header's fields and transitions are `crate::lib::executive::slist`'s.
+//! Here each transition is stored with one 16-byte compare-and-swap
 //! (`arch::swap_pair`) and started over if the header changed meanwhile.
 //!
 //! The header is read as two quadwords, one after the other, so what is

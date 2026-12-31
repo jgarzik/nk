@@ -2,12 +2,12 @@
 //! supply facts for (providers) and ask about (clients).
 //!
 //! Windows reads its database from an errata file at boot. NK reads
-//! none and applies no errata (`crate::lib::executive::em`): the entry types and
-//! callbacks of its database are those providers register, and every
-//! rule a client asks about is reported as defined and not applying,
-//! which is what Windows says of a rule whose conditions do not hold on
-//! the machine. Each rule asked about is logged once. With no rule to
-//! evaluate, nothing calls a provider's callbacks.
+//! none and applies no errata (`crate::lib::executive::em`): the entry types
+//! and callbacks of its database are those providers register, and every rule a
+//! client asks about is reported as defined and not applying, which is what
+//! Windows says of a rule whose conditions do not hold on the machine. Each
+//! rule asked about is logged once. With no rule to evaluate, nothing calls a
+//! provider's callbacks.
 
 #![allow(non_snake_case)]
 #![deny(unsafe_code)]

@@ -25,8 +25,8 @@ use nk_ntabi::status::*;
 /// device, a version other than 1, 2 or 3, one directed callback
 /// without the other, a stack whose bottom device has no device node,
 /// or components the kernel does not accept
-/// (`crate::lib::power::fx::registration`); `STATUS_DEVICE_NOT_READY` for a device
-/// the Plug and Play manager has not begun to start. A second
+/// (`crate::lib::power::fx::registration`); `STATUS_DEVICE_NOT_READY` for a
+/// device the Plug and Play manager has not begun to start. A second
 /// registration of one device stops the system, as on Windows.
 ///
 /// Partial: a component that names providers stops the system: NK

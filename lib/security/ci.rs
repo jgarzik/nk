@@ -1,7 +1,7 @@
 //! Pure-Rust, zero-dependency Authenticode PE & UEFI Secure Boot verifier.
 //!
 //! Designed for kernel-mode untrusted-input parsing:
-//! - `#![forbid(unsafe_code)]` (inherited from `nk-security`)
+//! - No `unsafe`
 //! - Zero heap allocation in the verification path
 //! - Totality-linted (no `unwrap`, `expect`, `panic`, unchecked indexing, or
 //!   unchecked arithmetic)

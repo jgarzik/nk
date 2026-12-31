@@ -88,13 +88,13 @@ pub(crate) fn breakpoints() -> u32 {
 // Exceptions are taken on the stack that was current, so before storing
 // anything an entry checks that the frame it just made room for is still
 // on a stack. Every kernel stack has one address bit set throughout and
-// clear in the stretch below it (`crate::lib::bootinfo::KERNEL_STACK_SIZE`); the
-// stack pointer cannot be tested directly, so it is swapped into x0 and
-// back with three additions. An overflow goes to `nk_stack_overflow`,
-// which reports it from the processor's overflow stack.
-// The common path saves the rest, including the vector registers and the
-// floating-point control and status registers, and gives the handler the
-// kernel's own control word (round to nearest, no traps).
+// clear in the stretch below it (`crate::lib::bootinfo::KERNEL_STACK_SIZE`);
+// the stack pointer cannot be tested directly, so it is swapped into x0 and
+// back with three additions. An overflow goes to `nk_stack_overflow`, which
+// reports it from the processor's overflow stack. The common path saves the
+// rest, including the vector registers and the floating-point control and
+// status registers, and gives the handler the kernel's own control word (round
+// to nearest, no traps).
 //
 // The vector table has no unwind information: while a vector's first
 // instructions run, the interrupted code's pc is only in ELR_EL1, and

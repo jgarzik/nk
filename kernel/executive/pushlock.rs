@@ -6,10 +6,10 @@
 //! and its siblings); drivers of this Windows import the `Ex...Ex`
 //! routines here, whose second argument, flags, is zero.
 //!
-//! The word's transitions are `crate::lib::executive::pushlock`'s, which also states the
-//! protocol and checks its every interleaving. This file makes each
-//! transition one compare-and-swap on the driver's word and supplies
-//! what the logic leaves to the kernel:
+//! The word's transitions are `crate::lib::executive::pushlock`'s, which also
+//! states the protocol and checks its every interleaving. This file makes each
+//! transition one compare-and-swap on the driver's word and supplies what the
+//! logic leaves to the kernel:
 //!
 //! - **The queues.** A thread that must wait describes itself in a
 //!   [`Waiter`] on its own stack and links it at the tail of one of
@@ -628,7 +628,8 @@ unsafe impl<T> crate::lib::kcore::LockGuard<T> for WriteGuard<'_, T> {
 }
 
 impl<T> WriteGuard<'_, T> {
-    /// Borrow a [`crate::lib::kcore::LockWitness`] proving this `PushLock<T>` instance is held.
+    /// Borrow a [`crate::lib::kcore::LockWitness`] proving this `PushLock<T>`
+    /// instance is held.
     #[inline]
     pub(crate) fn witness(&self) -> crate::lib::kcore::LockWitness<'_, T> {
         crate::lib::kcore::LockWitness::from_guard(self)

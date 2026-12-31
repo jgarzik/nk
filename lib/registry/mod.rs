@@ -2,10 +2,10 @@
 //!
 //! Pure and in memory. Names of keys and values are compared without
 //! regard to case, as Windows compares them: upper case against upper
-//! case, by the full table (`crate::lib::rtl::upcase_char`). A key is known by a
-//! [`KeyId`]; the root is what Windows calls `\Registry`. A key's
-//! subkeys are kept, and enumerated, in the order of their upper-cased
-//! names; its values in the order they were first set.
+//! case, by the full table (`crate::lib::rtl::upcase_char`). A key is known by
+//! a [`KeyId`]; the root is what Windows calls `\Registry`. A key's subkeys are
+//! kept, and enumerated, in the order of their upper-cased names; its values in
+//! the order they were first set.
 //!
 //! [`regf`] reads a hive file in place; [`import`] copies one into the
 //! tree. [`manifest`] reads registry content written as text and lays

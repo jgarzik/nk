@@ -2,14 +2,13 @@
 //!
 //! The registry lives in memory and changes there: drivers and NK set
 //! and delete values and make and delete keys. A driver that watches a
-//! key (`crate::lib::registry::notify`) is told once, by the change that meets its
-//! watch; the watch ends when the handle it was made through is closed.
-//! For asynchronous kernel-mode watches (`PostAsyncKernel`), Windows
-//! signals the event and queues the caller's work item without storing
-//! or asynchronously writing `IoStatusBlock` (drivers like `ntfs.sys`
-//! pass a stack-allocated `IO_STATUS_BLOCK` and return on
-//! `STATUS_PENDING`). Synchronous watches (`asynchronous == 0`) write
-//! `IoStatusBlock` before returning.
+//! key (`crate::lib::registry::notify`) is told once, by the change that meets
+//! its watch; the watch ends when the handle it was made through is closed. For
+//! asynchronous kernel-mode watches (`PostAsyncKernel`), Windows signals the
+//! event and queues the caller's work item without storing or asynchronously
+//! writing `IoStatusBlock` (drivers like `ntfs.sys` pass a stack-allocated
+//! `IO_STATUS_BLOCK` and return on `STATUS_PENDING`). Synchronous watches
+//! (`asynchronous == 0`) write `IoStatusBlock` before returning.
 
 #![allow(non_snake_case)]
 

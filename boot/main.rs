@@ -112,7 +112,7 @@ impl nk_lib::acpi::PhysMem for Identity {
             return false;
         }
         // SAFETY: firmware identity-maps the ACPI tables it advertises, and
-        // nk-acpi bounds every length it asks for.
+        // `lib::acpi` bounds every length it asks for.
         unsafe {
             core::ptr::copy_nonoverlapping(addr as *const u8, dst.as_mut_ptr(), dst.len());
         }

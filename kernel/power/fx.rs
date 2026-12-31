@@ -2,12 +2,12 @@
 //! components, each active or idle.
 //!
 //! The counting and the order of what a driver is told are
-//! `crate::lib::power::fx`'s. NK never puts a component in a low-power F-state and
-//! never powers a device down for being idle, so the callbacks that
-//! ask a driver for either (`ComponentIdleStateCallback`,
+//! `crate::lib::power::fx`'s. NK never puts a component in a low-power F-state
+//! and never powers a device down for being idle, so the callbacks that ask a
+//! driver for either (`ComponentIdleStateCallback`,
 //! `DevicePowerNotRequiredCallback`, `DevicePowerRequiredCallback`, the
-//! directed ones) are recorded and never called, and there is no
-//! platform extension (PEP) behind any of it (`doc/design/power.md`).
+//! directed ones) are recorded and never called, and there is no platform
+//! extension (PEP) behind any of it (`doc/design/power.md`).
 
 use super::{POWER, Power, dope, existing_dope};
 pub(super) use crate::executive::work;

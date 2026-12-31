@@ -6,8 +6,8 @@
 //! be waited on. So NK's begins with a `KTIMER`, and the rest is NK's
 //! own: the DPC that calls the driver's callback at `DISPATCH_LEVEL`,
 //! and what deleting needs. Setting, cancelling, expiring and waiting
-//! are the kernel timer's (`ke::timer`); `crate::lib::executive::timer` reads the
-//! arguments.
+//! are the kernel timer's (`ke::timer`); `crate::lib::executive::timer` reads
+//! the arguments.
 //!
 //! # Deleting
 //!

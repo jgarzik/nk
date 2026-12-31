@@ -1,6 +1,6 @@
 //! The lines of `oracle/user/rtl-more.txt` whose answer is what a routine
-//! leaves in its caller's memory; `crate::lib::rtl`, `crate::lib::pe` and `crate::lib::security`
-//! answer the others on the host.
+//! leaves in its caller's memory; `crate::lib::rtl`, `crate::lib::pe` and
+//! `crate::lib::security` answer the others on the host.
 
 use crate::lib::bootinfo::BootInfo;
 use crate::rtl::exports::*;

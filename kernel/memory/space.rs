@@ -412,8 +412,8 @@ impl AddressSpaceInner {
     }
 
     /// Insert a `VadKind::Mapped` VAD together with its owned section reference,
-    /// returning the unique monotonic [`crate::lib::memory::vad::Vad::generation`] assigned
-    /// to the VAD.
+    /// returning the unique monotonic
+    /// [`crate::lib::memory::vad::Vad::generation`] assigned to the VAD.
     pub(crate) fn insert_mapped(
         &mut self,
         vad: crate::lib::memory::vad::Vad,

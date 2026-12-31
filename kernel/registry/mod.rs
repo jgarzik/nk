@@ -3,14 +3,14 @@
 //! `ZwQueryValueKey`, `ZwSetValueKey`, `ZwDeleteValueKey`, and the
 //! query tables of `RtlQueryRegistryValues` (`table.rs`).
 //!
-//! One tree in memory (`crate::lib::registry`), under one lock. It starts with the
-//! keys every system has and, laid over `Machine\System`, the SYSTEM
-//! hive the loader read, if it read one, and over that the registry
-//! overlay, keys and values as text, if it read one; disk-backed hives
-//! mounted by `NtInitializeRegistry` or `NtLoadKey*` flush atomically
-//! back to disk via `hive.rs` (`HvLE` `.LOG1`/`.LOG2`).
-//! `CurrentControlSet` is a symbolic link to the control set the hive
-//! selects. A key handle is a handle to a small object naming the key.
+//! One tree in memory (`crate::lib::registry`), under one lock. It starts with
+//! the keys every system has and, laid over `Machine\System`, the SYSTEM hive
+//! the loader read, if it read one, and over that the registry overlay, keys
+//! and values as text, if it read one; disk-backed hives mounted by
+//! `NtInitializeRegistry` or `NtLoadKey*` flush atomically back to disk via
+//! `hive.rs` (`HvLE` `.LOG1`/`.LOG2`). `CurrentControlSet` is a symbolic link
+//! to the control set the hive selects. A key handle is a handle to a small
+//! object naming the key.
 //!
 //! The registry's root is such an object too, called `\Registry` in the
 //! object namespace. An absolute name is looked up there like any
@@ -1537,8 +1537,8 @@ pub(crate) fn open_for_caller(
 }
 
 /// The driver services the current control set starts at boot, in the
-/// order they start (`crate::lib::registry::services::boot_start`): each one's name
-/// and its `ErrorControl`. For the kernel's own use.
+/// order they start (`crate::lib::registry::services::boot_start`): each one's
+/// name and its `ErrorControl`. For the kernel's own use.
 pub(crate) fn boot_start() -> Result<Vec<(String, u32)>, &'static str> {
     boot_start_for(&[0, 1])
 }
@@ -1942,11 +1942,11 @@ pub(super) fn open_key_core(
 }
 
 /// Open `path` below `start`, creating it (with `class` and security via
-/// `crate::lib::security::assign::assign_security`) if it is not there, returning a
-/// [`PinnedKey`] and whether the key was newly created. Authorizes parent
-/// `KEY_CREATE_SUB_KEY` and validates/assigns security **before** mutating
-/// [`HIVE`] so denied callers cannot touch parent metadata, and fails closed
-/// if a `UserMode` caller has no effective token.
+/// `crate::lib::security::assign::assign_security`) if it is not there,
+/// returning a [`PinnedKey`] and whether the key was newly created. Authorizes
+/// parent `KEY_CREATE_SUB_KEY` and validates/assigns security **before**
+/// mutating [`HIVE`] so denied callers cannot touch parent metadata, and fails
+/// closed if a `UserMode` caller has no effective token.
 #[allow(clippy::too_many_arguments)]
 fn create_below_id(
     start: KeyId,

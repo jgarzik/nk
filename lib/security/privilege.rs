@@ -29,8 +29,8 @@ pub const PRIVILEGE_SET_ALL_NECESSARY: u32 = 1;
 
 /// `SePrivilegeCheck`: whether the subject has the privileges of
 /// `required` enabled, all or any as `control` says. `token` is the
-/// subject's (`access::subject_token`) and `impersonation_level` the
-/// level at which it impersonates, if it does.
+/// client's while the subject impersonates one, else its process's, and
+/// `impersonation_level` the level at which it impersonates, if it does.
 pub fn privilege_check(
     token: &Token,
     impersonation_level: Option<u32>,

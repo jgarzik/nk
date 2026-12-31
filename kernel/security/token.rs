@@ -1,11 +1,11 @@
 //! Access tokens as objects, and what an open carries about its
 //! requestor: the subject's security context and the access state.
 //!
-//! A token object's body is an `crate::lib::security::token::Token`, NK's own layout:
-//! drivers treat `TOKEN` as opaque and ask about it through routines.
+//! A token object's body is an `crate::lib::security::token::Token`, NK's own
+//! layout: drivers treat `TOKEN` as opaque and ask about it through routines.
 //! The subject context and the access state are Windows' structures
-//! (`nk_ntabi::se`): a file system is handed them and reads them in
-//! line, so they are filled in through raw pointers, field by field.
+//! (`nk_ntabi::se`): a file system is handed them and reads them in line, so
+//! they are filled in through raw pointers, field by field.
 //!
 //! A token never changes once it is made: nothing NK exports adjusts
 //! one. So a token needs no lock of its own, and "locking" a subject
@@ -502,7 +502,8 @@ impl TokenBody {
         true
     }
 
-    /// Apply a decoded [`crate::lib::security::information::TokenSet`] mutation to this token.
+    /// Apply a decoded [`crate::lib::security::information::TokenSet`] mutation
+    /// to this token.
     pub(crate) fn apply_set(
         &self,
         op: crate::lib::security::information::TokenSet,
@@ -1112,9 +1113,9 @@ unsafe fn parse_sid_hash(
     Some(entries)
 }
 
-/// Reconstruct an `crate::lib::security::token::Token` snapshot (plus an optional restricted
-/// SID token when `RestrictedSidHash` is non-empty) from a driver-supplied
-/// `TOKEN_ACCESS_INFORMATION`.
+/// Reconstruct an `crate::lib::security::token::Token` snapshot (plus an
+/// optional restricted SID token when `RestrictedSidHash` is non-empty) from a
+/// driver-supplied `TOKEN_ACCESS_INFORMATION`.
 ///
 /// Returns `None` (fail-closed) if `SidHash` is null, empty, or entry 0 is
 /// invalid, or if `RestrictedSidHash`/`CapabilitiesHash` claims `SidCount > 0`
@@ -1300,7 +1301,8 @@ impl SubjectContext {
         self.client.as_ref().map(|(_, level)| *level)
     }
 
-    /// Snapshot the effective token for `crate::lib::security` access and privilege checks.
+    /// Snapshot the effective token for `crate::lib::security` access and
+    /// privilege checks.
     pub(crate) fn effective_snapshot(&self) -> Option<Token> {
         self.effective().map(|t| t.snapshot())
     }

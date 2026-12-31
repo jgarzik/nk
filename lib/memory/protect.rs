@@ -115,10 +115,10 @@ pub const fn mm_break_cow(mm: u8) -> u8 {
     }
 }
 
-/// Hardware user-page [`crate::lib::memory::pt::Prot`] for a non-guard, accessible 5-bit
-/// protection code, plus whether the valid PTE should carry the copy-on-write
-/// software bit (mapped read-only in hardware so the first write faults).
-/// Returns `None` for `EMPTY`, `NOACCESS`, or `GUARD`.
+/// Hardware user-page [`crate::lib::memory::pt::Prot`] for a non-guard,
+/// accessible 5-bit protection code, plus whether the valid PTE should carry
+/// the copy-on-write software bit (mapped read-only in hardware so the first
+/// write faults). Returns `None` for `EMPTY`, `NOACCESS`, or `GUARD`.
 pub const fn mm_to_user_hw(mm: u8) -> Option<(crate::lib::memory::pt::Prot, bool)> {
     use crate::lib::memory::pt::Prot;
     if mm == MM_PROT_EMPTY || mm & MM_PROT_GUARD != 0 {

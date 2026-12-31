@@ -2,8 +2,8 @@
 //!
 //! As in Windows, the registry is their home and the kernel answers from
 //! what it last read or wrote there: the system locale is one for the
-//! machine, a user's is one for the session. [`crate::lib::executive::locale`] reads
-//! the values and lays out what `NtGetMUIRegistryInfo` returns.
+//! machine, a user's is one for the session. [`crate::lib::executive::locale`]
+//! reads the values and lays out what `NtGetMUIRegistryInfo` returns.
 
 #![deny(unsafe_code)]
 

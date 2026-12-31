@@ -356,8 +356,9 @@ mod tests {
                 .ok()
         }
 
-        /// Resolve `contract` (with or without `.dll`), optionally for importing
-        /// module `parent`, returning the target host DLL name if mapped.
+        /// Resolve `contract` (with or without `.dll`), optionally for
+        /// importing module `parent`, returning the target host DLL name if
+        /// mapped.
         fn resolve(&self, contract: &str, parent: Option<&str>) -> Option<String> {
             if self.count == 0 {
                 return None;

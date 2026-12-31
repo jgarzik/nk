@@ -317,8 +317,8 @@ pub(crate) fn query_mutant(
 
 /// `NtCreateDirectoryObjectEx`: a directory in which a name it lacks is
 /// looked for in the directory `shadow_directory_handle` is a handle to
-/// (`crate::lib::object::tree`). Bit 0 of `flags` is accepted, and nothing was seen to
-/// differ with it on Windows.
+/// (`crate::lib::object::tree`). Bit 0 of `flags` is accepted, and nothing was
+/// seen to differ with it on Windows.
 pub(crate) fn create_directory_object_ex(
     rq: &Requestor<'_>,
     directory_handle: UserOut<'_, Handle>,

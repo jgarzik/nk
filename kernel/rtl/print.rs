@@ -3,10 +3,9 @@
 //!
 //! `DbgPrint` and `_snwprintf` take a variable number of arguments. Each
 //! is entered through an assembly stub (`arch::variadic`) that passes
-//! the arguments here as an array; `crate::lib::rtl::format` does the formatting.
-//! A `va_list` is the address of such an array (`doc/ABI.md`), so
-//! `_vsnwprintf` is an ordinary function and `_snwprintf` is a call of
-//! it.
+//! the arguments here as an array; `crate::lib::rtl::format` does the
+//! formatting. A `va_list` is the address of such an array (`doc/ABI.md`), so
+//! `_vsnwprintf` is an ordinary function and `_snwprintf` is a call of it.
 
 #![allow(non_snake_case)]
 

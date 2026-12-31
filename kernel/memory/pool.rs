@@ -1,12 +1,11 @@
 //! The executive pool: the memory behind `ExAllocatePoolWithTag`.
 //!
-//! Small requests come from 1 MiB arenas managed by `crate::lib::memory::heap`, as
-//! many as the pool needs, tried next fit; a request of a page or more
-//! gets its own page-aligned run of frames, as drivers expect of
-//! Windows, noted in a table (`crate::lib::memory::pooltab`) that grows with them.
-//! Both live in the direct map, so pool memory is non-paged and
-//! physically contiguous. The pool's own records are in frames of their
-//! own, never in the pool.
+//! Small requests come from 1 MiB arenas managed by `crate::lib::memory::heap`,
+//! as many as the pool needs, tried next fit; a request of a page or more gets
+//! its own page-aligned run of frames, as drivers expect of Windows, noted in a
+//! table (`crate::lib::memory::pooltab`) that grows with them. Both live in the
+//! direct map, so pool memory is non-paged and physically contiguous. The
+//! pool's own records are in frames of their own, never in the pool.
 //!
 //! Every allocation is tracked: `usage()` is what the driver-unload leak
 //! check compares, and a bad or overrunning free is reported, not obeyed.

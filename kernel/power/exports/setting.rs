@@ -15,10 +15,10 @@ use nk_ntabi::status::*;
 
 /// [`PoRegisterPowerSettingCallback`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-poregisterpowersettingcallback):
 /// have `callback` called with the value of the power setting
-/// `setting`. A setting that has a value on NK (`crate::lib::power::setting`: the
-/// power source and the state of the console's display) is told once,
-/// soon, from a worker thread; one that has none is registered and
-/// never told. A setting that belongs to a session is refused with
+/// `setting`. A setting that has a value on NK (`crate::lib::power::setting`:
+/// the power source and the state of the console's display) is told once, soon,
+/// from a worker thread; one that has none is registered and never told. A
+/// setting that belongs to a session is refused with
 /// `STATUS_INVALID_PARAMETER`, as by the pinned kernel.
 ///
 /// Partial: NK's settings never change, and the settings of a power

@@ -255,8 +255,9 @@ fn minimal_native_pe(section_alignment: u32, size_of_image: u32, text_flags: u32
     buf[opt + 60..opt + 64].copy_from_slice(&0x400u32.to_le_bytes()); // SizeOfHeaders
     buf[opt + 68..opt + 70].copy_from_slice(&1u16.to_le_bytes()); // IMAGE_SUBSYSTEM_NATIVE
     buf[opt + 108..opt + 112].copy_from_slice(&16u32.to_le_bytes()); // NumberOfRvaAndSizes
-    // Empty valid base-relocation block at RVA 0x1000 (size 8) so `crate::lib::pe::relocate`
-    // can relocate the image to its allocated kernel VA.
+    // Empty valid base-relocation block at RVA 0x1000 (size 8) so
+    // `crate::lib::pe::relocate` can relocate the image to its allocated kernel
+    // VA.
     let dir_reloc = opt + 112 + crate::lib::pe::DIR_BASERELOC * 8;
     buf[dir_reloc..dir_reloc + 4].copy_from_slice(&0x1000u32.to_le_bytes());
     buf[dir_reloc + 4..dir_reloc + 8].copy_from_slice(&8u32.to_le_bytes());

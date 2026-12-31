@@ -1,11 +1,11 @@
 //! Kernel timers.
 //!
-//! Each processor has a table of pending timers (`crate::lib::kcore::TimerBuckets`).
-//! A timer goes into the table of the processor that set it. The clock
-//! tick looks, without taking a lock, at the published earliest due time
-//! of each bucket whose tick has come; if one is due it queues that
-//! processor's expiry DPC, which takes the due timers out, marks them
-//! signalled, re-inserts the periodic ones and queues their DPCs.
+//! Each processor has a table of pending timers
+//! (`crate::lib::kcore::TimerBuckets`). A timer goes into the table of the
+//! processor that set it. The clock tick looks, without taking a lock, at the
+//! published earliest due time of each bucket whose tick has come; if one is
+//! due it queues that processor's expiry DPC, which takes the due timers out,
+//! marks them signalled, re-inserts the periodic ones and queues their DPCs.
 //!
 //! A timer never fires before its due time; it fires at the first clock
 //! tick after it, so up to one tick late.

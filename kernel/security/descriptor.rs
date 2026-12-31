@@ -1,13 +1,13 @@
 //! The security descriptor of an object a driver keeps: made for a new
 //! object, read part by part, and changed.
 //!
-//! The rules are `crate::lib::security::assign` and `crate::lib::security::descriptor`. A descriptor
-//! these routines hand out is one self-relative pool block, the
-//! caller's to keep and to free (`SeDeassignSecurity`, `ExFreePool`),
-//! as [SeAssignSecurity] documents. Nothing here knows the object
-//! manager's own store of descriptors (`ob::security`): a file system
-//! that wants its descriptor shared and counted hands the block to
-//! that store itself.
+//! The rules are `crate::lib::security::assign` and
+//! `crate::lib::security::descriptor`. A descriptor these routines hand out is
+//! one self-relative pool block, the caller's to keep and to free
+//! (`SeDeassignSecurity`, `ExFreePool`), as [SeAssignSecurity] documents.
+//! Nothing here knows the object manager's own store of descriptors
+//! (`ob::security`): a file system that wants its descriptor shared and counted
+//! hands the block to that store itself.
 //!
 //! [SeAssignSecurity]: https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-seassignsecurity
 
@@ -42,8 +42,8 @@ pub(super) fn block(bytes: &[u8]) -> *mut c_void {
 /// [`SeAssignSecurity`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-seassignsecurity):
 /// the security descriptor of a new object, from its parent's, the one
 /// its creator supplied and the creator's token, by the rules of
-/// `crate::lib::security::assign`. The creator is the captured subject: its client
-/// token if it has one, else its primary token.
+/// `crate::lib::security::assign`. The creator is the captured subject: its
+/// client token if it has one, else its primary token.
 ///
 /// Windows lets a creator whose previous mode is kernel mode name any
 /// owner and supply a SACL without the privilege. Every thread NK runs
@@ -174,9 +174,9 @@ pub(crate) unsafe fn query_parts_raw(
 /// [`SeSetSecurityDescriptorInfo`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-sesetsecuritydescriptorinfo):
 /// replace the parts of an object's descriptor that `information`
 /// names with those of `modification`, by the rules of
-/// `crate::lib::security::descriptor`. The object's new descriptor is a pool block
-/// `*object_descriptor` is made to name; the one it had is the
-/// caller's to free.
+/// `crate::lib::security::descriptor`. The object's new descriptor is a pool
+/// block `*object_descriptor` is made to name; the one it had is the caller's
+/// to free.
 ///
 /// A new owner must be one the calling thread's subject may make an
 /// owner (`Token::valid_owner`), whatever the thread's previous mode:

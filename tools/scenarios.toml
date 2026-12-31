@@ -2409,7 +2409,7 @@ paths = [
 ]
 
 # Early UEFI GOP framebuffer text console (`kd::console` + `kd::fbcon` +
-# `nk_bootinfo::fbcon`): driver-free proof of WC framebuffer mapping, glyph
+# `lib::bootinfo::fbcon`): driver-free proof of WC framebuffer mapping, glyph
 # rendering, `InbvNotifyDisplayOwnershipChange` ownership pause/resume, and
 # shadow-buffer scrolling on QEMU `-vga std` with `fbcon=on`.
 

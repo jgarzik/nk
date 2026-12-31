@@ -3,8 +3,8 @@
 //! An error goes to the exception port of the process that raises it, or
 //! else to the default hard-error port, which is `csrss.exe`'s, and the
 //! raising thread waits for the answer; `alpc::harderror` is that leg, and
-//! [`crate::lib::executive::harderror`] holds the rules. An error raised to shut the
-//! system down stops it here, whatever the process's error mode is and
+//! [`crate::lib::executive::harderror`] holds the rules. An error raised to
+//! shut the system down stops it here, whatever the process's error mode is and
 //! before any port is asked.
 
 use crate::alpc::harderror as ports;

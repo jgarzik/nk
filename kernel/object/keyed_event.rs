@@ -1,7 +1,7 @@
 //! Keyed events (`KEYED_EVENT_TYPE`): where two threads meet at a key.
 //!
-//! `crate::lib::object::keyed` says who meets whom. Every thread that stands in line
-//! brings an event of its own, which the one it is met by signals, so a
+//! `crate::lib::object::keyed` says who meets whom. Every thread that stands in
+//! line brings an event of its own, which the one it is met by signals, so a
 //! handle closed in the meantime takes nobody's wait away.
 
 use super::handle::PendingHandle;

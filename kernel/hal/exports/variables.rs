@@ -137,8 +137,9 @@ pub(crate) unsafe extern "C" fn NtQueryEnvironmentVariableInfoEx(
 /// a list of `VARIABLE_NAME` (class 1) or `VARIABLE_NAME_AND_VALUE`
 /// (class 2) in `buffer`, which must start at a multiple of four.
 /// `buffer_length` is the buffer's size and is given the bytes used,
-/// or with `STATUS_BUFFER_TOO_SMALL` the bytes needed (`crate::lib::hal::variables`,
-/// `VARIABLE_NAME` / `VARIABLE_NAME_AND_VALUE` layout).
+/// or with `STATUS_BUFFER_TOO_SMALL` the bytes needed
+/// (`crate::lib::hal::variables`, `VARIABLE_NAME` / `VARIABLE_NAME_AND_VALUE`
+/// layout).
 ///
 /// The list is built in memory of the kernel's and copied out, so the
 /// bytes between entries keep the caller's values, as on Windows.

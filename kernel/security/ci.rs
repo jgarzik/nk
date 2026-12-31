@@ -1,10 +1,11 @@
 //! Kernel Code Integrity (CI) and UEFI Secure Boot enforcement.
 //!
-//! Pure cryptographic and format verification lives in `crate::lib::security::ci`
-//! (host-tested, zero-dep, zero-alloc, totality-linted). This module owns the
-//! immutable boot-captured CI policy, enforces driver Authenticode signatures
-//! at `kernel/loader` load time, and answers `SystemCodeIntegrityInformation`
-//! (`0x67`) and `SystemSecureBootInformation` (`0x91`).
+//! Pure cryptographic and format verification lives in
+//! `crate::lib::security::ci` (host-tested, zero-dep, zero-alloc,
+//! totality-linted). This module owns the immutable boot-captured CI policy,
+//! enforces driver Authenticode signatures at `kernel/loader` load time, and
+//! answers `SystemCodeIntegrityInformation` (`0x67`) and
+//! `SystemSecureBootInformation` (`0x91`).
 
 #![deny(unsafe_code)]
 

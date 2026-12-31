@@ -48,8 +48,8 @@ pub(crate) extern "C" fn VfCheckNxPoolType(
 /// `HeadlessDispatch` (undocumented; `HEADLESS_CMD` in the WDK's
 /// `ntddk.h` of old): one command to the headless terminal. NK has
 /// none, and answers as Windows does while headless operation is not
-/// set up (`crate::lib::executive::headless`): the terminal cannot be enabled, a
-/// question is answered with zeros, and output has nowhere to go and
+/// set up (`crate::lib::executive::headless`): the terminal cannot be enabled,
+/// a question is answered with zeros, and output has nowhere to go and
 /// succeeds.
 ///
 /// # Safety

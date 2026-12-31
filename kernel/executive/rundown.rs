@@ -1,8 +1,8 @@
 //! [Run-down protection](https://learn.microsoft.com/en-us/windows-hardware/drivers/kernel/run-down-protection):
 //! a word of the driver's memory that counts the threads using an
 //! object and lets its owner wait for them to be done. The word's
-//! values are `crate::lib::executive::rundown`'s, Windows' own; here each change is one
-//! atomic operation through the driver's pointer.
+//! values are `crate::lib::executive::rundown`'s, Windows' own; here each
+//! change is one atomic operation through the driver's pointer.
 //!
 //! The thread that runs an object down while it has holders sleeps on
 //! an event in a block on its own stack, whose address the word then

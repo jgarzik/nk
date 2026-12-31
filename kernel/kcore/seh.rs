@@ -2,12 +2,11 @@
 //!
 //! An exception is an `EXCEPTION_RECORD` and the `CONTEXT` of the code
 //! it was raised in. [`dispatch`] walks the stack from that context,
-//! frame by frame (`crate::lib::unwind`), and calls the language handler of each
-//! function that names one, innermost first, until one takes the
-//! exception. Taking it means unwinding: [`unwind`] walks the same
-//! frames again, calls their handlers a second time so that `__finally`
-//! blocks run, and continues in the frame that took it. Formats and
-//! rules are Microsoft's:
+//! frame by frame (`crate::lib::unwind`), and calls the language handler of
+//! each function that names one, innermost first, until one takes the
+//! exception. Taking it means unwinding: [`unwind`] walks the same frames
+//! again, calls their handlers a second time so that `__finally` blocks run,
+//! and continues in the frame that took it. Formats and rules are Microsoft's:
 //! [x64](https://learn.microsoft.com/en-us/cpp/build/exception-handling-x64),
 //! [arm64](https://learn.microsoft.com/en-us/cpp/build/arm64-exception-handling).
 //!

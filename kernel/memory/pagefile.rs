@@ -1,7 +1,8 @@
 //! Disk-backed paging files (`NtCreatePagingFile`): manages up to 16 OS
-//! paging files, coordinates swap slot allocation via [`crate::lib::memory::pagefile`], and
-//! performs synchronous cluster writes (`MiModifiedPageWriter`) and demand
-//! single-page reads (`mm::vm`) via `IRP_PAGING_IO | IRP_NOCACHE`.
+//! paging files, coordinates swap slot allocation via
+//! [`crate::lib::memory::pagefile`], and performs synchronous cluster writes
+//! (`MiModifiedPageWriter`) and demand single-page reads (`mm::vm`) via
+//! `IRP_PAGING_IO | IRP_NOCACHE`.
 
 use super::fault::PagingMdl;
 use super::{PAGE_SIZE, Pa, Pfn};

@@ -1,7 +1,7 @@
 //! Strong newtypes for cache-manager file byte offsets and half-open ranges.
 //!
 //! Prevent mixing byte offsets with byte lengths, page indexes, or view
-//! indexes across `nk-cache` and `kernel/cache`.
+//! indexes across `lib::cache` and `kernel/cache`.
 
 use crate::lib::cache::{PAGE_SIZE, VIEW_BYTES};
 use core::fmt;

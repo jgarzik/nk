@@ -1,6 +1,6 @@
 //! Counted strings: comparison, upper case, conversion between the ANSI
-//! code page and UTF-16, and text forms. The rules are `crate::lib::rtl`; here a
-//! driver's strings are read and written in place, one unit at a time.
+//! code page and UTF-16, and text forms. The rules are `crate::lib::rtl`; here
+//! a driver's strings are read and written in place, one unit at a time.
 //!
 //! The ANSI code page is Windows-1252 and the upper-case table is
 //! `crate::lib::rtl::upcase` (`doc/design/rtl.md`, "Strings").

@@ -1,6 +1,7 @@
 //! Counted strings, conversions and the C runtime's string functions
 //! through the routines drivers call. The rules themselves are tested
-//! on the host (`crate::lib::rtl::counted`, `crate::lib::rtl::convert`, `crate::lib::rtl::crt`).
+//! on the host (`crate::lib::rtl::counted`, `crate::lib::rtl::convert`,
+//! `crate::lib::rtl::crt`).
 
 use crate::lib::bootinfo::BootInfo;
 use crate::rtl::exports::*;

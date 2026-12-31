@@ -3,11 +3,12 @@
 //! Each initialized `FILE_LOCK` lazily allocates a pool-owned [`LockRecord`]
 //! stored in `FILE_LOCK.LockInformation` on the first lock acquisition and
 //! frees it on [`FsRtlUninitializeFileLock`]. Granted byte-range locks live in
-//! `crate::lib::fsrtl::lock::LockTable` behind a per-file `SpinLock` (`Rank::FsRtlLock`),
-//! while armed cancel-routine IRPs and blocked wait queues live in
-//! `FILE_LOCK_SPIN` (`Rank::TableLeaf`, strictly inner to `Rank::FsRtlLock`) so
-//! read/write lock checks and non-conflicting locks never contend globally and
-//! every allocation path fails cleanly with `STATUS_INSUFFICIENT_RESOURCES`.
+//! `crate::lib::fsrtl::lock::LockTable` behind a per-file `SpinLock`
+//! (`Rank::FsRtlLock`), while armed cancel-routine IRPs and blocked wait queues
+//! live in `FILE_LOCK_SPIN` (`Rank::TableLeaf`, strictly inner to
+//! `Rank::FsRtlLock`) so read/write lock checks and non-conflicting locks never
+//! contend globally and every allocation path fails cleanly with
+//! `STATUS_INSUFFICIENT_RESOURCES`.
 
 #![allow(non_snake_case)]
 

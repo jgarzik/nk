@@ -1,6 +1,7 @@
 //! Run-down protection, the reader/writer spin lock and the lists a
 //! spin lock guards, through the routines drivers call. The words'
-//! rules are tested on the host (`crate::lib::executive::rundown`, `crate::lib::executive::spinlock`).
+//! rules are tested on the host (`crate::lib::executive::rundown`,
+//! `crate::lib::executive::spinlock`).
 
 #![deny(unsafe_code)]
 

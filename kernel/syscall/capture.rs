@@ -2,9 +2,10 @@
 //!
 //! Rules:
 //! - When `PreviousMode == UserMode`, every caller pointer is probed against
-//!   `MmUserProbeAddress` (`crate::lib::memory::probe`) and copied through `mm::user::copy`
-//!   (fault-protected). A fault returns `STATUS_ACCESS_VIOLATION`; misalignment
-//!   returns `STATUS_DATATYPE_MISALIGNMENT`.
+//!   `MmUserProbeAddress` (`crate::lib::memory::probe`) and copied through
+//!   `mm::user::copy` (fault-protected). A fault returns
+//!   `STATUS_ACCESS_VIOLATION`; misalignment returns
+//!   `STATUS_DATATYPE_MISALIGNMENT`.
 //! - When `PreviousMode == KernelMode`, caller pointers are trusted directly,
 //!   matching Windows' `PreviousMode` contract.
 //! - NK never creates a Rust reference (`&T` / `&mut T`) into user memory and
@@ -3385,8 +3386,8 @@ impl CountedSpec for PrivilegeSetSpec {
     }
 }
 
-/// A boundary descriptor (`crate::lib::object::boundary`): four 32-bit words, the
-/// third of them the size of the whole descriptor, then its items.
+/// A boundary descriptor (`crate::lib::object::boundary`): four 32-bit words,
+/// the third of them the size of the whole descriptor, then its items.
 pub(crate) struct BoundarySpec;
 impl CountedSpec for BoundarySpec {
     type Header = [u32; 4];

@@ -3,11 +3,12 @@
 //!
 //! Each file system embeds an opaque `OPLOCK` (`*mut c_void`) in its FCB,
 //! initially null. On the first oplock request, NK allocates a heap-owned
-//! [`OplockObject`] containing the pure [`crate::lib::fsrtl::oplock::OplockMachine`] and
-//! pending IRP/waiter lists, storing its pointer in `*oplock`. All oplock
-//! state transitions and IRP list mutations run under [`OPLOCK_LOCK`]
-//! (`Rank::TableLeaf`, `DISPATCH_LEVEL`); IRP completions, event signals, and
-//! driver callbacks always run after dropping [`OPLOCK_LOCK`].
+//! [`OplockObject`] containing the pure
+//! [`crate::lib::fsrtl::oplock::OplockMachine`] and pending IRP/waiter lists,
+//! storing its pointer in `*oplock`. All oplock state transitions and IRP list
+//! mutations run under [`OPLOCK_LOCK`] (`Rank::TableLeaf`, `DISPATCH_LEVEL`);
+//! IRP completions, event signals, and driver callbacks always run after
+//! dropping [`OPLOCK_LOCK`].
 
 #![allow(non_snake_case)]
 

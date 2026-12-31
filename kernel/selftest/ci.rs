@@ -60,7 +60,8 @@ fn build_efi_sha256_list(hash: &[u8; 32]) -> Vec<u8> {
 }
 
 /// Build a structurally valid native PE32+ driver image (unsigned) that passes
-/// `crate::lib::pe::Pe::parse`, `check_machine(MACHINE_NATIVE)`, and `loader::validate_headers`.
+/// `crate::lib::pe::Pe::parse`, `check_machine(MACHINE_NATIVE)`, and
+/// `loader::validate_headers`.
 fn synthetic_native_pe32_plus() -> Vec<u8> {
     let mut pe = vec![0u8; 0x400];
     pe[0] = b'M';

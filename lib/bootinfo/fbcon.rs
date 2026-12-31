@@ -1,9 +1,10 @@
 //! Pure `no_std`, write-only linear GOP framebuffer text console.
 //!
-//! Renders ASCII text through [`PixelSink`] using [`crate::lib::bootinfo::font8x16`] and a
-//! caller-provided RAM cell shadow buffer so scrolling never reads from VRAM
-//! (critical on uncached/Write-Combined bare-metal framebuffers) and skips
-//! unchanged cells when scrolling.
+//! Renders ASCII text through [`PixelSink`] using
+//! [`crate::lib::bootinfo::font8x16`] and a caller-provided RAM cell shadow
+//! buffer so scrolling never reads from VRAM (critical on
+//! uncached/Write-Combined bare-metal framebuffers) and skips unchanged cells
+//! when scrolling.
 
 use crate::lib::bootinfo::Framebuffer;
 use crate::lib::bootinfo::font8x16::{self, GLYPH_HEIGHT, GLYPH_WIDTH};
@@ -44,7 +45,7 @@ pub const fn pack_pixel(format: u32, r: u8, g: u8, b: u8) -> u32 {
 /// Stateful text-grid console targeting a validated linear [`Framebuffer`].
 ///
 /// The caller owns the RAM shadow buffer (`cells`, length `>= cols * rows`) so
-/// `nk-bootinfo` stays allocation-free.
+/// this module stays allocation-free.
 #[derive(Debug, Clone)]
 pub struct FbConsole {
     width: usize,

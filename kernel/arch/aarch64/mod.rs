@@ -342,9 +342,9 @@ pub(crate) fn mm_init(info: &BootInfo) {
 }
 
 /// The low 16 bits of `TCR_EL1` describe the lower half of the address
-/// space. NK's are what `crate::lib::memory::pt` builds: 48-bit addresses, 4 KiB
-/// pages, cacheable inner-shareable table walks. Firmware's own may
-/// differ, so they are replaced along with its table.
+/// space. NK's are what `crate::lib::memory::pt` builds: 48-bit addresses, 4
+/// KiB pages, cacheable inner-shareable table walks. Firmware's own may differ,
+/// so they are replaced along with its table.
 const TCR_T0_MASK: u64 = 0xFFFF;
 const TCR_T0: u64 = 16 | 1 << 8 | 1 << 10 | 3 << 12;
 

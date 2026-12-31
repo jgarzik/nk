@@ -5,8 +5,8 @@
 //! A record is the driver's memory, linked into one list of the
 //! kernel's through its first field. The rules of a record (its states,
 //! its checksum, which the stop looks at before it calls anything) are
-//! `crate::lib::kcore::bugcheck`. What NK calls when it stops, and what it never
-//! calls, is in `doc/design/system.md`, "Stopping the system".
+//! `crate::lib::kcore::bugcheck`. What NK calls when it stops, and what it
+//! never calls, is in `doc/design/system.md`, "Stopping the system".
 
 #![allow(non_snake_case, non_upper_case_globals)]
 

@@ -133,7 +133,8 @@ pub(crate) unsafe extern "C" fn RtlGetVersion(info: *mut RTL_OSVERSIONINFOEXW) -
 
 /// [`RtlNtStatusToDosErrorNoTeb`](https://learn.microsoft.com/en-us/windows/win32/api/winternl/nf-winternl-rtlntstatustodoserror):
 /// the Windows error code for `status`, verified across all 2^32 status codes
-/// against Windows 10 19045.2006 (`oracle/user/doserror.txt`, `crate::lib::rtl::doserror`).
+/// against Windows 10 19045.2006 (`oracle/user/doserror.txt`,
+/// `crate::lib::rtl::doserror`).
 pub(crate) extern "C" fn RtlNtStatusToDosErrorNoTeb(status: NTSTATUS) -> u32 {
     crate::lib::rtl::doserror::dos_error(status.cast_unsigned())
 }
@@ -228,8 +229,8 @@ pub(crate) unsafe extern "C" fn RtlVerifyVersionInfo(
 
 /// `RtlDeriveCapabilitySidsFromName` (exported, not documented): the
 /// group SID and the capability SID of the capability named `name`
-/// (`crate::lib::security::capability`), written into the caller's buffers. A missing
-/// argument is a fast fail, as on Windows.
+/// (`crate::lib::security::capability`), written into the caller's buffers. A
+/// missing argument is a fast fail, as on Windows.
 ///
 /// # Safety
 /// `name` is a counted string; the buffers are writable for a SID of

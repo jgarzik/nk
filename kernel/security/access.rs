@@ -1,8 +1,9 @@
 //! The access check and the privilege checks, as drivers call them.
 //!
-//! The rules are `crate::lib::security::access` and `crate::lib::security::privilege`. Here the
-//! driver's structures are read through raw pointers, the rules run on
-//! copies, and the answers are written back where Windows writes them.
+//! The rules are `crate::lib::security::access` and
+//! `crate::lib::security::privilege`. Here the driver's structures are read
+//! through raw pointers, the rules run on copies, and the answers are written
+//! back where Windows writes them.
 
 use super::{Copies, token};
 pub(super) use crate::lib::security::access::{
@@ -18,7 +19,8 @@ use nk_ntabi::status::*;
 /// Pool tag of privilege sets, Windows' own (`SePr`).
 pub(super) const TAG_PRIVILEGES: u32 = u32::from_le_bytes(*b"SePr");
 
-/// Convert a [`GENERIC_MAPPING`] reference into an `crate::lib::security` [`GenericMapping`].
+/// Convert a [`GENERIC_MAPPING`] reference into an `crate::lib::security`
+/// [`GenericMapping`].
 pub(super) fn mapping_of_ref(mapping: &GENERIC_MAPPING) -> GenericMapping {
     GenericMapping {
         read: mapping.GenericRead,
@@ -399,8 +401,8 @@ pub(crate) fn has_privilege(privilege: LUID, rq: &crate::syscall::capture::Reque
     single_privilege_check(privilege, crate::syscall::capture::PreviousMode::User)
 }
 
-/// Convenience wrapper around [`has_privilege`] for a `crate::lib::security::token::SE_*_PRIVILEGE`
-/// LUID number.
+/// Convenience wrapper around [`has_privilege`] for a
+/// `crate::lib::security::token::SE_*_PRIVILEGE` LUID number.
 pub(crate) fn has_privilege_id(luid: u64, rq: &crate::syscall::capture::Requestor<'_>) -> bool {
     has_privilege(
         LUID {

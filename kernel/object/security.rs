@@ -4,12 +4,11 @@
 //! A stored descriptor is a self-relative copy in a pool block of its
 //! own, counted, and there is one copy per distinct descriptor: logging
 //! the same bytes again gives the same copy with more references
-//! (`crate::lib::object::descriptors`). File systems log the descriptors of their
-//! files and hold the copies (`ObLogSecurityDescriptor`), as Windows
-//! has them do. An object holds one reference to the copy in its
-//! header, and whoever reads it takes another for as long as it looks,
-//! so replacing an object's descriptor never frees one that is being
-//! read.
+//! (`crate::lib::object::descriptors`). File systems log the descriptors of
+//! their files and hold the copies (`ObLogSecurityDescriptor`), as Windows has
+//! them do. An object holds one reference to the copy in its header, and
+//! whoever reads it takes another for as long as it looks, so replacing an
+//! object's descriptor never frees one that is being read.
 //!
 //! The store is under its own lock, held only to search a bucket's
 //! chain and to link or unlink an entry: blocks are allocated before it
@@ -236,8 +235,8 @@ pub(crate) unsafe fn compare_and_set(
 ///
 /// # Invariants
 /// - `self.0` points to a live stored self-relative security descriptor
-///   preceded by its `crate::lib::object::descriptors::Entry`, with one owned `+1`
-///   reference count released by `Drop`.
+///   preceded by its `crate::lib::object::descriptors::Entry`, with one owned
+///   `+1` reference count released by `Drop`.
 /// - Stored descriptors are immutable while referenced.
 #[must_use = "dropping SdRef immediately releases the security descriptor reference"]
 pub(crate) struct SdRef(*mut u8);
