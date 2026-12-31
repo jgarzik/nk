@@ -21,14 +21,8 @@ use crate::lib::acpi::{u16_at, u32_at, u64_at};
 /// Fixed `IORT` table header length (36-byte SDT header + count + offset + 4 reserved).
 pub const IORT_HEADER: usize = 48;
 
-/// IORT node types (DEN 0049D).
-pub const NODE_ITS_GROUP: u8 = 0;
-pub const NODE_NAMED_COMPONENT: u8 = 1;
 pub const NODE_PCI_ROOT_COMPLEX: u8 = 2;
-pub const NODE_SMMU_V1_V2: u8 = 3;
 pub const NODE_SMMU_V3: u8 = 4;
-pub const NODE_PMCG: u8 = 5;
-pub const NODE_RMR: u8 = 6;
 
 /// `IORT` ID mapping flag: single mapping (`output_base` applies to all inputs).
 pub const ID_MAPPING_SINGLE: u32 = 1 << 0;
@@ -237,25 +231,6 @@ impl<'a> Iort<'a> {
             })
         })
     }
-
-    /// Resolve a PCI `(segment, requester_id)` through the matching PCI Root
-    /// Complex node's ID mappings to `(SmmuV3Node, stream_id)`.
-    pub fn map_pci_requester(&self, segment: u32, requester_id: u16) -> Option<(SmmuV3Node, u32)> {
-        let req = u32::from(requester_id);
-        for rc in self.pci_root_complexes() {
-            if rc.segment != segment {
-                continue;
-            }
-            for mapping in rc.id_mappings() {
-                if let Some((stream_id, target_off)) = mapping.map(req)
-                    && let Some(smmu) = self.smmuv3_nodes().find(|s| s.offset == target_off)
-                {
-                    return Some((smmu, stream_id));
-                }
-            }
-        }
-        None
-    }
 }
 
 struct IortNodeIter<'a> {
@@ -338,11 +313,13 @@ mod tests {
         let raw = build_iort(&[smmu, rc]);
         let iort = parse_iort(&raw).expect("valid IORT");
         assert_eq!(iort.smmuv3_nodes().count(), 1);
-        let (found, sid) = iort.map_pci_requester(0, 0x0008).expect("mapped");
+        let found = iort.smmuv3_nodes().next().unwrap();
         assert_eq!(found.base_address, 0x0905_0000);
         assert_eq!(found.event_gsiv, 74);
-        assert_eq!(sid, 0x0008);
-        assert!(iort.map_pci_requester(1, 0x0008).is_none());
+        let root = iort.pci_root_complexes().next().unwrap();
+        assert_eq!(root.segment, 0);
+        let mapping = root.id_mappings().next().unwrap();
+        assert_eq!(mapping.map(0x0008), Some((0x0008, found.offset)));
     }
 
     #[test]
@@ -365,7 +342,9 @@ mod tests {
                 mutated[i] ^= delta;
                 if let Some(parsed) = parse_iort(&mutated) {
                     let _ = parsed.smmuv3_nodes().count();
-                    let _ = parsed.map_pci_requester(0, 0x0008);
+                    for root in parsed.pci_root_complexes() {
+                        let _ = root.id_mappings().filter_map(|m| m.map(0x0008)).count();
+                    }
                 }
             }
         }

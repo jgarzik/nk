@@ -7,8 +7,20 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg_attr(
+    target_arch = "aarch64",
+    allow(dead_code, reason = "x86-64's: only its kernel uses it")
+)]
 pub mod dmar;
+#[cfg_attr(
+    target_arch = "x86_64",
+    allow(dead_code, reason = "arm64's: only its kernel uses it")
+)]
 pub mod iort;
+#[cfg_attr(
+    target_arch = "aarch64",
+    allow(dead_code, reason = "x86-64's: only its kernel uses it")
+)]
 pub mod ivrs;
 
 /// Read access to physical memory without forming Rust slice references over
@@ -442,6 +454,7 @@ pub fn lookup(
 }
 
 /// The console UART described by an SPCR table.
+#[cfg_attr(target_arch = "x86_64", allow(dead_code, reason = "arm64's"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Spcr {
     /// SPCR interface type: 0 and 1 are 16550-compatible, 3 is ARM PL011.
@@ -451,6 +464,7 @@ pub struct Spcr {
     pub address: u64,
 }
 
+#[cfg_attr(target_arch = "x86_64", allow(dead_code, reason = "arm64's"))]
 pub fn spcr(table: &[u8]) -> Option<Spcr> {
     let address = u64_at(table, 44)?;
     Some(Spcr {
@@ -463,6 +477,7 @@ pub fn spcr(table: &[u8]) -> Option<Spcr> {
 /// The interrupt of the console UART an SPCR table describes, as a
 /// global system interrupt: on ARM, the GIC interrupt id. `None` if the
 /// table names no such interrupt.
+#[cfg_attr(target_arch = "x86_64", allow(dead_code, reason = "arm64's"))]
 pub fn spcr_interrupt(table: &[u8]) -> Option<u32> {
     /// Interrupt type bits that say the GSI field is meaningful: I/O
     /// APIC, I/O SAPIC, ARM GIC.
@@ -472,6 +487,7 @@ pub fn spcr_interrupt(table: &[u8]) -> Option<u32> {
 
 /// The physical address of the registers of the high precision event
 /// timer an HPET table describes, if they are in memory.
+#[cfg_attr(target_arch = "aarch64", allow(dead_code, reason = "x86-64's"))]
 pub fn hpet(table: &[u8]) -> Option<u64> {
     let in_memory = *table.get(40)? == 0;
     u64_at(table, 44).filter(|&address| in_memory && address != 0)
@@ -525,6 +541,7 @@ pub enum MadtEntry {
 #[derive(Debug, Clone, Copy)]
 pub struct Madt<'a> {
     /// Local APIC address from the header (x86; 32-bit).
+    #[cfg_attr(target_arch = "aarch64", allow(dead_code, reason = "x86-64's"))]
     pub local_apic: u32,
     entries: &'a [u8],
 }
@@ -609,6 +626,7 @@ impl<'a> Madt<'a> {
 }
 
 /// How the ACPI power-management timer's 32-bit counter register is addressed.
+#[cfg_attr(target_arch = "aarch64", allow(dead_code, reason = "x86-64's"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PmTimerAddress {
     /// I/O port (`PM_TMR_BLK` or `X_PM_TMR_BLK` with `AddressSpaceID == 1`).
@@ -619,6 +637,7 @@ pub enum PmTimerAddress {
 
 /// The ACPI power-management timer: a free-running counter at a fixed,
 /// known rate, which makes it a reference to calibrate other clocks by.
+#[cfg_attr(target_arch = "aarch64", allow(dead_code, reason = "x86-64's"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PmTimer {
     /// Address of the 32-bit counter register (I/O port or MMIO).
@@ -628,10 +647,12 @@ pub struct PmTimer {
 }
 
 /// The power-management timer's rate, in ticks per second.
+#[cfg_attr(target_arch = "aarch64", allow(dead_code, reason = "x86-64's"))]
 pub const PM_TIMER_HZ: u64 = 3_579_545;
 
 /// The power-management timer described by a FADT (`FACP`) table, via
 /// ACPI 2.0+ `X_PM_TMR_BLK` (I/O port or MMIO) or legacy `PM_TMR_BLK`.
+#[cfg_attr(target_arch = "aarch64", allow(dead_code, reason = "x86-64's"))]
 pub fn pm_timer(fadt: &[u8]) -> Option<PmTimer> {
     let length = *fadt.get(91)?;
     let flags = u32_at(fadt, 112)?;
@@ -673,12 +694,14 @@ pub fn pm_timer(fadt: &[u8]) -> Option<PmTimer> {
 
 /// Ticks of the power-management timer from reading `earlier` to reading
 /// `later`, allowing for the counter wrapping once.
+#[cfg_attr(target_arch = "aarch64", allow(dead_code, reason = "x86-64's"))]
 pub fn pm_timer_delta(timer: PmTimer, earlier: u32, later: u32) -> u32 {
     let mask = if timer.wide { u32::MAX } else { 0x00FF_FFFF };
     later.wrapping_sub(earlier) & mask
 }
 
 /// How an ARM machine's firmware is called for power control (PSCI).
+#[cfg_attr(target_arch = "x86_64", allow(dead_code, reason = "arm64's"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Psci {
     /// By a secure monitor call.
@@ -688,6 +711,7 @@ pub enum Psci {
 }
 
 /// Whether, and how, PSCI is offered: the ARM boot flags of a FADT.
+#[cfg_attr(target_arch = "x86_64", allow(dead_code, reason = "arm64's"))]
 pub fn psci(fadt: &[u8]) -> Option<Psci> {
     let flags = u16::from_le_bytes([*fadt.get(129)?, *fadt.get(130)?]);
     match flags & 3 {
@@ -698,6 +722,7 @@ pub fn psci(fadt: &[u8]) -> Option<Psci> {
 }
 
 /// The interrupt of the ARM virtual timer, from a GTDT table.
+#[cfg_attr(target_arch = "x86_64", allow(dead_code, reason = "arm64's"))]
 pub fn virtual_timer_interrupt(gtdt: &[u8]) -> Option<u32> {
     u32_at(gtdt, 64).filter(|&id| id != 0)
 }
@@ -842,6 +867,7 @@ pub fn mcfg(table: &[u8]) -> impl Iterator<Item = Ecam> + '_ {
 
 /// How a MADT interrupt source override, or a GSI's own default, says a
 /// line signals.
+#[cfg_attr(target_arch = "aarch64", allow(dead_code, reason = "x86-64's"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Signal {
     /// As the bus the source is on defines it.
@@ -852,6 +878,7 @@ pub enum Signal {
     LowOrLevel,
 }
 
+#[cfg_attr(target_arch = "aarch64", allow(dead_code, reason = "x86-64's"))]
 fn signal(bits: u16) -> Option<Signal> {
     match bits & 3 {
         0 => Some(Signal::BusDefault),
@@ -863,6 +890,7 @@ fn signal(bits: u16) -> Option<Signal> {
 
 /// A MADT interrupt source override: ISA interrupt `source` arrives as
 /// global system interrupt `gsi`, signalling as stated.
+#[cfg_attr(target_arch = "aarch64", allow(dead_code, reason = "x86-64's"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SourceOverride {
     pub source: u8,
@@ -874,6 +902,7 @@ pub struct SourceOverride {
 impl<'a> Madt<'a> {
     /// The interrupt source overrides (entry type 2) of the table. One
     /// with a reserved polarity or trigger value is left out.
+    #[cfg_attr(target_arch = "aarch64", allow(dead_code, reason = "x86-64's"))]
     pub fn source_overrides(&self) -> impl Iterator<Item = SourceOverride> + 'a {
         let mut rest = self.entries;
         core::iter::from_fn(move || {

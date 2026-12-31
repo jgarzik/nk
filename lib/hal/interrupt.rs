@@ -120,25 +120,6 @@ impl Line {
     }
 }
 
-/// The processor an interrupt is sent to: one of those `allowed` (a
-/// bit per processor) names, chosen by `seed` so that different
-/// interrupts go to different processors. `None` if none is allowed.
-pub const fn target(allowed: u64, seed: u32) -> Option<u8> {
-    if allowed == 0 {
-        return None;
-    }
-    let mut skip = seed % allowed.count_ones();
-    let mut rest = allowed;
-    loop {
-        let bit = rest.trailing_zeros();
-        if skip == 0 {
-            return Some(bit as u8);
-        }
-        skip -= 1;
-        rest &= rest - 1;
-    }
-}
-
 /// `HalGetMessageRoutingInfo`'s destination mode in which a message
 /// names its target by the processor's own identifier. The others are
 /// the local APIC's logical modes, which NK does not use.
@@ -161,6 +142,7 @@ pub const fn message_routable_in_group(kind: u32, mask: u64, mode: u32, group_on
 /// machine whose processors are addressed physically: the kind is one
 /// it knows (0 or 1), the mode is physical, and the target is one
 /// running processor or all of them.
+#[cfg(test)]
 pub const fn message_routable(kind: u32, mask: u64, group: u16, mode: u32, online: u64) -> bool {
     group == 0 && message_routable_in_group(kind, mask, mode, online)
 }
@@ -269,25 +251,5 @@ mod tests {
         assert_eq!(Trigger::from_mode(2), None);
         assert_eq!(Polarity::High.value(), 1);
         assert_eq!(Polarity::Low.value(), 2);
-    }
-
-    #[test]
-    fn a_target_is_an_allowed_processor() {
-        assert_eq!(target(0, 5), None);
-        assert_eq!(target(1, 0), Some(0));
-        assert_eq!(target(1, 77), Some(0));
-        assert_eq!(target(0b1111, 0), Some(0));
-        assert_eq!(target(0b1111, 1), Some(1));
-        assert_eq!(target(0b1111, 6), Some(2));
-        assert_eq!(target(0b1010_0100, 0), Some(2));
-        assert_eq!(target(0b1010_0100, 1), Some(5));
-        assert_eq!(target(0b1010_0100, 2), Some(7));
-        assert_eq!(target(0b1010_0100, 3), Some(2));
-        assert_eq!(target(1 << 63, 9), Some(63));
-        assert_eq!(target(u64::MAX, 63), Some(63));
-        for seed in 0..200 {
-            let cpu = target(0x8000_0000_0000_F0F1, seed).unwrap();
-            assert!(0x8000_0000_0000_F0F1u64 & 1 << cpu != 0);
-        }
     }
 }

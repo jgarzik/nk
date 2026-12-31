@@ -10,6 +10,10 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg_attr(
+    target_arch = "x86_64",
+    allow(dead_code, reason = "arm64's: only its kernel uses it")
+)]
 pub mod arm;
 pub mod description;
 pub mod dma;
@@ -17,6 +21,10 @@ pub mod interrupt;
 pub mod iommu;
 pub mod pci;
 pub mod variables;
+#[cfg_attr(
+    target_arch = "aarch64",
+    allow(dead_code, reason = "x86-64's: only its kernel uses it")
+)]
 pub mod x86;
 
 /// MADT tables for the tests, built entry by entry.

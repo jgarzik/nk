@@ -37,6 +37,7 @@ pub struct PciBdf {
 
 impl PciBdf {
     /// Construct a `PciBdf`, returning `None` if `device >= 32` or `function >= 8`.
+    #[cfg_attr(target_arch = "aarch64", allow(dead_code, reason = "x86-64's"))]
     pub const fn new(segment: u16, bus: u8, device: u8, function: u8) -> Option<Self> {
         if device < 32 && function < 8 {
             Some(Self {
@@ -71,6 +72,7 @@ impl PciBdf {
 
     /// The function a 16-bit PCI Requester ID names on `segment`: the
     /// inverse of [`Self::requester_id`].
+    #[cfg_attr(target_arch = "aarch64", allow(dead_code, reason = "x86-64's"))]
     pub const fn from_requester_id(segment: u16, requester_id: u16) -> Self {
         Self {
             segment,
@@ -86,6 +88,7 @@ impl PciBdf {
     }
 
     /// 8-bit `(device << 3) | function` devfn index into a bus context table.
+    #[cfg_attr(target_arch = "aarch64", allow(dead_code, reason = "x86-64's"))]
     pub const fn devfn(self) -> u8 {
         (self.device << 3) | self.function
     }
@@ -481,6 +484,7 @@ impl<B: IommuBackend> IommuCoordinator<B> {
         self.domains.contains_key(&domain)
     }
 
+    #[cfg(test)]
     pub fn hw_domain(&self, domain: u32) -> Option<u32> {
         self.domains.get(&domain).map(|d| d.hw)
     }
@@ -781,6 +785,7 @@ impl<B: IommuBackend> IommuCoordinator<B> {
         true
     }
 
+    #[cfg(test)]
     pub fn map_pages(
         &mut self,
         domain: u32,
@@ -871,6 +876,7 @@ impl<B: IommuBackend> IommuCoordinator<B> {
         Some(base_iova)
     }
 
+    #[cfg(test)]
     pub fn map_explicit_pages(
         &mut self,
         domain: u32,
@@ -1120,6 +1126,7 @@ pub mod poll {
             }
         }
 
+        #[cfg(test)]
         pub const fn phase(&self) -> UnitPhase {
             self.phase
         }
@@ -1176,11 +1183,14 @@ pub mod poll {
 
 /// Intel VT-d register offsets, capability decoding, root/context entries,
 /// Second-Level Page Table (SLPT) walker, and fault record decoding.
+#[cfg_attr(
+    target_arch = "aarch64",
+    allow(dead_code, reason = "x86-64's: only its kernel uses it")
+)]
 pub mod vtd {
     use super::{IommuMapError, IommuTableMem, PAGE_MASK, PAGE_SIZE};
 
     // VT-d register offsets (Intel VT-d Architecture Spec, Chapter 10).
-    pub const REG_VER: usize = 0x00;
     pub const REG_CAP: usize = 0x08;
     pub const REG_ECAP: usize = 0x10;
     pub const REG_GCMD: usize = 0x18;
@@ -1189,7 +1199,6 @@ pub mod vtd {
     pub const REG_CCMD: usize = 0x28;
     pub const REG_FSTS: usize = 0x34;
     pub const REG_FECTL: usize = 0x38;
-    pub const REG_IQH: usize = 0x80;
     pub const REG_IQT: usize = 0x88;
     pub const REG_IQA: usize = 0x90;
     pub const REG_IRTA: usize = 0xB8;
@@ -1488,6 +1497,7 @@ pub mod vtd {
     }
 
     /// Translate `iova` through a VT-d SLPT, returning `(pa, read, write)`.
+    #[cfg(test)]
     pub fn slpt_translate(
         mem: &impl IommuTableMem,
         root_pa: u64,
@@ -1596,31 +1606,6 @@ pub mod vtd {
         (lo, hi)
     }
 
-    /// VT-d IRTE Delivery Mode (`DLM`, bits `[7:5]` of low 64 bits).
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    #[repr(u8)]
-    pub enum IrteDeliveryMode {
-        Fixed = 0,
-        LowestPriority = 1,
-        Smi = 2,
-        Nmi = 4,
-        Init = 5,
-        ExtInt = 7,
-    }
-
-    impl IrteDeliveryMode {
-        const fn from_raw(raw: u8) -> Self {
-            match raw & 0x7 {
-                1 => Self::LowestPriority,
-                2 => Self::Smi,
-                4 => Self::Nmi,
-                5 => Self::Init,
-                7 => Self::ExtInt,
-                _ => Self::Fixed,
-            }
-        }
-    }
-
     /// VT-d IRTE Source-ID Validation Type (`SVT`, bits `[83:82]`).
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum SidVerify {
@@ -1628,8 +1613,6 @@ pub mod vtd {
         None,
         /// Exact 16-bit requester-ID verification (`SVT = 0b01, SQ = 0`).
         AllBits,
-        /// Bus-range verification (`SVT = 0b10`, `StartBus = sid[15:8]`, `EndBus = sid[7:0]`).
-        BusRange,
     }
 
     /// 128-bit Intel VT-d Interrupt Remapping Table Entry (Remapped Mode,
@@ -1643,7 +1626,6 @@ pub mod vtd {
         pub vector: u8,
         /// `false` = edge-triggered (`TM = 0`), `true` = level-triggered (`TM = 1`).
         pub level_triggered: bool,
-        pub delivery_mode: IrteDeliveryMode,
         /// 16-bit Source-ID (`(bus << 8) | (dev << 3) | func`) or `(start_bus << 8) | end_bus`.
         pub sid: u16,
         pub svt: SidVerify,
@@ -1660,15 +1642,12 @@ pub mod vtd {
             } else {
                 ((self.dest_apic_id & 0xFF) as u64) << 40
             };
-            let lo = 1u64
-                | ((self.level_triggered as u64) << 4)
-                | (((self.delivery_mode as u8) as u64) << 5)
-                | ((self.vector as u64) << 16)
-                | dst;
+            // DLM = 0 (bits [7:5]): fixed delivery.
+            let lo =
+                1u64 | ((self.level_triggered as u64) << 4) | ((self.vector as u64) << 16) | dst;
             let svt_bits: u64 = match self.svt {
                 SidVerify::None => 0b00,
                 SidVerify::AllBits => 0b01,
-                SidVerify::BusRange => 0b10,
             };
             // SQ = 0 (bits [17:16] of hi) verifies all 16 SID bits when SVT = 0b01.
             let hi = (self.sid as u64) | (svt_bits << 18);
@@ -1676,10 +1655,10 @@ pub mod vtd {
         }
 
         /// Decode `(lo, hi)` 64-bit IRTE words under `x2apic` (`IRTA.EIME`).
+        #[cfg(test)]
         pub const fn decode(lo: u64, hi: u64, x2apic: bool) -> Self {
             let present = (lo & 1) != 0;
             let level_triggered = ((lo >> 4) & 1) != 0;
-            let delivery_mode = IrteDeliveryMode::from_raw(((lo >> 5) & 0x7) as u8);
             let vector = ((lo >> 16) & 0xFF) as u8;
             let dest_apic_id = if x2apic {
                 (lo >> 32) as u32
@@ -1689,7 +1668,6 @@ pub mod vtd {
             let sid = (hi & 0xFFFF) as u16;
             let svt = match (hi >> 18) & 0x3 {
                 0b01 => SidVerify::AllBits,
-                0b10 => SidVerify::BusRange,
                 _ => SidVerify::None,
             };
             Self {
@@ -1697,16 +1675,10 @@ pub mod vtd {
                 dest_apic_id,
                 vector,
                 level_triggered,
-                delivery_mode,
                 sid,
                 svt,
             }
         }
-    }
-
-    /// Encode a non-present IRTE (`P = 0`).
-    pub const fn irte_absent() -> (u64, u64) {
-        (0, 0)
     }
 
     /// Fixed-capacity bitmap allocator for 256 VT-d IRTE handles (`0..256`),
@@ -1799,12 +1771,6 @@ pub mod vtd {
         }
     }
 
-    /// True if `reason` is an Intel VT-d Interrupt Remapping fault reason
-    /// (`0x20..=0x26`, Intel VT-d Spec Table 7-1).
-    pub const fn is_ir_fault_reason(reason: u8) -> bool {
-        reason >= FAULT_IR_REQ_RESERVED && reason <= FAULT_IR_SID_MISMATCH
-    }
-
     /// Human-readable description of a VT-d Interrupt Remapping fault reason.
     pub const fn ir_fault_reason_name(reason: u8) -> Option<&'static str> {
         match reason {
@@ -1842,25 +1808,18 @@ pub mod vtd {
                 address: lo & PAGE_MASK,
             })
         }
-
-        /// True if this fault record reports an Interrupt Remapping fault (`0x20..=0x26`).
-        pub const fn is_ir_fault(&self) -> bool {
-            is_ir_fault_reason(self.reason)
-        }
-
-        /// For an Interrupt Remapping fault, the 16-bit IRTE handle recorded in
-        /// `FRCD_REG[63:48]`.
-        pub const fn ir_fault_index(&self) -> u16 {
-            (self.address >> 48) as u16
-        }
     }
 }
 
 /// ARM SMMUv3 register offsets, capability decoding, linear Stream Table Entry
 /// (`STE`), Stage-1 Context Descriptor (`CD`), AArch64 4 KiB Stage-1 page
 /// table walker, Command Queue builders, and Event Queue decoder.
+#[cfg_attr(
+    target_arch = "x86_64",
+    allow(dead_code, reason = "arm64's: only its kernel uses it")
+)]
 pub mod smmu {
-    use super::{IommuMapError, IommuTableMem, PAGE_MASK, PAGE_SIZE};
+    use super::{IommuMapError, IommuTableMem, PAGE_SIZE};
 
     // SMMUv3 MMIO register offsets (ARM IHI 0070E).
     pub const REG_IDR0: usize = 0x0000;
@@ -1871,8 +1830,6 @@ pub mod smmu {
     pub const REG_CR1: usize = 0x0028;
     pub const REG_CR2: usize = 0x002C;
     pub const REG_GBPA: usize = 0x0044;
-    pub const REG_GERROR: usize = 0x0060;
-    pub const REG_GERRORN: usize = 0x0064;
     pub const REG_STRTAB_BASE: usize = 0x0080;
     pub const REG_STRTAB_BASE_CFG: usize = 0x0088;
     pub const REG_CMDQ_BASE: usize = 0x0090;
@@ -1901,9 +1858,7 @@ pub mod smmu {
     pub const CMD_CFGI_STE: u8 = 0x03;
     pub const CMD_CFGI_ALL: u8 = 0x04;
     pub const CMD_CFGI_CD: u8 = 0x05;
-    pub const CMD_TLBI_NH_ALL: u8 = 0x10;
     pub const CMD_TLBI_NH_ASID: u8 = 0x11;
-    pub const CMD_TLBI_NH_VA: u8 = 0x12;
     pub const CMD_TLBI_NSNH_ALL: u8 = 0x30;
     pub const CMD_SYNC: u8 = 0x46;
 
@@ -1977,11 +1932,6 @@ pub mod smmu {
     /// event-queue fault (`V = 1, Config = 0b000`).
     pub const fn ste_abort() -> [u64; 8] {
         [1, 0, 0, 0, 0, 0, 0, 0]
-    }
-
-    /// Encode a 64-byte `STE` configured for bypass (`V = 1, Config = 0b100`).
-    pub const fn ste_bypass() -> [u64; 8] {
-        [1 | (0b100 << 1), 0, 0, 0, 0, 0, 0, 0]
     }
 
     /// Encode a 64-byte `STE` configured for Stage-1 translation pointing to a
@@ -2144,6 +2094,7 @@ pub mod smmu {
 
     /// Translate `iova` through a 4-level AArch64 Stage-1 table, returning
     /// `(pa, writable)`.
+    #[cfg(test)]
     pub fn s1_translate(mem: &impl IommuTableMem, root_pa: u64, iova: u64) -> Option<(u64, bool)> {
         if iova >= (1u64 << 48) {
             return None;
@@ -2207,14 +2158,6 @@ pub mod smmu {
         [(CMD_TLBI_NH_ASID as u64) | ((asid as u64) << 48), 0]
     }
 
-    /// Encode `CMD_TLBI_NH_VA(asid, va)`.
-    pub const fn cmd_tlbi_nh_va(asid: u16, va: u64) -> [u64; 2] {
-        [
-            (CMD_TLBI_NH_VA as u64) | ((asid as u64) << 48),
-            va & PAGE_MASK,
-        ]
-    }
-
     /// Encode `CMD_TLBI_NSNH_ALL`.
     pub const fn cmd_tlbi_nsnh_all() -> [u64; 2] {
         [CMD_TLBI_NSNH_ALL as u64, 0]
@@ -2253,6 +2196,10 @@ pub mod smmu {
 ///
 /// Layouts are those of the AMD I/O Virtualization Technology (IOMMU)
 /// Specification (publication 48882), sections 2 and 3.
+#[cfg_attr(
+    target_arch = "aarch64",
+    allow(dead_code, reason = "x86-64's: only its kernel uses it")
+)]
 pub mod amdvi {
     use super::{IommuMapError, IommuTableMem, PAGE_SIZE};
 
@@ -2566,9 +2513,6 @@ pub mod amdvi {
         command(0x8, 0, 0)
     }
 
-    /// Event code: a device's memory access or interrupt message was refused.
-    pub const EVENT_IO_PAGE_FAULT: u8 = 0x2;
-
     /// An event log entry.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub struct Event {
@@ -2633,6 +2577,7 @@ pub mod amdvi {
 
     /// Decode a 128-bit GA / x2APIC IRTE (`GuestMode = 0`), returning
     /// `Some((vector, destination))` if `RemapEn = 1` or `None` if absent.
+    #[cfg(test)]
     pub const fn irte_ga_decode(entry: [u64; 2]) -> Option<(u8, u32)> {
         if (entry[0] & 1) == 0 {
             return None;
@@ -2793,27 +2738,23 @@ mod tests {
                 .unwrap();
         assert!(rec.is_read);
         assert_eq!(rec.reason, 0x06);
-        assert!(!rec.is_ir_fault());
         assert_eq!(rec.source_id, 0x00FA);
         assert_eq!(rec.address, 0x8000_4000);
         assert!(vtd::VtdFaultRecord::decode(0x8000_4000, 0).is_none());
 
-        // Interrupt remapping fault record carries handle in FRCD[63:48].
+        // An interrupt remapping fault.
         let ir_rec = vtd::VtdFaultRecord::decode(
             0x002A_0000_0000_0000,
             (1 << 63) | (u64::from(vtd::FAULT_IR_SID_MISMATCH) << 32) | 0x00FA,
         )
         .unwrap();
-        assert!(ir_rec.is_ir_fault());
         assert_eq!(ir_rec.reason, vtd::FAULT_IR_SID_MISMATCH);
-        assert_eq!(ir_rec.ir_fault_index(), 0x002A);
         assert_eq!(ir_rec.source_id, 0x00FA);
         for reason in 0x20..=0x26 {
-            assert!(vtd::is_ir_fault_reason(reason));
             assert!(vtd::ir_fault_reason_name(reason).is_some());
         }
-        assert!(!vtd::is_ir_fault_reason(0x1F));
-        assert!(!vtd::is_ir_fault_reason(0x27));
+        assert!(vtd::ir_fault_reason_name(0x1F).is_none());
+        assert!(vtd::ir_fault_reason_name(0x27).is_none());
         assert!(vtd::ir_fault_reason_name(0x06).is_none());
     }
 
@@ -2852,7 +2793,6 @@ mod tests {
             dest_apic_id: 0x05,
             vector: 0x61,
             level_triggered: true,
-            delivery_mode: vtd::IrteDeliveryMode::Fixed,
             sid: 0x00FA,
             svt: vtd::SidVerify::AllBits,
         };
@@ -2873,16 +2813,15 @@ mod tests {
             dest_apic_id: 0x0001_0203,
             vector: 0x94,
             level_triggered: false,
-            delivery_mode: vtd::IrteDeliveryMode::Fixed,
             sid: 0x0208,
-            svt: vtd::SidVerify::BusRange,
+            svt: vtd::SidVerify::None,
         };
         let (lo2, hi2) = cfg_x2apic.encode(true);
         assert_eq!(lo2 >> 32, 0x0001_0203);
         assert_eq!((lo2 >> 4) & 1, 0); // TM=Edge
         assert_eq!((lo2 >> 16) & 0xFF, 0x94);
         assert_eq!(hi2 & 0xFFFF, 0x0208);
-        assert_eq!((hi2 >> 18) & 0x3, 0b10); // SVT = BusRange
+        assert_eq!((hi2 >> 18) & 0x3, 0); // SVT = None
         assert_eq!(vtd::IrteConfig::decode(lo2, hi2, true), cfg_x2apic);
 
         // Non-present entry encodes to all zeroes.
@@ -2890,7 +2829,7 @@ mod tests {
             present: false,
             ..cfg_x2apic
         };
-        assert_eq!(absent.encode(true), vtd::irte_absent());
+        assert_eq!(absent.encode(true), (0, 0));
         assert!(!vtd::IrteConfig::decode(0, 0, true).present);
     }
 
@@ -3150,7 +3089,7 @@ mod tests {
         assert_eq!(
             fault,
             amdvi::Event {
-                code: amdvi::EVENT_IO_PAGE_FAULT,
+                code: 0x2,
                 device_id: 0x0018,
                 write: true,
                 interrupt: false,
@@ -3929,33 +3868,12 @@ mod tests {
         );
         assert_eq!(vtd::context_entry_absent(), (0, 0));
         assert_eq!(vtd::IrteAllocator::default().capacity(), vtd::IRT_ENTRIES);
-        for mode in [
-            vtd::IrteDeliveryMode::Fixed,
-            vtd::IrteDeliveryMode::LowestPriority,
-            vtd::IrteDeliveryMode::Smi,
-            vtd::IrteDeliveryMode::Nmi,
-            vtd::IrteDeliveryMode::Init,
-            vtd::IrteDeliveryMode::ExtInt,
-        ] {
-            let cfg = vtd::IrteConfig {
-                present: true,
-                dest_apic_id: 2,
-                vector: 0x50,
-                level_triggered: false,
-                delivery_mode: mode,
-                sid: 0x0100,
-                svt: vtd::SidVerify::None,
-            };
-            let (lo, hi) = cfg.encode(true);
-            assert_eq!(vtd::IrteConfig::decode(lo, hi, true).delivery_mode, mode);
-        }
         assert_eq!(
             vtd::IrteConfig {
                 present: false,
                 dest_apic_id: 0,
                 vector: 0,
                 level_triggered: false,
-                delivery_mode: vtd::IrteDeliveryMode::Fixed,
                 sid: 0,
                 svt: vtd::SidVerify::None,
             }
@@ -4090,7 +4008,6 @@ mod tests {
             assert_eq!(smmu::SmmuCaps::decode(0, 0, oas).oas_bits, bits);
         }
         assert_eq!(smmu::ste_abort()[0], 1);
-        assert_eq!(smmu::ste_bypass()[0], 1 | (0b100 << 1));
         let ste = smmu::ste_stage1(0x0040_0040);
         assert_eq!(ste[0] & 0xF, 1 | (0b101 << 1));
         assert_eq!(smmu::cd_stage1(0x0050_0000, 7, 6)[1], 0x0050_0000);
@@ -4100,10 +4017,6 @@ mod tests {
         assert_eq!(smmu::cmd_cfgi_all(), [0x04, 31]);
         assert_eq!(smmu::cmd_cfgi_cd(0x34), [0x05 | (0x34u64 << 32), 1]);
         assert_eq!(smmu::cmd_tlbi_nh_asid(9), [0x11 | (9u64 << 48), 0]);
-        assert_eq!(
-            smmu::cmd_tlbi_nh_va(9, 0x8000_1234),
-            [0x12 | (9u64 << 48), 0x8000_1000]
-        );
         assert_eq!(smmu::cmd_tlbi_nsnh_all(), [0x30, 0]);
         assert_eq!(smmu::cmd_sync(), [0x46, 0]);
         let ev = smmu::SmmuEvent::decode([0x10 | (0x0102u64 << 32), 1u64 << 33, 0x8000_5000, 0]);

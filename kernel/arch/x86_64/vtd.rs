@@ -18,8 +18,8 @@ use crate::lib::hal::iommu::{
         self, CCMD_ICC, FSTS_IQE, FSTS_PFO, FSTS_PPF, GCMD_CFI, GCMD_IRE, GCMD_QIE, GCMD_SIRTP,
         GCMD_SRTP, GCMD_TE, GSTS_CFIS, GSTS_IRES, GSTS_IRTPS, GSTS_QIES, GSTS_RTPS, GSTS_TES,
         IOTLB_IVT, IQ_ENTRIES, IQA_QS_256, IRT_ENTRIES, IRT_SIZE_256, IrteAllocator, IrteConfig,
-        IrteDeliveryMode, REG_CAP, REG_CCMD, REG_ECAP, REG_FECTL, REG_FSTS, REG_GCMD, REG_GSTS,
-        REG_IQA, REG_IQT, REG_IRTA, REG_RTADDR, SidVerify, VtdCaps, VtdFaultRecord,
+        REG_CAP, REG_CCMD, REG_ECAP, REG_FECTL, REG_FSTS, REG_GCMD, REG_GSTS, REG_IQA, REG_IQT,
+        REG_IRTA, REG_RTADDR, SidVerify, VtdCaps, VtdFaultRecord,
     },
 };
 use crate::memory::{OwnedFrame, PAGE_SIZE, Pa, io::IoMapping};
@@ -1019,7 +1019,6 @@ impl HwIommu {
             dest_apic_id,
             vector,
             level_triggered,
-            delivery_mode: IrteDeliveryMode::Fixed,
             sid,
             svt: SidVerify::AllBits,
         };
@@ -1065,7 +1064,6 @@ impl HwIommu {
                 dest_apic_id,
                 vector: first_vector.wrapping_add(off),
                 level_triggered: false,
-                delivery_mode: IrteDeliveryMode::Fixed,
                 sid,
                 svt,
             };
@@ -1097,7 +1095,6 @@ impl HwIommu {
             dest_apic_id,
             vector,
             level_triggered: false,
-            delivery_mode: IrteDeliveryMode::Fixed,
             sid,
             svt,
         };
@@ -1119,7 +1116,6 @@ impl HwIommu {
             dest_apic_id: 0,
             vector: 0,
             level_triggered: false,
-            delivery_mode: IrteDeliveryMode::Fixed,
             sid: 0,
             svt: SidVerify::None,
         };
