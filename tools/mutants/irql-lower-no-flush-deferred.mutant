@@ -1,0 +1,7 @@
+# Lowering IRQL below DISPATCH_LEVEL skips flushing the per-CPU deferred-ready
+# list, leaving threads woken at DISPATCH_LEVEL stranded off ready queues.
+scenario: x86_64
+fails: thread.wake-at-dispatch
+file: kernel/kcore/irql.rs
+replace:         if super::thread::has_deferred_ready(&irq) {
+with:         if false {

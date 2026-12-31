@@ -993,9 +993,10 @@ unsafe fn create_check_op(loc: &IO_STACK_LOCATION) -> CheckOp {
     }
 }
 
-/// `FsRtlOplockFsctrl{,Ex}` on a create IRP, as the pinned kernel takes it.
-/// The IRP belongs to the file system, which completes it: this only
-/// answers. Without `FILE_OPEN_REQUIRING_OPLOCK` or `FILE_RESERVE_OPFILTER`
+/// `FsRtlOplockFsctrl{,Ex}` on a create IRP (per WDK `FsRtlOplockFsctrl`
+/// documentation and `fastfat.sys`/`ntfs.sys` usage). The IRP belongs to
+/// the file system, which completes it: this only answers. Without
+/// `FILE_OPEN_REQUIRING_OPLOCK` or `FILE_RESERVE_OPFILTER`
 /// there is nothing to do. With `FILE_OPEN_REQUIRING_OPLOCK` the open takes
 /// an oplock reservation if it breaks no one's oplock, and otherwise fails
 /// with `STATUS_CANNOT_BREAK_OPLOCK`. NK grants no filter oplock at create

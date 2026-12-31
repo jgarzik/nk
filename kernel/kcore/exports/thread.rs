@@ -71,9 +71,10 @@ pub(crate) extern "C" fn KeRevertToUserAffinityThread() {
 /// and say what system affinity it had before: none, a mask of zero,
 /// if it was running with its own.
 ///
-/// As the pinned kernel does it: the caller's mask is cut down to the
-/// running processors; an affinity that names none, an out-of-range group, or
-/// has a reserved field set changes no affinity, but the thread still
+/// Per WDK `KeSetSystemGroupAffinityThread` documentation: the caller's mask
+/// is cut down to the running processors; an affinity that names none, an
+/// out-of-range group, or has a reserved field set changes no affinity, but
+/// the thread still
 /// counts as in system affinity afterwards.
 ///
 /// # Safety

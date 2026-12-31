@@ -13,7 +13,7 @@ impl leaf entry RtlCaptureContext => arch::unwind::nk_rtl_capture_context
 impl unsafe RtlCaptureStackBackTrace(u32, u32, *mut *mut core::ffi::c_void, *mut u32) -> u16 => kcore::exports::RtlCaptureStackBackTrace
 impl leaf unsafe RtlInitUnicodeString(*mut nk_ntabi::io::UNICODE_STRING, *const u16) => rtl::exports::RtlInitUnicodeString
 impl unsafe system RtlGetPersistedStateLocation(*const u16, *const u16, *const u16, u32, *mut u16, u32, *mut u32) -> nk_ntabi::status::NTSTATUS => rtl::exports::RtlGetPersistedStateLocation
-impl unsafe RtlDeriveCapabilitySidsFromName(*const nk_ntabi::io::UNICODE_STRING, *mut u8, *mut u8) -> nk_ntabi::status::NTSTATUS => rtl::exports::RtlDeriveCapabilitySidsFromName
+impl leaf unsafe RtlDeriveCapabilitySidsFromName(*const nk_ntabi::io::UNICODE_STRING, *mut u8, *mut u8) -> nk_ntabi::status::NTSTATUS => rtl::exports::RtlDeriveCapabilitySidsFromName
 impl safe RtlNtStatusToDosError(nk_ntabi::status::NTSTATUS) -> u32 => rtl::exports::RtlNtStatusToDosErrorNoTeb
 impl safe RtlNtStatusToDosErrorNoTeb(nk_ntabi::status::NTSTATUS) -> u32 => rtl::exports::RtlNtStatusToDosErrorNoTeb
 impl var NlsMbOemCodePageTag => rtl::nls::NlsMbOemCodePageTag
@@ -159,7 +159,7 @@ impl leaf unsafe RtlOemStringToCountedUnicodeString(*mut nk_ntabi::io::UNICODE_S
 impl leaf unsafe RtlUnicodeStringToCountedOemString(*mut nk_ntabi::rtl::STRING, *const nk_ntabi::io::UNICODE_STRING, u8) -> nk_ntabi::status::NTSTATUS => rtl::exports::RtlUnicodeStringToCountedOemString
 impl leaf unsafe RtlUpcaseUnicodeStringToCountedOemString(*mut nk_ntabi::rtl::STRING, *const nk_ntabi::io::UNICODE_STRING, u8) -> nk_ntabi::status::NTSTATUS => rtl::exports::RtlUpcaseUnicodeStringToCountedOemString
 impl unsafe RtlFreeOemString(*mut nk_ntabi::rtl::STRING) => rtl::exports::RtlFreeAnsiString
-impl unsafe RtlGenerate8dot3Name(*const nk_ntabi::io::UNICODE_STRING, u8, *mut nk_ntabi::rtl::GENERATE_NAME_CONTEXT, *mut nk_ntabi::io::UNICODE_STRING) -> nk_ntabi::status::NTSTATUS => rtl::exports::RtlGenerate8dot3Name
+impl leaf unsafe RtlGenerate8dot3Name(*const nk_ntabi::io::UNICODE_STRING, u8, *mut nk_ntabi::rtl::GENERATE_NAME_CONTEXT, *mut nk_ntabi::io::UNICODE_STRING) -> nk_ntabi::status::NTSTATUS => rtl::exports::RtlGenerate8dot3Name
 impl unsafe RtlSplay(*mut nk_ntabi::rtl::RTL_SPLAY_LINKS) -> *mut nk_ntabi::rtl::RTL_SPLAY_LINKS => rtl::exports::RtlSplay
 impl unsafe RtlDelete(*mut nk_ntabi::rtl::RTL_SPLAY_LINKS) -> *mut nk_ntabi::rtl::RTL_SPLAY_LINKS => rtl::exports::RtlDelete
 impl unsafe RtlFindClearBits(*const nk_ntabi::rtl::RTL_BITMAP, u32, u32) -> u32 => rtl::exports::RtlFindClearBits
@@ -216,7 +216,7 @@ impl leaf unsafe RtlEqualString(*const nk_ntabi::rtl::STRING, *const nk_ntabi::r
 impl leaf unsafe RtlCreateUnicodeString(*mut nk_ntabi::io::UNICODE_STRING, *const u16) -> u8 => rtl::exports::RtlCreateUnicodeString
 impl leaf unsafe RtlInt64ToUnicodeString(u64, u32, *mut nk_ntabi::io::UNICODE_STRING) -> nk_ntabi::status::NTSTATUS => rtl::exports::RtlInt64ToUnicodeString
 impl leaf unsafe RtlCharToInteger(*const u8, u32, *mut u32) -> nk_ntabi::status::NTSTATUS => rtl::exports::RtlCharToInteger
-impl unsafe RtlIsNameLegalDOS8Dot3(*const nk_ntabi::io::UNICODE_STRING, *mut nk_ntabi::rtl::STRING, *mut u8) -> u8 => rtl::exports::RtlIsNameLegalDOS8Dot3
+impl leaf unsafe RtlIsNameLegalDOS8Dot3(*const nk_ntabi::io::UNICODE_STRING, *mut nk_ntabi::rtl::STRING, *mut u8) -> u8 => rtl::exports::RtlIsNameLegalDOS8Dot3
 impl leaf unsafe RtlSecondsSince1970ToTime(u32, *mut i64) => rtl::exports::RtlSecondsSince1970ToTime
 impl leaf unsafe RtlSystemTimeToLocalTime(*const i64, *mut i64) -> nk_ntabi::status::NTSTATUS => rtl::exports::RtlSystemTimeToLocalTime
 impl leaf unsafe RtlImageNtHeader(*mut core::ffi::c_void) -> *mut core::ffi::c_void => rtl::exports::RtlImageNtHeader
@@ -315,7 +315,7 @@ impl unsafe RtlNumberOfSetBitsInRange(*const nk_ntabi::rtl::RTL_BITMAP, u32, u32
 impl leaf unsafe RtlCrc64(*const u8, usize, u64) -> u64 => rtl::exports::RtlCrc64
 impl leaf unsafe RtlCopyString(*mut nk_ntabi::rtl::STRING, *const nk_ntabi::rtl::STRING) => rtl::exports::RtlCopyString
 impl leaf unsafe RtlUpperString(*mut nk_ntabi::rtl::STRING, *const nk_ntabi::rtl::STRING) => rtl::exports::RtlUpperString
-impl unsafe RtlFormatMessage(*const u16, u32, u8, u8, u8, *const usize, *mut u8, u32, *mut u32) -> nk_ntabi::status::NTSTATUS => rtl::exports::RtlFormatMessage
+impl leaf unsafe RtlFormatMessage(*const u16, u32, u8, u8, u8, *const usize, *mut u8, u32, *mut u32) -> nk_ntabi::status::NTSTATUS => rtl::exports::RtlFormatMessage
 impl safe RtlIsNonEmptyDirectoryReparsePointAllowed(u32) -> u8 => rtl::exports::RtlIsNonEmptyDirectoryReparsePointAllowed
 impl unsafe RtlGetNonVolatileToken(*mut core::ffi::c_void, usize, *mut *mut core::ffi::c_void) -> nk_ntabi::status::NTSTATUS => rtl::exports::RtlGetNonVolatileToken
 impl safe_key RtlFreeNonVolatileToken(*mut core::ffi::c_void) -> nk_ntabi::status::NTSTATUS => rtl::exports::RtlFreeNonVolatileToken

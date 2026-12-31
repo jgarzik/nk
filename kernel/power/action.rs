@@ -14,9 +14,10 @@ use nk_ntabi::status::{
 /// `acpi.sys` asks for a shutdown when the power button is pressed and
 /// when a thermal zone passes its critical temperature.
 ///
-/// A request the pinned kernel refuses outright is refused the same
-/// way (`crate::lib::power::action`). A shutdown that ends with the power off
-/// flushes dirty cache pages (matching `NtShutdownSystem`) and powers
+/// Invalid parameter combinations are refused up front
+/// (`crate::lib::power::action`; unmeasured kernel-only validation in
+/// `doc/BUGS.md`). A shutdown that ends with the power off flushes dirty
+/// cache pages (matching `NtShutdownSystem`) and powers
 /// the machine off through the path the kernel itself ends a run by:
 /// the devices and file systems registered for it are sent their
 /// shutdown requests, and the power goes off. In selftest mode a

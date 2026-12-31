@@ -880,14 +880,15 @@ pub(crate) fn smap_enter() -> super::SmapSaved {
     }
     let rflags: u64;
     // SAFETY: `CR4.SMAP` is active; reading `RFLAGS` and clearing `AC` (`clac`)
-    // arms supervisor user-page access prevention for NK code.
+    // arms supervisor user-page access prevention for NK code. Omitting `nomem`
+    // acts as a compiler memory barrier so user accesses cannot hoist/sink
+    // across the SMAP boundary.
     unsafe {
         core::arch::asm!(
             "pushfq",
             "pop {}",
             "clac",
             out(reg) rflags,
-            options(nomem),
         );
     }
     super::SmapSaved::new((rflags & (1 << 18)) != 0, entered_at_dispatch)
@@ -909,9 +910,10 @@ pub(crate) fn smap_exit(saved: super::SmapSaved) {
     }
     if saved.was_open() || saved.entered_at_dispatch() {
         // SAFETY: `CR4.SMAP` is active and we are returning to a driver caller
-        // below `DISPATCH_LEVEL`.
+        // below `DISPATCH_LEVEL`. Omitting `nomem` prevents memory reordering
+        // across `stac`.
         unsafe {
-            core::arch::asm!("stac", options(nomem, nostack));
+            core::arch::asm!("stac", options(nostack));
         }
     }
 }

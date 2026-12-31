@@ -14,9 +14,10 @@ use nk_ntabi::fsrtl::*;
 /// context filters attached to the stream off the header's list and
 /// call each one's `FreeCallback`, which frees it.
 ///
-/// As the pinned kernel does it: a list seen empty without the lock is
-/// left alone; otherwise the first context is unlinked under the lock,
-/// the lock given up, the callback called, and the lock taken again,
+/// Per WDK `FsRtlTeardownPerStreamContexts` semantics: a list seen empty
+/// without the lock is left alone; otherwise the first context is unlinked
+/// under the lock, the lock released, the callback called, and the lock
+/// taken again until empty.
 /// until the list is empty. So a callback runs with no lock of the
 /// header's held and outside the critical region, may take the lock
 /// itself, and a context attached meanwhile is torn down too. A list

@@ -32,8 +32,8 @@ use nk_ntabi::status::*;
 /// Pool tag of a registered device.
 pub(super) const TAG_FX: u32 = u32::from_le_bytes(*b"PoFx");
 
-/// `INTERNAL_POWER_ERROR`, and the first parameters the pinned kernel
-/// gives it for a driver's misuse of the framework (`PopFxBugCheck`).
+/// `INTERNAL_POWER_ERROR` (`0xA0`, WDK `bugcodes.h`) and its `PopFxBugCheck`
+/// (`ntkrnlmp.pdb`) subcodes for PoFx misuse.
 const INTERNAL_POWER_ERROR: u32 = 0xA0;
 pub(super) const FX_ALREADY_REGISTERED: usize = 0x600;
 const FX_NOT_ACTIVATED: usize = 0x608;
@@ -42,7 +42,8 @@ pub(super) const FX_BAD_ARGUMENT: usize = 0x614;
 pub(super) const FX_WATCHDOG_REGISTERED: usize = 0x622;
 pub(super) const FX_NO_DIRECTED_TRANSITION: usize = 0x910;
 
-/// The longest idle timeout the pinned kernel records.
+/// Maximum idle timeout clamped by `PoFxSetComponentLatency` /
+/// `PoFxSetDeviceIdleTimeout` (62-bit positive 100 ns interval).
 pub(super) const LONGEST_IDLE_TIMEOUT: u64 = 0x3FFF_FFFF_FFFF_FFFF;
 
 /// Heap-pinned notification [`ke::Event`] for a component's at-rest waiter.
@@ -169,8 +170,7 @@ static WORKER: Opaque<WORK_QUEUE_ITEM> = Opaque::new(WORK_QUEUE_ITEM {
     Parameter: core::ptr::null_mut(),
 });
 
-/// Stop the system as the pinned kernel does for a driver's misuse of
-/// the framework.
+/// Bugcheck with `INTERNAL_POWER_ERROR` (`0xA0`) for PoFx misuse.
 pub(super) fn misuse(code: usize, p2: usize, p3: usize, p4: usize) -> ! {
     bugcheck::stop(INTERNAL_POWER_ERROR, [code, p2, p3, p4])
 }
@@ -255,10 +255,9 @@ pub(super) fn start_worker() {
 /// Tell the driver what is owed about component `index`, one thing
 /// after another, until nothing is: the active-condition callback at
 /// the IRQL of this thread, the idle-condition callback at
-/// `DISPATCH_LEVEL`, where the pinned kernel makes it (under the
-/// component's spin lock, `PopFxIdleWorker`). A device with no
-/// idle-condition callback is taken to have completed at once, as by
-/// the pinned kernel.
+/// `DISPATCH_LEVEL` (per WDK `ComponentIdleConditionCallback` contract;
+/// `PopFxIdleWorker` in `ntkrnlmp.pdb`). A device with no idle-condition
+/// callback completes immediately.
 ///
 /// When `step` is `Some`, it was already claimed atomically under
 /// [`POWER`] by the caller; follow-up transitions are claimed under the
@@ -545,8 +544,8 @@ pub(super) unsafe fn read(described: *const c_void) -> Result<Read, NTSTATUS> {
     })
 }
 
-/// Whether the pinned kernel accepts what was read
-/// (`crate::lib::power::fx::registration`).
+/// Validate a PoFx registration struct via
+/// `crate::lib::power::fx::registration`.
 pub(super) fn accepted(read: &Read) -> Result<bool, NTSTATUS> {
     let mut described = Vec::new();
     described

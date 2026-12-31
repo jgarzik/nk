@@ -74,6 +74,19 @@ impl InterruptsOff {
             _not_send: core::marker::PhantomData,
         }
     }
+
+    /// True if local interrupts were enabled before this guard masked them.
+    #[inline]
+    pub(crate) fn were_enabled(&self) -> bool {
+        #[cfg(target_arch = "x86_64")]
+        {
+            self.saved
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            self.saved & (1 << 7) == 0
+        }
+    }
 }
 
 impl Drop for InterruptsOff {

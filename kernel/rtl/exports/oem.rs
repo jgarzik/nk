@@ -93,20 +93,19 @@ pub(crate) unsafe extern "C" fn RtlOemStringToCountedUnicodeString(
         reason = "counted STRING byte length is a u16"
     )]
     let needed_bytes = from.bytes().len() as u32 * 2;
-    // SAFETY: caller guarantees `destination` is a writable `UNICODE_STRING`.
-    let to = match unsafe { counted_target(destination.cast(), needed_bytes, allocate != 0) } {
-        Ok(Some(to)) => to.cast::<u16>(),
-        Ok(None) => return STATUS_SUCCESS,
-        Err(status) => return status,
+    let fill = |raw: *mut u8| {
+        let to = raw.cast::<u16>();
+        for (at, byte) in from.bytes().enumerate() {
+            // SAFETY: `with_counted_target` ensured `to` holds `from.bytes().len()` writable `u16` units.
+            unsafe {
+                to.wrapping_add(at)
+                    .write_unaligned(OEM_437.to_unicode(byte))
+            };
+        }
+        STATUS_SUCCESS
     };
-    for (at, byte) in from.bytes().enumerate() {
-        // SAFETY: `counted_target` ensured `to` holds `from.bytes().len()` writable `u16` units.
-        unsafe {
-            to.wrapping_add(at)
-                .write_unaligned(OEM_437.to_unicode(byte))
-        };
-    }
-    STATUS_SUCCESS
+    // SAFETY: caller guarantees `destination` is a writable `UNICODE_STRING`.
+    unsafe { with_counted_target(destination.cast(), needed_bytes, allocate != 0, fill) }
 }
 
 /// [`RtlUnicodeStringToCountedOemString`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-rtlunicodestringtocountedoemstring):

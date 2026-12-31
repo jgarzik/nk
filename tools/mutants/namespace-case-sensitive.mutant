@@ -1,7 +1,9 @@
 # Object names are compared exactly: `\device\null` no longer finds
 # `\Device\Null`, and two names differing in case alone can coexist.
+# Boot aborts during `se.rm` when `\SECURITY\LSA_AUTHENTICATION_INITIALIZED`
+# cannot resolve `\Security` (before `ob.namespace.paths` runs).
 scenario: aarch64
-fails: ob.namespace.paths
+fails: scenario
 file: kernel/object/mod.rs
 replace: const OPTIONS: Options = Options::new(true);
 with: const OPTIONS: Options = Options::new(false);

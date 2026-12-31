@@ -219,10 +219,9 @@ pub(crate) unsafe extern "C" fn IoGetDeviceNumaNode(
 /// `DEVPKEY_Device_*` set) are not special here: one a driver sets is
 /// kept like any other.
 ///
-/// INFERRED: `STATUS_INVALID_DEVICE_REQUEST` for a device that is not
-/// a physical device object, and `STATUS_INVALID_PARAMETER` for a
-/// locale other than neutral, which the pinned kernel sends down an
-/// error path NK did not follow to its status.
+/// INFERRED (unmeasured kernel-only contract, `doc/BUGS.md`):
+/// `STATUS_INVALID_DEVICE_REQUEST` for a device that is not a physical
+/// device object, and `STATUS_INVALID_PARAMETER` for a non-neutral locale.
 ///
 /// # Safety
 /// `device` is a live device object; `key` points to a `DEVPROPKEY`;

@@ -18,6 +18,22 @@ to an interactive `X:\windows\system32>` prompt on QEMU x86-64 (proven), a
 physical Dell OptiPlex 3020 SFF, and QEMU arm64 once arm64 Windows binaries
 are available.
 
+## Concentric hardening rings
+
+Hardening progresses from the inside out, one ring at a time. Each ring is
+audited across `unsafe`, `Atomic*`, trap/fault boundaries, overflow/validation
+edges, mutation tests, and x86-64/arm64 parity before moving outward; issues
+spotted in outer rings are logged in [doc/BUGS.md](BUGS.md) rather than
+patched ad hoc.
+
+| Ring | Scope | Status | Graduation bar |
+| --- | --- | --- | --- |
+| **Ring 0: Boot, CPU, traps, IRQL, locks, SEH** | `boot/`, `boot/logic/`, `lib/bootinfo/`, `kernel/arch/`, `kernel/kcore/{irql,spinlock,kspin,interrupt,ipi,seh,percpu}.rs`, `lib/unwind/` | **Graduated** | Full x86-64 + arm64 audit complete; W^X & `BootInfo` validation, LZX truncation & synthetic tests, SMAP/PAN compiler barriers, `#MC` `swapgs`, driver IRQL clamp & MCS queued-lock contention, arm64 `CNTV`/WFI barriers, and dedicated Ring 0 boot/SMAP/PAN/kspin/IRQL/SEH mutants caught. |
+| **Ring 1: Scheduler, wait/wake, APC/DPC, MM** | `kernel/kcore/{thread,wait,apc,dpc,timer*,queue,suspend,expand}.rs`, `kernel/memory/`, `kernel/executive/{pushlock,resource,lookaside}.rs` | Next | Close `BeforeSleep` IRP wake window, commit-limit paging-file growth, and OOM/pressure soak invariants. |
+| **Ring 2: Security, Object Manager, Process, Syscalls, RTL** | `kernel/syscall/`, `kernel/object/`, `kernel/security/`, `kernel/process/`, `kernel/rtl/` | Pending | Capture-once TOCTOU audit on all Ring 3 boundaries, burn down `partial` exports, close unmeasured ACL/SACL/token corners. |
+| **Ring 3: I/O, PnP, Storage, Cache/FsRtl, Registry, ALPC** | `kernel/io/`, `kernel/pnp/`, `kernel/cache/`, `kernel/fsrtl/`, `kernel/registry/`, `kernel/alpc/`, `kernel/transaction/` | Pending | IRP cancel/complete invariants, transacted registry isolation, `io.exp` burn-down, bare-metal `H1`/`H2`. |
+| **Ring 4: Higher Windows stack** | `kernel/power/`, `kernel/tracing/`, `kernel/hwerror/`, Phase 13 Win10 logon | Pending | Target-driven after Rings 0–3 lock. |
+
 ## Remaining phases
 
 ```text

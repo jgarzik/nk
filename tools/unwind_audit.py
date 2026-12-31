@@ -42,7 +42,7 @@ MAX_ABORT_PAD_BYTES = 0x28
 # `kcore::seh::call`, mangled: the path's parts, each after its length.
 SEH_CALL_RE = re.compile(r"5kcore3seh4call(?!_)")
 WRAPPER_RE = re.compile(
-    r"^kcore::seh::(?:drop_on_unwind|with_undo|system_service)(?!::(?:run|undo)(?:$|::|<))(?:$|::|<)"
+    r"^kcore::seh::(?:drop_on_unwind(?:_preserving_user|_with)?|with_undo|system_service)(?!::(?:run|undo)(?:$|::|<))(?:$|::|<)"
 )
 LEGACY_HASH_RE = re.compile(r"::h[0-9a-f]{16}$")
 DISAMBIGUATOR_RE = re.compile(r"(?<=[A-Za-z0-9_])\[[0-9a-f]{1,16}\]")

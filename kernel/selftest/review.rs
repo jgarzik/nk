@@ -380,6 +380,167 @@ fn wake_at_dispatch() -> Result<(), &'static str> {
             "a higher-priority thread made ready during DISPATCH_LEVEL did not run when the IRQL came down",
         );
     }
+    // Same-CPU deferred wake: waking a higher-priority thread pinned to this
+    // CPU while already at `DISPATCH_LEVEL` must flush synchronously when
+    // `irql::at` lowers below `DISPATCH_LEVEL`, before returning to the caller.
+    if !alone {
+        WOKEN.store(false, Ordering::Release);
+        // SAFETY: static storage, used by this test's threads only.
+        unsafe {
+            wait::init_event_raw(EVENT.ptr(), crate::kcore::EventKind::Synchronization, false);
+        }
+        thread::create(sleeper, 0, thread::NORMAL_PRIORITY + 4, 1 << me)
+            .map_err(|_| "no thread")?;
+        let self_early = irql::at(irql::DISPATCH_LEVEL, || {
+            // SAFETY: as in `sleeper`.
+            unsafe { wait::set_event_raw(EVENT.ptr(), 0) };
+            WOKEN.load(Ordering::Acquire)
+        });
+        let self_ran = WOKEN.load(Ordering::Acquire);
+        while thread::count() != threads {
+            thread::yield_now();
+        }
+        if self_early {
+            return Err("same-CPU deferred wake ran while still at DISPATCH_LEVEL");
+        }
+        if !self_ran {
+            return Err("same-CPU deferred wake did not flush synchronously on IRQL lower");
+        }
+    }
+    // Cross-CPU DISPATCH_LEVEL wake deferral (the hidusb.sys race):
+    // when CPU A wakes a thread pinned to CPU B at DISPATCH_LEVEL and then
+    // queues a special kernel APC to that thread before lowering IRQL, the
+    // woken thread must not leave its wait on CPU B before IRQL drops, and
+    // must run the special kernel APC before its wait returns.
+    if !alone {
+        static CROSS_EV: Slot<nk_ntabi::ke::KEVENT> = Slot::new();
+        static CROSS_READY: AtomicBool = AtomicBool::new(false);
+        static CROSS_WOKEN: AtomicBool = AtomicBool::new(false);
+        static CROSS_APC_RAN: AtomicBool = AtomicBool::new(false);
+        static CROSS_SAW_APC: AtomicBool = AtomicBool::new(false);
+        static CROSS_THREAD: core::sync::atomic::AtomicPtr<thread::Thread> =
+            core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+
+        /// # Safety
+        /// Called by `ke::apc` on `cross_sleeper` at `APC_LEVEL`.
+        unsafe extern "C" fn completion_apc(
+            _apc: *mut nk_ntabi::ke::KAPC,
+            _normal: *mut crate::kcore::seh::DriverFn<nk_ntabi::ke::PKNORMAL_ROUTINE>,
+            _ctx: *mut *mut c_void,
+            _arg1: *mut *mut c_void,
+            _arg2: *mut *mut c_void,
+        ) {
+            CROSS_APC_RAN.store(true, Ordering::Release);
+        }
+
+        fn cross_sleeper(_: usize) {
+            CROSS_THREAD.store(
+                crate::kcore::exports::KeGetCurrentThread().cast(),
+                Ordering::Release,
+            );
+            CROSS_READY.store(true, Ordering::Release);
+            // SAFETY: `CROSS_EV` was initialized before this thread started.
+            unsafe { wait::wait(Some(CROSS_EV.ptr().cast()), None) };
+            CROSS_SAW_APC.store(CROSS_APC_RAN.load(Ordering::Acquire), Ordering::Release);
+            CROSS_WOKEN.store(true, Ordering::Release);
+        }
+
+        CROSS_READY.store(false, Ordering::Release);
+        CROSS_WOKEN.store(false, Ordering::Release);
+        CROSS_APC_RAN.store(false, Ordering::Release);
+        CROSS_SAW_APC.store(false, Ordering::Release);
+        CROSS_THREAD.store(core::ptr::null_mut(), Ordering::Release);
+        // SAFETY: static test event used solely by this test.
+        unsafe {
+            wait::init_event_raw(
+                CROSS_EV.ptr(),
+                crate::kcore::EventKind::Synchronization,
+                false,
+            );
+        }
+        let cross_threads = thread::count();
+        thread::create(cross_sleeper, 0, thread::NORMAL_PRIORITY + 2, 1 << other)
+            .map_err(|_| "no thread")?;
+        while !CROSS_READY.load(Ordering::Acquire) {
+            thread::yield_now();
+        }
+        // Let `cross_sleeper` enter `wait` on `other`.
+        time::stall(500);
+        let target = CROSS_THREAD.load(Ordering::Acquire);
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "selftest initializes a local C ABI KAPC struct"
+        )]
+        // SAFETY: zeroed KAPC initialized below before queueing.
+        let mut apc = unsafe { core::mem::zeroed::<nk_ntabi::ke::KAPC>() };
+        let (early_cross, apc_queued) = irql::at(irql::DISPATCH_LEVEL, || {
+            // SAFETY: `CROSS_EV` is initialized and `cross_sleeper` waits on it.
+            unsafe { wait::set_event_raw(CROSS_EV.ptr(), 0) };
+            // Wait long enough for `other` to run `cross_sleeper` if `make_ready`
+            // published immediately across CPUs.
+            time::stall(1000);
+            let early = CROSS_WOKEN.load(Ordering::Acquire);
+            // Queue the completion special kernel APC while still at
+            // DISPATCH_LEVEL, matching `io::irp::finish` after `KeSetEvent`.
+            // SAFETY: `apc` lives until `cross_sleeper` settles below; `target` is live.
+            unsafe {
+                crate::kcore::apc::initialize_apc(
+                    &raw mut apc,
+                    target,
+                    0,
+                    Some(completion_apc),
+                    None,
+                    None,
+                    crate::syscall::capture::PreviousMode::Kernel,
+                    core::ptr::null_mut(),
+                );
+            }
+            // SAFETY: `apc` was initialized above for live `target`.
+            let queued = unsafe {
+                crate::kcore::apc::insert_queue_apc(
+                    &raw mut apc,
+                    core::ptr::null_mut(),
+                    core::ptr::null_mut(),
+                    0,
+                )
+            };
+            (early, queued)
+        });
+        while thread::count() != cross_threads {
+            thread::yield_now();
+        }
+        if early_cross {
+            return Err("cross-CPU thread woke before waking CPU lowered below DISPATCH_LEVEL");
+        }
+        if !apc_queued || !CROSS_SAW_APC.load(Ordering::Acquire) {
+            return Err("woken thread returned from wait before DISPATCH_LEVEL completion APC ran");
+        }
+        // Also verify WDK-style inline IRQL lowering (`mov cr8, 0` without
+        // calling `KeLowerIrql`) flushes deferred cross-CPU wakes via DPC.
+        CROSS_READY.store(false, Ordering::Release);
+        CROSS_WOKEN.store(false, Ordering::Release);
+        let raw_threads = thread::count();
+        thread::create(cross_sleeper, 0, thread::NORMAL_PRIORITY + 2, 1 << other)
+            .map_err(|_| "no thread")?;
+        while !CROSS_READY.load(Ordering::Acquire) {
+            thread::yield_now();
+        }
+        time::stall(500);
+        let saved_irql = crate::kcore::exports::KfRaiseIrql(irql::DISPATCH_LEVEL);
+        // SAFETY: `CROSS_EV` is initialized and `cross_sleeper` waits on it.
+        unsafe { wait::set_event_raw(CROSS_EV.ptr(), 0) };
+        time::stall(500);
+        let early_raw = CROSS_WOKEN.load(Ordering::Acquire);
+        // Lower IRQL directly without `KeLowerIrql` (WDK inline `mov cr8`).
+        // SAFETY: restoring saved IRQL after `KfRaiseIrql`.
+        unsafe { crate::arch::set_irql(saved_irql) };
+        while thread::count() != raw_threads {
+            thread::yield_now();
+        }
+        if early_raw {
+            return Err("cross-CPU thread woke before WDK-style inline IRQL lower");
+        }
+    }
     Ok(())
 }
 

@@ -28,11 +28,12 @@ sleeps 30 ms via `KeDelayExecutionThread` on the single CPU, entering
 `idle_loop` -> `wfi`). At `120.000 s` when `tools/boot_test.py` timed out and
 queried QMP `info registers -a`, the guest woke up 3 ms later (`120.003 s`),
 immediately passed `po.setting-unregister:OK`, `po.coalescing:OK`, and
-`po.power-action:OK`, and entered `po.fx-register` (`pofx::logged`). This
-points to a missed/stalled virtual timer (`CNTV`, PPI 27) wakeup across `wfi`
-under heavy QEMU TCG host load (`kernel/arch/aarch64/clock.rs`,
-`kernel/arch/aarch64/switch.rs`). Keep an eye on `aarch64-soak-smp1` under
-QEMU TCG; capture `-d trace:arm_gt*` if it reproduces.
+`po.power-action:OK`, and entered `po.fx-register` (`pofx::logged`).
+`CNTVCT_EL0`, `CNTV_CVAL_EL0`, `DAIF`, and `WFI` barriers plus `next_tick`
+early-tick clamping are in place
+(`kernel/arch/aarch64/{mod,clock,gic,switch}.rs`, `lib/hal/arm.rs`); keep
+watching `aarch64-soak-smp1` under heavy QEMU TCG host load and capture
+`-d trace:arm_gt*` if the stall ever reproduces.
 
 ## Installed Windows 10 boot (`x86_64-win10-ntfs`)
 
@@ -96,9 +97,26 @@ documentation and are not exposed to user mode (`ntdll.dll`), so their exact
 edge-case rules were inferred from inbox driver calls and public PDB type
 names rather than a dedicated kernel conformance driver:
 
-- Executive: `SystemBootEntropyInformation` (`0x75`, `cng.sys`), `ExUnblockOnAddressPushLockEx` (`mup.sys`), `IopIoRateHostTable` (`iorate.sys`), `ExpPcwExtensionHost` (`pcw.sys`), `EmProviderRegister` (`pci.sys`), `HeadlessDispatch`.
-- HAL / Power: `HalConvertDeviceIdtToIrql`, `HalGetMessageRoutingInfo`, `HalGetMemoryCachingRequirements`, `HalpQueryAcpiResourceRequirements` (`acpi.sys`/`pci.sys`), `IoGetEnvironmentVariableEx` `0xDEADBEEF` attribute sentinel, `PoDirectedDrips{Set,Clear}DeviceFlags`, `ZwInitiatePowerAction` parameter validation.
-- I/O / PnP / Kcore / RTL: `IOP_IRP_EXTENSION` reuse behavior, `FILE_LOCK` internal layout, `KeSweepLocalCaches` (`fvevol.sys`/`ehstortcgdrv.sys`), `\Device\DeviceApi` / `\Device\DeviceApi\Dev\Query` (`cfgmgr32.dll`/`drvstore.dll`), `IoSetDeviceInterfaceState` disable-on-unenabled (`partmgr.sys`), `RtlFindModuleForAddress`.
+- Executive: `SystemBootEntropyInformation` (`0x75`, `cng.sys`),
+  `ExUnblockOnAddressPushLockEx` (`mup.sys`), `ExRegisterExtension` /
+  `WINDOWS_HOSTS` (`pcw.sys`/`iorate.sys`), `IopIoRateHostTable`
+  (`iorate.sys`), `ExpPcwExtensionHost` (`pcw.sys`), `EmProviderRegister`
+  (`pci.sys`), `HeadlessDispatch`, `SystemWin32WerStartCallout` (177).
+- HAL / Power: `HalConvertDeviceIdtToIrql`, `HalGetMessageRoutingInfo`,
+  `HalGetMemoryCachingRequirements`, `HalpQueryAcpiResourceRequirements`
+  (`acpi.sys`/`pci.sys`), `HalSetProfileInterval` / physical-mode target
+  routing (`kernel/hal/exports/target.rs`), `IoGetEnvironmentVariableEx`
+  `0xDEADBEEF` attribute sentinel, `PoDirectedDrips{Set,Clear}DeviceFlags`,
+  `ZwInitiatePowerAction` parameter validation.
+- I/O / PnP / Kcore / RTL / Security: `IOP_IRP_EXTENSION` reuse behavior,
+  `FILE_LOCK` internal layout, `FsRtlNotifyFilterReportChangeLiteEx` /
+  `FsRtl{AddTo,FindIn}TunnelCacheEx` (`ntfs.sys`), `KeSweepLocalCaches`
+  (`fvevol.sys`/`ehstortcgdrv.sys`), `\Device\DeviceApi` /
+  `\Device\DeviceApi\Dev\Query` (`cfgmgr32.dll`/`drvstore.dll`),
+  `Io{Bind,Reserve,Set}Dependency` (`acpi.sys`), `IoSetDeviceInterfaceState`
+  disable-on-unenabled (`partmgr.sys`), `IoGetDevicePropertyData` non-neutral
+  locale status, `RtlFindModuleForAddress`, `SeConvertSidToStringSid`
+  (`filecrypt.sys`).
 
 Where an `ntdll.dll` user-mode twin exists (`iswspace`/`iswctype`,
 `RtlGenerate8dot3Name`, `RtlAddProcessTrustLabelAce`,
@@ -127,21 +145,19 @@ faults. What Windows sends, and when, was not measured.
 
 ## Threads
 
-### A woken thread can leave before the request that woke it is finished
+### IRP wakes can outrun completion APCs below DISPATCH_LEVEL or before sleep
 
-`x86_64-win10-ntfs` can stop while `hidusb.sys` starts, with
-`ke::object::satisfy: bad wait entry`. The event of a request from
-`IoBuildDeviceIoControlRequest` is on `hidusb.sys`' stack. A driver's
-completion routine sets that event at `DISPATCH_LEVEL`, and NK sets it again
-when `IopCompleteRequest` runs in the thread. `thread::make_ready` lets another
-processor run the thread at once, so its wait can return, and the frame that
-holds the event be reused, before `io::irp::finish` has queued that APC, which
-then signals whatever is there now. In most boots the APC arrives after the
-wait has returned but while the frame is still whole.
-
-A thread woken at `DISPATCH_LEVEL` or above probably has to stay off every
-processor until the waking one lowers its IRQL: the APC is queued by then and
-runs before the wait returns. What Windows does here is to be measured first.
+`DeferredReadyList` (`kernel/kcore/thread.rs`) holds back threads woken while
+`Asleep` at `>= DISPATCH_LEVEL`, closing the main `hidusb.sys` stack-event
+race. Narrower windows remain (Ring 1): a waiter claimed `BeforeSleep` (between
+`WaitRegister::begin()` and `commit_sleep()`), one that calls
+`KeWaitForSingleObject` after a completion routine already signaled the event,
+or a completion routine invoked from `IoCompleteRequest` at `< DISPATCH_LEVEL`
+(where `make_ready` publishes immediately) can let the requester return before
+`io::irp::finish` queues the completion special kernel APC, which can then
+signal a reused stack frame (`ke::object::satisfy: bad wait entry`). Measure
+how Windows' `IofCompleteRequest` / `IopCompleteRequest` serializes these
+windows before adding a requester pin or pre-APC ordering rule.
 
 ### Windows refuses some stack pointers in `NtSetContextThread`
 
@@ -151,6 +167,17 @@ natively started `nkt.exe` it accepted every value. What tells the two apart
 was not found, and NK accepts every value.
 
 ## Executive and object manager
+
+### Commit-limit charges do not trigger paging-file growth
+
+Swap-slot exhaustion dynamically extends paging files up to `max_pages`
+(`kernel/memory/pagefile.rs`), but `commit_limit()` (`kernel/memory/mod.rs`)
+sums physical RAM and the paging files' current size, and
+`try_charge_commit()` refuses charges above that limit without extending a
+paging file first (Ring 1). Because `vm.rs` and `view.rs` call
+`try_charge_commit()` while holding `AddressSpace` or control-area push locks,
+closing this requires dropping MM locks (or pre-extending at `PASSIVE_LEVEL`
+with no locks held) and retrying the charge.
 
 ### Kernel-mode waits on some handles are refused
 
@@ -175,51 +202,10 @@ read too, and what Windows returns for them measured. No boot scenario has
 a bias: the arithmetic is unit-tested (`lib/executive/timezone.rs`), and
 that each routine uses it is not.
 
-### A string allocated for the caller is lost when its source faults
-
-`RtlCreateUnicodeString`, `RtlDuplicateUnicodeString`,
-`RtlAnsiStringToUnicodeString` and the other conversions that allocate their result (`counted_target` in
-`kernel/rtl/counted.rs`) take the pool block first and then copy into it. A
-driver may hand them user text inside `__try`; if a read of it raises, the
-block is never freed. `seh::drop_on_unwind` cannot cover the copy as it is,
-for it turns SMAP on for what it runs, which then may not read user memory.
-
-### `sscanf_s` loses its copies when a result cannot be stored
-
-`nk_sscanf_s` (`kernel/rtl/print.rs`) holds heap copies of the input and the
-format while it writes through the caller's pointers. If such a write to
-user memory raises, in a driver's `__try`, both are lost.
-
-### An atom is added although its value cannot be stored
-
-`RtlAddAtomToAtomTable` and `RtlAddAtomToAtomTableEx` add the atom, or a
-reference to it, before they store its value. If the store to user memory
-raises, the caller never learns the atom and cannot delete it, and repeated
-requests fill the table. What Windows leaves behind is not measured.
-
 ### `KfLowerIrql` is exported on x86-64
 
 Only the arm64 kernel exports it by that name. An export definition
 (`kernel/export/defs/`) cannot say that it is for one architecture.
-
-### A stored descriptor is not checked after it is copied
-
-`ObLogSecurityDescriptor` takes the lengths of a descriptor's parts together
-(`sd_length_raw` in `kernel/security/mod.rs`) and copies that many bytes in
-one run (`log` in `kernel/object/security.rs`). Two things can leave the
-store with a SID or an ACL that reaches past the end of its block, and an
-access check that uses it reads there:
-
-- The parts lie further apart than their lengths add up to. A valid
-  self-relative descriptor may: one that holds a SACL with
-  `SE_SACL_PRESENT` clear and its DACL behind it is measured without the
-  SACL, and the DACL is cut off.
-- Another thread writes the descriptor between the measuring and the copying.
-
-Found by reading. The length should reach the end of the furthest part, and
-the copy should be checked before it is stored. What Windows stores for a
-descriptor with a gap, and what it returns for one that does not hold
-together, is to be measured first.
 
 ### Transacted registry changes take effect at once
 
@@ -228,18 +214,6 @@ transaction and then act like the calls without one: what is done through
 the key is seen by everybody before the transaction is committed, and
 stays when it is rolled back, although `NtRollbackRegistryTransaction` and
 `NtRollbackTransaction` succeed.
-
-## Memory
-
-### A paging file never grows past its minimum size
-
-`NtCreatePagingFile` checks the maximum size and makes the file at the
-minimum, and nothing extends it later: once its slots are used, the trimmer
-finds none (`pagefile::alloc_cluster` in `kernel/memory/pagefile.rs`) and
-modified pages stay in memory. Windows extends the file up to the maximum.
-Seen by reading: the rule that extended the slot map had no caller. Start at
-`alloc_cluster`: when it finds no slot, set a larger end of file on a file
-below its maximum, with no lock held, and then add the slots.
 
 ## Rules that rest on no measurement
 
@@ -297,6 +271,11 @@ its own that makes the calls and logs the answers.
 - `ExTryQueueWorkItem`: when it answers `FALSE`, and what an item already
   queued or a queue that does not exist does
   (`kernel/executive/exports/work.rs`).
+- `ExInitializeLookasideListEx`: exact `STATUS_INVALID_PARAMETER_{4,5,8}`
+  status selection (`kernel/executive/exports/lookaside.rs`).
+- `ZwQueryLicenseValue`: exact parameter-validation statuses for missing name,
+  missing result-size pointer, and non-zero data length with null buffer
+  (`kernel/selftest/ex.rs`, `kernel/executive/license.rs`).
 - `KeUserModeCallback`: that the callback past the deepest one allowed fails
   with `STATUS_STACK_OVERFLOW`. That 31 nest is measured
   (`kernel/kcore/thread.rs`).
@@ -375,7 +354,10 @@ message it takes, and what the kernel answers on it, are not measured
 
 ### Security
 
-`nkc-se` does not ask about: `SeAccessCheckWithHint`'s extra argument
+- `ZwImpersonateAnonymousToken`: copy-on-open behavior and
+  `STATUS_ACCESS_DENIED` refusal for a user-mode process with a restricted
+  primary token (`kernel/security/impersonate.rs`).
+- `nkc-se` does not ask about: `SeAccessCheckWithHint`'s extra argument
 (`kernel/security/exports/access.rs`); a descriptor with no owner, a SACL, a
 conditional entry or a restricted token in an access check
 (`lib/security/access.rs`); a privilege check of a thread that impersonates
@@ -383,12 +365,10 @@ at a level below `SecurityImpersonation` (`lib/security/privilege.rs`); the
 "protected" and "auto-inherited" bits and the
 SACL when a descriptor is set (`lib/security/descriptor.rs`).
 
-### Comments that name the pinned kernel without a source
+### Comments in `lib/` that name the pinned kernel without a source
 
-Some kernel comments still say that a rule is "the pinned kernel"'s without
+Comments in `lib/` still say that a rule is "the pinned kernel"'s without
 stating whether a public symbol, a measurement, or driver observation is behind
-it (`git grep -i "pinned kernel" -- kernel/`). (`lib/` comments and all
-`ntoskrnl!` / `pinned kernel's` references have been cleaned up, and
-`ntdll.dll`-mirrored routines such as `RtlGenerate8dot3Name` are measured in
-`oracle/user/`.) Each remaining kernel comment needs its source stated or the
-rule measured via a kernel conformance driver.
+it (`git grep -i "pinned kernel" -- lib/`). Each needs a source or an entry
+under `Rules that rest on no measurement`.
+

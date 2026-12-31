@@ -675,6 +675,24 @@ const PROBES: &[Probe] = &[
     probe(true, MAPPED + 0x1FF0, 0x20, 1, VIOLATION, 2),
 ];
 
+/// Edge-case alignment probes beyond `nkc-seh` (Windows free-build mask
+/// `address & (alignment.wrapping_sub(1) as usize)`): alignment `0` wraps to
+/// `0xFFFF_FFFF` and raises `STATUS_DATATYPE_MISALIGNMENT` without panicking,
+/// while a non-power-of-two alignment such as `12` passes when `LOW & 11 == 0`.
+extern "C" fn probe_zero_align(_: usize) {
+    // SAFETY: `ProbeForRead` takes any arguments.
+    unsafe {
+        arch::seh::nk_entry_ProbeForRead(core::ptr::without_provenance_mut(LOW as usize), 4, 0);
+    }
+}
+
+extern "C" fn probe_non_pow2_aligned(_: usize) {
+    // SAFETY: `ProbeForRead` takes any arguments.
+    unsafe {
+        arch::seh::nk_entry_ProbeForRead(core::ptr::without_provenance_mut(LOW as usize), 4, 12);
+    }
+}
+
 /// Make the probe `PROBES[index]`, the way a driver calls it.
 extern "C" fn probe_body(index: usize) {
     let p = &PROBES[index];
@@ -715,6 +733,12 @@ fn probe_test() -> Result<usize, &'static str> {
     }
     crate::memory::user::unmap_pages(MAPPED, 2);
     let cases = verdict?;
+    raises(probe_zero_align, 0, MISALIGNED)
+        .map_err(|_| "ProbeForRead(LOW, 4, 0) did not raise STATUS_DATATYPE_MISALIGNMENT")?;
+    // SAFETY: `nk_seh_try` runs `probe_non_pow2_aligned` and returns 0 if no exception is raised.
+    if unsafe { nk_seh_try(probe_non_pow2_aligned, 0, 8) } != 0 {
+        return Err("ProbeForRead(LOW, 4, 12) unexpectedly raised");
+    }
     raises(
         mdl_nonpaged_user_map,
         0,
@@ -722,7 +746,7 @@ fn probe_test() -> Result<usize, &'static str> {
     )
     .map_err(|_| "MmMapLockedPagesSpecifyCache(UserMode) on nonpaged-pool MDL did not raise")?;
     smap_context_switch_test()?;
-    Ok(cases + 2)
+    Ok(cases + 4)
 }
 
 /// Whether hardware SMAP (x86-64) or PAN (arm64) is active on this CPU.
@@ -806,6 +830,14 @@ fn smap_context_switch_test() -> Result<(), &'static str> {
         let after_svc_still_open = !has_smap_or_pan() || user_access_enabled();
         let nested_drop = crate::kcore::seh::drop_on_unwind((), |()| user_access_enabled());
         let after_drop_still_open = !has_smap_or_pan() || user_access_enabled();
+        let preserve_read = crate::kcore::seh::drop_on_unwind_preserving_user((), |()| {
+            let open = !has_smap_or_pan() || user_access_enabled();
+            // SAFETY: SMAP/PAN stays disarmed across `drop_on_unwind_preserving_user`
+            // when entered from driver context; `p` points to mapped `USER_RW` `VA`.
+            let seen = unsafe { p.read_volatile() };
+            open && seen == MAGIC
+        });
+        let after_preserve_still_open = !has_smap_or_pan() || user_access_enabled();
         // SAFETY: `builtin_check_uaccess` is an internal NK function.
         let nested_builtin = unsafe {
             crate::kcore::seh::call(
@@ -851,6 +883,8 @@ fn smap_context_switch_test() -> Result<(), &'static str> {
                 && !nested_builtin
                 && after_svc_still_open
                 && after_drop_still_open
+                && preserve_read
+                && after_preserve_still_open
                 && after_builtin_still_open
                 && inside_export_armed
                 && after_export_open
@@ -936,6 +970,70 @@ fn smap_context_switch_test() -> Result<(), &'static str> {
         }
         if crate::kcore::seh::drop_on_unwind((), |()| user_access_enabled()) {
             return Err("seh::drop_on_unwind ran with SMAP/PAN user access enabled");
+        }
+        if crate::kcore::seh::drop_on_unwind_preserving_user((), |()| user_access_enabled()) {
+            return Err("seh::drop_on_unwind_preserving_user enabled user access from NK code");
+        }
+        // Verify `drop_on_unwind_preserving_user` runs its unwind cleanup with
+        // SMAP/PAN re-armed when a user-memory fault unwinds out of driver context.
+        struct UnwindProbe<'a> {
+            dropped: &'a core::sync::atomic::AtomicBool,
+            armed_in_drop: &'a core::sync::atomic::AtomicBool,
+        }
+        impl Drop for UnwindProbe<'_> {
+            fn drop(&mut self) {
+                self.dropped.store(true, Ordering::Release);
+                self.armed_in_drop
+                    .store(!user_access_enabled(), Ordering::Release);
+            }
+        }
+        /// # Safety
+        /// `ctx` points to a live `(&AtomicBool, &AtomicBool)` pair.
+        unsafe extern "C" fn fault_preserving(ctx: usize) {
+            // SAFETY: caller passes a valid pointer to `pair`.
+            let (dropped, armed) = unsafe {
+                &*(ctx as *const (
+                    &core::sync::atomic::AtomicBool,
+                    &core::sync::atomic::AtomicBool,
+                ))
+            };
+            crate::kcore::seh::drop_on_unwind_preserving_user(
+                UnwindProbe {
+                    dropped,
+                    armed_in_drop: armed,
+                },
+                |_| {
+                    // Fault on an unmapped user page to unwind through `Undo`.
+                    // SAFETY: intentional access violation caught by `nk_seh_try`.
+                    unsafe { (0x0000_0000_0001_0000usize as *const u64).read_volatile() };
+                },
+            );
+        }
+        extern "C" fn driver_try_preserve(pair_addr: usize) -> usize {
+            arm([ACCEPT, DECLINE]);
+            // SAFETY: `nk_seh_try` catches the fault raised inside `fault_preserving`.
+            usize::from(
+                unsafe { nk_seh_try(fault_preserving, pair_addr, 0x5A5A) } as u32
+                    == nk_ntabi::status::STATUS_ACCESS_VIOLATION.cast_unsigned(),
+            )
+        }
+        let probe_dropped = core::sync::atomic::AtomicBool::new(false);
+        let probe_armed = core::sync::atomic::AtomicBool::new(false);
+        let pair = (&probe_dropped, &probe_armed);
+        // SAFETY: `driver_try_preserve` runs in driver context and catches its own fault.
+        let caught = unsafe {
+            crate::kcore::seh::call(
+                driver_try_preserve as *const () as usize,
+                [core::ptr::from_ref(&pair).addr(), 0, 0, 0],
+                &crate::kcore::seh::Guard::Nothing,
+            )
+        };
+        if caught != 1
+            || !probe_dropped.load(Ordering::Acquire)
+            || !probe_armed.load(Ordering::Acquire)
+            || user_access_enabled()
+        {
+            return Err("drop_on_unwind_preserving_user unwind failed SMAP/PAN or drop check");
         }
         /// # Safety
         /// No-op test unwind callback.

@@ -1530,9 +1530,9 @@ pub(crate) fn current_exception_port() -> Option<object::ObRef<crate::alpc::Alpc
 }
 
 /// `IoIsProcessAntiMalware` (not exported; slot 2 of the I/O rate
-/// control host's interface, which `iorate.sys` calls): whether the
-/// process's protection signer is the antimalware signer, whatever the
-/// protection type, as the pinned kernel tests it.
+/// control host's interface, called by `iorate.sys`; `doc/BUGS.md`):
+/// whether the process's `EPROCESS.Protection` (`ntkrnlmp.pdb`) signer is
+/// `PsProtectedSignerAntimalware`, regardless of protection type.
 ///
 /// # Safety
 /// `process` is a live `EPROCESS`.

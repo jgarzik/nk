@@ -3,7 +3,7 @@
 #![allow(non_snake_case)]
 
 use super::super::counted::*;
-use super::super::string::{Wide, buffer};
+use super::super::string::{Wide, with_allocated_buffer};
 use crate::lib::rtl::codepage::{self, ANSI_1252};
 use crate::lib::rtl::counted::{self, DuplicateError, Header};
 use crate::lib::rtl::{convert, upcase};
@@ -193,8 +193,8 @@ pub(crate) unsafe extern "C" fn RtlUnicodeStringToInteger(
 /// [`RtlAppendUnicodeToString`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-rtlappendunicodetostring):
 /// append the NUL-terminated `source` (nothing if it is null), with a
 /// terminator if there is room for one. A source too long for a counted
-/// string, or one the destination cannot hold, is
-/// `STATUS_BUFFER_TOO_SMALL`, as the pinned kernel answers both.
+/// string, or one the destination cannot hold, returns
+/// `STATUS_BUFFER_TOO_SMALL` (per WDK `RtlAppendUnicodeToString`).
 ///
 /// # Safety
 /// `destination` points to a counted string whose buffer has
@@ -359,12 +359,19 @@ pub(crate) unsafe extern "C" fn RtlDuplicateUnicodeString(
         Err(DuplicateError::InvalidParameter) => return STATUS_INVALID_PARAMETER,
         Err(DuplicateError::NameTooLong) => return STATUS_NAME_TOO_LONG,
     };
-    let mut to = core::ptr::null_mut();
-    if maximum != 0 {
-        to = buffer(usize::from(maximum)).cast::<u16>();
-        if to.is_null() {
-            return STATUS_NO_MEMORY;
+    if maximum == 0 {
+        // SAFETY: caller guarantees `destination` is writable.
+        unsafe {
+            destination.write_unaligned(UNICODE_STRING {
+                Length: length,
+                MaximumLength: 0,
+                Buffer: core::ptr::null_mut(),
+            });
         }
+        return STATUS_SUCCESS;
+    }
+    with_allocated_buffer(usize::from(maximum), |raw| {
+        let to = raw.cast::<u16>();
         if let Some(source) = source {
             for at in 0..usize::from(length) / 2 {
                 // SAFETY: the source's buffer holds its `Length`, `length`.
@@ -377,16 +384,17 @@ pub(crate) unsafe extern "C" fn RtlDuplicateUnicodeString(
             // SAFETY: `maximum > length` leaves room for the trailing NUL unit.
             unsafe { to.wrapping_add(usize::from(length) / 2).write(0) };
         }
-    }
-    // SAFETY: caller guarantees `destination` is writable.
-    unsafe {
-        destination.write_unaligned(UNICODE_STRING {
-            Length: length,
-            MaximumLength: maximum,
-            Buffer: to,
-        });
-    }
-    STATUS_SUCCESS
+        // SAFETY: caller guarantees `destination` is writable.
+        unsafe {
+            destination.write_unaligned(UNICODE_STRING {
+                Length: length,
+                MaximumLength: maximum,
+                Buffer: to,
+            });
+        }
+        (true, STATUS_SUCCESS)
+    })
+    .unwrap_or(STATUS_NO_MEMORY)
 }
 
 /// [`RtlCompareString`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-rtlcomparestring).
@@ -675,30 +683,27 @@ pub(crate) unsafe extern "C" fn RtlCreateUnicodeString(
         len += 1;
     }
     let (byte_len, max_len) = crate::lib::rtl::init_unicode_lengths(len);
-    let Ok(buf_block) = crate::memory::pool::PoolBlock::try_alloc(
-        usize::from(max_len),
-        u32::from_le_bytes(*b"Strg"),
-    ) else {
-        return 0;
-    };
-    let buf = buf_block.into_raw().cast::<u16>();
-    for i in 0..len {
-        // SAFETY: `i < len`, before `source`'s NUL terminator.
-        let ch = unsafe { source.wrapping_add(i).read_unaligned() };
-        // SAFETY: `buf` is a fresh pool block holding `len + 1` `u16` units.
-        unsafe { buf.wrapping_add(i).write(ch) };
-    }
-    // SAFETY: `buf` holds `len + 1` `u16` units.
-    unsafe { buf.wrapping_add(len).write(0) };
-    // SAFETY: caller guarantees `destination` is writable.
-    unsafe {
-        destination.write_unaligned(UNICODE_STRING {
-            Length: byte_len,
-            MaximumLength: max_len,
-            Buffer: buf,
-        });
-    }
-    1
+    with_allocated_buffer(usize::from(max_len), |raw| {
+        let buf = raw.cast::<u16>();
+        for i in 0..len {
+            // SAFETY: `i < len`, before `source`'s NUL terminator.
+            let ch = unsafe { source.wrapping_add(i).read_unaligned() };
+            // SAFETY: `buf` is a fresh pool block holding `len + 1` `u16` units.
+            unsafe { buf.wrapping_add(i).write(ch) };
+        }
+        // SAFETY: `buf` holds `len + 1` `u16` units.
+        unsafe { buf.wrapping_add(len).write(0) };
+        // SAFETY: caller guarantees `destination` is writable.
+        unsafe {
+            destination.write_unaligned(UNICODE_STRING {
+                Length: byte_len,
+                MaximumLength: max_len,
+                Buffer: buf,
+            });
+        }
+        (true, 1u8)
+    })
+    .unwrap_or(0)
 }
 
 /// [`RtlInt64ToUnicodeString`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-rtlint64tounicodestring).
@@ -784,56 +789,76 @@ pub(crate) unsafe extern "C" fn RtlIsNameLegalDOS8Dot3(
     if name.is_null() {
         return 0;
     }
-    // SAFETY: per the contract.
-    let units = unsafe { super::super::copy_unicode(name) };
-    let Ok(mut oem_bytes) = crate::rt::try_vec_with_capacity::<u8>(units.len()) else {
-        return 0;
-    };
-    for &u in &units {
-        if u > 0x7F {
-            return 0;
-        }
-        #[expect(clippy::cast_possible_truncation, reason = "u <= 0x7F checked above")]
-        oem_bytes.push((u as u8).to_ascii_uppercase());
-    }
-    let has_spaces = oem_bytes.contains(&b' ');
-    if !name_contains_spaces.is_null() {
-        // SAFETY: per the contract.
-        unsafe { name_contains_spaces.write(u8::from(has_spaces)) };
-    }
-    if !crate::lib::rtl::fatname::is_fat_legal(&oem_bytes, false) {
-        return 0;
-    }
-    if !oem_name.is_null() {
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "FAT 8.3 name length is at most 12 bytes"
-        )]
-        let oem_len = oem_bytes.len() as u16;
-        // SAFETY: caller guarantees non-null `oem_name` is readable.
-        let mut dest = unsafe { oem_name.read_unaligned() };
-        if dest.Buffer.is_null() {
-            let Ok(buf_block) = crate::memory::pool::PoolBlock::try_alloc(
-                oem_bytes.len() + 1,
-                u32::from_le_bytes(*b"Oem8"),
-            ) else {
+    let guards = (
+        core::cell::RefCell::new(alloc::vec::Vec::<u8>::new()),
+        core::cell::Cell::new(Option::<crate::memory::pool::PoolBlock>::None),
+    );
+    crate::kcore::seh::drop_on_unwind_preserving_user(guards, |(oem_cell, pool_cell)| {
+        // Reserve and fill directly inside `oem_cell` so a source-buffer SEH
+        // fault frees the heap allocation on unwind.
+        // SAFETY: caller guarantees non-null `name` points to a valid `UNICODE_STRING`.
+        let wide = unsafe { Wide::of(name) };
+        {
+            let mut oem_bytes = oem_cell.borrow_mut();
+            if oem_bytes.try_reserve_exact(wide.len()).is_err() {
                 return 0;
-            };
-            dest.Buffer = buf_block.into_raw();
-            dest.MaximumLength = oem_len + 1;
+            }
+            for unit in wide.units() {
+                if unit > 0x7F {
+                    return 0;
+                }
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "unit <= 0x7F checked above"
+                )]
+                oem_bytes.push((unit as u8).to_ascii_uppercase());
+            }
         }
-        if usize::from(dest.MaximumLength) < oem_bytes.len() {
+        let oem_bytes = oem_cell.borrow();
+        let has_spaces = oem_bytes.contains(&b' ');
+        if !name_contains_spaces.is_null() {
+            // SAFETY: per the contract.
+            unsafe { name_contains_spaces.write(u8::from(has_spaces)) };
+        }
+        if !crate::lib::rtl::fatname::is_fat_legal(&oem_bytes, false) {
             return 0;
         }
-        for (i, &b) in oem_bytes.iter().enumerate() {
-            // SAFETY: `i < oem_bytes.len() <= dest.MaximumLength`, within `dest.Buffer`.
-            unsafe { dest.Buffer.wrapping_add(i).write(b) };
+        if !oem_name.is_null() {
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "FAT 8.3 name length is at most 12 bytes"
+            )]
+            let oem_len = oem_bytes.len() as u16;
+            // SAFETY: caller guarantees non-null `oem_name` is readable.
+            let mut dest = unsafe { oem_name.read_unaligned() };
+            let allocated = dest.Buffer.is_null();
+            if allocated {
+                let Ok(buf_block) = crate::memory::pool::PoolBlock::try_alloc(
+                    oem_bytes.len() + 1,
+                    u32::from_le_bytes(*b"Oem8"),
+                ) else {
+                    return 0;
+                };
+                dest.Buffer = buf_block.as_ptr().cast_mut();
+                dest.MaximumLength = oem_len + 1;
+                pool_cell.set(Some(buf_block));
+            }
+            if usize::from(dest.MaximumLength) < oem_bytes.len() {
+                return 0;
+            }
+            for (i, &b) in oem_bytes.iter().enumerate() {
+                // SAFETY: `i < oem_bytes.len() <= dest.MaximumLength`, within `dest.Buffer`.
+                unsafe { dest.Buffer.wrapping_add(i).write(b) };
+            }
+            dest.Length = oem_len;
+            // SAFETY: caller guarantees non-null `oem_name` is writable.
+            unsafe { oem_name.write_unaligned(dest) };
+            if allocated && let Some(owned) = pool_cell.take() {
+                let _ = owned.into_raw();
+            }
         }
-        dest.Length = oem_len;
-        // SAFETY: caller guarantees non-null `oem_name` is writable.
-        unsafe { oem_name.write_unaligned(dest) };
-    }
-    1
+        1
+    })
 }
 
 /// [`RtlSecondsSince1970ToTime`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-rtlsecondssince1970totime):

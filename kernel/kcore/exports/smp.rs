@@ -237,9 +237,9 @@ pub(crate) unsafe extern "C" fn KeQueryLogicalProcessorRelationship(
 }
 
 /// `KeProcessorGroupAffinity`: the affinity that is the one processor
-/// at `index`. Undocumented; as the pinned kernel fills it in. Windows
-/// does not look whether there is such a processor; NK stops the
-/// system if there is none.
+/// at `index` (undocumented; `GROUP_AFFINITY` layout from `wdm.h` /
+/// `ntkrnlmp.pdb`). Windows does not check whether there is such a
+/// processor; NK stops the system if there is none.
 ///
 /// # Safety
 /// `affinity` is writable.
@@ -280,10 +280,11 @@ pub(crate) extern "C" fn KeReportCacheIncoherentDevice() {}
 /// what is returned is that registration; null if it could not be made.
 /// NK adds no processor while it runs, so the object is never notified.
 ///
-/// With `KE_PROCESSOR_CHANGE_ADD_EXISTING` the routine is called here
-/// for the processors there are, as the pinned kernel calls it: for
-/// each in turn that its addition starts, then for each that it is
-/// complete. If the routine refuses one, by setting the status it is
+/// With `KE_PROCESSOR_CHANGE_ADD_EXISTING` (per WDK
+/// `KeRegisterProcessorChangeCallback` documentation) the routine is called
+/// for every existing processor: for each in turn that its addition starts,
+/// then for each that it is complete. If the routine refuses one, by
+/// setting the status it is
 /// given to a failure, those before it are told of the failure, the
 /// registration is undone and null is returned.
 ///

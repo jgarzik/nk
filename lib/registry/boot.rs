@@ -191,3 +191,139 @@ impl<'a> Regf<'a> {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lib::registry::Hive;
+    use crate::lib::registry::save::save;
+    use alloc::string::String;
+    use alloc::vec;
+    use alloc::vec::Vec;
+
+    fn w(s: &str) -> Vec<u16> {
+        s.encode_utf16().collect()
+    }
+
+    fn utf16z(s: &str) -> Vec<u8> {
+        s.encode_utf16()
+            .chain(core::iter::once(0))
+            .flat_map(u16::to_le_bytes)
+            .collect()
+    }
+
+    fn collect_drivers(regf: &Regf<'_>) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        regf.for_each_boot_start_driver(|n, p| {
+            out.push((String::from(n), String::from(p)));
+        })
+        .unwrap();
+        out.sort();
+        out
+    }
+
+    #[test]
+    fn read_value_and_boot_start_driver_error_and_default_paths() {
+        assert_eq!(
+            Lookup::from(RegfError::BadCell),
+            Lookup::Bad(RegfError::BadCell)
+        );
+
+        // 1. Hive with no Select / no ControlSet001 returns Ok(()) cleanly.
+        let mut empty_hive = Hive::new();
+        let er = empty_hive.root().unwrap();
+        let (etop, _) = empty_hive.create(er, &w("Root")).unwrap();
+        empty_hive.create(etop, &w("Other")).unwrap();
+        let empty_bytes = save(&empty_hive, etop, 1).unwrap();
+        let empty_regf = Regf::parse(&empty_bytes).unwrap();
+        let mut buf = [0u8; 4];
+        assert_eq!(
+            empty_regf.read_value(&["Missing"], "V", &mut buf),
+            Err(Lookup::NoKey)
+        );
+        assert_eq!(
+            empty_regf.read_value(&["Other"], "Missing", &mut buf),
+            Err(Lookup::NoValue)
+        );
+        assert!(collect_drivers(&empty_regf).is_empty());
+
+        // 2. Hive with ControlSet001 + non-Services sibling (no Services key).
+        let mut no_svcs = Hive::new();
+        let nr = no_svcs.root().unwrap();
+        let (ntop, _) = no_svcs.create(nr, &w("Root")).unwrap();
+        let (ncs, _) = no_svcs.create(ntop, &w("ControlSet001")).unwrap();
+        no_svcs.create(ncs, &w("Control")).unwrap();
+        let no_svcs_bytes = save(&no_svcs, ntop, 1).unwrap();
+        let no_svcs_regf = Regf::parse(&no_svcs_bytes).unwrap();
+        assert!(collect_drivers(&no_svcs_regf).is_empty());
+
+        // 3. Hive with Select\Current=2, Services containing:
+        //    - explicit ImagePath boot driver (Start=0, Type=1)
+        //    - default ImagePath boot driver (Start=0, Type=2, no ImagePath)
+        //    - non-boot driver (Start=3, Type=1)
+        //    - non-driver service (Start=0, Type=16)
+        let mut hive = Hive::new();
+        let root = hive.root().unwrap();
+        let (top, _) = hive.create(root, &w("System")).unwrap();
+        let (sel, _) = hive.create(top, &w("Select")).unwrap();
+        hive.set_value(sel, &w("Current"), 4, &2u32.to_le_bytes())
+            .unwrap();
+        let (cs, _) = hive.create(top, &w("ControlSet002")).unwrap();
+        hive.create(cs, &w("Control")).unwrap();
+        let (svcs, _) = hive.create(cs, &w("Services")).unwrap();
+
+        let (explicit, _) = hive.create(svcs, &w("Explicit")).unwrap();
+        hive.set_value(explicit, &w("Start"), 4, &0u32.to_le_bytes())
+            .unwrap();
+        hive.set_value(explicit, &w("Type"), 4, &1u32.to_le_bytes())
+            .unwrap();
+        hive.set_value(
+            explicit,
+            &w("ImagePath"),
+            2,
+            &utf16z("\\SystemRoot\\System32\\drivers\\explicit.sys"),
+        )
+        .unwrap();
+        hive.set_value(explicit, &w("Other"), 4, &1u32.to_le_bytes())
+            .unwrap();
+
+        let (def_path, _) = hive.create(svcs, &w("DefaultPath")).unwrap();
+        hive.set_value(def_path, &w("Start"), 4, &0u32.to_le_bytes())
+            .unwrap();
+        hive.set_value(def_path, &w("Type"), 4, &2u32.to_le_bytes())
+            .unwrap();
+
+        let (manual, _) = hive.create(svcs, &w("Manual")).unwrap();
+        hive.set_value(manual, &w("Start"), 4, &3u32.to_le_bytes())
+            .unwrap();
+        hive.set_value(manual, &w("Type"), 4, &1u32.to_le_bytes())
+            .unwrap();
+
+        let (user_svc, _) = hive.create(svcs, &w("UserSvc")).unwrap();
+        hive.set_value(user_svc, &w("Start"), 4, &0u32.to_le_bytes())
+            .unwrap();
+        hive.set_value(user_svc, &w("Type"), 4, &16u32.to_le_bytes())
+            .unwrap();
+
+        let bytes = save(&hive, top, 1).unwrap();
+        let regf = Regf::parse(&bytes).unwrap();
+        let mut tiny = [0u8; 2];
+        assert_eq!(
+            regf.read_value(&["Select"], "Current", &mut tiny),
+            Err(Lookup::TooLong(4))
+        );
+        assert_eq!(
+            collect_drivers(&regf),
+            vec![
+                (
+                    String::from("DefaultPath"),
+                    String::from("System32\\drivers\\DefaultPath.sys"),
+                ),
+                (
+                    String::from("Explicit"),
+                    String::from("System32\\drivers\\explicit.sys"),
+                ),
+            ]
+        );
+    }
+}

@@ -350,10 +350,10 @@ unsafe fn attach(stream: *mut FSRTL_ADVANCED_FCB_HEADER, id: u32) -> Result<(), 
     Ok(())
 }
 
-/// A filter's `FreeCallback`. It checks what Microsoft documents and
-/// the pinned kernel does for it: the context is off the stream's list
-/// already, and the header's lock is free for it to take, outside any
-/// critical region of the kernel's making. Then it frees the context,
+/// A filter's `FreeCallback`. It checks the WDK `FsRtlTeardownPerStreamContexts`
+/// contract: the context is off the stream's list already, and the header's
+/// lock is free for it to take, outside any critical region of the kernel's
+/// making. Then it frees the context,
 /// which is what the callback is for.
 ///
 /// # Safety

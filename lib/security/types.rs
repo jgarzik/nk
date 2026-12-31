@@ -197,3 +197,56 @@ impl Deref for Acl {
         &self.0
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::vec;
+
+    fn make_empty_acl(size: u16) -> Vec<u8> {
+        let mut acl = vec![0u8; usize::from(size)];
+        acl[0] = 2; // ACL_REVISION
+        acl[2..4].copy_from_slice(&size.to_le_bytes());
+        acl
+    }
+
+    #[test]
+    fn sid_and_acl_types_cover_constructors_accessors_and_eq() {
+        assert!(Sid::new(5, &[0u32; 16]).is_none());
+        let s = Sid::new(5, &[18, 544]).unwrap();
+        assert_eq!(s.authority(), [0, 0, 0, 0, 0, 5]);
+        assert_eq!(s.sub_authorities().collect::<Vec<_>>(), vec![18, 544]);
+        let bytes = s.as_bytes().to_vec();
+        assert_eq!(s.as_slice(), bytes.as_slice());
+        assert_eq!(&*s, bytes.as_slice());
+        assert_eq!(Sid::from_vec(bytes.clone()).as_ref(), Some(&s));
+        assert_eq!(Sid::from_slice(&bytes).as_ref(), Some(&s));
+        assert!(SidRef::parse(&bytes[..4]).is_none());
+        let r = s.as_sid_ref();
+        assert_eq!(r.as_bytes(), bytes.as_slice());
+        assert_eq!(r.authority(), [0, 0, 0, 0, 0, 5]);
+        assert_eq!(r.to_owned_sid(), s);
+        assert!(s == *bytes.as_slice());
+        assert!(s == bytes.as_slice());
+        assert!(s == bytes);
+        assert!(s == r);
+        let fixed: [u8; 16] = bytes.clone().try_into().unwrap();
+        assert!(s == fixed);
+        assert_eq!(s.into_bytes(), bytes);
+
+        let raw_acl = make_empty_acl(16);
+        assert!(AclRef::parse(&raw_acl[..4]).is_none());
+        let mut wrong_len = raw_acl.clone();
+        wrong_len.push(0);
+        assert!(AclRef::parse(&wrong_len).is_none());
+        let mut bad_ace = make_empty_acl(8);
+        bad_ace[4] = 1; // AceCount=1 in 8-byte ACL
+        assert!(AclRef::parse(&bad_ace).is_none());
+        let ar = AclRef::parse(&raw_acl).unwrap();
+        assert_eq!(ar.as_bytes(), raw_acl.as_slice());
+        let owned = Acl::from_slice(&raw_acl).unwrap();
+        assert_eq!(owned, Acl::from_vec(raw_acl.clone()).unwrap());
+        assert_eq!(owned.as_acl_ref(), ar);
+        assert_eq!(&*owned, raw_acl.as_slice());
+    }
+}

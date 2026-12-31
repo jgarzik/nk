@@ -387,13 +387,22 @@ pub(crate) fn disable_interrupts() {
 /// bits as they were, for `arch::interrupts_off`.
 pub(in crate::arch) fn interrupts_off_raw() -> u64 {
     let daif: u64;
-    // SAFETY: reads the mask bits, then masks interrupts.
-    unsafe { asm!("mrs {}, daif", "msr daifset, #3", out(reg) daif, options(nostack)) };
+    // SAFETY: reads the mask bits, masks interrupts, and synchronizes context.
+    unsafe {
+        asm!(
+            "mrs {}, daif",
+            "msr daifset, #3",
+            "isb",
+            out(reg) daif,
+            options(nostack),
+        )
+    };
     daif
 }
 
 /// Undo `interrupts_off_raw`: restore the mask bits witnessed by `IrqMask`.
 pub(in crate::arch) fn interrupts_restore_raw(daif: u64) {
-    // SAFETY: the value `interrupts_off` read on this processor.
-    unsafe { asm!("msr daif, {}", in(reg) daif, options(nostack)) };
+    // SAFETY: the value `interrupts_off` read on this processor; `isb`
+    // synchronizes register-form `MSR DAIF, Xt` visibility immediately.
+    unsafe { asm!("msr daif, {}", "isb", in(reg) daif, options(nostack)) };
 }

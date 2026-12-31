@@ -148,8 +148,7 @@ nk_with_caller_context:
     .globl nk_guarded_call
 // x0: a routine. x1-x4: its arguments. x5: the caller's guard record,
 // kept at `frame - 16` (`[sp, #32]`) for this routine's handler.
-// x6: non-zero when calling an external driver (disarm PAN), zero for NK
-// thunks (re-arm PAN even when entered from driver context).
+// x6 (`UserAccess`): 0 re-arms PAN, 1 disarms PAN, 2 preserves caller's PAN.
 nk_guarded_call:
     .seh_proc nk_guarded_call
     .seh_handler {guard_handler}, @unwind, @except
@@ -162,7 +161,9 @@ nk_guarded_call:
     ldrb w12, [x12, :lo12:NK_PAN_ENABLED]
     cbz w12, 1f
     mrs x11, s3_0_c4_c2_3
-    cbz x6, 0f
+    cmp x6, #1
+    b.hi 1f
+    b.lo 0f
     .inst 0xd500409f
     b 1f
 0:
@@ -424,9 +425,9 @@ pub(crate) unsafe fn guarded_call(
     routine: usize,
     args: [usize; 4],
     guard: *const c_void,
-    allow_user: bool,
+    user_access: crate::kcore::seh::UserAccess,
 ) -> usize {
-    let allow = u64::from(allow_user);
+    let allow = user_access as u64;
     // SAFETY: per the contract.
     unsafe { nk_guarded_call(routine, args[0], args[1], args[2], args[3], guard, allow) }
 }

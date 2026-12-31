@@ -60,6 +60,40 @@ pub(crate) unsafe fn copy_unicode(us: *const UNICODE_STRING) -> alloc::vec::Vec<
     unsafe { caller_units(us) }.collect()
 }
 
+/// Copy a driver's counted string out of potentially user-mode memory at a
+/// top-level export boundary (no uncovered outer thread RAII guards), freeing
+/// the heap buffer if reading caller memory raises an SEH exception.
+///
+/// Returns `Err(NtError::new(STATUS_INSUFFICIENT_RESOURCES))` if the heap
+/// reservation fails so callers never confuse out-of-memory with an empty
+/// string.
+///
+/// # Safety
+/// `us` must be null or point to a `UNICODE_STRING` whose buffer holds
+/// `Length` bytes.
+pub(crate) unsafe fn copy_unicode_guarded(
+    us: *const UNICODE_STRING,
+) -> Result<alloc::vec::Vec<u16>, nk_ntabi::status::NtError> {
+    crate::kcore::seh::drop_on_unwind_preserving_user(
+        core::cell::RefCell::new(alloc::vec::Vec::<u16>::new()),
+        |cell| {
+            // SAFETY: per the contract.
+            let units = unsafe { caller_units(us) };
+            let mut buf = cell.borrow_mut();
+            let (len, _) = units.size_hint();
+            if buf.try_reserve_exact(len).is_err() {
+                return Err(nk_ntabi::status::NtError::new(
+                    nk_ntabi::status::STATUS_INSUFFICIENT_RESOURCES,
+                ));
+            }
+            for u in units {
+                buf.push(u);
+            }
+            Ok(core::mem::take(&mut *buf))
+        },
+    )
+}
+
 /// The Windows version NK presents: 10.0, build 19045, the build its
 /// reference machine runs.
 pub(crate) const VERSION: (u32, u32, u32) = (10, 0, 19045);

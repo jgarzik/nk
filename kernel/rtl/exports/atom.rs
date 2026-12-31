@@ -113,6 +113,10 @@ pub(crate) unsafe extern "C" fn RtlDestroyAtomTable(atom_table_handle: *mut c_vo
 
 /// `RtlAddAtomToAtomTableEx`: add or reference a string/integer atom.
 ///
+/// The table entry is added or referenced before `*atom` is written; Windows 10
+/// 19045.2006 likewise leaves the atom and incremented reference count in the
+/// table when writing `*atom` faults (`oracle/user/atom.txt`).
+///
 /// # Safety
 /// `atom_table_handle` is a live atom table; `atom_name` and `atom` follow NT ABI.
 pub(crate) unsafe extern "C" fn RtlAddAtomToAtomTableEx(

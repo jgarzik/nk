@@ -71,8 +71,11 @@ pub(crate) fn panic_uart_write(serial: Serial, s: &str) {
     let Ok(port) = u16::try_from(serial.base) else {
         return;
     };
+    const LINE_STATUS: u16 = 5;
+    let Some(lsr_port) = port.checked_add(LINE_STATUS) else {
+        return;
+    };
     let put = |byte: u8| {
-        const LINE_STATUS: u16 = 5;
         const TX_EMPTY: u8 = 0x20;
         for _ in 0..100_000u32 {
             let status: u8;
@@ -80,7 +83,7 @@ pub(crate) fn panic_uart_write(serial: Serial, s: &str) {
             unsafe {
                 core::arch::asm!(
                     "in al, dx",
-                    in("dx") port + LINE_STATUS,
+                    in("dx") lsr_port,
                     out("al") status,
                     options(nomem, nostack)
                 );

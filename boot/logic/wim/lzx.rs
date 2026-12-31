@@ -97,9 +97,24 @@ impl<'a> BitReader<'a> {
     }
 
     #[inline]
+    fn real_bits(&self) -> u32 {
+        self.bits.saturating_sub(self.eof_pad.saturating_mul(8))
+    }
+
+    #[inline]
     fn consume(&mut self, n: u32) {
         self.buf = self.buf.wrapping_shl(n);
         self.bits = self.bits.saturating_sub(n);
+    }
+
+    #[inline]
+    fn try_consume(&mut self, n: u32) -> Result<(), LzxError> {
+        if n > self.real_bits() {
+            return Err(LzxError::Truncated);
+        }
+        self.buf = self.buf.wrapping_shl(n);
+        self.bits -= n;
+        Ok(())
     }
 
     #[inline]
@@ -109,7 +124,7 @@ impl<'a> BitReader<'a> {
         }
         if n <= 16 {
             let v = self.peek(n);
-            self.consume(n);
+            self.try_consume(n)?;
             Ok(v)
         } else {
             let hi = self.read_bits(n - 16)?;
@@ -286,7 +301,7 @@ impl HuffTable {
         let entry = self.fast[peek_fast];
         if entry != 0 {
             let len = u32::from(entry & 0x1F);
-            br.consume(len);
+            br.try_consume(len)?;
             return Ok(entry >> 5);
         }
         // Slow path for codes longer than FAST_BITS (11..=16 bits).
@@ -296,7 +311,7 @@ impl HuffTable {
             let fc = self.first_code[bits];
             let cnt = u32::from(self.count[bits]);
             if c >= fc && c - fc < cnt {
-                br.consume(bits as u32);
+                br.try_consume(bits as u32)?;
                 let idx = usize::from(self.first_sym[bits]) + (c - fc) as usize;
                 return Ok(self.symbols[idx]);
             }
@@ -514,6 +529,9 @@ pub fn decompress_chunk(src: &[u8], out: &mut [u8]) -> Result<(), LzxError> {
                 }
             }
             3 => {
+                if default_size == 0 && out_pos + block_len > out.len() {
+                    return Err(LzxError::Corrupt);
+                }
                 br.align_for_uncompressed()?;
                 r0 = br.read_u32_le_aligned()?;
                 r1 = br.read_u32_le_aligned()?;
@@ -523,7 +541,7 @@ pub fn decompress_chunk(src: &[u8], out: &mut [u8]) -> Result<(), LzxError> {
                 }
                 let take = block_end - out_pos;
                 br.read_raw_bytes(&mut out[out_pos..block_end])?;
-                if block_len % 2 == 1 && br.pos < br.data.len() {
+                if take % 2 == 1 && br.pos < br.data.len() {
                     br.pos += 1;
                 }
                 out_pos += take;
@@ -622,6 +640,198 @@ mod tests {
         let mut trunc_out = [0u8; 5];
         assert_eq!(
             decompress_chunk(&odd_blk[..odd_blk.len() - 3], &mut trunc_out),
+            Err(LzxError::Truncated)
+        );
+        // Uncompressed block claiming more bytes than `out.len()` -> Corrupt.
+        let mut small_out = [0u8; 3];
+        assert_eq!(
+            decompress_chunk(&odd_blk, &mut small_out),
+            Err(LzxError::Corrupt)
+        );
+    }
+
+    struct BitWriter {
+        out: Vec<u8>,
+        cur: u16,
+        bits: u32,
+    }
+
+    impl BitWriter {
+        fn new() -> Self {
+            Self {
+                out: Vec::new(),
+                cur: 0,
+                bits: 0,
+            }
+        }
+        fn write(&mut self, val: u32, n: u32) {
+            for i in (0..n).rev() {
+                self.cur = (self.cur << 1) | (((val >> i) & 1) as u16);
+                self.bits += 1;
+                if self.bits == 16 {
+                    self.out.extend_from_slice(&self.cur.to_le_bytes());
+                    self.cur = 0;
+                    self.bits = 0;
+                }
+            }
+        }
+        fn finish(mut self) -> Vec<u8> {
+            if self.bits > 0 {
+                self.cur <<= 16 - self.bits;
+                self.out.extend_from_slice(&self.cur.to_le_bytes());
+            }
+            self.out
+        }
+    }
+
+    /// Encode `lens` (values in `{0, 2}`) with pretree symbols:
+    /// sym 0 (delta 0 -> len 0): len 2, code 0b00
+    /// sym 15 (delta 15 -> len 2): len 2, code 0b01
+    /// sym 19 (repeat 4..5): len 2, code 0b10
+    /// sym 17 (zeros 4..19): len 3, code 0b110
+    /// sym 18 (zeros 20..51): len 3, code 0b111
+    fn write_lengths_0_or_2(bw: &mut BitWriter, lens: &[u8]) {
+        let mut pre = [0u8; NUM_PRETREE_SYMS];
+        pre[0] = 2;
+        pre[15] = 2;
+        pre[17] = 3;
+        pre[18] = 3;
+        pre[19] = 2;
+        for &p in &pre {
+            bw.write(u32::from(p), 4);
+        }
+        let mut i = 0;
+        while i < lens.len() {
+            if lens[i] == 0 {
+                let mut run = 0;
+                while i + run < lens.len() && lens[i + run] == 0 && run < 51 {
+                    run += 1;
+                }
+                if run >= 20 {
+                    bw.write(0b111, 3); // sym 18
+                    bw.write((run - 20) as u32, 5);
+                    i += run;
+                } else if run >= 4 {
+                    bw.write(0b110, 3); // sym 17
+                    bw.write((run - 4) as u32, 4);
+                    i += run;
+                } else {
+                    bw.write(0b00, 2); // sym 0
+                    i += 1;
+                }
+            } else {
+                assert_eq!(lens[i], 2);
+                let mut run = 0;
+                while i + run < lens.len() && lens[i + run] == 2 && run < 5 {
+                    run += 1;
+                }
+                if run >= 4 {
+                    bw.write(0b10, 2); // sym 19
+                    bw.write((run - 4) as u32, 1);
+                    bw.write(0b01, 2); // sym 15 -> len 2
+                    i += run;
+                } else {
+                    bw.write(0b01, 2); // sym 15
+                    i += 1;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn synthetic_verbatim_aligned_and_truncated_lzx_blocks() {
+        let len_tbl = [0u8; NUM_SECONDARY_LENGTHS];
+
+        // 1. Verbatim block (type 1) exercising RLE sym 19 (4 consecutive len-2
+        //    literals 'A'..='D' -> codes 00, 01, 10, 11).
+        let mut lit_main = [0u8; NUM_MAIN_SYMS];
+        lit_main[65] = 2;
+        lit_main[66] = 2;
+        lit_main[67] = 2;
+        lit_main[68] = 2;
+        let mut bw_lit = BitWriter::new();
+        bw_lit.write(1, 3); // block_type = 1 (verbatim)
+        bw_lit.write(0, 1); // default_size = 0
+        bw_lit.write(4, 16); // block_len = 4
+        write_lengths_0_or_2(&mut bw_lit, &lit_main[..256]);
+        write_lengths_0_or_2(&mut bw_lit, &lit_main[256..]);
+        write_lengths_0_or_2(&mut bw_lit, &len_tbl);
+        bw_lit.write(0b00, 2); // 'A'
+        bw_lit.write(0b01, 2); // 'B'
+        bw_lit.write(0b10, 2); // 'C'
+        bw_lit.write(0b11, 2); // 'D'
+        let lit_stream = bw_lit.finish();
+        let mut lit_out = [0u8; 4];
+        decompress_chunk(&lit_stream, &mut lit_out).unwrap();
+        assert_eq!(&lit_out, b"ABCD");
+
+        // 2. Verbatim block (type 1) with R0 repeat match and explicit offset:
+        //    'A' (00), 'B' (01), sym 258 (R0=1, len 4 -> 10),
+        //    sym 289 (pos_slot 4, base 4, extra 1, len 3 -> 11).
+        let mut main = [0u8; NUM_MAIN_SYMS];
+        main[65] = 2;
+        main[66] = 2;
+        main[258] = 2;
+        main[289] = 2;
+        let mut bw = BitWriter::new();
+        bw.write(1, 3); // block_type = 1 (verbatim)
+        bw.write(0, 1); // default_size = 0
+        bw.write(9, 16); // block_len = 9
+        write_lengths_0_or_2(&mut bw, &main[..256]);
+        write_lengths_0_or_2(&mut bw, &main[256..]);
+        write_lengths_0_or_2(&mut bw, &len_tbl);
+        bw.write(0b00, 2); // 'A'
+        bw.write(0b01, 2); // 'B'
+        bw.write(0b10, 2); // R0(=1) x 4 -> "BBBB" (out="ABBBBB")
+        bw.write(0b11, 2); // pos_slot 4 (base 4, extra 1), len 3
+        bw.write(0b1, 1); // footer 1 -> off = 4 + 1 - 2 = 3 -> "BBB"
+        let stream = bw.finish();
+        let mut out = [0u8; 9];
+        decompress_chunk(&stream, &mut out).unwrap();
+        assert_eq!(&out, b"ABBBBBBBB");
+
+        // Truncating the stream must fail with Truncated, never silently decode zeros.
+        let mut bad_out = [0u8; 9];
+        assert_eq!(
+            decompress_chunk(&stream[..stream.len() - 2], &mut bad_out),
+            Err(LzxError::Truncated)
+        );
+
+        // 3. Aligned-offset block (type 2) with 3-bit aligned table and
+        //    pos_slot=8 (base 16, extra 3 -> aligned=3 bits):
+        //    'A' (00), 'B' (01), sym 258 (R0 x 4 -> 10), sym 321 (pos_slot 8, len 3 -> 11).
+        let mut main2 = [0u8; NUM_MAIN_SYMS];
+        main2[65] = 2;
+        main2[66] = 2;
+        main2[258] = 2;
+        main2[321] = 2;
+        let mut bw2 = BitWriter::new();
+        bw2.write(2, 3); // block_type = 2 (aligned-offset)
+        bw2.write(0, 1); // default_size = 0
+        bw2.write(21, 16); // block_len = 21
+        for _ in 0..NUM_ALIGNED_SYMS {
+            bw2.write(3, 3);
+        }
+        write_lengths_0_or_2(&mut bw2, &main2[..256]);
+        write_lengths_0_or_2(&mut bw2, &main2[256..]);
+        write_lengths_0_or_2(&mut bw2, &len_tbl);
+        bw2.write(0b00, 2); // 'A' (pos 0)
+        bw2.write(0b01, 2); // 'B' (pos 1)
+        for _ in 0..4 {
+            bw2.write(0b10, 2); // 4 x R0(1) x 4 = 16 'B's (pos 2..18)
+        }
+        // At out_pos = 18: pos_slot=8 (base 16, extra 3), aligned=4 -> off = 18 -> "ABB".
+        bw2.write(0b11, 2);
+        bw2.write(0b100, 3);
+        let stream2 = bw2.finish();
+        let mut out2 = [0u8; 21];
+        decompress_chunk(&stream2, &mut out2).unwrap();
+        assert_eq!(&out2[..2], b"AB");
+        assert_eq!(&out2[2..18], &[b'B'; 16]);
+        assert_eq!(&out2[18..21], b"ABB");
+        let mut bad2 = [0u8; 21];
+        assert_eq!(
+            decompress_chunk(&stream2[..stream2.len() - 2], &mut bad2),
             Err(LzxError::Truncated)
         );
     }

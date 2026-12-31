@@ -48,9 +48,9 @@ fn counted<N: Display>(r: &mut Report, name: &str, what: &str, result: Result<N,
     }
 }
 
-/// `ZwQueryLicenseValue`'s parameter rules, as the pinned kernel applies
-/// them: a name, and somewhere for the result's size, are required, and
-/// a data length needs a buffer. A name the boot's product policy does
+/// `ZwQueryLicenseValue` parameter rules (inferred; unmeasured, see
+/// `doc/BUGS.md`): a name and a result-size pointer are required, and a
+/// data length needs a buffer. A name the boot's product policy does
 /// not hold is unknown.
 fn licence_values() -> Result<(), &'static str> {
     use crate::syscall::zw::ZwQueryLicenseValue;
@@ -250,9 +250,10 @@ fn prefetcher_absent() -> Result<(), &'static str> {
     Ok(())
 }
 
-/// `SystemWin32WerStartCallout` (177), as the pinned kernel takes it: no
-/// buffer means the caller, an 8-byte buffer holds a process handle, any
-/// other length is wrong. The System process is in no session, so there is
+/// `SystemWin32WerStartCallout` (177; unmeasured kernel-only contract,
+/// `doc/BUGS.md`): no buffer means the caller, an 8-byte buffer holds a
+/// process handle, any other length is wrong. The System process is in no
+/// session, so there is
 /// no Win32 subsystem to tell, and the answer is success.
 fn wer_start_callout() -> Result<(), &'static str> {
     use crate::syscall::zw::ZwSetSystemInformation;

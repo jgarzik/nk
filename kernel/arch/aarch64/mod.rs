@@ -858,8 +858,16 @@ pub(crate) fn clock_start(period: u64) {
 /// The time counter: the generic timer's virtual count.
 pub(crate) fn counter() -> u64 {
     let count: u64;
-    // SAFETY: reading the virtual counter touches no memory.
-    unsafe { core::arch::asm!("mrs {}, cntvct_el0", out(reg) count, options(nomem, nostack)) };
+    // SAFETY: ARMv8 ARM D11.2.2 requires `isb` before `mrs cntvct_el0` to
+    // prevent speculative out-of-order counter reads across timer/WFI loops.
+    unsafe {
+        core::arch::asm!(
+            "isb",
+            "mrs {}, cntvct_el0",
+            out(reg) count,
+            options(nomem, nostack),
+        )
+    };
     count
 }
 
@@ -1013,13 +1021,15 @@ pub(crate) fn smap_enter() -> super::SmapSaved {
     let pan: u64;
     // SAFETY: `FEAT_PAN` is active; reading `PAN` (`s3_0_c4_c2_3`) and setting
     // `PAN = 1` (`msr pan, #1`, encoding `0xd500419f`) arms user-page access
-    // prevention for NK code.
+    // prevention for NK code. Omitting `nomem` acts as a compiler memory
+    // barrier so user accesses cannot hoist/sink across the PAN boundary.
     unsafe {
         core::arch::asm!(
             "mrs {}, s3_0_c4_c2_3",
             ".inst 0xd500419f",
+            "isb",
             out(reg) pan,
-            options(nomem, nostack),
+            options(nostack),
         );
     }
     super::SmapSaved::new((pan & (1 << 22)) == 0, entered_at_dispatch)
@@ -1042,8 +1052,9 @@ pub(crate) fn smap_exit(saved: super::SmapSaved) {
     if saved.was_open() || saved.entered_at_dispatch() {
         // SAFETY: `FEAT_PAN` is active and we are returning to a driver caller
         // below `DISPATCH_LEVEL` (`msr pan, #0`, encoding `0xd500409f`).
+        // Omitting `nomem` prevents memory reordering across `msr pan`.
         unsafe {
-            core::arch::asm!(".inst 0xd500409f", options(nomem, nostack));
+            core::arch::asm!(".inst 0xd500409f", "isb", options(nostack));
         }
     }
 }

@@ -603,7 +603,10 @@ pub(crate) unsafe extern "C" fn RtlCapabilityCheck(
         return STATUS_INVALID_PARAMETER;
     }
     // SAFETY: caller guarantees `capability_name` points to a readable `UNICODE_STRING`.
-    let name = unsafe { crate::rtl::copy_unicode(capability_name) };
+    let name = match unsafe { crate::rtl::copy_unicode_guarded(capability_name) } {
+        Ok(v) => v,
+        Err(err) => return err.as_raw(),
+    };
     // SAFETY: `RtlCapabilityCheck` is a kernel-mode driver export.
     let rq = unsafe { crate::syscall::capture::Requestor::kernel() };
     let (val, st) =
@@ -611,6 +614,7 @@ pub(crate) unsafe extern "C" fn RtlCapabilityCheck(
             Ok(has) => (u8::from(has), STATUS_SUCCESS),
             Err(st) => (0, st.as_raw()),
         };
+    drop(name);
     // SAFETY: caller guarantees `has_capability` is writable.
     unsafe { has_capability.write(val) };
     st
@@ -1272,10 +1276,18 @@ pub(crate) unsafe extern "C" fn SeCaptureSecurityDescriptor(
         Ok(copies) => copies,
         Err(status) => return status.as_raw(),
     };
-    match Copies::block(&copies.parts()) {
+    let block = Copies::block(&copies.parts());
+    drop(copies);
+    match block {
         Some(block) => {
-            // SAFETY: caller guarantees `captured` is writable.
-            unsafe { captured.write_unaligned(block.into_raw().cast()) };
+            let raw = block.as_ptr().cast_mut().cast();
+            crate::kcore::seh::drop_on_unwind(core::cell::Cell::new(Some(block)), |slot| {
+                // SAFETY: caller guarantees `captured` is writable.
+                unsafe { captured.write_unaligned(raw) };
+                if let Some(owned) = slot.take() {
+                    let _ = owned.into_raw();
+                }
+            });
             STATUS_SUCCESS
         }
         None => STATUS_INSUFFICIENT_RESOURCES,

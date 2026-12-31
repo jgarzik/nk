@@ -23,7 +23,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use logic::firmware::{BlockRam, block_ram_kind, has_firmware_mem, has_ram, ram_top, windows_time};
+use logic::firmware::{BlockRam, block_ram_kind, page_ram_kind, ram_top, windows_time};
 use logic::wim;
 use nk_lib::bootinfo::{
     BOOT_FLAG_FLAT, BOOT_FLAG_RAMDISK, BOOT_FLAG_WINPE, BootInfo, FirmwareUse, HHDM_BASE,
@@ -121,14 +121,23 @@ impl nk_lib::acpi::PhysMem for Identity {
 }
 
 /// Protection for the image page at `rva`, from the section that holds it.
-fn page_prot(pe: &Pe<'_>, rva: u32) -> Option<Prot> {
-    let flags = pe.page_flags(rva)?;
-    Some(Prot {
-        write: flags & nk_lib::pe::SCN_MEM_WRITE != 0,
-        exec: flags & nk_lib::pe::SCN_MEM_EXECUTE != 0,
+/// Enforces W^X by rejecting any kernel PE page marked both writable and
+/// executable.
+fn page_prot(pe: &Pe<'_>, rva: u32) -> Result<Option<Prot>, &'static str> {
+    let Some(flags) = pe.page_flags(rva) else {
+        return Ok(None);
+    };
+    let write = flags & nk_lib::pe::SCN_MEM_WRITE != 0;
+    let exec = flags & nk_lib::pe::SCN_MEM_EXECUTE != 0;
+    if write && exec {
+        return Err("kernel image has writable and executable section (W^X violation)");
+    }
+    Ok(Some(Prot {
+        write,
+        exec,
         user: false,
         cache: pt::Cache::Cached,
-    })
+    }))
 }
 
 /// Hand the kernel the contents of a file as the boot module `name`.
@@ -225,13 +234,19 @@ fn load_flat_modules(
 
     let mut idx = 0usize;
     let mut loaded = 0usize;
+    let mut seen: Vec<String> = Vec::new();
     while idx < queue.len() {
         let spec = queue[idx].clone();
         idx += 1;
         let leaf = basename(&spec);
-        if leaf.is_empty() || is_virtual_kernel_import(leaf) || has_module_ci(info, leaf) {
+        if leaf.is_empty()
+            || is_virtual_kernel_import(leaf)
+            || has_module_ci(info, leaf)
+            || seen.iter().any(|s| s.eq_ignore_ascii_case(&spec))
+        {
             continue;
         }
+        seen.push(spec.clone());
         let Some(bytes) = open_flat_image(root, prefix, &spec) else {
             continue;
         };
@@ -242,6 +257,9 @@ fn load_flat_modules(
                 if let Ok(name) = core::str::from_utf8(dll)
                     && !is_virtual_kernel_import(name)
                     && !has_module_ci(info, name)
+                    && !seen.iter().any(|s| s.eq_ignore_ascii_case(name))
+                    && !queue.iter().any(|q| q.eq_ignore_ascii_case(name))
+                    && queue.len() < MAX_MODULES * 4
                 {
                     queue.push(String::from(name));
                 }
@@ -309,10 +327,18 @@ fn load_wim_modules(
     let sdi_file = root
         .open(SDI_PATH)
         .ok_or("cannot open \\boot\\boot.sdi for WIM ramdisk boot")?;
+    const MAX_SDI_BYTES: usize = 64 * 1024 * 1024;
     let sdi_size = sdi_file
         .size()
         .ok_or("cannot query \\boot\\boot.sdi size")?;
-    let mut sdi_tmp = alloc::vec![0u8; sdi_size];
+    if sdi_size == 0 || sdi_size > MAX_SDI_BYTES {
+        return Err("\\boot\\boot.sdi size is out of bounds");
+    }
+    let mut sdi_tmp = Vec::new();
+    sdi_tmp
+        .try_reserve_exact(sdi_size)
+        .map_err(|_| "out of memory for \\boot\\boot.sdi")?;
+    sdi_tmp.resize(sdi_size, 0);
     sdi_file
         .read_exact(&mut sdi_tmp)
         .ok_or("cannot read \\boot\\boot.sdi")?;
@@ -380,13 +406,19 @@ fn load_wim_modules(
 
     let mut idx = 0usize;
     let mut loaded = 0usize;
+    let mut seen: Vec<String> = Vec::new();
     while idx < queue.len() {
         let spec = queue[idx].clone();
         idx += 1;
         let leaf = basename(&spec);
-        if leaf.is_empty() || is_virtual_kernel_import(leaf) || has_module_ci(info, leaf) {
+        if leaf.is_empty()
+            || is_virtual_kernel_import(leaf)
+            || has_module_ci(info, leaf)
+            || seen.iter().any(|s| s.eq_ignore_ascii_case(&spec))
+        {
             continue;
         }
+        seen.push(spec.clone());
         let Some(bytes) = open_wim_image(boot, &wim, &spec) else {
             continue;
         };
@@ -397,6 +429,9 @@ fn load_wim_modules(
                 if let Ok(name) = core::str::from_utf8(dll)
                     && !is_virtual_kernel_import(name)
                     && !has_module_ci(info, name)
+                    && !seen.iter().any(|s| s.eq_ignore_ascii_case(name))
+                    && !queue.iter().any(|q| q.eq_ignore_ascii_case(name))
+                    && queue.len() < MAX_MODULES * 4
                 {
                     queue.push(String::from(name));
                 }
@@ -482,7 +517,9 @@ fn build_tables(
         .map(Pa::new)
         .or_else(|| t.alloc_table())
         .ok_or("out of memory for page tables")?;
-    let top = arch::map_top(ram_top(map, desc_size)).next_multiple_of(BLOCK_2M);
+    let top = arch::map_top(ram_top(map, desc_size))
+        .checked_next_multiple_of(BLOCK_2M)
+        .ok_or("physical memory map overflows 2 MiB alignment")?;
     let fail = |_| "cannot build page tables";
 
     // The direct map (BOOT-3): 2 MiB cached RW where the entire block is
@@ -514,15 +551,13 @@ fn build_tables(
             }
             BlockRam::Mixed => {
                 for page in (block..block + BLOCK_2M).step_by(4096) {
-                    let prot = if has_ram(map, desc_size, page, 4096) {
-                        Prot::RW
-                    } else if has_firmware_mem(map, desc_size, page, 4096) {
+                    let prot = match page_ram_kind(map, desc_size, page) {
+                        BlockRam::AllRam => Prot::RW,
                         // Normal Non-Cacheable on arm64: avoids speculative WB
                         // cache fills while permitting unaligned firmware/ACPI
                         // table reads without alignment faults.
-                        Prot::WC
-                    } else {
-                        Prot::DEVICE
+                        BlockRam::AllFirmwareMem => Prot::WC,
+                        BlockRam::NoRam | BlockRam::Mixed => Prot::DEVICE,
                     };
                     pt::map(&mut t, arch, root, HHDM_BASE + page, Pa::new(page), 0, prot)
                         .map_err(fail)?;
@@ -546,17 +581,12 @@ fn build_tables(
                 Some(FirmwareUse::RuntimeMmio) => Prot::DEVICE,
                 None => continue,
             };
-            pt::map_range(
-                &mut t,
-                arch,
-                root,
-                r.phys,
-                Pa::new(r.phys),
-                r.pages * 4096,
-                0,
-                prot,
-            )
-            .map_err(fail)?;
+            let len = r
+                .pages
+                .checked_mul(4096)
+                .ok_or("firmware memory region length overflow")?;
+            pt::map_range(&mut t, arch, root, r.phys, Pa::new(r.phys), len, 0, prot)
+                .map_err(fail)?;
         }
     }
 
@@ -577,7 +607,7 @@ fn build_tables(
             Ok(())
         };
     for rva in (0..pe.headers().size_of_image).step_by(4096) {
-        if let Some(prot) = page_prot(pe, rva) {
+        if let Some(prot) = page_prot(pe, rva)? {
             let va = KERNEL_BASE + u64::from(rva);
             let pa = Pa::new(image_phys.raw() + u64::from(rva));
             pt::map(&mut t, arch, root, va, pa, 0, prot).map_err(fail)?;
@@ -666,13 +696,13 @@ fn prepare(boot: &efi::Boot, image: efi::Handle) -> Result<Prepared, &'static st
         }
         let uefi_db: &[u8] = if secure_boot.db_phys != 0 && secure_boot.db_size != 0 {
             // SAFETY: `db_phys..db_phys + db_size` is an immutable `alloc_pages` buffer.
-            unsafe { efi::page_slice(secure_boot.db_phys, usize_from_u64(secure_boot.db_size)) }
+            unsafe { efi::page_bytes(secure_boot.db_phys, usize_from_u64(secure_boot.db_size)) }
         } else {
             &[]
         };
         let uefi_dbx: &[u8] = if secure_boot.dbx_phys != 0 && secure_boot.dbx_size != 0 {
             // SAFETY: `dbx_phys..dbx_phys + dbx_size` is an immutable `alloc_pages` buffer.
-            unsafe { efi::page_slice(secure_boot.dbx_phys, usize_from_u64(secure_boot.dbx_size)) }
+            unsafe { efi::page_bytes(secure_boot.dbx_phys, usize_from_u64(secure_boot.dbx_size)) }
         } else {
             &[]
         };
@@ -796,7 +826,7 @@ fn prepare(boot: &efi::Boot, image: efi::Handle) -> Result<Prepared, &'static st
         .find(|m| m.name() == HIVE_MODULE.as_bytes())
         .map(|m| {
             // SAFETY: module buffer came from `alloc_pages` and is read-only here.
-            unsafe { efi::page_slice(m.phys, usize_from_u64(m.size)) as &[u8] }
+            unsafe { efi::page_bytes(m.phys, usize_from_u64(m.size)) }
         });
     let mut oem0_buf = [0u8; 256];
     let oem0 = nk_lib::acpi::find_table(&Identity, info.rsdp, b"OEM0").and_then(|t| {

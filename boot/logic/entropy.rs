@@ -274,27 +274,32 @@ pub fn finish(result: &mut BOOT_ENTROPY_LDR_RESULT) {
         let length = (record.EntropyLength as usize).min(BOOT_ENTROPY_SOURCE_DATA_SIZE);
         hash.update(&record.EntropyData[..length]);
     }
-    let seed = hash.finish();
+    let mut seed = hash.finish();
     let mut block = 0u32;
     let mut stream = [0u8; sha512::DIGEST];
     let mut used = sha512::DIGEST;
-    let mut draw = |out: &mut [u8]| {
-        for byte in out {
-            if used == sha512::DIGEST {
-                let mut h = Sha512::new();
-                h.update(&seed);
-                h.update(&block.to_le_bytes());
-                stream = h.finish();
-                block += 1;
-                used = 0;
+    {
+        let mut draw = |out: &mut [u8]| {
+            for byte in out {
+                if used == sha512::DIGEST {
+                    let mut h = Sha512::new();
+                    h.update(&seed);
+                    h.update(&block.to_le_bytes());
+                    stream = h.finish();
+                    block += 1;
+                    used = 0;
+                }
+                *byte = stream[used];
+                used += 1;
             }
-            *byte = stream[used];
-            used += 1;
-        }
-    };
-    draw(&mut result.SeedBytesForCng);
-    draw(&mut result.RngBytesForNtoskrnl);
-    draw(&mut result.KdEntropy);
+        };
+        draw(&mut result.SeedBytesForCng);
+        draw(&mut result.RngBytesForNtoskrnl);
+        draw(&mut result.KdEntropy);
+    }
+    seed.fill(0);
+    stream.fill(0);
+    core::hint::black_box((&seed, &stream));
 }
 
 #[cfg(test)]

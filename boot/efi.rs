@@ -278,11 +278,13 @@ pub(crate) struct Runtime {
 /// Must be called once at image entry with the valid `EFI_SYSTEM_TABLE`
 /// pointer firmware passed, while boot services are active.
 pub(crate) unsafe fn init(st: *mut SystemTable) -> Boot {
-    // SAFETY: caller guarantees `st` is the live `EFI_SYSTEM_TABLE`.
+    assert!(!st.is_null(), "UEFI passed a null EFI_SYSTEM_TABLE");
+    // SAFETY: caller guarantees non-null `st` is the live `EFI_SYSTEM_TABLE`.
     let bs = unsafe { (*st).boot };
-    // SAFETY: caller guarantees `st` is the live `EFI_SYSTEM_TABLE`.
+    assert!(!bs.is_null(), "UEFI EFI_SYSTEM_TABLE has null BootServices");
+    // SAFETY: caller guarantees non-null `st` is the live `EFI_SYSTEM_TABLE`.
     let rt = unsafe { (*st).runtime };
-    // SAFETY: caller guarantees `st` is the live `EFI_SYSTEM_TABLE`.
+    // SAFETY: caller guarantees non-null `st` is the live `EFI_SYSTEM_TABLE`.
     let con = unsafe { (*st).console_out };
     BOOT_SERVICES.store(bs, Ordering::Release);
     CONSOLE_OUT.store(con, Ordering::Release);
@@ -333,13 +335,17 @@ pub(crate) fn shutdown() -> ! {
     }
 }
 
-/// Encode `s` as NUL-terminated UCS-2 for firmware calls.
-fn ucs2<const N: usize>(s: &str) -> [u16; N] {
-    let mut out = [0u16; N];
-    for (o, c) in out[..N - 1].iter_mut().zip(s.encode_utf16()) {
-        *o = c;
+/// Encode `s` as NUL-terminated UTF-16 for firmware calls without truncating.
+fn encode_utf16_nul(s: &str) -> Option<alloc::vec::Vec<u16>> {
+    if s.contains('\0') {
+        return None;
     }
-    out
+    let mut out = alloc::vec::Vec::new();
+    let count = s.encode_utf16().count();
+    out.try_reserve_exact(count.checked_add(1)?).ok()?;
+    out.extend(s.encode_utf16());
+    out.push(0);
+    Some(out)
 }
 
 /// Write UTF-8 text to a live UEFI `EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL`.
@@ -356,14 +362,24 @@ unsafe fn write_text_output(out: *mut TextOutput, s: &str) {
     let mut buf = [0u16; 65];
     let mut n = 0;
     let flush = |buf: &mut [u16; 65], n: &mut usize| {
+        if *n == 0 {
+            return;
+        }
         buf[*n] = 0;
         // SAFETY: `out` is live while boot services are active and `buf` is NUL-terminated.
         unsafe { output_string(out, buf.as_ptr()) };
         *n = 0;
     };
+    let mut tmp = [0u16; 2];
     for c in s.chars() {
-        // Firmware consoles want CR LF.
-        let units: &[u16] = if c == '\n' { &[13, 10] } else { &[c as u16] };
+        // Firmware consoles want CR LF and treat NUL as string terminator.
+        let units: &[u16] = if c == '\n' {
+            &[13, 10]
+        } else if c == '\0' {
+            &[u16::from(b' ')]
+        } else {
+            c.encode_utf16(&mut tmp)
+        };
         if n + units.len() > 64 {
             flush(&mut buf, &mut n);
         }
@@ -438,6 +454,9 @@ impl Boot {
     pub(crate) fn clock(&self) -> Option<([u16; 6], u32, i16)> {
         let mut t = Time::default();
         let rt = self.runtime();
+        if rt.is_null() {
+            return None;
+        }
         // SAFETY: `rt` is firmware's live `EFI_RUNTIME_SERVICES` table.
         let get = unsafe { (*rt).get_time };
         // SAFETY: `GetTime` fills the `Time` structure passed and accepts a
@@ -657,7 +676,7 @@ impl Boot {
         let locate_protocol = unsafe { (*self.bs).locate_protocol };
         // SAFETY: LocateProtocol writes one interface pointer into `interface`.
         let s = unsafe { locate_protocol(&RNG, core::ptr::null_mut(), &raw mut interface) };
-        if s != SUCCESS {
+        if s != SUCCESS || interface.is_null() {
             return Rng::Absent(s);
         }
         let rng = interface.cast::<RngProto>();
@@ -674,16 +693,20 @@ impl Boot {
 
     /// Allocate `pages` zeroed 4 KiB pages. Returns the physical address.
     pub(crate) fn alloc_pages(&self, pages: usize) -> Option<u64> {
+        let byte_len = pages.checked_mul(4096)?;
+        if pages == 0 {
+            return None;
+        }
         let mut addr = 0u64;
         // SAFETY: per `Boot` invariants, `self.bs` is live `EFI_BOOT_SERVICES`.
         let allocate_pages = unsafe { (*self.bs).allocate_pages };
         // SAFETY: AllocatePages writes one address through the out pointer.
         let s = unsafe { allocate_pages(ALLOCATE_ANY_PAGES, LOADER_DATA, pages, &raw mut addr) };
-        if s != SUCCESS {
+        if s != SUCCESS || addr == 0 {
             return None;
         }
-        // SAFETY: firmware just gave us `pages` pages at `addr`, identity mapped.
-        unsafe { core::ptr::write_bytes(addr as *mut u8, 0, pages * 4096) };
+        // SAFETY: firmware just gave us `pages` non-null pages at `addr`, identity mapped.
+        unsafe { core::ptr::write_bytes(addr as *mut u8, 0, byte_len) };
         Some(addr)
     }
 
@@ -702,16 +725,20 @@ impl Boot {
     /// Allocate `pages` zeroed 4 KiB pages at or below physical address `max_addr`
     /// (guarantees x86-64 AP bootstrap CR3 lies below 4 GiB).
     pub(crate) fn alloc_pages_below(&self, pages: usize, max_addr: u64) -> Option<u64> {
+        let byte_len = pages.checked_mul(4096)?;
+        if pages == 0 {
+            return None;
+        }
         let mut addr = max_addr;
         // SAFETY: per `Boot` invariants, `self.bs` is live `EFI_BOOT_SERVICES`.
         let allocate_pages = unsafe { (*self.bs).allocate_pages };
         // SAFETY: AllocatePages writes one address through the out pointer.
         let s = unsafe { allocate_pages(ALLOCATE_MAX_ADDRESS, LOADER_DATA, pages, &raw mut addr) };
-        if s != SUCCESS {
+        if s != SUCCESS || addr == 0 {
             return None;
         }
-        // SAFETY: firmware just gave us `pages` pages at `addr`, identity mapped.
-        unsafe { core::ptr::write_bytes(addr as *mut u8, 0, pages * 4096) };
+        // SAFETY: firmware just gave us `pages` non-null pages at `addr`, identity mapped.
+        unsafe { core::ptr::write_bytes(addr as *mut u8, 0, byte_len) };
         Some(addr)
     }
 
@@ -873,7 +900,9 @@ impl Boot {
             let mut fs: *mut c_void = core::ptr::null_mut();
             // SAFETY: `handle` is a live UEFI handle; HandleProtocol writes one
             // interface pointer into `fs`.
-            if unsafe { handle_protocol(handle, &SIMPLE_FILE_SYSTEM, &raw mut fs) } != SUCCESS {
+            if unsafe { handle_protocol(handle, &SIMPLE_FILE_SYSTEM, &raw mut fs) } != SUCCESS
+                || fs.is_null()
+            {
                 continue;
             }
             let fs = fs.cast::<FileSystem>();
@@ -882,7 +911,7 @@ impl Boot {
             let open_volume = unsafe { (*fs).open_volume };
             let mut root_proto: *mut FileProto = core::ptr::null_mut();
             // SAFETY: `fs` is a live `SimpleFileSystem` and `root_proto` is writable.
-            if unsafe { open_volume(fs, &raw mut root_proto) } != SUCCESS {
+            if unsafe { open_volume(fs, &raw mut root_proto) } != SUCCESS || root_proto.is_null() {
                 continue;
             }
             let root = File {
@@ -913,7 +942,8 @@ impl Boot {
         let handle_protocol = unsafe { (*self.bs).handle_protocol };
         // SAFETY: `image` is this image's handle; HandleProtocol writes one
         // interface pointer into `li`.
-        if unsafe { handle_protocol(image, &LOADED_IMAGE, &raw mut li) } != SUCCESS {
+        if unsafe { handle_protocol(image, &LOADED_IMAGE, &raw mut li) } != SUCCESS || li.is_null()
+        {
             return None;
         }
         // SAFETY: HandleProtocol succeeded for `LOADED_IMAGE`, so `li` points to
@@ -921,7 +951,9 @@ impl Boot {
         let device = unsafe { (*li.cast::<LoadedImage>()).device };
         // SAFETY: `device` is the boot device handle; HandleProtocol writes one
         // interface pointer into `fs`.
-        if unsafe { handle_protocol(device, &SIMPLE_FILE_SYSTEM, &raw mut fs) } != SUCCESS {
+        if unsafe { handle_protocol(device, &SIMPLE_FILE_SYSTEM, &raw mut fs) } != SUCCESS
+            || fs.is_null()
+        {
             return None;
         }
         let fs = fs.cast::<FileSystem>();
@@ -929,7 +961,7 @@ impl Boot {
         // points to firmware's live `EFI_SIMPLE_FILE_SYSTEM_PROTOCOL`.
         let open_volume = unsafe { (*fs).open_volume };
         // SAFETY: `fs` is a live `SimpleFileSystem` and `root` is writable.
-        if unsafe { open_volume(fs, &raw mut root) } != SUCCESS {
+        if unsafe { open_volume(fs, &raw mut root) } != SUCCESS || root.is_null() {
             return None;
         }
         Some(File {
@@ -1071,12 +1103,17 @@ unsafe impl core::alloc::GlobalAlloc for Pool {
     }
 }
 
-/// A byte slice over memory from `Boot::alloc_pages`, which is never freed.
+/// A mutable byte slice over freshly allocated memory from `Boot::alloc_pages`.
 ///
 /// # Safety
-/// `addr` must point to a uniquely owned `alloc_pages` allocation of at least
-/// `len` bytes that has not been aliased by any other slice.
+/// `addr` must be non-null (unless `len == 0`) and point to a uniquely owned
+/// `alloc_pages` allocation of at least `len` bytes that has not been aliased
+/// by any other slice.
 pub(crate) unsafe fn page_slice(addr: u64, len: usize) -> &'static mut [u8] {
+    if len == 0 {
+        return &mut [];
+    }
+    assert!(addr != 0, "efi::page_slice called with null address");
     #[expect(
         clippy::disallowed_methods,
         reason = "UEFI loader owns freshly allocated pages exclusively"
@@ -1084,6 +1121,26 @@ pub(crate) unsafe fn page_slice(addr: u64, len: usize) -> &'static mut [u8] {
     // SAFETY: per caller contract.
     unsafe {
         core::slice::from_raw_parts_mut(addr as *mut u8, len)
+    }
+}
+
+/// A shared read-only byte slice over immutable `Boot::alloc_pages` memory.
+///
+/// # Safety
+/// `addr` must be non-null (unless `len == 0`) and point to an initialized,
+/// no-longer-mutated `alloc_pages` allocation of at least `len` bytes.
+pub(crate) unsafe fn page_bytes(addr: u64, len: usize) -> &'static [u8] {
+    if len == 0 {
+        return &[];
+    }
+    assert!(addr != 0, "efi::page_bytes called with null address");
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "UEFI loader hands immutable boot pages to read-only parsers"
+    )]
+    // SAFETY: per caller contract.
+    unsafe {
+        core::slice::from_raw_parts(addr as *const u8, len)
     }
 }
 
@@ -1097,7 +1154,7 @@ pub(crate) struct File<'a> {
 impl<'a> File<'a> {
     /// Open `path` (backslash separated) relative to this directory.
     pub(crate) fn open(&self, path: &str) -> Option<File<'a>> {
-        let name: [u16; 128] = ucs2(path);
+        let name = encode_utf16_nul(path)?;
         let mut out: *mut FileProto = core::ptr::null_mut();
         // SAFETY: `self.proto` is an open `EFI_FILE_PROTOCOL` while `Boot` lives.
         let open = unsafe { (*self.proto).open };
@@ -1105,7 +1162,7 @@ impl<'a> File<'a> {
         let s = unsafe { open(self.proto, &raw mut out, name.as_ptr(), FILE_MODE_READ, 0) };
         // Lazily: a `File` built around the null pointer of a failed open
         // would be closed when dropped.
-        (s == SUCCESS).then(|| File {
+        (s == SUCCESS && !out.is_null()).then(|| File {
             proto: out,
             boot: self.boot,
         })
@@ -1126,7 +1183,29 @@ impl<'a> File<'a> {
                 info.as_mut_ptr().cast(),
             )
         };
-        (s == SUCCESS).then_some(crate::usize_from_u64(info[INFO_FILE_SIZE / 8]))
+        if s == SUCCESS && len >= INFO_FILE_SIZE + 8 {
+            return Some(crate::usize_from_u64(info[INFO_FILE_SIZE / 8]));
+        }
+        if s == BUFFER_TOO_SMALL && len > size_of_val(&info) && len <= 65_536 {
+            let words = len.div_ceil(8);
+            let mut big = alloc::vec::Vec::<u64>::new();
+            big.try_reserve_exact(words).ok()?;
+            big.resize(words, 0);
+            let mut big_len = words * 8;
+            // SAFETY: `big` is an 8-byte-aligned buffer of `big_len` bytes.
+            let s2 = unsafe {
+                get_info(
+                    self.proto,
+                    &FILE_INFO,
+                    &raw mut big_len,
+                    big.as_mut_ptr().cast(),
+                )
+            };
+            if s2 == SUCCESS && big_len >= INFO_FILE_SIZE + 8 {
+                return Some(crate::usize_from_u64(big[INFO_FILE_SIZE / 8]));
+            }
+        }
+        None
     }
 
     /// Read up to `buf.len()` bytes. Returns the count read.
@@ -1167,16 +1246,46 @@ impl<'a> File<'a> {
     /// in `name`; returns its length, or `None` at the end.
     pub(crate) fn next_entry(&self, name: &mut [u8]) -> Option<(usize, bool)> {
         let mut info = [0u64; 64];
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "stack-local [u64; 64] buffer owned exclusively by next_entry"
-        )]
-        // SAFETY: `info` is plain data; viewing it as bytes is always valid.
-        let bytes = unsafe { core::slice::from_raw_parts_mut(info.as_mut_ptr().cast::<u8>(), 512) };
-        if self.read(bytes)? == 0 {
-            return None;
+        let mut len = size_of_val(&info);
+        // SAFETY: `self.proto` is an open `EFI_FILE_PROTOCOL` while `Boot` lives.
+        let read = unsafe { (*self.proto).read };
+        // SAFETY: `info` is an aligned buffer of `len` bytes.
+        let s = unsafe { read(self.proto, &raw mut len, info.as_mut_ptr().cast()) };
+        if s == SUCCESS {
+            if len == 0 {
+                return None;
+            }
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "stack-local [u64; 64] buffer owned exclusively by next_entry"
+            )]
+            // SAFETY: `info` is plain data and `len <= size_of_val(&info)`.
+            let bytes = unsafe {
+                core::slice::from_raw_parts(info.as_ptr().cast::<u8>(), len.min(size_of_val(&info)))
+            };
+            return crate::logic::firmware::directory_entry(bytes, name);
         }
-        crate::logic::firmware::directory_entry(bytes, name)
+        if s == BUFFER_TOO_SMALL && len > size_of_val(&info) && len <= 65_536 {
+            let words = len.div_ceil(8);
+            let mut big = alloc::vec::Vec::<u64>::new();
+            big.try_reserve_exact(words).ok()?;
+            big.resize(words, 0);
+            let mut big_len = words * 8;
+            // SAFETY: `big` is an 8-byte-aligned buffer of `big_len` bytes.
+            let s2 = unsafe { read(self.proto, &raw mut big_len, big.as_mut_ptr().cast()) };
+            if s2 == SUCCESS && big_len > 0 {
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "heap Vec<u64> owned exclusively by next_entry"
+                )]
+                // SAFETY: `big` is plain data and `big_len <= words * 8`.
+                let bytes = unsafe {
+                    core::slice::from_raw_parts(big.as_ptr().cast::<u8>(), big_len.min(words * 8))
+                };
+                return crate::logic::firmware::directory_entry(bytes, name);
+            }
+        }
+        None
     }
 }
 

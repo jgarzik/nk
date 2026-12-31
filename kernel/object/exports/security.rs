@@ -10,17 +10,20 @@ use core::ffi::c_void;
 use nk_ntabi::status::*;
 
 /// `ObLogSecurityDescriptor` (`ntoskrnl.exe` exports it; the kit's
-/// headers do not declare it): the stored copy of a self-relative
-/// security descriptor, the same copy for the same bytes, with
-/// `ref_bias` references the caller gives up through
-/// [`ObDereferenceSecurityDescriptor`]. The descriptor's length is what
-/// [`RtlLengthSecurityDescriptor`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-rtllengthsecuritydescriptor)
-/// says. Nothing is written without memory
-/// (`STATUS_INSUFFICIENT_RESOURCES`).
+/// headers do not declare it): the stored copy of a security descriptor,
+/// the same copy for the same bytes, with `ref_bias` references the caller
+/// gives up through [`ObDereferenceSecurityDescriptor`].
+///
+/// Self-relative inputs measure the bounding span to the furthest present
+/// part, copy once into pool, and validate the copy before storing; absolute
+/// inputs (e.g. from `tcpip.sys`) are captured, validated, and serialized
+/// into self-relative form before storing. Malformed or concurrently mutated
+/// descriptors fail with `STATUS_INVALID_SECURITY_DESCR`; OOM returns
+/// `STATUS_INSUFFICIENT_RESOURCES`.
 ///
 /// # Safety
-/// `input` points to a self-relative security descriptor; `output`
-/// points to room for a pointer.
+/// `input` points to a readable security descriptor; `output` points to room
+/// for a pointer.
 pub(crate) unsafe extern "C" fn ObLogSecurityDescriptor(
     input: *const c_void,
     output: *mut *mut c_void,
@@ -29,19 +32,58 @@ pub(crate) unsafe extern "C" fn ObLogSecurityDescriptor(
     if input.is_null() || output.is_null() || ref_bias == 0 {
         return STATUS_INVALID_PARAMETER;
     }
-    // SAFETY: caller guarantees `input` points to a self-relative security descriptor.
-    let length = unsafe { crate::security::sd_length_raw(input) } as usize;
-    if length == 0 {
-        return STATUS_INVALID_PARAMETER;
+    // SAFETY: caller guarantees `input` points to a readable security descriptor header.
+    let hdr = unsafe { input.cast::<[u8; 4]>().read_unaligned() };
+    if hdr[0] != crate::lib::security::SECURITY_DESCRIPTOR_REVISION {
+        return STATUS_INVALID_SECURITY_DESCR;
     }
-    // SAFETY: `input` is readable for `length` bytes returned by `RtlLengthSecurityDescriptor`.
-    match unsafe { log(input.cast(), length, ref_bias as usize) } {
-        Some(stored) => {
+    let control = u16::from_le_bytes([hdr[2], hdr[3]]);
+    let stored = if control & crate::lib::security::SE_SELF_RELATIVE != 0 {
+        // SAFETY: caller guarantees `input` points to a self-relative security descriptor.
+        let Some(length) = (unsafe { crate::security::relative_sd_span_raw(input) }) else {
+            return STATUS_INVALID_SECURITY_DESCR;
+        };
+        // SAFETY: `input` is readable for `length` bytes returned by `relative_sd_span_raw`.
+        unsafe { log_validated(input.cast(), length, ref_bias as usize) }
+    } else {
+        // Absolute security descriptor: capture and validate all present parts,
+        // serialize to self-relative form, then store.
+        // SAFETY: caller guarantees `input` points to an absolute security descriptor.
+        let copies = match unsafe {
+            crate::security::Copies::try_of_selected(
+                input.cast(),
+                crate::security::Copies::ALL_PARTS,
+            )
+        } {
+            Ok(c) => c,
+            Err(err) => {
+                let raw = err.as_raw();
+                return if raw == STATUS_INSUFFICIENT_RESOURCES {
+                    raw
+                } else {
+                    STATUS_INVALID_SECURITY_DESCR
+                };
+            }
+        };
+        let parts = copies.parts();
+        let len = parts.relative_length();
+        let Ok(mut buf) = crate::rt::try_vec_with_capacity::<u8>(len) else {
+            return STATUS_INSUFFICIENT_RESOURCES;
+        };
+        buf.resize(len, 0);
+        if parts.write_relative(&mut buf).is_err() {
+            return STATUS_INVALID_SECURITY_DESCR;
+        }
+        // SAFETY: `buf` is a freshly serialized self-relative security descriptor.
+        unsafe { log_validated(buf.as_ptr(), buf.len(), ref_bias as usize) }
+    };
+    match stored {
+        Ok(stored) => {
             // SAFETY: caller guarantees `output` is writable.
             unsafe { output.write_unaligned(stored.cast()) };
             STATUS_SUCCESS
         }
-        None => STATUS_INSUFFICIENT_RESOURCES,
+        Err(status) => status,
     }
 }
 

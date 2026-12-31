@@ -33,7 +33,7 @@ pub(super) use nk_ntabi::status::*;
 const TAG_SYNC_CALL: u32 = u32::from_le_bytes(*b"IoSc");
 
 /// A new IRP for `device`'s stack, in the name of the calling thread,
-/// with the priority hint the pinned kernel gives a built request.
+/// carrying the default `IoPriorityNormal` hint for a built request.
 fn new_request(device: &DevPtr<'_>) -> Option<FreshIrp> {
     let req = FreshIrp::try_new(device.stack_size())?;
     let view = req.as_view();
@@ -87,9 +87,10 @@ unsafe fn direct(request: &DrvIrp<'_>, buffer: *mut c_void, len: u32, operation:
 /// FSD builders share. Null without memory, or if a direct-I/O device's
 /// buffer cannot be locked.
 ///
-/// As in the pinned kernel, a flush, a shutdown, a power and a Plug and
-/// Play request get no buffer; every other gets `buffer` the way the
-/// device asks for (`DO_BUFFERED_IO`, `DO_DIRECT_IO`, neither), `length`
+/// Per WDK `IoBuildSynchronousFsdRequest`/`IoBuildAsynchronousFsdRequest`
+/// documentation, flush, shutdown, power, and PnP requests get no buffer;
+/// every other gets `buffer` the way the device asks for (`DO_BUFFERED_IO`,
+/// `DO_DIRECT_IO`, neither), `length`
 /// as its transfer length and, if `starting_offset` is given, what it
 /// points to as its byte offset.
 ///

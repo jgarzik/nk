@@ -148,10 +148,9 @@ pub(crate) unsafe extern "C" fn FsRtlDeleteKeyFromTunnelCache(cache: *mut TUNNEL
     unsafe { locked(cache, |t| t.delete_key(directory, limits)) };
 }
 
-/// `FsRtlAddToTunnelCacheEx` (exported, not documented in the DDI
-/// reference; `ntfs.sys`): [`FsRtlAddToTunnelCache`] with flags in place
-/// of the key choice, read as the pinned kernel reads them:
-/// [`TUNNEL_FLAG_KEY_SHORT`] keys the entry by its short name, and
+/// `FsRtlAddToTunnelCacheEx` (exported, undocumented; observed from Win10
+/// `ntfs.sys`): [`FsRtlAddToTunnelCache`] with flags in place of the key
+/// choice: [`TUNNEL_FLAG_KEY_SHORT`] keys the entry by its short name, and
 /// [`TUNNEL_FLAG_MATCH_CASE`] replaces only an entry whose key matches in
 /// case too.
 ///
@@ -172,10 +171,10 @@ pub(crate) unsafe extern "C" fn FsRtlAddToTunnelCacheEx(
     }
 }
 
-/// `FsRtlFindInTunnelCacheEx` (exported, not documented in the DDI
-/// reference; `ntfs.sys`): [`FsRtlFindInTunnelCache`] with flags before
-/// the data, as the pinned kernel takes them: [`TUNNEL_FLAG_MATCH_CASE`]
-/// finds only an entry whose key matches `name` in case too.
+/// `FsRtlFindInTunnelCacheEx` (exported, undocumented; observed from Win10
+/// `ntfs.sys`): [`FsRtlFindInTunnelCache`] with flags before the data:
+/// [`TUNNEL_FLAG_MATCH_CASE`] finds only an entry whose key matches `name`
+/// in case too.
 ///
 /// # Safety
 /// As [`FsRtlFindInTunnelCache`].

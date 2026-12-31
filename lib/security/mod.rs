@@ -545,6 +545,40 @@ impl<'a> Parts<'a> {
     }
 }
 
+/// Bounding byte span of a self-relative security descriptor from its header
+/// `control` word and `[owner, group, sacl, dacl]` `(offset, length)` pairs.
+///
+/// Unlike `RtlLengthSecurityDescriptor` (which sums aligned part lengths and
+/// ignores gaps or non-present SACLs sitting in front of another part), this
+/// returns the minimum buffer length starting at byte 0 that contains the
+/// header and every present part, matching `RtlValidRelativeSecurityDescriptor`
+/// on Windows 10 19045.2006. Returns `None` if not self-relative, if any
+/// present offset is `< RELATIVE_HEADER` or unaligned, if a present part has
+/// zero length, or on arithmetic overflow.
+pub fn relative_sd_span(control: u16, parts: [(usize, usize); 4]) -> Option<usize> {
+    if control & SE_SELF_RELATIVE == 0 {
+        return None;
+    }
+    let mut span = RELATIVE_HEADER;
+    for (i, (offset, len)) in parts.into_iter().enumerate() {
+        if i == 2 && control & SE_SACL_PRESENT == 0 {
+            continue;
+        }
+        if i == 3 && control & SE_DACL_PRESENT == 0 {
+            continue;
+        }
+        if offset == 0 {
+            continue;
+        }
+        if offset < RELATIVE_HEADER || offset % 4 != 0 || len == 0 {
+            return None;
+        }
+        let end = offset.checked_add(len)?;
+        span = span.max(end);
+    }
+    Some(span)
+}
+
 /// Read a self-relative descriptor. `None` if a part lies outside the
 /// block or is not what it should be.
 pub fn parse_relative(block: &[u8]) -> Option<Parts<'_>> {
@@ -564,7 +598,10 @@ pub fn parse_relative(block: &[u8]) -> Option<Parts<'_>> {
             }
         }
     };
-    let acl = |field: usize| -> Option<Option<&[u8]>> {
+    let acl = |present: bool, field: usize| -> Option<Option<&[u8]>> {
+        if !present {
+            return Some(None);
+        }
         match offset(field)? {
             0 => Some(None),
             at => {
@@ -577,8 +614,8 @@ pub fn parse_relative(block: &[u8]) -> Option<Parts<'_>> {
         control,
         owner: sid(4)?,
         group: sid(8)?,
-        sacl: acl(12)?,
-        dacl: acl(16)?,
+        sacl: acl(control & SE_SACL_PRESENT != 0, 12)?,
+        dacl: acl(control & SE_DACL_PRESENT != 0, 16)?,
     })
 }
 
@@ -923,10 +960,85 @@ mod tests {
         assert!(parse_relative(&block).is_none());
         block[4] = 20;
         assert!(parse_relative(&block).is_none());
-        // A DACL offset pointing at what is no ACL.
+        // A DACL offset pointing at what is no ACL (when marked present).
+        block[2] |= SE_DACL_PRESENT as u8;
         block[4] = 0;
         block[16] = 24;
         assert!(parse_relative(&block).is_none());
+        // With SE_SACL_PRESENT clear, a non-zero Sacl offset is ignored while
+        // a present DACL placed behind it still parses.
+        let mut gapped = [0u8; 76];
+        gapped[0] = SECURITY_DESCRIPTOR_REVISION;
+        gapped[2..4].copy_from_slice(&(SE_SELF_RELATIVE | SE_DACL_PRESENT).to_le_bytes());
+        gapped[12..16].copy_from_slice(&20u32.to_le_bytes());
+        gapped[16..20].copy_from_slice(&48u32.to_le_bytes());
+        let dacl = empty_acl(28);
+        gapped[48..76].copy_from_slice(&dacl);
+        assert!(valid_relative_sd(&gapped, 0));
+        let parsed = parse_relative(&gapped).unwrap();
+        assert!(parsed.sacl.is_none());
+        assert_eq!(parsed.dacl, Some(dacl.as_slice()));
+    }
+
+    #[test]
+    fn relative_sd_span_covers_gaps_and_rejects_bad_offsets() {
+        let ctrl = SE_SELF_RELATIVE | SE_DACL_PRESENT;
+        // Header only.
+        assert_eq!(relative_sd_span(SE_SELF_RELATIVE, [(0, 0); 4]), Some(20));
+        // Compact owner@20(12) + dacl@32(28) -> 60.
+        assert_eq!(
+            relative_sd_span(ctrl, [(20, 12), (0, 0), (0, 0), (32, 28)]),
+            Some(60)
+        );
+        // Hidden SACL@20 (SE_SACL_PRESENT clear) + DACL@48(28) -> 76.
+        assert_eq!(
+            relative_sd_span(ctrl, [(0, 0), (0, 0), (20, 28), (48, 28)]),
+            Some(76)
+        );
+        // Hidden SACL with bogus offset is ignored when SE_SACL_PRESENT clear.
+        assert_eq!(
+            relative_sd_span(ctrl, [(0, 0), (0, 0), (12, 0), (48, 28)]),
+            Some(76)
+        );
+        // Present SACL@20(28) + non-present DACL -> 48.
+        assert_eq!(
+            relative_sd_span(
+                SE_SELF_RELATIVE | SE_SACL_PRESENT,
+                [(0, 0), (0, 0), (20, 28), (48, 28)]
+            ),
+            Some(48)
+        );
+        // Non-self-relative, offset inside header, unaligned, zero len, overflow.
+        assert_eq!(
+            relative_sd_span(SE_DACL_PRESENT, [(20, 12), (0, 0), (0, 0), (0, 0)]),
+            None
+        );
+        assert_eq!(
+            relative_sd_span(ctrl, [(16, 12), (0, 0), (0, 0), (0, 0)]),
+            None
+        );
+        assert_eq!(
+            relative_sd_span(ctrl, [(22, 12), (0, 0), (0, 0), (0, 0)]),
+            None
+        );
+        assert_eq!(
+            relative_sd_span(ctrl, [(20, 0), (0, 0), (0, 0), (0, 0)]),
+            None
+        );
+        assert_eq!(
+            relative_sd_span(ctrl, [(usize::MAX - 3, 12), (0, 0), (0, 0), (0, 0)]),
+            None
+        );
+        // Large `len` near `usize::MAX` must not overflow or wrap, and an
+        // unaligned `AclSize` must not round past the caller's buffer end.
+        assert_eq!(
+            relative_sd_span(ctrl, [(20, usize::MAX - 1), (0, 0), (0, 0), (0, 0)]),
+            None
+        );
+        assert_eq!(
+            relative_sd_span(ctrl, [(0, 0), (0, 0), (0, 0), (20, 10)]),
+            Some(30)
+        );
     }
 
     #[test]

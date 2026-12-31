@@ -1,0 +1,7 @@
+# The loader skips stripping write permission from the direct-map alias of
+# non-writable kernel sections (.text, .rodata), leaving RW aliases of kernel
+# code in HHDM.
+scenario: x86_64
+fails: mm.direct-ro-nx
+file: boot/main.rs
+remove:                 protect_direct_ro(&mut t, pa.raw(), 1)?;

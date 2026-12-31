@@ -15,8 +15,8 @@ use nk_ntabi::status::{NTSTATUS, STATUS_INVALID_PARAMETER, STATUS_NOT_FOUND, STA
 /// x86-64; `acpi.sys` asks for each processor the firmware lists), it
 /// says the same and gives the processor's number, or
 /// `STATUS_NOT_FOUND` if no running processor has the identifier. Any
-/// other kind of target is `STATUS_INVALID_PARAMETER`. All as the
-/// pinned kernel does on a machine in physical mode.
+/// other kind of target is `STATUS_INVALID_PARAMETER` (physical-mode APIC
+/// routing; unmeasured kernel-only contract, see `doc/BUGS.md`).
 ///
 /// # Safety
 /// `information` points to 24 writable bytes.

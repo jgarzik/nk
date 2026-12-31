@@ -19,7 +19,7 @@ use nk_ntabi::status::*;
 /// the power source and the state of the console's display) is told once, soon,
 /// from a worker thread; one that has none is registered and never told. A
 /// setting that belongs to a session is refused with
-/// `STATUS_INVALID_PARAMETER`, as by the pinned kernel.
+/// `STATUS_INVALID_PARAMETER` (per WDK `PoRegisterPowerSettingCallback`).
 ///
 /// Partial: NK's settings never change, and the settings of a power
 /// scheme never get a value.

@@ -86,6 +86,18 @@ class UnwindAuditTests(unittest.TestCase):
     def test_wrapper_regex_excludes_outer_wrapper_but_not_run_or_undo(self):
         self.assertIsNotNone(ua.WRAPPER_RE.search("kcore::seh::drop_on_unwind"))
         self.assertIsNotNone(ua.WRAPPER_RE.search("kcore::seh::drop_on_unwind::<Foo, Bar>"))
+        self.assertIsNotNone(ua.WRAPPER_RE.search("kcore::seh::drop_on_unwind_preserving_user"))
+        self.assertIsNotNone(ua.WRAPPER_RE.search("kcore::seh::drop_on_unwind_with::<Foo, Bar>"))
+        self.assertIsNone(
+            ua.WRAPPER_RE.search(
+                "kcore::seh::drop_on_unwind_with::run::<Foo, rtl::counted::from_narrow::{closure#0}>"
+            )
+        )
+        self.assertIsNone(
+            ua.WRAPPER_RE.search(
+                "kcore::seh::drop_on_unwind_with::undo::<core::cell::Cell<Option<PoolBlock>>>"
+            )
+        )
         self.assertIsNotNone(ua.WRAPPER_RE.search("kcore::seh::with_undo::<Foo>"))
         self.assertIsNotNone(ua.WRAPPER_RE.search("kcore::seh::system_service::<Foo>"))
         self.assertIsNone(

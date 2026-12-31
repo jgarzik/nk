@@ -74,48 +74,53 @@ pub(crate) unsafe extern "C" fn RtlDowncaseUnicodeString(
     // SAFETY: caller guarantees `source` points to a valid `UNICODE_STRING`.
     let from = unsafe { Wide::of(source) };
     let length = from.byte_len();
-    let to = if allocate != 0 {
-        let to = buffer(usize::from(length)).cast::<u16>();
-        if to.is_null() {
-            return STATUS_NO_MEMORY;
+    let convert = |to: *mut u16| {
+        for at in 0..from.len() {
+            let ch = downcase_unicode_char(from.unit(at));
+            // SAFETY: `to` holds at least `from.len()` writable `u16` units;
+            // reading each unit before writing allows `source` == `destination`.
+            unsafe { to.wrapping_add(at).write_unaligned(ch) };
         }
-        let max_slot = destination
-            .wrapping_byte_add(offset_of!(UNICODE_STRING, MaximumLength))
+        let len_slot = destination
+            .wrapping_byte_add(offset_of!(UNICODE_STRING, Length))
             .cast::<u16>();
         // SAFETY: caller guarantees `destination` is writable.
-        unsafe { max_slot.write_unaligned(length) };
-        let buf_slot = destination
-            .wrapping_byte_add(offset_of!(UNICODE_STRING, Buffer))
-            .cast::<*mut u16>();
-        // SAFETY: caller guarantees `destination` is writable.
-        unsafe { buf_slot.write_unaligned(to) };
-        to
-    } else {
-        let max_slot = destination
-            .wrapping_byte_add(offset_of!(UNICODE_STRING, MaximumLength))
-            .cast::<u16>();
-        // SAFETY: caller guarantees `destination` points to a valid `UNICODE_STRING`.
-        let maximum = unsafe { max_slot.read_unaligned() };
-        if crate::lib::rtl::upcase::upcase_string_length(length, maximum).is_none() {
-            return STATUS_BUFFER_OVERFLOW;
-        }
-        let buf_slot = destination
-            .wrapping_byte_add(offset_of!(UNICODE_STRING, Buffer))
-            .cast::<*mut u16>();
-        // SAFETY: caller guarantees `destination` points to a valid `UNICODE_STRING`.
-        unsafe { buf_slot.read_unaligned() }
+        unsafe { len_slot.write_unaligned(length) };
     };
-    for at in 0..from.len() {
-        let ch = downcase_unicode_char(from.unit(at));
-        // SAFETY: `to` holds at least `from.len()` writable `u16` units; each unit
-        // is read before writing the same index so `source` and `destination` may alias.
-        unsafe { to.wrapping_add(at).write_unaligned(ch) };
+    if allocate != 0 {
+        return with_allocated_buffer(usize::from(length), |raw| {
+            let to = raw.cast::<u16>();
+            // Populate `to` before writing `destination.Buffer` so a source
+            // fault never leaves a dangling pointer in `destination`.
+            convert(to);
+            let max_slot = destination
+                .wrapping_byte_add(offset_of!(UNICODE_STRING, MaximumLength))
+                .cast::<u16>();
+            // SAFETY: caller guarantees `destination` is writable.
+            unsafe { max_slot.write_unaligned(length) };
+            let buf_slot = destination
+                .wrapping_byte_add(offset_of!(UNICODE_STRING, Buffer))
+                .cast::<*mut u16>();
+            // SAFETY: caller guarantees `destination` is writable.
+            unsafe { buf_slot.write_unaligned(to) };
+            (true, STATUS_SUCCESS)
+        })
+        .unwrap_or(STATUS_NO_MEMORY);
     }
-    let len_slot = destination
-        .wrapping_byte_add(offset_of!(UNICODE_STRING, Length))
+    let max_slot = destination
+        .wrapping_byte_add(offset_of!(UNICODE_STRING, MaximumLength))
         .cast::<u16>();
-    // SAFETY: caller guarantees `destination` is writable.
-    unsafe { len_slot.write_unaligned(length) };
+    // SAFETY: caller guarantees `destination` points to a valid `UNICODE_STRING`.
+    let maximum = unsafe { max_slot.read_unaligned() };
+    if crate::lib::rtl::upcase::upcase_string_length(length, maximum).is_none() {
+        return STATUS_BUFFER_OVERFLOW;
+    }
+    let buf_slot = destination
+        .wrapping_byte_add(offset_of!(UNICODE_STRING, Buffer))
+        .cast::<*mut u16>();
+    // SAFETY: caller guarantees `destination` points to a valid `UNICODE_STRING`.
+    let to = unsafe { buf_slot.read_unaligned() };
+    convert(to);
     STATUS_SUCCESS
 }
 
@@ -136,48 +141,53 @@ pub(crate) unsafe extern "C" fn RtlUpcaseUnicodeString(
     // SAFETY: caller guarantees `source` points to a valid `UNICODE_STRING`.
     let from = unsafe { Wide::of(source) };
     let length = from.byte_len();
-    let to = if allocate != 0 {
-        let to = buffer(usize::from(length)).cast::<u16>();
-        if to.is_null() {
-            return STATUS_NO_MEMORY;
+    let convert = |to: *mut u16| {
+        for at in 0..from.len() {
+            let ch = crate::lib::rtl::upcase_char(from.unit(at));
+            // SAFETY: `to` holds at least `from.len()` writable `u16` units;
+            // reading each unit before writing allows `source` == `destination`.
+            unsafe { to.wrapping_add(at).write_unaligned(ch) };
         }
-        let max_slot = destination
-            .wrapping_byte_add(offset_of!(UNICODE_STRING, MaximumLength))
+        let len_slot = destination
+            .wrapping_byte_add(offset_of!(UNICODE_STRING, Length))
             .cast::<u16>();
         // SAFETY: caller guarantees `destination` is writable.
-        unsafe { max_slot.write_unaligned(length) };
-        let buf_slot = destination
-            .wrapping_byte_add(offset_of!(UNICODE_STRING, Buffer))
-            .cast::<*mut u16>();
-        // SAFETY: caller guarantees `destination` is writable.
-        unsafe { buf_slot.write_unaligned(to) };
-        to
-    } else {
-        let max_slot = destination
-            .wrapping_byte_add(offset_of!(UNICODE_STRING, MaximumLength))
-            .cast::<u16>();
-        // SAFETY: caller guarantees `destination` points to a valid `UNICODE_STRING`.
-        let maximum = unsafe { max_slot.read_unaligned() };
-        if crate::lib::rtl::upcase::upcase_string_length(length, maximum).is_none() {
-            return STATUS_BUFFER_OVERFLOW;
-        }
-        let buf_slot = destination
-            .wrapping_byte_add(offset_of!(UNICODE_STRING, Buffer))
-            .cast::<*mut u16>();
-        // SAFETY: caller guarantees `destination` points to a valid `UNICODE_STRING`.
-        unsafe { buf_slot.read_unaligned() }
+        unsafe { len_slot.write_unaligned(length) };
     };
-    for at in 0..from.len() {
-        let ch = crate::lib::rtl::upcase_char(from.unit(at));
-        // SAFETY: `to` holds at least `from.len()` writable `u16` units; each unit
-        // is read before writing the same index so `source` and `destination` may alias.
-        unsafe { to.wrapping_add(at).write_unaligned(ch) };
+    if allocate != 0 {
+        return with_allocated_buffer(usize::from(length), |raw| {
+            let to = raw.cast::<u16>();
+            // Populate `to` before writing `destination.Buffer` so a source
+            // fault never leaves a dangling pointer in `destination`.
+            convert(to);
+            let max_slot = destination
+                .wrapping_byte_add(offset_of!(UNICODE_STRING, MaximumLength))
+                .cast::<u16>();
+            // SAFETY: caller guarantees `destination` is writable.
+            unsafe { max_slot.write_unaligned(length) };
+            let buf_slot = destination
+                .wrapping_byte_add(offset_of!(UNICODE_STRING, Buffer))
+                .cast::<*mut u16>();
+            // SAFETY: caller guarantees `destination` is writable.
+            unsafe { buf_slot.write_unaligned(to) };
+            (true, STATUS_SUCCESS)
+        })
+        .unwrap_or(STATUS_NO_MEMORY);
     }
-    let len_slot = destination
-        .wrapping_byte_add(offset_of!(UNICODE_STRING, Length))
+    let max_slot = destination
+        .wrapping_byte_add(offset_of!(UNICODE_STRING, MaximumLength))
         .cast::<u16>();
-    // SAFETY: caller guarantees `destination` is writable.
-    unsafe { len_slot.write_unaligned(length) };
+    // SAFETY: caller guarantees `destination` points to a valid `UNICODE_STRING`.
+    let maximum = unsafe { max_slot.read_unaligned() };
+    if crate::lib::rtl::upcase::upcase_string_length(length, maximum).is_none() {
+        return STATUS_BUFFER_OVERFLOW;
+    }
+    let buf_slot = destination
+        .wrapping_byte_add(offset_of!(UNICODE_STRING, Buffer))
+        .cast::<*mut u16>();
+    // SAFETY: caller guarantees `destination` points to a valid `UNICODE_STRING`.
+    let to = unsafe { buf_slot.read_unaligned() };
+    convert(to);
     STATUS_SUCCESS
 }
 
@@ -263,50 +273,53 @@ pub(crate) unsafe extern "C" fn RtlUnicodeStringToAnsiString(
     // SAFETY: caller guarantees `source` points to a valid `UNICODE_STRING`.
     let from = unsafe { Wide::of(source) };
     let (whole, needed) = codepage::unicode_to_ansi_lengths(from.byte_len());
-    let (to, length, all) = if allocate != 0 {
-        let to = buffer(usize::from(needed));
-        if to.is_null() {
-            return STATUS_NO_MEMORY;
+    let write_ansi = |to: *mut u8, length: u16| {
+        for at in 0..usize::from(length) {
+            let byte = ANSI_1252.encode(from.unit(at));
+            // SAFETY: `to` is writable for at least `length + 1` bytes.
+            unsafe { to.wrapping_add(at).write(byte) };
         }
-        let max_slot = destination
-            .wrapping_byte_add(offset_of!(ANSI_STRING, MaximumLength))
+        // SAFETY: `to` has room for the trailing NUL byte at `length`.
+        unsafe { to.wrapping_add(usize::from(length)).write(0) };
+        let len_slot = destination
+            .wrapping_byte_add(offset_of!(ANSI_STRING, Length))
             .cast::<u16>();
         // SAFETY: caller guarantees `destination` is writable.
-        unsafe { max_slot.write_unaligned(needed) };
-        let buf_slot = destination
-            .wrapping_byte_add(offset_of!(ANSI_STRING, Buffer))
-            .cast::<*mut u8>();
-        // SAFETY: caller guarantees `destination` is writable.
-        unsafe { buf_slot.write_unaligned(to) };
-        (to, whole, true)
-    } else {
-        let max_slot = destination
-            .wrapping_byte_add(offset_of!(ANSI_STRING, MaximumLength))
-            .cast::<u16>();
-        // SAFETY: caller guarantees `destination` points to a valid `ANSI_STRING`.
-        let maximum = unsafe { max_slot.read_unaligned() };
-        let Some((length, all)) = codepage::unicode_to_ansi_stored(from.byte_len(), maximum) else {
-            return STATUS_BUFFER_OVERFLOW;
-        };
-        let buf_slot = destination
-            .wrapping_byte_add(offset_of!(ANSI_STRING, Buffer))
-            .cast::<*mut u8>();
-        // SAFETY: caller guarantees `destination` points to a valid `ANSI_STRING`.
-        let buf = unsafe { buf_slot.read_unaligned() };
-        (buf, length, all)
+        unsafe { len_slot.write_unaligned(length) };
     };
-    for at in 0..usize::from(length) {
-        let byte = ANSI_1252.encode(from.unit(at));
-        // SAFETY: `to` is writable for at least `length + 1` bytes.
-        unsafe { to.wrapping_add(at).write(byte) };
+    if allocate != 0 {
+        return with_allocated_buffer(usize::from(needed), |to| {
+            // Populate `to` before writing `destination.Buffer` so a source
+            // fault never leaves a dangling pointer in `destination`.
+            write_ansi(to, whole);
+            let max_slot = destination
+                .wrapping_byte_add(offset_of!(ANSI_STRING, MaximumLength))
+                .cast::<u16>();
+            // SAFETY: caller guarantees `destination` is writable.
+            unsafe { max_slot.write_unaligned(needed) };
+            let buf_slot = destination
+                .wrapping_byte_add(offset_of!(ANSI_STRING, Buffer))
+                .cast::<*mut u8>();
+            // SAFETY: caller guarantees `destination` is writable.
+            unsafe { buf_slot.write_unaligned(to) };
+            (true, STATUS_SUCCESS)
+        })
+        .unwrap_or(STATUS_NO_MEMORY);
     }
-    // SAFETY: `to` has room for the trailing NUL byte at `length`.
-    unsafe { to.wrapping_add(usize::from(length)).write(0) };
-    let len_slot = destination
-        .wrapping_byte_add(offset_of!(ANSI_STRING, Length))
+    let max_slot = destination
+        .wrapping_byte_add(offset_of!(ANSI_STRING, MaximumLength))
         .cast::<u16>();
-    // SAFETY: caller guarantees `destination` is writable.
-    unsafe { len_slot.write_unaligned(length) };
+    // SAFETY: caller guarantees `destination` points to a valid `ANSI_STRING`.
+    let maximum = unsafe { max_slot.read_unaligned() };
+    let Some((length, all)) = codepage::unicode_to_ansi_stored(from.byte_len(), maximum) else {
+        return STATUS_BUFFER_OVERFLOW;
+    };
+    let buf_slot = destination
+        .wrapping_byte_add(offset_of!(ANSI_STRING, Buffer))
+        .cast::<*mut u8>();
+    // SAFETY: caller guarantees `destination` points to a valid `ANSI_STRING`.
+    let buf = unsafe { buf_slot.read_unaligned() };
+    write_ansi(buf, length);
     if all {
         STATUS_SUCCESS
     } else {

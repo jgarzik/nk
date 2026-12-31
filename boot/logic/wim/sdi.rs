@@ -136,3 +136,50 @@ pub fn patch_wim_size(sdi_buf: &mut [u8], wim_size: u64) -> Result<(), SdiError>
     sdi_buf[size_off..size_off + 8].copy_from_slice(&wim_size.to_le_bytes());
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::vec;
+
+    fn make_sdi(
+        part_off: u64,
+        part_sz: u64,
+        wim_off: u64,
+        total_len: usize,
+    ) -> alloc::vec::Vec<u8> {
+        let mut buf = vec![0u8; total_len];
+        buf[..8].copy_from_slice(SDI_MAGIC);
+        let e0 = SDI_TOC_OFFSET;
+        buf[e0..e0 + 4].copy_from_slice(b"PART");
+        buf[e0 + 16..e0 + 24].copy_from_slice(&part_off.to_le_bytes());
+        buf[e0 + 24..e0 + 32].copy_from_slice(&part_sz.to_le_bytes());
+        let e1 = SDI_TOC_OFFSET + SDI_TOC_ENTRY_SIZE;
+        buf[e1..e1 + 3].copy_from_slice(b"WIM");
+        buf[e1 + 16..e1 + 24].copy_from_slice(&wim_off.to_le_bytes());
+        buf
+    }
+
+    #[test]
+    fn sdi_bounds_overflow_and_patch_validation() {
+        assert_eq!(find_blob(&[0u8; 64], b"PART"), Err(SdiError::TooSmall));
+        let mut bad_magic = vec![0u8; 0x1000];
+        bad_magic[..8].copy_from_slice(b"NOPE0000");
+        assert_eq!(find_blob(&bad_magic, b"PART"), Err(SdiError::BadMagic));
+
+        let mut no_part = vec![0u8; 0x1000];
+        no_part[..8].copy_from_slice(SDI_MAGIC);
+        assert_eq!(find_blob(&no_part, b"PART"), Err(SdiError::MissingPart));
+        assert_eq!(find_blob(&no_part, b"WIM"), Err(SdiError::MissingWimSlot));
+
+        // Overflow in `part.offset + part.size` and `wim.offset + wim_size`.
+        let ovf_part = make_sdi(u64::MAX - 8, 16, 0x2000, 0x3000);
+        assert_eq!(plan_sdi_wim(&ovf_part, 0x1000), Err(SdiError::OutOfBounds));
+        let mut ok = make_sdi(0x1000, 0x1000, 0x2000, 0x3000);
+        assert_eq!(plan_sdi_wim(&ok, u64::MAX), Err(SdiError::OutOfBounds));
+        let plan = plan_sdi_wim(&ok, 0x4000).unwrap();
+        assert_eq!(plan.total_size, 0x6000);
+        patch_wim_size(&mut ok, 0x4000).unwrap();
+        assert_eq!(find_blob(&ok, b"WIM").unwrap().size, 0x4000);
+    }
+}

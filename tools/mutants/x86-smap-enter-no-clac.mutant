@@ -1,0 +1,6 @@
+# x86-64 smap_enter omits `clac`, leaving RFLAGS.AC open when an armed NK
+# export enters from a driver caller.
+scenario: x86_64
+fails: seh.probe
+file: kernel/arch/x86_64/mod.rs
+remove:             "clac",

@@ -624,9 +624,9 @@ fn pagefile_proof() -> Result<(), &'static str> {
     use core::ffi::c_void;
     use nk_ntabi::io::UNICODE_STRING;
 
-    const PF_MIN: i64 = 8 * 1024 * 1024;
-    const PF_MAX: i64 = 16 * 1024 * 1024;
-    const TEST_PAGES: usize = 1024; // 4 MiB
+    const PF_MIN: i64 = 2 * 1024 * 1024;
+    const PF_MAX: i64 = 8 * 1024 * 1024;
+    const TEST_PAGES: usize = 1024; // 4 MiB (> PF_MIN, forces dynamic growth)
     const TEST_BYTES: usize = TEST_PAGES * memory::PAGE_SIZE;
 
     let mut path_u16: alloc::vec::Vec<u16> = "\\??\\C:\\PAGEFILE.SYS".encode_utf16().collect();
@@ -698,6 +698,7 @@ fn pagefile_proof() -> Result<(), &'static str> {
         let space = proc_ref
             .space()
             .ok_or("user process has no address space")?;
+        let initial_pf_pages = memory::pagefile::total_pages();
         let free_before = memory::free_frame_count();
         let swapped = memory::trim::swap_out_space(space, TEST_PAGES, true);
         let free_after = memory::free_frame_count();
@@ -708,6 +709,12 @@ fn pagefile_proof() -> Result<(), &'static str> {
             || out_cnt < TEST_PAGES as u64
         {
             return Err("swap_out_space did not swap all 1024 pages to pagefile");
+        }
+        if pf_stats.total_pages <= initial_pf_pages
+            || memory::pagefile::total_pages() != pf_stats.total_pages
+            || pf_stats.total_pages > (PF_MAX as u64 / memory::PAGE_SIZE as u64) - 1
+        {
+            return Err("pagefile did not dynamically grow within [min, max]");
         }
         if free_after < free_before + (TEST_PAGES as u64 / 2) {
             return Err("swap_out_space did not reclaim physical frames");

@@ -290,10 +290,10 @@ unsafe fn is_device(object: *mut c_void) -> bool {
     unsafe { object.cast::<i16>().read() == nk_ntabi::io::IO_TYPE_DEVICE }
 }
 
-/// `IO_WORKITEM.Type`, as the pinned kernel sets it: an item is made
-/// (`IoInitializeWorkItem`) as one whose routine is handed the item
-/// itself, and `IoQueueWorkItem` turns it into one whose routine is
-/// not. `IoQueueWorkItemEx` leaves the type as it finds it.
+/// `IO_WORKITEM.Type` values (`ntkrnlmp.pdb` `_IO_WORKITEM`): an item is
+/// initialized (`IoInitializeWorkItem`) as one whose routine receives the
+/// item itself, and `IoQueueWorkItem` switches it to the non-Ex form.
+/// `IoQueueWorkItemEx` leaves the type as it finds it.
 pub(super) const ITEM_ROUTINE_EX: u32 = 1;
 pub(super) const ITEM_ROUTINE: u32 = 0;
 

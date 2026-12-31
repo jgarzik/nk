@@ -285,8 +285,8 @@ use adapter::{Driver, EntryId};
 /// Give an entry back to the pool. One added with the flag 0x10 gives
 /// up its share of its user data, a pool block of the driver's that
 /// starts with a count of the entries pointing to it, and frees the
-/// block with the last share: what the pinned kernel does
-/// (`RtlpFreeRangeListEntry`).
+/// block with the last share (per WDK `RTL_RANGE_LIST` / `pci.sys` usage;
+/// `RtlpFreeRangeListEntry` in `ntkrnlmp.pdb`).
 ///
 /// # Safety
 /// `entry` must be a live, unlinked pool block allocated by [`Driver`] and

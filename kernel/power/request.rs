@@ -1,9 +1,9 @@
 //! The power requests a driver asks the power manager to make, and the
 //! power state a driver records for its device.
 //!
-//! A request made here is built as the pinned kernel builds one
-//! (`PopRequestPowerIrp`, `PopAllocateIrp`): an IRP with one stack
-//! location more than the stack is deep. The topmost location is the
+//! A power IRP (`PoRequestPowerIrp`, WDK `wdm.h`; `PopRequestPowerIrp` /
+//! `PopAllocateIrp` in `ntkrnlmp.pdb`) is built with one extra stack
+//! location above the target device's stack depth. The topmost location is the
 //! power manager's own and holds its record of the request; the
 //! location below it carries the request and the power manager's
 //! completion routine, which calls the driver's completion function,
@@ -211,8 +211,8 @@ pub(super) fn with_wait_wake<R>(request_addr: usize, f: impl FnOnce(&mut bool) -
     None
 }
 
-/// The flags of a device the pinned kernel accepts for the platform's
-/// low-power idle state.
+/// Six defined directed-DRIPS device flags (`PoDirectedDrips*`, WDK
+/// `wdm.h`; unmeasured kernel-only contract, `doc/BUGS.md`).
 const DRIPS_DEFINED: u32 = 0x3F;
 
 /// Record Directed DRIPS flags on `dev`.

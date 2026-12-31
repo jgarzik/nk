@@ -50,6 +50,51 @@ pub(crate) fn stored() -> usize {
     STORE.lock().len()
 }
 
+/// Like [`log`], but validates the copied self-relative security descriptor
+/// inside the freshly owned pool block before inserting it into `STORE`.
+/// Rejects malformed or concurrently mutated descriptors with
+/// `STATUS_INVALID_SECURITY_DESCR` so no out-of-bounds descriptor can ever
+/// enter the shared store.
+///
+/// # Safety
+/// `descriptor` points to `length` readable bytes.
+pub(super) unsafe fn log_validated(
+    descriptor: *const u8,
+    length: usize,
+    bias: usize,
+) -> Result<*mut u8, NTSTATUS> {
+    if length < crate::lib::security::RELATIVE_HEADER || bias == 0 || bias > isize::MAX as usize {
+        return Err(STATUS_INVALID_PARAMETER);
+    }
+    let Some(total) = size_of::<Entry>().checked_add(length) else {
+        return Err(STATUS_INVALID_SECURITY_DESCR);
+    };
+    let Ok(mut block_owner) = pool::PoolBlock::try_alloc(total, TAG) else {
+        return Err(STATUS_INSUFFICIENT_RESOURCES);
+    };
+    let block = block_owner.as_mut_ptr().cast::<Entry>();
+    let copy = Entry::descriptor(block);
+    // SAFETY: `copy` points to `length` writable bytes in fresh `block`;
+    // `descriptor` is readable for `length` bytes.
+    unsafe { crate::arch::bytes::copy(copy, descriptor, length) };
+    // SAFETY: `copy` was just initialized with `length` bytes and is uniquely owned.
+    let h = unsafe { crate::foreign::ForeignSlice::from_raw(copy, length) }
+        .map_or_else(|| hash_iter([]), |v| hash_iter(v.iter()));
+    // SAFETY: `block` is a fresh 16-byte-aligned pool allocation sized for `Entry` + `length`.
+    unsafe { block.write(Entry::new(h, length, bias as isize)) };
+    // SAFETY: `block_owner` is uniquely owned and initialized for `length` bytes.
+    let copied = unsafe { Entry::descriptor_bytes(copy) };
+    if !crate::lib::security::valid_relative_sd(copied, 0) {
+        return Err(STATUS_INVALID_SECURITY_DESCR);
+    }
+    // SAFETY: `block` holds a validated `Entry` followed by `length` descriptor bytes.
+    let stored = unsafe { STORE.lock().log(block, bias) };
+    if stored == block {
+        let _ = block_owner.into_raw();
+    }
+    Ok(Entry::descriptor(stored))
+}
+
 /// The stored copy of the `length` bytes at `descriptor`, with `bias`
 /// references for the caller; `None` without memory. The bytes are
 /// read once, into the block that becomes the stored copy if there is
@@ -562,6 +607,111 @@ mod embedded_tests {
         if stored() != entries || pool::usage().blocks != blocks {
             return Err("the store kept a descriptor nothing refers to");
         }
+        // A valid self-relative descriptor with a hidden SACL (`SE_SACL_PRESENT`
+        // clear) and a DACL placed behind it must be logged up to the furthest
+        // referenced part, not truncated to the sum of present part lengths.
+        {
+            let mut gapped = alloc::vec![0u8; 76];
+            gapped[0] = 1;
+            gapped[2..4].copy_from_slice(&(0x8004u16).to_le_bytes()); // SELF_RELATIVE | DACL_PRESENT
+            gapped[12..16].copy_from_slice(&20u32.to_le_bytes()); // Sacl offset (not present)
+            gapped[16..20].copy_from_slice(&48u32.to_le_bytes()); // Dacl offset
+            for (at, ace_type) in [(20usize, 2u8), (48usize, 0u8)] {
+                gapped[at] = 2; // ACL_REVISION
+                gapped[at + 2..at + 4].copy_from_slice(&28u16.to_le_bytes());
+                gapped[at + 4..at + 6].copy_from_slice(&1u16.to_le_bytes());
+                gapped[at + 8] = ace_type;
+                gapped[at + 10..at + 12].copy_from_slice(&20u16.to_le_bytes());
+                gapped[at + 12..at + 16].copy_from_slice(&0x1Fu32.to_le_bytes());
+                gapped[at + 16..at + 28]
+                    .copy_from_slice(&crate::lib::security::token::LOCAL_SYSTEM);
+            }
+            let logged_gap = logged(&gapped, 1);
+            if logged_gap.is_null() {
+                return Err("ObLogSecurityDescriptor refused a valid gapped descriptor");
+            }
+            // SAFETY: `logged_gap` is an immutable stored descriptor we hold 1 ref to.
+            let gap_slice = unsafe { Entry::descriptor_bytes(logged_gap) };
+            let gap_ok = gap_slice.len() == gapped.len()
+                && gap_slice == &gapped[..]
+                && crate::lib::security::valid_relative_sd(gap_slice, 0)
+                && crate::lib::security::parse_relative(gap_slice).is_some();
+            // SAFETY: releases the reference acquired above.
+            unsafe {
+                crate::object::exports::ObDereferenceSecurityDescriptor(logged_gap.cast(), 1)
+            };
+            if !gap_ok {
+                return Err("ObLogSecurityDescriptor truncated a gapped self-relative descriptor");
+            }
+            // An absolute security descriptor (as passed by `tcpip.sys`) is
+            // converted into a validated self-relative stored descriptor.
+            let abs_owner = crate::lib::security::token::LOCAL_SYSTEM;
+            let abs = nk_ntabi::se::SECURITY_DESCRIPTOR {
+                Revision: 1,
+                Sbz1: 0,
+                Control: crate::lib::security::SE_DACL_PRESENT,
+                Owner: abs_owner.as_ptr().cast_mut().cast(),
+                Group: core::ptr::null_mut(),
+                Sacl: core::ptr::null_mut(),
+                Dacl: core::ptr::null_mut(),
+            };
+            let mut abs_stored = core::ptr::null_mut();
+            // SAFETY: `abs` is a valid absolute security descriptor on the stack.
+            let abs_st = unsafe {
+                crate::object::exports::ObLogSecurityDescriptor(
+                    (&raw const abs).cast(),
+                    &raw mut abs_stored,
+                    1,
+                )
+            };
+            if abs_st != STATUS_SUCCESS || abs_stored.is_null() {
+                return Err("ObLogSecurityDescriptor refused a valid absolute descriptor");
+            }
+            // SAFETY: `abs_stored` is an immutable stored descriptor we hold 1 ref to.
+            let abs_slice = unsafe { Entry::descriptor_bytes(abs_stored.cast()) };
+            let abs_ok = crate::lib::security::valid_relative_sd(abs_slice, 0)
+                && crate::lib::security::parse_relative(abs_slice)
+                    .is_some_and(|p| p.owner() == Some(&abs_owner[..]));
+            // SAFETY: releases the reference acquired above.
+            unsafe {
+                crate::object::exports::ObDereferenceSecurityDescriptor(abs_stored, 1);
+            }
+            if !abs_ok {
+                return Err("ObLogSecurityDescriptor did not normalize absolute descriptor");
+            }
+            // Malformed descriptors (bad revision, offset inside header,
+            // unaligned offset, and corrupt ACL with AceCount=1 in an 8-byte ACL)
+            // must be rejected without leaking or inserting into STORE.
+            let mut bad_rev = first.clone();
+            bad_rev[0] = 2;
+            let mut bad_off = alloc::vec![0u8; 40];
+            bad_off[0] = 1;
+            bad_off[2..4].copy_from_slice(&0x8000u16.to_le_bytes());
+            bad_off[4..8].copy_from_slice(&16u32.to_le_bytes());
+            let mut unaligned = alloc::vec![0u8; 36];
+            unaligned[0] = 1;
+            unaligned[2..4].copy_from_slice(&0x8000u16.to_le_bytes());
+            unaligned[4..8].copy_from_slice(&22u32.to_le_bytes());
+            unaligned[22..34].copy_from_slice(&crate::lib::security::token::LOCAL_SYSTEM);
+            let mut corrupt_acl = alloc::vec![0u8; 28];
+            corrupt_acl[0] = 1;
+            corrupt_acl[2..4].copy_from_slice(&0x8004u16.to_le_bytes());
+            corrupt_acl[16..20].copy_from_slice(&20u32.to_le_bytes());
+            corrupt_acl[20] = 2; // ACL_REVISION
+            corrupt_acl[22..24].copy_from_slice(&8u16.to_le_bytes()); // AclSize=8
+            corrupt_acl[24..26].copy_from_slice(&1u16.to_le_bytes()); // AceCount=1 (overflows AclSize)
+            for bad in [&bad_rev, &bad_off, &unaligned, &corrupt_acl] {
+                let p = logged(bad, 1);
+                if !p.is_null() {
+                    // SAFETY: clean up unexpected stored descriptor before reporting failure.
+                    unsafe { crate::object::exports::ObDereferenceSecurityDescriptor(p.cast(), 1) };
+                    return Err("ObLogSecurityDescriptor accepted a malformed descriptor");
+                }
+            }
+        }
+        if stored() != entries || pool::usage().blocks != blocks {
+            return Err("rejected descriptors leaked entries or pool blocks");
+        }
         Ok(4)
     }
 
@@ -623,6 +773,72 @@ mod embedded_tests {
         }
         if stored() != entries || pool::usage().blocks != blocks {
             return Err("descriptors logged on several processors were left in the store");
+        }
+        // Concurrent TOCTOU check: one thread flips an owner offset between
+        // valid (20) and corrupt (16, inside the header) while another logs it;
+        // every stored descriptor returned must pass post-copy validation.
+        static TOCTOU_STOP: core::sync::atomic::AtomicBool =
+            core::sync::atomic::AtomicBool::new(false);
+        static TOCTOU_BUF: core::sync::atomic::AtomicPtr<u8> =
+            core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+        fn mutator(_: usize) {
+            let base = TOCTOU_BUF.load(Ordering::Acquire);
+            // SAFETY: `base` points to the 32-byte owner-only SD kept live until settle.
+            let off_slot =
+                unsafe { &*base.wrapping_add(4).cast::<core::sync::atomic::AtomicU32>() };
+            let mut toggle = false;
+            while !TOCTOU_STOP.load(Ordering::Acquire) {
+                off_slot.store(if toggle { 20 } else { 16 }, Ordering::Relaxed);
+                toggle = !toggle;
+            }
+        }
+        let mut toctou_sd = owned_by(&crate::lib::security::token::LOCAL_SYSTEM)?;
+        // Keep raw pointer without forming `&[u8]` while `mutator` writes atomically.
+        let toctou_ptr = toctou_sd.as_mut_ptr();
+        TOCTOU_BUF.store(toctou_ptr, Ordering::Release);
+        TOCTOU_STOP.store(false, Ordering::Release);
+        let tb = thread::count();
+        let made_mut = thread::create_on_cpu(
+            mutator,
+            0,
+            thread::NORMAL_PRIORITY,
+            if processors > 1 { 1 } else { 0 },
+        );
+        let mut bad_stored = false;
+        if made_mut.is_ok() {
+            for _ in 0..1000 {
+                let mut out = core::ptr::null_mut();
+                // SAFETY: `toctou_ptr` stays live until after `thread::settle(tb)`.
+                let st = unsafe {
+                    crate::object::exports::ObLogSecurityDescriptor(
+                        toctou_ptr.cast(),
+                        &raw mut out,
+                        1,
+                    )
+                };
+                if st == STATUS_SUCCESS && !out.is_null() {
+                    // SAFETY: `out` is an immutable stored descriptor we hold 1 ref to.
+                    let slice = unsafe { Entry::descriptor_bytes(out.cast()) };
+                    if !crate::lib::security::valid_relative_sd(slice, 0) {
+                        bad_stored = true;
+                    }
+                    // SAFETY: releases the reference acquired above.
+                    unsafe {
+                        crate::object::exports::ObDereferenceSecurityDescriptor(out, 1);
+                    }
+                }
+            }
+        }
+        TOCTOU_STOP.store(true, Ordering::Release);
+        thread::settle(tb);
+        TOCTOU_BUF.store(core::ptr::null_mut(), Ordering::Release);
+        drop(toctou_sd);
+        made_mut?;
+        if bad_stored {
+            return Err("ObLogSecurityDescriptor stored a TOCTOU-corrupted descriptor");
+        }
+        if stored() != entries || pool::usage().blocks != blocks {
+            return Err("TOCTOU logging left descriptors in the store");
         }
         Ok(u32::try_from(threads).unwrap_or(u32::MAX) * ROUNDS)
     }

@@ -15,9 +15,9 @@
 //! The mutex is held across requests to device stacks and calls of
 //! `AddDevice`, which may wait; no spin lock is.
 //!
-//! The order of what a device is asked is Windows' (`PiProcessNewDeviceNode`,
-//! `PipCallDriverAddDevice`, `PnpStartDevice` and what follows it in
-//! the pinned kernel): `doc/design/pnp.md`.
+//! The order of what a device is asked follows WDK PnP enumeration rules
+//! (`PiProcessNewDeviceNode`, `PipCallDriverAddDevice`, `PnpStartDevice`
+//! symbols in `ntkrnlmp.pdb`): `doc/design/pnp.md`.
 
 use super::node::{self, Event, Node, Pdo, State};
 use super::{query, registry};

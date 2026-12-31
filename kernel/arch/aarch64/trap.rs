@@ -942,15 +942,16 @@ fn exception(frame: &mut Frame, vector: u64) -> u8 {
             }
             Some(EC_BRK) => {
                 if brk == Some(BRK_FAST_FAIL) {
-                    return super::user::handle_user_fast_fail(frame);
+                    super::user::handle_user_fast_fail(frame)
+                } else {
+                    // SAFETY: EL0 breakpoint/divide-by-zero delivery at PASSIVE_LEVEL.
+                    unsafe { super::enable_interrupts() };
+                    let (code, params): (u32, &[u64]) = match brk {
+                        Some(BRK_DIVIDE_BY_ZERO) => (STATUS_INTEGER_DIVIDE_BY_ZERO, &[]),
+                        _ => (STATUS_BREAKPOINT, &[0]),
+                    };
+                    super::user::handle_user_exception(frame, code, params)
                 }
-                // SAFETY: EL0 breakpoint/divide-by-zero delivery at PASSIVE_LEVEL.
-                unsafe { super::enable_interrupts() };
-                let (code, params): (u32, &[u64]) = match brk {
-                    Some(BRK_DIVIDE_BY_ZERO) => (STATUS_INTEGER_DIVIDE_BY_ZERO, &[]),
-                    _ => (STATUS_BREAKPOINT, &[0]),
-                };
-                super::user::handle_user_exception(frame, code, params)
             }
             _ => {
                 // SAFETY: EL0 unknown-exception delivery at PASSIVE_LEVEL.

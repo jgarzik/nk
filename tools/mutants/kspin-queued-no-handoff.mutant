@@ -1,0 +1,6 @@
+# MCS queued spinlock release fails to clear QUEUE_WAIT on the successor node,
+# leaving waiters stranded behind the holder.
+scenario: x86_64
+fails: ke.queued-lock
+file: kernel/kcore/kspin.rs
+remove:     behind_lock.fetch_and(!QUEUE_WAIT, Ordering::Release);

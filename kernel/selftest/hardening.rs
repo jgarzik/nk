@@ -507,6 +507,12 @@ mod x64 {
                 [1, sids, 68, out, more, size, vector],
             ),
             ("RtlCopyLuidAndAttributesArray", [1, time, out, 0, 0, 0, 0]),
+            ("RtlIsNameLegalDOS8Dot3", [counted, 0, out, 0, 0, 0, 0]),
+            (
+                "RtlDeriveCapabilitySidsFromName",
+                [counted, out, more, 0, 0, 0, 0],
+            ),
+            ("RtlGetAppContainerParent", [sid, out, 0, 0, 0, 0, 0]),
         ];
         for &(name, [a, b, c, d, e, f, g]) in calls {
             put(0x600, &0x40_u32.to_le_bytes());
@@ -521,12 +527,109 @@ mod x64 {
             let expected = match name {
                 "_wtoi" | "_strtoui64" => 123,
                 "RtlLengthSid" => 12,
+                "RtlIsNameLegalDOS8Dot3" => 1,
+                "RtlDeriveCapabilitySidsFromName" => 0,
                 _ => continue,
             };
             if answer as u32 != expected {
                 return Err(name);
             }
         }
+        // Test the remaining newly-`leaf` exports through the export table on
+        // mapped user memory (freeing returned pool allocations).
+        let gen83_addr = crate::export::resolve(b"ntoskrnl.exe", b"RtlGenerate8dot3Name")
+            .ok_or("RtlGenerate8dot3Name")?;
+        type Gen83 = unsafe extern "C" fn(
+            *const UNICODE_STRING,
+            u8,
+            *mut nk_ntabi::rtl::GENERATE_NAME_CONTEXT,
+            *mut UNICODE_STRING,
+        ) -> NTSTATUS;
+        // SAFETY: matches `RtlGenerate8dot3Name` export signature.
+        let gen83 = unsafe { core::mem::transmute::<u64, Gen83>(gen83_addr) };
+        let ctx_ptr = at(0x800) as *mut nk_ntabi::rtl::GENERATE_NAME_CONTEXT;
+        // SAFETY: `0x800` lies within the zeroed user page.
+        if unsafe {
+            gen83(
+                counted as *const UNICODE_STRING,
+                0,
+                ctx_ptr,
+                room as *mut UNICODE_STRING,
+            )
+        } != STATUS_SUCCESS
+        {
+            return Err("RtlGenerate8dot3Name refused user memory");
+        }
+
+        let fmt_addr = crate::export::resolve(b"ntoskrnl.exe", b"RtlFormatMessage")
+            .ok_or("RtlFormatMessage")?;
+        type FmtMsg = unsafe extern "C" fn(
+            *const u16,
+            u32,
+            u8,
+            u8,
+            u8,
+            *const usize,
+            *mut u8,
+            u32,
+            *mut u32,
+        ) -> NTSTATUS;
+        // SAFETY: matches `RtlFormatMessage` export signature.
+        let fmt_msg = unsafe { core::mem::transmute::<u64, FmtMsg>(fmt_addr) };
+        // SAFETY: all pointers lie within the mapped user page.
+        if unsafe {
+            fmt_msg(
+                wide as *const u16,
+                0,
+                1,
+                0,
+                0,
+                core::ptr::null(),
+                out as *mut u8,
+                0x100,
+                size as *mut u32,
+            )
+        } != STATUS_SUCCESS
+        {
+            return Err("RtlFormatMessage refused user memory");
+        }
+
+        let sid_to_str_addr = crate::export::resolve(b"ntoskrnl.exe", b"SeConvertSidToStringSid")
+            .ok_or("SeConvertSidToStringSid")?;
+        type SidToStr = unsafe extern "C" fn(nk_ntabi::se::PSID, *mut *mut u16) -> NTSTATUS;
+        // SAFETY: matches `SeConvertSidToStringSid` export signature.
+        let sid_to_str = unsafe { core::mem::transmute::<u64, SidToStr>(sid_to_str_addr) };
+        let str_slot = at(0x900) as *mut *mut u16;
+        // SAFETY: `sid` and `str_slot` lie within the mapped user page.
+        if unsafe { sid_to_str(sid as nk_ntabi::se::PSID, str_slot) } != STATUS_SUCCESS {
+            return Err("SeConvertSidToStringSid refused user memory");
+        }
+        // SAFETY: `str_slot` was just written by `SeConvertSidToStringSid`.
+        let str_buf = unsafe { str_slot.read_unaligned() };
+        if str_buf.is_null() {
+            return Err("SeConvertSidToStringSid wrote null");
+        }
+        // SAFETY: `str_buf` is a freshly allocated pool string from `SeConvertSidToStringSid`.
+        unsafe { crate::memory::exports::ExFreePool(str_buf.cast()) };
+
+        put_wide(0x920, "S-1-5-18");
+        let str_to_sid_addr = crate::export::resolve(b"ntoskrnl.exe", b"SeConvertStringSidToSid")
+            .ok_or("SeConvertStringSidToSid")?;
+        type StrToSid = unsafe extern "C" fn(*const u16, *mut nk_ntabi::se::PSID) -> NTSTATUS;
+        // SAFETY: matches `SeConvertStringSidToSid` export signature.
+        let str_to_sid = unsafe { core::mem::transmute::<u64, StrToSid>(str_to_sid_addr) };
+        let sid_slot = at(0x960) as *mut nk_ntabi::se::PSID;
+        // SAFETY: both pointers lie within the mapped user page.
+        if unsafe { str_to_sid(at(0x920) as *const u16, sid_slot) } != STATUS_SUCCESS {
+            return Err("SeConvertStringSidToSid refused user memory");
+        }
+        // SAFETY: `sid_slot` was just written by `SeConvertStringSidToSid`.
+        let sid_buf = unsafe { sid_slot.read_unaligned() };
+        if sid_buf.is_null() {
+            return Err("SeConvertStringSidToSid wrote null");
+        }
+        // SAFETY: `sid_buf` is a freshly allocated pool SID from `SeConvertStringSidToSid`.
+        unsafe { crate::memory::exports::ExFreePool(sid_buf.cast_mut().cast()) };
         Ok(())
     }
 

@@ -26,11 +26,13 @@ pub(crate) extern "C" fn IoGetFileObjectGenericMapping() -> *const GENERIC_MAPPI
     FILE_TYPE.generic_mapping()
 }
 
-/// `ObCreateObjectType` (exported, not documented): make a type of
-/// object named `name` from `initializer`, and give its address. As the
-/// pinned kernel checks: a missing or empty name, or one of an odd
-/// length, a missing initializer, one of the wrong length, with invalid
-/// attributes Windows refuses or with flags it does not know, stops at a
+/// `ObCreateObjectType` (exported, undocumented; `doc/BUGS.md`): make a
+/// type of object named `name` from `initializer`, and give its address.
+/// Parameter checks (inferred from inbox callers; unmeasured, see
+/// `doc/BUGS.md`):
+/// a missing or empty name, or one of an odd length, a missing initializer,
+/// one of the wrong length, with invalid attributes Windows refuses or with
+/// flags it does not know, stops at a
 /// breakpoint and then fails with `STATUS_INVALID_PARAMETER`; a name
 /// with a backslash is `STATUS_OBJECT_NAME_INVALID`; a name a type has
 /// already is `STATUS_OBJECT_NAME_COLLISION`.

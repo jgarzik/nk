@@ -18,13 +18,17 @@ and scheduler logic lives in `lib/kcore/`; kernel glue lives in
 
 ```text
 Thread ready (wakeup / create / yield)
-  --> Enqueue on target CPU's 32-level ReadyQueue
-  --> If higher priority than running: raise DISPATCH interrupt / IPI
-  --> Dispatcher (DISPATCH_LEVEL):
-        |-- Local queue & swap_busy == 0 -> drop lock -> switch_context
-        |     (next thread clears old swap_busy or buries exited stack)
-        |-- Local queue & swap_busy == 1 -> switch to Idle to wait
-        +-- Local queue empty -> Idle steals highest-prio compatible thread
+  |-- If IRQL >= DISPATCH_LEVEL: append to this CPU's FIFO deferred_ready list
+  |     (flushed when IRQL drops below DISPATCH_LEVEL, at DPC exit, interrupt
+  |     return to < DISPATCH_LEVEL, dispatch(), or idle_loop; unguarded
+  |     >= DISPATCH_LEVEL callers arm a DPC self-interrupt)
+  +-- Publish to target CPU's 32-level ReadyQueue
+        --> If higher priority than running: raise DISPATCH interrupt / IPI
+        --> Dispatcher (DISPATCH_LEVEL):
+              |-- Local queue & swap_busy == 0 -> drop lock -> switch_context
+              |     (next thread clears old swap_busy or buries exited stack)
+              |-- Local queue & swap_busy == 1 -> switch to Idle to wait
+              +-- Local queue empty -> Idle steals highest-prio compatible thread
 ```
 
 ### Wait and wake handshake
@@ -92,6 +96,17 @@ Waiter thread                         Waker (signal / timer / alert / APC)
   outer system call gets its own registers back. A thread made suspended runs
   up to its first entry to user mode and waits there. Ending a thread ends
   its suspension.
+- **Deferred wakes at `>= DISPATCH_LEVEL`:** `make_ready` at or above
+  `DISPATCH_LEVEL` appends woken threads to the waking processor's intrusive
+  FIFO `deferred_ready` list (`Dispatcher::{deferred_head,deferred_tail}` via
+  `Thread::deferred_next`) without taking `Rank::Ready`. The list is flushed
+  to target ready queues at `DISPATCH_LEVEL` with interrupts enabled and no
+  spinlocks held when IRQL lowers below `DISPATCH_LEVEL`
+  (`irql::lower_below_dispatch`), after each DPC routine (`dpc::drain`), on
+  interrupt return to `< DISPATCH_LEVEL`, and before `dispatch()` or
+  `idle_loop` halts. Leaving all kernel locks/IRQL guards while still at
+  `>= DISPATCH_LEVEL` outside a DPC arms one `DISPATCH_LEVEL` self-interrupt
+  so WDK drivers that lower `CR8` inline also flush promptly.
 - **DPCs and timers:** Per-CPU DPC queues drain on a dedicated DPC stack
   whenever IRQL drops below `DISPATCH_LEVEL`. Per-CPU timer tables unlink
   expired timers under the table lock, drop it, and signal under `ObjectLock`.

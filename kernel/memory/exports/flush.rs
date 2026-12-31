@@ -134,7 +134,7 @@ pub(crate) unsafe extern "C" fn MmDoesFileHaveUserWritableReferences(
 }
 
 /// [`MmQuerySystemSize`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-mmquerysystemsize):
-/// `MmLargeSystem`, as the pinned kernel answers whatever the memory.
+/// always returns `MmLargeSystem` on modern 64-bit Windows systems.
 #[allow(non_snake_case)]
 pub(crate) extern "C" fn MmQuerySystemSize() -> u32 {
     2
@@ -143,7 +143,8 @@ pub(crate) extern "C" fn MmQuerySystemSize() -> u32 {
 /// `MmMdlPageContentsState`: with `MdlPageContentsQuery` (2), whether
 /// the MDL says its pages' contents are known (flag 0x4000); else set
 /// (`MdlPageContentsValid`, 1) or clear (any other) that flag and return
-/// the state given, as the pinned kernel does.
+/// the state given (observed via `ntfs.sys` / `fastfat.sys`; WDK
+/// `MM_MDL_ROUTINE_FLAGS`).
 ///
 /// # Safety
 /// `mdl` is a live MDL.

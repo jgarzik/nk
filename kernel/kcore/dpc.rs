@@ -202,6 +202,9 @@ extern "C" fn drain(_: usize) {
             // SAFETY: DPC runner ensures `DISPATCH_LEVEL` before next DPC.
             unsafe { arch::set_irql(irql::DISPATCH_LEVEL) };
         }
+        // Publish threads woken at `DISPATCH_LEVEL` by this DPC once it has
+        // finished (e.g. after `IoCompleteRequest` queued its completion APC).
+        super::thread::flush_deferred_ready();
     }
 }
 

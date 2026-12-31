@@ -156,8 +156,9 @@ static IO_RATE: Host = Host::with_interface(6, 11, 3, None, Some(&IO_RATE_INTERF
 /// `SepInitializeAuthorizationCallbacks`, `IopInitializeIoRate`).
 pub(super) static HOSTS: [&Host; 5] = [&PCW, &AUTHORIZATION, &CRYPTOGRAPHY, &TCPIP, &IO_RATE];
 
-/// `(id, version)` of every host the pinned kernel creates
-/// (`ExRegisterHost`'s sixteen callers).
+/// Known `(id, version)` extension host pairs on Windows 10 19045.2006
+/// (observed from inbox extension clients; unmeasured kernel-only contract,
+/// see `doc/BUGS.md`).
 pub(super) const WINDOWS_HOSTS: [(u16, u16); 16] = [
     (1, 1),
     (2, 1),
