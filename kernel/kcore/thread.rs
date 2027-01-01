@@ -3859,22 +3859,23 @@ fn cpu_ready_state(number: usize) -> (bool, u8) {
     })
 }
 
-/// Lock-free effective `(idling, effective_priority)` for fallback placement
-/// after [`try_claim_idle_cpu`] found no unclaimed idle CPU: combines
-/// `running_state` with `ready_mask` so an already-claimed idle CPU whose
-/// reschedule IPI has not yet switched out of idle reports the priority of
-/// its queued work instead of `(true, 0)`, preventing wake bursts from
-/// stacking onto a single freshly-claimed CPU.
-fn cpu_effective_state(number: usize) -> (bool, u8) {
-    arch::percpu_of(number).map_or((false, u8::MAX), |p| {
+/// Lock-free effective `(idling, effective_priority, ready_count)` for fallback
+/// placement after [`try_claim_idle_cpu`] found no unclaimed idle CPU: combines
+/// `running_state` with `ready_mask` and `ready_count` so an already-claimed
+/// idle CPU whose reschedule IPI has not yet switched out of idle reports its
+/// queued priority and depth instead of `(true, 0, 0)`, preventing wake bursts
+/// from stacking onto a single freshly-claimed CPU.
+fn cpu_effective_state(number: usize) -> (bool, u8, u32) {
+    arch::percpu_of(number).map_or((false, u8::MAX, u32::MAX), |p| {
         let disp = p.dispatcher();
         let (is_idle, running_prio) = unpack_running_state(disp.running_state.peek_acquire());
         let mask = disp.ready_mask.load(Ordering::Acquire);
+        let depth = disp.ready_count.load(Ordering::Acquire);
         if mask != 0 {
             let queued_max = u8::try_from(31 - mask.leading_zeros()).unwrap_or(31);
-            (false, running_prio.max(queued_max))
+            (false, running_prio.max(queued_max), depth)
         } else {
-            (is_idle, running_prio)
+            (is_idle, running_prio, depth)
         }
     })
 }

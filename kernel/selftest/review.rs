@@ -6481,6 +6481,9 @@ fn ke_sync_audit() -> Result<(), &'static str> {
             struct BurstCtx {
                 // SAFETY: initialized via `init_event_raw`.
                 go: KEVENT,
+                // SAFETY: initialized via `init_event_raw`.
+                all_done: KEVENT,
+                n_workers: usize,
                 ready: AtomicUsize,
                 cpu_mask: AtomicU32,
                 done: AtomicUsize,
@@ -6496,19 +6499,30 @@ fn ke_sync_audit() -> Result<(), &'static str> {
                     ctx.cpu_mask.fetch_or(1u32 << cpu, Ordering::AcqRel);
                 }
                 time::stall(2_000); // hold CPU 2 ms so siblings land on other CPUs
-                ctx.done.fetch_add(1, Ordering::Release);
+                if ctx.done.fetch_add(1, Ordering::AcqRel) + 1 == ctx.n_workers {
+                    // SAFETY: `ctx.all_done` is an initialized `KEVENT`.
+                    unsafe { wait::set_event_raw((&raw const ctx.all_done).cast_mut(), 0) };
+                }
             }
             let mut bctx = BurstCtx {
                 // SAFETY: initialized below.
                 go: unsafe { core::mem::zeroed() },
+                // SAFETY: initialized below.
+                all_done: unsafe { core::mem::zeroed() },
+                n_workers,
                 ready: AtomicUsize::new(0),
                 cpu_mask: AtomicU32::new(0),
                 done: AtomicUsize::new(0),
             };
-            // SAFETY: initializing local `KEVENT`.
+            // SAFETY: initializing local `KEVENT`s.
             unsafe {
                 wait::init_event_raw(
                     &raw mut bctx.go,
+                    crate::kcore::EventKind::Notification,
+                    false,
+                );
+                wait::init_event_raw(
+                    &raw mut bctx.all_done,
                     crate::kcore::EventKind::Notification,
                     false,
                 );
@@ -6527,11 +6541,11 @@ fn ke_sync_audit() -> Result<(), &'static str> {
                 thread::yield_now();
             }
             wait::delay(-100_000); // 10 ms so all workers block and peer CPUs idle
-            // SAFETY: wake all N workers in a single burst.
+            // SAFETY: wake all N workers in a single burst, then block so this
+            // CPU is immediately free to run a burst worker on 2-CPU systems.
             unsafe { wait::set_event_raw(&raw mut bctx.go, 0) };
-            while bctx.done.load(Ordering::Acquire) < n_workers {
-                thread::yield_now();
-            }
+            // SAFETY: `bctx.all_done` is an initialized `KEVENT`.
+            unsafe { wait::wait(Some((&raw mut bctx.all_done).cast()), None) };
             while thread::count() != before_b {
                 thread::yield_now();
             }

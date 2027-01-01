@@ -204,35 +204,41 @@ pub fn ideal_processor_set(allowed: &CpuSet, turn: u32) -> Option<usize> {
     allowed.iter().nth(idx as usize)
 }
 
-/// Multi-group preemptive processor placement across flat [`CpuSet`] `allowed`.
+/// Multi-group preemptive processor placement across flat [`CpuSet`] `allowed`,
+/// breaking ties among equally busy (`>= priority`) processors by lowest queued
+/// `ready_count` (preferring `ideal` on equal queue depth).
 pub fn place_preemptive_set(
     allowed: &CpuSet,
     ideal: usize,
     priority: u8,
-    cpu_state: impl Fn(usize) -> (bool, u8),
+    cpu_state: impl Fn(usize) -> (bool, u8, u32),
 ) -> usize {
     let ideal = ideal_within_set(allowed, ideal);
-    let (ideal_idle, ideal_prio) = cpu_state(ideal);
+    let (ideal_idle, ideal_prio, ideal_depth) = cpu_state(ideal);
     if ideal_idle {
         return ideal;
     }
-    let mut best_busy: Option<(usize, u8)> = None;
+    let mut best_preempt: Option<(usize, u8)> = None;
+    let mut best_depth = (ideal, ideal_depth);
     for n in allowed.iter() {
         if n == ideal {
             continue;
         }
-        let (idle, p) = cpu_state(n);
+        let (idle, p, depth) = cpu_state(n);
         if idle {
             return n;
         }
-        if p < priority && best_busy.is_none_or(|(_, bp)| p < bp) {
-            best_busy = Some((n, p));
+        if p < priority && best_preempt.is_none_or(|(_, bp)| p < bp) {
+            best_preempt = Some((n, p));
+        }
+        if depth < best_depth.1 {
+            best_depth = (n, depth);
         }
     }
     if ideal_prio < priority {
         return ideal;
     }
-    best_busy.map_or(ideal, |(cpu, _)| cpu)
+    best_preempt.map_or(best_depth.0, |(cpu, _)| cpu)
 }
 
 /// Multi-group idle processor to wake among `allowed`, other than `me`.
@@ -346,7 +352,7 @@ mod tests {
 
     /// Where a thread goes that preempts nobody.
     fn place(allowed: u64, ideal: usize, idling: impl Fn(usize) -> bool) -> usize {
-        place_preemptive_set(&cpus(allowed), ideal, 0, |n| (idling(n), 0))
+        place_preemptive_set(&cpus(allowed), ideal, 0, |n| (idling(n), 0, 0))
     }
 
     #[test]
@@ -590,22 +596,22 @@ mod tests {
         let prios = [12u8, 10, 3, 8];
         // A prio-8 thread cannot preempt ideal (12), so it preempts CPU 2 (3).
         assert_eq!(
-            place_preemptive_set(&cpus(0b1111), 0, 8, |c| (false, prios[c])),
+            place_preemptive_set(&cpus(0b1111), 0, 8, |c| (false, prios[c], 0)),
             2
         );
         // A prio-15 thread can preempt ideal (12) directly for cache affinity.
         assert_eq!(
-            place_preemptive_set(&cpus(0b1111), 0, 15, |c| (false, prios[c])),
+            place_preemptive_set(&cpus(0b1111), 0, 15, |c| (false, prios[c], 0)),
             0
         );
-        // A prio-2 thread cannot preempt anyone -> falls back to ideal.
+        // A prio-2 thread cannot preempt anyone -> falls back to ideal on equal depth.
         assert_eq!(
-            place_preemptive_set(&cpus(0b1111), 0, 2, |c| (false, prios[c])),
+            place_preemptive_set(&cpus(0b1111), 0, 2, |c| (false, prios[c], 0)),
             0
         );
         // Idle CPU still beats busy lower-priority CPUs.
         assert_eq!(
-            place_preemptive_set(&cpus(0b1111), 0, 15, |c| (c == 3, prios[c])),
+            place_preemptive_set(&cpus(0b1111), 0, 15, |c| (c == 3, prios[c], 0)),
             3
         );
     }
@@ -646,12 +652,38 @@ mod tests {
         assert_eq!(ideal_processor_set(&high_set, 0), Some(64));
         assert_eq!(ideal_processor_set(&high_set, 3), Some(67));
         assert_eq!(
-            place_preemptive_set(&high_set, 64, 10, |c| (c == 66, 12)),
+            place_preemptive_set(&high_set, 64, 10, |c| (c == 66, 12, 0)),
             66
         );
         // Out-of-affinity ideal (CPU 0 in Group 0) is clamped into `high_set`
         // even when CPU 0 is idle and all `high_set` CPUs are busy.
-        assert_eq!(place_preemptive_set(&high_set, 0, 10, |c| (c == 0, 12)), 67);
+        assert_eq!(
+            place_preemptive_set(&high_set, 0, 10, |c| (c == 0, 12, 0)),
+            67
+        );
         assert_eq!(idle_to_wake_set(&high_set, 64, |c| c == 67), Some(67));
+    }
+
+    #[test]
+    fn place_preemptive_set_breaks_busy_ties_by_queue_depth() {
+        let two = cpus(0b11);
+        assert_eq!(place_preemptive_set(&two, 1, 8, |c| (c == 1, 0, 0)), 1);
+        assert_eq!(
+            place_preemptive_set(&two, 0, 8, |c| (c == 1, if c == 0 { 8 } else { 0 }, 0)),
+            1
+        );
+        assert_eq!(
+            place_preemptive_set(&two, 0, 8, |c| (false, if c == 0 { 8 } else { 4 }, 1)),
+            1
+        );
+        assert_eq!(
+            place_preemptive_set(&two, 0, 8, |c| (false, if c == 0 { 6 } else { 4 }, 2)),
+            0
+        );
+        assert_eq!(
+            place_preemptive_set(&two, 1, 8, |c| (false, 8, if c == 1 { 1 } else { 0 })),
+            0
+        );
+        assert_eq!(place_preemptive_set(&two, 1, 8, |_| (false, 8, 1)), 1);
     }
 }
