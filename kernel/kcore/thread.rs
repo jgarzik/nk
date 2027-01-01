@@ -356,7 +356,10 @@ pub(crate) struct Thread {
     counted: bool,
     /// Clock ticks left before threads of this priority get a turn.
     /// Accessed exclusively on the thread's owner CPU with interrupts masked.
-    quantum: crate::lib::kcore::OwnerCell<u8, CurrentThread>,
+    /// Remaining quantum in 100 ns units (`QUANTUM_100NS` = 31.25 ms),
+    /// decremented by elapsed interrupt time so variable clock tick rates
+    /// (0.5 ms..=15.625 ms or sub-tick timers) never shrink a thread's slice.
+    quantum: crate::lib::kcore::OwnerCell<u64, CurrentThread>,
     /// The priority it is queued at. Guarded by that processor's ready-queue lock.
     queued_at: crate::lib::kcore::LockedCell<u8, ReadyLock>,
     /// Active expanded kernel-stack segment count (`segments_state.segments[..n]`).
@@ -1539,8 +1542,13 @@ pub(crate) const MAX_CALLBACK_NESTING: u8 = 31;
 /// stack: one for each callback, and eight for `kcore::expand`.
 pub(crate) const MAX_SEGMENTS: usize = MAX_CALLBACK_NESTING as usize + 8;
 
-/// Clock ticks between anti-starvation aging scans (~312 ms at 15.625 ms/tick).
-const AGE_SCAN_TICKS: u32 = 20;
+/// Full thread quantum in 100 ns units (`QUANTUM_TICKS * TIME_INCREMENT` = 31.25 ms),
+/// independent of the active hardware clock interrupt period.
+const QUANTUM_100NS: u64 = (QUANTUM_TICKS as u64) * crate::lib::kcore::TIME_INCREMENT;
+
+/// Elapsed interrupt-time interval between anti-starvation aging scans
+/// (`20 * TIME_INCREMENT` = 312.5 ms), independent of clock tick frequency.
+const AGE_SCAN_INTERVAL_100NS: u64 = 20 * crate::lib::kcore::TIME_INCREMENT;
 
 /// Interrupt-time wait threshold (300 ms in 100 ns units) before a ready
 /// dynamic-band thread receives an anti-starvation priority boost to 15.
@@ -2027,6 +2035,7 @@ unsafe fn charge_thread_cycles(thread: *mut Thread, delta: u64, in_user: bool) {
     }
     // SAFETY: `thread` is live on this CPU.
     let th = unsafe { &*thread };
+    arch::percpu().charge_cycles(th.idle, in_user, delta);
     if th.idle {
         return;
     }
@@ -2128,8 +2137,12 @@ struct LocalDispatcher {
     /// Hardware counter timestamp at the last context switch or tick accounting
     /// sample on this CPU (`0` before first sample).
     last_switch_counter: crate::lib::kcore::OwnerCell<u64, super::percpu::ThisCpu>,
-    /// Clock ticks since the last ready-queue anti-starvation scan.
-    age_ticks: crate::lib::kcore::OwnerCell<u32, super::percpu::ThisCpu>,
+    /// Interrupt-time (100 ns) timestamp of the last quantum accounting charge
+    /// on this CPU (`0` before first sample).
+    last_quantum_100ns: crate::lib::kcore::OwnerCell<u64, super::percpu::ThisCpu>,
+    /// Interrupt-time (100 ns) timestamp of the last anti-starvation age scan
+    /// on this CPU (`0` before first sample).
+    last_age_100ns: crate::lib::kcore::OwnerCell<u64, super::percpu::ThisCpu>,
     /// Set by `tick()` when the dispatcher should scan for starved ready threads.
     age_wanted: crate::lib::kcore::OwnerCell<bool, super::percpu::ThisCpu>,
     /// Head of this processor's FIFO deferred-ready list for threads woken at
@@ -2179,7 +2192,8 @@ impl Dispatcher {
                 previous: AtomicPtr::new(core::ptr::null_mut()),
                 switches: AtomicU64::new(0),
                 last_switch_counter: crate::lib::kcore::OwnerCell::new(0),
-                age_ticks: crate::lib::kcore::OwnerCell::new(0),
+                last_quantum_100ns: crate::lib::kcore::OwnerCell::new(0),
+                last_age_100ns: crate::lib::kcore::OwnerCell::new(0),
                 age_wanted: crate::lib::kcore::OwnerCell::new(false),
                 deferred_head: crate::lib::kcore::OwnerCell::new(core::ptr::null_mut()),
                 deferred_tail: crate::lib::kcore::OwnerCell::new(core::ptr::null_mut()),
@@ -2868,7 +2882,7 @@ fn allocate(
             object_state: core::cell::UnsafeCell::new(ThreadObjectState::new()),
             idle,
             counted,
-            quantum: crate::lib::kcore::OwnerCell::new(QUANTUM_TICKS),
+            quantum: crate::lib::kcore::OwnerCell::new(QUANTUM_100NS),
             queued_at: crate::lib::kcore::LockedCell::new(0),
             segments_in_use: crate::lib::kcore::OwnerCell::new(0),
             stranded_count: crate::lib::kcore::OwnerCell::new(0),
@@ -4291,7 +4305,7 @@ impl Thread {
     #[inline]
     fn consume_quantum_reset(&self, irq: &arch::InterruptsOff) -> bool {
         if self.state_word.take_quantum_reset() {
-            self.quantum.set(irq, QUANTUM_TICKS);
+            self.quantum.set(irq, QUANTUM_100NS);
             true
         } else {
             false
@@ -4299,9 +4313,10 @@ impl Thread {
     }
 }
 
-/// Called from the clock tick: charge the running thread for the tick,
-/// and when its quantum is spent ask for a switch.
-pub(crate) fn tick() {
+/// Called from the clock tick with current interrupt time `now_100ns`: charge
+/// elapsed cycles and elapsed quantum time, and trigger preemption / aging
+/// scans at fixed real-time intervals regardless of clock tick frequency.
+pub(crate) fn tick(now_100ns: u64) {
     let irq = arch::InterruptsOff::new();
     let me = current();
     let dispatcher = arch::percpu().dispatcher();
@@ -4315,19 +4330,32 @@ pub(crate) fn tick() {
         // SAFETY: `me` is live and executing on this CPU.
         unsafe { charge_thread_cycles(me, delta, in_user) };
     }
+    let prev_q = dispatcher.local.last_quantum_100ns.replace(&irq, now_100ns);
+    let elapsed_100ns = if prev_q != 0 {
+        now_100ns.saturating_sub(prev_q)
+    } else {
+        0
+    };
     // SAFETY: `me` is the running thread on this CPU with interrupts masked.
     let me_ref = unsafe { &*me };
-    let left = if me_ref.consume_quantum_reset(&irq) {
-        QUANTUM_TICKS
+    let left = if me_ref.idle || me_ref.consume_quantum_reset(&irq) {
+        QUANTUM_100NS
     } else {
-        me_ref.quantum.update(&irq, |q| q.saturating_sub(1))
+        me_ref
+            .quantum
+            .update(&irq, |q| q.saturating_sub(elapsed_100ns))
     };
-    let age = dispatcher.local.age_ticks.update(&irq, |a| a + 1);
-    let trigger_age = age >= AGE_SCAN_TICKS;
-    if trigger_age {
-        dispatcher.local.age_ticks.set(&irq, 0);
+    let prev_age = dispatcher.local.last_age_100ns.get(&irq);
+    let trigger_age = if prev_age == 0 {
+        dispatcher.local.last_age_100ns.set(&irq, now_100ns);
+        false
+    } else if now_100ns.saturating_sub(prev_age) >= AGE_SCAN_INTERVAL_100NS {
+        dispatcher.local.last_age_100ns.set(&irq, now_100ns);
         dispatcher.local.age_wanted.set(&irq, true);
-    }
+        true
+    } else {
+        false
+    };
     if left == 0 || trigger_age {
         dispatcher.switch_wanted.store(true, Ordering::Release);
     }
@@ -4475,6 +4503,12 @@ fn dispatch(leaving: Leaving) {
         }
         let spent = {
             let irq = arch::InterruptsOff::new();
+            let now_100ns = super::time::interrupt_time();
+            let prev_q = dispatcher.local.last_quantum_100ns.replace(&irq, now_100ns);
+            if !idle_thread && prev_q != 0 {
+                let elapsed = now_100ns.saturating_sub(prev_q);
+                me_ref.quantum.update(&irq, |q| q.saturating_sub(elapsed));
+            }
             !me_ref.consume_quantum_reset(&irq) && me_ref.quantum.get(&irq) == 0
         };
         let floor = leaving.floor(idle_thread, spent, my_priority);
@@ -4490,7 +4524,7 @@ fn dispatch(leaving: Leaving) {
         // never hit quantum expiry.
         if spent || leaving.vacates() || (taken.is_some() && leaving.new_turn(spent)) {
             let irq = arch::InterruptsOff::new();
-            me_ref.quantum.set(&irq, QUANTUM_TICKS);
+            me_ref.quantum.set(&irq, QUANTUM_100NS);
         }
         let busy = taken.is_some_and(|thread| {
             // SAFETY: as above.
@@ -4643,6 +4677,10 @@ unsafe fn switch_to(me: *mut Thread, next: *mut Thread) {
             // SAFETY: `me` is the live departing thread with interrupts masked.
             unsafe { charge_thread_cycles(me, delta, false) };
         }
+        dispatcher
+            .local
+            .last_quantum_100ns
+            .set(&irq, super::time::interrupt_time());
     }
     // SAFETY: `next` is a live thread transitioning to `RUNNING` on this CPU.
     unsafe { set_state(next, layout::state::RUNNING) };
@@ -5317,7 +5355,7 @@ pub(super) unsafe fn apply_priority(thread: *mut Thread, old: u8, new: u8) {
     let thread_ref = unsafe { &*thread };
     if is_current {
         let irq = arch::InterruptsOff::new();
-        thread_ref.quantum.set(&irq, QUANTUM_TICKS);
+        thread_ref.quantum.set(&irq, QUANTUM_100NS);
         thread_ref
             .state_word
             .clear_reason(thread_reason::QUANTUM_RESET);
@@ -5448,8 +5486,10 @@ pub(crate) fn switches_here() -> u64 {
 }
 
 #[cfg(feature = "selftest")]
-/// Read the running thread's remaining quantum ticks (for `selftest::thread`).
+/// Read the running thread's remaining quantum in default-tick units (`0..=2`,
+/// for `selftest::thread`).
 pub(crate) fn current_quantum() -> u8 {
     let irq = arch::InterruptsOff::new();
-    CurrentThread::current().quantum.get(&irq)
+    let rem = CurrentThread::current().quantum.get(&irq);
+    u8::try_from(rem.div_ceil(crate::lib::kcore::TIME_INCREMENT)).unwrap_or(u8::MAX)
 }

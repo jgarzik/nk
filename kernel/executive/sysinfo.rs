@@ -1178,13 +1178,28 @@ pub(super) fn query_system_information_core(
                 )
             } else {
                 let count = (staged.len() / ENTRY).min(n);
-                let inc = u64::from(time::time_increment());
+                let freq = time::frequency();
                 for cpu in 0..count {
                     let off = cpu * ENTRY;
                     staged[off..off + ENTRY].fill(0);
-                    let ticks = crate::arch::percpu_of(cpu).map_or(0, |p| p.ticks());
-                    let kernel_time = ticks.saturating_mul(inc);
+                    let (idle_cyc, kern_cyc, user_cyc, ticks) =
+                        crate::arch::percpu_of(cpu).map_or((0, 0, 0, 0), |p| {
+                            (
+                                p.idle_cycles(),
+                                p.kernel_cycles(),
+                                p.user_cycles(),
+                                p.ticks(),
+                            )
+                        });
+                    let idle_time = crate::lib::kcore::counter_to_time(idle_cyc, freq);
+                    // Per Windows `SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION`,
+                    // `KernelTime` includes `IdleTime`.
+                    let kernel_time =
+                        crate::lib::kcore::counter_to_time(kern_cyc.saturating_add(idle_cyc), freq);
+                    let user_time = crate::lib::kcore::counter_to_time(user_cyc, freq);
+                    put_u64(staged, off, idle_time);
                     put_u64(staged, off + 8, kernel_time);
+                    put_u64(staged, off + 16, user_time);
                     #[expect(
                         clippy::cast_possible_truncation,
                         reason = "InterruptCount is a wrapping 32-bit Windows counter"

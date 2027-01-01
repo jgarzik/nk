@@ -364,7 +364,7 @@ pub(super) fn tick(_: u32) {
     arch::percpu().tick();
     super::dpc::watchdog();
     super::timer::tick(now);
-    super::thread::tick();
+    super::thread::tick(now);
     let cpu = super::pcr::current_processor() as usize;
     // Every processor takes the tick; CPU 0 publishes `KUSER_SHARED_DATA`.
     if cpu == 0 {
