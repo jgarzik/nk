@@ -557,7 +557,9 @@ fn active_cpus_for_root(root_pa: u64) -> crate::lib::kcore::topology::CpuSet {
         if let Some(slot) = ACTIVE_ROOTS.get(cpu) {
             // Load `next` BEFORE `curr` so a concurrent switch `X -> Z` cannot
             // be missed between the two reads.
-            let next = slot.next.load(core::sync::atomic::Ordering::Acquire);
+            // SeqCst: Dekker pair with `begin_root_switch` (`SeqCst`) and
+            // `SPACE_TLB_GEN.load` (`SeqCst`) in `switch_address_space`.
+            let next = slot.next.load(core::sync::atomic::Ordering::SeqCst);
             let curr = slot.curr.load(core::sync::atomic::Ordering::Acquire);
             if next == root_pa || curr == root_pa {
                 words[cpu / 64] |= 1u64 << (cpu % 64);
@@ -582,8 +584,11 @@ pub(crate) fn release_address_space(root: super::PageTableRoot) {
 /// `root` must name a live PML4 whose high half (`256..512`) matches `SYSTEM_CR3`.
 pub(crate) unsafe fn switch_address_space(root: super::PageTableRoot) {
     let pa = root.pa();
-    let cpu = crate::kcore::pcr::current_processor() as usize;
+    // Mask interrupts BEFORE sampling `current_processor()` so preemption
+    // cannot migrate this thread to another CPU between reading `cpu` and
+    // accessing per-CPU `CPU_PCID[cpu]` / `ACTIVE_ROOTS[cpu]`.
     let _irq = super::InterruptsOff::new();
+    let cpu = crate::kcore::pcr::current_processor() as usize;
     if pt_root() != pa {
         begin_root_switch(cpu, pa.raw());
         let cr3 = if cpu::pcid_enabled() && cpu < CPU_PCID.len() {

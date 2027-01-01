@@ -429,10 +429,17 @@ pub(crate) fn kernel_address_space_pa() -> crate::lib::memory::Pa {
 
 /// Root page-table capability of the active low-half (`TTBR0_EL1`) root page table.
 pub(crate) fn current_address_space() -> super::PageTableRoot {
+    super::PageTableRoot::from_arch_phys(crate::lib::memory::Pa::new(
+        current_ttbr0_raw() & 0x0000_FFFF_FFFF_F000,
+    ))
+}
+
+#[inline]
+fn current_ttbr0_raw() -> u64 {
     let ttbr: u64;
     // SAFETY: reading TTBR0_EL1 has no side effects.
     unsafe { core::arch::asm!("mrs {}, ttbr0_el1", out(reg) ttbr, options(nomem, nostack)) };
-    super::PageTableRoot::from_arch_phys(crate::lib::memory::Pa::new(ttbr & 0x0000_FFFF_FFFF_F000))
+    ttbr
 }
 
 /// `TCR_EL1.A1` (bit 22): `0` selects `TTBR0_EL1` as the ASID source.
@@ -444,7 +451,7 @@ const TCR_AS: u64 = 1 << 36;
 const ASID_TABLE_SLOTS: usize = 256;
 
 static ASID_ALLOC: crate::kcore::SpinLock<
-    crate::lib::memory::tlb_id::AsidAllocator<ASID_TABLE_SLOTS>,
+    crate::lib::memory::tlb_id::AsidAllocator<ASID_TABLE_SLOTS, { crate::hal::platform::MAX_CPUS }>,
 > = crate::kcore::SpinLock::new(
     crate::kcore::Rank::TlbAsid,
     crate::lib::memory::tlb_id::AsidAllocator::new(crate::lib::memory::tlb_id::ARM64_ASID_MAX_8BIT),
@@ -472,8 +479,10 @@ fn tlbi_asid_broadcast(asid: u16) {
 /// Flush and release the arm64 ASID owned by a destroyed user address space
 /// before its root page-table frame is freed.
 pub(crate) fn release_address_space(root: super::PageTableRoot) {
-    let evicted = ASID_ALLOC.lock().release(root.pa().raw());
-    if let Some(asid) = evicted {
+    let mut alloc = ASID_ALLOC.lock();
+    if let Some(asid) = alloc.release(root.pa().raw()) {
+        // Flush while holding `ASID_ALLOC` so no peer CPU can reuse `asid`
+        // before the broadcast invalidation completes.
         tlbi_asid_broadcast(asid);
     }
 }
@@ -488,13 +497,16 @@ pub(crate) fn release_address_space(root: super::PageTableRoot) {
 pub(crate) unsafe fn switch_address_space(root: super::PageTableRoot) {
     let pa = root.pa();
     let _irq = super::InterruptsOff::new();
-    if current_address_space().pa() != pa {
-        let sys = kernel_address_space_pa().raw();
-        let assignment = ASID_ALLOC.lock().assign(pa.raw(), sys);
+    let cpu = crate::kcore::pcr::current_processor() as usize;
+    let sys = kernel_address_space_pa().raw();
+    let assignment = {
+        let mut alloc = ASID_ALLOC.lock();
+        let assignment = alloc.assign(cpu, pa.raw(), sys);
         if assignment.rollover_flush {
             crate::testhooks::note_tlb_id_switch(false);
             // SAFETY: ASID generation wrapped; broadcast full EL1/EL0 TLB
-            // invalidation across all CPUs before activating generation+1 ASIDs.
+            // invalidation while holding `ASID_ALLOC` so no peer CPU can load
+            // a generation+1 ASID before stale TLB entries are discarded.
             unsafe {
                 core::arch::asm!(
                     "dsb ishst",
@@ -505,9 +517,14 @@ pub(crate) unsafe fn switch_address_space(root: super::PageTableRoot) {
                 );
             }
         } else if let Some(evicted) = assignment.evicted_asid {
+            // Flush while holding `ASID_ALLOC` before any peer can observe the
+            // reassigned slot.
             tlbi_asid_broadcast(evicted);
         }
-        let encoded = crate::lib::memory::tlb_id::encode_arm64_ttbr0(pa.raw(), assignment.asid);
+        assignment
+    };
+    let encoded = crate::lib::memory::tlb_id::encode_arm64_ttbr0(pa.raw(), assignment.asid);
+    if current_ttbr0_raw() != encoded {
         // SAFETY: per caller contract; the kernel runs in TTBR1 and interrupts
         // are masked while `TCR_EL1.EPD0` (bit 7) prevents speculative walks
         // across the `(ASID, BADDR)` transition.

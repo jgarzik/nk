@@ -149,6 +149,24 @@ impl CpuPolicy {
     /// Apply computed `CR0` and `CR4` policy bits (including `CR4.MCE`,
     /// `CR4.DE`, `CR4.SMEP`, `CR4.SMAP`) uniformly on the current CPU.
     fn apply_control_registers(&self) {
+        if self.has_pcid {
+            // Intel SDM Vol. 3A §4.10.4.1: transitioning `CR4.PCIDE` from 0 to
+            // 1 faults with `#GP` if `CR3[11:0]` is non-zero (e.g. firmware
+            // left PWT/PCD bits set). Clear the low 12 bits first.
+            let cr3: u64;
+            // SAFETY: reading CR3 has no side effects.
+            unsafe { core::arch::asm!("mov {}, cr3", out(reg) cr3, options(nomem, nostack)) };
+            if (cr3 & 0xFFF) != 0 {
+                // SAFETY: clearing CR3[11:0] preserves the active PML4 PA.
+                unsafe {
+                    core::arch::asm!(
+                        "mov cr3, {}",
+                        in(reg) cr3 & !0xFFF,
+                        options(nostack),
+                    );
+                }
+            }
+        }
         let cr0_mask = !self.cr0_clear;
         // SAFETY: `self` was computed from CPUID on the BSP; programming CR0/CR4
         // enables architectural SSE/FXSAVE/DE/MCE/PGE/SMEP/SMAP policy bits.

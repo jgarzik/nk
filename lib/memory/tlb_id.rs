@@ -239,16 +239,19 @@ struct AsidEntry {
 /// Global generation-tagged arm64 ASID allocator tracking up to `SLOTS` live
 /// user address spaces simultaneously (`ASID 0` is reserved for `system_root`).
 #[cfg(any(test, target_arch = "aarch64"))]
-pub struct AsidAllocator<const SLOTS: usize> {
+pub struct AsidAllocator<const SLOTS: usize, const CPUS: usize> {
     max_asid: u16,
     generation: u64,
     next_asid: u16,
     clock: u64,
     entries: [AsidEntry; SLOTS],
+    /// Currently active `(root_pa, asid)` on each CPU; never evicted or
+    /// reassigned while live on another processor.
+    active: [(u64, u16); CPUS],
 }
 
 #[cfg(any(test, target_arch = "aarch64"))]
-impl<const SLOTS: usize> AsidAllocator<SLOTS> {
+impl<const SLOTS: usize, const CPUS: usize> AsidAllocator<SLOTS, CPUS> {
     /// Construct an allocator with `max_asid` (`255` for 8-bit, `65535` for 16-bit).
     pub const fn new(max_asid: u16) -> Self {
         let clamped = if max_asid == 0 { 1 } else { max_asid };
@@ -263,6 +266,7 @@ impl<const SLOTS: usize> AsidAllocator<SLOTS> {
                 generation: 0,
                 last_used: 0,
             }; SLOTS],
+            active: [(0, 0); CPUS],
         }
     }
 
@@ -286,10 +290,54 @@ impl<const SLOTS: usize> AsidAllocator<SLOTS> {
         self.generation
     }
 
-    /// Return the current-generation ASID for `root_pa`, assigning a fresh one
-    /// (and advancing the generation if wrapped) when absent or stale.
-    pub fn assign(&mut self, root_pa: u64, system_root: u64) -> AsidAssignment {
+    #[inline]
+    fn root_active_elsewhere(active: &[(u64, u16); CPUS], root_pa: u64, cpu: usize) -> bool {
+        root_pa != 0
+            && active
+                .iter()
+                .enumerate()
+                .any(|(c, &(pa, _))| c != cpu && pa == root_pa)
+    }
+
+    #[inline]
+    fn is_asid_in_use(&self, asid: u16, cpu: usize) -> bool {
+        if asid == 0 {
+            return true;
+        }
+        self.entries
+            .iter()
+            .any(|e| e.root_pa != 0 && e.generation == self.generation && e.asid == asid)
+            || self
+                .active
+                .iter()
+                .enumerate()
+                .any(|(c, &(_, a))| c != cpu && a == asid)
+    }
+
+    fn take_next_asid(&mut self, cpu: usize) -> Option<u16> {
+        while self.next_asid != 0 && self.next_asid <= self.max_asid {
+            let candidate = self.next_asid;
+            self.next_asid = if candidate == self.max_asid {
+                0
+            } else {
+                candidate + 1
+            };
+            if !self.is_asid_in_use(candidate, cpu) {
+                return Some(candidate);
+            }
+        }
+        None
+    }
+
+    /// Return the current-generation ASID for `root_pa` on `cpu`, assigning a
+    /// fresh one (and advancing the generation if wrapped) when absent or stale.
+    /// Spaces active on other CPUs are never evicted and retain their ASIDs
+    /// across generation rollover so no live CPU's ASID is ever reassigned.
+    pub fn assign(&mut self, cpu: usize, root_pa: u64, system_root: u64) -> AsidAssignment {
         if SLOTS == 0 || root_pa == 0 || root_pa == system_root {
+            if cpu < CPUS {
+                self.active[cpu] = (0, 0);
+            }
             return AsidAssignment {
                 asid: 0,
                 rollover_flush: false,
@@ -301,15 +349,20 @@ impl<const SLOTS: usize> AsidAllocator<SLOTS> {
 
         let mut hit_stale: Option<usize> = None;
         let mut free_idx: Option<usize> = None;
-        let mut lru_idx = 0usize;
+        let mut lru_idx: Option<usize> = None;
         let mut lru_tick = u64::MAX;
 
+        let active = &self.active;
         for (i, entry) in self.entries.iter_mut().enumerate() {
             if entry.root_pa == root_pa {
                 if entry.generation == self.generation {
                     entry.last_used = now;
+                    let asid = entry.asid;
+                    if cpu < CPUS {
+                        self.active[cpu] = (root_pa, asid);
+                    }
                     return AsidAssignment {
-                        asid: entry.asid,
+                        asid,
                         rollover_flush: false,
                         evicted_asid: None,
                     };
@@ -321,35 +374,52 @@ impl<const SLOTS: usize> AsidAllocator<SLOTS> {
                 if free_idx.is_none() {
                     free_idx = Some(i);
                 }
-            } else if entry.last_used < lru_tick {
+            } else if !Self::root_active_elsewhere(active, entry.root_pa, cpu)
+                && entry.last_used < lru_tick
+            {
                 lru_tick = entry.last_used;
-                lru_idx = i;
+                lru_idx = Some(i);
             }
         }
 
-        let mut rollover_flush = false;
-        let asid = if self.next_asid > self.max_asid || self.next_asid == 0 {
+        let (asid, rollover_flush, slot_idx) = if let Some(a) = self.take_next_asid(cpu) {
+            let idx = hit_stale.or(free_idx).or(lru_idx).unwrap_or(0);
+            (a, false, idx)
+        } else {
             self.generation = self.generation.wrapping_add(1);
             if self.generation == 0 {
                 self.generation = 1;
             }
-            self.next_asid = 2;
-            rollover_flush = true;
             for entry in &mut self.entries {
                 *entry = AsidEntry::default();
             }
-            1
-        } else {
-            let a = self.next_asid;
-            self.next_asid = if a == self.max_asid { 0 } else { a + 1 };
-            a
+            let mut preserved = 0usize;
+            for c in 0..CPUS {
+                if c == cpu {
+                    continue;
+                }
+                let (pa, a) = self.active[c];
+                if pa == 0 || a == 0 {
+                    continue;
+                }
+                if self.entries[..preserved].iter().any(|e| e.root_pa == pa) {
+                    continue;
+                }
+                if preserved < SLOTS {
+                    self.entries[preserved] = AsidEntry {
+                        root_pa: pa,
+                        asid: a,
+                        generation: self.generation,
+                        last_used: now,
+                    };
+                    preserved += 1;
+                }
+            }
+            self.next_asid = 1;
+            let a = self.take_next_asid(cpu).unwrap_or(1);
+            (a, true, preserved.min(SLOTS - 1))
         };
 
-        let slot_idx = if rollover_flush {
-            0
-        } else {
-            hit_stale.or(free_idx).unwrap_or(lru_idx)
-        };
         let evicted_asid = (!rollover_flush
             && self.entries[slot_idx].root_pa != 0
             && self.entries[slot_idx].root_pa != root_pa
@@ -362,6 +432,9 @@ impl<const SLOTS: usize> AsidAllocator<SLOTS> {
             generation: self.generation,
             last_used: now,
         };
+        if cpu < CPUS {
+            self.active[cpu] = (root_pa, asid);
+        }
         AsidAssignment {
             asid,
             rollover_flush,
@@ -385,6 +458,11 @@ impl<const SLOTS: usize> AsidAllocator<SLOTS> {
     pub fn release(&mut self, root_pa: u64) -> Option<u16> {
         if root_pa == 0 {
             return None;
+        }
+        for active in &mut self.active {
+            if active.0 == root_pa {
+                *active = (0, 0);
+            }
         }
         for entry in &mut self.entries {
             if entry.root_pa == root_pa {
@@ -550,7 +628,7 @@ mod tests {
     #[test]
     fn asid_allocator_assign_reuse_release_evict_and_rollover() {
         let sys = 0x1000;
-        let mut alloc = AsidAllocator::<4>::new(0);
+        let mut alloc = AsidAllocator::<4, 4>::new(0);
         assert_eq!(alloc.max_asid(), 1);
         alloc.set_max_asid(3);
         assert_eq!(alloc.max_asid(), 3);
@@ -558,7 +636,7 @@ mod tests {
 
         // System root always gets ASID 0.
         assert_eq!(
-            alloc.assign(sys, sys),
+            alloc.assign(0, sys, sys),
             AsidAssignment {
                 asid: 0,
                 rollover_flush: false,
@@ -570,18 +648,19 @@ mod tests {
         assert_eq!(alloc.release(0), None);
         assert_eq!(alloc.release(0x2000), None);
 
-        // Allocate ASIDs 1, 2, 3 in generation 1.
-        let a1 = alloc.assign(0x2000, sys);
-        let a2 = alloc.assign(0x3000, sys);
-        let a3 = alloc.assign(0x4000, sys);
+        // Allocate ASIDs 1, 2, 3 in generation 1 on CPU 0.
+        let a1 = alloc.assign(0, 0x2000, sys);
+        let a2 = alloc.assign(0, 0x3000, sys);
+        let a3 = alloc.assign(0, 0x4000, sys);
         assert_eq!((a1.asid, a2.asid, a3.asid), (1, 2, 3));
         assert!(!a1.rollover_flush && !a2.rollover_flush && !a3.rollover_flush);
         // Re-assigning existing root returns same ASID with no flush.
-        assert_eq!(alloc.assign(0x2000, sys).asid, 1);
+        assert_eq!(alloc.assign(0, 0x2000, sys).asid, 1);
         assert_eq!(alloc.lookup(0x3000, sys), Some(2));
 
-        // Next distinct root wraps generation 1 -> 2 and requests rollover flush.
-        let a4 = alloc.assign(0x5000, sys);
+        // Next distinct root on CPU 0 wraps generation 1 -> 2 and requests
+        // rollover flush (no other CPU holds a live ASID).
+        let a4 = alloc.assign(0, 0x5000, sys);
         assert_eq!(
             a4,
             AsidAssignment {
@@ -598,23 +677,54 @@ mod tests {
         assert_eq!(alloc.release(0x5000), Some(1));
         assert_eq!(alloc.release(0x5000), None);
 
-        // Slot eviction when max_asid > SLOTS.
-        let mut small = AsidAllocator::<2>::new(16);
-        let s1 = small.assign(0xA000, sys);
-        let s2 = small.assign(0xB000, sys);
+        // Slot eviction when max_asid > SLOTS never evicts a root active on
+        // another CPU.
+        let mut small = AsidAllocator::<2, 4>::new(16);
+        let s1 = small.assign(0, 0xA000, sys);
+        let s2 = small.assign(1, 0xB000, sys);
         assert_eq!((s1.asid, s2.asid), (1, 2));
-        // Touch 0xA000 so 0xB000 is LRU.
-        assert_eq!(small.assign(0xA000, sys).asid, 1);
-        let s3 = small.assign(0xC000, sys);
+        // Touch 0xA000 on CPU 0 so 0xB000 has older last_used, yet CPU 1 still
+        // runs 0xB000; CPU 0 switching to 0xC000 must evict 0xA000, not 0xB000.
+        assert_eq!(small.assign(0, 0xA000, sys).asid, 1);
+        let s3 = small.assign(0, 0xC000, sys);
         assert_eq!(
             s3,
             AsidAssignment {
                 asid: 3,
                 rollover_flush: false,
-                evicted_asid: Some(2),
+                evicted_asid: Some(1),
             }
         );
-        assert_eq!(small.lookup(0xB000, sys), None);
+        assert_eq!(small.lookup(0xB000, sys), Some(2));
+        assert_eq!(small.lookup(0xA000, sys), None);
+    }
+
+    #[test]
+    fn asid_rollover_preserves_other_cpus_active_asids() {
+        let sys = 0x1000;
+        let mut alloc = AsidAllocator::<8, 4>::new(4);
+        // CPU 0 runs 0x2000 (ASID 1), CPU 1 and CPU 2 both run 0x3000 (ASID 2).
+        assert_eq!(alloc.assign(0, 0x2000, sys).asid, 1);
+        assert_eq!(alloc.assign(1, 0x3000, sys).asid, 2);
+        assert_eq!(alloc.assign(2, 0x3000, sys).asid, 2);
+        // CPU 3 burns ASIDs 3 and 4, then triggers rollover with 0x6000.
+        assert_eq!(alloc.assign(3, 0x4000, sys).asid, 3);
+        assert_eq!(alloc.assign(3, 0x5000, sys).asid, 4);
+        let rolled = alloc.assign(3, 0x6000, sys);
+        assert!(rolled.rollover_flush);
+        // ASIDs 1 and 2 are active on CPUs 0/1/2, so CPU 3 must receive ASID 3.
+        assert_eq!(rolled.asid, 3);
+        assert_eq!(alloc.generation(), 2);
+        assert_eq!(alloc.lookup(0x2000, sys), Some(1));
+        assert_eq!(alloc.lookup(0x3000, sys), Some(2));
+        assert_eq!(alloc.lookup(0x6000, sys), Some(3));
+        // Even after CPU 0 switches away from 0x2000, ASID 1 stays reserved
+        // for 0x2000 in generation 2 so CPU 3's next space gets ASID 4.
+        assert_eq!(alloc.assign(0, sys, sys).asid, 0);
+        let next = alloc.assign(3, 0x7000, sys);
+        assert!(!next.rollover_flush);
+        assert_eq!(next.asid, 4);
+        assert_eq!(alloc.lookup(0x2000, sys), Some(1));
     }
 
     #[test]
