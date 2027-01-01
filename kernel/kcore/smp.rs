@@ -220,10 +220,13 @@ pub(crate) fn self_test() -> Result<usize, &'static str> {
         .map(|n| arch::percpu_of(n).map_or(0, |p| p.ticks()))
         .collect();
     time::stall(250_000);
+    let me = super::pcr::current_processor() as usize;
     for (number, &was) in before.iter().enumerate() {
         let now = arch::percpu_of(number).map_or(0, |p| p.ticks());
-        // 16 expected in a quarter second.
-        if now - was < 8 {
+        // Busy CPU ticks at ~64 Hz (~16 in 250 ms); idle APs stretch to bounded
+        // tickless idle (<= 100 ms, >= 2 ticks in 250 ms; 0 means clock broken).
+        let min_ticks = if number == me { 8 } else { 2 };
+        if now - was < min_ticks {
             return Err("a processor is not taking clock interrupts");
         }
     }

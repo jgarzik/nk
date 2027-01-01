@@ -15,8 +15,11 @@
 
 pub(super) use super::interrupt;
 use crate::lib::bootinfo::BootInfo;
+use crate::lib::kcore::clock::{
+    MAX_TIMER_RESOLUTION, TimerResolutionTable, next_deadline_100ns, rearm_earlier_delta_100ns,
+};
 use crate::lib::kcore::{
-    BootOnce, CounterScale, TICK_MULTIPLIER, TIME_INCREMENT, micros_to_counter,
+    BootOnce, CachePadded, CounterScale, TICK_MULTIPLIER, TIME_INCREMENT, micros_to_counter,
     plausible_frequency, ticks_in,
 };
 use crate::lib::memory::pt::Prot;
@@ -99,13 +102,28 @@ pub(crate) fn set_shared_console_foreground_pid(pid: u64) {
 /// Lock tag for [`BOOT_TIME`] and `KUSER_SHARED_DATA.SystemTime` updates.
 struct ClockLock;
 
-/// Zero-sized state token inside [`CLOCK_LOCK`].
-struct ClockState;
+/// State serialized under [`CLOCK_LOCK`] at `HIGH_LEVEL` (`Rank::Clock`):
+/// system wall-clock epoch updates and the ref-counted timer resolution table.
+struct ClockState {
+    resolution: TimerResolutionTable,
+}
 
-/// Serializes `BOOT_TIME` + `SHARED_SYSTEM_TIME` updates across CPU 0's clock
-/// tick and `NtSetSystemTime` IPIs at `HIGH_LEVEL` (`Rank::Clock`).
-static CLOCK_LOCK: super::SpinLock<ClockState> =
-    super::SpinLock::new(super::Rank::Clock, ClockState);
+/// Serializes `BOOT_TIME`, `SHARED_SYSTEM_TIME`, and timer-resolution updates
+/// across CPU 0's clock tick, `NtSetSystemTime` IPIs, and
+/// `ExSetTimerResolution` / `NtSetTimerResolution` at `HIGH_LEVEL` (`Rank::Clock`).
+static CLOCK_LOCK: super::SpinLock<ClockState> = super::SpinLock::new(
+    super::Rank::Clock,
+    ClockState {
+        resolution: TimerResolutionTable::new(),
+    },
+);
+
+// ATOMIC(protocol(Lock-Free Publication and Claims)): active system timer resolution in 100 ns units
+static ACTIVE_RESOLUTION_100NS: AtomicU32 = AtomicU32::new(MAX_TIMER_RESOLUTION);
+
+// ATOMIC(protocol(Lock-Free Publication and Claims)): per-CPU currently armed local clock deadline (100 ns interrupt_time; 0 = clock not started)
+static ARMED_DEADLINE: [CachePadded<AtomicU64>; crate::hal::platform::MAX_CPUS] =
+    [const { CachePadded::new(AtomicU64::new(0)) }; crate::hal::platform::MAX_CPUS];
 
 // SAFETY: `CLOCK_LOCK` is the singleton lock for `ClockLock`.
 unsafe impl crate::lib::kcore::LockRead<ClockLock> for super::spinlock::Guard<'_, ClockState> {}
@@ -220,20 +238,143 @@ fn update() {
     publish(SHARED_TICK_COUNT, ticks_in(now));
 }
 
-pub(super) fn tick(_: u32) {
-    arch::percpu().tick();
-    super::dpc::watchdog();
-    super::timer::tick(interrupt_time());
-    super::thread::tick();
-    // Every processor takes the tick; one of them keeps the time.
-    if super::pcr::current_processor() == 0 {
-        update();
-    }
-    arch::clock_next(CLOCK.get().period);
+/// Convert a 100 ns interval to hardware counter ticks, rounding up and
+/// clamping to at least 1 tick so a programmed one-shot timer always fires.
+#[inline]
+fn delta_100ns_to_counter(delta_100ns: u64, frequency: u64) -> u64 {
+    let ticks = (u128::from(delta_100ns) * u128::from(frequency)).div_ceil(10_000_000);
+    u64::try_from(ticks).unwrap_or(u64::MAX).max(1)
 }
 
-/// Start the clock interrupt on the processor running this code.
+/// Program the local processor's one-shot clock timer for `delta_100ns` from
+/// `now`, recording the armed deadline in [`ARMED_DEADLINE`]. Caller must
+/// execute with local hardware interrupts masked (or inside the clock ISR).
+#[inline]
+fn arm_local_100ns(cpu: usize, now: u64, delta_100ns: u64, from_tick_isr: bool) {
+    let Some(cfg) = CLOCK.try_get() else {
+        return;
+    };
+    if let Some(slot) = ARMED_DEADLINE.get(cpu) {
+        slot.store(now.saturating_add(delta_100ns).max(1), Ordering::Release);
+    }
+    let ticks = delta_100ns_to_counter(delta_100ns, cfg.frequency);
+    if from_tick_isr {
+        arch::clock_next(ticks);
+    } else {
+        arch::clock_arm_delta(ticks);
+    }
+}
+
+/// Currently active system timer resolution in 100 ns units (`5_000..=156_250`).
+#[inline]
+pub(crate) fn active_resolution() -> u32 {
+    ACTIVE_RESOLUTION_100NS.load(Ordering::Acquire)
+}
+
+/// Return `(maximum_time, minimum_time, current_time)` timer resolution in
+/// 100 ns units (`ExQueryTimerResolution` / `NtQueryTimerResolution`).
+pub(crate) fn query_timer_resolution() -> (u32, u32, u32) {
+    CLOCK_LOCK.lock().resolution.query()
+}
+
+/// Apply (`enable = true`) or release (`enable = false`) a timer-resolution
+/// request (`ExSetTimerResolution` / `NtSetTimerResolution`), returning the
+/// active resolution in 100 ns units.
+pub(crate) fn set_timer_resolution(desired_100ns: u32, enable: bool) -> u32 {
+    let active = {
+        let mut clock = CLOCK_LOCK.lock();
+        let res = clock.resolution.set(desired_100ns, enable);
+        ACTIVE_RESOLUTION_100NS.store(res, Ordering::Release);
+        res
+    };
+    if enable {
+        rearm_earlier(interrupt_time().saturating_add(u64::from(active)));
+    }
+    active
+}
+
+/// Pull the current processor's one-shot clock timer forward if `target_due`
+/// (in 100 ns `interrupt_time()` units) precedes the currently armed deadline.
+pub(crate) fn rearm_earlier(target_due: u64) {
+    if CLOCK.try_get().is_none() {
+        return;
+    }
+    let _irq = arch::InterruptsOff::new();
+    let cpu = super::pcr::current_processor() as usize;
+    let Some(slot) = ARMED_DEADLINE.get(cpu) else {
+        return;
+    };
+    let armed = slot.load(Ordering::Acquire);
+    if armed == 0 {
+        return;
+    }
+    let now = interrupt_time();
+    if let Some(delta) = rearm_earlier_delta_100ns(now, target_due, armed) {
+        arm_local_100ns(cpu, now, delta, false);
+    }
+}
+
+/// Stretch the local processor's one-shot clock deadline into bounded tickless
+/// idle (`<= 100 ms`) before `hlt`/`wfi`, when idle stretching is permitted on
+/// this processor. Caller holds local interrupts masked.
+pub(crate) fn enter_idle() {
+    if CLOCK.try_get().is_none() {
+        return;
+    }
+    let cpu = super::pcr::current_processor() as usize;
+    if !super::thread::clock_idle_stretch_allowed(cpu) {
+        return;
+    }
+    let now = interrupt_time();
+    let active = u64::from(active_resolution());
+    let next_due = super::timer::next_due_local();
+    let delta = next_deadline_100ns(now, active, next_due, true);
+    let target = now.saturating_add(delta);
+    let armed = ARMED_DEADLINE
+        .get(cpu)
+        .map_or(0, |s| s.load(Ordering::Acquire));
+    if armed != 0 && target > armed {
+        arm_local_100ns(cpu, now, delta, false);
+    }
+}
+
+/// Pull the local processor's clock deadline back to `<= active_resolution()`
+/// upon waking from idle so resumed threads receive exact quanta.
+pub(crate) fn exit_idle() {
+    if CLOCK.try_get().is_none() {
+        return;
+    }
+    let now = interrupt_time();
+    let active = u64::from(active_resolution());
+    rearm_earlier(now.saturating_add(active));
+}
+
+pub(super) fn tick(_: u32) {
+    let now = interrupt_time();
+    arch::percpu().tick();
+    super::dpc::watchdog();
+    super::timer::tick(now);
+    super::thread::tick();
+    let cpu = super::pcr::current_processor() as usize;
+    // Every processor takes the tick; CPU 0 publishes `KUSER_SHARED_DATA`.
+    if cpu == 0 {
+        update();
+    }
+    let allow_idle = super::thread::clock_idle_stretch_allowed(cpu);
+    let next_due = super::timer::next_due_local();
+    let active = u64::from(active_resolution());
+    let delta = next_deadline_100ns(now, active, next_due, allow_idle);
+    arm_local_100ns(cpu, now, delta, true);
+}
+
+/// Start the one-shot clock interrupt on the processor running this code.
 pub(crate) fn start_cpu() {
+    let cpu = super::pcr::current_processor() as usize;
+    let now = interrupt_time();
+    let active = u64::from(active_resolution());
+    if let Some(slot) = ARMED_DEADLINE.get(cpu) {
+        slot.store(now.saturating_add(active).max(1), Ordering::Release);
+    }
     arch::clock_start(CLOCK.get().period);
 }
 

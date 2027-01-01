@@ -71,6 +71,7 @@ impl TimerResolutionTable {
     }
 
     /// Currently active timer resolution in 100 ns units.
+    #[cfg(test)]
     #[inline]
     pub const fn current(&self) -> u32 {
         self.active

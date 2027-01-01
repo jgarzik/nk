@@ -958,11 +958,21 @@ pub(crate) fn mapping_sync() {}
 #[inline]
 pub(crate) fn page_table_publish_barrier() {}
 
-pub(crate) use clock::{CLOCK, calibrate as clock_calibrate, next as clock_next};
+pub(crate) use clock::{CLOCK, calibrate as clock_calibrate};
 
-/// Start the clock interrupt, every `period` counter ticks.
+/// Start the one-shot clock interrupt for `period` counter ticks.
 pub(crate) fn clock_start(period: u64) {
     clock::start(period, crate::kcore::time::frequency());
+}
+
+/// Re-arm the one-shot clock interrupt from the clock ISR for `delta` counter ticks.
+pub(crate) fn clock_next(delta: u64) {
+    clock::next(delta, crate::kcore::time::frequency());
+}
+
+/// Re-arm the one-shot clock interrupt outside the clock ISR for `delta` counter ticks.
+pub(crate) fn clock_arm_delta(delta: u64) {
+    clock::arm_delta(delta, crate::kcore::time::frequency());
 }
 
 /// The time counter: the processor's time-stamp counter.

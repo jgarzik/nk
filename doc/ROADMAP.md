@@ -66,7 +66,6 @@ Absent today, owned by no phase until a scenario needs them
 ([absent.md](design/absent.md)):
 
 - Sleep states (S3/S4, Modern Standby) and device idle power-down.
-- Dynamic clock tick (NK runs a fixed tick).
 - `exfat`, `udfs`, `cdfs`, and network redirectors.
 
 ### Driver installation progression

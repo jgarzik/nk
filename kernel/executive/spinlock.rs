@@ -375,8 +375,8 @@ pub(crate) fn self_test() -> Result<(), &'static str> {
         )
     };
     let tick = crate::kcore::time::time_increment();
-    if [longest, shortest, current] != [tick; 3] || tick == 0 {
-        return Err("ExQueryTimerResolution is not the clock's tick");
+    if longest != tick || shortest == 0 || shortest > current || current > longest {
+        return Err("ExQueryTimerResolution returned invalid resolution bounds");
     }
     Ok(())
 }

@@ -138,20 +138,21 @@ pub(crate) fn query_timer_resolution(
     minimum_time: UserOut<'_, u32>,
     current_time: UserOut<'_, u32>,
 ) -> NtResult {
-    let res = time::time_increment();
-    for out in [maximum_time, minimum_time, current_time] {
-        out.write(res)?;
-    }
+    let (max_t, min_t, cur_t) = time::query_timer_resolution();
+    maximum_time.write(max_t)?;
+    minimum_time.write(min_t)?;
+    current_time.write(cur_t)?;
     Ok(NtSuccess::SUCCESS)
 }
 
-/// `NtSetTimerResolution`: request a timer resolution and report the active resolution.
+/// `NtSetTimerResolution`: request or release a timer resolution and report the active resolution.
 pub(crate) fn set_timer_resolution(
     _rq: &Requestor<'_>,
-    _desired_time: u32,
-    _set_resolution: u8,
+    desired_time: u32,
+    set_resolution: u8,
     current_time: UserOut<'_, u32>,
 ) -> NtResult {
-    current_time.write(time::time_increment())?;
+    let active = time::set_timer_resolution(desired_time, set_resolution != 0);
+    current_time.write(active)?;
     Ok(NtSuccess::SUCCESS)
 }

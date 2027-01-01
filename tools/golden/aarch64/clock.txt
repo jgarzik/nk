@@ -1,4 +1,5 @@
 clock.monotonic ok
 clock.tick ok
 clock.shared-page ok
+clock.dynamic-resolution ok
 clock.host-mark ok

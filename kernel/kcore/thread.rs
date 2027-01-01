@@ -2075,6 +2075,31 @@ fn clear_cpu_idle(cpu: usize) {
     }
 }
 
+/// Whether `cpu` may stretch its one-shot clock deadline into bounded tickless
+/// idle (`<= 100 ms`). Any idle AP may stretch; CPU 0 (the `KUSER_SHARED_DATA`
+/// timekeeper) stretches only when every online processor is idle so busy CPUs
+/// always observe a fresh shared-page timestamp within one active tick.
+pub(crate) fn clock_idle_stretch_allowed(cpu: usize) -> bool {
+    let word = cpu / 64;
+    if word >= IDLE_CPU_WORDS {
+        return false;
+    }
+    if (IDLE_CPUS[word].load(Ordering::Acquire) & (1u64 << (cpu % 64))) == 0 {
+        return false;
+    }
+    if cpu != 0 {
+        return true;
+    }
+    let online = super::smp::online_set();
+    for c in online.iter() {
+        let w = c / 64;
+        if w >= IDLE_CPU_WORDS || (IDLE_CPUS[w].load(Ordering::Acquire) & (1u64 << (c % 64))) == 0 {
+            return false;
+        }
+    }
+    true
+}
+
 /// Atomically claim processor `cpu`'s idle bit if set.
 #[inline]
 fn try_claim_cpu_idle(cpu: usize) -> bool {
@@ -5242,7 +5267,9 @@ pub(crate) fn idle_loop() -> ! {
             }
             drop(ready);
             if halt {
+                super::time::enter_idle();
                 arch::wait_for_interrupt(mask);
+                super::time::exit_idle();
                 continue;
             }
         }

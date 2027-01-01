@@ -1098,7 +1098,9 @@ pub(crate) fn page_table_publish_barrier() {
     unsafe { core::arch::asm!("dsb ishst", options(nostack)) };
 }
 
-pub(crate) use clock::{CLOCK, calibrate as clock_calibrate, next as clock_next};
+pub(crate) use clock::{
+    CLOCK, arm_delta as clock_arm_delta, calibrate as clock_calibrate, next as clock_next,
+};
 
 /// Start the clock interrupt, every `period` counter ticks.
 pub(crate) fn clock_start(period: u64) {
