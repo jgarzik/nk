@@ -1425,6 +1425,7 @@ pub struct ReadyQueues {
     /// `(first, last)` of each priority's queue; null when empty.
     queues: [(*mut ListEntry, *mut ListEntry); PRIORITIES],
     summary: u32,
+    count: u32,
 }
 
 // SAFETY: the queues are pointers; whoever holds the lock around them
@@ -1436,7 +1437,21 @@ impl ReadyQueues {
         Self {
             queues: [(core::ptr::null_mut(), core::ptr::null_mut()); PRIORITIES],
             summary: 0,
+            count: 0,
         }
+    }
+
+    /// Bitmask of non-empty priority queues (bit `p` set iff priority `p` has
+    /// at least one queued thread).
+    #[inline]
+    pub const fn summary(&self) -> u32 {
+        self.summary
+    }
+
+    /// Total number of threads currently queued across all priorities.
+    #[inline]
+    pub const fn count(&self) -> u32 {
+        self.count
     }
 
     /// The highest priority with a thread ready, if any is.
@@ -1495,6 +1510,7 @@ impl ReadyQueues {
             }
         }
         self.summary |= 1 << priority;
+        self.count = self.count.saturating_add(1);
     }
 
     /// Take `entry`, queued at `priority`, out of its queue.
@@ -1529,6 +1545,7 @@ impl ReadyQueues {
         if queue.0.is_null() {
             self.summary &= !(1 << priority);
         }
+        self.count = self.count.saturating_sub(1);
     }
 
     /// The first thread `admit` accepts, with its priority, left where

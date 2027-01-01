@@ -6166,22 +6166,25 @@ fn ke_sync_audit() -> Result<(), &'static str> {
             thread::NORMAL_PRIORITY,
             thread::ANYWHERE,
         );
-        let t2 = thread::create(
-            kq_worker2,
-            (&raw const ctx).addr(),
-            thread::NORMAL_PRIORITY,
-            thread::ANYWHERE,
-        );
         let mut ok = false;
-        if t1.is_ok() && t2.is_ok() {
-            // SAFETY: wait for worker 1 to take `item1` and enter its block.
+        if t1.is_ok() {
+            // SAFETY: wait for worker 1 to take `item1` before spawning worker 2
+            // so parallel wake-burst placement cannot let worker 2 steal `item1`.
             unsafe { wait::wait(Some((&raw mut ctx.w1_started).cast()), None) };
-            wait::delay(-200_000); // 20 ms so worker 1 is blocked on `release_w1`
-            // SAFETY: insert `item2` while worker 1 is blocked.
-            unsafe { KeInsertQueue(&raw mut ctx.q, &raw mut ctx.item2) };
-            // SAFETY: wait for worker 2 to finish (bounded by its 200 ms timeout).
-            unsafe { wait::wait(Some((&raw mut ctx.w2_done).cast()), None) };
-            ok = ctx.w2_ran.load(Ordering::Acquire);
+            let t2 = thread::create(
+                kq_worker2,
+                (&raw const ctx).addr(),
+                thread::NORMAL_PRIORITY,
+                thread::ANYWHERE,
+            );
+            if t2.is_ok() {
+                wait::delay(-200_000); // 20 ms so worker 1 is blocked on `release_w1`
+                // SAFETY: insert `item2` while worker 1 is blocked.
+                unsafe { KeInsertQueue(&raw mut ctx.q, &raw mut ctx.item2) };
+                // SAFETY: wait for worker 2 to finish (bounded by its 200 ms timeout).
+                unsafe { wait::wait(Some((&raw mut ctx.w2_done).cast()), None) };
+                ok = ctx.w2_ran.load(Ordering::Acquire);
+            }
         }
         // SAFETY: release worker 1 and wait for both threads to exit before rundown.
         unsafe { wait::set_event_raw(&raw mut ctx.release_w1, 0) };
@@ -6360,6 +6363,181 @@ fn ke_sync_audit() -> Result<(), &'static str> {
         }
         if !woke_on_block {
             return Err("IoCompletion concurrency=1 did not wake worker 2 when worker 1 blocked");
+        }
+    }
+
+    // 11. Audit Finding 5: per-thread cycle accounting, process/thread
+    // KernelTime accounting, and wake-burst distinct idle-CPU placement.
+    {
+        use crate::kcore::exports::KeQueryTotalCycleTimeThread;
+        use crate::kcore::{pcr, smp, time};
+        use crate::syscall::nt::{NtQueryInformationProcess, NtQueryInformationThread};
+        use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+        use nk_ntabi::ke::KEVENT;
+        use nk_ntabi::ob::Handle;
+        use nk_ntabi::status::STATUS_SUCCESS;
+
+        // 11a. Sleeping thread's `KeQueryTotalCycleTimeThread` must stay constant
+        // across a stall (not return the global timestamp counter).
+        struct SleepCycleCtx {
+            sleeping: AtomicBool,
+            // SAFETY: initialized via `init_event_raw`.
+            wake: KEVENT,
+            thread_ptr: AtomicUsize,
+        }
+        fn sleep_cycle_worker(arg: usize) {
+            // SAFETY: `arg` points to stack-pinned `SleepCycleCtx` live until join.
+            let ctx = unsafe { &*(arg as *const SleepCycleCtx) };
+            ctx.thread_ptr
+                .store(thread::current_id(), Ordering::Release);
+            ctx.sleeping.store(true, Ordering::Release);
+            // SAFETY: `ctx.wake` is an initialized `KEVENT`.
+            unsafe { wait::wait(Some((&raw const ctx.wake).cast_mut().cast()), None) };
+        }
+        let mut sctx = SleepCycleCtx {
+            sleeping: AtomicBool::new(false),
+            // SAFETY: initialized via `init_event_raw` below.
+            wake: unsafe { core::mem::zeroed() },
+            thread_ptr: AtomicUsize::new(0),
+        };
+        // SAFETY: initializing local `KEVENT`.
+        unsafe {
+            wait::init_event_raw(
+                &raw mut sctx.wake,
+                crate::kcore::EventKind::Notification,
+                false,
+            );
+        }
+        let before = thread::count();
+        thread::create(
+            sleep_cycle_worker,
+            (&raw const sctx).addr(),
+            thread::NORMAL_PRIORITY,
+            thread::ANYWHERE,
+        )
+        .map_err(|_| "sched-audit: failed to spawn sleep_cycle_worker")?;
+        while !sctx.sleeping.load(Ordering::Acquire) {
+            thread::yield_now();
+        }
+        wait::delay(-100_000); // 10 ms to ensure worker is parked in wait
+        let worker_ptr = core::ptr::with_exposed_provenance_mut::<thread::Thread>(
+            sctx.thread_ptr.load(Ordering::Acquire),
+        );
+        let mut stamp1 = 0u64;
+        let mut stamp2 = 0u64;
+        // SAFETY: `worker_ptr` is kept live until `sctx.wake` is signaled below.
+        let c1 = unsafe { KeQueryTotalCycleTimeThread(worker_ptr, &raw mut stamp1) };
+        time::stall(2_000); // 2 ms busy stall on current CPU
+        // SAFETY: `worker_ptr` is still blocked on `sctx.wake`.
+        let c2 = unsafe { KeQueryTotalCycleTimeThread(worker_ptr, &raw mut stamp2) };
+        // SAFETY: wake worker and join before checking errors.
+        unsafe { wait::set_event_raw(&raw mut sctx.wake, 0) };
+        while thread::count() != before {
+            thread::yield_now();
+        }
+        if stamp2 <= stamp1 {
+            return Err("sched-audit: KeQueryTotalCycleTimeThread timestamp did not advance");
+        }
+        if c1 != c2 {
+            return Err("sched-audit: sleeping thread cycle time advanced while blocked");
+        }
+
+        // 11b. Current thread's `ThreadTimes` and process's `ProcessTimes` must
+        // report non-zero `KernelTime` after doing work.
+        let mut t_times = [0i64; 4];
+        let mut p_times = [0i64; 4];
+        let mut rlen = 0u32;
+        // SAFETY: kernel-mode query into stack buffer for current thread (-2).
+        let st_t = unsafe {
+            NtQueryInformationThread(
+                Handle::from_u64(u64::MAX - 1),
+                1, // ThreadTimes
+                (&raw mut t_times).cast(),
+                32,
+                &raw mut rlen,
+            )
+        };
+        // SAFETY: kernel-mode query into stack buffer for current process (-1).
+        let st_p = unsafe {
+            NtQueryInformationProcess(
+                Handle::from_u64(u64::MAX),
+                4, // ProcessTimes
+                (&raw mut p_times).cast(),
+                32,
+                &raw mut rlen,
+            )
+        };
+        if st_t != STATUS_SUCCESS || st_p != STATUS_SUCCESS {
+            return Err("sched-audit: ThreadTimes/ProcessTimes query failed");
+        }
+        if t_times[2] <= 0 || p_times[2] <= 0 {
+            return Err("sched-audit: KernelTime is zero despite active execution");
+        }
+
+        // 11c. Wake burst of N threads on SMP must spread across >= 2 distinct CPUs.
+        let n_cpus = smp::online_count();
+        if n_cpus >= 2 {
+            let n_workers = n_cpus.min(4);
+            struct BurstCtx {
+                // SAFETY: initialized via `init_event_raw`.
+                go: KEVENT,
+                ready: AtomicUsize,
+                cpu_mask: AtomicU32,
+                done: AtomicUsize,
+            }
+            fn burst_worker(arg: usize) {
+                // SAFETY: `arg` points to stack-pinned `BurstCtx` live until join.
+                let ctx = unsafe { &*(arg as *const BurstCtx) };
+                ctx.ready.fetch_add(1, Ordering::Release);
+                // SAFETY: `ctx.go` is an initialized `KEVENT`.
+                unsafe { wait::wait(Some((&raw const ctx.go).cast_mut().cast()), None) };
+                let cpu = pcr::current_processor();
+                if cpu < 32 {
+                    ctx.cpu_mask.fetch_or(1u32 << cpu, Ordering::AcqRel);
+                }
+                time::stall(2_000); // hold CPU 2 ms so siblings land on other CPUs
+                ctx.done.fetch_add(1, Ordering::Release);
+            }
+            let mut bctx = BurstCtx {
+                // SAFETY: initialized below.
+                go: unsafe { core::mem::zeroed() },
+                ready: AtomicUsize::new(0),
+                cpu_mask: AtomicU32::new(0),
+                done: AtomicUsize::new(0),
+            };
+            // SAFETY: initializing local `KEVENT`.
+            unsafe {
+                wait::init_event_raw(
+                    &raw mut bctx.go,
+                    crate::kcore::EventKind::Notification,
+                    false,
+                );
+            }
+            let before_b = thread::count();
+            for _ in 0..n_workers {
+                thread::create(
+                    burst_worker,
+                    (&raw const bctx).addr(),
+                    thread::NORMAL_PRIORITY,
+                    thread::ANYWHERE,
+                )
+                .map_err(|_| "sched-audit: failed to spawn burst_worker")?;
+            }
+            while bctx.ready.load(Ordering::Acquire) < n_workers {
+                thread::yield_now();
+            }
+            wait::delay(-100_000); // 10 ms so all workers block and peer CPUs idle
+            // SAFETY: wake all N workers in a single burst.
+            unsafe { wait::set_event_raw(&raw mut bctx.go, 0) };
+            while bctx.done.load(Ordering::Acquire) < n_workers {
+                thread::yield_now();
+            }
+            while thread::count() != before_b {
+                thread::yield_now();
+            }
+            if bctx.cpu_mask.load(Ordering::Acquire).count_ones() < 2 {
+                return Err("sched-audit: wake burst stacked onto a single CPU");
+            }
         }
     }
     Ok(())

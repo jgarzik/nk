@@ -47,9 +47,17 @@ Waiter thread                         Waker (signal / timer / alert / APC)
 ## Design decisions and invariants
 
 - **Preemptive priority scheduling and `Thread` body:** 32 priorities
-  (`0..=31`), per-CPU ready queues, hard affinity masks honored on enqueue
-  and steal, and `swap_busy` plus idle-only stealing so no lock or IRQL guard
-  is ever held across a context switch ([LOCKING.md](../LOCKING.md)). `Thread`
+  (`0..=31`), per-CPU ready queues, hard affinity masks honored on enqueue,
+  steal, and periodic load balancing (`balance_load`), and `swap_busy` plus
+  idle-only stealing so no lock or IRQL guard is ever held across a context
+  switch ([LOCKING.md](../LOCKING.md)). `IDLE_CPUS` tracks idling processors
+  for atomic wake-burst claim (`try_claim_idle_cpu`), `Dispatcher::{ready_mask,
+  ready_count}` allows `steal()` and `balance_load()` to skip empty remote
+  queues lock-free, and `publish_ready` skips reschedule IPIs when the target
+  is non-idle and running at `>=` the enqueued priority. Per-thread and
+  per-process CPU cycles and 100 ns `KernelTime`/`UserTime` are charged at
+  every tick and context switch (`KeQueryTotalCycleTimeThread`,
+  `ThreadTimes`, `ProcessTimes`, `SystemProcessInformation`). `Thread`
   is an in-place-pinned `SafeBody` whose Windows `ETHREAD`/`KTHREAD` prefix
   and intrusive structs live in `Opaque<T>` accessed via PDB-checked field
   tokens; running-thread-affine fields use `OwnerCell<_, CurrentThread>`.
@@ -136,7 +144,7 @@ Waiter thread                         Waker (signal / timer / alert / APC)
 
 | Area | NK behavior vs. Windows 10 |
 | --- | --- |
-| Priority boosts and quantum decay | Fixed priorities without dynamic starvation boosts beyond explicit `IofCompleteRequest` boosts; no foreground/background quantum scaling. |
+| Priority boosts and quantum decay | Dynamic I/O/event/APC boosts, 300 ms anti-starvation boosts (to priority 15), and per-quantum/yield decay are implemented; no foreground/background quantum scaling. |
 | Semaphore overflow / unowned mutant release | Bugchecks directly instead of raising a catchable kernel exception. |
 | Stack expansion depth | At most 6 nested expanded segments per thread (`STATUS_NO_MEMORY` beyond). |
 | Hardware breakpoints in a context | On x86-64, per-thread `Dr0`–`Dr7` (sanitized per Windows 10) and `CONTEXT_XSTATE` (`YMM0H..YMM15H`) are supported with Ring-3 `#DB` delivery on a dedicated `DB_IST` stack; on arm64, `NtSetContextThread` refuses debug registers that enable hardware breakpoints (`STATUS_NOT_SUPPORTED`) and reading them returns zeros. |

@@ -259,6 +259,20 @@ rundown protection, or static storage cover:
   completion packet wake links, in-flight page-read refs, and KTM/registry
   completion state.
 
+### Idle CPU Claim and Ready Queue Summary
+
+- `IDLE_CPUS` (`[AtomicU64; 4]`) tracks processors currently running their idle
+  thread. A processor sets its bit (`fetch_or(..., Release)`) when switching to
+  idle or before halting in `idle_loop` under `ready.try_lock()`, and clears it
+  (`fetch_and(..., Release)`) when switching to a runnable thread.
+- `publish_ready` and `wake_an_idle` claim distinct idle processors atomically
+  via `try_claim_idle_cpu` (`load(Acquire)` fast-skip + `fetch_and(!bit,
+  AcqRel)`), preventing wake bursts from stacking onto one idle CPU.
+- Each `Dispatcher` publishes `ready_mask` (`AtomicU32`) and `ready_count`
+  (`AtomicU32`) with `Release` under `Rank::Ready`; `steal()` and
+  `balance_load()` read them with `Acquire` to skip empty or lightly loaded
+  remote queues without taking remote `Rank::Ready` locks.
+
 ### PFN Fast Frame Cache
 
 Single-frame kernel allocations and frees bypass the global `PFN` lock using 16

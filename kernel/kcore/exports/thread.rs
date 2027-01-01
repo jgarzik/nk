@@ -257,7 +257,7 @@ pub(crate) unsafe extern "C" fn KeSetIdealProcessorThread(
 /// `thread` is a live thread object; `cycle_time_stamp` is null or writable.
 #[allow(non_snake_case)]
 pub(crate) unsafe extern "C" fn KeQueryTotalCycleTimeThread(
-    _thread: *mut Thread,
+    thread: *mut Thread,
     cycle_time_stamp: *mut u64,
 ) -> u64 {
     let now = arch::counter();
@@ -265,5 +265,9 @@ pub(crate) unsafe extern "C" fn KeQueryTotalCycleTimeThread(
         // SAFETY: per the contract.
         unsafe { cycle_time_stamp.write_unaligned(now) };
     }
-    now
+    if thread.is_null() {
+        return 0;
+    }
+    // SAFETY: per the contract, `thread` is a live `Thread` object.
+    unsafe { (&*thread).cycle_time_now(now) }
 }

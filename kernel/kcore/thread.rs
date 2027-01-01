@@ -341,6 +341,12 @@ pub(crate) struct Thread {
     /// `XSTATE_SAVE` records (linked via `XSTATE_SAVE.Prev`), or null.
     xstate_save_head:
         crate::lib::kcore::OwnerCell<*mut nk_ntabi::seh::x64::XSTATE_SAVE, CurrentThread>,
+    /// Accumulated kernel-mode CPU counter cycles executed by this thread.
+    // ATOMIC(stat): accumulated kernel CPU cycles executed by this thread
+    kernel_cycles: AtomicU64,
+    /// Accumulated user-mode CPU counter cycles executed by this thread.
+    // ATOMIC(stat): accumulated user CPU cycles executed by this thread
+    user_cycles: AtomicU64,
 }
 
 // SAFETY: `Thread` is an OB-managed kernel object allocated in place at 16-byte
@@ -406,6 +412,49 @@ impl Thread {
     pub(crate) fn create_time(&self) -> i64 {
         // SAFETY: written once, before the thread was published.
         unsafe { self.field_ptr(layout::field::CREATE_TIME).read() }
+    }
+
+    /// Accumulated CPU counter cycles for this thread, including the live
+    /// slice since the last tick/switch if `self` is currently running here.
+    pub(crate) fn cycle_time_now(&self, now: u64) -> u64 {
+        let mut total = self
+            .kernel_cycles
+            .load(Ordering::Relaxed)
+            .saturating_add(self.user_cycles.load(Ordering::Relaxed));
+        if !self.idle && core::ptr::eq(self, current()) {
+            let irq = arch::InterruptsOff::new();
+            let prev = arch::percpu()
+                .dispatcher()
+                .local
+                .last_switch_counter
+                .get(&irq);
+            if prev != 0 {
+                total = total.saturating_add(now.saturating_sub(prev));
+            }
+        }
+        total
+    }
+
+    /// Accumulated kernel-mode execution time (100 ns units).
+    pub(crate) fn kernel_time(&self) -> i64 {
+        let mut cyc = self.kernel_cycles.load(Ordering::Relaxed);
+        if !self.idle && core::ptr::eq(self, current()) {
+            let irq = arch::InterruptsOff::new();
+            let prev = arch::percpu()
+                .dispatcher()
+                .local
+                .last_switch_counter
+                .get(&irq);
+            if prev != 0 {
+                cyc = cyc.saturating_add(arch::counter().saturating_sub(prev));
+            }
+        }
+        cycles_to_100ns(cyc)
+    }
+
+    /// Accumulated user-mode execution time (100 ns units).
+    pub(crate) fn user_time(&self) -> i64 {
+        cycles_to_100ns(self.user_cycles.load(Ordering::Relaxed))
     }
 
     /// Project a typed [`nk_ntabi::Field<layout::ETHREAD, T>`] token onto this
@@ -1462,6 +1511,103 @@ const fn unpack_running_state(packed: u16) -> (bool, u8) {
     ((packed >> 8) != 0, packed.to_le_bytes()[0])
 }
 
+/// Convert raw CPU counter cycles (`arch::counter()`) to Windows 100 ns units.
+#[inline]
+pub(crate) fn cycles_to_100ns(cycles: u64) -> i64 {
+    let freq = super::time::frequency();
+    if freq == 0 {
+        return 0;
+    }
+    let ticks = u128::from(cycles).saturating_mul(10_000_000) / u128::from(freq);
+    i64::try_from(ticks).unwrap_or(i64::MAX)
+}
+
+/// Charge `delta` CPU counter cycles to `thread` and its owning `Process`.
+///
+/// # Safety
+/// `thread` is a live `Thread` currently executing on this CPU with interrupts off.
+#[inline]
+unsafe fn charge_thread_cycles(thread: *mut Thread, delta: u64, in_user: bool) {
+    if delta == 0 {
+        return;
+    }
+    // SAFETY: `thread` is live on this CPU.
+    let th = unsafe { &*thread };
+    if th.idle {
+        return;
+    }
+    if in_user {
+        th.user_cycles.fetch_add(delta, Ordering::Relaxed);
+    } else {
+        th.kernel_cycles.fetch_add(delta, Ordering::Relaxed);
+    }
+    // SAFETY: a live thread's owning `Process` outlives it.
+    let proc = unsafe {
+        object_field!(
+            thread,
+            layout::APC_STATE_PROCESS,
+            *mut crate::process::process::Process
+        )
+        .read()
+    };
+    if !proc.is_null() {
+        // SAFETY: `proc` is `thread`'s live owning `Process`.
+        unsafe { (&*proc).add_cpu_cycles(delta, in_user) };
+    }
+}
+
+/// Number of 64-bit words in [`IDLE_CPUS`] (`4 * 64 = 256` CPUs).
+const IDLE_CPU_WORDS: usize = 4;
+/// Global bitmask of processors currently running their idle thread, claimed
+/// atomically on wake placement so wake bursts fan out across distinct CPUs.
+// ATOMIC(protocol(Idle CPU Claim and Ready Queue Summary)): idle CPU bitmask claimed atomically on wake
+static IDLE_CPUS: [AtomicU64; IDLE_CPU_WORDS] = [const { AtomicU64::new(0) }; IDLE_CPU_WORDS];
+
+/// Mark processor `cpu` as idle in [`IDLE_CPUS`].
+#[inline]
+fn mark_cpu_idle(cpu: usize) {
+    let word = cpu / 64;
+    if word < IDLE_CPU_WORDS {
+        IDLE_CPUS[word].fetch_or(1u64 << (cpu % 64), Ordering::Release);
+    }
+}
+
+/// Clear processor `cpu`'s idle bit in [`IDLE_CPUS`].
+#[inline]
+fn clear_cpu_idle(cpu: usize) {
+    let word = cpu / 64;
+    if word < IDLE_CPU_WORDS {
+        IDLE_CPUS[word].fetch_and(!(1u64 << (cpu % 64)), Ordering::Release);
+    }
+}
+
+/// Atomically claim processor `cpu`'s idle bit if set.
+#[inline]
+fn try_claim_cpu_idle(cpu: usize) -> bool {
+    let word = cpu / 64;
+    if word >= IDLE_CPU_WORDS {
+        return false;
+    }
+    let bit = 1u64 << (cpu % 64);
+    if (IDLE_CPUS[word].load(Ordering::Acquire) & bit) == 0 {
+        return false;
+    }
+    (IDLE_CPUS[word].fetch_and(!bit, Ordering::AcqRel) & bit) != 0
+}
+
+/// Atomically claim a distinct idle processor in `allowed`, preferring `ideal`.
+fn try_claim_idle_cpu(
+    allowed: &crate::lib::kcore::topology::CpuSet,
+    ideal: usize,
+) -> Option<usize> {
+    if allowed.contains(ideal) && try_claim_cpu_idle(ideal) {
+        return Some(ideal);
+    }
+    allowed
+        .iter()
+        .find(|&cpu| cpu != ideal && try_claim_cpu_idle(cpu))
+}
+
 /// CPU-local dispatcher fields touched only by the owning processor (most with
 /// interrupts masked), isolated on their own cache line from remote wake/steal
 /// traffic on `ready` and `switch_wanted`.
@@ -1473,6 +1619,9 @@ struct LocalDispatcher {
     /// Switches made here.
     // ATOMIC(stat): per-CPU context-switch diagnostic counter
     switches: AtomicU64,
+    /// Hardware counter timestamp at the last context switch or tick accounting
+    /// sample on this CPU (`0` before first sample).
+    last_switch_counter: crate::lib::kcore::OwnerCell<u64, super::percpu::ThisCpu>,
     /// Clock ticks since the last ready-queue anti-starvation scan.
     age_ticks: crate::lib::kcore::OwnerCell<u32, super::percpu::ThisCpu>,
     /// Set by `tick()` when the dispatcher should scan for starved ready threads.
@@ -1496,6 +1645,13 @@ pub(crate) struct Dispatcher {
     /// Packed `(idling, running_priority)` written under this CPU's `ready`
     /// lock and read lock-free via `peek_acquire()` during thread placement.
     running_state: crate::lib::kcore::PeekU16<ReadyLock>,
+    /// Lock-free mirror of `ready.queues.summary()` so `steal()` and load
+    /// balancing skip empty remote queues without taking `Rank::Ready`.
+    // ATOMIC(protocol(Idle CPU Claim and Ready Queue Summary)): lock-free mirror of ready-queue priority bitmap
+    ready_mask: AtomicU32,
+    /// Lock-free mirror of `ready.queues.count()` for periodic load balancing.
+    // ATOMIC(protocol(Idle CPU Claim and Ready Queue Summary)): lock-free mirror of ready-queue thread count
+    ready_count: AtomicU32,
     // ATOMIC(protocol(Lock-Free Context Switch)): per-CPU idle thread pointer published at CPU init
     idle: AtomicPtr<Thread>,
     /// Something happened that may call for a different thread here.
@@ -1509,11 +1665,14 @@ impl Dispatcher {
         Self {
             ready: SpinLock::new(Rank::Ready, ReadyState::new()),
             running_state: crate::lib::kcore::PeekU16::new(pack_running_state(true, 0)),
+            ready_mask: AtomicU32::new(0),
+            ready_count: AtomicU32::new(0),
             idle: AtomicPtr::new(core::ptr::null_mut()),
             switch_wanted: AtomicBool::new(false),
             local: crate::lib::kcore::CachePadded::new(LocalDispatcher {
                 previous: AtomicPtr::new(core::ptr::null_mut()),
                 switches: AtomicU64::new(0),
+                last_switch_counter: crate::lib::kcore::OwnerCell::new(0),
                 age_ticks: crate::lib::kcore::OwnerCell::new(0),
                 age_wanted: crate::lib::kcore::OwnerCell::new(false),
                 deferred_head: crate::lib::kcore::OwnerCell::new(core::ptr::null_mut()),
@@ -1521,6 +1680,14 @@ impl Dispatcher {
                 deferred_notified: crate::lib::kcore::OwnerCell::new(false),
             }),
         }
+    }
+
+    #[inline]
+    fn sync_ready_summary(&self, ready: &ReadyState) {
+        self.ready_mask
+            .store(ready.queues.summary(), Ordering::Release);
+        self.ready_count
+            .store(ready.queues.count(), Ordering::Release);
     }
 }
 
@@ -2233,6 +2400,8 @@ fn allocate(
             force_iret: crate::lib::kcore::OwnerCell::new(false),
             debug_regs: crate::lib::kcore::OwnerCell::new(arch::DebugRegs::empty()),
             xstate_save_head: crate::lib::kcore::OwnerCell::new(core::ptr::null_mut()),
+            kernel_cycles: AtomicU64::new(0),
+            user_cycles: AtomicU64::new(0),
             apc_irql_stack: core::cell::UnsafeCell::new(crate::lib::kcore::IrqlStack::new()),
         },
         |placed| {
@@ -3222,8 +3391,12 @@ fn idling(number: usize) -> bool {
 /// that it looks for work to take.
 fn wake_an_idle(allowed: GroupAffinity) {
     let me = pcr::current_processor() as usize;
-    let allowed_set = super::smp::topology().expand_group_affinity(allowed);
-    if let Some(number) = sched::idle_to_wake_set(&allowed_set, me, idling)
+    let allowed_set = super::smp::topology()
+        .expand_group_affinity(allowed)
+        .without(me);
+    let target = try_claim_idle_cpu(&allowed_set, usize::MAX)
+        .or_else(|| sched::idle_to_wake_set(&allowed_set, me, idling));
+    if let Some(number) = target
         && let Some(there) = arch::percpu_of(number)
     {
         // The request outlives the interrupt: if that processor is
@@ -3238,10 +3411,8 @@ fn wake_an_idle(allowed: GroupAffinity) {
 
 /// Take a thread this processor may run from another processor's queues:
 /// the best there that its affinity allows here, which need not be the
-/// best there is. Each thread is looked at where it is, under its
-/// queue's lock, and only the one taken leaves its queue: whoever
-/// changes a thread's priority meanwhile finds it there
-/// (`apply_priority`).
+/// best there is. Uses each remote dispatcher's lock-free `ready_mask` to
+/// skip empty queues without locking `Rank::Ready`.
 fn steal() -> Option<*mut Thread> {
     let me = pcr::current_processor() as usize;
     let my_info = pcr::current_group_info();
@@ -3252,6 +3423,9 @@ fn steal() -> Option<*mut Thread> {
         let Some(dispatcher) = arch::percpu_of(other).map(|p| p.dispatcher()) else {
             continue;
         };
+        if dispatcher.ready_mask.load(Ordering::Acquire) == 0 {
+            continue;
+        }
         let mut ready = dispatcher.ready.lock();
         let affinity_matches = |link| {
             // SAFETY: queued threads are live and their affinity belongs to `ready`.
@@ -3265,6 +3439,7 @@ fn steal() -> Option<*mut Thread> {
         };
         // SAFETY: `link` was just returned by `first_where` under `ready`.
         unsafe { ready.queues.remove(link, level) };
+        dispatcher.sync_ready_summary(&ready);
         let thread = thread_of!(link);
         // SAFETY: `thread` was just removed from `ready` and is live.
         // SeqCst: pairs with `apply_priority`'s load(queued_on) Dekker check.
@@ -3275,6 +3450,75 @@ fn steal() -> Option<*mut Thread> {
         return Some(thread);
     }
     None
+}
+
+/// Periodic load balancer: when this processor has no queued ready work, pull
+/// one affinity-compatible waiting thread from the most overloaded remote CPU
+/// (`ready_count >= 2`) so busy CPUs do not leave queued work stranded on one
+/// core while another core finishes its current slice.
+fn balance_load(here: usize, dispatcher: &Dispatcher) {
+    if dispatcher.ready_mask.load(Ordering::Acquire) != 0 {
+        return;
+    }
+    let processors = super::smp::online_count();
+    if processors < 2 {
+        return;
+    }
+    let mut busiest: Option<(usize, u32)> = None;
+    for other in sched::steal_order(here, processors) {
+        let Some(other_disp) = arch::percpu_of(other).map(|p| p.dispatcher()) else {
+            continue;
+        };
+        let count = other_disp.ready_count.load(Ordering::Acquire);
+        if count >= 2 && busiest.is_none_or(|(_, best)| count > best) {
+            busiest = Some((other, count));
+        }
+    }
+    let Some((src_cpu, _)) = busiest else {
+        return;
+    };
+    let Some(src_disp) = arch::percpu_of(src_cpu).map(|p| p.dispatcher()) else {
+        return;
+    };
+    let my_info = pcr::current_group_info();
+    let my_group = u16::from(my_info.group);
+    let my_bit = my_info.group_set_member;
+    let pulled = {
+        let mut ready = src_disp.ready.lock();
+        if ready.queues.count() < 2 {
+            None
+        } else {
+            let affinity_matches = |link| {
+                // SAFETY: queued threads are live under `src_disp.ready`.
+                let ga = unsafe { &*thread_of!(link) }.affinity();
+                ga.group == my_group && (ga.mask & my_bit) != 0
+            };
+            // SAFETY: queued threads are live under `src_disp.ready`.
+            let found = unsafe { ready.queues.first_where(affinity_matches) };
+            if let Some((link, level)) = found {
+                // SAFETY: `link` was returned by `first_where` under `ready`.
+                unsafe { ready.queues.remove(link, level) };
+                src_disp.sync_ready_summary(&ready);
+                let thread = thread_of!(link);
+                // SAFETY: `thread` was just removed from `ready` and is live.
+                // SeqCst: pairs with `apply_priority`'s load(queued_on) Dekker check.
+                unsafe { (*thread).queued_on.store(0, Ordering::SeqCst) };
+                Some(thread)
+            } else {
+                None
+            }
+        }
+    };
+    if let Some(thread) = pulled {
+        // SAFETY: `thread` is live and now owned by `here`.
+        unsafe { next_processor(thread) }
+            .store(u32::try_from(here).unwrap_or(u32::MAX), Ordering::Release);
+        let mut ready = dispatcher.ready.lock();
+        // SAFETY: `ready` is `here`'s locked ready queue; `thread` is unlinked.
+        unsafe { enqueue(&mut ready, here, thread, false) };
+        dispatcher.sync_ready_summary(&ready);
+        dispatcher.switch_wanted.store(true, Ordering::Release);
+    }
 }
 
 /// Record what the thread's wait returned, where Windows keeps it.
@@ -3339,13 +3583,15 @@ unsafe fn publish_ready(thread: *mut Thread) {
     // SAFETY: caller guarantees `thread` is live and on no queue.
     let thread_ref = unsafe { &*thread };
     let prio = thread_ref.priority();
+    let ideal = thread_ref.ideal_processor() as usize;
     let allowed = super::smp::topology().expand_group_affinity(thread_ref.affinity());
-    let processor = sched::place_preemptive_set(
-        &allowed,
-        thread_ref.ideal_processor() as usize,
-        prio,
-        cpu_ready_state,
-    );
+    let (processor, claimed_idle) = match try_claim_idle_cpu(&allowed, ideal) {
+        Some(cpu) => (cpu, true),
+        None => (
+            sched::place_preemptive_set(&allowed, ideal, prio, cpu_ready_state),
+            false,
+        ),
+    };
     // SAFETY: `thread` is live and on no queue.
     let next_proc = unsafe { next_processor(thread) };
     next_proc.store(
@@ -3355,22 +3601,23 @@ unsafe fn publish_ready(thread: *mut Thread) {
     let dispatcher = arch::percpu_of(processor)
         .expect("a thread for a processor that is not running")
         .dispatcher();
-    {
+    let should_interrupt = {
         let mut ready = dispatcher.ready.lock();
         // SAFETY: `thread` is live and on no queue; state belongs to `ready` from here.
         unsafe { set_state(thread, layout::state::READY) };
         // SAFETY: `ready` is `processor`'s locked ready queue; `thread` is live and unlinked.
-        unsafe { enqueue(&mut ready, processor, thread, false) };
-    }
-    // The new thread may outrank what that processor is running. Have
-    // it look, at the end of an interrupt: its own DISPATCH-level one
-    // here, the interprocessor one there (which also wakes it if it is
-    // halted, idle).
-    dispatcher.switch_wanted.store(true, Ordering::Release);
-    if processor == pcr::current_processor() as usize {
-        arch::self_interrupt(arch::DPC.0);
-    } else {
-        arch::ipi_send(processor);
+        let enqueued_prio = unsafe { enqueue(&mut ready, processor, thread, false) };
+        dispatcher.sync_ready_summary(&ready);
+        let (is_idle, running_prio) = unpack_running_state(dispatcher.running_state.get(&ready));
+        claimed_idle || is_idle || enqueued_prio > running_prio
+    };
+    if should_interrupt {
+        dispatcher.switch_wanted.store(true, Ordering::Release);
+        if processor == pcr::current_processor() as usize {
+            arch::self_interrupt(arch::DPC.0);
+        } else {
+            arch::ipi_send(processor);
+        }
     }
     drop(_irql);
 }
@@ -3554,6 +3801,16 @@ pub(crate) fn tick() {
     let irq = arch::InterruptsOff::new();
     let me = current();
     let dispatcher = arch::percpu().dispatcher();
+    // Charge elapsed CPU cycles since the previous tick or context switch.
+    let now = arch::counter();
+    let prev = dispatcher.local.last_switch_counter.replace(&irq, now);
+    if prev != 0 {
+        let delta = now.saturating_sub(prev);
+        // SAFETY: `me` is the live running thread on this CPU with interrupts off.
+        let in_user = unsafe { object_field!(me, layout::PREVIOUS_MODE, i8).read() } != 0;
+        // SAFETY: `me` is live and executing on this CPU.
+        unsafe { charge_thread_cycles(me, delta, in_user) };
+    }
     // SAFETY: `me` is the running thread on this CPU with interrupts masked.
     let me_ref = unsafe { &*me };
     let left = if me_ref.consume_quantum_reset(&irq) {
@@ -3634,6 +3891,7 @@ fn dispatch(leaving: Leaving) {
     };
     if age_due {
         age_starved_ready(dispatcher);
+        balance_load(pcr::current_processor() as usize, dispatcher);
     }
     // Decay any active dynamic priority boost by 1 when a thread's quantum
     // expires or when it voluntarily yields (`Leaving::Yield`, matching Windows'
@@ -3711,6 +3969,9 @@ fn dispatch(leaving: Leaving) {
         let floor = leaving.floor(idle_thread, spent, my_priority);
         // SAFETY: queued threads are live.
         let taken = unsafe { dequeue(&mut ready.queues, floor) };
+        if taken.is_some() {
+            dispatcher.sync_ready_summary(&ready);
+        }
         // Start a fresh quantum when the previous quantum expired, when the
         // thread is leaving the processor, or when a yield actually hands the
         // processor to another thread. Never reset the quantum on a no-op
@@ -3730,6 +3991,7 @@ fn dispatch(leaving: Leaving) {
             Some(thread) if !idle_thread && busy => {
                 // SAFETY: as above; back at the front.
                 unsafe { enqueue(&mut ready, here, thread, true) };
+                dispatcher.sync_ready_summary(&ready);
                 dispatcher.idle.load(Ordering::Acquire)
             }
             Some(thread) => thread,
@@ -3746,6 +4008,7 @@ fn dispatch(leaving: Leaving) {
                                 .running_state
                                 .set_release(&mut ready, pack_running_state(false, prio));
                         }
+                        clear_cpu_idle(here);
                         me_ref.state_word.commit_switch_out(RunState::Ready);
                         // SAFETY: `me` is this processor's idle thread, on no queue.
                         unsafe { sync_abi_state(me, layout::state::READY) };
@@ -3770,6 +4033,11 @@ fn dispatch(leaving: Leaving) {
         dispatcher
             .running_state
             .set_release(&mut ready, pack_running_state(next_idle, next_prio));
+        if next_idle {
+            mark_cpu_idle(here);
+        } else {
+            clear_cpu_idle(here);
+        }
         // From the moment `me` is on a queue another processor may want it:
         // publish `SWAP_BUSY` atomically alongside the departing run state.
         match leaving {
@@ -3800,7 +4068,9 @@ fn dispatch(leaving: Leaving) {
                 // and left the rest to this processor: look again
                 // once the switch is made.
                 // SAFETY: `ready` is this processor's locked ready queue; `me` is live and unlinked.
-                if unsafe { enqueue(&mut ready, here, me, front) } > my_priority {
+                let requeued = unsafe { enqueue(&mut ready, here, me, front) };
+                dispatcher.sync_ready_summary(&ready);
+                if requeued > my_priority {
                     reconsider(here);
                 }
             }
@@ -3849,6 +4119,16 @@ unsafe fn switch_to(me: *mut Thread, next: *mut Thread) {
     // so no hardware IRQ can observe a half-switched CPU context.
     // Brand-new threads re-enable interrupts in `start()` right after `xstate_restore`.
     let saved = arch::interrupts_off();
+    {
+        let irq = arch::InterruptsOff::new();
+        let now = arch::counter();
+        let prev = dispatcher.local.last_switch_counter.replace(&irq, now);
+        if prev != 0 {
+            let delta = now.saturating_sub(prev);
+            // SAFETY: `me` is the live departing thread with interrupts masked.
+            unsafe { charge_thread_cycles(me, delta, false) };
+        }
+    }
     // SAFETY: `next` is a live thread transitioning to `RUNNING` on this CPU.
     unsafe { set_state(next, layout::state::RUNNING) };
     // SAFETY: `next` is now the running thread on this processor.
@@ -4448,6 +4728,9 @@ pub(crate) fn idle_loop() -> ! {
             let halt = ready.queues.highest().is_none()
                 && !dispatcher.switch_wanted.load(Ordering::Acquire)
                 && !has_deferred;
+            if halt {
+                mark_cpu_idle(pcr::current_processor() as usize);
+            }
             drop(ready);
             if halt {
                 arch::wait_for_interrupt(mask);
@@ -4536,6 +4819,7 @@ pub(super) unsafe fn apply_priority(thread: *mut Thread, old: u8, new: u8) {
                     thread_ref.queued_at.set(&mut ready, new);
                     // SAFETY: `thread` is live and unlinked under `ready`.
                     unsafe { ready.queues.insert(link_of!(thread), new, false) };
+                    dispatcher.sync_ready_summary(&ready);
                 }
             }
         }
