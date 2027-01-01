@@ -104,8 +104,17 @@ Later user fault (memory::vm)
   authoritative PFN array outside driver-writable memory) are RAII-owned. The
   mapped-page writer flushes contiguous dirty runs (up to 16 pages) under
   SEH-covered `ModWriteAcquired`, rotating skipped frames to the tail so one
-  unwriteable page never starves progress. `swap_out_space` serializes
-  multi-phase swap-outs per address space via `swap_lock`.
+  unwriteable page never starves progress. Private, COW, and relocated-image
+  user frames carry `PRIVATE_USER` owner identity (`space_root`, `va`) and an
+  optional retained clean paging-file swap slot in `PfnDb`: read-only swap-in
+  retains the slot so a later clean eviction skips disk writes, while any
+  write discards it and freeing/unmapping releases it. COW breaks and
+  relocated-image pages inside mapped views charge global commit (growing
+  paging files on demand) and trim/swap out alongside private VADs via
+  `swap_out_space`, which serializes per space via `swap_lock`. Background
+  trimming uses RAM-proportional low/high watermarks (~3.1%/6.2% of usable
+  RAM, clamped to 2-32 MiB / 4-64 MiB) and rotates across processes via a
+  round-robin PID cursor.
 - **`SEC_IMAGE` sections:** File-backed image sections parse only PE headers
   and `.reloc` via paging I/O and demand-page preferred-base prototype frames
   through a standalone `ControlArea`, mapping per-section protections with COW

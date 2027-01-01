@@ -1033,7 +1033,7 @@ impl AddressSpace {
                                 tlb.flush();
                                 for &pa in &batch[..*len] {
                                     // SAFETY: physical frames are unmapped and no longer referenced.
-                                    unsafe { free_frames(pa, 1) };
+                                    unsafe { super::free_private_user_frame(pa) };
                                 }
                                 *len = 0;
                             };

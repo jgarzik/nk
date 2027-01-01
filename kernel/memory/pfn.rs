@@ -428,6 +428,68 @@ pub(crate) fn is_pinned(pfn: Pfn) -> bool {
     pfn.raw() < db.len().raw() && db.is_pinned(pfn)
 }
 
+/// Encode `(space_root_pfn, page_va)` into a compact 64-bit owner identity for
+/// [`crate::lib::memory::pfn::PfnDb::tag_private_user`].
+#[inline]
+pub(crate) const fn private_owner_id(root: Pa, page_va: u64) -> u64 {
+    ((root.pfn().raw() & 0x0FFF_FFFF) << 36) | ((page_va >> 12) & 0x000F_FFFF_FFFF)
+}
+
+/// Tag `pfn` as a private/COW/relocated user frame owned by `(root, page_va)`
+/// with an optional retained clean paging-file swap slot.
+pub(crate) fn tag_private_user(pfn: Pfn, root: Pa, page_va: u64, swap_slot: Option<(u8, u32)>) {
+    let owner = private_owner_id(root, page_va);
+    let mut guard = lock();
+    let db = &mut frames(&mut guard).db;
+    if pfn.raw() < db.len().raw() {
+        db.tag_private_user(pfn, owner, swap_slot).ok();
+    }
+}
+
+/// Return any retained clean paging-file swap slot stored on private frame
+/// `pfn` if its recorded owner matches `(root, page_va)`.
+pub(crate) fn private_swap_slot(pfn: Pfn, root: Pa, page_va: u64) -> Option<(u8, u32)> {
+    let expected = private_owner_id(root, page_va);
+    let mut guard = lock();
+    let db = &frames(&mut guard).db;
+    if pfn.raw() < db.len().raw() {
+        let entry = db.get(pfn);
+        if entry.private_owner() == Some(expected) {
+            return entry.private_swap_slot();
+        }
+    }
+    None
+}
+
+/// Discard and free any retained clean paging-file swap slot on `pfn` (e.g.
+/// when the page is modified or written via direct map).
+pub(crate) fn discard_private_swap_slot(pfn: Pfn) {
+    let slot = {
+        let mut guard = lock();
+        let db = &mut frames(&mut guard).db;
+        if pfn.raw() < db.len().raw() {
+            db.take_private_swap_slot(pfn)
+        } else {
+            None
+        }
+    };
+    if let Some((pf_idx, pg_off)) = slot {
+        super::pagefile::free_slot(pf_idx, pg_off);
+    }
+}
+
+/// Clear `PRIVATE_USER` identity and detach any retained clean paging-file
+/// swap slot from `pfn` before freeing the physical frame.
+pub(crate) fn clear_private_user(pfn: Pfn) -> Option<(u8, u32)> {
+    let mut guard = lock();
+    let db = &mut frames(&mut guard).db;
+    if pfn.raw() < db.len().raw() {
+        db.clear_private_user(pfn)
+    } else {
+        None
+    }
+}
+
 #[cfg(feature = "selftest")]
 /// The state of the frame at physical address `pa`: where it is, and
 /// its reference and share counts.
@@ -435,16 +497,6 @@ pub(crate) fn state(pa: Pa) -> (Location, u16, u32) {
     let mut guard = lock();
     let e = *frames(&mut guard).db.get(pa.pfn());
     (e.location(), e.ref_count(), e.share_count())
-}
-
-#[cfg(feature = "selftest")]
-/// Whether `WRITE_IN_PROGRESS` is currently set on the frame at `pa`.
-pub(crate) fn has_write_in_progress(pa: Pa) -> bool {
-    let mut guard = lock();
-    frames(&mut guard)
-        .db
-        .get(pa.pfn())
-        .has(crate::lib::memory::pfn::flag::WRITE_IN_PROGRESS)
 }
 
 #[cfg(feature = "selftest")]

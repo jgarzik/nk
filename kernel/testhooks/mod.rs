@@ -458,3 +458,13 @@ pub(crate) fn record_handler_fp_state(state: u64) {
 pub(crate) fn handler_fp_state() -> u64 {
     HANDLER_FP_STATE.load(Ordering::Relaxed)
 }
+
+/// Whether `WRITE_IN_PROGRESS` is currently set on the PFN entry for `pa`.
+#[allow(dead_code)] // Used by x86-64 FAT pagefile selftest.
+pub(crate) fn pfn_has_write_in_progress(pa: crate::memory::Pa) -> bool {
+    let mut guard = crate::memory::pfn::lock();
+    crate::memory::pfn::frames(&mut guard)
+        .db
+        .get(pa.pfn())
+        .has(crate::lib::memory::pfn::flag::WRITE_IN_PROGRESS)
+}

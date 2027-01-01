@@ -11,7 +11,7 @@ pub(super) use super::pool::PoolArc;
 pub(super) use super::section::{self, CaRef, SubsectionHold};
 pub(super) use super::space::{AddressSpace, valid_user_pte};
 pub(super) use super::vm::{UserFault, resolve_target_process};
-pub(super) use super::{OwnedFrame, PAGE_SIZE, Pa, Pfn, ProtoPte, free_frames, phys_to_virt};
+pub(super) use super::{OwnedFrame, PAGE_SIZE, Pa, Pfn, ProtoPte, phys_to_virt};
 pub(super) use crate::arch;
 pub(super) use crate::io::file;
 use crate::lib::memory::image::{
@@ -1693,18 +1693,23 @@ pub(super) fn unmap_vad_ptes(
 
     let mut batch = [(0u64, Pa::ZERO, false); 64];
     let mut batch_len = 0usize;
+    let mut freed_private = 0u64;
     let mut tlb = super::TlbBatch::conditional(do_flush);
 
-    let flush_and_release =
-        |batch: &[(u64, Pa, bool)], len: &mut usize, tlb: &mut super::TlbBatch| {
-            tlb.flush();
-            for &(page_idx, pa, dirty) in &batch[..*len] {
-                // SAFETY: `section` is live while `inner` holds the VAD, keeping `ca`
-                // alive, and the PTE was cleared + TLB flushed above.
-                unsafe { release_proto_page(ca, page_idx, pa, dirty) };
+    let flush_and_release = |batch: &[(u64, Pa, bool)],
+                             len: &mut usize,
+                             tlb: &mut super::TlbBatch,
+                             priv_cnt: &mut u64| {
+        tlb.flush();
+        for &(page_idx, pa, dirty) in &batch[..*len] {
+            // SAFETY: `section` is live while `inner` holds the VAD, keeping `ca`
+            // alive, and the PTE was cleared + TLB flushed above.
+            if unsafe { release_proto_page(ca, page_idx, pa, dirty) } {
+                *priv_cnt += 1;
             }
-            *len = 0;
-        };
+        }
+        *len = 0;
+    };
 
     inner.clear_range(vad.start, vad.end, |va, old| {
         let entry = if arch_pt.present(old) {
@@ -1714,24 +1719,38 @@ pub(super) fn unmap_vad_ptes(
                 arch_pt.addr(old),
                 share_write && arch_pt.dirty(old),
             ))
-        } else if let UserSwPte::Transition { pfn, .. } = UserSwPte::decode(old) {
-            Some((
-                (offset + (va - vad.start)) / PAGE_SIZE as u64,
-                pfn.pa(),
-                false,
-            ))
         } else {
-            None
+            match UserSwPte::decode(old) {
+                UserSwPte::Transition { pfn, .. } => Some((
+                    (offset + (va - vad.start)) / PAGE_SIZE as u64,
+                    pfn.pa(),
+                    false,
+                )),
+                UserSwPte::Pagefile {
+                    pf_index,
+                    page_offset,
+                    ..
+                } => {
+                    // Swapped-out private COW or relocated-image page.
+                    super::pagefile::free_slot(pf_index, page_offset);
+                    freed_private += 1;
+                    None
+                }
+                _ => None,
+            }
         };
         if let Some(item) = entry {
             batch[batch_len] = item;
             batch_len += 1;
             if batch_len == batch.len() {
-                flush_and_release(&batch, &mut batch_len, &mut tlb);
+                flush_and_release(&batch, &mut batch_len, &mut tlb, &mut freed_private);
             }
         }
     });
-    flush_and_release(&batch, &mut batch_len, &mut tlb);
+    flush_and_release(&batch, &mut batch_len, &mut tlb, &mut freed_private);
+    if freed_private > 0 {
+        inner.uncharge_commit(freed_private);
+    }
 }
 
 /// Complete teardown of a detached `VadKind::Mapped` VAD after `space.lock()`
@@ -1815,17 +1834,18 @@ pub(super) unsafe fn trim_proto_page(
 
 /// Release a frame referenced by a mapped view (`DataFile`, `Pagefile`, or
 /// `Image`): if it matches the section's prototype frame in `ca`, drop its PFN
-/// share count (and propagate `dirty`); otherwise it was a private CoW or
-/// relocated image copy so free it directly.
+/// share count (and propagate `dirty`) and return `false`; otherwise it was a
+/// private CoW or relocated image copy, so free it via
+/// [`super::free_private_user_frame`] and return `true`.
 ///
 /// # Safety
 /// `pa` must no longer be mapped by any live PTE (TLBs shot down) or must hold
 /// a share count exclusively owned by the caller.
-unsafe fn release_proto_page(ca: Option<&CaRef>, page_idx: u64, pa: Pa, dirty: bool) {
+unsafe fn release_proto_page(ca: Option<&CaRef>, page_idx: u64, pa: Pa, dirty: bool) -> bool {
     let Some(ca) = ca else {
         // SAFETY: physical frames are unmapped and no longer referenced.
-        unsafe { free_frames(pa, 1) };
-        return;
+        unsafe { super::free_private_user_frame(pa) };
+        return true;
     };
     let frame = pa.pfn();
     let ss_idx = crate::rt::usize_from_u64(page_idx / SUBSECTION_PAGES as u64);
@@ -1881,8 +1901,9 @@ unsafe fn release_proto_page(ca: Option<&CaRef>, page_idx: u64, pa: Pa, dirty: b
     }
     if !is_shared {
         // SAFETY: physical frames are unmapped and no longer referenced.
-        unsafe { free_frames(pa, 1) };
+        unsafe { super::free_private_user_frame(pa) };
     }
+    !is_shared
 }
 
 /// Called from `mm::vm` when a CoW write replaces `old_pa` inside a mapped VAD.
@@ -2177,29 +2198,20 @@ pub(crate) fn fault_mapped_page(
                 }
                 return UserFault::AccessViolation;
             };
-            let mut inner = space.lock();
-            if !vad_still_expected(&inner, vad, page, expected_raw) {
-                if priv_frame.is_none() {
+            install_mapped_frame(
+                space,
+                vad,
+                page,
+                expected_raw,
+                priv_frame,
+                install_pa,
+                hw_prot,
+                cow,
+                || {
                     // SAFETY: `shared_pa` holds our share count from `share_page`.
                     unsafe { release_proto_page(Some(pf.ca()), idx, shared_pa, false) };
-                }
-                return UserFault::Resolved;
-            }
-            if inner
-                .write_pte(page, valid_user_pte(install_pa, hw_prot, cow))
-                .is_err()
-            {
-                if priv_frame.is_none() {
-                    // SAFETY: `shared_pa` holds our share count from `share_page`.
-                    unsafe { release_proto_page(Some(pf.ca()), idx, shared_pa, false) };
-                }
-                return UserFault::InPageError(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
-            }
-            if let Some(owned) = priv_frame {
-                owned.into_pa();
-            }
-            arch::mapping_sync();
-            UserFault::Resolved
+                },
+            )
         }
         UserSection::PhysicalMemory => {
             let Some(mm_prot) = resolve_non_image_prot() else {
@@ -2319,29 +2331,20 @@ pub(crate) fn fault_mapped_page(
                 // to the instruction cache on weakly-ordered architectures (arm64).
                 arch::sync_icache(phys_to_virt(install_pa).addr(), PAGE_SIZE);
             }
-            let mut inner = space.lock();
-            if !vad_still_expected(&inner, vad, page, expected_raw) {
-                if priv_frame.is_none() {
+            install_mapped_frame(
+                space,
+                vad,
+                page,
+                expected_raw,
+                priv_frame,
+                install_pa,
+                hw_prot,
+                cow,
+                || {
                     // SAFETY: `install_pa` holds our share count from `share_proto_frame`.
                     unsafe { release_proto_page(Some(img.ca()), idx as u64, install_pa, false) };
-                }
-                return UserFault::Resolved;
-            }
-            if inner
-                .write_pte(page, valid_user_pte(install_pa, hw_prot, cow))
-                .is_err()
-            {
-                if priv_frame.is_none() {
-                    // SAFETY: `install_pa` holds our share count from `share_proto_frame`.
-                    unsafe { release_proto_page(Some(img.ca()), idx as u64, install_pa, false) };
-                }
-                return UserFault::InPageError(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
-            }
-            if let Some(owned) = priv_frame {
-                owned.into_pa();
-            }
-            arch::mapping_sync();
-            UserFault::Resolved
+                },
+            )
         }
         UserSection::DataFile(_) => {
             let Some(mm_prot) = resolve_non_image_prot() else {
@@ -2410,31 +2413,80 @@ pub(crate) fn fault_mapped_page(
                 return UserFault::AccessViolation;
             };
 
-            let mut inner = space.lock();
-            if !vad_still_expected(&inner, vad, page, expected_raw) {
-                if priv_frame.is_none() {
+            install_mapped_frame(
+                space,
+                vad,
+                page,
+                expected_raw,
+                priv_frame,
+                install_pa,
+                hw_prot,
+                cow,
+                || {
                     // SAFETY: `shared_pa` holds our share count from `resolve_and_share`.
                     unsafe { release_proto_page(Some(ca), file_page, shared_pa, false) };
-                }
-                return UserFault::Resolved;
-            }
-            if inner
-                .write_pte(page, valid_user_pte(install_pa, hw_prot, cow))
-                .is_err()
-            {
-                if priv_frame.is_none() {
-                    // SAFETY: `shared_pa` holds our share count from `resolve_and_share`.
-                    unsafe { release_proto_page(Some(ca), file_page, shared_pa, false) };
-                }
-                return UserFault::InPageError(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
-            }
-            if let Some(owned) = priv_frame {
-                owned.into_pa();
-            }
-            arch::mapping_sync();
-            UserFault::Resolved
+                },
+            )
         }
     }
+}
+
+/// Install a resolved shared or private COW/relocated frame into `space` under
+/// `space.lock()`, charging global + address-space commit (with paging-file
+/// growth retry) and tagging `PRIVATE_USER` identity whenever `priv_frame` is
+/// `Some`.
+#[allow(clippy::too_many_arguments)]
+fn install_mapped_frame(
+    space: &AddressSpace,
+    vad: Vad,
+    page: u64,
+    expected_raw: u64,
+    priv_frame: Option<OwnedFrame>,
+    install_pa: Pa,
+    hw_prot: crate::lib::memory::pt::Prot,
+    cow: bool,
+    release_shared: impl FnOnce(),
+) -> UserFault {
+    const MAX_RETRIES: usize = 8;
+    for _ in 0..MAX_RETRIES {
+        let mut inner = space.lock();
+        if !vad_still_expected(&inner, vad, page, expected_raw) {
+            if priv_frame.is_none() {
+                release_shared();
+            }
+            return UserFault::Resolved;
+        }
+        let is_priv = priv_frame.is_some();
+        if is_priv && !inner.try_charge_commit(1) {
+            drop(inner);
+            if super::grow_commit_for(1) {
+                continue;
+            }
+            return UserFault::InPageError(nk_ntabi::nt_err!(STATUS_COMMITMENT_LIMIT));
+        }
+        if inner
+            .write_pte(page, valid_user_pte(install_pa, hw_prot, cow))
+            .is_err()
+        {
+            if is_priv {
+                inner.uncharge_commit(1);
+            } else {
+                release_shared();
+            }
+            return UserFault::InPageError(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
+        }
+        if let Some(owned) = priv_frame {
+            let pfn = owned.pfn();
+            owned.into_pa();
+            pfn::tag_private_user(pfn, space.root(), page, None);
+        }
+        arch::mapping_sync();
+        return UserFault::Resolved;
+    }
+    if priv_frame.is_none() {
+        release_shared();
+    }
+    UserFault::InPageError(nk_ntabi::nt_err!(STATUS_COMMITMENT_LIMIT))
 }
 
 /// Core of `NtCreateSection` / `NtCreateSectionEx` on already-captured

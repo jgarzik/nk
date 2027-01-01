@@ -7,7 +7,7 @@
 #![allow(non_snake_case)]
 
 pub(super) use super::space::{AddressSpace, AddressSpaceInner, valid_user_pte};
-pub(super) use super::{OwnedFrame, PAGE_SIZE, Pa, free_frames, phys_to_virt};
+pub(super) use super::{OwnedFrame, PAGE_SIZE, Pa, phys_to_virt};
 pub(super) use crate::arch;
 pub(super) use crate::kcore::thread;
 pub(super) use crate::lib::memory::protect::{
@@ -958,7 +958,7 @@ fn decommit_private_range(
         tlb.flush();
         for &pa in &batch[..*batch_len] {
             // SAFETY: physical frames are unmapped and no longer referenced.
-            unsafe { free_frames(pa, 1) };
+            unsafe { super::free_private_user_frame(pa) };
         }
         *batch_len = 0;
     };
@@ -1870,6 +1870,7 @@ pub(super) fn write_virtual_memory_core(
         // SAFETY: `_pin` pins `pa` in the PFN database for this copy; `chunk`
         // fits within both `bounce` and the page.
         unsafe { core::ptr::copy_nonoverlapping(bounce.as_ptr(), phys_to_virt(pa), chunk) };
+        super::pfn::discard_private_swap_slot(pa.pfn());
         drop(_pin);
         copied += chunk;
         cur_dst += chunk as u64;
@@ -2273,7 +2274,7 @@ fn resolve_in_space(
         && !crate::kcore::mutex::apcs_disabled()
         && crate::kcore::thread::passive_ranks_depth() == 0
     {
-        super::trim::ensure_free_frames(super::trim::LOW_WATER_FRAMES);
+        super::trim::ensure_free_frames(super::trim::low_water_frames());
     }
 
     let page = page_down(va);
@@ -2325,7 +2326,19 @@ fn resolve_in_space(
         // Copy-on-Write break on write fault to a COW-marked valid page.
         if access == Access::Write && (raw & arch_pt.cow_bit()) != 0 {
             let old_pa = arch_pt.addr(raw);
+            let charge_cow = matches!(vad.kind, VadKind::Mapped { .. })
+                && super::view::is_shared_frame(&inner, vad, page, old_pa);
+            if charge_cow && !inner.try_charge_commit(1) {
+                drop(inner);
+                if super::grow_commit_for(1) {
+                    return UserFault::Resolved;
+                }
+                return UserFault::InPageError(nk_ntabi::nt_err!(STATUS_COMMITMENT_LIMIT));
+            }
             let Some(new_frame) = OwnedFrame::alloc() else {
+                if charge_cow {
+                    inner.uncharge_commit(1);
+                }
                 return UserFault::InPageError(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
             };
             let new_pa = new_frame.pa();
@@ -2340,6 +2353,9 @@ fn resolve_in_space(
             let old_mm = user_hw_to_mm(false, executable, true);
             let new_mm = mm_break_cow(old_mm);
             let Some((hw_prot, _)) = mm_to_user_hw(new_mm) else {
+                if charge_cow {
+                    inner.uncharge_commit(1);
+                }
                 return UserFault::AccessViolation;
             };
             if executable {
@@ -2348,12 +2364,17 @@ fn resolve_in_space(
             let new_pte = valid_user_pte(new_pa, hw_prot, false);
             match inner.replace_pte_bbm(page, new_pte) {
                 Some((_, flushed)) => {
+                    let new_pfn = new_frame.pfn();
                     new_frame.into_pa();
+                    super::pfn::tag_private_user(new_pfn, space.root(), page, None);
                     if !flushed {
                         arch::flush_tlb_page(page);
                     }
                 }
                 None => {
+                    if charge_cow {
+                        inner.uncharge_commit(1);
+                    }
                     return UserFault::InPageError(nk_ntabi::nt_err!(
                         STATUS_INSUFFICIENT_RESOURCES
                     ));
@@ -2362,7 +2383,7 @@ fn resolve_in_space(
             // Release old frame ownership per VAD kind.
             match vad.kind {
                 // SAFETY: physical frames are unmapped and no longer referenced.
-                VadKind::Private => unsafe { free_frames(old_pa, 1) },
+                VadKind::Private => unsafe { super::free_private_user_frame(old_pa) },
                 // SAFETY: `old_pa` was replaced in the PTE and TLB-flushed above.
                 VadKind::Mapped { .. } => unsafe {
                     super::view::cow_released_frame(&inner, vad, page, old_pa);
@@ -2429,7 +2450,9 @@ fn resolve_in_space(
                         STATUS_INSUFFICIENT_RESOURCES
                     ));
                 }
+                let pfn = frame.pfn();
                 frame.into_pa();
+                super::pfn::tag_private_user(pfn, space.root(), page, None);
                 arch::mapping_sync();
                 if allow_stack_growth
                     && let Some(outcome) = try_grow_user_stack(space, page, vad, inner)
@@ -2462,7 +2485,9 @@ fn resolve_in_space(
             if inner.write_pte(page, new_pte).is_err() {
                 return UserFault::InPageError(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
             }
+            let pfn = frame.pfn();
             frame.into_pa();
+            super::pfn::tag_private_user(pfn, space.root(), page, None);
             if access == Access::Write && vad.write_watch {
                 inner.record_write_watch(vad.start, page);
             }
@@ -2535,11 +2560,25 @@ fn resolve_in_space(
             if inner.write_pte(page, new_entry).is_err() {
                 return UserFault::InPageError(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
             }
+            let pfn = frame.pfn();
             frame.into_pa();
             if !is_guard && access == Access::Write && vad.write_watch {
                 inner.record_write_watch(vad.start, page);
             }
-            super::pagefile::free_slot(pf_index, page_offset);
+            // Retain the clean paging-file slot on read/execute swap-in so a
+            // subsequent clean eviction skips disk writes; release immediately
+            // if the faulting access is already a write or guard-page fault.
+            if !is_guard && access != Access::Write {
+                super::pfn::tag_private_user(
+                    pfn,
+                    space.root(),
+                    page,
+                    Some((pf_index, page_offset)),
+                );
+            } else {
+                super::pfn::tag_private_user(pfn, space.root(), page, None);
+                super::pagefile::free_slot(pf_index, page_offset);
+            }
             arch::mapping_sync();
             if is_guard {
                 if allow_stack_growth
@@ -2597,8 +2636,13 @@ fn resolve_in_space(
                         STATUS_INSUFFICIENT_RESOURCES
                     ));
                 }
-                if access == Access::Write && vad.write_watch {
-                    inner.record_write_watch(vad.start, page);
+                if access == Access::Write {
+                    if vad.write_watch {
+                        inner.record_write_watch(vad.start, page);
+                    }
+                    if !is_shared {
+                        super::pfn::discard_private_swap_slot(pfn);
+                    }
                 }
                 arch::mapping_sync();
                 return UserFault::Resolved;

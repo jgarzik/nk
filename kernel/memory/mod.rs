@@ -577,6 +577,20 @@ pub(in crate::memory) unsafe fn free_frames(pa: Pa, count: usize) {
     pfn::give_back(&mut pfn::lock(), pa.pfn(), PageCount::from_usize(count));
 }
 
+/// Free a private, COW, or relocated-image user frame, releasing any retained
+/// clean paging-file swap slot tracked in `PfnDb` outside `pfn::lock()`.
+///
+/// # Safety
+/// `pa` must be an unmapped, no-longer-referenced single 4 KiB user frame.
+pub(in crate::memory) unsafe fn free_private_user_frame(pa: Pa) {
+    let slot = pfn::clear_private_user(pa.pfn());
+    // SAFETY: caller guarantees `pa` is an unmapped private user frame.
+    unsafe { free_frames(pa, 1) };
+    if let Some((pf_idx, pg_off)) = slot {
+        pagefile::free_slot(pf_idx, pg_off);
+    }
+}
+
 /// Uniquely owned single zeroed physical frame allocated from [`alloc_frames`].
 ///
 /// Automatically returns the frame to the PFN database on [`Drop`] unless
