@@ -2641,9 +2641,11 @@ unsafe extern "C" fn iop_complete_request(
 /// # Safety
 /// Called by `ke::apc::rundown` with `apc` inside a live `Private` block.
 unsafe extern "C" fn iop_complete_rundown(apc: *mut nk_ntabi::ke::KAPC) {
-    // SAFETY: `apc` lies inside the completing IRP's live `Private` block.
-    let raw_irp = unsafe { (*apc).NormalContext }.cast::<IRP>();
-    // SAFETY: `finish` stored the unwound IRP pointer in `NormalContext`.
+    // SAFETY: `apc` lies inside the completing IRP's live `Private` block;
+    // `initialize_apc` zeroes `NormalContext` for special kernel APCs while
+    // `insert_queue_apc` stores `raw_irp` in `SystemArgument1`.
+    let raw_irp = unsafe { (*apc).SystemArgument1 }.cast::<IRP>();
+    // SAFETY: `finish` stored the unwound IRP pointer in `SystemArgument1`.
     let irp = unsafe { CompletingIrp::from_raw(raw_irp) };
     complete_request(irp);
 }

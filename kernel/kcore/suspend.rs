@@ -311,19 +311,36 @@ impl Drop for FrameHold {
 /// Make the user frame reachable again with `change`, and if it is, do the
 /// requests that waited for it, or without a `good` frame refuse them.
 fn answer_waiting(good: bool, change: impl FnOnce(&Stops, &arch::InterruptsOff)) {
-    // Until all are answered no other APC may use the frame, or stop the
-    // thread with requests taken.
-    let _level = irql::raise_to(APC_LEVEL);
-    let waiting = mine(|stops, irq| {
-        change(stops, irq);
-        if stops.held.get(irq) == 0 {
-            stops.waiting.replace(irq, core::ptr::null())
+    let (waiting, were_enabled) = {
+        let me = CurrentThread::running_any_context();
+        let irq = arch::InterruptsOff::new();
+        let were_enabled = irq.were_enabled();
+        let stops = me.thread().stops();
+        change(stops, &irq);
+        let waiting = if stops.held.get(&irq) == 0 {
+            stops.waiting.replace(&irq, core::ptr::null())
         } else {
             core::ptr::null()
-        }
-    });
-    // SAFETY: the list was taken; every request on it is still waited for.
-    unsafe { answer_all(waiting, good) };
+        };
+        (waiting, were_enabled)
+    };
+    if waiting.is_null() {
+        return;
+    }
+    // `answer_all` acquires dispatcher `ObjectLock` and ready-queue spinlocks,
+    // which must never spin with hardware interrupts disabled (SMP IPI deadlock).
+    // Raising to `APC_LEVEL` blocks new context APCs while keeping `DISPATCH` /
+    // `IPI` interrupts serviceable.
+    let run = || {
+        let _level = irql::raise_to(APC_LEVEL);
+        // SAFETY: the list was taken; every request on it is still waited for.
+        unsafe { answer_all(waiting, good) };
+    };
+    if were_enabled {
+        run();
+    } else {
+        arch::with_interrupts_enabled(run);
+    }
 }
 
 /// What was recorded for the entry into the kernel around this one.

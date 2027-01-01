@@ -448,3 +448,21 @@ pub(in crate::arch) fn interrupts_restore_raw(daif: u64) {
     // synchronizes register-form `MSR DAIF, Xt` visibility immediately.
     unsafe { asm!("msr daif, {}", "isb", in(reg) daif, options(nostack)) };
 }
+
+/// Run `f` with local hardware interrupts enabled, restoring the prior DAIF
+/// mask state on exit.
+pub(in crate::arch) fn with_interrupts_enabled_raw<R>(f: impl FnOnce() -> R) -> R {
+    let saved = interrupts_off_raw();
+    struct Restore(u64);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            disable_interrupts();
+            interrupts_restore_raw(self.0);
+        }
+    }
+    let _restore = Restore(saved);
+    // SAFETY: caller (`suspend::answer_waiting`) guarantees no spinlock or
+    // interrupt-masked critical section is live above `f`.
+    unsafe { enable_interrupts() };
+    f()
+}

@@ -148,8 +148,16 @@ pub(crate) unsafe fn expand_and_callout_ex(
         size < FILE_SYSTEM_SIZE && room >= size + HEADROOM
     };
     if in_place {
-        // SAFETY: caller guarantees `routine` is callable with `parameter`.
-        unsafe { routine(parameter) };
+        // SAFETY: caller guarantees `routine` is callable with `parameter`;
+        // route through `seh::call` so SMAP/PAN and uncovered-guard checks
+        // match the expanded-stack path.
+        unsafe {
+            seh::call(
+                routine as *const () as usize,
+                [parameter.addr(), 0, 0, 0],
+                &Guard::Nothing,
+            )
+        };
         return STATUS_SUCCESS;
     }
     let need = size + SWITCH_FRAMES;
@@ -319,7 +327,7 @@ mod embedded_tests {
         // runs where there is room for it, and not at all without.
         let at_dispatch = |size, wait| {
             SEEN_SP.store(0, Ordering::Relaxed);
-            let status = irql::at(irql::DISPATCH_LEVEL, || {
+            let status = seh::drop_on_unwind(irql::raise_to(irql::DISPATCH_LEVEL), |_| {
                 // SAFETY: `note` takes a null parameter.
                 unsafe {
                     crate::kcore::exports::KeExpandKernelStackAndCalloutEx(

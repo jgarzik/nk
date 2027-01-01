@@ -133,7 +133,7 @@ pub(crate) use apic::{
     TEST_HIGH, TEST_LOW, TEST_STRAY, disable_interrupts, enable_interrupts,
     init as interrupts_init, interrupt_enable, self_interrupt,
 };
-pub(super) use apic::{interrupts_off_raw, interrupts_restore_raw};
+pub(super) use apic::{interrupts_off_raw, interrupts_restore_raw, with_interrupts_enabled_raw};
 
 pub(crate) use cpu::{
     current_thread, irql, pcr, percpu, percpu_of, prepare as cpu_prepare, raise_irql, set_irql,

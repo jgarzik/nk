@@ -140,7 +140,7 @@ pub(crate) use gic::{
     disable_interrupts, enable_interrupts, init as interrupts_init, interrupt_enable,
     self_interrupt, stop_others,
 };
-pub(super) use gic::{interrupts_off_raw, interrupts_restore_raw};
+pub(super) use gic::{interrupts_off_raw, interrupts_restore_raw, with_interrupts_enabled_raw};
 
 /// `(interrupt id, IRQL)` of the interrupt that runs a thread's kernel
 /// APCs: APC_LEVEL.

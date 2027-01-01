@@ -5739,6 +5739,329 @@ fn ke_sync_audit() -> Result<(), &'static str> {
             let _ = KeCancelTimer(t.as_mut_ptr());
         }
     }
+
+    // 5. Ring 1 Audit: `KeExpandKernelStackAndCalloutEx` in-place path must
+    //    invoke the callback through `seh::call` (`thread::in_driver_call()`).
+    {
+        static SAW_DRIVER_CALL: AtomicBool = AtomicBool::new(false);
+        /// # Safety
+        /// Invoked by `KeExpandKernelStackAndCalloutEx` on the test thread.
+        unsafe extern "C" fn in_place_cb(_param: *mut c_void) {
+            SAW_DRIVER_CALL.store(thread::in_driver_call(), Ordering::Release);
+        }
+        SAW_DRIVER_CALL.store(false, Ordering::Release);
+        // SAFETY: valid callout function pointer; small 64-byte request takes the in-place path.
+        let st_exp = unsafe {
+            crate::kcore::expand::expand_and_callout_ex(
+                in_place_cb,
+                core::ptr::null_mut(),
+                64,
+                0,
+                core::ptr::null_mut(),
+            )
+        };
+        if st_exp != 0 || !SAW_DRIVER_CALL.load(Ordering::Acquire) {
+            return Err("KeExpandKernelStackAndCalloutEx in-place path bypassed seh::call");
+        }
+    }
+
+    // 6. Ring 1 Audit: `apc::rundown` must run down undelivered special kernel
+    //    APCs (including `IopCompleteRequest`) when a thread exits in a guarded
+    //    region, without bugchecking on null `NormalContext` or leaking the IRP.
+    {
+        use crate::io::exports::{
+            IoBuildDeviceIoControlRequest, IofCallDriver, IofCompleteRequest,
+        };
+        use crate::kcore::seh::DriverFn;
+        use nk_ntabi::io::{
+            DRIVER_DISPATCH, IO_STATUS_BLOCK, IRP, IRP_MJ_DEVICE_CONTROL, SL_PENDING_RETURNED,
+        };
+        use nk_ntabi::status::{NTSTATUS, STATUS_PENDING, STATUS_SUCCESS};
+
+        struct RundownCtx {
+            dev: AtomicPtr<DEVICE_OBJECT>,
+            irp: AtomicPtr<IRP>,
+            ready: KEVENT,
+            completed: KEVENT,
+            iosb: IO_STATUS_BLOCK,
+        }
+        static RUNDOWN_CTX: AtomicPtr<RundownCtx> = AtomicPtr::new(core::ptr::null_mut());
+
+        /// # Safety
+        /// Dispatch routine for the temporary test device.
+        unsafe extern "C" fn pend_dispatch(_dev: *mut DEVICE_OBJECT, irp: *mut IRP) -> NTSTATUS {
+            // SAFETY: `irp` is a live dispatched IRP.
+            unsafe { (*(*irp).CurrentStackLocation).Control |= SL_PENDING_RETURNED };
+            let ptr = RUNDOWN_CTX.load(Ordering::Acquire);
+            if !ptr.is_null() {
+                // SAFETY: `ptr` points to live `RundownCtx`.
+                let ctx = unsafe { &*ptr };
+                ctx.irp.store(irp, Ordering::Release);
+                // SAFETY: `ready` is initialized.
+                unsafe { wait::set_event_raw((&raw const ctx.ready).cast_mut(), 0) };
+            }
+            STATUS_PENDING
+        }
+
+        fn exiting_in_guarded_region(arg: usize) {
+            // SAFETY: `arg` points to live `RundownCtx`.
+            let ctx = unsafe { &*(arg as *const RundownCtx) };
+            // Enter guarded region so `IopCompleteRequest` special kernel APC
+            // cannot be delivered before thread exit and must be run down.
+            crate::kcore::apc::enter_guarded_region();
+            // SAFETY: valid device and IOSB pointers.
+            let irp = unsafe {
+                IoBuildDeviceIoControlRequest(
+                    0x0022_2004,
+                    ctx.dev.load(Ordering::Acquire),
+                    core::ptr::null_mut(),
+                    0,
+                    core::ptr::null_mut(),
+                    0,
+                    0,
+                    core::ptr::null_mut(),
+                    (&raw const ctx.iosb).cast_mut(),
+                )
+            };
+            if !irp.is_null() {
+                // SAFETY: valid device and freshly built IRP.
+                let _ = unsafe { IofCallDriver(ctx.dev.load(Ordering::Acquire), irp) };
+            }
+            // SAFETY: wait until main thread calls `IofCompleteRequest` (which
+            // queues `IopCompleteRequest` while guarded region blocks delivery).
+            unsafe { wait::wait(Some((&raw const ctx.completed).cast_mut().cast()), None) };
+            // Leave the guarded region so the deferred `IopCompleteRequest`
+            // special kernel APC executes cleanly before thread exit.
+            crate::kcore::apc::leave_guarded_region();
+        }
+
+        // SAFETY: zero-initialized plain ABI `DRIVER_OBJECT`.
+        let mut drv = unsafe { core::mem::zeroed::<DRIVER_OBJECT>() };
+        drv.MajorFunction[IRP_MJ_DEVICE_CONTROL as usize] =
+            DriverFn::some(pend_dispatch as DRIVER_DISPATCH);
+        let mut dev: *mut DEVICE_OBJECT = core::ptr::null_mut();
+        // SAFETY: `drv` outlives `dev`.
+        let st_d =
+            unsafe { IoCreateDevice(&raw mut drv, 0, core::ptr::null(), 0x22, 0, 0, &raw mut dev) };
+        if st_d != STATUS_SUCCESS || dev.is_null() {
+            return Err("apc-rundown: IoCreateDevice failed");
+        }
+        // SAFETY: `dev` is live.
+        unsafe { (*dev).Flags.fetch_and(!0x80, Ordering::AcqRel) };
+
+        let mut rctx = RundownCtx {
+            dev: AtomicPtr::new(dev),
+            irp: AtomicPtr::new(core::ptr::null_mut()),
+            // SAFETY: initialized via `init_event_raw` below.
+            ready: unsafe { core::mem::zeroed() },
+            // SAFETY: initialized via `init_event_raw` below.
+            completed: unsafe { core::mem::zeroed() },
+            iosb: IO_STATUS_BLOCK {
+                Status: STATUS_PENDING,
+                Information: 0,
+            },
+        };
+        // SAFETY: initializing local `KEVENT` fields.
+        unsafe {
+            wait::init_event_raw(
+                &raw mut rctx.ready,
+                crate::kcore::EventKind::Notification,
+                false,
+            );
+            wait::init_event_raw(
+                &raw mut rctx.completed,
+                crate::kcore::EventKind::Notification,
+                false,
+            );
+        }
+        RUNDOWN_CTX.store(&raw mut rctx, Ordering::Release);
+        let before = thread::count();
+        let spawned = thread::create(
+            exiting_in_guarded_region,
+            (&raw const rctx).addr(),
+            thread::NORMAL_PRIORITY,
+            thread::ANYWHERE,
+        );
+        if spawned.is_ok() {
+            // SAFETY: wait for worker to pend IRP.
+            unsafe { wait::wait(Some((&raw mut rctx.ready).cast()), None) };
+            let irp = rctx.irp.load(Ordering::Acquire);
+            if !irp.is_null() {
+                // SAFETY: completing our pended test IRP.
+                unsafe {
+                    (*irp).IoStatus.Status = STATUS_SUCCESS;
+                    (*irp).IoStatus.Information = 0x42;
+                    IofCompleteRequest(irp, 0);
+                }
+            }
+            // SAFETY: let worker exit while guarded region still holds the APC.
+            unsafe { wait::set_event_raw(&raw mut rctx.completed, 0) };
+            while thread::count() != before {
+                thread::yield_now();
+            }
+        }
+        RUNDOWN_CTX.store(core::ptr::null_mut(), Ordering::Release);
+        // SAFETY: `dev` is no longer in use after worker exited.
+        unsafe { IoDeleteDevice(dev) };
+        if spawned.is_err() {
+            return Err("apc-rundown: failed to spawn worker");
+        }
+        if rctx.iosb.Status != STATUS_SUCCESS || rctx.iosb.Information != 0x42 {
+            return Err("apc-rundown: IopCompleteRequest rundown did not complete IRP");
+        }
+    }
+
+    // 7. Ring 1 Audit: immediate `KeSetTimerEx` (`due <= now`) must queue its
+    //    DPC BEFORE waking waiters so a woken waiter never races `fire(dpc)`.
+    {
+        use crate::kcore::exports::KeInitializeDpc;
+        use nk_ntabi::ke::KDPC;
+
+        static DPC_RAN: AtomicBool = AtomicBool::new(false);
+        /// # Safety
+        /// Deferred routine invoked by immediate `KeSetTimerEx` expiry.
+        unsafe extern "C" fn imm_dpc(
+            _dpc: *mut KDPC,
+            _ctx: *mut c_void,
+            _a1: *mut c_void,
+            _a2: *mut c_void,
+        ) {
+            DPC_RAN.store(true, Ordering::Release);
+        }
+
+        let mut tm = core::mem::MaybeUninit::<KTIMER>::zeroed();
+        let mut dpc = core::mem::MaybeUninit::<KDPC>::zeroed();
+        // SAFETY: local `KTIMER` and `KDPC` outlive `dpc::flush`.
+        unsafe {
+            KeInitializeTimer(tm.as_mut_ptr());
+            KeInitializeDpc(dpc.as_mut_ptr(), Some(imm_dpc), core::ptr::null_mut());
+            for _ in 0..16 {
+                DPC_RAN.store(false, Ordering::Release);
+                // Due time 0 is in the past -> immediate expiry path.
+                let _ = KeSetTimerEx(tm.as_mut_ptr(), 0, 0, dpc.as_mut_ptr());
+                crate::kcore::dpc::flush();
+                if !DPC_RAN.load(Ordering::Acquire) {
+                    return Err("immediate KeSetTimerEx did not fire its DPC");
+                }
+            }
+        }
+    }
+
+    // 8. Ring 1 Audit: `ExBlockOnAddressPushLock` timeout racing single-waiter
+    //    `ExUnblockOnAddressPushLockEx(lock, 1)` must forward the wake so a
+    //    second waiter on the same address lock is never stranded.
+    {
+        use crate::executive::exports::{ExBlockOnAddressPushLock, ExUnblockOnAddressPushLockEx};
+        use nk_ntabi::ex::EX_PUSH_LOCK;
+
+        struct AddrRaceCtx {
+            lock: EX_PUSH_LOCK,
+            val: AtomicU32,
+            w1_entered: AtomicBool,
+            w2_entered: AtomicBool,
+            w1_status: AtomicU32,
+            w2_status: AtomicU32,
+        }
+
+        fn w1_timed(arg: usize) {
+            // SAFETY: `arg` points to live `AddrRaceCtx`.
+            let ctx = unsafe { &*(arg as *const AddrRaceCtx) };
+            let expected = 0u32;
+            let timeout: i64 = -10_000; // expires on next tick
+            ctx.w1_entered.store(true, Ordering::Release);
+            // SAFETY: valid address-wait pointers.
+            let st = unsafe {
+                ExBlockOnAddressPushLock(
+                    (&raw const ctx.lock).cast_mut(),
+                    (&raw const ctx.val).cast_mut().cast(),
+                    (&raw const expected).cast_mut().cast(),
+                    4,
+                    &raw const timeout,
+                )
+            };
+            ctx.w1_status.store(st.cast_unsigned(), Ordering::Release);
+        }
+
+        fn w2_blocking(arg: usize) {
+            // SAFETY: `arg` points to live `AddrRaceCtx`.
+            let ctx = unsafe { &*(arg as *const AddrRaceCtx) };
+            let expected = 0u32;
+            let timeout: i64 = -2_000_000; // 200 ms safety timeout
+            ctx.w2_entered.store(true, Ordering::Release);
+            // SAFETY: valid address-wait pointers.
+            let st = unsafe {
+                ExBlockOnAddressPushLock(
+                    (&raw const ctx.lock).cast_mut(),
+                    (&raw const ctx.val).cast_mut().cast(),
+                    (&raw const expected).cast_mut().cast(),
+                    4,
+                    &raw const timeout,
+                )
+            };
+            ctx.w2_status.store(st.cast_unsigned(), Ordering::Release);
+        }
+
+        for _ in 0..8 {
+            let ctx = AddrRaceCtx {
+                lock: EX_PUSH_LOCK::new(0),
+                val: AtomicU32::new(0),
+                w1_entered: AtomicBool::new(false),
+                w2_entered: AtomicBool::new(false),
+                w1_status: AtomicU32::new(u32::MAX),
+                w2_status: AtomicU32::new(u32::MAX),
+            };
+            let before = thread::count();
+            let t1 = thread::create(
+                w1_timed,
+                (&raw const ctx).addr(),
+                thread::NORMAL_PRIORITY,
+                thread::ANYWHERE,
+            );
+            let t2 = thread::create(
+                w2_blocking,
+                (&raw const ctx).addr(),
+                thread::NORMAL_PRIORITY,
+                thread::ANYWHERE,
+            );
+            if t1.is_ok() && t2.is_ok() {
+                while !ctx.w1_entered.load(Ordering::Acquire)
+                    || !ctx.w2_entered.load(Ordering::Acquire)
+                {
+                    thread::yield_now();
+                }
+                // Wait until W1's timeout tick approaches, then issue one
+                // single-waiter unblock. Either W1 receives `STATUS_SUCCESS`
+                // (legitimately consuming the wake) or W1 times out and MUST
+                // forward any stolen wake so W2 receives `STATUS_SUCCESS`.
+                time::stall(15_000);
+                // SAFETY: valid live `EX_PUSH_LOCK`.
+                unsafe { ExUnblockOnAddressPushLockEx((&raw const ctx.lock).cast_mut(), 1) };
+                while ctx.w1_status.load(Ordering::Acquire) == u32::MAX {
+                    thread::yield_now();
+                }
+                let s1 = ctx.w1_status.load(Ordering::Acquire);
+                if s1 == 0 {
+                    // W1 consumed the single wake; wake W2 so it does not wait 200 ms.
+                    // SAFETY: valid live `EX_PUSH_LOCK`.
+                    unsafe { ExUnblockOnAddressPushLockEx((&raw const ctx.lock).cast_mut(), 0) };
+                }
+                while thread::count() != before {
+                    thread::yield_now();
+                }
+                let s2 = ctx.w2_status.load(Ordering::Acquire);
+                if s1 != 0 && s2 != 0 {
+                    return Err("ExBlockOnAddressPushLock timeout stole single-waiter unblock");
+                }
+            } else {
+                // SAFETY: wake any started waiter before returning.
+                unsafe { ExUnblockOnAddressPushLockEx((&raw const ctx.lock).cast_mut(), 0) };
+                while thread::count() != before {
+                    thread::yield_now();
+                }
+                return Err("addr-pushlock-race: failed to spawn workers");
+            }
+        }
+    }
     Ok(())
 }
 

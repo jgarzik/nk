@@ -527,7 +527,10 @@ pub(crate) unsafe fn set(
         // SAFETY: `timer` is in no table and `timer_lock` is at `DISPATCH_LEVEL`.
         unsafe { insert(table, &mut buckets, timer, due) };
     } else {
-        // Already due: it fires here and now.
+        // Already due: it fires here and now. Queue `timer_dpc` while still
+        // holding `timer_lock` (`Rank::DispatcherObject` -> `Rank::DpcQueue`,
+        // matching `expire`) so a woken waiter or concurrent `KeCancelTimer` +
+        // `KeFlushQueuedDpcs` cannot race or free `timer_dpc` before `fire`.
         timer_lock.set_signal_state(1);
         let woken = timer_lock.satisfy();
         if period > 0 {
@@ -536,10 +539,10 @@ pub(crate) unsafe fn set(
             // SAFETY: `timer` is in no table and `timer_lock` is at `DISPATCH_LEVEL`.
             unsafe { insert(table, &mut buckets, timer, next) };
         }
-        drop(timer_lock);
-        woken.ready();
         // SAFETY: caller guarantees `timer_dpc` is null or an initialized `KDPC`.
         unsafe { fire(timer_dpc) };
+        drop(timer_lock);
+        woken.ready();
     }
     was_pending
 }
