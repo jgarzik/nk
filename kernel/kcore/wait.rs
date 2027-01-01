@@ -330,7 +330,7 @@ pub(crate) unsafe fn wait_objects(
 /// `me` is the live running thread; every element of `locks` is `Some` and
 /// available for `me`.
 unsafe fn satisfy_wait_all(
-    register: &crate::lib::kcore::WaitRegister,
+    register: &crate::lib::kcore::ThreadState,
     locks: &[Option<ObjectLock>],
     me: *mut thread::Thread,
 ) {
@@ -2213,7 +2213,7 @@ mod embedded_tests {
         init_events();
         set_event(0);
         set_event(1);
-        let reg = crate::lib::kcore::WaitRegister::new();
+        let reg = crate::lib::kcore::ThreadState::new();
         reg.begin();
         let _ = reg.claim_self(STATUS_KERNEL_APC);
         let objs: [*mut DISPATCHER_HEADER; 2] = [EVENTS[0].ptr().cast(), EVENTS[1].ptr().cast()];

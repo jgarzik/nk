@@ -35,12 +35,12 @@ Thread ready (wakeup / create / yield)
 
 ```text
 Waiter thread                         Waker (signal / timer / alert / APC)
-  1. WaitRegister::begin()
+  1. ThreadState::begin()
   2. Lock ObjectLock -> check avail
      - Available: take() -> unlock
      - Else: link wait blocks -> unlock
-  3. WaitRegister::commit_sleep()     1. Lock ObjectLock -> signal & find waiter
-                                      2. WaitRegister::claim(status) [1 winner]
+  3. ThreadState::commit()            1. Lock ObjectLock -> signal & find waiter
+     (WaitPhase + SWAP_BUSY + Waiting)2. ThreadState::claim(status) [1 winner]
                                       3. Unlock ObjectLock -> woken.ready()
 ```
 

@@ -51,7 +51,9 @@ pub(super) use super::{Rank, SpinLock, irql, pcr};
 pub(super) use crate::arch;
 pub(super) use crate::lib::kcore::sched::{self, Leaving};
 pub(super) use crate::lib::kcore::topology::GroupAffinity;
-pub(super) use crate::lib::kcore::{ListEntry, QUANTUM_TICKS, ReadyQueues, WaitRegister};
+pub(super) use crate::lib::kcore::{
+    ListEntry, QUANTUM_TICKS, ReadyQueues, RunState, ThreadState, thread_reason,
+};
 pub(super) use crate::memory::{
     self,
     stack::{KernelStack, StackBounds},
@@ -274,8 +276,12 @@ pub(crate) struct Thread {
     held_passive_ranks: core::cell::UnsafeCell<crate::lib::kcore::PassiveHeld>,
     /// Guards the thread's APC queues (`ke::apc`).
     apc: SpinLock<ApcLock>,
-    /// Where the thread stands with respect to waiting.
-    wait: WaitRegister,
+    /// Unified 64-bit atomic thread state word: run state, wait phase,
+    /// `SWAP_BUSY`, pending cross-CPU reason bits (`TERMINATING`,
+    /// `QUANTUM_RESET`, `COMPLETION_ARRIVING`, `SUSPEND_PENDING`,
+    /// `KERNEL_APC_PENDING`, `USER_APC_PENDING`), active cross-CPU IRP
+    /// completion count, and 32-bit wait completion status.
+    state_word: ThreadState,
     /// The processor whose ready queue the thread is on, plus one; zero
     /// while it is on none. Written under that queue's lock.
     // ATOMIC(protocol(Lock-Free Context Switch)): ready-queue CPU+1 Dekker pair with thread priority
@@ -300,9 +306,6 @@ pub(crate) struct Thread {
     /// frames on this thread; gates `smap_exit` IRQL-lower restoration so NK
     /// internal callers never have SMAP/PAN disarmed.
     driver_call_depth: crate::lib::kcore::OwnerCell<u16, CurrentThread>,
-    /// Still on its stack, though already marked as not running.
-    // ATOMIC(protocol(Lock-Free Context Switch)): stack-in-use flag cleared by next thread after switch
-    swap_busy: AtomicBool,
     /// A processor's idle thread: never queued.
     idle: bool,
     /// Counted in [`count`]: every thread but the idle threads and the
@@ -311,11 +314,6 @@ pub(crate) struct Thread {
     /// Clock ticks left before threads of this priority get a turn.
     /// Accessed exclusively on the thread's owner CPU with interrupts masked.
     quantum: crate::lib::kcore::OwnerCell<u8, CurrentThread>,
-    /// Pending cross-CPU quantum refill set by `apply_priority` and consumed on
-    /// this thread's owner CPU so priority boosts always grant a full quantum
-    /// without racing [`Self::quantum`].
-    // ATOMIC(protocol(Lock-Free Context Switch)): cross-CPU quantum refill request consumed on owner CPU
-    quantum_reset: AtomicBool,
     /// The priority it is queued at. Guarded by that processor's ready-queue lock.
     queued_at: crate::lib::kcore::LockedCell<u8, ReadyLock>,
     /// Active expanded kernel-stack segment count (`segments_state.segments[..n]`).
@@ -332,25 +330,20 @@ pub(crate) struct Thread {
     /// `XSTATE_SAVE` records (linked via `XSTATE_SAVE.Prev`), or null.
     xstate_save_head:
         crate::lib::kcore::OwnerCell<*mut nk_ntabi::seh::x64::XSTATE_SAVE, CurrentThread>,
-    /// Set by `NtTerminateProcess` / `NtTerminateThread` so this thread exits
-    /// cleanly at its next syscall/interrupt boundary without leaking kernel state.
-    // ATOMIC(protocol(Lock-Free Context Switch)): cross-CPU termination latch checked on trap/wait boundaries
-    terminating: AtomicBool,
 }
 
 // SAFETY: `Thread` is an OB-managed kernel object allocated in place at 16-byte
 // alignment. Every field is either `Opaque<T>` (`Send + Sync`), immutable after
 // creation (`entry`, `argument`, `idle`, `counted`), a lock/atomic/
-// `LockedCell`/`PeekPtr` (`wait`, `queue`, `thread_name`, `ready_since`, `apc`,
-// `irp_lock`, `queued_on`, `object_state`, `swap_busy`, `quantum_reset`,
-// `queued_at`, `terminating`, `affinity_seq`), owned exclusively by the
-// `WaitClaim` waker (`wake_link`), immutable while runnable and taken once at
-// burial or discard (`stack`), or accessed strictly by the running thread
-// itself (and read once by `after_switch` after `STATE == TERMINATED` and
-// `swap_busy == false`: `segments_state`, `active_ef`, `callback_frame`,
-// `pending_cb_return`, `held_passive_ranks`, `live_guards`, `unwind_covered`,
-// `open_packet_head`, `shadow_pin_head`, `execution_state`, `quantum`,
-// `force_iret`, `apc_irql_stack`).
+// `LockedCell`/`PeekPtr` (`state_word`, `queue`, `thread_name`, `ready_since`,
+// `apc`, `irp_list`, `queued_on`, `object_state`, `queued_at`, `affinity_seq`),
+// owned exclusively by the `WaitClaim` waker (`wake_link`), immutable while
+// runnable and taken once at burial or discard (`stack`), or accessed strictly
+// by the running thread itself (and read once by `after_switch` after
+// `RunState::Terminated` and `!is_swap_busy()`: `segments_state`, `active_ef`,
+// `callback_frame`, `pending_cb_return`, `held_passive_ranks`, `live_guards`,
+// `unwind_covered`, `open_packet_head`, `shadow_pin_head`, `execution_state`,
+// `quantum`, `force_iret`, `apc_irql_stack`).
 unsafe impl Send for Thread {}
 // SAFETY: per-field justification above; `&Thread` exposes only synchronized or
 // current-thread-verified operations.
@@ -473,10 +466,10 @@ impl Thread {
         [cid.UniqueProcess.as_u64(), cid.UniqueThread.as_u64()]
     }
 
-    /// Read `KTHREAD.State` atomically.
+    /// Read this thread's run state (`KTHREAD.State` encoding) atomically.
     #[inline]
     pub(crate) fn state(&self) -> u8 {
-        self.atomic_u8(layout::field::STATE).load(Ordering::Acquire)
+        self.state_word.run_state().as_u8()
     }
 
     /// Snapshot `(kernel_sp, stack_limit, stack_base, wait_obj)` for diagnostic
@@ -588,7 +581,7 @@ impl Thread {
     /// Whether this thread has a pending termination request.
     #[inline]
     pub(crate) fn is_terminating(&self) -> bool {
-        self.terminating.load(Ordering::Acquire)
+        self.state_word.has_reason(thread_reason::TERMINATING)
     }
 
     /// Record this thread's exit status (if still `STATUS_PENDING`).
@@ -785,6 +778,9 @@ impl Thread {
             let before = st.suspend_count;
             if before < super::suspend::MAXIMUM_SUSPEND_COUNT {
                 st.suspend_count = before + 1;
+                if before == 0 {
+                    self.state_word.set_reason(thread_reason::SUSPEND_PENDING);
+                }
             }
             before
         });
@@ -828,43 +824,39 @@ impl Thread {
     /// without leaking kernel stack `ObRef`s.
     pub(crate) fn request_terminate(&self, status: nk_ntabi::status::NTSTATUS) {
         self.record_exit_status(status);
-        self.terminating.store(true, Ordering::Release);
+        self.state_word.set_reason(thread_reason::TERMINATING);
         // Set `PS_CROSS_THREAD_FLAGS_TERMINATED` (bit 0) so `PsIsThreadTerminating`
         // returns true immediately (e.g. `win32kfull!xxxRealSleepThread`).
         self.cross_thread_flags().fetch_or(1, Ordering::AcqRel);
         // SeqCst: pairs with `wait_objects_as` (`register.begin()` -> `fence(SeqCst)` -> `is_terminating`) Dekker.
         core::sync::atomic::fence(Ordering::SeqCst);
-        let state_atom = self.atomic_u8(layout::field::STATE);
-        let st = state_atom.load(Ordering::Acquire);
-        if st == layout::state::TERMINATED {
-            return;
-        }
-        if st == layout::state::INITIALIZED {
-            self.clear_suspend_count();
-            if state_atom
-                .compare_exchange(
-                    layout::state::INITIALIZED,
-                    layout::state::READY,
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                )
-                .is_ok()
-            {
-                self.ready_unstarted();
+        match self.state_word.run_state() {
+            RunState::Terminated => return,
+            RunState::Initialized => {
+                self.clear_suspend_count();
+                if self
+                    .state_word
+                    .cas_run_state(RunState::Initialized, RunState::Ready)
+                {
+                    self.atomic_u8(layout::field::STATE)
+                        .store(layout::state::READY, Ordering::Release);
+                    self.ready_unstarted();
+                }
+                return;
             }
-            return;
+            _ => {}
         }
         // Wake if sleeping in `wait_objects` (even non-alertable).
-        if let Some(claim) = self.wait.claim(super::wait::STATUS_KERNEL_APC) {
+        if let Some(claim) = self.state_word.claim(super::wait::STATUS_KERNEL_APC) {
             if claim.is_asleep() {
                 // SAFETY: `claim.is_asleep()` gives exclusive ownership to ready `self`.
                 unsafe { make_ready(core::ptr::from_ref(self).cast_mut()) };
             }
             return;
         }
-        // Re-read state after `wait.claim` failed so a `READY -> RUNNING`
+        // Re-read state after `claim` failed so a `READY -> RUNNING`
         // transition during termination is never missed.
-        if state_atom.load(Ordering::Acquire) == layout::state::RUNNING {
+        if self.state_word.run_state() == RunState::Running {
             let cpu = self.processor();
             if cpu != pcr::current_processor() as usize {
                 arch::interrupt_processor(cpu, arch::APC.0);
@@ -914,6 +906,7 @@ impl Thread {
         if !claimed {
             return;
         }
+        self.state_word.set_run_state(RunState::Terminated);
         self.atomic_u8(layout::field::STATE)
             .store(layout::state::TERMINATED, Ordering::Release);
         let tid = was_published.then(|| self.cid()[1]);
@@ -936,10 +929,17 @@ impl Thread {
         crate::testhooks::note_thread_stack_freed(counted, true);
     }
 
-    /// Borrow this thread's wait register.
+    /// Borrow this thread's unified atomic state word (also serving as its wait
+    /// register).
     #[inline]
-    pub(crate) fn wait_register(&self) -> &WaitRegister {
-        &self.wait
+    pub(crate) fn state_word(&self) -> &ThreadState {
+        &self.state_word
+    }
+
+    /// Borrow this thread's wait register (alias for [`Self::state_word`]).
+    #[inline]
+    pub(crate) fn wait_register(&self) -> &ThreadState {
+        &self.state_word
     }
 
     /// Borrow the spin lock guarding this thread's APC queues (`Rank::Apc`).
@@ -1184,6 +1184,7 @@ impl Drop for IrpCompletionGuard {
     fn drop(&mut self) {
         for token in self.tokens.into_iter().flatten() {
             self.target.irp_completions.end(token);
+            self.target.state_word.dec_completion_arriving();
         }
         // SeqCst: pairs with `Thread::wait_for_irp_completion`'s `SeqCst` fence
         // after clearing `irp_drain_event`.
@@ -1219,6 +1220,7 @@ pub(crate) unsafe fn begin_irp_completion(
     let mut tokens = [None; 2];
     for (dst, event) in tokens.iter_mut().zip(events) {
         if let Some(addr) = event {
+            target_ref.state_word.inc_completion_arriving();
             *dst = Some(target_ref.irp_completions.begin(addr));
         }
     }
@@ -1286,11 +1288,17 @@ impl Thread {
     }
 
     fn set_initial_suspended(&self) {
-        self.with_object_state(|st| st.suspend_count = 1);
+        self.with_object_state(|st| {
+            st.suspend_count = 1;
+            self.state_word.set_reason(thread_reason::SUSPEND_PENDING);
+        });
     }
 
     pub(super) fn clear_suspend_count(&self) {
-        self.with_object_state(|st| st.suspend_count = 0);
+        self.with_object_state(|st| {
+            st.suspend_count = 0;
+            self.state_word.clear_reason(thread_reason::SUSPEND_PENDING);
+        });
     }
 
     fn decrement_suspend_count(&self) -> u32 {
@@ -1298,6 +1306,9 @@ impl Thread {
             let cur = st.suspend_count;
             if cur > 0 {
                 st.suspend_count = cur - 1;
+                if cur == 1 {
+                    self.state_word.clear_reason(thread_reason::SUSPEND_PENDING);
+                }
             }
             cur
         })
@@ -1611,9 +1622,13 @@ unsafe fn dequeue(ready: &mut ReadyQueues, floor: u8) -> Option<*mut Thread> {
     Some(thread)
 }
 
+/// Mirror `state` into the driver-visible `KTHREAD.State` and `KTHREAD.Running`
+/// ABI bytes without modifying [`Thread::state_word`].
+///
 /// # Safety
-/// `thread` is a live thread that the caller may change the state of.
-unsafe fn set_state(thread: *mut Thread, state: u8) {
+/// `thread` is a live thread that the caller may update the ABI state bytes of.
+#[inline]
+unsafe fn sync_abi_state(thread: *mut Thread, state: u8) {
     // SAFETY: `thread` is live; other processors read `STATE` atomically
     // (`ke::apc`), and `Release` publishes `next_processor` before `RUNNING`.
     let state_slot = unsafe { AtomicU8::from_ptr(object_field!(thread, layout::STATE)) };
@@ -1621,6 +1636,22 @@ unsafe fn set_state(thread: *mut Thread, state: u8) {
     // SAFETY: `thread` is live; `RUNNING` is an interior-mutable byte field.
     let running_slot = unsafe { AtomicU8::from_ptr(object_field!(thread, layout::RUNNING)) };
     running_slot.store(u8::from(state == layout::state::RUNNING), Ordering::Relaxed);
+}
+
+/// Update both [`Thread::state_word`]'s `RunState` and the `KTHREAD.State` /
+/// `KTHREAD.Running` ABI mirror.
+///
+/// # Safety
+/// `thread` is a live thread that the caller may change the state of.
+unsafe fn set_state(thread: *mut Thread, state: u8) {
+    // SAFETY: caller guarantees `thread` is live.
+    unsafe {
+        (*thread)
+            .state_word
+            .set_run_state(RunState::from_raw(state))
+    };
+    // SAFETY: caller guarantees `thread` is live.
+    unsafe { sync_abi_state(thread, state) };
 }
 
 /// Zero-sized capability witnessing that the calling code is executing on a
@@ -2174,23 +2205,20 @@ fn allocate(
             open_packet_head: crate::lib::kcore::OwnerCell::new(core::ptr::null()),
             shadow_pin_head: core::cell::UnsafeCell::new(core::ptr::null_mut()),
             apc: SpinLock::new(Rank::Apc, ApcLock),
-            wait: WaitRegister::new(),
+            state_word: ThreadState::new_with(RunState::from_raw(state)),
             queued_on: AtomicU32::new(0),
             execution_state: crate::lib::kcore::OwnerCell::new(0x8000_0000),
             affinity_seq: crate::lib::kcore::topology::AffinitySeq::new(),
             object_state: core::cell::UnsafeCell::new(ThreadObjectState::new()),
-            swap_busy: AtomicBool::new(false),
             idle,
             counted,
             quantum: crate::lib::kcore::OwnerCell::new(QUANTUM_TICKS),
-            quantum_reset: AtomicBool::new(false),
             queued_at: crate::lib::kcore::LockedCell::new(0),
             segments_in_use: crate::lib::kcore::OwnerCell::new(0),
             stranded_count: crate::lib::kcore::OwnerCell::new(0),
             force_iret: crate::lib::kcore::OwnerCell::new(false),
             debug_regs: crate::lib::kcore::OwnerCell::new(arch::DebugRegs::empty()),
             xstate_save_head: crate::lib::kcore::OwnerCell::new(core::ptr::null_mut()),
-            terminating: AtomicBool::new(false),
             apc_irql_stack: core::cell::UnsafeCell::new(crate::lib::kcore::IrqlStack::new()),
         },
         |placed| {
@@ -3497,7 +3525,7 @@ impl Thread {
     /// owner CPU (with interrupts masked). Returns `true` if refilled.
     #[inline]
     fn consume_quantum_reset(&self, irq: &arch::InterruptsOff) -> bool {
-        if self.quantum_reset.swap(false, Ordering::AcqRel) {
+        if self.state_word.take_quantum_reset() {
             self.quantum.set(irq, QUANTUM_TICKS);
             true
         } else {
@@ -3633,18 +3661,11 @@ fn dispatch(leaving: Leaving) {
         ));
     }
     if leaving == Leaving::Wait {
-        // Publish `swap_busy` before `wait.commit()` so a waker on another
-        // processor cannot switch onto our stack before we leave it, but only
-        // transition `STATE` from `RUNNING` to `WAITING` AFTER `wait.commit()`
-        // succeeds (via CAS). That way:
-        // - If `wait.commit()` fails (claimed `BeforeSleep`), `STATE` never
-        //   flickers to `WAITING` while we are still running.
-        // - If a waker claims `Asleep` and calls `make_ready(me)` (setting
-        //   `READY`) right after `wait.commit()`, the CAS sees `READY` and
-        //   does not overwrite it back to `WAITING`.
-        me_ref.swap_busy.store(true, Ordering::Release);
-        if !me_ref.wait.commit() {
-            me_ref.swap_busy.store(false, Ordering::Release);
+        // Atomically transition `WaitPhase: InProgress -> Committed`, set
+        // `SWAP_BUSY`, and transition `RunState: Running -> Waiting` in one
+        // CAS on `state_word`. If a waker already claimed this wait, neither
+        // `SWAP_BUSY` nor `RunState` changes and we return without sleeping.
+        if !me_ref.state_word.commit() {
             return;
         }
         if me_ref
@@ -3687,7 +3708,7 @@ fn dispatch(leaving: Leaving) {
         }
         let busy = taken.is_some_and(|thread| {
             // SAFETY: as above.
-            unsafe { (*thread).swap_busy.load(Ordering::Acquire) }
+            unsafe { (*thread).state_word.is_swap_busy() }
         });
         let next = match taken {
             // Still leaving its last stack on another processor: only
@@ -3711,9 +3732,9 @@ fn dispatch(leaving: Leaving) {
                                 .running_state
                                 .set_release(&mut ready, pack_running_state(false, prio));
                         }
-                        me_ref.swap_busy.store(true, Ordering::Release);
+                        me_ref.state_word.commit_switch_out(RunState::Ready);
                         // SAFETY: `me` is this processor's idle thread, on no queue.
-                        unsafe { set_state(me, layout::state::READY) };
+                        unsafe { sync_abi_state(me, layout::state::READY) };
                         // SAFETY: `me` runs here and the other thread is ready to run here.
                         return unsafe { switch_to(me, thread) };
                     }
@@ -3736,19 +3757,28 @@ fn dispatch(leaving: Leaving) {
             .running_state
             .set_release(&mut ready, pack_running_state(next_idle, next_prio));
         // From the moment `me` is on a queue another processor may want it:
-        // `swap_busy` first.
-        me_ref.swap_busy.store(true, Ordering::Release);
+        // publish `SWAP_BUSY` atomically alongside the departing run state.
         match leaving {
-            // SAFETY: `me` is the live running thread transitioning to `TERMINATED`.
-            Leaving::Exit => unsafe { set_state(me, layout::state::TERMINATED) },
-            // `WAITING` was published before `wait.commit()`; do not clobber
-            // a concurrent `READY` written by a waker.
-            Leaving::Wait | Leaving::Move => {}
-            // SAFETY: `me` is this processor's idle thread.
-            _ if idle_thread => unsafe { set_state(me, layout::state::READY) },
+            Leaving::Exit => {
+                me_ref.state_word.commit_switch_out(RunState::Terminated);
+                // SAFETY: `me` is the live running thread transitioning to `TERMINATED`.
+                unsafe { sync_abi_state(me, layout::state::TERMINATED) };
+            }
+            // `SWAP_BUSY` and `WAITING` were already published atomically by
+            // `state_word.commit()`; do not clobber a concurrent waker's `READY`.
+            Leaving::Wait => {}
+            Leaving::Move => {
+                me_ref.state_word.set_swap_busy();
+            }
+            _ if idle_thread => {
+                me_ref.state_word.commit_switch_out(RunState::Ready);
+                // SAFETY: `me` is this processor's idle thread.
+                unsafe { sync_abi_state(me, layout::state::READY) };
+            }
             _ => {
+                me_ref.state_word.commit_switch_out(RunState::Ready);
                 // SAFETY: `me` is the live running thread being requeued under `ready`.
-                unsafe { set_state(me, layout::state::READY) };
+                unsafe { sync_abi_state(me, layout::state::READY) };
                 let front = leaving.requeue_in_front(spent);
                 // The thread taken was chosen against the priority
                 // this one came in with. If another processor has
@@ -3796,7 +3826,7 @@ unsafe fn switch_to(me: *mut Thread, next: *mut Thread) {
     // and then `me` is the idle thread (see `dispatch`).
     // SAFETY: caller guarantees `next` is a live thread ready to run here.
     let next_ref = unsafe { &*next };
-    while next_ref.swap_busy.load(Ordering::Acquire) {
+    while next_ref.state_word.is_swap_busy() {
         core::hint::spin_loop();
     }
     next_ref.consume_quantum_reset(&arch::InterruptsOff::new());
@@ -3894,11 +3924,7 @@ fn after_switch() {
     // refers to it and it is on no queue.
     // SAFETY: `previous` is live until its self-reference is dropped below.
     let prev_ref = unsafe { &*previous };
-    if prev_ref
-        .atomic_u8(layout::field::STATE)
-        .load(Ordering::Acquire)
-        == layout::state::TERMINATED
-    {
+    if prev_ref.state_word.run_state() == RunState::Terminated {
         let header = previous.cast::<DISPATCHER_HEADER>();
         // Its memory is about to be reused: nothing may still point
         // into it. A wait cancels its own timer, so this holds.
@@ -3959,7 +3985,7 @@ fn after_switch() {
             }
         }
     } else {
-        prev_ref.swap_busy.store(false, Ordering::Release);
+        prev_ref.state_word.clear_swap_busy();
     }
 }
 
@@ -4352,9 +4378,13 @@ pub(super) unsafe fn apply_priority(thread: *mut Thread, old: u8, new: u8) {
     if is_current {
         let irq = arch::InterruptsOff::new();
         thread_ref.quantum.set(&irq, QUANTUM_TICKS);
-        thread_ref.quantum_reset.store(false, Ordering::Release);
+        thread_ref
+            .state_word
+            .clear_reason(thread_reason::QUANTUM_RESET);
     } else {
-        thread_ref.quantum_reset.store(true, Ordering::Release);
+        thread_ref
+            .state_word
+            .set_reason(thread_reason::QUANTUM_RESET);
     }
     // SAFETY: `thread` is live while its ObjectLock is held.
     // SeqCst: pairs with `enqueue`'s store(queued_on)/load(priority) Dekker.

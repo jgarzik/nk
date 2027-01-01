@@ -114,6 +114,34 @@ fn user_pending_slot(thread: &thread::Thread) -> &AtomicU8 {
     unsafe { &(*apc_state!(core::ptr::from_ref(thread).cast_mut(), 0)).UserApcPendingAll }
 }
 
+fn set_user_pending_on(thread: &thread::Thread) {
+    user_pending_slot(thread).fetch_or(1, Ordering::Release);
+    thread
+        .state_word()
+        .set_reason(crate::lib::kcore::thread_reason::USER_APC_PENDING);
+}
+
+fn clear_user_pending_on(thread: &thread::Thread) {
+    user_pending_slot(thread).store(0, Ordering::Release);
+    thread
+        .state_word()
+        .clear_reason(crate::lib::kcore::thread_reason::USER_APC_PENDING);
+}
+
+fn set_kernel_pending_on(thread: &thread::Thread) {
+    pending(thread).store(1, Ordering::Release);
+    thread
+        .state_word()
+        .set_reason(crate::lib::kcore::thread_reason::KERNEL_APC_PENDING);
+}
+
+fn clear_kernel_pending_on(thread: &thread::Thread) {
+    pending(thread).store(0, Ordering::Release);
+    thread
+        .state_word()
+        .clear_reason(crate::lib::kcore::thread_reason::KERNEL_APC_PENDING);
+}
+
 /// Whether the running thread has a user-mode APC marked pending for delivery
 /// on return to Ring 3.
 pub(crate) fn user_pending() -> bool {
@@ -158,7 +186,7 @@ pub(super) unsafe fn claim_user_apc_wait(
         .wait_register()
         .claim(nk_ntabi::status::STATUS_USER_APC as u32);
     if claimed.is_some() {
-        user_pending_slot(target_ref).fetch_or(1, Ordering::Release);
+        set_user_pending_on(target_ref);
     }
     claimed
 }
@@ -168,7 +196,7 @@ pub(crate) fn set_user_pending() {
     let me = thread::current();
     if !me.is_null() {
         // SAFETY: `me` is the live running thread.
-        user_pending_slot(unsafe { &*me }).fetch_or(1, Ordering::Release);
+        set_user_pending_on(unsafe { &*me });
     }
 }
 
@@ -185,7 +213,7 @@ pub(crate) fn pop_user_apc() -> Option<(u64, u64, u64, u64)> {
             let _lock = me_ref.apc_lock().lock();
             // SAFETY: `apc_lock` serializes `head` on the live running thread.
             if unsafe { empty(head) } {
-                user_pending_slot(me_ref).store(0, Ordering::Release);
+                clear_user_pending_on(me_ref);
                 None
             } else {
                 let head_flink = head
@@ -229,7 +257,7 @@ pub(crate) fn pop_user_apc() -> Option<(u64, u64, u64, u64)> {
                 unsafe { inserted_slot.write(0) };
                 // SAFETY: `apc_lock` is held on the live running thread.
                 if unsafe { empty(head) } {
-                    user_pending_slot(me_ref).store(0, Ordering::Release);
+                    clear_user_pending_on(me_ref);
                 }
                 Some(fields)
             }
@@ -673,11 +701,11 @@ pub(crate) unsafe fn insert_queue_apc(
                 let d = disables(target_ref);
                 let signal = rules::signal(d, special, Place::Current);
                 if signal != Signal::Nothing {
-                    pending(target_ref).store(1, Ordering::Relaxed);
+                    set_kernel_pending_on(target_ref);
                 }
                 (signal, false)
             } else {
-                pending(target_ref).store(1, Ordering::Release);
+                set_kernel_pending_on(target_ref);
                 // SeqCst: pairs with target's Dekker fences in `interrupts_wait`, `switched_in`, and region-leave.
                 fence(Ordering::SeqCst);
                 let d = disables(target_ref);
@@ -765,7 +793,7 @@ pub(crate) fn deliver() {
     if special_disable(me_ref).load(Ordering::Relaxed) != 0 {
         if pending(me_ref).load(Ordering::Acquire) != 0 {
             let _lock = me_ref.apc_lock().lock();
-            pending(me_ref).store(0, Ordering::Relaxed);
+            clear_kernel_pending_on(me_ref);
         }
         return;
     }
@@ -779,7 +807,7 @@ pub(crate) fn deliver() {
             return;
         }
         let lock = me_ref.apc_lock().lock();
-        pending(me_ref).store(0, Ordering::Relaxed);
+        clear_kernel_pending_on(me_ref);
         // SAFETY: `head` is the live running thread's kernel APC queue head under `apc_lock`.
         if unsafe { empty(head) } {
             return;
@@ -866,7 +894,7 @@ fn check_delivery(me: &thread::Thread) {
         deliver();
         irql::lower(irql::PASSIVE_LEVEL);
     } else {
-        pending(me).store(1, Ordering::Relaxed);
+        set_kernel_pending_on(me);
         arch::self_interrupt(arch::APC.0);
     }
 }
@@ -1567,7 +1595,7 @@ mod embedded_tests {
         let head = apc_queue!(apc_state!(target, 0), mode);
         // SAFETY: `head` is `target`'s live queue head under `apc_lock`.
         if mode.is_kernel() && unsafe { empty(head) } {
-            pending(target_ref).store(0, Ordering::Relaxed);
+            clear_kernel_pending_on(target_ref);
         }
         true
     }

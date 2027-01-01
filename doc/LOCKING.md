@@ -158,20 +158,27 @@ No spin lock or `irql::Raised` guard is held across a context switch
 
 ### Waiting and waking
 
-One CAS word per thread (`lib::kcore::WaitRegister`, model-checked in
-`lib/kcore`) resolves races between sleeping and concurrent wakers (signal,
-timeout, alert, APC):
+One 64-bit CAS word per thread (`lib::kcore::ThreadState`, model-checked in
+`lib/kcore/thread_state.rs`) consolidates run state, wait phase, `SWAP_BUSY`,
+pending cross-CPU reason bits (`TERMINATING`, `QUANTUM_RESET`,
+`COMPLETION_ARRIVING`, `SUSPEND_PENDING`, `KERNEL_APC_PENDING`,
+`USER_APC_PENDING`), active cross-CPU IRP completion count, and full 32-bit
+wait status to resolve races between sleeping, switching, and concurrent
+wakers (signal, timeout, alert, APC):
 
-1. The waiter calls `register.begin()` before linking wait blocks under
+1. The waiter calls `state_word.begin()` before linking wait blocks under
    `ObjectLock`.
-2. At most one waker claims the wait (`register.claim(status)` -> `#[must_use]
+2. At most one waker claims the wait (`state_word.claim(status)` -> `#[must_use]
    WaitClaim`). If already committed to sleep, the winner readies the thread
    after dropping `ObjectLock` (allowing stack-allocated events to be freed
-   immediately on return); otherwise the commit fails and the thread never
-   sleeps.
-3. Wait-for-all locks all target `ObjectLock`s in ascending pointer order,
+   immediately on return); otherwise `state_word.commit()` fails without
+   setting `SWAP_BUSY` or `Waiting`, and the thread never sleeps.
+3. On commit, `state_word.commit()` atomically transitions `WaitPhase` to
+   `Committed`, sets `SWAP_BUSY`, and transitions `RunState` from `Running` to
+   `Waiting` in one CAS; `KTHREAD.State` is updated as an ABI mirror.
+4. Wait-for-all locks all target `ObjectLock`s in ascending pointer order,
    takes all or none, and unlocks in reverse.
-4. `KQUEUE` takes `QUEUE_ATTACH_LOCK` before its `ObjectLock` across remove,
+5. `KQUEUE` takes `QUEUE_ATTACH_LOCK` before its `ObjectLock` across remove,
    thread exit, and rundown so `KeRundownQueue` cannot return while another
    CPU is still detaching.
 
