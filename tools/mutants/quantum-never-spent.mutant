@@ -4,4 +4,4 @@ scenario: aarch64
 # Without quantum accounting, the spinning thread never yields so `thread.quantum` hangs until boot timeout.
 fails: scenario
 file: kernel/kcore/time.rs
-remove:     super::thread::tick();
+remove:     super::thread::tick(now);

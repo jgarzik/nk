@@ -144,21 +144,3 @@ pub(crate) fn query_timer_resolution(
     current_time.write(cur_t)?;
     Ok(NtSuccess::SUCCESS)
 }
-
-/// `NtSetTimerResolution`: request or release a timer resolution and report the active resolution.
-pub(crate) fn set_timer_resolution(
-    _rq: &Requestor<'_>,
-    desired_time: u32,
-    set_resolution: u8,
-    current_time: UserOut<'_, u32>,
-) -> NtResult {
-    let enabling = set_resolution != 0;
-    let active = time::set_timer_resolution(desired_time, enabling);
-    if let Err(err) = current_time.write(active) {
-        if enabling {
-            let _ = time::set_timer_resolution(desired_time, false);
-        }
-        return Err(err);
-    }
-    Ok(NtSuccess::SUCCESS)
-}

@@ -65,6 +65,9 @@ pub(crate) struct ProcessConfig {
     exception_port: Option<object::ObRef<crate::alpc::AlpcPort>>,
     /// `ProcessMitigationPolicy` (class 52): stored flags payload per policy enum.
     pub mitigation_policies: [u64; super::user::MAX_MITIGATION_POLICIES],
+    /// Active per-process `NtSetTimerResolution` ownership token (released on
+    /// process exit).
+    pub(super) timer_resolution: crate::lib::kcore::clock::ProcessResolution,
 }
 
 impl ProcessConfig {
@@ -78,6 +81,7 @@ impl ProcessConfig {
             raise_on_invalid_handle_close: 0,
             exception_port: None,
             mitigation_policies: [0; super::user::MAX_MITIGATION_POLICIES],
+            timer_resolution: crate::lib::kcore::clock::ProcessResolution::NONE,
         }
     }
 }
@@ -154,6 +158,13 @@ const _: () = {
 };
 
 impl Process {
+    /// Release any active per-process `NtSetTimerResolution` request held by
+    /// this process (idempotent; called on process exit and object deletion).
+    pub(crate) fn release_timer_resolution(&self) {
+        let mut cfg = self.config.lock();
+        crate::kcore::time::release_process_timer_resolution(&mut cfg.timer_resolution);
+    }
+
     /// Primary processor group assigned to this process (`0..active_group_count`).
     #[inline]
     pub(crate) fn primary_group(&self) -> u16 {
@@ -1034,6 +1045,7 @@ pub(crate) unsafe extern "C" fn deleted(body: *mut c_void) {
     let proc_ref = unsafe { &*proc_ptr };
     super::win32::on_process_exit(proc_ref);
     super::job::on_process_exit(proc_ref);
+    proc_ref.release_timer_resolution();
     let pid = proc_ref.pid();
     crate::transaction::on_process_exit(crate::rt::usize_from_u64(pid));
     crate::executive::wnf::on_process_exit(pid);

@@ -40,7 +40,7 @@ pub(crate) unsafe extern "C" fn ExQueryTimerResolution(
 /// resolution in 100 ns units.
 #[allow(non_snake_case)]
 pub(crate) extern "C" fn ExSetTimerResolution(desired_time: u32, set_resolution: u8) -> u32 {
-    set_timer_resolution(desired_time, set_resolution != 0)
+    set_kernel_timer_resolution(desired_time, set_resolution != 0)
 }
 
 /// `ExGetCurrentProcessorCounts` (exported, undocumented): report idle ticks,

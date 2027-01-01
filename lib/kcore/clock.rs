@@ -22,8 +22,45 @@ pub const MAX_IDLE_TICK_100NS: u64 = 1_000_000;
 /// 100 ns units) so overdue or back-to-back deadlines cannot livelock the ISR.
 pub const MIN_DEADLINE_100NS: u64 = 1_000;
 
-/// Distinct active resolution levels tracked simultaneously.
+/// Distinct active per-process resolution levels tracked in exact buckets.
 const MAX_BUCKETS: usize = 32;
+
+/// Error returned by [`TimerResolutionTable::set_process`] when releasing a
+/// process that holds no active timer-resolution request
+/// (`STATUS_TIMER_RESOLUTION_NOT_SET`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ResolutionNotSet;
+
+/// Opaque per-process timer-resolution ownership token stored on `Process`
+/// (`0` = no active request; `1..=MAX_TIMER_RESOLUTION` = exact bucket key;
+/// `u32::MAX` = overflow bucket ref). Guarantees one request per process and
+/// zero refcount leaks even if more than [`MAX_BUCKETS`] distinct resolutions
+/// are requested simultaneously.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ProcessResolution(u32);
+
+impl ProcessResolution {
+    /// No active timer-resolution request owned by the process.
+    pub const NONE: Self = Self(0);
+
+    const OVERFLOW: u32 = u32::MAX;
+
+    /// Whether the process currently owns an active timer-resolution request.
+    #[inline]
+    pub const fn is_set(self) -> bool {
+        self.0 != 0
+    }
+
+    /// Exact clamped resolution if tracked in a dedicated bucket (not overflow).
+    #[inline]
+    pub const fn exact_resolution(self) -> Option<u32> {
+        if self.0 != 0 && self.0 != Self::OVERFLOW {
+            Some(self.0)
+        } else {
+            None
+        }
+    }
+}
 
 /// Clamp a caller's requested timer resolution into
 /// `[MIN_TIMER_RESOLUTION, MAX_TIMER_RESOLUTION]`.
@@ -44,11 +81,25 @@ struct ResolutionBucket {
     refs: u32,
 }
 
-/// Ref-counted active timer-resolution request table backing
-/// `ExSetTimerResolution`, `NtSetTimerResolution`, `ExQueryTimerResolution`,
-/// and `NtQueryTimerResolution`.
+/// Active timer-resolution request table backing `ExSetTimerResolution`,
+/// `NtSetTimerResolution`, `ExQueryTimerResolution`, and
+/// `NtQueryTimerResolution`.
+///
+/// Kernel driver requests (`ExSetTimerResolution`) and per-process user
+/// requests (`NtSetTimerResolution`) are tracked separately:
+/// - `ExSetTimerResolution(_, FALSE)` ignores `DesiredTime` per the WDK
+///   contract and decrements the kernel reference count, resetting the kernel
+///   floor to [`MAX_TIMER_RESOLUTION`] once all kernel requests are released.
+/// - `NtSetTimerResolution` owns at most one [`ProcessResolution`] per
+///   process, cannot drop kernel or other processes' requests, returns
+///   `Err(())` (`STATUS_TIMER_RESOLUTION_NOT_SET`) on release when unset, and
+///   releases automatically on process exit.
 pub struct TimerResolutionTable {
+    kernel_refs: u32,
+    kernel_min: u32,
     buckets: [ResolutionBucket; MAX_BUCKETS],
+    overflow_refs: u32,
+    overflow_min: u32,
     active: u32,
 }
 
@@ -56,10 +107,14 @@ impl TimerResolutionTable {
     /// Create a table at the default [`MAX_TIMER_RESOLUTION`] (15.625 ms).
     pub const fn new() -> Self {
         Self {
+            kernel_refs: 0,
+            kernel_min: MAX_TIMER_RESOLUTION,
             buckets: [ResolutionBucket {
                 resolution: 0,
                 refs: 0,
             }; MAX_BUCKETS],
+            overflow_refs: 0,
+            overflow_min: MAX_TIMER_RESOLUTION,
             active: MAX_TIMER_RESOLUTION,
         }
     }
@@ -77,43 +132,121 @@ impl TimerResolutionTable {
         self.active
     }
 
-    /// Add (`enable = true`) or release (`enable = false`) a request for
-    /// `desired_100ns` (clamped to `[MIN_TIMER_RESOLUTION, MAX_TIMER_RESOLUTION]`)
-    /// and return the resulting active system resolution.
-    pub fn set(&mut self, desired_100ns: u32, enable: bool) -> u32 {
-        let res = clamp_resolution(desired_100ns);
+    /// Apply (`enable = true`) or release (`enable = false`) a kernel-mode
+    /// `ExSetTimerResolution` request. Per the WDK contract, `desired_100ns`
+    /// is ignored when `enable == false`.
+    pub fn set_kernel(&mut self, desired_100ns: u32, enable: bool) -> u32 {
         if enable {
-            if let Some(slot) = self
-                .buckets
-                .iter_mut()
-                .find(|b| b.refs > 0 && b.resolution == res)
-            {
-                slot.refs = slot.refs.saturating_add(1);
-            } else if let Some(slot) = self.buckets.iter_mut().find(|b| b.refs == 0) {
-                slot.resolution = res;
-                slot.refs = 1;
-            } else if let Some(coarsest) = self.buckets.iter_mut().max_by_key(|b| b.resolution) {
-                // Table saturated: fold into the coarsest bucket conservatively
-                // (never make the active period coarser than requested).
-                coarsest.resolution = coarsest.resolution.min(res);
-                coarsest.refs = coarsest.refs.saturating_add(1);
+            let res = clamp_resolution(desired_100ns);
+            self.kernel_refs = self.kernel_refs.saturating_add(1);
+            if res < self.kernel_min {
+                self.kernel_min = res;
             }
-        } else if let Some(slot) = self
-            .buckets
-            .iter_mut()
-            .find(|b| b.refs > 0 && b.resolution == res)
-        {
-            slot.refs -= 1;
-            if slot.refs == 0 {
-                slot.resolution = 0;
+        } else if self.kernel_refs > 0 {
+            self.kernel_refs -= 1;
+            if self.kernel_refs == 0 {
+                self.kernel_min = MAX_TIMER_RESOLUTION;
             }
         }
         self.recompute();
         self.active
     }
 
+    /// Apply (`enable = true`) or release (`enable = false`) a per-process
+    /// `NtSetTimerResolution` request tracked in `owned`. Returns
+    /// `Err(ResolutionNotSet)` (`STATUS_TIMER_RESOLUTION_NOT_SET`) if
+    /// `enable == false` and `owned` has no active request; ignores
+    /// `desired_100ns` when `enable == false`.
+    pub fn set_process(
+        &mut self,
+        owned: &mut ProcessResolution,
+        desired_100ns: u32,
+        enable: bool,
+    ) -> Result<u32, ResolutionNotSet> {
+        if !enable {
+            if !owned.is_set() {
+                return Err(ResolutionNotSet);
+            }
+            self.release_token(*owned);
+            *owned = ProcessResolution::NONE;
+            self.recompute();
+            return Ok(self.active);
+        }
+        let res = clamp_resolution(desired_100ns);
+        if owned.0 == res {
+            return Ok(self.active);
+        }
+        if owned.is_set() {
+            self.release_token(*owned);
+        }
+        *owned = self.acquire_token(res);
+        self.recompute();
+        Ok(self.active)
+    }
+
+    /// Release any active timer-resolution request owned by an exiting process
+    /// (no-op if `owned` is [`ProcessResolution::NONE`]), returning the new
+    /// active system resolution.
+    pub fn release_process(&mut self, owned: &mut ProcessResolution) -> u32 {
+        if owned.is_set() {
+            self.release_token(*owned);
+            *owned = ProcessResolution::NONE;
+            self.recompute();
+        }
+        self.active
+    }
+
+    fn acquire_token(&mut self, res: u32) -> ProcessResolution {
+        if let Some(slot) = self
+            .buckets
+            .iter_mut()
+            .find(|b| b.refs > 0 && b.resolution == res)
+        {
+            slot.refs = slot.refs.saturating_add(1);
+            return ProcessResolution(res);
+        }
+        if let Some(slot) = self.buckets.iter_mut().find(|b| b.refs == 0) {
+            slot.resolution = res;
+            slot.refs = 1;
+            return ProcessResolution(res);
+        }
+        self.overflow_refs = self.overflow_refs.saturating_add(1);
+        if res < self.overflow_min {
+            self.overflow_min = res;
+        }
+        ProcessResolution(ProcessResolution::OVERFLOW)
+    }
+
+    fn release_token(&mut self, token: ProcessResolution) {
+        if token.0 == ProcessResolution::OVERFLOW {
+            if self.overflow_refs > 0 {
+                self.overflow_refs -= 1;
+                if self.overflow_refs == 0 {
+                    self.overflow_min = MAX_TIMER_RESOLUTION;
+                }
+            }
+            return;
+        }
+        if let Some(slot) = self
+            .buckets
+            .iter_mut()
+            .find(|b| b.refs > 0 && b.resolution == token.0)
+        {
+            slot.refs -= 1;
+            if slot.refs == 0 {
+                slot.resolution = 0;
+            }
+        }
+    }
+
     fn recompute(&mut self) {
         let mut best = MAX_TIMER_RESOLUTION;
+        if self.kernel_refs > 0 && self.kernel_min < best {
+            best = self.kernel_min;
+        }
+        if self.overflow_refs > 0 && self.overflow_min < best {
+            best = self.overflow_min;
+        }
         for b in &self.buckets {
             if b.refs > 0 && b.resolution < best {
                 best = b.resolution;
@@ -201,7 +334,7 @@ mod tests {
     }
 
     #[test]
-    fn resolution_table_refcounts_and_restores() {
+    fn kernel_resolution_ignores_desired_time_on_release() {
         let mut tab = TimerResolutionTable::default();
         assert_eq!(
             tab.query(),
@@ -213,30 +346,69 @@ mod tests {
         );
         assert_eq!(tab.current(), MAX_TIMER_RESOLUTION);
 
-        // Two callers request 2 ms and 1 ms; active is 1 ms.
-        assert_eq!(tab.set(20_000, true), 20_000);
-        assert_eq!(tab.set(10_000, true), 10_000);
-        assert_eq!(tab.set(10_000, true), 10_000);
-        // Releasing one 1 ms ref keeps 1 ms active.
-        assert_eq!(tab.set(10_000, false), 10_000);
-        // Releasing second 1 ms ref falls back to 2 ms.
-        assert_eq!(tab.set(10_000, false), 20_000);
-        // Releasing unknown resolution is a no-op.
-        assert_eq!(tab.set(7_500, false), 20_000);
-        // Releasing 2 ms restores default 15.625 ms.
-        assert_eq!(tab.set(20_000, false), MAX_TIMER_RESOLUTION);
+        // Two kernel drivers request 2 ms and 1 ms; active is 1 ms.
+        assert_eq!(tab.set_kernel(20_000, true), 20_000);
+        assert_eq!(tab.set_kernel(10_000, true), 10_000);
+        // Releasing with DesiredTime = 0 (mismatched!) still decrements the
+        // kernel refcount cleanly; second release restores the 15.625 ms default.
+        assert_eq!(tab.set_kernel(0, false), 10_000);
+        assert_eq!(tab.set_kernel(0, false), MAX_TIMER_RESOLUTION);
+        // Extra release below zero is a harmless no-op.
+        assert_eq!(tab.set_kernel(0, false), MAX_TIMER_RESOLUTION);
     }
 
     #[test]
-    fn resolution_table_saturation_preserves_finest() {
+    fn process_resolution_isolation_replacement_exit_and_overflow() {
         let mut tab = TimerResolutionTable::new();
-        for i in 0..MAX_BUCKETS {
-            let req = 20_000 + (i as u32) * 1_000;
-            tab.set(req, true);
+        let mut p1 = ProcessResolution::NONE;
+        let mut p2 = ProcessResolution::NONE;
+
+        assert_eq!(p1.exact_resolution(), None);
+        // Releasing without an active request returns Err (STATUS_TIMER_RESOLUTION_NOT_SET).
+        assert_eq!(
+            tab.set_process(&mut p1, 10_000, false),
+            Err(ResolutionNotSet)
+        );
+
+        // Kernel driver holds 1 ms; user process cannot drop it.
+        assert_eq!(tab.set_kernel(10_000, true), 10_000);
+        assert_eq!(
+            tab.set_process(&mut p1, 10_000, false),
+            Err(ResolutionNotSet)
+        );
+        assert_eq!(tab.current(), 10_000);
+
+        // Process 1 sets 2 ms, then replaces with 0.5 ms (same-value set is idempotent).
+        assert_eq!(tab.set_process(&mut p1, 20_000, true), Ok(10_000));
+        assert_eq!(p1.exact_resolution(), Some(20_000));
+        assert_eq!(tab.set_process(&mut p1, 5_000, true), Ok(5_000));
+        assert_eq!(tab.set_process(&mut p1, 5_000, true), Ok(5_000));
+        // Process 2 sets 0.5 ms too (shares bucket).
+        assert_eq!(tab.set_process(&mut p2, 5_000, true), Ok(5_000));
+        // Process 1 releases with DesiredTime = 0 (ignored): p2 keeps 0.5 ms active.
+        assert_eq!(tab.set_process(&mut p1, 0, false), Ok(5_000));
+        assert!(!p1.is_set());
+        // Process 2 exits: kernel's 1 ms remains active.
+        assert_eq!(tab.release_process(&mut p2), 10_000);
+        assert_eq!(tab.release_process(&mut p2), 10_000);
+        // Kernel releases: back to default 15.625 ms.
+        assert_eq!(tab.set_kernel(0, false), MAX_TIMER_RESOLUTION);
+
+        // Overflow past MAX_BUCKETS tracks distinct processes with zero leaks.
+        let mut procs = [ProcessResolution::NONE; MAX_BUCKETS + 4];
+        for (i, p) in procs.iter_mut().enumerate() {
+            let desired = 20_000 + ((i as u32) * 1_000);
+            assert!(tab.set_process(p, desired, true).is_ok());
         }
-        assert_eq!(tab.current(), 20_000);
-        // 33rd distinct request at 5 ms must still tighten active resolution.
-        assert_eq!(tab.set(5_000, true), 5_000);
+        assert_eq!(procs[MAX_BUCKETS].exact_resolution(), None);
+        // A 37th process at 5_000 tightens overflow_min to 5_000.
+        let mut p_fast = ProcessResolution::NONE;
+        assert_eq!(tab.set_process(&mut p_fast, 5_000, true), Ok(5_000));
+        assert_eq!(tab.release_process(&mut p_fast), 5_000);
+        for p in &mut procs {
+            tab.release_process(p);
+        }
+        assert_eq!(tab.current(), MAX_TIMER_RESOLUTION);
     }
 
     #[test]

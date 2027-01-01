@@ -16,7 +16,8 @@
 pub(super) use super::interrupt;
 use crate::lib::bootinfo::BootInfo;
 use crate::lib::kcore::clock::{
-    MAX_TIMER_RESOLUTION, TimerResolutionTable, next_deadline_100ns, rearm_earlier_delta_100ns,
+    MAX_TIMER_RESOLUTION, ProcessResolution, ResolutionNotSet, TimerResolutionTable,
+    next_deadline_100ns, rearm_earlier_delta_100ns,
 };
 use crate::lib::kcore::{
     BootOnce, CachePadded, CounterScale, TICK_MULTIPLIER, TIME_INCREMENT, micros_to_counter,
@@ -279,28 +280,65 @@ fn rearm_active_ipi(_: usize) {
     rearm_earlier(interrupt_time().saturating_add(u64::from(active_resolution())));
 }
 
-/// Apply (`enable = true`) or release (`enable = false`) a timer-resolution
-/// request (`ExSetTimerResolution` / `NtSetTimerResolution`), returning the
-/// active resolution in 100 ns units.
-pub(crate) fn set_timer_resolution(desired_100ns: u32, enable: bool) -> u32 {
+/// Pull the local processor's one-shot clock (and CPU 0's shared-page clock
+/// when called from an AP) forward after the active timer resolution tightened.
+pub(crate) fn nudge_clock_tightened(prev_100ns: u32, active_100ns: u32) {
+    rearm_earlier(interrupt_time().saturating_add(u64::from(active_100ns)));
+    if active_100ns < prev_100ns
+        && super::pcr::current_processor() != 0
+        && super::smp::online_count() > 1
+    {
+        super::ipi::call(
+            crate::lib::kcore::topology::CpuSet::single(0),
+            rearm_active_ipi,
+            0,
+        );
+    }
+}
+
+/// Apply (`enable = true`) or release (`enable = false`) a kernel-mode
+/// `ExSetTimerResolution` request (ignoring `desired_100ns` on release per
+/// WDK), returning the active resolution in 100 ns units.
+pub(crate) fn set_kernel_timer_resolution(desired_100ns: u32, enable: bool) -> u32 {
     let (prev, active) = {
         let mut clock = CLOCK_LOCK.lock();
         let prev = ACTIVE_RESOLUTION_100NS.load(Ordering::Acquire);
-        let res = clock.resolution.set(desired_100ns, enable);
+        let res = clock.resolution.set_kernel(desired_100ns, enable);
         ACTIVE_RESOLUTION_100NS.store(res, Ordering::Release);
         (prev, res)
     };
     if enable {
-        rearm_earlier(interrupt_time().saturating_add(u64::from(active)));
-        if active < prev && super::pcr::current_processor() != 0 && super::smp::online_count() > 1 {
-            super::ipi::call(
-                crate::lib::kcore::topology::CpuSet::single(0),
-                rearm_active_ipi,
-                0,
-            );
-        }
+        nudge_clock_tightened(prev, active);
     }
     active
+}
+
+/// Apply (`enable = true`) or release (`enable = false`) a per-process
+/// `NtSetTimerResolution` request stored in `owned`. Returns
+/// `Ok((prev_active, new_active))` or `Err(())` (`STATUS_TIMER_RESOLUTION_NOT_SET`)
+/// when releasing without an active request. Caller invokes
+/// [`nudge_clock_tightened`] after dropping any process lock if `enable`.
+pub(crate) fn update_process_timer_resolution(
+    owned: &mut ProcessResolution,
+    desired_100ns: u32,
+    enable: bool,
+) -> Result<(u32, u32), ResolutionNotSet> {
+    let mut clock = CLOCK_LOCK.lock();
+    let prev = ACTIVE_RESOLUTION_100NS.load(Ordering::Acquire);
+    let res = clock.resolution.set_process(owned, desired_100ns, enable)?;
+    ACTIVE_RESOLUTION_100NS.store(res, Ordering::Release);
+    Ok((prev, res))
+}
+
+/// Release any active `NtSetTimerResolution` request held by an exiting
+/// process.
+pub(crate) fn release_process_timer_resolution(owned: &mut ProcessResolution) {
+    if !owned.is_set() {
+        return;
+    }
+    let mut clock = CLOCK_LOCK.lock();
+    let res = clock.resolution.release_process(owned);
+    ACTIVE_RESOLUTION_100NS.store(res, Ordering::Release);
 }
 
 /// Pull the current processor's one-shot clock timer forward if `target_due`

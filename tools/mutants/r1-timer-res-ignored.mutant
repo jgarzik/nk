@@ -3,5 +3,5 @@
 scenario: x86_64
 fails: clock.dynamic-resolution
 file: kernel/kcore/time.rs
-replace:         let res = clock.resolution.set(desired_100ns, enable);
+replace:         let res = clock.resolution.set_kernel(desired_100ns, enable);
 with:         let _ = (desired_100ns, enable); let res = clock.resolution.query().2;
