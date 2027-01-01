@@ -554,7 +554,7 @@ static EXEC_ARENA_SHARDS: [AtomicU8; MAX_EXEC_DIR_ARENAS] =
     [const { AtomicU8::new(0) }; MAX_EXEC_DIR_ARENAS];
 
 fn register_exec_arena(base: usize, shard_idx: usize) {
-    let slot = EXEC_ARENA_CLAIM.fetch_add(1, Ordering::Relaxed);
+    let slot = EXEC_ARENA_CLAIM.fetch_add(1, Ordering::Release);
     if slot < MAX_EXEC_DIR_ARENAS {
         EXEC_ARENA_SHARDS[slot].store(u8::try_from(shard_idx).unwrap_or(0), Ordering::Relaxed);
         EXEC_ARENA_BASES[slot].store(base, Ordering::Release);

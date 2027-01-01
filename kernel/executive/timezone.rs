@@ -17,12 +17,15 @@ use crate::kcore::{Rank, SpinLock};
 use crate::lib::executive::timezone::{
     self, RTL_DYNAMIC_TIME_ZONE_INFORMATION_SIZE, RTL_TIME_ZONE_INFORMATION_SIZE, TimeZoneInfo,
 };
+use core::sync::atomic::{AtomicI64, Ordering};
 
 /// The key a configured time zone lives in.
 const TIME_ZONE: &str = "Machine\\System\\CurrentControlSet\\Control\\TimeZoneInformation";
 
 /// Current parsed time-zone snapshot, published at boot and reloadable.
 static STATE: SpinLock<TimeZoneInfo> = SpinLock::new(Rank::TableLeaf, TimeZoneInfo::utc());
+// ATOMIC(protocol(Lock-Free Publication and Claims)): active time-zone bias in 100 ns mirrored under STATE for lock-free ExSystemTimeToLocalTime/ExLocalTimeToSystemTime at any IRQL
+static ACTIVE_BIAS_100NS: AtomicI64 = AtomicI64::new(0);
 
 /// The local time at the system time `utc`.
 pub(crate) fn local_time(utc: i64) -> i64 {
@@ -34,9 +37,10 @@ pub(super) fn system_time(local: i64) -> i64 {
     timezone::system_time(local, bias())
 }
 
-/// How far local time is behind the system time, in 100 ns.
+/// How far local time is behind the system time, in 100 ns (lock-free,
+/// callable at any IRQL).
 pub(super) fn bias() -> i64 {
-    STATE.lock().active_bias_100ns
+    ACTIVE_BIAS_100NS.load(Ordering::Acquire)
 }
 
 /// Encode the active `RTL_TIME_ZONE_INFORMATION` (172 bytes) for
@@ -99,8 +103,13 @@ pub(crate) fn reload() -> i64 {
         time_zone_key_name: read_utf16::<128>("TimeZoneKeyName"),
         dynamic_daylight_time_disabled: read_dword("DynamicDaylightTimeDisabled").unwrap_or(0) != 0,
     };
-    *STATE.lock() = info;
+    let mut state = STATE.lock();
+    *state = info;
+    ACTIVE_BIAS_100NS.store(active_bias_100ns, Ordering::Release);
+    // Publish `KUSER_SHARED_DATA.TimeZoneBias` while holding `STATE` so
+    // concurrent `reload()` calls cannot reorder shared-page publication.
     crate::kcore::time::set_time_zone_bias(active_bias_100ns);
+    drop(state);
     active_bias_100ns
 }
 
