@@ -438,6 +438,16 @@ pub(crate) fn state(pa: Pa) -> (Location, u16, u32) {
 }
 
 #[cfg(feature = "selftest")]
+/// Whether `WRITE_IN_PROGRESS` is currently set on the frame at `pa`.
+pub(crate) fn has_write_in_progress(pa: Pa) -> bool {
+    let mut guard = lock();
+    frames(&mut guard)
+        .db
+        .get(pa.pfn())
+        .has(crate::lib::memory::pfn::flag::WRITE_IN_PROGRESS)
+}
+
+#[cfg(feature = "selftest")]
 /// Check the database's invariants (`PfnDb::check`).
 pub(crate) fn check() -> Result<(), &'static str> {
     let mut guard = lock();

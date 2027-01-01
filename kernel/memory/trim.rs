@@ -426,7 +426,9 @@ pub(crate) fn swap_out_pagefile_sections(target_pages: usize) -> usize {
                 // SAFETY: as above.
                 let ca = unsafe { &*ss.ca };
                 let e = *pfn::frames(&mut g).db.get(head_pfn);
+                let ca_closing = ca.section_refs.read(&g) == 0 && ca.mapped_views.read(&g) == 0;
                 if !ca.is_pagefile(&g)
+                    || ca_closing
                     || e.has(flag::WRITE_IN_PROGRESS)
                     || e.has(flag::READ_IN_PROGRESS)
                     || !matches!(
@@ -437,7 +439,11 @@ pub(crate) fn swap_out_pagefile_sections(target_pages: usize) -> usize {
                     pfn::frames(&mut g).db.rotate_modified_no_write(head_pfn);
                     continue;
                 }
-                if pfn::frames(&mut g).db.begin_write(head_pfn, false).is_err() {
+                // Clear `MODIFIED` when starting the disk write so any
+                // concurrent fault/write during Phase 2 re-sets `MODIFIED`
+                // and prevents Phase 3 from evicting fresh RAM writes behind
+                // a stale disk copy.
+                if pfn::frames(&mut g).db.begin_write(head_pfn, true).is_err() {
                     pfn::frames(&mut g).db.rotate_modified_no_write(head_pfn);
                     continue;
                 }
@@ -496,21 +502,47 @@ pub(crate) fn swap_out_pagefile_sections(target_pages: usize) -> usize {
                     continue;
                 };
                 let ss = c.ss.as_ref();
+                let ca = c.ca.as_ref();
                 let proto = &ss.protos[c.pg_idx];
+                let ca_closing = ca.section_refs.read(&g) == 0 && ca.mapped_views.read(&g) == 0;
                 let e_now = {
                     let db = &mut pfn::frames(&mut g).db;
                     db.finish_write(c.pfn, false);
                     *db.get(c.pfn)
                 };
-                let can_evict = c.slot.is_some()
-                    && e_now.share_count() == 0
+                let is_our_transition = e_now.share_count() == 0
                     && e_now.ref_count() == 1
                     && matches!(
                         Proto::decode(proto.read(&g)),
                         Proto::Transition(f) if f == c.pfn
                     );
+                let will_evict = !ca_closing
+                    && !e_now.has(flag::MODIFIED)
+                    && is_our_transition
+                    && c.slot.is_some();
+                // Any still-live pagefile page that is NOT evicted to disk
+                // keeps its sole authoritative copy in RAM: restore `MODIFIED`
+                // BEFORE `dereference` so it returns to `ModifiedNoWrite` (not
+                // `Standby`) even if a concurrent read-only mapper later drops
+                // the last share count.
+                if !ca_closing && !will_evict {
+                    pfn::frames(&mut g).db.mark_modified(c.pfn);
+                }
                 pfn::frames(&mut g).db.dereference(c.pfn, true, false).ok();
-                if can_evict && let Some((pf_idx, pg_off)) = c.slot {
+                if ca_closing && is_our_transition {
+                    // Section was torn down while Phase 2 was in flight: drop
+                    // the RAM frame and discard the swap slot instead of
+                    // installing `Proto::Pagefile` on a dying subsection.
+                    if let Ok((_, orig)) = pfn::frames(&mut g).db.release(c.pfn) {
+                        pfn::give_back_released(&mut g, c.pfn);
+                        proto.set(&mut g, orig);
+                        section::page_left(&mut g, ss);
+                    }
+                    if let Some(slot) = c.slot {
+                        unused_slots[n_unused] = slot;
+                        n_unused += 1;
+                    }
+                } else if will_evict && let Some((pf_idx, pg_off)) = c.slot {
                     if pfn::frames(&mut g).db.release(c.pfn).is_ok() {
                         pfn::give_back_released(&mut g, c.pfn);
                         proto.set(
@@ -525,6 +557,7 @@ pub(crate) fn swap_out_pagefile_sections(target_pages: usize) -> usize {
                         section::page_left(&mut g, ss);
                         round_swapped += 1;
                     } else {
+                        pfn::frames(&mut g).db.mark_modified_relist(c.pfn, true);
                         unused_slots[n_unused] = (pf_idx, pg_off);
                         n_unused += 1;
                     }
