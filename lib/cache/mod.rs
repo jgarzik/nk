@@ -41,7 +41,7 @@ pub const SECTION_GRANULARITY: u64 = 1 << 20;
 /// allocation size `allocation`, opened with write access or not: an
 /// allocation of 0 counts as 1, then it is rounded up to 1 MiB when the
 /// file object has write access and to one view (256 KiB) when it has
-/// not, as the pinned kernel rounds it.
+/// not (inferred from inbox filesystem drivers; unmeasured, see `doc/BUGS.md`).
 pub fn first_section_size(allocation: u64, write_access: bool) -> u64 {
     let size = allocation.max(1);
     if write_access {

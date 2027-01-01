@@ -1,4 +1,5 @@
-//! The tunnel cache (`TUNNEL`), as the pinned kernel keeps it: a short
+//! The tunnel cache (`TUNNEL`, WDK `ntifs.h`; `ntfs.sys`-observed details in
+//! `doc/BUGS.md`): a short
 //! memory of the names and data (a creation time) of files just
 //! renamed or deleted in a directory, so a file made with one of those
 //! names soon after gets them back.

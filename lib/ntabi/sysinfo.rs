@@ -452,10 +452,10 @@ const _: () = {
 /// interrupts ([`SYSTEM_ENTROPY_TIMING_INFORMATION`]).
 pub const SYSTEM_ENTROPY_INTERRUPT_TIMING_INFORMATION_CLASS: u32 = 0x83;
 
-/// What class 0x83 takes, as `cng.sys` builds it and the pinned
-/// kernel's `NtSetSystemInformation` reads it: the routine given each
-/// full half of a processor's timing buffer, the routine run once for
-/// each processor's state when it registers, and their context.
+/// Input payload for `SystemEntropyInterruptTimingInformation` (class `0x83`),
+/// as passed by `cng.sys` (driver-observed; see `doc/BUGS.md`): the routine
+/// given each full half of a processor's timing buffer, the per-processor
+/// init routine, and their context.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct SYSTEM_ENTROPY_TIMING_INFORMATION {

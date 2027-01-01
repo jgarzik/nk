@@ -1,22 +1,18 @@
 //! Power settings: which have a value, and who is told of them
 //! (`PoRegisterPowerSettingCallback`).
 //!
-//! A power setting is a GUID and a value. On Windows a driver registers
-//! a callback for a setting and is called, from a thread of the power
-//! manager's, with the value the setting has, and again whenever it
-//! changes; a setting that has never been given a value has nothing to
-//! tell, and the registration waits until it has
-//! (`PoRegisterPowerSettingCallback`, `PopDispatchPowerSettingCallbacks`
-//! in the pinned kernel).
+//! A power setting is a GUID and a value. Per the WDK
+//! [`PoRegisterPowerSettingCallback`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-poregisterpowersettingcallback)
+//! contract (see `doc/BUGS.md`), a driver registers a callback for a setting
+//! and is called from a power-manager worker thread with the current value
+//! once it has one, and again whenever it changes; a setting that has never
+//! been given a value waits until it has one.
 //!
-//! The pinned kernel itself gives two settings a value as it starts
-//! (`PoInitSystem`): the power source, which is AC on a machine with no
-//! battery, and the state of the console's display, which is on. Every
-//! other setting is given its value by something NK does not have: the
-//! power scheme, applied by user mode's power service; the platform's
-//! idle driver (`pdc.sys`); a session. On NK those never have a value,
-//! and a registration for one is kept and never called. NK's settings
-//! do not change, so no registration is called twice.
+//! At startup NK initializes two settings: AC power source and console display
+//! on (see `doc/BUGS.md`). Every other setting is supplied by components NK
+//! does not run (user-mode power service, `pdc.sys`, sessions), so
+//! registrations for those stay pending. NK's settings do not change, so no
+//! registration is called twice.
 
 extern crate alloc;
 
@@ -41,9 +37,9 @@ pub const GUID_CONSOLE_DISPLAY_STATE: GUID = GUID {
     Data4: [0x8F, 0x24, 0xC2, 0x8D, 0x93, 0x6F, 0xDA, 0x47],
 };
 
-/// `GUID_SESSION_DISPLAY_STATUS` and `GUID_SESSION_USER_PRESENCE`: the
-/// settings that belong to a session. The pinned kernel refuses a
-/// driver's registration for either (`PopStateIsSessionSpecific`).
+/// `GUID_SESSION_DISPLAY_STATUS` and `GUID_SESSION_USER_PRESENCE`: session-
+/// specific settings refused for kernel driver registration (see
+/// `doc/BUGS.md`).
 const SESSION_SPECIFIC: [GUID; 2] = [
     GUID {
         Data1: 0x2B84_C20E,

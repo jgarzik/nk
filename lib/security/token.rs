@@ -628,11 +628,11 @@ impl Token {
     /// A copy of this token of another type and level. The kernel
     /// gives it ids of its own.
     ///
-    /// `effective_only` leaves out what is not in effect, as the pinned
-    /// kernel does: privileges that are not enabled, and groups that
-    /// are neither enabled, nor deny-only, nor the integrity label. A
-    /// group that goes has its place taken by the last one. NK's
-    /// decision: the default owner stays even when it is a group not
+    /// `effective_only` leaves out what is not in effect (per WDK
+    /// `NtDuplicateToken` / `oracle/user/se.txt`): privileges that are not
+    /// enabled, and groups that are neither enabled, nor deny-only, nor the
+    /// integrity label. A group that goes has its place taken by the last one.
+    /// NK's decision: the default owner stays even when it is a group not
     /// enabled.
     pub fn duplicate(&self, new_type: TokenType, level: u32, effective_only: bool) -> Token {
         let mut copy = self.clone();

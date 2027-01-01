@@ -1,7 +1,8 @@
 //! Short names for long ones:
 //! [`RtlGenerate8dot3Name`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-rtlgenerate8dot3name),
-//! as the pinned kernel makes them. The names land on disk, so they are
-//! Windows' to the character.
+//! matching Windows 10 19045.2006 (`ntdll!RtlGenerate8dot3Name`,
+//! `oracle/user/rtl.txt`). The names land on disk, so they are Windows' to
+//! the character.
 //!
 //! The first call reads the long name into the context: a base of up to
 //! six characters from before the last dot, and an extension of a dot

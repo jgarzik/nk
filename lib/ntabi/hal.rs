@@ -11,9 +11,10 @@
 //! Each list is a macro that hands its slot names, in order, to the
 //! macro it is given: the kernel builds the tables from the same lists.
 
-/// `HAL_DISPATCH_VERSION` of the pinned build.
+/// `HAL_DISPATCH_VERSION` (Windows 10 WDK `ntddk.h`).
 pub const HAL_DISPATCH_VERSION: u32 = 4;
-/// The version the pinned build's `HalPrivateDispatchTable` starts with.
+/// `HAL_PRIVATE_DISPATCH` version (Windows 10 19041/19045 public PDB symbols,
+/// `lib/ntabi/pdb.rs`).
 pub const HAL_PRIVATE_DISPATCH_VERSION: u32 = 0x33;
 
 /// Offset of the first slot: the version and its padding come before.
@@ -188,7 +189,8 @@ const fn same(a: &[u8], b: &[u8]) -> bool {
 }
 
 // `HAL_DISPATCH` version 4 ends with `HalSetPciErrorHandlerCallback`;
-// the private table is 1200 bytes in the pinned build.
+// `HAL_PRIVATE_DISPATCH` is 1200 bytes in Windows 10 19041/19045 public PDBs
+// (`lib/ntabi/pdb.rs`).
 const _: () = assert!(FIRST_SLOT + HAL_DISPATCH_SLOTS.len() * 8 == 0xb8);
 const _: () = assert!(FIRST_SLOT + HAL_PRIVATE_DISPATCH_SLOTS.len() * 8 == 1200);
 const _: () = assert!(matches!(

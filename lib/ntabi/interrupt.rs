@@ -3,8 +3,9 @@
 //!
 //! [`IoConnectInterruptEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-ioconnectinterruptex),
 //! [`IO_CONNECT_INTERRUPT_PARAMETERS`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/ns-wdm-_io_connect_interrupt_parameters).
-//! `KINTERRUPT` is private to the kernel, and its layout is the pinned
-//! build's: Microsoft's own drivers read its lock and IRQL fields.
+//! `KINTERRUPT` is private to the kernel; its layout is checked against
+//! Windows 10 19041/19045 public PDB symbols (`lib/ntabi/pdb.rs`), as
+//! Microsoft's own drivers read its lock and IRQL fields.
 
 use crate::DriverFn;
 use crate::io::{DEVICE_OBJECT, PVOID};
@@ -228,9 +229,9 @@ const _: () = {
     assert!(core::mem::offset_of!(INTERRUPT_VECTOR_DATA, Message) == 72);
 };
 
-/// What `HalGetMessageRoutingInfo` is asked. In no header: the layout
-/// is what the pinned kernel reads and `pci.sys` fills in, and the
-/// names are NK's.
+/// What `HalGetMessageRoutingInfo` is asked. In no public WDK header: the
+/// layout is inferred from `pci.sys` calls (see `doc/BUGS.md`), and the names
+/// are NK's.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct HAL_MESSAGE_ROUTING_REQUEST {
@@ -255,8 +256,8 @@ pub const HAL_MESSAGE_KIND_MESSAGE: u32 = 0;
 pub const HAL_MESSAGE_KIND_REQUEST: u32 = 1;
 
 /// What `HalGetMessageRoutingInfo` answers: a count and one 0x58-byte
-/// entry, of which these are the fields the pinned kernel writes. The
-/// rest is left as the caller had it.
+/// entry, of which these are the fields inferred from `pci.sys` (see
+/// `doc/BUGS.md`). The rest is left as the caller had it.
 #[repr(C)]
 pub struct HAL_MESSAGE_ROUTING {
     /// Entries: one.

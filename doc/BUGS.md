@@ -105,18 +105,30 @@ names rather than a dedicated kernel conformance driver:
 - HAL / Power: `HalConvertDeviceIdtToIrql`, `HalGetMessageRoutingInfo`,
   `HalGetMemoryCachingRequirements`, `HalpQueryAcpiResourceRequirements`
   (`acpi.sys`/`pci.sys`), `HalSetProfileInterval` / physical-mode target
-  routing (`kernel/hal/exports/target.rs`), `IoGetEnvironmentVariableEx`
-  `0xDEADBEEF` attribute sentinel, `PoDirectedDrips{Set,Clear}DeviceFlags`,
-  `ZwInitiatePowerAction` parameter validation.
+  routing (`kernel/hal/exports/target.rs`), `HalEnumerateEnvironmentVariablesEx`
+  / UEFI-to-NT status mapping (`lib/hal/variables.rs`),
+  `IoGetEnvironmentVariableEx` `0xDEADBEEF` attribute sentinel,
+  `PoDirectedDrips{Set,Clear}DeviceFlags`, `ZwInitiatePowerAction` parameter
+  validation, `PoFxRegisterDevice` validation (`lib/power/fx.rs`),
+  `SystemPowerLoggingEntry` duplicate-reason handling (`lib/power/logging.rs`),
+  `PoRequestPowerIrp` serialization (`lib/power/request.rs`),
+  `PoRegisterPowerSettingCallback` initial values and session refusal
+  (`lib/power/setting.rs`), `PoSetPowerState` unknown kind (`lib/power/state.rs`).
 - I/O / PnP / Kcore / RTL / Security: `IOP_IRP_EXTENSION` reuse behavior,
-  `FILE_LOCK` internal layout, `FsRtlNotifyFilterReportChangeLiteEx` /
+  `FILE_LOCK` internal layout, `IoAllocateErrorLogEntry` outstanding-byte cap
+  and `IoAllocateDriverObjectExtension` / `IoAttachDevice` limits and internal
+  `DEVOBJ_EXTENSION` / `IRP` flags (`lib/ntabi/io.rs`),
+  `FsRtlNotifyFilterReportChangeLiteEx` /
   `FsRtl{AddTo,FindIn}TunnelCacheEx` (`ntfs.sys`), `KeSweepLocalCaches`
   (`fvevol.sys`/`ehstortcgdrv.sys`), `\Device\DeviceApi` /
   `\Device\DeviceApi\Dev\Query` (`cfgmgr32.dll`/`drvstore.dll`),
   `Io{Bind,Reserve,Set}Dependency` (`acpi.sys`), `IoSetDeviceInterfaceState`
   disable-on-unenabled (`partmgr.sys`), `IoGetDevicePropertyData` non-neutral
   locale status, `RtlFindModuleForAddress`, `SeConvertSidToStringSid`
-  (`filecrypt.sys`).
+  (`filecrypt.sys`), `EtwActivityIdControl` (`lib/tracing/activity.rs`),
+  `SystemRegisterFirmwareTableInformationHandler` (`lib/executive/firmware.rs`),
+  `SystemEntropyInterruptTimingInformation` (`lib/ntabi/sysinfo.rs`),
+  `Nt{Query,Set}DebugFilterState` (`lib/rtl/dbgfilter.rs`).
 
 Where an `ntdll.dll` user-mode twin exists (`iswspace`/`iswctype`,
 `RtlGenerate8dot3Name`, `RtlAddProcessTrustLabelAce`,
@@ -323,11 +335,4 @@ conditional entry or a restricted token in an access check
 at a level below `SecurityImpersonation` (`lib/security/privilege.rs`); the
 "protected" and "auto-inherited" bits and the
 SACL when a descriptor is set (`lib/security/descriptor.rs`).
-
-### Comments in `lib/` that name the pinned kernel without a source
-
-Comments in `lib/` still say that a rule is "the pinned kernel"'s without
-stating whether a public symbol, a measurement, or driver observation is behind
-it (`git grep -i "pinned kernel" -- lib/`). Each needs a source or an entry
-under `Rules that rest on no measurement`.
 

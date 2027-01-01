@@ -220,8 +220,8 @@ pub const INITIAL_PRIVILEGE_COUNT: u32 = 3;
 /// `AUX_ACCESS_DATA`: the part of an access state the documented
 /// structure only points to (`ACCESS_STATE.AuxData`). Whoever makes an
 /// access state supplies the room for it (`SeCreateAccessState`), so
-/// its size is part of the driver ABI; the layout is the pinned
-/// build's.
+/// its size is part of the driver ABI; layout verified against Windows 10
+/// 19041/19045 public PDB symbols (`lib/ntabi/pdb.rs`).
 #[repr(C)]
 pub struct AUX_ACCESS_DATA {
     /// The privileges used so far: the state's own set, or a pool block

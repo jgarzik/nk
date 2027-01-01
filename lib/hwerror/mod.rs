@@ -658,8 +658,8 @@ pub enum FatalSection {
 
 /// `HalBugCheckSystem`: the stop code and parameters for the fatal
 /// error whose record is at address `record`, with these `sections` in
-/// order, from a source of type `source_type`. As the pinned kernel
-/// decides it:
+/// order, from a source of type `source_type` (WDK `ntddk.h` WHEA; default
+/// counts/states unmeasured, see `doc/BUGS.md`):
 ///
 /// | First section that decides | Stop |
 /// | --- | --- |

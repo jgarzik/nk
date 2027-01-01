@@ -127,8 +127,8 @@ pub const DESTINATION_PHYSICAL: u32 = 1;
 
 /// Whether `HalGetMessageRoutingInfo` can route a message of `kind` to
 /// the processors `mask` of a group in destination mode `mode`, where the
-/// processors `group_online` of that group run. As the pinned kernel
-/// decides it for a machine whose processors are addressed physically:
+/// processors `group_online` of that group run (driver-observed physical-mode
+/// target routing; see `doc/BUGS.md`):
 /// the kind is one it knows (0 or 1), the mode is physical, and the target
 /// is one running processor or all of them.
 pub const fn message_routable_in_group(kind: u32, mask: u64, mode: u32, group_online: u64) -> bool {

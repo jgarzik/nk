@@ -14,8 +14,8 @@ use nk_ntabi::pnp::{
 
 /// The last `POWER_ACTION`: `PowerActionWarmEject`.
 const LAST_ACTION: i32 = 7;
-/// The flags the pinned kernel refuses: bit 28, and those it does not
-/// define.
+/// Flag bits refused by `ZwInitiatePowerAction` validation: bit 28 and
+/// undefined bits (see `doc/BUGS.md`).
 const REFUSED_FLAGS: u32 = 1 << 28 | 0x0CFF_FFC0;
 
 /// What becomes of a request.
@@ -32,8 +32,8 @@ pub enum Outcome {
 }
 
 /// What becomes of a request for `action` (a `POWER_ACTION`) with the
-/// lightest system state `lightest` and `flags`. The action and the
-/// state are compared as the signed values the pinned kernel compares.
+/// lightest system state `lightest` and `flags`, using signed range checks
+/// (see `doc/BUGS.md`).
 pub const fn outcome(action: i32, lightest: i32, flags: u32) -> Outcome {
     if lightest > POWER_SYSTEM_MAXIMUM as i32
         || action > LAST_ACTION
@@ -100,7 +100,7 @@ mod tests {
         ] {
             assert_eq!(outcome(action as i32, S3, 0), Outcome::NotImplemented);
         }
-        // Signed, as the pinned kernel compares.
+        // Negative enum values pass the upper-bound signed check (see `doc/BUGS.md`).
         assert_eq!(outcome(-1, -1, 0), Outcome::NotImplemented);
     }
 }

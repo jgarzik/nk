@@ -13,7 +13,7 @@
 //!   `[x18, #0x988]`.
 //!
 //! Only the handful of fields NK fills in are named. The x86-64 offsets
-//! are checked against the public symbols of the pinned kernel build
+//! are checked against the public PDB (`ntkrnlmp.x64.pdb`, `lib/ntabi/pdb.rs`)
 //! (`pdb.rs`), which cover the private processor block as well as the
 //! public head of the KPCR. The arm64 offsets are the documented
 //! convention and are not yet confirmed; see `doc/ABI.md`.

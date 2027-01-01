@@ -3,8 +3,8 @@
 //! As with the thread object, drivers built with the public headers
 //! treat a process as opaque, while Microsoft's own may read fields in
 //! line; NK keeps what it maintains at Windows' offsets. The x86-64
-//! offsets are checked against the public symbols of the pinned kernel
-//! build (`pdb.rs`); arm64 uses the same numbers, by NK's choice.
+//! offsets are checked against Windows 10 19041/19045 public PDB symbols
+//! (`lib/ntabi/pdb.rs`); arm64 uses the same numbers, by NK's choice.
 //!
 //! Only the fields NK maintains are named.
 
@@ -57,8 +57,8 @@ impl PS_PROTECTION {
 pub const IMAGE_FILE_NAME_LEN: usize = 15;
 
 /// Typed offset tokens for the `EPROCESS` / `KPROCESS` prefix fields NK
-/// maintains. Every token's offset and byte size is checked against the pinned
-/// Windows kernel's public PDB (`lib/ntabi/pdb.rs`).
+/// maintains. Every token's offset and byte size is checked against Windows 10
+/// 19041/19045 public PDB symbols (`lib/ntabi/pdb.rs`).
 pub mod field {
     use super::{EPROCESS, IMAGE_FILE_NAME_LEN, PS_PROTECTION};
     use crate::field::Field;

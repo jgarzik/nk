@@ -1,6 +1,6 @@
 //! How much dirty data the cache may hold, and how much of it a lazy
-//! writer's pass writes, as the pinned kernel computes them
-//! (`CcInitializePartition`, `CcCalculatePagesToWrite`).
+//! writer's pass writes (inferred from inbox filesystem drivers; unmeasured,
+//! see `doc/BUGS.md`, `CcInitializePartition`, `CcCalculatePagesToWrite`).
 
 /// A pass writes every dirty page while there are at most this many
 /// (`CcMaxLazyWritePages`).

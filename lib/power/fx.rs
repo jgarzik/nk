@@ -23,8 +23,8 @@
 //! whole device powered down when all are idle; NK does neither: a
 //! component stays in F0 and a device in D0.
 //!
-//! [`registration`] is what the pinned kernel checks of the components a
-//! driver describes (`PopFxRegisterDeviceWorker`).
+//! [`registration`] validates the component array passed to
+//! `PoFxRegisterDevice` (per WDK DDI and `doc/BUGS.md`).
 
 /// `PO_FX_FLAG_BLOCKING`: the call returns when the transition it
 /// starts has finished.
@@ -210,10 +210,10 @@ pub struct Described<'a> {
     pub providers: &'a [u32],
 }
 
-/// Whether the pinned kernel accepts a device described as
-/// `components`, the driver having given the three component callbacks
-/// (active condition, idle condition, idle state) or not;
-/// `STATUS_INVALID_PARAMETER` otherwise.
+/// Whether `PoFxRegisterDevice` accepts `components` given whether the driver
+/// supplied the three component callbacks (active condition, idle condition,
+/// idle state); `STATUS_INVALID_PARAMETER` otherwise (per WDK DDI and
+/// `doc/BUGS.md`).
 ///
 /// A device has at least one component. A component has at least one
 /// F-state; one with more needs the three callbacks and a deepest

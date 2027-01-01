@@ -79,8 +79,7 @@ pub const FSRTL_FCB_HEADER_V0: u8 = 0;
 pub const FSRTL_FCB_HEADER_V1: u8 = 1;
 /// `Version`: `Oplock` follows.
 pub const FSRTL_FCB_HEADER_V2: u8 = 2;
-/// `Version`: `ReservedContext` follows. What the headers of the pinned
-/// build's kit set.
+/// `Version`: `ReservedContext` follows (Windows 10 WDK `ntifs.h`).
 pub const FSRTL_FCB_HEADER_V3: u8 = 3;
 
 /// The `Version` in a header's `ReservedAndVersion` byte.
@@ -111,11 +110,11 @@ pub struct FILE_LOCK {
     pub LockRequestsInProgress: i32,
 }
 
-/// `FsRtlAddToTunnelCacheEx` / `FsRtlFindInTunnelCacheEx` flag, as the
-/// pinned kernel reads it: names must match in case too.
+/// `FsRtlAddToTunnelCacheEx` / `FsRtlFindInTunnelCacheEx` flag (`ntfs.sys`
+/// driver-observed; see `doc/BUGS.md`): names must match in case too.
 pub const TUNNEL_FLAG_MATCH_CASE: u32 = 0x1;
-/// `FsRtlAddToTunnelCacheEx` flag, as the pinned kernel reads it: the
-/// entry is keyed by its short name, else by its long name.
+/// `FsRtlAddToTunnelCacheEx` flag (`ntfs.sys` driver-observed; see
+/// `doc/BUGS.md`): the entry is keyed by its short name, else by its long name.
 pub const TUNNEL_FLAG_KEY_SHORT: u32 = 0x2;
 
 /// `TUNNEL` (`ntifs.h`): a volume's tunnel cache, which a file system embeds

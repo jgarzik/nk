@@ -258,8 +258,7 @@ pub const IO_TYPE_VPB: i16 = 0x0A;
 /// The device types whose devices the I/O manager gives a volume
 /// parameter block: what a file system can be mounted on
 /// (`FILE_DEVICE_CD_ROM`, `FILE_DEVICE_DISK`, `FILE_DEVICE_TAPE`,
-/// `FILE_DEVICE_VIRTUAL_DISK`), as `IoCreateDevice` of the pinned
-/// kernel tests them.
+/// `FILE_DEVICE_VIRTUAL_DISK`, per WDK `IoCreateDevice` / `wdm.h`).
 pub const fn device_type_has_vpb(device_type: u32) -> bool {
     matches!(device_type, 0x02 | 0x07 | 0x1F | 0x24)
 }
@@ -412,8 +411,9 @@ pub struct ERROR_LOG_ENTRY {
 /// dump data included.
 pub const ERROR_LOG_MAXIMUM_SIZE: u8 = 240;
 
-/// How many bytes of error-log packets may be outstanding before the
-/// pinned kernel allocates no more.
+/// Upper bound on total outstanding error-log packet bytes before
+/// `IoAllocateErrorLogEntry` returns null (driver-observed kernel limit;
+/// see `doc/BUGS.md`).
 pub const ERROR_LOG_OUTSTANDING_LIMIT: u32 = 0x6_4000;
 
 /// The bytes `IoAllocateErrorLogEntry` allocates for a packet of
@@ -428,8 +428,9 @@ pub const fn error_log_allocation(entry_size: u8) -> Option<usize> {
     Some(size_of::<ERROR_LOG_ENTRY>() + ((size + 7) & !7))
 }
 
-/// The largest extension `IoAllocateDriverObjectExtension` of the
-/// pinned kernel allocates: its header must still fit a 32-bit size.
+/// Largest driver-object extension size `IoAllocateDriverObjectExtension`
+/// accepts so the extension plus its header still fits in 32 bits (see
+/// `doc/BUGS.md`).
 pub const MAXIMUM_DRIVER_OBJECT_EXTENSION: u32 = 0xFFFF_FFEF;
 
 #[repr(C)]
@@ -462,9 +463,9 @@ pub const DO_DEVICE_INITIALIZING: u32 = 0x0000_0080;
 /// Passed up a stack: a device attached to one that has it gets it.
 pub const DO_DEVICE_IRP_REQUIRES_EXTENSION: u32 = 0x0800_0000;
 
-/// The deepest stack another device can still be attached to: the
-/// pinned kernel refuses to attach to a device whose `StackSize` has
-/// reached this.
+/// Deepest device stack another device can attach to: `IoAttachDevice*`
+/// refuses to attach to a device whose `StackSize` has reached this limit
+/// (see `doc/BUGS.md`).
 pub const MAXIMUM_ATTACH_STACK_SIZE: i8 = 0x7D;
 
 /// How many routines a `FAST_IO_DISPATCH` holds.
@@ -525,10 +526,9 @@ pub type FAST_IO_DEVICE_CONTROL_ROUTINE = unsafe extern "C" fn(
 pub type FAST_IO_DETACH_DEVICE_ROUTINE =
     unsafe extern "C" fn(source: *mut DEVICE_OBJECT, target: *mut DEVICE_OBJECT);
 
-/// Where in a driver's `FAST_IO_DISPATCH` the routine numbered `index`
-/// is, if a table of `size` bytes (`SizeOfFastIoDispatch`) reaches it:
-/// the pinned kernel calls `FastIoDetachDevice` only from a table
-/// larger than the routine's offset.
+/// Byte offset of routine `index` inside a driver's `FAST_IO_DISPATCH` if
+/// `size` (`SizeOfFastIoDispatch`) reaches past that slot (per WDK
+/// `FAST_IO_DISPATCH` versioning rules).
 pub const fn fast_io_routine_offset(size: u32, index: usize) -> Option<usize> {
     let offset = core::mem::offset_of!(FAST_IO_DISPATCH, Routines) + index * size_of::<PVOID>();
     if index < FAST_IO_ROUTINES && size as usize > offset {
@@ -588,21 +588,17 @@ pub struct DEVICE_OBJECT {
 /// `DEVOBJ_EXTENSION.Type` (`IO_TYPE_DEVICE_OBJECT_EXTENSION`).
 pub const IO_TYPE_DEVICE_OBJECT_EXTENSION: i16 = 0x0D;
 
-/// `DEVOBJ_EXTENSION.ExtensionFlags`: what is pending for the device.
-/// The names are those of the WDK's debugger extensions; the values are
-/// the ones the pinned kernel tests.
+/// `DEVOBJ_EXTENSION.ExtensionFlags`: pending device-object state flags
+/// (names from WDK debugger extensions; values per `doc/BUGS.md`).
 pub const DOE_UNLOAD_PENDING: u32 = 0x01;
 pub const DOE_DELETE_PENDING: u32 = 0x02;
 pub const DOE_REMOVE_PENDING: u32 = 0x04;
 pub const DOE_REMOVE_PROCESSED: u32 = 0x08;
 pub const DOE_START_PENDING: u32 = 0x10;
 
-/// `DEVOBJ_EXTENSION.StartIoFlags`, as the pinned kernel uses them: a
-/// call of `IoStartNextPacket` that found another at work left word
-/// that the next request is to be started, and that the driver's
-/// requests are cancellable; the driver chose deferred start, and
-/// requests that are not cancellable once started
-/// (`IoSetStartIoAttributes`).
+/// `DEVOBJ_EXTENSION.StartIoFlags` (`IoSetStartIoAttributes` /
+/// `IoStartNextPacket`, per WDK documentation and `doc/BUGS.md`): deferred
+/// start, cancelability, and key handling.
 pub const DOE_SIO_NO_KEY: u32 = 0x20;
 pub const DOE_SIO_CANCELABLE: u32 = 0x80;
 pub const DOE_SIO_DEFERRED: u32 = 0x100;
@@ -915,17 +911,14 @@ pub const IRP_INPUT_OPERATION: u32 = 0x0000_0040;
 pub const IRP_CREATE_OPERATION: u32 = 0x0000_0080;
 pub const IRP_CLOSE_OPERATION: u32 = 0x0000_0400;
 pub const IRP_DEFER_IO_COMPLETION: u32 = 0x0000_0800;
-/// The bit `IoGetRequestorProcess` of the pinned kernel tests first:
-/// set, the first word of `Overlay` holds the process the request was
-/// issued for (`IssuingProcess`), with flags in its low three bits. The
-/// I/O manager sets it for a request a user-mode driver's host makes;
-/// NK never does.
+/// Bit tested first by `IoGetRequestorProcess` (see `doc/BUGS.md`): when
+/// set, the first word of `Overlay` holds the issuing process with flags in
+/// its low three bits (used by UMDF hosts; NK never sets it).
 pub const IRP_ISSUING_PROCESS_IN_OVERLAY: u32 = 0x0000_2000;
 
-/// The bits of `IRP.Flags` that carry the I/O priority hint of a
-/// request the I/O manager builds for a driver, and what the pinned
-/// kernel puts there for a thread of normal I/O priority
-/// (`IoPriorityNormal`, 2, plus one). Every thread of NK's is one.
+/// Bits of `IRP.Flags` carrying the I/O priority hint (`IO_PRIORITY_HINT` + 1;
+/// `IoPriorityNormal` = 2 -> stored value 3, per WDK `IoSetIoPriorityHint`
+/// and `doc/BUGS.md`).
 pub const IRP_PRIORITY_HINT_MASK: u32 = 0x000E_0000;
 pub const IRP_PRIORITY_HINT_NORMAL: u32 = 0x0006_0000;
 
@@ -937,8 +930,8 @@ pub const IRP_PAGING_IO: u32 = 0x0000_0002;
 /// request on its own event; completion signals it and frees the IRP,
 /// leaving the MDL and its pages to the memory manager.
 pub const IRP_SYNCHRONOUS_PAGING_IO: u32 = 0x0000_0040;
-/// `IRP.AllocationFlags`: a synchronous paging read into an MDL marked
-/// `MDL_IO_PAGE_READ`, as `IoPageReadEx` of the pinned kernel marks it.
+/// `IRP.AllocationFlags`: synchronous paging read into an MDL marked
+/// `MDL_IO_PAGE_READ` (internal flag; see `doc/BUGS.md`).
 pub const IRP_ALLOCATION_PAGE_READ: u8 = 0x20;
 
 /// `IO_PRIORITY_HINT`.
@@ -950,13 +943,11 @@ pub const IO_PAGING_PRIORITY_INVALID: u32 = 0;
 pub const IO_PAGING_PRIORITY_NORMAL: u32 = 1;
 pub const IO_PAGING_PRIORITY_HIGH: u32 = 2;
 
-/// [`IoGetIoPriorityHint`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iogetiopriorityhint)
-/// as the pinned kernel works it out of `IRP.Flags`: the hint is the
-/// three bits of [`IRP_PRIORITY_HINT_MASK`], less one; a request with
-/// none is of normal priority; and a hint below normal counts as
-/// normal while the thread that made the request has its I/O priority
-/// boosted (`thread_boosted`: there is a thread, and its
-/// `IoBoostCount` is not zero).
+/// [`IoGetIoPriorityHint`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iogetiopriorityhint):
+/// extracts the stored hint (`IRP_PRIORITY_HINT_MASK`, minus one, defaulting
+/// to `IoPriorityNormal` when zero), clamping sub-normal hints up to normal
+/// while the issuing thread has an active I/O priority boost (`IoBoostCount`
+/// non-zero; see `doc/BUGS.md`).
 pub const fn io_priority_hint(irp_flags: u32, thread_boosted: bool) -> u32 {
     let stored = (irp_flags & IRP_PRIORITY_HINT_MASK) >> 17;
     if stored == 0 {
@@ -969,10 +960,9 @@ pub const fn io_priority_hint(irp_flags: u32, thread_boosted: bool) -> u32 {
     hint
 }
 
-/// [`IoGetPagingIoPriority`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iogetpagingiopriority)
-/// as the pinned kernel works it out of `IRP.Flags`: invalid for a
-/// request that is not paging I/O; else high for the stored hint 5,
-/// and normal for every other, none included.
+/// [`IoGetPagingIoPriority`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iogetpagingiopriority):
+/// returns `IoPagingPriorityInvalid` for non-paging IRPs, `High` for stored
+/// hint 5, and `Normal` otherwise (per WDK DDI and `doc/BUGS.md`).
 pub const fn paging_io_priority(irp_flags: u32) -> u32 {
     if irp_flags & IRP_PAGING_IO == 0 {
         return IO_PAGING_PRIORITY_INVALID;
@@ -1045,11 +1035,9 @@ const _: () = {
     assert!(offset_of!(IRP, IrpExtension) == 0xC8);
 };
 
-/// Whether `IoBuildSynchronousFsdRequest` of the pinned kernel builds a
-/// request of this major function with no buffer and no transfer
-/// parameters: a flush, a shutdown, a power or a Plug and Play request.
-/// Every other major function gets the buffer the caller named, passed
-/// the way the device asks for, and the length and offset of a read.
+/// Whether [`IoBuildSynchronousFsdRequest`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iobuildsynchronousfsdrequest)
+/// omits buffer and transfer parameters for `major` (`IRP_MJ_FLUSH_BUFFERS`,
+/// `IRP_MJ_SHUTDOWN`, `IRP_MJ_POWER`, `IRP_MJ_PNP`, per WDK documentation).
 pub const fn fsd_request_has_no_buffer(major: u32) -> bool {
     major == IRP_MJ_FLUSH_BUFFERS as u32
         || major == IRP_MJ_SHUTDOWN as u32
@@ -1057,14 +1045,11 @@ pub const fn fsd_request_has_no_buffer(major: u32) -> bool {
         || major == IRP_MJ_PNP as u32
 }
 
-/// What
 /// [`IoSetMasterIrpStatus`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-iosetmasterirpstatus)
-/// makes of a master request's status `current` when a part of it
-/// completes with `status`: the status to store, or `None` to leave the
-/// master's. As the pinned kernel decides it: "verify required" always
-/// wins and is never replaced; "read from the other copy" is replaced
-/// by anything and replaces nothing; otherwise the more severe of the
-/// two (the top two bits) wins, and the first of equals stays.
+/// precedence rule (per WDK DDI and `doc/BUGS.md`): `STATUS_VERIFY_REQUIRED`
+/// always wins; `STATUS_FT_READ_FROM_COPY` yields to any other status;
+/// otherwise higher NTSTATUS severity (top two bits) wins, keeping the first
+/// status on ties.
 pub const fn master_irp_status(current: NTSTATUS, status: NTSTATUS) -> Option<NTSTATUS> {
     use crate::status::{STATUS_FT_READ_FROM_COPY, STATUS_VERIFY_REQUIRED};
     if status == STATUS_VERIFY_REQUIRED {

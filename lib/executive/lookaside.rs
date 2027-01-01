@@ -91,8 +91,9 @@ pub const FLAG_FAIL_NO_RAISE: u32 = 2;
 const POOL_RAISE_IF_ALLOCATION_FAILURE: u32 = 0x10;
 const POOL_QUOTA_FAIL_INSTEAD_OF_RAISE: u32 = 0x8;
 
-/// `ExInitializeLookasideListEx`, as the pinned kernel checks and fills
-/// it: a `depth` of 0 means the default maximum, any other must be from
+/// `ExInitializeLookasideListEx` validation and initialization (WDK `wdm.h`;
+/// exact `STATUS_INVALID_PARAMETER_*` selection unmeasured, see `doc/BUGS.md`):
+/// a `depth` of 0 means the default maximum, any other must be from
 /// 256 to 1024 (parameter 8); at most one flag (parameter 5); a pool
 /// type with no bits the pool does not know and not both paged and
 /// session-cache-aligned at once (parameter 4). The flags join the pool

@@ -78,12 +78,10 @@ pub enum Separators {
 pub const MAX_ID: usize = 200;
 pub const MAX_ID_LIST: usize = 0x400;
 
-/// An identifier a bus driver answered, as Windows takes it
-/// (`PnpFixupID` in the pinned kernel): every space becomes an
-/// underscore; a character below a space or above `0x7F`, or a comma,
-/// makes the identifier invalid, as does a number of backslashes other
-/// than `separators` allows, or a length of `limit` characters or more.
-/// `None` for an invalid identifier: its device is not usable
+/// Normalizes and validates a PnP device/instance identifier per the WDK
+/// [Device Identification Strings](https://learn.microsoft.com/en-us/windows-hardware/drivers/install/device-identification-strings)
+/// rules: spaces become underscores; characters below `0x20`, above `0x7F`, or
+/// commas are invalid, as are wrong backslash counts or lengths `>= limit`
 /// (`STATUS_PNP_INVALID_ID`).
 pub fn fixed_up(id: &str, limit: usize, separators: Separators) -> Option<String> {
     let mut fixed = String::new();

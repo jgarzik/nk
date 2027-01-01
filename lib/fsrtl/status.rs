@@ -1,7 +1,7 @@
 //! Which exception statuses a file system lets through, and which
-//! failures mean the device is gone, as the pinned kernel decides:
+//! failures mean the device is gone (WDK `ntifs.h`:
 //! `FsRtlIsNtstatusExpected`, `FsRtlNormalizeNtstatus` and
-//! `FsRtlIsTotalDeviceFailure`.
+//! `FsRtlIsTotalDeviceFailure`).
 
 /// The statuses that are not expected of a file system's operation: the
 /// processor's exceptions and the like, which it must not pass on.
