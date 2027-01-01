@@ -145,20 +145,6 @@ faults. What Windows sends, and when, was not measured.
 
 ## Threads
 
-### IRP wakes can outrun completion APCs below DISPATCH_LEVEL or before sleep
-
-`DeferredReadyList` (`kernel/kcore/thread.rs`) holds back threads woken while
-`Asleep` at `>= DISPATCH_LEVEL`, closing the main `hidusb.sys` stack-event
-race. Narrower windows remain (Ring 1): a waiter claimed `BeforeSleep` (between
-`WaitRegister::begin()` and `commit_sleep()`), one that calls
-`KeWaitForSingleObject` after a completion routine already signaled the event,
-or a completion routine invoked from `IoCompleteRequest` at `< DISPATCH_LEVEL`
-(where `make_ready` publishes immediately) can let the requester return before
-`io::irp::finish` queues the completion special kernel APC, which can then
-signal a reused stack frame (`ke::object::satisfy: bad wait entry`). Measure
-how Windows' `IofCompleteRequest` / `IopCompleteRequest` serializes these
-windows before adding a requester pin or pre-APC ordering rule.
-
 ### Windows refuses some stack pointers in `NtSetContextThread`
 
 In a PowerShell process Windows 10 19045 refused, with

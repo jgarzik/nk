@@ -183,6 +183,25 @@ wait register, run state, CPU, and disable counts. Every mirror site on the
 target issues a `SeqCst` fence between publishing state and checking
 `KernelApcPending`, preventing stranded APCs.
 
+### IRP Completion Wake Serialization
+
+Cross-CPU `IofCompleteRequest` on an NK-allocated threaded IRP registers its
+completion event address(es) (`UserEvent`, `OriginalFileObject->Event`, or a
+wildcard when only `UserIosb` is set) in the target thread's lock-free
+`IrpCompletionTracker` (`lib/kcore/wait.rs`) behind an `IrpCompletionGuard`
+wrapped in `seh::drop_on_unwind` so `STATUS_MORE_PROCESSING_REQUIRED` and SEH
+unwinds release it immediately while normal completions hold it until after
+`io::irp::finish` queues `IopCompleteRequest`. When a blocking wait
+(`deadline != Some(0)`) at `< DISPATCH_LEVEL` exits, the target thread checks
+`IrpCompletionTracker::matches_any`; on a match it increments
+`Thread::irp_drain_waiters` (`SeqCst`), clears `Thread::irp_drain_event`,
+issues a `SeqCst` fence, and re-checks `matches_any` before sleeping on
+`irp_drain_event`. `IrpCompletionGuard::drop` clears its tracker slot
+(`Release`), decrements `active` (`SeqCst`), and signals `irp_drain_event` if
+`irp_drain_waiters != 0` (`SeqCst`). At `PASSIVE_LEVEL`, the wait exit then
+calls `apc::deliver_if_pending` so any queued `IopCompleteRequest` special
+kernel APC executes before `KeWaitForSingleObject` returns.
+
 ### Lock-Free Interrupt Chain Gate
 
 ISR vector walks cannot acquire `DISPATCH_LEVEL` `InterruptConnect`. Each

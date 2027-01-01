@@ -227,6 +227,17 @@ pub(crate) struct Thread {
     /// Per-thread synchronization event used by `NtWaitForAlertByThreadId` /
     /// `NtAlertThreadByThreadId` (SRW locks, condition variables, `RtlWaitOnAddress`).
     tid_alert_event: object::object::Opaque<KEVENT>,
+    /// Tracks active cross-CPU `IofCompleteRequest` invocations targeting this
+    /// thread by their completion event address (`UserEvent` /
+    /// `OriginalFileObject->Event`).
+    irp_completions: crate::lib::kcore::wait::IrpCompletionTracker,
+    /// Number of waits on this thread currently waiting for an in-flight
+    /// cross-CPU IRP completion to finish queuing `IopCompleteRequest`.
+    // ATOMIC(protocol(IRP Completion Wake Serialization)): waiter count Dekker-paired with IrpCompletionTracker::end
+    irp_drain_waiters: AtomicU32,
+    /// Notification event signaled when a tracked cross-CPU IRP completion
+    /// finishes while [`Self::irp_drain_waiters`] is non-zero.
+    irp_drain_event: object::object::Opaque<KEVENT>,
     /// What suspending the thread and reaching its user context need.
     stops: super::suspend::Stops,
     /// Active `KQUEUE` currently counting this thread toward `CurrentCount`,
@@ -1106,6 +1117,118 @@ impl Thread {
         super::wait::event_of(&self.tid_alert_event)
     }
 
+    fn irp_drain_event_ptr(&self) -> *mut KEVENT {
+        self.irp_drain_event.as_ptr()
+    }
+
+    /// Block at `< DISPATCH_LEVEL` until every active cross-CPU IRP completion
+    /// targeting this thread on any event in `objects` has finished unwinding
+    /// and queuing its Stage 2 `IopCompleteRequest` special kernel APC.
+    ///
+    /// Fast path is one acquire load when no completion targets this thread;
+    /// unrelated events return without blocking unless the 8-slot tracker
+    /// overflowed.
+    pub(crate) fn wait_for_irp_completion(&self, objects: &[*mut nk_ntabi::ke::DISPATCHER_HEADER]) {
+        if !self.irp_completions.is_active() {
+            return;
+        }
+        let mut addrs = [0usize; crate::lib::kcore::wait::MAXIMUM_WAIT_OBJECTS];
+        let count = objects.len().min(addrs.len());
+        for (dst, &obj) in addrs.iter_mut().zip(objects.iter().take(count)) {
+            *dst = obj.addr();
+        }
+        let addrs = &addrs[..count];
+        if !self.irp_completions.matches_any(addrs) {
+            return;
+        }
+        struct WaiterCountGuard<'a>(&'a AtomicU32);
+        impl Drop for WaiterCountGuard<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::Release);
+            }
+        }
+        // SeqCst: pairs with `IrpCompletionGuard::drop`'s `SeqCst` load after `end()`.
+        self.irp_drain_waiters.fetch_add(1, Ordering::SeqCst);
+        let _waiter_guard = WaiterCountGuard(&self.irp_drain_waiters);
+        let drain_ev = self.irp_drain_event_ptr();
+        loop {
+            // SAFETY: `drain_ev` is this live thread's initialized `irp_drain_event`.
+            unsafe { super::wait::clear_event_raw(drain_ev) };
+            // SeqCst: pairs with `IrpCompletionTracker::end`'s `SeqCst` fetch_sub
+            // and `IrpCompletionGuard::drop`'s `SeqCst` load of `irp_drain_waiters`.
+            core::sync::atomic::fence(Ordering::SeqCst);
+            if !self.irp_completions.matches_any(addrs) {
+                return;
+            }
+            // SAFETY: `drain_ev` is this live thread's initialized `irp_drain_event`
+            // and caller is at `< DISPATCH_LEVEL`.
+            unsafe { super::wait::wait_irp_drain(drain_ev) };
+        }
+    }
+}
+
+/// Scoped guard pinning a target [`Thread`] and tracking one cross-CPU
+/// `IofCompleteRequest` completion on up to two event addresses (`UserEvent`
+/// and `OriginalFileObject->Event`).
+///
+/// Dropping the guard clears the tracked slots, decrements the active counter,
+/// and wakes any wait on `target` blocked in [`Thread::wait_for_irp_completion`].
+/// Safe to drop at `<= DISPATCH_LEVEL` and on SEH unwind via
+/// [`super::seh::drop_on_unwind`].
+pub(crate) struct IrpCompletionGuard {
+    target: object::object::ObRef<Thread>,
+    tokens: [Option<crate::lib::kcore::wait::IrpCompletionToken>; 2],
+}
+
+impl Drop for IrpCompletionGuard {
+    fn drop(&mut self) {
+        for token in self.tokens.into_iter().flatten() {
+            self.target.irp_completions.end(token);
+        }
+        // SeqCst: pairs with `Thread::wait_for_irp_completion`'s `SeqCst` fence
+        // after clearing `irp_drain_event`.
+        if self.target.irp_drain_waiters.load(Ordering::SeqCst) != 0 {
+            // SAFETY: `self.target` is pinned by `ObRef<Thread>` and its
+            // `irp_drain_event` is initialized and valid at `<= DISPATCH_LEVEL`.
+            unsafe { super::wait::set_event_raw(self.target.irp_drain_event_ptr(), 0) };
+        }
+    }
+}
+
+/// Begin tracking a cross-CPU IRP completion targeting `target` for the
+/// specified event address(es) (`Some(0)` registers a wildcard match).
+///
+/// Returns `None` when `target` is null, equals the current thread, is not a
+/// live `Thread` object, or `events` contains no entries.
+///
+/// # Safety
+/// `target` must be null or point to a live (not yet freed) kernel object.
+pub(crate) unsafe fn begin_irp_completion(
+    target: *mut Thread,
+    events: [Option<usize>; 2],
+) -> Option<IrpCompletionGuard> {
+    if target.is_null() || target == current() || events.iter().all(Option::is_none) {
+        return None;
+    }
+    // SAFETY: caller guarantees `target` points to an unfreed kernel object.
+    if !unsafe { object::object::is_object_of_type(target.cast(), &object::object::THREAD_TYPE) } {
+        return None;
+    }
+    // SAFETY: verified above to be a `THREAD_TYPE` object whose storage is still live.
+    let target_ref = unsafe { object::object::ObRef::<Thread>::try_new_typed(target) }?;
+    let mut tokens = [None; 2];
+    for (dst, event) in tokens.iter_mut().zip(events) {
+        if let Some(addr) = event {
+            *dst = Some(target_ref.irp_completions.begin(addr));
+        }
+    }
+    Some(IrpCompletionGuard {
+        target: target_ref,
+        tokens,
+    })
+}
+
+impl Thread {
     /// Take this thread's own dispatcher [`super::object::ObjectLock`].
     #[inline]
     pub(super) fn lock_object(&self) -> super::object::ObjectLock {
@@ -2033,6 +2156,9 @@ fn allocate(
             callback_frame: crate::lib::kcore::OwnerCell::new(core::ptr::null_mut()),
             pending_cb_return: crate::lib::kcore::OwnerCell::new(0),
             tid_alert_event: object::object::Opaque::zeroed(),
+            irp_completions: crate::lib::kcore::wait::IrpCompletionTracker::new(),
+            irp_drain_waiters: AtomicU32::new(0),
+            irp_drain_event: object::object::Opaque::zeroed(),
             stops: super::suspend::Stops::new(),
             queue: crate::lib::kcore::PeekPtr::new(core::ptr::null_mut()),
             thread_name: crate::executive::pushlock::PushLock::ranked(
@@ -2069,6 +2195,7 @@ fn allocate(
         },
         |placed| {
             placed.init_event(|t| &t.tid_alert_event, 1, 0);
+            placed.init_event(|t| &t.irp_drain_event, 0, 0);
             let th = placed.get();
             let thread = core::ptr::from_ref(th).cast_mut();
             let process = crate::process::process::system();

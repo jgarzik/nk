@@ -350,6 +350,37 @@ unsafe fn satisfy_wait_all(
     }
 }
 
+/// Wait on `event` inside `Thread::wait_for_irp_completion` without re-entering
+/// the IRP completion drain check.
+///
+/// # Safety
+/// `event` must be a live initialized `KEVENT` and IRQL must be `< DISPATCH_LEVEL`.
+pub(super) unsafe fn wait_irp_drain(event: *mut KEVENT) {
+    let header = event
+        .wrapping_byte_add(core::mem::offset_of!(KEVENT, Header))
+        .cast::<DISPATCHER_HEADER>();
+    let mut block = core::mem::MaybeUninit::<KWAIT_BLOCK>::zeroed();
+    let block_ptr = block.as_mut_ptr();
+    let state_slot = block_ptr
+        .wrapping_byte_add(core::mem::offset_of!(KWAIT_BLOCK, BlockState))
+        .cast::<u8>();
+    // SAFETY: `block_ptr` points to zeroed stack storage for one `KWAIT_BLOCK`.
+    unsafe { state_slot.write(WAIT_BLOCK_INACTIVE) };
+    // SAFETY: `header` is live, `block_ptr` is exclusively owned on this stack,
+    // and caller guarantees IRQL < DISPATCH_LEVEL.
+    let _ = unsafe {
+        wait_objects_inner(
+            &[header],
+            false,
+            None,
+            block_ptr,
+            PreviousMode::Kernel,
+            false,
+            false,
+        )
+    };
+}
+
 /// Wait on several objects in explicit `wait_mode` (`KERNEL_MODE` or
 /// `USER_MODE`) and `alertable` flag.
 ///
@@ -376,6 +407,26 @@ pub(crate) unsafe fn wait_objects_as(
     blocks: *mut KWAIT_BLOCK,
     wait_mode: PreviousMode,
     alertable: bool,
+) -> u32 {
+    // SAFETY: forwarded directly with caller's invariants.
+    unsafe { wait_objects_inner(objects, all, timeout, blocks, wait_mode, alertable, true) }
+}
+
+/// Core implementation of [`wait_objects_as`]; when `check_irp_drain` is `true`,
+/// blocking waits at `< DISPATCH_LEVEL` serialize behind any active cross-CPU
+/// IRP completion targeting one of `objects` and deliver pending kernel APCs at
+/// `PASSIVE_LEVEL` before returning.
+///
+/// # Safety
+/// Same as [`wait_objects_as`].
+unsafe fn wait_objects_inner(
+    objects: &[*mut DISPATCHER_HEADER],
+    all: bool,
+    timeout: Option<i64>,
+    blocks: *mut KWAIT_BLOCK,
+    wait_mode: PreviousMode,
+    alertable: bool,
+    check_irp_drain: bool,
 ) -> u32 {
     let alert = alertable.then_some(wait_mode);
     let old = irql::current();
@@ -574,6 +625,12 @@ pub(crate) unsafe fn wait_objects_as(
     // SAFETY: `me` is the running thread.
     unsafe { thread::set_wait_status(me, status) };
     irql::lower(old);
+    if check_irp_drain && old < irql::DISPATCH_LEVEL && deadline != Some(0) {
+        cur.wait_for_irp_completion(objects);
+        if old == irql::PASSIVE_LEVEL {
+            super::apc::deliver_if_pending();
+        }
+    }
     status
 }
 

@@ -734,6 +734,28 @@ pub(crate) unsafe fn insert_queue_apc(
     true
 }
 
+/// Synchronously deliver pending deliverable kernel APCs on the running thread
+/// when called at `PASSIVE_LEVEL` outside a guarded region (`SpecialApcDisable
+/// == 0`). Used at blocking wait exits so a special kernel APC (such as
+/// `IopCompleteRequest`) queued just before or during a wait executes before
+/// `KeWaitForSingleObject` returns to a caller with stack-resident `KEVENT` /
+/// `IO_STATUS_BLOCK`.
+pub(crate) fn deliver_if_pending() {
+    let me = thread::current();
+    if me.is_null() {
+        return;
+    }
+    // SAFETY: `me` is the live running thread.
+    let me_ref = unsafe { &*me };
+    if pending(me_ref).load(Ordering::Acquire) == 0
+        || special_disable(me_ref).load(Ordering::Acquire) != 0
+    {
+        return;
+    }
+    let _raised = irql::raise_to(APC_LEVEL);
+    deliver();
+}
+
 /// Run the running thread's kernel APCs that the rules allow now, special
 /// before normal. Called at `APC_LEVEL`, and returns there.
 pub(crate) fn deliver() {

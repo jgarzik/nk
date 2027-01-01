@@ -2454,7 +2454,7 @@ pub(crate) unsafe fn complete(irp: *mut IRP, priority_boost: i8) {
     let stack_count = unsafe { (*irp).StackCount };
     let top = stack_count + 1;
     // SAFETY: `irp` is a live `IRP`.
-    let mut cur_loc = unsafe { (*irp).CurrentLocation };
+    let cur_loc = unsafe { (*irp).CurrentLocation };
     if cur_loc > top {
         debug::bugcheck(format_args!(
             "MULTIPLE_IRP_COMPLETE_REQUESTS: IRP {irp:p} completed twice"
@@ -2474,6 +2474,75 @@ pub(crate) unsafe fn complete(irp: *mut IRP, priority_boost: i8) {
         ));
     }
 
+    // Guard cross-CPU completion of an NK-allocated threaded IRP so the
+    // requesting thread's blocking wait on `UserEvent` / `FileObject->Event`
+    // cannot return before `finish()` queues `IopCompleteRequest` (covering
+    // `< DISPATCH_LEVEL` completions, `BeforeSleep` wakes, and already-signaled
+    // waits without altering caller IRQL or blocking unrelated waits).
+    // SAFETY: `irp` is a live uncompleted IRP validated above.
+    let completion_guard = unsafe { acquire_completion_guard(irp) };
+    if let Some(guard) = completion_guard {
+        seh::drop_on_unwind(guard, |_| {
+            // SAFETY: `irp` is a live uncompleted IRP validated above.
+            unsafe { complete_unwind_and_finish(irp, priority_boost, cur_loc, top) };
+        });
+    } else {
+        // SAFETY: `irp` is a live uncompleted IRP validated above.
+        unsafe { complete_unwind_and_finish(irp, priority_boost, cur_loc, top) };
+    }
+}
+
+/// Acquire a scoped [`kcore::thread::IrpCompletionGuard`] for cross-CPU
+/// completion of an NK-allocated threaded IRP.
+///
+/// # Safety
+/// `irp` must be a live uncompleted IRP owned by `complete`.
+unsafe fn acquire_completion_guard(irp: *mut IRP) -> Option<kcore::thread::IrpCompletionGuard> {
+    // SAFETY: caller guarantees `irp` is a live IRP.
+    let priv_block = unsafe { private(irp) }?;
+    // SAFETY: `irp` is a live NK-allocated IRP.
+    let target = unsafe { (*irp).Thread }.cast::<kcore::thread::Thread>();
+    if target.is_null() || target.addr() == kcore::thread::current_id() {
+        return None;
+    }
+    // SAFETY: `priv_block` is NK's trailing `Private` block behind `irp`.
+    let p_flags = unsafe { (*priv_block).flags };
+    // SAFETY: `irp` is live.
+    let user_ev = unsafe { (*irp).UserEvent }.addr();
+    // SAFETY: `irp` is live.
+    let file_obj = unsafe { (*irp).OriginalFileObject };
+    let file_ev = if !file_obj.is_null() {
+        file_obj
+            .wrapping_byte_add(core::mem::offset_of!(FILE_OBJECT, Event))
+            .addr()
+    } else {
+        0
+    };
+    let mut events = [None; 2];
+    let mut count = 0;
+    if user_ev != 0 {
+        events[count] = Some(user_ev);
+        count += 1;
+    }
+    if file_ev != 0 && file_ev != user_ev && (user_ev == 0 || p_flags & SIGNAL_FILE_EVENT != 0) {
+        events[count] = Some(file_ev);
+        count += 1;
+    }
+    // SAFETY: `irp` is live.
+    if count == 0 && !unsafe { (*irp).UserIosb }.is_null() {
+        events[0] = Some(0);
+    }
+    // SAFETY: `irp` is an NK-allocated IRP whose `Thread` pointer references
+    // a kernel object kept live across dispatch/completion.
+    unsafe { kcore::thread::begin_irp_completion(target, events) }
+}
+
+/// Unwind `irp`'s remaining stack locations and run Stage 2 [`finish`] unless
+/// a completion routine reclaims ownership via `STATUS_MORE_PROCESSING_REQUIRED`.
+///
+/// # Safety
+/// `irp` must be a live uncompleted IRP validated by [`complete`].
+unsafe fn complete_unwind_and_finish(irp: *mut IRP, priority_boost: i8, mut cur_loc: i8, top: i8) {
     // Unwind the stack: each location's completion routine may run.
     // SAFETY: `irp` is a live `IRP`.
     let mut location = unsafe { (*irp).CurrentStackLocation };

@@ -96,17 +96,25 @@ Waiter thread                         Waker (signal / timer / alert / APC)
   outer system call gets its own registers back. A thread made suspended runs
   up to its first entry to user mode and waits there. Ending a thread ends
   its suspension.
-- **Deferred wakes at `>= DISPATCH_LEVEL`:** `make_ready` at or above
-  `DISPATCH_LEVEL` appends woken threads to the waking processor's intrusive
-  FIFO `deferred_ready` list (`Dispatcher::{deferred_head,deferred_tail}` via
-  `Thread::deferred_next`) without taking `Rank::Ready`. The list is flushed
-  to target ready queues at `DISPATCH_LEVEL` with interrupts enabled and no
-  spinlocks held when IRQL lowers below `DISPATCH_LEVEL`
-  (`irql::lower_below_dispatch`), after each DPC routine (`dpc::drain`), on
-  interrupt return to `< DISPATCH_LEVEL`, and before `dispatch()` or
-  `idle_loop` halts. Leaving all kernel locks/IRQL guards while still at
-  `>= DISPATCH_LEVEL` outside a DPC arms one `DISPATCH_LEVEL` self-interrupt
-  so WDK drivers that lower `CR8` inline also flush promptly.
+- **Deferred wakes at `>= DISPATCH_LEVEL` and IRP completion serialization:**
+  `make_ready` at or above `DISPATCH_LEVEL` appends woken threads to the waking
+  processor's intrusive FIFO `deferred_ready` list
+  (`Dispatcher::{deferred_head,deferred_tail}` via `Thread::deferred_next`)
+  without taking `Rank::Ready`. The list is flushed to target ready queues at
+  `DISPATCH_LEVEL` with interrupts enabled and no spinlocks held when IRQL
+  lowers below `DISPATCH_LEVEL` (`irql::lower_below_dispatch`), after each DPC
+  routine (`dpc::drain`), on interrupt return to `< DISPATCH_LEVEL`, and before
+  `dispatch()` or `idle_loop` halts. Leaving all kernel locks/IRQL guards while
+  still at `>= DISPATCH_LEVEL` outside a DPC arms one `DISPATCH_LEVEL`
+  self-interrupt so WDK drivers that lower `CR8` inline also flush promptly.
+  Because Windows 10 19045.2006 preserves caller IRQL across `IofCompleteRequest`
+  and wakes waiters immediately on `KeSetEvent` inside completion routines, NK
+  additionally tracks cross-CPU `IofCompleteRequest` calls per target thread
+  and completion event (`IrpCompletionTracker` + `seh::drop_on_unwind` in
+  `kernel/io/irp.rs`) so blocking waits (`deadline != Some(0)`,
+  `< DISPATCH_LEVEL`) on the completing IRP's event serialize behind Stage 2
+  `IopCompleteRequest` queuing and deliver pending special kernel APCs before
+  returning, without blocking unrelated waits or zero-timeout polls.
 - **DPCs and timers:** Per-CPU DPC queues drain on a dedicated DPC stack
   whenever IRQL drops below `DISPATCH_LEVEL`. Per-CPU timer tables unlink
   expired timers under the table lock, drop it, and signal under `ObjectLock`.

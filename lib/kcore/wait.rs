@@ -6,11 +6,127 @@
 //! negative is that long from now, anything else is a system time (since
 //! 1601). Timer tables keep interrupt time (since boot).
 
+use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+
 /// The most objects one wait may name, as on Windows.
 pub const MAXIMUM_WAIT_OBJECTS: usize = 64;
 
 /// How many of a thread's built-in wait blocks are for objects.
 pub const THREAD_WAIT_OBJECTS: usize = 3;
+
+/// Number of per-thread inline slots tracking concurrent cross-CPU IRP
+/// completions by their target event address before falling back to the
+/// overflow wildcard counter.
+pub const IRP_COMPLETION_SLOTS: usize = 8;
+
+/// Token returned by [`IrpCompletionTracker::begin`] and passed back to
+/// [`IrpCompletionTracker::end`] when an IRP completion finishes or unwinds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IrpCompletionToken {
+    slot: Option<usize>,
+}
+
+/// Lock-free per-thread tracker of active cross-CPU IRP completions targeting
+/// this thread, scoped by completion event address (`UserEvent` or
+/// `OriginalFileObject->Event`).
+///
+/// Unrelated waits on other dispatcher objects never match unless more than
+/// [`IRP_COMPLETION_SLOTS`] completions targeting the same thread overlap
+/// simultaneously or a wildcard (`0`) event address is registered.
+pub struct IrpCompletionTracker {
+    slots: [AtomicUsize; IRP_COMPLETION_SLOTS],
+    overflow: AtomicU32,
+    active: AtomicU32,
+}
+
+impl IrpCompletionTracker {
+    /// Create an empty tracker with no in-flight completions.
+    pub const fn new() -> Self {
+        Self {
+            slots: [const { AtomicUsize::new(0) }; IRP_COMPLETION_SLOTS],
+            overflow: AtomicU32::new(0),
+            active: AtomicU32::new(0),
+        }
+    }
+
+    /// Record an in-flight cross-CPU IRP completion whose Stage 2 target
+    /// event resides at `event_addr` (or `0` for wildcard matching when no
+    /// specific event address is known).
+    ///
+    /// Publishes the event address (or overflow count) before incrementing
+    /// `active` so any waiter observing `active > 0` sees the registered slot.
+    pub fn begin(&self, event_addr: usize) -> IrpCompletionToken {
+        let mut chosen = None;
+        if event_addr != 0 {
+            for (idx, slot) in self.slots.iter().enumerate() {
+                if slot
+                    .compare_exchange(0, event_addr, Ordering::AcqRel, Ordering::Relaxed)
+                    .is_ok()
+                {
+                    chosen = Some(idx);
+                    break;
+                }
+            }
+        }
+        if chosen.is_none() {
+            self.overflow.fetch_add(1, Ordering::AcqRel);
+        }
+        self.active.fetch_add(1, Ordering::Release);
+        IrpCompletionToken { slot: chosen }
+    }
+
+    /// Complete the tracked IRP completion identified by `token`.
+    ///
+    /// Clears the slot (or decrements `overflow`) with `Release` before
+    /// decrementing `active` with `SeqCst` so a subsequent `SeqCst` waiter-count
+    /// check pairs cleanly with a waiting thread's reset + `SeqCst` fence +
+    /// [`Self::matches_any`] recheck.
+    pub fn end(&self, token: IrpCompletionToken) {
+        match token.slot {
+            Some(idx) => self.slots[idx].store(0, Ordering::Release),
+            None => {
+                let prev = self.overflow.fetch_sub(1, Ordering::Release);
+                debug_assert!(prev > 0, "IrpCompletionTracker overflow underflow");
+            }
+        }
+        // SeqCst: pairs with the waiter's `SeqCst` fence between resetting its
+        // drain event and re-checking `matches_any`.
+        let prev = self.active.fetch_sub(1, Ordering::SeqCst);
+        debug_assert!(prev > 0, "IrpCompletionTracker active underflow");
+    }
+
+    /// Fast-path check: `true` if any cross-CPU IRP completion is currently
+    /// active for this thread.
+    #[inline]
+    pub fn is_active(&self) -> bool {
+        self.active.load(Ordering::Acquire) != 0
+    }
+
+    /// Return `true` if any active in-flight IRP completion for this thread
+    /// matches one of `addrs` (or an overflow/wildcard entry is active).
+    pub fn matches_any(&self, addrs: &[usize]) -> bool {
+        if self.active.load(Ordering::Acquire) == 0 {
+            return false;
+        }
+        if self.overflow.load(Ordering::Acquire) != 0 {
+            return true;
+        }
+        for slot in &self.slots {
+            let val = slot.load(Ordering::Acquire);
+            if val != 0 && addrs.contains(&val) {
+                return true;
+            }
+        }
+        // Re-check overflow in case an insertion overflowed while scanning.
+        self.overflow.load(Ordering::Acquire) != 0
+    }
+}
+
+impl Default for IrpCompletionTracker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 /// Whether one wait may name `count` objects: at most
 /// [`MAXIMUM_WAIT_OBJECTS`], and more than a thread's own blocks hold
@@ -237,5 +353,59 @@ mod tests {
         assert_eq!(deadline(-500, 1000), 1500);
         assert_eq!(deadline(0, NOW), 0);
         assert_eq!(deadline(42, NOW), 42);
+    }
+
+    #[test]
+    fn irp_completion_tracker_scopes_by_event_address() {
+        let tracker = IrpCompletionTracker::default();
+        assert!(!tracker.is_active());
+        assert!(!tracker.matches_any(&[0x1000]));
+
+        let t1 = tracker.begin(0x1000);
+        assert!(tracker.is_active());
+        assert!(tracker.matches_any(&[0x1000]));
+        assert!(tracker.matches_any(&[0x2000, 0x1000]));
+        assert!(!tracker.matches_any(&[0x2000, 0x3000]));
+        assert!(!tracker.matches_any(&[]));
+
+        // Nested completion on the same event keeps matching until both end.
+        let t2 = tracker.begin(0x1000);
+        tracker.end(t1);
+        assert!(tracker.is_active());
+        assert!(tracker.matches_any(&[0x1000]));
+        assert!(!tracker.matches_any(&[0x2000]));
+
+        tracker.end(t2);
+        assert!(!tracker.is_active());
+        assert!(!tracker.matches_any(&[0x1000]));
+    }
+
+    #[test]
+    fn irp_completion_tracker_handles_overflow_and_wildcard() {
+        let tracker = IrpCompletionTracker::new();
+        let mut tokens = [IrpCompletionToken { slot: None }; IRP_COMPLETION_SLOTS + 2];
+        for (i, tok) in tokens.iter_mut().enumerate() {
+            *tok = tracker.begin(0x1000 + i * 0x10);
+        }
+        assert!(tracker.is_active());
+        // Overflow causes any wait address to match conservatively.
+        assert!(tracker.matches_any(&[0x9999]));
+        // Release the two overflow entries; inline slots stay scoped.
+        tracker.end(tokens[IRP_COMPLETION_SLOTS + 1]);
+        assert!(tracker.matches_any(&[0x9999]));
+        tracker.end(tokens[IRP_COMPLETION_SLOTS]);
+        assert!(!tracker.matches_any(&[0x9999]));
+        assert!(tracker.matches_any(&[0x1000]));
+        for tok in tokens.iter().take(IRP_COMPLETION_SLOTS) {
+            tracker.end(*tok);
+        }
+        assert!(!tracker.is_active());
+
+        // Wildcard (`0`) uses overflow directly.
+        let wild = tracker.begin(0);
+        assert!(tracker.matches_any(&[0x5555]));
+        tracker.end(wild);
+        assert!(!tracker.is_active());
+        assert!(!tracker.matches_any(&[0x5555]));
     }
 }

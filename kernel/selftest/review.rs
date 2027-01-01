@@ -540,8 +540,592 @@ fn wake_at_dispatch() -> Result<(), &'static str> {
         if early_raw {
             return Err("cross-CPU thread woke before WDK-style inline IRQL lower");
         }
+        irp_completion_wake_windows(other)?;
     }
     Ok(())
+}
+
+/// Deterministic SMP regression tests for Ring 1 IRP completion wake windows:
+/// `< DISPATCH_LEVEL` completion, already-signaled fast-path wait, nonblocking
+/// zero-timeout wait, unrelated wait non-blocking, `BeforeSleep` race,
+/// `STATUS_MORE_PROCESSING_REQUIRED`, nested/reentrant completion, and SEH
+/// exception unwind cleanup inside a completion routine.
+fn irp_completion_wake_windows(other: usize) -> Result<(), &'static str> {
+    use crate::io::exports::{
+        IoAllocateIrp, IoAttachDeviceToDeviceStack, IoBuildDeviceIoControlRequest, IoDetachDevice,
+        IoFreeIrp, IofCallDriver, IofCompleteRequest,
+    };
+    use crate::kcore::seh::DriverFn;
+    use nk_ntabi::io::{
+        DRIVER_DISPATCH, IO_COMPLETION_ROUTINE, IO_STATUS_BLOCK, IRP, IRP_MJ_DEVICE_CONTROL,
+        SL_INVOKE_ON_CANCEL, SL_INVOKE_ON_ERROR, SL_INVOKE_ON_SUCCESS, SL_PENDING_RETURNED,
+    };
+    use nk_ntabi::status::{
+        NTSTATUS, STATUS_MORE_PROCESSING_REQUIRED, STATUS_PENDING, STATUS_SUCCESS,
+    };
+
+    const FILE_DEVICE_UNKNOWN: u32 = 0x0000_0022;
+    const IOCTL_WAKE: u32 = 0x0022_2000;
+    const EXPECTED_INFO: usize = 0x1234;
+
+    struct IrpWakeCtx {
+        irp_ready: KEVENT,
+        unrelated_ev: KEVENT,
+        done_ev: KEVENT,
+        user_ev: KEVENT,
+        user_iosb: IO_STATUS_BLOCK,
+        pending_irp: AtomicPtr<IRP>,
+        nested_irp: AtomicPtr<IRP>,
+        // Mode flags:
+        waiter_polls_already_signaled: AtomicBool,
+        return_mpr: AtomicBool,
+        raise_seh: AtomicBool,
+        do_nested: AtomicBool,
+        use_stack_objects: AtomicBool,
+        stall_us: AtomicU64,
+        // Live observations:
+        comp_irql: AtomicU32,
+        nested_irql: AtomicU32,
+        nested_ran: AtomicBool,
+        comp_signaled: AtomicBool,
+        comp_leaving: AtomicBool,
+        waiter_returned: AtomicBool,
+        woke_during_comp: AtomicBool,
+        unrelated_during_comp: AtomicBool,
+        zero_wait_status: AtomicU32,
+        zero_during_comp: AtomicBool,
+        imm_status: AtomicU32,
+        imm_info: AtomicU64,
+        stack_iosb_ok: AtomicBool,
+    }
+
+    static LOWER_DEV: AtomicPtr<DEVICE_OBJECT> = AtomicPtr::new(core::ptr::null_mut());
+    static UPPER_DEV: AtomicPtr<DEVICE_OBJECT> = AtomicPtr::new(core::ptr::null_mut());
+    static ACTIVE_CTX: AtomicPtr<IrpWakeCtx> = AtomicPtr::new(core::ptr::null_mut());
+
+    /// # Safety
+    /// Called by `IofCompleteRequest` for the nested test IRP.
+    unsafe extern "C" fn nested_completion(
+        _dev: *mut DEVICE_OBJECT,
+        _irp: *mut IRP,
+        context: *mut c_void,
+    ) -> NTSTATUS {
+        // SAFETY: `context` points to the live `IrpWakeCtx` for this sub-case.
+        let ctx = unsafe { &*context.cast::<IrpWakeCtx>() };
+        ctx.nested_irql
+            .store(u32::from(irql::current()), Ordering::Release);
+        ctx.nested_ran.store(true, Ordering::Release);
+        STATUS_MORE_PROCESSING_REQUIRED
+    }
+
+    /// # Safety
+    /// Called by `IofCompleteRequest` for the outer test IRP.
+    unsafe extern "C" fn upper_completion(
+        _dev: *mut DEVICE_OBJECT,
+        irp: *mut IRP,
+        context: *mut c_void,
+    ) -> NTSTATUS {
+        // SAFETY: `context` points to the live `IrpWakeCtx` for this sub-case.
+        let ctx = unsafe { &*context.cast::<IrpWakeCtx>() };
+        ctx.comp_irql
+            .store(u32::from(irql::current()), Ordering::Release);
+        // SAFETY: `irp` is the live completing IRP.
+        if unsafe { (*irp).PendingReturned } != 0 && !ctx.return_mpr.load(Ordering::Acquire) {
+            // SAFETY: `irp` has a valid current stack location during completion unwind.
+            unsafe { (*(*irp).CurrentStackLocation).Control |= SL_PENDING_RETURNED };
+        }
+        if ctx.do_nested.load(Ordering::Acquire) {
+            let n = ctx.nested_irp.swap(core::ptr::null_mut(), Ordering::AcqRel);
+            if !n.is_null() {
+                // SAFETY: `n` is our allocated nested test IRP.
+                unsafe {
+                    (*n).IoStatus.Status = STATUS_SUCCESS;
+                    (*n).IoStatus.Information = 0x7777;
+                    IofCompleteRequest(n, 0);
+                }
+            }
+        }
+        // Signal `irp->UserEvent` (simulating `hidusb.sys` signaling its own
+        // stack-resident event inside a completion routine before returning
+        // `STATUS_CONTINUE_COMPLETION`).
+        // SAFETY: `irp->UserEvent` is a live `KEVENT` owned by the requester.
+        let uev = unsafe { (*irp).UserEvent };
+        if !uev.is_null() {
+            // SAFETY: `uev` is a live initialized `KEVENT`.
+            unsafe { wait::set_event_raw(uev, 0) };
+        }
+        ctx.comp_signaled.store(true, Ordering::Release);
+        let stall = ctx.stall_us.load(Ordering::Acquire);
+        if stall > 0 {
+            time::stall(stall);
+        }
+        ctx.woke_during_comp.store(
+            ctx.waiter_returned.load(Ordering::Acquire),
+            Ordering::Release,
+        );
+        ctx.comp_leaving.store(true, Ordering::Release);
+        if ctx.raise_seh.load(Ordering::Acquire) {
+            // SAFETY: raising an SEH status caught by the test's `nk_seh_try` wrapper.
+            unsafe {
+                crate::arch::seh::nk_entry_ExRaiseStatus(STATUS_ACCESS_VIOLATION.cast_signed())
+            };
+        }
+        if ctx.return_mpr.load(Ordering::Acquire) {
+            STATUS_MORE_PROCESSING_REQUIRED
+        } else {
+            STATUS_SUCCESS
+        }
+    }
+
+    /// # Safety
+    /// Dispatch routine for the 2-layer test driver.
+    unsafe extern "C" fn test_dispatch(dev: *mut DEVICE_OBJECT, irp: *mut IRP) -> NTSTATUS {
+        let ctx_ptr = ACTIVE_CTX.load(Ordering::Acquire);
+        if dev == LOWER_DEV.load(Ordering::Acquire) {
+            // SAFETY: `irp` is a live dispatched IRP.
+            unsafe { (*(*irp).CurrentStackLocation).Control |= SL_PENDING_RETURNED };
+            if !ctx_ptr.is_null() {
+                // SAFETY: `ctx_ptr` points to the live `IrpWakeCtx`.
+                let ctx = unsafe { &*ctx_ptr };
+                ctx.pending_irp.store(irp, Ordering::Release);
+                // SAFETY: `irp_ready` is initialized.
+                unsafe { wait::set_event_raw((&raw const ctx.irp_ready).cast_mut(), 0) };
+            }
+            return STATUS_PENDING;
+        }
+        // Upper layer: copy stack location, set completion routine, forward to lower.
+        // SAFETY: `irp` has at least two stack locations (`Upper` -> `Lower`).
+        unsafe {
+            let cur = (*irp).CurrentStackLocation;
+            let next = cur.sub(1);
+            (*next).MajorFunction = (*cur).MajorFunction;
+            (*next).MinorFunction = (*cur).MinorFunction;
+            (*next).Flags = (*cur).Flags;
+            (*next).Parameters = (*cur).Parameters;
+            (*next).FileObject = (*cur).FileObject;
+            (*next).CompletionRoutine = DriverFn::some(upper_completion as IO_COMPLETION_ROUTINE);
+            (*next).Context = ctx_ptr.cast();
+            (*next).Control = SL_INVOKE_ON_SUCCESS | SL_INVOKE_ON_ERROR | SL_INVOKE_ON_CANCEL;
+            IofCallDriver(LOWER_DEV.load(Ordering::Acquire), irp)
+        }
+    }
+
+    extern "C" fn complete_under_seh(ctx_raw: usize) {
+        let irp = ctx_raw as *mut IRP;
+        // SAFETY: `irp` is our live pended test IRP.
+        unsafe { IofCompleteRequest(irp, 0) };
+    }
+
+    fn requester_entry(arg: usize) {
+        // SAFETY: `arg` is a live `*mut IrpWakeCtx` valid until this thread exits.
+        let ctx = unsafe { &*(arg as *mut IrpWakeCtx) };
+        let upper = UPPER_DEV.load(Ordering::Acquire);
+        let use_stack = ctx.use_stack_objects.load(Ordering::Acquire);
+
+        let mut stack_ev = core::mem::MaybeUninit::<KEVENT>::zeroed();
+        let mut stack_iosb = IO_STATUS_BLOCK {
+            Status: STATUS_PENDING,
+            Information: 0xDEAD,
+        };
+        let (ev_ptr, iosb_ptr) = if use_stack {
+            // SAFETY: initializing stack-resident `KEVENT` used only within this frame.
+            unsafe {
+                wait::init_event_raw(
+                    stack_ev.as_mut_ptr(),
+                    crate::kcore::EventKind::Synchronization,
+                    false,
+                );
+            }
+            (stack_ev.as_mut_ptr(), &raw mut stack_iosb)
+        } else {
+            (
+                (&raw const ctx.user_ev).cast_mut(),
+                (&raw const ctx.user_iosb).cast_mut(),
+            )
+        };
+        // SAFETY: `iosb_ptr` is uniquely owned by this requester until completion.
+        unsafe {
+            (*iosb_ptr).Status = STATUS_PENDING;
+            (*iosb_ptr).Information = 0xDEAD;
+        }
+        // SAFETY: `upper`, `ev_ptr`, and `iosb_ptr` are live for this request.
+        let irp = unsafe {
+            IoBuildDeviceIoControlRequest(
+                IOCTL_WAKE,
+                upper,
+                core::ptr::null_mut(),
+                0,
+                core::ptr::null_mut(),
+                0,
+                0,
+                ev_ptr,
+                iosb_ptr,
+            )
+        };
+        if irp.is_null() {
+            return;
+        }
+        // SAFETY: `irp` was just built for `upper`.
+        let _ = unsafe { IofCallDriver(upper, irp) };
+
+        if ctx.waiter_polls_already_signaled.load(Ordering::Acquire) {
+            while !ctx.comp_signaled.load(Ordering::Acquire) {
+                core::hint::spin_loop();
+            }
+            // 1. Unrelated wait must NOT be blocked by the in-flight IRP completion.
+            // SAFETY: `unrelated_ev` is live and signaled.
+            unsafe { wait::wait(Some((&raw const ctx.unrelated_ev).cast_mut().cast()), None) };
+            ctx.unrelated_during_comp
+                .store(!ctx.comp_leaving.load(Ordering::Acquire), Ordering::Release);
+
+            // 2. Nonblocking zero-timeout wait on `ev_ptr` must return immediately.
+            // SAFETY: `ev_ptr` is live and already signaled.
+            let z_st = unsafe { wait::wait(Some(ev_ptr.cast()), Some(0)) };
+            ctx.zero_wait_status.store(z_st, Ordering::Release);
+            ctx.zero_during_comp
+                .store(!ctx.comp_leaving.load(Ordering::Acquire), Ordering::Release);
+
+            // 3. Blocking wait on already-signaled `ev_ptr` MUST serialize until
+            //    `IopCompleteRequest` has executed and updated `iosb_ptr`.
+            // SAFETY: `ev_ptr` is live.
+            unsafe { wait::wait(Some(ev_ptr.cast()), None) };
+        } else {
+            // SAFETY: `ev_ptr` is live.
+            unsafe { wait::wait(Some(ev_ptr.cast()), None) };
+        }
+        ctx.waiter_returned.store(true, Ordering::Release);
+        // Immediately snapshot `iosb_ptr` BEFORE returning / popping stack!
+        // SAFETY: `iosb_ptr` is live in this frame.
+        let (st, info) = unsafe { ((*iosb_ptr).Status, (*iosb_ptr).Information) };
+        ctx.imm_status.store(st.cast_unsigned(), Ordering::Release);
+        ctx.imm_info.store(info as u64, Ordering::Release);
+        if use_stack {
+            ctx.stack_iosb_ok.store(
+                st == STATUS_SUCCESS && info == EXPECTED_INFO,
+                Ordering::Release,
+            );
+            // Poison stack event header immediately after return to expose any
+            // late `IopCompleteRequest` touching a reused stack frame.
+            // SAFETY: `stack_ev` is exclusively owned by this stack frame now.
+            unsafe {
+                core::ptr::write_bytes(
+                    stack_ev.as_mut_ptr().cast::<u8>(),
+                    0xCC,
+                    size_of::<KEVENT>(),
+                );
+            }
+        }
+        if ctx.return_mpr.load(Ordering::Acquire) {
+            // Finish freeing the MPR IRP cleanly.
+            // SAFETY: `upper_completion` returned `STATUS_MORE_PROCESSING_REQUIRED`,
+            // transferring ownership of `irp` back to this requester.
+            unsafe { IofCompleteRequest(irp, 0) };
+            // SAFETY: `ev_ptr` is live (heap `ctx.user_ev` for MPR case).
+            unsafe { wait::wait(Some(ev_ptr.cast()), None) };
+        }
+        // SAFETY: `done_ev` is live.
+        unsafe { wait::wait(Some((&raw const ctx.done_ev).cast_mut().cast()), None) };
+    }
+
+    // Build a minimal 2-device driver stack for the duration of this test.
+    // SAFETY: `DRIVER_OBJECT` is a plain C ABI struct valid when zero-initialized.
+    let mut driver = unsafe { core::mem::zeroed::<DRIVER_OBJECT>() };
+    driver.MajorFunction[IRP_MJ_DEVICE_CONTROL as usize] =
+        DriverFn::some(test_dispatch as DRIVER_DISPATCH);
+    let mut lower: *mut DEVICE_OBJECT = core::ptr::null_mut();
+    let mut upper: *mut DEVICE_OBJECT = core::ptr::null_mut();
+    // SAFETY: `driver` lives on this stack until both devices are deleted below.
+    let st1 = unsafe {
+        IoCreateDevice(
+            &raw mut driver,
+            0,
+            core::ptr::null(),
+            FILE_DEVICE_UNKNOWN,
+            0,
+            0,
+            &raw mut lower,
+        )
+    };
+    if st1 != STATUS_SUCCESS || lower.is_null() {
+        return Err("irp-wake: failed to create lower device");
+    }
+    // SAFETY: `driver` lives on this stack until both devices are deleted below.
+    let st2 = unsafe {
+        IoCreateDevice(
+            &raw mut driver,
+            0,
+            core::ptr::null(),
+            FILE_DEVICE_UNKNOWN,
+            0,
+            0,
+            &raw mut upper,
+        )
+    };
+    if st2 != STATUS_SUCCESS || upper.is_null() {
+        // SAFETY: `lower` was created above.
+        unsafe { IoDeleteDevice(lower) };
+        return Err("irp-wake: failed to create upper device");
+    }
+    // SAFETY: `upper` and `lower` are live test devices.
+    unsafe {
+        (*lower).Flags.fetch_and(!0x80, Ordering::AcqRel);
+        (*upper).Flags.fetch_and(!0x80, Ordering::AcqRel);
+        IoAttachDeviceToDeviceStack(upper, lower);
+    }
+    LOWER_DEV.store(lower, Ordering::Release);
+    UPPER_DEV.store(upper, Ordering::Release);
+
+    let run_one = |complete_at_dpc: bool,
+                   polls_already: bool,
+                   return_mpr: bool,
+                   raise_seh: bool,
+                   do_nested: bool,
+                   use_stack: bool,
+                   stall_us: u64,
+                   notif_event: bool|
+     -> Result<IrpWakeCtx, &'static str> {
+        let mut ctx = IrpWakeCtx {
+            // SAFETY: `KEVENT` is initialized via `init_event_raw` immediately below.
+            irp_ready: unsafe { core::mem::zeroed() },
+            // SAFETY: `KEVENT` is initialized via `init_event_raw` immediately below.
+            unrelated_ev: unsafe { core::mem::zeroed() },
+            // SAFETY: `KEVENT` is initialized via `init_event_raw` immediately below.
+            done_ev: unsafe { core::mem::zeroed() },
+            // SAFETY: `KEVENT` is initialized via `init_event_raw` immediately below.
+            user_ev: unsafe { core::mem::zeroed() },
+            user_iosb: IO_STATUS_BLOCK {
+                Status: STATUS_PENDING,
+                Information: 0,
+            },
+            pending_irp: AtomicPtr::new(core::ptr::null_mut()),
+            nested_irp: AtomicPtr::new(core::ptr::null_mut()),
+            waiter_polls_already_signaled: AtomicBool::new(polls_already),
+            return_mpr: AtomicBool::new(return_mpr),
+            raise_seh: AtomicBool::new(raise_seh),
+            do_nested: AtomicBool::new(do_nested),
+            use_stack_objects: AtomicBool::new(use_stack),
+            stall_us: AtomicU64::new(stall_us),
+            comp_irql: AtomicU32::new(u32::MAX),
+            nested_irql: AtomicU32::new(u32::MAX),
+            nested_ran: AtomicBool::new(false),
+            comp_signaled: AtomicBool::new(false),
+            comp_leaving: AtomicBool::new(false),
+            waiter_returned: AtomicBool::new(false),
+            woke_during_comp: AtomicBool::new(false),
+            unrelated_during_comp: AtomicBool::new(false),
+            zero_wait_status: AtomicU32::new(u32::MAX),
+            zero_during_comp: AtomicBool::new(false),
+            imm_status: AtomicU32::new(STATUS_PENDING.cast_unsigned()),
+            imm_info: AtomicU64::new(0),
+            stack_iosb_ok: AtomicBool::new(false),
+        };
+        let ev_kind = if notif_event {
+            crate::kcore::EventKind::Notification
+        } else {
+            crate::kcore::EventKind::Synchronization
+        };
+        // SAFETY: initializing local `KEVENT` fields inside `ctx`.
+        unsafe {
+            wait::init_event_raw(
+                &raw mut ctx.irp_ready,
+                crate::kcore::EventKind::Notification,
+                false,
+            );
+            wait::init_event_raw(
+                &raw mut ctx.unrelated_ev,
+                crate::kcore::EventKind::Notification,
+                true,
+            );
+            wait::init_event_raw(
+                &raw mut ctx.done_ev,
+                crate::kcore::EventKind::Notification,
+                false,
+            );
+            wait::init_event_raw(&raw mut ctx.user_ev, ev_kind, false);
+        }
+        let nested = if do_nested {
+            let n = IoAllocateIrp(2, 0);
+            if n.is_null() {
+                return Err("irp-wake: IoAllocateIrp failed");
+            }
+            // SAFETY: `n` has 2 stack locations.
+            unsafe {
+                (*n).CurrentLocation -= 1;
+                (*n).CurrentStackLocation = (*n).CurrentStackLocation.sub(1);
+                let next = (*n).CurrentStackLocation.sub(1);
+                (*next).CompletionRoutine =
+                    DriverFn::some(nested_completion as IO_COMPLETION_ROUTINE);
+                (*next).Context = (&raw mut ctx).cast();
+                (*next).Control = SL_INVOKE_ON_SUCCESS | SL_INVOKE_ON_ERROR | SL_INVOKE_ON_CANCEL;
+                (*n).CurrentLocation -= 1;
+                (*n).CurrentStackLocation = (*n).CurrentStackLocation.sub(1);
+            }
+            ctx.nested_irp.store(n, Ordering::Release);
+            n
+        } else {
+            core::ptr::null_mut()
+        };
+
+        ACTIVE_CTX.store(&raw mut ctx, Ordering::Release);
+        let before_threads = thread::count();
+        let started = thread::create(
+            requester_entry,
+            (&raw mut ctx).addr(),
+            thread::NORMAL_PRIORITY + 2,
+            1 << other,
+        );
+        if started.is_err() {
+            ACTIVE_CTX.store(core::ptr::null_mut(), Ordering::Release);
+            if !nested.is_null() {
+                // SAFETY: `nested` was allocated above.
+                unsafe { IoFreeIrp(nested) };
+            }
+            return Err("irp-wake: failed to spawn requester thread");
+        }
+        // SAFETY: `ctx.irp_ready` is live and signaled by `test_dispatch`.
+        unsafe { wait::wait(Some((&raw mut ctx.irp_ready).cast()), None) };
+        if !polls_already && stall_us > 0 {
+            // Let requester settle into sleep on CPU `other`.
+            time::stall(500);
+        }
+        let irp = ctx.pending_irp.load(Ordering::Acquire);
+        // SAFETY: `irp` is the pended test IRP.
+        unsafe {
+            (*irp).IoStatus.Status = STATUS_SUCCESS;
+            (*irp).IoStatus.Information = EXPECTED_INFO;
+        }
+        let run_complete = || -> Result<(), &'static str> {
+            if raise_seh {
+                super::except::raises(complete_under_seh, irp.addr(), STATUS_ACCESS_VIOLATION)?;
+                // After the SEH unwind out of `upper_completion`, the IRP is
+                // still alive and owned by the test: its upper completion
+                // routine was already cleared before invocation, so calling
+                // `IofCompleteRequest` again finishes and frees it cleanly.
+                // SAFETY: `irp` was unwound out of `upper_completion` and not freed.
+                unsafe { IofCompleteRequest(irp, 0) };
+            } else {
+                // SAFETY: `irp` is our live pended test IRP.
+                unsafe { IofCompleteRequest(irp, 0) };
+            }
+            Ok(())
+        };
+        let comp_res = if complete_at_dpc {
+            crate::kcore::seh::drop_on_unwind(irql::raise_to(irql::DISPATCH_LEVEL), |_| {
+                run_complete()
+            })
+        } else {
+            run_complete()
+        };
+        // SAFETY: `ctx.done_ev` is live.
+        unsafe { wait::set_event_raw(&raw mut ctx.done_ev, 0) };
+        while thread::count() != before_threads {
+            thread::yield_now();
+        }
+        ACTIVE_CTX.store(core::ptr::null_mut(), Ordering::Release);
+        if !nested.is_null() {
+            // SAFETY: `nested` returned `STATUS_MORE_PROCESSING_REQUIRED` and belongs to us.
+            unsafe { IoFreeIrp(nested) };
+        }
+        comp_res?;
+        Ok(ctx)
+    };
+
+    let result = (|| -> Result<(), &'static str> {
+        // 1. `< DISPATCH_LEVEL` (PASSIVE_LEVEL) completion with asleep waiter.
+        let c1 = run_one(false, false, false, false, false, false, 1500, false)?;
+        if c1.comp_irql.load(Ordering::Acquire) != u32::from(irql::PASSIVE_LEVEL) {
+            return Err("irp-wake: PASSIVE_LEVEL completion altered caller IRQL");
+        }
+        if c1.woke_during_comp.load(Ordering::Acquire) {
+            return Err("irp-wake: PASSIVE_LEVEL waiter returned before completion finished");
+        }
+        if c1.imm_status.load(Ordering::Acquire) != STATUS_SUCCESS.cast_unsigned()
+            || c1.imm_info.load(Ordering::Acquire) != EXPECTED_INFO as u64
+        {
+            return Err("irp-wake: PASSIVE_LEVEL waiter returned before IopCompleteRequest ran");
+        }
+
+        // 2. Already-signaled fast-path (NotificationEvent) at PASSIVE_LEVEL:
+        //    unrelated wait and zero-timeout wait must NOT block; blocking wait
+        //    MUST serialize until IopCompleteRequest finishes updating IOSB.
+        let c2 = run_one(false, true, false, false, false, false, 1500, true)?;
+        if !c2.unrelated_during_comp.load(Ordering::Acquire) {
+            return Err("irp-wake: unrelated wait was blocked by in-flight IRP completion");
+        }
+        if c2.zero_wait_status.load(Ordering::Acquire) != STATUS_SUCCESS.cast_unsigned()
+            || !c2.zero_during_comp.load(Ordering::Acquire)
+        {
+            return Err("irp-wake: zero-timeout wait blocked or failed during IRP completion");
+        }
+        if c2.woke_during_comp.load(Ordering::Acquire)
+            || c2.imm_info.load(Ordering::Acquire) != EXPECTED_INFO as u64
+        {
+            return Err("irp-wake: already-signaled blocking wait outran IopCompleteRequest");
+        }
+
+        // 3. Already-signaled fast-path at DISPATCH_LEVEL.
+        let c3 = run_one(true, true, false, false, false, false, 1500, true)?;
+        if c3.comp_irql.load(Ordering::Acquire) != u32::from(irql::DISPATCH_LEVEL) {
+            return Err("irp-wake: DISPATCH_LEVEL completion altered caller IRQL");
+        }
+        if !c3.unrelated_during_comp.load(Ordering::Acquire)
+            || !c3.zero_during_comp.load(Ordering::Acquire)
+        {
+            return Err("irp-wake: DISPATCH_LEVEL unrelated or zero-timeout wait blocked");
+        }
+        if c3.woke_during_comp.load(Ordering::Acquire)
+            || c3.imm_info.load(Ordering::Acquire) != EXPECTED_INFO as u64
+        {
+            return Err("irp-wake: DISPATCH_LEVEL already-signaled wait outran IopCompleteRequest");
+        }
+
+        // 4. `STATUS_MORE_PROCESSING_REQUIRED`: waiter must wake without deadlock
+        //    and Stage 2 must not have written `UserIosb` before re-completion.
+        let c4 = run_one(false, false, true, false, false, false, 200, false)?;
+        if c4.imm_status.load(Ordering::Acquire) != STATUS_PENDING.cast_unsigned() {
+            return Err("irp-wake: MPR unexpectedly ran Stage 2 completion");
+        }
+
+        // 5. Nested completion at PASSIVE_LEVEL and DISPATCH_LEVEL without deadlock.
+        let c5 = run_one(false, false, false, false, true, false, 500, false)?;
+        if !c5.nested_ran.load(Ordering::Acquire)
+            || c5.nested_irql.load(Ordering::Acquire) != u32::from(irql::PASSIVE_LEVEL)
+            || c5.imm_info.load(Ordering::Acquire) != EXPECTED_INFO as u64
+        {
+            return Err("irp-wake: PASSIVE_LEVEL nested completion failed");
+        }
+        let c6 = run_one(true, false, false, false, true, false, 500, false)?;
+        if !c6.nested_ran.load(Ordering::Acquire)
+            || c6.nested_irql.load(Ordering::Acquire) != u32::from(irql::DISPATCH_LEVEL)
+            || c6.imm_info.load(Ordering::Acquire) != EXPECTED_INFO as u64
+        {
+            return Err("irp-wake: DISPATCH_LEVEL nested completion failed");
+        }
+
+        // 6. SEH unwind out of a completion routine must release the guard so
+        //    the waiter does not deadlock.
+        let _c7 = run_one(false, false, false, true, false, false, 200, false)?;
+
+        // 7. Tight `BeforeSleep` + stack-resident `KEVENT`/`IO_STATUS_BLOCK` stress
+        //    (32 iterations alternating PASSIVE_LEVEL and DISPATCH_LEVEL).
+        for iter in 0..32u32 {
+            let cs = run_one(iter & 1 == 1, false, false, false, false, true, 0, false)?;
+            if !cs.stack_iosb_ok.load(Ordering::Acquire) {
+                return Err("irp-wake: stack-resident IOSB not updated before wait returned");
+            }
+        }
+        Ok(())
+    })();
+
+    LOWER_DEV.store(core::ptr::null_mut(), Ordering::Release);
+    UPPER_DEV.store(core::ptr::null_mut(), Ordering::Release);
+    // SAFETY: tearing down the two devices created above after all worker threads exited.
+    unsafe {
+        IoDetachDevice(lower);
+        IoDeleteDevice(upper);
+        IoDeleteDevice(lower);
+    }
+    result
 }
 
 static NAMED: AtomicU32 = AtomicU32::new(0);
