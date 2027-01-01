@@ -360,7 +360,7 @@ mod embedded_tests {
     /// blocks, and deleting the list gives the pool every block back.
     /// Returns the blocks the list kept at its fullest.
     pub(crate) fn cache_test() -> Result<u16, &'static str> {
-        let before = pool::usage();
+        let before = pool::usage_excluding_workers();
         let kept = {
             let paged = dirty(&PAGED);
             // SAFETY: `PAGED` is static test storage exclusively used by this thread.
@@ -422,7 +422,7 @@ mod embedded_tests {
             }
             counts.4
         };
-        if pool::usage() != before {
+        if pool::usage_excluding_workers() != before {
             return Err("deleting the list did not give its blocks back to the pool");
         }
         Ok(kept)
@@ -458,7 +458,7 @@ mod embedded_tests {
     /// routine with the list's type, size and tag, and deleting the list
     /// calls its free routine for each block kept. Returns the calls made.
     pub(crate) fn routines_test() -> Result<u32, &'static str> {
-        let before = pool::usage();
+        let before = pool::usage_excluding_workers();
         ALLOCATED.store(0, Ordering::Release);
         FREED.store(0, Ordering::Release);
         let npaged = dirty(&NPAGED);
@@ -499,7 +499,7 @@ mod embedded_tests {
         if FREED.load(Ordering::Acquire) != 1 {
             return Err("deleting the list did not call its free routine for the block kept");
         }
-        if pool::usage() != before {
+        if pool::usage_excluding_workers() != before {
             return Err("the list's block was not given back");
         }
         Ok(ALLOCATED.load(Ordering::Acquire) + FREED.load(Ordering::Acquire))

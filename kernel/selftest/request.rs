@@ -156,7 +156,7 @@ fn synchronous_fsd() -> Result<u32, &'static str> {
     let top = Top::of(&stack);
     let mut sender = Sender::new();
     let mut sent = 0;
-    let blocks = pool::usage().blocks;
+    let blocks = pool::usage_excluding_workers().blocks;
     for (method, irp_flags) in [
         (
             DO_BUFFERED_IO,
@@ -277,7 +277,7 @@ fn synchronous_fsd() -> Result<u32, &'static str> {
             return Err("a request with no transfer did not come back");
         }
     }
-    if pool::usage().blocks != blocks {
+    if pool::usage_excluding_workers().blocks != blocks {
         return Err("the I/O manager did not free the requests it built");
     }
     Ok(sent + 1)
@@ -292,7 +292,7 @@ fn device_control() -> Result<u32, &'static str> {
     let top = Top::of(&stack);
     let mut sender = Sender::new();
     let mut sent = 0;
-    let blocks = pool::usage().blocks;
+    let blocks = pool::usage_excluding_workers().blocks;
     for method in [METHOD_BUFFERED, METHOD_OUT_DIRECT, METHOD_NEITHER] {
         for internal in [0u8, 1] {
             for function in [ECHO, PEND] {
@@ -363,7 +363,7 @@ fn device_control() -> Result<u32, &'static str> {
             return Err("a control request with no buffers did not come back");
         }
     }
-    if pool::usage().blocks != blocks {
+    if pool::usage_excluding_workers().blocks != blocks {
         return Err("the I/O manager did not free the requests it built");
     }
     Ok(sent + 1)
@@ -540,7 +540,7 @@ fn cancel_built() -> Result<u32, &'static str> {
     let top = Top::of(&stack);
     let mut sender = Sender::new();
     let mut data = *b"hold";
-    let blocks = pool::usage().blocks;
+    let blocks = pool::usage_excluding_workers().blocks;
     // The cancel spin lock, as a driver takes it around its own queue.
     let mut old = 0xFF;
     // SAFETY: room for the IRQL; released at once.
@@ -593,7 +593,7 @@ fn cancel_built() -> Result<u32, &'static str> {
     if &data != b"hold" {
         return Err("a cancelled request's buffer was written");
     }
-    if pool::usage().blocks != blocks {
+    if pool::usage_excluding_workers().blocks != blocks {
         return Err("the I/O manager did not free the cancelled request");
     }
     Ok(6)

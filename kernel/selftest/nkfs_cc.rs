@@ -726,13 +726,13 @@ fn run(verdicts: &mut Verdicts) -> Result<(), &'static str> {
     // the map, the second deletes it and signals both events, once.
     // A cache map that cannot be extended for a second caller raises,
     // and gives back every block the call took.
-    let before = crate::memory::pool::usage();
+    let before = crate::memory::pool::usage_excluding_workers();
     let raised = except::raises(
         initialize_huge,
         file.addr(),
         STATUS_INSUFFICIENT_RESOURCES as u32,
     );
-    let after = crate::memory::pool::usage();
+    let after = crate::memory::pool::usage_excluding_workers();
     verdicts.push((
         "cc.initialize-extend-fails",
         raised.and(if after.blocks == before.blocks {

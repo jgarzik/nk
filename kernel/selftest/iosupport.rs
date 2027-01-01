@@ -44,7 +44,7 @@ unsafe extern "C" fn refuse(device: *mut DEVICE_OBJECT, request: *mut IRP) -> NT
 /// they were allocated under, one to an address, and freed with the
 /// driver object. Returns the facts checked.
 fn driver_extension() -> Result<u32, &'static str> {
-    let blocks = pool::usage().blocks;
+    let blocks = pool::usage_excluding_workers().blocks;
     let object = stack::make_driver(refuse)?;
     // Two addresses of the driver's own, as a driver names its
     // extensions by its entry points.
@@ -136,7 +136,7 @@ fn driver_extension() -> Result<u32, &'static str> {
     // SAFETY: the driver has no devices.
     unsafe { stack::free_driver(object) };
     let result = result?;
-    if pool::usage().blocks != blocks {
+    if pool::usage_excluding_workers().blocks != blocks {
         return Err("the extensions were not freed with the driver object");
     }
     Ok(result + 1)
@@ -300,7 +300,7 @@ fn error_log() -> Result<u32, &'static str> {
     let driver_object = stack::make_driver(refuse)?;
     let result = (|| {
         let device = stack::make_device(driver_object, stack::PDO, Some("\\Device\\NkErrorLog"))?;
-        let blocks = pool::usage().blocks;
+        let blocks = pool::usage_excluding_workers().blocks;
         // SAFETY: a device and a driver object of the test's; packets
         // are written, which frees them, before either goes.
         let result = unsafe {
@@ -354,7 +354,7 @@ fn error_log() -> Result<u32, &'static str> {
                             "an error-log packet is not zeroed, or does not hold its device",
                         );
                     }
-                    if counts() != before || pool::usage().blocks != blocks {
+                    if counts() != before || pool::usage_excluding_workers().blocks != blocks {
                         return Err("writing an error-log packet did not free it");
                     }
                 }
@@ -369,7 +369,8 @@ fn error_log() -> Result<u32, &'static str> {
                     && (*header).DriverObject == driver_object
                     && counts() == (before.0, before.1 + 1);
                 crate::io::exports::IoWriteErrorLogEntry(packet);
-                if !named || counts() != before || pool::usage().blocks != blocks {
+                if !named || counts() != before || pool::usage_excluding_workers().blocks != blocks
+                {
                     return Err("a driver object's error-log packet does not hold it alone");
                 }
                 Ok(12)

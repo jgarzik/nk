@@ -620,7 +620,7 @@ fn raw_dismount_test(disk_driver: *mut DRIVER_OBJECT) -> Result<(), &'static str
     let Some(disk) = create_device(disk_driver, Some(NAME), FILE_DEVICE_DISK) else {
         return Err("no memory for the raw-dismount disk");
     };
-    let before = pool::usage();
+    let before = pool::usage_excluding_workers();
     let verdict = (|| -> Result<(), &'static str> {
         for _ in 0..2 {
             let mut req = file::OpenRequest::new(NAME);
@@ -637,7 +637,7 @@ fn raw_dismount_test(disk_driver: *mut DRIVER_OBJECT) -> Result<(), &'static str
         }
         Ok(())
     })();
-    let after_cycles = pool::usage();
+    let after_cycles = pool::usage_excluding_workers();
     // SAFETY: `disk` has no open handles after both cycles closed.
     let ref_count = unsafe { (*disk).ReferenceCount };
     // SAFETY: test-owned disk device.

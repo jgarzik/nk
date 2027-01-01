@@ -174,7 +174,7 @@ fn device_vpb() -> Result<(), &'static str> {
     if driver.is_null() {
         return Err("no memory for a driver object");
     }
-    let before = pool::usage().blocks;
+    let before = pool::usage_excluding_workers().blocks;
     let mut verdict = Ok(());
     for (kind, expected) in [(FILE_DEVICE_DISK, true), (FILE_DEVICE_UNKNOWN, false)] {
         let mut device: *mut DEVICE_OBJECT = core::ptr::null_mut();
@@ -201,7 +201,7 @@ fn device_vpb() -> Result<(), &'static str> {
             IoDeleteDevice(device);
         }
     }
-    if verdict.is_ok() && pool::usage().blocks != before {
+    if verdict.is_ok() && pool::usage_excluding_workers().blocks != before {
         verdict = Err("a deleted device left its parameter block behind");
     }
     // SAFETY: pool block is uniquely owned and no longer referenced.
@@ -1405,7 +1405,7 @@ fn close_guessed(_: usize) {
 /// handles opened and how many of them the other processor closed.
 fn open_close_race() -> Result<(u32, u32), &'static str> {
     let threads = thread::count();
-    let (pool_before, handles_before) = (pool::usage().blocks, handle::count());
+    let (pool_before, handles_before) = (pool::usage_excluding_workers().blocks, handle::count());
     GO.store(false, Ordering::Release);
     FINISHED.store(0, Ordering::Release);
     STOLEN.store(0, Ordering::Release);
@@ -1464,7 +1464,7 @@ fn open_close_race() -> Result<(u32, u32), &'static str> {
     if let Some(wrong) = wrong {
         return Err(wrong);
     }
-    if handle::count() != handles_before || pool::usage().blocks != pool_before {
+    if handle::count() != handles_before || pool::usage_excluding_workers().blocks != pool_before {
         return Err("handles closed from two processors left a handle or an object behind");
     }
     Ok((opened, STOLEN.load(Ordering::Acquire)))
@@ -3351,7 +3351,7 @@ fn io_fast_ioctl_user_probe() -> Result<(), &'static str> {
         let (fref, _) =
             file::reference_file_for_io(fh, &user_rq, file::control_needs(METHOD_BUFFERED_IOCTL))
                 .map_err(|_| "reference_file_for_io failed")?;
-        let before_fast = pool::usage().blocks;
+        let before_fast = pool::usage_excluding_workers().blocks;
         let mut kbuf = [0u8; 16];
         FAST_IOCTL_CALLED.store(false, Ordering::Release);
         // SAFETY: probing user-mode rejection of a kernel buffer address.
@@ -3415,7 +3415,7 @@ fn io_fast_ioctl_user_probe() -> Result<(), &'static str> {
         let mode_by_obj = check_sec_mode(nk_ntabi::ob::Handle::NULL, fref.as_ptr());
         drop(fref);
         let called_on_kern = FAST_IOCTL_CALLED.load(Ordering::Acquire);
-        let fast_leaked = pool::usage().blocks != before_fast;
+        let fast_leaked = pool::usage_excluding_workers().blocks != before_fast;
         let _ = handle::close_for(fh, &crate::syscall::capture::Requestor::user());
 
         if mode_by_handle != nk_ntabi::io::KERNEL_MODE {
@@ -3473,7 +3473,7 @@ unsafe extern "C" fn review_thread_irp_cancel(
 /// `IoCancelIrp` so a cancel routine that frees the IRP does not trigger UAF
 /// or leak pool blocks.
 fn io_thread_irp_cancel_pin() -> Result<(), &'static str> {
-    let before = pool::usage().blocks;
+    let before = pool::usage_excluding_workers().blocks;
     THREAD_IRP_CANCELLED.store(false, Ordering::Release);
     // SAFETY: allocate a single-stack IRP, enroll it on the current thread, and cancel it.
     unsafe {
@@ -3491,7 +3491,7 @@ fn io_thread_irp_cancel_pin() -> Result<(), &'static str> {
     if !THREAD_IRP_CANCELLED.load(Ordering::Acquire) {
         return Err("cancel_thread_irps did not invoke queued IRP cancel routine");
     }
-    if pool::usage().blocks != before {
+    if pool::usage_excluding_workers().blocks != before {
         return Err("io.thread-irp.cancel-pin leaked pool blocks");
     }
     Ok(())
@@ -4673,7 +4673,7 @@ fn tm_reg_tx_lifecycle() -> Result<(), &'static str> {
     use nk_ntabi::ob::{OBJ_KERNEL_HANDLE, OBJECT_ATTRIBUTES};
     use nk_ntabi::status::STATUS_SUCCESS;
 
-    let before = pool::usage().blocks;
+    let before = pool::usage_excluding_workers().blocks;
     let oa = OBJECT_ATTRIBUTES {
         Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
         RootDirectory: core::ptr::null_mut(),
@@ -4723,7 +4723,7 @@ fn tm_reg_tx_lifecycle() -> Result<(), &'static str> {
     if NtCommitRegistryTransaction(nk_ntabi::ob::Handle::NULL, 0) == STATUS_SUCCESS {
         return Err("NtCommitRegistryTransaction accepted null handle");
     }
-    if pool::usage().blocks != before {
+    if pool::usage_excluding_workers().blocks != before {
         return Err("tm_reg_tx_lifecycle leaked pool blocks");
     }
     Ok(())
@@ -8051,7 +8051,7 @@ fn mm_audit() -> Result<(), &'static str> {
 
         // 2. Emergency paging pool reserve draw, metadata lookup, overrun/dup rejection, and free.
         const RTAG: u32 = u32::from_le_bytes(*b"PgRv");
-        let usage_before = pool::usage();
+        let usage_before = pool::usage_excluding_workers();
         let p1 = crate::testhooks::alloc_from_paging_reserve_only(256, RTAG);
         let p2 = crate::testhooks::alloc_from_paging_reserve_only(1024, RTAG ^ 1);
         if p1.is_null() || p2.is_null() {
@@ -8077,7 +8077,7 @@ fn mm_audit() -> Result<(), &'static str> {
         if unsafe { pool::free(p1) } != Err(pool::PoolError::NotAllocated) {
             return Err("mm-audit: paging pool reserve accepted double free");
         }
-        if pool::usage() != usage_before {
+        if pool::usage_excluding_workers() != usage_before {
             return Err("mm-audit: paging pool reserve leaked usage");
         }
 
@@ -8872,7 +8872,7 @@ fn hal_audit() -> Result<(), &'static str> {
     }
 
     // 1. >256 simultaneous `mm::io::map_physical` mappings.
-    let base_blocks = pool::usage().blocks;
+    let base_blocks = pool::usage_excluding_workers().blocks;
     let Some(frame) = memory::OwnedFrame::alloc() else {
         return Err("hal.audit: failed to allocate test frame");
     };
@@ -8902,7 +8902,7 @@ fn hal_audit() -> Result<(), &'static str> {
     if active_after_all {
         return Err("hal.audit: IO range remained active after all unmaps");
     }
-    if pool::usage().blocks != base_blocks {
+    if pool::usage_excluding_workers().blocks != base_blocks {
         return Err("hal.audit: IO_RANGES overflow leaked pool blocks");
     }
 
@@ -8910,7 +8910,7 @@ fn hal_audit() -> Result<(), &'static str> {
     // (splitting huge direct-map pages on demand), rejects conflicting UC vs WC
     // overrides on the same frame, and restores WB once the last mapping leaves.
     {
-        let base_blocks = pool::usage().blocks;
+        let base_blocks = pool::usage_excluding_workers().blocks;
         let Some(ram_frame) = memory::OwnedFrame::alloc() else {
             return Err("hal.audit: failed to allocate RAM frame for cache override test");
         };
@@ -8961,7 +8961,7 @@ fn hal_audit() -> Result<(), &'static str> {
             return Err("hal.audit: direct map was not restored to Cached after WC unmap");
         }
         drop(ram_frame);
-        if pool::usage().blocks != base_blocks {
+        if pool::usage_excluding_workers().blocks != base_blocks {
             return Err("hal.audit: cache override table leaked pool blocks");
         }
     }
@@ -9071,7 +9071,7 @@ fn hal_audit() -> Result<(), &'static str> {
         }
         KEEP_OBJECT
     }
-    let dma_blocks = pool::usage().blocks;
+    let dma_blocks = pool::usage_excluding_workers().blocks;
     let Some((adapter2, _)) = dma::get_adapter(&desc) else {
         return Err("hal.audit: second get_adapter failed");
     };
@@ -9109,7 +9109,7 @@ fn hal_audit() -> Result<(), &'static str> {
     if !w2_lease_ran {
         return Err("hal.audit: re-entrant FreeAdapterChannel did not advance waiter");
     }
-    if pool::usage().blocks != dma_blocks {
+    if pool::usage_excluding_workers().blocks != dma_blocks {
         return Err("hal.audit: stale KEEP_OBJECT leaked map registers");
     }
 

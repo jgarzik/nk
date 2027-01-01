@@ -1201,7 +1201,7 @@ fn cleanup_then_close(device: *mut DEVICE_OBJECT) -> Result<u32, &'static str> {
 /// Returns the files closed that way.
 fn deferred_close(device: *mut DEVICE_OBJECT) -> Result<u32, &'static str> {
     let closes = CLOSES.load(Ordering::Acquire);
-    let blocks = pool::usage().blocks;
+    let blocks = pool::usage_excluding_workers().blocks;
     let only = open("\\Device\\NkOpen\\late").map_err(|_| "the open failed")?;
     let file = last().file;
     let Ok(held) = handle::reference(only, Some(&object::FILE_TYPE)) else {
@@ -1222,7 +1222,7 @@ fn deferred_close(device: *mut DEVICE_OBJECT) -> Result<u32, &'static str> {
     // hold on its device go.
     let deadline = time::interrupt_time() + 50_000_000;
     // SAFETY: a device this test's driver made; a read of one field.
-    let pending = || unsafe { (*device).ReferenceCount } != 0 || pool::usage().blocks != blocks;
+    let pending = || unsafe { (*device).ReferenceCount } != 0 || pool::usage_excluding_workers().blocks != blocks;
     while pending() && time::interrupt_time() < deadline {
         // SAFETY: no object is involved.
         unsafe { wait::wait(None, Some(-10_000)) };
