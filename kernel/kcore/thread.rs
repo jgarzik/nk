@@ -2076,28 +2076,15 @@ fn clear_cpu_idle(cpu: usize) {
 }
 
 /// Whether `cpu` may stretch its one-shot clock deadline into bounded tickless
-/// idle (`<= 100 ms`). Any idle AP may stretch; CPU 0 (the `KUSER_SHARED_DATA`
-/// timekeeper) stretches only when every online processor is idle so busy CPUs
-/// always observe a fresh shared-page timestamp within one active tick.
+/// idle (`<= 100 ms`). Only idle APs stretch; CPU 0 (the `KUSER_SHARED_DATA`
+/// timekeeper) stays capped at `active_resolution()` so busy APs always
+/// observe a fresh shared-page timestamp without cross-CPU wakeup IPIs.
 pub(crate) fn clock_idle_stretch_allowed(cpu: usize) -> bool {
+    if cpu == 0 {
+        return false;
+    }
     let word = cpu / 64;
-    if word >= IDLE_CPU_WORDS {
-        return false;
-    }
-    if (IDLE_CPUS[word].load(Ordering::Acquire) & (1u64 << (cpu % 64))) == 0 {
-        return false;
-    }
-    if cpu != 0 {
-        return true;
-    }
-    let online = super::smp::online_set();
-    for c in online.iter() {
-        let w = c / 64;
-        if w >= IDLE_CPU_WORDS || (IDLE_CPUS[w].load(Ordering::Acquire) & (1u64 << (c % 64))) == 0 {
-            return false;
-        }
-    }
-    true
+    word < IDLE_CPU_WORDS && (IDLE_CPUS[word].load(Ordering::Acquire) & (1u64 << (cpu % 64))) != 0
 }
 
 /// Atomically claim processor `cpu`'s idle bit if set.
@@ -4638,6 +4625,10 @@ unsafe fn switch_to(me: *mut Thread, next: *mut Thread) {
         core::hint::spin_loop();
     }
     next_ref.consume_quantum_reset(&arch::InterruptsOff::new());
+    // SAFETY: `me` is the live running thread on this CPU.
+    if unsafe { (*me).idle } && !next_ref.idle {
+        super::time::exit_idle();
+    }
     // Mask interrupts across the per-CPU state commit (`PCR.CurrentThread`,
     // `TSS.RSP0`, `CR3`/`TTBR0`, user GS base, `XSTATE`, and `context_switch`)
     // so no hardware IRQ can observe a half-switched CPU context.
@@ -5269,7 +5260,6 @@ pub(crate) fn idle_loop() -> ! {
             if halt {
                 super::time::enter_idle();
                 arch::wait_for_interrupt(mask);
-                super::time::exit_idle();
                 continue;
             }
         }

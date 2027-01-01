@@ -51,8 +51,6 @@ pub(super) struct ClockConfig {
     scale: CounterScale,
     /// The counter's value when time began (kernel start).
     pub(super) epoch: u64,
-    /// Counter ticks between clock interrupts.
-    period: u64,
 }
 
 pub(super) static CLOCK: BootOnce<ClockConfig> = BootOnce::new();
@@ -277,18 +275,30 @@ pub(crate) fn query_timer_resolution() -> (u32, u32, u32) {
     CLOCK_LOCK.lock().resolution.query()
 }
 
+fn rearm_active_ipi(_: usize) {
+    rearm_earlier(interrupt_time().saturating_add(u64::from(active_resolution())));
+}
+
 /// Apply (`enable = true`) or release (`enable = false`) a timer-resolution
 /// request (`ExSetTimerResolution` / `NtSetTimerResolution`), returning the
 /// active resolution in 100 ns units.
 pub(crate) fn set_timer_resolution(desired_100ns: u32, enable: bool) -> u32 {
-    let active = {
+    let (prev, active) = {
         let mut clock = CLOCK_LOCK.lock();
+        let prev = ACTIVE_RESOLUTION_100NS.load(Ordering::Acquire);
         let res = clock.resolution.set(desired_100ns, enable);
         ACTIVE_RESOLUTION_100NS.store(res, Ordering::Release);
-        res
+        (prev, res)
     };
     if enable {
         rearm_earlier(interrupt_time().saturating_add(u64::from(active)));
+        if active < prev && super::pcr::current_processor() != 0 && super::smp::online_count() > 1 {
+            super::ipi::call(
+                crate::lib::kcore::topology::CpuSet::single(0),
+                rearm_active_ipi,
+                0,
+            );
+        }
     }
     active
 }
@@ -369,13 +379,15 @@ pub(super) fn tick(_: u32) {
 
 /// Start the one-shot clock interrupt on the processor running this code.
 pub(crate) fn start_cpu() {
+    let _irq = arch::InterruptsOff::new();
     let cpu = super::pcr::current_processor() as usize;
     let now = interrupt_time();
     let active = u64::from(active_resolution());
     if let Some(slot) = ARMED_DEADLINE.get(cpu) {
         slot.store(now.saturating_add(active).max(1), Ordering::Release);
     }
-    arch::clock_start(CLOCK.get().period);
+    let ticks = delta_100ns_to_counter(active, CLOCK.get().frequency);
+    arch::clock_start(ticks);
 }
 
 /// Calibrate the counter, map the shared page and start the clock
@@ -386,7 +398,6 @@ pub(crate) fn init(info: &BootInfo, cookie: u32) -> Result<(), &'static str> {
         return Err("the time counter's frequency is implausible");
     }
     let epoch = arch::counter();
-    let period = micros_to_counter(TIME_INCREMENT / 10, frequency);
     {
         let mut clock = CLOCK_LOCK.lock();
         BOOT_TIME.set(&mut clock, info.boot_time);
@@ -401,7 +412,6 @@ pub(crate) fn init(info: &BootInfo, cookie: u32) -> Result<(), &'static str> {
         frequency,
         scale: CounterScale::new(frequency),
         epoch,
-        period,
     });
     let page = SHARED_DATA as *mut u8;
     // SAFETY: `SHARED_DATA` was just permanently mapped to the 4 KiB

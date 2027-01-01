@@ -152,7 +152,13 @@ pub(crate) fn set_timer_resolution(
     set_resolution: u8,
     current_time: UserOut<'_, u32>,
 ) -> NtResult {
-    let active = time::set_timer_resolution(desired_time, set_resolution != 0);
-    current_time.write(active)?;
+    let enabling = set_resolution != 0;
+    let active = time::set_timer_resolution(desired_time, enabling);
+    if let Err(err) = current_time.write(active) {
+        if enabling {
+            let _ = time::set_timer_resolution(desired_time, false);
+        }
+        return Err(err);
+    }
     Ok(NtSuccess::SUCCESS)
 }
