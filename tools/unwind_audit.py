@@ -287,6 +287,62 @@ def parse_map(map_text: str, image_base: int) -> dict[int, str]:
     return names
 
 
+STDLIB_RE = re.compile(r"^<?(?:core|alloc)::")
+CLOSURE_NUM_RE = re.compile(r"::\{\{?closure#\d+\}?\}")
+
+
+def canonical_transitive_key(sym: str) -> str:
+    """Collapse generic type arguments and closure numbers to a stable function key.
+
+    Preserves inherent/trait receiver paths (`<Type>::method`, `<Type as Trait>::method`)
+    while stripping nested `<...>` generic parameter lists and normalizing `::{closure#N}`
+    to `::{closure}` so new transitive destructor-holding functions are caught reliably.
+    """
+    out: list[str] = []
+    depth = 0
+    i = 0
+    n = len(sym)
+    while i < n:
+        ch = sym[i]
+        if ch == "<":
+            # Keep an outer `<Type>::` or `<Type as Trait>::` receiver bracket at position 0.
+            if i == 0:
+                out.append(ch)
+                i += 1
+                continue
+            depth += 1
+            i += 1
+            continue
+        if ch == ">":
+            if depth > 0:
+                depth -= 1
+            else:
+                out.append(ch)
+            i += 1
+            continue
+        if depth == 0:
+            out.append(ch)
+        i += 1
+    key = "".join(out)
+    while "::::" in key:
+        key = key.replace("::::", "::")
+    key = key.replace("::<>", "")
+    key = CLOSURE_NUM_RE.sub("::{closure}", key)
+    # Strip trailing `::` left if `::<T>` appeared at the end.
+    while key.endswith("::"):
+        key = key[:-2]
+    return key
+
+
+def classify_transitive(sym: str) -> str:
+    """Classify a transitive destructor-holding symbol as wrapper, stdlib, or kernel."""
+    if WRAPPER_RE.search(sym):
+        return "wrapper"
+    if STDLIB_RE.match(sym):
+        return "stdlib"
+    return "kernel"
+
+
 def load_allowlist(path: pathlib.Path) -> set[str]:
     if not path.exists():
         return set()
@@ -297,21 +353,69 @@ def load_allowlist(path: pathlib.Path) -> set[str]:
     return set(entries)
 
 
-def write_allowlist(path: pathlib.Path, entries: list[str]) -> None:
+def load_transitive_policy(path: pathlib.Path) -> tuple[int | None, set[str] | None]:
+    """Load `(max_transitive_real, transitive_kernel_callers)` from allowlist TOML."""
+    if not path.exists():
+        return None, None
+    data = tomllib.loads(path.read_text(encoding="utf-8"))
+    max_tr = data.get("max_transitive_real")
+    if max_tr is not None and not isinstance(max_tr, int):
+        raise ValueError(f"{path}: `max_transitive_real` must be an integer")
+    tr_entries = data.get("transitive_kernel_callers")
+    if tr_entries is not None and (
+        not isinstance(tr_entries, list)
+        or not all(isinstance(x, str) for x in tr_entries)
+    ):
+        raise ValueError(
+            f"{path}: `transitive_kernel_callers` must be a list of strings"
+        )
+    return max_tr, (set(tr_entries) if tr_entries is not None else None)
+
+
+def write_allowlist(
+    path: pathlib.Path,
+    entries: list[str],
+    *,
+    max_transitive_real: int | None = None,
+    transitive_kernel_callers: list[str] | None = None,
+) -> None:
     lines = [
-        "# Exact-equality allowlist for `tools/unwind_audit.py` (`make unwind-audit`).",
+        "# Exact-equality direct allowlist and monotonic transitive ratchet for",
+        "# `tools/unwind_audit.py` (`make unwind-audit`).",
         "# Every non-wrapper direct caller of `kcore::seh::call` / `nk_guarded_call`",
-        "# that holds a real Rust destructor across the call must be listed here.",
-        "# New entries fail the audit; fixed entries must be removed so this list",
-        "# only shrinks.",
+        "# that holds a real Rust destructor across the call must be listed in",
+        "# `direct_callers` (exact equality). Any new kernel function holding a live",
+        "# destructor transitively across a guarded call fails the audit.",
         "",
         "direct_callers = [",
     ]
     for item in sorted(entries):
         lines.append(f'    "{item}",')
     lines.append("]")
+    if max_transitive_real is not None:
+        lines.append("")
+        lines.append(f"max_transitive_real = {max_transitive_real}")
+    if transitive_kernel_callers is not None:
+        lines.append("")
+        lines.append("transitive_kernel_callers = [")
+        for item in sorted(set(transitive_kernel_callers)):
+            lines.append(f'    "{item}",')
+        lines.append("]")
     lines.append("")
     path.write_text("\n".join(lines), encoding="utf-8")
+
+
+def judge_transitive_ratchet(
+    found_keys: set[str],
+    allowed_keys: set[str],
+    raw_count: int,
+    max_raw: int | None,
+) -> tuple[list[str], list[str], bool]:
+    """Return `(unexpected_keys, shrunk_keys, count_exceeded)` for transitive ratchet."""
+    unexpected = sorted(found_keys - allowed_keys)
+    shrunk = sorted(allowed_keys - found_keys)
+    exceeded = max_raw is not None and raw_count > max_raw
+    return unexpected, shrunk, exceeded
 
 
 def judge_allowlist(found: set[str], allowed: set[str]) -> tuple[list[str], list[str]]:
@@ -474,6 +578,20 @@ def analyze_image(image_path: pathlib.Path, map_path: pathlib.Path) -> dict:
                 if not WRAPPER_RE.search(sym):
                     direct_real_non_wrapper.add(sym)
 
+    transitive_wrappers = sorted(
+        s for s in transitive_real if classify_transitive(s) == "wrapper"
+    )
+    transitive_stdlib = sorted(
+        s for s in transitive_real if classify_transitive(s) == "stdlib"
+    )
+    transitive_kernel_keys = sorted(
+        {
+            canonical_transitive_key(s)
+            for s in transitive_real
+            if classify_transitive(s) == "kernel"
+        }
+    )
+
     n_abort = sum(1 for fl in funclets if is_abort_pad(fl))
     return {
         "parents": sum(1 for f in funcs if f["begin"] not in funclets),
@@ -483,6 +601,9 @@ def analyze_image(image_path: pathlib.Path, map_path: pathlib.Path) -> dict:
         "real_funclets": len(funclets) - n_abort,
         "reach": len(reach),
         "transitive_real": sorted(transitive_real),
+        "transitive_wrappers": transitive_wrappers,
+        "transitive_stdlib": transitive_stdlib,
+        "transitive_kernel_keys": transitive_kernel_keys,
         "direct_real_all": sorted(direct_real_all),
         "direct_real_non_wrapper": sorted(direct_real_non_wrapper),
         "bad_funcinfo": bad_funcinfo,
@@ -502,7 +623,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument(
         "--write-allowlist",
         action="store_true",
-        help="Write the observed non-wrapper direct callers to the allowlist file",
+        help="Write the observed direct and transitive allowlist to the allowlist file",
     )
     ap.add_argument(
         "--verbose",
@@ -519,6 +640,9 @@ def main(argv: list[str] | None = None) -> int:
     print(
         f"unwind-audit: reach_guarded={report['reach']} "
         f"transitive_real={len(report['transitive_real'])} "
+        f"(wrappers={len(report['transitive_wrappers'])}, "
+        f"stdlib={len(report['transitive_stdlib'])}, "
+        f"kernel_keys={len(report['transitive_kernel_keys'])}) "
         f"direct_real_non_wrapper={len(report['direct_real_non_wrapper'])}"
     )
 
@@ -533,8 +657,16 @@ def main(argv: list[str] | None = None) -> int:
             print(f"  direct-caller: {sym}")
 
     if args.write_allowlist:
-        write_allowlist(args.allowlist, sorted(found))
-        print(f"unwind-audit: wrote {len(found)} entry/entries to {args.allowlist}")
+        write_allowlist(
+            args.allowlist,
+            sorted(found),
+            max_transitive_real=len(report["transitive_real"]),
+            transitive_kernel_callers=report["transitive_kernel_keys"],
+        )
+        print(
+            f"unwind-audit: wrote {len(found)} direct and "
+            f"{len(report['transitive_kernel_keys'])} transitive kernel entries to {args.allowlist}"
+        )
         return 0
 
     allowed = load_allowlist(args.allowlist)
@@ -549,7 +681,34 @@ def main(argv: list[str] | None = None) -> int:
             f"ERROR: stale entry in {args.allowlist} (no longer owns a destructor across kcore::seh::call): {sym}",
             file=sys.stderr,
         )
-    if unexpected or stale:
+    failed = bool(unexpected or stale)
+
+    max_tr, allowed_tr = load_transitive_policy(args.allowlist)
+    if allowed_tr is not None:
+        tr_unexpected, tr_shrunk, count_exceeded = judge_transitive_ratchet(
+            set(report["transitive_kernel_keys"]),
+            allowed_tr,
+            len(report["transitive_real"]),
+            max_tr,
+        )
+        for sym in tr_unexpected:
+            print(
+                f"ERROR: new transitive caller of nk_guarded_call holds a live destructor: {sym}",
+                file=sys.stderr,
+            )
+        if count_exceeded:
+            print(
+                f"ERROR: transitive_real count grew: {len(report['transitive_real'])} > {max_tr}",
+                file=sys.stderr,
+            )
+        if tr_shrunk:
+            print(
+                f"unwind-audit: note: {len(tr_shrunk)} transitive allowlist entry/entries can be pruned"
+            )
+        if tr_unexpected or count_exceeded:
+            failed = True
+
+    if failed:
         return 1
     print("unwind-audit: OK")
     return 0

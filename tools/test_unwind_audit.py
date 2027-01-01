@@ -141,6 +141,58 @@ class UnwindAuditTests(unittest.TestCase):
             ua.validate_funcinfo_header({"magic": ua.FH3_MAGIC, "es_types": 0x40})
         )
 
+    def test_transitive_classification_and_ratchet(self):
+        self.assertEqual(
+            ua.classify_transitive("kcore::seh::drop_on_unwind_with::<Foo, Bar>"),
+            "wrapper",
+        )
+        self.assertEqual(
+            ua.classify_transitive("core::ptr::drop_in_place::<alloc::vec::Vec<u8>>"),
+            "stdlib",
+        )
+        self.assertEqual(
+            ua.classify_transitive("<alloc::vec::Vec<u8> as core::ops::Drop>::drop"),
+            "stdlib",
+        )
+        self.assertEqual(
+            ua.classify_transitive("memory::fault::resolve_inner"),
+            "kernel",
+        )
+        self.assertEqual(
+            ua.canonical_transitive_key(
+                "io::zwfile::nt_transfer_file_core::<syscall::capture::UserOut<u64>>::{closure#3}"
+            ),
+            "io::zwfile::nt_transfer_file_core::{closure}",
+        )
+        self.assertEqual(
+            ua.canonical_transitive_key(
+                "<executive::pushlock::WriteGuard<u32> as core::ops::Drop>::drop"
+            ),
+            "<executive::pushlock::WriteGuard as core::ops::Drop>::drop",
+        )
+        unexp, shrunk, exceeded = ua.judge_transitive_ratchet(
+            {"a::foo", "b::new"},
+            {"a::foo", "c::removed"},
+            raw_count=101,
+            max_raw=100,
+        )
+        self.assertEqual(unexp, ["b::new"])
+        self.assertEqual(shrunk, ["c::removed"])
+        self.assertTrue(exceeded)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp) / "allow.toml"
+            ua.write_allowlist(
+                path,
+                [],
+                max_transitive_real=42,
+                transitive_kernel_callers=["z::bar", "a::foo"],
+            )
+            self.assertEqual(ua.load_allowlist(path), set())
+            self.assertEqual(
+                ua.load_transitive_policy(path),
+                (42, {"a::foo", "z::bar"}),
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
