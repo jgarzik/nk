@@ -166,17 +166,6 @@ something in the object that NK's bodies do not have. NK answers
 for (the Etw types, the remaining Tm types, FilterConnectionPort and more)
 are refused the same way; what Windows does there is not measured.
 
-### The time zone is told in one place and denied in another
-
-`kernel/executive/timezone.rs` reads the bias at boot, and local times and
-`KUSER_SHARED_DATA.TimeZoneBias` follow it, as does
-`SystemTimeOfDayInformation`. `NtQuerySystemInformation` answers `SystemTimeZoneInformation` and `SystemDynamicTimeZoneInformation`
-with zeros all the same (`kernel/executive/sysinfo.rs`), so a user-mode
-clock shows UTC. The other values of the `TimeZoneInformation` key must be
-read too, and what Windows returns for them measured. No boot scenario has
-a bias: the arithmetic is unit-tested (`lib/executive/timezone.rs`), and
-that each routine uses it is not.
-
 ### Transacted registry changes take effect at once
 
 `NtCreateKeyTransacted` and `NtOpenKeyTransacted(Ex)` check the

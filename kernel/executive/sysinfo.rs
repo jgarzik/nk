@@ -898,9 +898,12 @@ pub(super) fn query_system_information_core(
         201 => fixed(staged, Fixed::Grown { least: 4, whole: 8 }, &|out| {
             out.fill(0);
         }),
-        // `SystemTimeZoneInformation` (44): 172 bytes UTC (`Bias = 0`).
+        // `SystemTimeZoneInformation` (44): 172-byte `RTL_TIME_ZONE_INFORMATION`
+        // populated from `CurrentControlSet\Control\TimeZoneInformation`.
         44 => fixed(staged, Fixed::AtLeast(172), &|out| {
-            out[..172].fill(0);
+            let mut raw = [0u8; 172];
+            super::timezone::encode_static(&mut raw);
+            out[..172].copy_from_slice(&raw);
         }),
         // `SystemSystemPartitionInformation` (98): inline `UNICODE_STRING` +
         // UTF-16LE NUL-terminated system/boot partition device path (measured
@@ -916,12 +919,15 @@ pub(super) fn query_system_information_core(
             }
             None => (STATUS_OBJECT_NAME_NOT_FOUND, 0),
         },
-        // `SystemDynamicTimeZoneInformation` (102): 432 bytes
-        // (`RTL_DYNAMIC_TIME_ZONE_INFORMATION`, UTC matching class 44; measured
-        // on Windows 10 19045.2006: `< 432` -> `STATUS_INFO_LENGTH_MISMATCH`,
+        // `SystemDynamicTimeZoneInformation` (102): 432-byte
+        // `RTL_DYNAMIC_TIME_ZONE_INFORMATION` matching class 44 plus
+        // `TimeZoneKeyName` and `DynamicDaylightTimeDisabled` (measured on
+        // Windows 10 19045.2006: `< 432` -> `STATUS_INFO_LENGTH_MISMATCH`,
         // `ReturnLength = 432`).
         102 => fixed(staged, Fixed::AtLeast(432), &|out| {
-            out[..432].fill(0);
+            let mut raw = [0u8; 432];
+            super::timezone::encode_dynamic(&mut raw);
+            out[..432].copy_from_slice(&raw);
         }),
         // `SystemBootEnvironmentInformation` (90): 32 bytes, or the 20 it
         // first had (`FirmwareTypeUefi = 2`).

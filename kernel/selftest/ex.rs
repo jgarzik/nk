@@ -36,6 +36,7 @@ pub(super) static GROUP: Group = Group {
         "ex.wer-start-callout",
         "ex.prefetcher-absent",
         "ex.install-ui-language",
+        "ex.timezone",
     ],
     run,
     manual: false,
@@ -184,6 +185,7 @@ fn run(r: &mut Report, _: &BootInfo) {
     r.check("ex.wer-start-callout", wer_start_callout);
     r.check("ex.prefetcher-absent", prefetcher_absent);
     r.check("ex.install-ui-language", install_ui_language);
+    r.check("ex.timezone", timezone_test);
 }
 
 /// `NtFlushInstallUILanguage`, as `winlogon.exe` calls it when it starts:
@@ -322,6 +324,138 @@ fn pool_raise() -> Result<(), &'static str> {
         return Err("more memory than there is was allocated");
     }
     Ok(())
+}
+
+/// Non-zero `TimeZoneInformation` registry values propagate consistently to
+/// `KUSER_SHARED_DATA.TimeZoneBias`, `ExSystemTimeToLocalTime`,
+/// `ExLocalTimeToSystemTime`, `SystemTimeOfDayInformation` (3),
+/// `SystemTimeZoneInformation` (44), and `SystemDynamicTimeZoneInformation` (102).
+fn timezone_test() -> Result<(), &'static str> {
+    use crate::syscall::zw::ZwQuerySystemInformation;
+    use nk_ntabi::ke::{SHARED_DATA, SHARED_TIME_ZONE_BIAS};
+    use nk_ntabi::status::STATUS_SUCCESS;
+
+    const KEY: &str = "Machine\\System\\CurrentControlSet\\Control\\TimeZoneInformation";
+    const ACTIVE_BIAS_MIN: i32 = 240;
+    const BASE_BIAS_MIN: i32 = 300;
+    const DAYLIGHT_BIAS_MIN: i32 = -60;
+    const EXPECTED_BIAS_100NS: i64 = (ACTIVE_BIAS_MIN as i64) * 600_000_000;
+    const STD_START: [u8; 16] = [0, 0, 11, 0, 0, 0, 1, 0, 2, 0, 0, 0, 0, 0, 0, 0];
+    const DST_START: [u8; 16] = [0, 0, 3, 0, 0, 0, 2, 0, 2, 0, 0, 0, 0, 0, 0, 0];
+    let std_name = b"E\0S\0T\0\0\0";
+    let dst_name = b"E\0D\0T\0\0\0";
+    let key_name = b"E\0a\0s\0t\0e\0r\0n\0\0\0";
+
+    let active_bytes = ACTIVE_BIAS_MIN.to_le_bytes();
+    let base_bytes = BASE_BIAS_MIN.to_le_bytes();
+    let std_bias_bytes = 0i32.to_le_bytes();
+    let dst_bias_bytes = DAYLIGHT_BIAS_MIN.to_le_bytes();
+    let dyn_disabled = 1u32.to_le_bytes();
+
+    crate::registry::write_path(
+        KEY,
+        &[
+            ("ActiveTimeBias", 4, &active_bytes),
+            ("Bias", 4, &base_bytes),
+            ("StandardBias", 4, &std_bias_bytes),
+            ("DaylightBias", 4, &dst_bias_bytes),
+            ("StandardName", 1, std_name),
+            ("DaylightName", 1, dst_name),
+            ("StandardStart", 3, &STD_START),
+            ("DaylightStart", 3, &DST_START),
+            ("TimeZoneKeyName", 1, key_name),
+            ("DynamicDaylightTimeDisabled", 4, &dyn_disabled),
+        ],
+    )
+    .map_err(|_| "failed to populate TimeZoneInformation registry key")?;
+
+    let verdict = (|| -> Result<(), &'static str> {
+        let loaded = crate::executive::timezone::reload();
+        if loaded != EXPECTED_BIAS_100NS {
+            return Err("timezone::reload did not compute expected ActiveTimeBias");
+        }
+        // Check `KUSER_SHARED_DATA.TimeZoneBias` (`LowPart` + `High1Time` at 8-byte aligned offset).
+        let kusd_slot = (SHARED_DATA as *const u8)
+            .wrapping_add(SHARED_TIME_ZONE_BIAS)
+            .cast::<i64>();
+        // SAFETY: `SHARED_DATA` is permanently mapped; `SHARED_TIME_ZONE_BIAS` is 8-byte aligned.
+        let kusd_bias = unsafe { kusd_slot.read_unaligned() };
+        if kusd_bias != EXPECTED_BIAS_100NS {
+            return Err("KUSER_SHARED_DATA.TimeZoneBias does not match ActiveTimeBias");
+        }
+        // Check `ExSystemTimeToLocalTime` and `ExLocalTimeToSystemTime`.
+        let utc: i64 = 133_000_000_000_000_000;
+        let mut local: i64 = 0;
+        let mut back: i64 = 0;
+        // SAFETY: local stack variables for Ex*Time conversion exports.
+        unsafe {
+            crate::executive::exports::ExSystemTimeToLocalTime(&raw const utc, &raw mut local);
+            crate::executive::exports::ExLocalTimeToSystemTime(&raw const local, &raw mut back);
+        }
+        if local != utc - EXPECTED_BIAS_100NS || back != utc {
+            return Err("ExSystemTimeToLocalTime/ExLocalTimeToSystemTime ignored bias");
+        }
+        // Check `SystemTimeOfDayInformation` (class 3).
+        let mut tod = [0u8; 48];
+        let mut ret = 0u32;
+        // SAFETY: local 48-byte buffer and return length.
+        let st_tod =
+            unsafe { ZwQuerySystemInformation(3, tod.as_mut_ptr().cast(), 48, &raw mut ret) };
+        if st_tod != STATUS_SUCCESS
+            || i64::from_le_bytes(tod[16..24].try_into().unwrap()) != EXPECTED_BIAS_100NS
+        {
+            return Err("SystemTimeOfDayInformation reported wrong TimeZoneBias");
+        }
+        // Check `SystemTimeZoneInformation` (class 44, 172 bytes).
+        let mut tz_static = [0u8; 172];
+        // SAFETY: local 172-byte buffer and return length.
+        let st_44 = unsafe {
+            ZwQuerySystemInformation(44, tz_static.as_mut_ptr().cast(), 172, &raw mut ret)
+        };
+        if st_44 != STATUS_SUCCESS
+            || ret != 172
+            || i32::from_le_bytes(tz_static[0..4].try_into().unwrap()) != BASE_BIAS_MIN
+            || &tz_static[4..12] != std_name
+            || tz_static[68..84] != STD_START
+            || i32::from_le_bytes(tz_static[84..88].try_into().unwrap()) != 0
+            || &tz_static[88..96] != dst_name
+            || tz_static[152..168] != DST_START
+            || i32::from_le_bytes(tz_static[168..172].try_into().unwrap()) != DAYLIGHT_BIAS_MIN
+        {
+            return Err("SystemTimeZoneInformation (44) did not match registry values");
+        }
+        // Check `SystemDynamicTimeZoneInformation` (class 102, 432 bytes).
+        let mut tz_dyn = [0u8; 432];
+        // SAFETY: local 432-byte buffer and return length.
+        let st_102 =
+            unsafe { ZwQuerySystemInformation(102, tz_dyn.as_mut_ptr().cast(), 432, &raw mut ret) };
+        if st_102 != STATUS_SUCCESS
+            || ret != 432
+            || tz_dyn[..172] != tz_static[..]
+            || &tz_dyn[172..188] != key_name
+            || tz_dyn[428] != 1
+        {
+            return Err("SystemDynamicTimeZoneInformation (102) did not match registry values");
+        }
+        Ok(())
+    })();
+
+    for name in [
+        "ActiveTimeBias",
+        "Bias",
+        "StandardBias",
+        "DaylightBias",
+        "StandardName",
+        "DaylightName",
+        "StandardStart",
+        "DaylightStart",
+        "TimeZoneKeyName",
+        "DynamicDaylightTimeDisabled",
+    ] {
+        crate::registry::delete_value(KEY, name);
+    }
+    let _ = crate::executive::timezone::reload();
+    verdict
 }
 
 /// This file's test groups, in the order they run.
