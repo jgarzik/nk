@@ -8251,6 +8251,29 @@ fn mm_audit() -> Result<(), &'static str> {
                         }
                     }
                 }
+                // Exercise sharded `LARGE_SHARDS`, `EXEC_SHARDS`, and `EXEC_LARGE_SHARDS` concurrently.
+                let lp = pool::alloc(2 * PAGE_SIZE, STAG);
+                let ex_sm = pool::alloc_exec(128, STAG);
+                let ex_lg = pool::alloc_exec(2 * PAGE_SIZE, STAG);
+                if lp.is_null() || ex_sm.is_null() || ex_lg.is_null() {
+                    ctx.failed.store(true, Ordering::Release);
+                } else {
+                    if pool::info(lp.addr()) != Some((2 * PAGE_SIZE, STAG))
+                        || pool::info(ex_sm.addr()) != Some((128, STAG))
+                        || pool::info(ex_lg.addr()) != Some((2 * PAGE_SIZE, STAG))
+                    {
+                        ctx.failed.store(true, Ordering::Release);
+                    }
+                    // SAFETY: uniquely owned large block allocated above.
+                    let lp_err = unsafe { pool::free(lp) }.is_err();
+                    // SAFETY: uniquely owned small RWX block allocated above.
+                    let sm_err = unsafe { pool::free(ex_sm) }.is_err();
+                    // SAFETY: uniquely owned large RWX block allocated above.
+                    let lg_err = unsafe { pool::free(ex_lg) }.is_err();
+                    if lp_err || sm_err || lg_err {
+                        ctx.failed.store(true, Ordering::Release);
+                    }
+                }
                 for _ in 0..8 {
                     let Some(pa) = crate::testhooks::alloc_cached_frame() else {
                         ctx.failed.store(true, Ordering::Release);
