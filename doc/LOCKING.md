@@ -94,11 +94,12 @@ flowchart TB
      byte-range lock records (`FsRtlLock (31)`) sit outer to `TableLeaf (40)`.
 3. **Memory and cache core (Band 2):**
    - Band 1 tables hold heap containers, so `Pool (100)` ranks inner to Band 1.
-   - `Pool (100)` (16 per-CPU small-block shards, `LARGE_POOL`, and
-     `PAGING_RESERVE`, never nesting two `Rank::Pool` locks) and `AddressSpace
-     (110)` each take `FrameCache (119)` or `Pfn (120)`, never each other.
-     Per-CPU frame magazines (`FrameCache (119)`) drop their lock before
-     refilling from or spilling to `Pfn (120)`.
+   - `Pool (100)` (16 per-CPU small-block shards, 16 VA-hashed `LARGE_SHARDS`,
+     4+4 `EXEC_POOL` shards, and `PAGING_RESERVE`, never nesting two
+     `Rank::Pool` locks) and `AddressSpace (110)` each take `FrameCache (119)`
+     or `Pfn (120)`, never each other. Per-CPU frame magazines
+     (`FrameCache (119)`) drop their lock before refilling from or spilling to
+     `Pfn (120)`.
    - `CcMaster (101)` -> `CcVacbs (102)` -> `CcDirty (103)` -> `AddressSpace
      (110)` -> `Pfn (120)`. Because `Cc*` sit inner to `Pool (100)`, no pool
      allocation or freeing `Drop` runs under `CcMaster`/`CcVacbs`/`CcDirty`.
@@ -301,8 +302,10 @@ magazine without passing through `PfnDb::kernel_free`'s deferred-free check:
 ### Pool Arena Directory
 
 Small-block arenas (`512 KiB`) are owned by one of 16 cache-padded `SHARDS`
-and published into a wait-free lookup directory (`ARENA_BASES` /
-`ARENA_SHARDS`) so cross-CPU frees lock only the owning shard:
+(and executable RWX arenas by 4 `EXEC_SHARDS`) and published into wait-free
+lookup directories (`ARENA_BASES`/`ARENA_SHARDS` and
+`EXEC_ARENA_BASES`/`EXEC_ARENA_SHARDS`) so cross-CPU frees lock only the
+owning shard:
 
 - After inserting a new arena into `SHARDS[idx]`, `register_arena` claims a
   slot via `ARENA_CLAIM.fetch_add(1, Relaxed)`, stores `ARENA_SHARDS[slot]`

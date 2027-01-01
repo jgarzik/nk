@@ -85,13 +85,13 @@ license-policy rules live in `lib/executive/`; kernel glue lives in
 | Callback objects | Named `\Callback\*` objects with busy-counted unregistration; callbacks run outside the list lock. |
 | `RtlRunOnceExecuteOnce` | Windows' word bits; contending threads sleep 1 ms and retry instead of queueing waiter chains. |
 | License values | `ZwQueryLicenseValue` parses `Control\ProductOptions\ProductPolicy` from the SYSTEM hive once at boot. |
-| Time zone | The bias is `ActiveTimeBias`, or else `Bias`, of the SYSTEM hive's `TimeZoneInformation` key, read once at boot; without them it is zero. |
+| Time zone | Loads full `TimeZoneInformation` (`ActiveTimeBias`, `Bias`, `Standard*`, `Daylight*`, `TimeZoneKeyName`, `DynamicDaylightTimeDisabled`) from the SYSTEM hive (defaulting to UTC), mirrors active bias atomically for lock-free any-IRQL conversion, and serves `KUSER_SHARED_DATA.TimeZoneBias`, `SystemTimeOfDayInformation`, `SystemTimeZoneInformation` (44), and `SystemDynamicTimeZoneInformation` (102). |
 
 ## Departures from Windows
 
 | Area | NK behavior vs. Windows 10 |
 | --- | --- |
-| `EX_TIMER` period and high-res | Periods round up to whole milliseconds; high-resolution timers fire on the 64 Hz tick (`Partial`). |
-| `ERESOURCE` boosts and watchdog | No priority inheritance or deadlock watchdog; `SystemResourcesList` links each resource to itself. |
+| `EX_TIMER` periods | Periodic `EX_TIMER` intervals round up to whole milliseconds; sub-tick one-shot and high-resolution deadlines pull the local clock forward down to `100 µs`. |
+| `ERESOURCE` watchdog | Transitive priority inheritance is implemented, but no deadlock watchdog runs and `SystemResourcesList` links each resource to itself. |
 | License values | Hive policy blob names only; no runtime computed names or dynamic policy service updates. |
 | Extension hosts 2, 3, 4, 6 | Tables validate and register under rundown; nothing in NK invokes their slots yet, and host 6's job I/O rate control routines trap. |

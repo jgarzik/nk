@@ -131,7 +131,11 @@ Waiter thread                         Waker (signal / timer / alert / APC)
   returning, without blocking unrelated waits or zero-timeout polls.
 - **DPCs and timers:** Per-CPU DPC queues drain on a dedicated DPC stack
   whenever IRQL drops below `DISPATCH_LEVEL`. Per-CPU timer tables unlink
-  expired timers under the table lock, drop it, and signal under `ObjectLock`.
+  expired timers under the table lock, drop it, and signal under `ObjectLock`;
+  inserting a timer earlier than the local CPU's armed clock deadline pulls
+  the one-shot hardware timer forward down to `100 µs`. Thread quanta
+  (`31.25 ms`) and anti-starvation aging scans (`312.5 ms`) charge real
+  elapsed interrupt time so variable tick rates never skew scheduling.
 - **Dynamic stack expansion and callout pools:**
   `KeExpandKernelStackAndCalloutEx` switches onto guarded stack segments up to
   `0x11800` bytes with full `.pdata` unwind links back to the parent stack.
