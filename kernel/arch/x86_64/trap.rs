@@ -724,6 +724,26 @@ unsafe extern "C" fn trap_handler(frame: *mut Frame) -> u8 {
     disposition
 }
 
+/// Configure the current CPU's trap/exception entry backend selected by
+/// [`super::cpu::CpuPolicy`]. Legacy `IdtSwapgs` uses the per-CPU IDT loaded
+/// by `idt::load()` plus the `swapgs` boundary check in `nk_trap_common`; a
+/// future FRED backend will program `IA32_FRED_*` MSRs and `CR4.FRED` here.
+pub(super) fn init_entry_mode(mode: super::cpu::TrapEntryMode) {
+    match mode {
+        super::cpu::TrapEntryMode::IdtSwapgs => {}
+    }
+}
+
+/// Under `TrapEntryMode::IdtSwapgs`, ensure `IA32_GS_BASE` points to the
+/// kernel PCR if a Ring 0 `#DF` or `#MC` hit inside a `swapgs` boundary window.
+#[inline]
+fn ensure_kernel_gs_base() {
+    if (super::apic::rdmsr(0xC000_0101) >> 63) == 0 {
+        // SAFETY: `#DF`/`#MC` entered with user GS_BASE still active; swap to kernel PCR.
+        unsafe { core::arch::asm!("swapgs", options(nomem, nostack)) };
+    }
+}
+
 /// Handle a processor exception, or a software interrupt that stands for
 /// one. Entered and left with interrupts off.
 fn exception(frame: &mut Frame, vector: u64, from_user: bool) -> u8 {
@@ -731,12 +751,8 @@ fn exception(frame: &mut Frame, vector: u64, from_user: bool) -> u8 {
         ACCESS_EXECUTE, ACCESS_READ, ACCESS_WRITE, STATUS_ACCESS_VIOLATION, STATUS_BREAKPOINT,
         STATUS_ILLEGAL_INSTRUCTION, STATUS_IN_PAGE_ERROR, STATUS_INTEGER_DIVIDE_BY_ZERO,
     };
-    if vector == DOUBLE_FAULT && !from_user {
-        // Ensure GS_BASE points at kernel PCR even if `#DF` hit in a swapgs edge.
-        if (super::apic::rdmsr(0xC000_0101) >> 63) == 0 {
-            // SAFETY: `#DF` entered with user GS_BASE still active; swap to kernel PCR.
-            unsafe { core::arch::asm!("swapgs", options(nomem, nostack)) };
-        }
+    if (vector == DOUBLE_FAULT || vector == MACHINE_CHECK) && !from_user {
+        ensure_kernel_gs_base();
     }
     if vector == DEBUG && !from_user {
         // A deferred Ring 3 `#DB` (via `mov ss` / `pop ss` shadow, CVE-2018-8897)

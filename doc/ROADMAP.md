@@ -48,7 +48,7 @@ Proven today (Phases 0-12 + 11b QEMU)
 | --- | --- | --- |
 | 11b — Realtek NIC on OptiPlex | Realtek NDIS miniport on physical Dell OptiPlex 3020 SFF (QEMU `boot.wim` + `wpeinit` + DHCP/`ping` is proven) | Untouched `boot.wim` boots to `X:\windows\system32>` with live networking on OptiPlex |
 | 13 — Full Windows NTFS boot | Normal NTFS system-volume boot to interactive logon (CLFS-native KTM logs, PnP stop/rebalance/eject, and WinPE `DrvInst` are proven) | Controlled Windows 10 install reaches interactive logon |
-| 14 — Production security & hardening | Production hardware hardening across physical Intel and AMD PCs (Code Integrity/Secure Boot, VT-d/AMD-Vi/SMMUv3 IOMMU, and >64-CPU groups are proven on QEMU) | Hardened boot across Intel and AMD PCs (`H2`) without hardware-specific NK patches |
+| 14 — Production security & hardening | Production hardware hardening across physical Intel and AMD PCs: speculative-execution mitigations (IBRS/IBPB/STIBP/MDS/Retbleed), dynamic >896 B XSTATE allocation for AVX-512, and FRED entry support (Code Integrity/Secure Boot, VT-d/AMD-Vi/SMMUv3 IOMMU, and >64-CPU groups are proven on QEMU) | Hardened boot across Intel and AMD PCs (`H2`) without hardware-specific NK patches |
 
 ### Parallel bare-metal track
 

@@ -8949,6 +8949,70 @@ fn hal_audit() -> Result<(), &'static str> {
         return Err("hal.audit: stale KEEP_OBJECT leaked map registers");
     }
 
+    // Audit Finding 8: on x86-64 SMP, every online CPU (BSP and all APs) must
+    // have identical control-register policy including `CR4.MCE` (bit 6) and
+    // `CR4.DE` (bit 3).
+    #[cfg(target_arch = "x86_64")]
+    {
+        use crate::kcore::{ipi, pcr, smp};
+        use core::sync::atomic::AtomicU64;
+
+        const CR4_DE: u64 = 1 << 3;
+        const CR4_MCE: u64 = 1 << 6;
+        const CR4_PGE: u64 = 1 << 7;
+        const CR4_OSFXSR: u64 = 1 << 9;
+        const CR4_OSXMMEXCPT: u64 = 1 << 10;
+        const CR4_OSXSAVE: u64 = 1 << 18;
+        const CR4_SMEP: u64 = 1 << 20;
+        const CR4_SMAP: u64 = 1 << 21;
+        const POLICY_MASK: u64 = CR4_DE
+            | CR4_MCE
+            | CR4_PGE
+            | CR4_OSFXSR
+            | CR4_OSXMMEXCPT
+            | CR4_OSXSAVE
+            | CR4_SMEP
+            | CR4_SMAP;
+
+        struct Cr4Snap {
+            vals: [AtomicU64; 64],
+        }
+        fn capture_cr4(snap: &Cr4Snap) {
+            let cpu = pcr::current_processor() as usize;
+            let cr4: u64;
+            // SAFETY: reading `CR4` at Ring 0 has no side effects.
+            unsafe {
+                core::arch::asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack, preserves_flags));
+            }
+            if cpu < snap.vals.len() {
+                snap.vals[cpu].store(cr4, Ordering::Release);
+            }
+        }
+        let snap = Cr4Snap {
+            vals: [const { AtomicU64::new(0) }; 64],
+        };
+        ipi::call_ref(smp::online_set(), &snap, capture_cr4);
+        let bsp = snap.vals[0].load(Ordering::Acquire) & POLICY_MASK;
+        if (bsp & CR4_MCE) == 0 {
+            return Err("hal.audit: BSP missing CR4.MCE");
+        }
+        if (bsp & CR4_DE) == 0 {
+            return Err("hal.audit: BSP missing CR4.DE");
+        }
+        for cpu in smp::online_set().iter() {
+            if cpu >= snap.vals.len() {
+                continue;
+            }
+            let got = snap.vals[cpu].load(Ordering::Acquire) & POLICY_MASK;
+            if (got & CR4_MCE) == 0 {
+                return Err("hal.audit: AP missing CR4.MCE");
+            }
+            if got != bsp {
+                return Err("hal.audit: AP CR4 policy differs from BSP");
+            }
+        }
+    }
+
     Ok(())
 }
 

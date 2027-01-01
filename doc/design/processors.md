@@ -31,6 +31,12 @@ fewer processors.
 
 ## Design decisions and invariants
 
+- **Unified x86-64 CPU policy (`kernel/arch/x86_64/cpu.rs`):** On x86-64, the
+  BSP computes a single `CpuPolicy` from CPUID (`CR0.MP|NE`, `CR4.DE|MCE|PGE|
+  OSFXSR|OSXMMEXCPT|SMEP|SMAP`, `EFER.SCE|NXE`, `PAT`, `SYSENTER` disable,
+  and `TrapEntryMode::IdtSwapgs` for future FRED extensibility) and enforces
+  it identically on both the BSP and every AP so machine checks (`#MC`) and
+  debug extensions never depend on firmware-inherited register state.
 - **`KPCR` and `PerCpu` layout:** Each CPU owns a contiguous block starting
   with Windows' `KPCR`/`KPRCB` (reached via `GS` on x86-64, `x18`/`TPIDR_EL1`
   on arm64) followed immediately by NK's private `PerCpu` (held-lock stack,
