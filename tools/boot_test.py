@@ -252,6 +252,24 @@ def _x86_cpu_args(tcg_no_smap=False):
     return ["-cpu", "max"]
 
 
+_AMD_IOMMU_DMA_REMAP = None
+
+
+def amd_iommu_supports_dma_remap():
+    """Return True if QEMU's `amd-iommu` exposes the `dma-remap` property (QEMU 10+)."""
+    global _AMD_IOMMU_DMA_REMAP
+    if _AMD_IOMMU_DMA_REMAP is None:
+        try:
+            out = subprocess.run(
+                ["qemu-system-x86_64", "-device", "amd-iommu,help"],
+                capture_output=True, text=True, timeout=5,
+            )
+            _AMD_IOMMU_DMA_REMAP = "dma-remap=" in (out.stdout + out.stderr)
+        except (OSError, subprocess.SubprocessError):
+            _AMD_IOMMU_DMA_REMAP = False
+    return _AMD_IOMMU_DMA_REMAP
+
+
 def qemu_command(arch, smp, interactive, disk=None, usb=None, usb_kbd=False, serial2=False,
                  nic=None, memory=None, no_i8042=False, vga=None, tcg_no_smap=False,
                  iommu=False):
@@ -270,8 +288,15 @@ def qemu_command(arch, smp, interactive, disk=None, usb=None, usb_kbd=False, ser
             machine_opts.append("kernel-irqchip=split")
         cmd = ["qemu-system-x86_64", "-machine", ",".join(machine_opts)] + _x86_cpu_args(tcg_no_smap)
         if iommu:
-            device = "amd-iommu" if iommu == "amd" else "intel-iommu"
-            cmd += ["-device", f"{device},intremap=on"]
+            if iommu == "amd":
+                dev_spec = (
+                    "amd-iommu,intremap=on,dma-remap=on"
+                    if amd_iommu_supports_dma_remap()
+                    else "amd-iommu,intremap=on"
+                )
+            else:
+                dev_spec = "intel-iommu,intremap=on"
+            cmd += ["-device", dev_spec]
     else:
         if no_i8042:
             raise ValueError("no_i8042 is supported on x86_64 only")
