@@ -1,0 +1,7 @@
+# Skipping wait_for_irp_completion allows a waiter on an IRP completion event
+# to return before Stage 2 IopCompleteRequest queues the completion APC.
+scenario: x86_64
+fails: thread.wake-at-dispatch
+file: kernel/kcore/wait.rs
+replace:         cur.wait_for_irp_completion(objects);
+with:         let _ = objects;

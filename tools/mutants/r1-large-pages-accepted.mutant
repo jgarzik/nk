@@ -1,0 +1,7 @@
+# NtAllocateVirtualMemory silently ignores MEM_LARGE_PAGES instead of failing
+# closed with STATUS_NOT_SUPPORTED.
+scenario: x86_64
+fails: mm.audit
+file: kernel/memory/vm.rs
+replace:     if (alloc_type & MEM_LARGE_PAGES) != 0 {
+with:     if false && (alloc_type & MEM_LARGE_PAGES) != 0 {

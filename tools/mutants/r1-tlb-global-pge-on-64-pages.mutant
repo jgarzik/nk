@@ -1,0 +1,7 @@
+# Lowering the kernel TLB flush threshold back to 32 forces 64-page cache-view
+# unmaps to toggle CR4.PGE and flush every global kernel TLB entry.
+scenario: x86_64
+fails: mm.audit
+file: kernel/arch/x86_64/mod.rs
+replace: const KERNEL_FULL_TLB_FLUSH_THRESHOLD: usize = 128;
+with: const KERNEL_FULL_TLB_FLUSH_THRESHOLD: usize = 32;

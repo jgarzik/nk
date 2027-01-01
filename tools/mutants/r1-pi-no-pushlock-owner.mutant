@@ -1,0 +1,7 @@
+# PushLock::lock fails to record its exclusive owner thread, breaking
+# transitive priority inheritance across contended PushLock chains.
+scenario: x86_64
+fails: ke.sync.audit
+file: kernel/executive/pushlock.rs
+replace:             .store(crate::kcore::thread::current_id(), Ordering::Release);
+with:             .store(0, Ordering::Release);

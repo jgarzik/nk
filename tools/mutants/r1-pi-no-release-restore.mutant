@@ -1,0 +1,7 @@
+# Releasing an exclusive PushLock omits pi_release_lock, leaving a formerly
+# boosted low-priority owner stuck at its donated priority after unlock.
+scenario: x86_64
+fails: ke.sync.audit
+file: kernel/executive/pushlock.rs
+replace:         crate::kcore::thread::pi_release_lock(self.lock.lock_ptr().addr());
+with:         let _ = self.lock.lock_ptr();

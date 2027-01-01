@@ -1,0 +1,7 @@
+# Blocking in a dispatcher wait while attached to a KQUEUE fails to release the
+# thread's concurrency slot, starving a waiting worker on MaximumCount=1 queues.
+scenario: x86_64
+fails: ke.sync.audit
+file: kernel/kcore/wait.rs
+replace:             let _queue_block = super::queue::BlockGuard::enter();
+with:             let _queue_block = ();

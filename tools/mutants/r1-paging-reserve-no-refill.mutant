@@ -1,0 +1,7 @@
+# Returning physical frames skips refilling PAGING_FRAME_RESERVE, leaving the
+# emergency paging reserve permanently depleted after an OOM draw.
+scenario: x86_64
+fails: mm.audit
+file: kernel/memory/pfn.rs
+replace:         if f.reserve_len < PAGING_FRAME_RESERVE
+with:         if false && f.reserve_len < PAGING_FRAME_RESERVE

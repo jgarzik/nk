@@ -478,4 +478,62 @@ mod tests {
         assert!(s.free.is_empty());
         assert_eq!(s.next, BASE);
     }
+
+    #[test]
+    fn three_way_coalesce_middle_split_and_no_alloc_buffer() {
+        let mut s = space(200);
+        // Pre-populate one free interval, then install a pre-allocated buffer
+        // via `install_free_buf` (exercising copy-over + no-alloc operations).
+        let p0 = s.take(1, PAGE).unwrap();
+        let p1 = s.take(1, PAGE).unwrap();
+        s.give_back(p0, 1);
+        s.install_free_buf(Vec::with_capacity(8));
+        assert_eq!(s.free.len(), 1);
+        assert_eq!(s.take_no_alloc(1, PAGE), Some(p0));
+        s.give_back_no_alloc(p1, 1);
+        s.give_back_no_alloc(p0, 1);
+        assert_eq!(s.next, BASE);
+
+        // Build three adjacent ranges [a, b, c] + pinned sentinel so freeing
+        // a, then c, then b exercises `(true, true)` 3-way coalescing.
+        let a = s.take_no_alloc(7, PAGE).unwrap(); // [0..8P)
+        let b = s.take_no_alloc(7, PAGE).unwrap(); // [8P..16P)
+        let c = s.take_no_alloc(15, PAGE).unwrap(); // [16P..32P)
+        let pin = s.take_no_alloc(1, PAGE).unwrap();
+        s.give_back_no_alloc(a, 7);
+        s.give_back_no_alloc(c, 15);
+        assert_eq!(s.free.len(), 2);
+        s.give_back_no_alloc(b, 7);
+        assert_eq!(s.free, alloc::vec![(a, 32)]);
+
+        // Request an aligned range right in the middle of `[a, a+32P)` to
+        // exercise `(true, true)` prefix+suffix split, then prefix-only split,
+        // plus skipping an interval too small or mis-aligned.
+        let mid = s.take_no_alloc(3, 0x1_0000).unwrap(); // aligned at BASE (0x0) -> suffix only
+        assert_eq!(mid, a);
+        // Now free list is [(BASE+4P, 28)]. Ask for 64 KiB aligned (BASE+16P):
+        // prefix `[BASE+4P, BASE+16P)` and suffix `[BASE+20P, BASE+32P)`.
+        let middle = s.take_no_alloc(3, 0x1_0000).unwrap();
+        assert_eq!(middle, BASE + 16 * PAGE);
+        assert_eq!(s.free.len(), 2);
+        // Prefix-only split: take the aligned tail `[BASE+8P, BASE+16P)` of
+        // `[BASE+4P, BASE+16P)` (leaving prefix `[BASE+4P, BASE+8P)`).
+        let aligned_end = s.take_no_alloc(7, 0x8000).unwrap();
+        assert_eq!(aligned_end, BASE + 8 * PAGE);
+        // Take the remaining prefix `[BASE+4P, BASE+8P)` and suffix `[BASE+20P, BASE+32P)`.
+        let tail = s.take_no_alloc(11, PAGE).unwrap();
+        assert_eq!(tail, BASE + 20 * PAGE);
+        let rem_prefix = s.take_no_alloc(3, PAGE).unwrap();
+        assert_eq!(rem_prefix, BASE + 4 * PAGE);
+        assert!(s.free.is_empty());
+        // Clean up everything and rewind `next`.
+        s.give_back_no_alloc(mid, 3);
+        s.give_back_no_alloc(middle, 3);
+        s.give_back_no_alloc(tail, 11);
+        s.give_back_no_alloc(aligned_end, 7);
+        s.give_back_no_alloc(rem_prefix, 3);
+        s.give_back_no_alloc(pin, 1);
+        assert!(s.free.is_empty());
+        assert_eq!(s.next, BASE);
+    }
 }

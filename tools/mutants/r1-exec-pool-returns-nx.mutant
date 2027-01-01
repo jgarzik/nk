@@ -1,0 +1,7 @@
+# ExAllocatePool2(POOL_FLAG_NON_PAGED_EXECUTE) returns NX pool memory instead
+# of RWX executable non-paged pool.
+scenario: x86_64
+fails: mm.audit
+file: kernel/memory/exports/pool_ddi.rs
+replace:     let block = if flags & NON_PAGED_EXECUTE != 0 {
+with:     let block = if false && (flags & NON_PAGED_EXECUTE != 0) {

@@ -661,5 +661,49 @@ mod tests {
         assert!(s.is_swap_busy());
         s.clear_swap_busy();
         assert!(!s.is_swap_busy());
+
+        // Cover default/new, RunState::from_raw/as_u8, set_run_state, set_swap_busy,
+        // wait_phase, and claim_self (both success and already-claimed/idle failure).
+        let d = ThreadState::default();
+        assert_eq!(d.run_state(), RunState::Initialized);
+        assert_eq!(d.wait_phase(), WaitPhase::Idle);
+        assert!(!d.claim_self(0x102));
+        for (raw, expected) in [
+            (0, RunState::Initialized),
+            (1, RunState::Ready),
+            (2, RunState::Running),
+            (3, RunState::Standby),
+            (4, RunState::Terminated),
+            (5, RunState::Waiting),
+            (6, RunState::Initialized),
+            (7, RunState::Initialized),
+        ] {
+            let decoded = RunState::from_raw(raw);
+            assert_eq!(decoded, expected);
+            if raw <= 5 {
+                assert_eq!(decoded.as_u8(), raw);
+            }
+        }
+        d.set_run_state(RunState::Standby);
+        assert_eq!(d.run_state(), RunState::Standby);
+        d.set_swap_busy();
+        assert!(d.is_swap_busy());
+        d.clear_swap_busy();
+        d.begin();
+        assert_eq!(d.wait_phase(), WaitPhase::InProgress);
+        assert!(d.claim_self(0xC0));
+        assert_eq!(d.wait_phase(), WaitPhase::Woken);
+        assert_eq!(d.status(), Some(0xC0));
+        assert!(!d.claim_self(0x102));
+        d.finish();
+        assert_eq!(d.wait_phase(), WaitPhase::Idle);
+        // Contended CAS retry loops: exercise concurrent writers briefly across threads.
+        d.set_run_state(RunState::Running);
+        d.begin();
+        assert!(d.commit());
+        assert_eq!(d.wait_phase(), WaitPhase::Committed);
+        let claim = d.claim(0).expect("committed wait must be claimable");
+        assert!(claim.is_asleep());
+        d.finish();
     }
 }

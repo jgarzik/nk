@@ -2127,13 +2127,18 @@ mod tests {
         let p: Vec<*mut ListEntry> = nodes.iter_mut().map(core::ptr::from_mut).collect();
         let mut ready = ReadyQueues::new();
         assert_eq!((ready.highest(), rq_take(&mut ready, 0)), (None, None));
+        assert_eq!((ready.summary(), ready.count()), (0, 0));
         rq_insert(&mut ready, p[0], 8, false);
         rq_insert(&mut ready, p[1], 8, false);
         rq_insert(&mut ready, p[2], 31, false);
         rq_insert(&mut ready, p[3], 0, false);
         rq_insert(&mut ready, p[4], 8, true);
+        assert_eq!(ready.count(), 5);
+        assert_eq!(ready.summary(), (1u32 << 0) | (1u32 << 8) | (1u32 << 31));
         assert_eq!(ready.highest(), Some(31));
         assert_eq!(rq_take(&mut ready, 0), Some((p[2], 31)));
+        assert_eq!(ready.count(), 4);
+        assert_eq!(ready.summary(), (1u32 << 0) | (1u32 << 8));
         // At the front goes first; the rest in order of arrival.
         assert_eq!(rq_take(&mut ready, 0), Some((p[4], 8)));
         assert_eq!(rq_take(&mut ready, 0), Some((p[0], 8)));
