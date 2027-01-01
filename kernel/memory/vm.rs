@@ -554,186 +554,182 @@ fn allocate_vm(
         alignment
     };
 
-    // Declared before `inner` so Rust's LIFO drop order always releases
-    // `space.lock()` before dropping any retained section reference.
-    let mut _held_sec_ref: Option<crate::object::object::ObRef<super::section::Section>> = None;
-    let mut inner = space.lock();
-    if inner.is_closing() {
-        return Err(nk_ntabi::nt_err!(STATUS_PROCESS_IS_TERMINATING));
-    }
+    const MAX_COMMIT_GROW_RETRIES: usize = 8;
+    for _ in 0..MAX_COMMIT_GROW_RETRIES {
+        // Declared before `inner` so Rust's LIFO drop order always releases
+        // `space.lock()` before dropping any retained section reference.
+        let mut _held_sec_ref: Option<crate::object::object::ObRef<super::section::Section>> = None;
+        let mut inner = space.lock();
+        if inner.is_closing() {
+            return Err(nk_ntabi::nt_err!(STATUS_PROCESS_IS_TERMINATING));
+        }
 
-    if do_reset {
-        if req_base == 0 {
-            return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER_2));
-        }
-        let start = page_down(req_base);
-        let end = page_up(
-            req_base
-                .checked_add(req_size)
-                .ok_or(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER_4))?,
-        )
-        .ok_or(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER_4))?;
-        let Some(vad) = inner.vad_containing(start) else {
-            return Err(nk_ntabi::nt_err!(STATUS_MEMORY_NOT_ALLOCATED));
-        };
-        if end > vad.end {
-            return Err(nk_ntabi::nt_err!(STATUS_MEMORY_NOT_ALLOCATED));
-        }
-        return Ok((start, end - start));
-    }
-
-    // Commit-only on an already-reserved VAD (when `req_base != 0` and `!do_reserve`).
-    if do_commit && !do_reserve && req_base != 0 {
-        let start = page_down(req_base);
-        let end = page_up(
-            req_base
-                .checked_add(req_size)
-                .ok_or(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER_4))?,
-        )
-        .ok_or(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER_4))?;
-        if start < MIN_USER_VA || end > USER_PROBE_VA || start >= end {
-            return Err(nk_ntabi::nt_err!(STATUS_CONFLICTING_ADDRESSES));
-        }
-        let Some(&vad) = inner.vad_containing(start) else {
-            return Err(nk_ntabi::nt_err!(STATUS_CONFLICTING_ADDRESSES));
-        };
-        if end > vad.end {
-            return Err(nk_ntabi::nt_err!(STATUS_CONFLICTING_ADDRESSES));
-        }
-        // Reject `MEM_COMMIT` on image views and non-`SEC_RESERVE` mapped views (`M-14`).
-        // For `SEC_RESERVE` pagefile views, commit the backing section pages
-        // *outside* `space.lock()` so disk paging I/O and `section::reap()`
-        // never run while holding `PassiveRank::AddressSpace`.
-        if let VadKind::Mapped {
-            offset, is_image, ..
-        } = vad.kind
-        {
-            let Some(sec_ref) = inner.section_ref_of(vad.start) else {
-                return Err(nk_ntabi::nt_err!(STATUS_CONFLICTING_ADDRESSES));
+        if do_reset {
+            if req_base == 0 {
+                return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER_2));
+            }
+            let start = page_down(req_base);
+            let end = page_up(
+                req_base
+                    .checked_add(req_size)
+                    .ok_or(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER_4))?,
+            )
+            .ok_or(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER_4))?;
+            let Some(vad) = inner.vad_containing(start) else {
+                return Err(nk_ntabi::nt_err!(STATUS_MEMORY_NOT_ALLOCATED));
             };
-            if is_image || !super::view::is_reserve_section(&sec_ref) {
-                drop(inner);
-                drop(sec_ref);
-                return Err(nk_ntabi::nt_err!(STATUS_CONFLICTING_ADDRESSES));
+            if end > vad.end {
+                return Err(nk_ntabi::nt_err!(STATUS_MEMORY_NOT_ALLOCATED));
             }
-            let vad_start = vad.start;
-            let vad_end = vad.end;
-            let vad_gen = vad.generation;
-            drop(inner);
-            let mut commit_va = start;
-            while commit_va < end {
-                let sec_page = (offset + (commit_va - vad_start)) / PAGE_SIZE as u64;
-                match super::view::section_commit_page(&sec_ref, sec_page) {
-                    Ok(()) => {}
-                    Err(e) if e == nk_ntabi::nt_err!(STATUS_NOT_SUPPORTED) => {}
-                    Err(st) => {
-                        drop(sec_ref);
-                        return Err(st);
-                    }
-                }
-                commit_va += PAGE_SIZE as u64;
-            }
-            // Keep `sec_ref` alive across `space.lock()` so `has_same_section`
-            // compares live `ObRef` identity (`ObRef::ptr_eq`) with no ABA on
-            // recycled section addresses. `_held_sec_ref` drops after `inner`.
-            let held = _held_sec_ref.insert(sec_ref);
-            inner = space.lock();
-            if inner.is_closing() {
-                return Err(nk_ntabi::nt_err!(STATUS_PROCESS_IS_TERMINATING));
-            }
-            let Some(&rechecked) = inner.vad_containing(start) else {
-                return Err(nk_ntabi::nt_err!(STATUS_CONFLICTING_ADDRESSES));
-            };
-            if end > rechecked.end
-                || rechecked.start != vad_start
-                || rechecked.end != vad_end
-                || rechecked.generation != vad_gen
-                || !matches!(
-                    rechecked.kind,
-                    VadKind::Mapped {
-                        offset: o,
-                        is_image: false,
-                        ..
-                    } if o == offset
-                )
-                || !inner.has_same_section(rechecked.start, held)
-            {
-                return Err(nk_ntabi::nt_err!(STATUS_CONFLICTING_ADDRESSES));
-            }
-        }
-        let Some(&vad) = inner.vad_containing(start) else {
-            return Err(nk_ntabi::nt_err!(STATUS_CONFLICTING_ADDRESSES));
-        };
-        let total_pages = (end - start) / PAGE_SIZE as u64;
-        // O(1) lazy whole-VAD commit when committing an entire untouched reserved private VAD.
-        if matches!(vad.kind, VadKind::Private)
-            && !vad.default_committed
-            && vad.committed_pages == 0
-            && start == vad.start
-            && end == vad.end
-        {
-            if !inner.try_charge_commit(total_pages) {
-                return Err(nk_ntabi::nt_err!(STATUS_COMMITMENT_LIMIT));
-            }
-            inner.commit_whole_vad(start, protect, total_pages);
             return Ok((start, end - start));
         }
 
-        // Charge global commit BEFORE allocating any intermediate page tables (`M-01`).
-        let to_charge = if matches!(vad.kind, VadKind::Private) {
-            let already = count_committed_in_vad(&inner, vad, start, end);
-            total_pages.saturating_sub(already)
-        } else {
-            0
-        };
-        if to_charge > 0 && !inner.try_charge_commit(to_charge) {
-            return Err(nk_ntabi::nt_err!(STATUS_COMMITMENT_LIMIT));
-        }
-
-        // Pre-allocate intermediate page tables for `[start, end)` before
-        // mutating any leaf PTE so an OOM cannot leave a partial commit or
-        // wipe already-committed resident pages.
-        let mut pt_va = start;
-        while pt_va < end {
-            if inner.ensure_pt(pt_va).is_err() {
-                inner.uncharge_commit(to_charge);
-                inner.prune_empty_tables(start, pt_va, false);
-                return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
+        // Commit-only on an already-reserved VAD (when `req_base != 0` and `!do_reserve`).
+        if do_commit && !do_reserve && req_base != 0 {
+            let start = page_down(req_base);
+            let end = page_up(
+                req_base
+                    .checked_add(req_size)
+                    .ok_or(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER_4))?,
+            )
+            .ok_or(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER_4))?;
+            if start < MIN_USER_VA || end > USER_PROBE_VA || start >= end {
+                return Err(nk_ntabi::nt_err!(STATUS_CONFLICTING_ADDRESSES));
             }
-            let next_pt = (pt_va & !0x1F_FFFF).saturating_add(0x20_0000);
-            pt_va = next_pt.min(end);
-        }
-        let mut newly_committed = 0u64;
-        let mut flushed = false;
-        let mut va = start;
-        while va < end {
-            let raw = inner.read_pte(va);
-            if !is_page_committed(vad, raw) {
-                let sw_pte = match vad.kind {
-                    VadKind::Private => UserSwPte::DemandZero { mm_prot }.encode(),
-                    VadKind::Mapped { .. } => UserSwPte::Prototype {
-                        proto_va: 0,
-                        mm_prot,
-                    }
-                    .encode(),
+            let Some(&vad) = inner.vad_containing(start) else {
+                return Err(nk_ntabi::nt_err!(STATUS_CONFLICTING_ADDRESSES));
+            };
+            if end > vad.end {
+                return Err(nk_ntabi::nt_err!(STATUS_CONFLICTING_ADDRESSES));
+            }
+            // Reject `MEM_COMMIT` on image views and non-`SEC_RESERVE` mapped views (`M-14`).
+            // For `SEC_RESERVE` pagefile views, commit the backing section pages
+            // *outside* `space.lock()` so disk paging I/O and `section::reap()`
+            // never run while holding `PassiveRank::AddressSpace`.
+            if let VadKind::Mapped {
+                offset, is_image, ..
+            } = vad.kind
+            {
+                let Some(sec_ref) = inner.section_ref_of(vad.start) else {
+                    return Err(nk_ntabi::nt_err!(STATUS_CONFLICTING_ADDRESSES));
                 };
-                if inner.write_pte(va, sw_pte).is_err() {
-                    inner.uncharge_commit(to_charge.saturating_sub(newly_committed));
-                    inner.add_vad_committed_pages(start, newly_committed);
-                    if flushed && va > start {
-                        arch::flush_tlb_range(
-                            start,
-                            crate::rt::usize_from_u64((va - start) / PAGE_SIZE as u64),
-                        );
+                if is_image || !super::view::is_reserve_section(&sec_ref) {
+                    drop(inner);
+                    drop(sec_ref);
+                    return Err(nk_ntabi::nt_err!(STATUS_CONFLICTING_ADDRESSES));
+                }
+                let vad_start = vad.start;
+                let vad_end = vad.end;
+                let vad_gen = vad.generation;
+                drop(inner);
+                let mut commit_va = start;
+                while commit_va < end {
+                    let sec_page = (offset + (commit_va - vad_start)) / PAGE_SIZE as u64;
+                    match super::view::section_commit_page(&sec_ref, sec_page) {
+                        Ok(()) => {}
+                        Err(e) if e == nk_ntabi::nt_err!(STATUS_NOT_SUPPORTED) => {}
+                        Err(st) => {
+                            drop(sec_ref);
+                            return Err(st);
+                        }
                     }
+                    commit_va += PAGE_SIZE as u64;
+                }
+                // Keep `sec_ref` alive across `space.lock()` so `has_same_section`
+                // compares live `ObRef` identity (`ObRef::ptr_eq`) with no ABA on
+                // recycled section addresses. `_held_sec_ref` drops after `inner`.
+                let held = _held_sec_ref.insert(sec_ref);
+                inner = space.lock();
+                if inner.is_closing() {
+                    return Err(nk_ntabi::nt_err!(STATUS_PROCESS_IS_TERMINATING));
+                }
+                let Some(&rechecked) = inner.vad_containing(start) else {
+                    return Err(nk_ntabi::nt_err!(STATUS_CONFLICTING_ADDRESSES));
+                };
+                if end > rechecked.end
+                    || rechecked.start != vad_start
+                    || rechecked.end != vad_end
+                    || rechecked.generation != vad_gen
+                    || !matches!(
+                        rechecked.kind,
+                        VadKind::Mapped {
+                            offset: o,
+                            is_image: false,
+                            ..
+                        } if o == offset
+                    )
+                    || !inner.has_same_section(rechecked.start, held)
+                {
+                    return Err(nk_ntabi::nt_err!(STATUS_CONFLICTING_ADDRESSES));
+                }
+            }
+            let Some(&vad) = inner.vad_containing(start) else {
+                return Err(nk_ntabi::nt_err!(STATUS_CONFLICTING_ADDRESSES));
+            };
+            let total_pages = (end - start) / PAGE_SIZE as u64;
+            // O(1) lazy whole-VAD commit when committing an entire untouched reserved private VAD.
+            if matches!(vad.kind, VadKind::Private)
+                && !vad.default_committed
+                && vad.committed_pages == 0
+                && start == vad.start
+                && end == vad.end
+            {
+                if !inner.try_charge_commit(total_pages) {
+                    drop(inner);
+                    drop(_held_sec_ref);
+                    if super::grow_commit_for(total_pages) {
+                        continue;
+                    }
+                    return Err(nk_ntabi::nt_err!(STATUS_COMMITMENT_LIMIT));
+                }
+                inner.commit_whole_vad(start, protect, total_pages);
+                return Ok((start, end - start));
+            }
+
+            // Charge global commit BEFORE allocating any intermediate page tables (`M-01`).
+            let to_charge = if matches!(vad.kind, VadKind::Private) {
+                let already = count_committed_in_vad(&inner, vad, start, end);
+                total_pages.saturating_sub(already)
+            } else {
+                0
+            };
+            if to_charge > 0 && !inner.try_charge_commit(to_charge) {
+                drop(inner);
+                drop(_held_sec_ref);
+                if super::grow_commit_for(to_charge) {
+                    continue;
+                }
+                return Err(nk_ntabi::nt_err!(STATUS_COMMITMENT_LIMIT));
+            }
+
+            // Pre-allocate intermediate page tables for `[start, end)` before
+            // mutating any leaf PTE so an OOM cannot leave a partial commit or
+            // wipe already-committed resident pages.
+            let mut pt_va = start;
+            while pt_va < end {
+                if inner.ensure_pt(pt_va).is_err() {
+                    inner.uncharge_commit(to_charge);
+                    inner.prune_empty_tables(start, pt_va, false);
                     return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
                 }
-                newly_committed += 1;
-            } else {
-                // Already committed: Windows updates its protection to `protect`.
-                match protect_one_page(&mut inner, vad, va, mm_prot) {
-                    Ok((_, need_flush)) => flushed |= need_flush,
-                    Err(st) => {
+                let next_pt = (pt_va & !0x1F_FFFF).saturating_add(0x20_0000);
+                pt_va = next_pt.min(end);
+            }
+            let mut newly_committed = 0u64;
+            let mut flushed = false;
+            let mut va = start;
+            while va < end {
+                let raw = inner.read_pte(va);
+                if !is_page_committed(vad, raw) {
+                    let sw_pte = match vad.kind {
+                        VadKind::Private => UserSwPte::DemandZero { mm_prot }.encode(),
+                        VadKind::Mapped { .. } => UserSwPte::Prototype {
+                            proto_va: 0,
+                            mm_prot,
+                        }
+                        .encode(),
+                    };
+                    if inner.write_pte(va, sw_pte).is_err() {
                         inner.uncharge_commit(to_charge.saturating_sub(newly_committed));
                         inner.add_vad_committed_pages(start, newly_committed);
                         if flushed && va > start {
@@ -742,98 +738,121 @@ fn allocate_vm(
                                 crate::rt::usize_from_u64((va - start) / PAGE_SIZE as u64),
                             );
                         }
-                        return Err(st);
+                        return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
+                    }
+                    newly_committed += 1;
+                } else {
+                    // Already committed: Windows updates its protection to `protect`.
+                    match protect_one_page(&mut inner, vad, va, mm_prot) {
+                        Ok((_, need_flush)) => flushed |= need_flush,
+                        Err(st) => {
+                            inner.uncharge_commit(to_charge.saturating_sub(newly_committed));
+                            inner.add_vad_committed_pages(start, newly_committed);
+                            if flushed && va > start {
+                                arch::flush_tlb_range(
+                                    start,
+                                    crate::rt::usize_from_u64((va - start) / PAGE_SIZE as u64),
+                                );
+                            }
+                            return Err(st);
+                        }
                     }
                 }
+                va += PAGE_SIZE as u64;
             }
-            va += PAGE_SIZE as u64;
+            if newly_committed < to_charge {
+                inner.uncharge_commit(to_charge - newly_committed);
+            }
+            inner.add_vad_committed_pages(start, newly_committed);
+            if flushed {
+                arch::flush_tlb_range(
+                    start,
+                    crate::rt::usize_from_u64((end - start) / PAGE_SIZE as u64),
+                );
+            }
+            return Ok((start, end - start));
         }
-        if newly_committed < to_charge {
-            inner.uncharge_commit(to_charge - newly_committed);
-        }
-        inner.add_vad_committed_pages(start, newly_committed);
-        if flushed {
-            arch::flush_tlb_range(
-                start,
-                crate::rt::usize_from_u64((end - start) / PAGE_SIZE as u64),
-            );
-        }
-        return Ok((start, end - start));
-    }
 
-    // Reserve a brand-new VAD (with optional lazy immediate commit).
-    // Note: Windows treats `MEM_COMMIT` with `BaseAddress == 0` as `MEM_RESERVE | MEM_COMMIT`.
-    if inner.vad_len() >= MAX_VADS_PER_PROCESS {
-        return Err(nk_ntabi::nt_err!(STATUS_COMMITMENT_LIMIT));
-    }
-    let (start, size) = if req_base == 0 {
-        let size = page_up(req_size).ok_or(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER_4))?;
-        let top_down = (alloc_type & MEM_TOP_DOWN) != 0;
-        let Some(base) = inner.vad_find_gap(size, align, top_down, min_va, max_va) else {
-            return Err(nk_ntabi::nt_err!(STATUS_NO_MEMORY));
+        // Reserve a brand-new VAD (with optional lazy immediate commit).
+        // Note: Windows treats `MEM_COMMIT` with `BaseAddress == 0` as `MEM_RESERVE | MEM_COMMIT`.
+        if inner.vad_len() >= MAX_VADS_PER_PROCESS {
+            return Err(nk_ntabi::nt_err!(STATUS_COMMITMENT_LIMIT));
+        }
+        let (start, size) = if req_base == 0 {
+            let size = page_up(req_size).ok_or(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER_4))?;
+            let top_down = (alloc_type & MEM_TOP_DOWN) != 0;
+            let Some(base) = inner.vad_find_gap(size, align, top_down, min_va, max_va) else {
+                return Err(nk_ntabi::nt_err!(STATUS_NO_MEMORY));
+            };
+            (base, size)
+        } else {
+            let start = gran_down(req_base);
+            let raw_end = req_base
+                .checked_add(req_size)
+                .ok_or(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER_4))?;
+            let end = page_up(raw_end).ok_or(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER_4))?;
+            if start < MIN_USER_VA || end > USER_PROBE_VA || start >= end {
+                return Err(nk_ntabi::nt_err!(STATUS_CONFLICTING_ADDRESSES));
+            }
+            if inner.vad_overlaps(start, end) {
+                return Err(nk_ntabi::nt_err!(STATUS_CONFLICTING_ADDRESSES));
+            }
+            (start, end - start)
         };
-        (base, size)
-    } else {
-        let start = gran_down(req_base);
-        let raw_end = req_base
-            .checked_add(req_size)
-            .ok_or(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER_4))?;
-        let end = page_up(raw_end).ok_or(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER_4))?;
-        if start < MIN_USER_VA || end > USER_PROBE_VA || start >= end {
-            return Err(nk_ntabi::nt_err!(STATUS_CONFLICTING_ADDRESSES));
-        }
-        if inner.vad_overlaps(start, end) {
-            return Err(nk_ntabi::nt_err!(STATUS_CONFLICTING_ADDRESSES));
-        }
-        (start, end - start)
-    };
-    let end = start + size;
-    let pages = size / PAGE_SIZE as u64;
+        let end = start + size;
+        let pages = size / PAGE_SIZE as u64;
 
-    // Enforce global commit limit BEFORE inserting the VAD; untouched pages
-    // stay lazy (`default_committed: do_commit`) with zero eager page tables (`M-01`).
-    if do_commit && !inner.try_charge_commit(pages) {
-        return Err(nk_ntabi::nt_err!(STATUS_COMMITMENT_LIMIT));
-    }
+        // Enforce global commit limit BEFORE inserting the VAD; untouched pages
+        // stay lazy (`default_committed: do_commit`) with zero eager page tables (`M-01`).
+        if do_commit && !inner.try_charge_commit(pages) {
+            drop(inner);
+            drop(_held_sec_ref);
+            if super::grow_commit_for(pages) {
+                continue;
+            }
+            return Err(nk_ntabi::nt_err!(STATUS_COMMITMENT_LIMIT));
+        }
 
-    let vad = Vad {
-        start,
-        end,
-        protect,
-        kind: VadKind::Private,
-        committed_pages: if do_commit { pages } else { 0 },
-        write_watch: do_write_watch,
-        default_committed: do_commit,
-        generation: 0,
-    };
-    let ww_bitmap = if do_write_watch {
-        match super::space::WriteWatchBitmap::try_new(start, end) {
-            Ok(bm) => Some(bm),
-            Err(st) => {
-                if do_commit {
-                    inner.uncharge_commit(pages);
+        let vad = Vad {
+            start,
+            end,
+            protect,
+            kind: VadKind::Private,
+            committed_pages: if do_commit { pages } else { 0 },
+            write_watch: do_write_watch,
+            default_committed: do_commit,
+            generation: 0,
+        };
+        let ww_bitmap = if do_write_watch {
+            match super::space::WriteWatchBitmap::try_new(start, end) {
+                Ok(bm) => Some(bm),
+                Err(st) => {
+                    if do_commit {
+                        inner.uncharge_commit(pages);
+                    }
+                    return Err(st);
                 }
-                return Err(st);
             }
-        }
-    } else {
-        None
-    };
-    if let Err(e) = inner.insert_private(vad) {
-        if do_commit {
-            inner.uncharge_commit(pages);
-        }
-        return Err(match e {
-            crate::lib::memory::vad::VadError::NoMemory => {
-                nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES)
+        } else {
+            None
+        };
+        if let Err(e) = inner.insert_private(vad) {
+            if do_commit {
+                inner.uncharge_commit(pages);
             }
-            _ => nk_ntabi::nt_err!(STATUS_CONFLICTING_ADDRESSES),
-        });
+            return Err(match e {
+                crate::lib::memory::vad::VadError::NoMemory => {
+                    nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES)
+                }
+                _ => nk_ntabi::nt_err!(STATUS_CONFLICTING_ADDRESSES),
+            });
+        }
+        if let Some(bm) = ww_bitmap {
+            inner.write_watch.insert(start, bm);
+        }
+        return Ok((start, size));
     }
-    if let Some(bm) = ww_bitmap {
-        inner.write_watch.insert(start, bm);
-    }
-    Ok((start, size))
+    Err(nk_ntabi::nt_err!(STATUS_COMMITMENT_LIMIT))
 }
 
 /// Kernel-internal private VM allocation in the currently attached process.
@@ -2130,10 +2149,17 @@ pub(crate) fn pin_user_pages(
 }
 
 /// Attempt Windows-style automatic user stack growth after a `PAGE_GUARD`
-/// fault at `page` inside `vad`. Returns `Some(UserFault::Resolved)` if stack
-/// grew transparently, `Some(UserFault::StackOverflow)` if the stack hit its
-/// bottom limit, or `None` if `page` is not inside the current thread's stack.
-fn try_grow_user_stack(page: u64, vad: Vad, inner: &mut AddressSpaceInner) -> Option<UserFault> {
+/// fault at `page` inside `vad`, consuming `inner` so the next guard page can
+/// drop `AddressSpace` lock and grow the paging file if commit is exhausted.
+/// Returns `Some(UserFault::Resolved)` if stack grew transparently,
+/// `Some(UserFault::StackOverflow)` if the stack hit its bottom limit, or
+/// `None` if `page` is not inside the current thread's stack.
+fn try_grow_user_stack(
+    space: &AddressSpace,
+    page: u64,
+    vad: Vad,
+    mut inner: crate::executive::pushlock::WriteGuard<'_, AddressSpaceInner>,
+) -> Option<UserFault> {
     let me = thread::CurrentThread::get()?.ptr();
     // SAFETY: `me` is the running thread.
     let teb = unsafe { thread::object_field!(me, thread_layout::TEB, u64).read() };
@@ -2166,28 +2192,48 @@ fn try_grow_user_stack(page: u64, vad: Vad, inner: &mut AddressSpaceInner) -> Op
         }
     };
 
-    let stack_base = read_u64(inner, TEB_STACK_BASE)?;
-    let stack_limit = read_u64(inner, TEB_STACK_LIMIT)?;
-    let dealloc = read_u64(inner, TEB_DEALLOCATION_STACK)?;
+    let stack_base = read_u64(&inner, TEB_STACK_BASE)?;
+    let stack_limit = read_u64(&inner, TEB_STACK_LIMIT)?;
+    let dealloc = read_u64(&inner, TEB_DEALLOCATION_STACK)?;
     if dealloc == 0 || page < dealloc || page >= stack_base {
         return None;
     }
     if page < stack_limit {
-        write_u64(inner, TEB_STACK_LIMIT, page);
+        write_u64(&inner, TEB_STACK_LIMIT, page);
     }
     // Leave at least one page above `dealloc` so the final page triggers
     // `STATUS_STACK_OVERFLOW` before running off the bottom of the stack VAD.
     let next_guard = page.checked_sub(PAGE_SIZE as u64)?;
     if next_guard >= dealloc + PAGE_SIZE as u64 && vad.contains(next_guard) {
-        if !is_page_committed(vad, inner.read_pte(next_guard)) && inner.try_charge_commit(1) {
+        if !is_page_committed(vad, inner.read_pte(next_guard)) {
             let dz = UserSwPte::DemandZero {
                 mm_prot: MM_PROT_READWRITE | MM_PROT_GUARD,
             }
             .encode();
-            if inner.write_pte(next_guard, dz).is_ok() {
-                inner.add_vad_committed_pages(next_guard, 1);
+            if inner.try_charge_commit(1) {
+                if inner.write_pte(next_guard, dz).is_ok() {
+                    inner.add_vad_committed_pages(next_guard, 1);
+                } else {
+                    inner.uncharge_commit(1);
+                }
             } else {
-                inner.uncharge_commit(1);
+                drop(inner);
+                if super::grow_commit_for(1) {
+                    let mut relocked = space.lock();
+                    if !relocked.is_closing()
+                        && let Some(&cur_vad) = relocked.vad_containing(next_guard)
+                        && cur_vad.start == vad.start
+                        && cur_vad.generation == vad.generation
+                        && !is_page_committed(cur_vad, relocked.read_pte(next_guard))
+                        && relocked.try_charge_commit(1)
+                    {
+                        if relocked.write_pte(next_guard, dz).is_ok() {
+                            relocked.add_vad_committed_pages(next_guard, 1);
+                        } else {
+                            relocked.uncharge_commit(1);
+                        }
+                    }
+                }
             }
         }
         Some(UserFault::Resolved)
@@ -2386,7 +2432,7 @@ fn resolve_in_space(
                 frame.into_pa();
                 arch::mapping_sync();
                 if allow_stack_growth
-                    && let Some(outcome) = try_grow_user_stack(page, vad, &mut inner)
+                    && let Some(outcome) = try_grow_user_stack(space, page, vad, inner)
                 {
                     return outcome;
                 }
@@ -2497,7 +2543,7 @@ fn resolve_in_space(
             arch::mapping_sync();
             if is_guard {
                 if allow_stack_growth
-                    && let Some(outcome) = try_grow_user_stack(page, vad, &mut inner)
+                    && let Some(outcome) = try_grow_user_stack(space, page, vad, inner)
                 {
                     return outcome;
                 }
@@ -2580,7 +2626,8 @@ fn resolve_in_space(
                 return UserFault::InPageError(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
             }
             arch::flush_tlb_page(page);
-            if allow_stack_growth && let Some(outcome) = try_grow_user_stack(page, vad, &mut inner)
+            if allow_stack_growth
+                && let Some(outcome) = try_grow_user_stack(space, page, vad, inner)
             {
                 return outcome;
             }

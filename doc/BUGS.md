@@ -154,17 +154,6 @@ was not found, and NK accepts every value.
 
 ## Executive and object manager
 
-### Commit-limit charges do not trigger paging-file growth
-
-Swap-slot exhaustion dynamically extends paging files up to `max_pages`
-(`kernel/memory/pagefile.rs`), but `commit_limit()` (`kernel/memory/mod.rs`)
-sums physical RAM and the paging files' current size, and
-`try_charge_commit()` refuses charges above that limit without extending a
-paging file first (Ring 1). Because `vm.rs` and `view.rs` call
-`try_charge_commit()` while holding `AddressSpace` or control-area push locks,
-closing this requires dropping MM locks (or pre-extending at `PASSIVE_LEVEL`
-with no locks held) and retrying the charge.
-
 ### Kernel-mode waits on some handles are refused
 
 `object::event::waitable_dispatcher` answers for the types Windows was

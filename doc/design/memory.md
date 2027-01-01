@@ -113,9 +113,15 @@ Later user fault (memory::vm)
 - **Fault-protected user copy:** Kernel reads/writes of user memory use one
   assembly fixup leaf (`memory::user::copy`); faults return an error without
   invoking SEH unwinding.
-- **Lock order:** `AddressSpaceSwap` -> `AddressSpace` -> `Pagefiles` -> `Pfn`
-  ([LOCKING.md](../LOCKING.md)). `PAGEFILES` is never held across
-  `AddressSpace::lock` or file I/O.
+- **Lock order and commit-limit growth:** `AddressSpaceSwap` -> `AddressSpace`
+  -> `Pagefiles` -> `Pfn` ([LOCKING.md](../LOCKING.md)). `PAGEFILES` is never
+  held across `AddressSpace::lock` or file I/O. When a virtual commit charge
+  exceeds `total_usable_frames() + pagefile::total_pages()` while paging files
+  still have headroom below `max_pages`, callers (`vm.rs`, `view.rs`) drop held
+  MM locks at `PASSIVE_LEVEL` (with APCs enabled and no ranked passive locks
+  held), call `pagefile::grow_for_commit` (sharing `ExtendGuard` / halving /
+  backoff / `EXTEND_DONE` with swap-slot growth), re-acquire locks, re-validate
+  VAD/generation/section state, and retry with a bounded attempt cap.
 
 ## Departures from Windows
 

@@ -82,6 +82,11 @@ pub(crate) fn commit_limit() -> u64 {
     total_usable_frames().saturating_add(pagefile::total_pages())
 }
 
+/// Current system-wide committed page count in 4 KiB pages.
+pub(crate) fn committed_pages() -> u64 {
+    GLOBAL_COMMITTED_PAGES.load(Ordering::Acquire)
+}
+
 /// Atomically charge `pages` against the global commit limit; returns `false`
 /// (leaving the charge unchanged) if the request would exceed [`commit_limit`].
 pub(crate) fn try_charge_commit(pages: u64) -> bool {
@@ -107,6 +112,46 @@ pub(crate) fn try_charge_commit(pages: u64) -> bool {
             Err(actual) => cur = actual,
         }
     }
+}
+
+/// Attempt to extend active paging files to cover a commit charge of `pages`.
+/// Must be called at `PASSIVE_LEVEL` with APCs enabled and no NK passive locks
+/// held. Returns `false` immediately without touching disk if the deficit
+/// exceeds the configured `max_pages` headroom across all paging files.
+pub(crate) fn grow_commit_for(pages: u64) -> bool {
+    if pages == 0 {
+        return true;
+    }
+    let Some(needed_total) = committed_pages().checked_add(pages) else {
+        return false;
+    };
+    let deficit = needed_total.saturating_sub(commit_limit());
+    if deficit == 0 {
+        return true;
+    }
+    if deficit > pagefile::max_growable_pages() {
+        return false;
+    }
+    pagefile::grow_for_commit(deficit)
+}
+
+/// Charge `pages` against the global commit limit, extending paging files at
+/// `PASSIVE_LEVEL` (with no passive locks held) and retrying up to 8 times if
+/// the current commit limit is exceeded.
+pub(crate) fn try_charge_commit_or_grow(pages: u64) -> bool {
+    const MAX_COMMIT_GROW_RETRIES: usize = 8;
+    if try_charge_commit(pages) {
+        return true;
+    }
+    for _ in 0..MAX_COMMIT_GROW_RETRIES {
+        if !grow_commit_for(pages) {
+            return false;
+        }
+        if try_charge_commit(pages) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Release `pages` previously charged via [`try_charge_commit`].

@@ -983,6 +983,158 @@ fn pagefile_proof() -> Result<(), &'static str> {
             let _ = zw::ZwClose(sec_h);
             memory::pfn::check()?;
         }
+
+        // Round 4 (Ring 1): Commit-limit charges past current RAM + pagefile
+        // size dynamically extend the paging file up to `PF_MAX` across
+        // new-VAD commit, existing-VAD commit, and `SEC_COMMIT` section
+        // creation/extension, and still fail with `STATUS_COMMITMENT_LIMIT`
+        // once `PF_MAX` is reached.
+        {
+            use nk_ntabi::mm::{SEC_COMMIT, SECTION_ALL_ACCESS};
+            let commit_baseline = memory::committed_pages();
+
+            // 4a. `MEM_RESERVE | MEM_COMMIT` past current `commit_limit()`.
+            let pf_before = memory::pagefile::total_pages();
+            let headroom = memory::commit_limit().saturating_sub(memory::committed_pages());
+            let mut b1: *mut c_void = core::ptr::null_mut();
+            let mut s1 = usize::try_from((headroom + 64) * memory::PAGE_SIZE as u64)
+                .map_err(|_| "commit-grow size overflow")?;
+            // SAFETY: attached to user process; kernel pointers to out params.
+            let st1 = unsafe {
+                zw::ZwAllocateVirtualMemory(
+                    nk_ntabi::ob::Handle::from_raw(cur),
+                    &raw mut b1,
+                    0,
+                    &raw mut s1,
+                    MEM_RESERVE | MEM_COMMIT,
+                    PAGE_READWRITE,
+                )
+            };
+            if st1 != STATUS_SUCCESS || b1.is_null() {
+                return Err("MEM_RESERVE|MEM_COMMIT past commit_limit did not grow pagefile");
+            }
+            if memory::pagefile::total_pages() <= pf_before {
+                let mut z = 0usize;
+                // SAFETY: valid user allocation.
+                let _ = unsafe {
+                    zw::ZwFreeVirtualMemory(
+                        nk_ntabi::ob::Handle::from_raw(cur),
+                        &raw mut b1,
+                        &raw mut z,
+                        MEM_RELEASE,
+                    )
+                };
+                return Err("MEM_RESERVE|MEM_COMMIT succeeded without growing pagefile");
+            }
+            let mut z1 = 0usize;
+            // SAFETY: release allocation `b1`.
+            let _ = unsafe {
+                zw::ZwFreeVirtualMemory(
+                    nk_ntabi::ob::Handle::from_raw(cur),
+                    &raw mut b1,
+                    &raw mut z1,
+                    MEM_RELEASE,
+                )
+            };
+
+            // 4b. Commit an existing `MEM_RESERVE` VAD past new `commit_limit()`.
+            let pf_before2 = memory::pagefile::total_pages();
+            let headroom2 = memory::commit_limit().saturating_sub(memory::committed_pages());
+            let mut b2: *mut c_void = core::ptr::null_mut();
+            let mut s2 = usize::try_from((headroom2 + 64) * memory::PAGE_SIZE as u64)
+                .map_err(|_| "commit-grow size2 overflow")?;
+            // SAFETY: reserve VAD.
+            let st_r2 = unsafe {
+                zw::ZwAllocateVirtualMemory(
+                    nk_ntabi::ob::Handle::from_raw(cur),
+                    &raw mut b2,
+                    0,
+                    &raw mut s2,
+                    MEM_RESERVE,
+                    PAGE_READWRITE,
+                )
+            };
+            if st_r2 != STATUS_SUCCESS || b2.is_null() {
+                return Err("MEM_RESERVE for commit-growth test failed");
+            }
+            // SAFETY: commit existing reserved VAD past current commit_limit.
+            let st_c2 = unsafe {
+                zw::ZwAllocateVirtualMemory(
+                    nk_ntabi::ob::Handle::from_raw(cur),
+                    &raw mut b2,
+                    0,
+                    &raw mut s2,
+                    MEM_COMMIT,
+                    PAGE_READWRITE,
+                )
+            };
+            let mut z2 = 0usize;
+            // SAFETY: release allocation `b2`.
+            let _ = unsafe {
+                zw::ZwFreeVirtualMemory(
+                    nk_ntabi::ob::Handle::from_raw(cur),
+                    &raw mut b2,
+                    &raw mut z2,
+                    MEM_RELEASE,
+                )
+            };
+            if st_c2 != STATUS_SUCCESS || memory::pagefile::total_pages() <= pf_before2 {
+                return Err("existing-VAD MEM_COMMIT past commit_limit did not grow pagefile");
+            }
+
+            // 4c. `ZwCreateSection(SEC_COMMIT)` + `ZwExtendSection` crossing `commit_limit()`.
+            let pf_before3 = memory::pagefile::total_pages();
+            let headroom3 = memory::commit_limit().saturating_sub(memory::committed_pages());
+            let mut sec_h2 = nk_ntabi::ob::Handle::NULL;
+            let init_sec_sz = (headroom3 * memory::PAGE_SIZE as u64) as i64;
+            // SAFETY: kernel-mode ZwCreateSection.
+            let st_s2 = unsafe {
+                zw::ZwCreateSection(
+                    &raw mut sec_h2,
+                    SECTION_ALL_ACCESS,
+                    core::ptr::null(),
+                    &raw const init_sec_sz,
+                    PAGE_READWRITE,
+                    SEC_COMMIT,
+                    nk_ntabi::ob::Handle::NULL,
+                )
+            };
+            if st_s2 != STATUS_SUCCESS || sec_h2.is_null() {
+                return Err("ZwCreateSection at headroom failed");
+            }
+            let mut ext_sz = ((headroom3 + 16) * memory::PAGE_SIZE as u64) as i64;
+            // SAFETY: kernel-mode ZwExtendSection crossing commit_limit.
+            let st_ext = unsafe { zw::ZwExtendSection(sec_h2, &raw mut ext_sz) };
+            let _ = zw::ZwClose(sec_h2);
+            if st_ext != STATUS_SUCCESS || memory::pagefile::total_pages() <= pf_before3 {
+                return Err("ZwExtendSection past commit_limit did not grow pagefile");
+            }
+
+            // 4d. Requesting beyond `RAM + PF_MAX` still fails with `STATUS_COMMITMENT_LIMIT`.
+            let max_headroom = memory::total_usable_frames()
+                .saturating_add(PF_MAX as u64 / memory::PAGE_SIZE as u64)
+                .saturating_sub(memory::committed_pages());
+            let mut b3: *mut c_void = core::ptr::null_mut();
+            let mut s3 = usize::try_from((max_headroom + 64) * memory::PAGE_SIZE as u64)
+                .map_err(|_| "commit-limit overflow")?;
+            // SAFETY: expected to fail with STATUS_COMMITMENT_LIMIT.
+            let st_over = unsafe {
+                zw::ZwAllocateVirtualMemory(
+                    nk_ntabi::ob::Handle::from_raw(cur),
+                    &raw mut b3,
+                    0,
+                    &raw mut s3,
+                    MEM_RESERVE | MEM_COMMIT,
+                    PAGE_READWRITE,
+                )
+            };
+            if st_over != STATUS_COMMITMENT_LIMIT {
+                return Err("allocation past RAM+PF_MAX did not return STATUS_COMMITMENT_LIMIT");
+            }
+            if memory::committed_pages() != commit_baseline {
+                return Err("commit-growth round leaked global commit charge");
+            }
+        }
         Ok(())
     });
 

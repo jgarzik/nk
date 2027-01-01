@@ -159,7 +159,7 @@ impl PagefileBacking {
                 Action::Missing => return Ok(None),
                 Action::AllocZero => {
                     let charge_on_commit = (self.alloc_attrs & SEC_RESERVE) != 0;
-                    if charge_on_commit && !super::try_charge_commit(1) {
+                    if charge_on_commit && !super::try_charge_commit_or_grow(1) {
                         return Err(nk_ntabi::nt_err!(STATUS_COMMITMENT_LIMIT));
                     }
                     let Some(owned) = OwnedFrame::alloc() else {
@@ -796,7 +796,7 @@ pub(crate) fn create_pagefile_section_from_bytes(
         return Err(nk_ntabi::nt_err!(STATUS_SECTION_TOO_BIG));
     }
     let npages = size / PAGE_SIZE as u64;
-    if !super::try_charge_commit(npages) {
+    if !super::try_charge_commit_or_grow(npages) {
         return Err(nk_ntabi::nt_err!(STATUS_COMMITMENT_LIMIT));
     }
     let ca = match section::create_backing_control_area(size, 0, false) {
@@ -806,7 +806,7 @@ pub(crate) fn create_pagefile_section_from_bytes(
             return Err(st);
         }
     };
-    let backing = PoolArc::try_new(
+    let backing = match PoolArc::try_new(
         u32::from_le_bytes(*b"MmPb"),
         PagefileBacking {
             ca: Some(ca),
@@ -815,7 +815,13 @@ pub(crate) fn create_pagefile_section_from_bytes(
             protect,
             alloc_attrs: SEC_COMMIT,
         },
-    )?;
+    ) {
+        Ok(b) => b,
+        Err(e) => {
+            super::uncharge_commit(npages);
+            return Err(e);
+        }
+    };
     for idx in 0..npages {
         let pa = match backing.share_page(idx, true) {
             Ok(Some(pa)) => pa,
@@ -859,7 +865,7 @@ fn create_pagefile_section_named(
     }
     let charge = if committed {
         let pages = size / PAGE_SIZE as u64;
-        if !super::try_charge_commit(pages) {
+        if !super::try_charge_commit_or_grow(pages) {
             return Err(nk_ntabi::nt_err!(STATUS_COMMITMENT_LIMIT));
         }
         pages
@@ -874,7 +880,7 @@ fn create_pagefile_section_named(
         }
     };
     let alloc_attrs = if committed { SEC_COMMIT } else { SEC_RESERVE };
-    let backing = PoolArc::try_new(
+    let backing = match PoolArc::try_new(
         u32::from_le_bytes(*b"MmPb"),
         PagefileBacking {
             ca: Some(ca),
@@ -883,7 +889,13 @@ fn create_pagefile_section_named(
             protect,
             alloc_attrs,
         },
-    )?;
+    ) {
+        Ok(b) => b,
+        Err(e) => {
+            super::uncharge_commit(charge);
+            return Err(e);
+        }
+    };
     section::create_user_section(size, None, None, UserSection::Pagefile(backing), leaf_name)
 }
 
@@ -3052,26 +3064,47 @@ pub(super) fn extend_section_core(
             if new_aligned > USER_PROBE_VA {
                 return Err(nk_ntabi::nt_err!(STATUS_SECTION_TOO_BIG));
             }
+            const MAX_COMMIT_GROW_RETRIES: usize = 8;
             let grown = {
-                let mut g = pfn::lock();
-                let cur = pf.max_size.get(&g);
-                if new_aligned <= cur {
-                    Err(cur)
-                } else {
-                    let delta_pages = if (pf.alloc_attrs & SEC_RESERVE) == 0 {
-                        let dp = (new_aligned - cur) / PAGE_SIZE as u64;
-                        if !super::try_charge_commit(dp) {
-                            return Err(nk_ntabi::nt_err!(STATUS_COMMITMENT_LIMIT));
+                let mut outcome = None;
+                for _ in 0..MAX_COMMIT_GROW_RETRIES {
+                    let retry_deficit = {
+                        let mut g = pfn::lock();
+                        let cur = pf.max_size.get(&g);
+                        if new_aligned <= cur {
+                            outcome = Some(Err(cur));
+                            None
+                        } else {
+                            if (pf.alloc_attrs & SEC_RESERVE) == 0 {
+                                let dp = (new_aligned - cur) / PAGE_SIZE as u64;
+                                if !super::try_charge_commit(dp) {
+                                    Some(dp)
+                                } else {
+                                    pf.max_size.set_release(&mut g, new_aligned);
+                                    pf.committed_charge.update(&mut g, |c| c + dp);
+                                    outcome = Some(Ok(()));
+                                    None
+                                }
+                            } else {
+                                pf.max_size.set_release(&mut g, new_aligned);
+                                outcome = Some(Ok(()));
+                                None
+                            }
                         }
-                        dp
-                    } else {
-                        0
                     };
-                    pf.max_size.set_release(&mut g, new_aligned);
-                    if delta_pages != 0 {
-                        pf.committed_charge.update(&mut g, |c| c + delta_pages);
+                    if outcome.is_some() {
+                        break;
                     }
-                    Ok(())
+                    let Some(dp) = retry_deficit else {
+                        break;
+                    };
+                    if !super::grow_commit_for(dp) {
+                        return Err(nk_ntabi::nt_err!(STATUS_COMMITMENT_LIMIT));
+                    }
+                }
+                match outcome {
+                    Some(v) => v,
+                    None => return Err(nk_ntabi::nt_err!(STATUS_COMMITMENT_LIMIT)),
                 }
             };
             match grown {
