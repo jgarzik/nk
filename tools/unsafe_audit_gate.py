@@ -130,7 +130,7 @@ TCB_CATEGORIES = frozenset(
 )
 EXPORT_BOUNDARY_FILE_RE = re.compile(r"^kernel/[^/]+/exports(?:/[^/]+)?\.rs$")
 EXPORT_DEF_ENTRY_RE = re.compile(
-    r"^\s*(?:impl|partial)\s+(?P<kind>\S+)\s+(?P<sym>\S+)\s*=>\s*(?P<rhs>\S+)"
+    r"^\s*(?:arch\([^)]+\)\s+)?(?:impl|partial)\s+(?P<kind>\S+)\s+(?P<sym>\S+)\s*=>\s*(?P<rhs>\S+)"
 )
 EXPORT_ALLOWED_TARGET_RE = re.compile(
     r"^(?:[a-z0-9_]+::exports::[A-Za-z0-9_]+|(?:arch|export|syscall)::[A-Za-z0-9_:]+)$"

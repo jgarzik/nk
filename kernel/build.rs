@@ -38,10 +38,15 @@ fn generate_export_table(out_dir: &std::path::Path) {
     let manifest_dir = PathBuf::from(
         std::env::var_os("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR"),
     );
+    let arch = std::env::var("CARGO_CFG_TARGET_ARCH").expect("cargo sets CARGO_CFG_TARGET_ARCH");
     let defs_dir = manifest_dir.join("export").join("defs");
     println!("cargo:rerun-if-changed={}", defs_dir.display());
-    let paths = nk_export::generate_from_dir(&defs_dir, &out_dir.join("export_table.rs"))
-        .unwrap_or_else(|e| panic!("failed to generate kernel export table: {e}"));
+    let paths = nk_export::generate_from_dir_for_arch(
+        &defs_dir,
+        &out_dir.join("export_table.rs"),
+        Some(&arch),
+    )
+    .unwrap_or_else(|e| panic!("failed to generate kernel export table: {e}"));
     for path in paths {
         println!("cargo:rerun-if-changed={}", path.display());
     }

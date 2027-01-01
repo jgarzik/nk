@@ -202,11 +202,6 @@ read too, and what Windows returns for them measured. No boot scenario has
 a bias: the arithmetic is unit-tested (`lib/executive/timezone.rs`), and
 that each routine uses it is not.
 
-### `KfLowerIrql` is exported on x86-64
-
-Only the arm64 kernel exports it by that name. An export definition
-(`kernel/export/defs/`) cannot say that it is for one architecture.
-
 ### Transacted registry changes take effect at once
 
 `NtCreateKeyTransacted` and `NtOpenKeyTransacted(Ex)` check the
