@@ -237,13 +237,10 @@ pub(crate) fn query(buffer: Option<&mut [u8; SYSTEM_BOOT_ENTROPY_INFORMATION_SIZ
             );
         }
     }
-    for i in 0..SYSTEM_BOOT_ENTROPY_INFORMATION_SIZE {
-        let byte = head.wrapping_add(i);
-        // SAFETY: `head` points to the loader-allocated `BOOT_ENTROPY_LDR_RESULT`
-        // block which this call exclusively owns; volatile write prevents
-        // dead-store elimination.
-        unsafe { byte.write_volatile(0) };
-    }
+    // SAFETY: `head` points to the loader-allocated `BOOT_ENTROPY_LDR_RESULT`
+    // block which this call exclusively owns; volatile writes prevent
+    // dead-store elimination.
+    unsafe { crate::memory::io::wipe_volatile(head, SYSTEM_BOOT_ENTROPY_INFORMATION_SIZE) };
     let pages = size_of::<BOOT_ENTROPY_LDR_RESULT>().div_ceil(crate::memory::PAGE_SIZE);
     crate::memory::map::set_direct_writable_range(
         crate::memory::direct_to_phys(head.addr()),

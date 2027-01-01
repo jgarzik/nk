@@ -555,8 +555,14 @@ pub(crate) fn dump_stack_trace(prefix: &str) {
     let mut printed = 0usize;
     let mut p = start;
     while p + 8 <= end && printed < 12 {
-        // SAFETY: `p` is 8-byte aligned within the live kernel stack.
-        let word = unsafe { (p as *const u64).read_volatile() };
+        let mut raw = [0u8; 8];
+        // SAFETY: `fault_copy` stops cleanly if `p` reaches the end of the stack.
+        if unsafe { crate::arch::seh::fault_copy(raw.as_mut_ptr(), p as *const u8, raw.len()) }
+            .is_err()
+        {
+            break;
+        }
+        let word = u64::from_le_bytes(raw);
         if word >= 0xFFFF_8000_0000_0000
             && let Some(m) = crate::loader::module_containing(word)
         {
@@ -688,7 +694,7 @@ unsafe fn dump_fatal_stack() {
     while p + 8 <= end && printed < MOST {
         // SAFETY: `p` is 8-byte aligned within the live stack, below its top, and
         // per caller contract all other CPUs are stopped.
-        let word = unsafe { (p as *const u64).read_volatile() };
+        let word = unsafe { core::ptr::read(p as *const u64) };
         if word >= 0xFFFF_8000_0000_0000
             // SAFETY: per caller contract, all other CPUs are stopped.
             && let Some(loc) = unsafe { crate::loader::try_locate_code_fatal(word) }

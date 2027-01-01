@@ -702,6 +702,19 @@ impl Drop for IoMapping {
     }
 }
 
+/// Zero `len` bytes starting at `ptr` using volatile writes so the compiler
+/// cannot dead-store-eliminate sensitive-buffer wiping (e.g. boot entropy).
+///
+/// # Safety
+/// `[ptr, ptr + len)` must be valid, writable RAM exclusively owned by the
+/// caller for the duration of the wipe.
+pub(crate) unsafe fn wipe_volatile(ptr: *mut u8, len: usize) {
+    for i in 0..len {
+        // SAFETY: per caller contract `[ptr, ptr + len)` is exclusively owned writable RAM.
+        unsafe { ptr.wrapping_add(i).write_volatile(0) };
+    }
+}
+
 pub(super) fn map_io_space(
     physical_address: i64,
     number_of_bytes: usize,

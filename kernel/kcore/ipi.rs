@@ -14,7 +14,8 @@
 use super::{Rank, SpinLock, irql, pcr, seh, smp, time};
 pub(super) use crate::arch;
 use crate::lib::kcore::{CachePadded, micros_to_counter, topology::CpuSet};
-use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use core::cell::UnsafeCell;
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use nk_ntabi::ke::{KIPI_BROADCAST_WORKER, MAXIMUM_GROUPS};
 
 /// Number of 64-bit words required to index all `MAX_CPUS` processors.
@@ -244,16 +245,32 @@ pub(crate) fn shootdown_tlb(targets: CpuSet, va: u64, pages: usize) {
 pub(crate) type Routine = fn(argument: usize);
 
 /// Witness token held while broadcasting an interprocessor call; serializes
-/// writes to [`ROUTINE`], [`ARGUMENT`], and [`PENDING`].
+/// writes to [`PAYLOAD`] and [`PENDING`].
 struct IpiCaller;
+
+/// Generic-IPI call descriptor stored inside [`IpiPayload`].
+#[derive(Clone, Copy)]
+struct IpiCall {
+    routine: Option<unsafe fn(usize)>,
+    argument: usize,
+}
+
+/// Cross-CPU generic-IPI payload `(routine, argument)` written strictly under
+/// [`CALL`] before publishing [`PENDING`] (`Release`) and read strictly after
+/// observing [`PENDING`] (`Acquire`) before clearing it.
+struct IpiPayload(UnsafeCell<IpiCall>);
+
+// SAFETY: `CALL` serializes every writer and waits for all target CPUs to
+// clear `PENDING` before releasing `CALL`, so no concurrent read/write occurs.
+unsafe impl Sync for IpiPayload {}
 
 /// Serialises calls (padded onto its own cache line away from per-CPU acks).
 static CALL: CachePadded<SpinLock<IpiCaller>> =
     CachePadded::new(SpinLock::new(Rank::Ipi, IpiCaller));
-// ATOMIC(protocol(IPI and Cross-CPU Barriers)): IPI target routine published before setting PENDING flags
-static ROUTINE: AtomicPtr<()> = AtomicPtr::new(core::ptr::null_mut());
-// ATOMIC(protocol(IPI and Cross-CPU Barriers)): IPI target argument published before setting PENDING flags
-static ARGUMENT: AtomicUsize = AtomicUsize::new(0);
+static PAYLOAD: IpiPayload = IpiPayload(UnsafeCell::new(IpiCall {
+    routine: None,
+    argument: 0,
+}));
 /// Per-CPU pending IPI flag, each on its own 64-byte cache line so target CPUs
 /// acknowledge with a plain Release store without contending on a shared word.
 // ATOMIC(protocol(IPI and Cross-CPU Barriers)): per-CPU pending IPI flag synchronized Release/Acquire
@@ -274,12 +291,13 @@ fn interrupt(_: u32) {
     if !slot.load(Ordering::Acquire) {
         return;
     }
-    let routine = ROUTINE.load(Ordering::Acquire);
-    // SAFETY: the only values stored are `unsafe fn(usize)` routines, and one
-    // is stored with `ARGUMENT` before any `PENDING` flag is set.
-    let routine: unsafe fn(usize) = unsafe { core::mem::transmute(routine) };
-    // SAFETY: `CALL` keeps `ARGUMENT` valid until this CPU clears its `PENDING` flag.
-    unsafe { routine(ARGUMENT.load(Ordering::Acquire)) };
+    // SAFETY: `IpiCaller::run` wrote `PAYLOAD` before setting `PENDING[me]`
+    // (`Release`), and holds `CALL` until `PENDING[me]` is cleared below.
+    let call = unsafe { *PAYLOAD.0.get() };
+    if let Some(routine) = call.routine {
+        // SAFETY: `CALL` keeps `argument` valid until this CPU clears its `PENDING` flag.
+        unsafe { routine(call.argument) };
+    }
     slot.store(false, Ordering::Release);
 }
 
@@ -299,8 +317,14 @@ impl IpiCaller {
         let all_others = online.without(me);
         let others = processors.intersection(online).without(me);
         if !others.is_empty() {
-            ROUTINE.store(routine as *mut (), Ordering::Release);
-            ARGUMENT.store(argument, Ordering::Release);
+            // SAFETY: `&mut self` proves `CALL` is held and every prior target
+            // cleared its `PENDING` flag before the previous call returned.
+            unsafe {
+                *PAYLOAD.0.get() = IpiCall {
+                    routine: Some(routine),
+                    argument,
+                };
+            }
             for number in others.iter() {
                 PENDING[number].store(true, Ordering::Release);
             }
