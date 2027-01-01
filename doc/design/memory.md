@@ -61,11 +61,27 @@ Later user fault (memory::vm)
   reclaimed `Standby` control areas defer-free outside the PFN lock.
   `MEM_WRITE_WATCH` VADs pre-allocate their bitmap at reservation so faults
   and trims record writes in O(1) without allocation.
+- **Allocator scaling and paging reserves:** Single-frame allocations and frees
+  use 16 cache-padded per-CPU magazines (`FRAME_MAGS`, capacity 32, batch
+  refill/spill 16) that refill from or spill to `PFN` without nesting locks.
+  `PFN` retains a 32-frame emergency `PAGING_FRAME_RESERVE` refilled first on
+  frame return for paging-path I/O under memory pressure. Demand-zero 4 KiB
+  zeroing (`fault.rs`, `vm.rs`) and COW 4 KiB copies (`vm.rs`, pinned via
+  `FramePin::of_present` into `OwnedFrame::alloc_unzeroed`) run outside both
+  `pfn::lock()` and `space.lock()`.
 - **Non-paged kernel pool:** All pool allocations stay non-paged (even when
-  `PagedPool` is requested). The arena mutates headers and guard bytes via
-  raw pointers rather than holding `&mut [u8]` over live allocations,
-  preventing aliasing UB with drivers. Free blocks are binned by size, so the
-  cost of an allocation does not grow with the number of live blocks; their
+  `PagedPool` is requested). Small allocations (`< PAGE_SIZE - 64`) route to 16
+  cache-padded per-CPU shards (`SHARDS`, 512 KiB arenas allocated unlocked)
+  with a lock-free arena-to-shard directory (`ARENA_BASES`/`ARENA_SHARDS`) so
+  cross-CPU frees lock only the owning shard. Large allocations (`>= PAGE_SIZE
+  - 64`) use a separate `LARGE_POOL` lock whose physical frames are allocated,
+  zeroed, and freed outside `LARGE_POOL`. A static 16 x 1 KiB `PAGING_RESERVE`
+  backs `irp::alloc_for_paging` so swap-out and modified-page writeout IRPs
+  succeed even when general pool is exhausted. The arena mutates headers and
+  guard bytes via raw pointers rather than holding `&mut [u8]` over live
+  allocations, preventing aliasing UB with drivers. Free blocks are binned by
+  size, so the cost of an allocation does not grow with the number of live
+  blocks; their
   links are in the block header, never in memory a driver was given. Callers
   allocate exclusively through RAII `PoolBox`, `PoolBlock`, `PoolArc`, and
   `PoolVec`.

@@ -509,13 +509,32 @@ pub(crate) fn init(info: &BootInfo) -> Result<(), &'static str> {
     pfn::init(bitmap, layout.nframes)
 }
 
+fn alloc_frames_unzeroed_opt(count: usize, within: Option<&Within>) -> Option<Pa> {
+    if count == 1 && within.is_none() {
+        return pfn::take_single_cached().map(Pfn::pa);
+    }
+    let first = pfn::take(&mut pfn::lock(), PageCount::from_usize(count), within);
+    let pfn = match first {
+        Some(pfn) => pfn,
+        None => {
+            pfn::drain_frame_caches();
+            pfn::take(&mut pfn::lock(), PageCount::from_usize(count), within)?
+        }
+    };
+    Some(pfn.pa())
+}
+
 fn alloc_frames_opt(count: usize, within: Option<&Within>) -> Option<Pa> {
-    let pfn = pfn::take(&mut pfn::lock(), PageCount::from_usize(count), within)?;
-    let pa = pfn.pa();
+    let pa = alloc_frames_unzeroed_opt(count, within)?;
     // SAFETY: the allocator just gave us exclusive ownership of these
     // frames, and the direct map covers all RAM.
     unsafe { core::ptr::write_bytes(phys_to_virt(pa), 0, count * PAGE_SIZE) };
     Some(pa)
+}
+
+/// Allocate `count` contiguous, unzeroed frames. Contents are unspecified.
+pub(in crate::memory) fn alloc_frames_unzeroed(count: usize) -> Option<Pa> {
+    alloc_frames_unzeroed_opt(count, None)
 }
 
 /// Allocate `count` contiguous, zeroed frames. Returns the physical address.
@@ -574,6 +593,10 @@ pub(crate) fn direct_map_bytes() -> u64 {
 /// [`alloc_frames`] or [`alloc_frames_within`] with no remaining references,
 /// page-table mappings, or DMA accesses.
 pub(in crate::memory) unsafe fn free_frames(pa: Pa, count: usize) {
+    if count == 1 {
+        pfn::free_single_cached(pa.pfn());
+        return;
+    }
     pfn::give_back(&mut pfn::lock(), pa.pfn(), PageCount::from_usize(count));
 }
 
@@ -611,6 +634,12 @@ impl OwnedFrame {
     /// Allocate one zeroed physical frame.
     pub(crate) fn alloc() -> Option<Self> {
         alloc_frames(1).map(|pa| Self { pa })
+    }
+
+    /// Allocate one unzeroed physical frame (for callers that immediately
+    /// overwrite all 4096 bytes, such as COW page copies).
+    pub(crate) fn alloc_unzeroed() -> Option<Self> {
+        alloc_frames_unzeroed(1).map(|pa| Self { pa })
     }
 
     /// Allocate one zeroed physical frame within `within`.
@@ -860,9 +889,13 @@ pub(crate) fn physical_memory() -> (u64, u64, u64) {
 }
 
 pub(crate) fn free_frame_count() -> u64 {
-    pfn::lock()
-        .as_ref()
-        .map_or(0, |f| f.bitmap.free_frames().raw())
+    let mut g = pfn::lock();
+    let Some(f) = g.as_ref() else {
+        return 0;
+    };
+    let bm = f.bitmap.free_frames().raw();
+    let res = pfn::reserve_frame_count(&mut g);
+    bm + res + pfn::cached_frame_count()
 }
 
 /// Windows `PHYSICAL_MEMORY_RANGE` returned by [`MmGetPhysicalMemoryRanges`].

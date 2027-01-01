@@ -2336,25 +2336,28 @@ fn resolve_in_space(
             return UserFault::Resolved;
         }
         // Copy-on-Write break on write fault to a COW-marked valid page.
+        // Pin the source frame, drop `space.lock()`, allocate an unzeroed
+        // replacement frame and copy 4 KiB unlocked, then re-lock and verify
+        // the PTE was unchanged before installing the private copy.
         if access == Access::Write && (raw & arch_pt.cow_bit()) != 0 {
-            let old_pa = arch_pt.addr(raw);
-            let charge_cow = matches!(vad.kind, VadKind::Mapped { .. })
-                && super::view::is_shared_frame(&inner, vad, page, old_pa);
-            if charge_cow && !inner.try_charge_commit(1) {
-                drop(inner);
-                if super::grow_commit_for(1) {
-                    return UserFault::Resolved;
-                }
-                return UserFault::InPageError(nk_ntabi::nt_err!(STATUS_COMMITMENT_LIMIT));
-            }
-            let Some(new_frame) = OwnedFrame::alloc() else {
-                if charge_cow {
-                    inner.uncharge_commit(1);
-                }
+            let old_mm = user_hw_to_mm(false, executable, true);
+            let new_mm = mm_break_cow(old_mm);
+            let Some((hw_prot, _)) = mm_to_user_hw(new_mm) else {
+                return UserFault::AccessViolation;
+            };
+            let Ok(Some((old_pin, old_pa))) =
+                super::pfn::FramePin::of_present(&inner, page, false, false)
+            else {
+                return UserFault::Resolved;
+            };
+            drop(inner);
+            let Some(new_frame) = OwnedFrame::alloc_unzeroed() else {
+                drop(old_pin);
                 return UserFault::InPageError(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
             };
             let new_pa = new_frame.pa();
-            // SAFETY: both `old_pa` and `new_pa` are valid 4 KiB frames in the direct map.
+            // SAFETY: `old_pin` keeps `old_pa` pinned and `new_frame` is uniquely owned;
+            // both are valid 4 KiB frames in the direct map.
             unsafe {
                 core::ptr::copy_nonoverlapping(
                     phys_to_virt(old_pa),
@@ -2362,16 +2365,30 @@ fn resolve_in_space(
                     PAGE_SIZE,
                 );
             }
-            let old_mm = user_hw_to_mm(false, executable, true);
-            let new_mm = mm_break_cow(old_mm);
-            let Some((hw_prot, _)) = mm_to_user_hw(new_mm) else {
-                if charge_cow {
-                    inner.uncharge_commit(1);
-                }
-                return UserFault::AccessViolation;
-            };
             if executable {
                 arch::sync_icache(phys_to_virt(new_pa).addr(), PAGE_SIZE);
+            }
+            let mut inner = space.lock();
+            if inner.read_pte(page) != raw {
+                drop(inner);
+                drop(old_pin);
+                return UserFault::Resolved;
+            }
+            let Some(vad) = inner.vad_containing(page).copied() else {
+                drop(inner);
+                drop(old_pin);
+                return UserFault::Resolved;
+            };
+            let charge_cow = matches!(vad.kind, VadKind::Mapped { .. })
+                && super::view::is_shared_frame(&inner, vad, page, old_pa);
+            if charge_cow && !inner.try_charge_commit(1) {
+                drop(inner);
+                drop(old_pin);
+                drop(new_frame);
+                if super::grow_commit_for(1) {
+                    return UserFault::Resolved;
+                }
+                return UserFault::InPageError(nk_ntabi::nt_err!(STATUS_COMMITMENT_LIMIT));
             }
             let new_pte = valid_user_pte(new_pa, hw_prot, false);
             match inner.replace_pte_bbm(page, new_pte) {
@@ -2387,12 +2404,15 @@ fn resolve_in_space(
                     if charge_cow {
                         inner.uncharge_commit(1);
                     }
+                    drop(inner);
+                    drop(old_pin);
                     return UserFault::InPageError(nk_ntabi::nt_err!(
                         STATUS_INSUFFICIENT_RESOURCES
                     ));
                 }
             }
-            // Release old frame ownership per VAD kind.
+            // Release old frame ownership per VAD kind; `old_pin` is dropped
+            // after `inner` so any deferred release/writer kick runs unlocked.
             match vad.kind {
                 // SAFETY: physical frames are unmapped and no longer referenced.
                 VadKind::Private => unsafe { super::free_private_user_frame(old_pa) },
@@ -2401,6 +2421,8 @@ fn resolve_in_space(
                     super::view::cow_released_frame(&inner, vad, page, old_pa);
                 },
             }
+            drop(inner);
+            drop(old_pin);
             return UserFault::Resolved;
         }
         return UserFault::AccessViolation;
@@ -2436,13 +2458,32 @@ fn resolve_in_space(
             if mm_prot == MM_PROT_EMPTY || mm_prot == MM_PROT_NOACCESS {
                 return UserFault::AccessViolation;
             }
-            if mm_is_guard(mm_prot) {
+            let is_guard = mm_is_guard(mm_prot);
+            if !is_guard && !access_allowed(mm_prot, access) {
+                return UserFault::AccessViolation;
+            }
+            // Allocate and zero the 4 KiB frame OUTSIDE `space.lock()`, then
+            // re-lock and verify the PTE and VAD did not change under us.
+            drop(inner);
+            let Some(frame) = OwnedFrame::alloc() else {
+                return UserFault::InPageError(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
+            };
+            let mut inner = space.lock();
+            if inner.read_pte(page) != raw {
+                return UserFault::Resolved;
+            }
+            let Some(vad) = inner.vad_containing(page).copied() else {
+                return UserFault::Resolved;
+            };
+            if raw == 0
+                && (!matches!(vad.kind, VadKind::Private)
+                    || !vad.default_committed
+                    || win32_to_mm(vad.protect) != Some(mm_prot))
+            {
+                return UserFault::Resolved;
+            }
+            if is_guard {
                 let base_prot = mm_prot & !MM_PROT_GUARD;
-                let Some(frame) = OwnedFrame::alloc() else {
-                    return UserFault::InPageError(nk_ntabi::nt_err!(
-                        STATUS_INSUFFICIENT_RESOURCES
-                    ));
-                };
                 let eff_prot = if access == Access::Write && mm_is_cow(base_prot) {
                     mm_break_cow(base_prot)
                 } else {
@@ -2473,12 +2514,6 @@ fn resolve_in_space(
                 }
                 return UserFault::GuardViolation;
             }
-            if !access_allowed(mm_prot, access) {
-                return UserFault::AccessViolation;
-            }
-            let Some(frame) = OwnedFrame::alloc() else {
-                return UserFault::InPageError(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
-            };
             // Writing a demand-zero WRITECOPY page breaks CoW immediately.
             let eff_prot = if access == Access::Write && mm_is_cow(mm_prot) {
                 mm_break_cow(mm_prot)

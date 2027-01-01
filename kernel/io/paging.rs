@@ -50,7 +50,7 @@ unsafe fn send(
     let irp = if crate::testhooks::take_paging_fail() {
         core::ptr::null_mut()
     } else {
-        irp::alloc(device.stack_size())
+        irp::alloc_for_paging(device.stack_size())
     };
     // SAFETY: `irp` is null or freshly allocated by `irp::alloc`.
     let Some(view) = (unsafe { DrvIrp::try_from_driver(irp) }) else {

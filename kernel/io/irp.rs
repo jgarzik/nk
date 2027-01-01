@@ -1595,6 +1595,16 @@ pub(super) unsafe fn init(irp: *mut IRP, packet_size: u16, locations: i8, reset_
 /// does. Rejects `stack_size <= 0` or `>= i8::MAX` (since `CurrentLocation =
 /// stack_size + 1` must fit in `i8`).
 pub(crate) fn alloc(stack_size: i8) -> *mut IRP {
+    alloc_inner(stack_size, false)
+}
+
+/// Allocate an IRP for paging I/O (`io::paging`), falling back to the
+/// emergency paging-path pool reserve when general pool memory is exhausted.
+pub(crate) fn alloc_for_paging(stack_size: i8) -> *mut IRP {
+    alloc_inner(stack_size, true)
+}
+
+fn alloc_inner(stack_size: i8, allow_paging_reserve: bool) -> *mut IRP {
     if !(1..i8::MAX).contains(&stack_size) {
         return core::ptr::null_mut();
     }
@@ -1604,9 +1614,18 @@ pub(crate) fn alloc(stack_size: i8) -> *mut IRP {
     let (Ok(size_u16), Ok(loc_i8)) = (u16::try_from(size), i8::try_from(locations)) else {
         return core::ptr::null_mut();
     };
-    let Ok(mut block) = pool::PoolBlock::try_alloc_zeroed(size + size_of::<Private>(), TAG_IRP)
-    else {
-        return core::ptr::null_mut();
+    let total_bytes = size + size_of::<Private>();
+    let mut block = match pool::PoolBlock::try_alloc_zeroed(total_bytes, TAG_IRP) {
+        Ok(b) => b,
+        Err(_) if allow_paging_reserve => {
+            let raw = pool::alloc_paging_reserve_zeroed(total_bytes, TAG_IRP);
+            // SAFETY: `raw` is null or a fresh zeroed paging-reserve block freed via `pool::free`.
+            let Some(b) = (unsafe { pool::PoolBlock::adopt(raw) }) else {
+                return core::ptr::null_mut();
+            };
+            b
+        }
+        Err(_) => return core::ptr::null_mut(),
     };
     let irp = block.as_mut_ptr().cast::<IRP>();
     // SAFETY: `irp` is a fresh zeroed block large enough for `size` bytes of IRP + stack locations.

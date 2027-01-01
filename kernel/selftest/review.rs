@@ -7655,6 +7655,162 @@ fn mm_audit() -> Result<(), &'static str> {
         drop(proc_ref);
         single_res?;
     }
+
+    // Phase 5E (Audit Finding 3): emergency paging reserves (frame + pool) and
+    // parallel SMP sharded pool + per-CPU frame-magazine stress.
+    {
+        use crate::kcore::{smp, thread};
+        use crate::memory::{PAGE_SIZE, pfn, pool};
+        use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        // 1. Emergency paging frame reserve draw & automatic refill on free.
+        crate::testhooks::drain_frame_caches();
+        let res_before = crate::testhooks::paging_frame_reserve_len();
+        if res_before == 0 {
+            return Err("mm-audit: emergency paging frame reserve is empty");
+        }
+        let Some(rpa) = crate::testhooks::take_from_paging_reserve_only() else {
+            return Err("mm-audit: paging frame reserve draw failed");
+        };
+        if crate::testhooks::paging_frame_reserve_len() + 1 != res_before {
+            crate::testhooks::free_cached_frame(rpa);
+            return Err("mm-audit: paging frame reserve count did not decrement");
+        }
+        crate::testhooks::free_cached_frame(rpa);
+        crate::testhooks::drain_frame_caches();
+        if crate::testhooks::paging_frame_reserve_len() != res_before {
+            return Err("mm-audit: paging frame reserve did not refill on free");
+        }
+
+        // 2. Emergency paging pool reserve draw, metadata lookup, overrun/dup rejection, and free.
+        const RTAG: u32 = u32::from_le_bytes(*b"PgRv");
+        let usage_before = pool::usage();
+        let p1 = crate::testhooks::alloc_from_paging_reserve_only(256, RTAG);
+        let p2 = crate::testhooks::alloc_from_paging_reserve_only(1024, RTAG ^ 1);
+        if p1.is_null() || p2.is_null() {
+            return Err("mm-audit: paging pool reserve allocation failed");
+        }
+        if pool::info(p1.addr()) != Some((256, RTAG))
+            || pool::info(p2.addr()) != Some((1024, RTAG ^ 1))
+        {
+            return Err("mm-audit: paging pool reserve info mismatch");
+        }
+        // SAFETY: verify interior pointer rejection on reserve block.
+        if unsafe { pool::free(p1.wrapping_add(16)) } != Err(pool::PoolError::NotAllocated) {
+            return Err("mm-audit: paging pool reserve accepted interior free");
+        }
+        // SAFETY: `p1` and `p2` are uniquely owned reserve allocations.
+        let f1 = unsafe { pool::free(p1) };
+        // SAFETY: `p2` is a uniquely owned reserve allocation.
+        let f2 = unsafe { pool::free(p2) };
+        if f1 != Ok((256, RTAG)) || f2 != Ok((1024, RTAG ^ 1)) {
+            return Err("mm-audit: paging pool reserve free returned wrong size/tag");
+        }
+        // SAFETY: verify double-free rejection on reserve block.
+        if unsafe { pool::free(p1) } != Err(pool::PoolError::NotAllocated) {
+            return Err("mm-audit: paging pool reserve accepted double free");
+        }
+        if pool::usage() != usage_before {
+            return Err("mm-audit: paging pool reserve leaked usage");
+        }
+
+        // 3. Parallel SMP stress across sharded small pool and per-CPU frame magazines.
+        let mut online = [0usize; 16];
+        let mut n_online = 0usize;
+        for cpu in smp::online_set().iter() {
+            if n_online < online.len() {
+                online[n_online] = cpu;
+                n_online += 1;
+            }
+        }
+        let n_workers = n_online.clamp(2, 4);
+        let frames_plus_pool_before = crate::memory::free_frame_count() + pool::frames();
+        let pool_before = pool::usage_excluding_workers();
+        struct StressCtx {
+            failed: AtomicBool,
+            done: AtomicUsize,
+        }
+        fn stress_worker(arg: usize) {
+            const STAG: u32 = u32::from_le_bytes(*b"ShRd");
+            // SAFETY: `arg` points to stack-pinned `StressCtx` live until join.
+            let ctx = unsafe { &*(arg as *const StressCtx) };
+            let mut ptrs = [core::ptr::null_mut::<u8>(); 16];
+            for round in 0..16usize {
+                for (i, slot) in ptrs.iter_mut().enumerate() {
+                    let sz = 32 + ((round + i) % 8) * 48;
+                    let p = pool::alloc(sz, STAG);
+                    if p.is_null() {
+                        ctx.failed.store(true, Ordering::Release);
+                        break;
+                    }
+                    // SAFETY: freshly allocated `sz`-byte block.
+                    unsafe { core::ptr::write_bytes(p, (i as u8) ^ 0x5A, sz) };
+                    *slot = p;
+                }
+                for slot in &mut ptrs {
+                    let p = core::mem::replace(slot, core::ptr::null_mut());
+                    if !p.is_null() {
+                        // SAFETY: uniquely owned block allocated above.
+                        if unsafe { pool::free(p) }.is_err() {
+                            ctx.failed.store(true, Ordering::Release);
+                        }
+                    }
+                }
+                for _ in 0..8 {
+                    let Some(pa) = crate::testhooks::alloc_cached_frame() else {
+                        ctx.failed.store(true, Ordering::Release);
+                        break;
+                    };
+                    // SAFETY: uniquely owned 4 KiB frame in direct map.
+                    unsafe {
+                        crate::memory::phys_to_virt(pa).write(0xA5);
+                        crate::memory::phys_to_virt(pa)
+                            .add(PAGE_SIZE - 1)
+                            .write(0x5A);
+                    }
+                    crate::testhooks::free_cached_frame(pa);
+                }
+            }
+            ctx.done.fetch_add(1, Ordering::Release);
+        }
+        let sctx = StressCtx {
+            failed: AtomicBool::new(false),
+            done: AtomicUsize::new(0),
+        };
+        let before_th = thread::count();
+        let mut spawned = 0usize;
+        for i in 0..n_workers {
+            let cpu = online[i % n_online];
+            if thread::create_on_cpu(
+                stress_worker,
+                (&raw const sctx).addr(),
+                thread::NORMAL_PRIORITY,
+                cpu,
+            )
+            .is_ok()
+            {
+                spawned += 1;
+            }
+        }
+        while sctx.done.load(Ordering::Acquire) < spawned {
+            thread::yield_now();
+        }
+        while thread::count() != before_th {
+            thread::yield_now();
+        }
+        if spawned != n_workers || sctx.failed.load(Ordering::Acquire) {
+            return Err("mm-audit: SMP sharded pool / frame-magazine stress failed");
+        }
+        pool::check().map_err(|_| "mm-audit: pool::check failed after SMP stress")?;
+        pfn::check().map_err(|_| "mm-audit: pfn::check failed after SMP stress")?;
+        if pool::usage_excluding_workers() != pool_before {
+            return Err("mm-audit: pool usage leaked across SMP stress");
+        }
+        let frames_plus_pool_after = crate::memory::free_frame_count() + pool::frames();
+        if frames_plus_pool_after != frames_plus_pool_before {
+            return Err("mm-audit: physical frames leaked across SMP stress");
+        }
+    }
     Ok(())
 }
 
