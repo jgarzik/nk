@@ -30,11 +30,11 @@
 
 #![allow(non_snake_case)]
 
+pub(super) use super::PreviousMode;
 use super::seh::{DriverCall, DriverFn, Guard, Unhandled};
 use super::{irql, thread};
 pub(super) use crate::arch;
 use crate::lib::kcore::apc::{self as rules, Disables, Place, Signal, Step};
-pub(super) use crate::syscall::capture::PreviousMode;
 pub(super) use core::ffi::c_void;
 pub(super) use core::sync::atomic::{AtomicI16, AtomicU8, AtomicU32, Ordering, fence};
 use nk_ntabi::io::{KERNEL_MODE, USER_MODE};
@@ -1118,10 +1118,10 @@ pub(crate) fn test_alert(rq: &crate::syscall::capture::Requestor<'_>) -> NtResul
 pub(crate) fn queue_apc_thread(
     rq: &crate::syscall::capture::Requestor<'_>,
     thread_handle: nk_ntabi::ob::Handle,
-    apc_routine: crate::syscall::capture::UserVa,
-    apc_arg1: crate::syscall::capture::UserVa,
-    apc_arg2: crate::syscall::capture::UserVa,
-    apc_arg3: crate::syscall::capture::UserVa,
+    apc_routine: nk_ntabi::UserVa,
+    apc_arg1: nk_ntabi::UserVa,
+    apc_arg2: nk_ntabi::UserVa,
+    apc_arg3: nk_ntabi::UserVa,
 ) -> NtResult {
     queue_apc_thread_ex(
         rq,
@@ -1148,7 +1148,7 @@ pub(crate) unsafe fn queue_normal_apc_to_thread(
     apc_arg1: *mut c_void,
     apc_arg2: *mut c_void,
     apc_arg3: *mut c_void,
-    mode: crate::syscall::capture::PreviousMode,
+    mode: PreviousMode,
     boost: i32,
 ) -> NTSTATUS {
     if target.is_null() || apc_routine.is_null() {
@@ -1219,10 +1219,10 @@ pub(crate) fn queue_apc_thread_ex(
     rq: &crate::syscall::capture::Requestor<'_>,
     thread_handle: nk_ntabi::ob::Handle,
     _reserve_handle: nk_ntabi::ob::Handle,
-    apc_routine: crate::syscall::capture::UserVa,
-    apc_arg1: crate::syscall::capture::UserVa,
-    apc_arg2: crate::syscall::capture::UserVa,
-    apc_arg3: crate::syscall::capture::UserVa,
+    apc_routine: nk_ntabi::UserVa,
+    apc_arg1: nk_ntabi::UserVa,
+    apc_arg2: nk_ntabi::UserVa,
+    apc_arg3: nk_ntabi::UserVa,
 ) -> NtResult {
     use crate::object::handle;
     if apc_routine.is_null() {
@@ -1237,7 +1237,7 @@ pub(crate) fn queue_apc_thread_ex(
             apc_arg1.as_mut_ptr(),
             apc_arg2.as_mut_ptr(),
             apc_arg3.as_mut_ptr(),
-            crate::syscall::capture::PreviousMode::User,
+            PreviousMode::User,
             0,
         )
     })

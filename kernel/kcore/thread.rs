@@ -2440,15 +2440,15 @@ pub(crate) fn is_attached() -> bool {
 /// The current thread's `KTHREAD.PreviousMode` (`Kernel` or `User`).
 /// Returns `PreviousMode::Kernel` during early boot before the idle thread
 /// is installed.
-pub(crate) fn previous_mode() -> crate::syscall::capture::PreviousMode {
+pub(crate) fn previous_mode() -> super::PreviousMode {
     let me = current();
     if me.is_null() {
-        return crate::syscall::capture::PreviousMode::Kernel;
+        return super::PreviousMode::Kernel;
     }
     // SAFETY: `me` is the running thread; only this thread reads or
     // modifies its own `PreviousMode`.
     let raw = unsafe { object_field!(me, layout::PREVIOUS_MODE, i8).read() };
-    crate::syscall::capture::PreviousMode::from_raw(raw)
+    super::PreviousMode::from_raw(raw)
 }
 
 /// Set the current thread's `KTHREAD.PreviousMode`, returning its
@@ -2459,16 +2459,14 @@ pub(crate) fn previous_mode() -> crate::syscall::capture::PreviousMode {
 /// harnesses) may alter `PreviousMode`. Flipping `PreviousMode` to
 /// `KernelMode` while holding user-supplied pointers or handles bypasses
 /// probe and access checks.
-pub(crate) unsafe fn set_previous_mode(
-    mode: crate::syscall::capture::PreviousMode,
-) -> crate::syscall::capture::PreviousMode {
+pub(crate) unsafe fn set_previous_mode(mode: super::PreviousMode) -> super::PreviousMode {
     let me = current();
     if me.is_null() {
-        return crate::syscall::capture::PreviousMode::Kernel;
+        return super::PreviousMode::Kernel;
     }
     let slot = object_field!(me, layout::PREVIOUS_MODE, i8);
     // SAFETY: `me` is the running thread; only this thread reads its own `PreviousMode`.
-    let old = crate::syscall::capture::PreviousMode::from_raw(unsafe { slot.read() });
+    let old = super::PreviousMode::from_raw(unsafe { slot.read() });
     // SAFETY: `me` is the running thread; only this thread writes its own `PreviousMode`.
     unsafe { slot.write(mode.as_i8()) };
     old
@@ -2483,7 +2481,7 @@ pub(crate) unsafe fn set_previous_mode(
 /// running untrusted user-supplied pointers or handles under `KernelMode`
 /// bypasses probe and handle-access checks.
 pub(crate) unsafe fn with_kernel_previous_mode<R>(work: impl FnOnce() -> R) -> R {
-    struct RestoreMode(crate::syscall::capture::PreviousMode);
+    struct RestoreMode(super::PreviousMode);
     impl Drop for RestoreMode {
         fn drop(&mut self) {
             // SAFETY: restoring the thread's prior `PreviousMode` on exit or unwind.
@@ -2491,7 +2489,7 @@ pub(crate) unsafe fn with_kernel_previous_mode<R>(work: impl FnOnce() -> R) -> R
         }
     }
     // SAFETY: paired with `RestoreMode` drop on both normal return and SEH unwind.
-    let saved = unsafe { set_previous_mode(crate::syscall::capture::PreviousMode::Kernel) };
+    let saved = unsafe { set_previous_mode(super::PreviousMode::Kernel) };
     super::seh::drop_on_unwind(RestoreMode(saved), |_| work())
 }
 
@@ -3669,11 +3667,10 @@ pub(super) fn wait_for_alert_by_thread_id_captured(due: Option<i64>) -> NtResult
     let me = CurrentThread::get().expect("wait_for_alert_by_thread_id before thread init");
     // Always use `USER_MODE` so process termination (`request_terminate`) wakes
     // a thread sleeping here even when invoked from kernel selftest threads.
-    let st = me.thread().tid_alert_event().wait_as(
-        due,
-        crate::syscall::capture::PreviousMode::User,
-        false,
-    );
+    let st = me
+        .thread()
+        .tid_alert_event()
+        .wait_as(due, super::PreviousMode::User, false);
     if st == 0 {
         Ok(NtSuccess::ALERTED)
     } else {
@@ -3684,7 +3681,7 @@ pub(super) fn wait_for_alert_by_thread_id_captured(due: Option<i64>) -> NtResult
 /// `NtAlertThreadByThreadId`: signal the target thread's per-thread alert latch.
 pub(crate) fn alert_thread_by_thread_id(
     _rq: &crate::syscall::capture::Requestor<'_>,
-    thread_id: crate::syscall::capture::UserVa,
+    thread_id: nk_ntabi::UserVa,
 ) -> NtResult {
     let tid = thread_id.addr() as u64;
     let target = crate::process::cid::lookup_thread(tid)?;

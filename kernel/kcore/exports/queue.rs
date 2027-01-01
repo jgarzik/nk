@@ -233,7 +233,7 @@ pub(crate) unsafe extern "C" fn KeRemoveQueue(
             wait::wait_as(
                 Some(header),
                 step_timeout,
-                crate::syscall::capture::PreviousMode::from_raw(wait_mode),
+                crate::kcore::PreviousMode::from_raw(wait_mode),
                 wait_mode != KERNEL_MODE,
             )
         };

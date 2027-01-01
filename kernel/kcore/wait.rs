@@ -33,11 +33,11 @@
 
 #![allow(non_snake_case)]
 
+pub(super) use super::PreviousMode;
 use super::object::{self, ObjectLock};
 use super::{dpc, irql, thread, time, timer};
 pub(super) use crate::arch;
 pub(super) use crate::lib::kcore::wait::MAXIMUM_WAIT_OBJECTS;
-pub(super) use crate::syscall::capture::PreviousMode;
 pub(super) use core::ffi::c_void;
 pub(super) use core::sync::atomic::{AtomicI32, AtomicU8, Ordering};
 pub(super) use nk_ntabi::ke::{
@@ -212,10 +212,7 @@ pub(super) unsafe fn interrupt_for_user_apc(target: *mut thread::Thread) -> bool
 /// # Safety
 /// `thread` is a live thread the caller holds a reference to; `mode`
 /// is a processor mode, 0 or 1.
-pub(crate) unsafe fn alert(
-    thread: *mut thread::Thread,
-    mode: crate::syscall::capture::PreviousMode,
-) -> bool {
+pub(crate) unsafe fn alert(thread: *mut thread::Thread, mode: PreviousMode) -> bool {
     let raw = mode.as_i8();
     // The thread's lock covers its alert state; a thread claimed asleep is
     // made ready after the lock is dropped, like any waiter.
@@ -274,7 +271,7 @@ pub(crate) unsafe fn wait(object: Option<*mut DISPATCHER_HEADER>, timeout: Optio
 pub(crate) unsafe fn wait_as(
     object: Option<*mut DISPATCHER_HEADER>,
     timeout: Option<i64>,
-    wait_mode: crate::syscall::capture::PreviousMode,
+    wait_mode: PreviousMode,
     alertable: bool,
 ) -> u32 {
     let blocks = thread::CurrentThread::running_any_context().wait_block(0);
@@ -307,7 +304,7 @@ pub(crate) unsafe fn wait_objects(
     all: bool,
     timeout: Option<i64>,
     blocks: *mut KWAIT_BLOCK,
-    alert: Option<crate::syscall::capture::PreviousMode>,
+    alert: Option<PreviousMode>,
 ) -> u32 {
     // SAFETY: per the contract.
     unsafe {
@@ -814,7 +811,7 @@ impl Event {
     pub(crate) fn wait_as(
         self: core::pin::Pin<&Self>,
         timeout: Option<i64>,
-        wait_mode: crate::syscall::capture::PreviousMode,
+        wait_mode: PreviousMode,
         alertable: bool,
     ) -> u32 {
         // SAFETY: `self` is a pinned, initialized `Event` that stays live for
@@ -1176,11 +1173,7 @@ pub(crate) unsafe fn try_release_semaphore(
 /// for `interval` (negative = relative 100 ns units from now, positive =
 /// absolute system time). Returns `STATUS_SUCCESS` when the interval elapses,
 /// or the alert/APC status if woken early.
-pub(crate) fn delay_as(
-    wait_mode: crate::syscall::capture::PreviousMode,
-    alertable: bool,
-    interval: i64,
-) -> i32 {
+pub(crate) fn delay_as(wait_mode: PreviousMode, alertable: bool, interval: i64) -> i32 {
     // SAFETY: no dispatcher object is waited on.
     let status = unsafe { wait_as(None, Some(interval), wait_mode, alertable) };
     if status == STATUS_TIMEOUT {
@@ -1194,11 +1187,7 @@ pub(crate) fn delay_as(
 /// 100 ns units from now, positive = absolute system time).
 #[inline]
 pub(crate) fn delay(interval_100ns: i64) {
-    let _ = delay_as(
-        crate::syscall::capture::PreviousMode::Kernel,
-        false,
-        interval_100ns,
-    );
+    let _ = delay_as(PreviousMode::Kernel, false, interval_100ns);
 }
 
 // ---- tests --------------------------------------------------------------
@@ -1608,7 +1597,7 @@ mod embedded_tests {
             wait_as(
                 Some(event.ptr().cast()),
                 due,
-                crate::syscall::capture::PreviousMode::from_raw(mode),
+                PreviousMode::from_raw(mode),
                 true,
             )
         }
@@ -1975,7 +1964,7 @@ mod embedded_tests {
         while time::interrupt_time() < until {
             for _ in 0..50 {
                 // SAFETY: a thread this test holds a reference to.
-                if !unsafe { alert(target, crate::syscall::capture::PreviousMode::Kernel) } {
+                if !unsafe { alert(target, PreviousMode::Kernel) } {
                     took += 1;
                 }
                 core::hint::spin_loop();

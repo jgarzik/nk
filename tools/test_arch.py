@@ -386,6 +386,61 @@ class ArchitectureFitnessTests(unittest.TestCase):
             "Raw 0x200 OBJ_KERNEL_HANDLE literal found:\n" + "\n".join(offenders),
         )
 
+    def test_kcore_upward_dependencies_non_growing(self) -> None:
+        """`kernel/kcore/` upward references into higher subsystems may only shrink (Audit Finding 9)."""
+        # Modules at or below Ring 1 `kcore` (plus crate-level helpers/macros).
+        allowed_lower = {
+            "kcore",
+            "arch",
+            "lib",
+            "debug",
+            "rt",
+            "testhooks",
+            "hal",
+            "export",
+            "define_right",
+            "test",
+        }
+        # Per-subsystem monotonic ceilings for remaining upward `crate::<subsys>`
+        # references from `kernel/kcore/`. Any new subsystem or count growth fails.
+        max_by_subsystem: dict[str, int] = {
+            "executive": 21,
+            "io": 6,
+            "memory": 27,
+            "object": 28,
+            "power": 1,
+            "process": 23,
+            "rtl": 1,
+            "security": 5,
+            "syscall": 17,
+        }
+        pat = re.compile(r"crate::([a-z_][a-z0-9_]*)")
+        counts: dict[str, int] = {}
+        for path in sorted((ROOT / "kernel/kcore").rglob("*.rs")):
+            for line in path.read_text(encoding="utf-8").splitlines():
+                code = line.split("//", 1)[0]
+                for m in pat.finditer(code):
+                    mod = m.group(1)
+                    if mod not in allowed_lower:
+                        counts[mod] = counts.get(mod, 0) + 1
+        unexpected_mods = sorted(set(counts) - set(max_by_subsystem))
+        self.assertEqual(
+            unexpected_mods,
+            [],
+            f"kernel/kcore/ added upward dependency on forbidden higher subsystem(s): {unexpected_mods}",
+        )
+        grown = {
+            mod: (n, max_by_subsystem[mod])
+            for mod, n in sorted(counts.items())
+            if n > max_by_subsystem[mod]
+        }
+        self.assertEqual(
+            grown,
+            {},
+            "kernel/kcore/ upward dependency count grew (may only shrink): "
+            + ", ".join(f"{m}: {got} > {cap}" for m, (got, cap) in grown.items()),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

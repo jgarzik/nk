@@ -13,13 +13,13 @@
 //! mode ([`before_user`]). A thread that holds one of NK's passive locks is
 //! in a critical or guarded region, where no normal kernel APC runs.
 
+use super::PreviousMode;
 use super::{apc, irql, thread, wait};
 use crate::arch;
 use crate::arch::seh::Context;
 use crate::lib::kcore::OwnerCell;
 use crate::memory::pool::PoolBox;
 use crate::object::object::Opaque;
-use crate::syscall::capture::PreviousMode;
 use core::cell::Cell;
 use core::ffi::c_void;
 use nk_ntabi::driver_fn::DriverFn;
