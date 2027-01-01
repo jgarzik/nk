@@ -30,11 +30,15 @@ use nk_ntabi::status::{NtError, STATUS_INSUFFICIENT_RESOURCES};
 
 /// Number of per-CPU small-block pool shards.
 const POOL_SHARDS: usize = 16;
-/// Pages per small-block arena (512 KiB).
-const ARENA_PAGES: usize = 128;
+/// Pages per small-block arena (256 KiB).
+const ARENA_PAGES: usize = 64;
 const ARENA_BYTES: usize = ARENA_PAGES * PAGE_SIZE;
-/// Lock-free directory capacity (4096 x 512 KiB = 2 GiB of small arenas).
+/// Lock-free directory capacity (4096 x 256 KiB = 1 GiB of small arenas).
 const MAX_DIR_ARENAS: usize = 4096;
+/// Below this boot-time usable RAM threshold (16 MiB), share existing pool
+/// shards before allocating additional per-CPU arenas to preserve contiguous
+/// frames on constrained-memory machines.
+const LOW_RAM_FRAMES: u64 = 4096;
 /// Requests at least this big bypass the arenas.
 const LARGE_MIN: usize = PAGE_SIZE - 64;
 /// The large-block table's first size, in slots (a power of two).
@@ -354,6 +358,36 @@ fn alloc_large(size: usize, tag: u32, within: Option<&Within>) -> *mut u8 {
     addr
 }
 
+/// Try allocating `size` bytes from any existing arena in `shard_idx`.
+fn try_alloc_in_shard(shard_idx: usize, size: usize, tag: u32) -> *mut u8 {
+    let mut shard = SHARDS[shard_idx].lock();
+    let count = shard.arenas.len;
+    let first = shard.hint;
+    for step in 0..count {
+        let at = (first + step) % count;
+        let (_, arena) = &mut shard.arenas.as_mut_slice()[at];
+        if let Some(off) = arena.alloc(size, tag) {
+            // SAFETY: `off` lies inside the arena's `[base, base + len)` allocation.
+            let block = unsafe { arena.base().add(off) };
+            shard.hint = at;
+            return block;
+        }
+    }
+    core::ptr::null_mut()
+}
+
+/// Scan all other shards (`!= skip_shard`) for existing free space before
+/// growing or failing under memory pressure.
+fn try_alloc_other_shards(skip_shard: usize, size: usize, tag: u32) -> *mut u8 {
+    for step in 1..POOL_SHARDS {
+        let ptr = try_alloc_in_shard((skip_shard + step) % POOL_SHARDS, size, tag);
+        if !ptr.is_null() {
+            return ptr;
+        }
+    }
+    core::ptr::null_mut()
+}
+
 /// Allocate `size` bytes labelled `tag`. Null if memory is exhausted.
 /// The contents are unspecified, as with the Windows routine.
 pub(crate) fn alloc(size: usize, tag: u32) -> *mut u8 {
@@ -361,24 +395,21 @@ pub(crate) fn alloc(size: usize, tag: u32) -> *mut u8 {
         return alloc_large(size, tag, None);
     }
     let shard_idx = (crate::kcore::pcr::current_processor() as usize) % POOL_SHARDS;
-    {
-        let mut shard = SHARDS[shard_idx].lock();
-        let count = shard.arenas.len;
-        let first = shard.hint;
-        for step in 0..count {
-            let at = (first + step) % count;
-            let (_, arena) = &mut shard.arenas.as_mut_slice()[at];
-            if let Some(off) = arena.alloc(size, tag) {
-                // SAFETY: `off` lies inside the arena's `[base, base + len)` allocation.
-                let block = unsafe { arena.base().add(off) };
-                shard.hint = at;
-                return block;
-            }
+    let fast = try_alloc_in_shard(shard_idx, size, tag);
+    if !fast.is_null() {
+        return fast;
+    }
+    // On memory-constrained systems, reuse free space in sibling shards before
+    // carving out a brand-new per-CPU arena.
+    if super::total_usable_frames() < LOW_RAM_FRAMES {
+        let shared = try_alloc_other_shards(shard_idx, size, tag);
+        if !shared.is_null() {
+            return shared;
         }
     }
     // Allocate a fresh small-block arena OUTSIDE the shard lock.
     let Some(pa) = alloc_frames_unzeroed(ARENA_PAGES) else {
-        return core::ptr::null_mut();
+        return try_alloc_other_shards(shard_idx, size, tag);
     };
     let base = phys_to_virt(pa);
     // SAFETY: these frames were just allocated for this arena and are

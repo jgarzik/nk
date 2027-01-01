@@ -311,6 +311,10 @@ impl Drop for FrameHold {
 /// Make the user frame reachable again with `change`, and if it is, do the
 /// requests that waited for it, or without a `good` frame refuse them.
 fn answer_waiting(good: bool, change: impl FnOnce(&Stops, &arch::InterruptsOff)) {
+    // Raise to `APC_LEVEL` BEFORE making the frame reachable and detaching
+    // `stops.waiting`, so no suspend or context APC can run in between and
+    // freeze this thread while detached requests sit unanswered on our stack.
+    let _level = irql::raise_to(APC_LEVEL);
     let (waiting, were_enabled) = {
         let me = CurrentThread::running_any_context();
         let irq = arch::InterruptsOff::new();
@@ -329,17 +333,16 @@ fn answer_waiting(good: bool, change: impl FnOnce(&Stops, &arch::InterruptsOff))
     }
     // `answer_all` acquires dispatcher `ObjectLock` and ready-queue spinlocks,
     // which must never spin with hardware interrupts disabled (SMP IPI deadlock).
-    // Raising to `APC_LEVEL` blocks new context APCs while keeping `DISPATCH` /
-    // `IPI` interrupts serviceable.
-    let run = || {
-        let _level = irql::raise_to(APC_LEVEL);
+    // `_level` holds `APC_LEVEL` across `with_interrupts_enabled`, blocking new
+    // APCs while keeping `DISPATCH` / `IPI` interrupts serviceable.
+    if were_enabled {
         // SAFETY: the list was taken; every request on it is still waited for.
         unsafe { answer_all(waiting, good) };
-    };
-    if were_enabled {
-        run();
     } else {
-        arch::with_interrupts_enabled(run);
+        arch::with_interrupts_enabled(|| {
+            // SAFETY: the list was taken; every request on it is still waited for.
+            unsafe { answer_all(waiting, good) };
+        });
     }
 }
 
