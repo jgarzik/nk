@@ -659,8 +659,13 @@ impl IoCompletion {
             let mut handed_pkt = None;
             let mut n = 0usize;
             let mut became_empty = false;
-            let attach_wake = {
+            let (prior_wake, attach_wake) = {
                 let mut attach = crate::kcore::queue::lock_attach();
+                // Detach any queue a kernel APC may have attached during
+                // `wait_as` BEFORE acquiring `self.queue` (preserving
+                // `Rank::QueueAttach -> Rank::DispatcherObject / Rank::IoCompletion`).
+                let prior_wake =
+                    crate::kcore::queue::detach_current_except_locked(&mut attach, self_ptr);
                 let mut q = self.queue.lock();
                 if let Some(pos) = q.handed.iter().position(|(t, _)| *t == reg) {
                     let (_, pkt) = q.handed.swap_remove(pos);
@@ -668,7 +673,7 @@ impl IoCompletion {
                 } else if let Some(pos) = q.waiters.iter().position(|(t, _)| *t == reg) {
                     q.waiters.remove(pos);
                 }
-                if let Some(pkt) = handed_pkt {
+                let attach_wake = if let Some(pkt) = handed_pkt {
                     out[0] = packet_to_info(&pkt);
                     if pkt.mini_packet != 0 {
                         minis.push(pkt.mini_packet);
@@ -691,27 +696,42 @@ impl IoCompletion {
                         n += 1;
                     }
                     became_empty = q.packets.is_empty();
-                    if let Some(th) = me
-                        && q.active_threads.try_reserve(1).is_ok()
-                    {
-                        q.active_count = q.active_count.saturating_add(1);
-                        q.active_threads.push(th);
-                        // SAFETY: `self_ptr` stays live until `IoCompletion::deleted`
-                        // detaches all `active_threads` under `QUEUE_ATTACH_LOCK`.
-                        unsafe {
-                            crate::kcore::queue::attach_external_locked(
-                                &mut attach,
-                                self_ptr,
-                                &IOCP_CONCURRENCY_OPS,
-                            )
+                    if let Some(th) = me {
+                        // Guard against a kernel APC having attached `self_ptr`
+                        // during `wait_as` so `active_threads` / `active_count`
+                        // never duplicate `th`.
+                        if crate::kcore::queue::clear_current_external_locked(&mut attach, self_ptr)
+                        {
+                            if let Some(pos) = q.active_threads.iter().position(|&t| t == th) {
+                                q.active_threads.swap_remove(pos);
+                            }
+                            q.active_count = q.active_count.saturating_sub(1);
+                        }
+                        if q.active_threads.try_reserve(1).is_ok() {
+                            q.active_count = q.active_count.saturating_add(1);
+                            q.active_threads.push(th);
+                            // SAFETY: `self_ptr` stays live until `IoCompletion::deleted`
+                            // detaches all `active_threads` under `QUEUE_ATTACH_LOCK`;
+                            // any non-`self_ptr` queue was detached before `self.queue`.
+                            unsafe {
+                                crate::kcore::queue::attach_external_locked(
+                                    &mut attach,
+                                    self_ptr,
+                                    &IOCP_CONCURRENCY_OPS,
+                                )
+                            }
+                        } else {
+                            crate::kcore::queue::QueueWake::None
                         }
                     } else {
                         crate::kcore::queue::QueueWake::None
                     }
                 } else {
                     crate::kcore::queue::QueueWake::None
-                }
+                };
+                (prior_wake, attach_wake)
             };
+            prior_wake.deliver();
             attach_wake.deliver();
             if n > 0 {
                 if became_empty {

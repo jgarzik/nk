@@ -438,7 +438,10 @@ pub(crate) fn give_back(guard: &mut Guard, first: Pfn, count: PageCount) {
 /// until [`unpin_frame`]. When `mark_dirty_if_proto` is true and `pfn` is a
 /// prototype frame, sets `flag::MODIFIED` so direct-map or DMA writes are not
 /// lost when hardware PTE dirty bits are bypassed.
-fn pin_frame(pfn: Pfn, mark_dirty_if_proto: bool) -> Result<(), nk_ntabi::status::NtError> {
+fn pin_frame(
+    pfn: Pfn,
+    mark_dirty_if_proto: bool,
+) -> Result<Option<(u8, u32)>, nk_ntabi::status::NtError> {
     let mut guard = lock();
     let db = &mut frames(&mut guard).db;
     if pfn.raw() >= db.len().raw() {
@@ -457,12 +460,17 @@ fn pin_frame(pfn: Pfn, mark_dirty_if_proto: bool) -> Result<(), nk_ntabi::status
         // SAFETY: a live subsection keeps its control area live.
         let ca = unsafe { &*ca_ptr };
         ca.locked_pages.update(&mut guard, |n| n + 1);
-        Ok(())
+        Ok(None)
     } else {
         db.pin_kernel(pfn)
             .map_err(|_| nk_ntabi::nt_err!(nk_ntabi::status::STATUS_INSUFFICIENT_RESOURCES))?;
         ACTIVE_KERNEL_PINS.fetch_add(1, Ordering::AcqRel);
-        Ok(())
+        let stale = if mark_dirty_if_proto {
+            db.take_private_swap_slot(pfn)
+        } else {
+            None
+        };
+        Ok(stale)
     }
 }
 
@@ -472,7 +480,10 @@ pub(crate) fn pin_frame_for_test(
     pfn: Pfn,
     mark_dirty_if_proto: bool,
 ) -> Result<(), nk_ntabi::status::NtError> {
-    pin_frame(pfn, mark_dirty_if_proto)
+    if let Some((pf_idx, pg_off)) = pin_frame(pfn, mark_dirty_if_proto)? {
+        super::pagefile::free_slot(pf_idx, pg_off);
+    }
+    Ok(())
 }
 
 /// Atomically check that `pfn` is currently unpinned and pin it under a single
@@ -515,16 +526,28 @@ pub(crate) struct FramePin {
     pfn: Pfn,
 }
 
+/// Result of pinning a currently-present user page via [`FramePin::of_present`].
+pub(crate) struct PresentPin {
+    /// RAII PFN pin keeping [`Self::pa`] resident until dropped.
+    pub(crate) pin: FramePin,
+    /// Page-aligned physical address of the pinned frame.
+    pub(crate) pa: Pa,
+    /// Any retained clean paging-file swap slot `(pf_index, page_offset)`
+    /// detached during a write-pin; caller must release it via
+    /// `pagefile::free_slot` after dropping both `space.lock()` and `pin`.
+    pub(crate) stale_swap: Option<(u8, u32)>,
+}
+
 impl FramePin {
     /// Pin the physical frame currently mapped by a present PTE at `page_va`
     /// in `inner`, returning `Ok(None)` if the PTE is absent (or read-only
-    /// when `require_write` is true). On success returns `(FramePin, page_pa)`.
+    /// when `require_write` is true). On success returns a [`PresentPin`].
     pub(crate) fn of_present(
         inner: &super::space::AddressSpaceInner,
         page_va: u64,
         require_write: bool,
         mark_dirty_if_proto: bool,
-    ) -> Result<Option<(Self, Pa)>, nk_ntabi::status::NtError> {
+    ) -> Result<Option<PresentPin>, nk_ntabi::status::NtError> {
         let arch_pt = crate::arch::pt_arch();
         let raw = inner.read_pte(page_va);
         if !arch_pt.present(raw) || (require_write && !arch_pt.writable(raw)) {
@@ -532,8 +555,12 @@ impl FramePin {
         }
         let page_pa = arch_pt.addr(raw);
         let pfn = page_pa.pfn();
-        pin_frame(pfn, mark_dirty_if_proto)?;
-        Ok(Some((Self { pfn }, page_pa)))
+        let stale_swap = pin_frame(pfn, mark_dirty_if_proto)?;
+        Ok(Some(PresentPin {
+            pin: Self { pfn },
+            pa: page_pa,
+            stale_swap,
+        }))
     }
 
     /// Atomically pin the physical frame mapped by the present PTE at

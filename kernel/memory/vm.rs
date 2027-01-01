@@ -383,19 +383,20 @@ fn protect_one_page(
         let (swapped, flushed) = inner
             .replace_pte_bbm(va, new_entry)
             .ok_or(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES))?;
-        if vad.write_watch && arch_pt.dirty(swapped) {
-            inner.record_write_watch(vad.start, va);
-        }
-        if arch_pt.dirty(swapped)
-            && matches!(
+        if arch_pt.dirty(swapped) {
+            super::pfn::discard_private_swap_slot(pa.pfn());
+            if vad.write_watch {
+                inner.record_write_watch(vad.start, va);
+            }
+            if matches!(
                 vad.kind,
                 VadKind::Mapped {
                     share_write: true,
                     ..
                 }
-            )
-        {
-            super::pfn::mark_modified_if_prototype(pa.pfn());
+            ) {
+                super::pfn::mark_modified_if_prototype(pa.pfn());
+            }
         }
         Ok((mm_to_win32(old_mm), !flushed))
     } else {
@@ -1659,7 +1660,7 @@ fn arm_write_watch_slot(
     }
     let set_bits = armed & !pte;
     let clear_bits = pte & !armed;
-    if set_bits == 0 {
+    let (was_dirty, need_flush) = if set_bits == 0 {
         let prev = slot.fetch_and(!clear_bits, Ordering::AcqRel);
         (arch_pt.dirty(prev), true)
     } else if arch::REQUIRES_BBM && arch_pt.present(armed) {
@@ -1673,7 +1674,11 @@ fn arm_write_watch_slot(
     } else {
         let prev = slot.swap(armed, Ordering::AcqRel);
         (arch_pt.dirty(prev), true)
+    };
+    if was_dirty {
+        super::pfn::discard_private_swap_slot(arch_pt.addr(pte).pfn());
     }
+    (was_dirty, need_flush)
 }
 
 /// Core of `NtGetWriteWatch`: harvest dirty pages (optionally re-arming) up to
@@ -1885,7 +1890,6 @@ pub(super) fn write_virtual_memory_core(
         // SAFETY: `_pin` pins `pa` in the PFN database for this copy; `chunk`
         // fits within both `bounce` and the page.
         unsafe { core::ptr::copy_nonoverlapping(bounce.as_ptr(), phys_to_virt(pa), chunk) };
-        super::pfn::discard_private_swap_slot(pa.pfn());
         drop(_pin);
         copied += chunk;
         cur_dst += chunk as u64;
@@ -1910,20 +1914,30 @@ pub(super) fn fault_and_pin(
     for _ in 0..8 {
         match resolve_in_space(space, va, access, is_current) {
             UserFault::Resolved => {
-                let mut inner = space.lock();
-                let Some((pin, page_pa)) =
-                    super::pfn::FramePin::of_present(&inner, page, write, write)?
-                else {
-                    // Concurrent trim or protect raced between resolve and lock; retry.
-                    continue;
+                let pinned = {
+                    let mut inner = space.lock();
+                    let Some(pinned) =
+                        super::pfn::FramePin::of_present(&inner, page, write, write)?
+                    else {
+                        // Concurrent trim or protect raced between resolve and lock; retry.
+                        continue;
+                    };
+                    if write
+                        && let Some(&vad) = inner.vad_containing(page)
+                        && vad.write_watch
+                    {
+                        inner.record_write_watch(vad.start, page);
+                    }
+                    pinned
                 };
-                if write
-                    && let Some(&vad) = inner.vad_containing(page)
-                    && vad.write_watch
-                {
-                    inner.record_write_watch(vad.start, page);
+                if let Some((pf_idx, pg_off)) = pinned.stale_swap {
+                    // Drop `pin` (and `inner` above) before calling `free_slot`
+                    // so no RAII destructor is live across `PAGEFILES` PushLock.
+                    drop(pinned.pin);
+                    super::pagefile::free_slot(pf_idx, pg_off);
+                    continue;
                 }
-                return Ok((pin, page_pa.saturating_add(va & PAGE_MASK)));
+                return Ok((pinned.pin, pinned.pa.saturating_add(va & PAGE_MASK)));
             }
             UserFault::InPageError(st) => return Err(st),
             _ => return Err(nk_ntabi::nt_err!(STATUS_ACCESS_VIOLATION)),
@@ -2348,11 +2362,11 @@ fn resolve_in_space(
             let Some((hw_prot, _)) = mm_to_user_hw(new_mm) else {
                 return UserFault::AccessViolation;
             };
-            let Ok(Some((old_pin, old_pa))) =
-                super::pfn::FramePin::of_present(&inner, page, false, false)
+            let Ok(Some(old_pinned)) = super::pfn::FramePin::of_present(&inner, page, false, false)
             else {
                 return UserFault::Resolved;
             };
+            let (old_pin, old_pa) = (old_pinned.pin, old_pinned.pa);
             drop(inner);
             let Some(new_frame) = OwnedFrame::alloc_unzeroed() else {
                 drop(old_pin);

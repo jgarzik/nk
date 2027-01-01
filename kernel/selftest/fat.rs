@@ -857,6 +857,159 @@ fn pagefile_proof() -> Result<(), &'static str> {
             return Err("MEM_RELEASE did not release all retained and swapped slots");
         }
 
+        // Round 2b: Retained clean swap slots must be discarded whenever
+        // `protect_one_page`, `reset_write_watch`, or `probe_and_lock_user_pin`
+        // clears the hardware Dirty bit or enables direct-map writes; otherwise
+        // a later `swap_out_space` would silently revert data to stale disk bytes.
+        {
+            use crate::lib::memory::protect::MEM_WRITE_WATCH;
+            const P: usize = memory::PAGE_SIZE;
+            let mut ww_base: *mut c_void = core::ptr::null_mut();
+            let mut ww_sz: usize = 3 * P;
+            // SAFETY: attached to `nkpf.exe`; kernel out-pointers are valid.
+            let st_a = unsafe {
+                zw::ZwAllocateVirtualMemory(
+                    nk_ntabi::ob::Handle::from_raw(cur),
+                    &raw mut ww_base,
+                    0,
+                    &raw mut ww_sz,
+                    MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+                    PAGE_READWRITE,
+                )
+            };
+            if st_a != STATUS_SUCCESS || ww_base.is_null() {
+                return Err("round-2b MEM_WRITE_WATCH allocation failed");
+            }
+            // Write initial pattern 0x1111_... to all 3 pages and swap them out.
+            for i in 0..3usize {
+                let v = 0x1111_0000_0000_0000u64 | (i as u64);
+                let mut written = 0usize;
+                // SAFETY: valid kernel buffer and committed user VA.
+                let st_w = unsafe {
+                    zw::ZwWriteVirtualMemory(
+                        nk_ntabi::ob::Handle::from_raw(cur),
+                        ww_base.wrapping_byte_add(i * P),
+                        (&raw const v).cast(),
+                        8,
+                        &raw mut written,
+                    )
+                };
+                if st_w != STATUS_SUCCESS || written != 8 {
+                    return Err("round-2b initial write failed");
+                }
+            }
+            if memory::trim::swap_out_space(space, 3, true) < 3 {
+                return Err("round-2b initial swap_out_space failed");
+            }
+            // Clean read-only swap-in retains `HAS_SWAP_SLOT` on all 3 pages.
+            for i in 0..3usize {
+                let mut got = 0u64;
+                let mut nread = 0usize;
+                // SAFETY: valid kernel buffer and user VA.
+                let st_r = unsafe {
+                    zw::ZwReadVirtualMemory(
+                        nk_ntabi::ob::Handle::from_raw(cur),
+                        ww_base.wrapping_byte_add(i * P),
+                        (&raw mut got).cast(),
+                        8,
+                        &raw mut nread,
+                    )
+                };
+                if st_r != STATUS_SUCCESS || got != (0x1111_0000_0000_0000u64 | (i as u64)) {
+                    return Err("round-2b clean swap-in mismatch");
+                }
+            }
+
+            // Page 0: direct user write (sets HW Dirty), then `ZwProtectVirtualMemory`
+            // to `PAGE_READONLY` (clears HW Dirty on the new PTE).
+            let p0_addr = ww_base.addr();
+            let v0 = 0x2222_0000_0000_0000u64;
+            let ptr0 = memory::user::UserPtr::<u64>::new(p0_addr).ok_or("round-2b ptr0")?;
+            memory::user::write_pod_user(ptr0, &v0).map_err(|_| "round-2b write p0")?;
+            let mut prot_b = ww_base;
+            let mut prot_s = P;
+            let mut old_p = 0u32;
+            // SAFETY: valid pointers for `ZwProtectVirtualMemory`.
+            let st_p = unsafe {
+                zw::ZwProtectVirtualMemory(
+                    nk_ntabi::ob::Handle::from_raw(cur),
+                    &raw mut prot_b,
+                    &raw mut prot_s,
+                    PAGE_READONLY,
+                    &raw mut old_p,
+                )
+            };
+            if st_p != STATUS_SUCCESS {
+                return Err("round-2b ZwProtectVirtualMemory failed");
+            }
+
+            // Page 1: direct user write (sets HW Dirty), then `ZwResetWriteWatch`
+            // (clears HW Dirty via `arm_write_watch_slot`).
+            let p1_addr = ww_base.addr() + P;
+            let v1 = 0x3333_0000_0000_0000u64;
+            let ptr1 = memory::user::UserPtr::<u64>::new(p1_addr).ok_or("round-2b ptr1")?;
+            memory::user::write_pod_user(ptr1, &v1).map_err(|_| "round-2b write p1")?;
+            // SAFETY: valid user range for `ZwResetWriteWatch`.
+            let st_rw = unsafe {
+                zw::ZwResetWriteWatch(
+                    nk_ntabi::ob::Handle::from_raw(cur),
+                    ww_base.wrapping_byte_add(P),
+                    P,
+                )
+            };
+            if st_rw != STATUS_SUCCESS {
+                return Err("round-2b ZwResetWriteWatch failed");
+            }
+
+            // Page 2: direct-map write via `probe_and_lock_user_pin(..., true)`
+            // (simulates `MmProbeAndLockPages(IoWriteAccess)` / DMA, bypassing PTE D).
+            let p2_addr = ww_base.addr() + 2 * P;
+            let v2 = 0x4444_0000_0000_0000u64;
+            let (pin, pa2) = memory::vm::probe_and_lock_user_pin(p2_addr as u64, true)
+                .map_err(|_| "round-2b probe_and_lock_user_pin failed")?;
+            let dst2 = memory::phys_to_virt(pa2).cast::<u64>();
+            // SAFETY: `pin` keeps `pa2` pinned in the PFN database and aligned to 8.
+            unsafe { dst2.write(v2) };
+            drop(pin);
+
+            // Swap all 3 modified pages out and demand-fault them back; all 3
+            // must preserve their updated values rather than reverting to 0x1111.
+            if memory::trim::swap_out_space(space, 3, true) < 3 {
+                return Err("round-2b post-modify swap_out_space failed");
+            }
+            let expected = [v0, v1, v2];
+            for (i, &want) in expected.iter().enumerate() {
+                let mut got = 0u64;
+                let mut nread = 0usize;
+                // SAFETY: valid kernel buffer and user VA.
+                let st_r = unsafe {
+                    zw::ZwReadVirtualMemory(
+                        nk_ntabi::ob::Handle::from_raw(cur),
+                        ww_base.wrapping_byte_add(i * P),
+                        (&raw mut got).cast(),
+                        8,
+                        &raw mut nread,
+                    )
+                };
+                if st_r != STATUS_SUCCESS || nread != 8 || got != want {
+                    return Err("round-2b retained swap slot silently reverted modified page");
+                }
+            }
+            let mut ww_fsz = 0usize;
+            // SAFETY: release 3-page test VAD.
+            let st_f2 = unsafe {
+                zw::ZwFreeVirtualMemory(
+                    nk_ntabi::ob::Handle::from_raw(cur),
+                    &raw mut ww_base,
+                    &raw mut ww_fsz,
+                    MEM_RELEASE,
+                )
+            };
+            if st_f2 != STATUS_SUCCESS || memory::pagefile::stats().used_pages != 0 {
+                return Err("round-2b cleanup failed");
+            }
+        }
+
         // Round 3 (M-10): Pagefile-backed section prototype PTEs trim to
         // `ModifiedNoWrite`, swap out to the active FAT32 paging file via
         // `swap_out_pagefile_sections`, reclaim physical frames, and demand-fault

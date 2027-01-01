@@ -133,6 +133,10 @@ struct ThreadObjectState {
     start_claimed: u8,
     worker_factory_exited: bool,
     uncounted_tracked: bool,
+    /// Last priority-inheritance floor applied under this thread's `ObjectLock`,
+    /// used to reconcile asynchronous `apply_pi_floor` calls against the
+    /// authoritative `Thread::pi_floor` published under `PI_TABLE`.
+    pi_applied_floor: u8,
 }
 
 impl ThreadObjectState {
@@ -146,6 +150,7 @@ impl ThreadObjectState {
             start_claimed: 0,
             worker_factory_exited: false,
             uncounted_tracked: false,
+            pi_applied_floor: 0,
         }
     }
 }
@@ -347,9 +352,11 @@ pub(crate) struct Thread {
     /// Accumulated user-mode CPU counter cycles executed by this thread.
     // ATOMIC(stat): accumulated user CPU cycles executed by this thread
     user_cycles: AtomicU64,
-    /// Fast-path mirror of the highest dynamic priority currently donated to
-    /// this thread via transitive priority inheritance (`0` = none active).
-    // ATOMIC(stat): fast-path mirror of active PI donated floor
+    /// Authoritative dynamic priority floor currently donated to this thread
+    /// via transitive priority inheritance (`0` = none active), published under
+    /// [`PI_TABLE`] and reconciled against `ThreadObjectState::pi_applied_floor`
+    /// under `ObjectLock`.
+    // ATOMIC(protocol(Lock-Free Publication and Claims)): authoritative PI donated floor published under PI_TABLE
     pi_floor: AtomicU8,
     /// Intrusive priority-inheritance graph links guarded exclusively by [`PI_TABLE`].
     pi: core::cell::UnsafeCell<PiNode>,
@@ -1088,40 +1095,41 @@ impl Thread {
         unsafe { apply_priority(thread, old, floor) };
     }
 
-    /// Apply a transitive priority-inheritance floor (`0..=15`) to this thread,
-    /// raising its priority when `floor > current` and restoring it smoothly to
-    /// `base.max(floor)` when a previously donated floor drops on lock release
-    /// or waiter wake.
-    fn apply_pi_floor(&self, floor: u8) {
-        let floor = floor.min(15);
+    /// Reconcile this thread's effective priority with the authoritative
+    /// transitive priority-inheritance floor (`self.pi_floor`, published under
+    /// `PI_TABLE`), raising priority when `floor > current` and restoring it
+    /// smoothly to `base.max(floor)` when a previously applied floor drops.
+    fn apply_pi_floor(&self) {
         if self.idle {
             return;
         }
         let thread = core::ptr::from_ref(self).cast_mut();
-        let _lock = self.lock_object();
-        let old = self.priority();
-        let base = self.base_priority();
-        if base == 0 || base >= 16 {
-            self.pi_floor.store(0, Ordering::Release);
-            return;
-        }
-        let prev_floor = self.pi_floor.swap(floor, Ordering::AcqRel);
-        if floor > old {
-            let dec = floor.saturating_sub(base);
-            self.atomic_u8(layout::field::PRIORITY_DECREMENT)
-                .store(dec, Ordering::Release);
-            // SAFETY: `self` is live and its dispatcher `ObjectLock` is held above.
-            unsafe { apply_priority(thread, old, floor) };
-        } else if floor < prev_floor && old > base {
-            let restored = base.max(floor);
-            if restored < old {
-                let dec = restored.saturating_sub(base);
+        self.with_object_state(|st| {
+            let floor = self.pi_floor.load(Ordering::Acquire).min(15);
+            let old = self.priority();
+            let base = self.base_priority();
+            let prev_floor = st.pi_applied_floor;
+            st.pi_applied_floor = if base == 0 || base >= 16 { 0 } else { floor };
+            if base == 0 || base >= 16 {
+                return;
+            }
+            if floor > old {
+                let dec = floor.saturating_sub(base);
                 self.atomic_u8(layout::field::PRIORITY_DECREMENT)
                     .store(dec, Ordering::Release);
-                // SAFETY: `self` is live and its dispatcher `ObjectLock` is held above.
-                unsafe { apply_priority(thread, old, restored) };
+                // SAFETY: `self` is live and `with_object_state` holds its `ObjectLock`.
+                unsafe { apply_priority(thread, old, floor) };
+            } else if floor < prev_floor && old > base {
+                let restored = base.max(floor);
+                if restored < old {
+                    let dec = restored.saturating_sub(base);
+                    self.atomic_u8(layout::field::PRIORITY_DECREMENT)
+                        .store(dec, Ordering::Release);
+                    // SAFETY: `self` is live and `with_object_state` holds its `ObjectLock`.
+                    unsafe { apply_priority(thread, old, restored) };
+                }
             }
-        }
+        });
     }
 
     /// Store `(new_base, new_sat)` and reset dynamic decrement while `self`'s
@@ -1620,10 +1628,7 @@ unsafe fn pi_node<'a>(thread: *mut Thread) -> &'a mut PiNode {
     unsafe { &mut *cell.get() }
 }
 
-type PiUpdates = (
-    [Option<(object::object::ObRef<Thread>, u8)>; MAX_PI_HOPS],
-    usize,
-);
+type PiUpdates = ([Option<object::object::ObRef<Thread>>; MAX_PI_HOPS], usize);
 
 impl PiTable {
     fn contains(&self, addr: usize) -> Option<*mut Thread> {
@@ -1710,14 +1715,15 @@ impl PiTable {
     }
 
     /// Recompute `donated_floor` along the ancestor chain starting at `cur`
-    /// (up to `MAX_PI_HOPS`, cycle-safe) and collect `(ObRef<Thread>, floor)`
-    /// updates to apply AFTER dropping `PI_TABLE`.
+    /// (up to `MAX_PI_HOPS`, cycle-safe), publish each thread's authoritative
+    /// `pi_floor` under `PI_TABLE`, and collect `ObRef<Thread>` handles to
+    /// reconcile under `ObjectLock` AFTER dropping `PI_TABLE`.
     ///
     /// # Safety
     /// `cur` (when non-null) and every thread reachable via `waiting_on` are
     /// live registered threads while `PI_TABLE` is locked.
     unsafe fn propagate_up(&self, mut cur: *mut Thread) -> PiUpdates {
-        let mut updates: [Option<(object::object::ObRef<Thread>, u8)>; MAX_PI_HOPS] =
+        let mut updates: [Option<object::object::ObRef<Thread>>; MAX_PI_HOPS] =
             [const { None }; MAX_PI_HOPS];
         let mut visited = [core::ptr::null_mut::<Thread>(); MAX_PI_HOPS];
         let mut n = 0usize;
@@ -1737,9 +1743,11 @@ impl PiTable {
             }
             node.donated_floor = new_floor;
             let next = node.waiting_on;
+            // SAFETY: `cur` is a live registered thread under `PI_TABLE`.
+            unsafe { (*cur).pi_floor.store(new_floor, Ordering::Release) };
             // SAFETY: `cur` is live in `PI_TABLE` and cannot be freed while locked.
             if let Some(tref) = unsafe { object::object::ObRef::<Thread>::try_new_typed(cur) } {
-                updates[n] = Some((tref, new_floor));
+                updates[n] = Some(tref);
                 n += 1;
             }
             cur = next;
@@ -1749,12 +1757,12 @@ impl PiTable {
 }
 
 fn apply_pi_updates(
-    mut updates: [Option<(object::object::ObRef<Thread>, u8)>; MAX_PI_HOPS],
+    mut updates: [Option<object::object::ObRef<Thread>>; MAX_PI_HOPS],
     count: usize,
 ) {
     for slot in &mut updates[..count] {
-        if let Some((tref, floor)) = slot.take() {
-            tref.apply_pi_floor(floor);
+        if let Some(tref) = slot.take() {
+            tref.apply_pi_floor();
         }
     }
 }
@@ -1824,6 +1832,8 @@ unsafe fn pi_unregister_thread(thread: *mut Thread) {
         node.hash_next = core::ptr::null_mut();
         node.registered = false;
         node.donated_floor = 0;
+        // SAFETY: `thread` is live under `PI_TABLE`.
+        unsafe { (*thread).pi_floor.store(0, Ordering::Release) };
         if !owner.is_null() {
             // SAFETY: `owner` is a live registered thread under `PI_TABLE`.
             unsafe { table.propagate_up(owner) }
@@ -1925,7 +1935,7 @@ pub(crate) fn pi_release_lock(lock_addr: usize) {
         return;
     }
     // SAFETY: `me` is the live running thread.
-    if unsafe { (&*me).pi_floor.load(Ordering::Relaxed) } == 0 {
+    if unsafe { (&*me).pi_floor.load(Ordering::Acquire) } == 0 {
         return;
     }
     // SAFETY: `me` is the live running thread.

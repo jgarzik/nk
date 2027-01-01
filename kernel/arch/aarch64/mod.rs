@@ -948,16 +948,29 @@ pub(crate) fn flush_tlb_range_in(root: crate::lib::memory::Pa, va: u64, pages: u
     }
     // SeqCst: pairs with `ipi::begin_root_switch`'s `SeqCst` store before `TTBR0_EL1`.
     core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
-    let targets = crate::kcore::ipi::active_cpus_for_root(root.raw());
-    if targets.is_empty() {
-        return;
+    // Pin to the current CPU at `DISPATCH_LEVEL` so the thread cannot migrate
+    // between inspecting `active_cpus_for_root`, reading `current_processor()`,
+    // and issuing a local non-shareable `tlbi vaae1`.
+    let check_and_local = || {
+        let targets = crate::kcore::ipi::active_cpus_for_root(root.raw());
+        if targets.is_empty() {
+            return false;
+        }
+        let me = crate::kcore::pcr::current_processor() as usize;
+        if targets == crate::lib::kcore::topology::CpuSet::single(me) {
+            flush_tlb_range_local(va, pages);
+            return false;
+        }
+        true
+    };
+    let need_broadcast = if crate::kcore::irql::current() < crate::kcore::irql::DISPATCH_LEVEL {
+        crate::kcore::irql::at(crate::kcore::irql::DISPATCH_LEVEL, check_and_local)
+    } else {
+        check_and_local()
+    };
+    if need_broadcast {
+        flush_tlb_range(va, pages);
     }
-    let me = crate::kcore::pcr::current_processor() as usize;
-    if targets == crate::lib::kcore::topology::CpuSet::single(me) {
-        flush_tlb_range_local(va, pages);
-        return;
-    }
-    flush_tlb_range(va, pages);
 }
 
 /// Drop any cached translation for the `pages` pages at `va`, on every

@@ -487,7 +487,9 @@ mod tests {
         let p0 = s.take(1, PAGE).unwrap();
         let p1 = s.take(1, PAGE).unwrap();
         s.give_back(p0, 1);
-        s.install_free_buf(Vec::with_capacity(8));
+        let mut buf = Vec::new();
+        buf.try_reserve_exact(8).unwrap();
+        s.install_free_buf(buf);
         assert_eq!(s.free.len(), 1);
         assert_eq!(s.take_no_alloc(1, PAGE), Some(p0));
         s.give_back_no_alloc(p1, 1);

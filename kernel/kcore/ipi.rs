@@ -120,9 +120,13 @@ pub(crate) fn active_cpus_for_root(root_pa: u64) -> CpuSet {
     let online = smp::online_set();
     let mut words = [0u64; MAXIMUM_GROUPS];
     for cpu in online.iter() {
+        // Load `next` BEFORE `curr`: if `next` already moved on to a successor
+        // space `Z`, `Acquire` synchronizes with `begin_root_switch(Z)` (which
+        // follows `finish_root_switch(X)`), so `curr` still observes `X` until
+        // `Z`'s CR3/TTBR0 write has flushed `X` from `cpu`'s TLB.
         if let Some(slot) = ACTIVE_ROOTS.get(cpu)
-            && (slot.curr.load(Ordering::Acquire) == root_pa
-                || slot.next.load(Ordering::Acquire) == root_pa)
+            && (slot.next.load(Ordering::Acquire) == root_pa
+                || slot.curr.load(Ordering::Acquire) == root_pa)
         {
             words[cpu / 64] |= 1u64 << (cpu % 64);
         }
