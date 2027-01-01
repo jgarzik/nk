@@ -693,14 +693,14 @@ impl Drop for OwnedFrames {
 fn read_direct_u64(base: Pa, index: usize) -> u64 {
     let slot = phys_to_virt(base).cast::<u64>().wrapping_add(index);
     // SAFETY: caller bounds-checked `index` against its exclusively owned direct-mapped frame run.
-    unsafe { slot.read_volatile() }
+    unsafe { io::read_frame_u64(slot) }
 }
 
 #[inline]
 fn write_direct_u64(base: Pa, index: usize, value: u64) {
     let slot = phys_to_virt(base).cast::<u64>().wrapping_add(index);
     // SAFETY: caller bounds-checked `index` against its exclusively owned direct-mapped frame run.
-    unsafe { slot.write_volatile(value) };
+    unsafe { io::write_frame_u64(slot, value) };
 }
 
 /// RAII TLB shootdown accumulator over a contiguous bounding range `[lo, hi)`.

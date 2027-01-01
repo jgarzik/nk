@@ -316,10 +316,11 @@ pub(crate) unsafe fn run_callbacks() {
         let data_array_slot = triage
             .wrapping_byte_add(core::mem::offset_of!(KBUGCHECK_TRIAGE_DUMP_DATA, DataArray))
             .cast::<*mut c_void>();
-        // SAFETY: `triage` is the live stack struct above, which the routine may have written.
-        let named = !unsafe { data_array_slot.read_volatile() }.is_null();
+        // SAFETY: `triage` is the live stack struct above, written by the
+        // completed `extern "C"` callback before `finished` runs.
+        let named = !unsafe { data_array_slot.read() }.is_null();
         // SAFETY: `triage` is the live stack struct above; reset before the next callback.
-        unsafe { data_array_slot.write_volatile(core::ptr::null_mut()) };
+        unsafe { data_array_slot.write(core::ptr::null_mut()) };
         if named {
             BUFFER_FINISHED
         } else {
