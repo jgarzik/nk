@@ -8144,6 +8144,42 @@ fn mm_audit() -> Result<(), &'static str> {
             if read_after.is_ok() {
                 return Err("tlb-audit: stale warm PCID/ASID TLB survived detached PAGE_NOACCESS");
             }
+
+            // On x86-64 PCID, verify two additional security invariants:
+            // (a) Flushing a System user-half VA while attached to a user
+            //     process forces a PCID 0 flush when switching back to System.
+            // (b) Flushing a non-global session VA while on System forces a
+            //     PCID flush when switching back to a warm user process.
+            #[cfg(target_arch = "x86_64")]
+            if tag_enabled {
+                let mut slow_before_sys = 0u64;
+                process::with_attached_process(&proc_b, |_| {
+                    crate::arch::flush_tlb_range_in(
+                        crate::arch::kernel_address_space_pa(),
+                        0x1000_0000,
+                        1,
+                    );
+                    slow_before_sys = crate::testhooks::tlb_id_stats().2;
+                });
+                let slow_after_sys = crate::testhooks::tlb_id_stats().2;
+                if slow_after_sys <= slow_before_sys {
+                    return Err(
+                        "tlb-audit: System user-half flush did not force PCID 0 flush on return",
+                    );
+                }
+
+                // Warm `proc_b`, flush a session VA while back in System, and
+                // confirm re-entering `proc_b` flushes its warm PCID.
+                crate::arch::flush_tlb_page(crate::memory::session::SESSION_VIEW_BASE);
+                let slow_before_sess = crate::testhooks::tlb_id_stats().2;
+                process::with_attached_process(&proc_b, |_| {});
+                let slow_after_sess = crate::testhooks::tlb_id_stats().2;
+                if slow_after_sess <= slow_before_sess {
+                    return Err(
+                        "tlb-audit: session-space flush did not force warm PCID flush on switch",
+                    );
+                }
+            }
             Ok(())
         })();
         drop(proc_b);

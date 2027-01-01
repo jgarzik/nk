@@ -499,54 +499,72 @@ pub(crate) unsafe fn switch_address_space(root: super::PageTableRoot) {
     let _irq = super::InterruptsOff::new();
     let cpu = crate::kcore::pcr::current_processor() as usize;
     let sys = kernel_address_space_pa().raw();
-    let assignment = {
-        let mut alloc = ASID_ALLOC.lock();
-        let assignment = alloc.assign(cpu, pa.raw(), sys);
-        if assignment.rollover_flush {
-            crate::testhooks::note_tlb_id_switch(false);
-            // SAFETY: ASID generation wrapped; broadcast full EL1/EL0 TLB
-            // invalidation while holding `ASID_ALLOC` so no peer CPU can load
-            // a generation+1 ASID before stale TLB entries are discarded.
-            unsafe {
-                core::arch::asm!(
-                    "dsb ishst",
-                    "tlbi vmalle1is",
-                    "dsb ish",
-                    "isb",
-                    options(nostack),
-                );
-            }
-        } else if let Some(evicted) = assignment.evicted_asid {
-            // Flush while holding `ASID_ALLOC` before any peer can observe the
-            // reassigned slot.
-            tlbi_asid_broadcast(evicted);
-        }
-        assignment
-    };
-    let encoded = crate::lib::memory::tlb_id::encode_arm64_ttbr0(pa.raw(), assignment.asid);
-    if current_ttbr0_raw() != encoded {
-        // SAFETY: per caller contract; the kernel runs in TTBR1 and interrupts
-        // are masked while `TCR_EL1.EPD0` (bit 7) prevents speculative walks
-        // across the `(ASID, BADDR)` transition.
+    let cur_ttbr = current_ttbr0_raw();
+    let cur_pa = cur_ttbr & crate::lib::memory::tlb_id::ARM64_TTBR_ADDR_MASK;
+    let cur_asid = (cur_ttbr >> 48) as u16;
+    let mut alloc = ASID_ALLOC.lock();
+    if cur_pa == pa.raw() && alloc.is_current_for(cpu, pa.raw(), cur_asid, sys) {
+        return;
+    }
+    // Hold `ASID_ALLOC` across the entire break-before-make switch:
+    // 1. Set `TCR_EL1.EPD0 = 1; isb` BEFORE `assign()` and any `tlbi vmalle1is`
+    //    so this CPU cannot speculatively walk its outgoing `TTBR0_EL1` and
+    //    refill a retiring ASID during rollover.
+    // 2. Complete `msr ttbr0_el1` and clear `EPD0` BEFORE dropping `ASID_ALLOC`
+    //    so every other CPU's hardware `TTBR0_EL1` always matches `active[c]`
+    //    whenever any CPU triggers a rollover.
+    let saved_tcr: u64;
+    // SAFETY: kernel runs in `TTBR1_EL1` with interrupts masked; setting
+    // `TCR_EL1.EPD0` (bit 7) disables speculative `TTBR0_EL1` walks only.
+    unsafe {
+        core::arch::asm!(
+            "mrs {tcr}, tcr_el1",
+            "orr {tcr_off}, {tcr}, #(1 << 7)",
+            "msr tcr_el1, {tcr_off}",
+            "isb",
+            tcr = out(reg) saved_tcr,
+            tcr_off = out(reg) _,
+            options(nostack),
+        );
+    }
+    let assignment = alloc.assign(cpu, pa.raw(), sys);
+    if assignment.rollover_flush {
+        crate::testhooks::note_tlb_id_switch(false);
+        // SAFETY: ASID generation wrapped with `EPD0 = 1` on this CPU and
+        // `ASID_ALLOC` held across all peers; broadcast full EL1/EL0 TLB
+        // invalidation before activating generation+1 ASIDs.
         unsafe {
             core::arch::asm!(
-                "mrs {tcr}, tcr_el1",
-                "orr {tcr_off}, {tcr}, #(1 << 7)",
-                "msr tcr_el1, {tcr_off}",
+                "dsb ishst",
+                "tlbi vmalle1is",
+                "dsb ish",
                 "isb",
-                "msr ttbr0_el1, {root}",
-                "isb",
-                "msr tcr_el1, {tcr}",
-                "isb",
-                root = in(reg) encoded,
-                tcr = out(reg) _,
-                tcr_off = out(reg) _,
                 options(nostack),
             );
         }
-        if assignment.asid != 0 {
-            crate::testhooks::note_tlb_id_switch(true);
-        }
+    } else if let Some(evicted) = assignment.evicted_asid {
+        // Flush while holding `ASID_ALLOC` before any peer can observe the
+        // reassigned slot.
+        tlbi_asid_broadcast(evicted);
+    }
+    let encoded = crate::lib::memory::tlb_id::encode_arm64_ttbr0(pa.raw(), assignment.asid);
+    // SAFETY: per caller contract; `EPD0` is set, interrupts are masked, and
+    // restoring `saved_tcr` re-enables `TTBR0_EL1` walks only after `encoded`
+    // is synchronized by `isb`.
+    unsafe {
+        core::arch::asm!(
+            "msr ttbr0_el1, {root}",
+            "isb",
+            "msr tcr_el1, {tcr}",
+            "isb",
+            root = in(reg) encoded,
+            tcr = in(reg) saved_tcr,
+            options(nostack),
+        );
+    }
+    drop(alloc);
+    if assignment.asid != 0 {
+        crate::testhooks::note_tlb_id_switch(true);
     }
 }
 

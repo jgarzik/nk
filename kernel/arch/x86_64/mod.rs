@@ -496,6 +496,30 @@ static CPU_PCID: [crate::lib::kcore::CachePadded<PerCpuPcid>; crate::hal::platfo
 static SPACE_TLB_GEN: [core::sync::atomic::AtomicU64; SPACE_GEN_BUCKETS] =
     [const { core::sync::atomic::AtomicU64::new(1) }; SPACE_GEN_BUCKETS];
 
+// ATOMIC(protocol(IPI and Cross-CPU Barriers)): global monotonic session-space TLB generation bumped on non-global PML4[498] flushes so all warm PCIDs flush on switch
+static SESSION_TLB_GEN: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
+
+/// Half-open virtual-address range of x86-64 per-session kernel space (`PML4[498]`),
+/// whose leaf PTEs deliberately clear `PTE.G` (non-global).
+const SESSION_VA_START: u64 = 0xFFFF_F900_0000_0000;
+const SESSION_VA_END: u64 = 0xFFFF_F980_0000_0000;
+
+#[inline]
+const fn overlaps_session_va(va: u64, pages: usize) -> bool {
+    let end = va.saturating_add((pages as u64).saturating_mul(4096));
+    va < SESSION_VA_END && end > SESSION_VA_START
+}
+
+/// Bump the global session-space TLB generation (`SeqCst`) before issuing a
+/// cross-CPU shootdown so any warm PCID (not currently active during `invlpg`)
+/// clears `CR3.NOFLUSH` on its next context switch.
+#[inline]
+fn bump_session_tlb_gen() {
+    // SeqCst: pairs with `SESSION_TLB_GEN.load(SeqCst)` in `switch_address_space`
+    // and with the subsequent cross-CPU shootdown IPI.
+    SESSION_TLB_GEN.fetch_add(1, core::sync::atomic::Ordering::SeqCst);
+}
+
 #[inline]
 fn bump_space_tlb_gen(root_pa: u64) {
     let bucket = crate::lib::memory::tlb_id::space_gen_bucket(root_pa, SPACE_GEN_BUCKETS);
@@ -597,9 +621,13 @@ pub(crate) unsafe fn switch_address_space(root: super::PageTableRoot) {
             // SeqCst: pairs with `bump_space_tlb_gen`'s `SeqCst` RMW before
             // `active_cpus_for_root` in `flush_tlb_range_in`.
             let space_gen = SPACE_TLB_GEN[bucket].load(core::sync::atomic::Ordering::SeqCst);
+            // SeqCst: pairs with `bump_session_tlb_gen`'s `SeqCst` RMW before
+            // cross-CPU shootdown in `flush_tlb_range`.
+            let session_gen = SESSION_TLB_GEN.load(core::sync::atomic::Ordering::SeqCst);
             // SAFETY: interrupts are masked (`_irq`), so only `cpu` touches `CPU_PCID[cpu]`.
-            let decision =
-                unsafe { (&mut *CPU_PCID[cpu].0.0.get()).select(pa.raw(), space_gen, sys) };
+            let decision = unsafe {
+                (&mut *CPU_PCID[cpu].0.0.get()).select(pa.raw(), space_gen, session_gen, sys)
+            };
             crate::testhooks::note_tlb_id_switch(decision.no_flush);
             crate::lib::memory::tlb_id::encode_x86_cr3(pa.raw(), decision, true)
         } else {
@@ -804,11 +832,7 @@ pub(crate) fn pt_root() -> crate::lib::memory::Pa {
 /// Drop any cached translation for the page at `va`, on every processor,
 /// through the lock-free per-CPU TLB shootdown mailboxes.
 pub(crate) fn flush_tlb_page(va: u64) {
-    if crate::kcore::smp::online_count() <= 1 {
-        flush_local(crate::rt::usize_from_u64(va));
-        return;
-    }
-    crate::kcore::ipi::shootdown_tlb(crate::kcore::smp::online_set(), va, 1);
+    flush_tlb_range(va, 1);
 }
 
 /// Drop any cached translation for user page `va` in address space `root`,
@@ -840,6 +864,12 @@ pub(crate) fn global_pge_flush_count() -> u64 {
 pub(crate) fn flush_tlb_range(va: u64, pages: usize) {
     if pages == 0 {
         return;
+    }
+    if overlaps_session_va(va, pages) {
+        // Session PTEs are non-global (`PTE.G = 0`), so `invlpg` on a remote
+        // CPU only invalidates its active PCID. Bump `SESSION_TLB_GEN` first
+        // so every other warm PCID flushes on its next `CR3` load.
+        bump_session_tlb_gen();
     }
     if crate::kcore::smp::online_count() <= 1 {
         flush_tlb_range_local(va, pages);

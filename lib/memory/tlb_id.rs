@@ -52,6 +52,7 @@ pub struct PcidDecision {
 struct PcidSlot {
     root_pa: u64,
     tlb_gen: u64,
+    session_gen: u64,
     last_used: u64,
 }
 
@@ -59,13 +60,18 @@ struct PcidSlot {
 /// (PCIDs `1..=N`; PCID `0` is reserved for `system_root`).
 ///
 /// Each address space has an external monotonic `tlb_gen` bumped on every
-/// shootdown and on address-space teardown. If a CPU returns to a cached
-/// `root_pa` whose `tlb_gen` has not changed since this CPU last loaded it,
-/// [`Self::select`] sets `no_flush = true`; otherwise it clears `no_flush`
-/// so hardware flushes only that single PCID.
+/// shootdown and on address-space teardown, and session space has a global
+/// monotonic `session_gen` bumped on every non-global session-VA flush. If a
+/// CPU returns to a cached `root_pa` (including `system_root` on PCID `0`)
+/// whose `tlb_gen` and `session_gen` have not changed since this CPU last
+/// loaded it, [`Self::select`] sets `no_flush = true`; otherwise it clears
+/// `no_flush` so hardware flushes only that single PCID.
 #[cfg(any(test, target_arch = "x86_64"))]
 pub struct CpuPcidCache<const N: usize> {
     slots: [PcidSlot; N],
+    sys_valid: bool,
+    sys_gen: u64,
+    sys_session_gen: u64,
     clock: u64,
 }
 
@@ -77,20 +83,39 @@ impl<const N: usize> CpuPcidCache<N> {
             slots: [PcidSlot {
                 root_pa: 0,
                 tlb_gen: 0,
+                session_gen: 0,
                 last_used: 0,
             }; N],
+            sys_valid: false,
+            sys_gen: 0,
+            sys_session_gen: 0,
             clock: 0,
         }
     }
 
     /// Select the PCID and flush policy for switching to `root_pa` whose
-    /// authoritative TLB generation is `space_gen`.
-    pub fn select(&mut self, root_pa: u64, space_gen: u64, system_root: u64) -> PcidDecision {
-        if N == 0 || root_pa == 0 || root_pa == system_root {
+    /// authoritative TLB generation is `space_gen` and global session-space
+    /// generation is `session_gen`.
+    pub fn select(
+        &mut self,
+        root_pa: u64,
+        space_gen: u64,
+        session_gen: u64,
+        system_root: u64,
+    ) -> PcidDecision {
+        if N == 0 || root_pa == 0 {
             return PcidDecision {
                 pcid: 0,
-                no_flush: true,
+                no_flush: false,
             };
+        }
+        if root_pa == system_root {
+            let no_flush =
+                self.sys_valid && self.sys_gen == space_gen && self.sys_session_gen == session_gen;
+            self.sys_valid = true;
+            self.sys_gen = space_gen;
+            self.sys_session_gen = session_gen;
+            return PcidDecision { pcid: 0, no_flush };
         }
         self.clock = self.clock.wrapping_add(1);
         let now = self.clock;
@@ -103,13 +128,14 @@ impl<const N: usize> CpuPcidCache<N> {
             if slot.root_pa == root_pa {
                 slot.last_used = now;
                 let pcid = pcid_for_slot(i);
-                if slot.tlb_gen == space_gen {
+                if slot.tlb_gen == space_gen && slot.session_gen == session_gen {
                     return PcidDecision {
                         pcid,
                         no_flush: true,
                     };
                 }
                 slot.tlb_gen = space_gen;
+                slot.session_gen = session_gen;
                 return PcidDecision {
                     pcid,
                     no_flush: false,
@@ -129,6 +155,7 @@ impl<const N: usize> CpuPcidCache<N> {
         self.slots[chosen] = PcidSlot {
             root_pa,
             tlb_gen: space_gen,
+            session_gen,
             last_used: now,
         };
         PcidDecision {
@@ -152,6 +179,9 @@ impl<const N: usize> CpuPcidCache<N> {
     /// Invalidate all cached slots on this CPU (e.g. after a global flush).
     #[cfg(test)]
     pub fn clear(&mut self) {
+        self.sys_valid = false;
+        self.sys_gen = 0;
+        self.sys_session_gen = 0;
         for slot in &mut self.slots {
             *slot = PcidSlot::default();
         }
@@ -442,6 +472,18 @@ impl<const SLOTS: usize, const CPUS: usize> AsidAllocator<SLOTS, CPUS> {
         }
     }
 
+    /// Whether `cpu` already holds `(root_pa, asid)` as a live entry in the
+    /// current ASID generation (allowing `switch_address_space` to return
+    /// without touching `TCR_EL1.EPD0` or `TTBR0_EL1`).
+    pub fn is_current_for(&self, cpu: usize, root_pa: u64, asid: u16, system_root: u64) -> bool {
+        if root_pa == 0 || root_pa == system_root {
+            return asid == 0 && (cpu >= CPUS || self.active[cpu] == (0, 0));
+        }
+        cpu < CPUS
+            && self.active[cpu] == (root_pa, asid)
+            && self.lookup(root_pa, system_root) == Some(asid)
+    }
+
     /// Look up the live current-generation ASID for `root_pa` without
     /// allocating one.
     pub fn lookup(&self, root_pa: u64, system_root: u64) -> Option<u16> {
@@ -517,18 +559,50 @@ mod tests {
     fn pcid_cache_hit_gen_mismatch_and_lru_eviction() {
         let sys = 0x1000;
         let mut cache = CpuPcidCache::<3>::default();
+
+        // First switch to system root flushes PCID 0; subsequent same-gen
+        // switch uses no_flush; bumping system space_gen or session_gen forces
+        // a PCID 0 flush so System user-half views cannot linger stale.
         assert_eq!(
-            cache.select(sys, 1, sys),
+            cache.select(sys, 1, 0, sys),
+            PcidDecision {
+                pcid: 0,
+                no_flush: false
+            }
+        );
+        assert_eq!(
+            cache.select(sys, 1, 0, sys),
             PcidDecision {
                 pcid: 0,
                 no_flush: true
+            }
+        );
+        assert_eq!(
+            cache.select(sys, 2, 0, sys),
+            PcidDecision {
+                pcid: 0,
+                no_flush: false
+            }
+        );
+        assert_eq!(
+            cache.select(sys, 2, 1, sys),
+            PcidDecision {
+                pcid: 0,
+                no_flush: false
+            }
+        );
+        assert_eq!(
+            cache.select(0, 0, 0, sys),
+            PcidDecision {
+                pcid: 0,
+                no_flush: false
             }
         );
         assert_eq!(cache.lookup(sys, sys), Some(0));
         assert_eq!(cache.lookup(0x2000, sys), None);
 
         // First touch allocates PCID 1 with flush.
-        let d1 = cache.select(0x2000, 10, sys);
+        let d1 = cache.select(0x2000, 10, 1, sys);
         assert_eq!(
             d1,
             PcidDecision {
@@ -538,9 +612,9 @@ mod tests {
         );
         assert_eq!(cache.lookup(0x2000, sys), Some(1));
 
-        // Same generation hits with no_flush = true.
+        // Same generation & session_gen hits with no_flush = true.
         assert_eq!(
-            cache.select(0x2000, 10, sys),
+            cache.select(0x2000, 10, 1, sys),
             PcidDecision {
                 pcid: 1,
                 no_flush: true
@@ -549,14 +623,30 @@ mod tests {
 
         // Bumped generation reuses PCID 1 with no_flush = false.
         assert_eq!(
-            cache.select(0x2000, 11, sys),
+            cache.select(0x2000, 11, 1, sys),
             PcidDecision {
                 pcid: 1,
                 no_flush: false
             }
         );
         assert_eq!(
-            cache.select(0x2000, 11, sys),
+            cache.select(0x2000, 11, 1, sys),
+            PcidDecision {
+                pcid: 1,
+                no_flush: true
+            }
+        );
+
+        // Bumped session_gen forces a flush on warm PCID 1 even with identical space_gen.
+        assert_eq!(
+            cache.select(0x2000, 11, 2, sys),
+            PcidDecision {
+                pcid: 1,
+                no_flush: false
+            }
+        );
+        assert_eq!(
+            cache.select(0x2000, 11, 2, sys),
             PcidDecision {
                 pcid: 1,
                 no_flush: true
@@ -565,14 +655,14 @@ mod tests {
 
         // Fill remaining 2 slots.
         assert_eq!(
-            cache.select(0x3000, 1, sys),
+            cache.select(0x3000, 1, 2, sys),
             PcidDecision {
                 pcid: 2,
                 no_flush: false
             }
         );
         assert_eq!(
-            cache.select(0x4000, 1, sys),
+            cache.select(0x4000, 1, 2, sys),
             PcidDecision {
                 pcid: 3,
                 no_flush: false
@@ -580,8 +670,8 @@ mod tests {
         );
 
         // Touch 0x2000 so 0x3000 becomes LRU.
-        assert!(cache.select(0x2000, 11, sys).no_flush);
-        let d4 = cache.select(0x5000, 5, sys);
+        assert!(cache.select(0x2000, 11, 2, sys).no_flush);
+        let d4 = cache.select(0x5000, 5, 2, sys);
         assert_eq!(
             d4,
             PcidDecision {
@@ -592,11 +682,12 @@ mod tests {
         assert_eq!(cache.lookup(0x3000, sys), None);
         assert_eq!(cache.lookup(0x5000, sys), Some(2));
 
-        // Clear resets every slot.
+        // Clear resets every slot including PCID 0.
         cache.clear();
         assert_eq!(cache.lookup(0x2000, sys), None);
+        assert!(!cache.select(sys, 2, 1, sys).no_flush);
         assert_eq!(
-            cache.select(0x2000, 11, sys),
+            cache.select(0x2000, 11, 2, sys),
             PcidDecision {
                 pcid: 1,
                 no_flush: false
@@ -655,7 +746,10 @@ mod tests {
         assert_eq!((a1.asid, a2.asid, a3.asid), (1, 2, 3));
         assert!(!a1.rollover_flush && !a2.rollover_flush && !a3.rollover_flush);
         // Re-assigning existing root returns same ASID with no flush.
+        assert!(alloc.is_current_for(0, 0x4000, 3, sys));
+        assert!(!alloc.is_current_for(0, 0x2000, 1, sys));
         assert_eq!(alloc.assign(0, 0x2000, sys).asid, 1);
+        assert!(alloc.is_current_for(0, 0x2000, 1, sys));
         assert_eq!(alloc.lookup(0x3000, sys), Some(2));
 
         // Next distinct root on CPU 0 wraps generation 1 -> 2 and requests
