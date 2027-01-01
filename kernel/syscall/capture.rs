@@ -27,57 +27,14 @@ use alloc::vec::Vec;
 use core::ffi::c_void;
 use core::marker::PhantomData;
 use core::mem::{offset_of, size_of};
-use nk_ntabi::io::{IO_STATUS_BLOCK, KERNEL_MODE, UNICODE_STRING};
+use nk_ntabi::io::{IO_STATUS_BLOCK, UNICODE_STRING};
 use nk_ntabi::ob::{
     OBJ_EXCLUSIVE, OBJ_INHERIT, OBJ_KERNEL_HANDLE, OBJ_VALID_ATTRIBUTES, OBJECT_ATTRIBUTES,
 };
 use nk_ntabi::se::SECURITY_QUALITY_OF_SERVICE;
 use nk_ntabi::status::*;
 
-/// Typed `KPROCESSOR_MODE` replacing raw `i8` mode flags inside the syscall
-/// boundary.
-#[repr(i8)]
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum PreviousMode {
-    Kernel = 0,
-    User = 1,
-}
-
-impl PreviousMode {
-    /// Convert a raw NT `KPROCESSOR_MODE` (`0` = Kernel, non-zero = User).
-    #[inline]
-    pub(crate) const fn from_raw(raw: i8) -> Self {
-        if raw == KERNEL_MODE {
-            Self::Kernel
-        } else {
-            Self::User
-        }
-    }
-
-    /// Current thread's authoritative `KTHREAD.PreviousMode`.
-    #[inline]
-    pub(crate) fn current() -> Self {
-        thread::previous_mode()
-    }
-
-    /// Raw NT `KPROCESSOR_MODE` representation (`0` or `1`).
-    #[inline]
-    pub(crate) const fn as_i8(self) -> i8 {
-        self as i8
-    }
-
-    /// Whether this mode represents a user-mode caller.
-    #[inline]
-    pub(crate) const fn is_user(self) -> bool {
-        matches!(self, Self::User)
-    }
-
-    /// Whether this mode represents a kernel-mode caller.
-    #[inline]
-    pub(crate) const fn is_kernel(self) -> bool {
-        matches!(self, Self::Kernel)
-    }
-}
+pub(crate) use crate::kcore::PreviousMode;
 
 /// Scoped, non-`Send`, non-`Sync` token representing the calling context of a
 /// single system service invocation.

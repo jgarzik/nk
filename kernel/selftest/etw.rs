@@ -2102,12 +2102,12 @@ fn event_block(size: u32, flags: u32) -> *mut c_void {
 fn wmi_event() -> Result<(), &'static str> {
     /// `WNODE_FLAG_SINGLE_INSTANCE | WNODE_FLAG_EVENT_ITEM`.
     const EVENT: u32 = 0x2 | 0x8;
-    let before = crate::memory::pool::usage().blocks;
+    let before = crate::memory::pool::usage_excluding_workers().blocks;
     // SAFETY: a pool block that begins with a header.
     if unsafe { IoWMIWriteEvent(event_block(0x40, EVENT)) } != STATUS_SUCCESS {
         return Err("an event nobody asked for was not taken");
     }
-    if crate::memory::pool::usage().blocks != before {
+    if crate::memory::pool::usage_excluding_workers().blocks != before {
         return Err("the block of an event that was taken was not freed");
     }
     // From a DPC's level too.
@@ -2116,7 +2116,7 @@ fn wmi_event() -> Result<(), &'static str> {
         // SAFETY: as above.
         unsafe { IoWMIWriteEvent(block) }
     });
-    if raised != STATUS_SUCCESS || crate::memory::pool::usage().blocks != before {
+    if raised != STATUS_SUCCESS || crate::memory::pool::usage_excluding_workers().blocks != before {
         return Err("an event fired at DISPATCH_LEVEL was not taken and freed");
     }
     // Trace events: refused, and still the caller's to free.
@@ -2130,7 +2130,7 @@ fn wmi_event() -> Result<(), &'static str> {
         let block = event_block(size, flags);
         // SAFETY: as above.
         let status = unsafe { IoWMIWriteEvent(block) };
-        if crate::memory::pool::usage().blocks != before + 1 {
+        if crate::memory::pool::usage_excluding_workers().blocks != before + 1 {
             return Err("a refused event's block was freed");
         }
         // SAFETY: pool block is uniquely owned and no longer referenced.
@@ -2149,7 +2149,7 @@ fn wmi_event() -> Result<(), &'static str> {
         let block = event_block(size, EVENT);
         // SAFETY: `block` is a valid 0x40-byte pool block with `WNODE_HEADER`.
         let status = unsafe { IoWMIWriteEvent(block) };
-        if crate::memory::pool::usage().blocks != before + 1 {
+        if crate::memory::pool::usage_excluding_workers().blocks != before + 1 {
             return Err("a rejected non-trace WMI event's block was freed");
         }
         // SAFETY: caller retained ownership on failure.
@@ -2161,7 +2161,7 @@ fn wmi_event() -> Result<(), &'static str> {
     // A logged event of a size that passes is fired like any other.
     // SAFETY: as above.
     if unsafe { IoWMIWriteEvent(event_block(0x40, WNODE_FLAG_LOG_WNODE)) } != STATUS_SUCCESS
-        || crate::memory::pool::usage().blocks != before
+        || crate::memory::pool::usage_excluding_workers().blocks != before
     {
         return Err("a logged event was not taken and freed");
     }

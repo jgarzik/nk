@@ -145,20 +145,6 @@ faults. What Windows sends, and when, was not measured.
 
 ## Threads
 
-### IRP wakes can outrun completion APCs below DISPATCH_LEVEL or before sleep
-
-`DeferredReadyList` (`kernel/kcore/thread.rs`) holds back threads woken while
-`Asleep` at `>= DISPATCH_LEVEL`, closing the main `hidusb.sys` stack-event
-race. Narrower windows remain (Ring 1): a waiter claimed `BeforeSleep` (between
-`WaitRegister::begin()` and `commit_sleep()`), one that calls
-`KeWaitForSingleObject` after a completion routine already signaled the event,
-or a completion routine invoked from `IoCompleteRequest` at `< DISPATCH_LEVEL`
-(where `make_ready` publishes immediately) can let the requester return before
-`io::irp::finish` queues the completion special kernel APC, which can then
-signal a reused stack frame (`ke::object::satisfy: bad wait entry`). Measure
-how Windows' `IofCompleteRequest` / `IopCompleteRequest` serializes these
-windows before adding a requester pin or pre-APC ordering rule.
-
 ### Windows refuses some stack pointers in `NtSetContextThread`
 
 In a PowerShell process Windows 10 19045 refused, with
@@ -167,17 +153,6 @@ natively started `nkt.exe` it accepted every value. What tells the two apart
 was not found, and NK accepts every value.
 
 ## Executive and object manager
-
-### Commit-limit charges do not trigger paging-file growth
-
-Swap-slot exhaustion dynamically extends paging files up to `max_pages`
-(`kernel/memory/pagefile.rs`), but `commit_limit()` (`kernel/memory/mod.rs`)
-sums physical RAM and the paging files' current size, and
-`try_charge_commit()` refuses charges above that limit without extending a
-paging file first (Ring 1). Because `vm.rs` and `view.rs` call
-`try_charge_commit()` while holding `AddressSpace` or control-area push locks,
-closing this requires dropping MM locks (or pre-extending at `PASSIVE_LEVEL`
-with no locks held) and retrying the charge.
 
 ### Kernel-mode waits on some handles are refused
 
@@ -201,11 +176,6 @@ clock shows UTC. The other values of the `TimeZoneInformation` key must be
 read too, and what Windows returns for them measured. No boot scenario has
 a bias: the arithmetic is unit-tested (`lib/executive/timezone.rs`), and
 that each routine uses it is not.
-
-### `KfLowerIrql` is exported on x86-64
-
-Only the arm64 kernel exports it by that name. An export definition
-(`kernel/export/defs/`) cannot say that it is for one architecture.
 
 ### Transacted registry changes take effect at once
 

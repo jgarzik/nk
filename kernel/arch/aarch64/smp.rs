@@ -212,14 +212,18 @@ pub(crate) unsafe fn start(number: usize, stack_top: u64) -> Result<(), &'static
         .wrapping_byte_add(core::mem::offset_of!(Parameters, stack))
         .cast::<u64>();
     // SAFETY: starts are serialized one at a time, so no secondary processor
-    // is reading `Parameters` while `stack` is updated.
-    unsafe { stack_slot.write_volatile(stack_top) };
+    // is reading `Parameters` while `stack` is updated; Release atomic store
+    // prevents tearing before the cache clean and `dsb sy`.
+    unsafe { core::sync::atomic::AtomicU64::from_ptr(stack_slot) }
+        .store(stack_top, core::sync::atomic::Ordering::Release);
     let number_slot = block
         .wrapping_byte_add(core::mem::offset_of!(Parameters, number))
         .cast::<u64>();
     // SAFETY: starts are serialized one at a time, so no secondary processor
-    // is reading `Parameters` while `number` is updated.
-    unsafe { number_slot.write_volatile(number as u64) };
+    // is reading `Parameters` while `number` is updated; Release atomic store
+    // prevents tearing before the cache clean and `dsb sy`.
+    unsafe { core::sync::atomic::AtomicU64::from_ptr(number_slot) }
+        .store(number as u64, core::sync::atomic::Ordering::Release);
     // The starting processor reads `Parameters` with caches off, so clean its
     // cache lines to PoC before `PSCI CPU_ON`.
     for line in (0..size_of::<Parameters>()).step_by(16) {

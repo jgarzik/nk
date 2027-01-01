@@ -487,10 +487,11 @@ pub(crate) unsafe extern "C" fn ExBlockOnAddressPushLock(
     if unlinked {
         // SAFETY: we reclaimed the list's `PoolArc` ref; drop outside the lock.
         drop(unsafe { crate::memory::pool::PoolArc::from_raw(list_ref) });
-    } else if actual != expected {
-        // An unblocker popped our bailing-out slot before we could unlink it.
-        // Forward one wake so a single-waiter `ExUnblockOnAddressPushLockEx(_, 1)`
-        // cannot strand another sleeping waiter on the same address lock.
+    } else if actual != expected || st == STATUS_TIMEOUT {
+        // An unblocker popped our bailing-out or timed-out slot before we could
+        // unlink it. Forward one wake so a single-waiter
+        // `ExUnblockOnAddressPushLockEx(_, 1)` cannot strand another sleeping
+        // waiter on the same address lock.
         // SAFETY: `lock` is a live `EX_PUSH_LOCK` per caller contract.
         unblock_on_address(unsafe { &*lock }, 1);
     }

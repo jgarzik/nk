@@ -1096,7 +1096,7 @@ fn fast_io_detach_test() -> Result<u32, &'static str> {
 fn send_synchronous() -> Result<u32, &'static str> {
     use crate::io::stack::send_synchronous as send;
     let stack = Stack::build()?;
-    let blocks = crate::memory::pool::usage().blocks;
+    let blocks = crate::memory::pool::usage_excluding_workers().blocks;
     let through = |major: u8| {
         alloc::vec![
             event(ARRIVED, FILTER, major),
@@ -1240,7 +1240,7 @@ fn send_synchronous() -> Result<u32, &'static str> {
     if result? != (STATUS_INVALID_DEVICE_REQUEST, 0) {
         return Err("a driver's default dispatch routine did not fail a Plug and Play request");
     }
-    if crate::memory::pool::usage().blocks != blocks {
+    if crate::memory::pool::usage_excluding_workers().blocks != blocks {
         return Err("a synchronous request was not freed");
     }
     Ok(requests.len() as u32 * 4 + 2)

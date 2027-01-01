@@ -11,7 +11,7 @@ pub(super) use super::pool::PoolArc;
 pub(super) use super::section::{self, CaRef, SubsectionHold};
 pub(super) use super::space::{AddressSpace, valid_user_pte};
 pub(super) use super::vm::{UserFault, resolve_target_process};
-pub(super) use super::{OwnedFrame, PAGE_SIZE, Pa, Pfn, ProtoPte, free_frames, phys_to_virt};
+pub(super) use super::{OwnedFrame, PAGE_SIZE, Pa, Pfn, ProtoPte, phys_to_virt};
 pub(super) use crate::arch;
 pub(super) use crate::io::file;
 use crate::lib::memory::image::{
@@ -159,7 +159,7 @@ impl PagefileBacking {
                 Action::Missing => return Ok(None),
                 Action::AllocZero => {
                     let charge_on_commit = (self.alloc_attrs & SEC_RESERVE) != 0;
-                    if charge_on_commit && !super::try_charge_commit(1) {
+                    if charge_on_commit && !super::try_charge_commit_or_grow(1) {
                         return Err(nk_ntabi::nt_err!(STATUS_COMMITMENT_LIMIT));
                     }
                     let Some(owned) = OwnedFrame::alloc() else {
@@ -455,7 +455,7 @@ pub(super) struct ImageBacking {
 
 impl ImageBacking {
     #[inline]
-    fn ca(&self) -> &CaRef {
+    pub(super) fn ca(&self) -> &CaRef {
         self.ca
             .as_ref()
             .expect("live ImageBacking owns ControlArea")
@@ -796,7 +796,7 @@ pub(crate) fn create_pagefile_section_from_bytes(
         return Err(nk_ntabi::nt_err!(STATUS_SECTION_TOO_BIG));
     }
     let npages = size / PAGE_SIZE as u64;
-    if !super::try_charge_commit(npages) {
+    if !super::try_charge_commit_or_grow(npages) {
         return Err(nk_ntabi::nt_err!(STATUS_COMMITMENT_LIMIT));
     }
     let ca = match section::create_backing_control_area(size, 0, false) {
@@ -806,7 +806,7 @@ pub(crate) fn create_pagefile_section_from_bytes(
             return Err(st);
         }
     };
-    let backing = PoolArc::try_new(
+    let backing = match PoolArc::try_new(
         u32::from_le_bytes(*b"MmPb"),
         PagefileBacking {
             ca: Some(ca),
@@ -815,7 +815,13 @@ pub(crate) fn create_pagefile_section_from_bytes(
             protect,
             alloc_attrs: SEC_COMMIT,
         },
-    )?;
+    ) {
+        Ok(b) => b,
+        Err(e) => {
+            super::uncharge_commit(npages);
+            return Err(e);
+        }
+    };
     for idx in 0..npages {
         let pa = match backing.share_page(idx, true) {
             Ok(Some(pa)) => pa,
@@ -859,7 +865,7 @@ fn create_pagefile_section_named(
     }
     let charge = if committed {
         let pages = size / PAGE_SIZE as u64;
-        if !super::try_charge_commit(pages) {
+        if !super::try_charge_commit_or_grow(pages) {
             return Err(nk_ntabi::nt_err!(STATUS_COMMITMENT_LIMIT));
         }
         pages
@@ -874,7 +880,7 @@ fn create_pagefile_section_named(
         }
     };
     let alloc_attrs = if committed { SEC_COMMIT } else { SEC_RESERVE };
-    let backing = PoolArc::try_new(
+    let backing = match PoolArc::try_new(
         u32::from_le_bytes(*b"MmPb"),
         PagefileBacking {
             ca: Some(ca),
@@ -883,7 +889,13 @@ fn create_pagefile_section_named(
             protect,
             alloc_attrs,
         },
-    )?;
+    ) {
+        Ok(b) => b,
+        Err(e) => {
+            super::uncharge_commit(charge);
+            return Err(e);
+        }
+    };
     section::create_user_section(size, None, None, UserSection::Pagefile(backing), leaf_name)
 }
 
@@ -992,6 +1004,23 @@ pub(crate) fn create_file_section_from_object(
                 UserSection::Image(backing, no_exec),
                 leaf_name,
             );
+        }
+        // Flush any dirty cached data-section pages to disk before reading PE
+        // headers via paging I/O so freshly written images execute immediately.
+        // SAFETY: `file` owns a live `FILE_OBJECT` whose `SectionObjectPointer`
+        // remains valid across this call.
+        let sop_ptr = unsafe { (*file_obj).SectionObjectPointer }
+            .cast::<nk_ntabi::io::SECTION_OBJECT_POINTERS>();
+        // SAFETY: `file` keeps `sop_ptr` alive across this call.
+        if let Some(sop) = unsafe { section::Sop::from_driver(sop_ptr) } {
+            let has_data = {
+                let g = pfn::lock();
+                section::control_area(&g, sop).is_some()
+            };
+            if has_data {
+                let _ =
+                    super::flush::flush_section(sop, None, Some(crate::fsrtl::acquire::CC_FLUSH));
+            }
         }
         // SAFETY: `file` owns a live `FILE_OBJECT` at PASSIVE_LEVEL; read only
         // the PE headers via paging I/O and back subsequent faults from `file`.
@@ -1663,7 +1692,7 @@ pub(super) fn unmap_vad_ptes(
     let do_flush = flush_tlb && !inner.root().is_zero();
 
     if matches!(user_sec, Some(UserSection::PhysicalMemory)) {
-        let mut tlb = super::TlbBatch::conditional(do_flush);
+        let mut tlb = super::TlbBatch::for_space_conditional(inner.root(), do_flush);
         inner.clear_range(vad.start, vad.end, |va, old| {
             if arch_pt.present(old) {
                 tlb.note_page(va);
@@ -1681,18 +1710,23 @@ pub(super) fn unmap_vad_ptes(
 
     let mut batch = [(0u64, Pa::ZERO, false); 64];
     let mut batch_len = 0usize;
-    let mut tlb = super::TlbBatch::conditional(do_flush);
+    let mut freed_private = 0u64;
+    let mut tlb = super::TlbBatch::for_space_conditional(inner.root(), do_flush);
 
-    let flush_and_release =
-        |batch: &[(u64, Pa, bool)], len: &mut usize, tlb: &mut super::TlbBatch| {
-            tlb.flush();
-            for &(page_idx, pa, dirty) in &batch[..*len] {
-                // SAFETY: `section` is live while `inner` holds the VAD, keeping `ca`
-                // alive, and the PTE was cleared + TLB flushed above.
-                unsafe { release_proto_page(ca, page_idx, pa, dirty) };
+    let flush_and_release = |batch: &[(u64, Pa, bool)],
+                             len: &mut usize,
+                             tlb: &mut super::TlbBatch,
+                             priv_cnt: &mut u64| {
+        tlb.flush();
+        for &(page_idx, pa, dirty) in &batch[..*len] {
+            // SAFETY: `section` is live while `inner` holds the VAD, keeping `ca`
+            // alive, and the PTE was cleared + TLB flushed above.
+            if unsafe { release_proto_page(ca, page_idx, pa, dirty) } {
+                *priv_cnt += 1;
             }
-            *len = 0;
-        };
+        }
+        *len = 0;
+    };
 
     inner.clear_range(vad.start, vad.end, |va, old| {
         let entry = if arch_pt.present(old) {
@@ -1702,24 +1736,38 @@ pub(super) fn unmap_vad_ptes(
                 arch_pt.addr(old),
                 share_write && arch_pt.dirty(old),
             ))
-        } else if let UserSwPte::Transition { pfn, .. } = UserSwPte::decode(old) {
-            Some((
-                (offset + (va - vad.start)) / PAGE_SIZE as u64,
-                pfn.pa(),
-                false,
-            ))
         } else {
-            None
+            match UserSwPte::decode(old) {
+                UserSwPte::Transition { pfn, .. } => Some((
+                    (offset + (va - vad.start)) / PAGE_SIZE as u64,
+                    pfn.pa(),
+                    false,
+                )),
+                UserSwPte::Pagefile {
+                    pf_index,
+                    page_offset,
+                    ..
+                } => {
+                    // Swapped-out private COW or relocated-image page.
+                    super::pagefile::free_slot(pf_index, page_offset);
+                    freed_private += 1;
+                    None
+                }
+                _ => None,
+            }
         };
         if let Some(item) = entry {
             batch[batch_len] = item;
             batch_len += 1;
             if batch_len == batch.len() {
-                flush_and_release(&batch, &mut batch_len, &mut tlb);
+                flush_and_release(&batch, &mut batch_len, &mut tlb, &mut freed_private);
             }
         }
     });
-    flush_and_release(&batch, &mut batch_len, &mut tlb);
+    flush_and_release(&batch, &mut batch_len, &mut tlb, &mut freed_private);
+    if freed_private > 0 {
+        inner.uncharge_commit(freed_private);
+    }
 }
 
 /// Complete teardown of a detached `VadKind::Mapped` VAD after `space.lock()`
@@ -1803,17 +1851,18 @@ pub(super) unsafe fn trim_proto_page(
 
 /// Release a frame referenced by a mapped view (`DataFile`, `Pagefile`, or
 /// `Image`): if it matches the section's prototype frame in `ca`, drop its PFN
-/// share count (and propagate `dirty`); otherwise it was a private CoW or
-/// relocated image copy so free it directly.
+/// share count (and propagate `dirty`) and return `false`; otherwise it was a
+/// private CoW or relocated image copy, so free it via
+/// [`super::free_private_user_frame`] and return `true`.
 ///
 /// # Safety
 /// `pa` must no longer be mapped by any live PTE (TLBs shot down) or must hold
 /// a share count exclusively owned by the caller.
-unsafe fn release_proto_page(ca: Option<&CaRef>, page_idx: u64, pa: Pa, dirty: bool) {
+unsafe fn release_proto_page(ca: Option<&CaRef>, page_idx: u64, pa: Pa, dirty: bool) -> bool {
     let Some(ca) = ca else {
         // SAFETY: physical frames are unmapped and no longer referenced.
-        unsafe { free_frames(pa, 1) };
-        return;
+        unsafe { super::free_private_user_frame(pa) };
+        return true;
     };
     let frame = pa.pfn();
     let ss_idx = crate::rt::usize_from_u64(page_idx / SUBSECTION_PAGES as u64);
@@ -1869,8 +1918,9 @@ unsafe fn release_proto_page(ca: Option<&CaRef>, page_idx: u64, pa: Pa, dirty: b
     }
     if !is_shared {
         // SAFETY: physical frames are unmapped and no longer referenced.
-        unsafe { free_frames(pa, 1) };
+        unsafe { super::free_private_user_frame(pa) };
     }
+    !is_shared
 }
 
 /// Called from `mm::vm` when a CoW write replaces `old_pa` inside a mapped VAD.
@@ -2165,29 +2215,20 @@ pub(crate) fn fault_mapped_page(
                 }
                 return UserFault::AccessViolation;
             };
-            let mut inner = space.lock();
-            if !vad_still_expected(&inner, vad, page, expected_raw) {
-                if priv_frame.is_none() {
+            install_mapped_frame(
+                space,
+                vad,
+                page,
+                expected_raw,
+                priv_frame,
+                install_pa,
+                hw_prot,
+                cow,
+                || {
                     // SAFETY: `shared_pa` holds our share count from `share_page`.
                     unsafe { release_proto_page(Some(pf.ca()), idx, shared_pa, false) };
-                }
-                return UserFault::Resolved;
-            }
-            if inner
-                .write_pte(page, valid_user_pte(install_pa, hw_prot, cow))
-                .is_err()
-            {
-                if priv_frame.is_none() {
-                    // SAFETY: `shared_pa` holds our share count from `share_page`.
-                    unsafe { release_proto_page(Some(pf.ca()), idx, shared_pa, false) };
-                }
-                return UserFault::InPageError(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
-            }
-            if let Some(owned) = priv_frame {
-                owned.into_pa();
-            }
-            arch::mapping_sync();
-            UserFault::Resolved
+                },
+            )
         }
         UserSection::PhysicalMemory => {
             let Some(mm_prot) = resolve_non_image_prot() else {
@@ -2307,29 +2348,20 @@ pub(crate) fn fault_mapped_page(
                 // to the instruction cache on weakly-ordered architectures (arm64).
                 arch::sync_icache(phys_to_virt(install_pa).addr(), PAGE_SIZE);
             }
-            let mut inner = space.lock();
-            if !vad_still_expected(&inner, vad, page, expected_raw) {
-                if priv_frame.is_none() {
+            install_mapped_frame(
+                space,
+                vad,
+                page,
+                expected_raw,
+                priv_frame,
+                install_pa,
+                hw_prot,
+                cow,
+                || {
                     // SAFETY: `install_pa` holds our share count from `share_proto_frame`.
                     unsafe { release_proto_page(Some(img.ca()), idx as u64, install_pa, false) };
-                }
-                return UserFault::Resolved;
-            }
-            if inner
-                .write_pte(page, valid_user_pte(install_pa, hw_prot, cow))
-                .is_err()
-            {
-                if priv_frame.is_none() {
-                    // SAFETY: `install_pa` holds our share count from `share_proto_frame`.
-                    unsafe { release_proto_page(Some(img.ca()), idx as u64, install_pa, false) };
-                }
-                return UserFault::InPageError(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
-            }
-            if let Some(owned) = priv_frame {
-                owned.into_pa();
-            }
-            arch::mapping_sync();
-            UserFault::Resolved
+                },
+            )
         }
         UserSection::DataFile(_) => {
             let Some(mm_prot) = resolve_non_image_prot() else {
@@ -2398,31 +2430,80 @@ pub(crate) fn fault_mapped_page(
                 return UserFault::AccessViolation;
             };
 
-            let mut inner = space.lock();
-            if !vad_still_expected(&inner, vad, page, expected_raw) {
-                if priv_frame.is_none() {
+            install_mapped_frame(
+                space,
+                vad,
+                page,
+                expected_raw,
+                priv_frame,
+                install_pa,
+                hw_prot,
+                cow,
+                || {
                     // SAFETY: `shared_pa` holds our share count from `resolve_and_share`.
                     unsafe { release_proto_page(Some(ca), file_page, shared_pa, false) };
-                }
-                return UserFault::Resolved;
-            }
-            if inner
-                .write_pte(page, valid_user_pte(install_pa, hw_prot, cow))
-                .is_err()
-            {
-                if priv_frame.is_none() {
-                    // SAFETY: `shared_pa` holds our share count from `resolve_and_share`.
-                    unsafe { release_proto_page(Some(ca), file_page, shared_pa, false) };
-                }
-                return UserFault::InPageError(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
-            }
-            if let Some(owned) = priv_frame {
-                owned.into_pa();
-            }
-            arch::mapping_sync();
-            UserFault::Resolved
+                },
+            )
         }
     }
+}
+
+/// Install a resolved shared or private COW/relocated frame into `space` under
+/// `space.lock()`, charging global + address-space commit (with paging-file
+/// growth retry) and tagging `PRIVATE_USER` identity whenever `priv_frame` is
+/// `Some`.
+#[allow(clippy::too_many_arguments)]
+fn install_mapped_frame(
+    space: &AddressSpace,
+    vad: Vad,
+    page: u64,
+    expected_raw: u64,
+    priv_frame: Option<OwnedFrame>,
+    install_pa: Pa,
+    hw_prot: crate::lib::memory::pt::Prot,
+    cow: bool,
+    release_shared: impl FnOnce(),
+) -> UserFault {
+    const MAX_RETRIES: usize = 8;
+    for _ in 0..MAX_RETRIES {
+        let mut inner = space.lock();
+        if !vad_still_expected(&inner, vad, page, expected_raw) {
+            if priv_frame.is_none() {
+                release_shared();
+            }
+            return UserFault::Resolved;
+        }
+        let is_priv = priv_frame.is_some();
+        if is_priv && !inner.try_charge_commit(1) {
+            drop(inner);
+            if super::grow_commit_for(1) {
+                continue;
+            }
+            return UserFault::InPageError(nk_ntabi::nt_err!(STATUS_COMMITMENT_LIMIT));
+        }
+        if inner
+            .write_pte(page, valid_user_pte(install_pa, hw_prot, cow))
+            .is_err()
+        {
+            if is_priv {
+                inner.uncharge_commit(1);
+            } else {
+                release_shared();
+            }
+            return UserFault::InPageError(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
+        }
+        if let Some(owned) = priv_frame {
+            let pfn = owned.pfn();
+            owned.into_pa();
+            pfn::tag_private_user(pfn, space.root(), page, None);
+        }
+        arch::mapping_sync();
+        return UserFault::Resolved;
+    }
+    if priv_frame.is_none() {
+        release_shared();
+    }
+    UserFault::InPageError(nk_ntabi::nt_err!(STATUS_COMMITMENT_LIMIT))
 }
 
 /// Core of `NtCreateSection` / `NtCreateSectionEx` on already-captured
@@ -2491,6 +2572,9 @@ pub(super) fn create_section_object(
         | MEM_LARGE_PAGES;
     if (allocation_attributes & !valid_alloc) != 0 {
         return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER_6));
+    }
+    if (allocation_attributes & (SEC_LARGE_PAGES | MEM_LARGE_PAGES)) != 0 {
+        return Err(nk_ntabi::nt_err!(STATUS_NOT_SUPPORTED));
     }
     let is_image = (allocation_attributes & SEC_IMAGE) != 0
         || (allocation_attributes & SEC_IMAGE_NO_EXECUTE) == SEC_IMAGE_NO_EXECUTE;
@@ -2965,7 +3049,7 @@ pub(super) fn flush_virtual_memory_core(
                 // Transfer hardware dirty bits to PFN database and atomically clear
                 // the hardware dirty bit without racing against Accessed updates.
                 let arch_pt = arch::pt_arch();
-                let mut tlb = super::TlbBatch::new();
+                let mut tlb = super::TlbBatch::for_space(inner.root());
                 inner.walk_ptes(start, end, |va, slot| {
                     let pte = slot.load(Ordering::Relaxed);
                     if arch_pt.present(pte) && arch_pt.dirty(pte) {
@@ -3052,26 +3136,47 @@ pub(super) fn extend_section_core(
             if new_aligned > USER_PROBE_VA {
                 return Err(nk_ntabi::nt_err!(STATUS_SECTION_TOO_BIG));
             }
+            const MAX_COMMIT_GROW_RETRIES: usize = 8;
             let grown = {
-                let mut g = pfn::lock();
-                let cur = pf.max_size.get(&g);
-                if new_aligned <= cur {
-                    Err(cur)
-                } else {
-                    let delta_pages = if (pf.alloc_attrs & SEC_RESERVE) == 0 {
-                        let dp = (new_aligned - cur) / PAGE_SIZE as u64;
-                        if !super::try_charge_commit(dp) {
-                            return Err(nk_ntabi::nt_err!(STATUS_COMMITMENT_LIMIT));
+                let mut outcome = None;
+                for _ in 0..MAX_COMMIT_GROW_RETRIES {
+                    let retry_deficit = {
+                        let mut g = pfn::lock();
+                        let cur = pf.max_size.get(&g);
+                        if new_aligned <= cur {
+                            outcome = Some(Err(cur));
+                            None
+                        } else {
+                            if (pf.alloc_attrs & SEC_RESERVE) == 0 {
+                                let dp = (new_aligned - cur) / PAGE_SIZE as u64;
+                                if !super::try_charge_commit(dp) {
+                                    Some(dp)
+                                } else {
+                                    pf.max_size.set_release(&mut g, new_aligned);
+                                    pf.committed_charge.update(&mut g, |c| c + dp);
+                                    outcome = Some(Ok(()));
+                                    None
+                                }
+                            } else {
+                                pf.max_size.set_release(&mut g, new_aligned);
+                                outcome = Some(Ok(()));
+                                None
+                            }
                         }
-                        dp
-                    } else {
-                        0
                     };
-                    pf.max_size.set_release(&mut g, new_aligned);
-                    if delta_pages != 0 {
-                        pf.committed_charge.update(&mut g, |c| c + delta_pages);
+                    if outcome.is_some() {
+                        break;
                     }
-                    Ok(())
+                    let Some(dp) = retry_deficit else {
+                        break;
+                    };
+                    if !super::grow_commit_for(dp) {
+                        return Err(nk_ntabi::nt_err!(STATUS_COMMITMENT_LIMIT));
+                    }
+                }
+                match outcome {
+                    Some(v) => v,
+                    None => return Err(nk_ntabi::nt_err!(STATUS_COMMITMENT_LIMIT)),
                 }
             };
             match grown {

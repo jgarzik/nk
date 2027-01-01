@@ -108,6 +108,8 @@ static EXTEND_DONE: StaticEvent = StaticEvent::new();
 
 // ATOMIC(stat): total configured pagefile page count for commit limit
 static TOTAL_PAGEFILE_PAGES: AtomicU64 = AtomicU64::new(0);
+// ATOMIC(stat): sum of configured max_pages across active pagefiles for commit-growth fast path
+static TOTAL_PAGEFILE_MAX_PAGES: AtomicU64 = AtomicU64::new(0);
 // ATOMIC(stat): cumulative swapped-out page counter
 static PAGES_SWAPPED_OUT: AtomicU64 = AtomicU64::new(0);
 // ATOMIC(stat): cumulative swapped-in page counter
@@ -146,6 +148,20 @@ pub(crate) fn has_pagefile() -> bool {
 /// Lock-free total page capacity across all active OS paging files (in 4 KiB pages).
 pub(crate) fn total_pages() -> u64 {
     TOTAL_PAGEFILE_PAGES.load(Ordering::Acquire)
+}
+
+/// Lock-free remaining growth headroom across all active OS paging files
+/// (in 4 KiB pages).
+pub(crate) fn max_growable_pages() -> u64 {
+    let cur = TOTAL_PAGEFILE_PAGES.load(Ordering::Acquire);
+    let max = TOTAL_PAGEFILE_MAX_PAGES.load(Ordering::Acquire);
+    max.saturating_sub(cur)
+}
+
+/// Fast lock-free check whether any active paging file still has growth
+/// headroom below its configured `max_pages`.
+pub(crate) fn can_grow() -> bool {
+    max_growable_pages() != 0
 }
 
 /// Swap counters for tests and diagnostics: `(pages_swapped_out, pages_swapped_in)`.
@@ -299,49 +315,43 @@ pub(crate) fn create_paging_file(
         name: name_vec,
     });
     state.backoff_until[pf_index as usize] = 0;
-    TOTAL_PAGEFILE_PAGES.store(state.pool.stats().total_pages, Ordering::Release);
+    let st = state.pool.stats();
+    TOTAL_PAGEFILE_PAGES.store(st.total_pages, Ordering::Release);
+    TOTAL_PAGEFILE_MAX_PAGES.store(st.max_pages, Ordering::Release);
     STATUS_SUCCESS
 }
 
-/// Allocate a contiguous run of `1..=max_count` swap slots:
-/// `(pf_index, first_page_offset, count)`.
+/// Extend one or more active paging files on disk via synchronous
+/// `IRP_MJ_SET_INFORMATION` with no pagefile lock held.
 ///
-/// When every active paging file is full and at least one sits below its
-/// configured `max_pages` limit, extends that file's EOF on disk with no
-/// pagefile lock held, updates the slot bitmap and `TOTAL_PAGEFILE_PAGES`,
-/// and retries the allocation.
-pub(crate) fn alloc_cluster(max_count: usize) -> Option<(u8, u32, usize)> {
-    if !has_pagefile() || max_count == 0 {
-        return None;
+/// Shares serialization (`extending_tid` / `extend_seq` / `EXTEND_DONE`),
+/// SEH unwind protection (`ExtendGuard`), halving fallback, and full-volume
+/// backoff between swap-slot exhaustion ([`alloc_cluster`]) and commit-limit
+/// exhaustion ([`grow_for_commit`]).
+///
+/// `still_needed(state)` returns `Some(min_pages)` while growth is still
+/// needed, or `None` once the caller's goal has already been satisfied.
+fn grow_pagefiles(mut still_needed: impl FnMut(&mut PagefileState) -> Option<u32>) -> bool {
+    if !can_grow() || crate::kcore::irql::current() != crate::kcore::irql::PASSIVE_LEVEL {
+        return false;
     }
-    if let Some(hit) = PAGEFILES.lock().pool.alloc_cluster(max_count) {
-        return Some(hit);
-    }
-    // Extending EOF sends a synchronous `IRP_MJ_SET_INFORMATION` to the file
-    // system, which requires `PASSIVE_LEVEL` and must not re-enter recursively
-    // if the file system triggers a trim during expansion. Non-recursive
-    // threads wait for the active expansion to finish and share its outcome.
-    if crate::kcore::irql::current() != crate::kcore::irql::PASSIVE_LEVEL {
-        return None;
-    }
-    let needed = u32::try_from(max_count).unwrap_or(u32::MAX);
     let my_tid = crate::kcore::thread::current_id();
     let done_event = EXTEND_DONE.get_or_init(EventKind::Notification, true);
     let mut waited_seq: Option<u64> = None;
     loop {
         let wait_needed = {
             let mut state = PAGEFILES.lock();
-            if let Some(hit) = state.pool.alloc_cluster(max_count) {
-                return Some(hit);
-            }
+            let Some(needed) = still_needed(&mut state) else {
+                return true;
+            };
             if let Some(seq) = waited_seq
                 && state.extend_seq != seq
                 && !state.last_extend_ok
             {
-                return None;
+                return false;
             }
             match state.extending_tid {
-                Some(tid) if tid == my_tid => return None,
+                Some(tid) if tid == my_tid => return false,
                 Some(_) => {
                     waited_seq = Some(state.extend_seq);
                     true
@@ -349,7 +359,9 @@ pub(crate) fn alloc_cluster(max_count: usize) -> Option<(u8, u32, usize)> {
                 None => {
                     let now = crate::kcore::time::interrupt_time();
                     let backed_off = state.active_backoff_mask(now);
-                    state.pool.plan_extend(needed, backed_off)?;
+                    if state.pool.plan_extend(needed, backed_off).is_none() {
+                        return false;
+                    }
                     state.extending_tid = Some(my_tid);
                     done_event.reset();
                     false
@@ -367,18 +379,30 @@ pub(crate) fn alloc_cluster(max_count: usize) -> Option<(u8, u32, usize)> {
     // the storage/FS stack still releases `extending_tid` and wakes waiters.
     crate::kcore::seh::drop_on_unwind(ExtendGuard::new(), |guard| {
         let mut failed_mask = 0u16;
+        let mut grew_any = false;
         loop {
-            let (pf_idx, current_pages, mut target_pages, file_ref) = {
+            let (pf_idx, current_pages, mut target_pages, file_ref, needed) = {
                 let mut state = PAGEFILES.lock();
-                if let Some(hit) = state.pool.alloc_cluster(max_count) {
-                    guard.succeeded.set(true);
-                    return Some(hit);
-                }
+                let Some(needed) = still_needed(&mut state) else {
+                    if grew_any {
+                        guard.succeeded.set(true);
+                    }
+                    return true;
+                };
                 let now = crate::kcore::time::interrupt_time();
                 let mask = failed_mask | state.active_backoff_mask(now);
-                let (pf_idx, current_pages, target_pages) = state.pool.plan_extend(needed, mask)?;
-                let file_ref = state.files[pf_idx as usize].as_ref()?.file.clone();
-                (pf_idx, current_pages, target_pages, file_ref)
+                let Some((pf_idx, current_pages, target_pages)) =
+                    state.pool.plan_extend(needed, mask)
+                else {
+                    return grew_any;
+                };
+                let Some(file_ref) = state.files[pf_idx as usize]
+                    .as_ref()
+                    .map(|f| f.file.clone())
+                else {
+                    return grew_any;
+                };
+                (pf_idx, current_pages, target_pages, file_ref, needed)
             };
 
             // If a large growth chunk fails (e.g., volume has less free space than
@@ -418,21 +442,81 @@ pub(crate) fn alloc_cluster(max_count: usize) -> Option<(u8, u32, usize)> {
                 continue;
             };
 
-            let result = {
-                let mut state = PAGEFILES.lock();
-                state.backoff_until[pf_idx as usize] = 0;
-                let still_same = state.files[pf_idx as usize]
-                    .as_ref()
-                    .is_some_and(|pf| pf.file.as_ptr() == file_ref.as_ptr());
-                if still_same && state.pool.extend_pagefile(pf_idx, new_pages).is_ok() {
-                    TOTAL_PAGEFILE_PAGES.store(state.pool.stats().total_pages, Ordering::Release);
-                    guard.succeeded.set(true);
-                }
-                state.pool.alloc_cluster(max_count)
-            };
-            return result;
+            let mut state = PAGEFILES.lock();
+            state.backoff_until[pf_idx as usize] = 0;
+            let still_same = state.files[pf_idx as usize]
+                .as_ref()
+                .is_some_and(|pf| pf.file.as_ptr() == file_ref.as_ptr());
+            if still_same && state.pool.extend_pagefile(pf_idx, new_pages).is_ok() {
+                let st = state.pool.stats();
+                TOTAL_PAGEFILE_PAGES.store(st.total_pages, Ordering::Release);
+                TOTAL_PAGEFILE_MAX_PAGES.store(st.max_pages, Ordering::Release);
+                guard.succeeded.set(true);
+                grew_any = true;
+            } else {
+                failed_mask |= 1u16 << pf_idx;
+            }
         }
     })
+}
+
+/// Extend active paging files by at least `deficit_pages` (up to configured
+/// `max_pages`) to satisfy a virtual commit charge. Must be called at
+/// `PASSIVE_LEVEL` with APCs enabled and no NK passive locks held.
+///
+/// Returns `true` if total paging-file capacity increased (or already reached
+/// the target total); returns `false` if no growth was possible.
+pub(crate) fn grow_for_commit(deficit_pages: u64) -> bool {
+    if deficit_pages == 0 {
+        return true;
+    }
+    if crate::kcore::irql::current() != crate::kcore::irql::PASSIVE_LEVEL
+        || crate::kcore::mutex::apcs_disabled()
+        || crate::kcore::thread::passive_ranks_depth() != 0
+    {
+        return false;
+    }
+    let start_total = total_pages();
+    let Some(target_total) = start_total.checked_add(deficit_pages) else {
+        return false;
+    };
+    let ok = grow_pagefiles(|state| {
+        let cur = state.pool.stats().total_pages;
+        let rem = target_total.saturating_sub(cur);
+        if rem == 0 {
+            None
+        } else {
+            Some(u32::try_from(rem).unwrap_or(u32::MAX))
+        }
+    });
+    ok || total_pages() > start_total
+}
+
+/// Allocate a contiguous run of `1..=max_count` swap slots:
+/// `(pf_index, first_page_offset, count)`.
+///
+/// When every active paging file is full and at least one sits below its
+/// configured `max_pages` limit, extends that file's EOF on disk with no
+/// pagefile lock held, updates the slot bitmap and `TOTAL_PAGEFILE_PAGES`,
+/// and retries the allocation.
+pub(crate) fn alloc_cluster(max_count: usize) -> Option<(u8, u32, usize)> {
+    if !has_pagefile() || max_count == 0 {
+        return None;
+    }
+    if let Some(hit) = PAGEFILES.lock().pool.alloc_cluster(max_count) {
+        return Some(hit);
+    }
+    let needed = u32::try_from(max_count).unwrap_or(u32::MAX);
+    let mut allocated = None;
+    let _ = grow_pagefiles(|state| {
+        if let Some(hit) = state.pool.alloc_cluster(max_count) {
+            allocated = Some(hit);
+            None
+        } else {
+            Some(needed)
+        }
+    });
+    allocated.or_else(|| PAGEFILES.lock().pool.alloc_cluster(max_count))
 }
 
 /// Pin a swap slot for the duration of an in-flight disk page-in read so
@@ -598,7 +682,9 @@ pub(crate) fn close_idle_pagefiles() {
                 to_close.push(pf);
             }
         }
-        TOTAL_PAGEFILE_PAGES.store(state.pool.stats().total_pages, Ordering::Release);
+        let st = state.pool.stats();
+        TOTAL_PAGEFILE_PAGES.store(st.total_pages, Ordering::Release);
+        TOTAL_PAGEFILE_MAX_PAGES.store(st.max_pages, Ordering::Release);
     }
     drop(to_close);
 }

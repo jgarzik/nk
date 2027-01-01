@@ -174,7 +174,7 @@ fn device_vpb() -> Result<(), &'static str> {
     if driver.is_null() {
         return Err("no memory for a driver object");
     }
-    let before = pool::usage().blocks;
+    let before = pool::usage_excluding_workers().blocks;
     let mut verdict = Ok(());
     for (kind, expected) in [(FILE_DEVICE_DISK, true), (FILE_DEVICE_UNKNOWN, false)] {
         let mut device: *mut DEVICE_OBJECT = core::ptr::null_mut();
@@ -201,7 +201,7 @@ fn device_vpb() -> Result<(), &'static str> {
             IoDeleteDevice(device);
         }
     }
-    if verdict.is_ok() && pool::usage().blocks != before {
+    if verdict.is_ok() && pool::usage_excluding_workers().blocks != before {
         verdict = Err("a deleted device left its parameter block behind");
     }
     // SAFETY: pool block is uniquely owned and no longer referenced.
@@ -540,8 +540,592 @@ fn wake_at_dispatch() -> Result<(), &'static str> {
         if early_raw {
             return Err("cross-CPU thread woke before WDK-style inline IRQL lower");
         }
+        irp_completion_wake_windows(other)?;
     }
     Ok(())
+}
+
+/// Deterministic SMP regression tests for Ring 1 IRP completion wake windows:
+/// `< DISPATCH_LEVEL` completion, already-signaled fast-path wait, nonblocking
+/// zero-timeout wait, unrelated wait non-blocking, `BeforeSleep` race,
+/// `STATUS_MORE_PROCESSING_REQUIRED`, nested/reentrant completion, and SEH
+/// exception unwind cleanup inside a completion routine.
+fn irp_completion_wake_windows(other: usize) -> Result<(), &'static str> {
+    use crate::io::exports::{
+        IoAllocateIrp, IoAttachDeviceToDeviceStack, IoBuildDeviceIoControlRequest, IoDetachDevice,
+        IoFreeIrp, IofCallDriver, IofCompleteRequest,
+    };
+    use crate::kcore::seh::DriverFn;
+    use nk_ntabi::io::{
+        DRIVER_DISPATCH, IO_COMPLETION_ROUTINE, IO_STATUS_BLOCK, IRP, IRP_MJ_DEVICE_CONTROL,
+        SL_INVOKE_ON_CANCEL, SL_INVOKE_ON_ERROR, SL_INVOKE_ON_SUCCESS, SL_PENDING_RETURNED,
+    };
+    use nk_ntabi::status::{
+        NTSTATUS, STATUS_MORE_PROCESSING_REQUIRED, STATUS_PENDING, STATUS_SUCCESS,
+    };
+
+    const FILE_DEVICE_UNKNOWN: u32 = 0x0000_0022;
+    const IOCTL_WAKE: u32 = 0x0022_2000;
+    const EXPECTED_INFO: usize = 0x1234;
+
+    struct IrpWakeCtx {
+        irp_ready: KEVENT,
+        unrelated_ev: KEVENT,
+        done_ev: KEVENT,
+        user_ev: KEVENT,
+        user_iosb: IO_STATUS_BLOCK,
+        pending_irp: AtomicPtr<IRP>,
+        nested_irp: AtomicPtr<IRP>,
+        // Mode flags:
+        waiter_polls_already_signaled: AtomicBool,
+        return_mpr: AtomicBool,
+        raise_seh: AtomicBool,
+        do_nested: AtomicBool,
+        use_stack_objects: AtomicBool,
+        stall_us: AtomicU64,
+        // Live observations:
+        comp_irql: AtomicU32,
+        nested_irql: AtomicU32,
+        nested_ran: AtomicBool,
+        comp_signaled: AtomicBool,
+        comp_leaving: AtomicBool,
+        waiter_returned: AtomicBool,
+        woke_during_comp: AtomicBool,
+        unrelated_during_comp: AtomicBool,
+        zero_wait_status: AtomicU32,
+        zero_during_comp: AtomicBool,
+        imm_status: AtomicU32,
+        imm_info: AtomicU64,
+        stack_iosb_ok: AtomicBool,
+    }
+
+    static LOWER_DEV: AtomicPtr<DEVICE_OBJECT> = AtomicPtr::new(core::ptr::null_mut());
+    static UPPER_DEV: AtomicPtr<DEVICE_OBJECT> = AtomicPtr::new(core::ptr::null_mut());
+    static ACTIVE_CTX: AtomicPtr<IrpWakeCtx> = AtomicPtr::new(core::ptr::null_mut());
+
+    /// # Safety
+    /// Called by `IofCompleteRequest` for the nested test IRP.
+    unsafe extern "C" fn nested_completion(
+        _dev: *mut DEVICE_OBJECT,
+        _irp: *mut IRP,
+        context: *mut c_void,
+    ) -> NTSTATUS {
+        // SAFETY: `context` points to the live `IrpWakeCtx` for this sub-case.
+        let ctx = unsafe { &*context.cast::<IrpWakeCtx>() };
+        ctx.nested_irql
+            .store(u32::from(irql::current()), Ordering::Release);
+        ctx.nested_ran.store(true, Ordering::Release);
+        STATUS_MORE_PROCESSING_REQUIRED
+    }
+
+    /// # Safety
+    /// Called by `IofCompleteRequest` for the outer test IRP.
+    unsafe extern "C" fn upper_completion(
+        _dev: *mut DEVICE_OBJECT,
+        irp: *mut IRP,
+        context: *mut c_void,
+    ) -> NTSTATUS {
+        // SAFETY: `context` points to the live `IrpWakeCtx` for this sub-case.
+        let ctx = unsafe { &*context.cast::<IrpWakeCtx>() };
+        ctx.comp_irql
+            .store(u32::from(irql::current()), Ordering::Release);
+        // SAFETY: `irp` is the live completing IRP.
+        if unsafe { (*irp).PendingReturned } != 0 && !ctx.return_mpr.load(Ordering::Acquire) {
+            // SAFETY: `irp` has a valid current stack location during completion unwind.
+            unsafe { (*(*irp).CurrentStackLocation).Control |= SL_PENDING_RETURNED };
+        }
+        if ctx.do_nested.load(Ordering::Acquire) {
+            let n = ctx.nested_irp.swap(core::ptr::null_mut(), Ordering::AcqRel);
+            if !n.is_null() {
+                // SAFETY: `n` is our allocated nested test IRP.
+                unsafe {
+                    (*n).IoStatus.Status = STATUS_SUCCESS;
+                    (*n).IoStatus.Information = 0x7777;
+                    IofCompleteRequest(n, 0);
+                }
+            }
+        }
+        // Signal `irp->UserEvent` (simulating `hidusb.sys` signaling its own
+        // stack-resident event inside a completion routine before returning
+        // `STATUS_CONTINUE_COMPLETION`).
+        // SAFETY: `irp->UserEvent` is a live `KEVENT` owned by the requester.
+        let uev = unsafe { (*irp).UserEvent };
+        if !uev.is_null() {
+            // SAFETY: `uev` is a live initialized `KEVENT`.
+            unsafe { wait::set_event_raw(uev, 0) };
+        }
+        ctx.comp_signaled.store(true, Ordering::Release);
+        let stall = ctx.stall_us.load(Ordering::Acquire);
+        if stall > 0 {
+            time::stall(stall);
+        }
+        ctx.woke_during_comp.store(
+            ctx.waiter_returned.load(Ordering::Acquire),
+            Ordering::Release,
+        );
+        ctx.comp_leaving.store(true, Ordering::Release);
+        if ctx.raise_seh.load(Ordering::Acquire) {
+            // SAFETY: raising an SEH status caught by the test's `nk_seh_try` wrapper.
+            unsafe {
+                crate::arch::seh::nk_entry_ExRaiseStatus(STATUS_ACCESS_VIOLATION.cast_signed())
+            };
+        }
+        if ctx.return_mpr.load(Ordering::Acquire) {
+            STATUS_MORE_PROCESSING_REQUIRED
+        } else {
+            STATUS_SUCCESS
+        }
+    }
+
+    /// # Safety
+    /// Dispatch routine for the 2-layer test driver.
+    unsafe extern "C" fn test_dispatch(dev: *mut DEVICE_OBJECT, irp: *mut IRP) -> NTSTATUS {
+        let ctx_ptr = ACTIVE_CTX.load(Ordering::Acquire);
+        if dev == LOWER_DEV.load(Ordering::Acquire) {
+            // SAFETY: `irp` is a live dispatched IRP.
+            unsafe { (*(*irp).CurrentStackLocation).Control |= SL_PENDING_RETURNED };
+            if !ctx_ptr.is_null() {
+                // SAFETY: `ctx_ptr` points to the live `IrpWakeCtx`.
+                let ctx = unsafe { &*ctx_ptr };
+                ctx.pending_irp.store(irp, Ordering::Release);
+                // SAFETY: `irp_ready` is initialized.
+                unsafe { wait::set_event_raw((&raw const ctx.irp_ready).cast_mut(), 0) };
+            }
+            return STATUS_PENDING;
+        }
+        // Upper layer: copy stack location, set completion routine, forward to lower.
+        // SAFETY: `irp` has at least two stack locations (`Upper` -> `Lower`).
+        unsafe {
+            let cur = (*irp).CurrentStackLocation;
+            let next = cur.sub(1);
+            (*next).MajorFunction = (*cur).MajorFunction;
+            (*next).MinorFunction = (*cur).MinorFunction;
+            (*next).Flags = (*cur).Flags;
+            (*next).Parameters = (*cur).Parameters;
+            (*next).FileObject = (*cur).FileObject;
+            (*next).CompletionRoutine = DriverFn::some(upper_completion as IO_COMPLETION_ROUTINE);
+            (*next).Context = ctx_ptr.cast();
+            (*next).Control = SL_INVOKE_ON_SUCCESS | SL_INVOKE_ON_ERROR | SL_INVOKE_ON_CANCEL;
+            IofCallDriver(LOWER_DEV.load(Ordering::Acquire), irp)
+        }
+    }
+
+    extern "C" fn complete_under_seh(ctx_raw: usize) {
+        let irp = ctx_raw as *mut IRP;
+        // SAFETY: `irp` is our live pended test IRP.
+        unsafe { IofCompleteRequest(irp, 0) };
+    }
+
+    fn requester_entry(arg: usize) {
+        // SAFETY: `arg` is a live `*mut IrpWakeCtx` valid until this thread exits.
+        let ctx = unsafe { &*(arg as *mut IrpWakeCtx) };
+        let upper = UPPER_DEV.load(Ordering::Acquire);
+        let use_stack = ctx.use_stack_objects.load(Ordering::Acquire);
+
+        let mut stack_ev = core::mem::MaybeUninit::<KEVENT>::zeroed();
+        let mut stack_iosb = IO_STATUS_BLOCK {
+            Status: STATUS_PENDING,
+            Information: 0xDEAD,
+        };
+        let (ev_ptr, iosb_ptr) = if use_stack {
+            // SAFETY: initializing stack-resident `KEVENT` used only within this frame.
+            unsafe {
+                wait::init_event_raw(
+                    stack_ev.as_mut_ptr(),
+                    crate::kcore::EventKind::Synchronization,
+                    false,
+                );
+            }
+            (stack_ev.as_mut_ptr(), &raw mut stack_iosb)
+        } else {
+            (
+                (&raw const ctx.user_ev).cast_mut(),
+                (&raw const ctx.user_iosb).cast_mut(),
+            )
+        };
+        // SAFETY: `iosb_ptr` is uniquely owned by this requester until completion.
+        unsafe {
+            (*iosb_ptr).Status = STATUS_PENDING;
+            (*iosb_ptr).Information = 0xDEAD;
+        }
+        // SAFETY: `upper`, `ev_ptr`, and `iosb_ptr` are live for this request.
+        let irp = unsafe {
+            IoBuildDeviceIoControlRequest(
+                IOCTL_WAKE,
+                upper,
+                core::ptr::null_mut(),
+                0,
+                core::ptr::null_mut(),
+                0,
+                0,
+                ev_ptr,
+                iosb_ptr,
+            )
+        };
+        if irp.is_null() {
+            return;
+        }
+        // SAFETY: `irp` was just built for `upper`.
+        let _ = unsafe { IofCallDriver(upper, irp) };
+
+        if ctx.waiter_polls_already_signaled.load(Ordering::Acquire) {
+            while !ctx.comp_signaled.load(Ordering::Acquire) {
+                core::hint::spin_loop();
+            }
+            // 1. Unrelated wait must NOT be blocked by the in-flight IRP completion.
+            // SAFETY: `unrelated_ev` is live and signaled.
+            unsafe { wait::wait(Some((&raw const ctx.unrelated_ev).cast_mut().cast()), None) };
+            ctx.unrelated_during_comp
+                .store(!ctx.comp_leaving.load(Ordering::Acquire), Ordering::Release);
+
+            // 2. Nonblocking zero-timeout wait on `ev_ptr` must return immediately.
+            // SAFETY: `ev_ptr` is live and already signaled.
+            let z_st = unsafe { wait::wait(Some(ev_ptr.cast()), Some(0)) };
+            ctx.zero_wait_status.store(z_st, Ordering::Release);
+            ctx.zero_during_comp
+                .store(!ctx.comp_leaving.load(Ordering::Acquire), Ordering::Release);
+
+            // 3. Blocking wait on already-signaled `ev_ptr` MUST serialize until
+            //    `IopCompleteRequest` has executed and updated `iosb_ptr`.
+            // SAFETY: `ev_ptr` is live.
+            unsafe { wait::wait(Some(ev_ptr.cast()), None) };
+        } else {
+            // SAFETY: `ev_ptr` is live.
+            unsafe { wait::wait(Some(ev_ptr.cast()), None) };
+        }
+        ctx.waiter_returned.store(true, Ordering::Release);
+        // Immediately snapshot `iosb_ptr` BEFORE returning / popping stack!
+        // SAFETY: `iosb_ptr` is live in this frame.
+        let (st, info) = unsafe { ((*iosb_ptr).Status, (*iosb_ptr).Information) };
+        ctx.imm_status.store(st.cast_unsigned(), Ordering::Release);
+        ctx.imm_info.store(info as u64, Ordering::Release);
+        if use_stack {
+            ctx.stack_iosb_ok.store(
+                st == STATUS_SUCCESS && info == EXPECTED_INFO,
+                Ordering::Release,
+            );
+            // Poison stack event header immediately after return to expose any
+            // late `IopCompleteRequest` touching a reused stack frame.
+            // SAFETY: `stack_ev` is exclusively owned by this stack frame now.
+            unsafe {
+                core::ptr::write_bytes(
+                    stack_ev.as_mut_ptr().cast::<u8>(),
+                    0xCC,
+                    size_of::<KEVENT>(),
+                );
+            }
+        }
+        if ctx.return_mpr.load(Ordering::Acquire) {
+            // Finish freeing the MPR IRP cleanly.
+            // SAFETY: `upper_completion` returned `STATUS_MORE_PROCESSING_REQUIRED`,
+            // transferring ownership of `irp` back to this requester.
+            unsafe { IofCompleteRequest(irp, 0) };
+            // SAFETY: `ev_ptr` is live (heap `ctx.user_ev` for MPR case).
+            unsafe { wait::wait(Some(ev_ptr.cast()), None) };
+        }
+        // SAFETY: `done_ev` is live.
+        unsafe { wait::wait(Some((&raw const ctx.done_ev).cast_mut().cast()), None) };
+    }
+
+    // Build a minimal 2-device driver stack for the duration of this test.
+    // SAFETY: `DRIVER_OBJECT` is a plain C ABI struct valid when zero-initialized.
+    let mut driver = unsafe { core::mem::zeroed::<DRIVER_OBJECT>() };
+    driver.MajorFunction[IRP_MJ_DEVICE_CONTROL as usize] =
+        DriverFn::some(test_dispatch as DRIVER_DISPATCH);
+    let mut lower: *mut DEVICE_OBJECT = core::ptr::null_mut();
+    let mut upper: *mut DEVICE_OBJECT = core::ptr::null_mut();
+    // SAFETY: `driver` lives on this stack until both devices are deleted below.
+    let st1 = unsafe {
+        IoCreateDevice(
+            &raw mut driver,
+            0,
+            core::ptr::null(),
+            FILE_DEVICE_UNKNOWN,
+            0,
+            0,
+            &raw mut lower,
+        )
+    };
+    if st1 != STATUS_SUCCESS || lower.is_null() {
+        return Err("irp-wake: failed to create lower device");
+    }
+    // SAFETY: `driver` lives on this stack until both devices are deleted below.
+    let st2 = unsafe {
+        IoCreateDevice(
+            &raw mut driver,
+            0,
+            core::ptr::null(),
+            FILE_DEVICE_UNKNOWN,
+            0,
+            0,
+            &raw mut upper,
+        )
+    };
+    if st2 != STATUS_SUCCESS || upper.is_null() {
+        // SAFETY: `lower` was created above.
+        unsafe { IoDeleteDevice(lower) };
+        return Err("irp-wake: failed to create upper device");
+    }
+    // SAFETY: `upper` and `lower` are live test devices.
+    unsafe {
+        (*lower).Flags.fetch_and(!0x80, Ordering::AcqRel);
+        (*upper).Flags.fetch_and(!0x80, Ordering::AcqRel);
+        IoAttachDeviceToDeviceStack(upper, lower);
+    }
+    LOWER_DEV.store(lower, Ordering::Release);
+    UPPER_DEV.store(upper, Ordering::Release);
+
+    let run_one = |complete_at_dpc: bool,
+                   polls_already: bool,
+                   return_mpr: bool,
+                   raise_seh: bool,
+                   do_nested: bool,
+                   use_stack: bool,
+                   stall_us: u64,
+                   notif_event: bool|
+     -> Result<IrpWakeCtx, &'static str> {
+        let mut ctx = IrpWakeCtx {
+            // SAFETY: `KEVENT` is initialized via `init_event_raw` immediately below.
+            irp_ready: unsafe { core::mem::zeroed() },
+            // SAFETY: `KEVENT` is initialized via `init_event_raw` immediately below.
+            unrelated_ev: unsafe { core::mem::zeroed() },
+            // SAFETY: `KEVENT` is initialized via `init_event_raw` immediately below.
+            done_ev: unsafe { core::mem::zeroed() },
+            // SAFETY: `KEVENT` is initialized via `init_event_raw` immediately below.
+            user_ev: unsafe { core::mem::zeroed() },
+            user_iosb: IO_STATUS_BLOCK {
+                Status: STATUS_PENDING,
+                Information: 0,
+            },
+            pending_irp: AtomicPtr::new(core::ptr::null_mut()),
+            nested_irp: AtomicPtr::new(core::ptr::null_mut()),
+            waiter_polls_already_signaled: AtomicBool::new(polls_already),
+            return_mpr: AtomicBool::new(return_mpr),
+            raise_seh: AtomicBool::new(raise_seh),
+            do_nested: AtomicBool::new(do_nested),
+            use_stack_objects: AtomicBool::new(use_stack),
+            stall_us: AtomicU64::new(stall_us),
+            comp_irql: AtomicU32::new(u32::MAX),
+            nested_irql: AtomicU32::new(u32::MAX),
+            nested_ran: AtomicBool::new(false),
+            comp_signaled: AtomicBool::new(false),
+            comp_leaving: AtomicBool::new(false),
+            waiter_returned: AtomicBool::new(false),
+            woke_during_comp: AtomicBool::new(false),
+            unrelated_during_comp: AtomicBool::new(false),
+            zero_wait_status: AtomicU32::new(u32::MAX),
+            zero_during_comp: AtomicBool::new(false),
+            imm_status: AtomicU32::new(STATUS_PENDING.cast_unsigned()),
+            imm_info: AtomicU64::new(0),
+            stack_iosb_ok: AtomicBool::new(false),
+        };
+        let ev_kind = if notif_event {
+            crate::kcore::EventKind::Notification
+        } else {
+            crate::kcore::EventKind::Synchronization
+        };
+        // SAFETY: initializing local `KEVENT` fields inside `ctx`.
+        unsafe {
+            wait::init_event_raw(
+                &raw mut ctx.irp_ready,
+                crate::kcore::EventKind::Notification,
+                false,
+            );
+            wait::init_event_raw(
+                &raw mut ctx.unrelated_ev,
+                crate::kcore::EventKind::Notification,
+                true,
+            );
+            wait::init_event_raw(
+                &raw mut ctx.done_ev,
+                crate::kcore::EventKind::Notification,
+                false,
+            );
+            wait::init_event_raw(&raw mut ctx.user_ev, ev_kind, false);
+        }
+        let nested = if do_nested {
+            let n = IoAllocateIrp(2, 0);
+            if n.is_null() {
+                return Err("irp-wake: IoAllocateIrp failed");
+            }
+            // SAFETY: `n` has 2 stack locations.
+            unsafe {
+                (*n).CurrentLocation -= 1;
+                (*n).CurrentStackLocation = (*n).CurrentStackLocation.sub(1);
+                let next = (*n).CurrentStackLocation.sub(1);
+                (*next).CompletionRoutine =
+                    DriverFn::some(nested_completion as IO_COMPLETION_ROUTINE);
+                (*next).Context = (&raw mut ctx).cast();
+                (*next).Control = SL_INVOKE_ON_SUCCESS | SL_INVOKE_ON_ERROR | SL_INVOKE_ON_CANCEL;
+                (*n).CurrentLocation -= 1;
+                (*n).CurrentStackLocation = (*n).CurrentStackLocation.sub(1);
+            }
+            ctx.nested_irp.store(n, Ordering::Release);
+            n
+        } else {
+            core::ptr::null_mut()
+        };
+
+        ACTIVE_CTX.store(&raw mut ctx, Ordering::Release);
+        let before_threads = thread::count();
+        let started = thread::create(
+            requester_entry,
+            (&raw mut ctx).addr(),
+            thread::NORMAL_PRIORITY + 2,
+            1 << other,
+        );
+        if started.is_err() {
+            ACTIVE_CTX.store(core::ptr::null_mut(), Ordering::Release);
+            if !nested.is_null() {
+                // SAFETY: `nested` was allocated above.
+                unsafe { IoFreeIrp(nested) };
+            }
+            return Err("irp-wake: failed to spawn requester thread");
+        }
+        // SAFETY: `ctx.irp_ready` is live and signaled by `test_dispatch`.
+        unsafe { wait::wait(Some((&raw mut ctx.irp_ready).cast()), None) };
+        if !polls_already && stall_us > 0 {
+            // Let requester settle into sleep on CPU `other`.
+            time::stall(500);
+        }
+        let irp = ctx.pending_irp.load(Ordering::Acquire);
+        // SAFETY: `irp` is the pended test IRP.
+        unsafe {
+            (*irp).IoStatus.Status = STATUS_SUCCESS;
+            (*irp).IoStatus.Information = EXPECTED_INFO;
+        }
+        let run_complete = || -> Result<(), &'static str> {
+            if raise_seh {
+                super::except::raises(complete_under_seh, irp.addr(), STATUS_ACCESS_VIOLATION)?;
+                // After the SEH unwind out of `upper_completion`, the IRP is
+                // still alive and owned by the test: its upper completion
+                // routine was already cleared before invocation, so calling
+                // `IofCompleteRequest` again finishes and frees it cleanly.
+                // SAFETY: `irp` was unwound out of `upper_completion` and not freed.
+                unsafe { IofCompleteRequest(irp, 0) };
+            } else {
+                // SAFETY: `irp` is our live pended test IRP.
+                unsafe { IofCompleteRequest(irp, 0) };
+            }
+            Ok(())
+        };
+        let comp_res = if complete_at_dpc {
+            crate::kcore::seh::drop_on_unwind(irql::raise_to(irql::DISPATCH_LEVEL), |_| {
+                run_complete()
+            })
+        } else {
+            run_complete()
+        };
+        // SAFETY: `ctx.done_ev` is live.
+        unsafe { wait::set_event_raw(&raw mut ctx.done_ev, 0) };
+        while thread::count() != before_threads {
+            thread::yield_now();
+        }
+        ACTIVE_CTX.store(core::ptr::null_mut(), Ordering::Release);
+        if !nested.is_null() {
+            // SAFETY: `nested` returned `STATUS_MORE_PROCESSING_REQUIRED` and belongs to us.
+            unsafe { IoFreeIrp(nested) };
+        }
+        comp_res?;
+        Ok(ctx)
+    };
+
+    let result = (|| -> Result<(), &'static str> {
+        // 1. `< DISPATCH_LEVEL` (PASSIVE_LEVEL) completion with asleep waiter.
+        let c1 = run_one(false, false, false, false, false, false, 1500, false)?;
+        if c1.comp_irql.load(Ordering::Acquire) != u32::from(irql::PASSIVE_LEVEL) {
+            return Err("irp-wake: PASSIVE_LEVEL completion altered caller IRQL");
+        }
+        if c1.woke_during_comp.load(Ordering::Acquire) {
+            return Err("irp-wake: PASSIVE_LEVEL waiter returned before completion finished");
+        }
+        if c1.imm_status.load(Ordering::Acquire) != STATUS_SUCCESS.cast_unsigned()
+            || c1.imm_info.load(Ordering::Acquire) != EXPECTED_INFO as u64
+        {
+            return Err("irp-wake: PASSIVE_LEVEL waiter returned before IopCompleteRequest ran");
+        }
+
+        // 2. Already-signaled fast-path (NotificationEvent) at PASSIVE_LEVEL:
+        //    unrelated wait and zero-timeout wait must NOT block; blocking wait
+        //    MUST serialize until IopCompleteRequest finishes updating IOSB.
+        let c2 = run_one(false, true, false, false, false, false, 1500, true)?;
+        if !c2.unrelated_during_comp.load(Ordering::Acquire) {
+            return Err("irp-wake: unrelated wait was blocked by in-flight IRP completion");
+        }
+        if c2.zero_wait_status.load(Ordering::Acquire) != STATUS_SUCCESS.cast_unsigned()
+            || !c2.zero_during_comp.load(Ordering::Acquire)
+        {
+            return Err("irp-wake: zero-timeout wait blocked or failed during IRP completion");
+        }
+        if c2.woke_during_comp.load(Ordering::Acquire)
+            || c2.imm_info.load(Ordering::Acquire) != EXPECTED_INFO as u64
+        {
+            return Err("irp-wake: already-signaled blocking wait outran IopCompleteRequest");
+        }
+
+        // 3. Already-signaled fast-path at DISPATCH_LEVEL.
+        let c3 = run_one(true, true, false, false, false, false, 1500, true)?;
+        if c3.comp_irql.load(Ordering::Acquire) != u32::from(irql::DISPATCH_LEVEL) {
+            return Err("irp-wake: DISPATCH_LEVEL completion altered caller IRQL");
+        }
+        if !c3.unrelated_during_comp.load(Ordering::Acquire)
+            || !c3.zero_during_comp.load(Ordering::Acquire)
+        {
+            return Err("irp-wake: DISPATCH_LEVEL unrelated or zero-timeout wait blocked");
+        }
+        if c3.woke_during_comp.load(Ordering::Acquire)
+            || c3.imm_info.load(Ordering::Acquire) != EXPECTED_INFO as u64
+        {
+            return Err("irp-wake: DISPATCH_LEVEL already-signaled wait outran IopCompleteRequest");
+        }
+
+        // 4. `STATUS_MORE_PROCESSING_REQUIRED`: waiter must wake without deadlock
+        //    and Stage 2 must not have written `UserIosb` before re-completion.
+        let c4 = run_one(false, false, true, false, false, false, 200, false)?;
+        if c4.imm_status.load(Ordering::Acquire) != STATUS_PENDING.cast_unsigned() {
+            return Err("irp-wake: MPR unexpectedly ran Stage 2 completion");
+        }
+
+        // 5. Nested completion at PASSIVE_LEVEL and DISPATCH_LEVEL without deadlock.
+        let c5 = run_one(false, false, false, false, true, false, 500, false)?;
+        if !c5.nested_ran.load(Ordering::Acquire)
+            || c5.nested_irql.load(Ordering::Acquire) != u32::from(irql::PASSIVE_LEVEL)
+            || c5.imm_info.load(Ordering::Acquire) != EXPECTED_INFO as u64
+        {
+            return Err("irp-wake: PASSIVE_LEVEL nested completion failed");
+        }
+        let c6 = run_one(true, false, false, false, true, false, 500, false)?;
+        if !c6.nested_ran.load(Ordering::Acquire)
+            || c6.nested_irql.load(Ordering::Acquire) != u32::from(irql::DISPATCH_LEVEL)
+            || c6.imm_info.load(Ordering::Acquire) != EXPECTED_INFO as u64
+        {
+            return Err("irp-wake: DISPATCH_LEVEL nested completion failed");
+        }
+
+        // 6. SEH unwind out of a completion routine must release the guard so
+        //    the waiter does not deadlock.
+        let _c7 = run_one(false, false, false, true, false, false, 200, false)?;
+
+        // 7. Tight `BeforeSleep` + stack-resident `KEVENT`/`IO_STATUS_BLOCK` stress
+        //    (32 iterations alternating PASSIVE_LEVEL and DISPATCH_LEVEL).
+        for iter in 0..32u32 {
+            let cs = run_one(iter & 1 == 1, false, false, false, false, true, 0, false)?;
+            if !cs.stack_iosb_ok.load(Ordering::Acquire) {
+                return Err("irp-wake: stack-resident IOSB not updated before wait returned");
+            }
+        }
+        Ok(())
+    })();
+
+    LOWER_DEV.store(core::ptr::null_mut(), Ordering::Release);
+    UPPER_DEV.store(core::ptr::null_mut(), Ordering::Release);
+    // SAFETY: tearing down the two devices created above after all worker threads exited.
+    unsafe {
+        IoDetachDevice(lower);
+        IoDeleteDevice(upper);
+        IoDeleteDevice(lower);
+    }
+    result
 }
 
 static NAMED: AtomicU32 = AtomicU32::new(0);
@@ -821,7 +1405,7 @@ fn close_guessed(_: usize) {
 /// handles opened and how many of them the other processor closed.
 fn open_close_race() -> Result<(u32, u32), &'static str> {
     let threads = thread::count();
-    let (pool_before, handles_before) = (pool::usage().blocks, handle::count());
+    let (pool_before, handles_before) = (pool::usage_excluding_workers().blocks, handle::count());
     GO.store(false, Ordering::Release);
     FINISHED.store(0, Ordering::Release);
     STOLEN.store(0, Ordering::Release);
@@ -880,7 +1464,7 @@ fn open_close_race() -> Result<(u32, u32), &'static str> {
     if let Some(wrong) = wrong {
         return Err(wrong);
     }
-    if handle::count() != handles_before || pool::usage().blocks != pool_before {
+    if handle::count() != handles_before || pool::usage_excluding_workers().blocks != pool_before {
         return Err("handles closed from two processors left a handle or an object behind");
     }
     Ok((opened, STOLEN.load(Ordering::Acquire)))
@@ -2767,7 +3351,7 @@ fn io_fast_ioctl_user_probe() -> Result<(), &'static str> {
         let (fref, _) =
             file::reference_file_for_io(fh, &user_rq, file::control_needs(METHOD_BUFFERED_IOCTL))
                 .map_err(|_| "reference_file_for_io failed")?;
-        let before_fast = pool::usage().blocks;
+        let before_fast = pool::usage_excluding_workers().blocks;
         let mut kbuf = [0u8; 16];
         FAST_IOCTL_CALLED.store(false, Ordering::Release);
         // SAFETY: probing user-mode rejection of a kernel buffer address.
@@ -2831,7 +3415,7 @@ fn io_fast_ioctl_user_probe() -> Result<(), &'static str> {
         let mode_by_obj = check_sec_mode(nk_ntabi::ob::Handle::NULL, fref.as_ptr());
         drop(fref);
         let called_on_kern = FAST_IOCTL_CALLED.load(Ordering::Acquire);
-        let fast_leaked = pool::usage().blocks != before_fast;
+        let fast_leaked = pool::usage_excluding_workers().blocks != before_fast;
         let _ = handle::close_for(fh, &crate::syscall::capture::Requestor::user());
 
         if mode_by_handle != nk_ntabi::io::KERNEL_MODE {
@@ -2889,7 +3473,7 @@ unsafe extern "C" fn review_thread_irp_cancel(
 /// `IoCancelIrp` so a cancel routine that frees the IRP does not trigger UAF
 /// or leak pool blocks.
 fn io_thread_irp_cancel_pin() -> Result<(), &'static str> {
-    let before = pool::usage().blocks;
+    let before = pool::usage_excluding_workers().blocks;
     THREAD_IRP_CANCELLED.store(false, Ordering::Release);
     // SAFETY: allocate a single-stack IRP, enroll it on the current thread, and cancel it.
     unsafe {
@@ -2907,7 +3491,7 @@ fn io_thread_irp_cancel_pin() -> Result<(), &'static str> {
     if !THREAD_IRP_CANCELLED.load(Ordering::Acquire) {
         return Err("cancel_thread_irps did not invoke queued IRP cancel routine");
     }
-    if pool::usage().blocks != before {
+    if pool::usage_excluding_workers().blocks != before {
         return Err("io.thread-irp.cancel-pin leaked pool blocks");
     }
     Ok(())
@@ -4089,7 +4673,7 @@ fn tm_reg_tx_lifecycle() -> Result<(), &'static str> {
     use nk_ntabi::ob::{OBJ_KERNEL_HANDLE, OBJECT_ATTRIBUTES};
     use nk_ntabi::status::STATUS_SUCCESS;
 
-    let before = pool::usage().blocks;
+    let before = pool::usage_excluding_workers().blocks;
     let oa = OBJECT_ATTRIBUTES {
         Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
         RootDirectory: core::ptr::null_mut(),
@@ -4139,7 +4723,7 @@ fn tm_reg_tx_lifecycle() -> Result<(), &'static str> {
     if NtCommitRegistryTransaction(nk_ntabi::ob::Handle::NULL, 0) == STATUS_SUCCESS {
         return Err("NtCommitRegistryTransaction accepted null handle");
     }
-    if pool::usage().blocks != before {
+    if pool::usage_excluding_workers().blocks != before {
         return Err("tm_reg_tx_lifecycle leaked pool blocks");
     }
     Ok(())
@@ -5153,6 +5737,996 @@ fn ke_sync_audit() -> Result<(), &'static str> {
         for _ in 0..32 {
             let _ = KeSetTimerEx(t.as_mut_ptr(), -10_000, 0, core::ptr::null_mut());
             let _ = KeCancelTimer(t.as_mut_ptr());
+        }
+    }
+
+    // 5. Ring 1 Audit: `KeExpandKernelStackAndCalloutEx` in-place path must
+    //    invoke the callback through `seh::call` (`thread::in_driver_call()`).
+    {
+        static SAW_DRIVER_CALL: AtomicBool = AtomicBool::new(false);
+        /// # Safety
+        /// Invoked by `KeExpandKernelStackAndCalloutEx` on the test thread.
+        unsafe extern "C" fn in_place_cb(_param: *mut c_void) {
+            SAW_DRIVER_CALL.store(thread::in_driver_call(), Ordering::Release);
+        }
+        SAW_DRIVER_CALL.store(false, Ordering::Release);
+        // SAFETY: valid callout function pointer; small 64-byte request takes the in-place path.
+        let st_exp = unsafe {
+            crate::kcore::expand::expand_and_callout_ex(
+                in_place_cb,
+                core::ptr::null_mut(),
+                64,
+                0,
+                core::ptr::null_mut(),
+            )
+        };
+        if st_exp != 0 || !SAW_DRIVER_CALL.load(Ordering::Acquire) {
+            return Err("KeExpandKernelStackAndCalloutEx in-place path bypassed seh::call");
+        }
+    }
+
+    // 6. Ring 1 Audit: `apc::rundown` must run down undelivered special kernel
+    //    APCs (including `IopCompleteRequest`) when a thread exits in a guarded
+    //    region, without bugchecking on null `NormalContext` or leaking the IRP.
+    {
+        use crate::io::exports::{
+            IoBuildDeviceIoControlRequest, IofCallDriver, IofCompleteRequest,
+        };
+        use crate::kcore::seh::DriverFn;
+        use nk_ntabi::io::{
+            DRIVER_DISPATCH, IO_STATUS_BLOCK, IRP, IRP_MJ_DEVICE_CONTROL, SL_PENDING_RETURNED,
+        };
+        use nk_ntabi::status::{NTSTATUS, STATUS_PENDING, STATUS_SUCCESS};
+
+        struct RundownCtx {
+            dev: AtomicPtr<DEVICE_OBJECT>,
+            irp: AtomicPtr<IRP>,
+            ready: KEVENT,
+            completed: KEVENT,
+            iosb: IO_STATUS_BLOCK,
+        }
+        static RUNDOWN_CTX: AtomicPtr<RundownCtx> = AtomicPtr::new(core::ptr::null_mut());
+
+        /// # Safety
+        /// Dispatch routine for the temporary test device.
+        unsafe extern "C" fn pend_dispatch(_dev: *mut DEVICE_OBJECT, irp: *mut IRP) -> NTSTATUS {
+            // SAFETY: `irp` is a live dispatched IRP.
+            unsafe { (*(*irp).CurrentStackLocation).Control |= SL_PENDING_RETURNED };
+            let ptr = RUNDOWN_CTX.load(Ordering::Acquire);
+            if !ptr.is_null() {
+                // SAFETY: `ptr` points to live `RundownCtx`.
+                let ctx = unsafe { &*ptr };
+                ctx.irp.store(irp, Ordering::Release);
+                // SAFETY: `ready` is initialized.
+                unsafe { wait::set_event_raw((&raw const ctx.ready).cast_mut(), 0) };
+            }
+            STATUS_PENDING
+        }
+
+        fn exiting_in_guarded_region(arg: usize) {
+            // SAFETY: `arg` points to live `RundownCtx`.
+            let ctx = unsafe { &*(arg as *const RundownCtx) };
+            // Enter guarded region so `IopCompleteRequest` special kernel APC
+            // cannot be delivered before thread exit and must be run down.
+            crate::kcore::apc::enter_guarded_region();
+            // SAFETY: valid device and IOSB pointers.
+            let irp = unsafe {
+                IoBuildDeviceIoControlRequest(
+                    0x0022_2004,
+                    ctx.dev.load(Ordering::Acquire),
+                    core::ptr::null_mut(),
+                    0,
+                    core::ptr::null_mut(),
+                    0,
+                    0,
+                    core::ptr::null_mut(),
+                    (&raw const ctx.iosb).cast_mut(),
+                )
+            };
+            if !irp.is_null() {
+                // SAFETY: valid device and freshly built IRP.
+                let _ = unsafe { IofCallDriver(ctx.dev.load(Ordering::Acquire), irp) };
+            }
+            // SAFETY: wait until main thread calls `IofCompleteRequest` (which
+            // queues `IopCompleteRequest` while guarded region blocks delivery).
+            unsafe { wait::wait(Some((&raw const ctx.completed).cast_mut().cast()), None) };
+            // Leave the guarded region so the deferred `IopCompleteRequest`
+            // special kernel APC executes cleanly before thread exit.
+            crate::kcore::apc::leave_guarded_region();
+        }
+
+        // SAFETY: zero-initialized plain ABI `DRIVER_OBJECT`.
+        let mut drv = unsafe { core::mem::zeroed::<DRIVER_OBJECT>() };
+        drv.MajorFunction[IRP_MJ_DEVICE_CONTROL as usize] =
+            DriverFn::some(pend_dispatch as DRIVER_DISPATCH);
+        let mut dev: *mut DEVICE_OBJECT = core::ptr::null_mut();
+        // SAFETY: `drv` outlives `dev`.
+        let st_d =
+            unsafe { IoCreateDevice(&raw mut drv, 0, core::ptr::null(), 0x22, 0, 0, &raw mut dev) };
+        if st_d != STATUS_SUCCESS || dev.is_null() {
+            return Err("apc-rundown: IoCreateDevice failed");
+        }
+        // SAFETY: `dev` is live.
+        unsafe { (*dev).Flags.fetch_and(!0x80, Ordering::AcqRel) };
+
+        let mut rctx = RundownCtx {
+            dev: AtomicPtr::new(dev),
+            irp: AtomicPtr::new(core::ptr::null_mut()),
+            // SAFETY: initialized via `init_event_raw` below.
+            ready: unsafe { core::mem::zeroed() },
+            // SAFETY: initialized via `init_event_raw` below.
+            completed: unsafe { core::mem::zeroed() },
+            iosb: IO_STATUS_BLOCK {
+                Status: STATUS_PENDING,
+                Information: 0,
+            },
+        };
+        // SAFETY: initializing local `KEVENT` fields.
+        unsafe {
+            wait::init_event_raw(
+                &raw mut rctx.ready,
+                crate::kcore::EventKind::Notification,
+                false,
+            );
+            wait::init_event_raw(
+                &raw mut rctx.completed,
+                crate::kcore::EventKind::Notification,
+                false,
+            );
+        }
+        RUNDOWN_CTX.store(&raw mut rctx, Ordering::Release);
+        let before = thread::count();
+        let spawned = thread::create(
+            exiting_in_guarded_region,
+            (&raw const rctx).addr(),
+            thread::NORMAL_PRIORITY,
+            thread::ANYWHERE,
+        );
+        if spawned.is_ok() {
+            // SAFETY: wait for worker to pend IRP.
+            unsafe { wait::wait(Some((&raw mut rctx.ready).cast()), None) };
+            let irp = rctx.irp.load(Ordering::Acquire);
+            if !irp.is_null() {
+                // SAFETY: completing our pended test IRP.
+                unsafe {
+                    (*irp).IoStatus.Status = STATUS_SUCCESS;
+                    (*irp).IoStatus.Information = 0x42;
+                    IofCompleteRequest(irp, 0);
+                }
+            }
+            // SAFETY: let worker exit while guarded region still holds the APC.
+            unsafe { wait::set_event_raw(&raw mut rctx.completed, 0) };
+            while thread::count() != before {
+                thread::yield_now();
+            }
+        }
+        RUNDOWN_CTX.store(core::ptr::null_mut(), Ordering::Release);
+        // SAFETY: `dev` is no longer in use after worker exited.
+        unsafe { IoDeleteDevice(dev) };
+        if spawned.is_err() {
+            return Err("apc-rundown: failed to spawn worker");
+        }
+        if rctx.iosb.Status != STATUS_SUCCESS || rctx.iosb.Information != 0x42 {
+            return Err("apc-rundown: IopCompleteRequest rundown did not complete IRP");
+        }
+    }
+
+    // 7. Ring 1 Audit: immediate `KeSetTimerEx` (`due <= now`) must queue its
+    //    DPC BEFORE waking waiters so a woken waiter never races `fire(dpc)`.
+    {
+        use crate::kcore::exports::KeInitializeDpc;
+        use nk_ntabi::ke::KDPC;
+
+        static DPC_RAN: AtomicBool = AtomicBool::new(false);
+        /// # Safety
+        /// Deferred routine invoked by immediate `KeSetTimerEx` expiry.
+        unsafe extern "C" fn imm_dpc(
+            _dpc: *mut KDPC,
+            _ctx: *mut c_void,
+            _a1: *mut c_void,
+            _a2: *mut c_void,
+        ) {
+            DPC_RAN.store(true, Ordering::Release);
+        }
+
+        let mut tm = core::mem::MaybeUninit::<KTIMER>::zeroed();
+        let mut dpc = core::mem::MaybeUninit::<KDPC>::zeroed();
+        // SAFETY: local `KTIMER` and `KDPC` outlive `dpc::flush`.
+        unsafe {
+            KeInitializeTimer(tm.as_mut_ptr());
+            KeInitializeDpc(dpc.as_mut_ptr(), Some(imm_dpc), core::ptr::null_mut());
+            for _ in 0..16 {
+                DPC_RAN.store(false, Ordering::Release);
+                // Due time 0 is in the past -> immediate expiry path.
+                let _ = KeSetTimerEx(tm.as_mut_ptr(), 0, 0, dpc.as_mut_ptr());
+                crate::kcore::dpc::flush();
+                if !DPC_RAN.load(Ordering::Acquire) {
+                    return Err("immediate KeSetTimerEx did not fire its DPC");
+                }
+            }
+        }
+    }
+
+    // 8. Ring 1 Audit: `ExBlockOnAddressPushLock` timeout racing single-waiter
+    //    `ExUnblockOnAddressPushLockEx(lock, 1)` must forward the wake so a
+    //    second waiter on the same address lock is never stranded.
+    {
+        use crate::executive::exports::{ExBlockOnAddressPushLock, ExUnblockOnAddressPushLockEx};
+        use nk_ntabi::ex::EX_PUSH_LOCK;
+
+        struct AddrRaceCtx {
+            lock: EX_PUSH_LOCK,
+            val: AtomicU32,
+            w1_entered: AtomicBool,
+            w2_entered: AtomicBool,
+            w1_status: AtomicU32,
+            w2_status: AtomicU32,
+        }
+
+        fn w1_timed(arg: usize) {
+            // SAFETY: `arg` points to live `AddrRaceCtx`.
+            let ctx = unsafe { &*(arg as *const AddrRaceCtx) };
+            let expected = 0u32;
+            let timeout: i64 = -10_000; // expires on next tick
+            ctx.w1_entered.store(true, Ordering::Release);
+            // SAFETY: valid address-wait pointers.
+            let st = unsafe {
+                ExBlockOnAddressPushLock(
+                    (&raw const ctx.lock).cast_mut(),
+                    (&raw const ctx.val).cast_mut().cast(),
+                    (&raw const expected).cast_mut().cast(),
+                    4,
+                    &raw const timeout,
+                )
+            };
+            ctx.w1_status.store(st.cast_unsigned(), Ordering::Release);
+        }
+
+        fn w2_blocking(arg: usize) {
+            // SAFETY: `arg` points to live `AddrRaceCtx`.
+            let ctx = unsafe { &*(arg as *const AddrRaceCtx) };
+            let expected = 0u32;
+            let timeout: i64 = -2_000_000; // 200 ms safety timeout
+            ctx.w2_entered.store(true, Ordering::Release);
+            // SAFETY: valid address-wait pointers.
+            let st = unsafe {
+                ExBlockOnAddressPushLock(
+                    (&raw const ctx.lock).cast_mut(),
+                    (&raw const ctx.val).cast_mut().cast(),
+                    (&raw const expected).cast_mut().cast(),
+                    4,
+                    &raw const timeout,
+                )
+            };
+            ctx.w2_status.store(st.cast_unsigned(), Ordering::Release);
+        }
+
+        for _ in 0..8 {
+            let ctx = AddrRaceCtx {
+                lock: EX_PUSH_LOCK::new(0),
+                val: AtomicU32::new(0),
+                w1_entered: AtomicBool::new(false),
+                w2_entered: AtomicBool::new(false),
+                w1_status: AtomicU32::new(u32::MAX),
+                w2_status: AtomicU32::new(u32::MAX),
+            };
+            let before = thread::count();
+            let t1 = thread::create(
+                w1_timed,
+                (&raw const ctx).addr(),
+                thread::NORMAL_PRIORITY,
+                thread::ANYWHERE,
+            );
+            let t2 = thread::create(
+                w2_blocking,
+                (&raw const ctx).addr(),
+                thread::NORMAL_PRIORITY,
+                thread::ANYWHERE,
+            );
+            if t1.is_ok() && t2.is_ok() {
+                while !ctx.w1_entered.load(Ordering::Acquire)
+                    || !ctx.w2_entered.load(Ordering::Acquire)
+                {
+                    thread::yield_now();
+                }
+                // Wait until W1's timeout tick approaches, then issue one
+                // single-waiter unblock. Either W1 receives `STATUS_SUCCESS`
+                // (legitimately consuming the wake) or W1 times out and MUST
+                // forward any stolen wake so W2 receives `STATUS_SUCCESS`.
+                time::stall(15_000);
+                // SAFETY: valid live `EX_PUSH_LOCK`.
+                unsafe { ExUnblockOnAddressPushLockEx((&raw const ctx.lock).cast_mut(), 1) };
+                while ctx.w1_status.load(Ordering::Acquire) == u32::MAX {
+                    thread::yield_now();
+                }
+                let s1 = ctx.w1_status.load(Ordering::Acquire);
+                if s1 == 0 {
+                    // W1 consumed the single wake; wake W2 so it does not wait 200 ms.
+                    // SAFETY: valid live `EX_PUSH_LOCK`.
+                    unsafe { ExUnblockOnAddressPushLockEx((&raw const ctx.lock).cast_mut(), 0) };
+                }
+                while thread::count() != before {
+                    thread::yield_now();
+                }
+                let s2 = ctx.w2_status.load(Ordering::Acquire);
+                if s1 != 0 && s2 != 0 {
+                    return Err("ExBlockOnAddressPushLock timeout stole single-waiter unblock");
+                }
+            } else {
+                // SAFETY: wake any started waiter before returning.
+                unsafe { ExUnblockOnAddressPushLockEx((&raw const ctx.lock).cast_mut(), 0) };
+                while thread::count() != before {
+                    thread::yield_now();
+                }
+                return Err("addr-pushlock-race: failed to spawn workers");
+            }
+        }
+    }
+
+    // 9. Audit Finding 1: `KQUEUE` with `MaximumCount = 1` must release a
+    //    concurrency slot when an active worker blocks in a wait so a waiting
+    //    second worker immediately dequeues the next item.
+    {
+        use crate::kcore::exports::{
+            KeInitializeQueue, KeInsertQueue, KeRemoveQueue, KeRundownQueue,
+        };
+        use nk_ntabi::io::KERNEL_MODE;
+        use nk_ntabi::ke::{KQUEUE, LIST_ENTRY};
+
+        struct KqCtx {
+            q: KQUEUE,
+            w1_started: KEVENT,
+            release_w1: KEVENT,
+            w2_done: KEVENT,
+            w2_ran: AtomicBool,
+            item1: LIST_ENTRY,
+            item2: LIST_ENTRY,
+        }
+
+        fn kq_worker1(arg: usize) {
+            // SAFETY: `arg` points to live `KqCtx` until both workers join.
+            let ctx = unsafe { &*(arg as *const KqCtx) };
+            // SAFETY: `ctx.q` is an initialized `KQUEUE`.
+            let _ = unsafe {
+                KeRemoveQueue(
+                    (&raw const ctx.q).cast_mut(),
+                    KERNEL_MODE,
+                    core::ptr::null(),
+                )
+            };
+            // SAFETY: `w1_started` is initialized.
+            unsafe { wait::set_event_raw((&raw const ctx.w1_started).cast_mut(), 0) };
+            // Block on an unrelated event while still associated with `ctx.q`.
+            // SAFETY: `release_w1` is initialized.
+            unsafe { wait::wait(Some((&raw const ctx.release_w1).cast_mut().cast()), None) };
+        }
+
+        fn kq_worker2(arg: usize) {
+            // SAFETY: `arg` points to live `KqCtx` until both workers join.
+            let ctx = unsafe { &*(arg as *const KqCtx) };
+            let timeout = -2_000_000i64; // 200 ms
+            // SAFETY: `ctx.q` is an initialized `KQUEUE`.
+            let res = unsafe {
+                KeRemoveQueue(
+                    (&raw const ctx.q).cast_mut(),
+                    KERNEL_MODE,
+                    &raw const timeout,
+                )
+            };
+            if res == (&raw const ctx.item2).cast_mut() {
+                ctx.w2_ran.store(true, Ordering::Release);
+            }
+            // SAFETY: `w2_done` is initialized.
+            unsafe { wait::set_event_raw((&raw const ctx.w2_done).cast_mut(), 0) };
+        }
+
+        let mut ctx = KqCtx {
+            // SAFETY: initialized via `KeInitializeQueue` below.
+            q: unsafe { core::mem::zeroed() },
+            // SAFETY: initialized via `init_event_raw` below.
+            w1_started: unsafe { core::mem::zeroed() },
+            // SAFETY: initialized via `init_event_raw` below.
+            release_w1: unsafe { core::mem::zeroed() },
+            // SAFETY: initialized via `init_event_raw` below.
+            w2_done: unsafe { core::mem::zeroed() },
+            w2_ran: AtomicBool::new(false),
+            item1: LIST_ENTRY {
+                Flink: core::ptr::null_mut(),
+                Blink: core::ptr::null_mut(),
+            },
+            item2: LIST_ENTRY {
+                Flink: core::ptr::null_mut(),
+                Blink: core::ptr::null_mut(),
+            },
+        };
+        // SAFETY: initializing local `KQUEUE` and `KEVENT` fields.
+        unsafe {
+            KeInitializeQueue(&raw mut ctx.q, 1);
+            wait::init_event_raw(
+                &raw mut ctx.w1_started,
+                crate::kcore::EventKind::Notification,
+                false,
+            );
+            wait::init_event_raw(
+                &raw mut ctx.release_w1,
+                crate::kcore::EventKind::Notification,
+                false,
+            );
+            wait::init_event_raw(
+                &raw mut ctx.w2_done,
+                crate::kcore::EventKind::Notification,
+                false,
+            );
+            KeInsertQueue(&raw mut ctx.q, &raw mut ctx.item1);
+        }
+        let before = thread::count();
+        let t1 = thread::create(
+            kq_worker1,
+            (&raw const ctx).addr(),
+            thread::NORMAL_PRIORITY,
+            thread::ANYWHERE,
+        );
+        let mut ok = false;
+        if t1.is_ok() {
+            // SAFETY: wait for worker 1 to take `item1` before spawning worker 2
+            // so parallel wake-burst placement cannot let worker 2 steal `item1`.
+            unsafe { wait::wait(Some((&raw mut ctx.w1_started).cast()), None) };
+            let t2 = thread::create(
+                kq_worker2,
+                (&raw const ctx).addr(),
+                thread::NORMAL_PRIORITY,
+                thread::ANYWHERE,
+            );
+            if t2.is_ok() {
+                wait::delay(-200_000); // 20 ms so worker 1 is blocked on `release_w1`
+                // SAFETY: insert `item2` while worker 1 is blocked.
+                unsafe { KeInsertQueue(&raw mut ctx.q, &raw mut ctx.item2) };
+                // SAFETY: wait for worker 2 to finish (bounded by its 200 ms timeout).
+                unsafe { wait::wait(Some((&raw mut ctx.w2_done).cast()), None) };
+                ok = ctx.w2_ran.load(Ordering::Acquire);
+            }
+        }
+        // SAFETY: release worker 1 and wait for both threads to exit before rundown.
+        unsafe { wait::set_event_raw(&raw mut ctx.release_w1, 0) };
+        while thread::count() != before {
+            thread::yield_now();
+        }
+        // SAFETY: `ctx.q` has no active workers now.
+        let _ = unsafe { KeRundownQueue(&raw mut ctx.q) };
+        if !ok {
+            return Err("KQUEUE MaximumCount=1 did not wake worker 2 when worker 1 blocked");
+        }
+    }
+
+    // 10. Audit Finding 1: `IoCompletion` with `concurrency = 1` must throttle
+    //     a second worker while worker 1 is actively running, then wake worker 2
+    //     immediately once worker 1 blocks in a wait.
+    {
+        use crate::syscall::nt::{
+            NtClose, NtCreateIoCompletion, NtRemoveIoCompletion, NtSetIoCompletion,
+        };
+        use nk_ntabi::io::IO_STATUS_BLOCK;
+        use nk_ntabi::ob::Handle;
+        use nk_ntabi::status::STATUS_SUCCESS;
+
+        struct IocpCtx {
+            port: Handle,
+            w1_running: AtomicBool,
+            w1_go_block: AtomicBool,
+            release_w1: KEVENT,
+            w2_done: KEVENT,
+            w2_got: AtomicBool,
+        }
+
+        fn iocp_worker1(arg: usize) {
+            // SAFETY: `arg` points to live `IocpCtx` until both workers join.
+            let ctx = unsafe { &*(arg as *const IocpCtx) };
+            let (mut key, mut apc) = (core::ptr::null_mut(), core::ptr::null_mut());
+            let mut iosb = IO_STATUS_BLOCK {
+                Status: 0,
+                Information: 0,
+            };
+            // SAFETY: valid handle and stack output buffers.
+            let _ = unsafe {
+                NtRemoveIoCompletion(
+                    ctx.port,
+                    &raw mut key,
+                    &raw mut apc,
+                    &raw mut iosb,
+                    core::ptr::null(),
+                )
+            };
+            ctx.w1_running.store(true, Ordering::Release);
+            while !ctx.w1_go_block.load(Ordering::Acquire) {
+                thread::yield_now();
+            }
+            // Now block on an unrelated event so `IoCompletion` releases the concurrency slot.
+            // SAFETY: `release_w1` is initialized.
+            unsafe { wait::wait(Some((&raw const ctx.release_w1).cast_mut().cast()), None) };
+        }
+
+        fn iocp_worker2(arg: usize) {
+            // SAFETY: `arg` points to live `IocpCtx` until both workers join.
+            let ctx = unsafe { &*(arg as *const IocpCtx) };
+            let (mut key, mut apc) = (core::ptr::null_mut(), core::ptr::null_mut());
+            let mut iosb = IO_STATUS_BLOCK {
+                Status: 0,
+                Information: 0,
+            };
+            let timeout = -2_000_000i64; // 200 ms
+            // SAFETY: valid handle and stack output buffers.
+            let st = unsafe {
+                NtRemoveIoCompletion(
+                    ctx.port,
+                    &raw mut key,
+                    &raw mut apc,
+                    &raw mut iosb,
+                    &raw const timeout,
+                )
+            };
+            if st == STATUS_SUCCESS {
+                ctx.w2_got.store(true, Ordering::Release);
+            }
+            // SAFETY: `w2_done` is initialized.
+            unsafe { wait::set_event_raw((&raw const ctx.w2_done).cast_mut(), 0) };
+        }
+
+        let mut port = Handle::NULL;
+        // SAFETY: valid kernel handle out-pointer.
+        let st_c =
+            unsafe { NtCreateIoCompletion(&raw mut port, 0x001F_0003, core::ptr::null(), 1) };
+        if st_c != STATUS_SUCCESS || port.is_null() {
+            return Err("iocp-concurrency: NtCreateIoCompletion failed");
+        }
+        // Post first packet so worker 1 takes the sole concurrency slot immediately.
+        // SAFETY: valid port handle.
+        let _ = unsafe {
+            NtSetIoCompletion(
+                port,
+                core::ptr::with_exposed_provenance_mut(1),
+                core::ptr::null_mut(),
+                STATUS_SUCCESS,
+                1,
+            )
+        };
+        let mut ctx = IocpCtx {
+            port,
+            w1_running: AtomicBool::new(false),
+            w1_go_block: AtomicBool::new(false),
+            // SAFETY: initialized via `init_event_raw` below.
+            release_w1: unsafe { core::mem::zeroed() },
+            // SAFETY: initialized via `init_event_raw` below.
+            w2_done: unsafe { core::mem::zeroed() },
+            w2_got: AtomicBool::new(false),
+        };
+        // SAFETY: initializing local `KEVENT`s.
+        unsafe {
+            wait::init_event_raw(
+                &raw mut ctx.release_w1,
+                crate::kcore::EventKind::Notification,
+                false,
+            );
+            wait::init_event_raw(
+                &raw mut ctx.w2_done,
+                crate::kcore::EventKind::Notification,
+                false,
+            );
+        }
+        let before = thread::count();
+        let t1 = thread::create(
+            iocp_worker1,
+            (&raw const ctx).addr(),
+            thread::NORMAL_PRIORITY,
+            thread::ANYWHERE,
+        );
+        let mut throttled = false;
+        let mut woke_on_block = false;
+        if t1.is_ok() {
+            while !ctx.w1_running.load(Ordering::Acquire) {
+                thread::yield_now();
+            }
+            // Start worker 2 and post packet 2 while worker 1 is actively running.
+            let t2 = thread::create(
+                iocp_worker2,
+                (&raw const ctx).addr(),
+                thread::NORMAL_PRIORITY,
+                thread::ANYWHERE,
+            );
+            // SAFETY: valid port handle.
+            let _ = unsafe {
+                NtSetIoCompletion(
+                    port,
+                    core::ptr::with_exposed_provenance_mut(2),
+                    core::ptr::null_mut(),
+                    STATUS_SUCCESS,
+                    2,
+                )
+            };
+            if t2.is_ok() {
+                wait::delay(-250_000); // 25 ms: worker 2 must remain throttled
+                throttled = !ctx.w2_got.load(Ordering::Acquire);
+                ctx.w1_go_block.store(true, Ordering::Release);
+                // SAFETY: wait for worker 2 to wake and receive packet 2.
+                unsafe { wait::wait(Some((&raw mut ctx.w2_done).cast()), None) };
+                woke_on_block = ctx.w2_got.load(Ordering::Acquire);
+            }
+        }
+        ctx.w1_go_block.store(true, Ordering::Release);
+        // SAFETY: release worker 1 and wait for both threads to exit.
+        unsafe { wait::set_event_raw(&raw mut ctx.release_w1, 0) };
+        while thread::count() != before {
+            thread::yield_now();
+        }
+        let _ = NtClose(port);
+        if !throttled {
+            return Err("IoCompletion concurrency=1 did not throttle worker 2 while worker 1 ran");
+        }
+        if !woke_on_block {
+            return Err("IoCompletion concurrency=1 did not wake worker 2 when worker 1 blocked");
+        }
+    }
+
+    // 11. Audit Finding 5: per-thread cycle accounting, process/thread
+    // KernelTime accounting, and wake-burst distinct idle-CPU placement.
+    {
+        use crate::kcore::exports::KeQueryTotalCycleTimeThread;
+        use crate::kcore::{pcr, smp, time};
+        use crate::syscall::nt::{NtQueryInformationProcess, NtQueryInformationThread};
+        use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+        use nk_ntabi::ke::KEVENT;
+        use nk_ntabi::ob::Handle;
+        use nk_ntabi::status::STATUS_SUCCESS;
+
+        // 11a. Sleeping thread's `KeQueryTotalCycleTimeThread` must stay constant
+        // across a stall (not return the global timestamp counter).
+        struct SleepCycleCtx {
+            sleeping: AtomicBool,
+            // SAFETY: initialized via `init_event_raw`.
+            wake: KEVENT,
+            thread_ptr: AtomicUsize,
+        }
+        fn sleep_cycle_worker(arg: usize) {
+            // SAFETY: `arg` points to stack-pinned `SleepCycleCtx` live until join.
+            let ctx = unsafe { &*(arg as *const SleepCycleCtx) };
+            ctx.thread_ptr
+                .store(thread::current_id(), Ordering::Release);
+            ctx.sleeping.store(true, Ordering::Release);
+            // SAFETY: `ctx.wake` is an initialized `KEVENT`.
+            unsafe { wait::wait(Some((&raw const ctx.wake).cast_mut().cast()), None) };
+        }
+        let mut sctx = SleepCycleCtx {
+            sleeping: AtomicBool::new(false),
+            // SAFETY: initialized via `init_event_raw` below.
+            wake: unsafe { core::mem::zeroed() },
+            thread_ptr: AtomicUsize::new(0),
+        };
+        // SAFETY: initializing local `KEVENT`.
+        unsafe {
+            wait::init_event_raw(
+                &raw mut sctx.wake,
+                crate::kcore::EventKind::Notification,
+                false,
+            );
+        }
+        let before = thread::count();
+        thread::create(
+            sleep_cycle_worker,
+            (&raw const sctx).addr(),
+            thread::NORMAL_PRIORITY,
+            thread::ANYWHERE,
+        )
+        .map_err(|_| "sched-audit: failed to spawn sleep_cycle_worker")?;
+        while !sctx.sleeping.load(Ordering::Acquire) {
+            thread::yield_now();
+        }
+        wait::delay(-100_000); // 10 ms to ensure worker is parked in wait
+        let worker_ptr = core::ptr::with_exposed_provenance_mut::<thread::Thread>(
+            sctx.thread_ptr.load(Ordering::Acquire),
+        );
+        let mut stamp1 = 0u64;
+        let mut stamp2 = 0u64;
+        // SAFETY: `worker_ptr` is kept live until `sctx.wake` is signaled below.
+        let c1 = unsafe { KeQueryTotalCycleTimeThread(worker_ptr, &raw mut stamp1) };
+        time::stall(2_000); // 2 ms busy stall on current CPU
+        // SAFETY: `worker_ptr` is still blocked on `sctx.wake`.
+        let c2 = unsafe { KeQueryTotalCycleTimeThread(worker_ptr, &raw mut stamp2) };
+        // SAFETY: wake worker and join before checking errors.
+        unsafe { wait::set_event_raw(&raw mut sctx.wake, 0) };
+        while thread::count() != before {
+            thread::yield_now();
+        }
+        if stamp2 <= stamp1 {
+            return Err("sched-audit: KeQueryTotalCycleTimeThread timestamp did not advance");
+        }
+        if c1 != c2 {
+            return Err("sched-audit: sleeping thread cycle time advanced while blocked");
+        }
+
+        // 11b. Current thread's `ThreadTimes` and process's `ProcessTimes` must
+        // report non-zero `KernelTime` after doing work.
+        let mut t_times = [0i64; 4];
+        let mut p_times = [0i64; 4];
+        let mut rlen = 0u32;
+        // SAFETY: kernel-mode query into stack buffer for current thread (-2).
+        let st_t = unsafe {
+            NtQueryInformationThread(
+                Handle::from_u64(u64::MAX - 1),
+                1, // ThreadTimes
+                (&raw mut t_times).cast(),
+                32,
+                &raw mut rlen,
+            )
+        };
+        // SAFETY: kernel-mode query into stack buffer for current process (-1).
+        let st_p = unsafe {
+            NtQueryInformationProcess(
+                Handle::from_u64(u64::MAX),
+                4, // ProcessTimes
+                (&raw mut p_times).cast(),
+                32,
+                &raw mut rlen,
+            )
+        };
+        if st_t != STATUS_SUCCESS || st_p != STATUS_SUCCESS {
+            return Err("sched-audit: ThreadTimes/ProcessTimes query failed");
+        }
+        if t_times[2] <= 0 || p_times[2] <= 0 {
+            return Err("sched-audit: KernelTime is zero despite active execution");
+        }
+
+        // 11c. Wake burst of N threads on SMP must spread across >= 2 distinct CPUs.
+        let n_cpus = smp::online_count();
+        if n_cpus >= 2 {
+            let n_workers = n_cpus.min(4);
+            struct BurstCtx {
+                // SAFETY: initialized via `init_event_raw`.
+                go: KEVENT,
+                // SAFETY: initialized via `init_event_raw`.
+                all_done: KEVENT,
+                n_workers: usize,
+                ready: AtomicUsize,
+                cpu_mask: AtomicU32,
+                done: AtomicUsize,
+            }
+            fn burst_worker(arg: usize) {
+                // SAFETY: `arg` points to stack-pinned `BurstCtx` live until join.
+                let ctx = unsafe { &*(arg as *const BurstCtx) };
+                ctx.ready.fetch_add(1, Ordering::Release);
+                // SAFETY: `ctx.go` is an initialized `KEVENT`.
+                unsafe { wait::wait(Some((&raw const ctx.go).cast_mut().cast()), None) };
+                let cpu = pcr::current_processor();
+                if cpu < 32 {
+                    ctx.cpu_mask.fetch_or(1u32 << cpu, Ordering::AcqRel);
+                }
+                time::stall(2_000); // hold CPU 2 ms so siblings land on other CPUs
+                if ctx.done.fetch_add(1, Ordering::AcqRel) + 1 == ctx.n_workers {
+                    // SAFETY: `ctx.all_done` is an initialized `KEVENT`.
+                    unsafe { wait::set_event_raw((&raw const ctx.all_done).cast_mut(), 0) };
+                }
+            }
+            let mut bctx = BurstCtx {
+                // SAFETY: initialized below.
+                go: unsafe { core::mem::zeroed() },
+                // SAFETY: initialized below.
+                all_done: unsafe { core::mem::zeroed() },
+                n_workers,
+                ready: AtomicUsize::new(0),
+                cpu_mask: AtomicU32::new(0),
+                done: AtomicUsize::new(0),
+            };
+            // SAFETY: initializing local `KEVENT`s.
+            unsafe {
+                wait::init_event_raw(
+                    &raw mut bctx.go,
+                    crate::kcore::EventKind::Notification,
+                    false,
+                );
+                wait::init_event_raw(
+                    &raw mut bctx.all_done,
+                    crate::kcore::EventKind::Notification,
+                    false,
+                );
+            }
+            let before_b = thread::count();
+            for _ in 0..n_workers {
+                thread::create(
+                    burst_worker,
+                    (&raw const bctx).addr(),
+                    thread::NORMAL_PRIORITY,
+                    thread::ANYWHERE,
+                )
+                .map_err(|_| "sched-audit: failed to spawn burst_worker")?;
+            }
+            while bctx.ready.load(Ordering::Acquire) < n_workers {
+                thread::yield_now();
+            }
+            wait::delay(-100_000); // 10 ms so all workers block and peer CPUs idle
+            // SAFETY: wake all N workers in a single burst, then block so this
+            // CPU is immediately free to run a burst worker on 2-CPU systems.
+            unsafe { wait::set_event_raw(&raw mut bctx.go, 0) };
+            // SAFETY: `bctx.all_done` is an initialized `KEVENT`.
+            unsafe { wait::wait(Some((&raw mut bctx.all_done).cast()), None) };
+            while thread::count() != before_b {
+                thread::yield_now();
+            }
+            if bctx.cpu_mask.load(Ordering::Acquire).count_ones() < 2 {
+                return Err("sched-audit: wake burst stacked onto a single CPU");
+            }
+        }
+    }
+
+    // 12. Audit Finding 10: transitive priority inheritance across `PushLock`
+    //     and `ERESOURCE` chains (`T_high(13) -> LockA -> T_mid(8) -> LockB -> T_low(4)`),
+    //     boosting `T_low` to 13 well below the 300 ms starvation window and
+    //     restoring `T_low` to 4 immediately upon releasing `LockB`.
+    {
+        use crate::executive::pushlock::{PassiveRank, PushLock};
+        use core::sync::atomic::{AtomicU8, Ordering};
+        use nk_ntabi::ke::KEVENT;
+
+        struct PiChainCtx {
+            lock_a: PushLock<u32>,
+            lock_b: PushLock<u32>,
+            low_locked_b: KEVENT,
+            mid_locked_a: KEVENT,
+            low_boosted: KEVENT,
+            release_low: KEVENT,
+            low_done: KEVENT,
+            low_peak_prio: AtomicU8,
+            low_after_prio: AtomicU8,
+            mid_after_prio: AtomicU8,
+            high_done: KEVENT,
+        }
+
+        fn pi_low(arg: usize) {
+            // SAFETY: `arg` points to stack-pinned `PiChainCtx` live until join.
+            let ctx = unsafe { &*(arg as *const PiChainCtx) };
+            {
+                let mut g = ctx.lock_b.lock();
+                *g += 1;
+                // SAFETY: `low_locked_b` is initialized.
+                unsafe { wait::set_event_raw((&raw const ctx.low_locked_b).cast_mut(), 0) };
+                // Wait for transitive PI boost to reach 13, signal `low_boosted`,
+                // then block on `release_low` so UP (`smp=1`) yields cleanly to
+                // the lower-priority test runner without waiting for starvation.
+                for _ in 0..40 {
+                    let p = thread::current_priority();
+                    ctx.low_peak_prio.fetch_max(p, Ordering::AcqRel);
+                    if p >= 13 {
+                        break;
+                    }
+                    wait::delay(-20_000); // 2 ms
+                }
+                // SAFETY: `low_boosted` is initialized.
+                unsafe { wait::set_event_raw((&raw const ctx.low_boosted).cast_mut(), 0) };
+                // SAFETY: `release_low` is initialized.
+                unsafe { wait::wait(Some((&raw const ctx.release_low).cast_mut().cast()), None) };
+            }
+            ctx.low_after_prio
+                .store(thread::current_priority(), Ordering::Release);
+            // SAFETY: `low_done` is initialized.
+            unsafe { wait::set_event_raw((&raw const ctx.low_done).cast_mut(), 0) };
+        }
+
+        fn pi_mid(arg: usize) {
+            // SAFETY: `arg` points to stack-pinned `PiChainCtx` live until join.
+            let ctx = unsafe { &*(arg as *const PiChainCtx) };
+            {
+                let mut ga = ctx.lock_a.lock();
+                *ga += 1;
+                // SAFETY: `mid_locked_a` is initialized.
+                unsafe { wait::set_event_raw((&raw const ctx.mid_locked_a).cast_mut(), 0) };
+                let mut gb = ctx.lock_b.lock();
+                *gb += 1;
+                drop(gb);
+            }
+            ctx.mid_after_prio
+                .store(thread::current_priority(), Ordering::Release);
+        }
+
+        fn pi_high(arg: usize) {
+            // SAFETY: `arg` points to stack-pinned `PiChainCtx` live until join.
+            let ctx = unsafe { &*(arg as *const PiChainCtx) };
+            let mut ga = ctx.lock_a.lock();
+            *ga += 1;
+            drop(ga);
+            // SAFETY: `high_done` is initialized.
+            unsafe { wait::set_event_raw((&raw const ctx.high_done).cast_mut(), 0) };
+        }
+
+        let mut pctx = PiChainCtx {
+            lock_a: PushLock::ranked(PassiveRank::AtomTable, 0),
+            lock_b: PushLock::ranked(PassiveRank::DevApiNotify, 0),
+            // SAFETY: initialized below.
+            low_locked_b: unsafe { core::mem::zeroed() },
+            // SAFETY: initialized below.
+            mid_locked_a: unsafe { core::mem::zeroed() },
+            // SAFETY: initialized below.
+            low_boosted: unsafe { core::mem::zeroed() },
+            // SAFETY: initialized below.
+            release_low: unsafe { core::mem::zeroed() },
+            // SAFETY: initialized below.
+            low_done: unsafe { core::mem::zeroed() },
+            low_peak_prio: AtomicU8::new(0),
+            low_after_prio: AtomicU8::new(0),
+            mid_after_prio: AtomicU8::new(0),
+            // SAFETY: initialized below.
+            high_done: unsafe { core::mem::zeroed() },
+        };
+        // SAFETY: initializing local `KEVENT`s.
+        unsafe {
+            wait::init_event_raw(
+                &raw mut pctx.low_locked_b,
+                crate::kcore::EventKind::Notification,
+                false,
+            );
+            wait::init_event_raw(
+                &raw mut pctx.mid_locked_a,
+                crate::kcore::EventKind::Notification,
+                false,
+            );
+            wait::init_event_raw(
+                &raw mut pctx.low_boosted,
+                crate::kcore::EventKind::Notification,
+                false,
+            );
+            wait::init_event_raw(
+                &raw mut pctx.release_low,
+                crate::kcore::EventKind::Notification,
+                false,
+            );
+            wait::init_event_raw(
+                &raw mut pctx.low_done,
+                crate::kcore::EventKind::Notification,
+                false,
+            );
+            wait::init_event_raw(
+                &raw mut pctx.high_done,
+                crate::kcore::EventKind::Notification,
+                false,
+            );
+        }
+        let before_pi = thread::count();
+        thread::create(pi_low, (&raw const pctx).addr(), 4, thread::ANYWHERE)
+            .map_err(|_| "pi-audit: failed to spawn pi_low")?;
+        // SAFETY: wait for `pi_low` to acquire `lock_b`.
+        unsafe { wait::wait(Some((&raw mut pctx.low_locked_b).cast()), None) };
+
+        thread::create(pi_mid, (&raw const pctx).addr(), 8, thread::ANYWHERE)
+            .map_err(|_| "pi-audit: failed to spawn pi_mid")?;
+        // SAFETY: wait for `pi_mid` to acquire `lock_a` and block on `lock_b`.
+        unsafe { wait::wait(Some((&raw mut pctx.mid_locked_a).cast()), None) };
+        wait::delay(-100_000); // 10 ms so `pi_mid` blocks on `lock_b`
+
+        thread::create(pi_high, (&raw const pctx).addr(), 13, thread::ANYWHERE)
+            .map_err(|_| "pi-audit: failed to spawn pi_high")?;
+        // Wait for `pi_low` to observe transitive PI boost to 13 (strictly < 300 ms
+        // starvation window) and park on `release_low`.
+        // SAFETY: `low_boosted` is initialized.
+        unsafe { wait::wait(Some((&raw mut pctx.low_boosted).cast()), None) };
+        let observed_peak = pctx.low_peak_prio.load(Ordering::Acquire);
+        // Release `pi_low` with increment 0 (no dynamic wake boost) and block on
+        // `high_done` + `low_done` so UP (`smp=1`) lets prio-4 `pi_low` record
+        // its restored priority immediately without starving behind prio-8 runner.
+        // SAFETY: `release_low` is initialized.
+        unsafe { wait::set_event_raw(&raw mut pctx.release_low, 0) };
+        // SAFETY: `high_done` is initialized.
+        unsafe { wait::wait(Some((&raw mut pctx.high_done).cast()), None) };
+        // SAFETY: `low_done` is initialized.
+        unsafe { wait::wait(Some((&raw mut pctx.low_done).cast()), None) };
+        while thread::count() != before_pi {
+            wait::delay(-10_000); // 1 ms sleep so prio-4 teardown never starves on UP
+        }
+        if observed_peak < 13 {
+            return Err(
+                "pi-audit: T_low did not inherit transitive priority 13 across PushLock chain",
+            );
+        }
+        if pctx.low_after_prio.load(Ordering::Acquire) != 4 {
+            return Err("pi-audit: T_low did not restore priority to 4 after releasing LockB");
+        }
+        if pctx.mid_after_prio.load(Ordering::Acquire) != 8 {
+            return Err("pi-audit: T_mid did not restore priority to 8 after releasing LockA");
         }
     }
     Ok(())
@@ -6270,7 +7844,455 @@ fn mm_audit() -> Result<(), &'static str> {
         }
         crate::io::exports::IoFreeIrp(wait_irp);
     }
-    fsrtl_res
+    fsrtl_res?;
+
+    // Audit Finding 4: Per-space TLB shootdowns skip remote IPIs when only one
+    // CPU (or zero CPUs) is active in an `AddressSpace`, shoot down peers when
+    // another CPU is actively running that space, and keep 64-page (256 KiB)
+    // kernel cache-view unmaps from toggling `CR4.PGE`.
+    {
+        use crate::kcore::{smp, thread};
+        use crate::process::process;
+        use crate::syscall::zw;
+        use nk_ntabi::status::STATUS_SUCCESS;
+
+        const MEM_COMMIT: u32 = 0x1000;
+        const MEM_RESERVE: u32 = 0x2000;
+        const MEM_RELEASE: u32 = 0x8000;
+        const PAGE_NOACCESS: u32 = 0x01;
+        const PAGE_READONLY: u32 = 0x02;
+        const PAGE_READWRITE: u32 = 0x04;
+
+        // 1. 64-page (256 KiB) kernel VA range flush must NOT toggle CR4.PGE.
+        let pge_before = crate::testhooks::global_pge_flush_count();
+        crate::arch::flush_tlb_range(0xFFFF_F800_0000_0000, 64);
+        if crate::testhooks::global_pge_flush_count() != pge_before {
+            return Err("64-page kernel TLB flush unexpectedly toggled CR4.PGE");
+        }
+
+        // 2. Single-CPU user `AddressSpace` edits must send ZERO remote TLB IPIs.
+        let proc_ref = process::create_minimal(b"tlbscope", process::system_ref(), false)
+            .map_err(|_| "tlb-audit: create_minimal failed")?;
+        let proc_ptr = proc_ref.as_ptr();
+        let space = proc_ref.space().ok_or("tlb-audit: process has no space")?;
+        let root = space.root();
+
+        let single_res: Result<(), &'static str> =
+            process::with_attached_process(&proc_ref, |_| {
+                let cur = (-1isize) as *mut c_void;
+                let mut base: *mut c_void = core::ptr::null_mut();
+                let mut size: usize = 4 * crate::memory::PAGE_SIZE;
+                // SAFETY: allocate private user pages in `tlbscope`.
+                let st_a = unsafe {
+                    zw::ZwAllocateVirtualMemory(
+                        nk_ntabi::ob::Handle::from_raw(cur),
+                        &raw mut base,
+                        0,
+                        &raw mut size,
+                        MEM_RESERVE | MEM_COMMIT,
+                        PAGE_READWRITE,
+                    )
+                };
+                if st_a != STATUS_SUCCESS || base.is_null() {
+                    return Err("tlb-audit: ZwAllocateVirtualMemory failed");
+                }
+                let marker = 0xDEAD_BEEF_CAFE_BABEu64;
+                let mut wr = 0usize;
+                // SAFETY: fault page 0 in `tlbscope`.
+                let _ = unsafe {
+                    zw::ZwWriteVirtualMemory(
+                        nk_ntabi::ob::Handle::from_raw(cur),
+                        base,
+                        (&raw const marker).cast(),
+                        8,
+                        &raw mut wr,
+                    )
+                };
+                // Measure remote TLB IPIs across `flush_tlb_range_in(root, ...)` while
+                // ONLY our CPU is attached to `tlbscope` (none of the other CPUs are).
+                let ipis_before = crate::testhooks::remote_tlb_ipi_count();
+                let mut old_p = 0u32;
+                let mut pbase = base;
+                let mut psize = crate::memory::PAGE_SIZE;
+                // SAFETY: protect page 0 from RW -> RO in single-CPU space.
+                let st_p = unsafe {
+                    zw::ZwProtectVirtualMemory(
+                        nk_ntabi::ob::Handle::from_raw(cur),
+                        &raw mut pbase,
+                        &raw mut psize,
+                        PAGE_READONLY,
+                        &raw mut old_p,
+                    )
+                };
+                let ipis_after = crate::testhooks::remote_tlb_ipi_count();
+                if st_p != STATUS_SUCCESS {
+                    return Err("tlb-audit: ZwProtectVirtualMemory failed");
+                }
+                if ipis_after != ipis_before {
+                    return Err("tlb-audit: single-CPU user space issued remote TLB IPIs");
+                }
+                // Verify inactive space vs SMP peer CPU running in `tlbscope`.
+                if smp::online_count() >= 2 {
+                    struct PeerCtx {
+                        proc_ptr: *mut process::Process,
+                        ready: AtomicBool,
+                        stop: AtomicBool,
+                    }
+                    fn peer_runner(arg: usize) {
+                        // SAFETY: `arg` points to stack-pinned `PeerCtx` live until join.
+                        let ctx = unsafe { &*(arg as *const PeerCtx) };
+                        // SAFETY: `proc_ptr` is kept live by `proc_ref` until join.
+                        let proc_r = unsafe { &*ctx.proc_ptr };
+                        process::with_attached_process(proc_r, |_| {
+                            ctx.ready.store(true, Ordering::Release);
+                            while !ctx.stop.load(Ordering::Acquire) {
+                                core::hint::spin_loop();
+                            }
+                        });
+                    }
+                    let me_cpu = crate::kcore::pcr::current_processor() as usize;
+                    let other_cpu = smp::online_set()
+                        .without(me_cpu)
+                        .iter()
+                        .next()
+                        .unwrap_or(me_cpu);
+                    let pctx = PeerCtx {
+                        proc_ptr,
+                        ready: AtomicBool::new(false),
+                        stop: AtomicBool::new(false),
+                    };
+                    let before_th = thread::count();
+                    if thread::create_on_cpu(
+                        peer_runner,
+                        (&raw const pctx).addr(),
+                        thread::NORMAL_PRIORITY,
+                        other_cpu,
+                    )
+                    .is_ok()
+                    {
+                        while !pctx.ready.load(Ordering::Acquire) {
+                            thread::yield_now();
+                        }
+                        let ipis_smp_before = crate::testhooks::remote_tlb_ipi_count();
+                        let mut pbase2 = base;
+                        let mut psize2 = crate::memory::PAGE_SIZE;
+                        let mut old_p2 = 0u32;
+                        // SAFETY: protect page 0 to PAGE_NOACCESS while peer CPU runs `tlbscope`.
+                        let st_p2 = unsafe {
+                            zw::ZwProtectVirtualMemory(
+                                nk_ntabi::ob::Handle::from_raw(cur),
+                                &raw mut pbase2,
+                                &raw mut psize2,
+                                PAGE_NOACCESS,
+                                &raw mut old_p2,
+                            )
+                        };
+                        let ipis_smp_after = crate::testhooks::remote_tlb_ipi_count();
+                        pctx.stop.store(true, Ordering::Release);
+                        while thread::count() != before_th {
+                            thread::yield_now();
+                        }
+                        if st_p2 != STATUS_SUCCESS {
+                            return Err("tlb-audit: SMP ZwProtectVirtualMemory failed");
+                        }
+                        // On x86-64 (software IPIs), peer CPU must receive >= 1 remote TLB IPI.
+                        #[cfg(target_arch = "x86_64")]
+                        if ipis_smp_after <= ipis_smp_before {
+                            return Err(
+                                "tlb-audit: active peer CPU did not receive TLB shootdown IPI",
+                            );
+                        }
+                        #[cfg(not(target_arch = "x86_64"))]
+                        let _ = (ipis_smp_before, ipis_smp_after);
+                    }
+                }
+                let _ = root;
+                let mut fsz = 0usize;
+                // SAFETY: release private allocation.
+                let _ = unsafe {
+                    zw::ZwFreeVirtualMemory(
+                        nk_ntabi::ob::Handle::from_raw(cur),
+                        &raw mut base,
+                        &raw mut fsz,
+                        MEM_RELEASE,
+                    )
+                };
+                Ok(())
+            });
+        drop(proc_ref);
+        single_res?;
+    }
+
+    // Phase 5E (Audit Finding 3): emergency paging reserves (frame + pool) and
+    // parallel SMP sharded pool + per-CPU frame-magazine stress.
+    {
+        use crate::kcore::{smp, thread};
+        use crate::memory::{PAGE_SIZE, pfn, pool};
+        use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        // 1. Emergency paging frame reserve draw & automatic refill on free.
+        crate::testhooks::drain_frame_caches();
+        let res_before = crate::testhooks::paging_frame_reserve_len();
+        if res_before == 0 {
+            return Err("mm-audit: emergency paging frame reserve is empty");
+        }
+        let Some(rpa) = crate::testhooks::take_from_paging_reserve_only() else {
+            return Err("mm-audit: paging frame reserve draw failed");
+        };
+        if crate::testhooks::paging_frame_reserve_len() + 1 != res_before {
+            crate::testhooks::free_cached_frame(rpa);
+            return Err("mm-audit: paging frame reserve count did not decrement");
+        }
+        crate::testhooks::free_cached_frame(rpa);
+        crate::testhooks::drain_frame_caches();
+        if crate::testhooks::paging_frame_reserve_len() != res_before {
+            return Err("mm-audit: paging frame reserve did not refill on free");
+        }
+
+        // 2. Emergency paging pool reserve draw, metadata lookup, overrun/dup rejection, and free.
+        const RTAG: u32 = u32::from_le_bytes(*b"PgRv");
+        let usage_before = pool::usage_excluding_workers();
+        let p1 = crate::testhooks::alloc_from_paging_reserve_only(256, RTAG);
+        let p2 = crate::testhooks::alloc_from_paging_reserve_only(1024, RTAG ^ 1);
+        if p1.is_null() || p2.is_null() {
+            return Err("mm-audit: paging pool reserve allocation failed");
+        }
+        if pool::info(p1.addr()) != Some((256, RTAG))
+            || pool::info(p2.addr()) != Some((1024, RTAG ^ 1))
+        {
+            return Err("mm-audit: paging pool reserve info mismatch");
+        }
+        // SAFETY: verify interior pointer rejection on reserve block.
+        if unsafe { pool::free(p1.wrapping_add(16)) } != Err(pool::PoolError::NotAllocated) {
+            return Err("mm-audit: paging pool reserve accepted interior free");
+        }
+        // SAFETY: `p1` and `p2` are uniquely owned reserve allocations.
+        let f1 = unsafe { pool::free(p1) };
+        // SAFETY: `p2` is a uniquely owned reserve allocation.
+        let f2 = unsafe { pool::free(p2) };
+        if f1 != Ok((256, RTAG)) || f2 != Ok((1024, RTAG ^ 1)) {
+            return Err("mm-audit: paging pool reserve free returned wrong size/tag");
+        }
+        // SAFETY: verify double-free rejection on reserve block.
+        if unsafe { pool::free(p1) } != Err(pool::PoolError::NotAllocated) {
+            return Err("mm-audit: paging pool reserve accepted double free");
+        }
+        if pool::usage_excluding_workers() != usage_before {
+            return Err("mm-audit: paging pool reserve leaked usage");
+        }
+
+        // 3. Parallel SMP stress across sharded small pool and per-CPU frame magazines.
+        let mut online = [0usize; 16];
+        let mut n_online = 0usize;
+        for cpu in smp::online_set().iter() {
+            if n_online < online.len() {
+                online[n_online] = cpu;
+                n_online += 1;
+            }
+        }
+        let n_workers = n_online.clamp(2, 4);
+        let frames_plus_pool_before = crate::memory::free_frame_count() + pool::frames();
+        let pool_before = pool::usage_excluding_workers();
+        struct StressCtx {
+            failed: AtomicBool,
+            done: AtomicUsize,
+        }
+        fn stress_worker(arg: usize) {
+            const STAG: u32 = u32::from_le_bytes(*b"ShRd");
+            // SAFETY: `arg` points to stack-pinned `StressCtx` live until join.
+            let ctx = unsafe { &*(arg as *const StressCtx) };
+            let mut ptrs = [core::ptr::null_mut::<u8>(); 16];
+            for round in 0..16usize {
+                for (i, slot) in ptrs.iter_mut().enumerate() {
+                    let sz = 32 + ((round + i) % 8) * 48;
+                    let p = pool::alloc(sz, STAG);
+                    if p.is_null() {
+                        ctx.failed.store(true, Ordering::Release);
+                        break;
+                    }
+                    // SAFETY: freshly allocated `sz`-byte block.
+                    unsafe { core::ptr::write_bytes(p, (i as u8) ^ 0x5A, sz) };
+                    *slot = p;
+                }
+                for slot in &mut ptrs {
+                    let p = core::mem::replace(slot, core::ptr::null_mut());
+                    if !p.is_null() {
+                        // SAFETY: uniquely owned block allocated above.
+                        if unsafe { pool::free(p) }.is_err() {
+                            ctx.failed.store(true, Ordering::Release);
+                        }
+                    }
+                }
+                for _ in 0..8 {
+                    let Some(pa) = crate::testhooks::alloc_cached_frame() else {
+                        ctx.failed.store(true, Ordering::Release);
+                        break;
+                    };
+                    // SAFETY: uniquely owned 4 KiB frame in direct map.
+                    unsafe {
+                        crate::memory::phys_to_virt(pa).write(0xA5);
+                        crate::memory::phys_to_virt(pa)
+                            .add(PAGE_SIZE - 1)
+                            .write(0x5A);
+                    }
+                    crate::testhooks::free_cached_frame(pa);
+                }
+            }
+            ctx.done.fetch_add(1, Ordering::Release);
+        }
+        let sctx = StressCtx {
+            failed: AtomicBool::new(false),
+            done: AtomicUsize::new(0),
+        };
+        let before_th = thread::count();
+        let mut spawned = 0usize;
+        for i in 0..n_workers {
+            let cpu = online[i % n_online];
+            if thread::create_on_cpu(
+                stress_worker,
+                (&raw const sctx).addr(),
+                thread::NORMAL_PRIORITY,
+                cpu,
+            )
+            .is_ok()
+            {
+                spawned += 1;
+            }
+        }
+        while sctx.done.load(Ordering::Acquire) < spawned {
+            thread::yield_now();
+        }
+        while thread::count() != before_th {
+            thread::yield_now();
+        }
+        if spawned != n_workers || sctx.failed.load(Ordering::Acquire) {
+            return Err("mm-audit: SMP sharded pool / frame-magazine stress failed");
+        }
+        pool::check().map_err(|_| "mm-audit: pool::check failed after SMP stress")?;
+        pfn::check().map_err(|_| "mm-audit: pfn::check failed after SMP stress")?;
+        if pool::usage_excluding_workers() != pool_before {
+            return Err("mm-audit: pool usage leaked across SMP stress");
+        }
+        let frames_plus_pool_after = crate::memory::free_frame_count() + pool::frames();
+        if frames_plus_pool_after != frames_plus_pool_before {
+            return Err("mm-audit: physical frames leaked across SMP stress");
+        }
+    }
+
+    // Phase 5G-4 (Smaller Defects):
+    // 1. `MEM_LARGE_PAGES` must fail closed with `STATUS_NOT_SUPPORTED`.
+    // 2. Executable non-paged pool (`POOL_FLAG_NON_PAGED_EXECUTE` / `NonPagedPoolExecute`)
+    //    must return genuinely RWX executable memory while `POOL_FLAG_NON_PAGED` stays NX.
+    {
+        use crate::memory::exports::{ExAllocatePool2, ExFreePoolWithTag};
+        use crate::memory::{PAGE_SIZE, map, pool};
+        use crate::syscall::zw;
+        use nk_ntabi::ob::Handle;
+        use nk_ntabi::status::STATUS_NOT_SUPPORTED;
+
+        const MEM_COMMIT: u32 = 0x1000;
+        const MEM_RESERVE: u32 = 0x2000;
+        const MEM_LARGE_PAGES: u32 = 0x2000_0000;
+        const PAGE_READWRITE: u32 = 0x04;
+        const POOL_FLAG_NON_PAGED: u64 = 0x40;
+        const POOL_FLAG_NON_PAGED_EXECUTE: u64 = 0x80;
+        const ETAG: u32 = u32::from_le_bytes(*b"ExPl");
+
+        let mut base = core::ptr::null_mut();
+        let mut region = 2 * 1024 * 1024usize; // 2 MiB
+        // SAFETY: kernel-mode call testing fail-closed `MEM_LARGE_PAGES`.
+        let st_lp = unsafe {
+            zw::ZwAllocateVirtualMemory(
+                Handle::from_u64(u64::MAX),
+                &raw mut base,
+                0,
+                &raw mut region,
+                MEM_RESERVE | MEM_COMMIT | MEM_LARGE_PAGES,
+                PAGE_READWRITE,
+            )
+        };
+        if st_lp != STATUS_NOT_SUPPORTED {
+            return Err("mm-audit: MEM_LARGE_PAGES did not fail closed with STATUS_NOT_SUPPORTED");
+        }
+
+        let usage_before = pool::usage_excluding_workers();
+        let small_x = ExAllocatePool2(POOL_FLAG_NON_PAGED_EXECUTE, 64, ETAG);
+        let large_x = ExAllocatePool2(POOL_FLAG_NON_PAGED_EXECUTE, PAGE_SIZE, ETAG);
+        let small_nx = ExAllocatePool2(POOL_FLAG_NON_PAGED, 64, ETAG);
+        if small_x.is_null() || large_x.is_null() || small_nx.is_null() {
+            return Err("mm-audit: ExAllocatePool2 exec/nx allocation failed");
+        }
+        let small_prot = map::lookup_prot(small_x.addr() as u64);
+        let large_prot = map::lookup_prot(large_x.addr() as u64);
+        if !small_prot.is_some_and(|(_, p)| p.write && p.exec)
+            || !large_prot.is_some_and(|(_, p)| p.write && p.exec)
+        {
+            // SAFETY: uniquely owned allocations freed on error.
+            unsafe {
+                ExFreePoolWithTag(small_x, ETAG);
+                ExFreePoolWithTag(large_x, ETAG);
+                ExFreePoolWithTag(small_nx, ETAG);
+            }
+            return Err("mm-audit: POOL_FLAG_NON_PAGED_EXECUTE returned non-RWX memory");
+        }
+        if map::is_dynamic_va(small_nx.addr() as u64) {
+            // SAFETY: uniquely owned allocations freed on error.
+            unsafe {
+                ExFreePoolWithTag(small_x, ETAG);
+                ExFreePoolWithTag(large_x, ETAG);
+                ExFreePoolWithTag(small_nx, ETAG);
+            }
+            return Err("mm-audit: POOL_FLAG_NON_PAGED unexpectedly used dynamic RWX pool");
+        }
+        // Write a tiny `ret` stub into both small and large executable pool blocks and execute them.
+        for block in [small_x, large_x] {
+            #[cfg(target_arch = "x86_64")]
+            {
+                // `mov eax, 0x42; ret`
+                const CODE: [u8; 6] = [0xB8, 0x42, 0x00, 0x00, 0x00, 0xC3];
+                // SAFETY: `block` is >= 64 bytes of freshly allocated RWX pool memory.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(CODE.as_ptr(), block.cast::<u8>(), CODE.len())
+                };
+            }
+            #[cfg(target_arch = "aarch64")]
+            {
+                // `mov w0, #0x42; ret`
+                const CODE: [u32; 2] = [0x5280_0840, 0xD65F_03C0];
+                // SAFETY: `block` is >= 64 bytes of freshly allocated RWX pool memory.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        CODE.as_ptr().cast::<u8>(),
+                        block.cast::<u8>(),
+                        size_of_val(&CODE),
+                    );
+                }
+                crate::arch::sync_icache(block.addr(), 8);
+            }
+            // SAFETY: `block` holds a valid self-contained `extern "C" fn() -> u32` stub in RWX pool.
+            let f: extern "C" fn() -> u32 = unsafe { core::mem::transmute(block) };
+            if f() != 0x42 {
+                // SAFETY: uniquely owned allocations freed on error.
+                unsafe {
+                    ExFreePoolWithTag(small_x, ETAG);
+                    ExFreePoolWithTag(large_x, ETAG);
+                    ExFreePoolWithTag(small_nx, ETAG);
+                }
+                return Err("mm-audit: executable pool stub returned wrong value");
+            }
+        }
+        // SAFETY: uniquely owned blocks allocated above.
+        unsafe {
+            ExFreePoolWithTag(small_x, ETAG);
+            ExFreePoolWithTag(large_x, ETAG);
+            ExFreePoolWithTag(small_nx, ETAG);
+        }
+        pool::check().map_err(|_| "mm-audit: pool::check failed after exec pool test")?;
+        if pool::usage_excluding_workers() != usage_before {
+            return Err("mm-audit: executable pool leaked usage");
+        }
+    }
+    Ok(())
 }
 
 /// Regression test for Commit 6.
@@ -6850,7 +8872,7 @@ fn hal_audit() -> Result<(), &'static str> {
     }
 
     // 1. >256 simultaneous `mm::io::map_physical` mappings.
-    let base_blocks = pool::usage().blocks;
+    let base_blocks = pool::usage_excluding_workers().blocks;
     let Some(frame) = memory::OwnedFrame::alloc() else {
         return Err("hal.audit: failed to allocate test frame");
     };
@@ -6880,7 +8902,7 @@ fn hal_audit() -> Result<(), &'static str> {
     if active_after_all {
         return Err("hal.audit: IO range remained active after all unmaps");
     }
-    if pool::usage().blocks != base_blocks {
+    if pool::usage_excluding_workers().blocks != base_blocks {
         return Err("hal.audit: IO_RANGES overflow leaked pool blocks");
     }
 
@@ -6888,7 +8910,7 @@ fn hal_audit() -> Result<(), &'static str> {
     // (splitting huge direct-map pages on demand), rejects conflicting UC vs WC
     // overrides on the same frame, and restores WB once the last mapping leaves.
     {
-        let base_blocks = pool::usage().blocks;
+        let base_blocks = pool::usage_excluding_workers().blocks;
         let Some(ram_frame) = memory::OwnedFrame::alloc() else {
             return Err("hal.audit: failed to allocate RAM frame for cache override test");
         };
@@ -6939,7 +8961,7 @@ fn hal_audit() -> Result<(), &'static str> {
             return Err("hal.audit: direct map was not restored to Cached after WC unmap");
         }
         drop(ram_frame);
-        if pool::usage().blocks != base_blocks {
+        if pool::usage_excluding_workers().blocks != base_blocks {
             return Err("hal.audit: cache override table leaked pool blocks");
         }
     }
@@ -7049,7 +9071,7 @@ fn hal_audit() -> Result<(), &'static str> {
         }
         KEEP_OBJECT
     }
-    let dma_blocks = pool::usage().blocks;
+    let dma_blocks = pool::usage_excluding_workers().blocks;
     let Some((adapter2, _)) = dma::get_adapter(&desc) else {
         return Err("hal.audit: second get_adapter failed");
     };
@@ -7087,8 +9109,72 @@ fn hal_audit() -> Result<(), &'static str> {
     if !w2_lease_ran {
         return Err("hal.audit: re-entrant FreeAdapterChannel did not advance waiter");
     }
-    if pool::usage().blocks != dma_blocks {
+    if pool::usage_excluding_workers().blocks != dma_blocks {
         return Err("hal.audit: stale KEEP_OBJECT leaked map registers");
+    }
+
+    // Audit Finding 8: on x86-64 SMP, every online CPU (BSP and all APs) must
+    // have identical control-register policy including `CR4.MCE` (bit 6) and
+    // `CR4.DE` (bit 3).
+    #[cfg(target_arch = "x86_64")]
+    {
+        use crate::kcore::{ipi, pcr, smp};
+        use core::sync::atomic::AtomicU64;
+
+        const CR4_DE: u64 = 1 << 3;
+        const CR4_MCE: u64 = 1 << 6;
+        const CR4_PGE: u64 = 1 << 7;
+        const CR4_OSFXSR: u64 = 1 << 9;
+        const CR4_OSXMMEXCPT: u64 = 1 << 10;
+        const CR4_OSXSAVE: u64 = 1 << 18;
+        const CR4_SMEP: u64 = 1 << 20;
+        const CR4_SMAP: u64 = 1 << 21;
+        const POLICY_MASK: u64 = CR4_DE
+            | CR4_MCE
+            | CR4_PGE
+            | CR4_OSFXSR
+            | CR4_OSXMMEXCPT
+            | CR4_OSXSAVE
+            | CR4_SMEP
+            | CR4_SMAP;
+
+        struct Cr4Snap {
+            vals: [AtomicU64; 64],
+        }
+        fn capture_cr4(snap: &Cr4Snap) {
+            let cpu = pcr::current_processor() as usize;
+            let cr4: u64;
+            // SAFETY: reading `CR4` at Ring 0 has no side effects.
+            unsafe {
+                core::arch::asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack, preserves_flags));
+            }
+            if cpu < snap.vals.len() {
+                snap.vals[cpu].store(cr4, Ordering::Release);
+            }
+        }
+        let snap = Cr4Snap {
+            vals: [const { AtomicU64::new(0) }; 64],
+        };
+        ipi::call_ref(smp::online_set(), &snap, capture_cr4);
+        let bsp = snap.vals[0].load(Ordering::Acquire) & POLICY_MASK;
+        if (bsp & CR4_MCE) == 0 {
+            return Err("hal.audit: BSP missing CR4.MCE");
+        }
+        if (bsp & CR4_DE) == 0 {
+            return Err("hal.audit: BSP missing CR4.DE");
+        }
+        for cpu in smp::online_set().iter() {
+            if cpu >= snap.vals.len() {
+                continue;
+            }
+            let got = snap.vals[cpu].load(Ordering::Acquire) & POLICY_MASK;
+            if (got & CR4_MCE) == 0 {
+                return Err("hal.audit: AP missing CR4.MCE");
+            }
+            if got != bsp {
+                return Err("hal.audit: AP CR4 policy differs from BSP");
+            }
+        }
     }
 
     Ok(())

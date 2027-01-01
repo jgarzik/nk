@@ -63,13 +63,9 @@ pub(crate) unsafe extern "C" fn MmFlushImageSection(
         if let Some(ica_ptr) = ica_ptr {
             // SAFETY: `ica_ptr` is live under `pfn::lock()`.
             let ica = unsafe { &*ica_ptr };
-            if ica.mapped_views.read(&g) != 0 || ica.section_refs.read(&g) != 0 {
-                false
-            } else {
-                section::check_image(&mut g, ica);
-                reap_needed = true;
-                true
-            }
+            let purged = section::purge_idle_image(&mut g, ica);
+            reap_needed = purged;
+            purged
         } else {
             true
         }

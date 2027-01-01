@@ -457,7 +457,7 @@ mod embedded_tests {
     /// Returns the facts checked.
     pub(crate) fn extension_test() -> Result<u32, &'static str> {
         use super::super::irp;
-        let before = pool::usage().blocks;
+        let before = pool::usage_excluding_workers().blocks;
         let (first, second) = (irp::alloc(1), irp::alloc(2));
         if first.is_null() || second.is_null() {
             return Err("no memory for two IRPs");
@@ -506,7 +506,7 @@ mod embedded_tests {
                 || set(first, [1, 2, 3, 4], 4, false) != STATUS_SUCCESS
                 || v1.allocation_flags() != IRP_ALLOCATION_GENERIC_INLINE
                 || v1.irp_extension().addr() != 0x0403_0201
-                || pool::usage().blocks != before + 2
+                || pool::usage_excluding_workers().blocks != before + 2
             {
                 return Err("a generic extension alone was not kept in the IRP itself");
             }
@@ -525,7 +525,7 @@ mod embedded_tests {
                 unsafe { crate::io::exports::IoSetActivityIdIrp(first, &raw const given) };
             if set_act != STATUS_SUCCESS
                 || v1.allocation_flags() != IRP_ALLOCATION_EXTENSION
-                || pool::usage().blocks != before + 3
+                || pool::usage_excluding_workers().blocks != before + 3
                 || activity_of(first) != Ok(bytes(id(0x11)))
                 || generic_of(first) != Ok([5, 6, 3, 4])
             {
@@ -546,7 +546,7 @@ mod embedded_tests {
             if set_none != STATUS_NOT_SUPPORTED
                 || !v2.irp_extension().is_null()
                 || v2.allocation_flags() != 0
-                || pool::usage().blocks != before + 3
+                || pool::usage_excluding_workers().blocks != before + 3
             {
                 return Err("an IRP was given an activity id from a thread that has none");
             }
@@ -618,7 +618,7 @@ mod embedded_tests {
         // SAFETY: `second` is the test's IRP and no driver holds it.
         unsafe { irp::free(second) };
         let facts = verdict?;
-        if pool::usage().blocks != before {
+        if pool::usage_excluding_workers().blocks != before {
             return Err("an IRP's extension block was not freed with the IRP");
         }
         Ok(facts)

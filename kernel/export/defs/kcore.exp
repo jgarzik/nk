@@ -57,7 +57,7 @@ impl <=DISPATCH unsafe KeSetTimer(*mut nk_ntabi::ke::KTIMER, i64, *mut nk_ntabi:
 impl <=DISPATCH unsafe KeSetTimerEx(*mut nk_ntabi::ke::KTIMER, i64, i32, *mut nk_ntabi::ke::KDPC) -> u8 => kcore::exports::KeSetTimerEx
 impl safe KeStallExecutionProcessor(u32) => kcore::exports::KeStallExecutionProcessor
 impl unsafe KeTryToAcquireSpinLockAtDpcLevel(*mut nk_ntabi::ke::KSPIN_LOCK) -> u8 => kcore::exports::KeTryToAcquireSpinLockAtDpcLevel
-impl safe KfLowerIrql(nk_ntabi::ke::KIRQL) => kcore::exports::KfLowerIrql
+arch(aarch64) impl safe KfLowerIrql(nk_ntabi::ke::KIRQL) => kcore::exports::KeLowerIrql
 impl safe KfRaiseIrql(nk_ntabi::ke::KIRQL) -> nk_ntabi::ke::KIRQL => kcore::exports::KfRaiseIrql
 impl var KiBugCheckData => kcore::bugcheck::KiBugCheckData
 impl leaf unsafe __C_specific_handler(*mut nk_ntabi::seh::EXCEPTION_RECORD, u64, *mut crate::arch::seh::Context, *mut crate::arch::seh::DispatcherContext) -> u32 => kcore::exports::__C_specific_handler

@@ -238,23 +238,45 @@ def _qemu_x86_version():
     return (int(m.group(1)), int(m.group(2))) if m else (0, 0)
 
 
-def _x86_cpu_args(tcg_no_smap=False):
+def _x86_cpu_args(tcg_no_smap=False, no_x2apic=False):
     if kvm_usable("x86_64"):
-        return ["-enable-kvm", "-cpu", "host"]
+        cpu = "host,-x2apic" if no_x2apic else "host"
+        return ["-enable-kvm", "-cpu", cpu]
     # QEMU TCG < 9.1 has a `seg_helper.c` bug where Ring-3 `IRETQ` (used by
     # Windows `ntdll!RtlRestoreContext` for VEH/SEH recovery) pops the user
     # stack using `MMU_KSMAP_IDX` instead of `MMU_USER_IDX`, causing an
     # infinite `#PF(err=0x1)` loop when `CR4.SMAP` is set. Disable SMAP only
     # on affected QEMU TCG versions for scenarios that run `ntdll.dll` user
     # exception recovery; KVM and all kernel/SMAP scenarios keep SMAP armed.
+    flags = ["max"]
     if tcg_no_smap and _qemu_x86_version() < (9, 1):
-        return ["-cpu", "max,-smap"]
-    return ["-cpu", "max"]
+        flags.append("-smap")
+    if no_x2apic:
+        flags.append("-x2apic")
+    return ["-cpu", ",".join(flags)]
+
+
+_AMD_IOMMU_DMA_REMAP = None
+
+
+def amd_iommu_supports_dma_remap():
+    """Return True if QEMU's `amd-iommu` exposes the `dma-remap` property (QEMU 10+)."""
+    global _AMD_IOMMU_DMA_REMAP
+    if _AMD_IOMMU_DMA_REMAP is None:
+        try:
+            out = subprocess.run(
+                ["qemu-system-x86_64", "-device", "amd-iommu,help"],
+                capture_output=True, text=True, timeout=5,
+            )
+            _AMD_IOMMU_DMA_REMAP = "dma-remap=" in (out.stdout + out.stderr)
+        except (OSError, subprocess.SubprocessError):
+            _AMD_IOMMU_DMA_REMAP = False
+    return _AMD_IOMMU_DMA_REMAP
 
 
 def qemu_command(arch, smp, interactive, disk=None, usb=None, usb_kbd=False, serial2=False,
                  nic=None, memory=None, no_i8042=False, vga=None, tcg_no_smap=False,
-                 iommu=False):
+                 iommu=False, no_x2apic=False):
     """The command line. Paths are relative to the scenario directory, where
     QEMU is started, so the QMP socket path stays short."""
     code, _ = FIRMWARE[arch]
@@ -268,10 +290,19 @@ def qemu_command(arch, smp, interactive, disk=None, usb=None, usb_kbd=False, ser
             machine_opts.append("i8042=off")
         if iommu and kvm_usable("x86_64"):
             machine_opts.append("kernel-irqchip=split")
-        cmd = ["qemu-system-x86_64", "-machine", ",".join(machine_opts)] + _x86_cpu_args(tcg_no_smap)
+        cmd = ["qemu-system-x86_64", "-machine", ",".join(machine_opts)] + _x86_cpu_args(
+            tcg_no_smap, no_x2apic
+        )
         if iommu:
-            device = "amd-iommu" if iommu == "amd" else "intel-iommu"
-            cmd += ["-device", f"{device},intremap=on"]
+            if iommu == "amd":
+                dev_spec = (
+                    "amd-iommu,intremap=on,dma-remap=on"
+                    if amd_iommu_supports_dma_remap()
+                    else "amd-iommu,intremap=on"
+                )
+            else:
+                dev_spec = "intel-iommu,intremap=on"
+            cmd += ["-device", dev_spec]
     else:
         if no_i8042:
             raise ValueError("no_i8042 is supported on x86_64 only")
@@ -1547,7 +1578,7 @@ def describe_pace(arrivals, elapsed):
 def boot(arch, smp, directory, interactive, disk=None, usb=None, usb_kbd=False,
          serial2=False, hotplug=False, nic=None, net_peer=None, memory=None,
          no_i8042=False, vga=None, console_nonce=None, tcg_no_smap=False,
-         iommu=False):
+         iommu=False, no_x2apic=False):
     """Run QEMU in `directory` (which holds esp.img, vars.fd and, for a
     scenario with a disk, data.img). Returns
     (timed_out, marks, host_errors)."""
@@ -1563,7 +1594,7 @@ def boot(arch, smp, directory, interactive, disk=None, usb=None, usb_kbd=False,
     cmd = qemu_command(arch, smp, interactive, disk=disk, usb=usb,
                        usb_kbd=usb_kbd, serial2=serial2, nic=nic, memory=memory,
                        no_i8042=no_i8042, vga=vga, tcg_no_smap=tcg_no_smap,
-                       iommu=iommu)
+                       iommu=iommu, no_x2apic=no_x2apic)
     try:
         if interactive:
             proc = subprocess.Popen(cmd, cwd=directory)
@@ -2416,6 +2447,7 @@ def run_scenario(name, sc, image=None, interactive=False, bless=False, instance=
         no_i8042 = bool(sc.get("no_i8042", False))
         vga = sc.get("vga")
         tcg_no_smap = bool(sc.get("tcg_no_smap", False))
+        no_x2apic = bool(sc.get("no_x2apic", False))
         iommu = sc.get("iommu", False)
         console_nonce = secrets.token_hex(3).upper() if sc.get("disk_expect") == "win32-console" else None
         timed_out, marks, host_errors = boot(
@@ -2423,7 +2455,7 @@ def run_scenario(name, sc, image=None, interactive=False, bless=False, instance=
             usb=usb, usb_kbd=usb_kbd, serial2=serial2, hotplug=hotplug,
             nic=nic, net_peer=net_peer, memory=memory,
             no_i8042=no_i8042, vga=vga, console_nonce=console_nonce,
-            tcg_no_smap=tcg_no_smap, iommu=iommu,
+            tcg_no_smap=tcg_no_smap, iommu=iommu, no_x2apic=no_x2apic,
         )
         if interactive:
             passed = True
@@ -2446,7 +2478,7 @@ def run_scenario(name, sc, image=None, interactive=False, bless=False, instance=
                 usb=usb, usb_kbd=usb_kbd, serial2=serial2, hotplug=hotplug,
                 nic=nic, net_peer=net_peer, memory=memory,
                 no_i8042=no_i8042, vga=vga, console_nonce=console_nonce,
-                tcg_no_smap=tcg_no_smap, iommu=iommu,
+                tcg_no_smap=tcg_no_smap, iommu=iommu, no_x2apic=no_x2apic,
             )
             text = (directory / "serial.log").read_text(errors="replace")
         if "cmdline2" in sc and not image:
@@ -2489,7 +2521,7 @@ def run_scenario(name, sc, image=None, interactive=False, bless=False, instance=
                 usb=usb, usb_kbd=usb_kbd, serial2=serial2, hotplug=hotplug,
                 nic=nic, net_peer=net_peer, memory=memory,
                 no_i8042=no_i8042, vga=vga, console_nonce=console_nonce,
-                tcg_no_smap=tcg_no_smap, iommu=iommu,
+                tcg_no_smap=tcg_no_smap, iommu=iommu, no_x2apic=no_x2apic,
             )
             text = (directory / "serial.log").read_text(errors="replace")
             if judge.firmware_hung(text, timed_out):
@@ -2503,7 +2535,7 @@ def run_scenario(name, sc, image=None, interactive=False, bless=False, instance=
                     usb=usb, usb_kbd=usb_kbd, serial2=serial2, hotplug=hotplug,
                     nic=nic, net_peer=net_peer, memory=memory,
                     no_i8042=no_i8042, vga=vga, console_nonce=console_nonce,
-                    tcg_no_smap=tcg_no_smap, iommu=iommu,
+                    tcg_no_smap=tcg_no_smap, iommu=iommu, no_x2apic=no_x2apic,
                 )
                 text = (directory / "serial.log").read_text(errors="replace")
         log = judge.Log(text)

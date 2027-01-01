@@ -131,13 +131,26 @@ fn write_path(to: &mut [u8], path: &[u8; MODULE_PATH_LENGTH]) {
 /// active threads in Windows 10 64-bit `SYSTEM_PROCESS_INFORMATION` +
 /// `SYSTEM_THREAD_INFORMATION` layout.
 fn process_list(out: &mut [u8], buffer_orig_addr: usize, length: u32) -> (NTSTATUS, u32) {
+    struct ThreadSnap {
+        tid: u64,
+        create_time: i64,
+        kernel_time: i64,
+        user_time: i64,
+        priority: i32,
+        base_priority: i32,
+        state: u32,
+    }
     struct ProcSnap {
         pid: u64,
         parent_pid: u64,
         session_id: u32,
         base_priority: i32,
+        create_time: i64,
+        kernel_time: i64,
+        user_time: i64,
+        cycle_time: u64,
         name: Vec<u16>,
-        threads: Vec<u64>,
+        threads: Vec<ThreadSnap>,
     }
 
     let (procs, threads) = crate::process::cid::snapshot_all();
@@ -190,7 +203,11 @@ fn process_list(out: &mut [u8], buffer_orig_addr: usize, length: u32) -> (NTSTAT
             pid,
             parent_pid,
             session_id,
-            base_priority: 8,
+            base_priority: i32::from(p.base_priority() as i8),
+            create_time: p.create_time(),
+            kernel_time: p.kernel_time(),
+            user_time: p.user_time(),
+            cycle_time: p.cycle_time(),
             name,
             threads: Vec::new(),
         });
@@ -200,7 +217,19 @@ fn process_list(out: &mut [u8], buffer_orig_addr: usize, length: u32) -> (NTSTAT
     for t in &threads {
         let cid = t.cid();
         if let Ok(idx) = entries.binary_search_by_key(&cid[0], |e| e.pid)
-            && crate::rt::try_push(&mut entries[idx].threads, cid[1]).is_err()
+            && crate::rt::try_push(
+                &mut entries[idx].threads,
+                ThreadSnap {
+                    tid: cid[1],
+                    create_time: t.create_time(),
+                    kernel_time: t.kernel_time(),
+                    user_time: t.user_time(),
+                    priority: i32::from(t.priority() as i8),
+                    base_priority: i32::from(t.base_priority() as i8),
+                    state: u32::from(t.state()),
+                },
+            )
+            .is_err()
         {
             return (STATUS_INSUFFICIENT_RESOURCES, 0);
         }
@@ -267,6 +296,26 @@ fn process_list(out: &mut [u8], buffer_orig_addr: usize, length: u32) -> (NTSTAT
             offset_of!(SYSTEM_PROCESS_INFORMATION, NumberOfThreadsHighWatermark),
             thread_count,
         );
+        put_u64(
+            p,
+            offset_of!(SYSTEM_PROCESS_INFORMATION, CycleTime),
+            e.cycle_time,
+        );
+        put_i64(
+            p,
+            offset_of!(SYSTEM_PROCESS_INFORMATION, CreateTime),
+            e.create_time,
+        );
+        put_i64(
+            p,
+            offset_of!(SYSTEM_PROCESS_INFORMATION, UserTime),
+            e.user_time,
+        );
+        put_i64(
+            p,
+            offset_of!(SYSTEM_PROCESS_INFORMATION, KernelTime),
+            e.kernel_time,
+        );
         put_i32(
             p,
             offset_of!(SYSTEM_PROCESS_INFORMATION, BasePriority),
@@ -294,25 +343,48 @@ fn process_list(out: &mut [u8], buffer_orig_addr: usize, length: u32) -> (NTSTAT
         );
 
         let threads_base = offset + proc_hdr;
-        for (ti, &tid) in e.threads.iter().enumerate() {
+        for (ti, ts) in e.threads.iter().enumerate() {
             let t = &mut out[threads_base + ti * thread_sz..threads_base + (ti + 1) * thread_sz];
+            put_i64(
+                t,
+                offset_of!(SYSTEM_THREAD_INFORMATION, KernelTime),
+                ts.kernel_time,
+            );
+            put_i64(
+                t,
+                offset_of!(SYSTEM_THREAD_INFORMATION, UserTime),
+                ts.user_time,
+            );
+            put_i64(
+                t,
+                offset_of!(SYSTEM_THREAD_INFORMATION, CreateTime),
+                ts.create_time,
+            );
             put_u64(
                 t,
                 offset_of!(SYSTEM_THREAD_INFORMATION, UniqueProcess),
                 e.pid,
             );
-            put_u64(t, offset_of!(SYSTEM_THREAD_INFORMATION, UniqueThread), tid);
+            put_u64(
+                t,
+                offset_of!(SYSTEM_THREAD_INFORMATION, UniqueThread),
+                ts.tid,
+            );
             put_i32(
                 t,
                 offset_of!(SYSTEM_THREAD_INFORMATION, Priority),
-                e.base_priority,
+                ts.priority,
             );
             put_i32(
                 t,
                 offset_of!(SYSTEM_THREAD_INFORMATION, BasePriority),
-                e.base_priority,
+                ts.base_priority,
             );
-            put_u32(t, offset_of!(SYSTEM_THREAD_INFORMATION, ThreadState), 5); // Waiting
+            put_u32(
+                t,
+                offset_of!(SYSTEM_THREAD_INFORMATION, ThreadState),
+                ts.state,
+            );
         }
 
         if !e.name.is_empty() {

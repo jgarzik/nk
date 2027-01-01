@@ -745,9 +745,42 @@ fn pagefile_proof() -> Result<(), &'static str> {
                 }
             }
         }
-        let (_, in_cnt) = memory::pagefile::swap_counts();
-        if in_cnt < TEST_PAGES as u64 || memory::pagefile::stats().used_pages != 0 {
-            return Err("swap-in did not release all pagefile slots");
+        let (out_before_clean, in_cnt) = memory::pagefile::swap_counts();
+        if in_cnt < TEST_PAGES as u64 || memory::pagefile::stats().used_pages != TEST_PAGES as u64 {
+            return Err("read-only swap-in did not retain clean pagefile slots");
+        }
+        // Clean re-eviction must reuse the retained swap slots with zero disk writes.
+        let swapped_clean = memory::trim::swap_out_space(space, TEST_PAGES, true);
+        let (out_after_clean, _) = memory::pagefile::swap_counts();
+        if swapped_clean != TEST_PAGES
+            || out_after_clean != out_before_clean
+            || memory::pagefile::stats().used_pages != TEST_PAGES as u64
+        {
+            return Err("clean swap-out did not reuse retained slots with zero writes");
+        }
+        // Fault the first 64 pages back in read-only and verify data integrity.
+        for p in 0..64usize {
+            let src = base.wrapping_byte_add(p * memory::PAGE_SIZE);
+            let mut nread = 0usize;
+            // SAFETY: valid kernel buffer and user VA.
+            let st_r = unsafe {
+                zw::ZwReadVirtualMemory(
+                    nk_ntabi::ob::Handle::from_raw(cur),
+                    src,
+                    read_buf.as_mut_ptr().cast(),
+                    memory::PAGE_SIZE,
+                    &raw mut nread,
+                )
+            };
+            if st_r != STATUS_SUCCESS || nread != memory::PAGE_SIZE {
+                return Err("swap-in after clean re-eviction failed");
+            }
+            for (w, &got) in read_buf.iter().enumerate() {
+                let expect = ((p as u64) << 32) ^ (w as u64) ^ 0xA55A_1337_0000_0000;
+                if got != expect {
+                    return Err("clean re-eviction data mismatch");
+                }
+            }
         }
 
         // Round 2: modify 64 pages, swap out, protect swapped PTEs to PAGE_READONLY,
@@ -819,6 +852,162 @@ fn pagefile_proof() -> Result<(), &'static str> {
         };
         if st_f != STATUS_SUCCESS {
             return Err("ZwFreeVirtualMemory after swap proof failed");
+        }
+        if memory::pagefile::stats().used_pages != 0 {
+            return Err("MEM_RELEASE did not release all retained and swapped slots");
+        }
+
+        // Round 2b: Retained clean swap slots must be discarded whenever
+        // `protect_one_page`, `reset_write_watch`, or `probe_and_lock_user_pin`
+        // clears the hardware Dirty bit or enables direct-map writes; otherwise
+        // a later `swap_out_space` would silently revert data to stale disk bytes.
+        {
+            use crate::lib::memory::protect::MEM_WRITE_WATCH;
+            const P: usize = memory::PAGE_SIZE;
+            let mut ww_base: *mut c_void = core::ptr::null_mut();
+            let mut ww_sz: usize = 3 * P;
+            // SAFETY: attached to `nkpf.exe`; kernel out-pointers are valid.
+            let st_a = unsafe {
+                zw::ZwAllocateVirtualMemory(
+                    nk_ntabi::ob::Handle::from_raw(cur),
+                    &raw mut ww_base,
+                    0,
+                    &raw mut ww_sz,
+                    MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+                    PAGE_READWRITE,
+                )
+            };
+            if st_a != STATUS_SUCCESS || ww_base.is_null() {
+                return Err("round-2b MEM_WRITE_WATCH allocation failed");
+            }
+            // Write initial pattern 0x1111_... to all 3 pages and swap them out.
+            for i in 0..3usize {
+                let v = 0x1111_0000_0000_0000u64 | (i as u64);
+                let mut written = 0usize;
+                // SAFETY: valid kernel buffer and committed user VA.
+                let st_w = unsafe {
+                    zw::ZwWriteVirtualMemory(
+                        nk_ntabi::ob::Handle::from_raw(cur),
+                        ww_base.wrapping_byte_add(i * P),
+                        (&raw const v).cast(),
+                        8,
+                        &raw mut written,
+                    )
+                };
+                if st_w != STATUS_SUCCESS || written != 8 {
+                    return Err("round-2b initial write failed");
+                }
+            }
+            if memory::trim::swap_out_space(space, 3, true) < 3 {
+                return Err("round-2b initial swap_out_space failed");
+            }
+            // Clean read-only swap-in retains `HAS_SWAP_SLOT` on all 3 pages.
+            for i in 0..3usize {
+                let mut got = 0u64;
+                let mut nread = 0usize;
+                // SAFETY: valid kernel buffer and user VA.
+                let st_r = unsafe {
+                    zw::ZwReadVirtualMemory(
+                        nk_ntabi::ob::Handle::from_raw(cur),
+                        ww_base.wrapping_byte_add(i * P),
+                        (&raw mut got).cast(),
+                        8,
+                        &raw mut nread,
+                    )
+                };
+                if st_r != STATUS_SUCCESS || got != (0x1111_0000_0000_0000u64 | (i as u64)) {
+                    return Err("round-2b clean swap-in mismatch");
+                }
+            }
+
+            // Page 0: direct user write (sets HW Dirty), then `ZwProtectVirtualMemory`
+            // to `PAGE_READONLY` (clears HW Dirty on the new PTE).
+            let p0_addr = ww_base.addr();
+            let v0 = 0x2222_0000_0000_0000u64;
+            let ptr0 = memory::user::UserPtr::<u64>::new(p0_addr).ok_or("round-2b ptr0")?;
+            memory::user::write_pod_user(ptr0, &v0).map_err(|_| "round-2b write p0")?;
+            let mut prot_b = ww_base;
+            let mut prot_s = P;
+            let mut old_p = 0u32;
+            // SAFETY: valid pointers for `ZwProtectVirtualMemory`.
+            let st_p = unsafe {
+                zw::ZwProtectVirtualMemory(
+                    nk_ntabi::ob::Handle::from_raw(cur),
+                    &raw mut prot_b,
+                    &raw mut prot_s,
+                    PAGE_READONLY,
+                    &raw mut old_p,
+                )
+            };
+            if st_p != STATUS_SUCCESS {
+                return Err("round-2b ZwProtectVirtualMemory failed");
+            }
+
+            // Page 1: direct user write (sets HW Dirty), then `ZwResetWriteWatch`
+            // (clears HW Dirty via `arm_write_watch_slot`).
+            let p1_addr = ww_base.addr() + P;
+            let v1 = 0x3333_0000_0000_0000u64;
+            let ptr1 = memory::user::UserPtr::<u64>::new(p1_addr).ok_or("round-2b ptr1")?;
+            memory::user::write_pod_user(ptr1, &v1).map_err(|_| "round-2b write p1")?;
+            // SAFETY: valid user range for `ZwResetWriteWatch`.
+            let st_rw = unsafe {
+                zw::ZwResetWriteWatch(
+                    nk_ntabi::ob::Handle::from_raw(cur),
+                    ww_base.wrapping_byte_add(P),
+                    P,
+                )
+            };
+            if st_rw != STATUS_SUCCESS {
+                return Err("round-2b ZwResetWriteWatch failed");
+            }
+
+            // Page 2: direct-map write via `probe_and_lock_user_pin(..., true)`
+            // (simulates `MmProbeAndLockPages(IoWriteAccess)` / DMA, bypassing PTE D).
+            let p2_addr = ww_base.addr() + 2 * P;
+            let v2 = 0x4444_0000_0000_0000u64;
+            let (pin, pa2) = memory::vm::probe_and_lock_user_pin(p2_addr as u64, true)
+                .map_err(|_| "round-2b probe_and_lock_user_pin failed")?;
+            let dst2 = memory::phys_to_virt(pa2).cast::<u64>();
+            // SAFETY: `pin` keeps `pa2` pinned in the PFN database and aligned to 8.
+            unsafe { dst2.write(v2) };
+            drop(pin);
+
+            // Swap all 3 modified pages out and demand-fault them back; all 3
+            // must preserve their updated values rather than reverting to 0x1111.
+            if memory::trim::swap_out_space(space, 3, true) < 3 {
+                return Err("round-2b post-modify swap_out_space failed");
+            }
+            let expected = [v0, v1, v2];
+            for (i, &want) in expected.iter().enumerate() {
+                let mut got = 0u64;
+                let mut nread = 0usize;
+                // SAFETY: valid kernel buffer and user VA.
+                let st_r = unsafe {
+                    zw::ZwReadVirtualMemory(
+                        nk_ntabi::ob::Handle::from_raw(cur),
+                        ww_base.wrapping_byte_add(i * P),
+                        (&raw mut got).cast(),
+                        8,
+                        &raw mut nread,
+                    )
+                };
+                if st_r != STATUS_SUCCESS || nread != 8 || got != want {
+                    return Err("round-2b retained swap slot silently reverted modified page");
+                }
+            }
+            let mut ww_fsz = 0usize;
+            // SAFETY: release 3-page test VAD.
+            let st_f2 = unsafe {
+                zw::ZwFreeVirtualMemory(
+                    nk_ntabi::ob::Handle::from_raw(cur),
+                    &raw mut ww_base,
+                    &raw mut ww_fsz,
+                    MEM_RELEASE,
+                )
+            };
+            if st_f2 != STATUS_SUCCESS || memory::pagefile::stats().used_pages != 0 {
+                return Err("round-2b cleanup failed");
+            }
         }
 
         // Round 3 (M-10): Pagefile-backed section prototype PTEs trim to
@@ -981,6 +1170,818 @@ fn pagefile_proof() -> Result<(), &'static str> {
             let _ =
                 unsafe { zw::ZwUnmapViewOfSection(nk_ntabi::ob::Handle::from_raw(cur), sec_base) };
             let _ = zw::ZwClose(sec_h);
+            memory::pfn::check()?;
+        }
+
+        // Round 3b (Ring 1 Audit #1 & #2): Deterministic pagefile-section
+        // swap-out races: (1) re-dirtying a `WRITE_IN_PROGRESS` frame and
+        // unmapping before Phase 3 must NOT lose the new write to stale disk
+        // contents; (2) closing the section while Phase 2 write is in flight
+        // must NOT leak pagefile swap slots or `Subsection` pool blocks.
+        {
+            use crate::kcore::{thread, wait};
+            use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+            use nk_ntabi::ke::KEVENT;
+            use nk_ntabi::mm::{SEC_COMMIT, SECTION_ALL_ACCESS, VIEW_UNMAP};
+
+            const RACE_PAGES: usize = 16;
+            const RACE_BYTES: usize = RACE_PAGES * memory::PAGE_SIZE;
+            const OLD_VAL: u64 = 0x1111_2222_3333_4444;
+            const NEW_VAL: u64 = 0x9999_AAAA_BBBB_CCCC;
+
+            struct SwapWorkerCtx {
+                start_ev: KEVENT,
+                done_ev: KEVENT,
+                swapped: AtomicUsize,
+                stop: AtomicBool,
+            }
+
+            fn swap_worker(arg: usize) {
+                // SAFETY: `arg` points to stack-pinned `SwapWorkerCtx` alive until join.
+                let ctx = unsafe { &*(arg as *const SwapWorkerCtx) };
+                loop {
+                    // SAFETY: `start_ev` is initialized.
+                    unsafe { wait::wait(Some((&raw const ctx.start_ev).cast_mut().cast()), None) };
+                    if ctx.stop.load(Ordering::Acquire) {
+                        return;
+                    }
+                    let n = memory::trim::swap_out_pagefile_sections(RACE_PAGES);
+                    ctx.swapped.store(n, Ordering::Release);
+                    // SAFETY: `done_ev` is initialized.
+                    unsafe { wait::set_event_raw((&raw const ctx.done_ev).cast_mut(), 0) };
+                }
+            }
+
+            let mut wctx = SwapWorkerCtx {
+                // SAFETY: initialized via `init_event_raw` below.
+                start_ev: unsafe { core::mem::zeroed() },
+                // SAFETY: initialized via `init_event_raw` below.
+                done_ev: unsafe { core::mem::zeroed() },
+                swapped: AtomicUsize::new(0),
+                stop: AtomicBool::new(false),
+            };
+            // SAFETY: initializing local `KEVENT` fields in `wctx`.
+            unsafe {
+                wait::init_event_raw(
+                    &raw mut wctx.start_ev,
+                    crate::kcore::EventKind::Synchronization,
+                    false,
+                );
+                wait::init_event_raw(
+                    &raw mut wctx.done_ev,
+                    crate::kcore::EventKind::Synchronization,
+                    false,
+                );
+            }
+            let before_threads = thread::count();
+            thread::create(
+                swap_worker,
+                (&raw const wctx).addr(),
+                thread::NORMAL_PRIORITY + 1,
+                thread::ANYWHERE,
+            )
+            .map_err(|_| "failed to spawn pagefile swap-race worker")?;
+
+            let race_res = (|| -> Result<(), &'static str> {
+                // Subcase 1: Concurrent re-dirty during `swap_out_pagefile_sections`.
+                let mut sec_h = nk_ntabi::ob::Handle::NULL;
+                let max_sz = RACE_BYTES as i64;
+                // SAFETY: kernel-mode ZwCreateSection.
+                let st_s = unsafe {
+                    zw::ZwCreateSection(
+                        &raw mut sec_h,
+                        SECTION_ALL_ACCESS,
+                        core::ptr::null(),
+                        &raw const max_sz,
+                        PAGE_READWRITE,
+                        SEC_COMMIT,
+                        nk_ntabi::ob::Handle::NULL,
+                    )
+                };
+                if st_s != STATUS_SUCCESS || sec_h.is_null() {
+                    return Err("swap-race: ZwCreateSection failed");
+                }
+                let mut base_va: *mut c_void = core::ptr::null_mut();
+                let mut vsz = RACE_BYTES;
+                // SAFETY: map view to populate initial pages.
+                let st_m = unsafe {
+                    zw::ZwMapViewOfSection(
+                        sec_h,
+                        nk_ntabi::ob::Handle::from_raw(cur),
+                        &raw mut base_va,
+                        0,
+                        0,
+                        core::ptr::null_mut(),
+                        &raw mut vsz,
+                        VIEW_UNMAP,
+                        0,
+                        PAGE_READWRITE,
+                    )
+                };
+                if st_m != STATUS_SUCCESS || base_va.is_null() {
+                    let _ = zw::ZwClose(sec_h);
+                    return Err("swap-race: initial ZwMapViewOfSection failed");
+                }
+                let mut page0_pa = memory::Pa::ZERO;
+                for p in 0..RACE_PAGES {
+                    let va = base_va.wrapping_byte_add(p * memory::PAGE_SIZE);
+                    let val = OLD_VAL ^ (p as u64);
+                    let mut wr = 0usize;
+                    // SAFETY: valid user VA and kernel buffer.
+                    let _ = unsafe {
+                        zw::ZwWriteVirtualMemory(
+                            nk_ntabi::ob::Handle::from_raw(cur),
+                            va,
+                            (&raw const val).cast(),
+                            8,
+                            &raw mut wr,
+                        )
+                    };
+                    if p == 0 {
+                        page0_pa = space
+                            .translate(va.addr() as u64)
+                            .ok_or("swap-race: page 0 not mapped")?;
+                    }
+                }
+                // Unmap so `share_count` drops to 0 and frames enter
+                // `ModifiedNoWrite`, then kick the worker to swap them out.
+                let (out_before, _) = memory::pagefile::swap_counts();
+                // SAFETY: unmap view before racing with swap-out.
+                let _ = unsafe {
+                    zw::ZwUnmapViewOfSection(nk_ntabi::ob::Handle::from_raw(cur), base_va)
+                };
+                // SAFETY: wake worker thread to enter Phase 1/2 swap-out.
+                unsafe { wait::set_event_raw(&raw mut wctx.start_ev, 0) };
+                // Spin briefly until page 0 enters `WRITE_IN_PROGRESS`.
+                let mut saw_wip = false;
+                for _ in 0..200_000u32 {
+                    if crate::testhooks::pfn_has_write_in_progress(page0_pa) {
+                        saw_wip = true;
+                        break;
+                    }
+                    core::hint::spin_loop();
+                }
+                if saw_wip {
+                    // Re-map page 0, overwrite with `NEW_VAL`, and immediately
+                    // unmap so `share_count` drops back to 0 before Phase 3!
+                    let mut rbase: *mut c_void = core::ptr::null_mut();
+                    let mut rvsz = memory::PAGE_SIZE;
+                    // SAFETY: map page 0 while `WRITE_IN_PROGRESS` is active.
+                    let st_rm = unsafe {
+                        zw::ZwMapViewOfSection(
+                            sec_h,
+                            nk_ntabi::ob::Handle::from_raw(cur),
+                            &raw mut rbase,
+                            0,
+                            0,
+                            core::ptr::null_mut(),
+                            &raw mut rvsz,
+                            VIEW_UNMAP,
+                            0,
+                            PAGE_READWRITE,
+                        )
+                    };
+                    if st_rm == STATUS_SUCCESS && !rbase.is_null() {
+                        let new_v = NEW_VAL;
+                        let mut wr = 0usize;
+                        // SAFETY: write new value while Phase 2 disk I/O is in flight.
+                        let _ = unsafe {
+                            zw::ZwWriteVirtualMemory(
+                                nk_ntabi::ob::Handle::from_raw(cur),
+                                rbase,
+                                (&raw const new_v).cast(),
+                                8,
+                                &raw mut wr,
+                            )
+                        };
+                        // SAFETY: unmap view before Phase 3 runs.
+                        let _ = unsafe {
+                            zw::ZwUnmapViewOfSection(nk_ntabi::ob::Handle::from_raw(cur), rbase)
+                        };
+                    }
+                }
+                // SAFETY: wait for worker swap-out to finish.
+                unsafe { wait::wait(Some((&raw mut wctx.done_ev).cast()), None) };
+                let (out_after, _) = memory::pagefile::swap_counts();
+                if saw_wip {
+                    // Round 1 must NOT evict re-dirtied page 0 using the stale
+                    // disk copy: either page 0 stayed in RAM (`swapped < RACE_PAGES`)
+                    // or Round 2 rewrote page 0 with `NEW_VAL` (`out_after > out_before + RACE_PAGES`).
+                    let rewrote = out_after.saturating_sub(out_before) > RACE_PAGES as u64;
+                    let stayed_in_ram = wctx.swapped.load(Ordering::Acquire) < RACE_PAGES;
+                    if !rewrote && !stayed_in_ram {
+                        let _ = zw::ZwClose(sec_h);
+                        return Err(
+                            "swap-race: re-dirtied WRITE_IN_PROGRESS page was evicted to stale swap",
+                        );
+                    }
+                    let mut cbase: *mut c_void = core::ptr::null_mut();
+                    let mut cvsz = memory::PAGE_SIZE;
+                    // SAFETY: map page 0 to read back final value.
+                    let st_cm = unsafe {
+                        zw::ZwMapViewOfSection(
+                            sec_h,
+                            nk_ntabi::ob::Handle::from_raw(cur),
+                            &raw mut cbase,
+                            0,
+                            0,
+                            core::ptr::null_mut(),
+                            &raw mut cvsz,
+                            VIEW_UNMAP,
+                            0,
+                            PAGE_READWRITE,
+                        )
+                    };
+                    if st_cm != STATUS_SUCCESS || cbase.is_null() {
+                        let _ = zw::ZwClose(sec_h);
+                        return Err("swap-race: verify ZwMapViewOfSection failed");
+                    }
+                    let mut got = 0u64;
+                    let mut nrd = 0usize;
+                    // SAFETY: read page 0 back after swap-out completed.
+                    let _ = unsafe {
+                        zw::ZwReadVirtualMemory(
+                            nk_ntabi::ob::Handle::from_raw(cur),
+                            cbase,
+                            (&raw mut got).cast(),
+                            8,
+                            &raw mut nrd,
+                        )
+                    };
+                    // SAFETY: unmap verification view.
+                    let _ = unsafe {
+                        zw::ZwUnmapViewOfSection(nk_ntabi::ob::Handle::from_raw(cur), cbase)
+                    };
+                    if got != NEW_VAL {
+                        let _ = zw::ZwClose(sec_h);
+                        return Err(
+                            "swap-race: concurrent write during swap-out was silently lost",
+                        );
+                    }
+                }
+                let _ = zw::ZwClose(sec_h);
+
+                // Subcase 2: Close section while `swap_out_pagefile_sections` is in Phase 2.
+                let mut sec_h2 = nk_ntabi::ob::Handle::NULL;
+                // SAFETY: kernel-mode ZwCreateSection.
+                let st_s2 = unsafe {
+                    zw::ZwCreateSection(
+                        &raw mut sec_h2,
+                        SECTION_ALL_ACCESS,
+                        core::ptr::null(),
+                        &raw const max_sz,
+                        PAGE_READWRITE,
+                        SEC_COMMIT,
+                        nk_ntabi::ob::Handle::NULL,
+                    )
+                };
+                if st_s2 != STATUS_SUCCESS || sec_h2.is_null() {
+                    return Err("swap-close-race: ZwCreateSection failed");
+                }
+                let mut base2: *mut c_void = core::ptr::null_mut();
+                let mut vsz2 = RACE_BYTES;
+                // SAFETY: map view to dirty all 16 pages.
+                let st_m2 = unsafe {
+                    zw::ZwMapViewOfSection(
+                        sec_h2,
+                        nk_ntabi::ob::Handle::from_raw(cur),
+                        &raw mut base2,
+                        0,
+                        0,
+                        core::ptr::null_mut(),
+                        &raw mut vsz2,
+                        VIEW_UNMAP,
+                        0,
+                        PAGE_READWRITE,
+                    )
+                };
+                if st_m2 != STATUS_SUCCESS || base2.is_null() {
+                    let _ = zw::ZwClose(sec_h2);
+                    return Err("swap-close-race: ZwMapViewOfSection failed");
+                }
+                let mut p2_pa = memory::Pa::ZERO;
+                for p in 0..RACE_PAGES {
+                    let va = base2.wrapping_byte_add(p * memory::PAGE_SIZE);
+                    let val = 0x5555_6666_7777_8888u64 ^ (p as u64);
+                    let mut wr = 0usize;
+                    // SAFETY: write dirty marker.
+                    let _ = unsafe {
+                        zw::ZwWriteVirtualMemory(
+                            nk_ntabi::ob::Handle::from_raw(cur),
+                            va,
+                            (&raw const val).cast(),
+                            8,
+                            &raw mut wr,
+                        )
+                    };
+                    if p == 0 {
+                        p2_pa = space
+                            .translate(va.addr() as u64)
+                            .ok_or("swap-close-race: page 0 not mapped")?;
+                    }
+                }
+                // SAFETY: unmap view before starting swap-out.
+                let _ =
+                    unsafe { zw::ZwUnmapViewOfSection(nk_ntabi::ob::Handle::from_raw(cur), base2) };
+                // SAFETY: wake worker thread to start Phase 1/2 swap-out.
+                unsafe { wait::set_event_raw(&raw mut wctx.start_ev, 0) };
+                for _ in 0..200_000u32 {
+                    if crate::testhooks::pfn_has_write_in_progress(p2_pa) {
+                        break;
+                    }
+                    core::hint::spin_loop();
+                }
+                // Close section handle while swap-out write is in flight!
+                let _ = zw::ZwClose(sec_h2);
+                // SAFETY: wait for worker swap-out to finish.
+                unsafe { wait::wait(Some((&raw mut wctx.done_ev).cast()), None) };
+                if memory::pagefile::stats().used_pages != 0 {
+                    return Err(
+                        "swap-close-race: closing section during swap-out leaked swap slots",
+                    );
+                }
+                memory::pfn::check()?;
+                Ok(())
+            })();
+
+            wctx.stop.store(true, Ordering::Release);
+            // SAFETY: wake worker to exit.
+            unsafe { wait::set_event_raw(&raw mut wctx.start_ev, 0) };
+            while thread::count() != before_threads {
+                thread::yield_now();
+            }
+            race_res?;
+        }
+
+        // Round 4 (Ring 1): Commit-limit charges past current RAM + pagefile
+        // size dynamically extend the paging file up to `PF_MAX` across
+        // new-VAD commit, existing-VAD commit, and `SEC_COMMIT` section
+        // creation/extension, and still fail with `STATUS_COMMITMENT_LIMIT`
+        // once `PF_MAX` is reached.
+        {
+            use nk_ntabi::mm::{SEC_COMMIT, SECTION_ALL_ACCESS};
+            let commit_baseline = memory::committed_pages();
+
+            // 4a. `MEM_RESERVE | MEM_COMMIT` past current `commit_limit()`.
+            let pf_before = memory::pagefile::total_pages();
+            let headroom = memory::commit_limit().saturating_sub(memory::committed_pages());
+            let mut b1: *mut c_void = core::ptr::null_mut();
+            let mut s1 = usize::try_from((headroom + 64) * memory::PAGE_SIZE as u64)
+                .map_err(|_| "commit-grow size overflow")?;
+            // SAFETY: attached to user process; kernel pointers to out params.
+            let st1 = unsafe {
+                zw::ZwAllocateVirtualMemory(
+                    nk_ntabi::ob::Handle::from_raw(cur),
+                    &raw mut b1,
+                    0,
+                    &raw mut s1,
+                    MEM_RESERVE | MEM_COMMIT,
+                    PAGE_READWRITE,
+                )
+            };
+            if st1 != STATUS_SUCCESS || b1.is_null() {
+                return Err("MEM_RESERVE|MEM_COMMIT past commit_limit did not grow pagefile");
+            }
+            if memory::pagefile::total_pages() <= pf_before {
+                let mut z = 0usize;
+                // SAFETY: valid user allocation.
+                let _ = unsafe {
+                    zw::ZwFreeVirtualMemory(
+                        nk_ntabi::ob::Handle::from_raw(cur),
+                        &raw mut b1,
+                        &raw mut z,
+                        MEM_RELEASE,
+                    )
+                };
+                return Err("MEM_RESERVE|MEM_COMMIT succeeded without growing pagefile");
+            }
+            let mut z1 = 0usize;
+            // SAFETY: release allocation `b1`.
+            let _ = unsafe {
+                zw::ZwFreeVirtualMemory(
+                    nk_ntabi::ob::Handle::from_raw(cur),
+                    &raw mut b1,
+                    &raw mut z1,
+                    MEM_RELEASE,
+                )
+            };
+
+            // 4b. Commit an existing `MEM_RESERVE` VAD past new `commit_limit()`.
+            let pf_before2 = memory::pagefile::total_pages();
+            let headroom2 = memory::commit_limit().saturating_sub(memory::committed_pages());
+            let mut b2: *mut c_void = core::ptr::null_mut();
+            let mut s2 = usize::try_from((headroom2 + 64) * memory::PAGE_SIZE as u64)
+                .map_err(|_| "commit-grow size2 overflow")?;
+            // SAFETY: reserve VAD.
+            let st_r2 = unsafe {
+                zw::ZwAllocateVirtualMemory(
+                    nk_ntabi::ob::Handle::from_raw(cur),
+                    &raw mut b2,
+                    0,
+                    &raw mut s2,
+                    MEM_RESERVE,
+                    PAGE_READWRITE,
+                )
+            };
+            if st_r2 != STATUS_SUCCESS || b2.is_null() {
+                return Err("MEM_RESERVE for commit-growth test failed");
+            }
+            // SAFETY: commit existing reserved VAD past current commit_limit.
+            let st_c2 = unsafe {
+                zw::ZwAllocateVirtualMemory(
+                    nk_ntabi::ob::Handle::from_raw(cur),
+                    &raw mut b2,
+                    0,
+                    &raw mut s2,
+                    MEM_COMMIT,
+                    PAGE_READWRITE,
+                )
+            };
+            let mut z2 = 0usize;
+            // SAFETY: release allocation `b2`.
+            let _ = unsafe {
+                zw::ZwFreeVirtualMemory(
+                    nk_ntabi::ob::Handle::from_raw(cur),
+                    &raw mut b2,
+                    &raw mut z2,
+                    MEM_RELEASE,
+                )
+            };
+            if st_c2 != STATUS_SUCCESS || memory::pagefile::total_pages() <= pf_before2 {
+                return Err("existing-VAD MEM_COMMIT past commit_limit did not grow pagefile");
+            }
+
+            // 4c. `ZwCreateSection(SEC_COMMIT)` + `ZwExtendSection` crossing `commit_limit()`.
+            let pf_before3 = memory::pagefile::total_pages();
+            let headroom3 = memory::commit_limit().saturating_sub(memory::committed_pages());
+            let mut sec_h2 = nk_ntabi::ob::Handle::NULL;
+            let init_sec_sz = (headroom3 * memory::PAGE_SIZE as u64) as i64;
+            // SAFETY: kernel-mode ZwCreateSection.
+            let st_s2 = unsafe {
+                zw::ZwCreateSection(
+                    &raw mut sec_h2,
+                    SECTION_ALL_ACCESS,
+                    core::ptr::null(),
+                    &raw const init_sec_sz,
+                    PAGE_READWRITE,
+                    SEC_COMMIT,
+                    nk_ntabi::ob::Handle::NULL,
+                )
+            };
+            if st_s2 != STATUS_SUCCESS || sec_h2.is_null() {
+                return Err("ZwCreateSection at headroom failed");
+            }
+            let mut ext_sz = ((headroom3 + 16) * memory::PAGE_SIZE as u64) as i64;
+            // SAFETY: kernel-mode ZwExtendSection crossing commit_limit.
+            let st_ext = unsafe { zw::ZwExtendSection(sec_h2, &raw mut ext_sz) };
+            let _ = zw::ZwClose(sec_h2);
+            if st_ext != STATUS_SUCCESS || memory::pagefile::total_pages() <= pf_before3 {
+                return Err("ZwExtendSection past commit_limit did not grow pagefile");
+            }
+
+            // 4d. Requesting beyond `RAM + PF_MAX` still fails with `STATUS_COMMITMENT_LIMIT`.
+            let max_headroom = memory::total_usable_frames()
+                .saturating_add(PF_MAX as u64 / memory::PAGE_SIZE as u64)
+                .saturating_sub(memory::committed_pages());
+            let mut b3: *mut c_void = core::ptr::null_mut();
+            let mut s3 = usize::try_from((max_headroom + 64) * memory::PAGE_SIZE as u64)
+                .map_err(|_| "commit-limit overflow")?;
+            // SAFETY: expected to fail with STATUS_COMMITMENT_LIMIT.
+            let st_over = unsafe {
+                zw::ZwAllocateVirtualMemory(
+                    nk_ntabi::ob::Handle::from_raw(cur),
+                    &raw mut b3,
+                    0,
+                    &raw mut s3,
+                    MEM_RESERVE | MEM_COMMIT,
+                    PAGE_READWRITE,
+                )
+            };
+            if st_over != STATUS_COMMITMENT_LIMIT {
+                return Err("allocation past RAM+PF_MAX did not return STATUS_COMMITMENT_LIMIT");
+            }
+            if memory::committed_pages() != commit_baseline {
+                return Err("commit-growth round leaked global commit charge");
+            }
+        }
+
+        // Round 5: Copy-on-write pages inside a mapped section charge commit on
+        // COW break, swap out via `swap_out_space`, fault back bit-for-bit, and
+        // uncharge commit plus release swap slots on view unmap.
+        {
+            use nk_ntabi::mm::{SEC_COMMIT, SECTION_ALL_ACCESS, VIEW_UNMAP};
+            const PAGE_WRITECOPY: u32 = 0x08;
+            const COW_PAGES: usize = 8;
+            const COW_BYTES: usize = COW_PAGES * memory::PAGE_SIZE;
+
+            let commit_before_sec = memory::committed_pages();
+            let mut cow_sec = nk_ntabi::ob::Handle::NULL;
+            let cow_sz = COW_BYTES as i64;
+            // SAFETY: kernel-mode ZwCreateSection for COW swap proof.
+            let st_cs = unsafe {
+                zw::ZwCreateSection(
+                    &raw mut cow_sec,
+                    SECTION_ALL_ACCESS,
+                    core::ptr::null(),
+                    &raw const cow_sz,
+                    PAGE_READWRITE,
+                    SEC_COMMIT,
+                    nk_ntabi::ob::Handle::NULL,
+                )
+            };
+            if st_cs != STATUS_SUCCESS || cow_sec.is_null() {
+                return Err("cow-swap: ZwCreateSection failed");
+            }
+            let mut cow_base: *mut c_void = core::ptr::null_mut();
+            let mut cow_vsz = COW_BYTES;
+            // SAFETY: map view with PAGE_WRITECOPY into attached process.
+            let st_cm = unsafe {
+                zw::ZwMapViewOfSection(
+                    cow_sec,
+                    nk_ntabi::ob::Handle::from_raw(cur),
+                    &raw mut cow_base,
+                    0,
+                    0,
+                    core::ptr::null_mut(),
+                    &raw mut cow_vsz,
+                    VIEW_UNMAP,
+                    0,
+                    PAGE_WRITECOPY,
+                )
+            };
+            if st_cm != STATUS_SUCCESS || cow_base.is_null() {
+                let _ = zw::ZwClose(cow_sec);
+                return Err("cow-swap: ZwMapViewOfSection failed");
+            }
+            let commit_before_cow = memory::committed_pages();
+            for p in 0..COW_PAGES {
+                let dst = cow_base.wrapping_byte_add(p * memory::PAGE_SIZE);
+                let marker = 0xC000_0000_55AA_0000u64 | (p as u64);
+                let mut wr = 0usize;
+                // SAFETY: write triggers COW break on each page of mapped view.
+                let st_w = unsafe {
+                    zw::ZwWriteVirtualMemory(
+                        nk_ntabi::ob::Handle::from_raw(cur),
+                        dst,
+                        (&raw const marker).cast(),
+                        8,
+                        &raw mut wr,
+                    )
+                };
+                if st_w != STATUS_SUCCESS || wr != 8 {
+                    // SAFETY: unmap view on error.
+                    let _ = unsafe {
+                        zw::ZwUnmapViewOfSection(nk_ntabi::ob::Handle::from_raw(cur), cow_base)
+                    };
+                    let _ = zw::ZwClose(cow_sec);
+                    return Err("cow-swap: COW write failed");
+                }
+            }
+            if memory::committed_pages() < commit_before_cow + COW_PAGES as u64 {
+                // SAFETY: unmap view on error.
+                let _ = unsafe {
+                    zw::ZwUnmapViewOfSection(nk_ntabi::ob::Handle::from_raw(cur), cow_base)
+                };
+                let _ = zw::ZwClose(cow_sec);
+                return Err("cow-swap: COW breaks did not charge commit");
+            }
+            let swapped_cow = memory::trim::swap_out_space(space, COW_PAGES, true);
+            if swapped_cow < COW_PAGES {
+                // SAFETY: unmap view on error.
+                let _ = unsafe {
+                    zw::ZwUnmapViewOfSection(nk_ntabi::ob::Handle::from_raw(cur), cow_base)
+                };
+                let _ = zw::ZwClose(cow_sec);
+                return Err("cow-swap: swap_out_space did not swap COW pages");
+            }
+            for p in 0..COW_PAGES {
+                let src = cow_base.wrapping_byte_add(p * memory::PAGE_SIZE);
+                let mut got = 0u64;
+                let mut rd = 0usize;
+                // SAFETY: read swaps COW page back from pagefile.
+                let st_r = unsafe {
+                    zw::ZwReadVirtualMemory(
+                        nk_ntabi::ob::Handle::from_raw(cur),
+                        src,
+                        (&raw mut got).cast(),
+                        8,
+                        &raw mut rd,
+                    )
+                };
+                let expect = 0xC000_0000_55AA_0000u64 | (p as u64);
+                if st_r != STATUS_SUCCESS || rd != 8 || got != expect {
+                    // SAFETY: unmap view on error.
+                    let _ = unsafe {
+                        zw::ZwUnmapViewOfSection(nk_ntabi::ob::Handle::from_raw(cur), cow_base)
+                    };
+                    let _ = zw::ZwClose(cow_sec);
+                    return Err("cow-swap: COW page readback mismatch");
+                }
+            }
+            // SAFETY: unmap COW view and verify commit + swap slots return to zero.
+            let _ =
+                unsafe { zw::ZwUnmapViewOfSection(nk_ntabi::ob::Handle::from_raw(cur), cow_base) };
+            let _ = zw::ZwClose(cow_sec);
+            if memory::committed_pages() != commit_before_sec {
+                return Err("cow-swap: unmapping COW view leaked commit charge");
+            }
+            if memory::pagefile::stats().used_pages != 0 {
+                return Err("cow-swap: unmapping COW view leaked pagefile slots");
+            }
+            memory::pfn::check()?;
+        }
+
+        // Round 6: File-backed `SEC_IMAGE` retains prototype pages on `Standby`
+        // across last unmap + section close so a relaunch soft-faults the exact
+        // same physical frame from RAM, while file deletion (`MmFlushImageSection`)
+        // purges and reaps the idle image control area cleanly.
+        {
+            use crate::lib::memory::pfn::Location;
+            use crate::lib::memory::protect::PAGE_EXECUTE_READ;
+            use nk_ntabi::mm::{SEC_IMAGE, SECTION_ALL_ACCESS, VIEW_UNMAP};
+
+            const IMG_PATH: &str = "\\??\\C:\\IMGCACHE.EXE";
+            const PREF_BASE: u64 = 0x0000_0001_4200_0000;
+            let pe_bytes = super::user::synthetic_pe_image(PREF_BASE);
+            let h_wr = open_rw(IMG_PATH, 5 /* FILE_OVERWRITE_IF */)?;
+            let write_res = file::write(h_wr, &pe_bytes);
+            file::close(h_wr);
+            if write_res.is_err() {
+                return Err("img-standby: failed to write synthetic PE image");
+            }
+
+            let open_exec = || -> Result<u64, &'static str> {
+                file::open(&OpenRequest {
+                    desired_access: 0x0012_00A9, // FILE_GENERIC_READ | FILE_GENERIC_EXECUTE
+                    share_access: SHARE_READ_WRITE,
+                    disposition: 1, // FILE_OPEN
+                    ..OpenRequest::new(IMG_PATH)
+                })
+                .map(|(h, _)| h)
+                .map_err(|_| "img-standby: open for SEC_IMAGE failed")
+            };
+
+            let cleanup_file = || {
+                if let Ok(h_del) = open_rw(IMG_PATH, 1 /* FILE_OPEN */) {
+                    let _ = file::set_information(h_del, FILE_DISPOSITION_INFORMATION, &[1]).ok();
+                    file::close(h_del);
+                }
+            };
+
+            // Pass 1: open -> create SEC_IMAGE -> map -> fault `.text` -> unmap -> close.
+            let h_f1 = open_exec()?;
+            let mut sec1 = nk_ntabi::ob::Handle::NULL;
+            // SAFETY: kernel-mode ZwCreateSection on live file handle.
+            let st_s1 = unsafe {
+                zw::ZwCreateSection(
+                    &raw mut sec1,
+                    SECTION_ALL_ACCESS,
+                    core::ptr::null(),
+                    core::ptr::null(),
+                    PAGE_EXECUTE_READ,
+                    SEC_IMAGE,
+                    nk_ntabi::ob::Handle::from_u64(h_f1),
+                )
+            };
+            file::close(h_f1);
+            if st_s1 != STATUS_SUCCESS || sec1.is_null() {
+                kprintln!("img-standby: pass 1 ZwCreateSection failed: {st_s1:#x}");
+                cleanup_file();
+                return Err("img-standby: ZwCreateSection(SEC_IMAGE) pass 1 failed");
+            }
+            let mut base1: *mut c_void = core::ptr::null_mut();
+            let mut vsz1 = 0usize;
+            // SAFETY: map preferred-base SEC_IMAGE view.
+            let st_m1 = unsafe {
+                zw::ZwMapViewOfSection(
+                    sec1,
+                    nk_ntabi::ob::Handle::from_raw(cur),
+                    &raw mut base1,
+                    0,
+                    0,
+                    core::ptr::null_mut(),
+                    &raw mut vsz1,
+                    VIEW_UNMAP,
+                    0,
+                    PAGE_EXECUTE_READ,
+                )
+            };
+            if st_m1 != STATUS_SUCCESS || base1.addr() as u64 != PREF_BASE {
+                let _ = zw::ZwClose(sec1);
+                cleanup_file();
+                return Err("img-standby: pass 1 map view failed");
+            }
+            let text_va1 = base1.wrapping_byte_add(0x1000);
+            let mut word1 = 0u64;
+            let mut rd1 = 0usize;
+            // SAFETY: fault `.text` prototype page into RAM.
+            let st_r1 = unsafe {
+                zw::ZwReadVirtualMemory(
+                    nk_ntabi::ob::Handle::from_raw(cur),
+                    text_va1,
+                    (&raw mut word1).cast(),
+                    8,
+                    &raw mut rd1,
+                )
+            };
+            let pa1 = space.translate(text_va1.addr() as u64);
+            // SAFETY: unmap view before closing section handle.
+            let _ = unsafe { zw::ZwUnmapViewOfSection(nk_ntabi::ob::Handle::from_raw(cur), base1) };
+            let _ = zw::ZwClose(sec1);
+            if st_r1 != STATUS_SUCCESS || rd1 != 8 {
+                cleanup_file();
+                return Err("img-standby: pass 1 .text read failed");
+            }
+            let Some(pa1) = pa1 else {
+                cleanup_file();
+                return Err("img-standby: pass 1 .text page not mapped");
+            };
+
+            // Prototype page must stay on `Standby` after last unmap + section close.
+            if memory::pfn::state(pa1).0 != Location::Standby {
+                cleanup_file();
+                return Err("img-standby: SEC_IMAGE prototype page was not retained on Standby");
+            }
+
+            // Pass 2: reopen file -> create SEC_IMAGE -> map -> read `.text` ->
+            // must hit the exact same Standby physical frame!
+            let h_f2 = match open_exec() {
+                Ok(h) => h,
+                Err(e) => {
+                    cleanup_file();
+                    return Err(e);
+                }
+            };
+            let mut sec2 = nk_ntabi::ob::Handle::NULL;
+            // SAFETY: kernel-mode ZwCreateSection on live file handle.
+            let st_s2 = unsafe {
+                zw::ZwCreateSection(
+                    &raw mut sec2,
+                    SECTION_ALL_ACCESS,
+                    core::ptr::null(),
+                    core::ptr::null(),
+                    PAGE_EXECUTE_READ,
+                    SEC_IMAGE,
+                    nk_ntabi::ob::Handle::from_u64(h_f2),
+                )
+            };
+            file::close(h_f2);
+            if st_s2 != STATUS_SUCCESS || sec2.is_null() {
+                cleanup_file();
+                return Err("img-standby: ZwCreateSection(SEC_IMAGE) pass 2 failed");
+            }
+            let mut base2: *mut c_void = core::ptr::null_mut();
+            let mut vsz2 = 0usize;
+            // SAFETY: map pass 2 SEC_IMAGE view.
+            let st_m2 = unsafe {
+                zw::ZwMapViewOfSection(
+                    sec2,
+                    nk_ntabi::ob::Handle::from_raw(cur),
+                    &raw mut base2,
+                    0,
+                    0,
+                    core::ptr::null_mut(),
+                    &raw mut vsz2,
+                    VIEW_UNMAP,
+                    0,
+                    PAGE_EXECUTE_READ,
+                )
+            };
+            if st_m2 != STATUS_SUCCESS || base2.addr() as u64 != PREF_BASE {
+                let _ = zw::ZwClose(sec2);
+                cleanup_file();
+                return Err("img-standby: pass 2 map view failed");
+            }
+            let text_va2 = base2.wrapping_byte_add(0x1000);
+            let mut word2 = 0u64;
+            let mut rd2 = 0usize;
+            // SAFETY: soft-fault `.text` page back from Standby.
+            let st_r2 = unsafe {
+                zw::ZwReadVirtualMemory(
+                    nk_ntabi::ob::Handle::from_raw(cur),
+                    text_va2,
+                    (&raw mut word2).cast(),
+                    8,
+                    &raw mut rd2,
+                )
+            };
+            let pa2 = space.translate(text_va2.addr() as u64);
+            // SAFETY: unmap pass 2 view.
+            let _ = unsafe { zw::ZwUnmapViewOfSection(nk_ntabi::ob::Handle::from_raw(cur), base2) };
+            let _ = zw::ZwClose(sec2);
+            if st_r2 != STATUS_SUCCESS || rd2 != 8 || word2 != word1 || pa2 != Some(pa1) {
+                cleanup_file();
+                return Err("img-standby: relaunch did not soft-fault retained Standby frame");
+            }
+
+            // Deleting the file triggers `MmFlushImageSection(MmFlushForDelete)`,
+            // which must purge Standby pages and reap the idle ImageControlArea.
+            let h_del = open_rw(IMG_PATH, 1 /* FILE_OPEN */)?;
+            let del_res = file::set_information(h_del, FILE_DISPOSITION_INFORMATION, &[1]);
+            file::close(h_del);
+            if del_res.is_err() {
+                return Err("img-standby: deleting file with retained Standby image failed");
+            }
             memory::pfn::check()?;
         }
         Ok(())

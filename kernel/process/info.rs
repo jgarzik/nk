@@ -218,9 +218,12 @@ pub(super) fn query_information_process_core(
                 Ok(ProcQueryOutput::Basic(pbi))
             }
         }
-        crate::lib::process::info::ProcessQuery::Times => {
-            Ok(ProcQueryOutput::Times([target.create_time(), 0, 0, 0]))
-        }
+        crate::lib::process::info::ProcessQuery::Times => Ok(ProcQueryOutput::Times([
+            target.create_time(),
+            0,
+            target.kernel_time(),
+            target.user_time(),
+        ])),
         crate::lib::process::info::ProcessQuery::DebugPort
         | crate::lib::process::info::ProcessQuery::Wow64Information => {
             Ok(inline(&0u64.to_le_bytes()))
@@ -696,6 +699,8 @@ pub(super) fn query_information_thread_core(
         crate::lib::process::info::ThreadQuery::Times => {
             let mut times = [0u8; 32];
             times[0..8].copy_from_slice(&target.create_time().to_le_bytes());
+            times[16..24].copy_from_slice(&target.kernel_time().to_le_bytes());
+            times[24..32].copy_from_slice(&target.user_time().to_le_bytes());
             Ok(inline(&times))
         }
         crate::lib::process::info::ThreadQuery::QuerySetWin32StartAddress => {

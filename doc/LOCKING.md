@@ -49,8 +49,8 @@ coalesced into one slot via `Held::acquire_same_sorted`).
 flowchart TB
     P["Band 0: Passive Locks (PASSIVE_LEVEL / APC_LEVEL; ALL kernel passive locks ranked via PassiveRank)<br/>Engine/Loader/Silo: PnpEngine(1) -> LdrLoader(2) -> SiloMonitors(3)<br/>Outer I/O & Registry: CmFlush(4) -> TmLog(5) -> PnpInterface(6) -> CmMounts(7) -> CmHive(8) · RawVcb(9) · WcpOp(10)<br/>-> EtwDelivery(11) -> EtwState(12)<br/>Exec/IPC/Session: Namespace(13) -> AlpcState(14) -> AlpcDelivered(15) · WnfTable(16) · Job(17)<br/>-> Sessions(18) -> SessionImages(19) -> SessionImageVa(20) · SysDll(21) · RegionHeaps(22) -> HeapBacking(23)<br/>Memory/Handles: AddressSpaceSwap(24) -> AddressSpace(25) -> SessionViews(26) -> Pagefiles(27) · HandleTable(28)<br/>Leaf Passive: ShadowTables(29) · AtomTable(30) · DevApiNotify(31) · ThreadName(32) · CcBcb(33) · FsRtlContext(34) · GenericCallDpc(35) · Firmware(36) · LdrState(37)"]
     B1["Band 1 (Ranks 10–56, DISPATCH_LEVEL)<br/>Dispatcher: QueueAttach(10) -> DispatcherObject(11) [ObjectLock]<br/>Ordered pairs/chains: ThreadIrps(20) -> FileIrps(21) · TmRegistry(22) -> TmFreeze(23) -> TmManager(24) -> TmResourceManager(25) -> TmTransaction(26) -> TmEnlistment(27)<br/>· PnpNotifyRegistrations(28) -> PnpNotifyQueue(29) · WaitCompletion(30) · FsRtlLock(31)<br/>Non-nesting leaf tier: TableLeaf(40) (orthogonal subsystem tables; two TableLeaf locks NEVER nest)<br/>Inner infra: WorkerFactory(49) · Vpb(50) -> IoDatabase(51) · IoCompletion(52) · Mappings(53) -> MappingsReserved(54) -> IoRanges(55) · Iommu(56)"]
-    B2["Band 2 (Ranks 100–120, DISPATCH_LEVEL)<br/>Memory & Cache core:<br/>Pool(100) -> CcMaster(101) -> CcVacbs(102) -> CcDirty(103) -> AddressSpace(110) -> Pfn(120)"]
-    B3["Band 3 (Ranks 200–236, DISPATCH_LEVEL)<br/>Scheduler & Low-level Kernel:<br/>Ipi(200) -> WorkQueue(210) -> Entropy(211) -> InterruptConnect(212) -> PushLock(215) -> PushLockAddr(216) -> Apc(217)<br/>-> Uuid(218) -> InterruptRouting(219) -> Callbacks(220) -> GicPrivate(221) -> Ready(222) -> TimerTable(230)<br/>-> Descriptors(232) -> Silo(233) -> Impersonation(234) -> ObjectHeader(235) -> MutantList(236)"]
+    B2["Band 2 (Ranks 100–120, DISPATCH_LEVEL)<br/>Memory & Cache core:<br/>Pool(100) -> CcMaster(101) -> CcVacbs(102) -> CcDirty(103) -> AddressSpace(110) -> FrameCache(119) -> Pfn(120)"]
+    B3["Band 3 (Ranks 200–236, DISPATCH_LEVEL)<br/>Scheduler & Low-level Kernel:<br/>Ipi(200) -> WorkQueue(210) -> Entropy(211) -> InterruptConnect(212) -> PiGraph(214) -> PushLock(215) -> PushLockAddr(216) -> Apc(217)<br/>-> Uuid(218) -> InterruptRouting(219) -> Callbacks(220) -> GicPrivate(221) -> Ready(222) -> TimerTable(230)<br/>-> Descriptors(232) -> Silo(233) -> Impersonation(234) -> ObjectHeader(235) -> MutantList(236)"]
     B4["Band 4 (Ranks 238–250, HIGH_LEVEL)<br/>Innermost / Any-IRQL:<br/>PciConfig(238) -> WheaSources(239) -> DpcQueue(240) -> Clock(241) -> BugCheckCallbacks(242) -> Modules(245) -> Console(250)"]
 
     P --> B1 --> B2 --> B3 --> B4
@@ -94,8 +94,11 @@ flowchart TB
      byte-range lock records (`FsRtlLock (31)`) sit outer to `TableLeaf (40)`.
 3. **Memory and cache core (Band 2):**
    - Band 1 tables hold heap containers, so `Pool (100)` ranks inner to Band 1.
-   - `Pool (100)` and `AddressSpace (110)` each take `Pfn (120)`, never each
-     other.
+   - `Pool (100)` (16 per-CPU small-block shards, `LARGE_POOL`, and
+     `PAGING_RESERVE`, never nesting two `Rank::Pool` locks) and `AddressSpace
+     (110)` each take `FrameCache (119)` or `Pfn (120)`, never each other.
+     Per-CPU frame magazines (`FrameCache (119)`) drop their lock before
+     refilling from or spilling to `Pfn (120)`.
    - `CcMaster (101)` -> `CcVacbs (102)` -> `CcDirty (103)` -> `AddressSpace
      (110)` -> `Pfn (120)`. Because `Cc*` sit inner to `Pool (100)`, no pool
      allocation or freeing `Drop` runs under `CcMaster`/`CcVacbs`/`CcDirty`.
@@ -158,20 +161,27 @@ No spin lock or `irql::Raised` guard is held across a context switch
 
 ### Waiting and waking
 
-One CAS word per thread (`lib::kcore::WaitRegister`, model-checked in
-`lib/kcore`) resolves races between sleeping and concurrent wakers (signal,
-timeout, alert, APC):
+One 64-bit CAS word per thread (`lib::kcore::ThreadState`, model-checked in
+`lib/kcore/thread_state.rs`) consolidates run state, wait phase, `SWAP_BUSY`,
+pending cross-CPU reason bits (`TERMINATING`, `QUANTUM_RESET`,
+`COMPLETION_ARRIVING`, `SUSPEND_PENDING`, `KERNEL_APC_PENDING`,
+`USER_APC_PENDING`), active cross-CPU IRP completion count, and full 32-bit
+wait status to resolve races between sleeping, switching, and concurrent
+wakers (signal, timeout, alert, APC):
 
-1. The waiter calls `register.begin()` before linking wait blocks under
+1. The waiter calls `state_word.begin()` before linking wait blocks under
    `ObjectLock`.
-2. At most one waker claims the wait (`register.claim(status)` -> `#[must_use]
+2. At most one waker claims the wait (`state_word.claim(status)` -> `#[must_use]
    WaitClaim`). If already committed to sleep, the winner readies the thread
    after dropping `ObjectLock` (allowing stack-allocated events to be freed
-   immediately on return); otherwise the commit fails and the thread never
-   sleeps.
-3. Wait-for-all locks all target `ObjectLock`s in ascending pointer order,
+   immediately on return); otherwise `state_word.commit()` fails without
+   setting `SWAP_BUSY` or `Waiting`, and the thread never sleeps.
+3. On commit, `state_word.commit()` atomically transitions `WaitPhase` to
+   `Committed`, sets `SWAP_BUSY`, and transitions `RunState` from `Running` to
+   `Waiting` in one CAS; `KTHREAD.State` is updated as an ABI mirror.
+4. Wait-for-all locks all target `ObjectLock`s in ascending pointer order,
    takes all or none, and unlocks in reverse.
-4. `KQUEUE` takes `QUEUE_ATTACH_LOCK` before its `ObjectLock` across remove,
+5. `KQUEUE` takes `QUEUE_ATTACH_LOCK` before its `ObjectLock` across remove,
    thread exit, and rundown so `KeRundownQueue` cannot return while another
    CPU is still detaching.
 
@@ -182,6 +192,25 @@ timeout, alert, APC):
 wait register, run state, CPU, and disable counts. Every mirror site on the
 target issues a `SeqCst` fence between publishing state and checking
 `KernelApcPending`, preventing stranded APCs.
+
+### IRP Completion Wake Serialization
+
+Cross-CPU `IofCompleteRequest` on an NK-allocated threaded IRP registers its
+completion event address(es) (`UserEvent`, `OriginalFileObject->Event`, or a
+wildcard when only `UserIosb` is set) in the target thread's lock-free
+`IrpCompletionTracker` (`lib/kcore/wait.rs`) behind an `IrpCompletionGuard`
+wrapped in `seh::drop_on_unwind` so `STATUS_MORE_PROCESSING_REQUIRED` and SEH
+unwinds release it immediately while normal completions hold it until after
+`io::irp::finish` queues `IopCompleteRequest`. When a blocking wait
+(`deadline != Some(0)`) at `< DISPATCH_LEVEL` exits, the target thread checks
+`IrpCompletionTracker::matches_any`; on a match it increments
+`Thread::irp_drain_waiters` (`SeqCst`), clears `Thread::irp_drain_event`,
+issues a `SeqCst` fence, and re-checks `matches_any` before sleeping on
+`irp_drain_event`. `IrpCompletionGuard::drop` clears its tracker slot
+(`Release`), decrements `active` (`SeqCst`), and signals `irp_drain_event` if
+`irp_drain_waiters != 0` (`SeqCst`). At `PASSIVE_LEVEL`, the wait exit then
+calls `apc::deliver_if_pending` so any queued `IopCompleteRequest` special
+kernel APC executes before `KeWaitForSingleObject` returns.
 
 ### Lock-Free Interrupt Chain Gate
 
@@ -229,6 +258,60 @@ rundown protection, or static storage cover:
   claims, token privilege/integrity masks, IRP live/tracking refs, wait
   completion packet wake links, in-flight page-read refs, and KTM/registry
   completion state.
+
+### PushLock Priority Inheritance
+
+Kernel `PushLock<T>` records its exclusive owner thread pointer in
+`PushLock::owner` (`AtomicUsize`, `Release` on acquire, cleared with `Release`
+before releasing the `EX_PUSH_LOCK` word). Contended waiters read `owner` with
+`Acquire` after dropping `Rank::PushLock` and register an intrusive edge in
+`ke::thread::PI_TABLE` (`Rank::PiGraph = 214`), which validates the owner in
+O(1) against live registered `Thread`s, propagates priority floors transitively
+up to 8 hops, drops `PI_TABLE`, and applies `Thread::apply_pi_floor` under
+`ObjectLock`. Lock release detaches waiters and restores priority immediately
+(fast-pathed with a single relaxed load of `Thread::pi_floor` when unboosted).
+
+### Idle CPU Claim and Ready Queue Summary
+
+- `IDLE_CPUS` (`[AtomicU64; 4]`) tracks processors currently running their idle
+  thread. A processor sets its bit (`fetch_or(..., Release)`) when switching to
+  idle or before halting in `idle_loop` under `ready.try_lock()`, and clears it
+  (`fetch_and(..., Release)`) when switching to a runnable thread.
+- `publish_ready` and `wake_an_idle` claim distinct idle processors atomically
+  via `try_claim_idle_cpu` (`load(Acquire)` fast-skip + `fetch_and(!bit,
+  AcqRel)`), preventing wake bursts from stacking onto one idle CPU.
+- Each `Dispatcher` publishes `ready_mask` (`AtomicU32`) and `ready_count`
+  (`AtomicU32`) with `Release` under `Rank::Ready`; `steal()` and
+  `balance_load()` read them with `Acquire` to skip empty or lightly loaded
+  remote queues without taking remote `Rank::Ready` locks.
+
+### PFN Fast Frame Cache
+
+Single-frame kernel allocations and frees bypass the global `PFN` lock using 16
+cache-padded per-CPU magazines (`FRAME_MAGS`, `Rank::FrameCache = 119`). To
+ensure a pinned non-prototype frame (`FramePin`) is never recycled into a
+magazine without passing through `PfnDb::kernel_free`'s deferred-free check:
+
+- `pin_kernel` increments `ACTIVE_KERNEL_PINS` with `Release` under `PFN`.
+- `unpin_kernel` decrements `ACTIVE_KERNEL_PINS` with `Release` under `PFN`.
+- `free_single_cached` loads `ACTIVE_KERNEL_PINS` with `Acquire`; whenever it
+  is non-zero, single-frame frees fall back to global `give_back` under `PFN`.
+  `take_single_cached` drops its magazine lock before refilling from `PFN`.
+
+### Pool Arena Directory
+
+Small-block arenas (`512 KiB`) are owned by one of 16 cache-padded `SHARDS`
+and published into a wait-free lookup directory (`ARENA_BASES` /
+`ARENA_SHARDS`) so cross-CPU frees lock only the owning shard:
+
+- After inserting a new arena into `SHARDS[idx]`, `register_arena` claims a
+  slot via `ARENA_CLAIM.fetch_add(1, Relaxed)`, stores `ARENA_SHARDS[slot]`
+  (`Relaxed`), publishes `ARENA_BASES[slot]` (`Release`), and advances
+  `ARENA_HIGH` (`fetch_max(..., Release)`).
+- `lookup_arena_shard` loads `ARENA_HIGH` (`Acquire`) and scans
+  `ARENA_BASES[i].load(Acquire)` before reading `ARENA_SHARDS[i]` (`Relaxed`).
+  Because arenas are never freed once registered, published entries are
+  immutable and wait-free to read.
 
 ### Architecture memory barriers
 

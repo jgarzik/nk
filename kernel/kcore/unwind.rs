@@ -140,9 +140,9 @@ pub(super) unsafe fn read_slot(stacks: &Stacks, address: u64) -> Option<u64> {
     if !address.is_multiple_of(8) || !stacks.iter().flatten().any(on) {
         return None;
     }
-    // SAFETY: an aligned slot inside a kernel stack, which is mapped for
-    // as long as its thread or processor exists; both are running this.
-    Some(unsafe { (address as *const u64).read_volatile() })
+    // SAFETY: an aligned slot inside a mapped live kernel stack belonging to
+    // the running thread or processor.
+    Some(unsafe { (address as *const u64).read() })
 }
 
 /// Walk the current stack from `start`, calling `visit` with each frame,

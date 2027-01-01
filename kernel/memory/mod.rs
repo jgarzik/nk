@@ -82,6 +82,11 @@ pub(crate) fn commit_limit() -> u64 {
     total_usable_frames().saturating_add(pagefile::total_pages())
 }
 
+/// Current system-wide committed page count in 4 KiB pages.
+pub(crate) fn committed_pages() -> u64 {
+    GLOBAL_COMMITTED_PAGES.load(Ordering::Acquire)
+}
+
 /// Atomically charge `pages` against the global commit limit; returns `false`
 /// (leaving the charge unchanged) if the request would exceed [`commit_limit`].
 pub(crate) fn try_charge_commit(pages: u64) -> bool {
@@ -107,6 +112,46 @@ pub(crate) fn try_charge_commit(pages: u64) -> bool {
             Err(actual) => cur = actual,
         }
     }
+}
+
+/// Attempt to extend active paging files to cover a commit charge of `pages`.
+/// Must be called at `PASSIVE_LEVEL` with APCs enabled and no NK passive locks
+/// held. Returns `false` immediately without touching disk if the deficit
+/// exceeds the configured `max_pages` headroom across all paging files.
+pub(crate) fn grow_commit_for(pages: u64) -> bool {
+    if pages == 0 {
+        return true;
+    }
+    let Some(needed_total) = committed_pages().checked_add(pages) else {
+        return false;
+    };
+    let deficit = needed_total.saturating_sub(commit_limit());
+    if deficit == 0 {
+        return true;
+    }
+    if deficit > pagefile::max_growable_pages() {
+        return false;
+    }
+    pagefile::grow_for_commit(deficit)
+}
+
+/// Charge `pages` against the global commit limit, extending paging files at
+/// `PASSIVE_LEVEL` (with no passive locks held) and retrying up to 8 times if
+/// the current commit limit is exceeded.
+pub(crate) fn try_charge_commit_or_grow(pages: u64) -> bool {
+    const MAX_COMMIT_GROW_RETRIES: usize = 8;
+    if try_charge_commit(pages) {
+        return true;
+    }
+    for _ in 0..MAX_COMMIT_GROW_RETRIES {
+        if !grow_commit_for(pages) {
+            return false;
+        }
+        if try_charge_commit(pages) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Release `pages` previously charged via [`try_charge_commit`].
@@ -464,13 +509,32 @@ pub(crate) fn init(info: &BootInfo) -> Result<(), &'static str> {
     pfn::init(bitmap, layout.nframes)
 }
 
+fn alloc_frames_unzeroed_opt(count: usize, within: Option<&Within>) -> Option<Pa> {
+    if count == 1 && within.is_none() {
+        return pfn::take_single_cached().map(Pfn::pa);
+    }
+    let first = pfn::take(&mut pfn::lock(), PageCount::from_usize(count), within);
+    let pfn = match first {
+        Some(pfn) => pfn,
+        None => {
+            pfn::drain_frame_caches();
+            pfn::take(&mut pfn::lock(), PageCount::from_usize(count), within)?
+        }
+    };
+    Some(pfn.pa())
+}
+
 fn alloc_frames_opt(count: usize, within: Option<&Within>) -> Option<Pa> {
-    let pfn = pfn::take(&mut pfn::lock(), PageCount::from_usize(count), within)?;
-    let pa = pfn.pa();
+    let pa = alloc_frames_unzeroed_opt(count, within)?;
     // SAFETY: the allocator just gave us exclusive ownership of these
     // frames, and the direct map covers all RAM.
     unsafe { core::ptr::write_bytes(phys_to_virt(pa), 0, count * PAGE_SIZE) };
     Some(pa)
+}
+
+/// Allocate `count` contiguous, unzeroed frames. Contents are unspecified.
+pub(in crate::memory) fn alloc_frames_unzeroed(count: usize) -> Option<Pa> {
+    alloc_frames_unzeroed_opt(count, None)
 }
 
 /// Allocate `count` contiguous, zeroed frames. Returns the physical address.
@@ -529,7 +593,25 @@ pub(crate) fn direct_map_bytes() -> u64 {
 /// [`alloc_frames`] or [`alloc_frames_within`] with no remaining references,
 /// page-table mappings, or DMA accesses.
 pub(in crate::memory) unsafe fn free_frames(pa: Pa, count: usize) {
+    if count == 1 {
+        pfn::free_single_cached(pa.pfn());
+        return;
+    }
     pfn::give_back(&mut pfn::lock(), pa.pfn(), PageCount::from_usize(count));
+}
+
+/// Free a private, COW, or relocated-image user frame, releasing any retained
+/// clean paging-file swap slot tracked in `PfnDb` outside `pfn::lock()`.
+///
+/// # Safety
+/// `pa` must be an unmapped, no-longer-referenced single 4 KiB user frame.
+pub(in crate::memory) unsafe fn free_private_user_frame(pa: Pa) {
+    let slot = pfn::clear_private_user(pa.pfn());
+    // SAFETY: caller guarantees `pa` is an unmapped private user frame.
+    unsafe { free_frames(pa, 1) };
+    if let Some((pf_idx, pg_off)) = slot {
+        pagefile::free_slot(pf_idx, pg_off);
+    }
 }
 
 /// Uniquely owned single zeroed physical frame allocated from [`alloc_frames`].
@@ -552,6 +634,12 @@ impl OwnedFrame {
     /// Allocate one zeroed physical frame.
     pub(crate) fn alloc() -> Option<Self> {
         alloc_frames(1).map(|pa| Self { pa })
+    }
+
+    /// Allocate one unzeroed physical frame (for callers that immediately
+    /// overwrite all 4096 bytes, such as COW page copies).
+    pub(crate) fn alloc_unzeroed() -> Option<Self> {
+        alloc_frames_unzeroed(1).map(|pa| Self { pa })
     }
 
     /// Allocate one zeroed physical frame within `within`.
@@ -693,14 +781,14 @@ impl Drop for OwnedFrames {
 fn read_direct_u64(base: Pa, index: usize) -> u64 {
     let slot = phys_to_virt(base).cast::<u64>().wrapping_add(index);
     // SAFETY: caller bounds-checked `index` against its exclusively owned direct-mapped frame run.
-    unsafe { slot.read_volatile() }
+    unsafe { io::read_frame_u64(slot) }
 }
 
 #[inline]
 fn write_direct_u64(base: Pa, index: usize, value: u64) {
     let slot = phys_to_virt(base).cast::<u64>().wrapping_add(index);
     // SAFETY: caller bounds-checked `index` against its exclusively owned direct-mapped frame run.
-    unsafe { slot.write_volatile(value) };
+    unsafe { io::write_frame_u64(slot, value) };
 }
 
 /// RAII TLB shootdown accumulator over a contiguous bounding range `[lo, hi)`.
@@ -713,24 +801,43 @@ fn write_direct_u64(base: Pa, index: usize, value: u64) {
 pub(crate) struct TlbBatch {
     lo: u64,
     hi: u64,
+    root: Option<Pa>,
     enabled: bool,
 }
 
 impl TlbBatch {
-    /// Create an enabled TLB shootdown batch.
+    /// Create an enabled global (all-CPU) TLB shootdown batch for kernel VAs.
     #[inline]
     pub(crate) const fn new() -> Self {
         Self::conditional(true)
     }
 
-    /// Create a TLB shootdown batch that only flushes when `enabled` is true
-    /// (for address-space teardown paths where no processor is active in the
-    /// space).
+    /// Create an enabled per-address-space TLB shootdown batch targeting only
+    /// processors currently running `root`.
+    #[inline]
+    pub(crate) const fn for_space(root: Pa) -> Self {
+        Self::for_space_conditional(root, true)
+    }
+
+    /// Create a per-address-space TLB shootdown batch that only flushes when
+    /// `enabled` is true.
+    #[inline]
+    pub(crate) const fn for_space_conditional(root: Pa, enabled: bool) -> Self {
+        Self {
+            lo: u64::MAX,
+            hi: 0,
+            root: Some(root),
+            enabled,
+        }
+    }
+
+    /// Create a TLB shootdown batch that only flushes when `enabled` is true.
     #[inline]
     pub(crate) const fn conditional(enabled: bool) -> Self {
         Self {
             lo: u64::MAX,
             hi: 0,
+            root: None,
             enabled,
         }
     }
@@ -748,7 +855,10 @@ impl TlbBatch {
     pub(crate) fn flush(&mut self) {
         if self.enabled && self.hi > self.lo {
             let pages = crate::rt::usize_from_u64((self.hi - self.lo) / PAGE_SIZE as u64);
-            crate::arch::flush_tlb_range(self.lo, pages);
+            match self.root {
+                Some(root) => crate::arch::flush_tlb_range_in(root, self.lo, pages),
+                None => crate::arch::flush_tlb_range(self.lo, pages),
+            }
         }
         self.lo = u64::MAX;
         self.hi = 0;
@@ -779,9 +889,13 @@ pub(crate) fn physical_memory() -> (u64, u64, u64) {
 }
 
 pub(crate) fn free_frame_count() -> u64 {
-    pfn::lock()
-        .as_ref()
-        .map_or(0, |f| f.bitmap.free_frames().raw())
+    let mut g = pfn::lock();
+    let Some(f) = g.as_ref() else {
+        return 0;
+    };
+    let bm = f.bitmap.free_frames().raw();
+    let res = pfn::reserve_frame_count(&mut g);
+    bm + res + pfn::cached_frame_count()
 }
 
 /// Windows `PHYSICAL_MEMORY_RANGE` returned by [`MmGetPhysicalMemoryRanges`].

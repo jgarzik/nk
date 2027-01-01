@@ -1,0 +1,7 @@
+# Blocking on a wait while associated with an IoCompletion port fails to wake
+# another waiting remover when a concurrency slot becomes free.
+scenario: x86_64
+fails: ke.sync.audit
+file: kernel/io/completion.rs
+replace:     try_dispatch_waiter_locked(&mut q, iocp.concurrency)
+with:     let _ = (&mut q, iocp.concurrency); 0

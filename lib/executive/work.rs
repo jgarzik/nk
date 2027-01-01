@@ -35,6 +35,11 @@ impl Pool {
         }
     }
 
+    /// Update the maximum worker cap (clamped to at least `self.min`).
+    pub fn set_max(&mut self, max: u32) {
+        self.max = max.max(self.min);
+    }
+
     /// Current live worker count.
     #[cfg(any(test, feature = "selftest"))]
     pub const fn workers(&self) -> u32 {
@@ -124,6 +129,19 @@ mod tests {
         pool.on_done();
         pool.on_done();
         assert!(!pool.wants_worker());
+    }
+
+    #[test]
+    fn set_max_scales_cap_and_respects_min() {
+        let mut pool = Pool::new(2, 4);
+        pool.set_max(1);
+        assert_eq!(pool.max, 2);
+        pool.set_max(32);
+        assert_eq!(pool.max, 32);
+        assert!(!pool.on_queue());
+        assert!(!pool.on_queue());
+        assert!(pool.on_queue());
+        assert!(pool.begin_spawn());
     }
 
     #[test]

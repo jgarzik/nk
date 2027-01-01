@@ -129,22 +129,17 @@ pub(crate) unsafe extern "C" fn KeRemoveQueue(
     };
 
     // Fast path: only take `QUEUE_ATTACH_LOCK` on entry if this thread
-    // was previously active on a *different* queue.
-    let initial_q = thread::active_queue();
-    if !initial_q.is_null() && initial_q != queue {
-        let prev_woken = {
+    // was previously active on a *different* queue or external concurrency queue.
+    if thread::active_queue() != queue {
+        let prev_wake = {
             let mut attach = QUEUE_ATTACH_LOCK.lock();
-            let prev_q = thread::active_queue();
-            if !prev_q.is_null() && prev_q != queue {
-                // SAFETY: clearing active queue association under `QUEUE_ATTACH_LOCK`.
-                unsafe { thread::set_active_queue(&mut attach, core::ptr::null_mut()) };
-                // SAFETY: `QUEUE_ATTACH_LOCK` keeps `prev_q` live until released.
-                unsafe { release_active_slot_locked(prev_q) }
+            if thread::active_queue() != queue {
+                detach_current_except_locked(&mut attach, core::ptr::null_mut())
             } else {
-                object::Woken::none()
+                QueueWake::None
             }
         };
-        prev_woken.ready();
+        prev_wake.deliver();
     }
 
     loop {
@@ -173,14 +168,17 @@ pub(crate) unsafe extern "C" fn KeRemoveQueue(
             // SAFETY: caller guarantees `queue` is an initialized, live `KQUEUE`.
             let lock = unsafe { ObjectLock::take(header) };
             if thread::active_queue() == queue {
+                let held = thread::queue_slot_held(&attach);
                 // SAFETY: `lock` holds `ObjectLock` and `queue_link_ptr()` belongs to current thread.
                 unsafe { unlink_if_linked(thread::queue_link_ptr()) };
-                // SAFETY: `lock` holds `ObjectLock` on live `queue`.
-                let current = unsafe { cur_slot.read() }.saturating_sub(1);
-                // SAFETY: `lock` holds `ObjectLock` on live `queue`.
-                unsafe { cur_slot.write(current) };
+                if held {
+                    // SAFETY: `lock` holds `ObjectLock` on live `queue`.
+                    let current = unsafe { cur_slot.read() }.saturating_sub(1);
+                    // SAFETY: `lock` holds `ObjectLock` on live `queue`.
+                    unsafe { cur_slot.write(current) };
+                }
                 // SAFETY: updating current thread's active queue under `QUEUE_ATTACH_LOCK`.
-                unsafe { thread::set_active_queue(&mut attach, core::ptr::null_mut()) };
+                unsafe { thread::set_active_queue(&mut attach, core::ptr::null_mut(), false) };
             }
             // SAFETY: `lock` holds `ObjectLock` on live `queue`.
             let rundown = unsafe { is_rundown(queue) };
@@ -202,7 +200,7 @@ pub(crate) unsafe extern "C" fn KeRemoveQueue(
                     // SAFETY: `lock` holds `ObjectLock` and `queue_link_ptr()` is unlinked.
                     unsafe { push_tail(threads, thread::queue_link_ptr()) };
                     // SAFETY: updating current thread's active queue under `QUEUE_ATTACH_LOCK`.
-                    unsafe { thread::set_active_queue(&mut attach, queue) };
+                    unsafe { thread::set_active_queue(&mut attach, queue, true) };
                     (Step::Entry(e), object::Woken::none())
                 } else {
                     (Step::Wait, object::Woken::none())
@@ -235,7 +233,7 @@ pub(crate) unsafe extern "C" fn KeRemoveQueue(
             wait::wait_as(
                 Some(header),
                 step_timeout,
-                crate::syscall::capture::PreviousMode::from_raw(wait_mode),
+                crate::kcore::PreviousMode::from_raw(wait_mode),
                 wait_mode != KERNEL_MODE,
             )
         };

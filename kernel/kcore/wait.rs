@@ -33,11 +33,11 @@
 
 #![allow(non_snake_case)]
 
+pub(super) use super::PreviousMode;
 use super::object::{self, ObjectLock};
 use super::{dpc, irql, thread, time, timer};
 pub(super) use crate::arch;
 pub(super) use crate::lib::kcore::wait::MAXIMUM_WAIT_OBJECTS;
-pub(super) use crate::syscall::capture::PreviousMode;
 pub(super) use core::ffi::c_void;
 pub(super) use core::sync::atomic::{AtomicI32, AtomicU8, Ordering};
 pub(super) use nk_ntabi::ke::{
@@ -212,10 +212,7 @@ pub(super) unsafe fn interrupt_for_user_apc(target: *mut thread::Thread) -> bool
 /// # Safety
 /// `thread` is a live thread the caller holds a reference to; `mode`
 /// is a processor mode, 0 or 1.
-pub(crate) unsafe fn alert(
-    thread: *mut thread::Thread,
-    mode: crate::syscall::capture::PreviousMode,
-) -> bool {
+pub(crate) unsafe fn alert(thread: *mut thread::Thread, mode: PreviousMode) -> bool {
     let raw = mode.as_i8();
     // The thread's lock covers its alert state; a thread claimed asleep is
     // made ready after the lock is dropped, like any waiter.
@@ -274,7 +271,7 @@ pub(crate) unsafe fn wait(object: Option<*mut DISPATCHER_HEADER>, timeout: Optio
 pub(crate) unsafe fn wait_as(
     object: Option<*mut DISPATCHER_HEADER>,
     timeout: Option<i64>,
-    wait_mode: crate::syscall::capture::PreviousMode,
+    wait_mode: PreviousMode,
     alertable: bool,
 ) -> u32 {
     let blocks = thread::CurrentThread::running_any_context().wait_block(0);
@@ -307,7 +304,7 @@ pub(crate) unsafe fn wait_objects(
     all: bool,
     timeout: Option<i64>,
     blocks: *mut KWAIT_BLOCK,
-    alert: Option<crate::syscall::capture::PreviousMode>,
+    alert: Option<PreviousMode>,
 ) -> u32 {
     // SAFETY: per the contract.
     unsafe {
@@ -330,7 +327,7 @@ pub(crate) unsafe fn wait_objects(
 /// `me` is the live running thread; every element of `locks` is `Some` and
 /// available for `me`.
 unsafe fn satisfy_wait_all(
-    register: &crate::lib::kcore::WaitRegister,
+    register: &crate::lib::kcore::ThreadState,
     locks: &[Option<ObjectLock>],
     me: *mut thread::Thread,
 ) {
@@ -348,6 +345,37 @@ unsafe fn satisfy_wait_all(
             let _ = unsafe { lock.take_object(object::TakeReason::Waiter(me, &claim)) };
         }
     }
+}
+
+/// Wait on `event` inside `Thread::wait_for_irp_completion` without re-entering
+/// the IRP completion drain check.
+///
+/// # Safety
+/// `event` must be a live initialized `KEVENT` and IRQL must be `< DISPATCH_LEVEL`.
+pub(super) unsafe fn wait_irp_drain(event: *mut KEVENT) {
+    let header = event
+        .wrapping_byte_add(core::mem::offset_of!(KEVENT, Header))
+        .cast::<DISPATCHER_HEADER>();
+    let mut block = core::mem::MaybeUninit::<KWAIT_BLOCK>::zeroed();
+    let block_ptr = block.as_mut_ptr();
+    let state_slot = block_ptr
+        .wrapping_byte_add(core::mem::offset_of!(KWAIT_BLOCK, BlockState))
+        .cast::<u8>();
+    // SAFETY: `block_ptr` points to zeroed stack storage for one `KWAIT_BLOCK`.
+    unsafe { state_slot.write(WAIT_BLOCK_INACTIVE) };
+    // SAFETY: `header` is live, `block_ptr` is exclusively owned on this stack,
+    // and caller guarantees IRQL < DISPATCH_LEVEL.
+    let _ = unsafe {
+        wait_objects_inner(
+            &[header],
+            false,
+            None,
+            block_ptr,
+            PreviousMode::Kernel,
+            false,
+            false,
+        )
+    };
 }
 
 /// Wait on several objects in explicit `wait_mode` (`KERNEL_MODE` or
@@ -376,6 +404,26 @@ pub(crate) unsafe fn wait_objects_as(
     blocks: *mut KWAIT_BLOCK,
     wait_mode: PreviousMode,
     alertable: bool,
+) -> u32 {
+    // SAFETY: forwarded directly with caller's invariants.
+    unsafe { wait_objects_inner(objects, all, timeout, blocks, wait_mode, alertable, true) }
+}
+
+/// Core implementation of [`wait_objects_as`]; when `check_irp_drain` is `true`,
+/// blocking waits at `< DISPATCH_LEVEL` serialize behind any active cross-CPU
+/// IRP completion targeting one of `objects` and deliver pending kernel APCs at
+/// `PASSIVE_LEVEL` before returning.
+///
+/// # Safety
+/// Same as [`wait_objects_as`].
+unsafe fn wait_objects_inner(
+    objects: &[*mut DISPATCHER_HEADER],
+    all: bool,
+    timeout: Option<i64>,
+    blocks: *mut KWAIT_BLOCK,
+    wait_mode: PreviousMode,
+    alertable: bool,
+    check_irp_drain: bool,
 ) -> u32 {
     let alert = alertable.then_some(wait_mode);
     let old = irql::current();
@@ -524,7 +572,12 @@ pub(crate) unsafe fn wait_objects_as(
             }
         }
 
-        thread::sleep();
+        if register.status().is_none() {
+            let _queue_block = super::queue::BlockGuard::enter();
+            thread::sleep();
+        } else {
+            thread::sleep();
+        }
 
         let status = register
             .status()
@@ -574,6 +627,12 @@ pub(crate) unsafe fn wait_objects_as(
     // SAFETY: `me` is the running thread.
     unsafe { thread::set_wait_status(me, status) };
     irql::lower(old);
+    if check_irp_drain && old < irql::DISPATCH_LEVEL && deadline != Some(0) {
+        cur.wait_for_irp_completion(objects);
+        if old == irql::PASSIVE_LEVEL {
+            super::apc::deliver_if_pending();
+        }
+    }
     status
 }
 
@@ -752,7 +811,7 @@ impl Event {
     pub(crate) fn wait_as(
         self: core::pin::Pin<&Self>,
         timeout: Option<i64>,
-        wait_mode: crate::syscall::capture::PreviousMode,
+        wait_mode: PreviousMode,
         alertable: bool,
     ) -> u32 {
         // SAFETY: `self` is a pinned, initialized `Event` that stays live for
@@ -1114,11 +1173,7 @@ pub(crate) unsafe fn try_release_semaphore(
 /// for `interval` (negative = relative 100 ns units from now, positive =
 /// absolute system time). Returns `STATUS_SUCCESS` when the interval elapses,
 /// or the alert/APC status if woken early.
-pub(crate) fn delay_as(
-    wait_mode: crate::syscall::capture::PreviousMode,
-    alertable: bool,
-    interval: i64,
-) -> i32 {
+pub(crate) fn delay_as(wait_mode: PreviousMode, alertable: bool, interval: i64) -> i32 {
     // SAFETY: no dispatcher object is waited on.
     let status = unsafe { wait_as(None, Some(interval), wait_mode, alertable) };
     if status == STATUS_TIMEOUT {
@@ -1132,11 +1187,7 @@ pub(crate) fn delay_as(
 /// 100 ns units from now, positive = absolute system time).
 #[inline]
 pub(crate) fn delay(interval_100ns: i64) {
-    let _ = delay_as(
-        crate::syscall::capture::PreviousMode::Kernel,
-        false,
-        interval_100ns,
-    );
+    let _ = delay_as(PreviousMode::Kernel, false, interval_100ns);
 }
 
 // ---- tests --------------------------------------------------------------
@@ -1546,7 +1597,7 @@ mod embedded_tests {
             wait_as(
                 Some(event.ptr().cast()),
                 due,
-                crate::syscall::capture::PreviousMode::from_raw(mode),
+                PreviousMode::from_raw(mode),
                 true,
             )
         }
@@ -1913,7 +1964,7 @@ mod embedded_tests {
         while time::interrupt_time() < until {
             for _ in 0..50 {
                 // SAFETY: a thread this test holds a reference to.
-                if !unsafe { alert(target, crate::syscall::capture::PreviousMode::Kernel) } {
+                if !unsafe { alert(target, PreviousMode::Kernel) } {
                     took += 1;
                 }
                 core::hint::spin_loop();
@@ -2156,7 +2207,7 @@ mod embedded_tests {
         init_events();
         set_event(0);
         set_event(1);
-        let reg = crate::lib::kcore::WaitRegister::new();
+        let reg = crate::lib::kcore::ThreadState::new();
         reg.begin();
         let _ = reg.claim_self(STATUS_KERNEL_APC);
         let objs: [*mut DISPATCHER_HEADER; 2] = [EVENTS[0].ptr().cast(), EVENTS[1].ptr().cast()];

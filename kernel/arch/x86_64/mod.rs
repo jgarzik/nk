@@ -133,7 +133,7 @@ pub(crate) use apic::{
     TEST_HIGH, TEST_LOW, TEST_STRAY, disable_interrupts, enable_interrupts,
     init as interrupts_init, interrupt_enable, self_interrupt,
 };
-pub(super) use apic::{interrupts_off_raw, interrupts_restore_raw};
+pub(super) use apic::{interrupts_off_raw, interrupts_restore_raw, with_interrupts_enabled_raw};
 
 pub(crate) use cpu::{
     current_thread, irql, pcr, percpu, percpu_of, prepare as cpu_prepare, raise_irql, set_irql,
@@ -478,9 +478,15 @@ pub(crate) fn current_address_space() -> super::PageTableRoot {
 /// `root` must name a live PML4 whose high half (`256..512`) matches `SYSTEM_CR3`.
 pub(crate) unsafe fn switch_address_space(root: super::PageTableRoot) {
     let pa = root.pa();
+    let cpu = crate::kcore::pcr::current_processor() as usize;
     if pt_root() != pa {
+        crate::kcore::ipi::begin_root_switch(cpu, pa.raw());
         // SAFETY: per caller contract.
         unsafe { core::arch::asm!("mov cr3, {}", in(reg) pa.raw(), options(nostack)) };
+        crate::kcore::ipi::finish_root_switch(cpu, pa.raw());
+    } else {
+        crate::kcore::ipi::begin_root_switch(cpu, pa.raw());
+        crate::kcore::ipi::finish_root_switch(cpu, pa.raw());
     }
 }
 
@@ -538,20 +544,8 @@ pub(crate) unsafe fn set_session_pdpt(
     // slot 498 is reserved exclusively for per-session mappings and aligned to 8 bytes.
     let slot_atomic = unsafe { core::sync::atomic::AtomicU64::from_ptr(slot) };
     slot_atomic.store(entry, core::sync::atomic::Ordering::Release);
-    crate::kcore::ipi::call_all(flush_if_cr3_local, crate::rt::usize_from_u64(pa.raw()));
-}
-
-fn flush_if_cr3_local(target_root: usize) {
-    if pt_root().raw() == target_root as u64 {
-        flush_tlb_all_local();
-    }
-}
-
-/// Flush all non-global TLB entries on the current CPU by reloading `CR3`.
-fn flush_tlb_all_local() {
-    let root = pt_root();
-    // SAFETY: reloading the current valid CR3 only invalidates non-global TLB entries.
-    unsafe { core::arch::asm!("mov cr3, {}", in(reg) root.raw(), options(nostack)) };
+    // Shoot down only CPUs currently running `root` with a CR3 reload (non-global flush).
+    flush_tlb_range_in(pa, 0, USER_FULL_TLB_FLUSH_THRESHOLD + 1);
 }
 
 /// Write back and invalidate all data cache lines covering mapped pages in
@@ -682,48 +676,94 @@ pub(crate) fn pt_root() -> crate::lib::memory::Pa {
     crate::lib::memory::Pa::new(cr3 & 0x000F_FFFF_FFFF_F000)
 }
 
-/// Drop any cached translation for the page at `va`, on every processor:
-/// each has to be asked.
+/// Drop any cached translation for the page at `va`, on every processor,
+/// through the lock-free per-CPU TLB shootdown mailboxes.
 pub(crate) fn flush_tlb_page(va: u64) {
     if crate::kcore::smp::online_count() <= 1 {
         flush_local(crate::rt::usize_from_u64(va));
         return;
     }
-    crate::kcore::ipi::call_all(flush_local, crate::rt::usize_from_u64(va));
+    crate::kcore::ipi::shootdown_tlb(crate::kcore::smp::online_set(), va, 1);
 }
 
-/// Above this many pages, a full TLB shootdown is faster than looping `invlpg`
-/// (and avoids multi-second IPI stalls on sparse multi-VAD trim ranges).
-const FULL_TLB_FLUSH_THRESHOLD: usize = 32;
+/// Drop any cached translation for user page `va` in address space `root`,
+/// shooting down only processors currently executing in `root`.
+pub(crate) fn flush_tlb_page_in(root: crate::lib::memory::Pa, va: u64) {
+    flush_tlb_range_in(root, va, 1);
+}
+
+/// Above this many user pages, reload `CR3` (preserving global kernel entries
+/// via `CR4.PGE`) instead of looping `invlpg`.
+const USER_FULL_TLB_FLUSH_THRESHOLD: usize = 32;
+/// Above this many kernel pages, toggle `CR4.PGE` to flush global entries.
+/// Set above `SUBSECTION_PAGES` (64) so 256 KiB system-cache view unmaps use
+/// targeted `invlpg` instead of wiping global kernel TLBs on every CPU.
+const KERNEL_FULL_TLB_FLUSH_THRESHOLD: usize = 128;
+
+// ATOMIC(stat): cumulative CR4.PGE global TLB flushes performed on x86-64
+static GLOBAL_PGE_FLUSHES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Cumulative count of `CR4.PGE` global TLB flushes on this machine.
+#[allow(dead_code, reason = "diagnostic counter queried by testhooks")]
+#[inline]
+pub(crate) fn global_pge_flush_count() -> u64 {
+    GLOBAL_PGE_FLUSHES.load(core::sync::atomic::Ordering::Relaxed)
+}
 
 /// Drop any cached translation for the `pages` pages at `va`, on every
-/// processor, with one request to each.
+/// processor, through the lock-free per-CPU TLB shootdown mailboxes.
 pub(crate) fn flush_tlb_range(va: u64, pages: usize) {
     if pages == 0 {
         return;
     }
-    if pages == 1 {
-        flush_tlb_page(va);
-        return;
-    }
-    let range = [va, pages as u64];
     if crate::kcore::smp::online_count() <= 1 {
-        flush_range_local(&range);
+        flush_tlb_range_local(va, pages);
         return;
     }
-    crate::kcore::ipi::call_ref(crate::kcore::smp::online_set(), &range, flush_range_local);
+    crate::kcore::ipi::shootdown_tlb(crate::kcore::smp::online_set(), va, pages);
 }
 
-fn flush_range_local(&[va, pages]: &[u64; 2]) {
-    if crate::rt::usize_from_u64(pages) > FULL_TLB_FLUSH_THRESHOLD {
+/// Drop any cached translation for `[va, va + pages * 4 KiB)` in user address
+/// space `root`, targeting only processors currently running `root` (skipping
+/// remote IPIs altogether for single-CPU or inactive spaces).
+pub(crate) fn flush_tlb_range_in(root: crate::lib::memory::Pa, va: u64, pages: usize) {
+    if pages == 0 {
+        return;
+    }
+    if crate::kcore::smp::online_count() <= 1 {
+        if pt_root() == root {
+            flush_tlb_range_local(va, pages);
+        }
+        return;
+    }
+    // SeqCst: pairs with `ipi::begin_root_switch`'s `SeqCst` store before `mov cr3`.
+    core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+    let targets = crate::kcore::ipi::active_cpus_for_root(root.raw());
+    if targets.is_empty() {
+        return;
+    }
+    crate::kcore::ipi::shootdown_tlb(targets, va, pages);
+}
+
+/// Flush `[va, va + pages * 4 KiB)` on the current processor only.
+pub(crate) fn flush_tlb_range_local(va: u64, pages: usize) {
+    if pages == 0 {
+        return;
+    }
+    let is_user_range = va < 0x8000_0000_0000_0000
+        && va
+            .checked_add((pages as u64).saturating_mul(4096))
+            .is_some_and(|end| end <= 0x8000_0000_0000_0000);
+    let threshold = if is_user_range {
+        USER_FULL_TLB_FLUSH_THRESHOLD
+    } else {
+        KERNEL_FULL_TLB_FLUSH_THRESHOLD
+    };
+    if pages > threshold {
         // Low-half user addresses have `PTE.G` clear, so a CR3 reload flushes
         // them all in one shot. High-half kernel addresses have `PTE.G` set
         // (with `CR4.PGE`), so toggling `CR4.PGE` flushes global entries too.
-        if va < 0x8000_0000_0000_0000
-            && va
-                .checked_add(pages.saturating_mul(4096))
-                .is_some_and(|end| end <= 0x8000_0000_0000_0000)
-        {
+        if is_user_range {
             // SAFETY: reloading the current CR3 only discards non-global TLBs.
             unsafe {
                 core::arch::asm!(
@@ -734,6 +774,7 @@ fn flush_range_local(&[va, pages]: &[u64; 2]) {
                 );
             }
         } else {
+            GLOBAL_PGE_FLUSHES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
             let _irq = super::InterruptsOff::new();
             // SAFETY: toggling CR4.PGE (bit 7) off and back on with interrupts
             // masked discards all global and non-global TLBs without racing an
@@ -753,7 +794,7 @@ fn flush_range_local(&[va, pages]: &[u64; 2]) {
         }
         return;
     }
-    for page in 0..pages {
+    for page in 0..pages as u64 {
         flush_local(crate::rt::usize_from_u64(
             va.wrapping_add(page.wrapping_mul(4096)),
         ));

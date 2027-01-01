@@ -398,6 +398,7 @@ fn resolve_inner(
     mode: Mode,
 ) -> Result<Got, NTSTATUS> {
     let mut block: Option<InPageOwned> = None;
+    let mut zero_frame: Option<super::OwnedFrame> = None;
     let result = loop {
         let mut g = pfn::lock();
         let a = crate::arch::pt_arch();
@@ -448,12 +449,21 @@ fn resolve_inner(
             }
             Proto::Subsection(_) => match mode {
                 Mode::NoIo => break Ok(Got::NeedsIo),
+                Mode::NoRead if zero_frame.is_none() => {
+                    drop(g);
+                    // Allocate and zero the 4 KiB frame OUTSIDE `pfn::lock()`.
+                    let Some(fresh) = super::OwnedFrame::alloc() else {
+                        break Err(STATUS_INSUFFICIENT_RESOURCES);
+                    };
+                    zero_frame = Some(fresh);
+                }
                 Mode::NoRead => {
                     let view = match target {
                         ResolveTarget::CacheView(v) => Some(v),
                         _ => None,
                     };
-                    break zero_fill(&mut g, ss_ref, index, view);
+                    let taken = zero_frame.take().expect("OwnedFrame allocated above");
+                    break zero_fill(&mut g, ss_ref, index, view, taken);
                 }
                 Mode::FaultIn if block.is_none() => {
                     drop(g);
@@ -473,6 +483,7 @@ fn resolve_inner(
             )),
         }
     };
+    drop(zero_frame);
     drop(block);
     section::reap();
     result
@@ -523,19 +534,20 @@ fn take_frame(g: &mut Guard) -> Option<Pfn> {
     pfn::take(g, PageCount::ONE, None)
 }
 
-/// A page in the file only becomes a zeroed frame, mapped at `view`.
+/// Install an already-zeroed frame (allocated and cleared outside `pfn::lock()`)
+/// into `ss.protos[index]` and `view`.
 fn zero_fill(
     g: &mut Guard,
     ss: &Subsection,
     index: usize,
     view: Option<&AtomicU64>,
+    owned: super::OwnedFrame,
 ) -> Result<Got, NTSTATUS> {
     let Some(view) = view else {
         crate::debug::bugcheck(format_args!("mm: a page is zero-filled with no view"));
     };
-    let frame = take_frame(g).ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
-    // SAFETY: the frame is ours; the direct map covers it.
-    unsafe { core::ptr::write_bytes(phys_to_virt(frame.pa()), 0, PAGE_SIZE) };
+    let frame = owned.pfn();
+    let _ = owned.into_pa();
     let proto = &ss.protos[index];
     let original = proto.read(g);
     // SAFETY: `proto` is a live prototype PTE inside `ss`, whose `original`

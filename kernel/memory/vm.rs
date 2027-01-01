@@ -7,7 +7,7 @@
 #![allow(non_snake_case)]
 
 pub(super) use super::space::{AddressSpace, AddressSpaceInner, valid_user_pte};
-pub(super) use super::{OwnedFrame, PAGE_SIZE, Pa, free_frames, phys_to_virt};
+pub(super) use super::{OwnedFrame, PAGE_SIZE, Pa, phys_to_virt};
 pub(super) use crate::arch;
 pub(super) use crate::kcore::thread;
 pub(super) use crate::lib::memory::protect::{
@@ -383,19 +383,20 @@ fn protect_one_page(
         let (swapped, flushed) = inner
             .replace_pte_bbm(va, new_entry)
             .ok_or(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES))?;
-        if vad.write_watch && arch_pt.dirty(swapped) {
-            inner.record_write_watch(vad.start, va);
-        }
-        if arch_pt.dirty(swapped)
-            && matches!(
+        if arch_pt.dirty(swapped) {
+            super::pfn::discard_private_swap_slot(pa.pfn());
+            if vad.write_watch {
+                inner.record_write_watch(vad.start, va);
+            }
+            if matches!(
                 vad.kind,
                 VadKind::Mapped {
                     share_write: true,
                     ..
                 }
-            )
-        {
-            super::pfn::mark_modified_if_prototype(pa.pfn());
+            ) {
+                super::pfn::mark_modified_if_prototype(pa.pfn());
+            }
         }
         Ok((mm_to_win32(old_mm), !flushed))
     } else {
@@ -526,6 +527,9 @@ fn allocate_vm(
     if (alloc_type & !valid_flags) != 0 {
         return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER_5));
     }
+    if (alloc_type & MEM_LARGE_PAGES) != 0 {
+        return Err(nk_ntabi::nt_err!(STATUS_NOT_SUPPORTED));
+    }
     let do_reserve = (alloc_type & MEM_RESERVE) != 0;
     let do_commit = (alloc_type & MEM_COMMIT) != 0;
     let do_reset = (alloc_type & MEM_RESET) != 0;
@@ -554,286 +558,308 @@ fn allocate_vm(
         alignment
     };
 
-    // Declared before `inner` so Rust's LIFO drop order always releases
-    // `space.lock()` before dropping any retained section reference.
-    let mut _held_sec_ref: Option<crate::object::object::ObRef<super::section::Section>> = None;
-    let mut inner = space.lock();
-    if inner.is_closing() {
-        return Err(nk_ntabi::nt_err!(STATUS_PROCESS_IS_TERMINATING));
-    }
+    const MAX_COMMIT_GROW_RETRIES: usize = 8;
+    for _ in 0..MAX_COMMIT_GROW_RETRIES {
+        // Declared before `inner` so Rust's LIFO drop order always releases
+        // `space.lock()` before dropping any retained section reference.
+        let mut _held_sec_ref: Option<crate::object::object::ObRef<super::section::Section>> = None;
+        let mut inner = space.lock();
+        if inner.is_closing() {
+            return Err(nk_ntabi::nt_err!(STATUS_PROCESS_IS_TERMINATING));
+        }
 
-    if do_reset {
-        if req_base == 0 {
-            return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER_2));
-        }
-        let start = page_down(req_base);
-        let end = page_up(
-            req_base
-                .checked_add(req_size)
-                .ok_or(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER_4))?,
-        )
-        .ok_or(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER_4))?;
-        let Some(vad) = inner.vad_containing(start) else {
-            return Err(nk_ntabi::nt_err!(STATUS_MEMORY_NOT_ALLOCATED));
-        };
-        if end > vad.end {
-            return Err(nk_ntabi::nt_err!(STATUS_MEMORY_NOT_ALLOCATED));
-        }
-        return Ok((start, end - start));
-    }
-
-    // Commit-only on an already-reserved VAD (when `req_base != 0` and `!do_reserve`).
-    if do_commit && !do_reserve && req_base != 0 {
-        let start = page_down(req_base);
-        let end = page_up(
-            req_base
-                .checked_add(req_size)
-                .ok_or(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER_4))?,
-        )
-        .ok_or(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER_4))?;
-        if start < MIN_USER_VA || end > USER_PROBE_VA || start >= end {
-            return Err(nk_ntabi::nt_err!(STATUS_CONFLICTING_ADDRESSES));
-        }
-        let Some(&vad) = inner.vad_containing(start) else {
-            return Err(nk_ntabi::nt_err!(STATUS_CONFLICTING_ADDRESSES));
-        };
-        if end > vad.end {
-            return Err(nk_ntabi::nt_err!(STATUS_CONFLICTING_ADDRESSES));
-        }
-        // Reject `MEM_COMMIT` on image views and non-`SEC_RESERVE` mapped views (`M-14`).
-        // For `SEC_RESERVE` pagefile views, commit the backing section pages
-        // *outside* `space.lock()` so disk paging I/O and `section::reap()`
-        // never run while holding `PassiveRank::AddressSpace`.
-        if let VadKind::Mapped {
-            offset, is_image, ..
-        } = vad.kind
-        {
-            let Some(sec_ref) = inner.section_ref_of(vad.start) else {
-                return Err(nk_ntabi::nt_err!(STATUS_CONFLICTING_ADDRESSES));
+        if do_reset {
+            if req_base == 0 {
+                return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER_2));
+            }
+            let start = page_down(req_base);
+            let end = page_up(
+                req_base
+                    .checked_add(req_size)
+                    .ok_or(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER_4))?,
+            )
+            .ok_or(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER_4))?;
+            let Some(vad) = inner.vad_containing(start) else {
+                return Err(nk_ntabi::nt_err!(STATUS_MEMORY_NOT_ALLOCATED));
             };
-            if is_image || !super::view::is_reserve_section(&sec_ref) {
-                drop(inner);
-                drop(sec_ref);
-                return Err(nk_ntabi::nt_err!(STATUS_CONFLICTING_ADDRESSES));
+            if end > vad.end {
+                return Err(nk_ntabi::nt_err!(STATUS_MEMORY_NOT_ALLOCATED));
             }
-            let vad_start = vad.start;
-            let vad_end = vad.end;
-            let vad_gen = vad.generation;
-            drop(inner);
-            let mut commit_va = start;
-            while commit_va < end {
-                let sec_page = (offset + (commit_va - vad_start)) / PAGE_SIZE as u64;
-                match super::view::section_commit_page(&sec_ref, sec_page) {
-                    Ok(()) => {}
-                    Err(e) if e == nk_ntabi::nt_err!(STATUS_NOT_SUPPORTED) => {}
-                    Err(st) => {
-                        drop(sec_ref);
-                        return Err(st);
-                    }
-                }
-                commit_va += PAGE_SIZE as u64;
-            }
-            // Keep `sec_ref` alive across `space.lock()` so `has_same_section`
-            // compares live `ObRef` identity (`ObRef::ptr_eq`) with no ABA on
-            // recycled section addresses. `_held_sec_ref` drops after `inner`.
-            let held = _held_sec_ref.insert(sec_ref);
-            inner = space.lock();
-            if inner.is_closing() {
-                return Err(nk_ntabi::nt_err!(STATUS_PROCESS_IS_TERMINATING));
-            }
-            let Some(&rechecked) = inner.vad_containing(start) else {
-                return Err(nk_ntabi::nt_err!(STATUS_CONFLICTING_ADDRESSES));
-            };
-            if end > rechecked.end
-                || rechecked.start != vad_start
-                || rechecked.end != vad_end
-                || rechecked.generation != vad_gen
-                || !matches!(
-                    rechecked.kind,
-                    VadKind::Mapped {
-                        offset: o,
-                        is_image: false,
-                        ..
-                    } if o == offset
-                )
-                || !inner.has_same_section(rechecked.start, held)
-            {
-                return Err(nk_ntabi::nt_err!(STATUS_CONFLICTING_ADDRESSES));
-            }
-        }
-        let Some(&vad) = inner.vad_containing(start) else {
-            return Err(nk_ntabi::nt_err!(STATUS_CONFLICTING_ADDRESSES));
-        };
-        let total_pages = (end - start) / PAGE_SIZE as u64;
-        // O(1) lazy whole-VAD commit when committing an entire untouched reserved private VAD.
-        if matches!(vad.kind, VadKind::Private)
-            && !vad.default_committed
-            && vad.committed_pages == 0
-            && start == vad.start
-            && end == vad.end
-        {
-            if !inner.try_charge_commit(total_pages) {
-                return Err(nk_ntabi::nt_err!(STATUS_COMMITMENT_LIMIT));
-            }
-            inner.commit_whole_vad(start, protect, total_pages);
             return Ok((start, end - start));
         }
 
-        // Charge global commit BEFORE allocating any intermediate page tables (`M-01`).
-        let to_charge = if matches!(vad.kind, VadKind::Private) {
-            let already = count_committed_in_vad(&inner, vad, start, end);
-            total_pages.saturating_sub(already)
-        } else {
-            0
-        };
-        if to_charge > 0 && !inner.try_charge_commit(to_charge) {
-            return Err(nk_ntabi::nt_err!(STATUS_COMMITMENT_LIMIT));
-        }
-
-        // Pre-allocate intermediate page tables for `[start, end)` before
-        // mutating any leaf PTE so an OOM cannot leave a partial commit or
-        // wipe already-committed resident pages.
-        let mut pt_va = start;
-        while pt_va < end {
-            if inner.ensure_pt(pt_va).is_err() {
-                inner.uncharge_commit(to_charge);
-                inner.prune_empty_tables(start, pt_va, false);
-                return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
+        // Commit-only on an already-reserved VAD (when `req_base != 0` and `!do_reserve`).
+        if do_commit && !do_reserve && req_base != 0 {
+            let start = page_down(req_base);
+            let end = page_up(
+                req_base
+                    .checked_add(req_size)
+                    .ok_or(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER_4))?,
+            )
+            .ok_or(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER_4))?;
+            if start < MIN_USER_VA || end > USER_PROBE_VA || start >= end {
+                return Err(nk_ntabi::nt_err!(STATUS_CONFLICTING_ADDRESSES));
             }
-            let next_pt = (pt_va & !0x1F_FFFF).saturating_add(0x20_0000);
-            pt_va = next_pt.min(end);
-        }
-        let mut newly_committed = 0u64;
-        let mut flushed = false;
-        let mut va = start;
-        while va < end {
-            let raw = inner.read_pte(va);
-            if !is_page_committed(vad, raw) {
-                let sw_pte = match vad.kind {
-                    VadKind::Private => UserSwPte::DemandZero { mm_prot }.encode(),
-                    VadKind::Mapped { .. } => UserSwPte::Prototype {
-                        proto_va: 0,
-                        mm_prot,
-                    }
-                    .encode(),
+            let Some(&vad) = inner.vad_containing(start) else {
+                return Err(nk_ntabi::nt_err!(STATUS_CONFLICTING_ADDRESSES));
+            };
+            if end > vad.end {
+                return Err(nk_ntabi::nt_err!(STATUS_CONFLICTING_ADDRESSES));
+            }
+            // Reject `MEM_COMMIT` on image views and non-`SEC_RESERVE` mapped views (`M-14`).
+            // For `SEC_RESERVE` pagefile views, commit the backing section pages
+            // *outside* `space.lock()` so disk paging I/O and `section::reap()`
+            // never run while holding `PassiveRank::AddressSpace`.
+            if let VadKind::Mapped {
+                offset, is_image, ..
+            } = vad.kind
+            {
+                let Some(sec_ref) = inner.section_ref_of(vad.start) else {
+                    return Err(nk_ntabi::nt_err!(STATUS_CONFLICTING_ADDRESSES));
                 };
-                if inner.write_pte(va, sw_pte).is_err() {
-                    inner.uncharge_commit(to_charge.saturating_sub(newly_committed));
-                    inner.add_vad_committed_pages(start, newly_committed);
-                    if flushed && va > start {
-                        arch::flush_tlb_range(
-                            start,
-                            crate::rt::usize_from_u64((va - start) / PAGE_SIZE as u64),
-                        );
+                if is_image || !super::view::is_reserve_section(&sec_ref) {
+                    drop(inner);
+                    drop(sec_ref);
+                    return Err(nk_ntabi::nt_err!(STATUS_CONFLICTING_ADDRESSES));
+                }
+                let vad_start = vad.start;
+                let vad_end = vad.end;
+                let vad_gen = vad.generation;
+                drop(inner);
+                let mut commit_va = start;
+                while commit_va < end {
+                    let sec_page = (offset + (commit_va - vad_start)) / PAGE_SIZE as u64;
+                    match super::view::section_commit_page(&sec_ref, sec_page) {
+                        Ok(()) => {}
+                        Err(e) if e == nk_ntabi::nt_err!(STATUS_NOT_SUPPORTED) => {}
+                        Err(st) => {
+                            drop(sec_ref);
+                            return Err(st);
+                        }
                     }
+                    commit_va += PAGE_SIZE as u64;
+                }
+                // Keep `sec_ref` alive across `space.lock()` so `has_same_section`
+                // compares live `ObRef` identity (`ObRef::ptr_eq`) with no ABA on
+                // recycled section addresses. `_held_sec_ref` drops after `inner`.
+                let held = _held_sec_ref.insert(sec_ref);
+                inner = space.lock();
+                if inner.is_closing() {
+                    return Err(nk_ntabi::nt_err!(STATUS_PROCESS_IS_TERMINATING));
+                }
+                let Some(&rechecked) = inner.vad_containing(start) else {
+                    return Err(nk_ntabi::nt_err!(STATUS_CONFLICTING_ADDRESSES));
+                };
+                if end > rechecked.end
+                    || rechecked.start != vad_start
+                    || rechecked.end != vad_end
+                    || rechecked.generation != vad_gen
+                    || !matches!(
+                        rechecked.kind,
+                        VadKind::Mapped {
+                            offset: o,
+                            is_image: false,
+                            ..
+                        } if o == offset
+                    )
+                    || !inner.has_same_section(rechecked.start, held)
+                {
+                    return Err(nk_ntabi::nt_err!(STATUS_CONFLICTING_ADDRESSES));
+                }
+            }
+            let Some(&vad) = inner.vad_containing(start) else {
+                return Err(nk_ntabi::nt_err!(STATUS_CONFLICTING_ADDRESSES));
+            };
+            let total_pages = (end - start) / PAGE_SIZE as u64;
+            // O(1) lazy whole-VAD commit when committing an entire untouched reserved private VAD.
+            if matches!(vad.kind, VadKind::Private)
+                && !vad.default_committed
+                && vad.committed_pages == 0
+                && start == vad.start
+                && end == vad.end
+            {
+                if !inner.try_charge_commit(total_pages) {
+                    drop(inner);
+                    drop(_held_sec_ref);
+                    if super::grow_commit_for(total_pages) {
+                        continue;
+                    }
+                    return Err(nk_ntabi::nt_err!(STATUS_COMMITMENT_LIMIT));
+                }
+                inner.commit_whole_vad(start, protect, total_pages);
+                return Ok((start, end - start));
+            }
+
+            // Charge global commit BEFORE allocating any intermediate page tables (`M-01`).
+            let to_charge = if matches!(vad.kind, VadKind::Private) {
+                let already = count_committed_in_vad(&inner, vad, start, end);
+                total_pages.saturating_sub(already)
+            } else {
+                0
+            };
+            if to_charge > 0 && !inner.try_charge_commit(to_charge) {
+                drop(inner);
+                drop(_held_sec_ref);
+                if super::grow_commit_for(to_charge) {
+                    continue;
+                }
+                return Err(nk_ntabi::nt_err!(STATUS_COMMITMENT_LIMIT));
+            }
+
+            // Pre-allocate intermediate page tables for `[start, end)` before
+            // mutating any leaf PTE so an OOM cannot leave a partial commit or
+            // wipe already-committed resident pages.
+            let mut pt_va = start;
+            while pt_va < end {
+                if inner.ensure_pt(pt_va).is_err() {
+                    inner.uncharge_commit(to_charge);
+                    inner.prune_empty_tables(start, pt_va, false);
                     return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
                 }
-                newly_committed += 1;
-            } else {
-                // Already committed: Windows updates its protection to `protect`.
-                match protect_one_page(&mut inner, vad, va, mm_prot) {
-                    Ok((_, need_flush)) => flushed |= need_flush,
-                    Err(st) => {
+                let next_pt = (pt_va & !0x1F_FFFF).saturating_add(0x20_0000);
+                pt_va = next_pt.min(end);
+            }
+            let mut newly_committed = 0u64;
+            let mut flushed = false;
+            let mut va = start;
+            while va < end {
+                let raw = inner.read_pte(va);
+                if !is_page_committed(vad, raw) {
+                    let sw_pte = match vad.kind {
+                        VadKind::Private => UserSwPte::DemandZero { mm_prot }.encode(),
+                        VadKind::Mapped { .. } => UserSwPte::Prototype {
+                            proto_va: 0,
+                            mm_prot,
+                        }
+                        .encode(),
+                    };
+                    if inner.write_pte(va, sw_pte).is_err() {
                         inner.uncharge_commit(to_charge.saturating_sub(newly_committed));
                         inner.add_vad_committed_pages(start, newly_committed);
                         if flushed && va > start {
-                            arch::flush_tlb_range(
+                            arch::flush_tlb_range_in(
+                                inner.root(),
                                 start,
                                 crate::rt::usize_from_u64((va - start) / PAGE_SIZE as u64),
                             );
                         }
-                        return Err(st);
+                        return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
+                    }
+                    newly_committed += 1;
+                } else {
+                    // Already committed: Windows updates its protection to `protect`.
+                    match protect_one_page(&mut inner, vad, va, mm_prot) {
+                        Ok((_, need_flush)) => flushed |= need_flush,
+                        Err(st) => {
+                            inner.uncharge_commit(to_charge.saturating_sub(newly_committed));
+                            inner.add_vad_committed_pages(start, newly_committed);
+                            if flushed && va > start {
+                                arch::flush_tlb_range_in(
+                                    inner.root(),
+                                    start,
+                                    crate::rt::usize_from_u64((va - start) / PAGE_SIZE as u64),
+                                );
+                            }
+                            return Err(st);
+                        }
                     }
                 }
+                va += PAGE_SIZE as u64;
             }
-            va += PAGE_SIZE as u64;
+            if newly_committed < to_charge {
+                inner.uncharge_commit(to_charge - newly_committed);
+            }
+            inner.add_vad_committed_pages(start, newly_committed);
+            if flushed {
+                arch::flush_tlb_range_in(
+                    inner.root(),
+                    start,
+                    crate::rt::usize_from_u64((end - start) / PAGE_SIZE as u64),
+                );
+            }
+            return Ok((start, end - start));
         }
-        if newly_committed < to_charge {
-            inner.uncharge_commit(to_charge - newly_committed);
-        }
-        inner.add_vad_committed_pages(start, newly_committed);
-        if flushed {
-            arch::flush_tlb_range(
-                start,
-                crate::rt::usize_from_u64((end - start) / PAGE_SIZE as u64),
-            );
-        }
-        return Ok((start, end - start));
-    }
 
-    // Reserve a brand-new VAD (with optional lazy immediate commit).
-    // Note: Windows treats `MEM_COMMIT` with `BaseAddress == 0` as `MEM_RESERVE | MEM_COMMIT`.
-    if inner.vad_len() >= MAX_VADS_PER_PROCESS {
-        return Err(nk_ntabi::nt_err!(STATUS_COMMITMENT_LIMIT));
-    }
-    let (start, size) = if req_base == 0 {
-        let size = page_up(req_size).ok_or(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER_4))?;
-        let top_down = (alloc_type & MEM_TOP_DOWN) != 0;
-        let Some(base) = inner.vad_find_gap(size, align, top_down, min_va, max_va) else {
-            return Err(nk_ntabi::nt_err!(STATUS_NO_MEMORY));
+        // Reserve a brand-new VAD (with optional lazy immediate commit).
+        // Note: Windows treats `MEM_COMMIT` with `BaseAddress == 0` as `MEM_RESERVE | MEM_COMMIT`.
+        if inner.vad_len() >= MAX_VADS_PER_PROCESS {
+            return Err(nk_ntabi::nt_err!(STATUS_COMMITMENT_LIMIT));
+        }
+        let (start, size) = if req_base == 0 {
+            let size = page_up(req_size).ok_or(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER_4))?;
+            let top_down = (alloc_type & MEM_TOP_DOWN) != 0;
+            let Some(base) = inner.vad_find_gap(size, align, top_down, min_va, max_va) else {
+                return Err(nk_ntabi::nt_err!(STATUS_NO_MEMORY));
+            };
+            (base, size)
+        } else {
+            let start = gran_down(req_base);
+            let raw_end = req_base
+                .checked_add(req_size)
+                .ok_or(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER_4))?;
+            let end = page_up(raw_end).ok_or(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER_4))?;
+            if start < MIN_USER_VA || end > USER_PROBE_VA || start >= end {
+                return Err(nk_ntabi::nt_err!(STATUS_CONFLICTING_ADDRESSES));
+            }
+            if inner.vad_overlaps(start, end) {
+                return Err(nk_ntabi::nt_err!(STATUS_CONFLICTING_ADDRESSES));
+            }
+            (start, end - start)
         };
-        (base, size)
-    } else {
-        let start = gran_down(req_base);
-        let raw_end = req_base
-            .checked_add(req_size)
-            .ok_or(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER_4))?;
-        let end = page_up(raw_end).ok_or(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER_4))?;
-        if start < MIN_USER_VA || end > USER_PROBE_VA || start >= end {
-            return Err(nk_ntabi::nt_err!(STATUS_CONFLICTING_ADDRESSES));
-        }
-        if inner.vad_overlaps(start, end) {
-            return Err(nk_ntabi::nt_err!(STATUS_CONFLICTING_ADDRESSES));
-        }
-        (start, end - start)
-    };
-    let end = start + size;
-    let pages = size / PAGE_SIZE as u64;
+        let end = start + size;
+        let pages = size / PAGE_SIZE as u64;
 
-    // Enforce global commit limit BEFORE inserting the VAD; untouched pages
-    // stay lazy (`default_committed: do_commit`) with zero eager page tables (`M-01`).
-    if do_commit && !inner.try_charge_commit(pages) {
-        return Err(nk_ntabi::nt_err!(STATUS_COMMITMENT_LIMIT));
-    }
+        // Enforce global commit limit BEFORE inserting the VAD; untouched pages
+        // stay lazy (`default_committed: do_commit`) with zero eager page tables (`M-01`).
+        if do_commit && !inner.try_charge_commit(pages) {
+            drop(inner);
+            drop(_held_sec_ref);
+            if super::grow_commit_for(pages) {
+                continue;
+            }
+            return Err(nk_ntabi::nt_err!(STATUS_COMMITMENT_LIMIT));
+        }
 
-    let vad = Vad {
-        start,
-        end,
-        protect,
-        kind: VadKind::Private,
-        committed_pages: if do_commit { pages } else { 0 },
-        write_watch: do_write_watch,
-        default_committed: do_commit,
-        generation: 0,
-    };
-    let ww_bitmap = if do_write_watch {
-        match super::space::WriteWatchBitmap::try_new(start, end) {
-            Ok(bm) => Some(bm),
-            Err(st) => {
-                if do_commit {
-                    inner.uncharge_commit(pages);
+        let vad = Vad {
+            start,
+            end,
+            protect,
+            kind: VadKind::Private,
+            committed_pages: if do_commit { pages } else { 0 },
+            write_watch: do_write_watch,
+            default_committed: do_commit,
+            generation: 0,
+        };
+        let ww_bitmap = if do_write_watch {
+            match super::space::WriteWatchBitmap::try_new(start, end) {
+                Ok(bm) => Some(bm),
+                Err(st) => {
+                    if do_commit {
+                        inner.uncharge_commit(pages);
+                    }
+                    return Err(st);
                 }
-                return Err(st);
             }
-        }
-    } else {
-        None
-    };
-    if let Err(e) = inner.insert_private(vad) {
-        if do_commit {
-            inner.uncharge_commit(pages);
-        }
-        return Err(match e {
-            crate::lib::memory::vad::VadError::NoMemory => {
-                nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES)
+        } else {
+            None
+        };
+        if let Err(e) = inner.insert_private(vad) {
+            if do_commit {
+                inner.uncharge_commit(pages);
             }
-            _ => nk_ntabi::nt_err!(STATUS_CONFLICTING_ADDRESSES),
-        });
+            return Err(match e {
+                crate::lib::memory::vad::VadError::NoMemory => {
+                    nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES)
+                }
+                _ => nk_ntabi::nt_err!(STATUS_CONFLICTING_ADDRESSES),
+            });
+        }
+        if let Some(bm) = ww_bitmap {
+            inner.write_watch.insert(start, bm);
+        }
+        return Ok((start, size));
     }
-    if let Some(bm) = ww_bitmap {
-        inner.write_watch.insert(start, bm);
-    }
-    Ok((start, size))
+    Err(nk_ntabi::nt_err!(STATUS_COMMITMENT_LIMIT))
 }
 
 /// Kernel-internal private VM allocation in the currently attached process.
@@ -933,13 +959,13 @@ fn decommit_private_range(
     let mut already_decommitted = 0u64;
     let mut batch = [Pa::ZERO; 64];
     let mut batch_len = 0usize;
-    let mut tlb = super::TlbBatch::new();
+    let mut tlb = super::TlbBatch::for_space(inner.root());
 
     let flush_and_free = |batch: &[Pa], batch_len: &mut usize, tlb: &mut super::TlbBatch| {
         tlb.flush();
         for &pa in &batch[..*batch_len] {
             // SAFETY: physical frames are unmapped and no longer referenced.
-            unsafe { free_frames(pa, 1) };
+            unsafe { super::free_private_user_frame(pa) };
         }
         *batch_len = 0;
     };
@@ -1241,7 +1267,8 @@ pub(super) fn protect_virtual_memory_core(
             Ok(v) => v,
             Err(st) => {
                 if flushed && va > start {
-                    arch::flush_tlb_range(
+                    arch::flush_tlb_range_in(
+                        inner.root(),
                         start,
                         crate::rt::usize_from_u64((va - start) / PAGE_SIZE as u64),
                     );
@@ -1256,7 +1283,8 @@ pub(super) fn protect_virtual_memory_core(
         va += PAGE_SIZE as u64;
     }
     if flushed {
-        arch::flush_tlb_range(
+        arch::flush_tlb_range_in(
+            inner.root(),
             start,
             crate::rt::usize_from_u64((end - start) / PAGE_SIZE as u64),
         );
@@ -1618,7 +1646,12 @@ pub(super) fn lock_or_unlock_range_core(
 /// hardware dirty on x86-64 via atomic `fetch_and` observing its exact previous
 /// value, or transitions to `AP_RO | WW` via Break-Before-Make on arm64,
 /// `M-12`). Returns `(was_dirty, needs_tlb_flush)`.
-fn arm_write_watch_slot(slot: &core::sync::atomic::AtomicU64, va: u64, pte: u64) -> (bool, bool) {
+fn arm_write_watch_slot(
+    root: Pa,
+    slot: &core::sync::atomic::AtomicU64,
+    va: u64,
+    pte: u64,
+) -> (bool, bool) {
     use core::sync::atomic::Ordering;
     let arch_pt = arch::pt_arch();
     let armed = arch_pt.arm_write_watch(pte);
@@ -1627,13 +1660,13 @@ fn arm_write_watch_slot(slot: &core::sync::atomic::AtomicU64, va: u64, pte: u64)
     }
     let set_bits = armed & !pte;
     let clear_bits = pte & !armed;
-    if set_bits == 0 {
+    let (was_dirty, need_flush) = if set_bits == 0 {
         let prev = slot.fetch_and(!clear_bits, Ordering::AcqRel);
         (arch_pt.dirty(prev), true)
     } else if arch::REQUIRES_BBM && arch_pt.present(armed) {
         let prev = slot.swap(0, Ordering::AcqRel);
         if arch_pt.present(prev) {
-            arch::flush_tlb_page(va);
+            arch::flush_tlb_page_in(root, va);
         }
         slot.store(armed, Ordering::Release);
         arch::mapping_sync();
@@ -1641,7 +1674,11 @@ fn arm_write_watch_slot(slot: &core::sync::atomic::AtomicU64, va: u64, pte: u64)
     } else {
         let prev = slot.swap(armed, Ordering::AcqRel);
         (arch_pt.dirty(prev), true)
+    };
+    if was_dirty {
+        super::pfn::discard_private_swap_slot(arch_pt.addr(pte).pfn());
     }
+    (was_dirty, need_flush)
 }
 
 /// Core of `NtGetWriteWatch`: harvest dirty pages (optionally re-arming) up to
@@ -1677,13 +1714,14 @@ pub(super) fn get_write_watch_core(
     }
     // Harvest dirty pages and, when resetting, re-arm write-watch tracking
     // across `[start, end)` using the subtree-skipping range walker (`M-02`, `M-12`).
-    let mut tlb = super::TlbBatch::new();
+    let root = inner.root();
+    let mut tlb = super::TlbBatch::for_space(root);
     let vad_start = vad.start;
     inner.walk_ptes_with_write_watch(vad_start, start, end, |va, slot, bm| {
         let pte = slot.load(core::sync::atomic::Ordering::Relaxed);
         if arch_pt.present(pte) {
             if reset {
-                let (was_dirty, need_flush) = arm_write_watch_slot(slot, va, pte);
+                let (was_dirty, need_flush) = arm_write_watch_slot(root, slot, va, pte);
                 if was_dirty && let Some(b) = bm {
                     b.mark(va);
                 }
@@ -1738,11 +1776,12 @@ pub(super) fn reset_write_watch(
     if end > vad.end || !vad.write_watch {
         return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     }
-    let mut tlb = super::TlbBatch::new();
+    let root = inner.root();
+    let mut tlb = super::TlbBatch::for_space(root);
     inner.walk_ptes(start, end, |va, slot| {
         let pte = slot.load(core::sync::atomic::Ordering::Relaxed);
         if arch_pt.present(pte) {
-            let (_, need_flush) = arm_write_watch_slot(slot, va, pte);
+            let (_, need_flush) = arm_write_watch_slot(root, slot, va, pte);
             if need_flush {
                 tlb.note_page(va);
             }
@@ -1875,20 +1914,30 @@ pub(super) fn fault_and_pin(
     for _ in 0..8 {
         match resolve_in_space(space, va, access, is_current) {
             UserFault::Resolved => {
-                let mut inner = space.lock();
-                let Some((pin, page_pa)) =
-                    super::pfn::FramePin::of_present(&inner, page, write, write)?
-                else {
-                    // Concurrent trim or protect raced between resolve and lock; retry.
-                    continue;
+                let pinned = {
+                    let mut inner = space.lock();
+                    let Some(pinned) =
+                        super::pfn::FramePin::of_present(&inner, page, write, write)?
+                    else {
+                        // Concurrent trim or protect raced between resolve and lock; retry.
+                        continue;
+                    };
+                    if write
+                        && let Some(&vad) = inner.vad_containing(page)
+                        && vad.write_watch
+                    {
+                        inner.record_write_watch(vad.start, page);
+                    }
+                    pinned
                 };
-                if write
-                    && let Some(&vad) = inner.vad_containing(page)
-                    && vad.write_watch
-                {
-                    inner.record_write_watch(vad.start, page);
+                if let Some((pf_idx, pg_off)) = pinned.stale_swap {
+                    // Drop `pin` (and `inner` above) before calling `free_slot`
+                    // so no RAII destructor is live across `PAGEFILES` PushLock.
+                    drop(pinned.pin);
+                    super::pagefile::free_slot(pf_idx, pg_off);
+                    continue;
                 }
-                return Ok((pin, page_pa.saturating_add(va & PAGE_MASK)));
+                return Ok((pinned.pin, pinned.pa.saturating_add(va & PAGE_MASK)));
             }
             UserFault::InPageError(st) => return Err(st),
             _ => return Err(nk_ntabi::nt_err!(STATUS_ACCESS_VIOLATION)),
@@ -2130,10 +2179,17 @@ pub(crate) fn pin_user_pages(
 }
 
 /// Attempt Windows-style automatic user stack growth after a `PAGE_GUARD`
-/// fault at `page` inside `vad`. Returns `Some(UserFault::Resolved)` if stack
-/// grew transparently, `Some(UserFault::StackOverflow)` if the stack hit its
-/// bottom limit, or `None` if `page` is not inside the current thread's stack.
-fn try_grow_user_stack(page: u64, vad: Vad, inner: &mut AddressSpaceInner) -> Option<UserFault> {
+/// fault at `page` inside `vad`, consuming `inner` so the next guard page can
+/// drop `AddressSpace` lock and grow the paging file if commit is exhausted.
+/// Returns `Some(UserFault::Resolved)` if stack grew transparently,
+/// `Some(UserFault::StackOverflow)` if the stack hit its bottom limit, or
+/// `None` if `page` is not inside the current thread's stack.
+fn try_grow_user_stack(
+    space: &AddressSpace,
+    page: u64,
+    vad: Vad,
+    mut inner: crate::executive::pushlock::WriteGuard<'_, AddressSpaceInner>,
+) -> Option<UserFault> {
     let me = thread::CurrentThread::get()?.ptr();
     // SAFETY: `me` is the running thread.
     let teb = unsafe { thread::object_field!(me, thread_layout::TEB, u64).read() };
@@ -2166,28 +2222,48 @@ fn try_grow_user_stack(page: u64, vad: Vad, inner: &mut AddressSpaceInner) -> Op
         }
     };
 
-    let stack_base = read_u64(inner, TEB_STACK_BASE)?;
-    let stack_limit = read_u64(inner, TEB_STACK_LIMIT)?;
-    let dealloc = read_u64(inner, TEB_DEALLOCATION_STACK)?;
+    let stack_base = read_u64(&inner, TEB_STACK_BASE)?;
+    let stack_limit = read_u64(&inner, TEB_STACK_LIMIT)?;
+    let dealloc = read_u64(&inner, TEB_DEALLOCATION_STACK)?;
     if dealloc == 0 || page < dealloc || page >= stack_base {
         return None;
     }
     if page < stack_limit {
-        write_u64(inner, TEB_STACK_LIMIT, page);
+        write_u64(&inner, TEB_STACK_LIMIT, page);
     }
     // Leave at least one page above `dealloc` so the final page triggers
     // `STATUS_STACK_OVERFLOW` before running off the bottom of the stack VAD.
     let next_guard = page.checked_sub(PAGE_SIZE as u64)?;
     if next_guard >= dealloc + PAGE_SIZE as u64 && vad.contains(next_guard) {
-        if !is_page_committed(vad, inner.read_pte(next_guard)) && inner.try_charge_commit(1) {
+        if !is_page_committed(vad, inner.read_pte(next_guard)) {
             let dz = UserSwPte::DemandZero {
                 mm_prot: MM_PROT_READWRITE | MM_PROT_GUARD,
             }
             .encode();
-            if inner.write_pte(next_guard, dz).is_ok() {
-                inner.add_vad_committed_pages(next_guard, 1);
+            if inner.try_charge_commit(1) {
+                if inner.write_pte(next_guard, dz).is_ok() {
+                    inner.add_vad_committed_pages(next_guard, 1);
+                } else {
+                    inner.uncharge_commit(1);
+                }
             } else {
-                inner.uncharge_commit(1);
+                drop(inner);
+                if super::grow_commit_for(1) {
+                    let mut relocked = space.lock();
+                    if !relocked.is_closing()
+                        && let Some(&cur_vad) = relocked.vad_containing(next_guard)
+                        && cur_vad.start == vad.start
+                        && cur_vad.generation == vad.generation
+                        && !is_page_committed(cur_vad, relocked.read_pte(next_guard))
+                        && relocked.try_charge_commit(1)
+                    {
+                        if relocked.write_pte(next_guard, dz).is_ok() {
+                            relocked.add_vad_committed_pages(next_guard, 1);
+                        } else {
+                            relocked.uncharge_commit(1);
+                        }
+                    }
+                }
             }
         }
         Some(UserFault::Resolved)
@@ -2227,7 +2303,7 @@ fn resolve_in_space(
         && !crate::kcore::mutex::apcs_disabled()
         && crate::kcore::thread::passive_ranks_depth() == 0
     {
-        super::trim::ensure_free_frames(super::trim::LOW_WATER_FRAMES);
+        super::trim::ensure_free_frames(super::trim::low_water_frames());
     }
 
     let page = page_down(va);
@@ -2271,19 +2347,34 @@ fn resolve_in_space(
             let disarmed = arch_pt.disarm_write_watch(raw) | arch::PTE_ACCESSED_BIT;
             let _ = inner.replace_pte_bbm(page, disarmed);
             if !arch::REQUIRES_BBM {
-                arch::flush_tlb_page(page);
+                arch::flush_tlb_page_in(inner.root(), page);
             }
             inner.record_write_watch(vad.start, page);
             return UserFault::Resolved;
         }
         // Copy-on-Write break on write fault to a COW-marked valid page.
+        // Pin the source frame, drop `space.lock()`, allocate an unzeroed
+        // replacement frame and copy 4 KiB unlocked, then re-lock and verify
+        // the PTE was unchanged before installing the private copy.
         if access == Access::Write && (raw & arch_pt.cow_bit()) != 0 {
-            let old_pa = arch_pt.addr(raw);
-            let Some(new_frame) = OwnedFrame::alloc() else {
+            let old_mm = user_hw_to_mm(false, executable, true);
+            let new_mm = mm_break_cow(old_mm);
+            let Some((hw_prot, _)) = mm_to_user_hw(new_mm) else {
+                return UserFault::AccessViolation;
+            };
+            let Ok(Some(old_pinned)) = super::pfn::FramePin::of_present(&inner, page, false, false)
+            else {
+                return UserFault::Resolved;
+            };
+            let (old_pin, old_pa) = (old_pinned.pin, old_pinned.pa);
+            drop(inner);
+            let Some(new_frame) = OwnedFrame::alloc_unzeroed() else {
+                drop(old_pin);
                 return UserFault::InPageError(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
             };
             let new_pa = new_frame.pa();
-            // SAFETY: both `old_pa` and `new_pa` are valid 4 KiB frames in the direct map.
+            // SAFETY: `old_pin` keeps `old_pa` pinned and `new_frame` is uniquely owned;
+            // both are valid 4 KiB frames in the direct map.
             unsafe {
                 core::ptr::copy_nonoverlapping(
                     phys_to_virt(old_pa),
@@ -2291,37 +2382,64 @@ fn resolve_in_space(
                     PAGE_SIZE,
                 );
             }
-            let old_mm = user_hw_to_mm(false, executable, true);
-            let new_mm = mm_break_cow(old_mm);
-            let Some((hw_prot, _)) = mm_to_user_hw(new_mm) else {
-                return UserFault::AccessViolation;
-            };
             if executable {
                 arch::sync_icache(phys_to_virt(new_pa).addr(), PAGE_SIZE);
+            }
+            let mut inner = space.lock();
+            if inner.read_pte(page) != raw {
+                drop(inner);
+                drop(old_pin);
+                return UserFault::Resolved;
+            }
+            let Some(vad) = inner.vad_containing(page).copied() else {
+                drop(inner);
+                drop(old_pin);
+                return UserFault::Resolved;
+            };
+            let charge_cow = matches!(vad.kind, VadKind::Mapped { .. })
+                && super::view::is_shared_frame(&inner, vad, page, old_pa);
+            if charge_cow && !inner.try_charge_commit(1) {
+                drop(inner);
+                drop(old_pin);
+                drop(new_frame);
+                if super::grow_commit_for(1) {
+                    return UserFault::Resolved;
+                }
+                return UserFault::InPageError(nk_ntabi::nt_err!(STATUS_COMMITMENT_LIMIT));
             }
             let new_pte = valid_user_pte(new_pa, hw_prot, false);
             match inner.replace_pte_bbm(page, new_pte) {
                 Some((_, flushed)) => {
+                    let new_pfn = new_frame.pfn();
                     new_frame.into_pa();
+                    super::pfn::tag_private_user(new_pfn, space.root(), page, None);
                     if !flushed {
-                        arch::flush_tlb_page(page);
+                        arch::flush_tlb_page_in(inner.root(), page);
                     }
                 }
                 None => {
+                    if charge_cow {
+                        inner.uncharge_commit(1);
+                    }
+                    drop(inner);
+                    drop(old_pin);
                     return UserFault::InPageError(nk_ntabi::nt_err!(
                         STATUS_INSUFFICIENT_RESOURCES
                     ));
                 }
             }
-            // Release old frame ownership per VAD kind.
+            // Release old frame ownership per VAD kind; `old_pin` is dropped
+            // after `inner` so any deferred release/writer kick runs unlocked.
             match vad.kind {
                 // SAFETY: physical frames are unmapped and no longer referenced.
-                VadKind::Private => unsafe { free_frames(old_pa, 1) },
+                VadKind::Private => unsafe { super::free_private_user_frame(old_pa) },
                 // SAFETY: `old_pa` was replaced in the PTE and TLB-flushed above.
                 VadKind::Mapped { .. } => unsafe {
                     super::view::cow_released_frame(&inner, vad, page, old_pa);
                 },
             }
+            drop(inner);
+            drop(old_pin);
             return UserFault::Resolved;
         }
         return UserFault::AccessViolation;
@@ -2357,13 +2475,32 @@ fn resolve_in_space(
             if mm_prot == MM_PROT_EMPTY || mm_prot == MM_PROT_NOACCESS {
                 return UserFault::AccessViolation;
             }
-            if mm_is_guard(mm_prot) {
+            let is_guard = mm_is_guard(mm_prot);
+            if !is_guard && !access_allowed(mm_prot, access) {
+                return UserFault::AccessViolation;
+            }
+            // Allocate and zero the 4 KiB frame OUTSIDE `space.lock()`, then
+            // re-lock and verify the PTE and VAD did not change under us.
+            drop(inner);
+            let Some(frame) = OwnedFrame::alloc() else {
+                return UserFault::InPageError(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
+            };
+            let mut inner = space.lock();
+            if inner.read_pte(page) != raw {
+                return UserFault::Resolved;
+            }
+            let Some(vad) = inner.vad_containing(page).copied() else {
+                return UserFault::Resolved;
+            };
+            if raw == 0
+                && (!matches!(vad.kind, VadKind::Private)
+                    || !vad.default_committed
+                    || win32_to_mm(vad.protect) != Some(mm_prot))
+            {
+                return UserFault::Resolved;
+            }
+            if is_guard {
                 let base_prot = mm_prot & !MM_PROT_GUARD;
-                let Some(frame) = OwnedFrame::alloc() else {
-                    return UserFault::InPageError(nk_ntabi::nt_err!(
-                        STATUS_INSUFFICIENT_RESOURCES
-                    ));
-                };
                 let eff_prot = if access == Access::Write && mm_is_cow(base_prot) {
                     mm_break_cow(base_prot)
                 } else {
@@ -2383,21 +2520,17 @@ fn resolve_in_space(
                         STATUS_INSUFFICIENT_RESOURCES
                     ));
                 }
+                let pfn = frame.pfn();
                 frame.into_pa();
+                super::pfn::tag_private_user(pfn, space.root(), page, None);
                 arch::mapping_sync();
                 if allow_stack_growth
-                    && let Some(outcome) = try_grow_user_stack(page, vad, &mut inner)
+                    && let Some(outcome) = try_grow_user_stack(space, page, vad, inner)
                 {
                     return outcome;
                 }
                 return UserFault::GuardViolation;
             }
-            if !access_allowed(mm_prot, access) {
-                return UserFault::AccessViolation;
-            }
-            let Some(frame) = OwnedFrame::alloc() else {
-                return UserFault::InPageError(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
-            };
             // Writing a demand-zero WRITECOPY page breaks CoW immediately.
             let eff_prot = if access == Access::Write && mm_is_cow(mm_prot) {
                 mm_break_cow(mm_prot)
@@ -2416,7 +2549,9 @@ fn resolve_in_space(
             if inner.write_pte(page, new_pte).is_err() {
                 return UserFault::InPageError(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
             }
+            let pfn = frame.pfn();
             frame.into_pa();
+            super::pfn::tag_private_user(pfn, space.root(), page, None);
             if access == Access::Write && vad.write_watch {
                 inner.record_write_watch(vad.start, page);
             }
@@ -2489,15 +2624,29 @@ fn resolve_in_space(
             if inner.write_pte(page, new_entry).is_err() {
                 return UserFault::InPageError(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
             }
+            let pfn = frame.pfn();
             frame.into_pa();
             if !is_guard && access == Access::Write && vad.write_watch {
                 inner.record_write_watch(vad.start, page);
             }
-            super::pagefile::free_slot(pf_index, page_offset);
+            // Retain the clean paging-file slot on read/execute swap-in so a
+            // subsequent clean eviction skips disk writes; release immediately
+            // if the faulting access is already a write or guard-page fault.
+            if !is_guard && access != Access::Write {
+                super::pfn::tag_private_user(
+                    pfn,
+                    space.root(),
+                    page,
+                    Some((pf_index, page_offset)),
+                );
+            } else {
+                super::pfn::tag_private_user(pfn, space.root(), page, None);
+                super::pagefile::free_slot(pf_index, page_offset);
+            }
             arch::mapping_sync();
             if is_guard {
                 if allow_stack_growth
-                    && let Some(outcome) = try_grow_user_stack(page, vad, &mut inner)
+                    && let Some(outcome) = try_grow_user_stack(space, page, vad, inner)
                 {
                     return outcome;
                 }
@@ -2551,8 +2700,13 @@ fn resolve_in_space(
                         STATUS_INSUFFICIENT_RESOURCES
                     ));
                 }
-                if access == Access::Write && vad.write_watch {
-                    inner.record_write_watch(vad.start, page);
+                if access == Access::Write {
+                    if vad.write_watch {
+                        inner.record_write_watch(vad.start, page);
+                    }
+                    if !is_shared {
+                        super::pfn::discard_private_swap_slot(pfn);
+                    }
                 }
                 arch::mapping_sync();
                 return UserFault::Resolved;
@@ -2579,8 +2733,9 @@ fn resolve_in_space(
             if inner.write_pte(page, new_entry).is_err() {
                 return UserFault::InPageError(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
             }
-            arch::flush_tlb_page(page);
-            if allow_stack_growth && let Some(outcome) = try_grow_user_stack(page, vad, &mut inner)
+            arch::flush_tlb_page_in(inner.root(), page);
+            if allow_stack_growth
+                && let Some(outcome) = try_grow_user_stack(space, page, vad, inner)
             {
                 return outcome;
             }

@@ -30,6 +30,7 @@ pub enum PagefileError {
 pub struct PagefileStats {
     pub count: usize,
     pub total_pages: u64,
+    pub max_pages: u64,
     pub used_pages: u64,
     pub peak_used_pages: u64,
 }
@@ -455,16 +456,26 @@ impl PagefilePool {
     pub fn stats(&self) -> PagefileStats {
         let mut count = 0usize;
         let mut total_pages = 0u64;
+        let mut max_pages = 0u64;
         for m in self.slots.iter().flatten() {
             count += 1;
             total_pages += u64::from(m.total_pages.saturating_sub(1));
+            max_pages += u64::from(m.max_pages.saturating_sub(1));
         }
         PagefileStats {
             count,
             total_pages,
+            max_pages,
             used_pages: self.total_used,
             peak_used_pages: self.peak_used,
         }
+    }
+
+    /// Total remaining usable growth headroom across all active paging files.
+    #[cfg(test)]
+    pub fn growable_pages(&self) -> u64 {
+        let st = self.stats();
+        st.max_pages.saturating_sub(st.total_pages)
     }
 }
 
@@ -652,5 +663,24 @@ mod tests {
         // Requested cluster larger than 25% and MIN_GROW_PAGES drives delta.
         assert_eq!(big.plan_extend(800, 0), Some((pfb, 2000, 2800)));
         let _ = (pf0, pf1, pf2);
+    }
+
+    #[test]
+    fn stats_track_max_pages_and_growable_headroom() {
+        let mut pool = PagefilePool::new();
+        assert_eq!(pool.growable_pages(), 0);
+        let pf0 = pool.add_pagefile(512, 2048, 0).unwrap();
+        let pf1 = pool.add_pagefile(256, 1024, 1).unwrap();
+        let st = pool.stats();
+        assert_eq!(st.count, 2);
+        assert_eq!(st.total_pages, 511 + 255);
+        assert_eq!(st.max_pages, 2047 + 1023);
+        assert_eq!(pool.growable_pages(), (2048 - 512) + (1024 - 256));
+
+        assert_eq!(pool.extend_pagefile(pf0, 1024), Ok(512));
+        assert_eq!(pool.growable_pages(), (2048 - 1024) + (1024 - 256));
+        assert_eq!(pool.remove_pagefile(pf1), Ok(()));
+        assert_eq!(pool.stats().max_pages, 2047);
+        assert_eq!(pool.growable_pages(), 1024);
     }
 }

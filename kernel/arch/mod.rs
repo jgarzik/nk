@@ -96,6 +96,14 @@ impl Drop for InterruptsOff {
     }
 }
 
+/// Run `f` with local hardware interrupts enabled, then restore the caller's
+/// prior interrupt mask state (including re-masking if interrupts were disabled
+/// on entry).
+#[inline]
+pub(crate) fn with_interrupts_enabled<R>(f: impl FnOnce() -> R) -> R {
+    imp::with_interrupts_enabled_raw(f)
+}
+
 /// Saved SMAP (x86-64 `RFLAGS.AC`) or PAN (arm64 `PSTATE.PAN`) and entry IRQL
 /// state across an armed driver-to-NK export boundary.
 ///

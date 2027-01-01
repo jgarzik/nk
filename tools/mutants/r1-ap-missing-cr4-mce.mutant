@@ -1,0 +1,7 @@
+# CpuPolicy omits CR4.MCE so secondary processors run without machine-check
+# reporting enabled.
+scenario: x86_64
+fails: hal.audit
+file: kernel/arch/x86_64/cpu.rs
+replace:             cr4_set |= CR4_MCE;
+with:             let _ = CR4_MCE;

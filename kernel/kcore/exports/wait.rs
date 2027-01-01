@@ -5,8 +5,8 @@
 use super::super::object::{self, ObjectLock};
 use super::super::thread;
 use super::super::wait::*;
+use crate::kcore::PreviousMode;
 use crate::lib::kcore::wait::MAXIMUM_WAIT_OBJECTS;
-use crate::syscall::capture::PreviousMode;
 use core::ffi::c_void;
 use nk_ntabi::ke::{DISPATCHER_HEADER, KEVENT, KSEMAPHORE, KWAIT_BLOCK};
 
@@ -190,7 +190,7 @@ pub(crate) unsafe extern "C" fn KeWaitForSingleObject(
         wait_as(
             Some(object.cast()),
             timeout,
-            crate::syscall::capture::PreviousMode::from_raw(wait_mode),
+            PreviousMode::from_raw(wait_mode),
             alertable != 0,
         )
     };
@@ -269,9 +269,5 @@ pub(crate) unsafe extern "C" fn KeDelayExecutionThread(
 ) -> i32 {
     // SAFETY: caller guarantees `interval` points to a readable `i64`.
     let due = unsafe { interval.read_unaligned() };
-    delay_as(
-        crate::syscall::capture::PreviousMode::from_raw(wait_mode),
-        alertable != 0,
-        due,
-    )
+    delay_as(PreviousMode::from_raw(wait_mode), alertable != 0, due)
 }

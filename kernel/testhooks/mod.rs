@@ -458,3 +458,54 @@ pub(crate) fn record_handler_fp_state(state: u64) {
 pub(crate) fn handler_fp_state() -> u64 {
     HANDLER_FP_STATE.load(Ordering::Relaxed)
 }
+
+/// Whether `WRITE_IN_PROGRESS` is currently set on the PFN entry for `pa`.
+#[allow(dead_code)] // Used by x86-64 FAT pagefile selftest.
+pub(crate) fn pfn_has_write_in_progress(pa: crate::memory::Pa) -> bool {
+    let mut guard = crate::memory::pfn::lock();
+    crate::memory::pfn::frames(&mut guard)
+        .db
+        .get(pa.pfn())
+        .has(crate::lib::memory::pfn::flag::WRITE_IN_PROGRESS)
+}
+
+/// Cumulative count of remote TLB shootdown IPIs sent through per-CPU mailboxes.
+pub(crate) fn remote_tlb_ipi_count() -> u64 {
+    crate::kcore::ipi::remote_tlb_ipi_count()
+}
+
+/// Cumulative count of x86-64 `CR4.PGE` global TLB flushes (`0` on arm64).
+pub(crate) fn global_pge_flush_count() -> u64 {
+    crate::arch::global_pge_flush_count()
+}
+
+/// Draw one frame directly from the emergency paging-path frame reserve.
+pub(crate) fn take_from_paging_reserve_only() -> Option<crate::memory::Pa> {
+    crate::memory::pfn::take_from_paging_reserve_only().map(crate::memory::Pfn::pa)
+}
+
+/// Current number of frames held in the emergency paging-path frame reserve.
+pub(crate) fn paging_frame_reserve_len() -> u64 {
+    let mut g = crate::memory::pfn::lock();
+    crate::memory::pfn::reserve_frame_count(&mut g)
+}
+
+/// Drain every per-CPU single-frame magazine back to the global PFN database.
+pub(crate) fn drain_frame_caches() {
+    crate::memory::pfn::drain_frame_caches();
+}
+
+/// Allocate `size` zeroed bytes directly from the emergency paging pool reserve.
+pub(crate) fn alloc_from_paging_reserve_only(size: usize, tag: u32) -> *mut u8 {
+    crate::memory::pool::alloc_from_paging_reserve_only(size, tag)
+}
+
+/// Allocate one single frame through the per-CPU magazine cache.
+pub(crate) fn alloc_cached_frame() -> Option<crate::memory::Pa> {
+    crate::memory::pfn::take_single_cached().map(crate::memory::Pfn::pa)
+}
+
+/// Return one unpinned single frame through the per-CPU magazine cache.
+pub(crate) fn free_cached_frame(pa: crate::memory::Pa) {
+    crate::memory::pfn::free_single_cached(pa.pfn());
+}

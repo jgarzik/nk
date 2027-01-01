@@ -32,6 +32,51 @@ pub(crate) mod wait;
 pub(crate) use spinlock::{Rank, Ranked, SpinLock};
 pub(crate) use wait::{Event, EventKind, EventSlot, StaticEvent};
 
+/// Typed `KPROCESSOR_MODE` replacing raw `i8` mode flags across the kernel
+/// core and syscall boundary.
+#[repr(i8)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum PreviousMode {
+    Kernel = 0,
+    User = 1,
+}
+
+impl PreviousMode {
+    /// Convert a raw NT `KPROCESSOR_MODE` (`0` = Kernel, non-zero = User).
+    #[inline]
+    pub(crate) const fn from_raw(raw: i8) -> Self {
+        if raw == nk_ntabi::io::KERNEL_MODE {
+            Self::Kernel
+        } else {
+            Self::User
+        }
+    }
+
+    /// Current thread's authoritative `KTHREAD.PreviousMode`.
+    #[inline]
+    pub(crate) fn current() -> Self {
+        thread::previous_mode()
+    }
+
+    /// Raw NT `KPROCESSOR_MODE` representation (`0` or `1`).
+    #[inline]
+    pub(crate) const fn as_i8(self) -> i8 {
+        self as i8
+    }
+
+    /// Whether this mode represents a user-mode caller.
+    #[inline]
+    pub(crate) const fn is_user(self) -> bool {
+        matches!(self, Self::User)
+    }
+
+    /// Whether this mode represents a kernel-mode caller.
+    #[inline]
+    pub(crate) const fn is_kernel(self) -> bool {
+        matches!(self, Self::Kernel)
+    }
+}
+
 #[cfg(feature = "selftest")]
 use crate::arch;
 use nk_ntabi::status::{NtResult, NtSuccess};

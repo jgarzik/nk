@@ -351,6 +351,24 @@ pub(in crate::arch) fn interrupts_restore_raw(were_on: bool) {
     }
 }
 
+/// Run `f` with local hardware interrupts enabled, restoring the prior mask
+/// state on exit.
+pub(in crate::arch) fn with_interrupts_enabled_raw<R>(f: impl FnOnce() -> R) -> R {
+    let saved = interrupts_off_raw();
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            disable_interrupts();
+            interrupts_restore_raw(self.0);
+        }
+    }
+    let _restore = Restore(saved);
+    // SAFETY: caller (`suspend::answer_waiting`) guarantees no spinlock or
+    // interrupt-masked critical section is live above `f`.
+    unsafe { enable_interrupts() };
+    f()
+}
+
 /// Start the timer counting down from its maximum, with its interrupt
 /// masked: the first half of measuring its rate.
 pub(super) fn timer_count_down() {

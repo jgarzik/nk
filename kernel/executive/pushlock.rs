@@ -32,7 +32,7 @@ use crate::lib::executive::pushlock::{self, Access, Acquire, NotHeld, Release, W
 pub(super) use core::cell::UnsafeCell;
 pub(super) use core::mem::MaybeUninit;
 pub(super) use core::ops::{Deref, DerefMut};
-pub(super) use core::sync::atomic::{AtomicU64, Ordering};
+pub(super) use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 pub(super) use nk_ntabi::ex::EX_PUSH_LOCK;
 pub(super) use nk_ntabi::ke::{FAST_MUTEX, KEVENT, KMUTANT};
 
@@ -490,6 +490,10 @@ impl Drop for RankedGuardedMutexGuard<'_> {
 /// guarded-region `PushLock` must not wait on APC-completed I/O.
 pub(crate) struct PushLock<T> {
     lock: EX_PUSH_LOCK,
+    /// Exclusive owner `Thread` pointer (`0` when unlocked or held shared),
+    /// driving transitive priority inheritance on contended waits.
+    // ATOMIC(protocol(PushLock Priority Inheritance)): exclusive owner thread pointer for transitive PI
+    owner: AtomicUsize,
     rank: PassiveRank,
     value: UnsafeCell<T>,
 }
@@ -526,6 +530,7 @@ impl<T> PushLock<T> {
     pub(crate) const fn ranked(rank: PassiveRank, value: T) -> Self {
         Self {
             lock: EX_PUSH_LOCK::new(0),
+            owner: AtomicUsize::new(0),
             rank,
             value: UnsafeCell::new(value),
         }
@@ -588,7 +593,13 @@ impl<T> PushLock<T> {
         let _region = self.enter_region();
         self.enter_rank();
         // SAFETY: `self.lock` is a live `EX_PUSH_LOCK` and IRQL <= APC_LEVEL.
-        acquire(unsafe { &*self.lock_ptr() }, Access::Exclusive);
+        acquire_with_pi(
+            unsafe { &*self.lock_ptr() },
+            Access::Exclusive,
+            Some(&self.owner),
+        );
+        self.owner
+            .store(crate::kcore::thread::current_id(), Ordering::Release);
         WriteGuard {
             lock: self,
             _region,
@@ -604,7 +615,11 @@ impl<T> PushLock<T> {
         let _region = self.enter_region();
         self.enter_rank();
         // SAFETY: `self.lock` is a live `EX_PUSH_LOCK` and IRQL <= APC_LEVEL.
-        acquire(unsafe { &*self.lock_ptr() }, Access::Shared);
+        acquire_with_pi(
+            unsafe { &*self.lock_ptr() },
+            Access::Shared,
+            Some(&self.owner),
+        );
         ReadGuard {
             lock: self,
             _region,
@@ -681,11 +696,13 @@ impl<T> DerefMut for WriteGuard<'_, T> {
 
 impl<T> Drop for WriteGuard<'_, T> {
     fn drop(&mut self) {
+        self.lock.owner.store(0, Ordering::Release);
         // SAFETY: matching exclusive acquire in `PushLock::lock`.
         release(
             unsafe { &*self.lock.lock_ptr() },
             pushlock::release_exclusive,
         );
+        crate::kcore::thread::pi_release_lock(self.lock.lock_ptr().addr());
         self.lock.leave_rank();
     }
 }
@@ -823,10 +840,14 @@ pub(super) fn enter(word: &AtomicU64, step: fn(u64) -> (u64, Acquire)) -> bool {
     }
 }
 
-/// Take the lock, sleeping until it can be had.
-///
 /// Take `word` for the requested access mode, sleeping until granted.
 pub(super) fn acquire(word: &EX_PUSH_LOCK, access: Access) {
+    acquire_with_pi(word, access, None);
+}
+
+/// Take `word` for the requested access mode, propagating transitive priority
+/// inheritance to `*owner` (when supplied by [`PushLock`]) while sleeping.
+fn acquire_with_pi(word: &EX_PUSH_LOCK, access: Access, owner: Option<&AtomicUsize>) {
     let lock = core::ptr::from_ref(word).cast_mut();
     let step = match access {
         Access::Exclusive => pushlock::acquire_exclusive,
@@ -860,6 +881,9 @@ pub(super) fn acquire(word: &EX_PUSH_LOCK, access: Access) {
             // SAFETY: `me` is initialized and stays pinned on this stack frame until woken.
             unsafe { queue.push(me) };
         }
+        let _pi = owner.map(|slot| {
+            crate::kcore::thread::PiWaitGuard::enter(lock.addr(), slot.load(Ordering::Acquire))
+        });
         // SAFETY: `event` was initialized above and stays on this frame until signaled.
         unsafe { wait::wait(Some(event.cast()), None) };
     }

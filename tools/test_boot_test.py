@@ -210,11 +210,20 @@ class Devices(unittest.TestCase):
         arm = boot_test.qemu_command("aarch64", 2, False, iommu=True)
         self.assertIn("virt,gic-version=3,iommu=smmuv3", arm)
         # AMD-Vi is asked for by name, and only x86-64 has it.
-        with mock.patch.object(boot_test, "kvm_usable", return_value=True):
+        with (
+            mock.patch.object(boot_test, "kvm_usable", return_value=True),
+            mock.patch.object(boot_test, "amd_iommu_supports_dma_remap", return_value=False),
+        ):
             amd = boot_test.qemu_command("x86_64", 2, False, iommu="amd")
         self.assertIn("q35,kernel-irqchip=split", amd)
         self.assertIn("amd-iommu,intremap=on", amd)
         self.assertNotIn("intel-iommu,intremap=on", amd)
+        with (
+            mock.patch.object(boot_test, "kvm_usable", return_value=True),
+            mock.patch.object(boot_test, "amd_iommu_supports_dma_remap", return_value=True),
+        ):
+            amd10 = boot_test.qemu_command("x86_64", 2, False, iommu="amd")
+        self.assertIn("amd-iommu,intremap=on,dma-remap=on", amd10)
         with self.assertRaises(ValueError):
             boot_test.qemu_command("aarch64", 2, False, iommu="amd")
         with self.assertRaises(ValueError):

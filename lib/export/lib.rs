@@ -5,8 +5,11 @@
 //! declarative, line-oriented grammar:
 //!
 //! - `use <rust_path>;` — imports scoped to this subsystem's generated thunk module.
-//! - `<state> [leaf] [<=PASSIVE|<=APC|<=DISPATCH] <safe|safe_key|unsafe> [system] <Name>(<T1>, ...) [-> <Ret>] => <target>`
-//!   — typed function export. Default SMAP disposition is `armed`; `leaf` preserves
+//! - `[arch(x86_64|aarch64)] <state> [leaf] [<=PASSIVE|<=APC|<=DISPATCH] <safe|safe_key|unsafe> [system] <Name>(<T1>, ...) [-> <Ret>] => <target>`
+//!   — typed function export. An optional leading `arch(...)` restricts the
+//!   export to one target architecture (`x86_64` or `aarch64`); it is also
+//!   accepted on `svc`, `entry`, `var`, and `trap` declarations. Default SMAP
+//!   disposition is `armed`; `leaf` preserves
 //!   the caller's `AC`/`PAN` bit for byte/string routines drivers legally call on
 //!   user pointers inside `__try`. `safe` rejects top-level raw pointer parameters
 //!   (`*const` / `*mut`) at build time unless marked `unsafe` or explicit `safe_key`.
@@ -118,10 +121,27 @@ impl Abi {
     }
 }
 
+/// Optional target-architecture restriction on a `.exp` declaration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Arch {
+    X86_64,
+    Aarch64,
+}
+
+impl Arch {
+    fn matches(self, target_arch: &str) -> bool {
+        match self {
+            Self::X86_64 => target_arch == "x86_64",
+            Self::Aarch64 => target_arch == "aarch64",
+        }
+    }
+}
+
 /// One parsed declaration from a `.exp` file.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Decl {
     pub line: usize,
+    pub arch: Option<Arch>,
     pub kind: DeclKind,
 }
 
@@ -333,11 +353,41 @@ pub fn parse_file(file_name: &str, module_name: &str, content: &str) -> Result<F
             uses.push(format!("use {stmt}"));
             continue;
         }
+        // Optional leading `arch(x86_64|aarch64)` qualifier.
+        let (arch, line) = if let Some(after) = line.strip_prefix("arch(") {
+            let Some((arch_name, rest)) = after.split_once(')') else {
+                return Err(err(file_name, line_no, "unclosed `arch(...)` qualifier"));
+            };
+            let parsed_arch = match arch_name.trim() {
+                "x86_64" => Arch::X86_64,
+                "aarch64" => Arch::Aarch64,
+                other => {
+                    return Err(err(
+                        file_name,
+                        line_no,
+                        format!("unknown target arch {other:?} (expected `x86_64` or `aarch64`)"),
+                    ));
+                }
+            };
+            let rest = rest.trim_start();
+            if rest.is_empty() {
+                return Err(err(
+                    file_name,
+                    line_no,
+                    "expected declaration after `arch(...)`",
+                ));
+            }
+            (Some(parsed_arch), rest)
+        } else {
+            (None, line)
+        };
+
         if let Some(rest) = line.strip_prefix("trap ") {
             let name = unquote_name(rest.trim());
             validate_export_name(name, file_name, line_no)?;
             decls.push(Decl {
                 line: line_no,
+                arch,
                 kind: DeclKind::Trap {
                     name: name.to_owned(),
                 },
@@ -384,6 +434,7 @@ pub fn parse_file(file_name: &str, module_name: &str, content: &str) -> Result<F
             validate_export_name(name, file_name, line_no)?;
             decls.push(Decl {
                 line: line_no,
+                arch,
                 kind: DeclKind::Var {
                     state,
                     name: name.to_owned(),
@@ -400,6 +451,7 @@ pub fn parse_file(file_name: &str, module_name: &str, content: &str) -> Result<F
             validate_export_name(name, file_name, line_no)?;
             decls.push(Decl {
                 line: line_no,
+                arch,
                 kind: DeclKind::Svc {
                     state,
                     name: name.to_owned(),
@@ -413,6 +465,7 @@ pub fn parse_file(file_name: &str, module_name: &str, content: &str) -> Result<F
             validate_export_name(name, file_name, line_no)?;
             decls.push(Decl {
                 line: line_no,
+                arch,
                 kind: DeclKind::Entry {
                     state,
                     smap,
@@ -530,6 +583,7 @@ pub fn parse_file(file_name: &str, module_name: &str, content: &str) -> Result<F
 
         decls.push(Decl {
             line: line_no,
+            arch,
             kind: DeclKind::Fn {
                 state,
                 smap,
@@ -555,21 +609,50 @@ pub fn parse_file(file_name: &str, module_name: &str, content: &str) -> Result<F
 /// Validate uniqueness across `files`, sort all exports by name, and emit Rust
 /// source for `include!` into `kernel/export/mod.rs`.
 pub fn generate_code(files: &[FileSpec]) -> Result<String, Error> {
-    // 1. Validate uniqueness across all files.
-    let mut seen: BTreeMap<String, (&str, usize)> = BTreeMap::new();
+    generate_code_for_arch(files, None)
+}
+
+/// Like [`generate_code`], filtering `arch(...)`-qualified declarations to
+/// `target_arch` when `Some`.
+pub fn generate_code_for_arch(
+    files: &[FileSpec],
+    target_arch: Option<&str>,
+) -> Result<String, Error> {
+    let decl_active = |decl: &Decl| match (decl.arch, target_arch) {
+        (Some(arch), Some(target)) => arch.matches(target),
+        _ => true,
+    };
+
+    // 1. Validate uniqueness across all files (disjoint `arch(...)` declarations
+    //    for the same symbol name are allowed).
+    struct SeenDecl<'a> {
+        arch: Option<Arch>,
+        file: &'a str,
+        line: usize,
+    }
+    let mut seen: BTreeMap<String, Vec<SeenDecl<'_>>> = BTreeMap::new();
     for file in files {
         for decl in &file.decls {
             let name = decl.kind.name();
-            if let Some((prev_file, prev_line)) = seen.get(name) {
+            let list = seen.entry(name.to_owned()).or_default();
+            if let Some(prev) = list
+                .iter()
+                .find(|prev| prev.arch.is_none() || decl.arch.is_none() || prev.arch == decl.arch)
+            {
                 return Err(err(
                     &file.file_name,
                     decl.line,
                     format!(
-                        "duplicate export `{name}` (previously declared at {prev_file}:{prev_line})"
+                        "duplicate export `{name}` (previously declared at {}:{})",
+                        prev.file, prev.line
                     ),
                 ));
             }
-            seen.insert(name.to_owned(), (&file.file_name, decl.line));
+            list.push(SeenDecl {
+                arch: decl.arch,
+                file: &file.file_name,
+                line: decl.line,
+            });
         }
     }
 
@@ -598,7 +681,7 @@ pub fn generate_code(files: &[FileSpec]) -> Result<String, Error> {
         let has_fns = file
             .decls
             .iter()
-            .any(|d| matches!(d.kind, DeclKind::Fn { .. }));
+            .any(|d| decl_active(d) && matches!(d.kind, DeclKind::Fn { .. }));
         if has_fns {
             writeln!(
                 code,
@@ -610,6 +693,9 @@ pub fn generate_code(files: &[FileSpec]) -> Result<String, Error> {
                 writeln!(code, "    {u}").unwrap();
             }
             for decl in &file.decls {
+                if !decl_active(decl) {
+                    continue;
+                }
                 let DeclKind::Fn {
                     state,
                     smap,
@@ -709,6 +795,9 @@ pub fn generate_code(files: &[FileSpec]) -> Result<String, Error> {
         }
 
         for decl in &file.decls {
+            if !decl_active(decl) {
+                continue;
+            }
             match &decl.kind {
                 DeclKind::Fn { .. } => {}
                 DeclKind::Svc {
@@ -805,6 +894,16 @@ pub fn generate_code(files: &[FileSpec]) -> Result<String, Error> {
 /// generated Rust source to `out_file`, and return the sorted list of input
 /// `.exp` file paths (for `cargo:rerun-if-changed`).
 pub fn generate_from_dir(defs_dir: &Path, out_file: &Path) -> Result<Vec<PathBuf>, String> {
+    generate_from_dir_for_arch(defs_dir, out_file, None)
+}
+
+/// Like [`generate_from_dir`], filtering `arch(...)`-qualified declarations to
+/// `target_arch` when `Some`.
+pub fn generate_from_dir_for_arch(
+    defs_dir: &Path,
+    out_file: &Path,
+    target_arch: Option<&str>,
+) -> Result<Vec<PathBuf>, String> {
     let mut paths: Vec<PathBuf> = Vec::new();
     if defs_dir.exists() {
         let dir_entries = std::fs::read_dir(defs_dir)
@@ -839,7 +938,7 @@ pub fn generate_from_dir(defs_dir: &Path, out_file: &Path) -> Result<Vec<PathBuf
         specs.push(spec);
     }
 
-    let generated = generate_code(&specs).map_err(|e| e.to_string())?;
+    let generated = generate_code_for_arch(&specs, target_arch).map_err(|e| e.to_string())?;
     std::fs::write(out_file, generated)
         .map_err(|e| format!("failed to write {}: {e}", out_file.display()))?;
     Ok(paths)
@@ -1028,5 +1127,56 @@ impl leaf safe LeafRet(u32) -> u32 => m::LeafRet
         assert!(empty_paths.is_empty());
 
         std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn arch_qualified_exports_filter_by_target_and_validate() {
+        let src = r#"
+arch(aarch64) impl safe KfLowerIrql(u8) => kcore::exports::KeLowerIrql
+arch(x86_64) impl safe ArchOnly() -> u32 => arch::x86_only
+arch(aarch64) impl safe ArchOnly() -> u32 => arch::arm_only
+arch(x86_64) trap X86Trap
+impl safe Common() => common::Common
+"#;
+        let spec = parse_file("arch.exp", "arch", src).unwrap();
+        assert_eq!(spec.decls.len(), 5);
+        assert_eq!(spec.decls[0].arch, Some(Arch::Aarch64));
+        assert_eq!(spec.decls[1].arch, Some(Arch::X86_64));
+        assert_eq!(spec.decls[4].arch, None);
+
+        let x64 = generate_code_for_arch(std::slice::from_ref(&spec), Some("x86_64")).unwrap();
+        assert!(!x64.contains("KfLowerIrql"));
+        assert!(x64.contains("crate::arch::x86_only"));
+        assert!(!x64.contains("crate::arch::arm_only"));
+        assert!(x64.contains("name: \"X86Trap\""));
+        assert!(x64.contains("name: \"Common\""));
+
+        let arm = generate_code_for_arch(std::slice::from_ref(&spec), Some("aarch64")).unwrap();
+        assert!(arm.contains("name: \"KfLowerIrql\""));
+        assert!(arm.contains("crate::arch::arm_only"));
+        assert!(!arm.contains("crate::arch::x86_only"));
+        assert!(!arm.contains("X86Trap"));
+        assert!(arm.contains("name: \"Common\""));
+
+        // Overlapping arch + arch-neutral duplicate is rejected.
+        let dup = parse_file(
+            "dup.exp",
+            "dup",
+            "arch(aarch64) impl safe Foo() => a::Foo\nimpl safe Foo() => b::Foo\n",
+        )
+        .unwrap();
+        assert!(generate_code_for_arch(&[dup], Some("x86_64")).is_err());
+
+        // Malformed arch qualifiers fail clearly.
+        for bad in [
+            "arch(aarch64 impl safe Foo() => a::Foo",
+            "arch(riscv64) impl safe Foo() => a::Foo",
+            "arch(aarch64)   ",
+        ] {
+            assert!(
+                parse_file("bad.exp", "bad", bad).is_err(),
+                "expected err: {bad}"
+            );
+        }
     }
 }

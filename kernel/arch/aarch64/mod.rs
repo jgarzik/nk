@@ -140,7 +140,7 @@ pub(crate) use gic::{
     disable_interrupts, enable_interrupts, init as interrupts_init, interrupt_enable,
     self_interrupt, stop_others,
 };
-pub(super) use gic::{interrupts_off_raw, interrupts_restore_raw};
+pub(super) use gic::{interrupts_off_raw, interrupts_restore_raw, with_interrupts_enabled_raw};
 
 /// `(interrupt id, IRQL)` of the interrupt that runs a thread's kernel
 /// APCs: APC_LEVEL.
@@ -444,8 +444,10 @@ pub(crate) fn current_address_space() -> super::PageTableRoot {
 /// `root` must name a live L0 page-table frame in NK's format.
 pub(crate) unsafe fn switch_address_space(root: super::PageTableRoot) {
     let pa = root.pa();
+    let cpu = crate::kcore::pcr::current_processor() as usize;
     if current_address_space().pa() != pa {
         let _irq = super::InterruptsOff::new();
+        crate::kcore::ipi::begin_root_switch(cpu, pa.raw());
         // SAFETY: per caller contract; the kernel runs in TTBR1 and interrupts
         // are masked while `TCR_EL1.EPD0` (bit 7) is set.
         unsafe {
@@ -467,6 +469,10 @@ pub(crate) unsafe fn switch_address_space(root: super::PageTableRoot) {
                 options(nostack),
             );
         }
+        crate::kcore::ipi::finish_root_switch(cpu, pa.raw());
+    } else {
+        crate::kcore::ipi::begin_root_switch(cpu, pa.raw());
+        crate::kcore::ipi::finish_root_switch(cpu, pa.raw());
     }
 }
 
@@ -863,9 +869,18 @@ pub(crate) fn pt_root() -> crate::lib::memory::Pa {
 /// stay zero for high-half kernel virtual addresses.
 const TLBI_VA_MASK: u64 = 0x0000_0FFF_FFFF_FFFF;
 
-/// Above this many pages, broadcast a full EL1/EL0 TLB invalidation instead of
-/// looping per-page `tlbi vaae1is`.
-const FULL_TLB_FLUSH_THRESHOLD: usize = 32;
+/// Above this many user pages, broadcast a full EL1/EL0 TLB invalidation.
+const USER_FULL_TLB_FLUSH_THRESHOLD: usize = 32;
+/// Above this many kernel pages, broadcast a full EL1/EL0 TLB invalidation
+/// (set above `SUBSECTION_PAGES` = 64 so 256 KiB cache-view unmaps stay targeted).
+const KERNEL_FULL_TLB_FLUSH_THRESHOLD: usize = 128;
+
+/// Cumulative count of `CR4.PGE` global TLB flushes (x86-64 metric; 0 on arm64).
+#[allow(dead_code, reason = "diagnostic counter queried by testhooks")]
+#[inline]
+pub(crate) fn global_pge_flush_count() -> u64 {
+    0
+}
 
 /// Drop any cached translation for the page at `va`, on every processor:
 /// the instruction broadcasts. The table entry the caller just wrote is
@@ -886,13 +901,90 @@ pub(crate) fn flush_tlb_page(va: u64) {
     }
 }
 
+/// Drop any cached translation for user page `va` in address space `root`.
+pub(crate) fn flush_tlb_page_in(root: crate::lib::memory::Pa, va: u64) {
+    flush_tlb_range_in(root, va, 1);
+}
+
+/// Flush `[va, va + pages * 4 KiB)` on the current processor only (non-shareable).
+pub(crate) fn flush_tlb_range_local(va: u64, pages: usize) {
+    if pages == 0 {
+        return;
+    }
+    let threshold = if va < 0x8000_0000_0000_0000 {
+        USER_FULL_TLB_FLUSH_THRESHOLD
+    } else {
+        KERNEL_FULL_TLB_FLUSH_THRESHOLD
+    };
+    if pages > threshold {
+        // SAFETY: local non-shareable TLB invalidation with barriers.
+        unsafe {
+            core::arch::asm!(
+                "dsb nshst",
+                "tlbi vmalle1",
+                "dsb nsh",
+                "isb",
+                options(nostack)
+            );
+        }
+        return;
+    }
+    // SAFETY: orders prior page-table writes before local TLBI.
+    unsafe { core::arch::asm!("dsb nshst", options(nostack)) };
+    for page in 0..pages as u64 {
+        let operand = ((va >> 12).wrapping_add(page)) & TLBI_VA_MASK;
+        // SAFETY: invalidating local TLB entries has no memory-safety effect.
+        unsafe { core::arch::asm!("tlbi vaae1, {}", in(reg) operand, options(nostack)) };
+    }
+    // SAFETY: completes local TLB invalidation.
+    unsafe { core::arch::asm!("dsb nsh", "isb", options(nostack)) };
+}
+
+/// Drop any cached translation for `[va, va + pages * 4 KiB)` in user address
+/// space `root`, skipping broadcast when the space is inactive or local-only.
+pub(crate) fn flush_tlb_range_in(root: crate::lib::memory::Pa, va: u64, pages: usize) {
+    if pages == 0 {
+        return;
+    }
+    // SeqCst: pairs with `ipi::begin_root_switch`'s `SeqCst` store before `TTBR0_EL1`.
+    core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+    // Pin to the current CPU at `DISPATCH_LEVEL` so the thread cannot migrate
+    // between inspecting `active_cpus_for_root`, reading `current_processor()`,
+    // and issuing a local non-shareable `tlbi vaae1`.
+    let check_and_local = || {
+        let targets = crate::kcore::ipi::active_cpus_for_root(root.raw());
+        if targets.is_empty() {
+            return false;
+        }
+        let me = crate::kcore::pcr::current_processor() as usize;
+        if targets == crate::lib::kcore::topology::CpuSet::single(me) {
+            flush_tlb_range_local(va, pages);
+            return false;
+        }
+        true
+    };
+    let need_broadcast = if crate::kcore::irql::current() < crate::kcore::irql::DISPATCH_LEVEL {
+        crate::kcore::irql::at(crate::kcore::irql::DISPATCH_LEVEL, check_and_local)
+    } else {
+        check_and_local()
+    };
+    if need_broadcast {
+        flush_tlb_range(va, pages);
+    }
+}
+
 /// Drop any cached translation for the `pages` pages at `va`, on every
 /// processor: the instructions broadcast, and one barrier ends them all.
 pub(crate) fn flush_tlb_range(va: u64, pages: usize) {
     if pages == 0 {
         return;
     }
-    if pages > FULL_TLB_FLUSH_THRESHOLD {
+    let threshold = if va < 0x8000_0000_0000_0000 {
+        USER_FULL_TLB_FLUSH_THRESHOLD
+    } else {
+        KERNEL_FULL_TLB_FLUSH_THRESHOLD
+    };
+    if pages > threshold {
         // SAFETY: broadcast full EL1/EL0 TLB invalidation with barriers.
         unsafe {
             core::arch::asm!(

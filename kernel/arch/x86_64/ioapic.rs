@@ -432,15 +432,20 @@ impl TestSource {
 
     /// Make the device ask for service, very soon.
     pub(crate) fn fire(&self) {
-        self.put(
-            self.configuration(),
-            u64::from(self.gsi) << 9 | TIMER_LEVEL | TIMER_INTERRUPT,
-        );
+        // Mask the timer and clear any stale level status before programming
+        // the comparator so a previous trigger cannot race once
+        // `TIMER_INTERRUPT` is enabled.
+        self.put(self.configuration(), u64::from(self.gsi) << 9 | TIMER_LEVEL);
+        self.put(HPET_STATUS, 1 << self.timer);
         // The period is in femtoseconds per count: a tenth of a
         // millisecond from now.
         let period = (self.get(HPET_CAPABILITIES) >> 32).max(1);
         let ahead = 100_000_000_000 / period;
         self.put(self.comparator(), self.get(HPET_COUNTER) + ahead);
+        self.put(
+            self.configuration(),
+            u64::from(self.gsi) << 9 | TIMER_LEVEL | TIMER_INTERRUPT,
+        );
     }
 
     /// Whether the device is asking for service.
@@ -448,12 +453,17 @@ impl TestSource {
         self.get(HPET_STATUS) & 1 << self.timer != 0
     }
 
-    /// Serve the device: it stops asking. The status bit is written
-    /// while the timer still names its input, which is the input the
-    /// write releases.
+    /// Serve the device: it stops asking. Mask the interrupt and move the
+    /// comparator out of the past before clearing `HPET_STATUS` (while the
+    /// timer still names its input, which the write releases) so re-arming
+    /// on `HPET_TN_CFG` writes cannot immediately re-latch `HPET_STATUS`.
     pub(crate) fn quiet(&self) {
-        self.put(HPET_STATUS, 1 << self.timer);
         self.put(self.configuration(), u64::from(self.gsi) << 9 | TIMER_LEVEL);
+        self.put(
+            self.comparator(),
+            self.get(HPET_COUNTER).wrapping_add(u64::from(u32::MAX / 2)),
+        );
+        self.put(HPET_STATUS, 1 << self.timer);
     }
 }
 

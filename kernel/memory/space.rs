@@ -493,7 +493,7 @@ impl AddressSpaceInner {
         if arch::REQUIRES_BBM && arch_pt.present(new) {
             let old = slot.swap(0, Ordering::AcqRel);
             if arch_pt.present(old) {
-                arch::flush_tlb_page(va);
+                arch::flush_tlb_page_in(self.root, va);
             }
             slot.store(new, Ordering::Release);
             arch::mapping_sync();
@@ -580,6 +580,7 @@ impl AddressSpaceInner {
         let mut batch = PruneBatch {
             frames: [Pa::ZERO; 64],
             len: 0,
+            root: self.root,
             flush_tlb,
         };
         prune_level(&arch_pt, self.root, 3, 0, start, end, &mut batch);
@@ -969,7 +970,7 @@ impl AddressSpace {
         let _guard = self.lock.lock();
         let arch_pt = arch::pt_arch();
         let pa = pt::unmap(&mut UserTables, &arch_pt, self.root(), va)?;
-        arch::flush_tlb_page(va);
+        arch::flush_tlb_page_in(self.root(), va);
         Some(pa)
     }
 
@@ -1026,14 +1027,15 @@ impl AddressSpace {
                     VadKind::Private => {
                         let mut batch = [Pa::ZERO; 64];
                         let mut batch_len = 0usize;
-                        let mut tlb = super::TlbBatch::conditional(flush_tlb);
+                        let mut tlb =
+                            super::TlbBatch::for_space_conditional(inner.root(), flush_tlb);
 
                         let flush_and_free =
                             |batch: &[Pa], len: &mut usize, tlb: &mut super::TlbBatch| {
                                 tlb.flush();
                                 for &pa in &batch[..*len] {
                                     // SAFETY: physical frames are unmapped and no longer referenced.
-                                    unsafe { free_frames(pa, 1) };
+                                    unsafe { super::free_private_user_frame(pa) };
                                 }
                                 *len = 0;
                             };
@@ -1176,6 +1178,7 @@ fn walk_ptes_level(
 struct PruneBatch {
     frames: [Pa; 64],
     len: usize,
+    root: Pa,
     flush_tlb: bool,
 }
 
@@ -1193,10 +1196,10 @@ impl PruneBatch {
             return;
         }
         if self.flush_tlb {
-            // Exceeds `FULL_TLB_FLUSH_THRESHOLD` (32) with low-half VA so both
-            // x86-64 (CR3 reload) and arm64 (`tlbi vmalle1is`) flush cached
-            // intermediate paging-structure entries before frames are reused.
-            arch::flush_tlb_range(0, 64);
+            // Exceeds `USER_FULL_TLB_FLUSH_THRESHOLD` (32) with low-half VA so
+            // active CPUs in `self.root` flush cached paging-structure entries
+            // before frames are reused without disturbing unrelated spaces.
+            arch::flush_tlb_range_in(self.root, 0, 64);
         }
         for &pa in &self.frames[..self.len] {
             // SAFETY: physical frames are unmapped and no longer referenced.

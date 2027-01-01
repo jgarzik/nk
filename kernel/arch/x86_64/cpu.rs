@@ -47,8 +47,153 @@ const MSR_CSTAR: u32 = 0xC000_0083;
 const MSR_SFMASK: u32 = 0xC000_0084;
 const MSR_GS_BASE: u32 = 0xC000_0101;
 const MSR_KERNEL_GS_BASE: u32 = 0xC000_0102;
+const CR0_MP: u64 = 1 << 1;
+const CR0_EM: u64 = 1 << 2;
+const CR0_TS: u64 = 1 << 3;
+const CR0_NE: u64 = 1 << 5;
+const CR4_DE: u64 = 1 << 3;
+const CR4_MCE: u64 = 1 << 6;
+const CR4_PGE: u64 = 1 << 7;
+const CR4_OSFXSR: u64 = 1 << 9;
+const CR4_OSXMMEXCPT: u64 = 1 << 10;
 const CR4_SMEP: u64 = 1 << 20;
 const CR4_SMAP: u64 = 1 << 21;
+const EFER_SCE: u64 = 1 << 0;
+const EFER_NXE: u64 = 1 << 11;
+
+/// Hardware ring-transition entry mechanism selected once at boot by [`CpuPolicy`].
+///
+/// Isolating the entry-mode selection here lets legacy IDT+`swapgs` and future
+/// FRED (Flexible Return and Event Delivery) backends share one CPU policy.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum TrapEntryMode {
+    /// Legacy IDT + `SYSCALL`/`SYSRET` with `swapgs` boundary classification.
+    IdtSwapgs,
+}
+
+/// Boot-time x86-64 CPU control-register and trap-entry policy computed once
+/// on the BSP from CPUID and applied identically to the BSP and every AP.
+#[derive(Clone, Copy)]
+pub(super) struct CpuPolicy {
+    cr0_clear: u64,
+    cr0_set: u64,
+    cr4_set: u64,
+    efer_set: u64,
+    has_smap: bool,
+    has_pat: bool,
+    has_sysenter: bool,
+    entry_mode: TrapEntryMode,
+}
+
+static CPU_POLICY: crate::lib::kcore::BootOnce<CpuPolicy> = crate::lib::kcore::BootOnce::new();
+
+impl CpuPolicy {
+    /// Probe CPUID on the BSP and compute the uniform control-register policy
+    /// to enforce across all online processors.
+    fn compute_on_bsp() -> Self {
+        let leaf1_edx = core::arch::x86_64::__cpuid_count(1, 0).edx;
+        let has_mce = (leaf1_edx & (1 << 7)) != 0;
+        let has_sysenter = (leaf1_edx & (1 << 11)) != 0;
+        let has_pat = (leaf1_edx & (1 << 16)) != 0;
+        let has_smep = super::xstate::has_smep();
+        let has_smap = super::xstate::has_smap();
+
+        let mut cr4_set = CR4_DE | CR4_PGE | CR4_OSFXSR | CR4_OSXMMEXCPT;
+        if has_mce {
+            cr4_set |= CR4_MCE;
+        }
+        if has_smep {
+            cr4_set |= CR4_SMEP;
+        }
+        if has_smap {
+            cr4_set |= CR4_SMAP;
+        }
+
+        Self {
+            cr0_clear: CR0_EM | CR0_TS,
+            cr0_set: CR0_MP | CR0_NE,
+            cr4_set,
+            efer_set: EFER_SCE | EFER_NXE,
+            has_smap,
+            has_pat,
+            has_sysenter,
+            entry_mode: TrapEntryMode::IdtSwapgs,
+        }
+    }
+
+    /// Apply computed `CR0` and `CR4` policy bits (including `CR4.MCE`,
+    /// `CR4.DE`, `CR4.SMEP`, `CR4.SMAP`) uniformly on the current CPU.
+    fn apply_control_registers(&self) {
+        let cr0_mask = !self.cr0_clear;
+        // SAFETY: `self` was computed from CPUID on the BSP; programming CR0/CR4
+        // enables architectural SSE/FXSAVE/DE/MCE/PGE/SMEP/SMAP policy bits.
+        unsafe {
+            core::arch::asm!(
+                "mov {t}, cr0",
+                "and {t}, {cr0_mask}",
+                "or {t}, {cr0_set}",
+                "mov cr0, {t}",
+                "mov {t}, cr4",
+                "or {t}, {cr4_set}",
+                "mov cr4, {t}",
+                t = out(reg) _,
+                cr0_mask = in(reg) cr0_mask,
+                cr0_set = in(reg) self.cr0_set,
+                cr4_set = in(reg) self.cr4_set,
+                options(nomem, nostack),
+            );
+        }
+        if self.has_smap {
+            // SAFETY: `CR4.SMAP` was just enabled; clear `RFLAGS.AC` so kernel
+            // cannot accidentally dereference user pages.
+            unsafe {
+                core::arch::asm!("clac", options(nomem, nostack));
+            }
+        }
+    }
+
+    /// Program ring-transition MSRs and PAT according to `self.entry_mode`.
+    fn apply_entry_and_msrs(&self, pcr_addr: u64) {
+        super::apic::wrmsr(MSR_GS_BASE, pcr_addr);
+        let efer = super::apic::rdmsr(MSR_EFER);
+        super::apic::wrmsr(MSR_EFER, efer | self.efer_set);
+        match self.entry_mode {
+            TrapEntryMode::IdtSwapgs => {
+                super::apic::wrmsr(MSR_STAR, STAR_VALUE);
+                super::apic::wrmsr(MSR_LSTAR, super::user::syscall_entry_addr());
+                super::apic::wrmsr(MSR_CSTAR, super::user::cstar_entry_addr());
+                super::apic::wrmsr(MSR_SFMASK, SFMASK_VALUE);
+                super::apic::wrmsr(MSR_KERNEL_GS_BASE, 0);
+            }
+        }
+        super::trap::init_entry_mode(self.entry_mode);
+        if self.has_sysenter {
+            // Clear `IA32_SYSENTER_CS` so any ring-3 `sysenter` faults with `#GP`.
+            super::apic::wrmsr(MSR_SYSENTER_CS, 0);
+        }
+        if self.has_pat {
+            // Program `IA32_PAT` so PAT1 (`PWT=1, PCD=0`) is Write-Combining (WC)
+            // while preserving PAT0=WB, PAT2=UC-, PAT3=UC.
+            super::apic::wrmsr(MSR_PAT, crate::lib::memory::pt::IA32_PAT_VALUE);
+            // Flush all TLB entries (including global entries) after modifying
+            // `IA32_PAT`, per Intel SDM Vol. 3A §11.12.4.
+            // SAFETY: toggling CR4.PGE flushes all TLB entries during early CPU init.
+            unsafe {
+                core::arch::asm!(
+                    "mov {t}, cr4",
+                    "and {t}, {clear_pge}",
+                    "mov cr4, {t}",
+                    "or {t}, {set_pge}",
+                    "mov cr4, {t}",
+                    t = out(reg) _,
+                    clear_pge = const !CR4_PGE,
+                    set_pge = const CR4_PGE,
+                    options(nomem, nostack),
+                );
+            }
+        }
+    }
+}
 /// `IA32_STAR`: `SYSRET` CS/SS base (`0x23` -> CS=`0x33`, SS=`0x2B`) in bits 63:48,
 /// `SYSCALL` CS/SS base (`0x10` -> CS=`0x10`, SS=`0x18`) in bits 47:32.
 const STAR_VALUE: u64 = ((USER_CODE32 as u64) << 48) | ((KERNEL_CODE as u64) << 32);
@@ -305,53 +450,35 @@ pub(super) fn init(number: u32) {
     pcr_bytes[PCR.group] = group_u8;
     pcr_bytes[PCR.group_index] = group_idx;
 
-    // Drivers use SSE, and the trap entry saves it: make sure it is
-    // on. CR0: no emulation, monitor the coprocessor, no lazy
-    // switching. CR4: PGE (global kernel pages survive CR3 switches),
-    // FXSAVE, and SSE exceptions enabled.
-    // SAFETY: enabling SSE/FXSAVE/PGE in CR0/CR4 is architectural CPU init on x86-64.
+    // Enable base FXSAVE/SSE before `xstate::detect_and_enable` probes CPUID
+    // and enables `CR4.OSXSAVE`/`XCR0`, then compute the unified `CpuPolicy`
+    // once on the BSP and enforce it identically across the BSP and every AP.
+    // SAFETY: enabling CR0.MP/NE and CR4.OSFXSR/OSXMMEXCPT is required before XSTATE init.
     unsafe {
         core::arch::asm!(
             "mov {t}, cr0",
             "and {t}, {cr0_clear}",
-            "or {t}, 2",
+            "or {t}, {cr0_set}",
             "mov cr0, {t}",
             "mov {t}, cr4",
-            "or {t}, 0x680",
+            "or {t}, {cr4_base}",
             "mov cr4, {t}",
             t = out(reg) _,
-            cr0_clear = const !0xCu64,
+            cr0_clear = const !(CR0_EM | CR0_TS),
+            cr0_set = const (CR0_MP | CR0_NE),
+            cr4_base = const (CR4_OSFXSR | CR4_OSXMMEXCPT),
             options(nomem, nostack),
         );
     }
     super::xstate::detect_and_enable(number == 0);
-    if super::xstate::has_smep() {
-        // SAFETY: CPUID confirmed SMEP support; setting CR4.SMEP enforces user-page execute protection.
-        unsafe {
-            core::arch::asm!(
-                "mov {t}, cr4",
-                "or {t}, {smep}",
-                "mov cr4, {t}",
-                t = out(reg) _,
-                smep = const CR4_SMEP,
-                options(nomem, nostack),
-            );
-        }
-    }
-    if super::xstate::has_smap() {
-        // SAFETY: CPUID confirmed SMAP support; setting CR4.SMAP and clearing AC enforces user-page access protection.
-        unsafe {
-            core::arch::asm!(
-                "mov {t}, cr4",
-                "or {t}, {smap}",
-                "mov cr4, {t}",
-                "clac",
-                t = out(reg) _,
-                smap = const CR4_SMAP,
-                options(nomem, nostack),
-            );
-        }
-    }
+    let policy = if number == 0 {
+        let p = CpuPolicy::compute_on_bsp();
+        CPU_POLICY.init(p);
+        p
+    } else {
+        *CPU_POLICY.get()
+    };
+    policy.apply_control_registers();
 
     let pointer = TablePointer {
         limit: GDT_LIMIT,
@@ -385,42 +512,7 @@ pub(super) fn init(number: u32) {
         );
     }
     let pcr_addr = pcr as u64;
-    super::apic::wrmsr(MSR_GS_BASE, pcr_addr);
-    // Enable SYSCALL/SYSRET (`IA32_EFER.SCE`) and programme STAR, LSTAR,
-    // SFMASK, and an initial zero user GS base (`IA32_KERNEL_GS_BASE`).
-    let efer = super::apic::rdmsr(MSR_EFER);
-    super::apic::wrmsr(MSR_EFER, efer | 1);
-    super::apic::wrmsr(MSR_STAR, STAR_VALUE);
-    super::apic::wrmsr(MSR_LSTAR, super::user::syscall_entry_addr());
-    super::apic::wrmsr(MSR_CSTAR, super::user::cstar_entry_addr());
-    super::apic::wrmsr(MSR_SFMASK, SFMASK_VALUE);
-    super::apic::wrmsr(MSR_KERNEL_GS_BASE, 0);
-    // Program `IA32_PAT` so PAT1 (`PWT=1, PCD=0`) is Write-Combining (WC)
-    // while preserving PAT0=WB, PAT2=UC-, PAT3=UC.
-    let pat_edx = core::arch::x86_64::__cpuid_count(1, 0).edx;
-    if pat_edx & (1 << 11) != 0 {
-        // Clear `IA32_SYSENTER_CS` so any ring-3 `sysenter` faults with `#GP`.
-        super::apic::wrmsr(MSR_SYSENTER_CS, 0);
-    }
-    if pat_edx & (1 << 16) != 0 {
-        super::apic::wrmsr(MSR_PAT, crate::lib::memory::pt::IA32_PAT_VALUE);
-        // Flush all TLB entries (including global entries) after modifying
-        // `IA32_PAT`, per Intel SDM Vol. 3A §11.12.4.
-        // SAFETY: toggling CR4.PGE flushes all TLB entries during early CPU init.
-        unsafe {
-            core::arch::asm!(
-                "mov {t}, cr4",
-                "and {t}, {clear_pge}",
-                "mov cr4, {t}",
-                "or {t}, {set_pge}",
-                "mov cr4, {t}",
-                t = out(reg) _,
-                clear_pge = const !(1u64 << 7),
-                set_pge = const (1u64 << 7),
-                options(nomem, nostack),
-            );
-        }
-    }
+    policy.apply_entry_and_msrs(pcr_addr);
 }
 
 /// This CPU's PCR, read back through GS the way a driver would find it.

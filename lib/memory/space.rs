@@ -1,23 +1,25 @@
 //! Handing out a region of virtual address space.
 //!
-//! Address space comes from a bump pointer, with a small cache of freed
-//! ranges reused by exact size. That is enough for a driver loaded and
-//! unloaded repeatedly to land on the same addresses, so the cycle needs
-//! no new page tables. Every range is followed by a page that is never
-//! handed out, so running off the end of one mapping faults.
+//! Address space is managed by a bump pointer backed by a sorted, coalescing
+//! free-list of `(va, total_pages)` intervals (including each allocation's
+//! trailing unmapped guard page). Exact-size matches are preferred first so a
+//! driver loaded and unloaded repeatedly lands on the same address and page
+//! tables; otherwise any larger free interval is split to satisfy the request,
+//! and adjacent freed intervals coalesce (rewinding `next` when reaching the
+//! high-water mark). Every range is followed by a guard page that stays
+//! unmapped so running off the end of one mapping faults.
 
 use crate::lib::memory::PAGE_SIZE;
-
-/// Freed ranges kept for reuse.
-pub const FREE_SLOTS: usize = 32;
+use alloc::vec::Vec;
 
 /// The allocator of one region, `[base, end)`.
 #[derive(Debug)]
 pub struct Space {
     next: u64,
     end: u64,
-    /// `(va, pages)` ranges given back.
-    free: [Option<(u64, usize)>; FREE_SLOTS],
+    /// Sorted, disjoint, coalesced `(va, total_pages)` free intervals, where
+    /// `total_pages` includes the trailing guard page of each returned range.
+    free: Vec<(u64, usize)>,
 }
 
 impl Space {
@@ -26,41 +28,183 @@ impl Space {
         Self {
             next: base,
             end,
-            free: [None; FREE_SLOTS],
+            free: Vec::new(),
         }
     }
 
+    /// Install a pre-allocated buffer for `free` (used by spinlock-guarded
+    /// kernel spaces that cannot invoke `GlobalAlloc` while locked).
+    pub fn install_free_buf(&mut self, mut buf: Vec<(u64, usize)>) {
+        buf.clear();
+        for &entry in &self.free {
+            if buf.len() < buf.capacity() {
+                buf.push(entry);
+            }
+        }
+        self.free = buf;
+    }
+
+    /// Split and remove `need` pages starting at `aligned` from `self.free[idx]`,
+    /// preserving any prefix/suffix remainders. If `allow_alloc` is false and
+    /// splitting would need a new slot beyond `capacity()`, the smaller side is
+    /// only retained when capacity allows.
+    fn take_from_slot(&mut self, idx: usize, aligned: u64, need: usize, allow_alloc: bool) -> u64 {
+        let (fva, fpages) = self.free[idx];
+        let prefix_pages = ((aligned - fva) / PAGE_SIZE) as usize;
+        let suffix_pages = fpages - prefix_pages - need;
+        let suffix_va = aligned + need as u64 * PAGE_SIZE;
+
+        match (prefix_pages > 0, suffix_pages > 0) {
+            (false, false) => {
+                self.free.remove(idx);
+            }
+            (true, false) => {
+                self.free[idx] = (fva, prefix_pages);
+            }
+            (false, true) => {
+                self.free[idx] = (suffix_va, suffix_pages);
+            }
+            (true, true) => {
+                self.free[idx] = (fva, prefix_pages);
+                let has_room = self.free.len() < self.free.capacity()
+                    || (allow_alloc && self.free.try_reserve(1).is_ok());
+                if has_room {
+                    self.free.insert(idx + 1, (suffix_va, suffix_pages));
+                }
+            }
+        }
+        aligned
+    }
+
+    /// Find an aligned slot in `self.free` covering `need` pages (`pages + 1`),
+    /// preferring an exact `(aligned == fva && fpages == need)` match first.
+    fn find_free(&self, need: usize, align: u64) -> Option<(usize, u64)> {
+        let need_bytes = u64::try_from(need).ok()?.checked_mul(PAGE_SIZE)?;
+        if let Some((idx, &(fva, _))) = self
+            .free
+            .iter()
+            .enumerate()
+            .find(|&(_, &(fva, n))| n == need && fva.is_multiple_of(align))
+        {
+            return Some((idx, fva));
+        }
+        for (idx, &(fva, fpages)) in self.free.iter().enumerate() {
+            if fpages < need {
+                continue;
+            }
+            let Some(aligned) = fva.checked_next_multiple_of(align) else {
+                continue;
+            };
+            let Some(end) = aligned.checked_add(need_bytes) else {
+                continue;
+            };
+            let fend = fva + fpages as u64 * PAGE_SIZE;
+            if end <= fend {
+                return Some((idx, aligned));
+            }
+        }
+        None
+    }
+
     /// A range of `pages` pages at a multiple of `align` bytes (a power
-    /// of two, at least a page): a freed one of that size and alignment
+    /// of two, at least a page): a freed interval of that size and alignment
     /// if there is one, else fresh space. `None` when the region cannot
     /// hold it; nothing is used up in that case.
     pub fn take(&mut self, pages: usize, align: u64) -> Option<u64> {
-        if let Some(slot) = self
-            .free
-            .iter_mut()
-            .find(|s| s.is_some_and(|(va, n)| n == pages && va % align == 0))
-        {
-            return slot.take().map(|(va, _)| va);
+        self.take_inner(pages, align, true)
+    }
+
+    /// Like [`Self::take`], but never allocates from the heap when splitting a
+    /// free interval (for callers holding a lock inner to `Rank::Pool`).
+    pub fn take_no_alloc(&mut self, pages: usize, align: u64) -> Option<u64> {
+        self.take_inner(pages, align, false)
+    }
+
+    fn take_inner(&mut self, pages: usize, align: u64, allow_alloc: bool) -> Option<u64> {
+        let need = pages.checked_add(1)?;
+        if let Some((idx, aligned)) = self.find_free(need, align) {
+            return Some(self.take_from_slot(idx, aligned, need, allow_alloc));
         }
         let va = self.next.checked_next_multiple_of(align)?;
         // The page after the range stays unmapped.
-        let bytes = u64::try_from(pages)
-            .ok()?
-            .checked_add(1)?
-            .checked_mul(PAGE_SIZE)?;
+        let bytes = u64::try_from(need).ok()?.checked_mul(PAGE_SIZE)?;
         let end = va.checked_add(bytes)?;
         if end > self.end {
             return None;
         }
+        let gap_pages = ((va - self.next) / PAGE_SIZE) as usize;
+        let old_next = self.next;
         self.next = end;
+        if gap_pages > 0 {
+            self.insert_coalesced(old_next, gap_pages, allow_alloc);
+        }
         Some(va)
     }
 
-    /// Give back a range from `take`. If the reuse cache is full the
-    /// range is simply not reused.
+    /// Insert `[va, va + total_pages * PAGE_SIZE)` into `self.free`, coalescing
+    /// with adjacent intervals and rewinding `self.next` when touching it.
+    fn insert_coalesced(&mut self, va: u64, total_pages: usize, allow_alloc: bool) {
+        if total_pages == 0 {
+            return;
+        }
+        let Some(end) = va.checked_add(total_pages as u64 * PAGE_SIZE) else {
+            return;
+        };
+        let at = self.free.partition_point(|&(start, _)| start < va);
+        let merge_prev = at > 0 && {
+            let (pva, ppages) = self.free[at - 1];
+            pva + ppages as u64 * PAGE_SIZE == va
+        };
+        let merge_next = at < self.free.len() && self.free[at].0 == end;
+
+        match (merge_prev, merge_next) {
+            (true, true) => {
+                let next_pages = self.free[at].1;
+                self.free[at - 1].1 += total_pages + next_pages;
+                self.free.remove(at);
+            }
+            (true, false) => {
+                self.free[at - 1].1 += total_pages;
+            }
+            (false, true) => {
+                self.free[at].0 = va;
+                self.free[at].1 += total_pages;
+            }
+            (false, false) => {
+                if end == self.next {
+                    self.next = va;
+                    return;
+                }
+                let has_room = self.free.len() < self.free.capacity()
+                    || (allow_alloc && self.free.try_reserve(1).is_ok());
+                if has_room {
+                    self.free.insert(at, (va, total_pages));
+                }
+            }
+        }
+        // Rewind `self.next` if the last free interval now reaches it.
+        while let Some(&(lva, lpages)) = self.free.last() {
+            if lva + lpages as u64 * PAGE_SIZE == self.next {
+                self.free.pop();
+                self.next = lva;
+            } else {
+                break;
+            }
+        }
+    }
+
+    /// Give back a range from `take`, coalescing adjacent freed intervals.
     pub fn give_back(&mut self, va: u64, pages: usize) {
-        if let Some(slot) = self.free.iter_mut().find(|s| s.is_none()) {
-            *slot = Some((va, pages));
+        if let Some(total) = pages.checked_add(1) {
+            self.insert_coalesced(va, total, true);
+        }
+    }
+
+    /// Like [`Self::give_back`], without allocating from the heap (for callers
+    /// holding a lock inner to `Rank::Pool` after [`Self::install_free_buf`]).
+    pub fn give_back_no_alloc(&mut self, va: u64, pages: usize) {
+        if let Some(total) = pages.checked_add(1) {
+            self.insert_coalesced(va, total, false);
         }
     }
 }
@@ -176,7 +320,9 @@ mod tests {
         // to the next multiple.
         let aligned = s.take(4, 0x1_0000).unwrap();
         assert_eq!(aligned, BASE + 0x1_0000);
-        assert_eq!(s.take(1, PAGE), Some(aligned + 5 * PAGE));
+        // Alignment padding `[BASE + 2*PAGE, aligned)` is reclaimed into the
+        // coalescing free list so subsequent small allocations reuse it.
+        assert_eq!(s.take(1, PAGE), Some(BASE + 2 * PAGE));
         // Already aligned: nothing is skipped.
         let mut s = space(1000);
         assert_eq!(s.take(4, 0x1_0000), Some(BASE));
@@ -198,20 +344,19 @@ mod tests {
     }
 
     #[test]
-    fn a_freed_range_is_reused_once_by_the_same_size() {
+    fn a_freed_range_is_reused_by_same_size_or_split_for_smaller() {
         let mut s = space(100);
         let a = s.take(3, PAGE).unwrap();
         let b = s.take(3, PAGE).unwrap();
         s.give_back(a, 3);
-        // Another size does not fit the freed range.
-        let other = s.take(2, PAGE).unwrap();
-        assert!(other > b);
-        let bigger = s.take(4, PAGE).unwrap();
-        assert!(bigger > other);
-        // The same size gets it back, once.
+        // Exact-size match reuses `a` cleanly.
         assert_eq!(s.take(3, PAGE), Some(a));
-        let fresh = s.take(3, PAGE).unwrap();
-        assert!(fresh > bigger);
+        // A bigger request skips `a` once re-freed and takes fresh space.
+        s.give_back(a, 3);
+        let bigger = s.take(4, PAGE).unwrap();
+        assert!(bigger > b);
+        // A smaller request can split the freed 4-page interval `[a, a+4P)`.
+        assert_eq!(s.take(2, PAGE), Some(a));
     }
 
     #[test]
@@ -286,24 +431,111 @@ mod tests {
     }
 
     #[test]
-    fn a_full_cache_forgets_further_ranges() {
-        let mut s = space(10_000);
-        let mut held = [0u64; FREE_SLOTS + 1];
-        for (i, slot) in held.iter_mut().enumerate() {
-            // A different size each, so reuse is unambiguous.
-            *slot = s.take(i + 1, PAGE).unwrap();
+    fn coalescing_free_list_never_loses_ranges_past_32() {
+        // Allocate 100 ranges separated by live pinned sentinels so none can
+        // coalesce, free all 100, and verify every single one is remembered
+        // and reused (no 32-slot drop).
+        let mut s = space(20_000);
+        let mut freed = Vec::new();
+        for _ in 0..100usize {
+            let v = s.take(2, PAGE).unwrap();
+            let _pin = s.take(1, PAGE).unwrap();
+            freed.push(v);
         }
-        for (i, &va) in held.iter().enumerate() {
-            s.give_back(va, i + 1);
+        let high_water = s.next;
+        for &va in &freed {
+            s.give_back(va, 2);
         }
-        // Every range but the last was remembered.
-        for (i, &va) in held.iter().enumerate().take(FREE_SLOTS) {
-            assert_eq!(s.take(i + 1, PAGE), Some(va));
+        assert_eq!(s.free.len(), 100);
+        let mut reused = Vec::new();
+        for _ in 0..100usize {
+            reused.push(s.take(2, PAGE).unwrap());
         }
-        let last = s.take(FREE_SLOTS + 1, PAGE).unwrap();
-        assert!(last > held[FREE_SLOTS], "a forgotten range came back");
-        // With slots free again, ranges are remembered again.
-        s.give_back(last, FREE_SLOTS + 1);
-        assert_eq!(s.take(FREE_SLOTS + 1, PAGE), Some(last));
+        reused.sort_unstable();
+        freed.sort_unstable();
+        assert_eq!(reused, freed);
+        assert_eq!(
+            s.next, high_water,
+            "bump pointer must not advance while free list serves"
+        );
+    }
+
+    #[test]
+    fn adjacent_freed_ranges_coalesce_and_rewind_next() {
+        let mut s = space(100);
+        let a = s.take(2, PAGE).unwrap(); // [0..3P)
+        let b = s.take(2, PAGE).unwrap(); // [3P..6P)
+        let pin = s.take(1, PAGE).unwrap(); // [6P..8P)
+        // Free `a` and `b` out of order: they coalesce into [0..6P), serving a 5-page request.
+        s.give_back(b, 2);
+        s.give_back(a, 2);
+        assert_eq!(s.free, alloc::vec![(a, 6)]);
+        assert_eq!(s.take(5, PAGE), Some(a));
+        assert!(s.free.is_empty());
+        // Freeing everything rewinds `next` all the way back to `BASE`.
+        s.give_back(a, 5);
+        s.give_back(pin, 1);
+        assert!(s.free.is_empty());
+        assert_eq!(s.next, BASE);
+    }
+
+    #[test]
+    fn three_way_coalesce_middle_split_and_no_alloc_buffer() {
+        let mut s = space(200);
+        // Pre-populate one free interval, then install a pre-allocated buffer
+        // via `install_free_buf` (exercising copy-over + no-alloc operations).
+        let p0 = s.take(1, PAGE).unwrap();
+        let p1 = s.take(1, PAGE).unwrap();
+        s.give_back(p0, 1);
+        let mut buf = Vec::new();
+        buf.try_reserve_exact(8).unwrap();
+        s.install_free_buf(buf);
+        assert_eq!(s.free.len(), 1);
+        assert_eq!(s.take_no_alloc(1, PAGE), Some(p0));
+        s.give_back_no_alloc(p1, 1);
+        s.give_back_no_alloc(p0, 1);
+        assert_eq!(s.next, BASE);
+
+        // Build three adjacent ranges [a, b, c] + pinned sentinel so freeing
+        // a, then c, then b exercises `(true, true)` 3-way coalescing.
+        let a = s.take_no_alloc(7, PAGE).unwrap(); // [0..8P)
+        let b = s.take_no_alloc(7, PAGE).unwrap(); // [8P..16P)
+        let c = s.take_no_alloc(15, PAGE).unwrap(); // [16P..32P)
+        let pin = s.take_no_alloc(1, PAGE).unwrap();
+        s.give_back_no_alloc(a, 7);
+        s.give_back_no_alloc(c, 15);
+        assert_eq!(s.free.len(), 2);
+        s.give_back_no_alloc(b, 7);
+        assert_eq!(s.free, alloc::vec![(a, 32)]);
+
+        // Request an aligned range right in the middle of `[a, a+32P)` to
+        // exercise `(true, true)` prefix+suffix split, then prefix-only split,
+        // plus skipping an interval too small or mis-aligned.
+        let mid = s.take_no_alloc(3, 0x1_0000).unwrap(); // aligned at BASE (0x0) -> suffix only
+        assert_eq!(mid, a);
+        // Now free list is [(BASE+4P, 28)]. Ask for 64 KiB aligned (BASE+16P):
+        // prefix `[BASE+4P, BASE+16P)` and suffix `[BASE+20P, BASE+32P)`.
+        let middle = s.take_no_alloc(3, 0x1_0000).unwrap();
+        assert_eq!(middle, BASE + 16 * PAGE);
+        assert_eq!(s.free.len(), 2);
+        // Prefix-only split: take the aligned tail `[BASE+8P, BASE+16P)` of
+        // `[BASE+4P, BASE+16P)` (leaving prefix `[BASE+4P, BASE+8P)`).
+        let aligned_end = s.take_no_alloc(7, 0x8000).unwrap();
+        assert_eq!(aligned_end, BASE + 8 * PAGE);
+        // Take the remaining prefix `[BASE+4P, BASE+8P)` and suffix `[BASE+20P, BASE+32P)`.
+        let tail = s.take_no_alloc(11, PAGE).unwrap();
+        assert_eq!(tail, BASE + 20 * PAGE);
+        let rem_prefix = s.take_no_alloc(3, PAGE).unwrap();
+        assert_eq!(rem_prefix, BASE + 4 * PAGE);
+        assert!(s.free.is_empty());
+        // Clean up everything and rewind `next`.
+        s.give_back_no_alloc(mid, 3);
+        s.give_back_no_alloc(middle, 3);
+        s.give_back_no_alloc(tail, 11);
+        s.give_back_no_alloc(aligned_end, 7);
+        s.give_back_no_alloc(rem_prefix, 3);
+        s.give_back_no_alloc(pin, 1);
+        assert!(s.free.is_empty());
+        assert_eq!(s.next, BASE);
     }
 }

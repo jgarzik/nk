@@ -87,6 +87,26 @@ pub mod flag {
     /// The frame holds a page of a section, owned by a prototype PTE
     /// (`Pfn.pte`); else it is the kernel's (pool, stacks, tables).
     pub const PROTOTYPE: u8 = 0x10;
+    /// The frame holds a private, COW, or relocated-image user page owned by
+    /// one address space (`Pfn.pte` holds the `(root_pfn, page_vpn)` owner id).
+    pub const PRIVATE_USER: u8 = 0x20;
+    /// A [`PRIVATE_USER`] frame that retains a clean backing paging-file slot
+    /// in `Pfn.original_pte` (`(pf_index << 32) | page_offset`) so clean
+    /// re-eviction skips disk writes.
+    pub const HAS_SWAP_SLOT: u8 = 0x40;
+}
+
+/// Pack a `(pf_index, page_offset)` paging-file slot into a `ProtoPte`.
+#[inline]
+const fn encode_swap_slot(pf_index: u8, page_offset: u32) -> ProtoPte {
+    ProtoPte::from_raw(((pf_index as u64) << 32) | (page_offset as u64))
+}
+
+/// Unpack a `(pf_index, page_offset)` paging-file slot from `original_pte`.
+#[inline]
+const fn decode_swap_slot(raw: ProtoPte) -> (u8, u32) {
+    let bits = raw.raw();
+    (((bits >> 32) & 0xFF) as u8, bits as u32)
 }
 
 /// Validated prototype-PTE identity stored in a prototype [`PfnEntry`] entry.
@@ -210,6 +230,21 @@ impl PfnEntry {
     #[inline]
     pub const fn ref_count(&self) -> u16 {
         self.ref_count
+    }
+
+    /// Owner identity `(root_pfn, page_vpn)` if this is a [`flag::PRIVATE_USER`]
+    /// frame, else `None`.
+    #[inline]
+    pub fn private_owner(&self) -> Option<u64> {
+        self.has(flag::PRIVATE_USER).then_some(self.pte)
+    }
+
+    /// Retained clean paging-file slot `(pf_index, page_offset)` if this is a
+    /// [`flag::PRIVATE_USER`] frame with [`flag::HAS_SWAP_SLOT`], else `None`.
+    #[inline]
+    pub fn private_swap_slot(&self) -> Option<(u8, u32)> {
+        (self.has(flag::PRIVATE_USER) && self.has(flag::HAS_SWAP_SLOT))
+            .then(|| decode_swap_slot(self.original_pte))
     }
 }
 
@@ -669,6 +704,63 @@ impl<'a> PfnDb<'a> {
         true
     }
 
+    /// Tag an active kernel-allocated frame as a [`flag::PRIVATE_USER`] page
+    /// owned by `owner` (encoding `(root_pfn, page_vpn)`), optionally recording
+    /// a retained clean paging-file `swap_slot`.
+    pub fn tag_private_user(
+        &mut self,
+        pfn: Pfn,
+        owner: u64,
+        swap_slot: Option<(u8, u32)>,
+    ) -> Result<(), Illegal> {
+        let e = self.get_mut(pfn);
+        if e.has(flag::PROTOTYPE) {
+            return Err(Illegal("cannot tag a prototype frame as private user"));
+        }
+        if e.location() != Location::Active {
+            return Err(Illegal("cannot tag a non-active frame as private user"));
+        }
+        e.pte = owner;
+        e.flags |= flag::PRIVATE_USER;
+        if let Some((pf_index, page_offset)) = swap_slot {
+            e.original_pte = encode_swap_slot(pf_index, page_offset);
+            e.flags |= flag::HAS_SWAP_SLOT;
+        } else {
+            e.original_pte = ProtoPte::ZERO;
+            e.flags &= !flag::HAS_SWAP_SLOT;
+        }
+        Ok(())
+    }
+
+    /// Detach and return any retained clean paging-file slot on a
+    /// [`flag::PRIVATE_USER`] frame (called before modifying or dirty-evicting).
+    pub fn take_private_swap_slot(&mut self, pfn: Pfn) -> Option<(u8, u32)> {
+        let e = self.get_mut(pfn);
+        if !e.has(flag::PRIVATE_USER) || !e.has(flag::HAS_SWAP_SLOT) {
+            return None;
+        }
+        let slot = decode_swap_slot(e.original_pte);
+        e.original_pte = ProtoPte::ZERO;
+        e.flags &= !flag::HAS_SWAP_SLOT;
+        Some(slot)
+    }
+
+    /// Clear [`flag::PRIVATE_USER`] identity on `pfn` before freeing it,
+    /// returning any retained clean paging-file slot to release.
+    pub fn clear_private_user(&mut self, pfn: Pfn) -> Option<(u8, u32)> {
+        let e = self.get_mut(pfn);
+        if !e.has(flag::PRIVATE_USER) {
+            return None;
+        }
+        let slot = e
+            .has(flag::HAS_SWAP_SLOT)
+            .then(|| decode_swap_slot(e.original_pte));
+        e.pte = 0;
+        e.original_pte = ProtoPte::ZERO;
+        e.flags &= !(flag::PRIVATE_USER | flag::HAS_SWAP_SLOT);
+        slot
+    }
+
     /// The oldest standby frame, off its list, as [`Self::release`]
     /// gives it: the frame to reuse when the allocator has none free.
     pub fn reclaim(&mut self) -> Option<(Pfn, ProtoBacking)> {
@@ -729,6 +821,12 @@ impl<'a> PfnDb<'a> {
             }
             if e.location().list().is_none() && (e.flink != NONE || e.blink != NONE) {
                 return Err(Illegal("a frame on no list has links"));
+            }
+            if e.has(flag::PROTOTYPE) && e.has(flag::PRIVATE_USER) {
+                return Err(Illegal("a frame is both prototype and private user"));
+            }
+            if e.has(flag::HAS_SWAP_SLOT) && !e.has(flag::PRIVATE_USER) {
+                return Err(Illegal("a non-private frame carries a private swap slot"));
             }
         }
         Ok(())
@@ -1095,5 +1193,43 @@ mod tests {
         d.get_mut(p(1)).blink = NONE;
         d.lists[Location::ModifiedNoWrite.list().unwrap()].count = 0;
         assert!(d.check().is_err());
+    }
+
+    #[test]
+    fn private_user_frames_track_owner_and_retained_swap_slots() {
+        let mut e = [PfnEntry::FREE; 8];
+        let mut d = db(&mut e);
+        d.kernel_allocate(p(2));
+        assert_eq!(d.get(p(2)).private_owner(), None);
+        assert_eq!(d.get(p(2)).private_swap_slot(), None);
+
+        // Tag with owner id and a retained clean swap slot.
+        d.tag_private_user(p(2), 0x1234_5678, Some((3, 42)))
+            .unwrap();
+        assert_eq!(d.get(p(2)).private_owner(), Some(0x1234_5678));
+        assert_eq!(d.get(p(2)).private_swap_slot(), Some((3, 42)));
+        d.check().unwrap();
+
+        // Taking swap slot preserves owner identity but clears HAS_SWAP_SLOT.
+        assert_eq!(d.take_private_swap_slot(p(2)), Some((3, 42)));
+        assert_eq!(d.get(p(2)).private_owner(), Some(0x1234_5678));
+        assert_eq!(d.get(p(2)).private_swap_slot(), None);
+        assert_eq!(d.take_private_swap_slot(p(2)), None);
+        d.check().unwrap();
+
+        // Re-tag with a new swap slot and clear_private_user before freeing.
+        d.tag_private_user(p(2), 0x1234_5678, Some((1, 99)))
+            .unwrap();
+        assert_eq!(d.clear_private_user(p(2)), Some((1, 99)));
+        assert_eq!(d.get(p(2)).private_owner(), None);
+        assert_eq!(d.get(p(2)).private_swap_slot(), None);
+        assert_eq!(d.clear_private_user(p(2)), None);
+        d.check().unwrap();
+
+        // Cannot tag a prototype or free frame as private user.
+        d.allocate(p(5), backing(0x4000, 0x100), false);
+        assert!(d.tag_private_user(p(5), 0x1, None).is_err());
+        assert!(d.tag_private_user(p(6), 0x1, None).is_err());
+        d.check().unwrap();
     }
 }

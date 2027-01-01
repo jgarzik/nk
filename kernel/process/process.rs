@@ -126,6 +126,12 @@ pub(crate) struct Process {
     /// The directory `\??` is to the process, if it was given one in place of
     /// its logon session's (`object::dos_devices`).
     device_map: crate::kcore::SpinLock<Option<crate::object::dos_devices::ProcessMap>>,
+    /// Cumulative kernel-mode CPU counter cycles executed by threads of this process.
+    // ATOMIC(stat): cumulative kernel CPU cycles across threads of this process
+    kernel_cycles: AtomicU64,
+    /// Cumulative user-mode CPU counter cycles executed by threads of this process.
+    // ATOMIC(stat): cumulative user CPU cycles across threads of this process
+    user_cycles: AtomicU64,
 }
 
 // SAFETY: `PROCESS_TYPE` is registered through `Kind<Process>` and constructed
@@ -322,6 +328,36 @@ impl Process {
     pub(crate) fn create_time(&self) -> i64 {
         // SAFETY: immutable once initialized in place before publication.
         unsafe { self.field_ptr(layout::field::CREATE_TIME).read() }
+    }
+
+    /// Charge `delta` CPU counter cycles to this process's kernel or user bucket.
+    #[inline]
+    pub(crate) fn add_cpu_cycles(&self, delta: u64, in_user: bool) {
+        if in_user {
+            self.user_cycles.fetch_add(delta, Ordering::Relaxed);
+        } else {
+            self.kernel_cycles.fetch_add(delta, Ordering::Relaxed);
+        }
+    }
+
+    /// Total CPU counter cycles accumulated across threads of this process.
+    #[inline]
+    pub(crate) fn cycle_time(&self) -> u64 {
+        self.kernel_cycles
+            .load(Ordering::Relaxed)
+            .saturating_add(self.user_cycles.load(Ordering::Relaxed))
+    }
+
+    /// Accumulated kernel-mode execution time (100 ns units).
+    #[inline]
+    pub(crate) fn kernel_time(&self) -> i64 {
+        crate::kcore::thread::cycles_to_100ns(self.kernel_cycles.load(Ordering::Relaxed))
+    }
+
+    /// Accumulated user-mode execution time (100 ns units).
+    #[inline]
+    pub(crate) fn user_time(&self) -> i64 {
+        crate::kcore::thread::cycles_to_100ns(self.user_cycles.load(Ordering::Relaxed))
     }
 
     /// User-mode PEB virtual address (`EPROCESS.Peb`), or 0 for System.
@@ -842,6 +878,8 @@ pub(crate) fn init(time: u64, winpe: bool) -> Result<(), &'static str> {
                 ProcessConfig::new(0, SYSTEM_HARD_ERROR_MODE),
             ),
             device_map: crate::kcore::SpinLock::new(crate::kcore::Rank::TableLeaf, None),
+            kernel_cycles: AtomicU64::new(0),
+            user_cycles: AtomicU64::new(0),
         },
         |placed| {
             init_eprocess_prefix(
@@ -944,6 +982,8 @@ pub(crate) fn create_minimal_unpublished(
             // A map the parent was given is not inherited, as measured on
             // Windows: the child has that of its token's logon session.
             device_map: crate::kcore::SpinLock::new(crate::kcore::Rank::TableLeaf, None),
+            kernel_cycles: AtomicU64::new(0),
+            user_cycles: AtomicU64::new(0),
         },
         |placed| {
             init_eprocess_prefix(

@@ -66621,9 +66621,7 @@
    "by_ordinal_only": 23,
    "forwarded": 0,
    "exported_by_nk": 1977,
-   "nk_names_it_lacks": [
-    "KfLowerIrql"
-   ]
+   "nk_names_it_lacks": []
   }
  }
 }

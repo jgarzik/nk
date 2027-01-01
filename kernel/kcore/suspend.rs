@@ -13,13 +13,13 @@
 //! mode ([`before_user`]). A thread that holds one of NK's passive locks is
 //! in a critical or guarded region, where no normal kernel APC runs.
 
+use super::PreviousMode;
 use super::{apc, irql, thread, wait};
 use crate::arch;
 use crate::arch::seh::Context;
 use crate::lib::kcore::OwnerCell;
 use crate::memory::pool::PoolBox;
 use crate::object::object::Opaque;
-use crate::syscall::capture::PreviousMode;
 use core::cell::Cell;
 use core::ffi::c_void;
 use nk_ntabi::driver_fn::DriverFn;
@@ -311,19 +311,39 @@ impl Drop for FrameHold {
 /// Make the user frame reachable again with `change`, and if it is, do the
 /// requests that waited for it, or without a `good` frame refuse them.
 fn answer_waiting(good: bool, change: impl FnOnce(&Stops, &arch::InterruptsOff)) {
-    // Until all are answered no other APC may use the frame, or stop the
-    // thread with requests taken.
+    // Raise to `APC_LEVEL` BEFORE making the frame reachable and detaching
+    // `stops.waiting`, so no suspend or context APC can run in between and
+    // freeze this thread while detached requests sit unanswered on our stack.
     let _level = irql::raise_to(APC_LEVEL);
-    let waiting = mine(|stops, irq| {
-        change(stops, irq);
-        if stops.held.get(irq) == 0 {
-            stops.waiting.replace(irq, core::ptr::null())
+    let (waiting, were_enabled) = {
+        let me = CurrentThread::running_any_context();
+        let irq = arch::InterruptsOff::new();
+        let were_enabled = irq.were_enabled();
+        let stops = me.thread().stops();
+        change(stops, &irq);
+        let waiting = if stops.held.get(&irq) == 0 {
+            stops.waiting.replace(&irq, core::ptr::null())
         } else {
             core::ptr::null()
-        }
-    });
-    // SAFETY: the list was taken; every request on it is still waited for.
-    unsafe { answer_all(waiting, good) };
+        };
+        (waiting, were_enabled)
+    };
+    if waiting.is_null() {
+        return;
+    }
+    // `answer_all` acquires dispatcher `ObjectLock` and ready-queue spinlocks,
+    // which must never spin with hardware interrupts disabled (SMP IPI deadlock).
+    // `_level` holds `APC_LEVEL` across `with_interrupts_enabled`, blocking new
+    // APCs while keeping `DISPATCH` / `IPI` interrupts serviceable.
+    if were_enabled {
+        // SAFETY: the list was taken; every request on it is still waited for.
+        unsafe { answer_all(waiting, good) };
+    } else {
+        arch::with_interrupts_enabled(|| {
+            // SAFETY: the list was taken; every request on it is still waited for.
+            unsafe { answer_all(waiting, good) };
+        });
+    }
 }
 
 /// What was recorded for the entry into the kernel around this one.

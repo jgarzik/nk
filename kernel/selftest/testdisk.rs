@@ -392,7 +392,7 @@ unsafe extern "C" fn dispatch(device: *mut DEVICE_OBJECT, request: *mut IRP) -> 
                             crate::io::exports::MmMapLockedPagesSpecifyCache(
                                 described,
                                 KERNEL_MODE,
-                                0,
+                                1, // MmCached
                                 core::ptr::null_mut(),
                                 0,
                                 0,

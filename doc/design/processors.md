@@ -26,11 +26,17 @@ ACPI MADT (hal::platform)
   --> AP initializes local APIC/GIC + clock -> enters idle thread
 ```
 
-Every AP must report back or boot fails loudly; NK never silently degrades to
-fewer processors.
+If an AP fails to report online within the startup timeout, boot logs the
+failure and continues with whichever processors came online.
 
 ## Design decisions and invariants
 
+- **Unified x86-64 CPU policy (`kernel/arch/x86_64/cpu.rs`):** On x86-64, the
+  BSP computes a single `CpuPolicy` from CPUID (`CR0.MP|NE`, `CR4.DE|MCE|PGE|
+  OSFXSR|OSXMMEXCPT|SMEP|SMAP`, `EFER.SCE|NXE`, `PAT`, `SYSENTER` disable,
+  and `TrapEntryMode::IdtSwapgs` for future FRED extensibility) and enforces
+  it identically on both the BSP and every AP so machine checks (`#MC`) and
+  debug extensions never depend on firmware-inherited register state.
 - **`KPCR` and `PerCpu` layout:** Each CPU owns a contiguous block starting
   with Windows' `KPCR`/`KPRCB` (reached via `GS` on x86-64, `x18`/`TPIDR_EL1`
   on arm64) followed immediately by NK's private `PerCpu` (held-lock stack,
@@ -57,9 +63,9 @@ fewer processors.
   round-robin primary group across active groups.
 - **Extended processor state (x86-64):** Detects `OSXSAVE`/`XSAVEOPT`/`AVX`
   at boot and publishes `XSTATE_CONFIGURATION` and `ProcessorFeatures` in
-  `KUSER_SHARED_DATA`. Every thread carries a 64-byte-aligned 1024-byte save
-  area covering x87/SSE, XSAVE header, and AVX `YMMH`, falling back to
-  `FXSAVE`/`FXRSTOR` when `XSAVE` is absent.
+  `KUSER_SHARED_DATA`. Every thread carries a 64-byte-aligned 896-byte save
+  area (`MAX_AREA_SIZE = 896`) covering x87/SSE, XSAVE header, and AVX `YMMH`,
+  falling back to `FXSAVE`/`FXRSTOR` when `XSAVE` is absent.
 - **Timekeeping:** One monotonic hardware counter drives all clocks (TSC
   calibrated against the ACPI PM timer on x86-64; architectural generic timer
   on arm64). The 64 Hz tick interrupt recomputes tick count, interrupt time,

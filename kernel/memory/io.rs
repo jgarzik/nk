@@ -107,6 +107,30 @@ impl IoRangeTable {
 
 static IO_RANGES: SpinLock<IoRangeTable> = SpinLock::new(Rank::IoRanges, IoRangeTable::new());
 
+/// Volatile 64-bit read from a live direct-mapped hardware-table or descriptor
+/// frame owned by `memory::OwnedFrame` / `memory::OwnedFrames`.
+///
+/// # Safety
+/// `slot` must be 8-byte aligned and point into a live, uniquely owned direct-mapped
+/// physical frame.
+#[inline]
+pub(super) unsafe fn read_frame_u64(slot: *const u64) -> u64 {
+    // SAFETY: per caller contract.
+    unsafe { slot.read_volatile() }
+}
+
+/// Volatile 64-bit write to a live direct-mapped hardware-table or descriptor
+/// frame owned by `memory::OwnedFrame` / `memory::OwnedFrames`.
+///
+/// # Safety
+/// `slot` must be 8-byte aligned and point into a live, uniquely owned direct-mapped
+/// physical frame.
+#[inline]
+pub(super) unsafe fn write_frame_u64(slot: *mut u64, value: u64) {
+    // SAFETY: per caller contract.
+    unsafe { slot.write_volatile(value) };
+}
+
 /// Record a permanent device MMIO mapping (`map_device_for_good`) so
 /// `MmIsIoSpaceActive` recognizes it.
 pub(super) fn record_permanent_io(pa_start: Pa, pa_end: Pa) {

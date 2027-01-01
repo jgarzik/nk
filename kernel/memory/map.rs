@@ -140,7 +140,13 @@ const ROOM: usize = 512;
 pub(crate) fn init() -> Result<(), &'static str> {
     LIVE.lock()
         .try_reserve_exact(ROOM)
-        .map_err(|_| "no memory for the record of mapped kernel address space")
+        .map_err(|_| "no memory for the record of mapped kernel address space")?;
+    let mut free_buf = Vec::new();
+    free_buf
+        .try_reserve_exact(ROOM)
+        .map_err(|_| "no memory for the kernel address-space free list")?;
+    NEXT_VA.lock().install_free_buf(free_buf);
+    Ok(())
 }
 
 /// Reserve `pages` pages of kernel address space. A gap page follows each
@@ -289,6 +295,22 @@ impl KernelMapping {
         let this = core::mem::ManuallyDrop::new(self);
         this.va
     }
+
+    /// Reconstruct a uniquely owned dynamic [`KernelMapping`] previously
+    /// released with [`Self::into_raw`] so dropping it unmaps and frees its VA.
+    ///
+    /// # Safety
+    /// `(va, pages)` must have come from a `KernelMapping::map_contiguous` /
+    /// `into_raw` with all `pages` mapped and no remaining live references.
+    #[inline]
+    pub(in crate::memory) unsafe fn from_raw_mapped(va: u64, pages: usize) -> Self {
+        Self {
+            va,
+            pages,
+            mapped_pages: pages,
+            dynamic_va: true,
+        }
+    }
 }
 
 impl Drop for KernelMapping {
@@ -323,7 +345,7 @@ impl Drop for KernelMapping {
                 );
             };
             if whole {
-                NEXT_VA.lock().give_back(self.va, self.pages);
+                NEXT_VA.lock().give_back_no_alloc(self.va, self.pages);
             }
         }
     }
@@ -332,7 +354,7 @@ impl Drop for KernelMapping {
 /// As `alloc_va`, at an address that is a multiple of `align` bytes (a
 /// power of two, at least a page).
 pub(in crate::memory) fn alloc_va_aligned(pages: usize, align: u64) -> Option<u64> {
-    let va = NEXT_VA.lock().take(pages, align)?;
+    let va = NEXT_VA.lock().take_no_alloc(pages, align)?;
     let recorded = {
         let mut live = LIVE.lock();
         let room = live.try_reserve(1).is_ok();
@@ -343,7 +365,7 @@ pub(in crate::memory) fn alloc_va_aligned(pages: usize, align: u64) -> Option<u6
         room
     };
     if !recorded {
-        NEXT_VA.lock().give_back(va, pages);
+        NEXT_VA.lock().give_back_no_alloc(va, pages);
         return None;
     }
     Some(va)

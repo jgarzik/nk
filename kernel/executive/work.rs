@@ -105,12 +105,20 @@ impl Queue {
 }
 
 /// Start the base worker threads and the dynamic-worker spawner. Once,
-/// after every processor is running.
+/// after every processor is running. Scales each queue's maximum worker cap
+/// proportionally to the online processor count.
 pub(crate) fn init() -> Result<(), &'static str> {
     let _ = SPAWN_EVENT.init(crate::kcore::EventKind::Synchronization, false);
+    let cpus = u32::try_from(crate::kcore::smp::online_count().max(1)).unwrap_or(u32::MAX);
+    let scaled_max = [
+        cpus.saturating_mul(4).clamp(WORKERS[0].1, 128),
+        cpus.saturating_mul(4).clamp(WORKERS[1].1, 128),
+        cpus.clamp(WORKERS[2].1, 32),
+    ];
     for (index, queue) in QUEUE.iter().enumerate() {
         {
             let mut state = queue.state.lock();
+            state.pool.set_max(scaled_max[index]);
             let head = &raw mut state.head;
             // SAFETY: the head is this queue's own, under its lock.
             unsafe { super::list::init_head(head) };

@@ -18,12 +18,24 @@ use crate::process::cid;
 use core::sync::atomic::{AtomicU64, Ordering};
 use nk_ntabi::status::nt_error;
 
-/// Low-water threshold (`free + standby` frames) that triggers active trimming.
-pub(crate) const LOW_WATER_FRAMES: u64 = 512; // 2 MiB
-/// High-water threshold (`free + standby` frames) for background aging.
-const HIGH_WATER_FRAMES: u64 = 1024; // 4 MiB
+/// Minimum low-water threshold (`free + standby` frames) on small-RAM systems.
+const MIN_LOW_WATER_FRAMES: u64 = 512; // 2 MiB
+/// Maximum low-water threshold (`free + standby` frames) on large-RAM systems.
+const MAX_LOW_WATER_FRAMES: u64 = 8192; // 32 MiB
 /// Priority 16 (`LOW_REALTIME_PRIORITY`), matching Windows' balance set manager.
 const TRIMMER_PRIORITY: u8 = 16;
+
+/// RAM-proportional low-water threshold (`free + standby` frames, ~3.1% of
+/// usable RAM clamped to `[2 MiB, 32 MiB]`) that triggers active trimming.
+pub(crate) fn low_water_frames() -> u64 {
+    (super::total_usable_frames() / 32).clamp(MIN_LOW_WATER_FRAMES, MAX_LOW_WATER_FRAMES)
+}
+
+/// RAM-proportional high-water threshold (`2 * low_water_frames`, clamped to
+/// `[4 MiB, 64 MiB]`) for background working-set aging.
+fn high_water_frames() -> u64 {
+    (low_water_frames().saturating_mul(2)).clamp(MIN_LOW_WATER_FRAMES * 2, MAX_LOW_WATER_FRAMES * 2)
+}
 
 /// If `pte` has the hardware Accessed / Access Flag bit set (x86-64 bit 5,
 /// arm64 AF bit 10), atomically clear it without clobbering concurrent
@@ -54,6 +66,8 @@ static TRIM_EVENT: crate::kcore::StaticEvent = crate::kcore::StaticEvent::new();
 static STARTED: crate::lib::kcore::BootOnce<()> = crate::lib::kcore::BootOnce::new();
 // ATOMIC(stat): cumulative trimmed page counter
 static TRIMMED_PAGES: AtomicU64 = AtomicU64::new(0);
+// ATOMIC(stat): round-robin PID cursor for fair working-set trimming across processes
+static LAST_TRIM_PID: AtomicU64 = AtomicU64::new(0);
 
 /// Start the working-set trimmer system thread. Called once during boot.
 pub(crate) fn init() -> Result<(), &'static str> {
@@ -88,7 +102,7 @@ fn trim_space(space: &AddressSpace, target_pages: usize, force_hot: bool) -> (us
     }
     let mut trimmed = 0usize;
     let mut dirtied_any = false;
-    let mut tlb = super::TlbBatch::new();
+    let mut tlb = super::TlbBatch::for_space(inner.root());
     let mut batch = [EvictEntry {
         ca: None,
         page_idx: 0,
@@ -197,28 +211,33 @@ fn trim_space(space: &AddressSpace, target_pages: usize, force_hot: bool) -> (us
     (trimmed, dirtied_any)
 }
 
-/// Candidate anonymous private page transitioned to `UserSwPte::Transition` and
-/// PFN-pinned while its contents are written to a disk paging file.
+/// Candidate private, COW, or relocated-image page transitioned to
+/// `UserSwPte::Transition` and PFN-pinned while its contents are written to a
+/// disk paging file (or reused directly when `clean_reuse` is `true`).
 struct SwapCandidate {
     va: u64,
     pin: pfn::FramePin,
     mm_prot: u8,
     trans_raw: u64,
     slot: Option<(u8, u32)>,
+    clean_reuse: bool,
 }
 
-/// Swap out up to `target_pages` resident anonymous private pages in `space` to
-/// an active disk paging file in contiguous clusters (`MiModifiedPageWriter`).
+/// Swap out up to `target_pages` resident private, COW, or relocated-image user
+/// pages in `space` to an active disk paging file in contiguous clusters
+/// (`MiModifiedPageWriter`). Clean pages that retained their paging-file slot
+/// from a prior read-only swap-in are evicted with zero disk I/O.
 ///
 /// Three-phase race-free protocol:
-/// 1. Under `space.lock()`: PFN-pin each frame, atomically replace its present
-///    PTE with `UserSwPte::Transition`, and shoot down TLBs.
+/// 1. Under `space.lock()`: PFN-pin each unpinned private frame, atomically
+///    replace its present PTE with `UserSwPte::Transition`, check whether a
+///    clean retained swap slot can be reused, and shoot down TLBs.
 /// 2. Without `space.lock()`: allocate contiguous pagefile clusters and write
-///    each cluster synchronously via `pagefile::write_cluster`.
+///    only dirty/new candidates via `pagefile::write_cluster`.
 /// 3. Under `space.lock()`: for each page whose PTE is STILL the exact same
-///    `Transition` entry, install `UserSwPte::Pagefile`, unpin, and free the
-///    frame; otherwise release the unused swap slot and unpin (preserving any
-///    concurrent fault/write or deferred free).
+///    `Transition` entry, install `UserSwPte::Pagefile`, clear its PFN private
+///    tag, unpin, and free the frame; otherwise release any newly allocated
+///    unused swap slot and unpin.
 pub(crate) fn swap_out_space(space: &AddressSpace, target_pages: usize, force_hot: bool) -> usize {
     if target_pages == 0 || !pagefile::has_pagefile() {
         return 0;
@@ -233,14 +252,16 @@ pub(crate) fn swap_out_space(space: &AddressSpace, target_pages: usize, force_ho
             let mut cands: [Option<SwapCandidate>; pagefile::SWAP_WRITE_CLUSTER] =
                 [const { None }; pagefile::SWAP_WRITE_CLUSTER];
             let mut ncands = 0usize;
+            let mut stale_slots = [(0u8, 0u32); pagefile::SWAP_WRITE_CLUSTER];
+            let mut n_stale = 0usize;
 
-            // Phase 1: gather candidates under `space.lock()`.
+            // Phase 1: gather private, COW, and relocated-image candidates under `space.lock()`.
             {
                 let mut inner = space.lock();
                 if inner.torn_down {
                     break;
                 }
-                let mut tlb = super::TlbBatch::new();
+                let mut tlb = super::TlbBatch::for_space(inner.root());
                 let mut dirty_ww = [(0u64, 0u64); pagefile::SWAP_WRITE_CLUSTER];
                 let mut n_dirty_ww = 0usize;
 
@@ -248,13 +269,15 @@ pub(crate) fn swap_out_space(space: &AddressSpace, target_pages: usize, force_ho
                     if ncands >= want {
                         break;
                     }
-                    if !matches!(vad.kind, VadKind::Private) || vad.end <= cursor_va {
+                    if vad.end <= cursor_va {
                         continue;
                     }
-                    let scan_start = vad.start.max(cursor_va);
-                    let vad_start = vad.start;
-                    let vad_ww = vad.write_watch;
-                    let vad_end = vad.end;
+                    let vad_copy = *vad;
+                    let is_mapped = matches!(vad_copy.kind, VadKind::Mapped { .. });
+                    let scan_start = vad_copy.start.max(cursor_va);
+                    let vad_start = vad_copy.start;
+                    let vad_ww = vad_copy.write_watch;
+                    let vad_end = vad_copy.end;
                     inner.walk_ptes(scan_start, vad_end, |va, slot| {
                         if ncands >= want {
                             return false;
@@ -262,10 +285,16 @@ pub(crate) fn swap_out_space(space: &AddressSpace, target_pages: usize, force_ho
                         cursor_va = va + PAGE_SIZE as u64;
                         let pte = slot.load(Ordering::Relaxed);
                         if arch_pt.present(pte) && !inner.is_page_locked(va) {
+                            let pa = arch_pt.addr(pte);
+                            // For mapped VADs, only swap out private COW or
+                            // relocated-image pages (shared prototype frames are
+                            // handled by `trim_space`).
+                            if is_mapped && view::is_shared_frame(&inner, vad_copy, va, pa) {
+                                return true;
+                            }
                             if !force_hot && try_age_pte(&inner, va, pte) {
                                 tlb.note_page(va);
                             } else {
-                                let pa = arch_pt.addr(pte);
                                 let pfn = pa.pfn();
                                 if let Some(pin) =
                                     pfn::FramePin::try_present_if_unpinned(&inner, va, false)
@@ -277,17 +306,32 @@ pub(crate) fn swap_out_space(space: &AddressSpace, target_pages: usize, force_ho
                                     );
                                     let trans_raw = UserSwPte::Transition { pfn, mm_prot }.encode();
                                     let old = slot.swap(trans_raw, Ordering::AcqRel);
-                                    if vad_ww && arch_pt.dirty(old) {
+                                    let hw_dirty = arch_pt.dirty(old);
+                                    if vad_ww && hw_dirty {
                                         dirty_ww[n_dirty_ww] = (vad_start, va);
                                         n_dirty_ww += 1;
                                     }
+                                    let retained = pfn::private_swap_slot(pfn, space.root(), va);
+                                    let (cand_slot, clean_reuse) =
+                                        if !hw_dirty && let Some(prev_slot) = retained {
+                                            (Some(prev_slot), true)
+                                        } else {
+                                            if let Some(prev_slot) = retained {
+                                                let _ = pfn::clear_private_user(pfn);
+                                                pfn::tag_private_user(pfn, space.root(), va, None);
+                                                stale_slots[n_stale] = prev_slot;
+                                                n_stale += 1;
+                                            }
+                                            (None, false)
+                                        };
                                     tlb.note_page(va);
                                     cands[ncands] = Some(SwapCandidate {
                                         va,
                                         pin,
                                         mm_prot,
                                         trans_raw,
-                                        slot: None,
+                                        slot: cand_slot,
+                                        clean_reuse,
                                     });
                                     ncands += 1;
                                 }
@@ -305,26 +349,42 @@ pub(crate) fn swap_out_space(space: &AddressSpace, target_pages: usize, force_ho
                 drop(tlb);
             }
 
+            for &(pf_idx, pg_off) in &stale_slots[..n_stale] {
+                pagefile::free_slot(pf_idx, pg_off);
+            }
+
             if ncands == 0 {
                 break;
             }
 
-            // Phase 2: write candidate clusters to disk without holding `space.lock()`.
+            // Phase 2: write only dirty/new candidates to disk without holding
+            // `space.lock()`. Clean candidates with retained slots skip I/O.
+            let mut dirty_indices = [0usize; pagefile::SWAP_WRITE_CLUSTER];
+            let mut n_dirty = 0usize;
+            for (idx, cand) in cands[..ncands].iter().enumerate() {
+                if let Some(c) = cand
+                    && !c.clean_reuse
+                {
+                    dirty_indices[n_dirty] = idx;
+                    n_dirty += 1;
+                }
+            }
             let mut written_any = false;
             let mut off = 0usize;
-            while off < ncands {
-                let Some((pf_idx, first_page, run_len)) = pagefile::alloc_cluster(ncands - off)
+            while off < n_dirty {
+                let Some((pf_idx, first_page, run_len)) = pagefile::alloc_cluster(n_dirty - off)
                 else {
                     break;
                 };
                 let mut pfns = [Pfn::ZERO; pagefile::SWAP_WRITE_CLUSTER];
                 for k in 0..run_len {
-                    pfns[k] = cands[off + k].as_ref().map_or(Pfn::ZERO, |c| c.pin.pfn());
+                    let ci = dirty_indices[off + k];
+                    pfns[k] = cands[ci].as_ref().map_or(Pfn::ZERO, |c| c.pin.pfn());
                 }
                 let st = pagefile::write_cluster(pf_idx, first_page, &pfns[..run_len]);
                 if !nt_error(st) {
-                    for (k, cand) in (0u32..).zip(&mut cands[off..off + run_len]) {
-                        if let Some(c) = cand.as_mut() {
+                    for (k, &ci) in (0u32..).zip(&dirty_indices[off..off + run_len]) {
+                        if let Some(c) = cands[ci].as_mut() {
                             c.slot = Some((pf_idx, first_page + k));
                         }
                     }
@@ -339,6 +399,8 @@ pub(crate) fn swap_out_space(space: &AddressSpace, target_pages: usize, force_ho
 
             // Phase 3: install `UserSwPte::Pagefile` PTEs and reclaim frames.
             let mut round_swapped = 0usize;
+            let mut free_after_lock = [(0u8, 0u32); pagefile::SWAP_WRITE_CLUSTER];
+            let mut n_free_after = 0usize;
             {
                 let mut inner = space.lock();
                 for cand in &mut cands[..ncands] {
@@ -355,7 +417,11 @@ pub(crate) fn swap_out_space(space: &AddressSpace, target_pages: usize, force_ho
                         }
                         .encode();
                         if inner.write_pte(c.va, pf_pte).is_ok() {
+                            let pfn = c.pin.pfn();
                             let pa = c.pin.pa();
+                            // Detach private tag & retained slot (now owned by
+                            // `pf_pte` rather than the RAM frame) before freeing.
+                            let _ = pfn::clear_private_user(pfn);
                             drop(c.pin);
                             // SAFETY: physical frames are unmapped and no longer referenced.
                             unsafe { free_frames(pa, 1) };
@@ -363,11 +429,17 @@ pub(crate) fn swap_out_space(space: &AddressSpace, target_pages: usize, force_ho
                             continue;
                         }
                     }
-                    if let Some((pf_idx, pg_off)) = c.slot {
-                        pagefile::free_slot(pf_idx, pg_off);
+                    if !c.clean_reuse
+                        && let Some((pf_idx, pg_off)) = c.slot
+                    {
+                        free_after_lock[n_free_after] = (pf_idx, pg_off);
+                        n_free_after += 1;
                     }
                     drop(c.pin);
                 }
+            }
+            for &(pf_idx, pg_off) in &free_after_lock[..n_free_after] {
+                pagefile::free_slot(pf_idx, pg_off);
             }
             swapped_total += round_swapped;
             if !written_any && round_swapped == 0 {
@@ -426,7 +498,9 @@ pub(crate) fn swap_out_pagefile_sections(target_pages: usize) -> usize {
                 // SAFETY: as above.
                 let ca = unsafe { &*ss.ca };
                 let e = *pfn::frames(&mut g).db.get(head_pfn);
+                let ca_closing = ca.section_refs.read(&g) == 0 && ca.mapped_views.read(&g) == 0;
                 if !ca.is_pagefile(&g)
+                    || ca_closing
                     || e.has(flag::WRITE_IN_PROGRESS)
                     || e.has(flag::READ_IN_PROGRESS)
                     || !matches!(
@@ -437,7 +511,11 @@ pub(crate) fn swap_out_pagefile_sections(target_pages: usize) -> usize {
                     pfn::frames(&mut g).db.rotate_modified_no_write(head_pfn);
                     continue;
                 }
-                if pfn::frames(&mut g).db.begin_write(head_pfn, false).is_err() {
+                // Clear `MODIFIED` when starting the disk write so any
+                // concurrent fault/write during Phase 2 re-sets `MODIFIED`
+                // and prevents Phase 3 from evicting fresh RAM writes behind
+                // a stale disk copy.
+                if pfn::frames(&mut g).db.begin_write(head_pfn, true).is_err() {
                     pfn::frames(&mut g).db.rotate_modified_no_write(head_pfn);
                     continue;
                 }
@@ -496,21 +574,47 @@ pub(crate) fn swap_out_pagefile_sections(target_pages: usize) -> usize {
                     continue;
                 };
                 let ss = c.ss.as_ref();
+                let ca = c.ca.as_ref();
                 let proto = &ss.protos[c.pg_idx];
+                let ca_closing = ca.section_refs.read(&g) == 0 && ca.mapped_views.read(&g) == 0;
                 let e_now = {
                     let db = &mut pfn::frames(&mut g).db;
                     db.finish_write(c.pfn, false);
                     *db.get(c.pfn)
                 };
-                let can_evict = c.slot.is_some()
-                    && e_now.share_count() == 0
+                let is_our_transition = e_now.share_count() == 0
                     && e_now.ref_count() == 1
                     && matches!(
                         Proto::decode(proto.read(&g)),
                         Proto::Transition(f) if f == c.pfn
                     );
+                let will_evict = !ca_closing
+                    && !e_now.has(flag::MODIFIED)
+                    && is_our_transition
+                    && c.slot.is_some();
+                // Any still-live pagefile page that is NOT evicted to disk
+                // keeps its sole authoritative copy in RAM: restore `MODIFIED`
+                // BEFORE `dereference` so it returns to `ModifiedNoWrite` (not
+                // `Standby`) even if a concurrent read-only mapper later drops
+                // the last share count.
+                if !ca_closing && !will_evict {
+                    pfn::frames(&mut g).db.mark_modified(c.pfn);
+                }
                 pfn::frames(&mut g).db.dereference(c.pfn, true, false).ok();
-                if can_evict && let Some((pf_idx, pg_off)) = c.slot {
+                if ca_closing && is_our_transition {
+                    // Section was torn down while Phase 2 was in flight: drop
+                    // the RAM frame and discard the swap slot instead of
+                    // installing `Proto::Pagefile` on a dying subsection.
+                    if let Ok((_, orig)) = pfn::frames(&mut g).db.release(c.pfn) {
+                        pfn::give_back_released(&mut g, c.pfn);
+                        proto.set(&mut g, orig);
+                        section::page_left(&mut g, ss);
+                    }
+                    if let Some(slot) = c.slot {
+                        unused_slots[n_unused] = slot;
+                        n_unused += 1;
+                    }
+                } else if will_evict && let Some((pf_idx, pg_off)) = c.slot {
                     if pfn::frames(&mut g).db.release(c.pfn).is_ok() {
                         pfn::give_back_released(&mut g, c.pfn);
                         proto.set(
@@ -525,6 +629,7 @@ pub(crate) fn swap_out_pagefile_sections(target_pages: usize) -> usize {
                         section::page_left(&mut g, ss);
                         round_swapped += 1;
                     } else {
+                        pfn::frames(&mut g).db.mark_modified_relist(c.pfn, true);
                         unused_slots[n_unused] = (pf_idx, pg_off);
                         n_unused += 1;
                     }
@@ -552,13 +657,48 @@ pub(crate) fn swap_out_pagefile_sections(target_pages: usize) -> usize {
     swapped_total
 }
 
-/// Sweep all live user processes (mapped views, anonymous private pages, and
-/// unmapped pagefile sections when a paging file is active) and inactive
+/// Visit live user processes starting after `start_pid` and wrapping around
+/// so working-set trimming advances fairly across processes instead of always
+/// draining the lowest PID first.
+fn for_each_user_process_rotating(
+    start_pid: u64,
+    mut f: impl FnMut(&crate::object::object::ObRef<crate::process::process::Process>) -> bool,
+) -> u64 {
+    let mut last_pid = start_pid;
+    let mut stopped = false;
+    cid::for_each_user_process(|proc_ref| {
+        let pid = proc_ref.pid();
+        if pid <= start_pid {
+            return true;
+        }
+        last_pid = pid;
+        if !f(proc_ref) {
+            stopped = true;
+            return false;
+        }
+        true
+    });
+    if !stopped {
+        cid::for_each_user_process(|proc_ref| {
+            let pid = proc_ref.pid();
+            if pid > start_pid {
+                return false;
+            }
+            last_pid = pid;
+            f(proc_ref)
+        });
+    }
+    last_pid
+}
+
+/// Sweep all live user processes (mapped views, private/COW/relocated pages,
+/// and unmapped pagefile sections when a paging file is active) and inactive
 /// system-cache views.
 pub(crate) fn trim_pass(target_pages: usize, force_hot: bool) -> usize {
     let mut total_trimmed = 0usize;
     let mut any_dirty = false;
-    cid::for_each_user_process(|proc_ref| {
+    let start_pid = LAST_TRIM_PID.load(Ordering::Relaxed);
+    let next_pid = for_each_user_process_rotating(start_pid, |proc_ref| {
         if total_trimmed >= target_pages {
             return false;
         }
@@ -569,17 +709,19 @@ pub(crate) fn trim_pass(target_pages: usize, force_hot: bool) -> usize {
         }
         total_trimmed < target_pages
     });
+    LAST_TRIM_PID.store(next_pid, Ordering::Relaxed);
     // Under memory pressure, also trim inactive system-cache views first, then
-    // swap unmapped pagefile-section frames and cold private anonymous pages out
-    // to any active disk paging file.
-    if total_trimmed < target_pages && (force_hot || pfn::free_plus_standby() < LOW_WATER_FRAMES) {
+    // swap unmapped pagefile-section frames and cold private/COW/relocated pages
+    // out to any active disk paging file.
+    if total_trimmed < target_pages && (force_hot || pfn::free_plus_standby() < low_water_frames())
+    {
         let views_trimmed = crate::cache::vacb::trim_inactive(4);
         total_trimmed += views_trimmed * 64;
     }
     if total_trimmed < target_pages && pagefile::has_pagefile() {
         total_trimmed += swap_out_pagefile_sections(target_pages - total_trimmed);
         if total_trimmed < target_pages {
-            cid::for_each_user_process(|proc_ref| {
+            let _ = for_each_user_process_rotating(start_pid, |proc_ref| {
                 if total_trimmed >= target_pages {
                     return false;
                 }
@@ -620,9 +762,11 @@ pub(crate) fn ensure_free_frames(min_free: u64) {
 fn trimmer_thread(_arg: usize) {
     loop {
         let avail = pfn::free_plus_standby();
-        if avail < LOW_WATER_FRAMES {
+        let low = low_water_frames();
+        let high = high_water_frames();
+        if avail < low {
             let _ = trim_pass(512, true);
-        } else if avail < HIGH_WATER_FRAMES {
+        } else if avail < high {
             let _ = trim_pass(128, false);
         }
         if pfn::modified_count() >= 64 {

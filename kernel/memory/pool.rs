@@ -10,25 +10,42 @@
 //! Every allocation is tracked: `usage()` is what the driver-unload leak
 //! check compares, and a bad or overrunning free is reported, not obeyed.
 
-use super::{PAGE_SIZE, alloc_frames, direct_to_phys, free_frames, phys_to_virt};
+use super::{
+    PAGE_SIZE, alloc_frames, alloc_frames_unzeroed, direct_to_phys, free_frames, phys_to_virt,
+};
 pub(super) use crate::kcore::{Rank, SpinLock};
+use crate::lib::kcore::CachePadded;
 use crate::lib::memory::frames::Within;
 #[cfg(feature = "selftest")]
 use crate::lib::memory::heap::Usage;
 use crate::lib::memory::heap::{Arena, HeapError};
 use crate::lib::memory::pooltab::{self, Entry};
+use core::cell::UnsafeCell;
 pub(super) use core::marker::PhantomData;
 pub(super) use core::mem::ManuallyDrop;
 pub(super) use core::ops::{Deref, DerefMut};
 pub(super) use core::ptr::NonNull;
-pub(super) use core::sync::atomic::{AtomicUsize, Ordering};
+pub(super) use core::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use nk_ntabi::status::{NtError, STATUS_INSUFFICIENT_RESOURCES};
 
-const ARENA_PAGES: usize = 256;
+/// Number of per-CPU small-block pool shards.
+const POOL_SHARDS: usize = 16;
+/// Pages per small-block arena (256 KiB).
+const ARENA_PAGES: usize = 64;
+const ARENA_BYTES: usize = ARENA_PAGES * PAGE_SIZE;
+/// Lock-free directory capacity (4096 x 256 KiB = 1 GiB of small arenas).
+const MAX_DIR_ARENAS: usize = 4096;
+/// Below this boot-time usable RAM threshold (16 MiB), share existing pool
+/// shards before allocating additional per-CPU arenas to preserve contiguous
+/// frames on constrained-memory machines.
+const LOW_RAM_FRAMES: u64 = 4096;
 /// Requests at least this big bypass the arenas.
 const LARGE_MIN: usize = PAGE_SIZE - 64;
 /// The large-block table's first size, in slots (a power of two).
 const FIRST_SLOTS: usize = 512;
+/// Emergency paging-path reserve: 16 pre-allocated 1 KiB blocks for paging IRPs.
+const PAGING_RESERVE_SLOTS: usize = 16;
+const PAGING_RESERVE_BLOCK: usize = 1024;
 
 /// A growable array of `T` in frames of its own, never in the pool it
 /// keeps: the pool's own records, which grow with it.
@@ -110,25 +127,144 @@ impl<T> FrameVec<T> {
     }
 }
 
-struct Pool {
+/// Per-shard small-block arenas.
+struct Shard {
     /// Each arena with the address its offsets are relative to, in order
     /// of address.
     arenas: FrameVec<(usize, Arena)>,
     /// The arena that last had room: the next request starts there.
     hint: usize,
-    /// The large blocks: all `cap` slots in use as the table, `len`
-    /// counting the entries.
+}
+
+impl Shard {
+    const fn new() -> Self {
+        Self {
+            arenas: FrameVec::new(),
+            hint: 0,
+        }
+    }
+
+    /// Insert a newly allocated arena into `self`, keeping arenas sorted by
+    /// base address. Returns its index, or `None` if metadata reservation failed.
+    fn insert_arena(&mut self, base: usize, arena: Arena) -> Option<usize> {
+        let len = self.arenas.len;
+        if !self.arenas.reserve(len + 1) {
+            return None;
+        }
+        let at = self.arenas.as_slice().partition_point(|(b, _)| *b < base);
+        let p = self.arenas.ptr;
+        let src = p.wrapping_add(at);
+        let dst = p.wrapping_add(at + 1);
+        // SAFETY: room was reserved for `len + 1` elements; shift tail right by one.
+        unsafe { core::ptr::copy(src, dst, len - at) };
+        // SAFETY: `src` is now an uninitialized slot ready for the new arena entry.
+        unsafe { src.write((base, arena)) };
+        self.arenas.len = len + 1;
+        Some(at)
+    }
+
+    /// The arena holding `addr`.
+    fn arena_of(&mut self, addr: usize) -> Option<&mut (usize, Arena)> {
+        let arenas = self.arenas.as_mut_slice();
+        let at = arenas.partition_point(|(b, _)| *b <= addr).checked_sub(1)?;
+        let entry = &mut arenas[at];
+        (addr < entry.0 + entry.1.len()).then_some(entry)
+    }
+}
+
+/// Large-block hash table, locked independently of the small-block shards.
+struct LargePool {
+    /// All `cap` slots in use as the open-addressed table, `len` counting entries.
     large: FrameVec<Entry>,
 }
 
-static POOL: SpinLock<Pool> = SpinLock::new(
+static SHARDS: [CachePadded<SpinLock<Shard>>; POOL_SHARDS] =
+    [const { CachePadded::new(SpinLock::new(Rank::Pool, Shard::new())) }; POOL_SHARDS];
+
+static LARGE_POOL: SpinLock<LargePool> = SpinLock::new(
     Rank::Pool,
-    Pool {
-        arenas: FrameVec::new(),
-        hint: 0,
+    LargePool {
         large: FrameVec::new(),
     },
 );
+
+// ATOMIC(protocol(Pool Arena Directory)): monotonic claim index for published arenas
+static ARENA_CLAIM: AtomicUsize = AtomicUsize::new(0);
+// ATOMIC(protocol(Pool Arena Directory)): upper bound of published arena slots
+static ARENA_HIGH: AtomicUsize = AtomicUsize::new(0);
+// ATOMIC(protocol(Pool Arena Directory)): base VA of each published small-block arena (0 = empty)
+static ARENA_BASES: [AtomicUsize; MAX_DIR_ARENAS] = [const { AtomicUsize::new(0) }; MAX_DIR_ARENAS];
+// ATOMIC(protocol(Pool Arena Directory)): owning shard index for each published arena
+static ARENA_SHARDS: [AtomicU8; MAX_DIR_ARENAS] = [const { AtomicU8::new(0) }; MAX_DIR_ARENAS];
+
+fn register_arena(base: usize, shard_idx: usize) {
+    let slot = ARENA_CLAIM.fetch_add(1, Ordering::Relaxed);
+    if slot < MAX_DIR_ARENAS {
+        ARENA_SHARDS[slot].store(u8::try_from(shard_idx).unwrap_or(0), Ordering::Relaxed);
+        ARENA_BASES[slot].store(base, Ordering::Release);
+        ARENA_HIGH.fetch_max(slot + 1, Ordering::Release);
+    }
+}
+
+fn lookup_arena_shard(addr: usize) -> Option<usize> {
+    let n = ARENA_HIGH.load(Ordering::Acquire).min(MAX_DIR_ARENAS);
+    for i in 0..n {
+        let base = ARENA_BASES[i].load(Ordering::Acquire);
+        if base != 0 && addr >= base && addr < base + ARENA_BYTES {
+            return Some(ARENA_SHARDS[i].load(Ordering::Relaxed) as usize);
+        }
+    }
+    None
+}
+
+#[inline]
+fn arena_dir_overflowed() -> bool {
+    ARENA_CLAIM.load(Ordering::Acquire) > MAX_DIR_ARENAS
+}
+
+/// Static backing storage for [`PAGING_RESERVE`], accessed exclusively per-slot
+/// under [`PAGING_RESERVE`] slot ownership.
+#[repr(C, align(64))]
+struct ReserveStorage(UnsafeCell<[[u8; PAGING_RESERVE_BLOCK]; PAGING_RESERVE_SLOTS]>);
+
+// SAFETY: individual slots are exclusively owned between reserve alloc and free,
+// synchronized by `PAGING_RESERVE`.
+unsafe impl Sync for ReserveStorage {}
+
+static PAGING_RESERVE_BUF: ReserveStorage = ReserveStorage(UnsafeCell::new(
+    [[0u8; PAGING_RESERVE_BLOCK]; PAGING_RESERVE_SLOTS],
+));
+
+struct PagingReserve {
+    in_use: [bool; PAGING_RESERVE_SLOTS],
+    sizes: [usize; PAGING_RESERVE_SLOTS],
+    tags: [u32; PAGING_RESERVE_SLOTS],
+}
+
+static PAGING_RESERVE: SpinLock<PagingReserve> = SpinLock::new(
+    Rank::Pool,
+    PagingReserve {
+        in_use: [false; PAGING_RESERVE_SLOTS],
+        sizes: [0; PAGING_RESERVE_SLOTS],
+        tags: [0; PAGING_RESERVE_SLOTS],
+    },
+);
+
+/// If `addr` falls inside the static paging reserve buffer, return `Some(slot)`
+/// if it is the exact start of slot `slot`, or `Some(usize::MAX)` if interior.
+fn paging_reserve_slot(addr: usize) -> Option<usize> {
+    let base = PAGING_RESERVE_BUF.0.get() as usize;
+    let total = PAGING_RESERVE_SLOTS * PAGING_RESERVE_BLOCK;
+    if addr < base || addr >= base + total {
+        return None;
+    }
+    let off = addr - base;
+    if off.is_multiple_of(PAGING_RESERVE_BLOCK) {
+        Some(off / PAGING_RESERVE_BLOCK)
+    } else {
+        Some(usize::MAX)
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PoolError {
@@ -138,7 +274,7 @@ pub(crate) enum PoolError {
     Overrun { tag: u32, size: usize },
 }
 
-impl Pool {
+impl LargePool {
     /// The large-block table's slots, all of them.
     fn slots(&mut self) -> &mut [Entry] {
         if self.large.ptr.is_null() {
@@ -146,10 +282,10 @@ impl Pool {
         }
         #[expect(
             clippy::disallowed_methods,
-            reason = "NK-owned large-block hash table backing under POOL lock"
+            reason = "NK-owned large-block hash table backing under LARGE_POOL lock"
         )]
         // SAFETY: the table's `cap` slots are initialised (zeroed frames
-        // are empty entries), under the pool's lock.
+        // are empty entries), under the large pool's lock.
         unsafe {
             core::slice::from_raw_parts_mut(self.large.ptr, self.large.cap)
         }
@@ -189,49 +325,11 @@ impl Pool {
         }
         true
     }
-
-    /// Add an arena of fresh frames, keeping the arenas in order of
-    /// address. Its index, or none without frames.
-    fn add_arena(&mut self) -> Option<usize> {
-        let len = self.arenas.len;
-        if !self.arenas.reserve(len + 1) {
-            return None;
-        }
-        let pa = alloc_frames(ARENA_PAGES)?;
-        let base = phys_to_virt(pa);
-        // SAFETY: these frames were just allocated for this arena and are
-        // never freed; `Arena` accesses only headers and guard bytes via raw
-        // pointers, never aliasing live allocations handed out by `alloc`.
-        let arena = unsafe { Arena::from_raw_parts(base, ARENA_PAGES * PAGE_SIZE) };
-        let at = self
-            .arenas
-            .as_slice()
-            .partition_point(|(b, _)| *b < base as usize);
-        let p = self.arenas.ptr;
-        let src = p.wrapping_add(at);
-        let dst = p.wrapping_add(at + 1);
-        // SAFETY: room was reserved for `len + 1` elements; shift tail right by one.
-        unsafe { core::ptr::copy(src, dst, len - at) };
-        // SAFETY: `src` is now an uninitialized slot ready for the new arena entry.
-        unsafe { src.write((base as usize, arena)) };
-        self.arenas.len = len + 1;
-        Some(at)
-    }
-
-    /// The arena holding `addr`.
-    fn arena_of(&mut self, addr: usize) -> Option<&mut (usize, Arena)> {
-        let arenas = self.arenas.as_mut_slice();
-        let at = arenas.partition_point(|(b, _)| *b <= addr).checked_sub(1)?;
-        let entry = &mut arenas[at];
-        (addr < entry.0 + entry.1.len()).then_some(entry)
-    }
 }
 
-fn alloc_large(pool: &mut Pool, size: usize, tag: u32, within: Option<&Within>) -> *mut u8 {
-    if !pool.room_for_large() {
-        return core::ptr::null_mut();
-    }
+fn alloc_large(size: usize, tag: u32, within: Option<&Within>) -> *mut u8 {
     let pages = size.div_ceil(PAGE_SIZE);
+    // Allocate and zero physical frames OUTSIDE `LARGE_POOL` lock.
     let frames = match within {
         Some(within) => super::alloc_frames_within(pages, within),
         None => alloc_frames(pages),
@@ -240,6 +338,13 @@ fn alloc_large(pool: &mut Pool, size: usize, tag: u32, within: Option<&Within>) 
         return core::ptr::null_mut();
     };
     let addr = phys_to_virt(pa);
+    let mut pool = LARGE_POOL.lock();
+    if !pool.room_for_large() {
+        drop(pool);
+        // SAFETY: freshly allocated frames were never published to any caller.
+        unsafe { free_frames(pa, pages) };
+        return core::ptr::null_mut();
+    }
     pooltab::insert(
         pool.slots(),
         Entry {
@@ -253,31 +358,74 @@ fn alloc_large(pool: &mut Pool, size: usize, tag: u32, within: Option<&Within>) 
     addr
 }
 
-/// Allocate `size` bytes labelled `tag`. Null if memory is exhausted.
-/// The contents are unspecified, as with the Windows routine.
-pub(crate) fn alloc(size: usize, tag: u32) -> *mut u8 {
-    let mut pool = POOL.lock();
-    if size >= LARGE_MIN {
-        return alloc_large(&mut pool, size, tag, None);
-    }
-    // Next fit over the arenas, from the one that last had room.
-    let count = pool.arenas.len;
-    let first = pool.hint;
+/// Try allocating `size` bytes from any existing arena in `shard_idx`.
+fn try_alloc_in_shard(shard_idx: usize, size: usize, tag: u32) -> *mut u8 {
+    let mut shard = SHARDS[shard_idx].lock();
+    let count = shard.arenas.len;
+    let first = shard.hint;
     for step in 0..count {
         let at = (first + step) % count;
-        let (_, arena) = &mut pool.arenas.as_mut_slice()[at];
+        let (_, arena) = &mut shard.arenas.as_mut_slice()[at];
         if let Some(off) = arena.alloc(size, tag) {
             // SAFETY: `off` lies inside the arena's `[base, base + len)` allocation.
             let block = unsafe { arena.base().add(off) };
-            pool.hint = at;
+            shard.hint = at;
             return block;
         }
     }
-    let Some(at) = pool.add_arena() else {
+    core::ptr::null_mut()
+}
+
+/// Scan all other shards (`!= skip_shard`) for existing free space before
+/// growing or failing under memory pressure.
+fn try_alloc_other_shards(skip_shard: usize, size: usize, tag: u32) -> *mut u8 {
+    for step in 1..POOL_SHARDS {
+        let ptr = try_alloc_in_shard((skip_shard + step) % POOL_SHARDS, size, tag);
+        if !ptr.is_null() {
+            return ptr;
+        }
+    }
+    core::ptr::null_mut()
+}
+
+/// Allocate `size` bytes labelled `tag`. Null if memory is exhausted.
+/// The contents are unspecified, as with the Windows routine.
+pub(crate) fn alloc(size: usize, tag: u32) -> *mut u8 {
+    if size >= LARGE_MIN {
+        return alloc_large(size, tag, None);
+    }
+    let shard_idx = (crate::kcore::pcr::current_processor() as usize) % POOL_SHARDS;
+    let fast = try_alloc_in_shard(shard_idx, size, tag);
+    if !fast.is_null() {
+        return fast;
+    }
+    // On memory-constrained systems, reuse free space in sibling shards before
+    // carving out a brand-new per-CPU arena.
+    if super::total_usable_frames() < LOW_RAM_FRAMES {
+        let shared = try_alloc_other_shards(shard_idx, size, tag);
+        if !shared.is_null() {
+            return shared;
+        }
+    }
+    // Allocate a fresh small-block arena OUTSIDE the shard lock.
+    let Some(pa) = alloc_frames_unzeroed(ARENA_PAGES) else {
+        return try_alloc_other_shards(shard_idx, size, tag);
+    };
+    let base = phys_to_virt(pa);
+    // SAFETY: these frames were just allocated for this arena and are
+    // never freed; `Arena` accesses only headers and guard bytes via raw
+    // pointers, never aliasing live allocations handed out by `alloc`.
+    let arena = unsafe { Arena::from_raw_parts(base, ARENA_BYTES) };
+    let mut shard = SHARDS[shard_idx].lock();
+    let Some(at) = shard.insert_arena(base as usize, arena) else {
+        drop(shard);
+        // SAFETY: arena was never inserted or published; frames are exclusively owned.
+        unsafe { free_frames(pa, ARENA_PAGES) };
         return core::ptr::null_mut();
     };
-    pool.hint = at;
-    let (_, arena) = &mut pool.arenas.as_mut_slice()[at];
+    register_arena(base as usize, shard_idx);
+    shard.hint = at;
+    let (_, arena) = &mut shard.arenas.as_mut_slice()[at];
     arena.alloc(size, tag).map_or(core::ptr::null_mut(), |off| {
         // SAFETY: `off` lies inside the arena's `[base, base + len)` allocation.
         unsafe { arena.base().add(off) }
@@ -288,40 +436,323 @@ pub(crate) fn alloc(size: usize, tag: u32) -> *mut u8 {
 /// frames are one run where `within` allows. Null if there is no such
 /// run free. The block is freed like any other.
 fn alloc_contiguous(size: usize, tag: u32, within: &Within) -> *mut u8 {
-    alloc_large(&mut POOL.lock(), size.max(1), tag, Some(within))
+    alloc_large(size.max(1), tag, Some(within))
+}
+
+/// Allocate `size` zeroed bytes directly from the emergency [`PAGING_RESERVE`].
+/// Returns null if `size > PAGING_RESERVE_BLOCK` or all emergency slots are busy.
+pub(crate) fn alloc_from_paging_reserve_only(size: usize, tag: u32) -> *mut u8 {
+    if size == 0 || size > PAGING_RESERVE_BLOCK {
+        return core::ptr::null_mut();
+    }
+    let slot = {
+        let mut r = PAGING_RESERVE.lock();
+        let Some(idx) = r.in_use.iter().position(|&used| !used) else {
+            return core::ptr::null_mut();
+        };
+        r.in_use[idx] = true;
+        r.sizes[idx] = size;
+        r.tags[idx] = tag;
+        idx
+    };
+    // SAFETY: `slot < PAGING_RESERVE_SLOTS` is exclusively owned while `in_use[slot]` is true.
+    let ptr = unsafe { (*PAGING_RESERVE_BUF.0.get())[slot].as_mut_ptr() };
+    // SAFETY: `size <= PAGING_RESERVE_BLOCK` bytes in the exclusively owned slot.
+    unsafe { core::ptr::write_bytes(ptr, 0, size) };
+    ptr
+}
+
+/// Large RWX executable pool entry backed by a dynamic `Prot::RWX` mapping.
+#[derive(Clone, Copy)]
+struct ExecLarge {
+    va: usize,
+    pa: super::Pa,
+    pages: usize,
+    size: usize,
+    tag: u32,
+}
+
+/// Executable (`Prot::RWX`) non-paged pool for `NonPagedPoolExecute` /
+/// `POOL_FLAG_NON_PAGED_EXECUTE`, backed by dynamic kernel VA mappings so
+/// normal NX pool allocations remain strictly non-executable.
+struct ExecPool {
+    arenas: FrameVec<(usize, Arena)>,
+    hint: usize,
+    large: FrameVec<ExecLarge>,
+}
+
+impl ExecPool {
+    const fn new() -> Self {
+        Self {
+            arenas: FrameVec::new(),
+            hint: 0,
+            large: FrameVec::new(),
+        }
+    }
+
+    fn insert_arena(&mut self, base: usize, arena: Arena) -> Option<usize> {
+        let len = self.arenas.len;
+        if !self.arenas.reserve(len + 1) {
+            return None;
+        }
+        let at = self.arenas.as_slice().partition_point(|(b, _)| *b < base);
+        let p = self.arenas.ptr;
+        let src = p.wrapping_add(at);
+        let dst = p.wrapping_add(at + 1);
+        // SAFETY: room reserved for `len + 1` elements; shift tail right by one.
+        unsafe { core::ptr::copy(src, dst, len - at) };
+        // SAFETY: `src` is now an uninitialized slot ready for the new arena entry.
+        unsafe { src.write((base, arena)) };
+        self.arenas.len = len + 1;
+        Some(at)
+    }
+
+    fn arena_of(&mut self, addr: usize) -> Option<&mut (usize, Arena)> {
+        let arenas = self.arenas.as_mut_slice();
+        let at = arenas.partition_point(|(b, _)| *b <= addr).checked_sub(1)?;
+        let entry = &mut arenas[at];
+        (addr < entry.0 + entry.1.len()).then_some(entry)
+    }
+
+    fn insert_large(&mut self, entry: ExecLarge) -> bool {
+        let len = self.large.len;
+        if !self.large.reserve(len + 1) {
+            return false;
+        }
+        // SAFETY: room reserved for `len + 1` elements.
+        unsafe { self.large.ptr.wrapping_add(len).write(entry) };
+        self.large.len = len + 1;
+        true
+    }
+
+    fn remove_large(&mut self, addr: usize) -> Option<ExecLarge> {
+        let slice = self.large.as_mut_slice();
+        let pos = slice.iter().position(|e| e.va == addr)?;
+        let entry = slice[pos];
+        let last = slice.len() - 1;
+        if pos != last {
+            slice[pos] = slice[last];
+        }
+        self.large.len = last;
+        Some(entry)
+    }
+}
+
+static EXEC_POOL: SpinLock<ExecPool> = SpinLock::new(Rank::Pool, ExecPool::new());
+
+/// True iff WDK `POOL_TYPE` requests executable non-paged pool (`NonPagedPool` /
+/// `NonPagedPoolExecute` / `NonPagedPoolCacheAligned`, without `Nx` or `Paged`).
+#[inline]
+pub(super) const fn is_exec_pool_type(pool_type: u32) -> bool {
+    (pool_type & 0x200) == 0 && (pool_type & 1) == 0
+}
+
+/// Allocate `size` bytes of executable (`Prot::RWX`) non-paged pool labelled `tag`.
+/// Returns null if memory or dynamic kernel VA is exhausted.
+pub(crate) fn alloc_exec(size: usize, tag: u32) -> *mut u8 {
+    use crate::lib::memory::pt::Prot;
+    if size >= LARGE_MIN {
+        let pages = size.div_ceil(PAGE_SIZE);
+        let Some(pa) = alloc_frames(pages) else {
+            return core::ptr::null_mut();
+        };
+        let Some(mapping) = super::map::KernelMapping::map_contiguous(pa, pages, Prot::RWX) else {
+            // SAFETY: freshly allocated frames were never published.
+            unsafe { free_frames(pa, pages) };
+            return core::ptr::null_mut();
+        };
+        let va = crate::rt::usize_from_u64(mapping.va());
+        let mut ep = EXEC_POOL.lock();
+        if !ep.insert_large(ExecLarge {
+            va,
+            pa,
+            pages,
+            size,
+            tag,
+        }) {
+            drop(ep);
+            drop(mapping);
+            // SAFETY: mapping was unmapped above; frames are exclusively owned.
+            unsafe { free_frames(pa, pages) };
+            return core::ptr::null_mut();
+        }
+        let _ = mapping.into_raw();
+        return core::ptr::with_exposed_provenance_mut(va);
+    }
+    {
+        let mut ep = EXEC_POOL.lock();
+        let count = ep.arenas.len;
+        let first = ep.hint;
+        for step in 0..count {
+            let at = (first + step) % count;
+            let (_, arena) = &mut ep.arenas.as_mut_slice()[at];
+            if let Some(off) = arena.alloc(size, tag) {
+                // SAFETY: `off` lies inside the arena's `[base, base + len)` allocation.
+                let block = unsafe { arena.base().add(off) };
+                ep.hint = at;
+                return block;
+            }
+        }
+    }
+    // Allocate and RWX-map a fresh 512 KiB arena OUTSIDE `EXEC_POOL` lock.
+    let Some(pa) = alloc_frames_unzeroed(ARENA_PAGES) else {
+        return core::ptr::null_mut();
+    };
+    let Some(mapping) = super::map::KernelMapping::map_contiguous(pa, ARENA_PAGES, Prot::RWX)
+    else {
+        // SAFETY: freshly allocated frames were never published.
+        unsafe { free_frames(pa, ARENA_PAGES) };
+        return core::ptr::null_mut();
+    };
+    let base_va = crate::rt::usize_from_u64(mapping.va());
+    let base: *mut u8 = core::ptr::with_exposed_provenance_mut(base_va);
+    // SAFETY: newly RWX-mapped arena exclusively owned by `EXEC_POOL` for kernel lifetime.
+    let arena = unsafe { Arena::from_raw_parts(base, ARENA_BYTES) };
+    let mut ep = EXEC_POOL.lock();
+    let Some(at) = ep.insert_arena(base_va, arena) else {
+        drop(ep);
+        drop(mapping);
+        // SAFETY: arena was never inserted; mapping dropped above.
+        unsafe { free_frames(pa, ARENA_PAGES) };
+        return core::ptr::null_mut();
+    };
+    let _ = mapping.into_raw();
+    ep.hint = at;
+    let (_, arena) = &mut ep.arenas.as_mut_slice()[at];
+    arena.alloc(size, tag).map_or(core::ptr::null_mut(), |off| {
+        // SAFETY: `off` lies inside the arena's `[base, base + len)` allocation.
+        unsafe { arena.base().add(off) }
+    })
+}
+
+/// Allocate `size` zeroed bytes for paging-path I/O (such as swap-out/page-in
+/// IRPs), falling back to the emergency [`PAGING_RESERVE`] if normal pool is
+/// exhausted.
+pub(crate) fn alloc_paging_reserve_zeroed(size: usize, tag: u32) -> *mut u8 {
+    let ptr = alloc_zeroed(size, tag);
+    if !ptr.is_null() {
+        return ptr;
+    }
+    alloc_from_paging_reserve_only(size, tag)
 }
 
 /// Free an allocation. Returns its size and tag.
 ///
 /// # Safety
-/// `ptr` must be a live allocation from [`alloc`], [`alloc_zeroed`], or
-/// [`alloc_contiguous`] that has not already been freed and has no remaining
-/// live references or pointers dereferencing it.
+/// `ptr` must be a live allocation from [`alloc`], [`alloc_zeroed`],
+/// [`alloc_contiguous`], or [`alloc_paging_reserve_zeroed`] that has not
+/// already been freed and has no remaining live references or pointers
+/// dereferencing it.
 pub(crate) unsafe fn free(ptr: *mut u8) -> Result<(usize, u32), PoolError> {
     let addr = ptr as usize;
-    let mut pool = POOL.lock();
-    if let Some(l) = pooltab::remove(pool.slots(), addr) {
-        pool.large.len -= 1;
-        // SAFETY: `l.pages` frames were allocated exclusively for `ptr`.
+    if super::map::is_dynamic_va(addr as u64) {
+        let large = {
+            let mut ep = EXEC_POOL.lock();
+            if let Some((base, arena)) = ep.arena_of(addr) {
+                return arena.free(addr - *base).map_err(|e| match e {
+                    HeapError::Overrun { tag, size } => PoolError::Overrun { tag, size },
+                    HeapError::NotAllocated | HeapError::Corrupt => PoolError::NotAllocated,
+                });
+            }
+            ep.remove_large(addr)
+        };
+        if let Some(l) = large {
+            // SAFETY: `l.va`/`l.pages` came from `KernelMapping::map_contiguous` in `alloc_exec`.
+            drop(unsafe { super::map::KernelMapping::from_raw_mapped(l.va as u64, l.pages) });
+            // SAFETY: mapping was unmapped above; physical frames are exclusively owned.
+            unsafe { free_frames(l.pa, l.pages) };
+            return Ok((l.size, l.tag));
+        }
+        return Err(PoolError::NotAllocated);
+    }
+    if let Some(slot) = paging_reserve_slot(addr) {
+        if slot >= PAGING_RESERVE_SLOTS {
+            return Err(PoolError::NotAllocated);
+        }
+        let mut r = PAGING_RESERVE.lock();
+        if !r.in_use[slot] {
+            return Err(PoolError::NotAllocated);
+        }
+        r.in_use[slot] = false;
+        return Ok((r.sizes[slot], r.tags[slot]));
+    }
+    if let Some(shard_idx) = lookup_arena_shard(addr) {
+        let mut shard = SHARDS[shard_idx].lock();
+        let (base, arena) = shard.arena_of(addr).ok_or(PoolError::NotAllocated)?;
+        return arena.free(addr - *base).map_err(|e| match e {
+            HeapError::Overrun { tag, size } => PoolError::Overrun { tag, size },
+            HeapError::NotAllocated | HeapError::Corrupt => PoolError::NotAllocated,
+        });
+    }
+    let removed = {
+        let mut pool = LARGE_POOL.lock();
+        let entry = pooltab::remove(pool.slots(), addr);
+        if entry.is_some() {
+            pool.large.len -= 1;
+        }
+        entry
+    };
+    if let Some(l) = removed {
+        // SAFETY: `l.pages` frames were allocated exclusively for `ptr`; freed outside lock.
         unsafe { free_frames(direct_to_phys(ptr.addr()), l.pages) };
         return Ok((l.size, l.tag));
     }
-    let (base, arena) = pool.arena_of(addr).ok_or(PoolError::NotAllocated)?;
-    arena.free(addr - *base).map_err(|e| match e {
-        HeapError::Overrun { tag, size } => PoolError::Overrun { tag, size },
-        HeapError::NotAllocated | HeapError::Corrupt => PoolError::NotAllocated,
-    })
+    if arena_dir_overflowed() {
+        for s in &SHARDS {
+            let mut shard = s.lock();
+            if let Some((base, arena)) = shard.arena_of(addr) {
+                return arena.free(addr - *base).map_err(|e| match e {
+                    HeapError::Overrun { tag, size } => PoolError::Overrun { tag, size },
+                    HeapError::NotAllocated | HeapError::Corrupt => PoolError::NotAllocated,
+                });
+            }
+        }
+    }
+    Err(PoolError::NotAllocated)
 }
 
 /// Size and tag of the live allocation at `addr`, if it is one.
 pub(crate) fn info(addr: usize) -> Option<(usize, u32)> {
-    let mut pool = POOL.lock();
-    if let Some(at) = pooltab::find(pool.slots(), addr) {
-        let l = pool.slots()[at];
-        return Some((l.size, l.tag));
+    if super::map::is_dynamic_va(addr as u64) {
+        let mut ep = EXEC_POOL.lock();
+        if let Some((base, arena)) = ep.arena_of(addr) {
+            return arena.info(addr - *base).ok();
+        }
+        return ep
+            .large
+            .as_slice()
+            .iter()
+            .find(|e| e.va == addr)
+            .map(|e| (e.size, e.tag));
     }
-    let (base, arena) = pool.arena_of(addr)?;
-    arena.info(addr - *base).ok()
+    if let Some(slot) = paging_reserve_slot(addr) {
+        if slot >= PAGING_RESERVE_SLOTS {
+            return None;
+        }
+        let r = PAGING_RESERVE.lock();
+        return r.in_use[slot].then_some((r.sizes[slot], r.tags[slot]));
+    }
+    if let Some(shard_idx) = lookup_arena_shard(addr) {
+        let mut shard = SHARDS[shard_idx].lock();
+        let (base, arena) = shard.arena_of(addr)?;
+        return arena.info(addr - *base).ok();
+    }
+    {
+        let mut pool = LARGE_POOL.lock();
+        if let Some(at) = pooltab::find(pool.slots(), addr) {
+            let l = pool.slots()[at];
+            return Some((l.size, l.tag));
+        }
+    }
+    if arena_dir_overflowed() {
+        for s in &SHARDS {
+            let mut shard = s.lock();
+            if let Some((base, arena)) = shard.arena_of(addr) {
+                return arena.info(addr - *base).ok();
+            }
+        }
+    }
+    None
 }
 
 /// Allocate `size` zeroed bytes. Null if memory is exhausted.
@@ -337,15 +768,40 @@ pub(crate) fn alloc_zeroed(size: usize, tag: u32) -> *mut u8 {
 #[cfg(feature = "selftest")]
 /// Live allocations: how many, and how many bytes were asked for.
 pub(crate) fn usage() -> Usage {
-    let mut pool = POOL.lock();
     let mut total = Usage::default();
-    for (_, arena) in pool.arenas.as_slice() {
-        total.blocks += arena.usage().blocks;
-        total.bytes += arena.usage().bytes;
+    for s in &SHARDS {
+        let shard = s.lock();
+        for (_, arena) in shard.arenas.as_slice() {
+            total.blocks += arena.usage().blocks;
+            total.bytes += arena.usage().bytes;
+        }
     }
-    for l in pool.slots().iter().filter(|l| l.addr != 0) {
-        total.blocks += 1;
-        total.bytes += l.size;
+    {
+        let mut pool = LARGE_POOL.lock();
+        for l in pool.slots().iter().filter(|l| l.addr != 0) {
+            total.blocks += 1;
+            total.bytes += l.size;
+        }
+    }
+    {
+        let r = PAGING_RESERVE.lock();
+        for i in 0..PAGING_RESERVE_SLOTS {
+            if r.in_use[i] {
+                total.blocks += 1;
+                total.bytes += r.sizes[i];
+            }
+        }
+    }
+    {
+        let ep = EXEC_POOL.lock();
+        for (_, arena) in ep.arenas.as_slice() {
+            total.blocks += arena.usage().blocks;
+            total.bytes += arena.usage().bytes;
+        }
+        for l in ep.large.as_slice() {
+            total.blocks += 1;
+            total.bytes += l.size;
+        }
     }
     total
 }
@@ -385,25 +841,49 @@ pub(crate) fn usage_excluding_workers() -> Usage {
 /// only grew past a page, and moved from an arena to pages of its own,
 /// is not a leak, nor is the record that grew to note it.
 pub(crate) fn frames() -> u64 {
-    let mut pool = POOL.lock();
-    let arenas = pool.arenas.len * ARENA_PAGES + pool.arenas.frames();
-    let large: usize = pool
-        .slots()
-        .iter()
-        .filter(|l| l.addr != 0)
-        .map(|l| l.pages)
-        .sum();
-    (arenas + large + pool.large.frames()) as u64
+    let mut arenas = 0usize;
+    for s in &SHARDS {
+        let shard = s.lock();
+        arenas += shard.arenas.len * ARENA_PAGES + shard.arenas.frames();
+    }
+    let mut large_total = {
+        let mut pool = LARGE_POOL.lock();
+        let large: usize = pool
+            .slots()
+            .iter()
+            .filter(|l| l.addr != 0)
+            .map(|l| l.pages)
+            .sum();
+        large + pool.large.frames()
+    };
+    {
+        let ep = EXEC_POOL.lock();
+        arenas += ep.arenas.len * ARENA_PAGES + ep.arenas.frames();
+        let exec_large: usize = ep.large.as_slice().iter().map(|l| l.pages).sum();
+        large_total += exec_large + ep.large.frames();
+    }
+    (arenas + large_total) as u64
 }
 
 #[cfg(feature = "selftest")]
 /// Walk every arena checking headers and guard bytes.
 pub(crate) fn check() -> Result<(), HeapError> {
-    POOL.lock()
-        .arenas
-        .as_slice()
-        .iter()
-        .try_for_each(|(_, arena)| arena.walk(|_, _| {}))
+    for s in &SHARDS {
+        let shard = s.lock();
+        shard
+            .arenas
+            .as_slice()
+            .iter()
+            .try_for_each(|(_, arena)| arena.walk(|_, _| {}))?;
+    }
+    {
+        let ep = EXEC_POOL.lock();
+        ep.arenas
+            .as_slice()
+            .iter()
+            .try_for_each(|(_, arena)| arena.walk(|_, _| {}))?;
+    }
+    Ok(())
 }
 
 #[cfg(feature = "selftest")]
@@ -509,7 +989,12 @@ pub(crate) fn alloc_with_tag(
     tag: u32,
 ) -> *mut core::ffi::c_void {
     // Windows gives a zero-byte request a minimal block, not null.
-    let block = alloc(number_of_bytes.max(1), tag);
+    let len = number_of_bytes.max(1);
+    let block = if is_exec_pool_type(pool_type) {
+        alloc_exec(len, tag)
+    } else {
+        alloc(len, tag)
+    };
     if block.is_null() && pool_type & RAISE_IF_ALLOCATION_FAILURE != 0 {
         raise_no_memory();
     }

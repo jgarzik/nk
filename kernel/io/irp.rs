@@ -1595,6 +1595,16 @@ pub(super) unsafe fn init(irp: *mut IRP, packet_size: u16, locations: i8, reset_
 /// does. Rejects `stack_size <= 0` or `>= i8::MAX` (since `CurrentLocation =
 /// stack_size + 1` must fit in `i8`).
 pub(crate) fn alloc(stack_size: i8) -> *mut IRP {
+    alloc_inner(stack_size, false)
+}
+
+/// Allocate an IRP for paging I/O (`io::paging`), falling back to the
+/// emergency paging-path pool reserve when general pool memory is exhausted.
+pub(crate) fn alloc_for_paging(stack_size: i8) -> *mut IRP {
+    alloc_inner(stack_size, true)
+}
+
+fn alloc_inner(stack_size: i8, allow_paging_reserve: bool) -> *mut IRP {
     if !(1..i8::MAX).contains(&stack_size) {
         return core::ptr::null_mut();
     }
@@ -1604,9 +1614,18 @@ pub(crate) fn alloc(stack_size: i8) -> *mut IRP {
     let (Ok(size_u16), Ok(loc_i8)) = (u16::try_from(size), i8::try_from(locations)) else {
         return core::ptr::null_mut();
     };
-    let Ok(mut block) = pool::PoolBlock::try_alloc_zeroed(size + size_of::<Private>(), TAG_IRP)
-    else {
-        return core::ptr::null_mut();
+    let total_bytes = size + size_of::<Private>();
+    let mut block = match pool::PoolBlock::try_alloc_zeroed(total_bytes, TAG_IRP) {
+        Ok(b) => b,
+        Err(_) if allow_paging_reserve => {
+            let raw = pool::alloc_paging_reserve_zeroed(total_bytes, TAG_IRP);
+            // SAFETY: `raw` is null or a fresh zeroed paging-reserve block freed via `pool::free`.
+            let Some(b) = (unsafe { pool::PoolBlock::adopt(raw) }) else {
+                return core::ptr::null_mut();
+            };
+            b
+        }
+        Err(_) => return core::ptr::null_mut(),
     };
     let irp = block.as_mut_ptr().cast::<IRP>();
     // SAFETY: `irp` is a fresh zeroed block large enough for `size` bytes of IRP + stack locations.
@@ -2454,7 +2473,7 @@ pub(crate) unsafe fn complete(irp: *mut IRP, priority_boost: i8) {
     let stack_count = unsafe { (*irp).StackCount };
     let top = stack_count + 1;
     // SAFETY: `irp` is a live `IRP`.
-    let mut cur_loc = unsafe { (*irp).CurrentLocation };
+    let cur_loc = unsafe { (*irp).CurrentLocation };
     if cur_loc > top {
         debug::bugcheck(format_args!(
             "MULTIPLE_IRP_COMPLETE_REQUESTS: IRP {irp:p} completed twice"
@@ -2474,6 +2493,75 @@ pub(crate) unsafe fn complete(irp: *mut IRP, priority_boost: i8) {
         ));
     }
 
+    // Guard cross-CPU completion of an NK-allocated threaded IRP so the
+    // requesting thread's blocking wait on `UserEvent` / `FileObject->Event`
+    // cannot return before `finish()` queues `IopCompleteRequest` (covering
+    // `< DISPATCH_LEVEL` completions, `BeforeSleep` wakes, and already-signaled
+    // waits without altering caller IRQL or blocking unrelated waits).
+    // SAFETY: `irp` is a live uncompleted IRP validated above.
+    let completion_guard = unsafe { acquire_completion_guard(irp) };
+    if let Some(guard) = completion_guard {
+        seh::drop_on_unwind(guard, |_| {
+            // SAFETY: `irp` is a live uncompleted IRP validated above.
+            unsafe { complete_unwind_and_finish(irp, priority_boost, cur_loc, top) };
+        });
+    } else {
+        // SAFETY: `irp` is a live uncompleted IRP validated above.
+        unsafe { complete_unwind_and_finish(irp, priority_boost, cur_loc, top) };
+    }
+}
+
+/// Acquire a scoped [`kcore::thread::IrpCompletionGuard`] for cross-CPU
+/// completion of an NK-allocated threaded IRP.
+///
+/// # Safety
+/// `irp` must be a live uncompleted IRP owned by `complete`.
+unsafe fn acquire_completion_guard(irp: *mut IRP) -> Option<kcore::thread::IrpCompletionGuard> {
+    // SAFETY: caller guarantees `irp` is a live IRP.
+    let priv_block = unsafe { private(irp) }?;
+    // SAFETY: `irp` is a live NK-allocated IRP.
+    let target = unsafe { (*irp).Thread }.cast::<kcore::thread::Thread>();
+    if target.is_null() || target.addr() == kcore::thread::current_id() {
+        return None;
+    }
+    // SAFETY: `priv_block` is NK's trailing `Private` block behind `irp`.
+    let p_flags = unsafe { (*priv_block).flags };
+    // SAFETY: `irp` is live.
+    let user_ev = unsafe { (*irp).UserEvent }.addr();
+    // SAFETY: `irp` is live.
+    let file_obj = unsafe { (*irp).OriginalFileObject };
+    let file_ev = if !file_obj.is_null() {
+        file_obj
+            .wrapping_byte_add(core::mem::offset_of!(FILE_OBJECT, Event))
+            .addr()
+    } else {
+        0
+    };
+    let mut events = [None; 2];
+    let mut count = 0;
+    if user_ev != 0 {
+        events[count] = Some(user_ev);
+        count += 1;
+    }
+    if file_ev != 0 && file_ev != user_ev && (user_ev == 0 || p_flags & SIGNAL_FILE_EVENT != 0) {
+        events[count] = Some(file_ev);
+        count += 1;
+    }
+    // SAFETY: `irp` is live.
+    if count == 0 && !unsafe { (*irp).UserIosb }.is_null() {
+        events[0] = Some(0);
+    }
+    // SAFETY: `irp` is an NK-allocated IRP whose `Thread` pointer references
+    // a kernel object kept live across dispatch/completion.
+    unsafe { kcore::thread::begin_irp_completion(target, events) }
+}
+
+/// Unwind `irp`'s remaining stack locations and run Stage 2 [`finish`] unless
+/// a completion routine reclaims ownership via `STATUS_MORE_PROCESSING_REQUIRED`.
+///
+/// # Safety
+/// `irp` must be a live uncompleted IRP validated by [`complete`].
+unsafe fn complete_unwind_and_finish(irp: *mut IRP, priority_boost: i8, mut cur_loc: i8, top: i8) {
     // Unwind the stack: each location's completion routine may run.
     // SAFETY: `irp` is a live `IRP`.
     let mut location = unsafe { (*irp).CurrentStackLocation };
@@ -2572,9 +2660,11 @@ unsafe extern "C" fn iop_complete_request(
 /// # Safety
 /// Called by `ke::apc::rundown` with `apc` inside a live `Private` block.
 unsafe extern "C" fn iop_complete_rundown(apc: *mut nk_ntabi::ke::KAPC) {
-    // SAFETY: `apc` lies inside the completing IRP's live `Private` block.
-    let raw_irp = unsafe { (*apc).NormalContext }.cast::<IRP>();
-    // SAFETY: `finish` stored the unwound IRP pointer in `NormalContext`.
+    // SAFETY: `apc` lies inside the completing IRP's live `Private` block;
+    // `initialize_apc` zeroes `NormalContext` for special kernel APCs while
+    // `insert_queue_apc` stores `raw_irp` in `SystemArgument1`.
+    let raw_irp = unsafe { (*apc).SystemArgument1 }.cast::<IRP>();
+    // SAFETY: `finish` stored the unwound IRP pointer in `SystemArgument1`.
     let irp = unsafe { CompletingIrp::from_raw(raw_irp) };
     complete_request(irp);
 }

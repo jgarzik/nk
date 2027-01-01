@@ -14,14 +14,52 @@
 use super::{Pa, PageCount, Pfn, phys_to_virt};
 use crate::kcore::spinlock::Guard as LockGuard;
 use crate::kcore::{Rank, SpinLock};
+use crate::lib::kcore::CachePadded;
 use crate::lib::memory::frames::{FrameBitmap, Within};
 use crate::lib::memory::pfn::{Location, PfnDb, PfnEntry};
 use crate::lib::memory::pt::Arch as _;
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+
+/// Number of per-CPU single-frame cache shards (one cache line per shard).
+const FRAME_SHARDS: usize = 16;
+/// Maximum frames cached per shard magazine.
+const MAG_CAP: usize = 32;
+/// Batch size refilled/spilled between a shard magazine and global `PFN`.
+const MAG_BATCH: usize = 16;
+/// Emergency physical frames reserved exclusively for paging-path writeout/readin.
+pub(crate) const PAGING_FRAME_RESERVE: usize = 32;
+
+/// Per-CPU single-frame magazine storing kernel-allocated (`Active`) PFNs so
+/// single-frame alloc/free bypasses the global `PFN` lock on the hot path.
+struct FrameMagazine {
+    pfns: [Pfn; MAG_CAP],
+    len: usize,
+}
+
+impl FrameMagazine {
+    const fn new() -> Self {
+        Self {
+            pfns: [Pfn::ZERO; MAG_CAP],
+            len: 0,
+        }
+    }
+}
+
+static FRAME_MAGS: [CachePadded<SpinLock<FrameMagazine>>; FRAME_SHARDS] =
+    [const { CachePadded::new(SpinLock::new(Rank::FrameCache, FrameMagazine::new())) };
+        FRAME_SHARDS];
+// ATOMIC(stat): total frames currently sitting in per-CPU `FRAME_MAGS`
+static CACHED_FRAMES: AtomicU64 = AtomicU64::new(0);
+// ATOMIC(protocol(PFN Fast Frame Cache)): live non-prototype FramePin count; fast-path free requires 0
+static ACTIVE_KERNEL_PINS: AtomicU32 = AtomicU32::new(0);
 
 /// The allocator and the database.
 pub(crate) struct Frames {
     pub bitmap: FrameBitmap<'static>,
     pub db: PfnDb<'static>,
+    /// Emergency frames reserved for paging-path allocations under OOM.
+    reserve: [Pfn; PAGING_FRAME_RESERVE],
+    reserve_len: usize,
 }
 
 /// Guards every PFN entry, the page lists, the frame bitmap, and what
@@ -101,11 +139,185 @@ pub(crate) fn init(
     // SAFETY: every entry was written above; the storage is this
     // database's for good.
     let entries = unsafe { core::slice::from_raw_parts_mut(base, nframes.as_usize()) };
+    let mut reserve = [Pfn::ZERO; PAGING_FRAME_RESERVE];
+    let mut reserve_len = 0usize;
+    let mut db = PfnDb::new(entries);
+    // Reserve emergency paging frames only when RAM has comfortable headroom.
+    if bitmap.free_frames().raw() > (PAGING_FRAME_RESERVE as u64) * 8 {
+        while reserve_len < PAGING_FRAME_RESERVE {
+            let Some(pfn) = bitmap.alloc(PageCount::ONE) else {
+                break;
+            };
+            db.kernel_allocate(pfn);
+            reserve[reserve_len] = pfn;
+            reserve_len += 1;
+        }
+    }
     *PFN.lock() = Some(Frames {
         bitmap,
-        db: PfnDb::new(entries),
+        db,
+        reserve,
+        reserve_len,
     });
     Ok(())
+}
+
+/// Number of frames currently cached in per-CPU frame magazines.
+#[inline]
+pub(crate) fn cached_frame_count() -> u64 {
+    CACHED_FRAMES.load(Ordering::Relaxed)
+}
+
+/// Number of frames currently held in the emergency paging-path reserve.
+#[inline]
+pub(crate) fn reserve_frame_count(guard: &mut Guard) -> u64 {
+    frames(guard).reserve_len as u64
+}
+
+/// Drain every per-CPU frame magazine back to the global `PFN` bitmap.
+/// Called before OOM fallback and before PFN invariant/state inspection.
+pub(crate) fn drain_frame_caches() {
+    if CACHED_FRAMES.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    for shard in &FRAME_MAGS {
+        let mut drained = [Pfn::ZERO; MAG_CAP];
+        let count = {
+            let mut mag = shard.lock();
+            let n = mag.len;
+            if n > 0 {
+                drained[..n].copy_from_slice(&mag.pfns[..n]);
+                mag.len = 0;
+                CACHED_FRAMES.fetch_sub(n as u64, Ordering::Release);
+            }
+            n
+        };
+        if count > 0 {
+            let mut g = lock();
+            for &pfn in &drained[..count] {
+                give_back(&mut g, pfn, PageCount::ONE);
+            }
+        }
+    }
+}
+
+/// Allocate one unzeroed kernel frame from the current CPU's per-CPU magazine,
+/// refilling a batch from global `PFN` only on magazine miss. Never holds a
+/// magazine lock across `PFN` lock acquisition.
+pub(crate) fn take_single_cached() -> Option<Pfn> {
+    let idx = (crate::kcore::pcr::current_processor() as usize) % FRAME_SHARDS;
+    {
+        let mut mag = FRAME_MAGS[idx].lock();
+        if mag.len > 0 {
+            mag.len -= 1;
+            let pfn = mag.pfns[mag.len];
+            CACHED_FRAMES.fetch_sub(1, Ordering::Relaxed);
+            return Some(pfn);
+        }
+    }
+    // Magazine empty: refill a batch under `PFN` lock without holding `mag`.
+    let mut batch = [Pfn::ZERO; MAG_BATCH];
+    let mut got = 0usize;
+    {
+        let mut g = lock();
+        while got < MAG_BATCH {
+            if let Some(pfn) = take(&mut g, PageCount::ONE, None) {
+                batch[got] = pfn;
+                got += 1;
+            } else {
+                break;
+            }
+        }
+    }
+    if got == 0 {
+        drain_frame_caches();
+        return take(&mut lock(), PageCount::ONE, None);
+    }
+    let first = batch[0];
+    let mut overflow = [Pfn::ZERO; MAG_BATCH];
+    let mut n_overflow = 0usize;
+    if got > 1 {
+        let mut mag = FRAME_MAGS[idx].lock();
+        let cur = mag.len;
+        let space = MAG_CAP - cur;
+        let stash = (got - 1).min(space);
+        if stash > 0 {
+            mag.pfns[cur..cur + stash].copy_from_slice(&batch[1..1 + stash]);
+            mag.len = cur + stash;
+            CACHED_FRAMES.fetch_add(stash as u64, Ordering::Relaxed);
+        }
+        let rem = (got - 1) - stash;
+        if rem > 0 {
+            overflow[..rem].copy_from_slice(&batch[1 + stash..got]);
+            n_overflow = rem;
+        }
+    }
+    if n_overflow > 0 {
+        let mut g = lock();
+        for &pfn in &overflow[..n_overflow] {
+            give_back(&mut g, pfn, PageCount::ONE);
+        }
+    }
+    Some(first)
+}
+
+/// Return one unpinned kernel frame to the current CPU's per-CPU magazine,
+/// spilling half back to global `PFN` in one batch only when full. Falls back
+/// to global `give_back` whenever any non-prototype `FramePin` is live.
+pub(crate) fn free_single_cached(pfn: Pfn) {
+    if ACTIVE_KERNEL_PINS.load(Ordering::Acquire) != 0 {
+        give_back(&mut lock(), pfn, PageCount::ONE);
+        return;
+    }
+    let idx = (crate::kcore::pcr::current_processor() as usize) % FRAME_SHARDS;
+    let mut spill = [Pfn::ZERO; MAG_BATCH];
+    let mut n_spill = 0usize;
+    {
+        let mut mag = FRAME_MAGS[idx].lock();
+        if mag.len == MAG_CAP {
+            let keep = MAG_CAP - MAG_BATCH;
+            spill.copy_from_slice(&mag.pfns[keep..MAG_CAP]);
+            mag.len = keep;
+            n_spill = MAG_BATCH;
+            CACHED_FRAMES.fetch_sub(MAG_BATCH as u64, Ordering::Relaxed);
+        }
+        let cur = mag.len;
+        mag.pfns[cur] = pfn;
+        mag.len = cur + 1;
+        CACHED_FRAMES.fetch_add(1, Ordering::Relaxed);
+    }
+    if n_spill > 0 {
+        let mut g = lock();
+        for &sp in &spill[..n_spill] {
+            give_back(&mut g, sp, PageCount::ONE);
+        }
+    }
+}
+
+/// Allocate one unzeroed frame for paging I/O (swap-out / modified-page write /
+/// page-in), falling back to the dedicated [`PAGING_FRAME_RESERVE`] when
+/// general RAM and Standby are exhausted.
+#[allow(
+    dead_code,
+    reason = "used by paging-path emergency allocation and tests"
+)]
+pub(crate) fn take_for_paging() -> Option<Pfn> {
+    if let Some(pfn) = take_single_cached() {
+        return Some(pfn);
+    }
+    take_from_paging_reserve_only()
+}
+
+/// Allocate one frame directly from the emergency [`PAGING_FRAME_RESERVE`]
+/// (used by selftests to prove reserve draw and automatic refill).
+#[allow(dead_code, reason = "queried by testhooks for reserve verification")]
+pub(crate) fn take_from_paging_reserve_only() -> Option<Pfn> {
+    let mut g = lock();
+    let f = frames(&mut g);
+    (f.reserve_len > 0).then(|| {
+        f.reserve_len -= 1;
+        f.reserve[f.reserve_len]
+    })
 }
 
 /// Take `count` frames where `within` allows, recording them as the
@@ -156,11 +368,14 @@ pub(crate) fn give_back_released(guard: &mut Guard, pfn: Pfn) {
     assert!(freed, "a released frame {pfn:#x} was not allocated");
 }
 
-/// Total immediately reclaimable frames (`Free + Standby`).
+/// Total immediately reclaimable frames (`Free + Reserve + Cached + Standby`).
 pub(crate) fn free_plus_standby() -> u64 {
     let mut guard = lock();
     let f = frames(&mut guard);
-    f.bitmap.free_frames().raw() + f.db.count(Location::Standby).raw()
+    f.bitmap.free_frames().raw()
+        + f.reserve_len as u64
+        + CACHED_FRAMES.load(Ordering::Relaxed)
+        + f.db.count(Location::Standby).raw()
 }
 
 /// Number of unmapped dirty frames waiting on `Location::Modified`.
@@ -176,7 +391,7 @@ pub(crate) fn modified_count() -> u64 {
 pub(crate) fn counts_locked(guard: &mut Guard) -> [u64; 4] {
     let f = frames(guard);
     [
-        f.bitmap.free_frames().raw(),
+        f.bitmap.free_frames().raw() + f.reserve_len as u64 + CACHED_FRAMES.load(Ordering::Relaxed),
         f.db.count(Location::Standby).raw(),
         f.db.count(Location::Modified).raw(),
         f.db.count(Location::ModifiedNoWrite).raw(),
@@ -194,6 +409,17 @@ pub(crate) fn counts() -> [u64; 4] {
 pub(crate) fn give_back(guard: &mut Guard, first: Pfn, count: PageCount) {
     let f = frames(guard);
     for pfn in first.range(count) {
+        if f.reserve_len < PAGING_FRAME_RESERVE
+            && !f.db.is_pinned(pfn)
+            && !f
+                .db
+                .get(pfn)
+                .has(crate::lib::memory::pfn::flag::PRIVATE_USER)
+        {
+            f.reserve[f.reserve_len] = pfn;
+            f.reserve_len += 1;
+            continue;
+        }
         match f.db.kernel_free(pfn) {
             Ok(true) => {
                 let ok = f.bitmap.dealloc(pfn, PageCount::ONE);
@@ -212,7 +438,10 @@ pub(crate) fn give_back(guard: &mut Guard, first: Pfn, count: PageCount) {
 /// until [`unpin_frame`]. When `mark_dirty_if_proto` is true and `pfn` is a
 /// prototype frame, sets `flag::MODIFIED` so direct-map or DMA writes are not
 /// lost when hardware PTE dirty bits are bypassed.
-fn pin_frame(pfn: Pfn, mark_dirty_if_proto: bool) -> Result<(), nk_ntabi::status::NtError> {
+fn pin_frame(
+    pfn: Pfn,
+    mark_dirty_if_proto: bool,
+) -> Result<Option<(u8, u32)>, nk_ntabi::status::NtError> {
     let mut guard = lock();
     let db = &mut frames(&mut guard).db;
     if pfn.raw() >= db.len().raw() {
@@ -231,10 +460,17 @@ fn pin_frame(pfn: Pfn, mark_dirty_if_proto: bool) -> Result<(), nk_ntabi::status
         // SAFETY: a live subsection keeps its control area live.
         let ca = unsafe { &*ca_ptr };
         ca.locked_pages.update(&mut guard, |n| n + 1);
-        Ok(())
+        Ok(None)
     } else {
         db.pin_kernel(pfn)
-            .map_err(|_| nk_ntabi::nt_err!(nk_ntabi::status::STATUS_INSUFFICIENT_RESOURCES))
+            .map_err(|_| nk_ntabi::nt_err!(nk_ntabi::status::STATUS_INSUFFICIENT_RESOURCES))?;
+        ACTIVE_KERNEL_PINS.fetch_add(1, Ordering::AcqRel);
+        let stale = if mark_dirty_if_proto {
+            db.take_private_swap_slot(pfn)
+        } else {
+            None
+        };
+        Ok(stale)
     }
 }
 
@@ -244,7 +480,10 @@ pub(crate) fn pin_frame_for_test(
     pfn: Pfn,
     mark_dirty_if_proto: bool,
 ) -> Result<(), nk_ntabi::status::NtError> {
-    pin_frame(pfn, mark_dirty_if_proto)
+    if let Some((pf_idx, pg_off)) = pin_frame(pfn, mark_dirty_if_proto)? {
+        super::pagefile::free_slot(pf_idx, pg_off);
+    }
+    Ok(())
 }
 
 /// Atomically check that `pfn` is currently unpinned and pin it under a single
@@ -270,8 +509,11 @@ fn try_pin_if_unpinned(pfn: Pfn, mark_dirty_if_proto: bool) -> bool {
         let ca = unsafe { &*ca_ptr };
         ca.locked_pages.update(&mut guard, |n| n + 1);
         true
+    } else if db.pin_kernel(pfn).is_ok() {
+        ACTIVE_KERNEL_PINS.fetch_add(1, Ordering::AcqRel);
+        true
     } else {
-        db.pin_kernel(pfn).is_ok()
+        false
     }
 }
 
@@ -284,16 +526,28 @@ pub(crate) struct FramePin {
     pfn: Pfn,
 }
 
+/// Result of pinning a currently-present user page via [`FramePin::of_present`].
+pub(crate) struct PresentPin {
+    /// RAII PFN pin keeping [`Self::pa`] resident until dropped.
+    pub(crate) pin: FramePin,
+    /// Page-aligned physical address of the pinned frame.
+    pub(crate) pa: Pa,
+    /// Any retained clean paging-file swap slot `(pf_index, page_offset)`
+    /// detached during a write-pin; caller must release it via
+    /// `pagefile::free_slot` after dropping both `space.lock()` and `pin`.
+    pub(crate) stale_swap: Option<(u8, u32)>,
+}
+
 impl FramePin {
     /// Pin the physical frame currently mapped by a present PTE at `page_va`
     /// in `inner`, returning `Ok(None)` if the PTE is absent (or read-only
-    /// when `require_write` is true). On success returns `(FramePin, page_pa)`.
+    /// when `require_write` is true). On success returns a [`PresentPin`].
     pub(crate) fn of_present(
         inner: &super::space::AddressSpaceInner,
         page_va: u64,
         require_write: bool,
         mark_dirty_if_proto: bool,
-    ) -> Result<Option<(Self, Pa)>, nk_ntabi::status::NtError> {
+    ) -> Result<Option<PresentPin>, nk_ntabi::status::NtError> {
         let arch_pt = crate::arch::pt_arch();
         let raw = inner.read_pte(page_va);
         if !arch_pt.present(raw) || (require_write && !arch_pt.writable(raw)) {
@@ -301,8 +555,12 @@ impl FramePin {
         }
         let page_pa = arch_pt.addr(raw);
         let pfn = page_pa.pfn();
-        pin_frame(pfn, mark_dirty_if_proto)?;
-        Ok(Some((Self { pfn }, page_pa)))
+        let stale_swap = pin_frame(pfn, mark_dirty_if_proto)?;
+        Ok(Some(PresentPin {
+            pin: Self { pfn },
+            pa: page_pa,
+            stale_swap,
+        }))
     }
 
     /// Atomically pin the physical frame mapped by the present PTE at
@@ -389,10 +647,19 @@ pub(crate) unsafe fn unpin_frame(pfn: Pfn) {
             let f = frames(&mut guard);
             match f.db.unpin_kernel(pfn) {
                 Ok(true) => {
-                    let ok = f.bitmap.dealloc(pfn, PageCount::ONE);
-                    assert!(ok, "deferred free of frame {pfn:#x} was not allocated");
+                    ACTIVE_KERNEL_PINS.fetch_sub(1, Ordering::Release);
+                    if f.reserve_len < PAGING_FRAME_RESERVE {
+                        f.db.kernel_allocate(pfn);
+                        f.reserve[f.reserve_len] = pfn;
+                        f.reserve_len += 1;
+                    } else {
+                        let ok = f.bitmap.dealloc(pfn, PageCount::ONE);
+                        assert!(ok, "deferred free of frame {pfn:#x} was not allocated");
+                    }
                 }
-                Ok(false) => {}
+                Ok(false) => {
+                    ACTIVE_KERNEL_PINS.fetch_sub(1, Ordering::Release);
+                }
                 Err(err) => {
                     crate::debug::bugcheck(format_args!("mm: unpinning frame {pfn:#x}: {}", err.0));
                 }
@@ -428,10 +695,74 @@ pub(crate) fn is_pinned(pfn: Pfn) -> bool {
     pfn.raw() < db.len().raw() && db.is_pinned(pfn)
 }
 
+/// Encode `(space_root_pfn, page_va)` into a compact 64-bit owner identity for
+/// [`crate::lib::memory::pfn::PfnDb::tag_private_user`].
+#[inline]
+pub(crate) const fn private_owner_id(root: Pa, page_va: u64) -> u64 {
+    ((root.pfn().raw() & 0x0FFF_FFFF) << 36) | ((page_va >> 12) & 0x000F_FFFF_FFFF)
+}
+
+/// Tag `pfn` as a private/COW/relocated user frame owned by `(root, page_va)`
+/// with an optional retained clean paging-file swap slot.
+pub(crate) fn tag_private_user(pfn: Pfn, root: Pa, page_va: u64, swap_slot: Option<(u8, u32)>) {
+    let owner = private_owner_id(root, page_va);
+    let mut guard = lock();
+    let db = &mut frames(&mut guard).db;
+    if pfn.raw() < db.len().raw() {
+        db.tag_private_user(pfn, owner, swap_slot).ok();
+    }
+}
+
+/// Return any retained clean paging-file swap slot stored on private frame
+/// `pfn` if its recorded owner matches `(root, page_va)`.
+pub(crate) fn private_swap_slot(pfn: Pfn, root: Pa, page_va: u64) -> Option<(u8, u32)> {
+    let expected = private_owner_id(root, page_va);
+    let mut guard = lock();
+    let db = &frames(&mut guard).db;
+    if pfn.raw() < db.len().raw() {
+        let entry = db.get(pfn);
+        if entry.private_owner() == Some(expected) {
+            return entry.private_swap_slot();
+        }
+    }
+    None
+}
+
+/// Discard and free any retained clean paging-file swap slot on `pfn` (e.g.
+/// when the page is modified or written via direct map).
+pub(crate) fn discard_private_swap_slot(pfn: Pfn) {
+    let slot = {
+        let mut guard = lock();
+        let db = &mut frames(&mut guard).db;
+        if pfn.raw() < db.len().raw() {
+            db.take_private_swap_slot(pfn)
+        } else {
+            None
+        }
+    };
+    if let Some((pf_idx, pg_off)) = slot {
+        super::pagefile::free_slot(pf_idx, pg_off);
+    }
+}
+
+/// Clear `PRIVATE_USER` identity and detach any retained clean paging-file
+/// swap slot from `pfn` before freeing the physical frame.
+pub(crate) fn clear_private_user(pfn: Pfn) -> Option<(u8, u32)> {
+    let mut guard = lock();
+    let db = &mut frames(&mut guard).db;
+    if pfn.raw() < db.len().raw() {
+        db.clear_private_user(pfn)
+    } else {
+        None
+    }
+}
+
 #[cfg(feature = "selftest")]
 /// The state of the frame at physical address `pa`: where it is, and
-/// its reference and share counts.
+/// its reference and share counts. Drains per-CPU frame magazines first so
+/// recently freed single frames report their authoritative `PfnDb` state.
 pub(crate) fn state(pa: Pa) -> (Location, u16, u32) {
+    drain_frame_caches();
     let mut guard = lock();
     let e = *frames(&mut guard).db.get(pa.pfn());
     (e.location(), e.ref_count(), e.share_count())
@@ -440,6 +771,7 @@ pub(crate) fn state(pa: Pa) -> (Location, u16, u32) {
 #[cfg(feature = "selftest")]
 /// Check the database's invariants (`PfnDb::check`).
 pub(crate) fn check() -> Result<(), &'static str> {
+    drain_frame_caches();
     let mut guard = lock();
     frames(&mut guard).db.check().map_err(|e| e.0)
 }

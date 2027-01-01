@@ -13,13 +13,9 @@ pub(crate) extern "C" fn KfRaiseIrql(new_irql: KIRQL) -> KIRQL {
     set_irql(new_irql, true)
 }
 
-/// [`KeLowerIrql`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kelowerirql).
+/// [`KeLowerIrql`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kelowerirql)
+/// (also exported as `KfLowerIrql` on arm64).
 pub(crate) extern "C" fn KeLowerIrql(new_irql: KIRQL) {
-    set_irql(new_irql, false);
-}
-
-/// `KfLowerIrql`: the name arm64 drivers import `KeLowerIrql` under.
-pub(crate) extern "C" fn KfLowerIrql(new_irql: KIRQL) {
     set_irql(new_irql, false);
 }
 

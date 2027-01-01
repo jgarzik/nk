@@ -1,0 +1,7 @@
+# KeQueryTotalCycleTimeThread returns the global hardware counter instead of
+# the target thread's accumulated cycle count.
+scenario: x86_64
+fails: ke.sync.audit
+file: kernel/kcore/exports/thread.rs
+replace:     unsafe { (&*thread).cycle_time_now(now) }
+with:     let _ = thread; now

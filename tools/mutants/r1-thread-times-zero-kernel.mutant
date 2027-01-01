@@ -1,0 +1,7 @@
+# NtQueryInformationThread(ThreadTimes) reports hardcoded zero KernelTime
+# instead of real accumulated execution time.
+scenario: x86_64
+fails: ke.sync.audit
+file: kernel/process/info.rs
+replace:             times[16..24].copy_from_slice(&target.kernel_time().to_le_bytes());
+with:             times[16..24].copy_from_slice(&0i64.to_le_bytes());
