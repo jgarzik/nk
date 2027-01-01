@@ -30,6 +30,8 @@ use nk_ntabi::status::{NtError, STATUS_INSUFFICIENT_RESOURCES};
 
 /// Number of per-CPU small-block pool shards.
 const POOL_SHARDS: usize = 16;
+/// Number of VA-hashed large-block pool shards (power of two).
+const LARGE_SHARDS_COUNT: usize = 16;
 /// Pages per small-block arena (256 KiB).
 const ARENA_PAGES: usize = 64;
 const ARENA_BYTES: usize = ARENA_PAGES * PAGE_SIZE;
@@ -41,8 +43,8 @@ const MAX_DIR_ARENAS: usize = 4096;
 const LOW_RAM_FRAMES: u64 = 4096;
 /// Requests at least this big bypass the arenas.
 const LARGE_MIN: usize = PAGE_SIZE - 64;
-/// The large-block table's first size, in slots (a power of two).
-const FIRST_SLOTS: usize = 512;
+/// Each large-block shard's initial hash-table capacity, in slots (a power of two).
+const FIRST_SLOTS: usize = 128;
 /// Emergency paging-path reserve: 16 pre-allocated 1 KiB blocks for paging IRPs.
 const PAGING_RESERVE_SLOTS: usize = 16;
 const PAGING_RESERVE_BLOCK: usize = 1024;
@@ -172,21 +174,34 @@ impl Shard {
     }
 }
 
-/// Large-block hash table, locked independently of the small-block shards.
+/// Large-block hash table shard, locked independently of small-block shards
+/// and sibling large-block shards.
 struct LargePool {
     /// All `cap` slots in use as the open-addressed table, `len` counting entries.
     large: FrameVec<Entry>,
 }
 
+impl LargePool {
+    const fn new() -> Self {
+        Self {
+            large: FrameVec::new(),
+        }
+    }
+}
+
 static SHARDS: [CachePadded<SpinLock<Shard>>; POOL_SHARDS] =
     [const { CachePadded::new(SpinLock::new(Rank::Pool, Shard::new())) }; POOL_SHARDS];
 
-static LARGE_POOL: SpinLock<LargePool> = SpinLock::new(
-    Rank::Pool,
-    LargePool {
-        large: FrameVec::new(),
-    },
-);
+static LARGE_SHARDS: [CachePadded<SpinLock<LargePool>>; LARGE_SHARDS_COUNT] =
+    [const { CachePadded::new(SpinLock::new(Rank::Pool, LargePool::new())) }; LARGE_SHARDS_COUNT];
+
+/// Route a page-aligned large-block direct-map address to its owning
+/// [`LARGE_SHARDS`] bucket.
+#[inline]
+const fn large_shard_idx(addr: usize) -> usize {
+    let mixed = (addr >> 12).wrapping_mul(0x9E37_79B9) >> 24;
+    mixed & (LARGE_SHARDS_COUNT - 1)
+}
 
 // ATOMIC(protocol(Pool Arena Directory)): monotonic claim index for published arenas
 static ARENA_CLAIM: AtomicUsize = AtomicUsize::new(0);
@@ -291,17 +306,18 @@ impl LargePool {
         }
     }
 
-    /// Room for one more large block: the table doubled, its entries
-    /// moved, when it would be more than three quarters full.
-    fn room_for_large(&mut self) -> bool {
+    /// Ensure room for one more large block, doubling and rehashing the shard's
+    /// table when it exceeds 75% load. Returns `Ok(old_table)` where `old_table`
+    /// holds any replaced backing frames to free outside the shard lock.
+    fn room_for_large(&mut self) -> Result<Option<(super::Pa, usize)>, ()> {
         let (cap, used) = (self.large.cap, self.large.len);
         if cap != 0 && !pooltab::full(cap, used) {
-            return true;
+            return Ok(None);
         }
         let want = if cap == 0 { FIRST_SLOTS } else { cap * 2 };
         let mut bigger = FrameVec::<Entry>::new();
         if !bigger.reserve(want) {
-            return false;
+            return Err(());
         }
         // The table hashes over a power of two: use exactly `want` slots.
         bigger.cap = want;
@@ -314,22 +330,19 @@ impl LargePool {
         let to = unsafe { core::slice::from_raw_parts_mut(bigger.ptr, want) };
         pooltab::rehash(self.slots(), to);
         let old = core::mem::replace(&mut self.large, bigger);
-        if !old.ptr.is_null() {
-            // SAFETY: physical frames are unmapped and no longer referenced.
-            unsafe {
-                free_frames(
-                    direct_to_phys(old.ptr.addr()),
-                    FrameVec::<Entry>::pages(old.cap),
-                )
-            };
-        }
-        true
+        let stale = (!old.ptr.is_null()).then(|| {
+            (
+                direct_to_phys(old.ptr.addr()),
+                FrameVec::<Entry>::pages(old.cap),
+            )
+        });
+        Ok(stale)
     }
 }
 
 fn alloc_large(size: usize, tag: u32, within: Option<&Within>) -> *mut u8 {
     let pages = size.div_ceil(PAGE_SIZE);
-    // Allocate and zero physical frames OUTSIDE `LARGE_POOL` lock.
+    // Allocate and zero physical frames OUTSIDE any `LARGE_SHARDS` lock.
     let frames = match within {
         Some(within) => super::alloc_frames_within(pages, within),
         None => alloc_frames(pages),
@@ -338,23 +351,31 @@ fn alloc_large(size: usize, tag: u32, within: Option<&Within>) -> *mut u8 {
         return core::ptr::null_mut();
     };
     let addr = phys_to_virt(pa);
-    let mut pool = LARGE_POOL.lock();
-    if !pool.room_for_large() {
-        drop(pool);
-        // SAFETY: freshly allocated frames were never published to any caller.
-        unsafe { free_frames(pa, pages) };
-        return core::ptr::null_mut();
+    let idx = large_shard_idx(addr as usize);
+    let old_table = {
+        let mut pool = LARGE_SHARDS[idx].lock();
+        let Ok(stale) = pool.room_for_large() else {
+            drop(pool);
+            // SAFETY: freshly allocated frames were never published to any caller.
+            unsafe { free_frames(pa, pages) };
+            return core::ptr::null_mut();
+        };
+        pooltab::insert(
+            pool.slots(),
+            Entry {
+                addr: addr as usize,
+                pages,
+                size,
+                tag,
+            },
+        );
+        pool.large.len += 1;
+        stale
+    };
+    if let Some((old_pa, old_pages)) = old_table {
+        // SAFETY: replaced hash-table frames were copied into `bigger` and detached.
+        unsafe { free_frames(old_pa, old_pages) };
     }
-    pooltab::insert(
-        pool.slots(),
-        Entry {
-            addr: addr as usize,
-            pages,
-            size,
-            tag,
-        },
-    );
-    pool.large.len += 1;
     addr
 }
 
@@ -685,7 +706,7 @@ pub(crate) unsafe fn free(ptr: *mut u8) -> Result<(usize, u32), PoolError> {
         });
     }
     let removed = {
-        let mut pool = LARGE_POOL.lock();
+        let mut pool = LARGE_SHARDS[large_shard_idx(addr)].lock();
         let entry = pooltab::remove(pool.slots(), addr);
         if entry.is_some() {
             pool.large.len -= 1;
@@ -738,7 +759,7 @@ pub(crate) fn info(addr: usize) -> Option<(usize, u32)> {
         return arena.info(addr - *base).ok();
     }
     {
-        let mut pool = LARGE_POOL.lock();
+        let mut pool = LARGE_SHARDS[large_shard_idx(addr)].lock();
         if let Some(at) = pooltab::find(pool.slots(), addr) {
             let l = pool.slots()[at];
             return Some((l.size, l.tag));
@@ -776,8 +797,8 @@ pub(crate) fn usage() -> Usage {
             total.bytes += arena.usage().bytes;
         }
     }
-    {
-        let mut pool = LARGE_POOL.lock();
+    for s in &LARGE_SHARDS {
+        let mut pool = s.lock();
         for l in pool.slots().iter().filter(|l| l.addr != 0) {
             total.blocks += 1;
             total.bytes += l.size;
@@ -846,16 +867,17 @@ pub(crate) fn frames() -> u64 {
         let shard = s.lock();
         arenas += shard.arenas.len * ARENA_PAGES + shard.arenas.frames();
     }
-    let mut large_total = {
-        let mut pool = LARGE_POOL.lock();
+    let mut large_total = 0usize;
+    for s in &LARGE_SHARDS {
+        let mut pool = s.lock();
         let large: usize = pool
             .slots()
             .iter()
             .filter(|l| l.addr != 0)
             .map(|l| l.pages)
             .sum();
-        large + pool.large.frames()
-    };
+        large_total += large + pool.large.frames();
+    }
     {
         let ep = EXEC_POOL.lock();
         arenas += ep.arenas.len * ARENA_PAGES + ep.arenas.frames();
