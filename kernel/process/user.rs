@@ -1089,6 +1089,7 @@ fn finalize_process_exit(proc: &super::process::Process) {
     // SAFETY: `create_info` is `None`.
     unsafe { super::notify::dispatch_process(proc, parent_pid, pid, None) };
     super::job::on_process_exit(proc);
+    proc.release_timer_resolution();
     crate::executive::wnf::on_process_exit(pid);
     crate::tracing::trace::on_process_exit(pid);
     proc.signal_exit();

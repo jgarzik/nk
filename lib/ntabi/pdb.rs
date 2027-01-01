@@ -3,7 +3,7 @@
 //! Structures the WDK does not declare (the processor block, the thread
 //! object) are still read in line by Microsoft's own drivers, so NK gives
 //! them Windows' layout. The authority is the type information in the
-//! public PDB of the pinned kernel build, a fixture:
+//! public PDB of Windows 10 19045.2006, a fixture:
 //! `target/fixtures/ntkrnlmp.x64.pdb`. As with the WDK tables, an absent
 //! fixture is reported on stderr and never counted as agreement.
 //!

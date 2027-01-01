@@ -4,8 +4,8 @@
 //!
 //! [`DEVICE_DESCRIPTION`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/ns-wdm-_device_description),
 //! [`DMA_OPERATIONS`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/ns-wdm-_dma_operations).
-//! The table is the pinned build's, which is longer than the one the
-//! documentation lists.
+//! The operations table layout matches Windows 10 19041/19045 WDK `wdm.h` and
+//! public PDB symbols (`lib/ntabi/pdb.rs`).
 
 use crate::io::PVOID;
 

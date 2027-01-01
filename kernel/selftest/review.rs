@@ -8021,6 +8021,170 @@ fn mm_audit() -> Result<(), &'static str> {
             });
         drop(proc_ref);
         single_res?;
+
+        // 3. PCID (x86-64) / ASID (arm64) isolation & inactive-space generation flush:
+        // two processes map the exact same user VA to distinct data, bounce back
+        // and forth to hit warm PCID/ASID switches, then protect proc_a while
+        // detached (attached to proc_b) and verify proc_a observes no stale TLB.
+        let proc_a = process::create_minimal(b"tlba", process::system_ref(), false)
+            .map_err(|_| "tlb-audit: create_minimal proc_a failed")?;
+        let proc_b = process::create_minimal(b"tlbb", process::system_ref(), false)
+            .map_err(|_| "tlb-audit: create_minimal proc_b failed")?;
+        let pcid_res: Result<(), &'static str> = (|| {
+            const SHARED_VA: usize = 0x2000_0000;
+            const VAL_A: u64 = 0xAAAA_AAAA_1111_1111;
+            const VAL_B: u64 = 0xBBBB_BBBB_2222_2222;
+            let cur = nk_ntabi::ob::Handle::from_raw((-1isize) as *mut c_void);
+
+            let alloc_and_write = |proc_r: &process::Process,
+                                   val: u64|
+             -> Result<(), &'static str> {
+                process::with_attached_process(proc_r, |_| {
+                    let mut base = SHARED_VA as *mut c_void;
+                    let mut sz = crate::memory::PAGE_SIZE;
+                    // SAFETY: allocate fixed user VA in `proc_r`.
+                    let st = unsafe {
+                        zw::ZwAllocateVirtualMemory(
+                            cur,
+                            &raw mut base,
+                            0,
+                            &raw mut sz,
+                            MEM_RESERVE | MEM_COMMIT,
+                            PAGE_READWRITE,
+                        )
+                    };
+                    if st != STATUS_SUCCESS || base.addr() != SHARED_VA {
+                        return Err("tlb-audit: fixed VA allocation failed");
+                    }
+                    let mut wr = 0usize;
+                    // SAFETY: write marker word into newly allocated user page.
+                    let st_w = unsafe {
+                        zw::ZwWriteVirtualMemory(cur, base, (&raw const val).cast(), 8, &raw mut wr)
+                    };
+                    if st_w != STATUS_SUCCESS || wr != 8 {
+                        return Err("tlb-audit: write marker word failed");
+                    }
+                    Ok(())
+                })
+            };
+            alloc_and_write(&proc_a, VAL_A)?;
+            alloc_and_write(&proc_b, VAL_B)?;
+
+            let (tag_enabled, fast_before, _) = crate::testhooks::tlb_id_stats();
+            let range = crate::memory::user::UserRange::new(SHARED_VA, 8)
+                .ok_or("tlb-audit: invalid user range")?;
+            for _ in 0..4 {
+                let got_a = process::with_attached_process(&proc_a, |_| {
+                    let mut buf = [0u8; 8];
+                    crate::memory::user::copy_from_user(&mut buf, range)
+                        .map(|()| u64::from_le_bytes(buf))
+                });
+                let got_b = process::with_attached_process(&proc_b, |_| {
+                    let mut buf = [0u8; 8];
+                    crate::memory::user::copy_from_user(&mut buf, range)
+                        .map(|()| u64::from_le_bytes(buf))
+                });
+                if got_a != Ok(VAL_A) || got_b != Ok(VAL_B) {
+                    return Err("tlb-audit: PCID/ASID cross-process TLB aliasing detected");
+                }
+            }
+            let (_, fast_after, _) = crate::testhooks::tlb_id_stats();
+            if tag_enabled && fast_after <= fast_before {
+                return Err("tlb-audit: warm PCID/ASID switches did not advance fast counter");
+            }
+
+            // While attached to `proc_b` (`proc_a` stays warm in PCID/ASID),
+            // downgrade `proc_a`'s page through a handle to `proc_a` without
+            // switching to `proc_a`.
+            // SAFETY: `proc_a` is a live `Process` object owned by this scope.
+            let handle_a =
+                unsafe { crate::object::handle::open(proc_a.as_ptr().cast(), 0x001F_FFFF) }
+                    .map_err(|_| "tlb-audit: open handle to proc_a failed")?;
+            let prot_res = process::with_attached_process(&proc_b, |_| {
+                let mut pbase = SHARED_VA as *mut c_void;
+                let mut psize = crate::memory::PAGE_SIZE;
+                let mut old_p = 0u32;
+                // SAFETY: valid kernel handle to `proc_a` and local out pointers.
+                let st = unsafe {
+                    zw::ZwProtectVirtualMemory(
+                        nk_ntabi::ob::Handle::from_u64(handle_a),
+                        &raw mut pbase,
+                        &raw mut psize,
+                        PAGE_NOACCESS,
+                        &raw mut old_p,
+                    )
+                };
+                if st != STATUS_SUCCESS {
+                    Err("tlb-audit: detached protect of proc_a failed")
+                } else {
+                    Ok(())
+                }
+            });
+            crate::object::handle::close(handle_a);
+            prot_res?;
+
+            // Switch back to `proc_a`: direct hardware load via `copy_from_user`
+            // MUST fault (no stale warm PCID/ASID TLB entry may survive), and
+            // on x86-64 PCID the switch MUST clear `CR3.NOFLUSH` (incrementing
+            // the flushing-switch counter) because `proc_a`'s TLB gen bumped.
+            let (_, _, slow_before_reenter) = crate::testhooks::tlb_id_stats();
+            let read_after = process::with_attached_process(&proc_a, |_| {
+                let mut buf = [0u8; 8];
+                crate::memory::user::copy_from_user(&mut buf, range)
+            });
+            let (_, _, slow_after_reenter) = crate::testhooks::tlb_id_stats();
+            #[cfg(target_arch = "x86_64")]
+            if tag_enabled && slow_after_reenter <= slow_before_reenter {
+                return Err(
+                    "tlb-audit: detached PAGE_NOACCESS did not force a PCID flush on re-entry",
+                );
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            let _ = (slow_before_reenter, slow_after_reenter);
+            if read_after.is_ok() {
+                return Err("tlb-audit: stale warm PCID/ASID TLB survived detached PAGE_NOACCESS");
+            }
+
+            // On x86-64 PCID, verify two additional security invariants:
+            // (a) Flushing a System user-half VA while attached to a user
+            //     process forces a PCID 0 flush when switching back to System.
+            // (b) Flushing a non-global session VA while on System forces a
+            //     PCID flush when switching back to a warm user process.
+            #[cfg(target_arch = "x86_64")]
+            if tag_enabled {
+                let mut slow_before_sys = 0u64;
+                process::with_attached_process(&proc_b, |_| {
+                    crate::arch::flush_tlb_range_in(
+                        crate::arch::kernel_address_space_pa(),
+                        0x1000_0000,
+                        1,
+                    );
+                    slow_before_sys = crate::testhooks::tlb_id_stats().2;
+                });
+                let slow_after_sys = crate::testhooks::tlb_id_stats().2;
+                if slow_after_sys <= slow_before_sys {
+                    return Err(
+                        "tlb-audit: System user-half flush did not force PCID 0 flush on return",
+                    );
+                }
+
+                // Warm `proc_b`, flush a session VA while back in System, and
+                // confirm re-entering `proc_b` flushes its warm PCID.
+                crate::arch::flush_tlb_page(crate::memory::session::SESSION_VIEW_BASE);
+                let slow_before_sess = crate::testhooks::tlb_id_stats().2;
+                process::with_attached_process(&proc_b, |_| {});
+                let slow_after_sess = crate::testhooks::tlb_id_stats().2;
+                if slow_after_sess <= slow_before_sess {
+                    return Err(
+                        "tlb-audit: session-space flush did not force warm PCID flush on switch",
+                    );
+                }
+            }
+            Ok(())
+        })();
+        drop(proc_b);
+        drop(proc_a);
+        pcid_res?;
     }
 
     // Phase 5E (Audit Finding 3): emergency paging reserves (frame + pool) and
@@ -8121,6 +8285,29 @@ fn mm_audit() -> Result<(), &'static str> {
                         if unsafe { pool::free(p) }.is_err() {
                             ctx.failed.store(true, Ordering::Release);
                         }
+                    }
+                }
+                // Exercise sharded `LARGE_SHARDS`, `EXEC_SHARDS`, and `EXEC_LARGE_SHARDS` concurrently.
+                let lp = pool::alloc(2 * PAGE_SIZE, STAG);
+                let ex_sm = pool::alloc_exec(128, STAG);
+                let ex_lg = pool::alloc_exec(2 * PAGE_SIZE, STAG);
+                if lp.is_null() || ex_sm.is_null() || ex_lg.is_null() {
+                    ctx.failed.store(true, Ordering::Release);
+                } else {
+                    if pool::info(lp.addr()) != Some((2 * PAGE_SIZE, STAG))
+                        || pool::info(ex_sm.addr()) != Some((128, STAG))
+                        || pool::info(ex_lg.addr()) != Some((2 * PAGE_SIZE, STAG))
+                    {
+                        ctx.failed.store(true, Ordering::Release);
+                    }
+                    // SAFETY: uniquely owned large block allocated above.
+                    let lp_err = unsafe { pool::free(lp) }.is_err();
+                    // SAFETY: uniquely owned small RWX block allocated above.
+                    let sm_err = unsafe { pool::free(ex_sm) }.is_err();
+                    // SAFETY: uniquely owned large RWX block allocated above.
+                    let lg_err = unsafe { pool::free(ex_lg) }.is_err();
+                    if lp_err || sm_err || lg_err {
+                        ctx.failed.store(true, Ordering::Release);
                     }
                 }
                 for _ in 0..8 {

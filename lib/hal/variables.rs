@@ -3,10 +3,8 @@
 //! ([UEFI specification, Variable Services](https://uefi.org/specs/UEFI/2.10/08_Services_Runtime_Services.html#variable-services)).
 //!
 //! The firmware is behind a trait, so the rules are tested on the
-//! host: the status a firmware status becomes, and the buffer
-//! `HalEnumerateEnvironmentVariablesEx` fills, both as the pinned
-//! kernel has them (`HalEfiToNtStatusMappings`,
-//! `HalpEnumerateEnvironmentVariablesWithFilter`).
+//! host: UEFI-to-NT status translation and the buffer layout
+//! `HalEnumerateEnvironmentVariablesEx` fills (see `doc/BUGS.md`).
 
 use nk_ntabi::status::*;
 
@@ -28,8 +26,8 @@ pub const VARIABLE_APPEND_WRITE: u32 = 0x40;
 /// name, and stops enumerating at a longer one.
 pub const NAME_UNITS: usize = 256;
 
-/// The status Windows gives for a firmware status: the pinned
-/// kernel's table. One that is not in it is `STATUS_UNSUCCESSFUL`.
+/// Maps a UEFI `EFI_STATUS` to its Windows `NTSTATUS` equivalent; unknown
+/// codes map to `STATUS_UNSUCCESSFUL` (see `doc/BUGS.md`).
 pub const fn nt_status(efi: u64) -> NTSTATUS {
     const fn status(value: u32) -> NTSTATUS {
         value as NTSTATUS

@@ -1,11 +1,10 @@
 //! The power requests a driver asks for (`PoRequestPowerIrp`): which
 //! are accepted, and the order in which those for one device are sent.
 //!
-//! The pinned kernel sends one query or set of a device's power state
-//! at a time to a device's stack: a second waits until the first has
-//! completed, and they are sent in the order they were asked for
-//! (`PopQueueQuerySetIrp`, `PopDequeueQuerySetIrp`). A wait-wake
-//! request is not held back by them, nor they by it.
+//! Per the WDK [`PoRequestPowerIrp`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-porequestpowerirp)
+//! contract (see `doc/BUGS.md`), serializes query/set power IRPs per device
+//! in FIFO order so at most one query/set IRP is in flight on a device stack
+//! at a time; wait-wake IRPs are not serialized with query/set IRPs.
 
 use alloc::collections::VecDeque;
 use nk_ntabi::pnp::{IRP_MN_QUERY_POWER, IRP_MN_SET_POWER, IRP_MN_WAIT_WAKE};

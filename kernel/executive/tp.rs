@@ -1042,7 +1042,7 @@ fn spawn_reserved_worker(wf: &ObRef<WorkerFactory>) -> bool {
                 }
             };
             let registered = if pushed {
-                let attached = th_ref.bind_worker_factory(wf.clone());
+                let attached = th_ref.bind_worker_factory(wf.clone().into_untyped());
                 if !attached {
                     let mut st = wf.state.lock();
                     if let Some(pos) = st.workers.iter().position(|w| w.thread_addr == th_addr) {
@@ -1128,7 +1128,10 @@ fn maybe_spawn_worker_for_backlog(wf: &ObRef<WorkerFactory>) {
 pub(crate) unsafe fn on_thread_exit(thread: *mut crate::kcore::thread::Thread) {
     // SAFETY: `thread` is the running thread; pairs with `bind_worker_factory`
     // under `Thread`'s `ObjectLock`.
-    let Some(wf_ref) = (unsafe { (*thread).take_worker_factory_on_exit() }) else {
+    let Some(wf_raw) = (unsafe { (*thread).take_worker_factory_on_exit() }) else {
+        return;
+    };
+    let Ok(wf_ref) = wf_raw.downcast::<WorkerFactory>() else {
         return;
     };
     let th_addr = thread.addr();

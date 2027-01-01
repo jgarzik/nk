@@ -2627,7 +2627,7 @@ register_services! {
         minimum_time: UserOut<'_, u32>,
         current_time: UserOut<'_, u32>,
     );
-    typed Implemented, NtSetTimerResolution => crate::kcore::syscalls::set_timer_resolution, ZwSetTimerResolution(
+    typed Implemented, NtSetTimerResolution => crate::process::syscalls::set_timer_resolution, ZwSetTimerResolution(
         desired_time: u32,
         set_resolution: u8,
         current_time: UserOut<'_, u32>,

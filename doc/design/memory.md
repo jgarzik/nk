@@ -76,8 +76,12 @@ Later user fault (memory::vm)
   cache-padded per-CPU shards (`SHARDS`, 512 KiB arenas allocated unlocked)
   with a lock-free arena-to-shard directory (`ARENA_BASES`/`ARENA_SHARDS`) so
   cross-CPU frees lock only the owning shard. Large allocations (`>= PAGE_SIZE
-  - 64`) use a separate `LARGE_POOL` lock whose physical frames are allocated,
-  zeroed, and freed outside `LARGE_POOL`. A static 16 x 1 KiB `PAGING_RESERVE`
+  - 64`) hash by VA across 16 cache-padded `LARGE_SHARDS`, and executable RWX
+  allocations shard across 4 small-arena `EXEC_SHARDS` (with lock-free
+  `EXEC_ARENA_BASES`/`EXEC_ARENA_SHARDS` lookup and low-RAM sibling fallback)
+  plus 4 `EXEC_LARGE_SHARDS`; physical frames, page-table mappings, and rehash
+  tables are allocated, zeroed, unmapped, and freed outside pool shard locks.
+  A static 16 x 1 KiB `PAGING_RESERVE`
   backs `irp::alloc_for_paging` so swap-out and modified-page writeout IRPs
   succeed even when general pool is exhausted. The arena mutates headers and
   guard bytes via raw pointers rather than holding `&mut [u8]` over live
@@ -94,18 +98,32 @@ Later user fault (memory::vm)
   then allocation-free permission flip + batched TLB shootdown) to mark
   `ZERO_FRAME`, non-writable driver/session-image pages, and wiped boot
   entropy RO+NX, restoring RW+NX before freeing frames on unload.
-- **TLB shootdowns, BBM, and I-cache:** User-space shootdowns target only the
-  processors currently executing in (or transitioning through) that
-  `AddressSpace`'s page-table root via lock-free per-CPU `ACTIVE_ROOTS`
-  tracking and lock-free per-CPU shootdown mailboxes (`TLB_INBOX` / `TLB_REQ`
-  in `kernel/kcore/ipi.rs`), bypassing the global `CALL` lock so disjoint
-  address spaces shoot down in parallel and single-CPU or inactive spaces
-  issue zero remote IPIs. Above 32 user pages, invalidation switches to a full
-  non-global flush (`CR3` reload on x86-64; `tlbi vmalle1[is]` on arm64);
-  kernel global flushes (`CR4.PGE` toggle on x86-64) stay targeted up to 128
-  pages so 64-page (256 KiB) cache-view unmaps preserve global kernel TLB
-  entries. Multi-page PTE sweeps batch shootdowns in RAII `TlbBatch` guards,
-  and dynamic kernel mappings travel in RAII `KernelMapping` owners. On arm64,
+- **TLB shootdowns, PCID/ASID tagging, BBM, and I-cache:** User-space
+  shootdowns target only processors currently executing in (or transitioning
+  through) that `AddressSpace`'s page-table root via lock-free per-CPU
+  `ACTIVE_ROOTS` tracking and lock-free per-CPU shootdown mailboxes
+  (`TLB_INBOX` / `TLB_REQ` in `kernel/kcore/ipi.rs`), bypassing the global
+  `CALL` lock so disjoint address spaces shoot down in parallel and single-CPU
+  or inactive spaces issue zero remote IPIs. Both architectures tag TLB
+  entries using pure state machines in `lib/memory/tlb_id.rs`:
+  - **x86-64 PCID/INVPCID:** Enables `CR4.PCIDE` when supported, keeps a
+    32-slot per-CPU PCID cache (plus generation tracking on System PCID `0`)
+    using `CR3.NOFLUSH` on warm switches, and pairs a 1024-bucket `SeqCst`
+    `SPACE_TLB_GEN` table and global `SESSION_TLB_GEN` (bumped on non-global
+    `PML4[498]` session flushes) with `ACTIVE_ROOTS` so detached spaces and
+    other warm PCIDs flush on re-entry. Above 32 user pages, invalidation uses
+    `INVPCID` type 1 (or current-`CR3` reload) to preserve other PCIDs and
+    global entries; kernel global flushes (`CR4.PGE` toggle) stay targeted up
+    to 128 pages so 64-page (256 KiB) cache-view unmaps preserve global kernel
+    TLB entries.
+  - **arm64 ASID:** Probes `ID_AA64MMFR0_EL1.ASIDBits` (8- or 16-bit), tags
+    `TTBR0_EL1[63:48]` under `Rank::TlbAsid` (`ASID_ALLOC`) while preserving
+    every active CPU's ASID across eviction and generation rollover, holds
+    `ASID_ALLOC` across `TCR_EL1.EPD0` break-before-make without per-switch
+    `tlbi vmalle1`, and uses `tlbi vae1is` / `tlbi aside1is` broadcasts for
+    user invalidation.
+  Multi-page PTE sweeps batch shootdowns in RAII `TlbBatch` guards, and
+  dynamic kernel mappings travel in RAII `KernelMapping` owners. On arm64,
   live PTE changes use break-before-make (clear, `tlbi`, write), software
   aging clears the access flag, and executable installs synchronize I/D caches
   at `CTR_EL0.DminLine` stride.

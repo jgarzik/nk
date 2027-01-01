@@ -469,14 +469,52 @@ pub(crate) fn pfn_has_write_in_progress(pa: crate::memory::Pa) -> bool {
         .has(crate::lib::memory::pfn::flag::WRITE_IN_PROGRESS)
 }
 
+/// Cumulative remote TLB shootdown IPIs sent through per-CPU mailboxes.
+static REMOTE_TLB_IPIS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// Whether hardware TLB tagging (x86-64 PCID or arm64 ASID) is active.
+static TLB_ID_ENABLED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// Cumulative fast (NOFLUSH PCID / ASID) address-space switches.
+static TLB_ID_FAST_SWITCHES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// Cumulative flushing PCID switches or arm64 ASID rollovers.
+static TLB_ID_SLOW_SWITCHES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Record `count` remote TLB shootdown IPIs dispatched via per-CPU mailboxes.
+pub(crate) fn note_remote_tlb_ipis(count: u64) {
+    REMOTE_TLB_IPIS.fetch_add(count, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// Record whether hardware TLB address-space tagging is active on this machine.
+pub(crate) fn record_tlb_id_enabled(enabled: bool) {
+    TLB_ID_ENABLED.store(enabled, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// Record one hardware-tagged address-space switch (`fast = true` for PCID
+/// `NOFLUSH` or non-rollover arm64 ASID switch; `false` for flushing switch/rollover).
+pub(crate) fn note_tlb_id_switch(fast: bool) {
+    if fast {
+        TLB_ID_FAST_SWITCHES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    } else {
+        TLB_ID_SLOW_SWITCHES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// Cumulative count of remote TLB shootdown IPIs sent through per-CPU mailboxes.
 pub(crate) fn remote_tlb_ipi_count() -> u64 {
-    crate::kcore::ipi::remote_tlb_ipi_count()
+    REMOTE_TLB_IPIS.load(core::sync::atomic::Ordering::Relaxed)
 }
 
 /// Cumulative count of x86-64 `CR4.PGE` global TLB flushes (`0` on arm64).
 pub(crate) fn global_pge_flush_count() -> u64 {
     crate::arch::global_pge_flush_count()
+}
+
+/// Hardware TLB address-space-tag stats: `(enabled, fast_switches, slow_or_rollovers)`.
+pub(crate) fn tlb_id_stats() -> (bool, u64, u64) {
+    (
+        TLB_ID_ENABLED.load(core::sync::atomic::Ordering::Relaxed),
+        TLB_ID_FAST_SWITCHES.load(core::sync::atomic::Ordering::Relaxed),
+        TLB_ID_SLOW_SWITCHES.load(core::sync::atomic::Ordering::Relaxed),
+    )
 }
 
 /// Draw one frame directly from the emergency paging-path frame reserve.

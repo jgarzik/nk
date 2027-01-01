@@ -1,7 +1,7 @@
-//! Names as the file-system runtime library takes them apart and judges
-//! them, as the pinned kernel does: `FsRtlDissectName`,
-//! `FsRtlDoesNameContainWildCards` and its byte-string form, and
-//! `FsRtlIsFatDbcsLegal` for a single-byte OEM page.
+//! File-system runtime name parsing and FAT short-name legality per WDK
+//! `ntifs.h`: `FsRtlDissectName`, `FsRtlDoesNameContainWildCards`,
+//! `FsRtlDoesDbcsContainWildCards`, and `FsRtlIsFatDbcsLegal` for a
+//! single-byte OEM code page.
 
 use crate::lib::rtl::legal::{FAT_LEGAL, LEGAL_ANSI_CHARACTERS, WILD_CHARACTER};
 use core::ops::Range;

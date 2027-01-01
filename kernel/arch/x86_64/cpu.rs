@@ -56,6 +56,7 @@ const CR4_MCE: u64 = 1 << 6;
 const CR4_PGE: u64 = 1 << 7;
 const CR4_OSFXSR: u64 = 1 << 9;
 const CR4_OSXMMEXCPT: u64 = 1 << 10;
+const CR4_PCIDE: u64 = 1 << 17;
 const CR4_SMEP: u64 = 1 << 20;
 const CR4_SMAP: u64 = 1 << 21;
 const EFER_SCE: u64 = 1 << 0;
@@ -82,25 +83,47 @@ pub(super) struct CpuPolicy {
     has_smap: bool,
     has_pat: bool,
     has_sysenter: bool,
+    has_pcid: bool,
+    has_invpcid: bool,
     entry_mode: TrapEntryMode,
 }
 
 static CPU_POLICY: crate::lib::kcore::BootOnce<CpuPolicy> = crate::lib::kcore::BootOnce::new();
 
+/// Whether `CR4.PCIDE` (12-bit Process Context Identifiers) is active on this machine.
+#[inline]
+pub(super) fn pcid_enabled() -> bool {
+    CPU_POLICY.try_get().is_some_and(|p| p.has_pcid)
+}
+
+/// Whether `INVPCID` is advertised and `CR4.PCIDE` is active on this machine.
+#[inline]
+pub(super) fn invpcid_enabled() -> bool {
+    CPU_POLICY.try_get().is_some_and(|p| p.has_invpcid)
+}
+
 impl CpuPolicy {
     /// Probe CPUID on the BSP and compute the uniform control-register policy
     /// to enforce across all online processors.
     fn compute_on_bsp() -> Self {
-        let leaf1_edx = core::arch::x86_64::__cpuid_count(1, 0).edx;
-        let has_mce = (leaf1_edx & (1 << 7)) != 0;
-        let has_sysenter = (leaf1_edx & (1 << 11)) != 0;
-        let has_pat = (leaf1_edx & (1 << 16)) != 0;
+        let max_leaf = core::arch::x86_64::__cpuid_count(0, 0).eax;
+        let leaf1 = core::arch::x86_64::__cpuid_count(1, 0);
+        let has_mce = (leaf1.edx & (1 << 7)) != 0;
+        let has_sysenter = (leaf1.edx & (1 << 11)) != 0;
+        let has_pat = (leaf1.edx & (1 << 16)) != 0;
+        let has_pcid = (leaf1.ecx & (1 << 17)) != 0;
+        let has_invpcid = has_pcid
+            && max_leaf >= 7
+            && (core::arch::x86_64::__cpuid_count(7, 0).ebx & (1 << 10)) != 0;
         let has_smep = super::xstate::has_smep();
         let has_smap = super::xstate::has_smap();
 
         let mut cr4_set = CR4_DE | CR4_PGE | CR4_OSFXSR | CR4_OSXMMEXCPT;
         if has_mce {
             cr4_set |= CR4_MCE;
+        }
+        if has_pcid {
+            cr4_set |= CR4_PCIDE;
         }
         if has_smep {
             cr4_set |= CR4_SMEP;
@@ -117,6 +140,8 @@ impl CpuPolicy {
             has_smap,
             has_pat,
             has_sysenter,
+            has_pcid,
+            has_invpcid,
             entry_mode: TrapEntryMode::IdtSwapgs,
         }
     }
@@ -124,6 +149,24 @@ impl CpuPolicy {
     /// Apply computed `CR0` and `CR4` policy bits (including `CR4.MCE`,
     /// `CR4.DE`, `CR4.SMEP`, `CR4.SMAP`) uniformly on the current CPU.
     fn apply_control_registers(&self) {
+        if self.has_pcid {
+            // Intel SDM Vol. 3A §4.10.4.1: transitioning `CR4.PCIDE` from 0 to
+            // 1 faults with `#GP` if `CR3[11:0]` is non-zero (e.g. firmware
+            // left PWT/PCD bits set). Clear the low 12 bits first.
+            let cr3: u64;
+            // SAFETY: reading CR3 has no side effects.
+            unsafe { core::arch::asm!("mov {}, cr3", out(reg) cr3, options(nomem, nostack)) };
+            if (cr3 & 0xFFF) != 0 {
+                // SAFETY: clearing CR3[11:0] preserves the active PML4 PA.
+                unsafe {
+                    core::arch::asm!(
+                        "mov cr3, {}",
+                        in(reg) cr3 & !0xFFF,
+                        options(nostack),
+                    );
+                }
+            }
+        }
         let cr0_mask = !self.cr0_clear;
         // SAFETY: `self` was computed from CPUID on the BSP; programming CR0/CR4
         // enables architectural SSE/FXSAVE/DE/MCE/PGE/SMEP/SMAP policy bits.
@@ -150,6 +193,7 @@ impl CpuPolicy {
                 core::arch::asm!("clac", options(nomem, nostack));
             }
         }
+        crate::testhooks::record_tlb_id_enabled(self.has_pcid);
     }
 
     /// Program ring-transition MSRs and PAT according to `self.entry_mode`.

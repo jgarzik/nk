@@ -1,0 +1,7 @@
+# Skipping the per-space TLB generation bump in flush_tlb_range_in leaves a
+# detached warm PCID entry stale when a CPU switches back with CR3.NOFLUSH.
+scenario: x86_64
+fails: mm.audit
+file: kernel/arch/x86_64/mod.rs
+replace:     bump_space_tlb_gen(root.raw());
+with:     let _ = root.raw();

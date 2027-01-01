@@ -3,9 +3,10 @@
 //! ([Reading and filtering debugging messages](https://learn.microsoft.com/en-us/windows-hardware/drivers/debugger/reading-and-filtering-debugging-messages)).
 //!
 //! Each component has a mask; one more, `WIN2000`, applies to every
-//! component. A message's level selects a bit, or is itself a mask. The
-//! slots and defaults are those of the pinned kernel
-//! (`NtQueryDebugFilterState`, `NtSetDebugFilterState`).
+//! component. A message's level selects a bit, or is itself a mask. Component
+//! table bounds and defaults follow WDK `dpfilter.h` (`DPFLTR_ENDOFTABLE_ID`,
+//! `DPFLTR_DEFAULT_ID`) and `Nt{Query,Set}DebugFilterState` (see
+//! `doc/BUGS.md`).
 
 /// How many components have a mask: `DPFLTR_ENDOFTABLE_ID`.
 pub const COMPONENTS: usize = 0x9C;

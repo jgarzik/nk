@@ -226,6 +226,9 @@ pub const STATUS_USER_APC: NTSTATUS = 0x0000_00C0;
 pub const STATUS_ALREADY_WIN32: NTSTATUS = 0x4000_001B;
 /// `NtCallbackReturn` was called when no kernel-to-user callback is active.
 pub const STATUS_NO_CALLBACK_ACTIVE: NTSTATUS = err(0xC000_0258);
+/// `NtSetTimerResolution(..., FALSE, ...)` was called when the calling process
+/// has no active timer-resolution request (MS-ERREF `0xC0000245`).
+pub const STATUS_TIMER_RESOLUTION_NOT_SET: NTSTATUS = err(0xC000_0245);
 /// Requested opportunistic lock cannot be granted.
 pub const STATUS_OPLOCK_NOT_GRANTED: NTSTATUS = err(0xC000_00E2);
 /// Invalid opportunistic lock protocol operation or state transition.

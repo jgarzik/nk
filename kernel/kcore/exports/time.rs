@@ -12,32 +12,35 @@ use nk_ntabi::status::{
 };
 
 /// [`ExQueryTimerResolution`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exquerytimerresolution):
-/// the longest and the shortest clock tick the system can run with, and
-/// the one it runs with, in 100 ns units. NK's clock has one rate, so
-/// the three are the same.
+/// the longest and shortest clock tick the system can run with, and the active
+/// resolution, in 100 ns units.
 ///
 /// # Safety
-/// The three are writable.
+/// The three pointers are writable.
 #[allow(non_snake_case)]
 pub(crate) unsafe extern "C" fn ExQueryTimerResolution(
     maximum_time: *mut u32,
     minimum_time: *mut u32,
     current_time: *mut u32,
 ) {
-    // SAFETY: per the contract.
-    unsafe {
-        for time in [maximum_time, minimum_time, current_time] {
-            time.write_unaligned(time_increment());
-        }
+    let (max_t, min_t, cur_t) = query_timer_resolution();
+    for (dst, val) in [
+        (maximum_time, max_t),
+        (minimum_time, min_t),
+        (current_time, cur_t),
+    ] {
+        // SAFETY: per caller contract each output pointer is writable.
+        unsafe { dst.write_unaligned(val) };
     }
 }
 
 /// [`ExSetTimerResolution`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exsettimerresolution):
-/// request a timer resolution; NK runs at its fixed clock tick (`TIME_INCREMENT`)
-/// and returns that active resolution.
+/// apply (`set_resolution != 0`) or release (`set_resolution == 0`) a timer
+/// resolution request (clamped to `0.5 ms..=15.625 ms`) and return the active
+/// resolution in 100 ns units.
 #[allow(non_snake_case)]
-pub(crate) extern "C" fn ExSetTimerResolution(_desired_time: u32, _set_resolution: u8) -> u32 {
-    time_increment()
+pub(crate) extern "C" fn ExSetTimerResolution(desired_time: u32, set_resolution: u8) -> u32 {
+    set_kernel_timer_resolution(desired_time, set_resolution != 0)
 }
 
 /// `ExGetCurrentProcessorCounts` (exported, undocumented): report idle ticks,

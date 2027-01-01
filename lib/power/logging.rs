@@ -1,10 +1,10 @@
 //! Why a sleep state cannot be entered: the reasons drivers and the
 //! kernel log (`ZwPowerInformation`, `SystemPowerLoggingEntry`).
 //!
-//! The pinned kernel keeps one entry for each reason code
-//! (`PopLogSleepDisabled`): the code and the sleep states it rules
-//! out. A reason logged a second time is refused, whatever states it
-//! names, and the first entry stays.
+//! Keeps one entry per reason code (driver-observed `SystemPowerLoggingEntry`
+//! rule; see `doc/BUGS.md`): the code and the sleep states it rules out. A
+//! reason logged a second time is refused, whatever states it names, and the
+//! first entry stays.
 
 use alloc::vec::Vec;
 

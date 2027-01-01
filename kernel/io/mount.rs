@@ -15,16 +15,12 @@
 #![allow(non_snake_case)]
 
 pub(super) use super::raw;
-pub(super) use crate::kcore::{Rank, SpinLock};
+pub(super) use crate::kcore::kspin::IO_VPB_LOCK as VPB_LOCK;
 use nk_ntabi::io::*;
 use nk_ntabi::status::*;
 
 #[cfg(feature = "selftest")]
 pub(crate) use crate::testhooks::mount_count;
-
-/// The lock of every block, the one `IoAcquireVpbSpinLock` takes: each
-/// block's `Flags`, `DeviceObject` and `ReferenceCount` change under it.
-pub(super) static VPB_LOCK: SpinLock<()> = SpinLock::new(Rank::Vpb, ());
 
 /// Acquire `VPB_LOCK` for synchronized `VPB` inspection.
 pub(super) fn lock_vpb() -> crate::kcore::spinlock::Guard<'static, ()> {
@@ -140,11 +136,6 @@ pub(crate) unsafe fn mounted_by(
         crate::testhooks::note_mount();
     }
     super::fs::trace(format_args!("{real:p} mounted, volume device {volume:p}"));
-}
-
-/// Access the global VPB spin lock (`LockQueueIoVpbLock`).
-pub(crate) fn vpb_lock() -> &'static SpinLock<()> {
-    &VPB_LOCK
 }
 
 /// Give up an open's reference to `vpb`; the last one of a device being

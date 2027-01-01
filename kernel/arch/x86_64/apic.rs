@@ -36,7 +36,6 @@ const REG_LVT_TIMER: usize = 0x320;
 const REG_TIMER_INITIAL: usize = 0x380;
 const REG_TIMER_CURRENT: usize = 0x390;
 const REG_TIMER_DIVIDE: usize = 0x3E0;
-const LVT_PERIODIC: u32 = 1 << 17;
 /// Divide the timer's input clock by 16.
 const DIVIDE_BY_16: u32 = 0b0011;
 const REG_LVT_LINT0: usize = 0x350;
@@ -387,11 +386,11 @@ pub(super) fn set_timer_rate(hz: u64) {
     TIMER_HZ.init(hz);
 }
 
-/// Interrupt on `vector` every `period` ticks of a counter that runs at
-/// `frequency` ticks per second.
-pub(super) fn timer_periodic(vector: u32, period: u64, frequency: u64) {
-    let counts = timer_counts(period, *TIMER_HZ.get(), frequency);
+/// Arm a one-shot interrupt on `vector` after `delta` ticks of a counter
+/// running at `frequency` ticks per second.
+pub(super) fn timer_oneshot(vector: u32, delta: u64, frequency: u64) {
+    let counts = timer_counts(delta, *TIMER_HZ.get(), frequency);
     write::<REG_TIMER_DIVIDE>(DIVIDE_BY_16);
-    write::<REG_LVT_TIMER>(LVT_PERIODIC | vector);
+    write::<REG_LVT_TIMER>(vector);
     write::<REG_TIMER_INITIAL>(counts);
 }

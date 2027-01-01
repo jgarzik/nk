@@ -404,15 +404,11 @@ class ArchitectureFitnessTests(unittest.TestCase):
         # Per-subsystem monotonic ceilings for remaining upward `crate::<subsys>`
         # references from `kernel/kcore/`. Any new subsystem or count growth fails.
         max_by_subsystem: dict[str, int] = {
-            "executive": 21,
-            "io": 6,
+            "executive": 16,
             "memory": 27,
-            "object": 28,
-            "power": 1,
-            "process": 23,
-            "rtl": 1,
-            "security": 5,
-            "syscall": 17,
+            "object": 26,
+            "process": 18,
+            "syscall": 9,
         }
         pat = re.compile(r"crate::([a-z_][a-z0-9_]*)")
         counts: dict[str, int] = {}
@@ -439,6 +435,36 @@ class ArchitectureFitnessTests(unittest.TestCase):
             {},
             "kernel/kcore/ upward dependency count grew (may only shrink): "
             + ", ".join(f"{m}: {got} > {cap}" for m, (got, cap) in grown.items()),
+        )
+
+    def test_no_uncited_pinned_kernel_in_lib(self) -> None:
+        """Comments in `lib/` must cite WDK/PDB/oracle/BUGS.md instead of 'pinned kernel/build'."""
+        pat = re.compile(r"\bpinned\s+(?:windows\s+)?(?:kernel|build)\b", re.IGNORECASE)
+        offenders: list[str] = []
+        for path in sorted((ROOT / "lib").rglob("*.rs")):
+            rel = path.relative_to(ROOT).as_posix()
+            # Collapse consecutive comment lines so line-wrapped "pinned\n/// kernel" is caught.
+            block: list[str] = []
+            block_start = 1
+            for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+                stripped = line.lstrip()
+                if stripped.startswith("//"):
+                    if not block:
+                        block_start = lineno
+                    text = re.sub(r"^//[/!]?\s*", "", stripped)
+                    block.append(text)
+                else:
+                    if block:
+                        joined = " ".join(block)
+                        if pat.search(joined):
+                            offenders.append(f"{rel}:{block_start}")
+                        block.clear()
+            if block and pat.search(" ".join(block)):
+                offenders.append(f"{rel}:{block_start}")
+        self.assertEqual(
+            offenders,
+            [],
+            "Uncited 'pinned kernel/build' comment(s) in lib/:\n" + "\n".join(offenders),
         )
 
 

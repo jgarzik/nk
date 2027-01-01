@@ -3469,22 +3469,15 @@ pub(crate) fn requestor_process(view: &DrvIrp<'_>) -> *mut crate::process::proce
     unsafe { proc_slot.read() }
 }
 
-/// The cancel spin lock: one lock for the whole system, which a driver's
-/// cancel routine is entered holding and must release. It is a driver's
-/// kind of lock (taken here, released there), so it is not one of NK's
-/// ranked locks.
-// ATOMIC(lock): global driver-visible IRP cancel spin lock (IoAcquireCancelSpinLock)
-static CANCEL_LOCK: nk_ntabi::ke::KSPIN_LOCK = nk_ntabi::ke::KSPIN_LOCK::new(0);
-
 /// Acquire the global IRP cancel spin lock, raising IRQL to at least
 /// `DISPATCH_LEVEL` and returning the prior IRQL.
 pub(crate) fn acquire_cancel_lock() -> u8 {
-    kcore::kspin::acquire_global(&CANCEL_LOCK)
+    kcore::kspin::acquire_io_cancel_lock()
 }
 
 /// Release the global IRP cancel spin lock and restore `irql`.
 pub(crate) fn release_cancel_lock(irql: u8) {
-    kcore::kspin::release_global(&CANCEL_LOCK, irql, "the cancel spin lock");
+    kcore::kspin::release_io_cancel_lock(irql);
 }
 
 /// Scoped RAII guard and witness for the global IRP cancel spin lock

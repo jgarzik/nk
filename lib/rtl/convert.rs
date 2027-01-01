@@ -286,12 +286,11 @@ pub fn time_fields(time: i64) -> [i16; 8] {
     ]
 }
 
-/// `RtlTimeFieldsToTime`: the time, in 100 ns since the start of 1601,
-/// of fields in the order of `TIME_FIELDS` (the weekday is not looked
-/// at); `None` for fields the pinned kernel refuses: a year outside
-/// 1601 to 30827, a month outside 1 to 12, a day the month does not
-/// have, an hour past 23, a minute or second past 59, milliseconds past
-/// 999, or anything negative.
+/// [`RtlTimeFieldsToTime`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-rtltimefieldstotime):
+/// converts `TIME_FIELDS` (ignoring weekday) to 100 ns ticks since 1601-01-01;
+/// returns `None` for invalid calendar ranges (year outside `1601..=30827`,
+/// month outside `1..=12`, out-of-range day/hour/minute/second/ms; per WDK
+/// `wdm.h` and `oracle/user/rtl.txt`).
 pub fn fields_time(fields: [i16; 8]) -> Option<u64> {
     let [year, month, day, hour, minute, second, ms, _] = fields.map(i64::from);
     let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);

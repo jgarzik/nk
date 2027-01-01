@@ -17,9 +17,8 @@ const DEVICE_SHIFT: u32 = 4;
 /// `flags`. Returns the new flags and the state of that kind recorded
 /// before.
 ///
-/// A kind that is neither the system's nor the device's records
-/// nothing, and the state before is reported as zero: what the pinned
-/// kernel does.
+/// Unknown `POWER_STATE_TYPE` values leave `flags` unchanged and return `0`
+/// (see `doc/BUGS.md`).
 pub const fn record(flags: u32, kind: u32, state: u32) -> (u32, u32) {
     match kind {
         POWER_STATE_TYPE_SYSTEM => (

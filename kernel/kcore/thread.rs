@@ -119,6 +119,32 @@ pub(crate) const NORMAL_PRIORITY: u8 = 8;
 // to the running thread's `OwnerCell` fields.
 unsafe impl crate::lib::kcore::OwnerWitness<CurrentThread> for arch::InterruptsOff {}
 
+/// Boot-time lifecycle callbacks registered by higher subsystems so `kcore`
+/// never imports `power`, `io`, `security`, `syscall::shadow`, or
+/// `process::silo` directly.
+pub(crate) struct ThreadHooks {
+    /// Assign a default security descriptor to a freshly allocated `Thread`.
+    pub on_create_sd: unsafe fn(*mut u8, bool) -> bool,
+    /// Drain shadow-table pins on thread exit (`PASSIVE_LEVEL`).
+    pub on_exit_shadow: fn(),
+    /// Release power state on thread exit (`PASSIVE_LEVEL`).
+    pub on_exit_power: fn(),
+    /// Cancel any IRPs queued to the exiting thread (`PASSIVE_LEVEL`).
+    pub on_exit_io: unsafe fn(*mut Thread),
+    /// Drop impersonation token reference when a `Thread` body is deleted.
+    pub on_delete_security: unsafe extern "C" fn(*mut core::ffi::c_void),
+    /// Clear per-thread silo properties when a `Thread` body is deleted.
+    pub on_delete_silo: fn(usize),
+}
+
+static THREAD_HOOKS: crate::lib::kcore::BootOnce<ThreadHooks> = crate::lib::kcore::BootOnce::new();
+
+/// Register higher-subsystem lifecycle hooks once during single-threaded early
+/// boot, before [`init_cpu`].
+pub(crate) fn register_hooks(hooks: ThreadHooks) {
+    THREAD_HOOKS.init(hooks);
+}
+
 /// Per-thread lifecycle fields guarded exclusively by this thread's own
 /// dispatcher [`super::object::ObjectLock`].
 struct ThreadObjectState {
@@ -126,8 +152,9 @@ struct ThreadObjectState {
     suspend_count: u32,
     /// Recorded thread exit status (`STATUS_PENDING` until termination).
     exit_status: nk_ntabi::status::NTSTATUS,
-    /// Owning `WorkerFactory` reference (or `None` when unbound).
-    worker_factory: Option<object::object::ObRef<crate::executive::tp::WorkerFactory>>,
+    /// Owning `WorkerFactory` reference (or `None` when unbound), stored
+    /// untyped so `kcore` does not depend on `executive::tp`.
+    worker_factory: Option<object::object::ObRef>,
     hide_from_debugger: bool,
     cid_published: bool,
     start_claimed: u8,
@@ -329,7 +356,10 @@ pub(crate) struct Thread {
     counted: bool,
     /// Clock ticks left before threads of this priority get a turn.
     /// Accessed exclusively on the thread's owner CPU with interrupts masked.
-    quantum: crate::lib::kcore::OwnerCell<u8, CurrentThread>,
+    /// Remaining quantum in 100 ns units (`QUANTUM_100NS` = 31.25 ms),
+    /// decremented by elapsed interrupt time so variable clock tick rates
+    /// (0.5 ms..=15.625 ms or sub-tick timers) never shrink a thread's slice.
+    quantum: crate::lib::kcore::OwnerCell<u64, CurrentThread>,
     /// The priority it is queued at. Guarded by that processor's ready-queue lock.
     queued_at: crate::lib::kcore::LockedCell<u8, ReadyLock>,
     /// Active expanded kernel-stack segment count (`segments_state.segments[..n]`).
@@ -1364,10 +1394,7 @@ impl Thread {
     /// Attach `wf` as this thread's owning worker factory if the thread has
     /// not already exited. Returns `true` on success or `false` if already
     /// bound/exited (dropping `wf` outside `object_state`).
-    pub(crate) fn bind_worker_factory(
-        &self,
-        wf: object::object::ObRef<crate::executive::tp::WorkerFactory>,
-    ) -> bool {
+    pub(crate) fn bind_worker_factory(&self, wf: object::object::ObRef) -> bool {
         let mut rejected = None;
         let bound = self.with_object_state(|st| {
             if !st.worker_factory_exited && st.worker_factory.is_none() {
@@ -1384,9 +1411,7 @@ impl Thread {
 
     /// Mark this thread exited in its worker-factory slot and return the bound
     /// factory reference (if any) so the caller can clean up outside the lock.
-    pub(crate) fn take_worker_factory_on_exit(
-        &self,
-    ) -> Option<object::object::ObRef<crate::executive::tp::WorkerFactory>> {
+    pub(crate) fn take_worker_factory_on_exit(&self) -> Option<object::object::ObRef> {
         self.with_object_state(|st| {
             st.worker_factory_exited = true;
             st.worker_factory.take()
@@ -1476,19 +1501,19 @@ impl Thread {
     }
 }
 
-/// Pinned `(Arc<ShadowTable>, Option<SessionRef>)` raw pointers carried on
-/// [`ShadowPinNode`].
+/// Pinned `(Arc<ShadowTable>, Option<SessionRef>)` raw opaque pointers carried
+/// on [`ShadowPinNode`]. Typed ownership lives in `syscall::shadow`.
 pub(crate) struct ShadowPin {
-    pub raw: *const crate::syscall::shadow::ShadowTable,
-    pub session: *mut crate::process::session::Session,
+    pub raw: *const core::ffi::c_void,
+    pub session: *mut core::ffi::c_void,
 }
 
 /// Stack-allocated node linking an in-flight Win32k shadow syscall's pinned
-/// `Arc<ShadowTable>` onto the running thread's `shadow_pin_head` chain.
+/// shadow-table pointers onto the running thread's `shadow_pin_head` chain.
 #[repr(C)]
 pub(crate) struct ShadowPinNode {
-    pub raw: *const crate::syscall::shadow::ShadowTable,
-    pub session: *mut crate::process::session::Session,
+    pub raw: *const core::ffi::c_void,
+    pub session: *mut core::ffi::c_void,
     pub prev: *mut ShadowPinNode,
 }
 
@@ -1517,8 +1542,13 @@ pub(crate) const MAX_CALLBACK_NESTING: u8 = 31;
 /// stack: one for each callback, and eight for `kcore::expand`.
 pub(crate) const MAX_SEGMENTS: usize = MAX_CALLBACK_NESTING as usize + 8;
 
-/// Clock ticks between anti-starvation aging scans (~312 ms at 15.625 ms/tick).
-const AGE_SCAN_TICKS: u32 = 20;
+/// Full thread quantum in 100 ns units (`QUANTUM_TICKS * TIME_INCREMENT` = 31.25 ms),
+/// independent of the active hardware clock interrupt period.
+const QUANTUM_100NS: u64 = (QUANTUM_TICKS as u64) * crate::lib::kcore::TIME_INCREMENT;
+
+/// Elapsed interrupt-time interval between anti-starvation aging scans
+/// (`20 * TIME_INCREMENT` = 312.5 ms), independent of clock tick frequency.
+const AGE_SCAN_INTERVAL_100NS: u64 = 20 * crate::lib::kcore::TIME_INCREMENT;
 
 /// Interrupt-time wait threshold (300 ms in 100 ns units) before a ready
 /// dynamic-band thread receives an anti-starvation priority boost to 15.
@@ -2005,6 +2035,7 @@ unsafe fn charge_thread_cycles(thread: *mut Thread, delta: u64, in_user: bool) {
     }
     // SAFETY: `thread` is live on this CPU.
     let th = unsafe { &*thread };
+    arch::percpu().charge_cycles(th.idle, in_user, delta);
     if th.idle {
         return;
     }
@@ -2053,6 +2084,18 @@ fn clear_cpu_idle(cpu: usize) {
     }
 }
 
+/// Whether `cpu` may stretch its one-shot clock deadline into bounded tickless
+/// idle (`<= 100 ms`). Only idle APs stretch; CPU 0 (the `KUSER_SHARED_DATA`
+/// timekeeper) stays capped at `active_resolution()` so busy APs always
+/// observe a fresh shared-page timestamp without cross-CPU wakeup IPIs.
+pub(crate) fn clock_idle_stretch_allowed(cpu: usize) -> bool {
+    if cpu == 0 {
+        return false;
+    }
+    let word = cpu / 64;
+    word < IDLE_CPU_WORDS && (IDLE_CPUS[word].load(Ordering::Acquire) & (1u64 << (cpu % 64))) != 0
+}
+
 /// Atomically claim processor `cpu`'s idle bit if set.
 #[inline]
 fn try_claim_cpu_idle(cpu: usize) -> bool {
@@ -2094,8 +2137,12 @@ struct LocalDispatcher {
     /// Hardware counter timestamp at the last context switch or tick accounting
     /// sample on this CPU (`0` before first sample).
     last_switch_counter: crate::lib::kcore::OwnerCell<u64, super::percpu::ThisCpu>,
-    /// Clock ticks since the last ready-queue anti-starvation scan.
-    age_ticks: crate::lib::kcore::OwnerCell<u32, super::percpu::ThisCpu>,
+    /// Interrupt-time (100 ns) timestamp of the last quantum accounting charge
+    /// on this CPU (`0` before first sample).
+    last_quantum_100ns: crate::lib::kcore::OwnerCell<u64, super::percpu::ThisCpu>,
+    /// Interrupt-time (100 ns) timestamp of the last anti-starvation age scan
+    /// on this CPU (`0` before first sample).
+    last_age_100ns: crate::lib::kcore::OwnerCell<u64, super::percpu::ThisCpu>,
     /// Set by `tick()` when the dispatcher should scan for starved ready threads.
     age_wanted: crate::lib::kcore::OwnerCell<bool, super::percpu::ThisCpu>,
     /// Head of this processor's FIFO deferred-ready list for threads woken at
@@ -2145,7 +2192,8 @@ impl Dispatcher {
                 previous: AtomicPtr::new(core::ptr::null_mut()),
                 switches: AtomicU64::new(0),
                 last_switch_counter: crate::lib::kcore::OwnerCell::new(0),
-                age_ticks: crate::lib::kcore::OwnerCell::new(0),
+                last_quantum_100ns: crate::lib::kcore::OwnerCell::new(0),
+                last_age_100ns: crate::lib::kcore::OwnerCell::new(0),
                 age_wanted: crate::lib::kcore::OwnerCell::new(false),
                 deferred_head: crate::lib::kcore::OwnerCell::new(core::ptr::null_mut()),
                 deferred_tail: crate::lib::kcore::OwnerCell::new(core::ptr::null_mut()),
@@ -2373,35 +2421,6 @@ impl CurrentThread {
     pub(crate) fn reference(self) -> crate::object::object::ObRef<Thread> {
         // SAFETY: `self` witnesses the live currently executing `Thread` (`TypedBody`).
         unsafe { crate::object::object::ObRef::new_typed(self.ptr()) }
-    }
-
-    /// Owned reference to the running thread's active impersonation token and
-    /// its `SECURITY_IMPERSONATION_LEVEL`, if it is impersonating.
-    pub(crate) fn impersonation_token(
-        self,
-    ) -> Option<(
-        crate::object::object::ObRef<crate::security::token::TokenBody>,
-        u32,
-    )> {
-        let worn = crate::security::impersonate::reference(&self)?;
-        Some((worn.token, worn.level))
-    }
-
-    /// Owned reference to the running thread's effective token: its
-    /// impersonation token (with `Some(level)`) if impersonating, otherwise
-    /// the current process's primary token (with `None`).
-    pub(crate) fn effective_token(
-        self,
-    ) -> Option<(
-        crate::object::object::ObRef<crate::security::token::TokenBody>,
-        Option<u32>,
-    )> {
-        if let Some((tok, level)) = self.impersonation_token() {
-            Some((tok, Some(level)))
-        } else {
-            let tok = crate::process::process::CurrentProcess::get()?.primary_token()?;
-            Some((tok, None))
-        }
     }
 }
 
@@ -2863,7 +2882,7 @@ fn allocate(
             object_state: core::cell::UnsafeCell::new(ThreadObjectState::new()),
             idle,
             counted,
-            quantum: crate::lib::kcore::OwnerCell::new(QUANTUM_TICKS),
+            quantum: crate::lib::kcore::OwnerCell::new(QUANTUM_100NS),
             queued_at: crate::lib::kcore::LockedCell::new(0),
             segments_in_use: crate::lib::kcore::OwnerCell::new(0),
             stranded_count: crate::lib::kcore::OwnerCell::new(0),
@@ -2971,9 +2990,11 @@ fn allocate(
     ))?;
     // Assign default security descriptor before the thread can be published
     // or returned; fail closed on pool exhaustion instead of leaving a null SD.
-    // SAFETY: `held` is a live unpublished `THREAD_TYPE` object.
-    if !unsafe { crate::security::assign_default_sd(held.as_ptr().cast(), false) } {
-        return None;
+    if let Some(hooks) = THREAD_HOOKS.try_get() {
+        // SAFETY: `held` is a live unpublished `THREAD_TYPE` object.
+        if !unsafe { (hooks.on_create_sd)(held.as_ptr().cast(), false) } {
+            return None;
+        }
     }
     // SAFETY: `held` is a newly created live `Thread` that will unregister in `deleted`.
     unsafe { pi_register_thread(held.as_ptr()) };
@@ -3399,10 +3420,10 @@ pub(crate) unsafe fn pop_shadow_pin(node: *mut ShadowPinNode) -> Option<ShadowPi
         .cast::<*mut ShadowPinNode>();
     let raw_slot = node
         .wrapping_byte_add(core::mem::offset_of!(ShadowPinNode, raw))
-        .cast::<*const crate::syscall::shadow::ShadowTable>();
+        .cast::<*const core::ffi::c_void>();
     let session_slot = node
         .wrapping_byte_add(core::mem::offset_of!(ShadowPinNode, session))
-        .cast::<*mut crate::process::session::Session>();
+        .cast::<*mut core::ffi::c_void>();
     // SAFETY: `node` is the top live stack node pushed by `push_shadow_pin`.
     let prev = unsafe { prev_slot.read() };
     // SAFETY: only the running thread accesses `shadow_pin_head`.
@@ -4284,7 +4305,7 @@ impl Thread {
     #[inline]
     fn consume_quantum_reset(&self, irq: &arch::InterruptsOff) -> bool {
         if self.state_word.take_quantum_reset() {
-            self.quantum.set(irq, QUANTUM_TICKS);
+            self.quantum.set(irq, QUANTUM_100NS);
             true
         } else {
             false
@@ -4292,9 +4313,10 @@ impl Thread {
     }
 }
 
-/// Called from the clock tick: charge the running thread for the tick,
-/// and when its quantum is spent ask for a switch.
-pub(crate) fn tick() {
+/// Called from the clock tick with current interrupt time `now_100ns`: charge
+/// elapsed cycles and elapsed quantum time, and trigger preemption / aging
+/// scans at fixed real-time intervals regardless of clock tick frequency.
+pub(crate) fn tick(now_100ns: u64) {
     let irq = arch::InterruptsOff::new();
     let me = current();
     let dispatcher = arch::percpu().dispatcher();
@@ -4308,19 +4330,32 @@ pub(crate) fn tick() {
         // SAFETY: `me` is live and executing on this CPU.
         unsafe { charge_thread_cycles(me, delta, in_user) };
     }
+    let prev_q = dispatcher.local.last_quantum_100ns.replace(&irq, now_100ns);
+    let elapsed_100ns = if prev_q != 0 {
+        now_100ns.saturating_sub(prev_q)
+    } else {
+        0
+    };
     // SAFETY: `me` is the running thread on this CPU with interrupts masked.
     let me_ref = unsafe { &*me };
-    let left = if me_ref.consume_quantum_reset(&irq) {
-        QUANTUM_TICKS
+    let left = if me_ref.idle || me_ref.consume_quantum_reset(&irq) {
+        QUANTUM_100NS
     } else {
-        me_ref.quantum.update(&irq, |q| q.saturating_sub(1))
+        me_ref
+            .quantum
+            .update(&irq, |q| q.saturating_sub(elapsed_100ns))
     };
-    let age = dispatcher.local.age_ticks.update(&irq, |a| a + 1);
-    let trigger_age = age >= AGE_SCAN_TICKS;
-    if trigger_age {
-        dispatcher.local.age_ticks.set(&irq, 0);
+    let prev_age = dispatcher.local.last_age_100ns.get(&irq);
+    let trigger_age = if prev_age == 0 {
+        dispatcher.local.last_age_100ns.set(&irq, now_100ns);
+        false
+    } else if now_100ns.saturating_sub(prev_age) >= AGE_SCAN_INTERVAL_100NS {
+        dispatcher.local.last_age_100ns.set(&irq, now_100ns);
         dispatcher.local.age_wanted.set(&irq, true);
-    }
+        true
+    } else {
+        false
+    };
     if left == 0 || trigger_age {
         dispatcher.switch_wanted.store(true, Ordering::Release);
     }
@@ -4468,6 +4503,12 @@ fn dispatch(leaving: Leaving) {
         }
         let spent = {
             let irq = arch::InterruptsOff::new();
+            let now_100ns = super::time::interrupt_time();
+            let prev_q = dispatcher.local.last_quantum_100ns.replace(&irq, now_100ns);
+            if !idle_thread && prev_q != 0 {
+                let elapsed = now_100ns.saturating_sub(prev_q);
+                me_ref.quantum.update(&irq, |q| q.saturating_sub(elapsed));
+            }
             !me_ref.consume_quantum_reset(&irq) && me_ref.quantum.get(&irq) == 0
         };
         let floor = leaving.floor(idle_thread, spent, my_priority);
@@ -4483,7 +4524,7 @@ fn dispatch(leaving: Leaving) {
         // never hit quantum expiry.
         if spent || leaving.vacates() || (taken.is_some() && leaving.new_turn(spent)) {
             let irq = arch::InterruptsOff::new();
-            me_ref.quantum.set(&irq, QUANTUM_TICKS);
+            me_ref.quantum.set(&irq, QUANTUM_100NS);
         }
         let busy = taken.is_some_and(|thread| {
             // SAFETY: as above.
@@ -4618,6 +4659,10 @@ unsafe fn switch_to(me: *mut Thread, next: *mut Thread) {
         core::hint::spin_loop();
     }
     next_ref.consume_quantum_reset(&arch::InterruptsOff::new());
+    // SAFETY: `me` is the live running thread on this CPU.
+    if unsafe { (*me).idle } && !next_ref.idle {
+        super::time::exit_idle();
+    }
     // Mask interrupts across the per-CPU state commit (`PCR.CurrentThread`,
     // `TSS.RSP0`, `CR3`/`TTBR0`, user GS base, `XSTATE`, and `context_switch`)
     // so no hardware IRQ can observe a half-switched CPU context.
@@ -4632,6 +4677,10 @@ unsafe fn switch_to(me: *mut Thread, next: *mut Thread) {
             // SAFETY: `me` is the live departing thread with interrupts masked.
             unsafe { charge_thread_cycles(me, delta, false) };
         }
+        dispatcher
+            .local
+            .last_quantum_100ns
+            .set(&irq, super::time::interrupt_time());
     }
     // SAFETY: `next` is a live thread transitioning to `RUNNING` on this CPU.
     unsafe { set_state(next, layout::state::RUNNING) };
@@ -4795,7 +4844,9 @@ fn after_switch() {
 /// # Safety
 /// `body` is a thread object nothing refers to any more.
 pub(crate) unsafe extern "C" fn deleted(body: *mut core::ffi::c_void) {
-    crate::process::silo::clear_properties(body.addr());
+    if let Some(hooks) = THREAD_HOOKS.try_get() {
+        (hooks.on_delete_silo)(body.addr());
+    }
     let thread = body.cast::<Thread>();
     // SAFETY: `thread` is live until `deleted` finishes.
     unsafe { pi_unregister_thread(thread) };
@@ -4806,8 +4857,10 @@ pub(crate) unsafe extern "C" fn deleted(body: *mut core::ffi::c_void) {
         let th = unsafe { &*thread };
         drop(th.lock_object());
         let leftover_wf = th.take_worker_factory_on_exit();
-        // SAFETY: `body` is a live `Thread` object being torn down by its delete procedure.
-        unsafe { crate::security::impersonate::thread_deleted(body) };
+        if let Some(hooks) = THREAD_HOOKS.try_get() {
+            // SAFETY: `body` is a live `Thread` object being torn down by its delete procedure.
+            unsafe { (hooks.on_delete_security)(body) };
+        }
         // SAFETY: `thread` is exclusively owned during teardown.
         let tid = unsafe { object_field!(thread, layout::CID, [u64; 2]).read() }[1];
         let proc_slot = object_field!(
@@ -5199,12 +5252,16 @@ pub(crate) unsafe fn exit() -> ! {
               apc_irql={apc_irql}, callback_active={cb_active})"
         ));
     }
-    crate::syscall::shadow::on_thread_exit();
-    crate::power::on_thread_exit();
+    if let Some(hooks) = THREAD_HOOKS.try_get() {
+        (hooks.on_exit_shadow)();
+        (hooks.on_exit_power)();
+    }
     super::suspend::on_thread_exit();
     super::queue::thread_exit();
-    // SAFETY: cancelling any IRPs queued to this exiting thread at PASSIVE_LEVEL.
-    unsafe { crate::io::irp::cancel_thread_irps(current().cast()) };
+    if let Some(hooks) = THREAD_HOOKS.try_get() {
+        // SAFETY: cancelling any IRPs queued to this exiting thread at PASSIVE_LEVEL.
+        unsafe { (hooks.on_exit_io)(current()) };
+    }
     super::apc::rundown();
     // SAFETY: raising to `DISPATCH_LEVEL` for final thread exit into dispatcher.
     unsafe { arch::set_irql(irql::DISPATCH_LEVEL) };
@@ -5239,6 +5296,7 @@ pub(crate) fn idle_loop() -> ! {
             }
             drop(ready);
             if halt {
+                super::time::enter_idle();
                 arch::wait_for_interrupt(mask);
                 continue;
             }
@@ -5297,7 +5355,7 @@ pub(super) unsafe fn apply_priority(thread: *mut Thread, old: u8, new: u8) {
     let thread_ref = unsafe { &*thread };
     if is_current {
         let irq = arch::InterruptsOff::new();
-        thread_ref.quantum.set(&irq, QUANTUM_TICKS);
+        thread_ref.quantum.set(&irq, QUANTUM_100NS);
         thread_ref
             .state_word
             .clear_reason(thread_reason::QUANTUM_RESET);
@@ -5428,8 +5486,10 @@ pub(crate) fn switches_here() -> u64 {
 }
 
 #[cfg(feature = "selftest")]
-/// Read the running thread's remaining quantum ticks (for `selftest::thread`).
+/// Read the running thread's remaining quantum in default-tick units (`0..=2`,
+/// for `selftest::thread`).
 pub(crate) fn current_quantum() -> u8 {
     let irq = arch::InterruptsOff::new();
-    CurrentThread::current().quantum.get(&irq)
+    let rem = CurrentThread::current().quantum.get(&irq);
+    u8::try_from(rem.div_ceil(crate::lib::kcore::TIME_INCREMENT)).unwrap_or(u8::MAX)
 }

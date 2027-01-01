@@ -205,8 +205,7 @@ pub(super) fn create_user_process_core(
         let priv_ok =
             rq.has_privilege(crate::lib::security::token::SE_ASSIGNPRIMARYTOKEN_PRIVILEGE);
         if !priv_ok {
-            let assignable = crate::kcore::thread::CurrentThread::get()
-                .and_then(|t| t.effective_token())
+            let assignable = crate::security::impersonate::current_effective_token()
                 .is_some_and(|(eff, _)| {
                     let ok = eff.is_child_or_sibling(&r);
                     if !ok && crate::debug::trace_miss() {

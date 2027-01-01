@@ -26,6 +26,7 @@ pub mod pte;
 pub mod reloc;
 pub mod section;
 pub mod space;
+pub mod tlb_id;
 pub mod vad;
 
 pub use addr::{Pa, PageCount, Pfn, ProtoPte};

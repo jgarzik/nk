@@ -898,9 +898,12 @@ pub(super) fn query_system_information_core(
         201 => fixed(staged, Fixed::Grown { least: 4, whole: 8 }, &|out| {
             out.fill(0);
         }),
-        // `SystemTimeZoneInformation` (44): 172 bytes UTC (`Bias = 0`).
+        // `SystemTimeZoneInformation` (44): 172-byte `RTL_TIME_ZONE_INFORMATION`
+        // populated from `CurrentControlSet\Control\TimeZoneInformation`.
         44 => fixed(staged, Fixed::AtLeast(172), &|out| {
-            out[..172].fill(0);
+            let mut raw = [0u8; 172];
+            super::timezone::encode_static(&mut raw);
+            out[..172].copy_from_slice(&raw);
         }),
         // `SystemSystemPartitionInformation` (98): inline `UNICODE_STRING` +
         // UTF-16LE NUL-terminated system/boot partition device path (measured
@@ -916,12 +919,15 @@ pub(super) fn query_system_information_core(
             }
             None => (STATUS_OBJECT_NAME_NOT_FOUND, 0),
         },
-        // `SystemDynamicTimeZoneInformation` (102): 432 bytes
-        // (`RTL_DYNAMIC_TIME_ZONE_INFORMATION`, UTC matching class 44; measured
-        // on Windows 10 19045.2006: `< 432` -> `STATUS_INFO_LENGTH_MISMATCH`,
+        // `SystemDynamicTimeZoneInformation` (102): 432-byte
+        // `RTL_DYNAMIC_TIME_ZONE_INFORMATION` matching class 44 plus
+        // `TimeZoneKeyName` and `DynamicDaylightTimeDisabled` (measured on
+        // Windows 10 19045.2006: `< 432` -> `STATUS_INFO_LENGTH_MISMATCH`,
         // `ReturnLength = 432`).
         102 => fixed(staged, Fixed::AtLeast(432), &|out| {
-            out[..432].fill(0);
+            let mut raw = [0u8; 432];
+            super::timezone::encode_dynamic(&mut raw);
+            out[..432].copy_from_slice(&raw);
         }),
         // `SystemBootEnvironmentInformation` (90): 32 bytes, or the 20 it
         // first had (`FirmwareTypeUefi = 2`).
@@ -1172,13 +1178,28 @@ pub(super) fn query_system_information_core(
                 )
             } else {
                 let count = (staged.len() / ENTRY).min(n);
-                let inc = u64::from(time::time_increment());
+                let freq = time::frequency();
                 for cpu in 0..count {
                     let off = cpu * ENTRY;
                     staged[off..off + ENTRY].fill(0);
-                    let ticks = crate::arch::percpu_of(cpu).map_or(0, |p| p.ticks());
-                    let kernel_time = ticks.saturating_mul(inc);
+                    let (idle_cyc, kern_cyc, user_cyc, ticks) =
+                        crate::arch::percpu_of(cpu).map_or((0, 0, 0, 0), |p| {
+                            (
+                                p.idle_cycles(),
+                                p.kernel_cycles(),
+                                p.user_cycles(),
+                                p.ticks(),
+                            )
+                        });
+                    let idle_time = crate::lib::kcore::counter_to_time(idle_cyc, freq);
+                    // Per Windows `SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION`,
+                    // `KernelTime` includes `IdleTime`.
+                    let kernel_time =
+                        crate::lib::kcore::counter_to_time(kern_cyc.saturating_add(idle_cyc), freq);
+                    let user_time = crate::lib::kcore::counter_to_time(user_cyc, freq);
+                    put_u64(staged, off, idle_time);
                     put_u64(staged, off + 8, kernel_time);
+                    put_u64(staged, off + 16, user_time);
                     #[expect(
                         clippy::cast_possible_truncation,
                         reason = "InterruptCount is a wrapping 32-bit Windows counter"

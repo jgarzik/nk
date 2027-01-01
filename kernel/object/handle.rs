@@ -1426,14 +1426,14 @@ pub(crate) unsafe fn reference_in(
             CURRENT_PROCESS_TOKEN => crate::process::process::CurrentProcess::get()
                 .and_then(|p| p.primary_token())
                 .ok_or(nk_ntabi::nt_err!(STATUS_NO_TOKEN))?,
-            CURRENT_THREAD_TOKEN => crate::kcore::thread::CurrentThread::get()
-                .and_then(|t| t.impersonation_token())
+            CURRENT_THREAD_TOKEN => crate::security::impersonate::current_impersonation_token()
                 .map(|(t, _)| t)
                 .ok_or(nk_ntabi::nt_err!(STATUS_NO_TOKEN))?,
-            CURRENT_THREAD_EFFECTIVE_TOKEN => crate::kcore::thread::CurrentThread::get()
-                .and_then(|t| t.effective_token())
-                .map(|(t, _)| t)
-                .ok_or(nk_ntabi::nt_err!(STATUS_NO_TOKEN))?,
+            CURRENT_THREAD_EFFECTIVE_TOKEN => {
+                crate::security::impersonate::current_effective_token()
+                    .map(|(t, _)| t)
+                    .ok_or(nk_ntabi::nt_err!(STATUS_NO_TOKEN))?
+            }
             _ => unreachable!(),
         };
         if rq.is_user() {

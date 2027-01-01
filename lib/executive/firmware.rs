@@ -3,10 +3,9 @@
 //!
 //! A provider is a four-character signature (`'ACPI'`, `'RSMB'`,
 //! `'FIRM'`), the routine that enumerates and fetches its tables, and
-//! the driver object the routine belongs to. The rules are the pinned
-//! kernel's `ExpRegisterFirmwareTableInformationHandler`: one provider
-//! per signature; only the driver that registered a provider takes it
-//! back.
+//! the driver object the routine belongs to. One provider is allowed per
+//! signature and only the registering driver may unregister it (per
+//! `SystemRegisterFirmwareTableInformationHandler`; see `doc/BUGS.md`).
 
 extern crate alloc;
 

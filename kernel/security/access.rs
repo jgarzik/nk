@@ -364,9 +364,7 @@ pub(crate) fn check_privilege(rq: &crate::syscall::capture::Requestor<'_>, luid:
     if !rq.is_user() {
         return true;
     }
-    let Some((tok, imp_level)) =
-        crate::kcore::thread::CurrentThread::get().and_then(|t| t.effective_token())
-    else {
+    let Some((tok, imp_level)) = super::impersonate::current_effective_token() else {
         return false;
     };
     let imp_ok =
@@ -383,9 +381,7 @@ pub(crate) fn single_privilege_check(
     if !access_mode.is_user() {
         return true;
     }
-    let Some((tok, imp_level)) =
-        crate::kcore::thread::CurrentThread::get().and_then(|t| t.effective_token())
-    else {
+    let Some((tok, imp_level)) = super::impersonate::current_effective_token() else {
         return false;
     };
     let imp_ok =
@@ -552,8 +548,7 @@ fn trace_refused(tok: &crate::lib::security::token::Token, desc: &crate::lib::se
 pub(super) fn snapshot_impersonation_for_audit()
 -> Result<crate::lib::security::token::Token, NtError> {
     use nk_ntabi::status::STATUS_NO_IMPERSONATION_TOKEN;
-    let (imp_tok, imp_level) = crate::kcore::thread::CurrentThread::get()
-        .and_then(|t| t.impersonation_token())
+    let (imp_tok, imp_level) = super::impersonate::current_impersonation_token()
         .ok_or(nk_ntabi::nt_err!(STATUS_NO_IMPERSONATION_TOKEN))?;
     let mut tok = imp_tok.snapshot();
     tok.impersonation_level = imp_level;

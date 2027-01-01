@@ -11,9 +11,9 @@ pub const fn irql_of_vector(vector: u32) -> u8 {
 }
 
 /// `HalConvertDeviceIdtToIrql`: the IRQL of a device's interrupt on
-/// `vector`, as the pinned kernel works it out: the vector's upper four
-/// bits, kept within the device levels 3 to 12; 3 for a number that is
-/// no vector.
+/// `vector` (driver-observed kernel-only contract; see `doc/BUGS.md`): the
+/// vector's upper four bits, kept within the device levels 3 to 12; 3 for a
+/// number that is no vector.
 pub const fn device_irql_of_vector(vector: u32) -> u8 {
     if vector >= 0x100 {
         return 3;

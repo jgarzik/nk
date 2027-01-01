@@ -18,7 +18,6 @@ today.
 | Sleep states & device power-down | Always `S0`/`D0`; no S3/S4/Modern Standby or idle power-down | [power.md](power.md) |
 | 32-bit / WoW64 & arm64 MS binaries | 64-bit only; Microsoft publishes no arm64 Windows 10 binaries NK may use | [processes.md](processes.md) |
 | Secondary filesystems | FAT32, NTFS 3.1, RAW, `npfs`, `msfs`, `ramdisk`, `wimmount`, `wimfsf`, `fbwf` run; `exfat`/`udfs`/`cdfs`/network redirectors unexercised | [io.md](io.md) |
-| Dynamic clock tick | Fixed 64 Hz tick; no tickless idle or dynamic timer coalescing | [processors.md](processors.md) |
 
 ## Absent kernel services and exact contract answers
 

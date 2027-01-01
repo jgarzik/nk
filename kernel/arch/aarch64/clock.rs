@@ -44,20 +44,22 @@ fn arm(due: u64) {
     }
 }
 
-/// Start the clock interrupt, every `period` counter ticks.
+/// Start the one-shot clock interrupt for `period` counter ticks.
 pub(super) fn start(period: u64, _frequency: u64) {
-    arm(super::counter() + period);
+    arm(super::counter().saturating_add(period.max(1)));
 }
 
-/// The clock interrupt was taken: set the next one
+/// Re-arm the virtual timer outside the clock ISR (idle entry/exit or
+/// high-resolution timer pull-in) for `delta` counter ticks.
+pub(crate) fn arm_delta(delta: u64) {
+    arm(super::counter().saturating_add(delta.max(1)));
+}
+
+/// The clock interrupt was taken: set the next one-shot deadline
 /// (`crate::lib::hal::arm::next_tick`).
-pub(crate) fn next(period: u64) {
+pub(crate) fn next(delta: u64) {
     let now = super::counter();
-    let last: u64;
-    // SAFETY: reading this processor's timer compare value: when the
-    // interrupt being handled was due.
-    unsafe { asm!("mrs {}, cntv_cval_el0", out(reg) last, options(nomem, nostack)) };
-    let due = crate::lib::hal::arm::next_tick(last, period, now);
+    let due = crate::lib::hal::arm::next_tick(now, delta.max(1), now);
     // `cntv_ctl_el0` was already enabled and unmasked by `start()`; only
     // updating `cntv_cval_el0` avoids a redundant system-register write.
     // SAFETY: programming this processor's virtual timer compare value.

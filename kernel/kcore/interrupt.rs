@@ -12,32 +12,93 @@
 //! number on x86-64, the interrupt id (INTID) on arm64.
 
 use super::irql;
+use super::{Rank, SpinLock};
 use crate::arch;
-use core::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
+use core::cell::UnsafeCell;
+use core::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 
 pub(crate) type Handler = fn(vector: u32);
 
 /// More than either architecture has: x86-64 has 256 vectors, a GIC
 /// 1020 interrupt ids.
 const VECTORS: usize = 1024;
+/// Maximum number of distinct handler functions registered across a boot.
+const MAX_UNIQUE_HANDLERS: usize = 64;
 
-// ATOMIC(protocol(Lock-Free Publication and Claims)): per-vector ISR handler table read lock-free in interrupt entry
-static HANDLERS: [AtomicPtr<()>; VECTORS] =
-    [const { AtomicPtr::new(core::ptr::null_mut()) }; VECTORS];
+/// Append-only table of distinct interrupt handler function pointers.
+/// Once slot `i` is populated under [`HANDLER_REG`] and its 1-based index
+/// (`i + 1`) is published via `HANDLERS[vector].store(..., Release)`, slot `i`
+/// is immutable forever so [`dispatch`] reads it lock-free with zero `transmute`.
+struct HandlerSlots {
+    entries: [UnsafeCell<Option<Handler>>; MAX_UNIQUE_HANDLERS],
+}
+
+// SAFETY: writes occur strictly once per slot under `HANDLER_REG` before the
+// slot index is published with `Ordering::Release`; readers only index slots
+// observed via `Ordering::Acquire`.
+unsafe impl Sync for HandlerSlots {}
+
+struct HandlerRegistry {
+    handlers: [Option<Handler>; MAX_UNIQUE_HANDLERS],
+    len: usize,
+}
+
+static HANDLER_SLOTS: HandlerSlots = HandlerSlots {
+    entries: [const { UnsafeCell::new(None) }; MAX_UNIQUE_HANDLERS],
+};
+static HANDLER_REG: SpinLock<HandlerRegistry> = SpinLock::new(
+    Rank::InterruptHandlers,
+    HandlerRegistry {
+        handlers: [None; MAX_UNIQUE_HANDLERS],
+        len: 0,
+    },
+);
+
+// ATOMIC(protocol(Lock-Free Publication and Claims)): per-vector 1-based index into HANDLER_SLOTS (0 = none)
+static HANDLERS: [AtomicU8; VECTORS] = [const { AtomicU8::new(0) }; VECTORS];
 /// Interrupts that arrived on a vector nothing had registered.
 // ATOMIC(stat): stray interrupt diagnostic counter
 static STRAY: AtomicU32 = AtomicU32::new(0);
 
+/// Intern `handler` into [`HANDLER_SLOTS`] and return its 1-based slot index.
+fn intern_handler(handler: Handler) -> u8 {
+    let mut reg = HANDLER_REG.lock();
+    for (i, existing) in reg.handlers[..reg.len].iter().enumerate() {
+        if existing.is_some_and(|h| core::ptr::fn_addr_eq(h, handler)) {
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "i < MAX_UNIQUE_HANDLERS (64), so i + 1 fits in u8"
+            )]
+            return (i + 1) as u8;
+        }
+    }
+    let idx = reg.len;
+    assert!(
+        idx < MAX_UNIQUE_HANDLERS,
+        "ke::interrupt: exceeded {MAX_UNIQUE_HANDLERS} unique interrupt handlers"
+    );
+    // SAFETY: `HANDLER_REG` is held and `idx + 1` has never been published yet.
+    unsafe { *HANDLER_SLOTS.entries[idx].get() = Some(handler) };
+    reg.handlers[idx] = Some(handler);
+    reg.len = idx + 1;
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "idx < MAX_UNIQUE_HANDLERS (64), so idx + 1 fits in u8"
+    )]
+    ((idx + 1) as u8)
+}
+
 /// Have `handler` run for interrupts on `vector`, at IRQL `level`.
 pub(crate) fn register(vector: u32, level: u8, handler: Handler) {
-    HANDLERS[vector as usize].store(handler as *mut (), Ordering::Release);
+    let slot = intern_handler(handler);
+    HANDLERS[vector as usize].store(slot, Ordering::Release);
     arch::interrupt_enable(vector, level);
 }
 
 #[cfg(feature = "selftest")]
 /// Stop handling `vector`. An interrupt on it afterwards is a stray.
 pub(crate) fn unregister(vector: u32) {
-    HANDLERS[vector as usize].store(core::ptr::null_mut(), Ordering::Release);
+    HANDLERS[vector as usize].store(0, Ordering::Release);
 }
 
 #[cfg(feature = "selftest")]
@@ -56,20 +117,23 @@ pub(crate) fn dispatch(vector: u32, level: u8, eoi: impl FnOnce()) {
     unsafe { arch::set_irql(level) };
     // SAFETY: unmasking at the vector's IRQL allows higher-IRQL nesting.
     unsafe { arch::enable_interrupts() };
-    let handler = HANDLERS
+    let slot = HANDLERS
         .get(vector as usize)
-        .map_or(core::ptr::null_mut(), |h| h.load(Ordering::Acquire));
+        .map_or(0, |h| h.load(Ordering::Acquire));
     if vector == arch::APC.0 {
         // Nothing runs before the end of interrupt: see below.
-    } else if handler.is_null() {
+    } else if slot == 0 {
         // Report the first few; a storm of them must not bury the log.
         if STRAY.fetch_add(1, Ordering::Relaxed) < 4 {
             kprintln!("ke: stray interrupt on vector {vector:#x}");
         }
     } else {
-        // SAFETY: the only non-null values stored are `Handler`s.
-        let handler: Handler = unsafe { core::mem::transmute(handler) };
-        handler(vector);
+        // SAFETY: `slot` (`1..=MAX_UNIQUE_HANDLERS`) was published with
+        // `Ordering::Release` after writing an immutable `Some(handler)` into
+        // `HANDLER_SLOTS.entries[slot - 1]`.
+        if let Some(handler) = unsafe { *HANDLER_SLOTS.entries[usize::from(slot - 1)].get() } {
+            handler(vector);
+        }
     }
     arch::disable_interrupts();
     eoi();

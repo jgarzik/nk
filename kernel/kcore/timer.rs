@@ -259,6 +259,23 @@ unsafe fn insert(table: &Table, buckets: &mut TimerBuckets, timer: *mut KTIMER, 
     // SAFETY: `timer` is live and stays valid while listed.
     let flags = unsafe { misc_flags(timer) };
     flags.fetch_or(TIMER_INSERTED, Ordering::Release);
+    // Pull the local one-shot hardware clock forward if this timer expires
+    // sooner than the currently armed deadline.
+    super::time::rearm_earlier(due);
+}
+
+/// Earliest pending timer expiry (`interrupt_time()` in 100 ns units) on the
+/// current processor, read lock-free across its timer-wheel buckets.
+pub(crate) fn next_due_local() -> Option<u64> {
+    let table = arch::percpu().timers();
+    let mut best = u64::MAX;
+    for slot in &table.earliest {
+        let due = slot.load(Ordering::Acquire);
+        if due < best {
+            best = due;
+        }
+    }
+    (best != u64::MAX).then_some(best)
 }
 
 /// Queue a timer's DPC, if it has one, with the system time as its

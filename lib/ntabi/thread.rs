@@ -4,8 +4,8 @@
 //! get its address from the processor control region and pass it back.
 //! Microsoft's own drivers are built with private headers and read some
 //! fields directly, so NK keeps what it maintains at Windows' offsets.
-//! The x86-64 offsets are checked against the public symbols of the
-//! pinned kernel build (`pdb.rs`). On arm64, where no Microsoft binary
+//! The x86-64 offsets are checked against Windows 10 19041/19045 public PDB
+//! symbols (`lib/ntabi/pdb.rs`). On arm64, where no Microsoft binary
 //! is available to read them, NK uses the same numbers.
 //!
 //! Only the fields NK maintains are named.
@@ -57,8 +57,8 @@ pub const HARD_ERRORS_ARE_DISABLED: u32 = 1 << 4;
 pub const COPY_TOKEN_ON_OPEN: u32 = 1 << 8;
 
 /// Typed offset tokens for the `ETHREAD` / `KTHREAD` prefix fields NK
-/// maintains. Every token's offset and byte size is checked against the pinned
-/// Windows kernel's public PDB (`lib/ntabi/pdb.rs`).
+/// maintains. Every token's offset and byte size is checked against Windows 10
+/// 19041/19045 public PDB symbols (`lib/ntabi/pdb.rs`).
 pub mod field {
     use super::ETHREAD;
     use crate::field::Field;

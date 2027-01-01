@@ -256,11 +256,19 @@ pub(crate) fn calibrate() -> Result<u64, &'static str> {
     Err("no ACPI PM timer or HPET available to calibrate clock")
 }
 
-/// Start the periodic clock interrupt. The period is given in counter
-/// ticks; the APIC timer has its own rate, measured in `calibrate`.
+/// Start the one-shot clock interrupt for `period` counter ticks.
 pub(super) fn start(period: u64, frequency: u64) {
-    apic::timer_periodic(CLOCK.0, period, frequency);
+    apic::timer_oneshot(CLOCK.0, period, frequency);
 }
 
-/// Nothing to do: the APIC timer reloads itself.
-pub(crate) fn next(_period: u64) {}
+/// Re-arm the one-shot local APIC timer from the clock ISR for `delta`
+/// counter ticks.
+pub(super) fn next(delta: u64, frequency: u64) {
+    apic::timer_oneshot(CLOCK.0, delta, frequency);
+}
+
+/// Re-arm the one-shot local APIC timer outside the clock ISR (idle entry/exit
+/// or high-resolution timer pull-in) for `delta` counter ticks.
+pub(super) fn arm_delta(delta: u64, frequency: u64) {
+    apic::timer_oneshot(CLOCK.0, delta, frequency);
+}

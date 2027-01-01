@@ -8,9 +8,9 @@
 //! of this kind are listed, and makes the instance. A name found in
 //! neither place is `STATUS_OBJECT_NAME_NOT_FOUND`
 //! (`NtQueryWnfStateData`, `ExpWnfSubscribeWnfStateChange`,
-//! `ExpWnfLookupNameInstance`, `ExpWnfLookupPermanentName` of the
-//! pinned kernel). NK has no instances; a name is unknown unless its
-//! registry lists it.
+//! `ExpWnfLookupNameInstance`, `ExpWnfLookupPermanentName`, per Windows 10
+//! 19045.2006 driver observation; see `doc/BUGS.md`). NK has no instances; a
+//! name is unknown unless its registry lists it.
 
 /// What a state name is exclusive-ored with.
 const STATE_KEY: u64 = 0x41C6_4E6D_A3BC_0074;

@@ -18,13 +18,36 @@ use nk_ntabi::ke::{KIRQL, KLOCK_QUEUE_HANDLE, KSPIN_LOCK, KSPIN_LOCK_QUEUE};
 
 /// Maximum `KSPIN_LOCK_QUEUE_NUMBER` (`LockQueueMaximumLock` = 17 on Win10).
 pub(super) const LOCK_QUEUE_MAX: usize = 17;
-/// `LockQueueIoCancelLock`: shares the system cancel spin lock (`io::irp`).
+/// `LockQueueIoCancelLock`: shares the system cancel spin lock.
 pub(super) const LOCK_QUEUE_IO_CANCEL_LOCK: usize = 7;
+/// `LockQueueIoVpbLock`: shares the system VPB spin lock.
+pub(super) const LOCK_QUEUE_IO_VPB_LOCK: usize = 9;
 
 /// Pre-allocated system queued spin locks indexed by `KSPIN_LOCK_QUEUE_NUMBER`.
 /// Cache-line padded so unrelated system locks never false-share a 64 B line.
 pub(super) static QUEUED_LOCKS: [crate::lib::kcore::CachePadded<KSPIN_LOCK>; LOCK_QUEUE_MAX] =
     [const { crate::lib::kcore::CachePadded::new(KSPIN_LOCK::new(0)) }; LOCK_QUEUE_MAX];
+
+/// The global IRP cancel spin lock (`LockQueueIoCancelLock`), shared between
+/// `KeAcquireQueuedSpinLock(7)` and `IoAcquireCancelSpinLock`.
+// ATOMIC(lock): global driver-visible IRP cancel spin lock (IoAcquireCancelSpinLock)
+static IO_CANCEL_LOCK: KSPIN_LOCK = KSPIN_LOCK::new(0);
+
+/// The global VPB spin lock (`LockQueueIoVpbLock`), shared between
+/// `KeAcquireQueuedSpinLock(9)` and `IoAcquireVpbSpinLock`.
+pub(crate) static IO_VPB_LOCK: super::SpinLock<()> = super::SpinLock::new(super::Rank::Vpb, ());
+
+/// Acquire the global IRP cancel spin lock (`LockQueueIoCancelLock`), raising
+/// IRQL to at least `DISPATCH_LEVEL` and returning the prior IRQL.
+pub(crate) fn acquire_io_cancel_lock() -> u8 {
+    acquire_global(&IO_CANCEL_LOCK)
+}
+
+/// Release the global IRP cancel spin lock (`LockQueueIoCancelLock`) and
+/// restore `irql`.
+pub(crate) fn release_io_cancel_lock(irql: u8) {
+    release_global(&IO_CANCEL_LOCK, irql, "the cancel spin lock");
+}
 
 /// The word of a driver's lock.
 ///

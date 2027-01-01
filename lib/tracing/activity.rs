@@ -2,9 +2,9 @@
 //! together (`EtwActivityIdControl`).
 //!
 //! Windows keeps a thread's current activity id in its TEB, which a
-//! system thread does not have, and makes a new id from a counter and
-//! eight bytes that do not change. The decisions are the pinned
-//! kernel's.
+//! system thread does not have, and generates a new id from a counter and an
+//! eight-byte per-boot base (per WDK `EtwActivityIdControl` and
+//! `doc/BUGS.md`).
 
 use nk_ntabi::etw::GUID;
 use nk_ntabi::status::{NTSTATUS, STATUS_NOT_SUPPORTED};

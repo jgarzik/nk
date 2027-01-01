@@ -6,8 +6,6 @@ s1_allowlist = [
 ]
 
 transmute_allowlist = [
-    "kernel/kcore/interrupt.rs::dispatch",
-    "kernel/kcore/ipi.rs::interrupt",
     "kernel/syscall/shadow.rs::call_win32_service",
 ]
 
@@ -48,6 +46,4 @@ requestor_fabrication_allowlist = [
 ]
 
 volatile_allowlist = [
-    "kernel/debug/mod.rs",
-    "kernel/executive/entropy.rs",
 ]

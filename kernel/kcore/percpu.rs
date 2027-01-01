@@ -39,6 +39,15 @@ pub(crate) struct PerCpu {
     /// Clock interrupts this processor has taken.
     // ATOMIC(stat): per-CPU clock tick counter read for timing diagnostics
     ticks: AtomicU64,
+    /// Cumulative idle CPU counter cycles executed on this processor.
+    // ATOMIC(stat): per-CPU idle cycle accumulator for SystemProcessorPerformanceInformation
+    idle_cycles: AtomicU64,
+    /// Cumulative non-idle kernel-mode CPU counter cycles on this processor.
+    // ATOMIC(stat): per-CPU kernel cycle accumulator for SystemProcessorPerformanceInformation
+    kernel_cycles: AtomicU64,
+    /// Cumulative user-mode CPU counter cycles executed on this processor.
+    // ATOMIC(stat): per-CPU user cycle accumulator for SystemProcessorPerformanceInformation
+    user_cycles: AtomicU64,
     // ---- Remotely-contended queues & locks (separated onto own cache lines) ----
     /// Deferred procedure calls waiting to run here.
     dpcs: crate::lib::kcore::CachePadded<Queue>,
@@ -65,6 +74,9 @@ impl PerCpu {
             nk_spin_covered: OwnerCell::new(0),
             dpc_running_since: OwnerCell::new(0),
             ticks: AtomicU64::new(0),
+            idle_cycles: AtomicU64::new(0),
+            kernel_cycles: AtomicU64::new(0),
+            user_cycles: AtomicU64::new(0),
             dpcs: crate::lib::kcore::CachePadded::new(Queue::new()),
             timers: crate::lib::kcore::CachePadded::new(Table::new()),
             dispatcher: crate::lib::kcore::CachePadded::new(Dispatcher::new()),
@@ -75,6 +87,36 @@ impl PerCpu {
     /// Clock interrupts this processor has taken. Any processor may ask.
     pub(crate) fn ticks(&self) -> u64 {
         self.ticks.load(Ordering::Relaxed)
+    }
+
+    /// Cumulative idle CPU counter cycles on this processor.
+    pub(crate) fn idle_cycles(&self) -> u64 {
+        self.idle_cycles.load(Ordering::Relaxed)
+    }
+
+    /// Cumulative non-idle kernel-mode CPU counter cycles on this processor.
+    pub(crate) fn kernel_cycles(&self) -> u64 {
+        self.kernel_cycles.load(Ordering::Relaxed)
+    }
+
+    /// Cumulative user-mode CPU counter cycles on this processor.
+    pub(crate) fn user_cycles(&self) -> u64 {
+        self.user_cycles.load(Ordering::Relaxed)
+    }
+
+    /// Accumulate `delta` CPU counter cycles on this processor (single writer
+    /// with interrupts masked).
+    #[inline]
+    pub(crate) fn charge_cycles(&self, idle: bool, in_user: bool, delta: u64) {
+        let slot = if idle {
+            &self.idle_cycles
+        } else if in_user {
+            &self.user_cycles
+        } else {
+            &self.kernel_cycles
+        };
+        let prev = slot.load(Ordering::Relaxed);
+        slot.store(prev.wrapping_add(delta), Ordering::Relaxed);
     }
 
     /// This processor's queue of deferred procedure calls.

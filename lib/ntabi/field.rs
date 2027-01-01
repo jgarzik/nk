@@ -7,8 +7,8 @@
 //! Rust representation `T` (plain scalar/pointer/struct or `Atomic*`).
 //!
 //! `Field::at` checks bounds and natural alignment at compile time, and
-//! `lib/ntabi/pdb.rs` verifies both offset and member byte size against the
-//! pinned Windows kernel's public PDB.
+//! `lib/ntabi/pdb.rs` verifies both offset and member byte size against
+//! Windows 10 19041/19045 public PDB symbols.
 
 use core::marker::PhantomData;
 

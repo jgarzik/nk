@@ -50,8 +50,8 @@ flowchart TB
     P["Band 0: Passive Locks (PASSIVE_LEVEL / APC_LEVEL; ALL kernel passive locks ranked via PassiveRank)<br/>Engine/Loader/Silo: PnpEngine(1) -> LdrLoader(2) -> SiloMonitors(3)<br/>Outer I/O & Registry: CmFlush(4) -> TmLog(5) -> PnpInterface(6) -> CmMounts(7) -> CmHive(8) · RawVcb(9) · WcpOp(10)<br/>-> EtwDelivery(11) -> EtwState(12)<br/>Exec/IPC/Session: Namespace(13) -> AlpcState(14) -> AlpcDelivered(15) · WnfTable(16) · Job(17)<br/>-> Sessions(18) -> SessionImages(19) -> SessionImageVa(20) · SysDll(21) · RegionHeaps(22) -> HeapBacking(23)<br/>Memory/Handles: AddressSpaceSwap(24) -> AddressSpace(25) -> SessionViews(26) -> Pagefiles(27) · HandleTable(28)<br/>Leaf Passive: ShadowTables(29) · AtomTable(30) · DevApiNotify(31) · ThreadName(32) · CcBcb(33) · FsRtlContext(34) · GenericCallDpc(35) · Firmware(36) · LdrState(37)"]
     B1["Band 1 (Ranks 10–56, DISPATCH_LEVEL)<br/>Dispatcher: QueueAttach(10) -> DispatcherObject(11) [ObjectLock]<br/>Ordered pairs/chains: ThreadIrps(20) -> FileIrps(21) · TmRegistry(22) -> TmFreeze(23) -> TmManager(24) -> TmResourceManager(25) -> TmTransaction(26) -> TmEnlistment(27)<br/>· PnpNotifyRegistrations(28) -> PnpNotifyQueue(29) · WaitCompletion(30) · FsRtlLock(31)<br/>Non-nesting leaf tier: TableLeaf(40) (orthogonal subsystem tables; two TableLeaf locks NEVER nest)<br/>Inner infra: WorkerFactory(49) · Vpb(50) -> IoDatabase(51) · IoCompletion(52) · Mappings(53) -> MappingsReserved(54) -> IoRanges(55) · Iommu(56)"]
     B2["Band 2 (Ranks 100–120, DISPATCH_LEVEL)<br/>Memory & Cache core:<br/>Pool(100) -> CcMaster(101) -> CcVacbs(102) -> CcDirty(103) -> AddressSpace(110) -> FrameCache(119) -> Pfn(120)"]
-    B3["Band 3 (Ranks 200–236, DISPATCH_LEVEL)<br/>Scheduler & Low-level Kernel:<br/>Ipi(200) -> WorkQueue(210) -> Entropy(211) -> InterruptConnect(212) -> PiGraph(214) -> PushLock(215) -> PushLockAddr(216) -> Apc(217)<br/>-> Uuid(218) -> InterruptRouting(219) -> Callbacks(220) -> GicPrivate(221) -> Ready(222) -> TimerTable(230)<br/>-> Descriptors(232) -> Silo(233) -> Impersonation(234) -> ObjectHeader(235) -> MutantList(236)"]
-    B4["Band 4 (Ranks 238–250, HIGH_LEVEL)<br/>Innermost / Any-IRQL:<br/>PciConfig(238) -> WheaSources(239) -> DpcQueue(240) -> Clock(241) -> BugCheckCallbacks(242) -> Modules(245) -> Console(250)"]
+    B3["Band 3 (Ranks 200–236, DISPATCH_LEVEL)<br/>Scheduler & Low-level Kernel:<br/>Ipi(200) -> WorkQueue(210) -> Entropy(211) -> InterruptConnect(212) -> InterruptHandlers(213) -> PiGraph(214) -> PushLock(215) -> PushLockAddr(216) -> Apc(217)<br/>-> Uuid(218) -> InterruptRouting(219) -> Callbacks(220) -> GicPrivate(221) -> Ready(222) -> TimerTable(230)<br/>-> Descriptors(232) -> Silo(233) -> Impersonation(234) -> ObjectHeader(235) -> MutantList(236)"]
+    B4["Band 4 (Ranks 238–250, HIGH_LEVEL)<br/>Innermost / Any-IRQL:<br/>PciConfig(238) -> WheaSources(239) -> DpcQueue(240) -> Clock(241) -> BugCheckCallbacks(242) -> TlbAsid(243) -> Modules(245) -> Console(250)"]
 
     P --> B1 --> B2 --> B3 --> B4
 ```
@@ -94,11 +94,12 @@ flowchart TB
      byte-range lock records (`FsRtlLock (31)`) sit outer to `TableLeaf (40)`.
 3. **Memory and cache core (Band 2):**
    - Band 1 tables hold heap containers, so `Pool (100)` ranks inner to Band 1.
-   - `Pool (100)` (16 per-CPU small-block shards, `LARGE_POOL`, and
-     `PAGING_RESERVE`, never nesting two `Rank::Pool` locks) and `AddressSpace
-     (110)` each take `FrameCache (119)` or `Pfn (120)`, never each other.
-     Per-CPU frame magazines (`FrameCache (119)`) drop their lock before
-     refilling from or spilling to `Pfn (120)`.
+   - `Pool (100)` (16 per-CPU small-block shards, 16 VA-hashed `LARGE_SHARDS`,
+     4+4 `EXEC_POOL` shards, and `PAGING_RESERVE`, never nesting two
+     `Rank::Pool` locks) and `AddressSpace (110)` each take `FrameCache (119)`
+     or `Pfn (120)`, never each other. Per-CPU frame magazines
+     (`FrameCache (119)`) drop their lock before refilling from or spilling to
+     `Pfn (120)`.
    - `CcMaster (101)` -> `CcVacbs (102)` -> `CcDirty (103)` -> `AddressSpace
      (110)` -> `Pfn (120)`. Because `Cc*` sit inner to `Pool (100)`, no pool
      allocation or freeing `Drop` runs under `CcMaster`/`CcVacbs`/`CcDirty`.
@@ -301,8 +302,10 @@ magazine without passing through `PfnDb::kernel_free`'s deferred-free check:
 ### Pool Arena Directory
 
 Small-block arenas (`512 KiB`) are owned by one of 16 cache-padded `SHARDS`
-and published into a wait-free lookup directory (`ARENA_BASES` /
-`ARENA_SHARDS`) so cross-CPU frees lock only the owning shard:
+(and executable RWX arenas by 4 `EXEC_SHARDS`) and published into wait-free
+lookup directories (`ARENA_BASES`/`ARENA_SHARDS` and
+`EXEC_ARENA_BASES`/`EXEC_ARENA_SHARDS`) so cross-CPU frees lock only the
+owning shard:
 
 - After inserting a new arena into `SHARDS[idx]`, `register_arena` claims a
   slot via `ARENA_CLAIM.fetch_add(1, Relaxed)`, stores `ARENA_SHARDS[slot]`

@@ -1161,3 +1161,55 @@ pub(crate) fn wait_for_debug_event(
     state_change.probe_write(super::debug::STATE_CHANGE_SIZE, 8)?;
     super::debug::wait(rq, debug_handle, alertable != 0, timeout)
 }
+
+/// `NtSetTimerResolution`: request (`set_resolution != 0`) or release
+/// (`set_resolution == 0`) the calling process's single timer-resolution
+/// request and write the resulting active system resolution to `current_time`.
+pub(crate) fn set_timer_resolution(
+    _rq: &Requestor<'_>,
+    desired_time: u32,
+    set_resolution: u8,
+    current_time: UserOut<'_, u32>,
+) -> NtResult {
+    let enabling = set_resolution != 0;
+    let res = super::process::with_active_address_space(|proc| {
+        let mut cfg = proc.config.lock();
+        let old_token = cfg.timer_resolution;
+        match crate::kcore::time::update_process_timer_resolution(
+            &mut cfg.timer_resolution,
+            desired_time,
+            enabling,
+        ) {
+            Ok((prev, active)) => Ok((prev, active, old_token)),
+            Err(crate::lib::kcore::clock::ResolutionNotSet) => {
+                Err(nk_ntabi::nt_err!(STATUS_TIMER_RESOLUTION_NOT_SET))
+            }
+        }
+    })
+    .unwrap_or(Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER)))?;
+
+    let (prev, active, old_token) = res;
+    if let Err(err) = current_time.write(active) {
+        // Restore the process's prior timer-resolution ownership on write fault
+        // so a bad user pointer cannot leak or silently drop a request.
+        super::process::with_active_address_space(|proc| {
+            let mut cfg = proc.config.lock();
+            if old_token.is_set() {
+                if let Some(prev_res) = old_token.exact_resolution() {
+                    let _restored = crate::kcore::time::update_process_timer_resolution(
+                        &mut cfg.timer_resolution,
+                        prev_res,
+                        true,
+                    );
+                }
+            } else {
+                crate::kcore::time::release_process_timer_resolution(&mut cfg.timer_resolution);
+            }
+        });
+        return Err(err);
+    }
+    if enabling {
+        crate::kcore::time::nudge_clock_tightened(prev, active);
+    }
+    Ok(NtSuccess::SUCCESS)
+}

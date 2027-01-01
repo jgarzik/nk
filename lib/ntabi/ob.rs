@@ -9,8 +9,8 @@ use core::ffi::c_void;
 use core::sync::atomic::{AtomicI64, AtomicPtr, AtomicU8, AtomicU32, AtomicUsize};
 
 /// `OBJECT_HEADER`, up to where the object itself (`Body`) begins. The
-/// x86-64 layout is checked against the public symbols of the pinned
-/// kernel build (`pdb.rs`).
+/// x86-64 layout is checked against Windows 10 19041/19045 public PDB symbols
+/// (`lib/ntabi/pdb.rs`).
 #[repr(C)]
 pub struct OBJECT_HEADER {
     /// Atomic kernel reference count (`ObfReferenceObject` / `ObfDereferenceObject`).
