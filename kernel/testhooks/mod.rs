@@ -468,3 +468,13 @@ pub(crate) fn pfn_has_write_in_progress(pa: crate::memory::Pa) -> bool {
         .get(pa.pfn())
         .has(crate::lib::memory::pfn::flag::WRITE_IN_PROGRESS)
 }
+
+/// Cumulative count of remote TLB shootdown IPIs sent through per-CPU mailboxes.
+pub(crate) fn remote_tlb_ipi_count() -> u64 {
+    crate::kcore::ipi::remote_tlb_ipi_count()
+}
+
+/// Cumulative count of x86-64 `CR4.PGE` global TLB flushes (`0` on arm64).
+pub(crate) fn global_pge_flush_count() -> u64 {
+    crate::arch::global_pge_flush_count()
+}

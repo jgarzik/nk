@@ -1692,7 +1692,7 @@ pub(super) fn unmap_vad_ptes(
     let do_flush = flush_tlb && !inner.root().is_zero();
 
     if matches!(user_sec, Some(UserSection::PhysicalMemory)) {
-        let mut tlb = super::TlbBatch::conditional(do_flush);
+        let mut tlb = super::TlbBatch::for_space_conditional(inner.root(), do_flush);
         inner.clear_range(vad.start, vad.end, |va, old| {
             if arch_pt.present(old) {
                 tlb.note_page(va);
@@ -1711,7 +1711,7 @@ pub(super) fn unmap_vad_ptes(
     let mut batch = [(0u64, Pa::ZERO, false); 64];
     let mut batch_len = 0usize;
     let mut freed_private = 0u64;
-    let mut tlb = super::TlbBatch::conditional(do_flush);
+    let mut tlb = super::TlbBatch::for_space_conditional(inner.root(), do_flush);
 
     let flush_and_release = |batch: &[(u64, Pa, bool)],
                              len: &mut usize,
@@ -3046,7 +3046,7 @@ pub(super) fn flush_virtual_memory_core(
                 // Transfer hardware dirty bits to PFN database and atomically clear
                 // the hardware dirty bit without racing against Accessed updates.
                 let arch_pt = arch::pt_arch();
-                let mut tlb = super::TlbBatch::new();
+                let mut tlb = super::TlbBatch::for_space(inner.root());
                 inner.walk_ptes(start, end, |va, slot| {
                     let pte = slot.load(Ordering::Relaxed);
                     if arch_pt.present(pte) && arch_pt.dirty(pte) {

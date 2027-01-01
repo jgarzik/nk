@@ -7477,7 +7477,185 @@ fn mm_audit() -> Result<(), &'static str> {
         }
         crate::io::exports::IoFreeIrp(wait_irp);
     }
-    fsrtl_res
+    fsrtl_res?;
+
+    // Audit Finding 4: Per-space TLB shootdowns skip remote IPIs when only one
+    // CPU (or zero CPUs) is active in an `AddressSpace`, shoot down peers when
+    // another CPU is actively running that space, and keep 64-page (256 KiB)
+    // kernel cache-view unmaps from toggling `CR4.PGE`.
+    {
+        use crate::kcore::{smp, thread};
+        use crate::process::process;
+        use crate::syscall::zw;
+        use nk_ntabi::status::STATUS_SUCCESS;
+
+        const MEM_COMMIT: u32 = 0x1000;
+        const MEM_RESERVE: u32 = 0x2000;
+        const MEM_RELEASE: u32 = 0x8000;
+        const PAGE_NOACCESS: u32 = 0x01;
+        const PAGE_READONLY: u32 = 0x02;
+        const PAGE_READWRITE: u32 = 0x04;
+
+        // 1. 64-page (256 KiB) kernel VA range flush must NOT toggle CR4.PGE.
+        let pge_before = crate::testhooks::global_pge_flush_count();
+        crate::arch::flush_tlb_range(0xFFFF_F800_0000_0000, 64);
+        if crate::testhooks::global_pge_flush_count() != pge_before {
+            return Err("64-page kernel TLB flush unexpectedly toggled CR4.PGE");
+        }
+
+        // 2. Single-CPU user `AddressSpace` edits must send ZERO remote TLB IPIs.
+        let proc_ref = process::create_minimal(b"tlbscope", process::system_ref(), false)
+            .map_err(|_| "tlb-audit: create_minimal failed")?;
+        let proc_ptr = proc_ref.as_ptr();
+        let space = proc_ref.space().ok_or("tlb-audit: process has no space")?;
+        let root = space.root();
+
+        let single_res: Result<(), &'static str> =
+            process::with_attached_process(&proc_ref, |_| {
+                let cur = (-1isize) as *mut c_void;
+                let mut base: *mut c_void = core::ptr::null_mut();
+                let mut size: usize = 4 * crate::memory::PAGE_SIZE;
+                // SAFETY: allocate private user pages in `tlbscope`.
+                let st_a = unsafe {
+                    zw::ZwAllocateVirtualMemory(
+                        nk_ntabi::ob::Handle::from_raw(cur),
+                        &raw mut base,
+                        0,
+                        &raw mut size,
+                        MEM_RESERVE | MEM_COMMIT,
+                        PAGE_READWRITE,
+                    )
+                };
+                if st_a != STATUS_SUCCESS || base.is_null() {
+                    return Err("tlb-audit: ZwAllocateVirtualMemory failed");
+                }
+                let marker = 0xDEAD_BEEF_CAFE_BABEu64;
+                let mut wr = 0usize;
+                // SAFETY: fault page 0 in `tlbscope`.
+                let _ = unsafe {
+                    zw::ZwWriteVirtualMemory(
+                        nk_ntabi::ob::Handle::from_raw(cur),
+                        base,
+                        (&raw const marker).cast(),
+                        8,
+                        &raw mut wr,
+                    )
+                };
+                // Measure remote TLB IPIs across `flush_tlb_range_in(root, ...)` while
+                // ONLY our CPU is attached to `tlbscope` (none of the other CPUs are).
+                let ipis_before = crate::testhooks::remote_tlb_ipi_count();
+                let mut old_p = 0u32;
+                let mut pbase = base;
+                let mut psize = crate::memory::PAGE_SIZE;
+                // SAFETY: protect page 0 from RW -> RO in single-CPU space.
+                let st_p = unsafe {
+                    zw::ZwProtectVirtualMemory(
+                        nk_ntabi::ob::Handle::from_raw(cur),
+                        &raw mut pbase,
+                        &raw mut psize,
+                        PAGE_READONLY,
+                        &raw mut old_p,
+                    )
+                };
+                let ipis_after = crate::testhooks::remote_tlb_ipi_count();
+                if st_p != STATUS_SUCCESS {
+                    return Err("tlb-audit: ZwProtectVirtualMemory failed");
+                }
+                if ipis_after != ipis_before {
+                    return Err("tlb-audit: single-CPU user space issued remote TLB IPIs");
+                }
+                // Verify inactive space vs SMP peer CPU running in `tlbscope`.
+                if smp::online_count() >= 2 {
+                    struct PeerCtx {
+                        proc_ptr: *mut process::Process,
+                        ready: AtomicBool,
+                        stop: AtomicBool,
+                    }
+                    fn peer_runner(arg: usize) {
+                        // SAFETY: `arg` points to stack-pinned `PeerCtx` live until join.
+                        let ctx = unsafe { &*(arg as *const PeerCtx) };
+                        // SAFETY: `proc_ptr` is kept live by `proc_ref` until join.
+                        let proc_r = unsafe { &*ctx.proc_ptr };
+                        process::with_attached_process(proc_r, |_| {
+                            ctx.ready.store(true, Ordering::Release);
+                            while !ctx.stop.load(Ordering::Acquire) {
+                                core::hint::spin_loop();
+                            }
+                        });
+                    }
+                    let me_cpu = crate::kcore::pcr::current_processor() as usize;
+                    let other_cpu = smp::online_set()
+                        .without(me_cpu)
+                        .iter()
+                        .next()
+                        .unwrap_or(me_cpu);
+                    let pctx = PeerCtx {
+                        proc_ptr,
+                        ready: AtomicBool::new(false),
+                        stop: AtomicBool::new(false),
+                    };
+                    let before_th = thread::count();
+                    if thread::create_on_cpu(
+                        peer_runner,
+                        (&raw const pctx).addr(),
+                        thread::NORMAL_PRIORITY,
+                        other_cpu,
+                    )
+                    .is_ok()
+                    {
+                        while !pctx.ready.load(Ordering::Acquire) {
+                            thread::yield_now();
+                        }
+                        let ipis_smp_before = crate::testhooks::remote_tlb_ipi_count();
+                        let mut pbase2 = base;
+                        let mut psize2 = crate::memory::PAGE_SIZE;
+                        let mut old_p2 = 0u32;
+                        // SAFETY: protect page 0 to PAGE_NOACCESS while peer CPU runs `tlbscope`.
+                        let st_p2 = unsafe {
+                            zw::ZwProtectVirtualMemory(
+                                nk_ntabi::ob::Handle::from_raw(cur),
+                                &raw mut pbase2,
+                                &raw mut psize2,
+                                PAGE_NOACCESS,
+                                &raw mut old_p2,
+                            )
+                        };
+                        let ipis_smp_after = crate::testhooks::remote_tlb_ipi_count();
+                        pctx.stop.store(true, Ordering::Release);
+                        while thread::count() != before_th {
+                            thread::yield_now();
+                        }
+                        if st_p2 != STATUS_SUCCESS {
+                            return Err("tlb-audit: SMP ZwProtectVirtualMemory failed");
+                        }
+                        // On x86-64 (software IPIs), peer CPU must receive >= 1 remote TLB IPI.
+                        #[cfg(target_arch = "x86_64")]
+                        if ipis_smp_after <= ipis_smp_before {
+                            return Err(
+                                "tlb-audit: active peer CPU did not receive TLB shootdown IPI",
+                            );
+                        }
+                        #[cfg(not(target_arch = "x86_64"))]
+                        let _ = (ipis_smp_before, ipis_smp_after);
+                    }
+                }
+                let _ = root;
+                let mut fsz = 0usize;
+                // SAFETY: release private allocation.
+                let _ = unsafe {
+                    zw::ZwFreeVirtualMemory(
+                        nk_ntabi::ob::Handle::from_raw(cur),
+                        &raw mut base,
+                        &raw mut fsz,
+                        MEM_RELEASE,
+                    )
+                };
+                Ok(())
+            });
+        drop(proc_ref);
+        single_res?;
+    }
+    Ok(())
 }
 
 /// Regression test for Commit 6.

@@ -772,24 +772,43 @@ fn write_direct_u64(base: Pa, index: usize, value: u64) {
 pub(crate) struct TlbBatch {
     lo: u64,
     hi: u64,
+    root: Option<Pa>,
     enabled: bool,
 }
 
 impl TlbBatch {
-    /// Create an enabled TLB shootdown batch.
+    /// Create an enabled global (all-CPU) TLB shootdown batch for kernel VAs.
     #[inline]
     pub(crate) const fn new() -> Self {
         Self::conditional(true)
     }
 
-    /// Create a TLB shootdown batch that only flushes when `enabled` is true
-    /// (for address-space teardown paths where no processor is active in the
-    /// space).
+    /// Create an enabled per-address-space TLB shootdown batch targeting only
+    /// processors currently running `root`.
+    #[inline]
+    pub(crate) const fn for_space(root: Pa) -> Self {
+        Self::for_space_conditional(root, true)
+    }
+
+    /// Create a per-address-space TLB shootdown batch that only flushes when
+    /// `enabled` is true.
+    #[inline]
+    pub(crate) const fn for_space_conditional(root: Pa, enabled: bool) -> Self {
+        Self {
+            lo: u64::MAX,
+            hi: 0,
+            root: Some(root),
+            enabled,
+        }
+    }
+
+    /// Create a TLB shootdown batch that only flushes when `enabled` is true.
     #[inline]
     pub(crate) const fn conditional(enabled: bool) -> Self {
         Self {
             lo: u64::MAX,
             hi: 0,
+            root: None,
             enabled,
         }
     }
@@ -807,7 +826,10 @@ impl TlbBatch {
     pub(crate) fn flush(&mut self) {
         if self.enabled && self.hi > self.lo {
             let pages = crate::rt::usize_from_u64((self.hi - self.lo) / PAGE_SIZE as u64);
-            crate::arch::flush_tlb_range(self.lo, pages);
+            match self.root {
+                Some(root) => crate::arch::flush_tlb_range_in(root, self.lo, pages),
+                None => crate::arch::flush_tlb_range(self.lo, pages),
+            }
         }
         self.lo = u64::MAX;
         self.hi = 0;

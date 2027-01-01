@@ -102,7 +102,7 @@ fn trim_space(space: &AddressSpace, target_pages: usize, force_hot: bool) -> (us
     }
     let mut trimmed = 0usize;
     let mut dirtied_any = false;
-    let mut tlb = super::TlbBatch::new();
+    let mut tlb = super::TlbBatch::for_space(inner.root());
     let mut batch = [EvictEntry {
         ca: None,
         page_idx: 0,
@@ -261,7 +261,7 @@ pub(crate) fn swap_out_space(space: &AddressSpace, target_pages: usize, force_ho
                 if inner.torn_down {
                     break;
                 }
-                let mut tlb = super::TlbBatch::new();
+                let mut tlb = super::TlbBatch::for_space(inner.root());
                 let mut dirty_ww = [(0u64, 0u64); pagefile::SWAP_WRITE_CLUSTER];
                 let mut n_dirty_ww = 0usize;
 

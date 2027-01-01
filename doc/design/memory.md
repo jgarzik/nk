@@ -76,14 +76,21 @@ Later user fault (memory::vm)
   then allocation-free permission flip + batched TLB shootdown) to mark
   `ZERO_FRAME`, non-writable driver/session-image pages, and wiped boot
   entropy RO+NX, restoring RW+NX before freeing frames on unload.
-- **TLB shootdowns, BBM, and I-cache:** Above 32 pages, TLB invalidation
-  switches to a full flush (`CR3` reload / `CR4.PGE` toggle on x86-64;
-  `tlbi vmalle1is` on arm64) so sparse multi-VAD trims never stall in
-  per-page loops. Multi-page PTE sweeps batch shootdowns in RAII `TlbBatch`
-  guards, and dynamic kernel mappings travel in RAII `KernelMapping` owners.
-  On arm64, live PTE changes use break-before-make (clear, `tlbi`, write),
-  software aging clears the access flag, and executable installs synchronize
-  I/D caches at `CTR_EL0.DminLine` stride.
+- **TLB shootdowns, BBM, and I-cache:** User-space shootdowns target only the
+  processors currently executing in (or transitioning through) that
+  `AddressSpace`'s page-table root via lock-free per-CPU `ACTIVE_ROOTS`
+  tracking and lock-free per-CPU shootdown mailboxes (`TLB_INBOX` / `TLB_REQ`
+  in `kernel/kcore/ipi.rs`), bypassing the global `CALL` lock so disjoint
+  address spaces shoot down in parallel and single-CPU or inactive spaces
+  issue zero remote IPIs. Above 32 user pages, invalidation switches to a full
+  non-global flush (`CR3` reload on x86-64; `tlbi vmalle1[is]` on arm64);
+  kernel global flushes (`CR4.PGE` toggle on x86-64) stay targeted up to 128
+  pages so 64-page (256 KiB) cache-view unmaps preserve global kernel TLB
+  entries. Multi-page PTE sweeps batch shootdowns in RAII `TlbBatch` guards,
+  and dynamic kernel mappings travel in RAII `KernelMapping` owners. On arm64,
+  live PTE changes use break-before-make (clear, `tlbi`, write), software
+  aging clears the access flag, and executable installs synchronize I/D caches
+  at `CTR_EL0.DminLine` stride.
 - **Encapsulated VAD tree and mapped-view teardown:** Structural VAD edits go
   through `AddressSpaceInner` methods that maintain the `VadKind::Mapped` /
   `mapped_sections` bijection. Detaching a mapped view clears and shoots down

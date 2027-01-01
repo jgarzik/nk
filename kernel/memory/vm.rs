@@ -733,7 +733,8 @@ fn allocate_vm(
                         inner.uncharge_commit(to_charge.saturating_sub(newly_committed));
                         inner.add_vad_committed_pages(start, newly_committed);
                         if flushed && va > start {
-                            arch::flush_tlb_range(
+                            arch::flush_tlb_range_in(
+                                inner.root(),
                                 start,
                                 crate::rt::usize_from_u64((va - start) / PAGE_SIZE as u64),
                             );
@@ -749,7 +750,8 @@ fn allocate_vm(
                             inner.uncharge_commit(to_charge.saturating_sub(newly_committed));
                             inner.add_vad_committed_pages(start, newly_committed);
                             if flushed && va > start {
-                                arch::flush_tlb_range(
+                                arch::flush_tlb_range_in(
+                                    inner.root(),
                                     start,
                                     crate::rt::usize_from_u64((va - start) / PAGE_SIZE as u64),
                                 );
@@ -765,7 +767,8 @@ fn allocate_vm(
             }
             inner.add_vad_committed_pages(start, newly_committed);
             if flushed {
-                arch::flush_tlb_range(
+                arch::flush_tlb_range_in(
+                    inner.root(),
                     start,
                     crate::rt::usize_from_u64((end - start) / PAGE_SIZE as u64),
                 );
@@ -952,7 +955,7 @@ fn decommit_private_range(
     let mut already_decommitted = 0u64;
     let mut batch = [Pa::ZERO; 64];
     let mut batch_len = 0usize;
-    let mut tlb = super::TlbBatch::new();
+    let mut tlb = super::TlbBatch::for_space(inner.root());
 
     let flush_and_free = |batch: &[Pa], batch_len: &mut usize, tlb: &mut super::TlbBatch| {
         tlb.flush();
@@ -1260,7 +1263,8 @@ pub(super) fn protect_virtual_memory_core(
             Ok(v) => v,
             Err(st) => {
                 if flushed && va > start {
-                    arch::flush_tlb_range(
+                    arch::flush_tlb_range_in(
+                        inner.root(),
                         start,
                         crate::rt::usize_from_u64((va - start) / PAGE_SIZE as u64),
                     );
@@ -1275,7 +1279,8 @@ pub(super) fn protect_virtual_memory_core(
         va += PAGE_SIZE as u64;
     }
     if flushed {
-        arch::flush_tlb_range(
+        arch::flush_tlb_range_in(
+            inner.root(),
             start,
             crate::rt::usize_from_u64((end - start) / PAGE_SIZE as u64),
         );
@@ -1637,7 +1642,12 @@ pub(super) fn lock_or_unlock_range_core(
 /// hardware dirty on x86-64 via atomic `fetch_and` observing its exact previous
 /// value, or transitions to `AP_RO | WW` via Break-Before-Make on arm64,
 /// `M-12`). Returns `(was_dirty, needs_tlb_flush)`.
-fn arm_write_watch_slot(slot: &core::sync::atomic::AtomicU64, va: u64, pte: u64) -> (bool, bool) {
+fn arm_write_watch_slot(
+    root: Pa,
+    slot: &core::sync::atomic::AtomicU64,
+    va: u64,
+    pte: u64,
+) -> (bool, bool) {
     use core::sync::atomic::Ordering;
     let arch_pt = arch::pt_arch();
     let armed = arch_pt.arm_write_watch(pte);
@@ -1652,7 +1662,7 @@ fn arm_write_watch_slot(slot: &core::sync::atomic::AtomicU64, va: u64, pte: u64)
     } else if arch::REQUIRES_BBM && arch_pt.present(armed) {
         let prev = slot.swap(0, Ordering::AcqRel);
         if arch_pt.present(prev) {
-            arch::flush_tlb_page(va);
+            arch::flush_tlb_page_in(root, va);
         }
         slot.store(armed, Ordering::Release);
         arch::mapping_sync();
@@ -1696,13 +1706,14 @@ pub(super) fn get_write_watch_core(
     }
     // Harvest dirty pages and, when resetting, re-arm write-watch tracking
     // across `[start, end)` using the subtree-skipping range walker (`M-02`, `M-12`).
-    let mut tlb = super::TlbBatch::new();
+    let root = inner.root();
+    let mut tlb = super::TlbBatch::for_space(root);
     let vad_start = vad.start;
     inner.walk_ptes_with_write_watch(vad_start, start, end, |va, slot, bm| {
         let pte = slot.load(core::sync::atomic::Ordering::Relaxed);
         if arch_pt.present(pte) {
             if reset {
-                let (was_dirty, need_flush) = arm_write_watch_slot(slot, va, pte);
+                let (was_dirty, need_flush) = arm_write_watch_slot(root, slot, va, pte);
                 if was_dirty && let Some(b) = bm {
                     b.mark(va);
                 }
@@ -1757,11 +1768,12 @@ pub(super) fn reset_write_watch(
     if end > vad.end || !vad.write_watch {
         return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     }
-    let mut tlb = super::TlbBatch::new();
+    let root = inner.root();
+    let mut tlb = super::TlbBatch::for_space(root);
     inner.walk_ptes(start, end, |va, slot| {
         let pte = slot.load(core::sync::atomic::Ordering::Relaxed);
         if arch_pt.present(pte) {
-            let (_, need_flush) = arm_write_watch_slot(slot, va, pte);
+            let (_, need_flush) = arm_write_watch_slot(root, slot, va, pte);
             if need_flush {
                 tlb.note_page(va);
             }
@@ -2318,7 +2330,7 @@ fn resolve_in_space(
             let disarmed = arch_pt.disarm_write_watch(raw) | arch::PTE_ACCESSED_BIT;
             let _ = inner.replace_pte_bbm(page, disarmed);
             if !arch::REQUIRES_BBM {
-                arch::flush_tlb_page(page);
+                arch::flush_tlb_page_in(inner.root(), page);
             }
             inner.record_write_watch(vad.start, page);
             return UserFault::Resolved;
@@ -2368,7 +2380,7 @@ fn resolve_in_space(
                     new_frame.into_pa();
                     super::pfn::tag_private_user(new_pfn, space.root(), page, None);
                     if !flushed {
-                        arch::flush_tlb_page(page);
+                        arch::flush_tlb_page_in(inner.root(), page);
                     }
                 }
                 None => {
@@ -2669,7 +2681,7 @@ fn resolve_in_space(
             if inner.write_pte(page, new_entry).is_err() {
                 return UserFault::InPageError(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
             }
-            arch::flush_tlb_page(page);
+            arch::flush_tlb_page_in(inner.root(), page);
             if allow_stack_growth
                 && let Some(outcome) = try_grow_user_stack(space, page, vad, inner)
             {
