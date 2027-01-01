@@ -455,7 +455,7 @@ pub(super) struct ImageBacking {
 
 impl ImageBacking {
     #[inline]
-    fn ca(&self) -> &CaRef {
+    pub(super) fn ca(&self) -> &CaRef {
         self.ca
             .as_ref()
             .expect("live ImageBacking owns ControlArea")
@@ -1004,6 +1004,23 @@ pub(crate) fn create_file_section_from_object(
                 UserSection::Image(backing, no_exec),
                 leaf_name,
             );
+        }
+        // Flush any dirty cached data-section pages to disk before reading PE
+        // headers via paging I/O so freshly written images execute immediately.
+        // SAFETY: `file` owns a live `FILE_OBJECT` whose `SectionObjectPointer`
+        // remains valid across this call.
+        let sop_ptr = unsafe { (*file_obj).SectionObjectPointer }
+            .cast::<nk_ntabi::io::SECTION_OBJECT_POINTERS>();
+        // SAFETY: `file` keeps `sop_ptr` alive across this call.
+        if let Some(sop) = unsafe { section::Sop::from_driver(sop_ptr) } {
+            let has_data = {
+                let g = pfn::lock();
+                section::control_area(&g, sop).is_some()
+            };
+            if has_data {
+                let _ =
+                    super::flush::flush_section(sop, None, Some(crate::fsrtl::acquire::CC_FLUSH));
+            }
         }
         // SAFETY: `file` owns a live `FILE_OBJECT` at PASSIVE_LEVEL; read only
         // the PE headers via paging I/O and back subsequent faults from `file`.

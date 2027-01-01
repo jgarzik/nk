@@ -597,7 +597,7 @@ pub(super) fn force_section_closed(sop: Sop) -> bool {
         let image_gone = match ica_ptr {
             None => true,
             // SAFETY: `ica_ptr` is live under `pfn::lock()`.
-            Some(ica) => section::check_image(&mut g, unsafe { &*ica }),
+            Some(ica) => section::purge_idle_image(&mut g, unsafe { &*ica }),
         };
         data_gone && image_gone
     };

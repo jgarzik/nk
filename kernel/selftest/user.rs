@@ -199,6 +199,9 @@ fn run_win32_console(r: &mut Report, _info: &BootInfo) {
 }
 
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub(in crate::selftest) use x64::synthetic_pe_image;
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 mod x64 {
     use super::{user_read_pod, user_write_pod};
     use crate::arch;
@@ -3004,7 +3007,7 @@ nk_user_stub_arm_ctx_end:
     /// `.data`, and `.reloc` with one `DIR64` relocation at RVA `0x2000`) to test
     /// `SEC_IMAGE` preferred-base mapping, relocation (`STATUS_IMAGE_NOT_AT_BASE`),
     /// and `.data` CoW isolation.
-    fn synthetic_pe_image(preferred_base: u64) -> alloc::vec::Vec<u8> {
+    pub(in crate::selftest) fn synthetic_pe_image(preferred_base: u64) -> alloc::vec::Vec<u8> {
         let mut img = alloc::vec![0u8; 0x2000];
         let put16 = |b: &mut [u8], o: usize, v: u16| b[o..o + 2].copy_from_slice(&v.to_le_bytes());
         let put32 = |b: &mut [u8], o: usize, v: u32| b[o..o + 4].copy_from_slice(&v.to_le_bytes());

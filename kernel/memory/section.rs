@@ -370,6 +370,9 @@ pub(crate) struct ControlArea {
     pub locked_pages: LockedCell<u64, PfnLock>,
     pub flushes: LockedCell<u64, PfnLock>,
     pub flags: LockedCell<u32, PfnLock>,
+    /// Owning `ImageControlArea` when this standalone control area backs a
+    /// file-backed `SEC_IMAGE`, cleared under `PfnLock` before reaping the ICA.
+    image_ca: LockedCell<*mut ImageControlArea, PfnLock>,
     next: LockedCell<*mut ControlArea, PfnLock>,
 }
 
@@ -581,6 +584,7 @@ pub(super) fn create_backing_control_area(
             flushes: LockedCell::new(0),
             locked_pages: LockedCell::new(1),
             flags: LockedCell::new(flags | flag::NO_MODIFIED_WRITING),
+            image_ca: LockedCell::new(core::ptr::null_mut()),
             next: LockedCell::new(core::ptr::null_mut()),
         },
     )?;
@@ -939,6 +943,7 @@ pub(super) fn attach_image_section(
             ica.section_refs.set(&mut g, 1);
             ica.mapped_views.set(&mut g, 0);
             ica.flags.set(&mut g, flag::IMAGE);
+            ica.backing.ca().as_ref().image_ca.set(&mut g, fresh);
             // SAFETY: `sop` is live and `ImageSectionObject` is guarded by `pfn::PFN`.
             unsafe { (*sop.as_ptr()).ImageSectionObject = fresh.cast() };
             (AreaRef(fresh_nn), backing, None, None)
@@ -1017,17 +1022,24 @@ pub(crate) fn image_control_area(_: &Guard, sop: Sop) -> Option<&ImageControlAre
     unsafe { ica_ptr.as_ref() }
 }
 
-/// Check if an `ImageControlArea` is idle (`section_refs == 0 && mapped_views == 0`)
-/// and schedule it for reaping. Returns `true` if `BEING_DELETED` is set.
+/// Check if an `ImageControlArea` is idle (`section_refs == 0 &&
+/// mapped_views == 0 && backing.ca().pfn_refs == 0`) and schedule it for
+/// reaping. Keeping an idle ICA alive while `pfn_refs > 0` retains `SEC_IMAGE`
+/// prototype frames on `Location::Standby` across last unmap so subsequent
+/// launches soft-fault from RAM. Returns `true` if `BEING_DELETED` is set.
 pub(crate) fn check_image(g: &mut Guard, ica: &ImageControlArea) -> bool {
-    let idle = ica.section_refs.read(g) == 0 && ica.mapped_views.read(g) == 0;
     if ica.flags.read(g) & flag::BEING_DELETED != 0 {
         return true;
     }
+    let backing_ca = ica.backing.ca().as_ref();
+    let idle = ica.section_refs.read(g) == 0
+        && ica.mapped_views.read(g) == 0
+        && backing_ca.pfn_refs.read(g) == 0;
     if !idle {
         return false;
     }
     ica.flags.update(g, |f| f | flag::BEING_DELETED);
+    backing_ca.image_ca.set(g, core::ptr::null_mut());
     let me = core::ptr::from_ref(ica).cast_mut();
     let sop = ica.sop.as_ptr();
     // SAFETY: `ica.sop` lives as long as `ica.file`; `ImageSectionObject` is guarded by `pfn::PFN`.
@@ -1037,6 +1049,74 @@ pub(crate) fn check_image(g: &mut Guard, ica: &ImageControlArea) -> bool {
     }
     push(g, &REAP_IMAGE_CONTROL_AREAS, ica);
     true
+}
+
+/// Purge all unmapped `Standby` prototype pages of an idle `ImageControlArea`
+/// and schedule it for reaping (`MmFlushImageSection` / `MmForceSectionClosed`).
+/// Returns `false` without mutating state if the image has active views,
+/// section references, or in-flight/pinned prototype pages.
+pub(crate) fn purge_idle_image(g: &mut Guard, ica: &ImageControlArea) -> bool {
+    use crate::lib::memory::pfn::{Location, flag as pfn_flag};
+    if ica.flags.read(g) & flag::BEING_DELETED != 0 {
+        return true;
+    }
+    if ica.mapped_views.read(g) != 0 || ica.section_refs.read(g) != 0 {
+        return false;
+    }
+    let ca = ica.backing.ca().as_ref();
+    let dir_len = ca.dir_len.read(g);
+    // Refuse before mutating anything if a concurrent prefetcher holds a frame.
+    for idx in 0..dir_len {
+        let ss_ptr = ca.subsection(g, idx);
+        // SAFETY: a subsection in `ca`'s directory is live under `g`.
+        let Some(ss) = (unsafe { ss_ptr.as_ref() }) else {
+            continue;
+        };
+        for proto in &ss.protos {
+            match Proto::decode(proto.read(g)) {
+                Proto::Valid(_) => return false,
+                Proto::Transition(frame) => {
+                    let e = pfn::frames(g).db.get(frame);
+                    if e.has(pfn_flag::READ_IN_PROGRESS | pfn_flag::WRITE_IN_PROGRESS)
+                        || e.ref_count() != 0
+                        || e.share_count() != 0
+                    {
+                        return false;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    ca.flushes.update(g, |f| f + 1);
+    for idx in 0..dir_len {
+        let ss_ptr = ca.subsection(g, idx);
+        // SAFETY: a subsection in `ca`'s directory is live under `g`.
+        let Some(ss) = (unsafe { ss_ptr.as_ref() }) else {
+            continue;
+        };
+        ss.views.update(g, |v| v + 1);
+        for proto in &ss.protos {
+            let Proto::Transition(frame) = Proto::decode(proto.read(g)) else {
+                continue;
+            };
+            let loc = pfn::frames(g).db.get(frame).location();
+            let listed = matches!(
+                loc,
+                Location::Standby | Location::Modified | Location::ModifiedNoWrite | Location::Bad
+            );
+            if listed && let Ok((_, orig)) = pfn::frames(g).db.release(frame) {
+                proto.set(g, orig);
+                pfn::give_back_released(g, frame);
+                page_left(g, ss);
+            }
+        }
+        ss.views.update(g, |v| v - 1);
+        unused_subsection(g, ss);
+    }
+    ca.flushes.update(g, |f| f - 1);
+    let _ = check(g, ca);
+    check_image(g, ica)
 }
 
 /// Current byte size of a live `Section` object.
@@ -1184,7 +1264,13 @@ pub(crate) fn page_left(g: &mut Guard, ss: &Subsection) {
     let ca = unsafe { &*ss.ca };
     ca.pfn_refs.update(g, |r| r - 1);
     unused_subsection(g, ss);
+    let ica_ptr = ca.image_ca.read(g);
     check(g, ca);
+    if !ica_ptr.is_null() {
+        // SAFETY: `ca.image_ca` is cleared under `pfn::lock()` before `ica` is
+        // queued for reaping, so any non-null pointer is live under `g`.
+        let _ = check_image(g, unsafe { &*ica_ptr });
+    }
 }
 
 /// Put `ss` on the list to free if nothing maps it, none of its pages is in

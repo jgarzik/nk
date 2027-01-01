@@ -1637,6 +1637,200 @@ fn pagefile_proof() -> Result<(), &'static str> {
             }
             memory::pfn::check()?;
         }
+
+        // Round 6: File-backed `SEC_IMAGE` retains prototype pages on `Standby`
+        // across last unmap + section close so a relaunch soft-faults the exact
+        // same physical frame from RAM, while file deletion (`MmFlushImageSection`)
+        // purges and reaps the idle image control area cleanly.
+        {
+            use crate::lib::memory::pfn::Location;
+            use crate::lib::memory::protect::PAGE_EXECUTE_READ;
+            use nk_ntabi::mm::{SEC_IMAGE, SECTION_ALL_ACCESS, VIEW_UNMAP};
+
+            const IMG_PATH: &str = "\\??\\C:\\IMGCACHE.EXE";
+            const PREF_BASE: u64 = 0x0000_0001_4200_0000;
+            let pe_bytes = super::user::synthetic_pe_image(PREF_BASE);
+            let h_wr = open_rw(IMG_PATH, 5 /* FILE_OVERWRITE_IF */)?;
+            let write_res = file::write(h_wr, &pe_bytes);
+            file::close(h_wr);
+            if write_res.is_err() {
+                return Err("img-standby: failed to write synthetic PE image");
+            }
+
+            let open_exec = || -> Result<u64, &'static str> {
+                file::open(&OpenRequest {
+                    desired_access: 0x0012_00A9, // FILE_GENERIC_READ | FILE_GENERIC_EXECUTE
+                    share_access: SHARE_READ_WRITE,
+                    disposition: 1, // FILE_OPEN
+                    ..OpenRequest::new(IMG_PATH)
+                })
+                .map(|(h, _)| h)
+                .map_err(|_| "img-standby: open for SEC_IMAGE failed")
+            };
+
+            let cleanup_file = || {
+                if let Ok(h_del) = open_rw(IMG_PATH, 1 /* FILE_OPEN */) {
+                    let _ = file::set_information(h_del, FILE_DISPOSITION_INFORMATION, &[1]).ok();
+                    file::close(h_del);
+                }
+            };
+
+            // Pass 1: open -> create SEC_IMAGE -> map -> fault `.text` -> unmap -> close.
+            let h_f1 = open_exec()?;
+            let mut sec1 = nk_ntabi::ob::Handle::NULL;
+            // SAFETY: kernel-mode ZwCreateSection on live file handle.
+            let st_s1 = unsafe {
+                zw::ZwCreateSection(
+                    &raw mut sec1,
+                    SECTION_ALL_ACCESS,
+                    core::ptr::null(),
+                    core::ptr::null(),
+                    PAGE_EXECUTE_READ,
+                    SEC_IMAGE,
+                    nk_ntabi::ob::Handle::from_u64(h_f1),
+                )
+            };
+            file::close(h_f1);
+            if st_s1 != STATUS_SUCCESS || sec1.is_null() {
+                kprintln!("img-standby: pass 1 ZwCreateSection failed: {st_s1:#x}");
+                cleanup_file();
+                return Err("img-standby: ZwCreateSection(SEC_IMAGE) pass 1 failed");
+            }
+            let mut base1: *mut c_void = core::ptr::null_mut();
+            let mut vsz1 = 0usize;
+            // SAFETY: map preferred-base SEC_IMAGE view.
+            let st_m1 = unsafe {
+                zw::ZwMapViewOfSection(
+                    sec1,
+                    nk_ntabi::ob::Handle::from_raw(cur),
+                    &raw mut base1,
+                    0,
+                    0,
+                    core::ptr::null_mut(),
+                    &raw mut vsz1,
+                    VIEW_UNMAP,
+                    0,
+                    PAGE_EXECUTE_READ,
+                )
+            };
+            if st_m1 != STATUS_SUCCESS || base1.addr() as u64 != PREF_BASE {
+                let _ = zw::ZwClose(sec1);
+                cleanup_file();
+                return Err("img-standby: pass 1 map view failed");
+            }
+            let text_va1 = base1.wrapping_byte_add(0x1000);
+            let mut word1 = 0u64;
+            let mut rd1 = 0usize;
+            // SAFETY: fault `.text` prototype page into RAM.
+            let st_r1 = unsafe {
+                zw::ZwReadVirtualMemory(
+                    nk_ntabi::ob::Handle::from_raw(cur),
+                    text_va1,
+                    (&raw mut word1).cast(),
+                    8,
+                    &raw mut rd1,
+                )
+            };
+            let pa1 = space.translate(text_va1.addr() as u64);
+            // SAFETY: unmap view before closing section handle.
+            let _ = unsafe { zw::ZwUnmapViewOfSection(nk_ntabi::ob::Handle::from_raw(cur), base1) };
+            let _ = zw::ZwClose(sec1);
+            if st_r1 != STATUS_SUCCESS || rd1 != 8 {
+                cleanup_file();
+                return Err("img-standby: pass 1 .text read failed");
+            }
+            let Some(pa1) = pa1 else {
+                cleanup_file();
+                return Err("img-standby: pass 1 .text page not mapped");
+            };
+
+            // Prototype page must stay on `Standby` after last unmap + section close.
+            if memory::pfn::state(pa1).0 != Location::Standby {
+                cleanup_file();
+                return Err("img-standby: SEC_IMAGE prototype page was not retained on Standby");
+            }
+
+            // Pass 2: reopen file -> create SEC_IMAGE -> map -> read `.text` ->
+            // must hit the exact same Standby physical frame!
+            let h_f2 = match open_exec() {
+                Ok(h) => h,
+                Err(e) => {
+                    cleanup_file();
+                    return Err(e);
+                }
+            };
+            let mut sec2 = nk_ntabi::ob::Handle::NULL;
+            // SAFETY: kernel-mode ZwCreateSection on live file handle.
+            let st_s2 = unsafe {
+                zw::ZwCreateSection(
+                    &raw mut sec2,
+                    SECTION_ALL_ACCESS,
+                    core::ptr::null(),
+                    core::ptr::null(),
+                    PAGE_EXECUTE_READ,
+                    SEC_IMAGE,
+                    nk_ntabi::ob::Handle::from_u64(h_f2),
+                )
+            };
+            file::close(h_f2);
+            if st_s2 != STATUS_SUCCESS || sec2.is_null() {
+                cleanup_file();
+                return Err("img-standby: ZwCreateSection(SEC_IMAGE) pass 2 failed");
+            }
+            let mut base2: *mut c_void = core::ptr::null_mut();
+            let mut vsz2 = 0usize;
+            // SAFETY: map pass 2 SEC_IMAGE view.
+            let st_m2 = unsafe {
+                zw::ZwMapViewOfSection(
+                    sec2,
+                    nk_ntabi::ob::Handle::from_raw(cur),
+                    &raw mut base2,
+                    0,
+                    0,
+                    core::ptr::null_mut(),
+                    &raw mut vsz2,
+                    VIEW_UNMAP,
+                    0,
+                    PAGE_EXECUTE_READ,
+                )
+            };
+            if st_m2 != STATUS_SUCCESS || base2.addr() as u64 != PREF_BASE {
+                let _ = zw::ZwClose(sec2);
+                cleanup_file();
+                return Err("img-standby: pass 2 map view failed");
+            }
+            let text_va2 = base2.wrapping_byte_add(0x1000);
+            let mut word2 = 0u64;
+            let mut rd2 = 0usize;
+            // SAFETY: soft-fault `.text` page back from Standby.
+            let st_r2 = unsafe {
+                zw::ZwReadVirtualMemory(
+                    nk_ntabi::ob::Handle::from_raw(cur),
+                    text_va2,
+                    (&raw mut word2).cast(),
+                    8,
+                    &raw mut rd2,
+                )
+            };
+            let pa2 = space.translate(text_va2.addr() as u64);
+            // SAFETY: unmap pass 2 view.
+            let _ = unsafe { zw::ZwUnmapViewOfSection(nk_ntabi::ob::Handle::from_raw(cur), base2) };
+            let _ = zw::ZwClose(sec2);
+            if st_r2 != STATUS_SUCCESS || rd2 != 8 || word2 != word1 || pa2 != Some(pa1) {
+                cleanup_file();
+                return Err("img-standby: relaunch did not soft-fault retained Standby frame");
+            }
+
+            // Deleting the file triggers `MmFlushImageSection(MmFlushForDelete)`,
+            // which must purge Standby pages and reap the idle ImageControlArea.
+            let h_del = open_rw(IMG_PATH, 1 /* FILE_OPEN */)?;
+            let del_res = file::set_information(h_del, FILE_DISPOSITION_INFORMATION, &[1]);
+            file::close(h_del);
+            if del_res.is_err() {
+                return Err("img-standby: deleting file with retained Standby image failed");
+            }
+            memory::pfn::check()?;
+        }
         Ok(())
     });
 

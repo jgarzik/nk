@@ -115,10 +115,15 @@ Later user fault (memory::vm)
   trimming uses RAM-proportional low/high watermarks (~3.1%/6.2% of usable
   RAM, clamped to 2-32 MiB / 4-64 MiB) and rotates across processes via a
   round-robin PID cursor.
-- **`SEC_IMAGE` sections:** File-backed image sections parse only PE headers
-  and `.reloc` via paging I/O and demand-page preferred-base prototype frames
-  through a standalone `ControlArea`, mapping per-section protections with COW
-  on writable sections and applying base relocations on relocation.
+- **`SEC_IMAGE` sections:** File-backed image sections flush any dirty
+  `DataSectionObject` before parsing PE headers and `.reloc` via paging I/O,
+  demand-page preferred-base prototype frames through a standalone
+  `ControlArea`, map per-section protections with COW on writable sections,
+  and apply base relocations on relocation. An idle `ImageControlArea` remains
+  attached while its backing `ControlArea` holds `Standby` prototype frames so
+  relaunching an executable soft-faults from RAM; Standby reclaim reaps it
+  automatically when `pfn_refs` reaches 0, and `MmFlushImageSection` /
+  `MmForceSectionClosed` purge and reap it immediately on delete/overwrite.
 - **Fault-protected user copy:** Kernel reads/writes of user memory use one
   assembly fixup leaf (`memory::user::copy`); faults return an error without
   invoking SEH unwinding.
