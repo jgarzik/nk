@@ -6540,6 +6540,145 @@ fn ke_sync_audit() -> Result<(), &'static str> {
             }
         }
     }
+
+    // 12. Audit Finding 10: transitive priority inheritance across `PushLock`
+    //     and `ERESOURCE` chains (`T_high(13) -> LockA -> T_mid(8) -> LockB -> T_low(4)`),
+    //     boosting `T_low` to 13 well below the 300 ms starvation window and
+    //     restoring `T_low` to 4 immediately upon releasing `LockB`.
+    {
+        use crate::executive::pushlock::{PassiveRank, PushLock};
+        use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+        use nk_ntabi::ke::KEVENT;
+
+        struct PiChainCtx {
+            lock_a: PushLock<u32>,
+            lock_b: PushLock<u32>,
+            low_locked_b: KEVENT,
+            mid_locked_a: KEVENT,
+            release_low: AtomicBool,
+            low_peak_prio: AtomicU8,
+            low_after_prio: AtomicU8,
+            mid_after_prio: AtomicU8,
+            high_done: KEVENT,
+        }
+
+        fn pi_low(arg: usize) {
+            // SAFETY: `arg` points to stack-pinned `PiChainCtx` live until join.
+            let ctx = unsafe { &*(arg as *const PiChainCtx) };
+            {
+                let mut g = ctx.lock_b.lock();
+                *g += 1;
+                // SAFETY: `low_locked_b` is initialized.
+                unsafe { wait::set_event_raw((&raw const ctx.low_locked_b).cast_mut(), 0) };
+                while !ctx.release_low.load(Ordering::Acquire) {
+                    let p = thread::current_priority();
+                    ctx.low_peak_prio.fetch_max(p, Ordering::AcqRel);
+                    thread::yield_now();
+                }
+            }
+            ctx.low_after_prio
+                .store(thread::current_priority(), Ordering::Release);
+        }
+
+        fn pi_mid(arg: usize) {
+            // SAFETY: `arg` points to stack-pinned `PiChainCtx` live until join.
+            let ctx = unsafe { &*(arg as *const PiChainCtx) };
+            {
+                let mut ga = ctx.lock_a.lock();
+                *ga += 1;
+                // SAFETY: `mid_locked_a` is initialized.
+                unsafe { wait::set_event_raw((&raw const ctx.mid_locked_a).cast_mut(), 0) };
+                let mut gb = ctx.lock_b.lock();
+                *gb += 1;
+                drop(gb);
+            }
+            ctx.mid_after_prio
+                .store(thread::current_priority(), Ordering::Release);
+        }
+
+        fn pi_high(arg: usize) {
+            // SAFETY: `arg` points to stack-pinned `PiChainCtx` live until join.
+            let ctx = unsafe { &*(arg as *const PiChainCtx) };
+            let mut ga = ctx.lock_a.lock();
+            *ga += 1;
+            drop(ga);
+            // SAFETY: `high_done` is initialized.
+            unsafe { wait::set_event_raw((&raw const ctx.high_done).cast_mut(), 0) };
+        }
+
+        let mut pctx = PiChainCtx {
+            lock_a: PushLock::ranked(PassiveRank::AtomTable, 0),
+            lock_b: PushLock::ranked(PassiveRank::DevApiNotify, 0),
+            // SAFETY: initialized below.
+            low_locked_b: unsafe { core::mem::zeroed() },
+            // SAFETY: initialized below.
+            mid_locked_a: unsafe { core::mem::zeroed() },
+            release_low: AtomicBool::new(false),
+            low_peak_prio: AtomicU8::new(0),
+            low_after_prio: AtomicU8::new(0),
+            mid_after_prio: AtomicU8::new(0),
+            // SAFETY: initialized below.
+            high_done: unsafe { core::mem::zeroed() },
+        };
+        // SAFETY: initializing local `KEVENT`s.
+        unsafe {
+            wait::init_event_raw(
+                &raw mut pctx.low_locked_b,
+                crate::kcore::EventKind::Notification,
+                false,
+            );
+            wait::init_event_raw(
+                &raw mut pctx.mid_locked_a,
+                crate::kcore::EventKind::Notification,
+                false,
+            );
+            wait::init_event_raw(
+                &raw mut pctx.high_done,
+                crate::kcore::EventKind::Notification,
+                false,
+            );
+        }
+        let before_pi = thread::count();
+        thread::create(pi_low, (&raw const pctx).addr(), 4, thread::ANYWHERE)
+            .map_err(|_| "pi-audit: failed to spawn pi_low")?;
+        // SAFETY: wait for `pi_low` to acquire `lock_b`.
+        unsafe { wait::wait(Some((&raw mut pctx.low_locked_b).cast()), None) };
+
+        thread::create(pi_mid, (&raw const pctx).addr(), 8, thread::ANYWHERE)
+            .map_err(|_| "pi-audit: failed to spawn pi_mid")?;
+        // SAFETY: wait for `pi_mid` to acquire `lock_a` and block on `lock_b`.
+        unsafe { wait::wait(Some((&raw mut pctx.mid_locked_a).cast()), None) };
+        wait::delay(-100_000); // 10 ms so `pi_mid` blocks on `lock_b`
+
+        thread::create(pi_high, (&raw const pctx).addr(), 13, thread::ANYWHERE)
+            .map_err(|_| "pi-audit: failed to spawn pi_high")?;
+        // Wait up to 80 ms (strictly < 300 ms starvation window) for transitive
+        // PI boost from `pi_high(13) -> lock_a -> pi_mid(8) -> lock_b -> pi_low(4)`.
+        for _ in 0..16 {
+            if pctx.low_peak_prio.load(Ordering::Acquire) >= 13 {
+                break;
+            }
+            wait::delay(-50_000); // 5 ms
+        }
+        let observed_peak = pctx.low_peak_prio.load(Ordering::Acquire);
+        pctx.release_low.store(true, Ordering::Release);
+        // SAFETY: wait for `pi_high` to acquire `lock_a` and complete.
+        unsafe { wait::wait(Some((&raw mut pctx.high_done).cast()), None) };
+        while thread::count() != before_pi {
+            thread::yield_now();
+        }
+        if observed_peak < 13 {
+            return Err(
+                "pi-audit: T_low did not inherit transitive priority 13 across PushLock chain",
+            );
+        }
+        if pctx.low_after_prio.load(Ordering::Acquire) != 4 {
+            return Err("pi-audit: T_low did not restore priority to 4 after releasing LockB");
+        }
+        if pctx.mid_after_prio.load(Ordering::Acquire) != 8 {
+            return Err("pi-audit: T_mid did not restore priority to 8 after releasing LockA");
+        }
+    }
     Ok(())
 }
 

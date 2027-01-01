@@ -347,6 +347,12 @@ pub(crate) struct Thread {
     /// Accumulated user-mode CPU counter cycles executed by this thread.
     // ATOMIC(stat): accumulated user CPU cycles executed by this thread
     user_cycles: AtomicU64,
+    /// Fast-path mirror of the highest dynamic priority currently donated to
+    /// this thread via transitive priority inheritance (`0` = none active).
+    // ATOMIC(stat): fast-path mirror of active PI donated floor
+    pi_floor: AtomicU8,
+    /// Intrusive priority-inheritance graph links guarded exclusively by [`PI_TABLE`].
+    pi: core::cell::UnsafeCell<PiNode>,
 }
 
 // SAFETY: `Thread` is an OB-managed kernel object allocated in place at 16-byte
@@ -1082,6 +1088,42 @@ impl Thread {
         unsafe { apply_priority(thread, old, floor) };
     }
 
+    /// Apply a transitive priority-inheritance floor (`0..=15`) to this thread,
+    /// raising its priority when `floor > current` and restoring it smoothly to
+    /// `base.max(floor)` when a previously donated floor drops on lock release
+    /// or waiter wake.
+    fn apply_pi_floor(&self, floor: u8) {
+        let floor = floor.min(15);
+        if self.idle {
+            return;
+        }
+        let thread = core::ptr::from_ref(self).cast_mut();
+        let _lock = self.lock_object();
+        let old = self.priority();
+        let base = self.base_priority();
+        if base == 0 || base >= 16 {
+            self.pi_floor.store(0, Ordering::Release);
+            return;
+        }
+        let prev_floor = self.pi_floor.swap(floor, Ordering::AcqRel);
+        if floor > old {
+            let dec = floor.saturating_sub(base);
+            self.atomic_u8(layout::field::PRIORITY_DECREMENT)
+                .store(dec, Ordering::Release);
+            // SAFETY: `self` is live and its dispatcher `ObjectLock` is held above.
+            unsafe { apply_priority(thread, old, floor) };
+        } else if floor < prev_floor && old > base {
+            let restored = base.max(floor);
+            if restored < old {
+                let dec = restored.saturating_sub(base);
+                self.atomic_u8(layout::field::PRIORITY_DECREMENT)
+                    .store(dec, Ordering::Release);
+                // SAFETY: `self` is live and its dispatcher `ObjectLock` is held above.
+                unsafe { apply_priority(thread, old, restored) };
+            }
+        }
+    }
+
     /// Store `(new_base, new_sat)` and reset dynamic decrement while `self`'s
     /// dispatcher `ObjectLock` is held, applying `apply = Some((old, new))` if
     /// the thread's priority changed.
@@ -1509,6 +1551,426 @@ const fn pack_running_state(idling: bool, running_priority: u8) -> u16 {
 #[inline]
 const fn unpack_running_state(packed: u16) -> (bool, u8) {
     ((packed >> 8) != 0, packed.to_le_bytes()[0])
+}
+
+/// Maximum transitive priority-inheritance propagation depth.
+const MAX_PI_HOPS: usize = 8;
+/// Hash buckets for O(1) live-`Thread` validation under [`PI_TABLE`].
+const PI_BUCKETS: usize = 256;
+
+/// Intrusive per-thread priority-inheritance graph node guarded solely by
+/// [`PI_TABLE`] (`Rank::PiGraph`). Zero heap allocation.
+struct PiNode {
+    hash_next: *mut Thread,
+    registered: bool,
+    wait_lock: usize,
+    waiting_on: *mut Thread,
+    waiter_next: *mut Thread,
+    waiters_head: *mut Thread,
+    waiter_prio: u8,
+    donated_floor: u8,
+}
+
+impl PiNode {
+    const fn new() -> Self {
+        Self {
+            hash_next: core::ptr::null_mut(),
+            registered: false,
+            wait_lock: 0,
+            waiting_on: core::ptr::null_mut(),
+            waiter_next: core::ptr::null_mut(),
+            waiters_head: core::ptr::null_mut(),
+            waiter_prio: 0,
+            donated_floor: 0,
+        }
+    }
+}
+
+struct PiTable {
+    buckets: [*mut Thread; PI_BUCKETS],
+}
+
+// SAFETY: every pointer in `buckets` is a live `Thread` registered in
+// `allocate()` and unregistered in `deleted()` under `PI_TABLE`.
+unsafe impl Send for PiTable {}
+
+static PI_TABLE: SpinLock<PiTable> = SpinLock::new(
+    Rank::PiGraph,
+    PiTable {
+        buckets: [core::ptr::null_mut(); PI_BUCKETS],
+    },
+);
+
+#[inline]
+fn pi_bucket(addr: usize) -> usize {
+    let mixed = ((addr as u64) >> 4).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    ((mixed >> 56) as usize) & (PI_BUCKETS - 1)
+}
+
+/// Borrow `thread`'s [`PiNode`] mutably while [`PI_TABLE`] is locked.
+///
+/// # Safety
+/// `thread` is a live `Thread` and [`PI_TABLE`] is exclusively held by the
+/// caller, with no aliasing borrow of `thread`'s `PiNode`.
+#[inline]
+unsafe fn pi_node<'a>(thread: *mut Thread) -> &'a mut PiNode {
+    // SAFETY: `thread` is a live `Thread` per caller contract.
+    let cell = unsafe { &(*thread).pi };
+    // SAFETY: `PI_TABLE` serializes all access to every thread's `PiNode`.
+    unsafe { &mut *cell.get() }
+}
+
+type PiUpdates = (
+    [Option<(object::object::ObRef<Thread>, u8)>; MAX_PI_HOPS],
+    usize,
+);
+
+impl PiTable {
+    fn contains(&self, addr: usize) -> Option<*mut Thread> {
+        if addr == 0 || (addr & 0xF) != 0 {
+            return None;
+        }
+        let mut cur = self.buckets[pi_bucket(addr)];
+        while !cur.is_null() {
+            if cur.addr() == addr {
+                return Some(cur);
+            }
+            // SAFETY: every thread in `buckets` is live while `PI_TABLE` is locked.
+            cur = unsafe { pi_node(cur) }.hash_next;
+        }
+        None
+    }
+
+    /// Insert `thread` into the live-thread PI hash table.
+    ///
+    /// # Safety
+    /// `thread` is a live, pinned `Thread` that remains valid until
+    /// [`pi_unregister_thread`] is called on it.
+    unsafe fn register(&mut self, thread: *mut Thread) {
+        // SAFETY: `thread` is live and `PI_TABLE` is locked.
+        let node = unsafe { pi_node(thread) };
+        if node.registered {
+            return;
+        }
+        let idx = pi_bucket(thread.addr());
+        node.hash_next = self.buckets[idx];
+        node.registered = true;
+        self.buckets[idx] = thread;
+    }
+
+    /// Unlink `waiter` from `owner`'s intrusive waiter list.
+    ///
+    /// # Safety
+    /// Both `waiter` and `owner` are live registered threads and `PI_TABLE` is locked.
+    unsafe fn unlink_waiter_from_owner(waiter: *mut Thread, owner: *mut Thread) {
+        // SAFETY: `owner` is a live registered thread under `PI_TABLE`.
+        let mut cur = unsafe { pi_node(owner) }.waiters_head;
+        let mut prev: *mut Thread = core::ptr::null_mut();
+        while !cur.is_null() {
+            // SAFETY: `cur` is a live waiter linked under `PI_TABLE`.
+            let next = unsafe { pi_node(cur) }.waiter_next;
+            if cur == waiter {
+                if prev.is_null() {
+                    // SAFETY: `owner` is live under `PI_TABLE`.
+                    unsafe { pi_node(owner) }.waiters_head = next;
+                } else {
+                    // SAFETY: `prev` is live under `PI_TABLE`.
+                    unsafe { pi_node(prev) }.waiter_next = next;
+                }
+                // SAFETY: `waiter` is live under `PI_TABLE`.
+                let w_pi = unsafe { pi_node(waiter) };
+                w_pi.waiter_next = core::ptr::null_mut();
+                w_pi.waiting_on = core::ptr::null_mut();
+                w_pi.wait_lock = 0;
+                return;
+            }
+            prev = cur;
+            cur = next;
+        }
+    }
+
+    /// Compute the maximum priority donated by direct and transitive waiters of `thread`.
+    ///
+    /// # Safety
+    /// `thread` and every waiter linked in `thread.pi.waiters_head` are live under `PI_TABLE`.
+    unsafe fn recompute_floor(thread: *mut Thread) -> u8 {
+        let mut best = 0u8;
+        // SAFETY: `thread` is live under `PI_TABLE`.
+        let mut cur = unsafe { pi_node(thread) }.waiters_head;
+        while !cur.is_null() {
+            // SAFETY: `cur` is a live waiter under `PI_TABLE`.
+            let w_pi = unsafe { pi_node(cur) };
+            let contrib = w_pi.waiter_prio.max(w_pi.donated_floor);
+            if contrib > best {
+                best = contrib;
+            }
+            cur = w_pi.waiter_next;
+        }
+        best
+    }
+
+    /// Recompute `donated_floor` along the ancestor chain starting at `cur`
+    /// (up to `MAX_PI_HOPS`, cycle-safe) and collect `(ObRef<Thread>, floor)`
+    /// updates to apply AFTER dropping `PI_TABLE`.
+    ///
+    /// # Safety
+    /// `cur` (when non-null) and every thread reachable via `waiting_on` are
+    /// live registered threads while `PI_TABLE` is locked.
+    unsafe fn propagate_up(&self, mut cur: *mut Thread) -> PiUpdates {
+        let mut updates: [Option<(object::object::ObRef<Thread>, u8)>; MAX_PI_HOPS] =
+            [const { None }; MAX_PI_HOPS];
+        let mut visited = [core::ptr::null_mut::<Thread>(); MAX_PI_HOPS];
+        let mut n = 0usize;
+        let mut hops = 0usize;
+        while !cur.is_null() && hops < MAX_PI_HOPS {
+            if visited[..hops].contains(&cur) {
+                break;
+            }
+            visited[hops] = cur;
+            hops += 1;
+            // SAFETY: `cur` is a live registered thread under `PI_TABLE`.
+            let new_floor = unsafe { Self::recompute_floor(cur) };
+            // SAFETY: `cur` is a live registered thread under `PI_TABLE`.
+            let node = unsafe { pi_node(cur) };
+            if new_floor == node.donated_floor {
+                break;
+            }
+            node.donated_floor = new_floor;
+            let next = node.waiting_on;
+            // SAFETY: `cur` is live in `PI_TABLE` and cannot be freed while locked.
+            if let Some(tref) = unsafe { object::object::ObRef::<Thread>::try_new_typed(cur) } {
+                updates[n] = Some((tref, new_floor));
+                n += 1;
+            }
+            cur = next;
+        }
+        (updates, n)
+    }
+}
+
+fn apply_pi_updates(
+    mut updates: [Option<(object::object::ObRef<Thread>, u8)>; MAX_PI_HOPS],
+    count: usize,
+) {
+    for slot in &mut updates[..count] {
+        if let Some((tref, floor)) = slot.take() {
+            tref.apply_pi_floor(floor);
+        }
+    }
+}
+
+/// Register a newly allocated `Thread` in [`PI_TABLE`].
+///
+/// # Safety
+/// `thread` is a live, pinned `Thread` that will be unregistered in [`deleted`].
+unsafe fn pi_register_thread(thread: *mut Thread) {
+    // SAFETY: per caller contract.
+    unsafe { PI_TABLE.lock().register(thread) };
+}
+
+/// Unregister `thread` from [`PI_TABLE`] during teardown and detach any
+/// residual PI wait links.
+///
+/// # Safety
+/// `thread` is a live `Thread` currently running its [`deleted`] teardown.
+unsafe fn pi_unregister_thread(thread: *mut Thread) {
+    let (updates, count) = {
+        let mut table = PI_TABLE.lock();
+        let (registered, owner, mut w) = {
+            // SAFETY: `thread` is live until `deleted` finishes and `PI_TABLE` is locked.
+            let node = unsafe { pi_node(thread) };
+            let r = node.registered;
+            let o = node.waiting_on;
+            let head = core::mem::replace(&mut node.waiters_head, core::ptr::null_mut());
+            (r, o, head)
+        };
+        if !registered {
+            return;
+        }
+        if !owner.is_null() {
+            // SAFETY: both `thread` and `owner` are live registered threads under `PI_TABLE`.
+            unsafe { PiTable::unlink_waiter_from_owner(thread, owner) };
+        }
+        // Detach any remaining waiters that were still pointing at `thread`.
+        while !w.is_null() {
+            // SAFETY: `w` is a live waiter under `PI_TABLE`.
+            let w_pi = unsafe { pi_node(w) };
+            let next = w_pi.waiter_next;
+            w_pi.waiter_next = core::ptr::null_mut();
+            w_pi.waiting_on = core::ptr::null_mut();
+            w_pi.wait_lock = 0;
+            w = next;
+        }
+        let idx = pi_bucket(thread.addr());
+        let mut prev: *mut Thread = core::ptr::null_mut();
+        let mut cur = table.buckets[idx];
+        while !cur.is_null() {
+            // SAFETY: every thread in `buckets` is live under `PI_TABLE`.
+            let next = unsafe { pi_node(cur) }.hash_next;
+            if cur == thread {
+                if prev.is_null() {
+                    table.buckets[idx] = next;
+                } else {
+                    // SAFETY: `prev` is live under `PI_TABLE`.
+                    unsafe { pi_node(prev) }.hash_next = next;
+                }
+                break;
+            }
+            prev = cur;
+            cur = next;
+        }
+        // SAFETY: `thread` is live under `PI_TABLE`.
+        let node = unsafe { pi_node(thread) };
+        node.hash_next = core::ptr::null_mut();
+        node.registered = false;
+        node.donated_floor = 0;
+        if !owner.is_null() {
+            // SAFETY: `owner` is a live registered thread under `PI_TABLE`.
+            unsafe { table.propagate_up(owner) }
+        } else {
+            ([const { None }; MAX_PI_HOPS], 0)
+        }
+    };
+    apply_pi_updates(updates, count);
+}
+
+/// RAII priority-inheritance wait registration. Links the current thread onto
+/// `owner_addr`'s waiter list, transitively boosts the owner chain up to
+/// [`MAX_PI_HOPS`] levels deep, and cleanly detaches/restores on [`Drop`].
+///
+/// Must be created and dropped with no spinlocks held (typically bracketing
+/// `wait::wait` in `PushLock` and `ERESOURCE`).
+pub(crate) struct PiWaitGuard {
+    active: bool,
+}
+
+impl PiWaitGuard {
+    /// Register that the current thread is blocking on `lock_addr` held by
+    /// `owner_addr` and propagate any needed priority boost transitively.
+    pub(crate) fn enter(lock_addr: usize, owner_addr: usize) -> Self {
+        let me = current();
+        if me.is_null() || owner_addr == 0 || owner_addr == me.addr() || (owner_addr & 0xF) != 0 {
+            return Self { active: false };
+        }
+        // SAFETY: `me` is the live running thread.
+        let my_prio = unsafe { priority(me) }.min(15);
+        if my_prio <= 1 {
+            return Self { active: false };
+        }
+        let (updates, count, active) = {
+            let table = PI_TABLE.lock();
+            let Some(owner) = table.contains(owner_addr) else {
+                return Self { active: false };
+            };
+            // SAFETY: `me` is a live registered thread under `PI_TABLE`.
+            let prev_owner = unsafe { pi_node(me) }.waiting_on;
+            if !prev_owner.is_null() {
+                // SAFETY: `me` and `prev_owner` are live registered threads under `PI_TABLE`.
+                unsafe { PiTable::unlink_waiter_from_owner(me, prev_owner) };
+            }
+            let prev_head = {
+                // SAFETY: `owner` is a live registered thread under `PI_TABLE` and distinct from `me`.
+                let owner_pi = unsafe { pi_node(owner) };
+                core::mem::replace(&mut owner_pi.waiters_head, me)
+            };
+            // SAFETY: `me` is a live registered thread under `PI_TABLE`.
+            let me_pi = unsafe { pi_node(me) };
+            me_pi.wait_lock = lock_addr;
+            me_pi.waiting_on = owner;
+            me_pi.waiter_prio = my_prio;
+            me_pi.waiter_next = prev_head;
+            // SAFETY: `owner` is a live registered thread under `PI_TABLE`.
+            let (u, c) = unsafe { table.propagate_up(owner) };
+            (u, c, true)
+        };
+        apply_pi_updates(updates, count);
+        Self { active }
+    }
+}
+
+impl Drop for PiWaitGuard {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        let me = current();
+        if me.is_null() {
+            return;
+        }
+        let (updates, count) = {
+            let table = PI_TABLE.lock();
+            // SAFETY: `me` is live and `PI_TABLE` is locked.
+            let owner = unsafe { pi_node(me) }.waiting_on;
+            if owner.is_null() {
+                return;
+            }
+            // SAFETY: `me` and `owner` are live registered threads under `PI_TABLE`.
+            unsafe { PiTable::unlink_waiter_from_owner(me, owner) };
+            // SAFETY: `owner` is live under `PI_TABLE`.
+            unsafe { table.propagate_up(owner) }
+        };
+        apply_pi_updates(updates, count);
+    }
+}
+
+/// Detach any priority-inheritance waiters that were blocked on `lock_addr`
+/// owned by the current thread, and restore the current thread's priority
+/// immediately to the maximum of its base priority and any remaining held locks.
+///
+/// Fast-paths with a single relaxed atomic load when no PI boost is active.
+#[inline]
+pub(crate) fn pi_release_lock(lock_addr: usize) {
+    let me = current();
+    if me.is_null() {
+        return;
+    }
+    // SAFETY: `me` is the live running thread.
+    if unsafe { (&*me).pi_floor.load(Ordering::Relaxed) } == 0 {
+        return;
+    }
+    // SAFETY: `me` is the live running thread.
+    unsafe { pi_release_lock_slow(me, lock_addr) };
+}
+
+/// Slow path for [`pi_release_lock`].
+///
+/// # Safety
+/// `me` is the live running `Thread` on this CPU.
+#[cold]
+unsafe fn pi_release_lock_slow(me: *mut Thread, lock_addr: usize) {
+    let (updates, count) = {
+        let table = PI_TABLE.lock();
+        // SAFETY: `me` is live under `PI_TABLE`.
+        let mut cur = unsafe { pi_node(me) }.waiters_head;
+        let mut prev: *mut Thread = core::ptr::null_mut();
+        while !cur.is_null() {
+            let (next, matches_lock) = {
+                // SAFETY: `cur` is a live waiter under `PI_TABLE`.
+                let w_pi = unsafe { pi_node(cur) };
+                (w_pi.waiter_next, w_pi.wait_lock == lock_addr)
+            };
+            if matches_lock {
+                if prev.is_null() {
+                    // SAFETY: `me` is live under `PI_TABLE`.
+                    unsafe { pi_node(me) }.waiters_head = next;
+                } else {
+                    // SAFETY: `prev` is live under `PI_TABLE`.
+                    unsafe { pi_node(prev) }.waiter_next = next;
+                }
+                // SAFETY: `cur` is live under `PI_TABLE`.
+                let w_pi = unsafe { pi_node(cur) };
+                w_pi.waiter_next = core::ptr::null_mut();
+                w_pi.waiting_on = core::ptr::null_mut();
+                w_pi.wait_lock = 0;
+            } else {
+                prev = cur;
+            }
+            cur = next;
+        }
+        // SAFETY: `me` is a live registered thread under `PI_TABLE`.
+        unsafe { table.propagate_up(me) }
+    };
+    apply_pi_updates(updates, count);
 }
 
 /// Convert raw CPU counter cycles (`arch::counter()`) to Windows 100 ns units.
@@ -2402,6 +2864,8 @@ fn allocate(
             xstate_save_head: crate::lib::kcore::OwnerCell::new(core::ptr::null_mut()),
             kernel_cycles: AtomicU64::new(0),
             user_cycles: AtomicU64::new(0),
+            pi_floor: AtomicU8::new(0),
+            pi: core::cell::UnsafeCell::new(PiNode::new()),
             apc_irql_stack: core::cell::UnsafeCell::new(crate::lib::kcore::IrqlStack::new()),
         },
         |placed| {
@@ -2503,6 +2967,8 @@ fn allocate(
     if !unsafe { crate::security::assign_default_sd(held.as_ptr().cast(), false) } {
         return None;
     }
+    // SAFETY: `held` is a newly created live `Thread` that will unregister in `deleted`.
+    unsafe { pi_register_thread(held.as_ptr()) };
     Some(held)
 }
 
@@ -3169,6 +3635,10 @@ pub(crate) fn in_driver_call() -> bool {
 }
 
 /// Current scheduling priority of the running thread (`0` during early boot).
+#[allow(
+    dead_code,
+    reason = "used by selftest PI checks and diagnostic queries"
+)]
 pub(crate) fn current_priority() -> u8 {
     let me = current();
     if me.is_null() {
@@ -3907,7 +4377,14 @@ fn dispatch(leaving: Leaving) {
             let cur = unsafe { priority(me) };
             let base = me_ref.base_priority();
             let dec = dec_slot.load(Ordering::Relaxed);
-            if let Some((next, next_dec)) = sched::decay_priority(base, cur, dec) {
+            let pi_floor = me_ref.pi_floor.load(Ordering::Acquire);
+            if let Some((raw_next, raw_dec)) = sched::decay_priority(base, cur, dec) {
+                let next = raw_next.max(pi_floor);
+                let next_dec = if next > raw_next {
+                    next.saturating_sub(base)
+                } else {
+                    raw_dec
+                };
                 dec_slot.store(next_dec, Ordering::Release);
                 if next != cur {
                     // SAFETY: `me` is the live running thread under `ObjectLock`.
@@ -4293,6 +4770,8 @@ fn after_switch() {
 pub(crate) unsafe extern "C" fn deleted(body: *mut core::ffi::c_void) {
     crate::process::silo::clear_properties(body.addr());
     let thread = body.cast::<Thread>();
+    // SAFETY: `thread` is live until `deleted` finishes.
+    unsafe { pi_unregister_thread(thread) };
     // Synchronize with `after_switch()`, which holds `ObjectLock` while
     // dropping the thread's own reference via `dereference_unless_last`.
     let (leftover_wf, tid, proc_ptr, uncounted) = {

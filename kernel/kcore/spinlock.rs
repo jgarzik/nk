@@ -115,6 +115,9 @@ pub(crate) enum Rank {
     Entropy = 211,
     /// Connecting and disconnecting interrupt objects (`ke::kinterrupt`).
     InterruptConnect = 212,
+    /// Intrusive priority-inheritance waiter graph and live-thread index
+    /// (`ke::thread::PI_TABLE`).
+    PiGraph = 214,
     /// Waiter queues for push locks (`ex::pushlock::WAITERS`).
     PushLock = 215,
     /// Waiter list for address-wait push locks (`ex::pushlock::ADDR_WAITERS`).
@@ -227,27 +230,28 @@ impl Rank {
             Rank::WorkQueue => 31,
             Rank::Entropy => 32,
             Rank::InterruptConnect => 33,
-            Rank::PushLock => 34,
-            Rank::PushLockAddr => 35,
-            Rank::Apc => 36,
-            Rank::Uuid => 37,
-            Rank::InterruptRouting => 38,
-            Rank::Callbacks => 39,
-            Rank::GicPrivate => 40,
-            Rank::Ready => 41,
-            Rank::TimerTable => 42,
-            Rank::Descriptors => 43,
-            Rank::Silo => 44,
-            Rank::Impersonation => 45,
-            Rank::ObjectHeader => 46,
-            Rank::MutantList => 47,
-            Rank::PciConfig => 48,
-            Rank::WheaSources => 49,
-            Rank::DpcQueue => 50,
-            Rank::Clock => 51,
-            Rank::BugCheckCallbacks => 52,
-            Rank::Modules => 53,
-            Rank::Console => 54,
+            Rank::PiGraph => 34,
+            Rank::PushLock => 35,
+            Rank::PushLockAddr => 36,
+            Rank::Apc => 37,
+            Rank::Uuid => 38,
+            Rank::InterruptRouting => 39,
+            Rank::Callbacks => 40,
+            Rank::GicPrivate => 41,
+            Rank::Ready => 42,
+            Rank::TimerTable => 43,
+            Rank::Descriptors => 44,
+            Rank::Silo => 45,
+            Rank::Impersonation => 46,
+            Rank::ObjectHeader => 47,
+            Rank::MutantList => 48,
+            Rank::PciConfig => 49,
+            Rank::WheaSources => 50,
+            Rank::DpcQueue => 51,
+            Rank::Clock => 52,
+            Rank::BugCheckCallbacks => 53,
+            Rank::Modules => 54,
+            Rank::Console => 55,
         }
     }
 }
@@ -291,6 +295,7 @@ const _: () = {
         Rank::WorkQueue,
         Rank::Entropy,
         Rank::InterruptConnect,
+        Rank::PiGraph,
         Rank::PushLock,
         Rank::PushLockAddr,
         Rank::Apc,
@@ -313,7 +318,7 @@ const _: () = {
         Rank::Modules,
         Rank::Console,
     ];
-    assert!(ALL.len() == 55, "ALL must cover every Rank variant");
+    assert!(ALL.len() == 56, "ALL must cover every Rank variant");
     let mut i = 0;
     let mut max_dispatch: u8 = 0;
     let mut min_high: u8 = u8::MAX;

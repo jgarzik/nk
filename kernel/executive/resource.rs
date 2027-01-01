@@ -322,6 +322,7 @@ impl Drop for ResourceGuard {
         };
         // SAFETY: `waiters` came from `grant` and `lock` has been dropped.
         unsafe { wake(waiters) };
+        thread::pi_release_lock(self.resource.addr());
     }
 }
 
@@ -446,18 +447,10 @@ pub(in crate::executive) unsafe fn acquire(
                 let owner_id = state.owner.thread;
                 lock.write(&state);
                 drop(lock);
-                // Priority-inheritance boost: if a real thread owns
-                // this resource at a lower dynamic priority than the
-                // waiter, boost it temporarily so it can finish and release.
-                let my_prio = thread::current_priority();
-                if owner_id != 0
-                    && owner_id != me
-                    && owner_id & 3 == 0
-                    && let Some(owner_ref) =
-                        crate::process::cid::try_reference_thread_by_body(owner_id)
-                {
-                    owner_ref.boost_to_floor(my_prio);
-                }
+                // Transitive priority inheritance via O(1) intrusive PI graph
+                // (no global CID-table scan); detached automatically on wake
+                // or when the owner releases `resource`.
+                let _pi = thread::PiWaitGuard::enter(resource.addr(), owner_id);
                 // The releaser that sets the event has made this
                 // thread an owner first. Under `trace=lock` the wait is
                 // taken five seconds at a time, and each five seconds

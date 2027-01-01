@@ -144,7 +144,7 @@ Waiter thread                         Waker (signal / timer / alert / APC)
 
 | Area | NK behavior vs. Windows 10 |
 | --- | --- |
-| Priority boosts and quantum decay | Dynamic I/O/event/APC boosts, 300 ms anti-starvation boosts (to priority 15), and per-quantum/yield decay are implemented; no foreground/background quantum scaling. |
+| Priority boosts and quantum decay | Dynamic I/O/event/APC boosts, 300 ms anti-starvation boosts (to priority 15), transitive priority inheritance across `PushLock` and `ERESOURCE` (with immediate restoration on release), and per-quantum/yield decay are implemented; no foreground/background quantum scaling. |
 | Semaphore overflow / unowned mutant release | Bugchecks directly instead of raising a catchable kernel exception. |
 | Stack expansion depth | At most 6 nested expanded segments per thread (`STATUS_NO_MEMORY` beyond). |
 | Hardware breakpoints in a context | On x86-64, per-thread `Dr0`–`Dr7` (sanitized per Windows 10) and `CONTEXT_XSTATE` (`YMM0H..YMM15H`) are supported with Ring-3 `#DB` delivery on a dedicated `DB_IST` stack; on arm64, `NtSetContextThread` refuses debug registers that enable hardware breakpoints (`STATUS_NOT_SUPPORTED`) and reading them returns zeros. |
