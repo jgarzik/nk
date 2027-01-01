@@ -8128,6 +8128,120 @@ fn mm_audit() -> Result<(), &'static str> {
             return Err("mm-audit: physical frames leaked across SMP stress");
         }
     }
+
+    // Phase 5G-4 (Smaller Defects):
+    // 1. `MEM_LARGE_PAGES` must fail closed with `STATUS_NOT_SUPPORTED`.
+    // 2. Executable non-paged pool (`POOL_FLAG_NON_PAGED_EXECUTE` / `NonPagedPoolExecute`)
+    //    must return genuinely RWX executable memory while `POOL_FLAG_NON_PAGED` stays NX.
+    {
+        use crate::memory::exports::{ExAllocatePool2, ExFreePoolWithTag};
+        use crate::memory::{PAGE_SIZE, map, pool};
+        use crate::syscall::zw;
+        use nk_ntabi::ob::Handle;
+        use nk_ntabi::status::STATUS_NOT_SUPPORTED;
+
+        const MEM_COMMIT: u32 = 0x1000;
+        const MEM_RESERVE: u32 = 0x2000;
+        const MEM_LARGE_PAGES: u32 = 0x2000_0000;
+        const PAGE_READWRITE: u32 = 0x04;
+        const POOL_FLAG_NON_PAGED: u64 = 0x40;
+        const POOL_FLAG_NON_PAGED_EXECUTE: u64 = 0x80;
+        const ETAG: u32 = u32::from_le_bytes(*b"ExPl");
+
+        let mut base = core::ptr::null_mut();
+        let mut region = 2 * 1024 * 1024usize; // 2 MiB
+        // SAFETY: kernel-mode call testing fail-closed `MEM_LARGE_PAGES`.
+        let st_lp = unsafe {
+            zw::ZwAllocateVirtualMemory(
+                Handle::from_u64(u64::MAX),
+                &raw mut base,
+                0,
+                &raw mut region,
+                MEM_RESERVE | MEM_COMMIT | MEM_LARGE_PAGES,
+                PAGE_READWRITE,
+            )
+        };
+        if st_lp != STATUS_NOT_SUPPORTED {
+            return Err("mm-audit: MEM_LARGE_PAGES did not fail closed with STATUS_NOT_SUPPORTED");
+        }
+
+        let usage_before = pool::usage_excluding_workers();
+        let small_x = ExAllocatePool2(POOL_FLAG_NON_PAGED_EXECUTE, 64, ETAG);
+        let large_x = ExAllocatePool2(POOL_FLAG_NON_PAGED_EXECUTE, PAGE_SIZE, ETAG);
+        let small_nx = ExAllocatePool2(POOL_FLAG_NON_PAGED, 64, ETAG);
+        if small_x.is_null() || large_x.is_null() || small_nx.is_null() {
+            return Err("mm-audit: ExAllocatePool2 exec/nx allocation failed");
+        }
+        let small_prot = map::lookup_prot(small_x.addr() as u64);
+        let large_prot = map::lookup_prot(large_x.addr() as u64);
+        if !small_prot.is_some_and(|(_, p)| p.write && p.exec)
+            || !large_prot.is_some_and(|(_, p)| p.write && p.exec)
+        {
+            // SAFETY: uniquely owned allocations freed on error.
+            unsafe {
+                ExFreePoolWithTag(small_x, ETAG);
+                ExFreePoolWithTag(large_x, ETAG);
+                ExFreePoolWithTag(small_nx, ETAG);
+            }
+            return Err("mm-audit: POOL_FLAG_NON_PAGED_EXECUTE returned non-RWX memory");
+        }
+        if map::is_dynamic_va(small_nx.addr() as u64) {
+            // SAFETY: uniquely owned allocations freed on error.
+            unsafe {
+                ExFreePoolWithTag(small_x, ETAG);
+                ExFreePoolWithTag(large_x, ETAG);
+                ExFreePoolWithTag(small_nx, ETAG);
+            }
+            return Err("mm-audit: POOL_FLAG_NON_PAGED unexpectedly used dynamic RWX pool");
+        }
+        // Write a tiny `ret` stub into both small and large executable pool blocks and execute them.
+        for block in [small_x, large_x] {
+            #[cfg(target_arch = "x86_64")]
+            {
+                // `mov eax, 0x42; ret`
+                const CODE: [u8; 6] = [0xB8, 0x42, 0x00, 0x00, 0x00, 0xC3];
+                // SAFETY: `block` is >= 64 bytes of freshly allocated RWX pool memory.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(CODE.as_ptr(), block.cast::<u8>(), CODE.len())
+                };
+            }
+            #[cfg(target_arch = "aarch64")]
+            {
+                // `mov w0, #0x42; ret`
+                const CODE: [u32; 2] = [0x5280_0840, 0xD65F_03C0];
+                // SAFETY: `block` is >= 64 bytes of freshly allocated RWX pool memory.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        CODE.as_ptr().cast::<u8>(),
+                        block.cast::<u8>(),
+                        size_of_val(&CODE),
+                    );
+                }
+                crate::arch::sync_icache(block.addr(), 8);
+            }
+            // SAFETY: `block` holds a valid self-contained `extern "C" fn() -> u32` stub in RWX pool.
+            let f: extern "C" fn() -> u32 = unsafe { core::mem::transmute(block) };
+            if f() != 0x42 {
+                // SAFETY: uniquely owned allocations freed on error.
+                unsafe {
+                    ExFreePoolWithTag(small_x, ETAG);
+                    ExFreePoolWithTag(large_x, ETAG);
+                    ExFreePoolWithTag(small_nx, ETAG);
+                }
+                return Err("mm-audit: executable pool stub returned wrong value");
+            }
+        }
+        // SAFETY: uniquely owned blocks allocated above.
+        unsafe {
+            ExFreePoolWithTag(small_x, ETAG);
+            ExFreePoolWithTag(large_x, ETAG);
+            ExFreePoolWithTag(small_nx, ETAG);
+        }
+        pool::check().map_err(|_| "mm-audit: pool::check failed after exec pool test")?;
+        if pool::usage_excluding_workers() != usage_before {
+            return Err("mm-audit: executable pool leaked usage");
+        }
+    }
     Ok(())
 }
 

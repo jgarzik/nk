@@ -431,6 +431,169 @@ pub(crate) fn alloc_from_paging_reserve_only(size: usize, tag: u32) -> *mut u8 {
     ptr
 }
 
+/// Large RWX executable pool entry backed by a dynamic `Prot::RWX` mapping.
+#[derive(Clone, Copy)]
+struct ExecLarge {
+    va: usize,
+    pa: super::Pa,
+    pages: usize,
+    size: usize,
+    tag: u32,
+}
+
+/// Executable (`Prot::RWX`) non-paged pool for `NonPagedPoolExecute` /
+/// `POOL_FLAG_NON_PAGED_EXECUTE`, backed by dynamic kernel VA mappings so
+/// normal NX pool allocations remain strictly non-executable.
+struct ExecPool {
+    arenas: FrameVec<(usize, Arena)>,
+    hint: usize,
+    large: FrameVec<ExecLarge>,
+}
+
+impl ExecPool {
+    const fn new() -> Self {
+        Self {
+            arenas: FrameVec::new(),
+            hint: 0,
+            large: FrameVec::new(),
+        }
+    }
+
+    fn insert_arena(&mut self, base: usize, arena: Arena) -> Option<usize> {
+        let len = self.arenas.len;
+        if !self.arenas.reserve(len + 1) {
+            return None;
+        }
+        let at = self.arenas.as_slice().partition_point(|(b, _)| *b < base);
+        let p = self.arenas.ptr;
+        let src = p.wrapping_add(at);
+        let dst = p.wrapping_add(at + 1);
+        // SAFETY: room reserved for `len + 1` elements; shift tail right by one.
+        unsafe { core::ptr::copy(src, dst, len - at) };
+        // SAFETY: `src` is now an uninitialized slot ready for the new arena entry.
+        unsafe { src.write((base, arena)) };
+        self.arenas.len = len + 1;
+        Some(at)
+    }
+
+    fn arena_of(&mut self, addr: usize) -> Option<&mut (usize, Arena)> {
+        let arenas = self.arenas.as_mut_slice();
+        let at = arenas.partition_point(|(b, _)| *b <= addr).checked_sub(1)?;
+        let entry = &mut arenas[at];
+        (addr < entry.0 + entry.1.len()).then_some(entry)
+    }
+
+    fn insert_large(&mut self, entry: ExecLarge) -> bool {
+        let len = self.large.len;
+        if !self.large.reserve(len + 1) {
+            return false;
+        }
+        // SAFETY: room reserved for `len + 1` elements.
+        unsafe { self.large.ptr.wrapping_add(len).write(entry) };
+        self.large.len = len + 1;
+        true
+    }
+
+    fn remove_large(&mut self, addr: usize) -> Option<ExecLarge> {
+        let slice = self.large.as_mut_slice();
+        let pos = slice.iter().position(|e| e.va == addr)?;
+        let entry = slice[pos];
+        let last = slice.len() - 1;
+        if pos != last {
+            slice[pos] = slice[last];
+        }
+        self.large.len = last;
+        Some(entry)
+    }
+}
+
+static EXEC_POOL: SpinLock<ExecPool> = SpinLock::new(Rank::Pool, ExecPool::new());
+
+/// True iff WDK `POOL_TYPE` requests executable non-paged pool (`NonPagedPool` /
+/// `NonPagedPoolExecute` / `NonPagedPoolCacheAligned`, without `Nx` or `Paged`).
+#[inline]
+pub(super) const fn is_exec_pool_type(pool_type: u32) -> bool {
+    (pool_type & 0x200) == 0 && (pool_type & 1) == 0
+}
+
+/// Allocate `size` bytes of executable (`Prot::RWX`) non-paged pool labelled `tag`.
+/// Returns null if memory or dynamic kernel VA is exhausted.
+pub(crate) fn alloc_exec(size: usize, tag: u32) -> *mut u8 {
+    use crate::lib::memory::pt::Prot;
+    if size >= LARGE_MIN {
+        let pages = size.div_ceil(PAGE_SIZE);
+        let Some(pa) = alloc_frames(pages) else {
+            return core::ptr::null_mut();
+        };
+        let Some(mapping) = super::map::KernelMapping::map_contiguous(pa, pages, Prot::RWX) else {
+            // SAFETY: freshly allocated frames were never published.
+            unsafe { free_frames(pa, pages) };
+            return core::ptr::null_mut();
+        };
+        let va = crate::rt::usize_from_u64(mapping.va());
+        let mut ep = EXEC_POOL.lock();
+        if !ep.insert_large(ExecLarge {
+            va,
+            pa,
+            pages,
+            size,
+            tag,
+        }) {
+            drop(ep);
+            drop(mapping);
+            // SAFETY: mapping was unmapped above; frames are exclusively owned.
+            unsafe { free_frames(pa, pages) };
+            return core::ptr::null_mut();
+        }
+        let _ = mapping.into_raw();
+        return core::ptr::with_exposed_provenance_mut(va);
+    }
+    {
+        let mut ep = EXEC_POOL.lock();
+        let count = ep.arenas.len;
+        let first = ep.hint;
+        for step in 0..count {
+            let at = (first + step) % count;
+            let (_, arena) = &mut ep.arenas.as_mut_slice()[at];
+            if let Some(off) = arena.alloc(size, tag) {
+                // SAFETY: `off` lies inside the arena's `[base, base + len)` allocation.
+                let block = unsafe { arena.base().add(off) };
+                ep.hint = at;
+                return block;
+            }
+        }
+    }
+    // Allocate and RWX-map a fresh 512 KiB arena OUTSIDE `EXEC_POOL` lock.
+    let Some(pa) = alloc_frames_unzeroed(ARENA_PAGES) else {
+        return core::ptr::null_mut();
+    };
+    let Some(mapping) = super::map::KernelMapping::map_contiguous(pa, ARENA_PAGES, Prot::RWX)
+    else {
+        // SAFETY: freshly allocated frames were never published.
+        unsafe { free_frames(pa, ARENA_PAGES) };
+        return core::ptr::null_mut();
+    };
+    let base_va = crate::rt::usize_from_u64(mapping.va());
+    let base: *mut u8 = core::ptr::with_exposed_provenance_mut(base_va);
+    // SAFETY: newly RWX-mapped arena exclusively owned by `EXEC_POOL` for kernel lifetime.
+    let arena = unsafe { Arena::from_raw_parts(base, ARENA_BYTES) };
+    let mut ep = EXEC_POOL.lock();
+    let Some(at) = ep.insert_arena(base_va, arena) else {
+        drop(ep);
+        drop(mapping);
+        // SAFETY: arena was never inserted; mapping dropped above.
+        unsafe { free_frames(pa, ARENA_PAGES) };
+        return core::ptr::null_mut();
+    };
+    let _ = mapping.into_raw();
+    ep.hint = at;
+    let (_, arena) = &mut ep.arenas.as_mut_slice()[at];
+    arena.alloc(size, tag).map_or(core::ptr::null_mut(), |off| {
+        // SAFETY: `off` lies inside the arena's `[base, base + len)` allocation.
+        unsafe { arena.base().add(off) }
+    })
+}
+
 /// Allocate `size` zeroed bytes for paging-path I/O (such as swap-out/page-in
 /// IRPs), falling back to the emergency [`PAGING_RESERVE`] if normal pool is
 /// exhausted.
@@ -451,6 +614,26 @@ pub(crate) fn alloc_paging_reserve_zeroed(size: usize, tag: u32) -> *mut u8 {
 /// dereferencing it.
 pub(crate) unsafe fn free(ptr: *mut u8) -> Result<(usize, u32), PoolError> {
     let addr = ptr as usize;
+    if super::map::is_dynamic_va(addr as u64) {
+        let large = {
+            let mut ep = EXEC_POOL.lock();
+            if let Some((base, arena)) = ep.arena_of(addr) {
+                return arena.free(addr - *base).map_err(|e| match e {
+                    HeapError::Overrun { tag, size } => PoolError::Overrun { tag, size },
+                    HeapError::NotAllocated | HeapError::Corrupt => PoolError::NotAllocated,
+                });
+            }
+            ep.remove_large(addr)
+        };
+        if let Some(l) = large {
+            // SAFETY: `l.va`/`l.pages` came from `KernelMapping::map_contiguous` in `alloc_exec`.
+            drop(unsafe { super::map::KernelMapping::from_raw_mapped(l.va as u64, l.pages) });
+            // SAFETY: mapping was unmapped above; physical frames are exclusively owned.
+            unsafe { free_frames(l.pa, l.pages) };
+            return Ok((l.size, l.tag));
+        }
+        return Err(PoolError::NotAllocated);
+    }
     if let Some(slot) = paging_reserve_slot(addr) {
         if slot >= PAGING_RESERVE_SLOTS {
             return Err(PoolError::NotAllocated);
@@ -499,6 +682,18 @@ pub(crate) unsafe fn free(ptr: *mut u8) -> Result<(usize, u32), PoolError> {
 
 /// Size and tag of the live allocation at `addr`, if it is one.
 pub(crate) fn info(addr: usize) -> Option<(usize, u32)> {
+    if super::map::is_dynamic_va(addr as u64) {
+        let mut ep = EXEC_POOL.lock();
+        if let Some((base, arena)) = ep.arena_of(addr) {
+            return arena.info(addr - *base).ok();
+        }
+        return ep
+            .large
+            .as_slice()
+            .iter()
+            .find(|e| e.va == addr)
+            .map(|e| (e.size, e.tag));
+    }
     if let Some(slot) = paging_reserve_slot(addr) {
         if slot >= PAGING_RESERVE_SLOTS {
             return None;
@@ -566,6 +761,17 @@ pub(crate) fn usage() -> Usage {
             }
         }
     }
+    {
+        let ep = EXEC_POOL.lock();
+        for (_, arena) in ep.arenas.as_slice() {
+            total.blocks += arena.usage().blocks;
+            total.bytes += arena.usage().bytes;
+        }
+        for l in ep.large.as_slice() {
+            total.blocks += 1;
+            total.bytes += l.size;
+        }
+    }
     total
 }
 
@@ -609,14 +815,23 @@ pub(crate) fn frames() -> u64 {
         let shard = s.lock();
         arenas += shard.arenas.len * ARENA_PAGES + shard.arenas.frames();
     }
-    let mut pool = LARGE_POOL.lock();
-    let large: usize = pool
-        .slots()
-        .iter()
-        .filter(|l| l.addr != 0)
-        .map(|l| l.pages)
-        .sum();
-    (arenas + large + pool.large.frames()) as u64
+    let mut large_total = {
+        let mut pool = LARGE_POOL.lock();
+        let large: usize = pool
+            .slots()
+            .iter()
+            .filter(|l| l.addr != 0)
+            .map(|l| l.pages)
+            .sum();
+        large + pool.large.frames()
+    };
+    {
+        let ep = EXEC_POOL.lock();
+        arenas += ep.arenas.len * ARENA_PAGES + ep.arenas.frames();
+        let exec_large: usize = ep.large.as_slice().iter().map(|l| l.pages).sum();
+        large_total += exec_large + ep.large.frames();
+    }
+    (arenas + large_total) as u64
 }
 
 #[cfg(feature = "selftest")]
@@ -626,6 +841,13 @@ pub(crate) fn check() -> Result<(), HeapError> {
         let shard = s.lock();
         shard
             .arenas
+            .as_slice()
+            .iter()
+            .try_for_each(|(_, arena)| arena.walk(|_, _| {}))?;
+    }
+    {
+        let ep = EXEC_POOL.lock();
+        ep.arenas
             .as_slice()
             .iter()
             .try_for_each(|(_, arena)| arena.walk(|_, _| {}))?;
@@ -736,7 +958,12 @@ pub(crate) fn alloc_with_tag(
     tag: u32,
 ) -> *mut core::ffi::c_void {
     // Windows gives a zero-byte request a minimal block, not null.
-    let block = alloc(number_of_bytes.max(1), tag);
+    let len = number_of_bytes.max(1);
+    let block = if is_exec_pool_type(pool_type) {
+        alloc_exec(len, tag)
+    } else {
+        alloc(len, tag)
+    };
     if block.is_null() && pool_type & RAISE_IF_ALLOCATION_FAILURE != 0 {
         raise_no_memory();
     }

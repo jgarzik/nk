@@ -69,7 +69,11 @@ pub(crate) extern "C" fn ExAllocatePool2(
             "ExAllocatePool2: NK does not implement the pool flags {flags:#x}"
         ));
     }
-    let block = alloc(number_of_bytes.max(1), tag);
+    let block = if flags & NON_PAGED_EXECUTE != 0 {
+        alloc_exec(number_of_bytes.max(1), tag)
+    } else {
+        alloc(number_of_bytes.max(1), tag)
+    };
     if block.is_null() {
         if flags & RAISE_ON_FAILURE != 0 {
             raise_no_memory();
@@ -104,7 +108,11 @@ pub(crate) extern "C" fn ExAllocatePoolWithQuotaTag(
     number_of_bytes: usize,
     tag: u32,
 ) -> *mut core::ffi::c_void {
-    let block = alloc(number_of_bytes.max(1), tag);
+    let block = if is_exec_pool_type(pool_type) {
+        alloc_exec(number_of_bytes.max(1), tag)
+    } else {
+        alloc(number_of_bytes.max(1), tag)
+    };
     if block.is_null() && pool_type & QUOTA_FAIL_INSTEAD_OF_RAISE == 0 {
         raise_no_memory();
     }

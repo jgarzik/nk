@@ -5,9 +5,11 @@ Part of NK's design ([DESIGN.md](../DESIGN.md)): the principles there apply.
 ## Purpose and boundary
 
 `memory` owns physical frame allocation, the PFN database, the non-paged
-kernel pool, dynamic kernel VA mappings, per-process user address spaces
-(VAD tree + `CR3`/`TTBR0`), data and `SEC_IMAGE` sections, mapped-page
-writeback, working-set trimming, disk paging files, and per-session space.
+kernel pool (NX direct-map shards plus RWX dynamic-VA executable pool),
+dynamic kernel VA mappings (coalescing free-list interval allocator),
+per-process user address spaces (sorted `Vec<Vad>` + `CR3`/`TTBR0`), data and
+`SEC_IMAGE` sections, mapped-page writeback, working-set trimming, disk paging
+files, and per-session space.
 Pure address/PTE types, frame/PFN/VAD/pagefile state machines, and `SEC_IMAGE`
 helpers live in `lib/memory/`; hardware paging and kernel integration live in
 `kernel/memory/`.
@@ -107,7 +109,9 @@ Later user fault (memory::vm)
   live PTE changes use break-before-make (clear, `tlbi`, write), software
   aging clears the access flag, and executable installs synchronize I/D caches
   at `CTR_EL0.DminLine` stride.
-- **Encapsulated VAD tree and mapped-view teardown:** Structural VAD edits go
+- **Encapsulated sorted VAD table and mapped-view teardown:** Per-process VADs
+  are stored in a sorted `Vec<Vad>` queried by binary search. Structural VAD
+  edits go
   through `AddressSpaceInner` methods that maintain the `VadKind::Mapped` /
   `mapped_sections` bijection. Detaching a mapped view clears and shoots down
   PTEs under `AddressSpace::lock` and returns a `#[must_use]` `DetachedView`

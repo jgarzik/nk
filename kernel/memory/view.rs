@@ -2573,6 +2573,9 @@ pub(super) fn create_section_object(
     if (allocation_attributes & !valid_alloc) != 0 {
         return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER_6));
     }
+    if (allocation_attributes & (SEC_LARGE_PAGES | MEM_LARGE_PAGES)) != 0 {
+        return Err(nk_ntabi::nt_err!(STATUS_NOT_SUPPORTED));
+    }
     let is_image = (allocation_attributes & SEC_IMAGE) != 0
         || (allocation_attributes & SEC_IMAGE_NO_EXECUTE) == SEC_IMAGE_NO_EXECUTE;
     let is_partition_owner = (allocation_attributes & SEC_PARTITION_OWNER_HANDLE) != 0;

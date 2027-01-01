@@ -526,6 +526,9 @@ fn allocate_vm(
     if (alloc_type & !valid_flags) != 0 {
         return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER_5));
     }
+    if (alloc_type & MEM_LARGE_PAGES) != 0 {
+        return Err(nk_ntabi::nt_err!(STATUS_NOT_SUPPORTED));
+    }
     let do_reserve = (alloc_type & MEM_RESERVE) != 0;
     let do_commit = (alloc_type & MEM_COMMIT) != 0;
     let do_reset = (alloc_type & MEM_RESET) != 0;
