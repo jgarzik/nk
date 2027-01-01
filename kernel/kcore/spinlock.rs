@@ -168,6 +168,9 @@ pub(crate) enum Rank {
     /// The bugcheck callback records drivers registered (`ke::bugcheck`):
     /// registered and taken back at any IRQL.
     BugCheckCallbacks = 242,
+    /// Arm64 global ASID allocator (`arch::aarch64::ASID_ALLOC`): leaf lock
+    /// taken during address-space switch, targeted TLBI, and space teardown.
+    TlbAsid = 243,
     /// The table of loaded images (`ldr`): searched from any context.
     Modules = 245,
     /// The diagnostic console (`kd`): innermost, so anything can print.
@@ -185,6 +188,7 @@ impl Rank {
             // Usable from any context, an interrupt included.
             Rank::Console
             | Rank::Modules
+            | Rank::TlbAsid
             | Rank::BugCheckCallbacks
             | Rank::Clock
             | Rank::DpcQueue
@@ -253,8 +257,9 @@ impl Rank {
             Rank::DpcQueue => 52,
             Rank::Clock => 53,
             Rank::BugCheckCallbacks => 54,
-            Rank::Modules => 55,
-            Rank::Console => 56,
+            Rank::TlbAsid => 55,
+            Rank::Modules => 56,
+            Rank::Console => 57,
         }
     }
 }
@@ -319,10 +324,11 @@ const _: () = {
         Rank::DpcQueue,
         Rank::Clock,
         Rank::BugCheckCallbacks,
+        Rank::TlbAsid,
         Rank::Modules,
         Rank::Console,
     ];
-    assert!(ALL.len() == 57, "ALL must cover every Rank variant");
+    assert!(ALL.len() == 58, "ALL must cover every Rank variant");
     let mut i = 0;
     let mut max_dispatch: u8 = 0;
     let mut min_high: u8 = u8::MAX;

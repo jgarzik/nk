@@ -3,5 +3,5 @@
 scenario: x86_64
 fails: mm.audit
 file: kernel/arch/x86_64/mod.rs
-replace:     let targets = crate::kcore::ipi::active_cpus_for_root(root.raw());
+replace:     let targets = active_cpus_for_root(root.raw());
 with:     let targets = { let _ = root.raw(); crate::kcore::smp::online_set() };

@@ -470,23 +470,143 @@ pub(crate) fn current_address_space() -> super::PageTableRoot {
     super::PageTableRoot::from_arch_phys(pt_root())
 }
 
+/// Number of warm user PCIDs cached per CPU (`1..=32`; PCID `0` is System).
+const PCID_CACHE_SLOTS: usize = 32;
+/// Power-of-two bucket count for per-address-space monotonic TLB generations.
+const SPACE_GEN_BUCKETS: usize = 1024;
+
+/// Per-CPU x86-64 PCID cache accessed strictly by the local CPU with hardware
+/// interrupts masked (`InterruptsOff`).
+struct PerCpuPcid(
+    core::cell::UnsafeCell<crate::lib::memory::tlb_id::CpuPcidCache<PCID_CACHE_SLOTS>>,
+);
+
+// SAFETY: each element `CPU_PCID[cpu]` is accessed exclusively by `cpu` while
+// local hardware interrupts are masked.
+unsafe impl Sync for PerCpuPcid {}
+
+static CPU_PCID: [crate::lib::kcore::CachePadded<PerCpuPcid>; crate::hal::platform::MAX_CPUS] = [const {
+    crate::lib::kcore::CachePadded::new(PerCpuPcid(core::cell::UnsafeCell::new(
+        crate::lib::memory::tlb_id::CpuPcidCache::new(),
+    )))
+};
+    crate::hal::platform::MAX_CPUS];
+
+// ATOMIC(protocol(IPI and Cross-CPU Barriers)): per-root TLB generation bumped SeqCst before active-CPU shootdown scan
+static SPACE_TLB_GEN: [core::sync::atomic::AtomicU64; SPACE_GEN_BUCKETS] =
+    [const { core::sync::atomic::AtomicU64::new(1) }; SPACE_GEN_BUCKETS];
+
+#[inline]
+fn bump_space_tlb_gen(root_pa: u64) {
+    let bucket = crate::lib::memory::tlb_id::space_gen_bucket(root_pa, SPACE_GEN_BUCKETS);
+    // SeqCst: pairs with `switch_address_space`'s `SeqCst` load after `begin_root_switch`.
+    SPACE_TLB_GEN[bucket].fetch_add(1, core::sync::atomic::Ordering::SeqCst);
+}
+
+/// Per-CPU currently active CR3 root physical addresses (`curr`, `next`),
+/// updated lock-free around every [`switch_address_space`] transition so
+/// x86-64 user-space TLB shootdowns target only processors currently executing
+/// in that address space.
+///
+/// Protocol (Dekker-paired with shooter's `PTE write -> bump_space_tlb_gen(SeqCst) -> scan`):
+/// 1. Switching CPU stores `next = new_pa` (`SeqCst`) BEFORE hardware `CR3`.
+/// 2. Switching CPU reads `SPACE_TLB_GEN` (`SeqCst`) and loads `CR3`.
+/// 3. Switching CPU stores `curr = new_pa` (`Release`) AFTER `CR3`.
+struct CpuActiveRoots {
+    // ATOMIC(protocol(IPI and Cross-CPU Barriers)): active CR3 root PA held until after CR3 switch
+    curr: core::sync::atomic::AtomicU64,
+    // ATOMIC(protocol(IPI and Cross-CPU Barriers)): incoming CR3 root PA published SeqCst before CR3 switch
+    next: core::sync::atomic::AtomicU64,
+}
+
+impl CpuActiveRoots {
+    const fn new() -> Self {
+        Self {
+            curr: core::sync::atomic::AtomicU64::new(0),
+            next: core::sync::atomic::AtomicU64::new(0),
+        }
+    }
+}
+
+static ACTIVE_ROOTS: [crate::lib::kcore::CachePadded<CpuActiveRoots>;
+    crate::hal::platform::MAX_CPUS] =
+    [const { crate::lib::kcore::CachePadded::new(CpuActiveRoots::new()) };
+        crate::hal::platform::MAX_CPUS];
+
+#[inline]
+fn begin_root_switch(cpu: usize, new_root_pa: u64) {
+    if let Some(slot) = ACTIVE_ROOTS.get(cpu) {
+        // SeqCst: pairs with shooter's `bump_space_tlb_gen(SeqCst)` before `active_cpus_for_root`.
+        slot.next
+            .store(new_root_pa, core::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[inline]
+fn finish_root_switch(cpu: usize, new_root_pa: u64) {
+    if let Some(slot) = ACTIVE_ROOTS.get(cpu) {
+        slot.curr
+            .store(new_root_pa, core::sync::atomic::Ordering::Release);
+    }
+}
+
+fn active_cpus_for_root(root_pa: u64) -> crate::lib::kcore::topology::CpuSet {
+    let online = crate::kcore::smp::online_set();
+    let mut words = [0u64; nk_ntabi::ke::MAXIMUM_GROUPS];
+    for cpu in online.iter() {
+        if let Some(slot) = ACTIVE_ROOTS.get(cpu) {
+            // Load `next` BEFORE `curr` so a concurrent switch `X -> Z` cannot
+            // be missed between the two reads.
+            let next = slot.next.load(core::sync::atomic::Ordering::Acquire);
+            let curr = slot.curr.load(core::sync::atomic::Ordering::Acquire);
+            if next == root_pa || curr == root_pa {
+                words[cpu / 64] |= 1u64 << (cpu % 64);
+            }
+        }
+    }
+    crate::lib::kcore::topology::CpuSet::from_words(words)
+}
+
+/// Notify the TLB-tag layer before freeing a destroyed process root page table
+/// so any later reuse of the same physical frame cannot match a warm PCID.
+pub(crate) fn release_address_space(root: super::PageTableRoot) {
+    bump_space_tlb_gen(root.pa().raw());
+}
+
 /// Switch this CPU to the address space rooted at `root`.
 /// A switch to the current root is a no-op; kernel global mappings survive
-/// via `CR4.PGE`.
+/// via `CR4.PGE`. When `CR4.PCIDE` is active, warm switches whose space TLB
+/// generation is unchanged set `CR3.NOFLUSH` to skip TLB invalidation.
 ///
 /// # Safety
 /// `root` must name a live PML4 whose high half (`256..512`) matches `SYSTEM_CR3`.
 pub(crate) unsafe fn switch_address_space(root: super::PageTableRoot) {
     let pa = root.pa();
     let cpu = crate::kcore::pcr::current_processor() as usize;
+    let _irq = super::InterruptsOff::new();
     if pt_root() != pa {
-        crate::kcore::ipi::begin_root_switch(cpu, pa.raw());
-        // SAFETY: per caller contract.
-        unsafe { core::arch::asm!("mov cr3, {}", in(reg) pa.raw(), options(nostack)) };
-        crate::kcore::ipi::finish_root_switch(cpu, pa.raw());
+        begin_root_switch(cpu, pa.raw());
+        let cr3 = if cpu::pcid_enabled() && cpu < CPU_PCID.len() {
+            let sys = kernel_address_space_pa().raw();
+            let bucket = crate::lib::memory::tlb_id::space_gen_bucket(pa.raw(), SPACE_GEN_BUCKETS);
+            // SeqCst: pairs with `bump_space_tlb_gen`'s `SeqCst` RMW before
+            // `active_cpus_for_root` in `flush_tlb_range_in`.
+            let space_gen = SPACE_TLB_GEN[bucket].load(core::sync::atomic::Ordering::SeqCst);
+            // SAFETY: interrupts are masked (`_irq`), so only `cpu` touches `CPU_PCID[cpu]`.
+            let decision =
+                unsafe { (&mut *CPU_PCID[cpu].0.0.get()).select(pa.raw(), space_gen, sys) };
+            crate::testhooks::note_tlb_id_switch(decision.no_flush);
+            crate::lib::memory::tlb_id::encode_x86_cr3(pa.raw(), decision, true)
+        } else {
+            pa.raw()
+        };
+        // SAFETY: per caller contract; `cr3` carries a valid PML4 PA and (when
+        // `CR4.PCIDE = 1`) a valid 12-bit PCID with optional `NOFLUSH`.
+        unsafe { core::arch::asm!("mov cr3, {}", in(reg) cr3, options(nostack)) };
+        finish_root_switch(cpu, pa.raw());
     } else {
-        crate::kcore::ipi::begin_root_switch(cpu, pa.raw());
-        crate::kcore::ipi::finish_root_switch(cpu, pa.raw());
+        begin_root_switch(cpu, pa.raw());
+        finish_root_switch(cpu, pa.raw());
     }
 }
 
@@ -730,15 +850,18 @@ pub(crate) fn flush_tlb_range_in(root: crate::lib::memory::Pa, va: u64, pages: u
     if pages == 0 {
         return;
     }
+    // Always bump `root`'s TLB generation (`SeqCst`) BEFORE scanning active
+    // CPUs so any processor that currently has `root` warm in its PCID cache
+    // (even on UP or while running another process) will flush that PCID on
+    // its next switch back to `root`.
+    bump_space_tlb_gen(root.raw());
     if crate::kcore::smp::online_count() <= 1 {
         if pt_root() == root {
             flush_tlb_range_local(va, pages);
         }
         return;
     }
-    // SeqCst: pairs with `ipi::begin_root_switch`'s `SeqCst` store before `mov cr3`.
-    core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
-    let targets = crate::kcore::ipi::active_cpus_for_root(root.raw());
+    let targets = active_cpus_for_root(root.raw());
     if targets.is_empty() {
         return;
     }
@@ -764,14 +887,34 @@ pub(crate) fn flush_tlb_range_local(va: u64, pages: usize) {
         // them all in one shot. High-half kernel addresses have `PTE.G` set
         // (with `CR4.PGE`), so toggling `CR4.PGE` flushes global entries too.
         if is_user_range {
-            // SAFETY: reloading the current CR3 only discards non-global TLBs.
-            unsafe {
-                core::arch::asm!(
-                    "mov {tmp}, cr3",
-                    "mov cr3, {tmp}",
-                    tmp = out(reg) _,
-                    options(nostack)
-                );
+            if cpu::invpcid_enabled() {
+                let cr3: u64;
+                // SAFETY: reading `CR3` has no side effects.
+                unsafe { core::arch::asm!("mov {}, cr3", out(reg) cr3, options(nomem, nostack)) };
+                let pcid = (cr3 & crate::lib::memory::tlb_id::X86_CR3_PCID_MASK) as u16;
+                let desc = crate::lib::memory::tlb_id::invpcid_descriptor(pcid, 0);
+                // SAFETY: `INVPCID` type 1 invalidates all non-global entries
+                // for `pcid` only, preserving global kernel entries and all
+                // other cached PCIDs.
+                unsafe {
+                    core::arch::asm!(
+                        "invpcid {ty}, [{desc}]",
+                        ty = in(reg) 1u64,
+                        desc = in(reg) desc.as_ptr(),
+                        options(nostack),
+                    );
+                }
+            } else {
+                // SAFETY: reloading the current CR3 (which reads bit 63 as 0)
+                // discards non-global TLBs for the active PCID only.
+                unsafe {
+                    core::arch::asm!(
+                        "mov {tmp}, cr3",
+                        "mov cr3, {tmp}",
+                        tmp = out(reg) _,
+                        options(nostack)
+                    );
+                }
             }
         } else {
             GLOBAL_PGE_FLUSHES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);

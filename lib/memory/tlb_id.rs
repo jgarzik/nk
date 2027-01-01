@@ -9,27 +9,35 @@
 
 /// x86-64 `CR3` bit 63: when `CR4.PCIDE = 1`, setting this bit skips flushing
 /// translations tagged with the loaded PCID.
+#[cfg(any(test, target_arch = "x86_64"))]
 pub const X86_CR3_NOFLUSH: u64 = 1 << 63;
 
 /// Mask extracting the 4 KiB-aligned PML4 physical address from x86-64 `CR3`.
+#[cfg(any(test, target_arch = "x86_64"))]
 pub const X86_CR3_ADDR_MASK: u64 = 0x000F_FFFF_FFFF_F000;
 
 /// Mask extracting the 12-bit PCID from x86-64 `CR3[11:0]`.
+#[cfg(any(test, target_arch = "x86_64"))]
 pub const X86_CR3_PCID_MASK: u64 = 0x0FFF;
 
 /// Mask extracting the 4 KiB-aligned L0 physical address from arm64 `TTBR0_EL1`.
+#[cfg(any(test, target_arch = "aarch64"))]
 pub const ARM64_TTBR_ADDR_MASK: u64 = 0x0000_FFFF_FFFF_F000;
 
 /// Mask extracting `VA[55:12]` for arm64 `TLBI VAE1IS` / `VAAE1IS` operands.
+#[cfg(any(test, target_arch = "aarch64"))]
 pub const ARM64_TLBI_VA_MASK: u64 = 0x0000_0FFF_FFFF_FFFF;
 
 /// Maximum 8-bit arm64 ASID (`ID_AA64MMFR0_EL1.ASIDBits == 0b0000`).
+#[cfg(any(test, target_arch = "aarch64"))]
 pub const ARM64_ASID_MAX_8BIT: u16 = 255;
 
 /// Maximum 16-bit arm64 ASID (`ID_AA64MMFR0_EL1.ASIDBits == 0b0010`).
+#[cfg(any(test, target_arch = "aarch64"))]
 pub const ARM64_ASID_MAX_16BIT: u16 = 65_535;
 
 /// Result of consulting a CPU's local x86-64 PCID cache for a context switch.
+#[cfg(any(test, target_arch = "x86_64"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PcidDecision {
     /// 12-bit PCID (`0` for the System root, `1..=N` for cached user roots).
@@ -39,6 +47,7 @@ pub struct PcidDecision {
     pub no_flush: bool,
 }
 
+#[cfg(any(test, target_arch = "x86_64"))]
 #[derive(Clone, Copy, Debug, Default)]
 struct PcidSlot {
     root_pa: u64,
@@ -54,11 +63,13 @@ struct PcidSlot {
 /// `root_pa` whose `tlb_gen` has not changed since this CPU last loaded it,
 /// [`Self::select`] sets `no_flush = true`; otherwise it clears `no_flush`
 /// so hardware flushes only that single PCID.
+#[cfg(any(test, target_arch = "x86_64"))]
 pub struct CpuPcidCache<const N: usize> {
     slots: [PcidSlot; N],
     clock: u64,
 }
 
+#[cfg(any(test, target_arch = "x86_64"))]
 impl<const N: usize> CpuPcidCache<N> {
     /// Create an empty per-CPU PCID cache.
     pub const fn new() -> Self {
@@ -127,6 +138,7 @@ impl<const N: usize> CpuPcidCache<N> {
     }
 
     /// Return the currently cached PCID for `root_pa` on this CPU, if present.
+    #[cfg(test)]
     pub fn lookup(&self, root_pa: u64, system_root: u64) -> Option<u16> {
         if root_pa == 0 || root_pa == system_root {
             return Some(0);
@@ -138,6 +150,7 @@ impl<const N: usize> CpuPcidCache<N> {
     }
 
     /// Invalidate all cached slots on this CPU (e.g. after a global flush).
+    #[cfg(test)]
     pub fn clear(&mut self) {
         for slot in &mut self.slots {
             *slot = PcidSlot::default();
@@ -145,12 +158,14 @@ impl<const N: usize> CpuPcidCache<N> {
     }
 }
 
+#[cfg(any(test, target_arch = "x86_64"))]
 impl<const N: usize> Default for CpuPcidCache<N> {
     fn default() -> Self {
         Self::new()
     }
 }
 
+#[cfg(any(test, target_arch = "x86_64"))]
 #[inline]
 fn pcid_for_slot(slot_idx: usize) -> u16 {
     debug_assert!(slot_idx < X86_CR3_PCID_MASK as usize);
@@ -163,6 +178,7 @@ fn pcid_for_slot(slot_idx: usize) -> u16 {
 
 /// Encode an x86-64 `CR3` value from `root_pa`, `decision`, and whether
 /// `CR4.PCIDE` is enabled on this CPU.
+#[cfg(any(test, target_arch = "x86_64"))]
 #[inline]
 pub const fn encode_x86_cr3(root_pa: u64, decision: PcidDecision, pcid_enabled: bool) -> u64 {
     let base = root_pa & X86_CR3_ADDR_MASK;
@@ -179,6 +195,7 @@ pub const fn encode_x86_cr3(root_pa: u64, decision: PcidDecision, pcid_enabled: 
 }
 
 /// Build the 128-bit memory operand for x86-64 `INVPCID`.
+#[cfg(any(test, target_arch = "x86_64"))]
 #[inline]
 pub const fn invpcid_descriptor(pcid: u16, va: u64) -> [u64; 2] {
     [(pcid as u64) & X86_CR3_PCID_MASK, va]
@@ -186,6 +203,7 @@ pub const fn invpcid_descriptor(pcid: u16, va: u64) -> [u64; 2] {
 
 /// Map a page-aligned `root_pa` into a power-of-two `buckets` generation table
 /// using a multiplicative Fibonacci hash over the PFN.
+#[cfg(any(test, target_arch = "x86_64"))]
 #[inline]
 pub const fn space_gen_bucket(root_pa: u64, buckets: usize) -> usize {
     debug_assert!(buckets.is_power_of_two());
@@ -195,6 +213,7 @@ pub const fn space_gen_bucket(root_pa: u64, buckets: usize) -> usize {
 }
 
 /// Result of assigning or looking up an arm64 global ASID for an address space.
+#[cfg(any(test, target_arch = "aarch64"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AsidAssignment {
     /// Assigned ASID (`0` for `system_root`, `1..=max_asid` for user spaces).
@@ -208,6 +227,7 @@ pub struct AsidAssignment {
     pub evicted_asid: Option<u16>,
 }
 
+#[cfg(any(test, target_arch = "aarch64"))]
 #[derive(Clone, Copy, Debug, Default)]
 struct AsidEntry {
     root_pa: u64,
@@ -218,6 +238,7 @@ struct AsidEntry {
 
 /// Global generation-tagged arm64 ASID allocator tracking up to `SLOTS` live
 /// user address spaces simultaneously (`ASID 0` is reserved for `system_root`).
+#[cfg(any(test, target_arch = "aarch64"))]
 pub struct AsidAllocator<const SLOTS: usize> {
     max_asid: u16,
     generation: u64,
@@ -226,6 +247,7 @@ pub struct AsidAllocator<const SLOTS: usize> {
     entries: [AsidEntry; SLOTS],
 }
 
+#[cfg(any(test, target_arch = "aarch64"))]
 impl<const SLOTS: usize> AsidAllocator<SLOTS> {
     /// Construct an allocator with `max_asid` (`255` for 8-bit, `65535` for 16-bit).
     pub const fn new(max_asid: u16) -> Self {
@@ -251,12 +273,14 @@ impl<const SLOTS: usize> AsidAllocator<SLOTS> {
     }
 
     /// Configured maximum non-zero ASID.
+    #[cfg(test)]
     #[inline]
     pub const fn max_asid(&self) -> u16 {
         self.max_asid
     }
 
     /// Current ASID generation (starts at `1` and increments on each wrap).
+    #[cfg(test)]
     #[inline]
     pub const fn generation(&self) -> u64 {
         self.generation
@@ -375,6 +399,7 @@ impl<const SLOTS: usize> AsidAllocator<SLOTS> {
 
 /// Decode `ID_AA64MMFR0_EL1.ASIDBits` (`bits [7:4]`): `0b0010` selects 16-bit
 /// ASIDs (`65535`), any other value falls back to 8-bit ASIDs (`255`).
+#[cfg(any(test, target_arch = "aarch64"))]
 #[inline]
 pub const fn arm64_max_asid_from_mmfr0(id_aa64mmfr0_el1: u64) -> u16 {
     if ((id_aa64mmfr0_el1 >> 4) & 0xF) == 0b0010 {
@@ -386,18 +411,21 @@ pub const fn arm64_max_asid_from_mmfr0(id_aa64mmfr0_el1: u64) -> u16 {
 
 /// Encode arm64 `TTBR0_EL1` with `asid` in bits `[63:48]` and `root_pa` in
 /// bits `[47:12]`.
+#[cfg(any(test, target_arch = "aarch64"))]
 #[inline]
 pub const fn encode_arm64_ttbr0(root_pa: u64, asid: u16) -> u64 {
     ((asid as u64) << 48) | (root_pa & ARM64_TTBR_ADDR_MASK)
 }
 
 /// Encode the operand of arm64 `TLBI VAE1IS` / `VAE1` (`ASID << 48 | VA[55:12]`).
+#[cfg(any(test, target_arch = "aarch64"))]
 #[inline]
 pub const fn arm64_tlbi_va_operand(asid: u16, va: u64) -> u64 {
     ((asid as u64) << 48) | ((va >> 12) & ARM64_TLBI_VA_MASK)
 }
 
 /// Encode the operand of arm64 `TLBI ASIDE1IS` / `ASIDE1` (`ASID << 48`).
+#[cfg(any(test, target_arch = "aarch64"))]
 #[inline]
 pub const fn arm64_tlbi_asid_operand(asid: u16) -> u64 {
     (asid as u64) << 48

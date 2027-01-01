@@ -1107,6 +1107,7 @@ impl AddressSpace {
             "cannot destroy the currently active address space"
         );
         self.clean_user_mappings_inner(false);
+        arch::release_address_space(root_cap);
         let arch_pt = arch::pt_arch();
         self.root = None;
         free_subtables(&arch_pt, root_cap.pa(), 3, USER_ROOT_SLOTS);

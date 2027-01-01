@@ -16,40 +16,10 @@ pub(super) use crate::arch;
 use crate::lib::kcore::{CachePadded, micros_to_counter, topology::CpuSet};
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use nk_ntabi::ke::{KIPI_BROADCAST_WORKER, MAXIMUM_GROUPS};
+use nk_ntabi::ke::KIPI_BROADCAST_WORKER;
 
 /// Number of 64-bit words required to index all `MAX_CPUS` processors.
 const CPU_WORDS: usize = crate::hal::platform::MAX_CPUS.div_ceil(64);
-
-/// Per-CPU currently active root page-table physical addresses (`curr`, `next`),
-/// updated lock-free around every `arch::switch_address_space` transition so
-/// user-space TLB shootdowns target only processors currently executing in that
-/// address space.
-///
-/// Protocol (Dekker-paired with shooter's `PTE write -> fence(SeqCst) -> scan`):
-/// 1. Switching CPU stores `next = new_pa` (`SeqCst`) BEFORE hardware `CR3`/`TTBR0`.
-/// 2. Hardware `CR3`/`TTBR0` write flushes all non-global old-root TLB entries.
-/// 3. Switching CPU stores `curr = new_pa` (`Release`) AFTER the switch.
-///
-/// A shooter scans `curr == root || next == root` after `fence(SeqCst)`.
-struct CpuActiveRoots {
-    // ATOMIC(protocol(IPI and Cross-CPU Barriers)): active root PA held until after CR3/TTBR0 switch
-    curr: AtomicU64,
-    // ATOMIC(protocol(IPI and Cross-CPU Barriers)): incoming root PA published SeqCst before CR3/TTBR0 switch
-    next: AtomicU64,
-}
-
-impl CpuActiveRoots {
-    const fn new() -> Self {
-        Self {
-            curr: AtomicU64::new(0),
-            next: AtomicU64::new(0),
-        }
-    }
-}
-
-static ACTIVE_ROOTS: [CachePadded<CpuActiveRoots>; crate::hal::platform::MAX_CPUS] =
-    [const { CachePadded::new(CpuActiveRoots::new()) }; crate::hal::platform::MAX_CPUS];
 
 /// Per-sender lock-free TLB shootdown request descriptor (`va`, `pages`, and
 /// bitmask of remote CPUs that have not yet acknowledged). Owned exclusively by
@@ -92,56 +62,6 @@ static TLB_REQ: [CachePadded<TlbRequest>; crate::hal::platform::MAX_CPUS] =
     [const { CachePadded::new(TlbRequest::new()) }; crate::hal::platform::MAX_CPUS];
 static TLB_INBOX: [CachePadded<TlbInbox>; crate::hal::platform::MAX_CPUS] =
     [const { CachePadded::new(TlbInbox::new()) }; crate::hal::platform::MAX_CPUS];
-// ATOMIC(stat): cumulative remote TLB shootdown IPIs issued via per-CPU mailboxes
-static REMOTE_TLB_IPIS: AtomicU64 = AtomicU64::new(0);
-
-/// Publish incoming page-table root `new_root_pa` on `cpu` (`SeqCst`) BEFORE
-/// writing `CR3` / `TTBR0_EL1`.
-#[inline]
-pub(crate) fn begin_root_switch(cpu: usize, new_root_pa: u64) {
-    if let Some(slot) = ACTIVE_ROOTS.get(cpu) {
-        // SeqCst: pairs with shooter's `fence(SeqCst)` between PTE edit and `active_cpus_for_root`.
-        slot.next.store(new_root_pa, Ordering::SeqCst);
-    }
-}
-
-/// Finalize page-table root `new_root_pa` on `cpu` (`Release`) AFTER writing
-/// `CR3` / `TTBR0_EL1` has flushed the outgoing space's non-global TLB entries.
-#[inline]
-pub(crate) fn finish_root_switch(cpu: usize, new_root_pa: u64) {
-    if let Some(slot) = ACTIVE_ROOTS.get(cpu) {
-        slot.curr.store(new_root_pa, Ordering::Release);
-    }
-}
-
-/// Compute the set of online processors currently executing in (or switching
-/// into/out of) the address space rooted at `root_pa`. Caller must execute a
-/// `SeqCst` fence after modifying page-table entries and before calling this.
-pub(crate) fn active_cpus_for_root(root_pa: u64) -> CpuSet {
-    let online = smp::online_set();
-    let mut words = [0u64; MAXIMUM_GROUPS];
-    for cpu in online.iter() {
-        // Load `next` BEFORE `curr`: if `next` already moved on to a successor
-        // space `Z`, `Acquire` synchronizes with `begin_root_switch(Z)` (which
-        // follows `finish_root_switch(X)`), so `curr` still observes `X` until
-        // `Z`'s CR3/TTBR0 write has flushed `X` from `cpu`'s TLB.
-        if let Some(slot) = ACTIVE_ROOTS.get(cpu)
-            && (slot.next.load(Ordering::Acquire) == root_pa
-                || slot.curr.load(Ordering::Acquire) == root_pa)
-        {
-            words[cpu / 64] |= 1u64 << (cpu % 64);
-        }
-    }
-    CpuSet::from_words(words)
-}
-
-/// Cumulative count of remote TLB shootdown IPIs sent through the per-CPU
-/// shootdown mailboxes.
-#[allow(dead_code, reason = "diagnostic counter queried by testhooks")]
-#[inline]
-pub(crate) fn remote_tlb_ipi_count() -> u64 {
-    REMOTE_TLB_IPIS.load(Ordering::Relaxed)
-}
 
 /// Drain all pending TLB shootdown requests queued in `TLB_INBOX[me]` at
 /// `IPI_LEVEL` and acknowledge each sender.
@@ -217,7 +137,7 @@ pub(crate) fn shootdown_tlb(targets: CpuSet, va: u64, pages: usize) {
             }
         }
         if sent > 0 {
-            REMOTE_TLB_IPIS.fetch_add(sent, Ordering::Relaxed);
+            crate::testhooks::note_remote_tlb_ipis(sent);
         }
         if targets.contains(me) {
             arch::flush_tlb_range_local(va, pages);

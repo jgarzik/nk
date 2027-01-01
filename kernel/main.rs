@@ -116,6 +116,15 @@ pub mod testhooks {
 
     #[inline(always)]
     pub fn record_handler_fp_state(_state: u64) {}
+
+    #[inline(always)]
+    pub fn note_remote_tlb_ipis(_count: u64) {}
+
+    #[inline(always)]
+    pub fn record_tlb_id_enabled(_enabled: bool) {}
+
+    #[inline(always)]
+    pub fn note_tlb_id_switch(_fast: bool) {}
 }
 #[cfg(not(feature = "selftest"))]
 mod test {

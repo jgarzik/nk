@@ -435,44 +435,101 @@ pub(crate) fn current_address_space() -> super::PageTableRoot {
     super::PageTableRoot::from_arch_phys(crate::lib::memory::Pa::new(ttbr & 0x0000_FFFF_FFFF_F000))
 }
 
+/// `TCR_EL1.A1` (bit 22): `0` selects `TTBR0_EL1` as the ASID source.
+const TCR_A1: u64 = 1 << 22;
+/// `TCR_EL1.AS` (bit 36): `1` enables 16-bit ASIDs when supported.
+const TCR_AS: u64 = 1 << 36;
+
+/// Maximum tracked simultaneous user address spaces in the arm64 ASID table.
+const ASID_TABLE_SLOTS: usize = 256;
+
+static ASID_ALLOC: crate::kcore::SpinLock<
+    crate::lib::memory::tlb_id::AsidAllocator<ASID_TABLE_SLOTS>,
+> = crate::kcore::SpinLock::new(
+    crate::kcore::Rank::TlbAsid,
+    crate::lib::memory::tlb_id::AsidAllocator::new(crate::lib::memory::tlb_id::ARM64_ASID_MAX_8BIT),
+);
+// ATOMIC(protocol(Lock-Free Publication and Claims)): written once during BSP adopt_low_half before APs start
+static ASID_CONFIGURED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+#[inline]
+fn tlbi_asid_broadcast(asid: u16) {
+    let operand = crate::lib::memory::tlb_id::arm64_tlbi_asid_operand(asid);
+    // SAFETY: inner-shareable TLB invalidation by ASID discards cached
+    // translations for `asid` across all CPUs with no memory-safety hazard.
+    unsafe {
+        core::arch::asm!(
+            "dsb ishst",
+            "tlbi aside1is, {}",
+            "dsb ish",
+            "isb",
+            in(reg) operand,
+            options(nostack),
+        );
+    }
+}
+
+/// Flush and release the arm64 ASID owned by a destroyed user address space
+/// before its root page-table frame is freed.
+pub(crate) fn release_address_space(root: super::PageTableRoot) {
+    let evicted = ASID_ALLOC.lock().release(root.pa().raw());
+    if let Some(asid) = evicted {
+        tlbi_asid_broadcast(asid);
+    }
+}
+
 /// Switch this CPU's low half (`TTBR0_EL1`) to the root page table at `root`
-/// using break-before-make (`TCR_EL1.EPD0 = 1` -> `tlbi vmalle1` -> update
-/// `TTBR0_EL1` -> `TCR_EL1.EPD0 = 0`) so speculative walks under ASID 0 cannot
-/// populate conflicting TLB entries across address spaces.
+/// with a per-space hardware ASID (`TTBR0_EL1[63:48]`). Uses ARM ARM D5.10.2
+/// break-before-make (`TCR_EL1.EPD0 = 1` -> `msr ttbr0_el1` -> `EPD0 = 0`)
+/// without issuing `tlbi vmalle1` on every context switch.
 ///
 /// # Safety
 /// `root` must name a live L0 page-table frame in NK's format.
 pub(crate) unsafe fn switch_address_space(root: super::PageTableRoot) {
     let pa = root.pa();
-    let cpu = crate::kcore::pcr::current_processor() as usize;
+    let _irq = super::InterruptsOff::new();
     if current_address_space().pa() != pa {
-        let _irq = super::InterruptsOff::new();
-        crate::kcore::ipi::begin_root_switch(cpu, pa.raw());
+        let sys = kernel_address_space_pa().raw();
+        let assignment = ASID_ALLOC.lock().assign(pa.raw(), sys);
+        if assignment.rollover_flush {
+            crate::testhooks::note_tlb_id_switch(false);
+            // SAFETY: ASID generation wrapped; broadcast full EL1/EL0 TLB
+            // invalidation across all CPUs before activating generation+1 ASIDs.
+            unsafe {
+                core::arch::asm!(
+                    "dsb ishst",
+                    "tlbi vmalle1is",
+                    "dsb ish",
+                    "isb",
+                    options(nostack),
+                );
+            }
+        } else if let Some(evicted) = assignment.evicted_asid {
+            tlbi_asid_broadcast(evicted);
+        }
+        let encoded = crate::lib::memory::tlb_id::encode_arm64_ttbr0(pa.raw(), assignment.asid);
         // SAFETY: per caller contract; the kernel runs in TTBR1 and interrupts
-        // are masked while `TCR_EL1.EPD0` (bit 7) is set.
+        // are masked while `TCR_EL1.EPD0` (bit 7) prevents speculative walks
+        // across the `(ASID, BADDR)` transition.
         unsafe {
             core::arch::asm!(
                 "mrs {tcr}, tcr_el1",
                 "orr {tcr_off}, {tcr}, #(1 << 7)",
                 "msr tcr_el1, {tcr_off}",
                 "isb",
-                "tlbi vmalle1",
-                "dsb nsh",
-                "isb",
                 "msr ttbr0_el1, {root}",
                 "isb",
                 "msr tcr_el1, {tcr}",
                 "isb",
-                root = in(reg) pa.raw(),
+                root = in(reg) encoded,
                 tcr = out(reg) _,
                 tcr_off = out(reg) _,
                 options(nostack),
             );
         }
-        crate::kcore::ipi::finish_root_switch(cpu, pa.raw());
-    } else {
-        crate::kcore::ipi::begin_root_switch(cpu, pa.raw());
-        crate::kcore::ipi::finish_root_switch(cpu, pa.raw());
+        if assignment.asid != 0 {
+            crate::testhooks::note_tlb_id_switch(true);
+        }
     }
 }
 
@@ -487,7 +544,24 @@ pub(crate) unsafe fn copy_kernel_half(_dst_root: super::PageTableRoot) {}
 /// half with interrupts masked, so nothing uses the lower one while the
 /// table and its format change; stale translations are dropped.
 pub(crate) fn adopt_low_half() {
-    // SAFETY: per the above, and `LOW_ROOT` is a table in NK's format.
+    let mmfr0: u64;
+    // SAFETY: reading `ID_AA64MMFR0_EL1` is an architectural feature query.
+    unsafe {
+        core::arch::asm!("mrs {}, id_aa64mmfr0_el1", out(reg) mmfr0, options(nomem, nostack))
+    };
+    let max_asid = crate::lib::memory::tlb_id::arm64_max_asid_from_mmfr0(mmfr0);
+    if !ASID_CONFIGURED.swap(true, core::sync::atomic::Ordering::AcqRel) {
+        ASID_ALLOC.lock().set_max_asid(max_asid);
+        crate::testhooks::record_tlb_id_enabled(true);
+    }
+    let clear_mask = TCR_T0_MASK | TCR_A1 | TCR_AS;
+    let set_bits = TCR_T0
+        | if max_asid == crate::lib::memory::tlb_id::ARM64_ASID_MAX_16BIT {
+            TCR_AS
+        } else {
+            0
+        };
+    // SAFETY: per the above, and `LOW_ROOT` is a table in NK's format (ASID 0).
     unsafe {
         core::arch::asm!(
             "msr ttbr0_el1, {root}",
@@ -501,8 +575,8 @@ pub(crate) fn adopt_low_half() {
             "isb",
             root = in(reg) LOW_ROOT.get().raw(),
             tcr = out(reg) _,
-            mask = in(reg) TCR_T0_MASK,
-            low = in(reg) TCR_T0,
+            mask = in(reg) clear_mask,
+            low = in(reg) set_bits,
             options(nostack),
         );
     }
@@ -941,36 +1015,35 @@ pub(crate) fn flush_tlb_range_local(va: u64, pages: usize) {
 }
 
 /// Drop any cached translation for `[va, va + pages * 4 KiB)` in user address
-/// space `root`, skipping broadcast when the space is inactive or local-only.
+/// space `root` using ASID-targeted inner-shareable TLB invalidation
+/// (`tlbi vae1is` / `tlbi aside1is`), skipping invalidation altogether if
+/// `root` has no live ASID in the current generation.
 pub(crate) fn flush_tlb_range_in(root: crate::lib::memory::Pa, va: u64, pages: usize) {
     if pages == 0 {
         return;
     }
-    // SeqCst: pairs with `ipi::begin_root_switch`'s `SeqCst` store before `TTBR0_EL1`.
-    core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
-    // Pin to the current CPU at `DISPATCH_LEVEL` so the thread cannot migrate
-    // between inspecting `active_cpus_for_root`, reading `current_processor()`,
-    // and issuing a local non-shareable `tlbi vaae1`.
-    let check_and_local = || {
-        let targets = crate::kcore::ipi::active_cpus_for_root(root.raw());
-        if targets.is_empty() {
-            return false;
-        }
-        let me = crate::kcore::pcr::current_processor() as usize;
-        if targets == crate::lib::kcore::topology::CpuSet::single(me) {
-            flush_tlb_range_local(va, pages);
-            return false;
-        }
-        true
+    let sys = kernel_address_space_pa().raw();
+    let Some(asid) = ASID_ALLOC.lock().lookup(root.raw(), sys) else {
+        // `root` has not been activated in the current ASID generation on any CPU.
+        return;
     };
-    let need_broadcast = if crate::kcore::irql::current() < crate::kcore::irql::DISPATCH_LEVEL {
-        crate::kcore::irql::at(crate::kcore::irql::DISPATCH_LEVEL, check_and_local)
-    } else {
-        check_and_local()
-    };
-    if need_broadcast {
-        flush_tlb_range(va, pages);
+    if pages > USER_FULL_TLB_FLUSH_THRESHOLD {
+        tlbi_asid_broadcast(asid);
+        return;
     }
+    // SAFETY: orders prior page-table writes before inner-shareable TLBI.
+    unsafe { core::arch::asm!("dsb ishst", options(nostack)) };
+    for page in 0..pages as u64 {
+        let operand = crate::lib::memory::tlb_id::arm64_tlbi_va_operand(
+            asid,
+            va.wrapping_add(page.wrapping_mul(4096)),
+        );
+        // SAFETY: invalidating TLB entries for `(asid, page)` across inner-shareable
+        // CPUs discards stale translations without affecting other ASIDs or TTBR1.
+        unsafe { core::arch::asm!("tlbi vae1is, {}", in(reg) operand, options(nostack)) };
+    }
+    // SAFETY: completes broadcast TLB invalidation before continuing.
+    unsafe { core::arch::asm!("dsb ish", "isb", options(nostack)) };
 }
 
 /// Drop any cached translation for the `pages` pages at `va`, on every

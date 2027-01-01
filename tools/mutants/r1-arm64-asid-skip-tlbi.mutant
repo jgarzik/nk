@@ -1,0 +1,7 @@
+# Skipping arm64 ASID-targeted TLBI in flush_tlb_range_in leaves a cached
+# ASID translation stale across a CoW protection downgrade.
+scenario: aarch64
+fails: user.vm
+file: kernel/arch/aarch64/mod.rs
+replace:         unsafe { core::arch::asm!("tlbi vae1is, {}", in(reg) operand, options(nostack)) };
+with:         let _ = operand;
