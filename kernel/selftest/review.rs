@@ -6547,7 +6547,7 @@ fn ke_sync_audit() -> Result<(), &'static str> {
     //     restoring `T_low` to 4 immediately upon releasing `LockB`.
     {
         use crate::executive::pushlock::{PassiveRank, PushLock};
-        use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+        use core::sync::atomic::{AtomicU8, Ordering};
         use nk_ntabi::ke::KEVENT;
 
         struct PiChainCtx {
@@ -6555,7 +6555,9 @@ fn ke_sync_audit() -> Result<(), &'static str> {
             lock_b: PushLock<u32>,
             low_locked_b: KEVENT,
             mid_locked_a: KEVENT,
-            release_low: AtomicBool,
+            low_boosted: KEVENT,
+            release_low: KEVENT,
+            low_done: KEVENT,
             low_peak_prio: AtomicU8,
             low_after_prio: AtomicU8,
             mid_after_prio: AtomicU8,
@@ -6570,14 +6572,26 @@ fn ke_sync_audit() -> Result<(), &'static str> {
                 *g += 1;
                 // SAFETY: `low_locked_b` is initialized.
                 unsafe { wait::set_event_raw((&raw const ctx.low_locked_b).cast_mut(), 0) };
-                while !ctx.release_low.load(Ordering::Acquire) {
+                // Wait for transitive PI boost to reach 13, signal `low_boosted`,
+                // then block on `release_low` so UP (`smp=1`) yields cleanly to
+                // the lower-priority test runner without waiting for starvation.
+                for _ in 0..40 {
                     let p = thread::current_priority();
                     ctx.low_peak_prio.fetch_max(p, Ordering::AcqRel);
-                    thread::yield_now();
+                    if p >= 13 {
+                        break;
+                    }
+                    wait::delay(-20_000); // 2 ms
                 }
+                // SAFETY: `low_boosted` is initialized.
+                unsafe { wait::set_event_raw((&raw const ctx.low_boosted).cast_mut(), 0) };
+                // SAFETY: `release_low` is initialized.
+                unsafe { wait::wait(Some((&raw const ctx.release_low).cast_mut().cast()), None) };
             }
             ctx.low_after_prio
                 .store(thread::current_priority(), Ordering::Release);
+            // SAFETY: `low_done` is initialized.
+            unsafe { wait::set_event_raw((&raw const ctx.low_done).cast_mut(), 0) };
         }
 
         fn pi_mid(arg: usize) {
@@ -6613,7 +6627,12 @@ fn ke_sync_audit() -> Result<(), &'static str> {
             low_locked_b: unsafe { core::mem::zeroed() },
             // SAFETY: initialized below.
             mid_locked_a: unsafe { core::mem::zeroed() },
-            release_low: AtomicBool::new(false),
+            // SAFETY: initialized below.
+            low_boosted: unsafe { core::mem::zeroed() },
+            // SAFETY: initialized below.
+            release_low: unsafe { core::mem::zeroed() },
+            // SAFETY: initialized below.
+            low_done: unsafe { core::mem::zeroed() },
             low_peak_prio: AtomicU8::new(0),
             low_after_prio: AtomicU8::new(0),
             mid_after_prio: AtomicU8::new(0),
@@ -6629,6 +6648,21 @@ fn ke_sync_audit() -> Result<(), &'static str> {
             );
             wait::init_event_raw(
                 &raw mut pctx.mid_locked_a,
+                crate::kcore::EventKind::Notification,
+                false,
+            );
+            wait::init_event_raw(
+                &raw mut pctx.low_boosted,
+                crate::kcore::EventKind::Notification,
+                false,
+            );
+            wait::init_event_raw(
+                &raw mut pctx.release_low,
+                crate::kcore::EventKind::Notification,
+                false,
+            );
+            wait::init_event_raw(
+                &raw mut pctx.low_done,
                 crate::kcore::EventKind::Notification,
                 false,
             );
@@ -6652,20 +6686,22 @@ fn ke_sync_audit() -> Result<(), &'static str> {
 
         thread::create(pi_high, (&raw const pctx).addr(), 13, thread::ANYWHERE)
             .map_err(|_| "pi-audit: failed to spawn pi_high")?;
-        // Wait up to 80 ms (strictly < 300 ms starvation window) for transitive
-        // PI boost from `pi_high(13) -> lock_a -> pi_mid(8) -> lock_b -> pi_low(4)`.
-        for _ in 0..16 {
-            if pctx.low_peak_prio.load(Ordering::Acquire) >= 13 {
-                break;
-            }
-            wait::delay(-50_000); // 5 ms
-        }
+        // Wait for `pi_low` to observe transitive PI boost to 13 (strictly < 300 ms
+        // starvation window) and park on `release_low`.
+        // SAFETY: `low_boosted` is initialized.
+        unsafe { wait::wait(Some((&raw mut pctx.low_boosted).cast()), None) };
         let observed_peak = pctx.low_peak_prio.load(Ordering::Acquire);
-        pctx.release_low.store(true, Ordering::Release);
-        // SAFETY: wait for `pi_high` to acquire `lock_a` and complete.
+        // Release `pi_low` with increment 0 (no dynamic wake boost) and block on
+        // `high_done` + `low_done` so UP (`smp=1`) lets prio-4 `pi_low` record
+        // its restored priority immediately without starving behind prio-8 runner.
+        // SAFETY: `release_low` is initialized.
+        unsafe { wait::set_event_raw(&raw mut pctx.release_low, 0) };
+        // SAFETY: `high_done` is initialized.
         unsafe { wait::wait(Some((&raw mut pctx.high_done).cast()), None) };
+        // SAFETY: `low_done` is initialized.
+        unsafe { wait::wait(Some((&raw mut pctx.low_done).cast()), None) };
         while thread::count() != before_pi {
-            thread::yield_now();
+            wait::delay(-10_000); // 1 ms sleep so prio-4 teardown never starves on UP
         }
         if observed_peak < 13 {
             return Err(
