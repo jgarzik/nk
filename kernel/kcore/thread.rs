@@ -242,9 +242,20 @@ pub(crate) struct Thread {
     irp_drain_event: object::object::Opaque<KEVENT>,
     /// What suspending the thread and reaching its user context need.
     stops: super::suspend::Stops,
-    /// Active `KQUEUE` currently counting this thread toward `CurrentCount`,
-    /// or null when not associated with a queue (`ke::queue`).
+    /// Active `KQUEUE` currently associated with this thread, or null (`ke::queue`).
     queue: crate::lib::kcore::PeekPtr<nk_ntabi::ke::KQUEUE, super::queue::QueueAttachLock>,
+    /// Active external concurrency-limited queue (e.g. `IoCompletion`) associated
+    /// with this thread, or null (`ke::queue`).
+    ext_queue: crate::lib::kcore::PeekPtr<core::ffi::c_void, super::queue::QueueAttachLock>,
+    /// Operations table for [`Self::ext_queue`] when non-null.
+    ext_queue_ops: crate::lib::kcore::LockedCell<
+        Option<&'static super::queue::ConcurrencyOps>,
+        super::queue::QueueAttachLock,
+    >,
+    /// True while this thread currently holds a live concurrency slot on its
+    /// associated `KQUEUE` or external queue (cleared while blocked in a wait,
+    /// restored on wakeup; guarded by `QUEUE_ATTACH_LOCK`).
+    queue_slot_held: crate::lib::kcore::LockedCell<bool, super::queue::QueueAttachLock>,
     /// UTF-16 thread description set by `NtSetInformationThread(ThreadNameInformation)`.
     thread_name: crate::executive::pushlock::PushLock<alloc::boxed::Box<[u16]>>,
     /// Interrupt-time timestamp when this thread was last enqueued on a ready
@@ -2192,6 +2203,9 @@ fn allocate(
             irp_drain_event: object::object::Opaque::zeroed(),
             stops: super::suspend::Stops::new(),
             queue: crate::lib::kcore::PeekPtr::new(core::ptr::null_mut()),
+            ext_queue: crate::lib::kcore::PeekPtr::new(core::ptr::null_mut()),
+            ext_queue_ops: crate::lib::kcore::LockedCell::new(None),
+            queue_slot_held: crate::lib::kcore::LockedCell::new(false),
             thread_name: crate::executive::pushlock::PushLock::ranked(
                 crate::executive::pushlock::PassiveRank::ThreadName,
                 alloc::boxed::Box::default(),
@@ -4208,7 +4222,20 @@ pub(crate) fn revert_to_user_group_affinity(given: GROUP_AFFINITY) -> Option<u64
     ret
 }
 
-/// Active `KQUEUE` currently counting the calling thread toward `CurrentCount`.
+/// Fast lock-free check: true if the calling thread is currently associated
+/// with any `KQUEUE` or external concurrency-limited queue (e.g. `IoCompletion`).
+#[inline]
+pub(super) fn has_active_queue() -> bool {
+    let me = current();
+    if me.is_null() {
+        return false;
+    }
+    // SAFETY: `me` is the live running thread.
+    let me_ref = unsafe { &*me };
+    !me_ref.queue.peek_acquire().is_null() || !me_ref.ext_queue.peek_acquire().is_null()
+}
+
+/// Active `KQUEUE` currently associated with the calling thread.
 pub(crate) fn active_queue() -> *mut nk_ntabi::ke::KQUEUE {
     let me = current();
     if me.is_null() {
@@ -4226,11 +4253,113 @@ pub(crate) fn active_queue() -> *mut nk_ntabi::ke::KQUEUE {
 pub(super) unsafe fn set_active_queue(
     attach: &mut super::spinlock::Guard<'_, super::queue::QueueAttachState>,
     queue: *mut nk_ntabi::ke::KQUEUE,
+    slot_held: bool,
 ) {
     let me = current();
     if !me.is_null() {
         // SAFETY: `me` is the live running thread.
-        unsafe { (*me).queue.set_release(attach, queue) };
+        let me_ref = unsafe { &*me };
+        me_ref.queue.set_release(attach, queue);
+        me_ref.queue_slot_held.set(attach, slot_held);
+    }
+}
+
+/// Whether the calling thread currently holds a live concurrency slot on its
+/// associated `KQUEUE` or external queue (under `QUEUE_ATTACH_LOCK`).
+pub(super) fn queue_slot_held(
+    attach: &super::spinlock::Guard<'_, super::queue::QueueAttachState>,
+) -> bool {
+    let me = current();
+    if me.is_null() {
+        return false;
+    }
+    // SAFETY: `me` is the live running thread.
+    unsafe { (*me).queue_slot_held.read(attach) }
+}
+
+/// Update whether the calling thread holds a live concurrency slot under
+/// `QUEUE_ATTACH_LOCK`.
+pub(super) fn set_queue_slot_held(
+    attach: &mut super::spinlock::Guard<'_, super::queue::QueueAttachState>,
+    held: bool,
+) {
+    let me = current();
+    if !me.is_null() {
+        // SAFETY: `me` is the live running thread.
+        unsafe { (*me).queue_slot_held.set(attach, held) };
+    }
+}
+
+/// Read the calling thread's external concurrency queue `(ptr, ops)` under
+/// `QUEUE_ATTACH_LOCK`, if any.
+pub(super) fn active_ext_queue(
+    attach: &super::spinlock::Guard<'_, super::queue::QueueAttachState>,
+) -> Option<(
+    *mut core::ffi::c_void,
+    &'static super::queue::ConcurrencyOps,
+)> {
+    let me = current();
+    if me.is_null() {
+        return None;
+    }
+    // SAFETY: `me` is the live running thread.
+    let me_ref = unsafe { &*me };
+    let ptr = me_ref.ext_queue.get(attach);
+    if ptr.is_null() {
+        return None;
+    }
+    me_ref.ext_queue_ops.read(attach).map(|ops| (ptr, ops))
+}
+
+/// Update the calling thread's external concurrency queue association under
+/// `QUEUE_ATTACH_LOCK`.
+///
+/// # Safety
+/// When `ext` is `Some((ptr, ops))`, `ptr` must remain live until detached via
+/// `detach_external_thread` or thread exit.
+pub(super) unsafe fn set_active_ext_queue(
+    attach: &mut super::spinlock::Guard<'_, super::queue::QueueAttachState>,
+    ext: Option<(
+        *mut core::ffi::c_void,
+        &'static super::queue::ConcurrencyOps,
+    )>,
+    slot_held: bool,
+) {
+    let me = current();
+    if !me.is_null() {
+        // SAFETY: `me` is the live running thread.
+        let me_ref = unsafe { &*me };
+        match ext {
+            Some((ptr, ops)) => {
+                me_ref.ext_queue.set_release(attach, ptr);
+                me_ref.ext_queue_ops.set(attach, Some(ops));
+                me_ref.queue_slot_held.set(attach, slot_held);
+            }
+            None => {
+                me_ref.ext_queue.set_release(attach, core::ptr::null_mut());
+                me_ref.ext_queue_ops.set(attach, None);
+                me_ref.queue_slot_held.set(attach, false);
+            }
+        }
+    }
+}
+
+/// Detach `thread` from external queue `expected_ptr` during that queue's
+/// teardown under `QUEUE_ATTACH_LOCK`.
+///
+/// # Safety
+/// `thread` must point to a live `Thread` currently tracked by `expected_ptr`.
+pub(super) unsafe fn clear_ext_queue_on_thread(
+    attach: &mut super::spinlock::Guard<'_, super::queue::QueueAttachState>,
+    thread: *mut Thread,
+    expected_ptr: *mut core::ffi::c_void,
+) {
+    // SAFETY: caller guarantees `thread` is live while `QUEUE_ATTACH_LOCK` is held.
+    let th = unsafe { &*thread };
+    if th.ext_queue.get(attach) == expected_ptr {
+        th.ext_queue.set_release(attach, core::ptr::null_mut());
+        th.ext_queue_ops.set(attach, None);
+        th.queue_slot_held.set(attach, false);
     }
 }
 
@@ -4254,7 +4383,9 @@ pub(super) unsafe fn clear_queue_from_link(
     let off = layout::QUEUE_LIST_ENTRY;
     let th = link.wrapping_byte_sub(off).cast::<Thread>();
     // SAFETY: caller guarantees `link` points to the `QueueListEntry` of a live `Thread`.
-    unsafe { (*th).queue.set_release(attach, core::ptr::null_mut()) };
+    let th_ref = unsafe { &*th };
+    th_ref.queue.set_release(attach, core::ptr::null_mut());
+    th_ref.queue_slot_held.set(attach, false);
 }
 
 /// End the calling thread.

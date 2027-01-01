@@ -6062,6 +6062,306 @@ fn ke_sync_audit() -> Result<(), &'static str> {
             }
         }
     }
+
+    // 9. Audit Finding 1: `KQUEUE` with `MaximumCount = 1` must release a
+    //    concurrency slot when an active worker blocks in a wait so a waiting
+    //    second worker immediately dequeues the next item.
+    {
+        use crate::kcore::exports::{
+            KeInitializeQueue, KeInsertQueue, KeRemoveQueue, KeRundownQueue,
+        };
+        use nk_ntabi::io::KERNEL_MODE;
+        use nk_ntabi::ke::{KQUEUE, LIST_ENTRY};
+
+        struct KqCtx {
+            q: KQUEUE,
+            w1_started: KEVENT,
+            release_w1: KEVENT,
+            w2_done: KEVENT,
+            w2_ran: AtomicBool,
+            item1: LIST_ENTRY,
+            item2: LIST_ENTRY,
+        }
+
+        fn kq_worker1(arg: usize) {
+            // SAFETY: `arg` points to live `KqCtx` until both workers join.
+            let ctx = unsafe { &*(arg as *const KqCtx) };
+            // SAFETY: `ctx.q` is an initialized `KQUEUE`.
+            let _ = unsafe {
+                KeRemoveQueue(
+                    (&raw const ctx.q).cast_mut(),
+                    KERNEL_MODE,
+                    core::ptr::null(),
+                )
+            };
+            // SAFETY: `w1_started` is initialized.
+            unsafe { wait::set_event_raw((&raw const ctx.w1_started).cast_mut(), 0) };
+            // Block on an unrelated event while still associated with `ctx.q`.
+            // SAFETY: `release_w1` is initialized.
+            unsafe { wait::wait(Some((&raw const ctx.release_w1).cast_mut().cast()), None) };
+        }
+
+        fn kq_worker2(arg: usize) {
+            // SAFETY: `arg` points to live `KqCtx` until both workers join.
+            let ctx = unsafe { &*(arg as *const KqCtx) };
+            let timeout = -2_000_000i64; // 200 ms
+            // SAFETY: `ctx.q` is an initialized `KQUEUE`.
+            let res = unsafe {
+                KeRemoveQueue(
+                    (&raw const ctx.q).cast_mut(),
+                    KERNEL_MODE,
+                    &raw const timeout,
+                )
+            };
+            if res == (&raw const ctx.item2).cast_mut() {
+                ctx.w2_ran.store(true, Ordering::Release);
+            }
+            // SAFETY: `w2_done` is initialized.
+            unsafe { wait::set_event_raw((&raw const ctx.w2_done).cast_mut(), 0) };
+        }
+
+        let mut ctx = KqCtx {
+            // SAFETY: initialized via `KeInitializeQueue` below.
+            q: unsafe { core::mem::zeroed() },
+            // SAFETY: initialized via `init_event_raw` below.
+            w1_started: unsafe { core::mem::zeroed() },
+            // SAFETY: initialized via `init_event_raw` below.
+            release_w1: unsafe { core::mem::zeroed() },
+            // SAFETY: initialized via `init_event_raw` below.
+            w2_done: unsafe { core::mem::zeroed() },
+            w2_ran: AtomicBool::new(false),
+            item1: LIST_ENTRY {
+                Flink: core::ptr::null_mut(),
+                Blink: core::ptr::null_mut(),
+            },
+            item2: LIST_ENTRY {
+                Flink: core::ptr::null_mut(),
+                Blink: core::ptr::null_mut(),
+            },
+        };
+        // SAFETY: initializing local `KQUEUE` and `KEVENT` fields.
+        unsafe {
+            KeInitializeQueue(&raw mut ctx.q, 1);
+            wait::init_event_raw(
+                &raw mut ctx.w1_started,
+                crate::kcore::EventKind::Notification,
+                false,
+            );
+            wait::init_event_raw(
+                &raw mut ctx.release_w1,
+                crate::kcore::EventKind::Notification,
+                false,
+            );
+            wait::init_event_raw(
+                &raw mut ctx.w2_done,
+                crate::kcore::EventKind::Notification,
+                false,
+            );
+            KeInsertQueue(&raw mut ctx.q, &raw mut ctx.item1);
+        }
+        let before = thread::count();
+        let t1 = thread::create(
+            kq_worker1,
+            (&raw const ctx).addr(),
+            thread::NORMAL_PRIORITY,
+            thread::ANYWHERE,
+        );
+        let t2 = thread::create(
+            kq_worker2,
+            (&raw const ctx).addr(),
+            thread::NORMAL_PRIORITY,
+            thread::ANYWHERE,
+        );
+        let mut ok = false;
+        if t1.is_ok() && t2.is_ok() {
+            // SAFETY: wait for worker 1 to take `item1` and enter its block.
+            unsafe { wait::wait(Some((&raw mut ctx.w1_started).cast()), None) };
+            wait::delay(-200_000); // 20 ms so worker 1 is blocked on `release_w1`
+            // SAFETY: insert `item2` while worker 1 is blocked.
+            unsafe { KeInsertQueue(&raw mut ctx.q, &raw mut ctx.item2) };
+            // SAFETY: wait for worker 2 to finish (bounded by its 200 ms timeout).
+            unsafe { wait::wait(Some((&raw mut ctx.w2_done).cast()), None) };
+            ok = ctx.w2_ran.load(Ordering::Acquire);
+        }
+        // SAFETY: release worker 1 and wait for both threads to exit before rundown.
+        unsafe { wait::set_event_raw(&raw mut ctx.release_w1, 0) };
+        while thread::count() != before {
+            thread::yield_now();
+        }
+        // SAFETY: `ctx.q` has no active workers now.
+        let _ = unsafe { KeRundownQueue(&raw mut ctx.q) };
+        if !ok {
+            return Err("KQUEUE MaximumCount=1 did not wake worker 2 when worker 1 blocked");
+        }
+    }
+
+    // 10. Audit Finding 1: `IoCompletion` with `concurrency = 1` must throttle
+    //     a second worker while worker 1 is actively running, then wake worker 2
+    //     immediately once worker 1 blocks in a wait.
+    {
+        use crate::syscall::nt::{
+            NtClose, NtCreateIoCompletion, NtRemoveIoCompletion, NtSetIoCompletion,
+        };
+        use nk_ntabi::io::IO_STATUS_BLOCK;
+        use nk_ntabi::ob::Handle;
+        use nk_ntabi::status::STATUS_SUCCESS;
+
+        struct IocpCtx {
+            port: Handle,
+            w1_running: AtomicBool,
+            w1_go_block: AtomicBool,
+            release_w1: KEVENT,
+            w2_done: KEVENT,
+            w2_got: AtomicBool,
+        }
+
+        fn iocp_worker1(arg: usize) {
+            // SAFETY: `arg` points to live `IocpCtx` until both workers join.
+            let ctx = unsafe { &*(arg as *const IocpCtx) };
+            let (mut key, mut apc) = (core::ptr::null_mut(), core::ptr::null_mut());
+            let mut iosb = IO_STATUS_BLOCK {
+                Status: 0,
+                Information: 0,
+            };
+            // SAFETY: valid handle and stack output buffers.
+            let _ = unsafe {
+                NtRemoveIoCompletion(
+                    ctx.port,
+                    &raw mut key,
+                    &raw mut apc,
+                    &raw mut iosb,
+                    core::ptr::null(),
+                )
+            };
+            ctx.w1_running.store(true, Ordering::Release);
+            while !ctx.w1_go_block.load(Ordering::Acquire) {
+                thread::yield_now();
+            }
+            // Now block on an unrelated event so `IoCompletion` releases the concurrency slot.
+            // SAFETY: `release_w1` is initialized.
+            unsafe { wait::wait(Some((&raw const ctx.release_w1).cast_mut().cast()), None) };
+        }
+
+        fn iocp_worker2(arg: usize) {
+            // SAFETY: `arg` points to live `IocpCtx` until both workers join.
+            let ctx = unsafe { &*(arg as *const IocpCtx) };
+            let (mut key, mut apc) = (core::ptr::null_mut(), core::ptr::null_mut());
+            let mut iosb = IO_STATUS_BLOCK {
+                Status: 0,
+                Information: 0,
+            };
+            let timeout = -2_000_000i64; // 200 ms
+            // SAFETY: valid handle and stack output buffers.
+            let st = unsafe {
+                NtRemoveIoCompletion(
+                    ctx.port,
+                    &raw mut key,
+                    &raw mut apc,
+                    &raw mut iosb,
+                    &raw const timeout,
+                )
+            };
+            if st == STATUS_SUCCESS {
+                ctx.w2_got.store(true, Ordering::Release);
+            }
+            // SAFETY: `w2_done` is initialized.
+            unsafe { wait::set_event_raw((&raw const ctx.w2_done).cast_mut(), 0) };
+        }
+
+        let mut port = Handle::NULL;
+        // SAFETY: valid kernel handle out-pointer.
+        let st_c =
+            unsafe { NtCreateIoCompletion(&raw mut port, 0x001F_0003, core::ptr::null(), 1) };
+        if st_c != STATUS_SUCCESS || port.is_null() {
+            return Err("iocp-concurrency: NtCreateIoCompletion failed");
+        }
+        // Post first packet so worker 1 takes the sole concurrency slot immediately.
+        // SAFETY: valid port handle.
+        let _ = unsafe {
+            NtSetIoCompletion(
+                port,
+                core::ptr::with_exposed_provenance_mut(1),
+                core::ptr::null_mut(),
+                STATUS_SUCCESS,
+                1,
+            )
+        };
+        let mut ctx = IocpCtx {
+            port,
+            w1_running: AtomicBool::new(false),
+            w1_go_block: AtomicBool::new(false),
+            // SAFETY: initialized via `init_event_raw` below.
+            release_w1: unsafe { core::mem::zeroed() },
+            // SAFETY: initialized via `init_event_raw` below.
+            w2_done: unsafe { core::mem::zeroed() },
+            w2_got: AtomicBool::new(false),
+        };
+        // SAFETY: initializing local `KEVENT`s.
+        unsafe {
+            wait::init_event_raw(
+                &raw mut ctx.release_w1,
+                crate::kcore::EventKind::Notification,
+                false,
+            );
+            wait::init_event_raw(
+                &raw mut ctx.w2_done,
+                crate::kcore::EventKind::Notification,
+                false,
+            );
+        }
+        let before = thread::count();
+        let t1 = thread::create(
+            iocp_worker1,
+            (&raw const ctx).addr(),
+            thread::NORMAL_PRIORITY,
+            thread::ANYWHERE,
+        );
+        let mut throttled = false;
+        let mut woke_on_block = false;
+        if t1.is_ok() {
+            while !ctx.w1_running.load(Ordering::Acquire) {
+                thread::yield_now();
+            }
+            // Start worker 2 and post packet 2 while worker 1 is actively running.
+            let t2 = thread::create(
+                iocp_worker2,
+                (&raw const ctx).addr(),
+                thread::NORMAL_PRIORITY,
+                thread::ANYWHERE,
+            );
+            // SAFETY: valid port handle.
+            let _ = unsafe {
+                NtSetIoCompletion(
+                    port,
+                    core::ptr::with_exposed_provenance_mut(2),
+                    core::ptr::null_mut(),
+                    STATUS_SUCCESS,
+                    2,
+                )
+            };
+            if t2.is_ok() {
+                wait::delay(-250_000); // 25 ms: worker 2 must remain throttled
+                throttled = !ctx.w2_got.load(Ordering::Acquire);
+                ctx.w1_go_block.store(true, Ordering::Release);
+                // SAFETY: wait for worker 2 to wake and receive packet 2.
+                unsafe { wait::wait(Some((&raw mut ctx.w2_done).cast()), None) };
+                woke_on_block = ctx.w2_got.load(Ordering::Acquire);
+            }
+        }
+        ctx.w1_go_block.store(true, Ordering::Release);
+        // SAFETY: release worker 1 and wait for both threads to exit.
+        unsafe { wait::set_event_raw(&raw mut ctx.release_w1, 0) };
+        while thread::count() != before {
+            thread::yield_now();
+        }
+        let _ = NtClose(port);
+        if !throttled {
+            return Err("IoCompletion concurrency=1 did not throttle worker 2 while worker 1 ran");
+        }
+        if !woke_on_block {
+            return Err("IoCompletion concurrency=1 did not wake worker 2 when worker 1 blocked");
+        }
+    }
     Ok(())
 }
 

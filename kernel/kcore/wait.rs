@@ -575,7 +575,12 @@ unsafe fn wait_objects_inner(
             }
         }
 
-        thread::sleep();
+        if register.status().is_none() {
+            let _queue_block = super::queue::BlockGuard::enter();
+            thread::sleep();
+        } else {
+            thread::sleep();
+        }
 
         let status = register
             .status()

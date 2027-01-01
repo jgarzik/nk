@@ -64,13 +64,19 @@ Waiter thread                         Waker (signal / timer / alert / APC)
   ascending pointer order, takes all or none, and fixes its deadline once.
   NK-owned events use pinned safe `kcore::Event` / `EventSlot` / `StaticEvent`
   whose `Drop` asserts an empty wait list.
-- **Kernel queues (`KQUEUE`):** Implements Windows' concurrency-limited
-  dispatcher queue, enforcing `CurrentCount < MaximumCount` and tracking
-  active thread-queue association across switches and exit. `QUEUE_ATTACH_LOCK`
-  precedes the queue's `ObjectLock` across remove, exit, and rundown so
-  `KeRundownQueue` never returns while another CPU is detaching, waking
-  blocked removers with `STATUS_ABANDONED_WAIT_0`. `UserMode` waits wake
-  cleanly on user APCs and thread termination.
+- **Kernel queues (`KQUEUE`) and I/O completion ports (`IoCompletion`):** Both
+  enforce their concurrency limit (`MaximumCount` / `NumberOfConcurrentThreads`,
+  defaulting to online CPUs when `0`) and release a worker's concurrency slot
+  via `queue::BlockGuard` whenever an associated thread blocks in a wait
+  (waking another waiting remover immediately if work is queued), restoring
+  the slot on wakeup. `QUEUE_ATTACH_LOCK` (`Rank::QueueAttach`) precedes both
+  `ObjectLock` (`KQUEUE`) and `IoCompletion::queue` across remove, block,
+  unblock, thread exit, and rundown/teardown so `KeRundownQueue` and
+  `IoCompletion::deleted` never return while another CPU is detaching.
+  `UserMode` waits wake cleanly on user APCs and thread termination. Executive
+  work queues (`kernel/executive/work.rs`) scale their dynamic worker caps
+  proportionally to online CPUs (`4 * cpus` clamped to 16..=128 for
+  critical/delayed, `cpus` clamped to 4..=32 for hypercritical).
 - **Mutexes and critical/guarded regions:** Recursive `KMUTANT`s decrement
   `KernelApcDisable` (blocking normal kernel APCs) and transfer ownership
   directly to the woken waiter under `ObjectLock` on release. Fast and

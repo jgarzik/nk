@@ -120,9 +120,9 @@ unsafe fn finish_mini_packet(mini_packet: usize) {
 /// without signaling `IoCompletion.ready`.
 type WaiterEvent = PoolArc<Pin<Box<wait::Event>>>;
 
-/// Inner queue, direct remover-waiter handoff queues, and optional bound
-/// `WORKER_FACTORY_TYPE` weak reference protected by `IoCompletion.queue`
-/// (`Rank::IoCompletion`).
+/// Inner queue, direct remover-waiter handoff queues, active concurrency
+/// tracking, and optional bound `WORKER_FACTORY_TYPE` weak reference protected
+/// by `IoCompletion.queue` (`Rank::IoCompletion`).
 struct QueueState {
     packets: VecDeque<Packet>,
     /// Blocked `remove_ex` callers awaiting direct packet handoff.
@@ -130,10 +130,98 @@ struct QueueState {
     /// Packets handed directly to a woken remover, keyed by waiter token.
     handed: Vec<(u64, Packet)>,
     next_waiter: u64,
+    /// Number of currently runnable worker threads holding a concurrency slot
+    /// on this port (decremented while a worker blocks in a wait, restored on
+    /// wakeup; guarded by `QUEUE_ATTACH_LOCK -> self.queue`).
+    active_count: u32,
+    /// Threads currently associated with this port (both runnable and blocked),
+    /// detached on thread exit, queue switch, or `IoCompletion::deleted`.
+    active_threads: Vec<crate::kcore::queue::QueueThread>,
     /// Lock-witnessed weak reference to a bound `WorkerFactory` (`None` if
     /// unbound). Cleared in `wf_deleted` before `WorkerFactory` drops its
     /// `iocp: ObRef`.
     worker_factory: Option<object::Weak<crate::executive::tp::WorkerFactory, QueueState>>,
+}
+
+/// Concurrency operations table registered with `kcore::queue` for threads
+/// actively servicing an [`IoCompletion`] port.
+static IOCP_CONCURRENCY_OPS: crate::kcore::queue::ConcurrencyOps =
+    crate::kcore::queue::ConcurrencyOps {
+        on_block: iocp_on_block,
+        on_unblock: iocp_on_unblock,
+        on_detach: iocp_on_detach,
+        wake: iocp_wake_waiter,
+    };
+
+/// If a waiting remover can now run under `concurrency` and a packet is queued,
+/// pop both, record the handoff in `q.handed`, and return the waiter event as
+/// an opaque `PoolArc::into_raw` wake token.
+fn try_dispatch_waiter_locked(q: &mut QueueState, concurrency: u32) -> usize {
+    let in_flight = q
+        .active_count
+        .saturating_add(u32::try_from(q.handed.len()).unwrap_or(u32::MAX));
+    if q.packets.is_empty() || q.waiters.is_empty() || in_flight >= concurrency {
+        return 0;
+    }
+    if q.handed.try_reserve(1).is_err() {
+        return 0;
+    }
+    if let (Some(pkt), Some((tok, ev))) = (q.packets.pop_front(), q.waiters.pop_front()) {
+        q.handed.push((tok, pkt));
+        PoolArc::into_raw(ev).expose_provenance()
+    } else {
+        0
+    }
+}
+
+/// # Safety
+/// Called under `QUEUE_ATTACH_LOCK`; `queue` points to a live [`IoCompletion`].
+unsafe fn iocp_on_block(queue: *mut c_void) -> usize {
+    // SAFETY: `QUEUE_ATTACH_LOCK` prevents `IoCompletion::deleted` from freeing `queue`.
+    let iocp = unsafe { &*queue.cast::<IoCompletion>() };
+    let mut q = iocp.queue.lock();
+    q.active_count = q.active_count.saturating_sub(1);
+    try_dispatch_waiter_locked(&mut q, iocp.concurrency)
+}
+
+/// # Safety
+/// Called under `QUEUE_ATTACH_LOCK`; `queue` points to a live [`IoCompletion`].
+unsafe fn iocp_on_unblock(queue: *mut c_void) {
+    // SAFETY: `QUEUE_ATTACH_LOCK` prevents `IoCompletion::deleted` from freeing `queue`.
+    let iocp = unsafe { &*queue.cast::<IoCompletion>() };
+    let mut q = iocp.queue.lock();
+    q.active_count = q.active_count.saturating_add(1);
+}
+
+/// # Safety
+/// Called under `QUEUE_ATTACH_LOCK`; `queue` points to a live [`IoCompletion`].
+unsafe fn iocp_on_detach(
+    queue: *mut c_void,
+    th: crate::kcore::queue::QueueThread,
+    slot_held: bool,
+) -> usize {
+    // SAFETY: `QUEUE_ATTACH_LOCK` prevents `IoCompletion::deleted` from freeing `queue`.
+    let iocp = unsafe { &*queue.cast::<IoCompletion>() };
+    let mut q = iocp.queue.lock();
+    if let Some(pos) = q.active_threads.iter().position(|&t| t == th) {
+        q.active_threads.swap_remove(pos);
+    }
+    if slot_held {
+        q.active_count = q.active_count.saturating_sub(1);
+        try_dispatch_waiter_locked(&mut q, iocp.concurrency)
+    } else {
+        0
+    }
+}
+
+/// # Safety
+/// `token` is a non-zero raw `PoolArc<Pin<Box<wait::Event>>>` address produced
+/// by [`try_dispatch_waiter_locked`]; called with zero locks held.
+unsafe fn iocp_wake_waiter(token: usize) {
+    let ptr = core::ptr::with_exposed_provenance::<Pin<Box<wait::Event>>>(token);
+    // SAFETY: `token` came from `PoolArc::into_raw(ev)` in `try_dispatch_waiter_locked`.
+    let ev = unsafe { PoolArc::from_raw(ptr) };
+    (*ev).as_ref().set();
 }
 
 // SAFETY: `WorkerFactory`'s delete procedure (`wf_deleted`) calls
@@ -176,8 +264,17 @@ crate::define_right!(IoCompletion =>
 pub(crate) unsafe extern "C" fn deleted(body: *mut c_void) {
     let iocp = body.cast::<IoCompletion>();
     let drained: Vec<Packet> = {
+        let mut attach = crate::kcore::queue::lock_attach();
         // SAFETY: `iocp` is a live `IoCompletion` with exclusive access during deletion.
         let mut q = unsafe { (*iocp).queue.lock() };
+        for th in q.active_threads.drain(..) {
+            // SAFETY: `th` was tracked in `active_threads` and detached on exit
+            // under `QUEUE_ATTACH_LOCK`, so it is live while `attach` is held.
+            unsafe {
+                crate::kcore::queue::detach_external_thread_locked(&mut attach, th, iocp.cast());
+            }
+        }
+        q.active_count = 0;
         let mut out: Vec<Packet> = q.packets.drain(..).collect();
         out.extend(q.handed.drain(..).map(|(_, pkt)| pkt));
         out
@@ -193,6 +290,11 @@ pub(crate) unsafe extern "C" fn deleted(body: *mut c_void) {
 impl IoCompletion {
     /// Allocate and initialize a new `IoCompletion` body (named or unnamed).
     pub(super) fn create(name: Option<&[u16]>, concurrency: u32) -> Option<object::ObRef<Self>> {
+        let effective_concurrency = if concurrency == 0 {
+            u32::try_from(crate::kcore::smp::online_count().max(1)).unwrap_or(u32::MAX)
+        } else {
+            concurrency
+        };
         let init = object::InitPinned::infallible(
             Self {
                 ready: object::Opaque::zeroed(),
@@ -203,10 +305,12 @@ impl IoCompletion {
                         waiters: VecDeque::new(),
                         handed: Vec::new(),
                         next_waiter: 1,
+                        active_count: 0,
+                        active_threads: Vec::new(),
                         worker_factory: None,
                     },
                 ),
-                concurrency,
+                concurrency: effective_concurrency,
             },
             |placed| {
                 placed.init_event(|c| &c.ready, 0 /* NotificationEvent */, 0);
@@ -281,11 +385,14 @@ impl IoCompletion {
             mini_packet,
         };
         let mut q = self.queue.lock();
-        // If a thread is blocked in `remove_ex`, hand the packet directly to
-        // it without touching `packets` or signaling `ready` (so a wait on the
-        // port's handle is not spuriously satisfied by a packet another thread
-        // already claimed).
-        if !q.waiters.is_empty() {
+        // If a thread is blocked in `remove_ex` and active concurrency is below
+        // `self.concurrency`, hand the packet directly to it without touching
+        // `packets` or signaling `ready` (so a wait on the port's handle is not
+        // spuriously satisfied by a packet another thread already claimed).
+        let in_flight = q
+            .active_count
+            .saturating_add(u32::try_from(q.handed.len()).unwrap_or(u32::MAX));
+        if !q.waiters.is_empty() && in_flight < self.concurrency {
             if q.handed.try_reserve(1).is_err() {
                 return STATUS_INSUFFICIENT_RESOURCES;
             }
@@ -387,9 +494,10 @@ impl IoCompletion {
         n
     }
 
-    /// Dequeue up to `out.len()` completion packets from `self`, blocking until
-    /// at least one packet arrives, `timeout` expires, or an alert/user APC
-    /// wakes an alertable wait.
+    /// Dequeue up to `out.len()` completion packets from `self`, enforcing
+    /// `self.concurrency` (counting runnable associated workers and releasing
+    /// slots whenever an active worker blocks in a wait, re-enters `remove_ex`,
+    /// or exits).
     pub(crate) fn remove_ex(
         &self,
         out: &mut [FileIoCompletionInformation],
@@ -400,6 +508,8 @@ impl IoCompletion {
         if out.is_empty() {
             return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
         }
+        let self_ptr = core::ptr::from_ref(self).cast_mut().cast::<c_void>();
+        let me = crate::kcore::queue::QueueThread::current();
         let deadline = timeout.map(|due| {
             if due == 0 {
                 0i64
@@ -408,27 +518,56 @@ impl IoCompletion {
             }
         });
         loop {
-            let popped = self.try_pop(out);
-            if popped > 0 {
-                return Ok(Removed::Packets(popped));
-            }
-            if deadline == Some(0) {
-                return Ok(Removed::Unsatisfied(NtSuccess::TIMEOUT));
-            }
-            let ev: WaiterEvent = PoolArc::try_new(
-                u32::from_le_bytes(*b"IocW"),
-                wait::Event::try_boxed(wait::EventKind::Notification, false)?,
-            )?;
             let mut minis = Vec::new();
-            // Pre-reserve space for at least one mini-packet before acquiring
-            // the lock so the handed packet can never fail to record its
-            // mini-packet pointer after dequeuing.
             minis
                 .try_reserve(1)
                 .map_err(|_| nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES))?;
-            let reg = {
+            // Pre-allocate waiter event outside locks only when we may block.
+            let ev_opt: Option<WaiterEvent> = if deadline == Some(0) {
+                None
+            } else {
+                Some(PoolArc::try_new(
+                    u32::from_le_bytes(*b"IocW"),
+                    wait::Event::try_boxed(wait::EventKind::Notification, false)?,
+                )?)
+            };
+
+            enum Step {
+                Popped(usize, bool),
+                ZeroTimeout,
+                Wait(u64),
+            }
+
+            let (step, prior_wake, freed_slot_tok) = {
+                let mut attach = crate::kcore::queue::lock_attach();
+                let prior_wake =
+                    crate::kcore::queue::detach_current_except_locked(&mut attach, self_ptr);
                 let mut q = self.queue.lock();
-                if !q.packets.is_empty() {
+                // Release our own active slot on `self` before attempting to
+                // dequeue or wait, so re-entering `remove_ex` never self-throttles.
+                if crate::kcore::queue::clear_current_external_locked(&mut attach, self_ptr) {
+                    if let Some(th) = me
+                        && let Some(pos) = q.active_threads.iter().position(|&t| t == th)
+                    {
+                        q.active_threads.swap_remove(pos);
+                    }
+                    q.active_count = q.active_count.saturating_sub(1);
+                }
+                let in_flight = q
+                    .active_count
+                    .saturating_add(u32::try_from(q.handed.len()).unwrap_or(u32::MAX));
+                if !q.packets.is_empty() && in_flight < self.concurrency {
+                    if me.is_some() && q.active_threads.try_reserve(1).is_err() {
+                        let wake_tok = try_dispatch_waiter_locked(&mut q, self.concurrency);
+                        drop(q);
+                        drop(attach);
+                        prior_wake.deliver();
+                        if wake_tok != 0 {
+                            // SAFETY: `wake_tok` came from `try_dispatch_waiter_locked`.
+                            unsafe { iocp_wake_waiter(wake_tok) };
+                        }
+                        return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
+                    }
                     let mut n = 0usize;
                     while n < out.len() {
                         let Some(front) = q.packets.front() else {
@@ -436,6 +575,14 @@ impl IoCompletion {
                         };
                         if front.mini_packet != 0 && minis.try_reserve(1).is_err() {
                             if n == 0 {
+                                let wake_tok = try_dispatch_waiter_locked(&mut q, self.concurrency);
+                                drop(q);
+                                drop(attach);
+                                prior_wake.deliver();
+                                if wake_tok != 0 {
+                                    // SAFETY: `wake_tok` came from `try_dispatch_waiter_locked`.
+                                    unsafe { iocp_wake_waiter(wake_tok) };
+                                }
                                 return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
                             }
                             break;
@@ -449,30 +596,71 @@ impl IoCompletion {
                         }
                         n += 1;
                     }
+                    if let Some(th) = me {
+                        q.active_count = q.active_count.saturating_add(1);
+                        q.active_threads.push(th);
+                        // SAFETY: `self_ptr` stays live until `IoCompletion::deleted`
+                        // detaches all `active_threads` under `QUEUE_ATTACH_LOCK`.
+                        let _ = unsafe {
+                            crate::kcore::queue::attach_external_locked(
+                                &mut attach,
+                                self_ptr,
+                                &IOCP_CONCURRENCY_OPS,
+                            )
+                        };
+                    }
                     let became_empty = q.packets.is_empty();
-                    drop(q);
+                    (Step::Popped(n, became_empty), prior_wake, 0)
+                } else if let Some(ref ev) = ev_opt {
+                    if q.waiters.try_reserve(1).is_err() {
+                        let wake_tok = try_dispatch_waiter_locked(&mut q, self.concurrency);
+                        drop(q);
+                        drop(attach);
+                        prior_wake.deliver();
+                        if wake_tok != 0 {
+                            // SAFETY: `wake_tok` came from `try_dispatch_waiter_locked`.
+                            unsafe { iocp_wake_waiter(wake_tok) };
+                        }
+                        return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
+                    }
+                    let tok = q.next_waiter;
+                    q.next_waiter = q.next_waiter.wrapping_add(1);
+                    q.waiters.push_back((tok, ev.clone()));
+                    let wake_tok = try_dispatch_waiter_locked(&mut q, self.concurrency);
+                    (Step::Wait(tok), prior_wake, wake_tok)
+                } else {
+                    let wake_tok = try_dispatch_waiter_locked(&mut q, self.concurrency);
+                    (Step::ZeroTimeout, prior_wake, wake_tok)
+                }
+            };
+            prior_wake.deliver();
+            if freed_slot_tok != 0 {
+                // SAFETY: `freed_slot_tok` came from `try_dispatch_waiter_locked`.
+                unsafe { iocp_wake_waiter(freed_slot_tok) };
+            }
+
+            let reg = match step {
+                Step::Popped(n, became_empty) => {
                     if became_empty {
                         self.sync_ready();
                     }
                     seh::for_each_drop_on_unwind(minis.into_iter(), |mp| {
-                        // SAFETY: `mp` came from `post_with_mini` and is finished outside the lock.
+                        // SAFETY: `mp` came from `post_with_mini` and is finished outside locks.
                         unsafe { finish_mini_packet(mp) };
                     });
                     return Ok(Removed::Packets(n));
                 }
-                q.waiters
-                    .try_reserve(1)
-                    .map_err(|_| nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES))?;
-                let tok = q.next_waiter;
-                q.next_waiter = q.next_waiter.wrapping_add(1);
-                q.waiters.push_back((tok, ev.clone()));
-                tok
+                Step::ZeroTimeout => return Ok(Removed::Unsatisfied(NtSuccess::TIMEOUT)),
+                Step::Wait(tok) => tok,
             };
+
+            let ev = ev_opt.as_ref().expect("ev_opt is Some when Step::Wait");
             let st = (*ev).as_ref().wait_as(deadline, mode, alertable) as NTSTATUS;
             let mut handed_pkt = None;
             let mut n = 0usize;
             let mut became_empty = false;
-            {
+            let attach_wake = {
+                let mut attach = crate::kcore::queue::lock_attach();
                 let mut q = self.queue.lock();
                 if let Some(pos) = q.handed.iter().position(|(t, _)| *t == reg) {
                     let (_, pkt) = q.handed.swap_remove(pos);
@@ -502,15 +690,35 @@ impl IoCompletion {
                         }
                         n += 1;
                     }
-                    became_empty = n > 1 && q.packets.is_empty();
+                    became_empty = q.packets.is_empty();
+                    if let Some(th) = me
+                        && q.active_threads.try_reserve(1).is_ok()
+                    {
+                        q.active_count = q.active_count.saturating_add(1);
+                        q.active_threads.push(th);
+                        // SAFETY: `self_ptr` stays live until `IoCompletion::deleted`
+                        // detaches all `active_threads` under `QUEUE_ATTACH_LOCK`.
+                        unsafe {
+                            crate::kcore::queue::attach_external_locked(
+                                &mut attach,
+                                self_ptr,
+                                &IOCP_CONCURRENCY_OPS,
+                            )
+                        }
+                    } else {
+                        crate::kcore::queue::QueueWake::None
+                    }
+                } else {
+                    crate::kcore::queue::QueueWake::None
                 }
-            }
+            };
+            attach_wake.deliver();
             if n > 0 {
                 if became_empty {
                     self.sync_ready();
                 }
                 seh::for_each_drop_on_unwind(minis.into_iter(), |mp| {
-                    // SAFETY: `mp` came from `post_with_mini` and is finished outside the lock.
+                    // SAFETY: `mp` came from `post_with_mini` and is finished outside locks.
                     unsafe { finish_mini_packet(mp) };
                 });
                 return Ok(Removed::Packets(n));

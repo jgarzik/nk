@@ -140,14 +140,14 @@ fn small_routines() -> Result<(), &'static str> {
     // waking blocked `KeRemoveQueue` waiters with `STATUS_ABANDONED`.
     {
         use crate::kcore::thread;
-        use core::sync::atomic::AtomicUsize;
+        use core::sync::atomic::{AtomicBool, AtomicUsize};
         use nk_ntabi::ke::{KQUEUE, LIST_ENTRY};
         use nk_ntabi::status::STATUS_ABANDONED_WAIT_0;
 
         struct QueueCtx {
             q: KQUEUE,
             w1_got: KEVENT,
-            w1_release: KEVENT,
+            w1_release: AtomicBool,
             w2_got: AtomicU32,
             w3_ready: KEVENT,
             w3_result: AtomicUsize,
@@ -159,11 +159,6 @@ fn small_routines() -> Result<(), &'static str> {
             crate::kcore::exports::KeInitializeQueue(&raw mut ctx.q, 1); // concurrency limit = 1
             wait::init_event_raw(
                 &raw mut ctx.w1_got,
-                crate::kcore::EventKind::Notification,
-                false,
-            );
-            wait::init_event_raw(
-                &raw mut ctx.w1_release,
                 crate::kcore::EventKind::Notification,
                 false,
             );
@@ -193,7 +188,11 @@ fn small_routines() -> Result<(), &'static str> {
             unsafe {
                 let _ = crate::kcore::exports::KeRemoveQueue(&raw mut (*c).q, 0, core::ptr::null());
                 wait::set_event_raw(&raw mut (*c).w1_got, 0);
-                let _ = wait::wait(Some((&raw mut (*c).w1_release).cast()), None);
+                // Remain runnable (do not block) so `worker1` holds the single
+                // `KQUEUE` concurrency slot until `w1_release` is set.
+                while !(*c).w1_release.load(Ordering::Acquire) {
+                    thread::yield_now();
+                }
             }
         }
         fn worker2(arg: usize) {
@@ -234,8 +233,7 @@ fn small_routines() -> Result<(), &'static str> {
         let w2_premature = ctx.w2_got.load(Ordering::Acquire);
 
         // Release worker1 -> its exit decrements CurrentCount and wakes worker2.
-        // SAFETY: `w1_release` is live.
-        unsafe { wait::set_event_raw(&raw mut ctx.w1_release, 0) };
+        ctx.w1_release.store(true, Ordering::Release);
         thread::settle(before);
         if w2_premature != 0 || ctx.w2_got.load(Ordering::Acquire) != 1 {
             return Err("KQUEUE did not enforce MaximumCount=1 concurrency limit");
