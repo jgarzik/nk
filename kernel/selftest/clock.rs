@@ -28,12 +28,14 @@ fn counted(r: &mut Report, name: &str, what: &str, result: Result<u64, &'static 
 fn run(r: &mut Report, _: &BootInfo) {
     counted(r, "clock.monotonic", "readings", time::monotonic_test());
     counted(r, "clock.tick", "ticks in 250 ms", time::tick_test());
-    counted(
-        r,
-        "clock.shared-page",
-        "ticks since boot",
-        time::shared_page_test(),
-    );
+    let shared = time::shared_page_test().and_then(|ticks| {
+        if crate::rtl::exports::RtlIsMultiSessionSku() == 0 {
+            Err("RtlIsMultiSessionSku reported 0 despite MultiSessionSku flag")
+        } else {
+            Ok(ticks)
+        }
+    });
+    counted(r, "clock.shared-page", "ticks since boot", shared);
     counted(
         r,
         "clock.host-mark",

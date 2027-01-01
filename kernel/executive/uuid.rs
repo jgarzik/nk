@@ -80,8 +80,7 @@ pub(super) fn allocate_uuids_core() -> (u64, u16, [u8; 6]) {
 /// Authorize caller for `NtSetUuidSeed` (`KernelMode`, `LocalSystem`, or `NetworkService`).
 pub(super) fn check_uuid_seed_access(rq: &Requestor<'_>) -> Result<(), NtError> {
     if rq.is_user() {
-        let auth_id = crate::kcore::thread::CurrentThread::get()
-            .and_then(|t| t.effective_token())
+        let auth_id = crate::security::impersonate::current_effective_token()
             .map_or(0, |(tok, _)| tok.authentication_id());
         const NETWORK_SERVICE_LUID: u64 = 0x3E4;
         if auth_id != crate::lib::security::token::SYSTEM_LUID && auth_id != NETWORK_SERVICE_LUID {

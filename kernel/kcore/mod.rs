@@ -32,6 +32,9 @@ pub(crate) mod wait;
 pub(crate) use spinlock::{Rank, Ranked, SpinLock};
 pub(crate) use wait::{Event, EventKind, EventSlot, StaticEvent};
 
+/// Recommended shared-data cache-line alignment in bytes (`KeGetRecommendedSharedDataAlignment`).
+pub(crate) const CACHE_LINE: u32 = 64;
+
 /// Typed `KPROCESSOR_MODE` replacing raw `i8` mode flags across the kernel
 /// core and syscall boundary.
 #[repr(i8)]

@@ -119,6 +119,32 @@ pub(crate) const NORMAL_PRIORITY: u8 = 8;
 // to the running thread's `OwnerCell` fields.
 unsafe impl crate::lib::kcore::OwnerWitness<CurrentThread> for arch::InterruptsOff {}
 
+/// Boot-time lifecycle callbacks registered by higher subsystems so `kcore`
+/// never imports `power`, `io`, `security`, `syscall::shadow`, or
+/// `process::silo` directly.
+pub(crate) struct ThreadHooks {
+    /// Assign a default security descriptor to a freshly allocated `Thread`.
+    pub on_create_sd: unsafe fn(*mut u8, bool) -> bool,
+    /// Drain shadow-table pins on thread exit (`PASSIVE_LEVEL`).
+    pub on_exit_shadow: fn(),
+    /// Release power state on thread exit (`PASSIVE_LEVEL`).
+    pub on_exit_power: fn(),
+    /// Cancel any IRPs queued to the exiting thread (`PASSIVE_LEVEL`).
+    pub on_exit_io: unsafe fn(*mut Thread),
+    /// Drop impersonation token reference when a `Thread` body is deleted.
+    pub on_delete_security: unsafe extern "C" fn(*mut core::ffi::c_void),
+    /// Clear per-thread silo properties when a `Thread` body is deleted.
+    pub on_delete_silo: fn(usize),
+}
+
+static THREAD_HOOKS: crate::lib::kcore::BootOnce<ThreadHooks> = crate::lib::kcore::BootOnce::new();
+
+/// Register higher-subsystem lifecycle hooks once during single-threaded early
+/// boot, before [`init_cpu`].
+pub(crate) fn register_hooks(hooks: ThreadHooks) {
+    THREAD_HOOKS.init(hooks);
+}
+
 /// Per-thread lifecycle fields guarded exclusively by this thread's own
 /// dispatcher [`super::object::ObjectLock`].
 struct ThreadObjectState {
@@ -126,8 +152,9 @@ struct ThreadObjectState {
     suspend_count: u32,
     /// Recorded thread exit status (`STATUS_PENDING` until termination).
     exit_status: nk_ntabi::status::NTSTATUS,
-    /// Owning `WorkerFactory` reference (or `None` when unbound).
-    worker_factory: Option<object::object::ObRef<crate::executive::tp::WorkerFactory>>,
+    /// Owning `WorkerFactory` reference (or `None` when unbound), stored
+    /// untyped so `kcore` does not depend on `executive::tp`.
+    worker_factory: Option<object::object::ObRef>,
     hide_from_debugger: bool,
     cid_published: bool,
     start_claimed: u8,
@@ -1364,10 +1391,7 @@ impl Thread {
     /// Attach `wf` as this thread's owning worker factory if the thread has
     /// not already exited. Returns `true` on success or `false` if already
     /// bound/exited (dropping `wf` outside `object_state`).
-    pub(crate) fn bind_worker_factory(
-        &self,
-        wf: object::object::ObRef<crate::executive::tp::WorkerFactory>,
-    ) -> bool {
+    pub(crate) fn bind_worker_factory(&self, wf: object::object::ObRef) -> bool {
         let mut rejected = None;
         let bound = self.with_object_state(|st| {
             if !st.worker_factory_exited && st.worker_factory.is_none() {
@@ -1384,9 +1408,7 @@ impl Thread {
 
     /// Mark this thread exited in its worker-factory slot and return the bound
     /// factory reference (if any) so the caller can clean up outside the lock.
-    pub(crate) fn take_worker_factory_on_exit(
-        &self,
-    ) -> Option<object::object::ObRef<crate::executive::tp::WorkerFactory>> {
+    pub(crate) fn take_worker_factory_on_exit(&self) -> Option<object::object::ObRef> {
         self.with_object_state(|st| {
             st.worker_factory_exited = true;
             st.worker_factory.take()
@@ -1476,19 +1498,19 @@ impl Thread {
     }
 }
 
-/// Pinned `(Arc<ShadowTable>, Option<SessionRef>)` raw pointers carried on
-/// [`ShadowPinNode`].
+/// Pinned `(Arc<ShadowTable>, Option<SessionRef>)` raw opaque pointers carried
+/// on [`ShadowPinNode`]. Typed ownership lives in `syscall::shadow`.
 pub(crate) struct ShadowPin {
-    pub raw: *const crate::syscall::shadow::ShadowTable,
-    pub session: *mut crate::process::session::Session,
+    pub raw: *const core::ffi::c_void,
+    pub session: *mut core::ffi::c_void,
 }
 
 /// Stack-allocated node linking an in-flight Win32k shadow syscall's pinned
-/// `Arc<ShadowTable>` onto the running thread's `shadow_pin_head` chain.
+/// shadow-table pointers onto the running thread's `shadow_pin_head` chain.
 #[repr(C)]
 pub(crate) struct ShadowPinNode {
-    pub raw: *const crate::syscall::shadow::ShadowTable,
-    pub session: *mut crate::process::session::Session,
+    pub raw: *const core::ffi::c_void,
+    pub session: *mut core::ffi::c_void,
     pub prev: *mut ShadowPinNode,
 }
 
@@ -2374,35 +2396,6 @@ impl CurrentThread {
         // SAFETY: `self` witnesses the live currently executing `Thread` (`TypedBody`).
         unsafe { crate::object::object::ObRef::new_typed(self.ptr()) }
     }
-
-    /// Owned reference to the running thread's active impersonation token and
-    /// its `SECURITY_IMPERSONATION_LEVEL`, if it is impersonating.
-    pub(crate) fn impersonation_token(
-        self,
-    ) -> Option<(
-        crate::object::object::ObRef<crate::security::token::TokenBody>,
-        u32,
-    )> {
-        let worn = crate::security::impersonate::reference(&self)?;
-        Some((worn.token, worn.level))
-    }
-
-    /// Owned reference to the running thread's effective token: its
-    /// impersonation token (with `Some(level)`) if impersonating, otherwise
-    /// the current process's primary token (with `None`).
-    pub(crate) fn effective_token(
-        self,
-    ) -> Option<(
-        crate::object::object::ObRef<crate::security::token::TokenBody>,
-        Option<u32>,
-    )> {
-        if let Some((tok, level)) = self.impersonation_token() {
-            Some((tok, Some(level)))
-        } else {
-            let tok = crate::process::process::CurrentProcess::get()?.primary_token()?;
-            Some((tok, None))
-        }
-    }
 }
 
 impl core::ops::Deref for CurrentThread {
@@ -2971,9 +2964,11 @@ fn allocate(
     ))?;
     // Assign default security descriptor before the thread can be published
     // or returned; fail closed on pool exhaustion instead of leaving a null SD.
-    // SAFETY: `held` is a live unpublished `THREAD_TYPE` object.
-    if !unsafe { crate::security::assign_default_sd(held.as_ptr().cast(), false) } {
-        return None;
+    if let Some(hooks) = THREAD_HOOKS.try_get() {
+        // SAFETY: `held` is a live unpublished `THREAD_TYPE` object.
+        if !unsafe { (hooks.on_create_sd)(held.as_ptr().cast(), false) } {
+            return None;
+        }
     }
     // SAFETY: `held` is a newly created live `Thread` that will unregister in `deleted`.
     unsafe { pi_register_thread(held.as_ptr()) };
@@ -3399,10 +3394,10 @@ pub(crate) unsafe fn pop_shadow_pin(node: *mut ShadowPinNode) -> Option<ShadowPi
         .cast::<*mut ShadowPinNode>();
     let raw_slot = node
         .wrapping_byte_add(core::mem::offset_of!(ShadowPinNode, raw))
-        .cast::<*const crate::syscall::shadow::ShadowTable>();
+        .cast::<*const core::ffi::c_void>();
     let session_slot = node
         .wrapping_byte_add(core::mem::offset_of!(ShadowPinNode, session))
-        .cast::<*mut crate::process::session::Session>();
+        .cast::<*mut core::ffi::c_void>();
     // SAFETY: `node` is the top live stack node pushed by `push_shadow_pin`.
     let prev = unsafe { prev_slot.read() };
     // SAFETY: only the running thread accesses `shadow_pin_head`.
@@ -4795,7 +4790,9 @@ fn after_switch() {
 /// # Safety
 /// `body` is a thread object nothing refers to any more.
 pub(crate) unsafe extern "C" fn deleted(body: *mut core::ffi::c_void) {
-    crate::process::silo::clear_properties(body.addr());
+    if let Some(hooks) = THREAD_HOOKS.try_get() {
+        (hooks.on_delete_silo)(body.addr());
+    }
     let thread = body.cast::<Thread>();
     // SAFETY: `thread` is live until `deleted` finishes.
     unsafe { pi_unregister_thread(thread) };
@@ -4806,8 +4803,10 @@ pub(crate) unsafe extern "C" fn deleted(body: *mut core::ffi::c_void) {
         let th = unsafe { &*thread };
         drop(th.lock_object());
         let leftover_wf = th.take_worker_factory_on_exit();
-        // SAFETY: `body` is a live `Thread` object being torn down by its delete procedure.
-        unsafe { crate::security::impersonate::thread_deleted(body) };
+        if let Some(hooks) = THREAD_HOOKS.try_get() {
+            // SAFETY: `body` is a live `Thread` object being torn down by its delete procedure.
+            unsafe { (hooks.on_delete_security)(body) };
+        }
         // SAFETY: `thread` is exclusively owned during teardown.
         let tid = unsafe { object_field!(thread, layout::CID, [u64; 2]).read() }[1];
         let proc_slot = object_field!(
@@ -5199,12 +5198,16 @@ pub(crate) unsafe fn exit() -> ! {
               apc_irql={apc_irql}, callback_active={cb_active})"
         ));
     }
-    crate::syscall::shadow::on_thread_exit();
-    crate::power::on_thread_exit();
+    if let Some(hooks) = THREAD_HOOKS.try_get() {
+        (hooks.on_exit_shadow)();
+        (hooks.on_exit_power)();
+    }
     super::suspend::on_thread_exit();
     super::queue::thread_exit();
-    // SAFETY: cancelling any IRPs queued to this exiting thread at PASSIVE_LEVEL.
-    unsafe { crate::io::irp::cancel_thread_irps(current().cast()) };
+    if let Some(hooks) = THREAD_HOOKS.try_get() {
+        // SAFETY: cancelling any IRPs queued to this exiting thread at PASSIVE_LEVEL.
+        unsafe { (hooks.on_exit_io)(current()) };
+    }
     super::apc::rundown();
     // SAFETY: raising to `DISPATCH_LEVEL` for final thread exit into dispatcher.
     unsafe { arch::set_irql(irql::DISPATCH_LEVEL) };

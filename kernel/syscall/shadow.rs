@@ -82,11 +82,15 @@ impl Drop for ActiveShadowGuard {
             // is the last reference and runs `drain_session_tables`, it never
             // self-deadlocks waiting on our own `Arc<ShadowTable>`.
             // SAFETY: `pin.raw` was produced by `Arc::into_raw` in `ShadowCall::invoke`.
-            let table = unsafe { Arc::from_raw(pin.raw) };
+            let table = unsafe { Arc::from_raw(pin.raw.cast::<ShadowTable>()) };
             drop(table);
             if !pin.session.is_null() {
                 // SAFETY: `pin.session` was produced by `SessionRef::into_raw`.
-                let sess = unsafe { crate::process::session::SessionRef::from_raw(pin.session) };
+                let sess = unsafe {
+                    crate::process::session::SessionRef::from_raw(
+                        pin.session.cast::<crate::process::session::Session>(),
+                    )
+                };
                 drop(sess);
             }
         }
@@ -99,11 +103,15 @@ impl Drop for ActiveShadowGuard {
 pub(crate) fn on_thread_exit() {
     crate::kcore::thread::drain_shadow_pins(|pin| {
         // SAFETY: `pin.raw` was produced by `Arc::into_raw` in `ShadowCall::invoke`.
-        let table = unsafe { Arc::from_raw(pin.raw) };
+        let table = unsafe { Arc::from_raw(pin.raw.cast::<ShadowTable>()) };
         drop(table);
         if !pin.session.is_null() {
             // SAFETY: `pin.session` was produced by `SessionRef::into_raw`.
-            let sess = unsafe { crate::process::session::SessionRef::from_raw(pin.session) };
+            let sess = unsafe {
+                crate::process::session::SessionRef::from_raw(
+                    pin.session.cast::<crate::process::session::Session>(),
+                )
+            };
             drop(sess);
         }
     });
@@ -165,8 +173,8 @@ impl ShadowCall {
             crate::process::session::SessionRef::into_raw,
         );
         let mut node = crate::kcore::thread::ShadowPinNode {
-            raw,
-            session: session_raw,
+            raw: raw.cast(),
+            session: session_raw.cast(),
             prev: core::ptr::null_mut(),
         };
         // SAFETY: `node` stays at this fixed stack address until `_pin_guard`

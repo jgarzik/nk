@@ -1350,10 +1350,10 @@ pub(crate) fn base_named_objects_sd() -> Option<Vec<u8>> {
 /// Whether the calling thread's effective token holds `SeChangeNotifyPrivilege`
 /// enabled (Windows bypass-traverse-checking privilege).
 pub(crate) fn subject_has_traverse_privilege() -> bool {
-    let Some(cur) = crate::kcore::thread::CurrentThread::get() else {
+    if crate::kcore::thread::CurrentThread::get().is_none() {
         return true;
-    };
-    cur.effective_token().is_some_and(|(tok, _)| {
+    }
+    impersonate::current_effective_token().is_some_and(|(tok, _)| {
         tok.privilege_enabled(crate::lib::security::token::SE_CHANGE_NOTIFY_PRIVILEGE)
     })
 }

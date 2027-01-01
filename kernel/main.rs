@@ -207,6 +207,14 @@ extern "C" fn on_kernel_stack(info: &'static BootInfo) -> ! {
     // Threads are objects: the object manager comes first, followed by
     // subsystem-owned ObjectType procedure registrations.
     object::object::init(executive::entropy::random_u64());
+    kcore::thread::register_hooks(kcore::thread::ThreadHooks {
+        on_create_sd: security::assign_default_sd,
+        on_exit_shadow: syscall::shadow::on_thread_exit,
+        on_exit_power: power::on_thread_exit,
+        on_exit_io: io::irp::cancel_thread_irps,
+        on_delete_security: security::impersonate::thread_deleted,
+        on_delete_silo: process::silo::clear_properties,
+    });
     kcore::thread::register_object_types();
     process::register_object_types();
     object::keyed_event::register_object_type();
@@ -231,7 +239,7 @@ extern "C" fn on_kernel_stack(info: &'static BootInfo) -> ! {
     // SAFETY: IDT/vectors, APIC/GIC, and idle thread are initialized; no
     // masked-IRQ guard is held.
     unsafe { arch::enable_interrupts() };
-    if let Err(why) = kcore::time::init(info) {
+    if let Err(why) = kcore::time::init(info, executive::entropy::random_u32()) {
         test::abort("ke.time", format_args!("{why}"));
     }
     // After the clock: a unit is given a measured time to answer. Before

@@ -1502,7 +1502,7 @@ pub(crate) fn try_process_user_path() -> Result<String, NtError> {
 /// root: `User\` and the user's SID (or `User\.DEFAULT` for SYSTEM).
 pub(crate) fn try_current_user_path() -> Result<String, NtError> {
     const SYSTEM: &str = "S-1-5-18";
-    let user = match crate::kcore::thread::CurrentThread::current().effective_token() {
+    let user = match crate::security::impersonate::current_effective_token() {
         Some((token, _)) => {
             crate::lib::security::sddl::try_sid_string(token.token().user.sid.as_slice())
                 .map_err(|_| nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES))?

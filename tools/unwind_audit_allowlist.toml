@@ -8,7 +8,7 @@
 direct_callers = [
 ]
 
-max_transitive_real = 1212
+max_transitive_real = 1211
 
 transitive_kernel_callers = [
     "<alpc::DeliveredSenderTable>::remove_entry",
@@ -337,7 +337,6 @@ transitive_kernel_callers = [
     "kcore::suspend::ask",
     "kcore::suspend::on_thread_exit",
     "kcore::thread::after_switch",
-    "kcore::thread::allocate",
     "kcore::thread::apply_pi_updates",
     "kcore::thread::create",
     "kcore::thread::create_uncounted_unstarted",

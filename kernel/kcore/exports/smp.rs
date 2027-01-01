@@ -362,7 +362,7 @@ pub(crate) unsafe extern "C" fn KeRegisterProcessorChangeCallback(
 /// the bytes of a cache line.
 #[allow(non_snake_case)]
 pub(crate) extern "C" fn KeGetRecommendedSharedDataAlignment() -> u32 {
-    crate::executive::rundown::CACHE_LINE
+    crate::kcore::CACHE_LINE
 }
 
 /// [`KeFlushIoBuffers`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-keflushiobuffers):

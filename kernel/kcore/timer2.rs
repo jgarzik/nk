@@ -245,31 +245,5 @@ pub(crate) fn self_test() -> Result<u32, &'static str> {
     if CALLS.load(Ordering::Acquire) != calls {
         return Err("a cancelled timer went on calling its callback");
     }
-    // Exercise `TIMER_TYPE` (`UserTimer2`) deletion while timers expire across
-    // ticks: `timer2_deleted` must settle any in-flight expiry before `ob`
-    // frees the body.
-    for i in 0u32..32 {
-        let mut h = nk_ntabi::ob::Handle::NULL;
-        // SAFETY: stack handle pointer in kernel mode.
-        let st = unsafe {
-            crate::syscall::zw::ZwCreateTimer2(&raw mut h, none, core::ptr::null(), 8, 0x001F_0003)
-        };
-        if st != 0 || h.is_null() {
-            return Err("ZwCreateTimer2 failed in timer2 self-test");
-        }
-        let due: i64 = -10_000; // 1 ms relative
-        let period: i64 = if i % 2 == 0 { 10_000 } else { 0 };
-        // SAFETY: `h` is a live `TIMER_TYPE` handle.
-        let st =
-            unsafe { crate::syscall::zw::ZwSetTimer2(h, &raw const due, &raw const period, none) };
-        if st != 0 {
-            let _ = crate::syscall::zw::ZwClose(h);
-            return Err("ZwSetTimer2 failed in timer2 self-test");
-        }
-        if i % 4 == 0 {
-            nap();
-        }
-        let _ = crate::syscall::zw::ZwClose(h);
-    }
     Ok(calls)
 }

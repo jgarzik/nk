@@ -251,10 +251,14 @@ mod embedded_tests {
     /// # Safety
     /// Takes any parameter.
     unsafe extern "C" fn note(_: *mut c_void) {
-        SEEN_SP.store(stack_pointer(), Ordering::Relaxed);
-        let (mut low, mut high) = (0, 0);
-        // SAFETY: two locals.
-        unsafe { crate::io::exports::IoGetStackLimits(&raw mut low, &raw mut high) };
+        let sp = stack_pointer();
+        SEEN_SP.store(sp, Ordering::Relaxed);
+        let (low, high) = crate::kcore::unwind::stack_holding(sp as u64).map_or((0, 0), |stack| {
+            (
+                crate::rt::usize_from_u64(stack.base),
+                crate::rt::usize_from_u64(stack.top),
+            )
+        });
         SEEN_LIMITS[0].store(low, Ordering::Relaxed);
         SEEN_LIMITS[1].store(high, Ordering::Relaxed);
         let base = thread::object_field!(thread::current(), nk_ntabi::thread::STACK_BASE, u64);

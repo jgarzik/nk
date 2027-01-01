@@ -997,8 +997,8 @@ pub(crate) fn snapshot_current_primary() -> Option<Token> {
 /// impersonating, else current process's primary token). Returns `None` only
 /// during early boot before `PsInitialSystemProcess` exists.
 pub(crate) fn snapshot_current_effective() -> Option<Token> {
-    if let Some(cur) = crate::kcore::thread::CurrentThread::get() {
-        let (tok, imp_level) = cur.effective_token()?;
+    if crate::kcore::thread::CurrentThread::get().is_some() {
+        let (tok, imp_level) = super::impersonate::current_effective_token()?;
         let mut snap = tok.snapshot();
         if let Some(level) = imp_level {
             snap.token_type = TokenType::Impersonation;

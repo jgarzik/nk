@@ -156,9 +156,11 @@ const SYSTEM_SESSION: u64 = 0x3E7;
 
 /// The running thread's `\??`: `None` for `\GLOBAL??`.
 fn of_caller(ignore_impersonation: bool) -> Result<Option<ObRef<DirectoryBody>>, NtError> {
-    let worn = crate::kcore::thread::CurrentThread::get()
-        .filter(|_| !ignore_impersonation)
-        .and_then(crate::kcore::thread::CurrentThread::impersonation_token);
+    let worn = if ignore_impersonation {
+        None
+    } else {
+        crate::security::impersonate::current_impersonation_token()
+    };
     if let Some((token, level)) = worn {
         if level < crate::lib::security::token::SECURITY_IMPERSONATION {
             return Err(nk_ntabi::nt_err!(STATUS_BAD_IMPERSONATION_LEVEL));

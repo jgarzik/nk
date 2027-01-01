@@ -123,6 +123,26 @@ pub(crate) fn reference(thread: &Thread) -> Option<Worn> {
     })
 }
 
+/// Owned reference to the running thread's active impersonation token and its
+/// `SECURITY_IMPERSONATION_LEVEL`, if it is impersonating.
+pub(crate) fn current_impersonation_token() -> Option<(object::ObRef<token::TokenBody>, u32)> {
+    let cur = thread::CurrentThread::get()?;
+    let worn = reference(&cur)?;
+    Some((worn.token, worn.level))
+}
+
+/// Owned reference to the running thread's effective token: its impersonation
+/// token (with `Some(level)`) if impersonating, otherwise the current
+/// process's primary token (with `None`).
+pub(crate) fn current_effective_token() -> Option<(object::ObRef<token::TokenBody>, Option<u32>)> {
+    if let Some((tok, level)) = current_impersonation_token() {
+        Some((tok, Some(level)))
+    } else {
+        let tok = crate::process::process::CurrentProcess::get()?.primary_token()?;
+        Some((tok, None))
+    }
+}
+
 /// Make `thread` impersonate `new` (transferring `new.token`'s reference into
 /// the thread slot), or revert to self when `new` is `None`. Any previously
 /// worn token reference is released outside the spinlock.

@@ -239,7 +239,7 @@ pub(crate) fn start_cpu() {
 
 /// Calibrate the counter, map the shared page and start the clock
 /// interrupt on this processor.
-pub(crate) fn init(info: &BootInfo) -> Result<(), &'static str> {
+pub(crate) fn init(info: &BootInfo, cookie: u32) -> Result<(), &'static str> {
     let frequency = arch::clock_calibrate()?;
     if !plausible_frequency(frequency) {
         return Err("the time counter's frequency is implausible");
@@ -322,8 +322,7 @@ pub(crate) fn init(info: &BootInfo) -> Result<(), &'static str> {
     kusd.write_u64::<SHARED_TEST_RET_INSTRUCTION>(test_ret);
     kusd.write_u64::<SHARED_QPC_FREQUENCY>(frequency);
     kusd.write_u32::<SHARED_SYSTEM_CALL>(0);
-    let cookie = crate::executive::entropy::random_u32() | 1;
-    kusd.write_u32::<SHARED_COOKIE>(cookie);
+    kusd.write_u32::<SHARED_COOKIE>(cookie | 1);
     kusd.write_u16::<SHARED_UNPARKED_PROCESSOR_COUNT>(1);
     kusd.write_u32::<SHARED_ACTIVE_PROCESSOR_COUNT>(1);
     kusd.write_u8::<SHARED_ACTIVE_GROUP_COUNT>(1);
@@ -496,12 +495,8 @@ mod embedded_tests {
             if major != 10 || build != 19045 {
                 return Err("shared page OS version mismatch");
             }
-            if (shared_flags & SHARED_DATA_FLAG_MULTI_SESSION_SKU) == 0
-                || crate::rtl::exports::RtlIsMultiSessionSku() == 0
-            {
-                return Err(
-                    "shared page SharedDataFlags/RtlIsMultiSessionSku missing MultiSessionSku",
-                );
+            if (shared_flags & SHARED_DATA_FLAG_MULTI_SESSION_SKU) == 0 {
+                return Err("shared page SharedDataFlags missing MultiSessionSku");
             }
             if cycles_per_yield == 0 {
                 return Err(
