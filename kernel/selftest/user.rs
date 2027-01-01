@@ -1331,6 +1331,10 @@ nk_user_stub_arm_ctx_end:
         };
         ctx_box.ContextFlags = CONTEXT_CONTROL | CONTEXT_DEBUG_REGISTERS;
         ctx_box.Rip = bp_va;
+        // Clear `RFLAGS.RF` (bit 16): if the suspended thread was interrupted
+        // with `RF=1` (e.g. QEMU 10 TCG interrupt on `pause`), leaving `RF=1`
+        // suppresses the execute breakpoint on the first instruction at `bp_va`.
+        ctx_box.EFlags &= !(1 << 16);
         ctx_box.Dr0 = bp_va;
         ctx_box.Dr1 = 0;
         ctx_box.Dr2 = 0;

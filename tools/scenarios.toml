@@ -263,6 +263,7 @@ golden = "aarch64"
 arch = "x86_64"
 tier = "soak"
 accel = "tcg"
+no_x2apic = true
 golden = "x86_64"
 
 [x86_64-soak-tcg-smp8]
