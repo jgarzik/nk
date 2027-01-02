@@ -114,7 +114,8 @@ pub(crate) unsafe extern "C" fn HalGetMessageRoutingInfo(
 /// `HalGetMemoryCachingRequirements`: the caching (a
 /// `MEMORY_CACHING_TYPE`) that firmware requires of mappings of the
 /// physical range. Windows keeps a table of the ranges firmware
-/// described so; NK takes no such description from firmware, and
+/// described so; NK takes no such description from firmware (`_address` and
+/// `_length` are ignored) and
 /// answers as Windows does for a range in no entry of an empty table:
 /// the type is set to zero and the status is `STATUS_UNSUCCESSFUL`.
 /// Without somewhere to put the type: `STATUS_INVALID_PARAMETER`.

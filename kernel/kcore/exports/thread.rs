@@ -38,7 +38,8 @@ pub(crate) unsafe extern "C" fn KeExpandKernelStackAndCallout(
 }
 
 /// [`KeSetKernelStackSwapEnable`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-kesetkernelstackswapenable):
-/// NK never pages out kernel stacks; always reports previous state `1` (`TRUE`).
+/// NK never pages out kernel stacks (`_enable` is ignored); always reports
+/// previous state `1` (`TRUE`).
 #[allow(non_snake_case)]
 pub(crate) extern "C" fn KeSetKernelStackSwapEnable(_enable: u8) -> u8 {
     1
@@ -127,22 +128,33 @@ pub(crate) unsafe extern "C" fn KeRevertToUserGroupAffinityThread(previous: *mut
     }
 }
 
-/// Give `thread` the priority `new`, as `KeSetPriorityThread` does;
-/// `KeQueryRuntimeThread`: return kernel-mode tick count for `thread` and
-/// write its user-mode tick count to `*user_time` (when non-null).
+/// [`KeQueryRuntimeThread`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kequeryruntimethread):
+/// return kernel-mode execution time in clock ticks for `thread` and write its
+/// user-mode execution time in clock ticks to `*user_time` (when non-null).
 ///
 /// # Safety
 /// `thread` is a live thread; `user_time` is null or writable.
 #[allow(non_snake_case)]
 pub(crate) unsafe extern "C" fn KeQueryRuntimeThread(
-    _thread: *mut Thread,
+    thread: *mut Thread,
     user_time: *mut u32,
 ) -> u32 {
+    if thread.is_null() {
+        if !user_time.is_null() {
+            // SAFETY: per the contract.
+            unsafe { user_time.write_unaligned(0) };
+        }
+        return 0;
+    }
+    // SAFETY: caller guarantees `thread` is a live `Thread`.
+    let t = unsafe { &*thread };
+    let kt = crate::lib::kcore::ticks_in(t.kernel_time().cast_unsigned());
+    let ut = crate::lib::kcore::ticks_in(t.user_time().cast_unsigned());
     if !user_time.is_null() {
         // SAFETY: per the contract.
-        unsafe { user_time.write(0) };
+        unsafe { user_time.write_unaligned(u32::try_from(ut).unwrap_or(u32::MAX)) };
     }
-    1
+    u32::try_from(kt).unwrap_or(u32::MAX)
 }
 
 /// [`KeSetPriorityThread`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kesetprioritythread):

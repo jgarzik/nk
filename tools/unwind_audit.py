@@ -50,6 +50,112 @@ CONST_TYPE_RE = re.compile(r"(?<=\d): (?:[ui](?:8|16|32|64|128|size)|bool|char)\
 LLVM_SUFFIX_RE = re.compile(r" \(\.[A-Za-z0-9_.]+\)$")
 SINK_RE = re.compile(r"bugcheck|panic|5abort|9unhandled|12unsearchable|fatal")
 DISASM_LINE_RE = re.compile(r"^\s*([0-9a-f]+):\s+(\S+)\s*(.*)$")
+RIP_REF_RE = re.compile(r"#\s*0x([0-9a-f]+)")
+
+# Indirect boot-time hooks registered in `kernel/main.rs` so `kcore` avoids
+# upward compile-time imports while preserving SEH unwind-audit reachability.
+#
+# Static-table hooks (`WCP_HOOKS`, `PROCESSOR_ADD_HOOKS`) connect every
+# function (excluding the listed non-firing sites) that both references the
+# static's address span and performs an indirect call/jump, catching inlined
+# wrappers such as `Woken::ready_with_boost` automatically.
+BOOT_HOOK_STATIC_TARGETS: dict[str, tuple[tuple[str, ...], frozenset[str]]] = {
+    "kcore::object::WCP_HOOKS": (
+        ("executive::tp::fire_wcp",),
+        frozenset({"on_kernel_stack", "<kcore::object::ObjectLock>::satisfy"}),
+    ),
+    "kcore::smp::PROCESSOR_ADD_HOOKS": (
+        ("executive::callback::register_processor_add",),
+        frozenset({"on_kernel_stack"}),
+    ),
+}
+
+# Per-caller `THREAD_HOOKS` edges (exact caller -> target pairs so unrelated
+# leaf hooks like `process_page_table_root` in `switch_to` do not add false
+# edges to `io::irp::cancel_thread_irps`).
+BOOT_HOOK_CALLER_TARGETS: tuple[tuple[str, str], ...] = (
+    ("kcore::thread::allocate", "security::assign_default_sd"),
+    ("kcore::thread::exit", "syscall::shadow::on_thread_exit"),
+    ("kcore::thread::exit", "io::irp::cancel_thread_irps"),
+    ("kcore::thread::deleted", "security::impersonate::thread_deleted"),
+    ("kcore::thread::deleted", "process::silo::clear_properties"),
+)
+
+
+def add_boot_hook_edges(
+    names: dict[int, str],
+    demangled_map: dict[str, str],
+    edges: dict[int, set[int]],
+    calls: dict[int, list[tuple[int, int]]],
+    hook_static_refs: dict[str, set[int]],
+    indirect_calls: dict[int, list[int]],
+    has_indirect_xfer: set[int],
+) -> int:
+    """Inject synthetic call-graph edges for boot-registered `kcore` hooks.
+
+    Raises `RuntimeError` if any configured hook static, caller, or target is
+    missing from the link map so renames fail loud instead of blinding the
+    audit. Returns the number of synthetic edges added.
+    """
+    norm_to_rva: dict[str, int] = {}
+    rva_to_norm: dict[int, str] = {}
+    for rva, raw in names.items():
+        if raw.startswith("?") or raw.startswith("$"):
+            continue
+        norm = normalize_symbol(raw, demangled_map)
+        norm_to_rva[norm] = rva
+        rva_to_norm[rva] = norm
+
+    added = 0
+
+    def connect(src_rva: int, tgt_rva: int) -> None:
+        nonlocal added
+        if tgt_rva not in edges[src_rva]:
+            edges[src_rva].add(tgt_rva)
+            added += 1
+        for ret_rva in indirect_calls.get(src_rva, ()):
+            calls[src_rva].append((ret_rva, tgt_rva))
+
+    for static_name, (targets, exclude) in BOOT_HOOK_STATIC_TARGETS.items():
+        if static_name not in norm_to_rva:
+            raise RuntimeError(
+                f"boot hook static {static_name!r} not found in link map"
+            )
+        target_rvas = []
+        for tgt_name in targets:
+            tgt_rva = norm_to_rva.get(tgt_name)
+            if tgt_rva is None:
+                raise RuntimeError(
+                    f"boot hook target {tgt_name!r} not found in link map"
+                )
+            target_rvas.append(tgt_rva)
+        callers = [
+            rva
+            for rva in hook_static_refs.get(static_name, ())
+            if rva in has_indirect_xfer and rva_to_norm.get(rva, "") not in exclude
+        ]
+        if not callers:
+            raise RuntimeError(
+                f"no indirect callers found referencing boot hook static {static_name!r}"
+            )
+        for src_rva in callers:
+            for tgt_rva in target_rvas:
+                connect(src_rva, tgt_rva)
+
+    for src_name, tgt_name in BOOT_HOOK_CALLER_TARGETS:
+        src_rva = norm_to_rva.get(src_name)
+        tgt_rva = norm_to_rva.get(tgt_name)
+        if src_rva is None:
+            raise RuntimeError(
+                f"boot hook caller {src_name!r} not found in link map"
+            )
+        if tgt_rva is None:
+            raise RuntimeError(
+                f"boot hook target {tgt_name!r} not found in link map"
+            )
+        connect(src_rva, tgt_rva)
+
+    return added
 
 
 def _u16(buf: bytes, off: int) -> int:
@@ -480,9 +586,28 @@ def analyze_image(image_path: pathlib.Path, map_path: pathlib.Path) -> dict:
         check=True,
     ).stdout
 
+    sorted_map_rvas = sorted(names)
+    hook_spans: list[tuple[str, int, int]] = []
+    for idx, rva in enumerate(sorted_map_rvas):
+        raw = names[rva]
+        if raw.startswith("?") or raw.startswith("$"):
+            continue
+        norm = normalize_symbol(raw, demangled_map)
+        if norm in BOOT_HOOK_STATIC_TARGETS:
+            end = (
+                sorted_map_rvas[idx + 1]
+                if idx + 1 < len(sorted_map_rvas)
+                else rva + 256
+            )
+            hook_spans.append((norm, rva, end))
+
     calls: dict[int, list[tuple[int, int]]] = collections.defaultdict(list)
     edges: dict[int, set[int]] = collections.defaultdict(set)
+    hook_static_refs: dict[str, set[int]] = collections.defaultdict(set)
+    indirect_calls: dict[int, list[int]] = collections.defaultdict(list)
+    has_indirect_xfer: set[int] = set()
     pending: tuple[int, int] | None = None
+    pending_indirect: int | None = None
     for line in dis.splitlines():
         m = DISASM_LINE_RE.match(line)
         if not m:
@@ -492,17 +617,43 @@ def analyze_image(image_path: pathlib.Path, map_path: pathlib.Path) -> dict:
             src, tgt = pending
             calls[src].append((addr, tgt))
             pending = None
+        if pending_indirect is not None:
+            indirect_calls[pending_indirect].append(addr)
+            pending_indirect = None
         op, arg = m.group(2), m.group(3)
-        if op in ("callq", "call", "jmp", "bl", "b") and arg.startswith("0x"):
-            tgt = int(arg.split()[0], 16) - pe.base
-            o, t = owner(addr), owner(tgt)
-            if o and (
-                (t and t["begin"] == tgt and tgt != o["begin"])
-                or (t is None and tgt in names)
-            ):
-                edges[o["begin"]].add(tgt)
-                if op not in ("jmp", "b"):
-                    pending = (o["begin"], tgt)
+        o = owner(addr)
+        if o is not None:
+            hm = RIP_REF_RE.search(arg)
+            if hm:
+                ref_rva = int(hm.group(1), 16) - pe.base
+                for hname, lo, hi in hook_spans:
+                    if lo <= ref_rva < hi:
+                        hook_static_refs[hname].add(o["begin"])
+        if op in ("callq", "call", "jmpq", "jmp", "bl", "b"):
+            if arg.startswith("0x"):
+                tgt = int(arg.split()[0], 16) - pe.base
+                t = owner(tgt)
+                if o and (
+                    (t and t["begin"] == tgt and tgt != o["begin"])
+                    or (t is None and tgt in names)
+                ):
+                    edges[o["begin"]].add(tgt)
+                    if op not in ("jmpq", "jmp", "b"):
+                        pending = (o["begin"], tgt)
+            elif arg.startswith("*") and o is not None:
+                has_indirect_xfer.add(o["begin"])
+                if op not in ("jmpq", "jmp", "b"):
+                    pending_indirect = o["begin"]
+
+    add_boot_hook_edges(
+        names,
+        demangled_map,
+        edges,
+        calls,
+        hook_static_refs,
+        indirect_calls,
+        has_indirect_xfer,
+    )
 
     guarded = {r for r, n in names.items() if n == "nk_guarded_call"}
     if not guarded:

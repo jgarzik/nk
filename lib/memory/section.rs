@@ -33,6 +33,36 @@ pub fn subsections(size: u64) -> usize {
     size.div_ceil(SUBSECTION_BYTES) as usize
 }
 
+/// Compute `(aligned_offset, map_bytes)` for a kernel system-space or
+/// session-space view into a section of `max_size` bytes.
+///
+/// Rounds `section_offset` down to [`PAGE_SIZE`], rounds
+/// `max_size - aligned_offset` up to whole pages so unaligned tail bytes are
+/// covered, and adds the sub-page delta `(section_offset - aligned_offset)`
+/// when `req_size != 0`. Returns `None` (`STATUS_INVALID_VIEW_SIZE`) when
+/// `section_offset >= max_size`, arithmetic overflows, or the requested span
+/// exceeds the rounded section size.
+pub fn kernel_view_range(max_size: u64, section_offset: u64, req_size: u64) -> Option<(u64, u64)> {
+    if section_offset >= max_size {
+        return None;
+    }
+    let aligned_offset = section_offset & !(PAGE_SIZE - 1);
+    let delta = section_offset - aligned_offset;
+    let remaining_pages_bytes = (max_size - aligned_offset).checked_next_multiple_of(PAGE_SIZE)?;
+    let map_bytes = if req_size == 0 {
+        remaining_pages_bytes
+    } else {
+        let aligned = req_size
+            .checked_add(delta)?
+            .checked_next_multiple_of(PAGE_SIZE)?;
+        if aligned > remaining_pages_bytes {
+            return None;
+        }
+        aligned
+    };
+    Some((aligned_offset, map_bytes))
+}
+
 /// `_MMSECTION_FLAGS` bits of a control area NK keeps.
 pub mod flag {
     pub const BEING_DELETED: u32 = 1 << 0;
@@ -372,5 +402,29 @@ mod tests {
         // All clean returns Clean.
         let clean = select_write_cluster::<4>(0, 3, 4, |_| GatherSlot::Skip);
         assert_eq!(clean, GatherResult::Clean);
+    }
+
+    #[test]
+    fn kernel_view_range_handles_unaligned_tails_deltas_and_bounds() {
+        // Unaligned file size (5000 bytes) rounds up to 2 pages when req_size == 0.
+        assert_eq!(kernel_view_range(5000, 0, 0), Some((0, 2 * PAGE_SIZE)));
+        assert_eq!(kernel_view_range(5000, 0, 5000), Some((0, 2 * PAGE_SIZE)));
+        // Offset at or past max_size is rejected even if aligned_offset < max_size.
+        assert_eq!(kernel_view_range(5000, 5000, 0), None);
+        assert_eq!(kernel_view_range(0, 0, 0), None);
+        // Sub-page offset rounds down and delta is added to req_size.
+        assert_eq!(
+            kernel_view_range(2 * PAGE_SIZE, PAGE_SIZE + 0x123, PAGE_SIZE - 0x123),
+            Some((PAGE_SIZE, PAGE_SIZE))
+        );
+        // Requesting full PAGE_SIZE from PAGE_SIZE + 0x123 exceeds 2-page section.
+        assert_eq!(
+            kernel_view_range(2 * PAGE_SIZE, PAGE_SIZE + 0x123, PAGE_SIZE),
+            None
+        );
+        // Arithmetic overflows return None.
+        assert_eq!(kernel_view_range(u64::MAX, 0, 0), None);
+        assert_eq!(kernel_view_range(2 * PAGE_SIZE, 1, u64::MAX), None);
+        assert_eq!(kernel_view_range(2 * PAGE_SIZE, 0, u64::MAX - 1), None);
     }
 }

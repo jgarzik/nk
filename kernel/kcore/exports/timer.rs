@@ -54,9 +54,10 @@ pub(crate) unsafe extern "C" fn KeSetTimerEx(
 }
 
 /// [`KeSetCoalescableTimer`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kesetcoalescabletimer):
-/// `KeSetTimerEx` for a timer that may expire up to `tolerable_delay`
+/// `KeSetTimerEx` for a timer that may expire up to `_tolerable_delay`
 /// milliseconds late so that Windows can expire several together. NK
-/// never delays one, which every tolerance allows.
+/// never delays one (`_tolerable_delay` is ignored), which every tolerance
+/// allows.
 ///
 /// # Safety
 /// As `KeSetTimerEx`.

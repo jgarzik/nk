@@ -77,7 +77,8 @@ pub(crate) unsafe extern "C" fn MmFlushImageSection(
 }
 
 /// [`MmForceSectionClosed`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-mmforcesectionclosed):
-/// attempt to close and discard idle data and image sections attached to `sop`.
+/// attempt to close and discard idle data and image sections attached to `sop`
+/// (`_delay_close` is ignored: NK reclaims immediately).
 ///
 /// # Safety
 /// `sop` is a file's section object pointers.

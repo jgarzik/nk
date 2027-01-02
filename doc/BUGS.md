@@ -29,11 +29,12 @@ sleeps 30 ms via `KeDelayExecutionThread` on the single CPU, entering
 queried QMP `info registers -a`, the guest woke up 3 ms later (`120.003 s`),
 immediately passed `po.setting-unregister:OK`, `po.coalescing:OK`, and
 `po.power-action:OK`, and entered `po.fx-register` (`pofx::logged`).
-`CNTVCT_EL0`, `CNTV_CVAL_EL0`, `DAIF`, and `WFI` barriers plus `next_tick`
-early-tick clamping are in place
-(`kernel/arch/aarch64/{mod,clock,gic,switch}.rs`, `lib/hal/arm.rs`); keep
-watching `aarch64-soak-smp1` under heavy QEMU TCG host load and capture
-`-d trace:arm_gt*` if the stall ever reproduces.
+`CNTVCT_EL0`, `CNTV_CVAL_EL0`, `DAIF`, and `WFI` barriers, `next_tick`
+early-tick clamping, and bounded tickless-idle deadline guards are in place
+(`kernel/arch/aarch64/{mod,clock,gic,switch}.rs`, `kernel/kcore/time.rs`,
+`lib/kcore/clock.rs`, `lib/hal/arm.rs`); 10/10 follow-up `aarch64-soak-smp1`
+boots pass cleanly. Keep watching `aarch64-soak-smp1` under heavy QEMU TCG
+host load and capture `-d trace:arm_gt*` if the stall ever reproduces.
 
 ## Installed Windows 10 boot (`x86_64-win10-ntfs`)
 

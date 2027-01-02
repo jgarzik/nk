@@ -7,6 +7,7 @@ use super::super::object::{self};
 use nk_ntabi::ke::{FAST_MUTEX, KMUTANT};
 
 /// [`KeInitializeMutex`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-keinitializemutex).
+/// `_level` is reserved per WDK and ignored.
 ///
 /// # Safety
 /// `mutex` points to writable storage for a `KMUTANT`.
@@ -17,7 +18,8 @@ pub(crate) unsafe extern "C" fn KeInitializeMutex(mutex: *mut KMUTANT, _level: u
 }
 
 /// [`KeReleaseMutex`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kereleasemutex).
-/// Returns the signal state before. A release by a thread that does not
+/// Returns the signal state before (`_wait` is ignored: NK never defers
+/// dispatcher lock handoff). A release by a thread that does not
 /// own the mutex raises `STATUS_MUTANT_NOT_OWNED` on Windows; NK has no
 /// exceptions to raise yet, and an unhandled one stops Windows too.
 ///

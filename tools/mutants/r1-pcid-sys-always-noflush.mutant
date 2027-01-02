@@ -1,0 +1,7 @@
+# Always returning no_flush = true for PCID 0 (System root) leaves detached
+# System user-half section mappings stale across context switches.
+scenario: x86_64
+fails: mm.audit
+file: lib/memory/tlb_id.rs
+replace:             let no_flush =
+with:             let no_flush = true ||

@@ -567,6 +567,28 @@ fn try_gap_above(floor: u64, ceiling: u64, size: u64, align: u64, min_start: u64
     (cand >= floor && end <= ceiling).then_some(cand)
 }
 
+/// Convert a Win32/NT `ZeroBits` parameter into an upper exclusive user VA
+/// ceiling, returning `None` if a bitmask ceiling falls at or below
+/// [`MIN_USER_VA`].
+pub fn zero_bits_ceiling(zero_bits: usize) -> Option<u64> {
+    if zero_bits == 0 {
+        return Some(USER_PROBE_VA);
+    }
+    let bits = zero_bits as u64;
+    if bits <= 21 {
+        // Windows defines `ZeroBits <= 21` as the count of required leading
+        // zero bits in the lower 32 bits (`max < 1 << (32 - bits)`).
+        let shift = 32u64.saturating_sub(bits);
+        let limit = 1u64.checked_shl(shift as u32).unwrap_or(USER_PROBE_VA);
+        Some(limit.min(USER_PROBE_VA))
+    } else {
+        // Windows 64-bit extension: `ZeroBits > 21` is a bitmask of the
+        // highest allowed address (e.g. `0x7FFF_FFFF` for 2 GiB).
+        let limit = bits.saturating_add(1).min(USER_PROBE_VA);
+        (limit > MIN_USER_VA).then_some(limit)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -994,5 +1016,20 @@ mod tests {
         assert_eq!(tree.len(), 1);
         assert_eq!(tree.drain_all().len(), 1);
         assert_eq!(tree.len(), 0);
+    }
+
+    #[test]
+    fn zero_bits_ceiling_covers_bit_counts_and_masks() {
+        assert_eq!(zero_bits_ceiling(0), Some(USER_PROBE_VA));
+        assert_eq!(zero_bits_ceiling(1), Some(0x8000_0000));
+        assert_eq!(zero_bits_ceiling(21), Some(1 << 11));
+        assert_eq!(zero_bits_ceiling(22), None);
+        assert_eq!(zero_bits_ceiling(MIN_USER_VA as usize - 1), None);
+        assert_eq!(
+            zero_bits_ceiling(MIN_USER_VA as usize),
+            Some(MIN_USER_VA + 1)
+        );
+        assert_eq!(zero_bits_ceiling(0x7FFF_FFFF), Some(0x8000_0000));
+        assert_eq!(zero_bits_ceiling(usize::MAX), Some(USER_PROBE_VA));
     }
 }

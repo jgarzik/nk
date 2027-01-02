@@ -68,6 +68,9 @@ pub(crate) struct ProcessConfig {
     /// Active per-process `NtSetTimerResolution` ownership token (released on
     /// process exit).
     pub(super) timer_resolution: crate::lib::kcore::clock::ProcessResolution,
+    /// Monotonic update counter for [`Self::timer_resolution`], preventing ABA
+    /// rollback when a concurrent `NtSetTimerResolution` re-sets the same value.
+    pub(super) timer_resolution_gen: u64,
 }
 
 impl ProcessConfig {
@@ -82,6 +85,7 @@ impl ProcessConfig {
             exception_port: None,
             mitigation_policies: [0; super::user::MAX_MITIGATION_POLICIES],
             timer_resolution: crate::lib::kcore::clock::ProcessResolution::NONE,
+            timer_resolution_gen: 0,
         }
     }
 }
@@ -163,6 +167,7 @@ impl Process {
     pub(crate) fn release_timer_resolution(&self) {
         let mut cfg = self.config.lock();
         crate::kcore::time::release_process_timer_resolution(&mut cfg.timer_resolution);
+        cfg.timer_resolution_gen = cfg.timer_resolution_gen.wrapping_add(1);
     }
 
     /// Primary processor group assigned to this process (`0..active_group_count`).
@@ -1080,6 +1085,61 @@ pub(crate) unsafe extern "C" fn deleted(body: *mut c_void) {
 /// The System process object (raw pointer for ABI boundaries).
 pub(crate) fn system() -> *mut Process {
     PsInitialSystemProcess.0.load(Ordering::Acquire)
+}
+
+/// Opaque pointer to the System process for `kcore::thread::ThreadHooks`.
+#[inline]
+pub(crate) fn system_opaque() -> *mut c_void {
+    system().cast()
+}
+
+/// Default `CrossThreadFlags` priorities from the System process for
+/// `kcore::thread::ThreadHooks`.
+#[inline]
+pub(crate) fn system_thread_priorities() -> u32 {
+    system_opt().map_or(0, Process::thread_priorities)
+}
+
+/// Read `Process::base_priority()` through an opaque `kcore` process pointer.
+///
+/// # Safety
+/// `process` is a live `Process` object pointer.
+#[inline]
+pub(crate) unsafe fn base_priority_opaque(process: *mut c_void) -> u8 {
+    // SAFETY: per the contract.
+    unsafe { &*process.cast::<Process>() }.base_priority()
+}
+
+/// Account `delta` CPU cycles to `process` through an opaque `kcore` pointer.
+///
+/// # Safety
+/// `process` is a live `Process` object pointer.
+#[inline]
+pub(crate) unsafe fn add_cpu_cycles_opaque(process: *mut c_void, delta: u64, in_user: bool) {
+    // SAFETY: per the contract.
+    unsafe { &*process.cast::<Process>() }.add_cpu_cycles(delta, in_user);
+}
+
+/// Read `Process::page_table_root()` through an opaque `kcore` process pointer.
+///
+/// # Safety
+/// `process` is a live `Process` object pointer.
+#[inline]
+pub(crate) unsafe fn page_table_root_opaque(process: *mut c_void) -> crate::arch::PageTableRoot {
+    // SAFETY: per the contract.
+    unsafe { &*process.cast::<Process>() }.page_table_root()
+}
+
+/// Assign an unstarted `thread` to `process`, transferring a process OB
+/// reference (for non-System processes) and updating `Cid.UniqueProcess` and
+/// `MISC_FLAG_SYSTEM_THREAD`.
+///
+/// # Safety
+/// `thread` came from `kcore::thread::create_unstarted` and has not yet started.
+pub(crate) unsafe fn assign_thread(thread: &thread::Thread, process: &Process) {
+    let ptr = core::ptr::from_ref(process).cast_mut().cast::<c_void>();
+    // SAFETY: per the contract; `ptr` points to a live OB `Process` body.
+    unsafe { thread::assign_process_raw(thread, ptr, process.pid()) };
 }
 
 /// Shared reference to the System process, or `None` during early boot before

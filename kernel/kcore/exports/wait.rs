@@ -30,7 +30,7 @@ pub(crate) unsafe extern "C" fn KeInitializeEvent(event: *mut KEVENT, kind: u32,
 
 /// [`KeSetEvent`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kesetevent).
 /// Returns the previous signal state. Applies `increment` as a dynamic
-/// priority boost to woken threads; `wait` changes nothing.
+/// priority boost to woken threads; `_wait` is ignored.
 ///
 /// # Safety
 /// `event` is a live, initialised `KEVENT`.
@@ -44,7 +44,8 @@ pub(crate) unsafe extern "C" fn KeSetEvent(event: *mut KEVENT, increment: i32, _
 
 /// [`KePulseEvent`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kepulseevent):
 /// atomically signal `event`, release eligible waiters, and immediately
-/// reset the event to non-signalled. Returns the previous signal state.
+/// reset the event to non-signalled. Returns the previous signal state
+/// (`_wait` is ignored).
 ///
 /// # Safety
 /// `event` is a live, initialised `KEVENT`.
@@ -111,7 +112,8 @@ pub(crate) unsafe extern "C" fn KeInitializeSemaphore(
 }
 
 /// [`KeReleaseSemaphore`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kereleasesemaphore).
-/// Returns the previous count. Going past the limit raises
+/// Returns the previous count and applies `increment` as a dynamic priority
+/// boost to woken threads (`_wait` is ignored). Going past the limit raises
 /// `STATUS_SEMAPHORE_LIMIT_EXCEEDED` on Windows; NK has no exceptions to
 /// raise yet, and an unhandled one stops Windows too.
 ///
@@ -120,7 +122,7 @@ pub(crate) unsafe extern "C" fn KeInitializeSemaphore(
 #[deprecated(note = "NT export shim; interior code must call `kcore::wait::try_release_semaphore`")]
 pub(crate) unsafe extern "C" fn KeReleaseSemaphore(
     semaphore: *mut KSEMAPHORE,
-    _increment: i32,
+    increment: i32,
     adjustment: i32,
     _wait: u8,
 ) -> i32 {
@@ -147,7 +149,8 @@ pub(crate) unsafe extern "C" fn KeReleaseSemaphore(
         }
         (previous, lock.satisfy())
     };
-    woken.ready();
+    let boost = i8::try_from(increment.clamp(0, i32::from(i8::MAX))).unwrap_or(0);
+    woken.ready_with_boost(boost);
     previous
 }
 
@@ -166,7 +169,8 @@ pub(crate) unsafe extern "C" fn KeReadStateSemaphore(semaphore: *mut KSEMAPHORE)
 /// [`KeWaitForSingleObject`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kewaitforsingleobject).
 /// An alertable wait returns `STATUS_ALERTED` when the thread is
 /// alerted ([`alert`]). A wait entered at `PASSIVE_LEVEL` runs the
-/// kernel APCs queued to its thread and goes on waiting.
+/// kernel APCs queued to its thread and goes on waiting (`_wait_reason` is
+/// informational and ignored).
 ///
 /// # Safety
 /// `object` is a live dispatcher object that stays valid until this
@@ -198,7 +202,8 @@ pub(crate) unsafe extern "C" fn KeWaitForSingleObject(
 }
 
 /// [`KeWaitForMultipleObjects`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kewaitformultipleobjects).
-/// `wait_type` is 0 to wait for all, 1 for any. More than three objects
+/// `wait_type` is 0 to wait for all, 1 for any (`_wait_reason` is
+/// informational and ignored). More than three objects
 /// need the caller's wait blocks; more than 64, or more than three
 /// without, stops the system as on Windows.
 ///

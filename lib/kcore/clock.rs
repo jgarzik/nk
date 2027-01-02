@@ -27,15 +27,20 @@ const MAX_BUCKETS: usize = 32;
 
 /// Error returned by [`TimerResolutionTable::set_process`] when releasing a
 /// process that holds no active timer-resolution request
-/// (`STATUS_TIMER_RESOLUTION_NOT_SET`).
+/// (`STATUS_TIMER_RESOLUTION_NOT_SET`), carrying the active system resolution
+/// that Windows still writes to `*CurrentResolution` (`oracle/user/timer.txt`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ResolutionNotSet;
+pub struct ResolutionNotSet {
+    /// Active system timer resolution (100 ns units) to write to `*CurrentResolution`.
+    pub active: u32,
+}
 
 /// Opaque per-process timer-resolution ownership token stored on `Process`
 /// (`0` = no active request; `1..=MAX_TIMER_RESOLUTION` = exact bucket key;
-/// `u32::MAX` = overflow bucket ref). Guarantees one request per process and
-/// zero refcount leaks even if more than [`MAX_BUCKETS`] distinct resolutions
-/// are requested simultaneously.
+/// `OVERFLOW_BIT | res` = overflow bucket ref retaining its clamped resolution
+/// for exact rollback). Guarantees one request per process and zero refcount
+/// leaks even if more than [`MAX_BUCKETS`] distinct resolutions are requested
+/// simultaneously.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ProcessResolution(u32);
 
@@ -43,7 +48,7 @@ impl ProcessResolution {
     /// No active timer-resolution request owned by the process.
     pub const NONE: Self = Self(0);
 
-    const OVERFLOW: u32 = u32::MAX;
+    const OVERFLOW_BIT: u32 = 1 << 31;
 
     /// Whether the process currently owns an active timer-resolution request.
     #[inline]
@@ -51,10 +56,22 @@ impl ProcessResolution {
         self.0 != 0
     }
 
+    /// Clamped resolution requested by this process (for both exact and
+    /// overflow-bucket tokens), used when rolling back a write fault.
+    #[inline]
+    pub const fn requested_resolution(self) -> Option<u32> {
+        if self.0 != 0 {
+            Some(self.0 & !Self::OVERFLOW_BIT)
+        } else {
+            None
+        }
+    }
+
     /// Exact clamped resolution if tracked in a dedicated bucket (not overflow).
+    #[cfg(test)]
     #[inline]
     pub const fn exact_resolution(self) -> Option<u32> {
-        if self.0 != 0 && self.0 != Self::OVERFLOW {
+        if self.0 != 0 && (self.0 & Self::OVERFLOW_BIT) == 0 {
             Some(self.0)
         } else {
             None
@@ -92,8 +109,11 @@ struct ResolutionBucket {
 ///   floor to [`MAX_TIMER_RESOLUTION`] once all kernel requests are released.
 /// - `NtSetTimerResolution` owns at most one [`ProcessResolution`] per
 ///   process, cannot drop kernel or other processes' requests, returns
-///   `Err(())` (`STATUS_TIMER_RESOLUTION_NOT_SET`) on release when unset, and
-///   releases automatically on process exit.
+///   `Err(ResolutionNotSet)` (`STATUS_TIMER_RESOLUTION_NOT_SET`) on release
+///   when unset, and releases automatically on process exit.
+/// - Beyond `MAX_BUCKETS` distinct simultaneous resolutions, overflow tokens
+///   share a monotonic `overflow_min` floor that resets only once
+///   `overflow_refs` reaches 0 (conservative: never coarser than requested).
 pub struct TimerResolutionTable {
     kernel_refs: u32,
     kernel_min: u32,
@@ -165,7 +185,9 @@ impl TimerResolutionTable {
     ) -> Result<u32, ResolutionNotSet> {
         if !enable {
             if !owned.is_set() {
-                return Err(ResolutionNotSet);
+                return Err(ResolutionNotSet {
+                    active: self.active,
+                });
             }
             self.release_token(*owned);
             *owned = ProcessResolution::NONE;
@@ -173,7 +195,7 @@ impl TimerResolutionTable {
             return Ok(self.active);
         }
         let res = clamp_resolution(desired_100ns);
-        if owned.0 == res {
+        if owned.requested_resolution() == Some(res) {
             return Ok(self.active);
         }
         if owned.is_set() {
@@ -214,11 +236,11 @@ impl TimerResolutionTable {
         if res < self.overflow_min {
             self.overflow_min = res;
         }
-        ProcessResolution(ProcessResolution::OVERFLOW)
+        ProcessResolution(ProcessResolution::OVERFLOW_BIT | res)
     }
 
     fn release_token(&mut self, token: ProcessResolution) {
-        if token.0 == ProcessResolution::OVERFLOW {
+        if token.0 & ProcessResolution::OVERFLOW_BIT != 0 {
             if self.overflow_refs > 0 {
                 self.overflow_refs -= 1;
                 if self.overflow_refs == 0 {
@@ -302,10 +324,12 @@ pub const fn next_deadline_100ns(
     }
 }
 
-/// Decide whether an newly inserted timer or tightened resolution with target
+/// Decide whether a newly inserted timer or tightened resolution with target
 /// deadline `target_due` requires pulling the local CPU's currently armed
-/// deadline (`armed_due`) forward. Returns `Some(delta_100ns)` when an earlier
-/// hardware re-arm is needed.
+/// deadline (`armed_due`) forward. Returns `Some(delta_100ns)` only when the
+/// clamped new deadline (`now + delta`) is strictly earlier than `armed_due`,
+/// guaranteeing monotonic pull-in (never pushing an already-imminent timer out
+/// to `now + MIN_DEADLINE_100NS`).
 #[inline]
 pub const fn rearm_earlier_delta_100ns(now: u64, target_due: u64, armed_due: u64) -> Option<u64> {
     if target_due >= armed_due {
@@ -317,7 +341,42 @@ pub const fn rearm_earlier_delta_100ns(now: u64, target_due: u64, armed_due: u64
     } else {
         rem
     };
+    if now.saturating_add(clamped) >= armed_due {
+        return None;
+    }
     Some(clamped)
+}
+
+/// Decide whether entering bounded tickless idle at `now` should stretch the
+/// local CPU's one-shot timer beyond `armed_due`.
+///
+/// Returns `None` if this idle period was already stretched (preventing
+/// periodic non-clock interrupts from repeatedly postponing the hardware timer),
+/// if `armed_due` is unset or already due, or if any local timer expires at or
+/// before `armed_due` (preventing `MIN_DEADLINE_100NS` clamping from pushing a
+/// short timer further into the future).
+#[inline]
+pub const fn enter_idle_stretch_delta_100ns(
+    now: u64,
+    active_period_100ns: u64,
+    next_timer_due: Option<u64>,
+    armed_due: u64,
+    already_stretched: bool,
+) -> Option<u64> {
+    if already_stretched || armed_due == 0 || armed_due <= now {
+        return None;
+    }
+    if let Some(due) = next_timer_due
+        && due <= armed_due
+    {
+        return None;
+    }
+    let delta = next_deadline_100ns(now, active_period_100ns, next_timer_due, true);
+    if now.saturating_add(delta) > armed_due {
+        Some(delta)
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]
@@ -364,17 +423,21 @@ mod tests {
         let mut p2 = ProcessResolution::NONE;
 
         assert_eq!(p1.exact_resolution(), None);
-        // Releasing without an active request returns Err (STATUS_TIMER_RESOLUTION_NOT_SET).
+        assert_eq!(p1.requested_resolution(), None);
+        // Releasing without an active request returns Err with active resolution
+        // (`STATUS_TIMER_RESOLUTION_NOT_SET` still writes `*CurrentResolution`).
         assert_eq!(
             tab.set_process(&mut p1, 10_000, false),
-            Err(ResolutionNotSet)
+            Err(ResolutionNotSet {
+                active: MAX_TIMER_RESOLUTION
+            })
         );
 
         // Kernel driver holds 1 ms; user process cannot drop it.
         assert_eq!(tab.set_kernel(10_000, true), 10_000);
         assert_eq!(
             tab.set_process(&mut p1, 10_000, false),
-            Err(ResolutionNotSet)
+            Err(ResolutionNotSet { active: 10_000 })
         );
         assert_eq!(tab.current(), 10_000);
 
@@ -401,6 +464,23 @@ mod tests {
             assert!(tab.set_process(p, desired, true).is_ok());
         }
         assert_eq!(procs[MAX_BUCKETS].exact_resolution(), None);
+        assert_eq!(
+            procs[MAX_BUCKETS].requested_resolution(),
+            Some(20_000 + (MAX_BUCKETS as u32) * 1_000)
+        );
+        // Overflow token retains its clamped resolution so rollback restores
+        // exact resolution after a write fault.
+        let saved_overflow = procs[MAX_BUCKETS];
+        assert_eq!(
+            tab.set_process(&mut procs[MAX_BUCKETS], 5_000, true),
+            Ok(5_000)
+        );
+        let prev_res = saved_overflow.requested_resolution().unwrap();
+        assert_eq!(
+            tab.set_process(&mut procs[MAX_BUCKETS], prev_res, true),
+            Ok(5_000)
+        );
+        assert_eq!(procs[MAX_BUCKETS].requested_resolution(), Some(prev_res));
         // A 37th process at 5_000 tightens overflow_min to 5_000.
         let mut p_fast = ProcessResolution::NONE;
         assert_eq!(tab.set_process(&mut p_fast, 5_000, true), Ok(5_000));
@@ -464,6 +544,57 @@ mod tests {
         assert_eq!(
             rearm_earlier_delta_100ns(now, now - 100, armed),
             Some(MIN_DEADLINE_100NS)
+        );
+        // Never push an already-imminent deadline later via MIN_DEADLINE_100NS clamping.
+        let imminent = now + 200;
+        assert_eq!(rearm_earlier_delta_100ns(now, now + 100, imminent), None);
+        assert_eq!(rearm_earlier_delta_100ns(now, now - 50, imminent), None);
+    }
+
+    #[test]
+    fn enter_idle_stretch_never_postpones_timers_or_repeats() {
+        let now = 1_000_000;
+        let period = u64::from(MAX_TIMER_RESOLUTION);
+        // First transition from busy (15.625 ms armed) to idle with no timer -> stretch to 100 ms.
+        assert_eq!(
+            enter_idle_stretch_delta_100ns(now, period, None, now + period, false),
+            Some(MAX_IDLE_TICK_100NS)
+        );
+        // Repeated idle re-entry after a wake-up IRQ must NOT push the deadline forward again.
+        assert_eq!(
+            enter_idle_stretch_delta_100ns(
+                now + 50_000,
+                period,
+                None,
+                now + MAX_IDLE_TICK_100NS,
+                true
+            ),
+            None
+        );
+        // Short 100 us timer already armed (even with rem < MIN_DEADLINE_100NS) must NOT be pushed out.
+        let short_due = now + 800;
+        assert_eq!(
+            enter_idle_stretch_delta_100ns(now, period, Some(short_due), short_due, false),
+            None
+        );
+        // Overdue timer must NEVER be pushed forward.
+        assert_eq!(
+            enter_idle_stretch_delta_100ns(now, period, Some(now - 50), now + 500, false),
+            None
+        );
+        // Unset or past armed deadline -> no stretch.
+        assert_eq!(
+            enter_idle_stretch_delta_100ns(now, period, None, 0, false),
+            None
+        );
+        assert_eq!(
+            enter_idle_stretch_delta_100ns(now, period, None, now, false),
+            None
+        );
+        // Timer farther than current busy deadline -> stretch up to that timer (capped at 100 ms).
+        assert_eq!(
+            enter_idle_stretch_delta_100ns(now, period, Some(now + 400_000), now + period, false),
+            Some(400_000)
         );
     }
 }

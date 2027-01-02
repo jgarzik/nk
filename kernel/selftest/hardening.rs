@@ -2959,7 +2959,7 @@ nk_harden_ss_end:
         }
         let t = thread::create_unstarted(enter, 0, thread::NORMAL_PRIORITY, thread::ANYWHERE)?;
         // SAFETY: `t` is unstarted and `proc` is live.
-        unsafe { thread::assign_process(&t, &*proc) };
+        unsafe { crate::process::process::assign_thread(&t, &*proc) };
         thread::Thread::begin(&t);
         // SAFETY: `t` owns a live thread reference.
         unsafe { wait::wait(Some(t.as_ptr().cast()), None) };
@@ -3755,7 +3755,7 @@ nk_harden_ss_end:
             thread::ANYWHERE,
         )?;
         // SAFETY: `sib` is unstarted and `child` is live.
-        unsafe { thread::assign_process(&sib, &*child) };
+        unsafe { crate::process::process::assign_thread(&sib, &*child) };
         thread::Thread::begin(&sib);
         while !SIBLING_READY.load(Ordering::Acquire) {
             thread::yield_now();
@@ -3841,7 +3841,7 @@ nk_harden_ss_end:
             if let Some(st) = child2_ref.user_state() {
                 st.active_threads.fetch_add(1, Ordering::AcqRel);
             }
-            thread::assign_process(&child2_th, &child2_ref);
+            crate::process::process::assign_thread(&child2_th, &child2_ref);
             EXIT_WATCH_PID.store(c2_pid, Ordering::Release);
             EXIT_CALLER_PROC.store(0, Ordering::Release);
             EXIT_THREAD_READY.store(false, Ordering::Release);
@@ -11125,6 +11125,7 @@ nk_harden_ss_end:
                 base,
                 ROLLBACK_PAGES,
                 ROLLBACK_PAGES,
+                0,
                 big_obj.as_ptr(),
             );
         }

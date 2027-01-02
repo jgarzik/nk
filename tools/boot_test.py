@@ -52,9 +52,9 @@ before the boot and compared after it with what the scenario's
 `disk_expect` allows (tools/datadisk.py).
 
 Environment: BOOT_TEST_TIMEOUT (seconds, default 120), QEMU_SMP, QEMU_MEM,
-NO_KVM=1 (emulate x86-64 too), JOBS (parallel boots in a tier), KEEP=1
-(keep every scenario directory), QEMU_LOG_DIR (default target/qemu),
-GATE_BASE (above).
+NO_KVM=1 (emulate x86-64 too), REQUIRE_KVM=1 (fail instead of falling back
+to TCG), JOBS (parallel boots in a tier), KEEP=1 (keep every scenario
+directory), QEMU_LOG_DIR (default target/qemu), GATE_BASE (above).
 """
 
 import concurrent.futures
@@ -150,6 +150,48 @@ def kvm_usable(arch=None):
     if not os.access("/dev/kvm", os.R_OK | os.W_OK) or os.environ.get("NO_KVM"):
         return False
     return arch is None or host_arch() == arch
+
+
+MAX_KVM_OVERSUBSCRIBE = 8
+
+
+def scenario_uses_tcg(sc, host_cpus=None):
+    """True if `sc` must run under TCG rather than KVM.
+
+    Honors explicit `accel = "tcg"` and also falls back to TCG when a guest's
+    vCPU count exceeds `MAX_KVM_OVERSUBSCRIBE * host_cpus` (e.g. `x86_64-smp68`
+    on a 4-vCPU nested-KVM runner, where 17:1 vCPU oversubscription livelocks
+    OVMF MP-init).
+    """
+    if sc.get("accel") == "tcg":
+        return True
+    cpus = host_cpus if host_cpus is not None else (os.cpu_count() or 1)
+    return smp_of(sc) > MAX_KVM_OVERSUBSCRIBE * cpus
+
+
+def check_require_kvm(arch, force_tcg=False):
+    """Fail fast when `REQUIRE_KVM=1` is set and KVM cannot be used."""
+    if not os.environ.get("REQUIRE_KVM") or force_tcg:
+        return
+    if not kvm_usable(arch):
+        sys.exit(
+            f"boot_test: REQUIRE_KVM=1 set for {arch} on host {host_arch()}, "
+            f"but /dev/kvm is not readable+writable (or NO_KVM is set)"
+        )
+
+
+def accel_summary(names, scenarios, host_cpus=None):
+    """Short accelerator summary for tier output: `kvm`, `tcg`, or `kvm+tcg`."""
+    used = set()
+    for n in names:
+        sc = scenarios[n]
+        if scenario_uses_tcg(sc, host_cpus=host_cpus):
+            used.add("tcg")
+        else:
+            used.add("kvm" if kvm_usable(sc.get("arch", "x86_64")) else "tcg")
+    if used == {"kvm", "tcg"}:
+        return "kvm+tcg"
+    return next(iter(used), "tcg")
 
 
 def smp_of(sc):
@@ -338,31 +380,32 @@ def qmp(directory, commands):
     """Send QMP commands to the scenario's QEMU; return their results.
     Best effort: a QEMU too far gone to answer yields an error string."""
     results = []
+    dirfd = None
     try:
         with socket.socket(socket.AF_UNIX) as s:
             s.settimeout(5)
-            # A relative path keeps within the socket-name length limit.
-            cwd = os.getcwd()
-            os.chdir(directory)
-            try:
-                s.connect("qmp.sock")
-            finally:
-                os.chdir(cwd)
-            f = s.makefile("rw")
+            # Connect via `/proc/self/fd/<dirfd>/qmp.sock` so parallel threads
+            # never mutate process-wide CWD while staying under the 108-byte
+            # `sun_path` limit.
+            dirfd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+            s.connect(f"/proc/self/fd/{dirfd}/qmp.sock")
+            with s.makefile("rw") as f:
+                def reply():
+                    while True:
+                        msg = json.loads(f.readline())
+                        if "return" in msg or "error" in msg:
+                            return msg
 
-            def reply():
-                while True:
-                    msg = json.loads(f.readline())
-                    if "return" in msg or "error" in msg:
-                        return msg
-
-            json.loads(f.readline())  # greeting
-            for command in [{"execute": "qmp_capabilities"}] + commands:
-                f.write(json.dumps(command) + "\n")
-                f.flush()
-                results.append(reply())
+                json.loads(f.readline())  # greeting
+                for command in [{"execute": "qmp_capabilities"}] + commands:
+                    f.write(json.dumps(command) + "\n")
+                    f.flush()
+                    results.append(reply())
     except (OSError, ValueError) as e:
         results.append({"error": str(e)})
+    finally:
+        if dirfd is not None:
+            os.close(dirfd)
     return results[1:]
 
 
@@ -378,6 +421,67 @@ def hang_evidence(arch, directory):
     if arch == "x86_64":
         qmp(directory, [{"execute": "inject-nmi"}])
         time.sleep(1)
+
+
+def _wait_qemu_exit(proc, timeout, terminal_seen=None, nudge=None, grace=3.0):
+    """Wait for QEMU `proc` up to `timeout` seconds.
+
+    QEMU 10.2.x KVM can occasionally latch a guest ACPI S5 shutdown request
+    (`PM1a_CNT` write) while its main `ppoll()` loop sleeps indefinitely
+    without noticing `shutdown_requested`. Once the guest has emitted a
+    terminal marker (`terminal_seen`) and still has not exited after `grace`
+    seconds, issue a single read-only `nudge` (`query-status` over QMP) to
+    wake `main_loop_wait`. If the guest is genuinely hung, `query-status` does
+    not affect it and `proc.wait` still raises `TimeoutExpired`.
+    """
+    if terminal_seen is None or nudge is None:
+        proc.wait(timeout=timeout)
+        return
+    deadline = time.monotonic() + timeout
+    terminal_at = None
+    nudged = False
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            if proc.poll() is not None:
+                return
+            raise subprocess.TimeoutExpired(proc.args, timeout)
+        slice_s = min(remaining, 0.5)
+        try:
+            proc.wait(timeout=slice_s)
+            return
+        except subprocess.TimeoutExpired:
+            pass
+        if not nudged and terminal_seen.is_set():
+            now = time.monotonic()
+            if terminal_at is None:
+                terminal_at = now
+            elif now - terminal_at >= grace:
+                nudged = True
+                try:
+                    nudge()
+                except Exception:
+                    pass
+
+
+def _wait_qmp_shutdown(proc, session, timeout_s, grace=2.0):
+    """Wait up to `timeout_s` for QEMU to exit after a guest shutdown command.
+
+    QEMU 10.2.x KVM can occasionally latch a guest ACPI S5 power-off without
+    waking its main loop while an idle QMP client is connected; send one
+    harmless `query-status` nudge after `grace` seconds if QEMU is still up.
+    """
+    start = time.monotonic()
+    deadline = start + timeout_s
+    nudged = False
+    while proc.poll() is None and time.monotonic() < deadline:
+        if not nudged and (time.monotonic() - start) >= grace:
+            nudged = True
+            try:
+                session.execute("query-status")
+            except Exception:
+                pass
+        time.sleep(0.25)
 
 
 def kill_stale(directory):
@@ -1662,10 +1766,18 @@ def boot(arch, smp, directory, interactive, disk=None, usb=None, usb_kbd=False,
                 qmp_thread = threading.Thread(target=qmp_worker, daemon=True)
                 qmp_thread.start()
 
+            terminal_seen = threading.Event()
+
             def observe(line):
                 # Note when each clock mark arrives, by the host's clock.
                 if b"NK-CLOCK-MARK" in line:
                     marks.append(time.monotonic())
+                if (
+                    b"NK-TEST-COMPLETE" in line
+                    or b"BUGCHECK:" in line
+                    or b"NK-OS-BOOT exit=" in line
+                ):
+                    terminal_seen.set()
                 if net_peer in ("tcpip-peer", "winsock-peer") and NET_TCP_READY_MARKER in line:
                     net_ready_event.set()
                 if net_peer == "winsock-peer" and NET_TCP6_READY_MARKER in line:
@@ -1677,7 +1789,12 @@ def boot(arch, smp, directory, interactive, disk=None, usb=None, usb_kbd=False,
 
             tap = SerialTap(proc, directory, observe)
             try:
-                proc.wait(timeout=TIMEOUT)
+                _wait_qemu_exit(
+                    proc,
+                    TIMEOUT,
+                    terminal_seen=terminal_seen if not hotplug else None,
+                    nudge=lambda: qmp(directory, [{"execute": "query-status"}]),
+                )
             except subprocess.TimeoutExpired:
                 timed_out = TIMEOUT
                 print(f"  {directory.name}: {tap.pace()}")
@@ -1877,9 +1994,7 @@ def run_winpe_flat_scenario(name, sc, directory, interactive=False):
                         session.execute("screendump", {"filename": str(frame_ppm.resolve())})
                         _qmp_type_ascii(session, "wpeutil shutdown\n")
                         # Wait for clean shutdown (flushes fastfat), else cleanly quit QEMU.
-                        shut_deadline = time.monotonic() + 15.0 * tcg_scale
-                        while proc.poll() is None and time.monotonic() < shut_deadline:
-                            time.sleep(0.25)
+                        _wait_qmp_shutdown(proc, session, 15.0 * tcg_scale)
                     if proc.poll() is None:
                         try:
                             session.execute("quit")
@@ -2135,9 +2250,7 @@ def run_winpe_wim_scenario(name, sc, directory, interactive=False):
                     if sleep_while_alive(5.0):
                         session.execute("screendump", {"filename": str(frame_ppm.resolve())})
                         _qmp_type_ascii(session, "wpeutil shutdown\n")
-                        shut_deadline = time.monotonic() + 20.0 * tcg_scale
-                        while proc.poll() is None and time.monotonic() < shut_deadline:
-                            time.sleep(0.25)
+                        _wait_qmp_shutdown(proc, session, 20.0 * tcg_scale)
                     if proc.poll() is None:
                         host_errors.append("WinPE WIM did not power off after wpeutil shutdown")
                         try:
@@ -2405,8 +2518,10 @@ def run_scenario(name, sc, image=None, interactive=False, bless=False, instance=
 
     # A scenario repeated in one run gets a directory per repetition.
     directory = OUT / (name if instance is None else f"{name}.{instance}")
-    if sc.get("accel") == "tcg":
+    force_tcg = scenario_uses_tcg(sc)
+    if force_tcg:
         os.environ["NO_KVM"] = "1"
+    check_require_kvm(arch, force_tcg=force_tcg)
     kill_stale(directory)
     shutil.rmtree(directory, ignore_errors=True)
     directory.mkdir(parents=True)
@@ -2779,7 +2894,7 @@ def run_gate(gate, scenarios, shard=None):
         idx, cnt = shard
         names = shard_names(names, idx, cnt, scenarios)
         label = f"{label} shard {idx}/{cnt}"
-        print(f"{label}: {len(names)} scenarios")
+        print(f"{label}: {len(names)} scenarios (accel={accel_summary(names, scenarios)})")
     return run_tier("gate", scenarios, label=label, names=names)
 
 
@@ -2821,6 +2936,10 @@ def run_tier(tier, scenarios, repeat=1, label=None, names=None):
         names = [n for n, sc in scenarios.items() if sc.get("tier") == tier]
     if not names:
         sys.exit(f"boot_test: no scenario in tier {tier!r}")
+    for n in names:
+        sc = scenarios[n]
+        check_require_kvm(sc.get("arch", "x86_64"), force_tcg=scenario_uses_tcg(sc))
+    accel = accel_summary(names, scenarios)
     all_tcg = all(not kvm_usable(scenarios[n].get("arch", "x86_64")) for n in names)
     passes = tier_passes(
         names, scenarios, os.cpu_count() or 1, repeat, all_tcg, os.environ.get("JOBS"))
@@ -2878,9 +2997,9 @@ def run_tier(tier, scenarios, repeat=1, label=None, names=None):
         print(f"{label}: FAILED {len(failed)} of {len(runs)} boots ({', '.join(failed)})")
         return 1
     if repeat == 1:
-        print(f"{label}: {len(names)} scenarios passed")
+        print(f"{label}: {len(names)} scenarios passed (accel={accel})")
     else:
-        print(f"{label}: {len(runs)} boots passed ({len(names)} scenarios, {repeat} times each)")
+        print(f"{label}: {len(runs)} boots passed ({len(names)} scenarios, {repeat} times each, accel={accel})")
     if degraded_boots:
         print(f"DEGRADED: {degraded_boots} boot(s) ran with missing fixtures")
     return 0

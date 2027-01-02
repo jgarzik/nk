@@ -1705,10 +1705,10 @@ register_services! {
     safe Implemented, NtAlertThread => crate::process::syscalls::alert_thread, ZwAlertThread(
         thread_handle: nk_ntabi::ob::Handle,
     );
-    typed Implemented, NtAlertThreadByThreadId => crate::kcore::syscalls::alert_thread_by_thread_id, ZwAlertThreadByThreadId(
+    typed Implemented, NtAlertThreadByThreadId => crate::process::syscalls::alert_thread_by_thread_id, ZwAlertThreadByThreadId(
         thread_id: UserVa,
     );
-    typed Implemented, NtWaitForAlertByThreadId => crate::kcore::syscalls::wait_for_alert_by_thread_id, ZwWaitForAlertByThreadId(
+    typed Implemented, NtWaitForAlertByThreadId => crate::process::syscalls::wait_for_alert_by_thread_id, ZwWaitForAlertByThreadId(
         address: UserVa,
         timeout: UserIn<'_, i64>,
     );
@@ -1736,7 +1736,7 @@ register_services! {
         maximum_stack_size: usize,
         attribute_list: UserCounted<'_, PsAttrListSpec>,
     );
-    typed Implemented, NtDelayExecution => crate::kcore::syscalls::delay_execution, ZwDelayExecution(
+    typed Implemented, NtDelayExecution => crate::process::syscalls::delay_execution, ZwDelayExecution(
         alertable: u8,
         delay_interval: UserIn<'_, i64>,
     );
@@ -1821,14 +1821,14 @@ register_services! {
         length: u32,
         return_length: UserOut<'_, u32>,
     );
-    typed Implemented, NtQueueApcThread => crate::kcore::syscalls::queue_apc_thread, ZwQueueApcThread(
+    typed Implemented, NtQueueApcThread => crate::process::syscalls::queue_apc_thread, ZwQueueApcThread(
         thread_handle: nk_ntabi::ob::Handle,
         apc_routine: UserVa,
         apc_arg1: UserVa,
         apc_arg2: UserVa,
         apc_arg3: UserVa,
     );
-    typed Partial, NtQueueApcThreadEx => crate::kcore::syscalls::queue_apc_thread_ex, ZwQueueApcThreadEx(
+    typed Partial, NtQueueApcThreadEx => crate::process::syscalls::queue_apc_thread_ex, ZwQueueApcThreadEx(
         thread_handle: nk_ntabi::ob::Handle,
         reserve_handle: nk_ntabi::ob::Handle,
         apc_routine: UserVa,
@@ -1892,16 +1892,16 @@ register_services! {
         thread_handle: nk_ntabi::ob::Handle,
         exit_status: NTSTATUS,
     );
-    safe Implemented, NtTestAlert => crate::kcore::syscalls::test_alert, ZwTestAlert();
-    safe Implemented, NtYieldExecution => crate::kcore::syscalls::yield_execution, ZwYieldExecution();
-    typed Implemented, NtQueryPerformanceCounter => crate::kcore::syscalls::query_performance_counter, ZwQueryPerformanceCounter(
+    safe Implemented, NtTestAlert => crate::process::syscalls::test_alert, ZwTestAlert();
+    safe Implemented, NtYieldExecution => crate::process::syscalls::yield_execution, ZwYieldExecution();
+    typed Implemented, NtQueryPerformanceCounter => crate::process::syscalls::query_performance_counter, ZwQueryPerformanceCounter(
         counter: UserOut<'_, i64>,
         frequency: UserOut<'_, i64>,
     );
-    typed Implemented, NtQuerySystemTime => crate::kcore::syscalls::query_system_time, ZwQuerySystemTime(
+    typed Implemented, NtQuerySystemTime => crate::process::syscalls::query_system_time, ZwQuerySystemTime(
         current_time: UserOut<'_, i64>,
     );
-    typed Implemented, NtSetSystemTime => crate::kcore::syscalls::set_system_time, ZwSetSystemTime(
+    typed Implemented, NtSetSystemTime => crate::process::syscalls::set_system_time, ZwSetSystemTime(
         system_time: UserIn<'_, i64>,
         previous_time: UserOut<'_, i64>,
     );
@@ -2621,8 +2621,8 @@ register_services! {
         client_thread_handle: Handle,
         security_qos: UserIn<'_, SECURITY_QUALITY_OF_SERVICE>,
     );
-    safe Implemented, NtFlushProcessWriteBuffers => crate::kcore::syscalls::flush_process_write_buffers, ZwFlushProcessWriteBuffers();
-    typed Implemented, NtQueryTimerResolution => crate::kcore::syscalls::query_timer_resolution, ZwQueryTimerResolution(
+    safe Implemented, NtFlushProcessWriteBuffers => crate::process::syscalls::flush_process_write_buffers, ZwFlushProcessWriteBuffers();
+    typed Implemented, NtQueryTimerResolution => crate::process::syscalls::query_timer_resolution, ZwQueryTimerResolution(
         maximum_time: UserOut<'_, u32>,
         minimum_time: UserOut<'_, u32>,
         current_time: UserOut<'_, u32>,

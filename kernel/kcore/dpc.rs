@@ -270,11 +270,8 @@ pub(crate) fn set_importance(dpc: &mut KDPC, importance: u8) {
 /// Serializes concurrent `PASSIVE_LEVEL`/`APC_LEVEL` `KeGenericCallDpc`
 /// broadcasts so two CPUs cannot both raise to `DISPATCH_LEVEL` and deadlock
 /// waiting for each other's high-importance DPCs to run.
-pub(super) static GENERIC_CALL_LOCK: crate::executive::pushlock::PushLock<()> =
-    crate::executive::pushlock::PushLock::ranked(
-        crate::executive::pushlock::PassiveRank::GenericCallDpc,
-        (),
-    );
+pub(super) static GENERIC_CALL_LOCK: super::mutex::PassiveMutex<()> =
+    super::mutex::PassiveMutex::ranked(crate::lib::kcore::PassiveRank::GenericCallDpc, ());
 
 /// Serializes any `DISPATCH_LEVEL` `KeGenericCallDpc` caller against other
 /// `KeGenericCallDpc` broadcasts without running callbacks at `IPI_LEVEL`
@@ -323,16 +320,16 @@ pub(super) struct GenericCallState {
 /// RAII owner for a [`KeGenericCallDpc`] broadcast: keeps `state` and `dpcs`
 /// pinned in `drop_on_unwind`'s slot until every remote CPU has exited, then
 /// releases `GENERIC_CALL_ACTIVE`, lowers IRQL, and finally drops `_serial`.
-pub(super) struct GenericCallFrame<'a> {
+pub(super) struct GenericCallFrame {
     pub(super) state: GenericCallState,
     pub(super) dpcs: Box<[core::cell::UnsafeCell<MaybeUninit<KDPC>>]>,
     pub(super) old_irql: core::cell::Cell<Option<u8>>,
     /// Declared after `state`/`dpcs`/`old_irql` so `Drop` releases
     /// `GENERIC_CALL_LOCK` only after IRQL has been lowered below DISPATCH.
-    pub(super) _serial: Option<crate::executive::pushlock::WriteGuard<'a, ()>>,
+    pub(super) _serial: Option<super::mutex::PassiveMutexGuard<()>>,
 }
 
-impl Drop for GenericCallFrame<'_> {
+impl Drop for GenericCallFrame {
     fn drop(&mut self) {
         if let Some(old_irql) = self.old_irql.take() {
             // Unwind path (normal return already cleared `old_irql` after

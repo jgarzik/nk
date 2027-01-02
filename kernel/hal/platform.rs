@@ -326,7 +326,10 @@ pub(crate) fn init(info: &'static BootInfo) -> Result<(), &'static str> {
             let slp_typ = crate::lib::acpi::s5_sleep_type(&dsdt)?;
             let regs = crate::lib::acpi::pm_registers(&fadt);
             Some(AcpiS5 {
-                pm1_cnt: [regs[3], regs[4]],
+                pm1_cnt: [
+                    regs[crate::lib::acpi::PM_REG_PM1A_CNT],
+                    regs[crate::lib::acpi::PM_REG_PM1B_CNT],
+                ],
                 slp_typ,
             })
         });
@@ -347,24 +350,4 @@ pub(crate) fn init(info: &'static BootInfo) -> Result<(), &'static str> {
     );
     super::pm::init();
     Ok(())
-}
-
-#[cfg(feature = "selftest")]
-/// The census agrees with the processor running this code and, when the
-/// command line states how many processors the machine has (`cpus=<n>`,
-/// set by the test harness to what it asked QEMU for), with that.
-pub(crate) fn self_test(info: &BootInfo) -> Result<usize, &'static str> {
-    let cpus = get().cpus();
-    if cpus.first().map(|c| c.hw_id) != Some(arch_platform::current_cpu_id()) {
-        return Err("processor 0 is not the boot processor");
-    }
-    if (1..cpus.len()).any(|i| cpus[..i].iter().any(|c| c.hw_id == cpus[i].hw_id)) {
-        return Err("two processors share a hardware id");
-    }
-    match info.option("cpus").map(str::parse::<usize>) {
-        Some(Ok(expected)) if expected == cpus.len() => Ok(cpus.len()),
-        Some(Ok(_)) => Err("processor count differs from cpus= on the command line"),
-        Some(Err(_)) => Err("cpus= on the command line is not a number"),
-        None => Ok(cpus.len()),
-    }
 }

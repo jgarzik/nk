@@ -1202,7 +1202,7 @@ nk_user_stub_arm_ctx_end:
             thread::create_unstarted(enter_user_trampoline, 0, thread::NORMAL_PRIORITY, affinity)?;
         // SAFETY: `t` is unstarted and `proc` is a live process.
         unsafe {
-            thread::assign_process(&t, &*proc);
+            crate::process::process::assign_thread(&t, &*proc);
             thread::set_teb(&t, teb);
         }
         thread::Thread::begin(&t);
@@ -1259,7 +1259,7 @@ nk_user_stub_arm_ctx_end:
         let t1 = thread::create_unstarted(enter_user_trampoline, 0, thread::NORMAL_PRIORITY, 1)?;
         // SAFETY: `t1` is unstarted and `proc` is live.
         unsafe {
-            thread::assign_process(&t1, &*proc);
+            crate::process::process::assign_thread(&t1, &*proc);
             thread::set_teb(&t1, TEB_VA);
         }
         thread::Thread::begin(&t1);
@@ -1375,7 +1375,7 @@ nk_user_stub_arm_ctx_end:
         let t2 = thread::create_unstarted(enter_user_trampoline, 0, thread::NORMAL_PRIORITY, 1)?;
         // SAFETY: `t2` is unstarted and `proc` is live.
         unsafe {
-            thread::assign_process(&t2, &*proc);
+            crate::process::process::assign_thread(&t2, &*proc);
             thread::set_teb(&t2, TEB_VA);
         }
         thread::Thread::begin(&t2);
@@ -1450,7 +1450,7 @@ nk_user_stub_arm_ctx_end:
         )?;
         // SAFETY: `t3` is unstarted and `proc` is live.
         unsafe {
-            thread::assign_process(&t3, &*proc);
+            crate::process::process::assign_thread(&t3, &*proc);
             thread::set_teb(&t3, TEB_VA);
         }
         arch::user::set_exception_observer(true);
@@ -1481,7 +1481,7 @@ nk_user_stub_arm_ctx_end:
         let t4 = thread::create_unstarted(enter_user_trampoline, 0, thread::NORMAL_PRIORITY, 1)?;
         // SAFETY: `t4` is unstarted and `proc` is live.
         unsafe {
-            thread::assign_process(&t4, &*proc);
+            crate::process::process::assign_thread(&t4, &*proc);
             thread::set_teb(&t4, TEB_VA);
         }
         thread::Thread::begin(&t4);
@@ -1553,7 +1553,7 @@ nk_user_stub_arm_ctx_end:
         let t5 = thread::create_unstarted(enter_user_trampoline, 0, thread::NORMAL_PRIORITY, 1)?;
         // SAFETY: `t5` is unstarted and `proc` is live.
         unsafe {
-            thread::assign_process(&t5, &*proc);
+            crate::process::process::assign_thread(&t5, &*proc);
             thread::set_teb(&t5, TEB_VA);
         }
         thread::Thread::begin(&t5);
@@ -1682,7 +1682,7 @@ nk_user_stub_arm_ctx_end:
         let tx = thread::create_unstarted(enter_user_trampoline, 0, thread::NORMAL_PRIORITY, 1)?;
         // SAFETY: `tx` is unstarted and `proc` is live.
         unsafe {
-            thread::assign_process(&tx, &*proc);
+            crate::process::process::assign_thread(&tx, &*proc);
             thread::set_teb(&tx, TEB_VA);
         }
         thread::Thread::begin(&tx);
@@ -1816,7 +1816,7 @@ nk_user_stub_arm_ctx_end:
         )?;
         // SAFETY: `target` is unstarted and `proc` is live.
         unsafe {
-            thread::assign_process(&target, &*proc);
+            crate::process::process::assign_thread(&target, &*proc);
             thread::set_teb(&target, TEB_VA);
         }
         thread::Thread::begin(&target);
@@ -1867,7 +1867,7 @@ nk_user_stub_arm_ctx_end:
         )?;
         // SAFETY: `ctrl` is unstarted and `proc` is live.
         unsafe {
-            thread::assign_process(&ctrl, &*proc);
+            crate::process::process::assign_thread(&ctrl, &*proc);
             thread::set_teb(&ctrl, TEB_VA);
         }
         thread::Thread::begin(&ctrl);
@@ -2130,9 +2130,9 @@ nk_user_stub_arm_ctx_end:
                 arch::user::set_exception_observer(true);
                 // SAFETY: `waiter` and `clobber` are unstarted and `proc` is live.
                 let seen_teb = unsafe {
-                    thread::assign_process(&waiter, &*proc);
+                    crate::process::process::assign_thread(&waiter, &*proc);
                     thread::set_teb(&waiter, TEB_VA);
-                    thread::assign_process(&clobber, &*proc);
+                    crate::process::process::assign_thread(&clobber, &*proc);
                     thread::set_teb(&clobber, TEB_VA);
                     thread::Thread::begin(&waiter);
                     let ev_slot = memory::phys_to_virt(data_pa)
@@ -2307,7 +2307,7 @@ nk_user_stub_arm_ctx_end:
                 )?;
                 // SAFETY: `t` is unstarted and `proc` is live.
                 let exited = unsafe {
-                    thread::assign_process(&t, &*proc);
+                    crate::process::process::assign_thread(&t, &*proc);
                     thread::Thread::begin(&t);
                     // Wait up to 200 ms for EL0 to enter the spin loop.
                     for _ in 0..200 {
@@ -6131,7 +6131,7 @@ fn run_svc_trap(r: &mut Report, _info: &BootInfo) {
     };
     // SAFETY: `t` is unstarted and `proc` is live.
     unsafe {
-        thread::assign_process(&t, &*proc);
+        crate::process::process::assign_thread(&t, &*proc);
         thread::Thread::begin(&t);
         wait::wait(Some(t.as_ptr().cast()), None);
     }

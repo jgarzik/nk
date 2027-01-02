@@ -1088,11 +1088,12 @@ unsafe extern "C" fn free_queued_user_apc_rundown(apc: *mut KAPC) {
     drop(unsafe { crate::memory::pool::PoolBlock::adopt(apc.cast()) });
 }
 
-/// `NtTestAlert`: check whether the calling thread is alerted in its
-/// `PreviousMode`, clearing the alert flag, and mark user APC delivery pending
-/// if the caller is in `UserMode` and has queued user APCs.
-pub(crate) fn test_alert(rq: &crate::syscall::capture::Requestor<'_>) -> NtResult {
-    let mode_idx = usize::from(rq.is_user());
+/// `NtTestAlert`: check whether the calling thread is alerted in `mode`,
+/// clearing the alert flag, and mark user APC delivery pending if the caller
+/// is in `UserMode` and has queued user APCs.
+pub(crate) fn test_alert(mode: PreviousMode) -> NtResult {
+    let is_user = mode.is_user();
+    let mode_idx = usize::from(is_user);
     let me = thread::current();
     let was_alerted = {
         // SAFETY: `me` is the running thread; lock its header for `Alerted`.
@@ -1101,10 +1102,9 @@ pub(crate) fn test_alert(rq: &crate::syscall::capture::Requestor<'_>) -> NtResul
         let a_mode = unsafe { AtomicU8::from_ptr(thread::object_field!(me, ALERTED + mode_idx)) };
         // SAFETY: `me` is the live running thread; `Alerted[0]` is a byte field.
         let a_kern = unsafe { AtomicU8::from_ptr(thread::object_field!(me, ALERTED)) };
-        a_mode.swap(0, Ordering::AcqRel) != 0
-            || (rq.is_user() && a_kern.swap(0, Ordering::AcqRel) != 0)
+        a_mode.swap(0, Ordering::AcqRel) != 0 || (is_user && a_kern.swap(0, Ordering::AcqRel) != 0)
     };
-    if rq.is_user() && !user_queue_empty() {
+    if is_user && !user_queue_empty() {
         set_user_pending();
     }
     Ok(if was_alerted {
@@ -1112,26 +1112,6 @@ pub(crate) fn test_alert(rq: &crate::syscall::capture::Requestor<'_>) -> NtResul
     } else {
         NtSuccess::SUCCESS
     })
-}
-
-/// `NtQueueApcThread`: queue a user-mode APC to the thread named by `thread_handle`.
-pub(crate) fn queue_apc_thread(
-    rq: &crate::syscall::capture::Requestor<'_>,
-    thread_handle: nk_ntabi::ob::Handle,
-    apc_routine: nk_ntabi::UserVa,
-    apc_arg1: nk_ntabi::UserVa,
-    apc_arg2: nk_ntabi::UserVa,
-    apc_arg3: nk_ntabi::UserVa,
-) -> NtResult {
-    queue_apc_thread_ex(
-        rq,
-        thread_handle,
-        nk_ntabi::ob::Handle::NULL,
-        apc_routine,
-        apc_arg1,
-        apc_arg2,
-        apc_arg3,
-    )
 }
 
 /// Queue a normal user- or kernel-mode APC directly to a live `ETHREAD`
@@ -1213,26 +1193,23 @@ pub(crate) unsafe fn queue_normal_apc_to_thread(
     STATUS_SUCCESS
 }
 
-/// `NtQueueApcThreadEx`: queue a user-mode APC (special user APCs with
-/// `reserve_handle == 1` are also supported as normal user APCs).
-pub(crate) fn queue_apc_thread_ex(
-    rq: &crate::syscall::capture::Requestor<'_>,
-    thread_handle: nk_ntabi::ob::Handle,
-    _reserve_handle: nk_ntabi::ob::Handle,
+/// Queue a user-mode APC to a live referenced `Thread` (dispatched only in
+/// Ring 3 via `KiUserApcDispatcher`).
+pub(crate) fn queue_user_apc_to_thread(
+    target: &thread::Thread,
     apc_routine: nk_ntabi::UserVa,
     apc_arg1: nk_ntabi::UserVa,
     apc_arg2: nk_ntabi::UserVa,
     apc_arg3: nk_ntabi::UserVa,
 ) -> NtResult {
-    use crate::object::handle;
     if apc_routine.is_null() {
         return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     }
-    let target = handle::lookup::<thread::Thread, thread::ThreadSetContext>(thread_handle, rq)?;
-    // SAFETY: `target` holds a live `ETHREAD` reference; `apc_routine` checked non-null.
+    // SAFETY: `target` is a live `Thread`; `PreviousMode::User` dispatches
+    // `apc_routine` strictly in Ring 3.
     NtSuccess::from_status(unsafe {
         queue_normal_apc_to_thread(
-            target.as_ptr(),
+            core::ptr::from_ref(target).cast_mut(),
             apc_routine.as_mut_ptr(),
             apc_arg1.as_mut_ptr(),
             apc_arg2.as_mut_ptr(),

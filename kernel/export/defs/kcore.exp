@@ -129,7 +129,7 @@ impl unsafe KeSetTargetProcessorDpc(*mut nk_ntabi::ke::KDPC, i8) => kcore::expor
 impl unsafe KeSetTargetProcessorDpcEx(*mut nk_ntabi::ke::KDPC, *const nk_ntabi::ke::PROCESSOR_NUMBER) -> nk_ntabi::status::NTSTATUS => kcore::exports::KeSetTargetProcessorDpcEx
 impl unsafe KeIpiGenericCall(nk_ntabi::ke::KIPI_BROADCAST_WORKER, usize) -> usize => kcore::exports::KeIpiGenericCall
 impl unsafe KeProcessorGroupAffinity(*mut nk_ntabi::interrupt::GROUP_AFFINITY, u32) => kcore::exports::KeProcessorGroupAffinity
-impl unsafe KeRegisterProcessorChangeCallback(nk_ntabi::ke::PROCESSOR_CALLBACK_FUNCTION, *mut core::ffi::c_void, u32) -> *mut crate::executive::callback::Registration => kcore::exports::KeRegisterProcessorChangeCallback
+impl unsafe KeRegisterProcessorChangeCallback(nk_ntabi::ke::PROCESSOR_CALLBACK_FUNCTION, *mut core::ffi::c_void, u32) -> *mut core::ffi::c_void => kcore::exports::KeRegisterProcessorChangeCallback
 impl safe KeReportCacheIncoherentDevice() => kcore::exports::KeReportCacheIncoherentDevice
 impl safe KeSetSystemAffinityThread(usize) => kcore::exports::KeSetSystemAffinityThread
 impl safe KeRevertToUserAffinityThread() => kcore::exports::KeRevertToUserAffinityThread
@@ -150,7 +150,7 @@ impl unsafe KeUserModeCallback(u32, *const core::ffi::c_void, u32, *mut *mut cor
 impl svc ZwYieldExecution => syscall::zw_export::ZwYieldExecution
 impl unsafe ExEnterCriticalRegionAndAcquireFastMutexUnsafe(*mut nk_ntabi::ke::FAST_MUTEX) => kcore::exports::ExEnterCriticalRegionAndAcquireFastMutexUnsafe
 impl unsafe ExReleaseFastMutexUnsafeAndLeaveCriticalRegion(*mut nk_ntabi::ke::FAST_MUTEX) => kcore::exports::ExReleaseFastMutexUnsafeAndLeaveCriticalRegion
-partial unsafe KeQueryRuntimeThread(*mut crate::kcore::thread::Thread, *mut u32) -> u32 => kcore::exports::KeQueryRuntimeThread
+impl unsafe KeQueryRuntimeThread(*mut crate::kcore::thread::Thread, *mut u32) -> u32 => kcore::exports::KeQueryRuntimeThread
 impl unsafe KeExpandKernelStackAndCallout(Option<unsafe extern "C" fn(*mut core::ffi::c_void)>, *mut core::ffi::c_void, usize) -> nk_ntabi::status::NTSTATUS => kcore::exports::KeExpandKernelStackAndCallout
 impl safe KeSetKernelStackSwapEnable(u8) -> u8 => kcore::exports::KeSetKernelStackSwapEnable
 impl unsafe KeInvalidateRangeAllCaches(*const core::ffi::c_void, u32) => kcore::exports::KeInvalidateRangeAllCaches

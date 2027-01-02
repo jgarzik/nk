@@ -1,0 +1,7 @@
+# Returning Ok instead of ResolutionNotSet when releasing an unset process
+# hides STATUS_TIMER_RESOLUTION_NOT_SET from NtSetTimerResolution callers.
+scenario: x86_64
+fails: clock.dynamic-resolution
+file: lib/kcore/clock.rs
+replace:             if !owned.is_set() {
+with:             if false && !owned.is_set() {

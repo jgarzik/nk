@@ -223,6 +223,24 @@ extern "C" fn on_kernel_stack(info: &'static BootInfo) -> ! {
         on_exit_io: io::irp::cancel_thread_irps,
         on_delete_security: security::impersonate::thread_deleted,
         on_delete_silo: process::silo::clear_properties,
+        system_process: process::process::system_opaque,
+        system_thread_priorities: process::process::system_thread_priorities,
+        new_thread_id: process::process::new_thread_id,
+        current_session_id: process::process::current_session_id,
+        on_publish_cid: process::cid::insert_thread,
+        on_remove_cid: process::cid::remove,
+        process_base_priority: process::process::base_priority_opaque,
+        process_add_cpu_cycles: process::process::add_cpu_cycles_opaque,
+        process_page_table_root: process::process::page_table_root_opaque,
+    });
+    kcore::object::register_wcp_hooks(kcore::object::WcpHooks {
+        set_wake_link: executive::tp::set_wcp_wake_link,
+        take_wake_link: executive::tp::take_wcp_wake_link,
+        fire: executive::tp::fire_wcp,
+    });
+    kcore::smp::register_processor_add_hooks(kcore::smp::ProcessorAddHooks {
+        register: executive::callback::register_processor_add,
+        unregister: executive::callback::unregister_processor_add,
     });
     kcore::thread::register_object_types();
     process::register_object_types();

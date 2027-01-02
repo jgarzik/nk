@@ -266,6 +266,23 @@ pub fn view_fault(entry: ViewEntry, access: Access, user_mode: bool) -> ViewFaul
     }
 }
 
+/// Return `true` if `access` is permitted by non-guard `mm_prot`.
+pub const fn access_allowed(mm_prot: u8, access: Access) -> bool {
+    use super::protect::{
+        MM_PROT_EXECUTE, MM_PROT_EXECUTE_READ, MM_PROT_EXECUTE_READWRITE,
+        MM_PROT_EXECUTE_WRITECOPY, MM_PROT_READONLY, MM_PROT_READWRITE, MM_PROT_WRITECOPY,
+    };
+    match mm_prot {
+        MM_PROT_READONLY => matches!(access, Access::Read),
+        MM_PROT_READWRITE | MM_PROT_WRITECOPY => matches!(access, Access::Read | Access::Write),
+        MM_PROT_EXECUTE | MM_PROT_EXECUTE_READ => {
+            matches!(access, Access::Read | Access::Execute)
+        }
+        MM_PROT_EXECUTE_READWRITE | MM_PROT_EXECUTE_WRITECOPY => true,
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -375,5 +392,34 @@ mod tests {
             assert_eq!(raw & 1, 0);
             assert_eq!(UserSwPte::decode(raw), pte);
         }
+    }
+
+    #[test]
+    fn access_allowed_matrix() {
+        use super::super::protect::*;
+        assert!(access_allowed(MM_PROT_READONLY, Access::Read));
+        assert!(!access_allowed(MM_PROT_READONLY, Access::Write));
+        assert!(!access_allowed(MM_PROT_READONLY, Access::Execute));
+        for p in [MM_PROT_READWRITE, MM_PROT_WRITECOPY] {
+            assert!(access_allowed(p, Access::Read));
+            assert!(access_allowed(p, Access::Write));
+            assert!(!access_allowed(p, Access::Execute));
+        }
+        for p in [MM_PROT_EXECUTE, MM_PROT_EXECUTE_READ] {
+            assert!(access_allowed(p, Access::Read));
+            assert!(!access_allowed(p, Access::Write));
+            assert!(access_allowed(p, Access::Execute));
+        }
+        for p in [MM_PROT_EXECUTE_READWRITE, MM_PROT_EXECUTE_WRITECOPY] {
+            assert!(access_allowed(p, Access::Read));
+            assert!(access_allowed(p, Access::Write));
+            assert!(access_allowed(p, Access::Execute));
+        }
+        assert!(!access_allowed(MM_PROT_NOACCESS, Access::Read));
+        assert!(!access_allowed(MM_PROT_EMPTY, Access::Read));
+        assert!(!access_allowed(
+            MM_PROT_READWRITE | MM_PROT_GUARD,
+            Access::Read
+        ));
     }
 }

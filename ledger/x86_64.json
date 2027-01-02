@@ -5,8 +5,8 @@
  "summary": {
   "note": "distinct imports of the fixtures loaded at boot",
   "total": 2407,
-  "implemented": 1456,
-  "partial": 110,
+  "implemented": 1457,
+  "partial": 109,
   "traps": 1,
   "missing": 64,
   "library": 776
@@ -39581,7 +39581,7 @@
     {
      "module": "ntoskrnl.exe",
      "name": "KeQueryRuntimeThread",
-     "state": "partial"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
@@ -40775,7 +40775,7 @@
     {
      "module": "ntoskrnl.exe",
      "name": "KeQueryRuntimeThread",
-     "state": "partial"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
@@ -64007,8 +64007,8 @@
   "binaries": 136,
   "kernel_names": {
    "total": 2006,
-   "implemented": 1759,
-   "partial": 134,
+   "implemented": 1760,
+   "partial": 133,
    "traps": 2,
    "missing": 111
   },
@@ -64875,8 +64875,8 @@
     "version": "10.0.19041.1865",
     "kernel": {
      "total": 486,
-     "implemented": 441,
-     "partial": 45,
+     "implemented": 442,
+     "partial": 44,
      "traps": 0,
      "missing": 0
     },
@@ -66347,8 +66347,8 @@
     "version": "10.0.19041.868",
     "kernel": {
      "total": 89,
-     "implemented": 83,
-     "partial": 6,
+     "implemented": 84,
+     "partial": 5,
      "traps": 0,
      "missing": 0
     },

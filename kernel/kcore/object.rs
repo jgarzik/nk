@@ -44,6 +44,24 @@ const WAIT_ALL: u8 = 0;
 /// `KWAIT_BLOCK.WaitType`: the block belongs to a `WaitCompletionPacket` (`ex::tp`).
 pub(crate) const WAIT_WCP: u8 = 2;
 
+/// Boot-time callbacks registered by `executive::tp` so `kcore::object` can
+/// unlink and fire `WaitCompletionPacket` waiters without importing `executive`.
+pub(crate) struct WcpHooks {
+    /// Chain a freshly unlinked opaque WCP onto a `Woken` list.
+    pub set_wake_link: unsafe fn(*mut core::ffi::c_void, *mut core::ffi::c_void),
+    /// Pop and clear the intrusive wake link of a WCP owned by `Woken`.
+    pub take_wake_link: unsafe fn(*mut core::ffi::c_void) -> *mut core::ffi::c_void,
+    /// Post a fired WCP to its I/O completion port and drop its wait reference.
+    pub fire: unsafe fn(*mut core::ffi::c_void),
+}
+
+static WCP_HOOKS: crate::lib::kcore::BootOnce<WcpHooks> = crate::lib::kcore::BootOnce::new();
+
+/// Register `executive::tp` wait-completion-packet hooks once during boot.
+pub(crate) fn register_wcp_hooks(hooks: WcpHooks) {
+    WCP_HOOKS.init(hooks);
+}
+
 /// An object's lock, held at `DISPATCH_LEVEL`, tracked in the processor's
 /// held-lock stack at [`Rank::DispatcherObject`](super::Rank::DispatcherObject),
 /// and counted as an active spin guard until dropped.
@@ -327,7 +345,7 @@ impl ObjectLock {
                 || entry.addr() < 0xffff_8000_0000_0000
                 || !entry.addr().is_multiple_of(8)
             {
-                let pid = crate::process::process::current_pid();
+                let pid = thread::current_pid();
                 // SAFETY: `self` holds `OBJECT_LOCK` on the live `DISPATCHER_HEADER`.
                 let LIST_ENTRY { Flink, Blink } = unsafe { head.read() };
                 crate::debug::bugcheck(format_args!(
@@ -352,16 +370,16 @@ impl ObjectLock {
                 .cast::<*mut core::ffi::c_void>();
             if wait_type == WAIT_WCP {
                 // SAFETY: `self` holds `OBJECT_LOCK`; `block` is a live WCP wait block.
-                let wcp = unsafe { thread_slot.read() }
-                    .cast::<crate::executive::tp::WaitCompletionPacket>();
+                let wcp = unsafe { thread_slot.read() };
                 // SAFETY: `block` is linked on `self` under `OBJECT_LOCK`.
                 unsafe { self.unlink(block) };
                 if self.kind() != MUTANT_OBJECT {
                     // SAFETY: `self` is signalled and `TakeReason::Wcp` carries no thread pointer.
                     unsafe { self.take_object(TakeReason::Wcp) };
                 }
+                let hooks = WCP_HOOKS.get();
                 // SAFETY: `wcp` was just unlinked and is owned by this waker until fired.
-                unsafe { crate::executive::tp::set_wcp_wake_link(wcp, woken.wcps) };
+                unsafe { (hooks.set_wake_link)(wcp, woken.wcps) };
                 woken.wcps = wcp;
                 continue;
             }
@@ -557,7 +575,7 @@ pub(crate) unsafe fn init_wait_list(object: *mut DISPATCHER_HEADER) {
 #[must_use = "claimed threads sleep for ever unless they are made ready"]
 pub(crate) struct Woken {
     threads: *mut thread::Thread,
-    wcps: *mut crate::executive::tp::WaitCompletionPacket,
+    wcps: *mut core::ffi::c_void,
 }
 
 impl Woken {
@@ -591,12 +609,15 @@ impl Woken {
             unsafe { thread::make_ready(thread) };
         }
         let mut wcp = self.wcps;
-        while !wcp.is_null() {
-            let cur = wcp;
-            // SAFETY: `cur` was unlinked and owns a reference transferred from `satisfy`.
-            wcp = unsafe { crate::executive::tp::take_wcp_wake_link(cur) };
-            // SAFETY: `cur` owns its transferred reference and is ready to fire.
-            unsafe { crate::executive::tp::fire_wcp(cur) };
+        if !wcp.is_null() {
+            let hooks = WCP_HOOKS.get();
+            while !wcp.is_null() {
+                let cur = wcp;
+                // SAFETY: `cur` was unlinked and owns a reference transferred from `satisfy`.
+                wcp = unsafe { (hooks.take_wake_link)(cur) };
+                // SAFETY: `cur` owns its transferred reference and is ready to fire.
+                unsafe { (hooks.fire)(cur) };
+            }
         }
     }
 }

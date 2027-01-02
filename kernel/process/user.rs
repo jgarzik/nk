@@ -841,7 +841,7 @@ pub(crate) fn create_thread(
             }
         }
         // SAFETY: `th` is unstarted and exclusive to this creator.
-        unsafe { thread::assign_process(&th, process) };
+        unsafe { super::process::assign_thread(&th, process) };
         let [pid, tid] = th.cid();
 
         // Attach to `process` to allocate user stack + guard + TEB + initial CONTEXT.

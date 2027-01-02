@@ -1,0 +1,7 @@
+# Skipping process timer-resolution cleanup on exit leaks a terminated
+# process's NtSetTimerResolution request until reboot.
+scenario: x86_64
+fails: clock.dynamic-resolution
+file: kernel/process/process.rs
+replace:         crate::kcore::time::release_process_timer_resolution(&mut cfg.timer_resolution);
+with:         let _ = &mut cfg.timer_resolution;

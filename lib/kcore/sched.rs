@@ -251,6 +251,27 @@ pub fn steal_order(me: usize, processors: usize) -> impl Iterator<Item = usize> 
     (1..processors).map(move |step| (me + step) % processors)
 }
 
+/// Pack `(idling, running_priority)` into a single `u16` so lock-free
+/// preemptive placement peeks never observe a torn pair.
+#[inline]
+pub const fn pack_running_state(idling: bool, running_priority: u8) -> u16 {
+    ((idling as u16) << 8) | (running_priority as u16)
+}
+
+/// Unpack `(idling, running_priority)` from [`pack_running_state`].
+#[inline]
+pub const fn unpack_running_state(packed: u16) -> (bool, u8) {
+    ((packed >> 8) != 0, packed.to_le_bytes()[0])
+}
+
+/// Hash a 16-byte-aligned thread address into a power-of-two bucket index
+/// (`0..num_buckets`) for the intrusive priority-inheritance table.
+#[inline]
+pub const fn pi_bucket(addr: usize, num_buckets: usize) -> usize {
+    let mixed = ((addr as u64) >> 4).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    ((mixed >> 56) as usize) & (num_buckets - 1)
+}
+
 #[cfg(test)]
 mod tests {
     use super::Leaving::{Exit, Preempt, Wait, Yield};
@@ -653,5 +674,19 @@ mod tests {
         // even when CPU 0 is idle and all `high_set` CPUs are busy.
         assert_eq!(place_preemptive_set(&high_set, 0, 10, |c| (c == 0, 12)), 67);
         assert_eq!(idle_to_wake_set(&high_set, 64, |c| c == 67), Some(67));
+    }
+
+    #[test]
+    fn pack_unpack_running_state_and_pi_bucket() {
+        for idling in [false, true] {
+            for prio in 0u8..32 {
+                let packed = pack_running_state(idling, prio);
+                assert_eq!(unpack_running_state(packed), (idling, prio));
+            }
+        }
+        for i in 0usize..64 {
+            let b = pi_bucket(0xFFFF_8000_0001_0000usize.wrapping_add(i * 0x100), 256);
+            assert!(b < 256);
+        }
     }
 }

@@ -217,7 +217,7 @@ static ARENA_BASES: [AtomicUsize; MAX_DIR_ARENAS] = [const { AtomicUsize::new(0)
 static ARENA_SHARDS: [AtomicU8; MAX_DIR_ARENAS] = [const { AtomicU8::new(0) }; MAX_DIR_ARENAS];
 
 fn register_arena(base: usize, shard_idx: usize) {
-    let slot = ARENA_CLAIM.fetch_add(1, Ordering::Relaxed);
+    let slot = ARENA_CLAIM.fetch_add(1, Ordering::Release);
     if slot < MAX_DIR_ARENAS {
         ARENA_SHARDS[slot].store(u8::try_from(shard_idx).unwrap_or(0), Ordering::Relaxed);
         ARENA_BASES[slot].store(base, Ordering::Release);
@@ -620,37 +620,61 @@ pub(super) const fn is_exec_pool_type(pool_type: u32) -> bool {
     (pool_type & 0x200) == 0 && (pool_type & 1) == 0
 }
 
+/// True iff WDK `POOL_TYPE` requests cache-line alignment (bit 2, e.g.
+/// `NonPagedPoolCacheAligned` = 4, `PagedPoolCacheAligned` = 5,
+/// `NonPagedPoolNxCacheAligned` = 516).
+#[inline]
+pub(super) const fn is_cache_aligned_pool_type(pool_type: u32) -> bool {
+    (pool_type & 4) != 0
+}
+
+fn alloc_exec_large(size: usize, tag: u32) -> *mut u8 {
+    use crate::lib::memory::pt::Prot;
+    let pages = size.div_ceil(PAGE_SIZE);
+    let Some(pa) = alloc_frames(pages) else {
+        return core::ptr::null_mut();
+    };
+    let Some(mapping) = super::map::KernelMapping::map_contiguous(pa, pages, Prot::RWX) else {
+        // SAFETY: freshly allocated frames were never published.
+        unsafe { free_frames(pa, pages) };
+        return core::ptr::null_mut();
+    };
+    let va = crate::rt::usize_from_u64(mapping.va());
+    let mut ep = EXEC_LARGE_SHARDS[exec_large_shard_idx(va)].lock();
+    if !ep.insert_large(ExecLarge {
+        va,
+        pa,
+        pages,
+        size,
+        tag,
+    }) {
+        drop(ep);
+        drop(mapping);
+        // SAFETY: mapping was unmapped above; frames are exclusively owned.
+        unsafe { free_frames(pa, pages) };
+        return core::ptr::null_mut();
+    }
+    let _ = mapping.into_raw();
+    core::ptr::with_exposed_provenance_mut(va)
+}
+
+/// Allocate `size` bytes at cache-line (4 KiB page) alignment for
+/// `POOL_FLAG_CACHE_ALIGNED`, preserving exact `size` for
+/// `ExQueryPoolBlockSize`.
+pub(super) fn alloc_cache_aligned(size: usize, tag: u32, exec: bool) -> *mut u8 {
+    if exec {
+        alloc_exec_large(size.max(1), tag)
+    } else {
+        alloc_large(size.max(1), tag, None)
+    }
+}
+
 /// Allocate `size` bytes of executable (`Prot::RWX`) non-paged pool labelled `tag`.
 /// Returns null if memory or dynamic kernel VA is exhausted.
 pub(crate) fn alloc_exec(size: usize, tag: u32) -> *mut u8 {
     use crate::lib::memory::pt::Prot;
     if size >= LARGE_MIN {
-        let pages = size.div_ceil(PAGE_SIZE);
-        let Some(pa) = alloc_frames(pages) else {
-            return core::ptr::null_mut();
-        };
-        let Some(mapping) = super::map::KernelMapping::map_contiguous(pa, pages, Prot::RWX) else {
-            // SAFETY: freshly allocated frames were never published.
-            unsafe { free_frames(pa, pages) };
-            return core::ptr::null_mut();
-        };
-        let va = crate::rt::usize_from_u64(mapping.va());
-        let mut ep = EXEC_LARGE_SHARDS[exec_large_shard_idx(va)].lock();
-        if !ep.insert_large(ExecLarge {
-            va,
-            pa,
-            pages,
-            size,
-            tag,
-        }) {
-            drop(ep);
-            drop(mapping);
-            // SAFETY: mapping was unmapped above; frames are exclusively owned.
-            unsafe { free_frames(pa, pages) };
-            return core::ptr::null_mut();
-        }
-        let _ = mapping.into_raw();
-        return core::ptr::with_exposed_provenance_mut(va);
+        return alloc_exec_large(size, tag);
     }
     let shard_idx = (crate::kcore::pcr::current_processor() as usize) % EXEC_SHARDS_COUNT;
     let fast = try_alloc_exec_in_shard(shard_idx, size, tag);
@@ -1090,7 +1114,10 @@ pub(crate) fn alloc_with_tag(
 ) -> *mut core::ffi::c_void {
     // Windows gives a zero-byte request a minimal block, not null.
     let len = number_of_bytes.max(1);
-    let block = if is_exec_pool_type(pool_type) {
+    let exec = is_exec_pool_type(pool_type);
+    let block = if is_cache_aligned_pool_type(pool_type) {
+        alloc_cache_aligned(len, tag, exec)
+    } else if exec {
         alloc_exec(len, tag)
     } else {
         alloc(len, tag)

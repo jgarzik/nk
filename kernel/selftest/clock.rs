@@ -98,23 +98,61 @@ fn dynamic_resolution_test() -> Result<u64, &'static str> {
         return Err("SystemProcessorPerformanceInformation KernelTime inflated at 0.5ms tick");
     }
 
-    // 2. Per-process `NtSetTimerResolution`: unset release returns
-    //    `STATUS_TIMER_RESOLUTION_NOT_SET` and cannot drop a kernel request;
-    //    repeated sets replace the process's single slot; exiting process
-    //    automatically releases its request.
-    let mut cur_out = 0u32;
+    // 2. Per-process `NtSetTimerResolution`: unset release writes the active
+    //    resolution to `*CurrentResolution` and returns
+    //    `STATUS_TIMER_RESOLUTION_NOT_SET`, cannot drop a kernel request,
+    //    faults with `STATUS_ACCESS_VIOLATION` on null/unwritable out pointer
+    //    without changing ownership, replaces the process's single slot on
+    //    repeated sets, and releases automatically on process exit
+    //    (`oracle/user/timer.txt`).
+    let mut cur_out = 0xDEAD_BEEFu32;
     // SAFETY: valid kernel out pointer.
     let st_unset = unsafe { zw::ZwSetTimerResolution(10_000, 0, &raw mut cur_out) };
-    if st_unset != STATUS_TIMER_RESOLUTION_NOT_SET {
-        return Err("NtSetTimerResolution(FALSE) without request did not return NOT_SET");
+    if st_unset != STATUS_TIMER_RESOLUTION_NOT_SET || cur_out != MAX_TIMER_RESOLUTION {
+        return Err("NtSetTimerResolution(FALSE) unset did not return NOT_SET + active res");
+    }
+    // Null out pointer must fault with STATUS_ACCESS_VIOLATION even on unset
+    // release (measured on Windows 10 19045.2006 in `oracle/user/timer.txt`).
+    // SAFETY: testing null pointer handling at syscall boundary.
+    let st_null_dis = unsafe { zw::ZwSetTimerResolution(10_000, 0, core::ptr::null_mut()) };
+    if st_null_dis != nk_ntabi::status::STATUS_ACCESS_VIOLATION {
+        return Err("NtSetTimerResolution(FALSE, NULL) did not return STATUS_ACCESS_VIOLATION");
     }
     let _ = crate::kcore::exports::ExSetTimerResolution(10_000, 1);
+    cur_out = 0;
     // SAFETY: valid kernel out pointer.
     let st_iso = unsafe { zw::ZwSetTimerResolution(10_000, 0, &raw mut cur_out) };
     let still_1ms = time::active_resolution();
     let _ = crate::kcore::exports::ExSetTimerResolution(0, 0);
-    if st_iso != STATUS_TIMER_RESOLUTION_NOT_SET || still_1ms != 10_000 {
+    if st_iso != STATUS_TIMER_RESOLUTION_NOT_SET || cur_out != 10_000 || still_1ms != 10_000 {
         return Err("NtSetTimerResolution(FALSE) interfered with kernel ExSetTimerResolution");
+    }
+
+    // `SystemProcessorPerformanceInformation` (class 8): non-multiples of 48
+    // bytes (0, 47, 49, 4096) fail with `STATUS_INFO_LENGTH_MISMATCH` and
+    // report `48 * active_cpus`; multiples >= 48 succeed (`oracle/user/timer.txt`).
+    {
+        let cpus = (crate::kcore::smp::active_processor_count(0) as usize).max(1);
+        let expected_all = u32::try_from(cpus * 48).unwrap_or(u32::MAX);
+        let mut big = [0u8; 4096];
+        for bad_len in [0u32, 47, 49, 4096] {
+            let mut rl = 0u32;
+            // SAFETY: stack buffer and out length.
+            let st = unsafe {
+                zw::ZwQuerySystemInformation(8, big.as_mut_ptr().cast(), bad_len, &raw mut rl)
+            };
+            if st != nk_ntabi::status::STATUS_INFO_LENGTH_MISMATCH || rl != expected_all {
+                return Err("sysinfo class 8 accepted non-multiple of 48 or wrong ReturnLength");
+            }
+        }
+        let mut rl_over = 0u32;
+        // SAFETY: 4080 is a multiple of 48 <= 4096.
+        let st_over = unsafe {
+            zw::ZwQuerySystemInformation(8, big.as_mut_ptr().cast(), 4080, &raw mut rl_over)
+        };
+        if st_over != STATUS_SUCCESS || rl_over != expected_all {
+            return Err("sysinfo class 8 rejected multiple-of-48 buffer >= all CPUs");
+        }
     }
 
     let child = process::create_minimal(b"timeres", process::system_ref(), false)
@@ -125,6 +163,23 @@ fn dynamic_resolution_test() -> Result<u64, &'static str> {
         let st1 = unsafe { zw::ZwSetTimerResolution(20_000, 1, &raw mut out) };
         if st1 != STATUS_SUCCESS || out != 20_000 {
             return Err("child NtSetTimerResolution(2ms, TRUE) failed");
+        }
+        // Replace with 1 ms into NULL out pointer must fault with
+        // STATUS_ACCESS_VIOLATION and preserve the prior 2 ms request.
+        // SAFETY: testing null pointer rollback at syscall boundary.
+        let st_null_rep = unsafe { zw::ZwSetTimerResolution(10_000, 1, core::ptr::null_mut()) };
+        if st_null_rep != nk_ntabi::status::STATUS_ACCESS_VIOLATION
+            || time::active_resolution() != 20_000
+        {
+            return Err("child NtSetTimerResolution(1ms, TRUE, NULL) did not preserve 2ms");
+        }
+        // Release into NULL out pointer must fault and preserve the 2 ms request.
+        // SAFETY: testing null pointer rollback at syscall boundary.
+        let st_null_rel = unsafe { zw::ZwSetTimerResolution(0, 0, core::ptr::null_mut()) };
+        if st_null_rel != nk_ntabi::status::STATUS_ACCESS_VIOLATION
+            || time::active_resolution() != 20_000
+        {
+            return Err("child NtSetTimerResolution(0, FALSE, NULL) did not preserve 2ms");
         }
         // Replace with 1 ms; must not leak the 2 ms slot.
         // SAFETY: valid kernel out pointer.
@@ -161,6 +216,21 @@ fn dynamic_resolution_test() -> Result<u64, &'static str> {
     let elapsed_us = (time::interrupt_time().saturating_sub(t0)) / 10;
     if elapsed_us < 1_500 {
         return Err("2 ms sub-tick delay returned too early");
+    }
+
+    // 4. `KeQueryRuntimeThread` reports real kernel-mode ticks from thread
+    //    cycle accounting (not a hardcoded constant) and 0 user ticks for a
+    //    kernel thread.
+    let me = crate::kcore::thread::CurrentThread::current().ptr();
+    let mut ut0 = u32::MAX;
+    // SAFETY: `me` is the live current thread and `ut0` is writable.
+    let kt0 = unsafe { crate::kcore::exports::KeQueryRuntimeThread(me, &raw mut ut0) };
+    time::stall(20_000); // burn >= 20 ms (> 1 tick = 15.625 ms) of kernel time
+    let mut ut1 = u32::MAX;
+    // SAFETY: `me` is the live current thread and `ut1` is writable.
+    let kt1 = unsafe { crate::kcore::exports::KeQueryRuntimeThread(me, &raw mut ut1) };
+    if ut0 != 0 || ut1 != 0 || kt1 <= kt0 {
+        return Err("KeQueryRuntimeThread did not advance kernel ticks across 20ms spin");
     }
     Ok(elapsed_us)
 }

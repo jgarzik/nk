@@ -1,0 +1,34 @@
+query_init: st=0x00000000 max=156250 min=5000 cur=156250
+query_null_max: 0xc0000005
+query_null_min: 0xc0000005
+query_null_cur: 0xc0000005
+release_unset: st=0xc0000245 out=156250
+set_null_ptr_disable: 0xc0000005
+set_null_ptr_enable: 0xc0000005
+after_null_enable: cur=156250
+set_ro_ptr_enable: 0xc0000005
+after_ro_enable: cur=156250
+set_10000: st=0x00000000 out=10000
+replace_5000_ro: 0xc0000005
+after_replace_ro: cur=10000
+release_ro: 0xc0000005
+after_release_ro: cur=10000
+set(0,1): st=0x00000000 out=5000
+set(1000,1): st=0x00000000 out=5000
+set(5000,1): st=0x00000000 out=5000
+set(10000,1): st=0x00000000 out=10000
+set(500000,1): st=0x00000000 out=156250
+release_after_sets(0,0): st=0x00000000 out=156250
+release_twice(0,0): st=0xc0000245 out=156250
+sysinfo8(len=0): st=0xc0000004 ret=192
+sysinfo8(len=47): st=0xc0000004 ret=192
+sysinfo8(len=48): st=0x00000000 ret=48
+sysinfo8(len=49): st=0xc0000004 ret=192
+sysinfo8(len=96): st=0x00000000 ret=96
+sysinfo8(len=144): st=0x00000000 ret=144
+sysinfo8(len=192): st=0x00000000 ret=192
+sysinfo8(len=193): st=0xc0000004 ret=192
+sysinfo8(len=240): st=0x00000000 ret=192
+sysinfo8(len=241): st=0xc0000004 ret=192
+sysinfo8(len=4080): st=0x00000000 ret=192
+sysinfo8(len=4096): st=0xc0000004 ret=192

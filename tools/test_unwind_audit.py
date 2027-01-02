@@ -193,6 +193,49 @@ class UnwindAuditTests(unittest.TestCase):
                 (42, {"a::foo", "z::bar"}),
             )
 
+    def test_boot_hook_edges_connect_static_and_caller_hooks(self):
+        names = {
+            0x100: "kcore::object::WCP_HOOKS",
+            0x120: "kcore::smp::PROCESSOR_ADD_HOOKS",
+            0x200: "executive::tp::fire_wcp",
+            0x210: "executive::callback::register_processor_add",
+            0x220: "security::assign_default_sd",
+            0x230: "syscall::shadow::on_thread_exit",
+            0x240: "io::irp::cancel_thread_irps",
+            0x250: "security::impersonate::thread_deleted",
+            0x260: "process::silo::clear_properties",
+            0x300: "<kcore::object::Woken>::ready_with_boost",
+            0x310: "<kcore::object::ObjectLock>::satisfy",
+            0x320: "kcore::exports::smp::KeRegisterProcessorChangeCallback",
+            0x330: "kcore::thread::allocate",
+            0x340: "kcore::thread::exit",
+            0x350: "kcore::thread::deleted",
+        }
+        dm = {v: v for v in names.values()}
+        edges = {r: set() for r in names}
+        calls = {r: [] for r in names}
+        static_refs = {
+            "kcore::object::WCP_HOOKS": {0x300, 0x310},
+            "kcore::smp::PROCESSOR_ADD_HOOKS": {0x320},
+        }
+        indirect_calls = {0x300: [0x308], 0x340: [0x348]}
+        has_icall = {0x300, 0x310, 0x320, 0x340}
+        added = ua.add_boot_hook_edges(
+            names, dm, edges, calls, static_refs, indirect_calls, has_icall
+        )
+        self.assertEqual(added, 7)
+        # `ready_with_boost` connects to `fire_wcp`; excluded `satisfy` does not.
+        self.assertIn(0x200, edges[0x300])
+        self.assertNotIn(0x200, edges[0x310])
+        self.assertIn((0x308, 0x200), calls[0x300])
+        # `KeRegisterProcessorChangeCallback` connects to `register_processor_add`.
+        self.assertIn(0x210, edges[0x320])
+        # Explicit `THREAD_HOOKS` callers connect to their targets and indirect calls.
+        self.assertIn(0x220, edges[0x330])
+        self.assertEqual(edges[0x340], {0x230, 0x240})
+        self.assertIn((0x348, 0x240), calls[0x340])
+        self.assertEqual(edges[0x350], {0x250, 0x260})
+
 
 if __name__ == "__main__":
     unittest.main()

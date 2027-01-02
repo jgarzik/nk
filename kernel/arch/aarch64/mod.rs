@@ -1057,6 +1057,10 @@ pub(crate) fn flush_tlb_range_in(root: crate::lib::memory::Pa, va: u64, pages: u
     if pages == 0 {
         return;
     }
+    // Order prior page-table writes before inspecting `ASID_ALLOC` so a peer
+    // CPU allocating a fresh ASID after an eviction cannot walk stale PTEs.
+    // SAFETY: memory barrier only.
+    unsafe { core::arch::asm!("dsb ishst", options(nostack)) };
     let sys = kernel_address_space_pa().raw();
     let Some(asid) = ASID_ALLOC.lock().lookup(root.raw(), sys) else {
         // `root` has not been activated in the current ASID generation on any CPU.
@@ -1066,8 +1070,6 @@ pub(crate) fn flush_tlb_range_in(root: crate::lib::memory::Pa, va: u64, pages: u
         tlbi_asid_broadcast(asid);
         return;
     }
-    // SAFETY: orders prior page-table writes before inner-shareable TLBI.
-    unsafe { core::arch::asm!("dsb ishst", options(nostack)) };
     for page in 0..pages as u64 {
         let operand = crate::lib::memory::tlb_id::arm64_tlbi_va_operand(
             asid,

@@ -601,18 +601,22 @@ pub(super) fn set_other_priority_test() -> Result<u32, &'static str> {
     // Moving: threads that are ready, running and waiting by turns on
     // every processor, each set to one priority after another all the
     // while. They must all still be there to be stopped, at the
-    // priority last set.
+    // priority last set. Run in the real-time band (16..=20) so the
+    // balance-set anti-starvation boost (dynamic band 1..=15) cannot
+    // race with the final `last == expected` check under host load.
+    const CHURN_BASE: u8 = 18;
     STOP.store(false, Ordering::Release);
     RAN.store(0, Ordering::Relaxed);
+    let saved_churn_prio = set(CurrentThread::current().ptr(), CHURN_BASE);
     let mut movers = [core::ptr::null_mut::<Thread>(); 4];
     for mover in &mut movers {
-        *mover = create_referenced(churns, 0, NORMAL_PRIORITY, ANYWHERE)?;
+        *mover = create_referenced(churns, 0, CHURN_BASE, ANYWHERE)?;
     }
     let until = crate::kcore::time::interrupt_time() + 5_000_000;
     let mut round = 0u32;
-    while crate::kcore::time::interrupt_time() < until {
+    while round == 0 || crate::kcore::time::interrupt_time() < until {
         for (n, &mover) in movers.iter().enumerate() {
-            set(mover, NORMAL_PRIORITY - 2 + ((round + n as u32) % 5) as u8);
+            set(mover, CHURN_BASE - 2 + ((round + n as u32) % 5) as u8);
             changes += 1;
         }
         round += 1;
@@ -620,10 +624,10 @@ pub(super) fn set_other_priority_test() -> Result<u32, &'static str> {
             yield_now();
         }
     }
-    let last: [i32; 4] = core::array::from_fn(|n| set(movers[n], NORMAL_PRIORITY));
-    let expected: [i32; 4] = core::array::from_fn(|n| {
-        i32::from(NORMAL_PRIORITY - 2 + ((round - 1 + n as u32) % 5) as u8)
-    });
+    let last: [i32; 4] = core::array::from_fn(|n| set(movers[n], CHURN_BASE));
+    let expected: [i32; 4] =
+        core::array::from_fn(|n| i32::from(CHURN_BASE - 2 + ((round - 1 + n as u32) % 5) as u8));
+    set(CurrentThread::current().ptr(), saved_churn_prio as u8);
     let turns = RAN.load(Ordering::Relaxed);
     STOP.store(true, Ordering::Release);
     // SAFETY: threads this test holds references to, which it gives up

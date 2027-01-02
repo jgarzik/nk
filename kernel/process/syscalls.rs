@@ -1180,36 +1180,185 @@ pub(crate) fn set_timer_resolution(
             desired_time,
             enabling,
         ) {
-            Ok((prev, active)) => Ok((prev, active, old_token)),
-            Err(crate::lib::kcore::clock::ResolutionNotSet) => {
-                Err(nk_ntabi::nt_err!(STATUS_TIMER_RESOLUTION_NOT_SET))
+            Ok((prev, active)) => {
+                cfg.timer_resolution_gen = cfg.timer_resolution_gen.wrapping_add(1);
+                Ok(Ok((prev, active, old_token, cfg.timer_resolution_gen)))
             }
+            Err(crate::lib::kcore::clock::ResolutionNotSet { active }) => Ok(Err(active)),
         }
     })
     .unwrap_or(Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER)))?;
 
-    let (prev, active, old_token) = res;
+    let (prev, active, old_token, gen_after) = match res {
+        Ok(tuple) => tuple,
+        Err(active) => {
+            // Windows 10 19045.2006 (`oracle/user/timer.txt`) still writes
+            // `*CurrentResolution` when returning `STATUS_TIMER_RESOLUTION_NOT_SET`
+            // (and faults with `STATUS_ACCESS_VIOLATION` if unwritable).
+            current_time.write(active)?;
+            return Err(nk_ntabi::nt_err!(STATUS_TIMER_RESOLUTION_NOT_SET));
+        }
+    };
     if let Err(err) = current_time.write(active) {
         // Restore the process's prior timer-resolution ownership on write fault
-        // so a bad user pointer cannot leak or silently drop a request.
+        // only if no concurrent `NtSetTimerResolution` or exit has advanced
+        // `timer_resolution_gen`, preventing ABA clobber of another thread's
+        // identical request (`oracle/user/timer.txt`).
         super::process::with_active_address_space(|proc| {
             let mut cfg = proc.config.lock();
-            if old_token.is_set() {
-                if let Some(prev_res) = old_token.exact_resolution() {
-                    let _restored = crate::kcore::time::update_process_timer_resolution(
-                        &mut cfg.timer_resolution,
-                        prev_res,
-                        true,
-                    );
-                }
+            if cfg.timer_resolution_gen != gen_after {
+                return;
+            }
+            if let Some(prev_res) = old_token.requested_resolution() {
+                let _restored = crate::kcore::time::update_process_timer_resolution(
+                    &mut cfg.timer_resolution,
+                    prev_res,
+                    true,
+                );
             } else {
                 crate::kcore::time::release_process_timer_resolution(&mut cfg.timer_resolution);
             }
+            cfg.timer_resolution_gen = cfg.timer_resolution_gen.wrapping_add(1);
         });
         return Err(err);
     }
     if enabling {
         crate::kcore::time::nudge_clock_tightened(prev, active);
     }
+    Ok(NtSuccess::SUCCESS)
+}
+
+/// `NtAlertThreadByThreadId`: signal the target thread's per-thread alert latch.
+pub(crate) fn alert_thread_by_thread_id(_rq: &Requestor<'_>, thread_id: UserVa) -> NtResult {
+    let tid = thread_id.addr() as u64;
+    let target = super::cid::lookup_thread(tid)?;
+    target.tid_alert_event().set();
+    Ok(NtSuccess::SUCCESS)
+}
+
+/// `NtWaitForAlertByThreadId`: wait on the calling thread's per-thread alert latch.
+pub(crate) fn wait_for_alert_by_thread_id(
+    _rq: &Requestor<'_>,
+    address: UserVa,
+    timeout: UserIn<'_, i64>,
+) -> NtResult {
+    address.ignore("alert-by-thread-id waits on the thread latch; address is diagnostic only");
+    let due = timeout.read_opt()?;
+    thread::wait_for_alert_by_thread_id_captured(due)
+}
+
+/// [`NtDelayExecution`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kedelayexecutionthread):
+/// sleep for `delay_interval` (negative = relative 100ns, positive = absolute).
+pub(crate) fn delay_execution(
+    rq: &Requestor<'_>,
+    alertable: u8,
+    delay_interval: UserIn<'_, i64>,
+) -> NtResult {
+    let interval = delay_interval.read()?;
+    crate::kcore::wait::delay_execution_captured(rq.mode(), alertable != 0, interval)
+}
+
+/// `NtYieldExecution`: yield the current processor timeslice.
+pub(crate) fn yield_execution(_rq: &Requestor<'_>) -> NtResult {
+    crate::kcore::wait::yield_execution()
+}
+
+/// `NtQueueApcThread`: queue a user-mode APC to the thread named by `thread_handle`.
+pub(crate) fn queue_apc_thread(
+    rq: &Requestor<'_>,
+    thread_handle: Handle,
+    apc_routine: UserVa,
+    apc_arg1: UserVa,
+    apc_arg2: UserVa,
+    apc_arg3: UserVa,
+) -> NtResult {
+    queue_apc_thread_ex(
+        rq,
+        thread_handle,
+        Handle::NULL,
+        apc_routine,
+        apc_arg1,
+        apc_arg2,
+        apc_arg3,
+    )
+}
+
+/// `NtQueueApcThreadEx`: queue a user-mode APC (special user APCs with
+/// `reserve_handle == 1` are also supported as normal user APCs).
+pub(crate) fn queue_apc_thread_ex(
+    rq: &Requestor<'_>,
+    thread_handle: Handle,
+    _reserve_handle: Handle,
+    apc_routine: UserVa,
+    apc_arg1: UserVa,
+    apc_arg2: UserVa,
+    apc_arg3: UserVa,
+) -> NtResult {
+    if apc_routine.is_null() {
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
+    }
+    let target = handle::lookup::<Thread, thread::ThreadSetContext>(thread_handle, rq)?;
+    crate::kcore::apc::queue_user_apc_to_thread(&target, apc_routine, apc_arg1, apc_arg2, apc_arg3)
+}
+
+/// `NtTestAlert`: check and clear the calling thread's alert flag.
+pub(crate) fn test_alert(rq: &Requestor<'_>) -> NtResult {
+    crate::kcore::apc::test_alert(rq.mode())
+}
+
+/// `NtFlushProcessWriteBuffers`: execute a full memory barrier on every online processor.
+pub(crate) fn flush_process_write_buffers(_rq: &Requestor<'_>) -> NtResult {
+    crate::kcore::flush_process_write_buffers()
+}
+
+/// `NtQueryPerformanceCounter`: return the monotonic performance counter and optional frequency.
+pub(crate) fn query_performance_counter(
+    _rq: &Requestor<'_>,
+    counter: UserOut<'_, i64>,
+    frequency_out: UserOut<'_, i64>,
+) -> NtResult {
+    let count = crate::kcore::time::performance_counter();
+    counter.write(count)?;
+    frequency_out.write_opt(crate::kcore::time::frequency().cast_signed())?;
+    Ok(NtSuccess::SUCCESS)
+}
+
+/// `NtQuerySystemTime`: return current UTC system time (100ns since 1601-01-01).
+pub(crate) fn query_system_time(_rq: &Requestor<'_>, current_time: UserOut<'_, i64>) -> NtResult {
+    let now = crate::kcore::time::system_time().cast_signed();
+    current_time.write(now)?;
+    Ok(NtSuccess::SUCCESS)
+}
+
+/// [`NtSetSystemTime`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-zwsetsystemtime):
+/// set the current UTC system wall clock and optionally return the prior wall-clock time.
+pub(crate) fn set_system_time(
+    _rq: &Requestor<'_>,
+    new_time: UserIn<'_, i64>,
+    previous_time: UserOut<'_, i64>,
+) -> NtResult {
+    let requested = new_time
+        .read_opt()?
+        .ok_or(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER))?;
+    if requested < 0 {
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
+    }
+    let old = crate::kcore::time::system_time().cast_signed();
+    previous_time.write_opt(old)?;
+    crate::kcore::time::set_system_time_captured(requested.cast_unsigned());
+    Ok(NtSuccess::SUCCESS)
+}
+
+/// `NtQueryTimerResolution`: return maximum, minimum, and current timer resolution.
+pub(crate) fn query_timer_resolution(
+    _rq: &Requestor<'_>,
+    maximum_time: UserOut<'_, u32>,
+    minimum_time: UserOut<'_, u32>,
+    current_time: UserOut<'_, u32>,
+) -> NtResult {
+    let (max_t, min_t, cur_t) = crate::kcore::time::query_timer_resolution();
+    maximum_time.write(max_t)?;
+    minimum_time.write(min_t)?;
+    current_time.write(cur_t)?;
     Ok(NtSuccess::SUCCESS)
 }

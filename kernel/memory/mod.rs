@@ -26,7 +26,9 @@ pub(crate) mod syscalls;
 pub(crate) mod trim;
 pub(crate) mod user;
 pub(crate) mod view;
+mod view_ops;
 pub(crate) mod vm;
+mod vm_ops;
 pub(crate) mod writer;
 
 use crate::lib::bootinfo::{BootInfo, EFI_CONVENTIONAL, FirmwareUse, MemRegion};

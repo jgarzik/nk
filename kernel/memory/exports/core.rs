@@ -6,7 +6,8 @@ use super::super::*;
 use crate::lib::memory::Pa;
 
 /// `MmGetPhysicalMemoryRangesEx`: extended wrapper over
-/// [`MmGetPhysicalMemoryRanges`] (imported by `dxgmms2.sys`).
+/// [`MmGetPhysicalMemoryRanges`] (imported by `dxgmms2.sys`; `_flags` is
+/// reserved and ignored).
 #[allow(non_snake_case)]
 pub(crate) extern "C" fn MmGetPhysicalMemoryRangesEx(_flags: u32) -> *mut PhysicalMemoryRange {
     physical_memory_ranges()
@@ -34,7 +35,8 @@ pub(crate) extern "C" fn MmGetPhysicalMemoryRanges() -> *mut PhysicalMemoryRange
 }
 
 /// `MmLoadSystemImage`: load a kernel-mode PE image (`win32kbase.sys`,
-/// `win32kfull.sys`, `cdd.dll`, etc.) into system address space.
+/// `win32kfull.sys`, `cdd.dll`, etc.) into system address space
+/// (`_name_prefix` is unused).
 ///
 /// # Safety
 /// `image_file_name` points to a readable `UNICODE_STRING`; `section_object`
@@ -88,7 +90,8 @@ pub(crate) unsafe extern "C" fn MmUnloadSystemImage(
     nk_ntabi::status::STATUS_SUCCESS
 }
 
-/// `MmPrefetchVirtualAddresses`: prefetch hint (no-op on NK).
+/// `MmPrefetchVirtualAddresses`: prefetch hint (no-op on NK; all parameters
+/// are ignored).
 #[allow(non_snake_case)]
 pub(crate) extern "C" fn MmPrefetchVirtualAddresses(
     _number_of_lists: usize,

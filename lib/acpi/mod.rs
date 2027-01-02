@@ -299,9 +299,13 @@ pub struct PmRegister {
 }
 
 /// The register blocks, in the order Windows' HAL numbers them for
-/// `acpi.sys`: PM1a event, PM1b event, PM timer, PM1a control, PM1b
-/// control, PM2 control, GPE0, GPE1, and the reset register.
+/// `acpi.sys`: 0 = PM1a event, 1 = PM1a control, 2 = PM timer, 3 = PM1b event,
+/// 4 = PM1b control, 5 = PM2 control, 6 = GPE0, 7 = GPE1, 8 = reset register.
 pub const PM_REGISTERS: usize = 9;
+/// Index of `PM1a_CNT_BLK` in [`pm_registers`].
+pub const PM_REG_PM1A_CNT: usize = 1;
+/// Index of `PM1b_CNT_BLK` in [`pm_registers`].
+pub const PM_REG_PM1B_CNT: usize = 4;
 
 /// (32-bit address, length byte, extended address, access size) of
 /// the first eight blocks in the FADT.
@@ -1767,5 +1771,37 @@ mod tests {
                 over(10, 10, Signal::HighOrEdge, Signal::HighOrEdge),
             ]
         );
+    }
+
+    #[test]
+    fn pm1_control_indices_match_fadt_offsets() {
+        let mut fadt = vec![0u8; 244];
+        fadt[0..4].copy_from_slice(b"FACP");
+        fadt[8] = 1; // revision 1 (32-bit port addresses)
+        fadt[0x38..0x3C].copy_from_slice(&0x0600u32.to_le_bytes()); // PM1a_EVT
+        fadt[0x3C..0x40].copy_from_slice(&0x0000u32.to_le_bytes()); // PM1b_EVT (absent)
+        fadt[0x40..0x44].copy_from_slice(&0x0604u32.to_le_bytes()); // PM1a_CNT
+        fadt[0x44..0x48].copy_from_slice(&0x0624u32.to_le_bytes()); // PM1b_CNT
+        fadt[0x58] = 4; // PM1_EVT_LEN
+        fadt[0x59] = 2; // PM1_CNT_LEN
+        let regs = pm_registers(&fadt);
+        assert_eq!(
+            regs[PM_REG_PM1A_CNT],
+            Some(PmRegister {
+                space: RegisterSpace::Port(0x0604),
+                access: 2,
+                length: 2,
+            })
+        );
+        assert_eq!(
+            regs[PM_REG_PM1B_CNT],
+            Some(PmRegister {
+                space: RegisterSpace::Port(0x0624),
+                access: 2,
+                length: 2,
+            })
+        );
+        // Block 3 is PM1b_EVT (absent here), distinct from PM1a_CNT (block 1).
+        assert_eq!(regs[3], None);
     }
 }
