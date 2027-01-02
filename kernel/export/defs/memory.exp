@@ -18,7 +18,7 @@ impl safe_key MmGetPhysicalAddress(*mut core::ffi::c_void) -> i64 => memory::exp
 impl safe MmGetVirtualForPhysical(i64) -> *mut core::ffi::c_void => memory::exports::MmGetVirtualForPhysical
 impl <=DISPATCH safe MmMapIoSpaceEx(i64, usize, u32) -> *mut core::ffi::c_void => memory::exports::MmMapIoSpaceEx
 impl <=DISPATCH unsafe MmUnmapIoSpace(*mut core::ffi::c_void, usize) => memory::exports::MmUnmapIoSpace
-impl <=DISPATCH safe ExAllocatePool2(u64, usize, u32) -> *mut core::ffi::c_void => memory::exports::ExAllocatePool2
+partial <=DISPATCH safe ExAllocatePool2(u64, usize, u32) -> *mut core::ffi::c_void => memory::exports::ExAllocatePool2
 impl safe ExAllocatePoolWithQuotaTag(u32, usize, u32) -> *mut core::ffi::c_void => memory::exports::ExAllocatePoolWithQuotaTag
 impl <=DISPATCH safe ExAllocatePoolWithTag(u32, usize, u32) -> *mut core::ffi::c_void => memory::exports::ExAllocatePoolWithTag
 impl safe ExAllocatePoolWithTagPriority(u32, usize, u32, u32) -> *mut core::ffi::c_void => memory::exports::ExAllocatePoolWithTagPriority
@@ -50,7 +50,7 @@ partial svc ZwMapViewOfSection => syscall::zw_export::ZwMapViewOfSection
 impl svc ZwUnmapViewOfSection => syscall::zw_export::ZwUnmapViewOfSection
 impl svc ZwFlushVirtualMemory => syscall::zw_export::ZwFlushVirtualMemory
 impl safe MmGetPhysicalMemoryRanges() -> *mut crate::memory::PhysicalMemoryRange => memory::exports::MmGetPhysicalMemoryRanges
-impl unsafe MmMapViewInSystemSpaceEx(*mut crate::memory::section::Section, *mut *mut core::ffi::c_void, *mut usize, *mut i64, u64) -> nk_ntabi::status::NTSTATUS => memory::exports::MmMapViewInSystemSpaceEx
+partial unsafe MmMapViewInSystemSpaceEx(*mut crate::memory::section::Section, *mut *mut core::ffi::c_void, *mut usize, *mut i64, u64) -> nk_ntabi::status::NTSTATUS => memory::exports::MmMapViewInSystemSpaceEx
 impl safe_key MmSecureVirtualMemory(*mut core::ffi::c_void, usize, u32) -> *mut core::ffi::c_void => memory::exports::MmSecureVirtualMemory
 impl unsafe MmUnsecureVirtualMemory(*mut core::ffi::c_void) => memory::exports::MmUnsecureVirtualMemory
 partial safe_key MmRotatePhysicalView(*mut core::ffi::c_void, *mut usize, *mut core::ffi::c_void, u32, *mut core::ffi::c_void, *mut core::ffi::c_void) -> nk_ntabi::status::NTSTATUS => memory::exports::MmRotatePhysicalView

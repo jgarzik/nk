@@ -2391,6 +2391,17 @@ pub(super) fn section_commit_page(
     }
 }
 
+/// Whether `section` is backed by a section kind supported by
+/// [`section_share_frame`] / [`section_share_if_committed`] for kernel system
+/// and session space views (`Pagefile` and `PhysicalMemory`; file-backed and
+/// image sections are not yet mapped into kernel system/session space).
+pub(super) fn section_supports_kernel_view(section: &section::Section) -> bool {
+    matches!(
+        section.user_section(),
+        Some(UserSection::Pagefile(_) | UserSection::PhysicalMemory)
+    )
+}
+
 /// If 4 KiB page `page_index` of `section` is already committed (resident or
 /// swapped out), take a PFN share count on it (paging it back in if needed)
 /// and return its physical address. Balanced by [`section_unshare_frame`].

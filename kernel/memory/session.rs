@@ -387,29 +387,19 @@ pub(super) fn map_view_in_session_space(
     let Some(sess) = crate::process::session::current_session_ref() else {
         return Err(STATUS_NOT_MAPPED_VIEW);
     };
+    if !view::section_supports_kernel_view(section) {
+        return Err(STATUS_NOT_SUPPORTED);
+    }
     let Some((max_size, initial_commit)) = view::section_info(section) else {
         return Err(STATUS_INVALID_PARAMETER);
     };
-    if offset >= max_size {
+    let Some((aligned_offset, map_bytes)) =
+        crate::lib::memory::section::kernel_view_range(max_size, offset, req_size)
+    else {
         return Err(STATUS_INVALID_VIEW_SIZE);
-    }
-    let remaining = max_size - offset;
-    let map_bytes = if req_size == 0 {
-        remaining
-    } else {
-        let Some(aligned) = req_size.checked_next_multiple_of(PAGE_SIZE as u64) else {
-            return Err(STATUS_INVALID_VIEW_SIZE);
-        };
-        if aligned > remaining {
-            return Err(STATUS_INVALID_VIEW_SIZE);
-        }
-        aligned
     };
     let pages = crate::rt::usize_from_u64(map_bytes / PAGE_SIZE as u64);
-    if pages == 0 {
-        return Err(STATUS_INVALID_VIEW_SIZE);
-    }
-    let first_page = offset / PAGE_SIZE as u64;
+    let first_page = aligned_offset / PAGE_SIZE as u64;
 
     // SAFETY: `section` is a live `SafeBody` `SECTION_TYPE` object; take a reference for the view.
     let held_section = unsafe { ObRef::new_typed(core::ptr::from_ref(section).cast_mut()) };
@@ -584,37 +574,19 @@ pub(super) fn map_view_in_system_space(
     section_offset: u64,
 ) -> Result<(u64, usize, u64), NTSTATUS> {
     let req_size = req_size as u64;
+    if !view::section_supports_kernel_view(section) {
+        return Err(STATUS_NOT_SUPPORTED);
+    }
     let Some((max_size, initial_commit)) = view::section_info(section) else {
         return Err(STATUS_INVALID_PARAMETER);
     };
-    if section_offset >= max_size {
+    let Some((aligned_offset, map_bytes)) =
+        crate::lib::memory::section::kernel_view_range(max_size, section_offset, req_size)
+    else {
         return Err(STATUS_INVALID_VIEW_SIZE);
-    }
-    let aligned_offset = section_offset & !(PAGE_SIZE as u64 - 1);
-    let delta = section_offset - aligned_offset;
-    let remaining = max_size - aligned_offset;
-    let Some(remaining_pages_bytes) = remaining.checked_next_multiple_of(PAGE_SIZE as u64) else {
-        return Err(STATUS_INVALID_VIEW_SIZE);
-    };
-    let map_bytes = if req_size == 0 {
-        remaining_pages_bytes
-    } else {
-        let Some(span) = req_size.checked_add(delta) else {
-            return Err(STATUS_INVALID_VIEW_SIZE);
-        };
-        let Some(aligned) = span.checked_next_multiple_of(PAGE_SIZE as u64) else {
-            return Err(STATUS_INVALID_VIEW_SIZE);
-        };
-        if aligned > remaining_pages_bytes {
-            return Err(STATUS_INVALID_VIEW_SIZE);
-        }
-        aligned
     };
     let first_page = aligned_offset / PAGE_SIZE as u64;
     let pages = crate::rt::usize_from_u64(map_bytes / PAGE_SIZE as u64);
-    if pages == 0 {
-        return Err(STATUS_INVALID_VIEW_SIZE);
-    }
     // SAFETY: `section` is a live `SafeBody` kernel object.
     let held_section = unsafe { ObRef::new_typed(core::ptr::from_ref(section).cast_mut()) };
     let Some(base) = map::alloc_va(pages) else {

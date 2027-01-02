@@ -242,7 +242,9 @@ pub(crate) unsafe extern "C" fn MmMapViewInSystemSpace(
 /// `MmMapViewInSystemSpaceEx`: extended `MmMapViewInSystemSpace` accepting an
 /// optional page-aligned `section_offset` (rounded down and written back) and
 /// flags (`_flags` is ignored because NK maps system views read/write without
-/// separate system-view caching/commit attributes).
+/// separate system-view caching/commit attributes). Currently maps pagefile
+/// and physical-memory sections only; file-backed and image sections return
+/// `STATUS_NOT_SUPPORTED`.
 ///
 /// # Safety
 /// Same as [`MmMapViewInSystemSpace`]; `section_offset` is null or writable.
