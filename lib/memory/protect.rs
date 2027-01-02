@@ -207,6 +207,18 @@ pub const fn cache_type(cache_type: u32) -> Option<crate::lib::memory::pt::Cache
     }
 }
 
+/// Convert direct-write protection to copy-on-write (preserving `MM_PROT_GUARD`).
+pub const fn downgrade_mm_for_cow(mm_prot: u8) -> u8 {
+    let guard = mm_prot & MM_PROT_GUARD;
+    let base = mm_prot & !MM_PROT_GUARD;
+    let cow_base = match base {
+        MM_PROT_READWRITE => MM_PROT_WRITECOPY,
+        MM_PROT_EXECUTE_READWRITE => MM_PROT_EXECUTE_WRITECOPY,
+        other => other,
+    };
+    cow_base | guard
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -395,5 +407,24 @@ mod tests {
         assert_eq!(user_hw_to_mm(false, true, true), MM_PROT_EXECUTE_WRITECOPY);
         assert_eq!(user_hw_to_mm(true, true, false), MM_PROT_EXECUTE_READWRITE);
         assert_eq!(user_hw_to_mm(true, true, true), MM_PROT_EXECUTE_READWRITE);
+
+        assert_eq!(downgrade_mm_for_cow(MM_PROT_READWRITE), MM_PROT_WRITECOPY);
+        assert_eq!(
+            downgrade_mm_for_cow(MM_PROT_EXECUTE_READWRITE),
+            MM_PROT_EXECUTE_WRITECOPY
+        );
+        assert_eq!(
+            downgrade_mm_for_cow(MM_PROT_READWRITE | MM_PROT_GUARD),
+            MM_PROT_WRITECOPY | MM_PROT_GUARD
+        );
+        assert_eq!(
+            downgrade_mm_for_cow(MM_PROT_EXECUTE_READWRITE | MM_PROT_GUARD),
+            MM_PROT_EXECUTE_WRITECOPY | MM_PROT_GUARD
+        );
+        assert_eq!(downgrade_mm_for_cow(MM_PROT_READONLY), MM_PROT_READONLY);
+        assert_eq!(
+            downgrade_mm_for_cow(MM_PROT_READONLY | MM_PROT_GUARD),
+            MM_PROT_READONLY | MM_PROT_GUARD
+        );
     }
 }
