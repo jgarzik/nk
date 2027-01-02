@@ -1,0 +1,7 @@
+# Failing to decrement kernel_refs when ExSetTimerResolution(_, FALSE) passes
+# DesiredTime = 0 leaks kernel high-resolution ticks until reboot.
+scenario: x86_64
+fails: clock.dynamic-resolution
+file: lib/kcore/clock.rs
+replace:         } else if self.kernel_refs > 0 {
+with:         } else if self.kernel_refs > 0 && desired_100ns != 0 {

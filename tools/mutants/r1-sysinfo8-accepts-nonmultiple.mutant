@@ -1,0 +1,7 @@
+# Accepting non-multiples of 48 bytes in SystemProcessorPerformanceInformation
+# diverges from Windows 10 19045.2006 (oracle/user/timer.txt).
+scenario: x86_64
+fails: clock.dynamic-resolution
+file: kernel/executive/sysinfo.rs
+replace:             if staged.len() < ENTRY || !staged.len().is_multiple_of(ENTRY) {
+with:             if staged.len() < ENTRY {

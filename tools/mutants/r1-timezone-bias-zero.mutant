@@ -1,0 +1,7 @@
+# Ignoring ACTIVE_BIAS_100NS in executive::timezone::bias breaks lock-free
+# UTC/local time conversion and SystemTimeOfDayInformation bias.
+scenario: x86_64
+fails: ex.timezone
+file: kernel/executive/timezone.rs
+replace:     ACTIVE_BIAS_100NS.load(Ordering::Acquire)
+with:     0

@@ -1,0 +1,7 @@
+# Computing SystemProcessorPerformanceInformation KernelTime from interrupt
+# tick count * 15.625 ms inflates reported CPU time 31x at 0.5 ms resolution.
+scenario: x86_64
+fails: clock.dynamic-resolution
+file: kernel/executive/sysinfo.rs
+replace:                         crate::lib::kcore::counter_to_time(kern_cyc.saturating_add(idle_cyc), freq);
+with:                         ticks.saturating_mul(crate::lib::kcore::TIME_INCREMENT);

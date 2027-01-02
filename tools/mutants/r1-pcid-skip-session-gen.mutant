@@ -1,0 +1,7 @@
+# Skipping SESSION_TLB_GEN bump when flushing session-space VAs leaves stale
+# non-global session PTEs cached in warm non-active PCIDs.
+scenario: x86_64
+fails: mm.audit
+file: kernel/arch/x86_64/mod.rs
+replace:         bump_session_tlb_gen();
+with:         let _ = (va, pages);
