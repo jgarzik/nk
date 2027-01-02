@@ -71,7 +71,12 @@ fn run(r: &mut Report, _: &BootInfo) {
         "waits for both satisfied:",
         wait::all_race_test(),
     );
-    counted(r, "wait.alert", "waits:", wait::alert_test());
+    counted(
+        r,
+        "wait.alert",
+        "waits:",
+        wait::alert_test(crate::syscall::zw::ZwAlertThread),
+    );
     counted(
         r,
         "wait.alert-race",

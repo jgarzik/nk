@@ -404,11 +404,9 @@ class ArchitectureFitnessTests(unittest.TestCase):
         # Per-subsystem monotonic ceilings for remaining upward `crate::<subsys>`
         # references from `kernel/kcore/`. Any new subsystem or count growth fails.
         max_by_subsystem: dict[str, int] = {
-            "executive": 16,
             "memory": 27,
             "object": 26,
-            "process": 18,
-            "syscall": 9,
+            "process": 17,
         }
         pat = re.compile(r"crate::([a-z_][a-z0-9_]*)")
         counts: dict[str, int] = {}

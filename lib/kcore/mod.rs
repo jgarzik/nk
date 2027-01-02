@@ -347,6 +347,167 @@ pub enum PassiveViolation {
 }
 
 /// Per-thread stack of ranked passive locks (`ex::pushlock::PushLock`).
+/// Mandatory passive-lock acquisition rank for all kernel-internal sleeping
+/// locks (`PushLock`, `RankedMutex`, `RankedGuardedMutex`, and
+/// `kcore::mutex::PassiveMutex`; see `doc/LOCKING.md`).
+///
+/// Every kernel passive lock carries an explicit non-zero rank. Acquiring one
+/// unconditionally verifies that no passive lock of higher rank (or equal rank
+/// with address `>=` this lock) is already held on the current thread, catching
+/// passive-lock inversions immediately.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum PassiveRank {
+    /// PnP device-tree and driver-lifecycle engine (`pnp::engine::ENGINE`).
+    PnpEngine = 1,
+    /// Kernel image loader and unload serializer (`ldr::LOADER`).
+    LdrLoader = 2,
+    /// Silo monitor registration/callback serializer (`ps::silo::MONITORS`).
+    SiloMonitors = 3,
+    /// Registry flush serializer (`cm::hive::FLUSH_LOCK`).
+    CmFlush = 4,
+    /// KTM persistent log-file serializer (`tm::TransactionManager::log_lock`).
+    /// Ordered strictly before `CmMounts`/`CmHive` because WAL I/O enters
+    /// filesystem drivers that may query the registry.
+    TmLog = 5,
+    /// Device interface registry and link-state serializer (`pnp::interface::INTERFACES`).
+    PnpInterface = 6,
+    /// Registry mounted-hive table (`cm::hive::MOUNTS`).
+    CmMounts = 7,
+    /// In-memory registry hive tree (`cm::HIVE`).
+    CmHive = 8,
+    /// RAW filesystem volume state (`io::raw::Vcb::state`).
+    RawVcb = 9,
+    /// Wait completion packet associate/cancel serializer (`ex::tp::WaitCompletionPacket::op_lock`).
+    WcpOp = 10,
+    /// ETW real-time event delivery barrier (`etw::trace::DELIVERY_LOCK`).
+    EtwDelivery = 11,
+    /// ETW session/provider/consumer registry (`etw::trace::TRACE_STATE`).
+    EtwState = 12,
+    /// Object manager directory namespace (`ob::NAMESPACE`).
+    Namespace = 13,
+    /// ALPC engine state (`alpc::STATE`).
+    AlpcState = 14,
+    /// ALPC delivered-sender table (`alpc::DELIVERED_SENDERS`).
+    AlpcDelivered = 15,
+    /// Windows Notification Facility state table (`ex::wnf::WNF_TABLE`).
+    WnfTable = 16,
+    /// Per-job object state (`ps::job::Job::inner`).
+    Job = 17,
+    /// Active session directory (`ps::session::SESSIONS`).
+    Sessions = 18,
+    /// Session-loaded driver image table (`ldr::SESSION_IMAGES`).
+    SessionImages = 19,
+    /// Session image VA allocator (`mm::session::SESSION_IMAGE_VA`).
+    SessionImageVa = 20,
+    /// Cached system DLL / NLS sections (`ps::sysdll::{SYSDLL, LOCALE_NLS, SORT_DEFAULT_NLS}`).
+    SysDll = 21,
+    /// Session region-heap registry (`rtl::heap::REGION_HEAPS`).
+    RegionHeaps = 22,
+    /// Per-heap backing allocator (`rtl::heap::KernelHeap::backing`).
+    HeapBacking = 23,
+    /// Per-`AddressSpace` multi-phase swap serializer (`mm::space::AddressSpace::swap_lock`).
+    AddressSpaceSwap = 24,
+    /// Per-`AddressSpace` VAD + PTE lock (`mm::space::AddressSpace::lock`).
+    AddressSpace = 25,
+    /// Per-session and system view tables (`ps::session::Session::views`, `mm::session::SYSTEM_VIEWS`).
+    SessionViews = 26,
+    /// Active paging-file registry (`mm::pagefile::PAGEFILES`).
+    Pagefiles = 27,
+    /// Per-process and kernel handle tables (`ob::handle::HandleTable`).
+    HandleTable = 28,
+    /// Win32k shadow SSDT registration tables (`Session::shadow_tables`, `svc::shadow::GLOBAL_SHADOW_TABLES`).
+    ShadowTables = 29,
+    /// Kernel/global atom tables (`rtl::atom::AtomTable::inner`).
+    AtomTable = 30,
+    /// PnP DeviceApi notification table (`pnp::devapi::NOTIFICATIONS`).
+    DevApiNotify = 31,
+    /// Per-thread UTF-16 name buffer (`ke::thread::Thread::thread_name`).
+    ThreadName = 32,
+    /// Cache manager per-`Scm` BCB/MBCB guarded mutex (`cc::Scm::bcb_lock`).
+    CcBcb = 33,
+    /// FsRtl per-file context list (`fsrtl::context::PerFileControl`).
+    FsRtlContext = 34,
+    /// Broadcast DPC serializer (`ke::dpc::GENERIC_CALL_LOCK`).
+    GenericCallDpc = 35,
+    /// UEFI firmware runtime call serializer (`hal::variables::FIRMWARE`).
+    Firmware = 36,
+    /// Kernel loader library table and VA quarantine state (`ldr::LOADER::state`).
+    LdrState = 37,
+}
+
+impl PassiveRank {
+    /// All passive ranks in strict ascending acquisition order.
+    pub const ALL: &'static [Self] = &[
+        Self::PnpEngine,
+        Self::LdrLoader,
+        Self::SiloMonitors,
+        Self::CmFlush,
+        Self::TmLog,
+        Self::PnpInterface,
+        Self::CmMounts,
+        Self::CmHive,
+        Self::RawVcb,
+        Self::WcpOp,
+        Self::EtwDelivery,
+        Self::EtwState,
+        Self::Namespace,
+        Self::AlpcState,
+        Self::AlpcDelivered,
+        Self::WnfTable,
+        Self::Job,
+        Self::Sessions,
+        Self::SessionImages,
+        Self::SessionImageVa,
+        Self::SysDll,
+        Self::RegionHeaps,
+        Self::HeapBacking,
+        Self::AddressSpaceSwap,
+        Self::AddressSpace,
+        Self::SessionViews,
+        Self::Pagefiles,
+        Self::HandleTable,
+        Self::ShadowTables,
+        Self::AtomTable,
+        Self::DevApiNotify,
+        Self::ThreadName,
+        Self::CcBcb,
+        Self::FsRtlContext,
+        Self::GenericCallDpc,
+        Self::Firmware,
+        Self::LdrState,
+    ];
+
+    /// Zero-based index matching [`Self::ALL`].
+    #[inline]
+    pub const fn ordinal(self) -> usize {
+        (self as u8 - 1) as usize
+    }
+}
+
+const _: () = {
+    assert!(
+        PassiveRank::ALL.len() == 37,
+        "PassiveRank::ALL must cover every variant"
+    );
+    let mut i = 0;
+    while i < PassiveRank::ALL.len() {
+        assert!(
+            PassiveRank::ALL[i].ordinal() == i,
+            "PassiveRank::ALL out of sync"
+        );
+        let v = PassiveRank::ALL[i] as u8;
+        assert!(v > 0, "PassiveRank values must be non-zero");
+        if i > 0 {
+            assert!(
+                v > PassiveRank::ALL[i - 1] as u8,
+                "PassiveRank must be strictly ascending"
+            );
+        }
+        i += 1;
+    }
+};
+
 ///
 /// Locks must be acquired in non-decreasing rank order; two locks of the same
 /// rank may nest only in strictly ascending address order (e.g., cross-process
@@ -2827,5 +2988,16 @@ mod tests {
         // Sub-kHz fallback delegates to exact division.
         let slow = CounterScale::new(500);
         assert_eq!(slow.to_time(500), 10_000_000);
+    }
+
+    #[test]
+    fn passive_rank_ordinals_strictly_ascending() {
+        let mut prev = 0u8;
+        for (idx, &rank) in PassiveRank::ALL.iter().enumerate() {
+            assert_eq!(rank.ordinal(), idx);
+            let raw = rank as u8;
+            assert!(raw > prev);
+            prev = raw;
+        }
     }
 }

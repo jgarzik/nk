@@ -670,28 +670,26 @@ pub(crate) fn init_thread(th: &thread::Thread) {
 
 /// [`NtDelayExecution`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kedelayexecutionthread)
 /// core: sleep for `interval` (negative = relative 100ns, positive = absolute).
-pub(super) fn delay_execution_captured(
-    rq: &crate::syscall::capture::Requestor<'_>,
+pub(crate) fn delay_execution_captured(
+    mode: PreviousMode,
     alertable: bool,
     interval: i64,
 ) -> nk_ntabi::status::NtResult {
     use nk_ntabi::status::NtSuccess;
     if interval == 0 {
-        if alertable && rq.is_user() && !super::apc::user_queue_empty() {
+        if alertable && mode.is_user() && !super::apc::user_queue_empty() {
             super::apc::set_user_pending();
             return Ok(NtSuccess::USER_APC);
         }
         thread::yield_now();
         return Ok(NtSuccess::SUCCESS);
     }
-    let status = delay_as(rq.mode(), alertable, interval);
+    let status = delay_as(mode, alertable, interval);
     nk_ntabi::status::NtSuccess::from_status(status)
 }
 
 /// `NtYieldExecution`: yield the current processor timeslice.
-pub(crate) fn yield_execution(
-    _rq: &crate::syscall::capture::Requestor<'_>,
-) -> nk_ntabi::status::NtResult {
+pub(crate) fn yield_execution() -> nk_ntabi::status::NtResult {
     thread::yield_now();
     Ok(nk_ntabi::status::NtSuccess::SUCCESS)
 }
@@ -1608,9 +1606,10 @@ mod embedded_tests {
     /// the alert for its next alertable wait, which it ends before the
     /// object or the time is looked at; waits that are not alertable never
     /// see one. Returns the waits made.
-    pub(crate) fn alert_test() -> Result<u32, &'static str> {
+    pub(crate) fn alert_test(
+        alert_thread: extern "C" fn(nk_ntabi::ob::Handle) -> nk_ntabi::status::NTSTATUS,
+    ) -> Result<u32, &'static str> {
         use crate::object::{handle, object};
-        use crate::syscall::zw::ZwAlertThread;
         use nk_ntabi::status::{STATUS_INVALID_HANDLE, STATUS_OBJECT_TYPE_MISMATCH};
         const UNSEEN: u32 = 0xAAAA_AAAA;
         fn alerted_waiting(_: usize) {
@@ -1645,7 +1644,7 @@ mod embedded_tests {
             handle::close(opened);
             status
         };
-        let alert_me = || ZwAlertThread(nk_ntabi::ob::Handle::CURRENT_THREAD);
+        let alert_me = || alert_thread(nk_ntabi::ob::Handle::CURRENT_THREAD);
         let before = thread::count();
         init_event(&NEVER, false, false);
         init_event(&GO, false, false);
@@ -1654,7 +1653,7 @@ mod embedded_tests {
         let waiting = start(alerted_waiting)?;
         delay_ms(20);
         let asked = time::interrupt_time();
-        let alerted_it = ZwAlertThread(nk_ntabi::ob::Handle::from_u64(waiting.1));
+        let alerted_it = alert_thread(nk_ntabi::ob::Handle::from_u64(waiting.1));
         let ended = end(waiting);
         let took = time::interrupt_time() - asked;
         let in_wait = [
@@ -1666,7 +1665,7 @@ mod embedded_tests {
         // ends the thread's next alertable wait though that has no time.
         let later = start(alerted_before)?;
         delay_ms(20);
-        let alerted_later = ZwAlertThread(nk_ntabi::ob::Handle::from_u64(later.1));
+        let alerted_later = alert_thread(nk_ntabi::ob::Handle::from_u64(later.1));
         delay_ms(20);
         // SAFETY: a thread this test holds a reference to.
         let still_waiting = unsafe { wait(Some(later.0.cast()), Some(0)) };
@@ -1748,7 +1747,7 @@ mod embedded_tests {
         // SAFETY: releases our creation reference after `handle::open`.
         unsafe { object::dereference(body) };
         let opened = opened.map_err(|_| "no memory for a handle")?;
-        let not_a_thread = ZwAlertThread(nk_ntabi::ob::Handle::from_u64(opened));
+        let not_a_thread = alert_thread(nk_ntabi::ob::Handle::from_u64(opened));
         handle::close(opened);
 
         /// Dummy normal routine so `KeInitializeApc` initializes a real `UserMode` APC.
@@ -1863,7 +1862,7 @@ mod embedded_tests {
             && lost_race_not_pending
             && user_alert_claimed
             && removed_unclaimed;
-        let no_handle = ZwAlertThread(nk_ntabi::ob::Handle::NULL);
+        let no_handle = alert_thread(nk_ntabi::ob::Handle::NULL);
 
         // Bounded: a thread an alert should have woken may never end, and
         // the checks below then say why.

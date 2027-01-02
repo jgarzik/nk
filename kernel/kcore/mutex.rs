@@ -526,6 +526,142 @@ impl Drop for FastMutexUnsafeGuard {
     }
 }
 
+/// Record passive-lock rank acquisition on the current thread, bugchecking on
+/// any passive-rank order violation.
+#[inline]
+pub(crate) fn enter_passive_rank(id: usize, rank: crate::lib::kcore::PassiveRank) {
+    let r = rank as u8;
+    if let Some(Err(v)) = thread::passive_ranks_enter(id, r) {
+        crate::debug::bugcheck(format_args!(
+            "passive lock rank violation acquiring {rank:?} (rank {r}, lock {id:#x}): {v:?}",
+        ));
+    }
+}
+
+/// Release passive-lock rank tracking for `id` on the current thread.
+#[inline]
+pub(crate) fn leave_passive_rank(id: usize) {
+    thread::passive_ranks_leave(id);
+}
+
+const PASSIVE_MUTEX_UNINIT: u8 = 0;
+const PASSIVE_MUTEX_INITING: u8 = 1;
+const PASSIVE_MUTEX_READY: u8 = 2;
+
+/// Ranked sleeping mutex owned inside `kcore` (backed by a lazy-initialized
+/// [`FAST_MUTEX`]), keeping Ring 1 synchronization independent of
+/// `executive::pushlock`.
+pub(crate) struct PassiveMutex<T> {
+    mutex: core::cell::UnsafeCell<core::mem::MaybeUninit<FAST_MUTEX>>,
+    // ATOMIC(lock): one-time lazy initialization state of the backing FAST_MUTEX
+    init_state: core::sync::atomic::AtomicU8,
+    rank: crate::lib::kcore::PassiveRank,
+    value: core::cell::UnsafeCell<T>,
+}
+
+// SAFETY: `PassiveMutex<T>` serializes exclusive access to `T` via `FAST_MUTEX`.
+unsafe impl<T: Send> Sync for PassiveMutex<T> {}
+
+/// Exclusive guard for a [`PassiveMutex`]. Drops the fast mutex before
+/// leaving the passive rank and restoring prior IRQL.
+#[must_use = "dropping the guard immediately releases the passive mutex"]
+pub(crate) struct PassiveMutexGuard<'a, T> {
+    lock: &'a PassiveMutex<T>,
+    _mutex: core::mem::ManuallyDrop<FastMutexUnsafeGuard>,
+    _irql: irql::Raised,
+}
+
+impl<T> PassiveMutex<T> {
+    /// Construct a ranked passive mutex usable in `static` or inline struct
+    /// fields; its underlying `FAST_MUTEX` initializes lazily on first lock.
+    pub(crate) const fn ranked(rank: crate::lib::kcore::PassiveRank, value: T) -> Self {
+        Self {
+            mutex: core::cell::UnsafeCell::new(core::mem::MaybeUninit::zeroed()),
+            init_state: core::sync::atomic::AtomicU8::new(PASSIVE_MUTEX_UNINIT),
+            rank,
+            value: core::cell::UnsafeCell::new(value),
+        }
+    }
+
+    #[inline]
+    fn ensure_init(&self) {
+        if self.init_state.load(Ordering::Acquire) == PASSIVE_MUTEX_READY {
+            return;
+        }
+        if self
+            .init_state
+            .compare_exchange(
+                PASSIVE_MUTEX_UNINIT,
+                PASSIVE_MUTEX_INITING,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+        {
+            // SAFETY: winning `UNINIT -> INITING` CAS grants exclusive init
+            // access to `self.mutex` until `READY` is stored.
+            init_fast_mutex(unsafe { &mut *self.mutex.get() });
+            self.init_state
+                .store(PASSIVE_MUTEX_READY, Ordering::Release);
+            return;
+        }
+        while self.init_state.load(Ordering::Acquire) != PASSIVE_MUTEX_READY {
+            core::hint::spin_loop();
+        }
+    }
+
+    /// Acquire the mutex exclusively (raising to `APC_LEVEL`) after verifying
+    /// `PassiveRank` ordering.
+    pub(crate) fn lock(&self) -> PassiveMutexGuard<'_, T> {
+        let level = irql::current();
+        if level >= irql::DISPATCH_LEVEL {
+            crate::debug::bugcheck(format_args!(
+                "0x0000000A IRQL_NOT_LESS_OR_EQUAL: PassiveMutex {:?} at {:p} taken at IRQL {level}",
+                self.rank,
+                self.mutex.get(),
+            ));
+        }
+        self.ensure_init();
+        let _irql = irql::raise_to(APC_LEVEL);
+        let id = self.mutex.get().addr();
+        enter_passive_rank(id, self.rank);
+        // SAFETY: `self.mutex` is initialized and IRQL is `APC_LEVEL`.
+        let guard = unsafe { FastMutexUnsafeGuard::acquire(self.mutex.get().cast()) };
+        PassiveMutexGuard {
+            lock: self,
+            _mutex: core::mem::ManuallyDrop::new(guard),
+            _irql,
+        }
+    }
+}
+
+impl<T> core::ops::Deref for PassiveMutexGuard<'_, T> {
+    type Target = T;
+    #[inline]
+    fn deref(&self) -> &T {
+        // SAFETY: exclusive ownership while this guard is held.
+        unsafe { &*self.lock.value.get() }
+    }
+}
+
+impl<T> core::ops::DerefMut for PassiveMutexGuard<'_, T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut T {
+        // SAFETY: exclusive ownership while this guard is held.
+        unsafe { &mut *self.lock.value.get() }
+    }
+}
+
+impl<T> Drop for PassiveMutexGuard<'_, T> {
+    #[inline]
+    fn drop(&mut self) {
+        // SAFETY: dropped once here so the fast mutex releases BEFORE leaving
+        // the passive rank and dropping `_irql` to restore prior IRQL.
+        unsafe { core::mem::ManuallyDrop::drop(&mut self._mutex) };
+        leave_passive_rank(self.lock.mutex.get().addr());
+    }
+}
+
 /// Whether the running thread is currently in a critical or guarded region.
 pub(crate) fn apcs_disabled() -> bool {
     thread::CurrentThread::get().is_some_and(|me| me.thread().combined_apc_disable() != 0)

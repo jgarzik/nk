@@ -112,11 +112,11 @@ unsafe impl object::SafeBody for WaitCompletionPacket {}
 /// Chain `wcp` onto `Woken::wcps` under the target dispatcher object's `ObjectLock`.
 ///
 /// # Safety
-/// `wcp` is a live `WaitCompletionPacket` whose `wait_block` was just unlinked by `satisfy`.
-pub(crate) unsafe fn set_wcp_wake_link(
-    wcp: *mut WaitCompletionPacket,
-    next: *mut WaitCompletionPacket,
-) {
+/// `wcp` is a live `WaitCompletionPacket` whose `wait_block` was just unlinked by `satisfy`;
+/// `next` is null or another live `WaitCompletionPacket` in the same chain.
+pub(crate) unsafe fn set_wcp_wake_link(wcp: *mut core::ffi::c_void, next: *mut core::ffi::c_void) {
+    let wcp = wcp.cast::<WaitCompletionPacket>();
+    let next = next.cast::<WaitCompletionPacket>();
     // SAFETY: per the contract.
     unsafe {
         (*wcp).wake_link.store(next, Ordering::Relaxed);
@@ -127,14 +127,14 @@ pub(crate) unsafe fn set_wcp_wake_link(
 ///
 /// # Safety
 /// `wcp` is a live `WaitCompletionPacket` owned by `Woken`.
-pub(crate) unsafe fn take_wcp_wake_link(
-    wcp: *mut WaitCompletionPacket,
-) -> *mut WaitCompletionPacket {
+pub(crate) unsafe fn take_wcp_wake_link(wcp: *mut core::ffi::c_void) -> *mut core::ffi::c_void {
+    let wcp = wcp.cast::<WaitCompletionPacket>();
     // SAFETY: per the contract.
     unsafe {
         (*wcp)
             .wake_link
             .swap(core::ptr::null_mut(), Ordering::Relaxed)
+            .cast()
     }
 }
 
@@ -144,7 +144,8 @@ pub(crate) unsafe fn take_wcp_wake_link(
 ///
 /// # Safety
 /// `wcp` is a live `WaitCompletionPacket` whose `wait_block` was unlinked by `satisfy`.
-pub(crate) unsafe fn fire_wcp(wcp: *mut WaitCompletionPacket) {
+pub(crate) unsafe fn fire_wcp(wcp: *mut core::ffi::c_void) {
+    let wcp = wcp.cast::<WaitCompletionPacket>();
     // Drop `target` and `iocp` `ObRef`s OUTSIDE `wcp.state` (`Rank::WaitCompletion`)
     // so final deletion never runs while holding a Band 1 spinlock.
     // SAFETY: per the contract.

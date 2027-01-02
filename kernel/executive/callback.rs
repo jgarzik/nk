@@ -333,6 +333,44 @@ pub(crate) unsafe fn unregister(registration: *mut Registration) {
     drop(reg_box);
 }
 
+const PROCESSOR_ADD_PATH: [u16; 22] = {
+    let text = b"\\Callback\\ProcessorAdd";
+    let mut wide = [0u16; 22];
+    let mut i = 0;
+    while i < text.len() {
+        wide[i] = text[i] as u16;
+        i += 1;
+    }
+    wide
+};
+
+/// Register a callback on `\Callback\ProcessorAdd`, returning an opaque
+/// registration handle (or null on failure). Registered with `kcore::smp` at
+/// boot so `KeRegisterProcessorChangeCallback` stays decoupled from `executive`.
+///
+/// # Safety
+/// `function` may be called with `context` until unregistered.
+pub(crate) unsafe fn register_processor_add(function: usize, context: usize) -> *mut c_void {
+    let Ok(object) = open_by_name(&PROCESSOR_ADD_PATH) else {
+        return core::ptr::null_mut();
+    };
+    // SAFETY: caller guarantees `function` is callable with `context`; `object` stays alive through `register`.
+    let reg = unsafe { register(&object, function, context) };
+    drop(object);
+    reg.cast()
+}
+
+/// Unregister a registration returned by [`register_processor_add`].
+///
+/// # Safety
+/// `registration` came from [`register_processor_add`] and is unregistered once.
+pub(crate) unsafe fn unregister_processor_add(registration: *mut c_void) {
+    if !registration.is_null() {
+        // SAFETY: per the contract.
+        unsafe { unregister(registration.cast::<Registration>()) };
+    }
+}
+
 /// One call of a registration's routine is over: under the lock, count
 /// it off, and answer the event to set if a thread unregistering waits
 /// for that.

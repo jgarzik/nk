@@ -4,7 +4,6 @@
 
 use super::super::smp::*;
 use crate::arch;
-use crate::executive::callback;
 use crate::lib::kcore::topology::{self, MultiRecord};
 use alloc::vec::Vec;
 use core::ffi::c_void;
@@ -295,14 +294,10 @@ pub(crate) unsafe extern "C" fn KeRegisterProcessorChangeCallback(
     function: PROCESSOR_CALLBACK_FUNCTION,
     context: *mut c_void,
     flags: u32,
-) -> *mut callback::Registration {
-    let Some(object) = processor_add_object() else {
-        return core::ptr::null_mut();
-    };
-    // SAFETY: caller guarantees `function` is callable with `context`; `object` stays alive through `register`.
+) -> *mut c_void {
+    // SAFETY: caller guarantees `function` is callable with `context`.
     let registration =
-        unsafe { callback::register(&object, function as *const () as usize, context.addr()) };
-    drop(object);
+        unsafe { register_processor_add(function as *const () as usize, context.addr()) };
     if registration.is_null() || flags & KE_PROCESSOR_CHANGE_ADD_EXISTING == 0 {
         return registration;
     }
@@ -322,8 +317,8 @@ pub(crate) unsafe extern "C" fn KeRegisterProcessorChangeCallback(
             );
         }
         if operation < 0 {
-            // SAFETY: `registration` was just returned by `callback::register`.
-            unsafe { callback::unregister(registration) };
+            // SAFETY: `registration` was just returned by `register_processor_add`.
+            unsafe { unregister_processor_add(registration) };
             let refused = operation;
             for started in 0..index {
                 // SAFETY: caller guarantees `function` may be called with `context`.

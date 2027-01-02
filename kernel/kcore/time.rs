@@ -568,7 +568,7 @@ pub(crate) fn performance_counter() -> i64 {
 }
 
 /// Update the UTC system wall clock on CPU 0 at `IPI_LEVEL` (core of `NtSetSystemTime`).
-pub(super) fn set_system_time_captured(target: u64) {
+pub(crate) fn set_system_time_captured(target: u64) {
     // Serialize `BOOT_TIME` + `SHARED_SYSTEM_TIME` update on CPU 0 at
     // `IPI_LEVEL` (> `CLOCK_LEVEL`) so it never races CPU 0's `tick()`
     // `update()` or concurrent `NtSetSystemTime` callers.

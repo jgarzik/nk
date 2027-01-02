@@ -21,7 +21,6 @@ pub(crate) mod seh;
 pub(crate) mod smp;
 pub(crate) mod spinlock;
 pub(crate) mod suspend;
-pub(crate) mod syscalls;
 pub(crate) mod thread;
 pub(crate) mod time;
 pub(crate) mod timer;
@@ -103,9 +102,7 @@ pub(crate) fn trap_self_test() -> Result<(), &'static str> {
 
 /// `NtFlushProcessWriteBuffers`: execute a full memory barrier on every online
 /// processor (imported by `d3d11.dll`).
-pub(crate) fn flush_process_write_buffers(
-    _rq: &crate::syscall::capture::Requestor<'_>,
-) -> NtResult {
+pub(crate) fn flush_process_write_buffers() -> NtResult {
     if smp::online_count() > 1 {
         ipi::call_all(
             |_| {

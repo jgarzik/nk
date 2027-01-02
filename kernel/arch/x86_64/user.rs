@@ -1218,7 +1218,7 @@ pub(crate) fn continue_with_context(
     let ef = unsafe { &mut *ef_raw };
     UserFrame::from_syscall(tf, ef).apply_context(ctx);
     if test_alert {
-        crate::kcore::apc::test_alert(rq).ok();
+        crate::kcore::apc::test_alert(rq.mode()).ok();
     }
     thread::set_force_iret(true);
     Ok(NtSuccess::SUCCESS)

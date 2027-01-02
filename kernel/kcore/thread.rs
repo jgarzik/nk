@@ -289,7 +289,7 @@ pub(crate) struct Thread {
     /// restored on wakeup; guarded by `QUEUE_ATTACH_LOCK`).
     queue_slot_held: crate::lib::kcore::LockedCell<bool, super::queue::QueueAttachLock>,
     /// UTF-16 thread description set by `NtSetInformationThread(ThreadNameInformation)`.
-    thread_name: crate::executive::pushlock::PushLock<alloc::boxed::Box<[u16]>>,
+    thread_name: SpinLock<Option<alloc::sync::Arc<[u16]>>>,
     /// Interrupt-time timestamp when this thread was last enqueued on a ready
     /// queue, used for anti-starvation aging boosts.
     ready_since: crate::lib::kcore::LockedCell<u64, ReadyLock>,
@@ -852,13 +852,19 @@ impl Thread {
     /// Persist `ThreadNameInformation` on this thread.
     #[inline]
     pub(crate) fn set_name(&self, name: alloc::vec::Vec<u16>) {
-        *self.thread_name.lock() = name.into_boxed_slice();
+        let next = (!name.is_empty()).then(|| alloc::sync::Arc::<[u16]>::from(name));
+        let prev = {
+            let mut slot = self.thread_name.lock();
+            core::mem::replace(&mut *slot, next)
+        };
+        drop(prev);
     }
 
     /// Clone `ThreadNameInformation` from this thread.
     #[inline]
     pub(crate) fn name(&self) -> alloc::vec::Vec<u16> {
-        self.thread_name.read().to_vec()
+        let snap = self.thread_name.lock().clone();
+        snap.map_or_else(alloc::vec::Vec::new, |s| s.to_vec())
     }
 
     pub(super) fn stops(&self) -> &super::suspend::Stops {
@@ -2867,10 +2873,7 @@ fn allocate(
             ext_queue: crate::lib::kcore::PeekPtr::new(core::ptr::null_mut()),
             ext_queue_ops: crate::lib::kcore::LockedCell::new(None),
             queue_slot_held: crate::lib::kcore::LockedCell::new(false),
-            thread_name: crate::executive::pushlock::PushLock::ranked(
-                crate::executive::pushlock::PassiveRank::ThreadName,
-                alloc::boxed::Box::default(),
-            ),
+            thread_name: SpinLock::new(Rank::TableLeaf, None),
             ready_since: crate::lib::kcore::LockedCell::new(0),
             held_passive_ranks: core::cell::UnsafeCell::new(crate::lib::kcore::PassiveHeld::new()),
             live_guards: crate::lib::kcore::OwnerCell::new(0),
@@ -3699,7 +3702,7 @@ pub(crate) fn swap_execution_state(new_flags: u32) -> u32 {
 
 /// `NtWaitForAlertByThreadId` core: wait on the calling thread's per-thread alert
 /// latch (used by `ntdll` SRW locks, condition variables, and `RtlWaitOnAddress`).
-pub(super) fn wait_for_alert_by_thread_id_captured(due: Option<i64>) -> NtResult {
+pub(crate) fn wait_for_alert_by_thread_id_captured(due: Option<i64>) -> NtResult {
     let me = CurrentThread::get().expect("wait_for_alert_by_thread_id before thread init");
     // Always use `USER_MODE` so process termination (`request_terminate`) wakes
     // a thread sleeping here even when invoked from kernel selftest threads.
@@ -3712,17 +3715,6 @@ pub(super) fn wait_for_alert_by_thread_id_captured(due: Option<i64>) -> NtResult
     } else {
         NtSuccess::from_status(st as nk_ntabi::status::NTSTATUS)
     }
-}
-
-/// `NtAlertThreadByThreadId`: signal the target thread's per-thread alert latch.
-pub(crate) fn alert_thread_by_thread_id(
-    _rq: &crate::syscall::capture::Requestor<'_>,
-    thread_id: nk_ntabi::UserVa,
-) -> NtResult {
-    let tid = thread_id.addr() as u64;
-    let target = crate::process::cid::lookup_thread(tid)?;
-    target.tid_alert_event().set();
-    Ok(NtSuccess::SUCCESS)
 }
 
 /// A new thread that will run `entry(argument)`, whole, on no queue

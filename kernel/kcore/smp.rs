@@ -5,7 +5,6 @@
 //! is running, and becomes its own idle thread (`thread.rs`).
 
 pub(super) use super::{irql, thread, time};
-pub(super) use crate::executive::callback;
 pub(super) use crate::hal::platform;
 use crate::lib::bootinfo::BootInfo;
 use crate::lib::kcore::topology::{self, CpuSet, GroupTopology};
@@ -254,19 +253,44 @@ pub(crate) fn highest_node_number() -> u16 {
 
 /// The name of the callback object processor changes are notified
 /// through, which Windows and NK make at start.
-const PROCESSOR_ADD: [u16; 22] = {
-    let text = b"\\Callback\\ProcessorAdd";
-    let mut wide = [0u16; 22];
-    let mut i = 0;
-    while i < text.len() {
-        wide[i] = text[i] as u16;
-        i += 1;
+/// Boot-time callbacks registered by `executive::callback` so `kcore::smp`
+/// handles `KeRegisterProcessorChangeCallback` without importing `executive`.
+pub(crate) struct ProcessorAddHooks {
+    /// Register `(function, context)` on `\Callback\ProcessorAdd`.
+    pub register: unsafe fn(usize, usize) -> *mut c_void,
+    /// Unregister an opaque handle returned by `register`.
+    pub unregister: unsafe fn(*mut c_void),
+}
+
+static PROCESSOR_ADD_HOOKS: crate::lib::kcore::BootOnce<ProcessorAddHooks> =
+    crate::lib::kcore::BootOnce::new();
+
+/// Register `\Callback\ProcessorAdd` hooks once during boot.
+pub(crate) fn register_processor_add_hooks(hooks: ProcessorAddHooks) {
+    PROCESSOR_ADD_HOOKS.init(hooks);
+}
+
+/// Register `(function, context)` on `\Callback\ProcessorAdd`.
+///
+/// # Safety
+/// `function` may be called with `context` until unregistered.
+pub(super) unsafe fn register_processor_add(function: usize, context: usize) -> *mut c_void {
+    let Some(hooks) = PROCESSOR_ADD_HOOKS.try_get() else {
+        return core::ptr::null_mut();
+    };
+    // SAFETY: per the contract.
+    unsafe { (hooks.register)(function, context) }
+}
+
+/// Unregister a handle returned by [`register_processor_add`].
+///
+/// # Safety
+/// `registration` came from [`register_processor_add`] and is unregistered once.
+pub(super) unsafe fn unregister_processor_add(registration: *mut c_void) {
+    if let Some(hooks) = PROCESSOR_ADD_HOOKS.try_get() {
+        // SAFETY: per the contract.
+        unsafe { (hooks.unregister)(registration) };
     }
-    wide
-};
-/// Open `\Callback\ProcessorAdd`.
-pub(super) fn processor_add_object() -> Option<crate::object::object::ObRef<callback::Callback>> {
-    callback::open_by_name(&PROCESSOR_ADD).ok()
 }
 
 /// Tell `function` of the processor at `index`: `state` and `status`
@@ -395,13 +419,13 @@ mod embedded_tests {
         }
         // SAFETY: the registration just made; unregistering takes it off
         // the callback object's list, where it must therefore be.
-        unsafe { crate::executive::exports::ExUnregisterCallback(quiet) };
+        unsafe { unregister_processor_add(quiet) };
 
         let told = register(0, KE_PROCESSOR_CHANGE_ADD_EXISTING);
         let seen = notes();
         if !told.is_null() {
             // SAFETY: the registration just made.
-            unsafe { crate::executive::exports::ExUnregisterCallback(told) };
+            unsafe { unregister_processor_add(told) };
         }
         if told.is_null() || seen != ([processors, processors, 0], 0) {
             return Err(

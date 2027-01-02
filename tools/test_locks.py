@@ -80,7 +80,7 @@ class LockHierarchyFitnessTests(unittest.TestCase):
         )
 
     def test_passive_ranks_unique_ascending_and_in_range(self) -> None:
-        text = (ROOT / "kernel/executive/pushlock.rs").read_text(encoding="utf-8")
+        text = (ROOT / "lib/kcore/mod.rs").read_text(encoding="utf-8")
         ranks = parse_enum_variants(text, "PassiveRank")
         self.assertGreaterEqual(len(ranks), 10)
         self.assertNotIn(
@@ -121,7 +121,7 @@ class LockHierarchyFitnessTests(unittest.TestCase):
 
     def test_locking_doc_matches_rank_tables(self) -> None:
         spinlock_text = (ROOT / "kernel/kcore/spinlock.rs").read_text(encoding="utf-8")
-        pushlock_text = (ROOT / "kernel/executive/pushlock.rs").read_text(encoding="utf-8")
+        passive_rank_text = (ROOT / "lib/kcore/mod.rs").read_text(encoding="utf-8")
         doc_text = (ROOT / "doc/LOCKING.md").read_text(encoding="utf-8")
 
         ranks = parse_enum_variants(spinlock_text, "Rank")
@@ -158,7 +158,7 @@ class LockHierarchyFitnessTests(unittest.TestCase):
             )
 
         # Every PassiveRank variant must be documented in doc/LOCKING.md.
-        passive = parse_enum_variants(pushlock_text, "PassiveRank")
+        passive = parse_enum_variants(passive_rank_text, "PassiveRank")
         for name, val in passive:
             self.assertIn(
                 f"{name}({val})",
