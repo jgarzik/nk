@@ -152,9 +152,26 @@ def kvm_usable(arch=None):
     return arch is None or host_arch() == arch
 
 
-def check_require_kvm(arch, accel=None):
+MAX_KVM_OVERSUBSCRIBE = 8
+
+
+def scenario_uses_tcg(sc, host_cpus=None):
+    """True if `sc` must run under TCG rather than KVM.
+
+    Honors explicit `accel = "tcg"` and also falls back to TCG when a guest's
+    vCPU count exceeds `MAX_KVM_OVERSUBSCRIBE * host_cpus` (e.g. `x86_64-smp68`
+    on a 4-vCPU nested-KVM runner, where 17:1 vCPU oversubscription livelocks
+    OVMF MP-init).
+    """
+    if sc.get("accel") == "tcg":
+        return True
+    cpus = host_cpus if host_cpus is not None else (os.cpu_count() or 1)
+    return smp_of(sc) > MAX_KVM_OVERSUBSCRIBE * cpus
+
+
+def check_require_kvm(arch, force_tcg=False):
     """Fail fast when `REQUIRE_KVM=1` is set and KVM cannot be used."""
-    if not os.environ.get("REQUIRE_KVM") or accel == "tcg":
+    if not os.environ.get("REQUIRE_KVM") or force_tcg:
         return
     if not kvm_usable(arch):
         sys.exit(
@@ -163,12 +180,12 @@ def check_require_kvm(arch, accel=None):
         )
 
 
-def accel_summary(names, scenarios):
+def accel_summary(names, scenarios, host_cpus=None):
     """Short accelerator summary for tier output: `kvm`, `tcg`, or `kvm+tcg`."""
     used = set()
     for n in names:
         sc = scenarios[n]
-        if sc.get("accel") == "tcg":
+        if scenario_uses_tcg(sc, host_cpus=host_cpus):
             used.add("tcg")
         else:
             used.add("kvm" if kvm_usable(sc.get("arch", "x86_64")) else "tcg")
@@ -2501,9 +2518,10 @@ def run_scenario(name, sc, image=None, interactive=False, bless=False, instance=
 
     # A scenario repeated in one run gets a directory per repetition.
     directory = OUT / (name if instance is None else f"{name}.{instance}")
-    if sc.get("accel") == "tcg":
+    force_tcg = scenario_uses_tcg(sc)
+    if force_tcg:
         os.environ["NO_KVM"] = "1"
-    check_require_kvm(arch, sc.get("accel"))
+    check_require_kvm(arch, force_tcg=force_tcg)
     kill_stale(directory)
     shutil.rmtree(directory, ignore_errors=True)
     directory.mkdir(parents=True)
@@ -2919,7 +2937,8 @@ def run_tier(tier, scenarios, repeat=1, label=None, names=None):
     if not names:
         sys.exit(f"boot_test: no scenario in tier {tier!r}")
     for n in names:
-        check_require_kvm(scenarios[n].get("arch", "x86_64"), scenarios[n].get("accel"))
+        sc = scenarios[n]
+        check_require_kvm(sc.get("arch", "x86_64"), force_tcg=scenario_uses_tcg(sc))
     accel = accel_summary(names, scenarios)
     all_tcg = all(not kvm_usable(scenarios[n].get("arch", "x86_64")) for n in names)
     passes = tier_passes(

@@ -632,16 +632,22 @@ class AccelPolicy(unittest.TestCase):
         scs = {
             "x": {"arch": "x86_64"},
             "x_tcg": {"arch": "x86_64", "accel": "tcg"},
+            "x_smp68": {"arch": "x86_64", "smp": 68},
             "a": {"arch": "aarch64"},
         }
+        self.assertTrue(boot_test.scenario_uses_tcg(scs["x_tcg"], host_cpus=24))
+        self.assertFalse(boot_test.scenario_uses_tcg(scs["x_smp68"], host_cpus=24))
+        self.assertTrue(boot_test.scenario_uses_tcg(scs["x_smp68"], host_cpus=4))
         with mock.patch.object(boot_test, "kvm_usable", side_effect=lambda arch=None: arch == "x86_64"):
-            self.assertEqual(boot_test.accel_summary(["x"], scs), "kvm")
-            self.assertEqual(boot_test.accel_summary(["x_tcg"], scs), "tcg")
-            self.assertEqual(boot_test.accel_summary(["x", "x_tcg"], scs), "kvm+tcg")
-            self.assertEqual(boot_test.accel_summary(["a"], scs), "tcg")
+            self.assertEqual(boot_test.accel_summary(["x"], scs, host_cpus=4), "kvm")
+            self.assertEqual(boot_test.accel_summary(["x_tcg"], scs, host_cpus=4), "tcg")
+            self.assertEqual(boot_test.accel_summary(["x", "x_tcg"], scs, host_cpus=4), "kvm+tcg")
+            self.assertEqual(boot_test.accel_summary(["x", "x_smp68"], scs, host_cpus=4), "kvm+tcg")
+            self.assertEqual(boot_test.accel_summary(["x", "x_smp68"], scs, host_cpus=24), "kvm")
+            self.assertEqual(boot_test.accel_summary(["a"], scs, host_cpus=4), "tcg")
             with mock.patch.dict(os.environ, {"REQUIRE_KVM": "1"}, clear=False):
                 boot_test.check_require_kvm("x86_64")
-                boot_test.check_require_kvm("x86_64", accel="tcg")
+                boot_test.check_require_kvm("x86_64", force_tcg=True)
                 with self.assertRaises(SystemExit):
                     boot_test.check_require_kvm("aarch64")
 
