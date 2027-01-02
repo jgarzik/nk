@@ -1070,8 +1070,6 @@ pub(crate) fn flush_tlb_range_in(root: crate::lib::memory::Pa, va: u64, pages: u
         tlbi_asid_broadcast(asid);
         return;
     }
-    // SAFETY: orders prior page-table writes before inner-shareable TLBI.
-    unsafe { core::arch::asm!("dsb ishst", options(nostack)) };
     for page in 0..pages as u64 {
         let operand = crate::lib::memory::tlb_id::arm64_tlbi_va_operand(
             asid,

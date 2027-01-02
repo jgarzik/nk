@@ -320,16 +320,16 @@ pub(super) struct GenericCallState {
 /// RAII owner for a [`KeGenericCallDpc`] broadcast: keeps `state` and `dpcs`
 /// pinned in `drop_on_unwind`'s slot until every remote CPU has exited, then
 /// releases `GENERIC_CALL_ACTIVE`, lowers IRQL, and finally drops `_serial`.
-pub(super) struct GenericCallFrame<'a> {
+pub(super) struct GenericCallFrame {
     pub(super) state: GenericCallState,
     pub(super) dpcs: Box<[core::cell::UnsafeCell<MaybeUninit<KDPC>>]>,
     pub(super) old_irql: core::cell::Cell<Option<u8>>,
     /// Declared after `state`/`dpcs`/`old_irql` so `Drop` releases
     /// `GENERIC_CALL_LOCK` only after IRQL has been lowered below DISPATCH.
-    pub(super) _serial: Option<super::mutex::PassiveMutexGuard<'a, ()>>,
+    pub(super) _serial: Option<super::mutex::PassiveMutexGuard<()>>,
 }
 
-impl Drop for GenericCallFrame<'_> {
+impl Drop for GenericCallFrame {
     fn drop(&mut self) {
         if let Some(old_irql) = self.old_irql.take() {
             // Unwind path (normal return already cleared `old_irql` after

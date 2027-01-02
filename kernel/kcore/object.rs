@@ -377,11 +377,10 @@ impl ObjectLock {
                     // SAFETY: `self` is signalled and `TakeReason::Wcp` carries no thread pointer.
                     unsafe { self.take_object(TakeReason::Wcp) };
                 }
-                if let Some(hooks) = WCP_HOOKS.try_get() {
-                    // SAFETY: `wcp` was just unlinked and is owned by this waker until fired.
-                    unsafe { (hooks.set_wake_link)(wcp, woken.wcps) };
-                    woken.wcps = wcp;
-                }
+                let hooks = WCP_HOOKS.get();
+                // SAFETY: `wcp` was just unlinked and is owned by this waker until fired.
+                unsafe { (hooks.set_wake_link)(wcp, woken.wcps) };
+                woken.wcps = wcp;
                 continue;
             }
             // SAFETY: `self` holds `OBJECT_LOCK`; `block` is a live thread wait block.
@@ -610,7 +609,8 @@ impl Woken {
             unsafe { thread::make_ready(thread) };
         }
         let mut wcp = self.wcps;
-        if let Some(hooks) = WCP_HOOKS.try_get() {
+        if !wcp.is_null() {
+            let hooks = WCP_HOOKS.get();
             while !wcp.is_null() {
                 let cur = wcp;
                 // SAFETY: `cur` was unlinked and owns a reference transferred from `satisfy`.

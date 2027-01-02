@@ -327,9 +327,10 @@ pub(crate) fn set_kernel_timer_resolution(desired_100ns: u32, enable: bool) -> u
 
 /// Apply (`enable = true`) or release (`enable = false`) a per-process
 /// `NtSetTimerResolution` request stored in `owned`. Returns
-/// `Ok((prev_active, new_active))` or `Err(())` (`STATUS_TIMER_RESOLUTION_NOT_SET`)
-/// when releasing without an active request. Caller invokes
-/// [`nudge_clock_tightened`] after dropping any process lock if `enable`.
+/// `Ok((prev_active, new_active))` or `Err(ResolutionNotSet)`
+/// (`STATUS_TIMER_RESOLUTION_NOT_SET`) when releasing without an active
+/// request. Caller invokes [`nudge_clock_tightened`] after dropping any
+/// process lock if `enable`.
 pub(crate) fn update_process_timer_resolution(
     owned: &mut ProcessResolution,
     desired_100ns: u32,
@@ -448,13 +449,17 @@ pub(super) fn tick(_: u32) {
 pub(crate) fn start_cpu() {
     let _irq = arch::InterruptsOff::new();
     let cpu = super::pcr::current_processor() as usize;
-    let now = interrupt_time();
     let active = u64::from(active_resolution());
-    if let Some(slot) = ARMED_DEADLINE.get(cpu) {
-        slot.store(now.saturating_add(active).max(1), Ordering::Release);
-    }
     let ticks = delta_100ns_to_counter(active, CLOCK.get().frequency);
     arch::clock_start(ticks);
+    // Record the armed deadline from a fresh timestamp after `clock_start`
+    // (matching `arm_local_100ns`) so `ARMED_DEADLINE` is not skewed early.
+    if let Some(slot) = ARMED_DEADLINE.get(cpu) {
+        slot.store(
+            interrupt_time().saturating_add(active).max(1),
+            Ordering::Release,
+        );
+    }
 }
 
 /// Calibrate the counter, map the shared page and start the clock

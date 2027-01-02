@@ -3758,9 +3758,8 @@ unsafe fn switch_to(me: *mut Thread, next: *mut Thread) {
     // SAFETY: `next` is the live incoming thread.
     let new_proc =
         unsafe { object_field!(next, layout::APC_STATE_PROCESS, *mut core::ffi::c_void).read() };
-    if old_proc != new_proc
-        && let Some(hooks) = THREAD_HOOKS.try_get()
-    {
+    if old_proc != new_proc {
+        let hooks = THREAD_HOOKS.get();
         // SAFETY: `new_proc` is `next`'s live owning `Process`.
         let root = unsafe { (hooks.process_page_table_root)(new_proc) };
         // SAFETY: `root` is `new_proc`'s valid page-table root physical address.
@@ -4357,6 +4356,7 @@ pub(super) unsafe fn apply_priority(thread: *mut Thread, old: u8, new: u8) {
     // SeqCst: pairs with `enqueue`'s store(queued_on)/load(priority) Dekker.
     unsafe { priority_of(thread) }.store(new, Ordering::SeqCst);
     let on = thread_ref.queued_on.load(Ordering::SeqCst);
+    let mut was_queued = false;
     if on != 0 {
         let there = on as usize - 1;
         let mut should_reconsider = false;
@@ -4365,6 +4365,7 @@ pub(super) unsafe fn apply_priority(thread: *mut Thread, old: u8, new: u8) {
             // SAFETY: `thread` is live per contract; `ready` lock is held.
             // SeqCst: pairs with `dequeue`/`steal` clearing `queued_on` under `ready`.
             if unsafe { (*thread).queued_on.load(Ordering::SeqCst) } == on {
+                was_queued = true;
                 // SAFETY: `thread` is live and queued under `ready`.
                 let level = unsafe { *(*thread).queued_at.get(&ready) };
                 if level != new {
@@ -4383,25 +4384,28 @@ pub(super) unsafe fn apply_priority(thread: *mut Thread, old: u8, new: u8) {
         if should_reconsider {
             reconsider(there);
         }
-    } else if new < old {
-        if is_current {
+    }
+    if !was_queued {
+        if new < old {
+            if is_current {
+                let dispatcher = arch::percpu().dispatcher();
+                let mut ready = dispatcher.ready.lock();
+                dispatcher
+                    .running_state
+                    .set_release(&mut ready, pack_running_state(false, new));
+                drop(ready);
+                reconsider(pcr::current_processor() as usize);
+            } else if thread_ref.state_word.run_state() == RunState::Running {
+                // SAFETY: `thread` is live per contract.
+                reconsider(unsafe { next_processor(thread) }.load(Ordering::Acquire) as usize);
+            }
+        } else if is_current {
             let dispatcher = arch::percpu().dispatcher();
             let mut ready = dispatcher.ready.lock();
             dispatcher
                 .running_state
                 .set_release(&mut ready, pack_running_state(false, new));
-            drop(ready);
-            reconsider(pcr::current_processor() as usize);
-        } else if thread_ref.state_word.run_state() == RunState::Running {
-            // SAFETY: `thread` is live per contract.
-            reconsider(unsafe { next_processor(thread) }.load(Ordering::Relaxed) as usize);
         }
-    } else if is_current {
-        let dispatcher = arch::percpu().dispatcher();
-        let mut ready = dispatcher.ready.lock();
-        dispatcher
-            .running_state
-            .set_release(&mut ready, pack_running_state(false, new));
     }
 }
 

@@ -43,8 +43,10 @@ pub(crate) extern "C" fn ExAllocatePoolWithTag(
 /// allocate `number_of_bytes` of kernel pool memory, zeroed unless
 /// `POOL_FLAG_UNINITIALIZED` is set. Supports `POOL_FLAG_NON_PAGED`,
 /// `POOL_FLAG_NON_PAGED_EXECUTE` (`Prot::RWX`), `POOL_FLAG_PAGED`,
-/// `POOL_FLAG_USE_QUOTA`, `POOL_FLAG_SESSION`, `POOL_FLAG_CACHE_ALIGNED`
-/// (page/cache-line aligned), and `POOL_FLAG_RAISE_ON_FAILURE`.
+/// `POOL_FLAG_CACHE_ALIGNED` (page/cache-line aligned), and
+/// `POOL_FLAG_RAISE_ON_FAILURE`. Accepts `POOL_FLAG_USE_QUOTA` (NK does not
+/// charge per-process pool quota) and `POOL_FLAG_SESSION` (mapped onto global
+/// non-paged pool).
 #[allow(non_snake_case)]
 pub(crate) extern "C" fn ExAllocatePool2(
     flags: u64,

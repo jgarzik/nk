@@ -587,18 +587,25 @@ pub(super) fn map_view_in_system_space(
     let Some((max_size, initial_commit)) = view::section_info(section) else {
         return Err(STATUS_INVALID_PARAMETER);
     };
-    let aligned_offset = section_offset & !(PAGE_SIZE as u64 - 1);
-    if aligned_offset >= max_size {
+    if section_offset >= max_size {
         return Err(STATUS_INVALID_VIEW_SIZE);
     }
+    let aligned_offset = section_offset & !(PAGE_SIZE as u64 - 1);
+    let delta = section_offset - aligned_offset;
     let remaining = max_size - aligned_offset;
+    let Some(remaining_pages_bytes) = remaining.checked_next_multiple_of(PAGE_SIZE as u64) else {
+        return Err(STATUS_INVALID_VIEW_SIZE);
+    };
     let map_bytes = if req_size == 0 {
-        remaining
+        remaining_pages_bytes
     } else {
-        let Some(aligned) = req_size.checked_next_multiple_of(PAGE_SIZE as u64) else {
+        let Some(span) = req_size.checked_add(delta) else {
             return Err(STATUS_INVALID_VIEW_SIZE);
         };
-        if aligned > remaining {
+        let Some(aligned) = span.checked_next_multiple_of(PAGE_SIZE as u64) else {
+            return Err(STATUS_INVALID_VIEW_SIZE);
+        };
+        if aligned > remaining_pages_bytes {
             return Err(STATUS_INVALID_VIEW_SIZE);
         }
         aligned

@@ -8570,15 +8570,31 @@ fn mm_audit() -> Result<(), &'static str> {
             let _ = crate::memory::exports::MmUnmapViewInSystemSpace(base0);
         }
         let mut base1: *mut c_void = core::ptr::null_mut();
-        let mut sz1: usize = PAGE_SIZE;
+        let mut sz1: usize = PAGE_SIZE - 0x123;
         let mut off1: i64 = (PAGE_SIZE + 0x123) as i64;
-        // SAFETY: `sec_typed` is a live section; `off1` rounds down to PAGE_SIZE.
+        // SAFETY: `sec_typed` is a live section; `off1` rounds down to PAGE_SIZE
+        // and `sz1 + delta` rounds up to PAGE_SIZE within the 2-page section.
         let st_m1 = unsafe {
             crate::memory::exports::MmMapViewInSystemSpaceEx(
                 sec_typed,
                 &raw mut base1,
                 &raw mut sz1,
                 &raw mut off1,
+                0,
+            )
+        };
+        // Unaligned offset + full PAGE_SIZE exceeds the 2-page section once
+        // the sub-page offset delta is accounted for.
+        let mut ovf_base: *mut c_void = core::ptr::null_mut();
+        let mut ovf_sz: usize = PAGE_SIZE;
+        let mut ovf_off: i64 = (PAGE_SIZE + 0x123) as i64;
+        // SAFETY: valid kernel pointers; expected STATUS_INVALID_VIEW_SIZE.
+        let st_ovf = unsafe {
+            crate::memory::exports::MmMapViewInSystemSpaceEx(
+                sec_typed,
+                &raw mut ovf_base,
+                &raw mut ovf_sz,
+                &raw mut ovf_off,
                 0,
             )
         };
@@ -8603,6 +8619,7 @@ fn mm_audit() -> Result<(), &'static str> {
                 && sz1 == PAGE_SIZE
                 && off1 == PAGE_SIZE as i64
                 && got == PAGE1_MAGIC
+                && st_ovf == nk_ntabi::status::STATUS_INVALID_VIEW_SIZE
                 && st_bad == nk_ntabi::status::STATUS_INVALID_PARAMETER
         } else {
             false

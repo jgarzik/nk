@@ -109,8 +109,11 @@ struct ResolutionBucket {
 ///   floor to [`MAX_TIMER_RESOLUTION`] once all kernel requests are released.
 /// - `NtSetTimerResolution` owns at most one [`ProcessResolution`] per
 ///   process, cannot drop kernel or other processes' requests, returns
-///   `Err(())` (`STATUS_TIMER_RESOLUTION_NOT_SET`) on release when unset, and
-///   releases automatically on process exit.
+///   `Err(ResolutionNotSet)` (`STATUS_TIMER_RESOLUTION_NOT_SET`) on release
+///   when unset, and releases automatically on process exit.
+/// - Beyond `MAX_BUCKETS` distinct simultaneous resolutions, overflow tokens
+///   share a monotonic `overflow_min` floor that resets only once
+///   `overflow_refs` reaches 0 (conservative: never coarser than requested).
 pub struct TimerResolutionTable {
     kernel_refs: u32,
     kernel_min: u32,

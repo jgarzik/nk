@@ -525,6 +525,9 @@ class ShutdownNudge(unittest.TestCase):
             def __init__(self):
                 self.exited = False
 
+            def poll(self):
+                return 0 if self.exited else None
+
             def wait(self, timeout=None):
                 if self.exited:
                     return 0
@@ -542,12 +545,48 @@ class ShutdownNudge(unittest.TestCase):
         boot_test._wait_qemu_exit(proc, timeout=5.0, terminal_seen=ev, nudge=nudge, grace=0.05)
         self.assertEqual(len(nudges), 1)
 
+    def test_exit_during_nudge_at_deadline_does_not_raise_timeout(self):
+        import subprocess
+        import threading
+        import time
+
+        class LateExitProc:
+            args = ["qemu"]
+
+            def __init__(self):
+                self.exited = False
+
+            def poll(self):
+                return 0 if self.exited else None
+
+            def wait(self, timeout=None):
+                if self.exited:
+                    return 0
+                time.sleep(timeout)
+                raise subprocess.TimeoutExpired(self.args, timeout)
+
+        proc = LateExitProc()
+        ev = threading.Event()
+        ev.set()
+        nudged = []
+
+        def nudge():
+            nudged.append(1)
+            time.sleep(0.1)
+            proc.exited = True
+
+        boot_test._wait_qemu_exit(proc, timeout=0.6, terminal_seen=ev, nudge=nudge, grace=0.05)
+        self.assertEqual(len(nudged), 1)
+
     def test_genuinely_hung_guest_still_times_out(self):
         import subprocess
         import threading
 
         class HungProc:
             args = ["qemu"]
+
+            def poll(self):
+                return None
 
             def wait(self, timeout=None):
                 raise subprocess.TimeoutExpired(self.args, timeout)

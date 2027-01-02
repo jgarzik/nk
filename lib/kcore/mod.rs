@@ -422,18 +422,16 @@ pub enum PassiveRank {
     AtomTable = 30,
     /// PnP DeviceApi notification table (`pnp::devapi::NOTIFICATIONS`).
     DevApiNotify = 31,
-    /// Per-thread UTF-16 name buffer (`ke::thread::Thread::thread_name`).
-    ThreadName = 32,
     /// Cache manager per-`Scm` BCB/MBCB guarded mutex (`cc::Scm::bcb_lock`).
-    CcBcb = 33,
+    CcBcb = 32,
     /// FsRtl per-file context list (`fsrtl::context::PerFileControl`).
-    FsRtlContext = 34,
+    FsRtlContext = 33,
     /// Broadcast DPC serializer (`ke::dpc::GENERIC_CALL_LOCK`).
-    GenericCallDpc = 35,
+    GenericCallDpc = 34,
     /// UEFI firmware runtime call serializer (`hal::variables::FIRMWARE`).
-    Firmware = 36,
+    Firmware = 35,
     /// Kernel loader library table and VA quarantine state (`ldr::LOADER::state`).
-    LdrState = 37,
+    LdrState = 36,
 }
 
 impl PassiveRank {
@@ -470,7 +468,6 @@ impl PassiveRank {
         Self::ShadowTables,
         Self::AtomTable,
         Self::DevApiNotify,
-        Self::ThreadName,
         Self::CcBcb,
         Self::FsRtlContext,
         Self::GenericCallDpc,
@@ -487,7 +484,7 @@ impl PassiveRank {
 
 const _: () = {
     assert!(
-        PassiveRank::ALL.len() == 37,
+        PassiveRank::ALL.len() == 36,
         "PassiveRank::ALL must cover every variant"
     );
     let mut i = 0;

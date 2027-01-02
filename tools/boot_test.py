@@ -401,6 +401,8 @@ def _wait_qemu_exit(proc, timeout, terminal_seen=None, nudge=None, grace=3.0):
     while True:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
+            if proc.poll() is not None:
+                return
             raise subprocess.TimeoutExpired(proc.args, timeout)
         slice_s = min(remaining, 0.5)
         try:
