@@ -326,7 +326,10 @@ pub(crate) fn init(info: &'static BootInfo) -> Result<(), &'static str> {
             let slp_typ = crate::lib::acpi::s5_sleep_type(&dsdt)?;
             let regs = crate::lib::acpi::pm_registers(&fadt);
             Some(AcpiS5 {
-                pm1_cnt: [regs[3], regs[4]],
+                pm1_cnt: [
+                    regs[crate::lib::acpi::PM_REG_PM1A_CNT],
+                    regs[crate::lib::acpi::PM_REG_PM1B_CNT],
+                ],
                 slp_typ,
             })
         });

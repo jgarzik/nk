@@ -206,36 +206,45 @@ fn firmware_call<R>(call: impl FnOnce() -> R) -> R {
 /// PM1a/PM1b `_S5` sleep (`SLP_TYPx | SLP_EN`) if firmware offers none or
 /// `ResetSystem` returns, and finally halting.
 pub(crate) fn power_off_or_halt() -> ! {
-    if let Some(reset) = runtime_services().reset_system {
-        let do_reset = || {
-            firmware_call(|| {
-                // SAFETY: `reset` is the firmware's `ResetSystem` service, and
-                // `EfiResetShutdown` takes no pointer arguments.
-                unsafe { reset(RESET_SHUTDOWN, 0, 0, core::ptr::null()) }
-            });
-        };
-        if crate::kcore::irql::current() < crate::kcore::irql::DISPATCH_LEVEL
-            && !crate::kcore::pcr::current_thread().is_null()
-        {
-            crate::kcore::seh::drop_on_unwind(variables::lock_firmware(), |_| do_reset());
+    // Mask local interrupts so no clock tick or DPC races ACPI S5 `PM1a_CNT`
+    // writes or firmware `ResetSystem`. Do not broadcast an NMI via
+    // `stop_others()` here: outside `debug::bugcheck` (`STOPPING`), peer CPUs
+    // interpret an NMI as `0x80 NMI_HARDWARE_FAILURE`.
+    crate::arch::disable_interrupts();
+    if acpi_pm1_power_off() {
+        // If S5 soft-off does not cut power immediately (e.g. a hypervisor
+        // main-loop wakeup race or a board requiring firmware `ResetSystem`),
+        // re-assert `PM1a_CNT` once before falling back to UEFI `ResetSystem`.
+        if crate::kcore::time::frequency() != 0 {
+            crate::kcore::time::stall(20_000);
+            let _ = acpi_pm1_power_off();
+            crate::kcore::time::stall(50_000);
         } else {
-            do_reset();
+            crate::debug::halt()
         }
     }
-    acpi_pm1_power_off();
+    if let Some(reset) = runtime_services().reset_system {
+        firmware_call(|| {
+            // SAFETY: `reset` is the firmware's `ResetSystem` service, and
+            // `EfiResetShutdown` takes no pointer arguments.
+            unsafe { reset(RESET_SHUTDOWN, 0, 0, core::ptr::null()) }
+        });
+    }
     crate::debug::halt()
 }
 
 /// Attempt ACPI S5 soft-off by setting `SLP_TYPx | SLP_EN` via read-modify-write
 /// on the FADT `PM1a_CNT` (and `PM1b_CNT`) control register(s), preserving
-/// `SCI_EN` and other non-sleep control bits.
-fn acpi_pm1_power_off() {
+/// `SCI_EN` and other non-sleep control bits. Returns `true` if at least one
+/// PM1 control register was written.
+fn acpi_pm1_power_off() -> bool {
     const SLP_TYP_MASK: u16 = 0x7 << 10;
     const SLP_EN: u16 = 1 << 13;
     let Some(s5) = platform::acpi_s5() else {
-        return;
+        return false;
     };
     let (typa, typb) = s5.slp_typ;
+    let mut wrote = false;
     // pm1_cnt[0] = PM1a_CNT, pm1_cnt[1] = PM1b_CNT.
     for (idx, (reg, typ)) in [(s5.pm1_cnt[0], typa), (s5.pm1_cnt[1], typb)]
         .into_iter()
@@ -244,8 +253,10 @@ fn acpi_pm1_power_off() {
         if let Some(r) = reg {
             let sleep_bits = ((u16::from(typ) & 0x7) << 10) | SLP_EN;
             pm::write_s5_control(idx, r, SLP_TYP_MASK, sleep_bits);
+            wrote = true;
         }
     }
+    wrote
 }
 
 /// Reboot the machine through UEFI runtime services (`EfiResetCold`); halt if

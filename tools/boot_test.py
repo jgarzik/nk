@@ -338,31 +338,32 @@ def qmp(directory, commands):
     """Send QMP commands to the scenario's QEMU; return their results.
     Best effort: a QEMU too far gone to answer yields an error string."""
     results = []
+    dirfd = None
     try:
         with socket.socket(socket.AF_UNIX) as s:
             s.settimeout(5)
-            # A relative path keeps within the socket-name length limit.
-            cwd = os.getcwd()
-            os.chdir(directory)
-            try:
-                s.connect("qmp.sock")
-            finally:
-                os.chdir(cwd)
-            f = s.makefile("rw")
+            # Connect via `/proc/self/fd/<dirfd>/qmp.sock` so parallel threads
+            # never mutate process-wide CWD while staying under the 108-byte
+            # `sun_path` limit.
+            dirfd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+            s.connect(f"/proc/self/fd/{dirfd}/qmp.sock")
+            with s.makefile("rw") as f:
+                def reply():
+                    while True:
+                        msg = json.loads(f.readline())
+                        if "return" in msg or "error" in msg:
+                            return msg
 
-            def reply():
-                while True:
-                    msg = json.loads(f.readline())
-                    if "return" in msg or "error" in msg:
-                        return msg
-
-            json.loads(f.readline())  # greeting
-            for command in [{"execute": "qmp_capabilities"}] + commands:
-                f.write(json.dumps(command) + "\n")
-                f.flush()
-                results.append(reply())
+                json.loads(f.readline())  # greeting
+                for command in [{"execute": "qmp_capabilities"}] + commands:
+                    f.write(json.dumps(command) + "\n")
+                    f.flush()
+                    results.append(reply())
     except (OSError, ValueError) as e:
         results.append({"error": str(e)})
+    finally:
+        if dirfd is not None:
+            os.close(dirfd)
     return results[1:]
 
 
@@ -378,6 +379,45 @@ def hang_evidence(arch, directory):
     if arch == "x86_64":
         qmp(directory, [{"execute": "inject-nmi"}])
         time.sleep(1)
+
+
+def _wait_qemu_exit(proc, timeout, terminal_seen=None, nudge=None, grace=3.0):
+    """Wait for QEMU `proc` up to `timeout` seconds.
+
+    QEMU 10.2.x KVM can occasionally latch a guest ACPI S5 shutdown request
+    (`PM1a_CNT` write) while its main `ppoll()` loop sleeps indefinitely
+    without noticing `shutdown_requested`. Once the guest has emitted a
+    terminal marker (`terminal_seen`) and still has not exited after `grace`
+    seconds, issue a single read-only `nudge` (`query-status` over QMP) to
+    wake `main_loop_wait`. If the guest is genuinely hung, `query-status` does
+    not affect it and `proc.wait` still raises `TimeoutExpired`.
+    """
+    if terminal_seen is None or nudge is None:
+        proc.wait(timeout=timeout)
+        return
+    deadline = time.monotonic() + timeout
+    terminal_at = None
+    nudged = False
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise subprocess.TimeoutExpired(proc.args, timeout)
+        slice_s = min(remaining, 0.5)
+        try:
+            proc.wait(timeout=slice_s)
+            return
+        except subprocess.TimeoutExpired:
+            pass
+        if not nudged and terminal_seen.is_set():
+            now = time.monotonic()
+            if terminal_at is None:
+                terminal_at = now
+            elif now - terminal_at >= grace:
+                nudged = True
+                try:
+                    nudge()
+                except Exception:
+                    pass
 
 
 def kill_stale(directory):
@@ -1662,10 +1702,18 @@ def boot(arch, smp, directory, interactive, disk=None, usb=None, usb_kbd=False,
                 qmp_thread = threading.Thread(target=qmp_worker, daemon=True)
                 qmp_thread.start()
 
+            terminal_seen = threading.Event()
+
             def observe(line):
                 # Note when each clock mark arrives, by the host's clock.
                 if b"NK-CLOCK-MARK" in line:
                     marks.append(time.monotonic())
+                if (
+                    b"NK-TEST-COMPLETE" in line
+                    or b"BUGCHECK:" in line
+                    or b"NK-OS-BOOT exit=" in line
+                ):
+                    terminal_seen.set()
                 if net_peer in ("tcpip-peer", "winsock-peer") and NET_TCP_READY_MARKER in line:
                     net_ready_event.set()
                 if net_peer == "winsock-peer" and NET_TCP6_READY_MARKER in line:
@@ -1677,7 +1725,12 @@ def boot(arch, smp, directory, interactive, disk=None, usb=None, usb_kbd=False,
 
             tap = SerialTap(proc, directory, observe)
             try:
-                proc.wait(timeout=TIMEOUT)
+                _wait_qemu_exit(
+                    proc,
+                    TIMEOUT,
+                    terminal_seen=terminal_seen if not hotplug else None,
+                    nudge=lambda: qmp(directory, [{"execute": "query-status"}]),
+                )
             except subprocess.TimeoutExpired:
                 timed_out = TIMEOUT
                 print(f"  {directory.name}: {tap.pace()}")

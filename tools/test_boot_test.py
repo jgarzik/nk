@@ -514,5 +514,53 @@ class WinpeFlatHarness(unittest.TestCase):
                     self.assertEqual(boot_test.run_win10_ntfs_scenario("x86_64-win10-ntfs", sc, d), 1)
 
 
+class ShutdownNudge(unittest.TestCase):
+    def test_nudges_once_after_terminal_marker_and_grace(self):
+        import subprocess
+        import threading
+
+        class FakeProc:
+            args = ["qemu"]
+
+            def __init__(self):
+                self.exited = False
+
+            def wait(self, timeout=None):
+                if self.exited:
+                    return 0
+                raise subprocess.TimeoutExpired(self.args, timeout)
+
+        proc = FakeProc()
+        ev = threading.Event()
+        ev.set()
+        nudges = []
+
+        def nudge():
+            nudges.append(1)
+            proc.exited = True
+
+        boot_test._wait_qemu_exit(proc, timeout=5.0, terminal_seen=ev, nudge=nudge, grace=0.05)
+        self.assertEqual(len(nudges), 1)
+
+    def test_genuinely_hung_guest_still_times_out(self):
+        import subprocess
+        import threading
+
+        class HungProc:
+            args = ["qemu"]
+
+            def wait(self, timeout=None):
+                raise subprocess.TimeoutExpired(self.args, timeout)
+
+        ev = threading.Event()
+        ev.set()
+        nudges = []
+        with self.assertRaises(subprocess.TimeoutExpired):
+            boot_test._wait_qemu_exit(
+                HungProc(), timeout=0.6, terminal_seen=ev, nudge=lambda: nudges.append(1), grace=0.05
+            )
+        self.assertEqual(len(nudges), 1)
+
+
 if __name__ == "__main__":
     unittest.main()

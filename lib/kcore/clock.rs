@@ -27,15 +27,20 @@ const MAX_BUCKETS: usize = 32;
 
 /// Error returned by [`TimerResolutionTable::set_process`] when releasing a
 /// process that holds no active timer-resolution request
-/// (`STATUS_TIMER_RESOLUTION_NOT_SET`).
+/// (`STATUS_TIMER_RESOLUTION_NOT_SET`), carrying the active system resolution
+/// that Windows still writes to `*CurrentResolution` (`oracle/user/timer.txt`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ResolutionNotSet;
+pub struct ResolutionNotSet {
+    /// Active system timer resolution (100 ns units) to write to `*CurrentResolution`.
+    pub active: u32,
+}
 
 /// Opaque per-process timer-resolution ownership token stored on `Process`
 /// (`0` = no active request; `1..=MAX_TIMER_RESOLUTION` = exact bucket key;
-/// `u32::MAX` = overflow bucket ref). Guarantees one request per process and
-/// zero refcount leaks even if more than [`MAX_BUCKETS`] distinct resolutions
-/// are requested simultaneously.
+/// `OVERFLOW_BIT | res` = overflow bucket ref retaining its clamped resolution
+/// for exact rollback). Guarantees one request per process and zero refcount
+/// leaks even if more than [`MAX_BUCKETS`] distinct resolutions are requested
+/// simultaneously.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ProcessResolution(u32);
 
@@ -43,7 +48,7 @@ impl ProcessResolution {
     /// No active timer-resolution request owned by the process.
     pub const NONE: Self = Self(0);
 
-    const OVERFLOW: u32 = u32::MAX;
+    const OVERFLOW_BIT: u32 = 1 << 31;
 
     /// Whether the process currently owns an active timer-resolution request.
     #[inline]
@@ -51,10 +56,22 @@ impl ProcessResolution {
         self.0 != 0
     }
 
+    /// Clamped resolution requested by this process (for both exact and
+    /// overflow-bucket tokens), used when rolling back a write fault.
+    #[inline]
+    pub const fn requested_resolution(self) -> Option<u32> {
+        if self.0 != 0 {
+            Some(self.0 & !Self::OVERFLOW_BIT)
+        } else {
+            None
+        }
+    }
+
     /// Exact clamped resolution if tracked in a dedicated bucket (not overflow).
+    #[cfg(test)]
     #[inline]
     pub const fn exact_resolution(self) -> Option<u32> {
-        if self.0 != 0 && self.0 != Self::OVERFLOW {
+        if self.0 != 0 && (self.0 & Self::OVERFLOW_BIT) == 0 {
             Some(self.0)
         } else {
             None
@@ -165,7 +182,9 @@ impl TimerResolutionTable {
     ) -> Result<u32, ResolutionNotSet> {
         if !enable {
             if !owned.is_set() {
-                return Err(ResolutionNotSet);
+                return Err(ResolutionNotSet {
+                    active: self.active,
+                });
             }
             self.release_token(*owned);
             *owned = ProcessResolution::NONE;
@@ -173,7 +192,7 @@ impl TimerResolutionTable {
             return Ok(self.active);
         }
         let res = clamp_resolution(desired_100ns);
-        if owned.0 == res {
+        if owned.requested_resolution() == Some(res) {
             return Ok(self.active);
         }
         if owned.is_set() {
@@ -214,11 +233,11 @@ impl TimerResolutionTable {
         if res < self.overflow_min {
             self.overflow_min = res;
         }
-        ProcessResolution(ProcessResolution::OVERFLOW)
+        ProcessResolution(ProcessResolution::OVERFLOW_BIT | res)
     }
 
     fn release_token(&mut self, token: ProcessResolution) {
-        if token.0 == ProcessResolution::OVERFLOW {
+        if token.0 & ProcessResolution::OVERFLOW_BIT != 0 {
             if self.overflow_refs > 0 {
                 self.overflow_refs -= 1;
                 if self.overflow_refs == 0 {
@@ -364,17 +383,21 @@ mod tests {
         let mut p2 = ProcessResolution::NONE;
 
         assert_eq!(p1.exact_resolution(), None);
-        // Releasing without an active request returns Err (STATUS_TIMER_RESOLUTION_NOT_SET).
+        assert_eq!(p1.requested_resolution(), None);
+        // Releasing without an active request returns Err with active resolution
+        // (`STATUS_TIMER_RESOLUTION_NOT_SET` still writes `*CurrentResolution`).
         assert_eq!(
             tab.set_process(&mut p1, 10_000, false),
-            Err(ResolutionNotSet)
+            Err(ResolutionNotSet {
+                active: MAX_TIMER_RESOLUTION
+            })
         );
 
         // Kernel driver holds 1 ms; user process cannot drop it.
         assert_eq!(tab.set_kernel(10_000, true), 10_000);
         assert_eq!(
             tab.set_process(&mut p1, 10_000, false),
-            Err(ResolutionNotSet)
+            Err(ResolutionNotSet { active: 10_000 })
         );
         assert_eq!(tab.current(), 10_000);
 
@@ -401,6 +424,23 @@ mod tests {
             assert!(tab.set_process(p, desired, true).is_ok());
         }
         assert_eq!(procs[MAX_BUCKETS].exact_resolution(), None);
+        assert_eq!(
+            procs[MAX_BUCKETS].requested_resolution(),
+            Some(20_000 + (MAX_BUCKETS as u32) * 1_000)
+        );
+        // Overflow token retains its clamped resolution so rollback restores
+        // exact resolution after a write fault.
+        let saved_overflow = procs[MAX_BUCKETS];
+        assert_eq!(
+            tab.set_process(&mut procs[MAX_BUCKETS], 5_000, true),
+            Ok(5_000)
+        );
+        let prev_res = saved_overflow.requested_resolution().unwrap();
+        assert_eq!(
+            tab.set_process(&mut procs[MAX_BUCKETS], prev_res, true),
+            Ok(5_000)
+        );
+        assert_eq!(procs[MAX_BUCKETS].requested_resolution(), Some(prev_res));
         // A 37th process at 5_000 tightens overflow_min to 5_000.
         let mut p_fast = ProcessResolution::NONE;
         assert_eq!(tab.set_process(&mut p_fast, 5_000, true), Ok(5_000));

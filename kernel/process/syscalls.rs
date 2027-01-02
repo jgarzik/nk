@@ -1180,28 +1180,34 @@ pub(crate) fn set_timer_resolution(
             desired_time,
             enabling,
         ) {
-            Ok((prev, active)) => Ok((prev, active, old_token)),
-            Err(crate::lib::kcore::clock::ResolutionNotSet) => {
-                Err(nk_ntabi::nt_err!(STATUS_TIMER_RESOLUTION_NOT_SET))
-            }
+            Ok((prev, active)) => Ok(Ok((prev, active, old_token))),
+            Err(crate::lib::kcore::clock::ResolutionNotSet { active }) => Ok(Err(active)),
         }
     })
     .unwrap_or(Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER)))?;
 
-    let (prev, active, old_token) = res;
+    let (prev, active, old_token) = match res {
+        Ok(tuple) => tuple,
+        Err(active) => {
+            // Windows 10 19045.2006 (`oracle/user/timer.txt`) still writes
+            // `*CurrentResolution` when returning `STATUS_TIMER_RESOLUTION_NOT_SET`
+            // (and faults with `STATUS_ACCESS_VIOLATION` if unwritable).
+            current_time.write(active)?;
+            return Err(nk_ntabi::nt_err!(STATUS_TIMER_RESOLUTION_NOT_SET));
+        }
+    };
     if let Err(err) = current_time.write(active) {
         // Restore the process's prior timer-resolution ownership on write fault
-        // so a bad user pointer cannot leak or silently drop a request.
+        // so a bad user pointer cannot leak or silently drop a request
+        // (`oracle/user/timer.txt`).
         super::process::with_active_address_space(|proc| {
             let mut cfg = proc.config.lock();
-            if old_token.is_set() {
-                if let Some(prev_res) = old_token.exact_resolution() {
-                    let _restored = crate::kcore::time::update_process_timer_resolution(
-                        &mut cfg.timer_resolution,
-                        prev_res,
-                        true,
-                    );
-                }
+            if let Some(prev_res) = old_token.requested_resolution() {
+                let _restored = crate::kcore::time::update_process_timer_resolution(
+                    &mut cfg.timer_resolution,
+                    prev_res,
+                    true,
+                );
             } else {
                 crate::kcore::time::release_process_timer_resolution(&mut cfg.timer_resolution);
             }

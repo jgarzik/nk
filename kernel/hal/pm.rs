@@ -143,9 +143,11 @@ pub(super) fn write_s5_control(
     slp_typ_mask: u16,
     sleep_bits: u16,
 ) {
-    // In `crate::lib::acpi::pm_registers`, PM1a_CNT is block 1 and PM1b_CNT is
-    // block 4.
-    if let Some(&block_idx) = [1, 4].get(index)
+    if let Some(&block_idx) = [
+        crate::lib::acpi::PM_REG_PM1A_CNT,
+        crate::lib::acpi::PM_REG_PM1B_CNT,
+    ]
+    .get(index)
         && let Some(block) = BLOCKS.get(block_idx).and_then(|s| s.try_get())
         && block.length >= 2
     {

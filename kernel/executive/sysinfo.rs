@@ -1171,7 +1171,11 @@ pub(super) fn query_system_information_core(
             const ENTRY: usize = 48;
             let n = (smp::active_processor_count(0) as usize).max(1);
             let needed = n * ENTRY;
-            if staged.len() < ENTRY {
+            // Windows 10 19045.2006 (`oracle/user/timer.txt`) requires a
+            // non-zero multiple of 48 bytes; non-multiples (including 0, 47,
+            // 49, and 4096) fail with `STATUS_INFO_LENGTH_MISMATCH` and report
+            // `48 * active_cpus`.
+            if staged.len() < ENTRY || !staged.len().is_multiple_of(ENTRY) {
                 (
                     STATUS_INFO_LENGTH_MISMATCH,
                     u32::try_from(needed).unwrap_or(u32::MAX),

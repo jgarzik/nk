@@ -219,7 +219,10 @@ pub(crate) fn self_test() -> Result<usize, &'static str> {
     let before: Vec<u64> = (0..cpus)
         .map(|n| arch::percpu_of(n).map_or(0, |p| p.ticks()))
         .collect();
-    time::stall(250_000);
+    // Idle APs stretch up to 100 ms (bounded tickless idle); 350 ms gives
+    // >= 3 idle intervals so oversubscribed >64-CPU VMs reliably observe
+    // >= 2 ticks while still catching any broken AP clock.
+    time::stall(350_000);
     let me = super::pcr::current_processor() as usize;
     for (number, &was) in before.iter().enumerate() {
         let now = arch::percpu_of(number).map_or(0, |p| p.ticks());
