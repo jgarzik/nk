@@ -207,6 +207,43 @@ pub const fn cache_type(cache_type: u32) -> Option<crate::lib::memory::pt::Cache
     }
 }
 
+/// Return `true` if `protect` is a valid Win32 section protection (no
+/// `PAGE_GUARD` bit and a recognized base protection).
+pub const fn valid_section_protect(protect: u32) -> bool {
+    const PAGE_GUARD: u32 = 0x100;
+    (protect & PAGE_GUARD) == 0 && win32_to_mm(protect).is_some()
+}
+
+/// Strip execute permission from an `MM_PROT_*` code (used by
+/// `SEC_IMAGE_NO_EXECUTE` mappings).
+pub const fn strip_exec_prot(mm_prot: u8) -> u8 {
+    match mm_prot {
+        MM_PROT_EXECUTE_READ => MM_PROT_READONLY,
+        MM_PROT_EXECUTE_WRITECOPY => MM_PROT_WRITECOPY,
+        other => other,
+    }
+}
+
+/// Return `true` if `view_protect` is compatible with a section created with
+/// `section_protect`.
+pub const fn view_protect_compatible(section_protect: u32, view_protect: u32) -> bool {
+    let sec_exec = matches!(
+        section_protect & 0xFF,
+        PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY
+    );
+    let sec_write = matches!(
+        section_protect & 0xFF,
+        PAGE_READWRITE | PAGE_EXECUTE_READWRITE
+    );
+    match view_protect & 0xFF {
+        PAGE_NOACCESS | PAGE_READONLY | PAGE_WRITECOPY => true,
+        PAGE_READWRITE => sec_write,
+        PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_WRITECOPY => sec_exec,
+        PAGE_EXECUTE_READWRITE => sec_exec && sec_write,
+        _ => false,
+    }
+}
+
 /// Convert direct-write protection to copy-on-write (preserving `MM_PROT_GUARD`).
 pub const fn downgrade_mm_for_cow(mm_prot: u8) -> u8 {
     let guard = mm_prot & MM_PROT_GUARD;
@@ -426,5 +463,41 @@ mod tests {
             downgrade_mm_for_cow(MM_PROT_READONLY | MM_PROT_GUARD),
             MM_PROT_READONLY | MM_PROT_GUARD
         );
+
+        assert!(valid_section_protect(PAGE_READONLY));
+        assert!(valid_section_protect(PAGE_READWRITE));
+        assert!(!valid_section_protect(PAGE_READWRITE | 0x100));
+        assert!(!valid_section_protect(0));
+
+        assert_eq!(strip_exec_prot(MM_PROT_EXECUTE_READ), MM_PROT_READONLY);
+        assert_eq!(
+            strip_exec_prot(MM_PROT_EXECUTE_WRITECOPY),
+            MM_PROT_WRITECOPY
+        );
+        assert_eq!(strip_exec_prot(MM_PROT_READWRITE), MM_PROT_READWRITE);
+
+        assert!(view_protect_compatible(PAGE_READONLY, PAGE_NOACCESS));
+        assert!(view_protect_compatible(PAGE_READONLY, PAGE_READONLY));
+        assert!(view_protect_compatible(PAGE_READONLY, PAGE_WRITECOPY));
+        assert!(!view_protect_compatible(PAGE_READONLY, PAGE_READWRITE));
+        assert!(!view_protect_compatible(PAGE_READONLY, PAGE_EXECUTE_READ));
+        assert!(view_protect_compatible(PAGE_READWRITE, PAGE_READWRITE));
+        assert!(!view_protect_compatible(
+            PAGE_READWRITE,
+            PAGE_EXECUTE_READWRITE
+        ));
+        assert!(view_protect_compatible(
+            PAGE_EXECUTE_READ,
+            PAGE_EXECUTE_READ
+        ));
+        assert!(!view_protect_compatible(
+            PAGE_EXECUTE_READ,
+            PAGE_EXECUTE_READWRITE
+        ));
+        assert!(view_protect_compatible(
+            PAGE_EXECUTE_READWRITE,
+            PAGE_EXECUTE_READWRITE
+        ));
+        assert!(!view_protect_compatible(PAGE_EXECUTE_READWRITE, 0xFF));
     }
 }
