@@ -17,7 +17,7 @@ pub(super) use super::interrupt;
 use crate::lib::bootinfo::BootInfo;
 use crate::lib::kcore::clock::{
     MAX_TIMER_RESOLUTION, ProcessResolution, ResolutionNotSet, TimerResolutionTable,
-    next_deadline_100ns, rearm_earlier_delta_100ns,
+    enter_idle_stretch_delta_100ns, next_deadline_100ns, rearm_earlier_delta_100ns,
 };
 use crate::lib::kcore::{
     BootOnce, CachePadded, CounterScale, TICK_MULTIPLIER, TIME_INCREMENT, micros_to_counter,
@@ -123,6 +123,12 @@ static ACTIVE_RESOLUTION_100NS: AtomicU32 = AtomicU32::new(MAX_TIMER_RESOLUTION)
 // ATOMIC(protocol(Lock-Free Publication and Claims)): per-CPU currently armed local clock deadline (100 ns interrupt_time; 0 = clock not started)
 static ARMED_DEADLINE: [CachePadded<AtomicU64>; crate::hal::platform::MAX_CPUS] =
     [const { CachePadded::new(AtomicU64::new(0)) }; crate::hal::platform::MAX_CPUS];
+
+// ATOMIC(protocol(Lock-Free Publication and Claims)): per-CPU flag set once an idle period has stretched its clock deadline so spurious wake IRQs do not keep postponing ticks
+static IDLE_STRETCHED: [CachePadded<core::sync::atomic::AtomicBool>;
+    crate::hal::platform::MAX_CPUS] =
+    [const { CachePadded::new(core::sync::atomic::AtomicBool::new(false)) };
+        crate::hal::platform::MAX_CPUS];
 
 // SAFETY: `CLOCK_LOCK` is the singleton lock for `ClockLock`.
 unsafe impl crate::lib::kcore::LockRead<ClockLock> for super::spinlock::Guard<'_, ClockState> {}
@@ -379,16 +385,22 @@ pub(crate) fn enter_idle() {
     if !super::thread::clock_idle_stretch_allowed(cpu) {
         return;
     }
+    let already_stretched = IDLE_STRETCHED
+        .get(cpu)
+        .is_some_and(|s| s.load(Ordering::Acquire));
     let now = interrupt_time();
     let active = u64::from(active_resolution());
     let next_due = super::timer::next_due_local();
-    let delta = next_deadline_100ns(now, active, next_due, true);
-    let target = now.saturating_add(delta);
     let armed = ARMED_DEADLINE
         .get(cpu)
         .map_or(0, |s| s.load(Ordering::Acquire));
-    if armed != 0 && target > armed {
+    if let Some(delta) =
+        enter_idle_stretch_delta_100ns(now, active, next_due, armed, already_stretched)
+    {
         arm_local_100ns(cpu, delta, false);
+        if let Some(s) = IDLE_STRETCHED.get(cpu) {
+            s.store(true, Ordering::Release);
+        }
     }
 }
 
@@ -397,6 +409,10 @@ pub(crate) fn enter_idle() {
 pub(crate) fn exit_idle() {
     if CLOCK.try_get().is_none() {
         return;
+    }
+    let cpu = super::pcr::current_processor() as usize;
+    if let Some(s) = IDLE_STRETCHED.get(cpu) {
+        s.store(false, Ordering::Release);
     }
     let now = interrupt_time();
     let active = u64::from(active_resolution());
@@ -423,6 +439,9 @@ pub(super) fn tick(_: u32) {
     let rearm_now = interrupt_time();
     let delta = next_deadline_100ns(rearm_now, active, next_due, allow_idle);
     arm_local_100ns(cpu, delta, true);
+    if let Some(s) = IDLE_STRETCHED.get(cpu) {
+        s.store(allow_idle, Ordering::Release);
+    }
 }
 
 /// Start the one-shot clock interrupt on the processor running this code.

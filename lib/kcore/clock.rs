@@ -321,10 +321,12 @@ pub const fn next_deadline_100ns(
     }
 }
 
-/// Decide whether an newly inserted timer or tightened resolution with target
+/// Decide whether a newly inserted timer or tightened resolution with target
 /// deadline `target_due` requires pulling the local CPU's currently armed
-/// deadline (`armed_due`) forward. Returns `Some(delta_100ns)` when an earlier
-/// hardware re-arm is needed.
+/// deadline (`armed_due`) forward. Returns `Some(delta_100ns)` only when the
+/// clamped new deadline (`now + delta`) is strictly earlier than `armed_due`,
+/// guaranteeing monotonic pull-in (never pushing an already-imminent timer out
+/// to `now + MIN_DEADLINE_100NS`).
 #[inline]
 pub const fn rearm_earlier_delta_100ns(now: u64, target_due: u64, armed_due: u64) -> Option<u64> {
     if target_due >= armed_due {
@@ -336,7 +338,42 @@ pub const fn rearm_earlier_delta_100ns(now: u64, target_due: u64, armed_due: u64
     } else {
         rem
     };
+    if now.saturating_add(clamped) >= armed_due {
+        return None;
+    }
     Some(clamped)
+}
+
+/// Decide whether entering bounded tickless idle at `now` should stretch the
+/// local CPU's one-shot timer beyond `armed_due`.
+///
+/// Returns `None` if this idle period was already stretched (preventing
+/// periodic non-clock interrupts from repeatedly postponing the hardware timer),
+/// if `armed_due` is unset or already due, or if any local timer expires at or
+/// before `armed_due` (preventing `MIN_DEADLINE_100NS` clamping from pushing a
+/// short timer further into the future).
+#[inline]
+pub const fn enter_idle_stretch_delta_100ns(
+    now: u64,
+    active_period_100ns: u64,
+    next_timer_due: Option<u64>,
+    armed_due: u64,
+    already_stretched: bool,
+) -> Option<u64> {
+    if already_stretched || armed_due == 0 || armed_due <= now {
+        return None;
+    }
+    if let Some(due) = next_timer_due
+        && due <= armed_due
+    {
+        return None;
+    }
+    let delta = next_deadline_100ns(now, active_period_100ns, next_timer_due, true);
+    if now.saturating_add(delta) > armed_due {
+        Some(delta)
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]
@@ -504,6 +541,57 @@ mod tests {
         assert_eq!(
             rearm_earlier_delta_100ns(now, now - 100, armed),
             Some(MIN_DEADLINE_100NS)
+        );
+        // Never push an already-imminent deadline later via MIN_DEADLINE_100NS clamping.
+        let imminent = now + 200;
+        assert_eq!(rearm_earlier_delta_100ns(now, now + 100, imminent), None);
+        assert_eq!(rearm_earlier_delta_100ns(now, now - 50, imminent), None);
+    }
+
+    #[test]
+    fn enter_idle_stretch_never_postpones_timers_or_repeats() {
+        let now = 1_000_000;
+        let period = u64::from(MAX_TIMER_RESOLUTION);
+        // First transition from busy (15.625 ms armed) to idle with no timer -> stretch to 100 ms.
+        assert_eq!(
+            enter_idle_stretch_delta_100ns(now, period, None, now + period, false),
+            Some(MAX_IDLE_TICK_100NS)
+        );
+        // Repeated idle re-entry after a wake-up IRQ must NOT push the deadline forward again.
+        assert_eq!(
+            enter_idle_stretch_delta_100ns(
+                now + 50_000,
+                period,
+                None,
+                now + MAX_IDLE_TICK_100NS,
+                true
+            ),
+            None
+        );
+        // Short 100 us timer already armed (even with rem < MIN_DEADLINE_100NS) must NOT be pushed out.
+        let short_due = now + 800;
+        assert_eq!(
+            enter_idle_stretch_delta_100ns(now, period, Some(short_due), short_due, false),
+            None
+        );
+        // Overdue timer must NEVER be pushed forward.
+        assert_eq!(
+            enter_idle_stretch_delta_100ns(now, period, Some(now - 50), now + 500, false),
+            None
+        );
+        // Unset or past armed deadline -> no stretch.
+        assert_eq!(
+            enter_idle_stretch_delta_100ns(now, period, None, 0, false),
+            None
+        );
+        assert_eq!(
+            enter_idle_stretch_delta_100ns(now, period, None, now, false),
+            None
+        );
+        // Timer farther than current busy deadline -> stretch up to that timer (capped at 100 ms).
+        assert_eq!(
+            enter_idle_stretch_delta_100ns(now, period, Some(now + 400_000), now + period, false),
+            Some(400_000)
         );
     }
 }

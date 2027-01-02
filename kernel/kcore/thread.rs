@@ -4174,7 +4174,7 @@ unsafe fn publish_ready(thread: *mut Thread) {
         if processor == pcr::current_processor() as usize {
             arch::self_interrupt(arch::DPC.0);
         } else {
-            arch::ipi_send(processor);
+            arch::interrupt_processor(processor, arch::DPC.0);
         }
     }
     drop(_irql);
@@ -5341,9 +5341,11 @@ pub(crate) fn idle_loop() -> ! {
     }
 }
 
-/// Have processor `number` reconsider what it runs, at the end of an
-/// interrupt: its own DISPATCH-level one here, the interprocessor one
-/// there. Called at `DISPATCH_LEVEL`.
+/// Have processor `number` reconsider what it runs, at the end of a
+/// `DISPATCH_LEVEL` interrupt (`DPC`). Sending `DPC` rather than an
+/// `IPI_LEVEL` interrupt lets hardware coalesce redundant preemption requests
+/// while the target is already at `>= DISPATCH_LEVEL` and prevents priority-
+/// churn storms from starving remote `CLOCK_LEVEL` timer interrupts.
 fn reconsider(number: usize) {
     let Some(there) = arch::percpu_of(number) else {
         return;
@@ -5355,7 +5357,7 @@ fn reconsider(number: usize) {
     if number == pcr::current_processor() as usize {
         arch::self_interrupt(arch::DPC.0);
     } else {
-        arch::ipi_send(number);
+        arch::interrupt_processor(number, arch::DPC.0);
     }
 }
 
@@ -5398,6 +5400,7 @@ pub(super) unsafe fn apply_priority(thread: *mut Thread, old: u8, new: u8) {
     let on = thread_ref.queued_on.load(Ordering::SeqCst);
     if on != 0 {
         let there = on as usize - 1;
+        let mut should_reconsider = false;
         if let Some(dispatcher) = arch::percpu_of(there).map(|p| p.dispatcher()) {
             let mut ready = dispatcher.ready.lock();
             // SAFETY: `thread` is live per contract; `ready` lock is held.
@@ -5413,9 +5416,14 @@ pub(super) unsafe fn apply_priority(thread: *mut Thread, old: u8, new: u8) {
                     unsafe { ready.queues.insert(link_of!(thread), new, false) };
                     dispatcher.sync_ready_summary(&ready);
                 }
+                let (is_idle, running_prio) =
+                    unpack_running_state(dispatcher.running_state.get(&ready));
+                should_reconsider = is_idle || new > running_prio;
             }
         }
-        reconsider(there);
+        if should_reconsider {
+            reconsider(there);
+        }
     } else if new < old {
         if is_current {
             let dispatcher = arch::percpu().dispatcher();
@@ -5425,7 +5433,7 @@ pub(super) unsafe fn apply_priority(thread: *mut Thread, old: u8, new: u8) {
                 .set_release(&mut ready, pack_running_state(false, new));
             drop(ready);
             reconsider(pcr::current_processor() as usize);
-        } else {
+        } else if thread_ref.state_word.run_state() == RunState::Running {
             // SAFETY: `thread` is live per contract.
             reconsider(unsafe { next_processor(thread) }.load(Ordering::Relaxed) as usize);
         }
