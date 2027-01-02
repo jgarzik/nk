@@ -600,6 +600,51 @@ class ShutdownNudge(unittest.TestCase):
             )
         self.assertEqual(len(nudges), 1)
 
+    def test_winpe_qmp_shutdown_nudges_once(self):
+        class FakeProc:
+            def __init__(self):
+                self.exited = False
+
+            def poll(self):
+                return 0 if self.exited else None
+
+        class FakeSession:
+            def __init__(self, proc):
+                self.proc = proc
+                self.calls = []
+
+            def execute(self, cmd):
+                self.calls.append(cmd)
+                self.proc.exited = True
+
+        proc = FakeProc()
+        sess = FakeSession(proc)
+        boot_test._wait_qmp_shutdown(proc, sess, timeout_s=3.0, grace=0.05)
+        self.assertEqual(sess.calls, ["query-status"])
+        self.assertTrue(proc.exited)
+
+
+class AccelPolicy(unittest.TestCase):
+    def test_accel_summary_and_require_kvm(self):
+        import os
+        from unittest import mock
+
+        scs = {
+            "x": {"arch": "x86_64"},
+            "x_tcg": {"arch": "x86_64", "accel": "tcg"},
+            "a": {"arch": "aarch64"},
+        }
+        with mock.patch.object(boot_test, "kvm_usable", side_effect=lambda arch=None: arch == "x86_64"):
+            self.assertEqual(boot_test.accel_summary(["x"], scs), "kvm")
+            self.assertEqual(boot_test.accel_summary(["x_tcg"], scs), "tcg")
+            self.assertEqual(boot_test.accel_summary(["x", "x_tcg"], scs), "kvm+tcg")
+            self.assertEqual(boot_test.accel_summary(["a"], scs), "tcg")
+            with mock.patch.dict(os.environ, {"REQUIRE_KVM": "1"}, clear=False):
+                boot_test.check_require_kvm("x86_64")
+                boot_test.check_require_kvm("x86_64", accel="tcg")
+                with self.assertRaises(SystemExit):
+                    boot_test.check_require_kvm("aarch64")
+
 
 if __name__ == "__main__":
     unittest.main()

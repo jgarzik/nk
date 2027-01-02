@@ -52,9 +52,9 @@ before the boot and compared after it with what the scenario's
 `disk_expect` allows (tools/datadisk.py).
 
 Environment: BOOT_TEST_TIMEOUT (seconds, default 120), QEMU_SMP, QEMU_MEM,
-NO_KVM=1 (emulate x86-64 too), JOBS (parallel boots in a tier), KEEP=1
-(keep every scenario directory), QEMU_LOG_DIR (default target/qemu),
-GATE_BASE (above).
+NO_KVM=1 (emulate x86-64 too), REQUIRE_KVM=1 (fail instead of falling back
+to TCG), JOBS (parallel boots in a tier), KEEP=1 (keep every scenario
+directory), QEMU_LOG_DIR (default target/qemu), GATE_BASE (above).
 """
 
 import concurrent.futures
@@ -150,6 +150,31 @@ def kvm_usable(arch=None):
     if not os.access("/dev/kvm", os.R_OK | os.W_OK) or os.environ.get("NO_KVM"):
         return False
     return arch is None or host_arch() == arch
+
+
+def check_require_kvm(arch, accel=None):
+    """Fail fast when `REQUIRE_KVM=1` is set and KVM cannot be used."""
+    if not os.environ.get("REQUIRE_KVM") or accel == "tcg":
+        return
+    if not kvm_usable(arch):
+        sys.exit(
+            f"boot_test: REQUIRE_KVM=1 set for {arch} on host {host_arch()}, "
+            f"but /dev/kvm is not readable+writable (or NO_KVM is set)"
+        )
+
+
+def accel_summary(names, scenarios):
+    """Short accelerator summary for tier output: `kvm`, `tcg`, or `kvm+tcg`."""
+    used = set()
+    for n in names:
+        sc = scenarios[n]
+        if sc.get("accel") == "tcg":
+            used.add("tcg")
+        else:
+            used.add("kvm" if kvm_usable(sc.get("arch", "x86_64")) else "tcg")
+    if used == {"kvm", "tcg"}:
+        return "kvm+tcg"
+    return next(iter(used), "tcg")
 
 
 def smp_of(sc):
@@ -420,6 +445,26 @@ def _wait_qemu_exit(proc, timeout, terminal_seen=None, nudge=None, grace=3.0):
                     nudge()
                 except Exception:
                     pass
+
+
+def _wait_qmp_shutdown(proc, session, timeout_s, grace=2.0):
+    """Wait up to `timeout_s` for QEMU to exit after a guest shutdown command.
+
+    QEMU 10.2.x KVM can occasionally latch a guest ACPI S5 power-off without
+    waking its main loop while an idle QMP client is connected; send one
+    harmless `query-status` nudge after `grace` seconds if QEMU is still up.
+    """
+    start = time.monotonic()
+    deadline = start + timeout_s
+    nudged = False
+    while proc.poll() is None and time.monotonic() < deadline:
+        if not nudged and (time.monotonic() - start) >= grace:
+            nudged = True
+            try:
+                session.execute("query-status")
+            except Exception:
+                pass
+        time.sleep(0.25)
 
 
 def kill_stale(directory):
@@ -1932,9 +1977,7 @@ def run_winpe_flat_scenario(name, sc, directory, interactive=False):
                         session.execute("screendump", {"filename": str(frame_ppm.resolve())})
                         _qmp_type_ascii(session, "wpeutil shutdown\n")
                         # Wait for clean shutdown (flushes fastfat), else cleanly quit QEMU.
-                        shut_deadline = time.monotonic() + 15.0 * tcg_scale
-                        while proc.poll() is None and time.monotonic() < shut_deadline:
-                            time.sleep(0.25)
+                        _wait_qmp_shutdown(proc, session, 15.0 * tcg_scale)
                     if proc.poll() is None:
                         try:
                             session.execute("quit")
@@ -2190,9 +2233,7 @@ def run_winpe_wim_scenario(name, sc, directory, interactive=False):
                     if sleep_while_alive(5.0):
                         session.execute("screendump", {"filename": str(frame_ppm.resolve())})
                         _qmp_type_ascii(session, "wpeutil shutdown\n")
-                        shut_deadline = time.monotonic() + 20.0 * tcg_scale
-                        while proc.poll() is None and time.monotonic() < shut_deadline:
-                            time.sleep(0.25)
+                        _wait_qmp_shutdown(proc, session, 20.0 * tcg_scale)
                     if proc.poll() is None:
                         host_errors.append("WinPE WIM did not power off after wpeutil shutdown")
                         try:
@@ -2462,6 +2503,7 @@ def run_scenario(name, sc, image=None, interactive=False, bless=False, instance=
     directory = OUT / (name if instance is None else f"{name}.{instance}")
     if sc.get("accel") == "tcg":
         os.environ["NO_KVM"] = "1"
+    check_require_kvm(arch, sc.get("accel"))
     kill_stale(directory)
     shutil.rmtree(directory, ignore_errors=True)
     directory.mkdir(parents=True)
@@ -2834,7 +2876,7 @@ def run_gate(gate, scenarios, shard=None):
         idx, cnt = shard
         names = shard_names(names, idx, cnt, scenarios)
         label = f"{label} shard {idx}/{cnt}"
-        print(f"{label}: {len(names)} scenarios")
+        print(f"{label}: {len(names)} scenarios (accel={accel_summary(names, scenarios)})")
     return run_tier("gate", scenarios, label=label, names=names)
 
 
@@ -2876,6 +2918,9 @@ def run_tier(tier, scenarios, repeat=1, label=None, names=None):
         names = [n for n, sc in scenarios.items() if sc.get("tier") == tier]
     if not names:
         sys.exit(f"boot_test: no scenario in tier {tier!r}")
+    for n in names:
+        check_require_kvm(scenarios[n].get("arch", "x86_64"), scenarios[n].get("accel"))
+    accel = accel_summary(names, scenarios)
     all_tcg = all(not kvm_usable(scenarios[n].get("arch", "x86_64")) for n in names)
     passes = tier_passes(
         names, scenarios, os.cpu_count() or 1, repeat, all_tcg, os.environ.get("JOBS"))
@@ -2933,9 +2978,9 @@ def run_tier(tier, scenarios, repeat=1, label=None, names=None):
         print(f"{label}: FAILED {len(failed)} of {len(runs)} boots ({', '.join(failed)})")
         return 1
     if repeat == 1:
-        print(f"{label}: {len(names)} scenarios passed")
+        print(f"{label}: {len(names)} scenarios passed (accel={accel})")
     else:
-        print(f"{label}: {len(runs)} boots passed ({len(names)} scenarios, {repeat} times each)")
+        print(f"{label}: {len(runs)} boots passed ({len(names)} scenarios, {repeat} times each, accel={accel})")
     if degraded_boots:
         print(f"DEGRADED: {degraded_boots} boot(s) ran with missing fixtures")
     return 0

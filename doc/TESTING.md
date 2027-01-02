@@ -131,7 +131,7 @@ Built-in diagnostic command-line flags for stuck or failing boots:
   `ex-owner-stack:`).
 
 Harness knobs: `BOOT_TEST_TIMEOUT`, `QEMU_SMP`, `QEMU_MEM`, `NO_KVM=1`,
-`JOBS`, `KEEP=1`. Run one scenario with
+`REQUIRE_KVM=1`, `JOBS`, `KEEP=1`. Run one scenario with
 `python3 tools/boot_test.py <scenario>`.
 
 ## Fixtures, oracle, mutants, and unwind checks
