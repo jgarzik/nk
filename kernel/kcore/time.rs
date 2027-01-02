@@ -245,22 +245,28 @@ fn delta_100ns_to_counter(delta_100ns: u64, frequency: u64) -> u64 {
     u64::try_from(ticks).unwrap_or(u64::MAX).max(1)
 }
 
-/// Program the local processor's one-shot clock timer for `delta_100ns` from
-/// `now`, recording the armed deadline in [`ARMED_DEADLINE`]. Caller must
-/// execute with local hardware interrupts masked (or inside the clock ISR).
+/// Program the local processor's one-shot clock timer for `delta_100ns`,
+/// recording a conservative `>= actual_hw_deadline` timestamp in
+/// [`ARMED_DEADLINE`] so [`rearm_earlier`] never skips a needed pull-in.
+/// Caller must execute with local hardware interrupts masked (or inside the
+/// clock ISR).
 #[inline]
-fn arm_local_100ns(cpu: usize, now: u64, delta_100ns: u64, from_tick_isr: bool) {
+fn arm_local_100ns(cpu: usize, delta_100ns: u64, from_tick_isr: bool) {
     let Some(cfg) = CLOCK.try_get() else {
         return;
     };
-    if let Some(slot) = ARMED_DEADLINE.get(cpu) {
-        slot.store(now.saturating_add(delta_100ns).max(1), Ordering::Release);
-    }
     let ticks = delta_100ns_to_counter(delta_100ns, cfg.frequency);
     if from_tick_isr {
         arch::clock_next(ticks);
     } else {
         arch::clock_arm_delta(ticks);
+    }
+    if let Some(slot) = ARMED_DEADLINE.get(cpu) {
+        let armed_now = interrupt_time();
+        slot.store(
+            armed_now.saturating_add(delta_100ns).max(1),
+            Ordering::Release,
+        );
     }
 }
 
@@ -358,7 +364,7 @@ pub(crate) fn rearm_earlier(target_due: u64) {
     }
     let now = interrupt_time();
     if let Some(delta) = rearm_earlier_delta_100ns(now, target_due, armed) {
-        arm_local_100ns(cpu, now, delta, false);
+        arm_local_100ns(cpu, delta, false);
     }
 }
 
@@ -382,7 +388,7 @@ pub(crate) fn enter_idle() {
         .get(cpu)
         .map_or(0, |s| s.load(Ordering::Acquire));
     if armed != 0 && target > armed {
-        arm_local_100ns(cpu, now, delta, false);
+        arm_local_100ns(cpu, delta, false);
     }
 }
 
@@ -411,8 +417,12 @@ pub(super) fn tick(_: u32) {
     let allow_idle = super::thread::clock_idle_stretch_allowed(cpu);
     let next_due = super::timer::next_due_local();
     let active = u64::from(active_resolution());
-    let delta = next_deadline_100ns(now, active, next_due, allow_idle);
-    arm_local_100ns(cpu, now, delta, true);
+    // Re-sample interrupt time after `timer::tick`, `thread::tick`, and
+    // `update()` so the next one-shot deadline and `ARMED_DEADLINE` stay
+    // synchronized with the hardware counter even under slow emulation.
+    let rearm_now = interrupt_time();
+    let delta = next_deadline_100ns(rearm_now, active, next_due, allow_idle);
+    arm_local_100ns(cpu, delta, true);
 }
 
 /// Start the one-shot clock interrupt on the processor running this code.

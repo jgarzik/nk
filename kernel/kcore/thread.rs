@@ -1104,15 +1104,20 @@ impl Thread {
         }
     }
 
-    /// Temporarily boost a dynamic-band thread (`base in 1..=15`) up to at least
-    /// `target.min(15)`.
-    pub(crate) fn boost_to_floor(&self, target: u8) {
+    /// Temporarily boost a still-queued dynamic-band thread (`base in 1..=15`)
+    /// up to at least `target.min(15)` (anti-starvation balance-set boost).
+    fn boost_to_floor_if_queued(&self, target: u8) {
         let floor = target.min(15);
         if floor <= 1 || self.idle {
             return;
         }
         let thread = core::ptr::from_ref(self).cast_mut();
         let _lock = self.lock_object();
+        // Verify the thread did not already leave the ready queue between
+        // dropping `dispatcher.ready` and acquiring its `ObjectLock`.
+        if self.queued_on.load(Ordering::Acquire) == 0 {
+            return;
+        }
         let old = self.priority();
         let base = self.base_priority();
         if base == 0 || base >= 16 || old >= floor {
@@ -4388,7 +4393,7 @@ fn age_starved_ready(dispatcher: &Dispatcher) {
         })
     };
     if let Some(tref) = candidate {
-        tref.boost_to_floor(15);
+        tref.boost_to_floor_if_queued(15);
     }
 }
 

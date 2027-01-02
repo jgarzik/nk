@@ -217,7 +217,7 @@ static ARENA_BASES: [AtomicUsize; MAX_DIR_ARENAS] = [const { AtomicUsize::new(0)
 static ARENA_SHARDS: [AtomicU8; MAX_DIR_ARENAS] = [const { AtomicU8::new(0) }; MAX_DIR_ARENAS];
 
 fn register_arena(base: usize, shard_idx: usize) {
-    let slot = ARENA_CLAIM.fetch_add(1, Ordering::Relaxed);
+    let slot = ARENA_CLAIM.fetch_add(1, Ordering::Release);
     if slot < MAX_DIR_ARENAS {
         ARENA_SHARDS[slot].store(u8::try_from(shard_idx).unwrap_or(0), Ordering::Relaxed);
         ARENA_BASES[slot].store(base, Ordering::Release);
