@@ -8479,6 +8479,9 @@ fn mm_audit() -> Result<(), &'static str> {
         const POOL_FLAG_SESSION: u64 = 0x4;
         const POOL_FLAG_CACHE_ALIGNED: u64 = 0x8;
         const POOL_FLAG_PAGED: u64 = 0x100;
+        const POOL_FLAG_SPECIAL_POOL: u64 = 1u64 << 32;
+        const UNKNOWN_REQUIRED_FLAG: u64 = 1u64 << 20;
+        const NON_PAGED_POOL_NX_CACHE_ALIGNED: u32 = 516;
         let aligned_nx = ExAllocatePool2(POOL_FLAG_NON_PAGED | POOL_FLAG_CACHE_ALIGNED, 40, ETAG);
         let aligned_x = ExAllocatePool2(
             POOL_FLAG_NON_PAGED_EXECUTE | POOL_FLAG_CACHE_ALIGNED,
@@ -8490,26 +8493,47 @@ fn mm_audit() -> Result<(), &'static str> {
             48,
             ETAG,
         );
-        if aligned_nx.is_null() || aligned_x.is_null() || sess_q.is_null() {
+        // Optional high-32 flags must be ignored rather than failing or
+        // bugchecking; unknown low-32 required flags must return null.
+        let opt_ok = ExAllocatePool2(POOL_FLAG_NON_PAGED | POOL_FLAG_SPECIAL_POOL, 40, ETAG);
+        let bad_req = ExAllocatePool2(POOL_FLAG_NON_PAGED | UNKNOWN_REQUIRED_FLAG, 40, ETAG);
+        let legacy_ca = crate::memory::exports::ExAllocatePoolWithTag(
+            NON_PAGED_POOL_NX_CACHE_ALIGNED,
+            128,
+            ETAG,
+        );
+        let quota_ca = crate::memory::exports::ExAllocatePoolWithQuotaTag(
+            NON_PAGED_POOL_NX_CACHE_ALIGNED | 0x8, // POOL_QUOTA_FAIL_INSTEAD_OF_RAISE
+            128,
+            ETAG,
+        );
+        if aligned_nx.is_null()
+            || aligned_x.is_null()
+            || sess_q.is_null()
+            || opt_ok.is_null()
+            || !bad_req.is_null()
+            || legacy_ca.is_null()
+            || quota_ca.is_null()
+        {
             // SAFETY: free any non-null allocations before failing.
             unsafe {
-                if !aligned_nx.is_null() {
-                    ExFreePoolWithTag(aligned_nx, ETAG);
-                }
-                if !aligned_x.is_null() {
-                    ExFreePoolWithTag(aligned_x, ETAG);
-                }
-                if !sess_q.is_null() {
-                    ExFreePoolWithTag(sess_q, ETAG);
+                for p in [
+                    aligned_nx, aligned_x, sess_q, opt_ok, bad_req, legacy_ca, quota_ca,
+                ] {
+                    if !p.is_null() {
+                        ExFreePoolWithTag(p, ETAG);
+                    }
                 }
             }
-            return Err("mm-audit: ExAllocatePool2 cache-aligned/session/quota alloc failed");
+            return Err("mm-audit: ExAllocatePool2/cache-aligned pool flags check failed");
         }
         let mut qch = 1u8;
         // SAFETY: `aligned_nx` is a live pool block and `qch` is writable.
         let bsz = unsafe { crate::memory::exports::ExQueryPoolBlockSize(aligned_nx, &raw mut qch) };
         let aligned_ok = aligned_nx.addr().is_multiple_of(64)
             && aligned_x.addr().is_multiple_of(64)
+            && legacy_ca.addr().is_multiple_of(64)
+            && quota_ca.addr().is_multiple_of(64)
             && bsz == 40
             && qch == 0
             && map::lookup_prot(aligned_x.addr() as u64).is_some_and(|(_, p)| p.write && p.exec);
@@ -8518,6 +8542,9 @@ fn mm_audit() -> Result<(), &'static str> {
             ExFreePoolWithTag(aligned_nx, ETAG);
             ExFreePoolWithTag(aligned_x, ETAG);
             ExFreePoolWithTag(sess_q, ETAG);
+            ExFreePoolWithTag(opt_ok, ETAG);
+            ExFreePoolWithTag(legacy_ca, ETAG);
+            ExFreePoolWithTag(quota_ca, ETAG);
         }
         if !aligned_ok {
             return Err("mm-audit: ExAllocatePool2 cache-aligned/exec invariants failed");

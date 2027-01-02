@@ -207,6 +207,12 @@ fn firmware_call<R>(call: impl FnOnce() -> R) -> R {
 /// if no S5 control register is present or S5 does not cut power, and finally
 /// halting.
 pub(crate) fn power_off_or_halt() -> ! {
+    // Wait for any in-flight UEFI variable service call to finish before
+    // cutting power via ACPI S5 or entering `ResetSystem`. Keep the lock-free
+    // path for bugcheck (`>= DISPATCH_LEVEL`) and early boot.
+    let _fw = (crate::kcore::irql::current() < crate::kcore::irql::DISPATCH_LEVEL
+        && !crate::kcore::pcr::current_thread().is_null())
+    .then(variables::lock_firmware);
     // Mask local interrupts so no clock tick or DPC races ACPI S5 `PM1a_CNT`
     // writes or firmware `ResetSystem`. Do not broadcast an NMI via
     // `stop_others()` here: outside `debug::bugcheck` (`STOPPING`), peer CPUs

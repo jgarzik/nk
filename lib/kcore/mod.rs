@@ -346,7 +346,6 @@ pub enum PassiveViolation {
     TooDeep,
 }
 
-/// Per-thread stack of ranked passive locks (`ex::pushlock::PushLock`).
 /// Mandatory passive-lock acquisition rank for all kernel-internal sleeping
 /// locks (`PushLock`, `RankedMutex`, `RankedGuardedMutex`, and
 /// `kcore::mutex::PassiveMutex`; see `doc/LOCKING.md`).
@@ -505,6 +504,8 @@ const _: () = {
     }
 };
 
+/// Per-thread stack of ranked passive locks (`ex::pushlock::PushLock`,
+/// `kcore::mutex::PassiveMutex`).
 ///
 /// Locks must be acquired in non-decreasing rank order; two locks of the same
 /// rank may nest only in strictly ascending address order (e.g., cross-process

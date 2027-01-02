@@ -620,6 +620,14 @@ pub(super) const fn is_exec_pool_type(pool_type: u32) -> bool {
     (pool_type & 0x200) == 0 && (pool_type & 1) == 0
 }
 
+/// True iff WDK `POOL_TYPE` requests cache-line alignment (bit 2, e.g.
+/// `NonPagedPoolCacheAligned` = 4, `PagedPoolCacheAligned` = 5,
+/// `NonPagedPoolNxCacheAligned` = 516).
+#[inline]
+pub(super) const fn is_cache_aligned_pool_type(pool_type: u32) -> bool {
+    (pool_type & 4) != 0
+}
+
 fn alloc_exec_large(size: usize, tag: u32) -> *mut u8 {
     use crate::lib::memory::pt::Prot;
     let pages = size.div_ceil(PAGE_SIZE);
@@ -1106,7 +1114,10 @@ pub(crate) fn alloc_with_tag(
 ) -> *mut core::ffi::c_void {
     // Windows gives a zero-byte request a minimal block, not null.
     let len = number_of_bytes.max(1);
-    let block = if is_exec_pool_type(pool_type) {
+    let exec = is_exec_pool_type(pool_type);
+    let block = if is_cache_aligned_pool_type(pool_type) {
+        alloc_cache_aligned(len, tag, exec)
+    } else if exec {
         alloc_exec(len, tag)
     } else {
         alloc(len, tag)

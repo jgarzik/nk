@@ -1486,6 +1486,39 @@ mod embedded_tests {
         if WRONG.load(Ordering::Relaxed) != 0 {
             return Err("a wait returned the wrong status");
         }
+        // Verify `KeReleaseSemaphore` applies a non-zero priority `increment`
+        // boost to a waking waiter.
+        static BOOST_READY: AtomicBool = AtomicBool::new(false);
+        static BOOST_PRIO: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+        fn boost_waiter(_: usize) {
+            BOOST_READY.store(true, Ordering::Release);
+            // SAFETY: static initialized semaphore.
+            if unsafe { wait(Some(SEMAPHORE.ptr().cast()), None) } == STATUS_SUCCESS {
+                BOOST_PRIO.store(thread::current_priority(), Ordering::Release);
+            }
+        }
+        const BOOST: u8 = 3;
+        BOOST_READY.store(false, Ordering::Release);
+        BOOST_PRIO.store(0, Ordering::Release);
+        // SAFETY: static storage, no active waiters after `settle(before)`.
+        unsafe { crate::kcore::exports::KeInitializeSemaphore(sem, 0, 4) };
+        let waiter = thread::create(boost_waiter, 0, thread::NORMAL_PRIORITY, thread::ANYWHERE)?;
+        let wait_deadline = time::interrupt_time() + 10_000_000;
+        while (!BOOST_READY.load(Ordering::Acquire)
+            // SAFETY: `waiter` cannot exit until `sem` is released below.
+            || unsafe { (*waiter).state_word().run_state() }
+                != crate::lib::kcore::thread_state::RunState::Waiting)
+            && time::interrupt_time() < wait_deadline
+        {
+            thread::yield_now();
+        }
+        // SAFETY: static initialized semaphore.
+        unsafe { crate::kcore::exports::KeReleaseSemaphore(sem, i32::from(BOOST), 1, 0) };
+        settle(before);
+        let expected_prio = thread::NORMAL_PRIORITY + BOOST;
+        if BOOST_PRIO.load(Ordering::Acquire) < expected_prio {
+            return Err("KeReleaseSemaphore did not apply priority boost to woken waiter");
+        }
         Ok(taken)
     }
 

@@ -275,22 +275,25 @@ impl Thread {
             .load(Ordering::Acquire)
     }
 
-    /// Persist `ThreadNameInformation` on this thread.
+    /// Persist `ThreadNameInformation` on this thread without allocating.
     #[inline]
     pub(crate) fn set_name(&self, name: alloc::vec::Vec<u16>) {
-        let next = (!name.is_empty()).then(|| alloc::sync::Arc::<[u16]>::from(name));
         let prev = {
             let mut slot = self.thread_name.lock();
-            core::mem::replace(&mut *slot, next)
+            core::mem::replace(&mut *slot, name)
         };
         drop(prev);
     }
 
-    /// Clone `ThreadNameInformation` from this thread.
+    /// Fallibly clone `ThreadNameInformation` from this thread.
     #[inline]
-    pub(crate) fn name(&self) -> alloc::vec::Vec<u16> {
-        let snap = self.thread_name.lock().clone();
-        snap.map_or_else(alloc::vec::Vec::new, |s| s.to_vec())
+    pub(crate) fn name(&self) -> Result<alloc::vec::Vec<u16>, nk_ntabi::status::NtError> {
+        let slot = self.thread_name.lock();
+        let mut out = alloc::vec::Vec::new();
+        out.try_reserve_exact(slot.len())
+            .map_err(|_| nk_ntabi::nt_err!(nk_ntabi::status::STATUS_INSUFFICIENT_RESOURCES))?;
+        out.extend_from_slice(&slot);
+        Ok(out)
     }
 
     pub(in crate::kcore) fn stops(&self) -> &super::super::suspend::Stops {

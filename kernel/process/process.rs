@@ -68,6 +68,9 @@ pub(crate) struct ProcessConfig {
     /// Active per-process `NtSetTimerResolution` ownership token (released on
     /// process exit).
     pub(super) timer_resolution: crate::lib::kcore::clock::ProcessResolution,
+    /// Monotonic update counter for [`Self::timer_resolution`], preventing ABA
+    /// rollback when a concurrent `NtSetTimerResolution` re-sets the same value.
+    pub(super) timer_resolution_gen: u64,
 }
 
 impl ProcessConfig {
@@ -82,6 +85,7 @@ impl ProcessConfig {
             exception_port: None,
             mitigation_policies: [0; super::user::MAX_MITIGATION_POLICIES],
             timer_resolution: crate::lib::kcore::clock::ProcessResolution::NONE,
+            timer_resolution_gen: 0,
         }
     }
 }
@@ -163,6 +167,7 @@ impl Process {
     pub(crate) fn release_timer_resolution(&self) {
         let mut cfg = self.config.lock();
         crate::kcore::time::release_process_timer_resolution(&mut cfg.timer_resolution);
+        cfg.timer_resolution_gen = cfg.timer_resolution_gen.wrapping_add(1);
     }
 
     /// Primary processor group assigned to this process (`0..active_group_count`).

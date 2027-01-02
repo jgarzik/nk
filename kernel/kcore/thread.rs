@@ -344,7 +344,7 @@ pub(crate) struct Thread {
     /// restored on wakeup; guarded by `QUEUE_ATTACH_LOCK`).
     queue_slot_held: crate::lib::kcore::LockedCell<bool, super::queue::QueueAttachLock>,
     /// UTF-16 thread description set by `NtSetInformationThread(ThreadNameInformation)`.
-    thread_name: SpinLock<Option<alloc::sync::Arc<[u16]>>>,
+    thread_name: SpinLock<alloc::vec::Vec<u16>>,
     /// Interrupt-time timestamp when this thread was last enqueued on a ready
     /// queue, used for anti-starvation aging boosts.
     ready_since: crate::lib::kcore::LockedCell<u64, ReadyLock>,
@@ -2406,7 +2406,7 @@ fn allocate(
             ext_queue: crate::lib::kcore::PeekPtr::new(core::ptr::null_mut()),
             ext_queue_ops: crate::lib::kcore::LockedCell::new(None),
             queue_slot_held: crate::lib::kcore::LockedCell::new(false),
-            thread_name: SpinLock::new(Rank::TableLeaf, None),
+            thread_name: SpinLock::new(Rank::TableLeaf, alloc::vec::Vec::new()),
             ready_since: crate::lib::kcore::LockedCell::new(0),
             held_passive_ranks: core::cell::UnsafeCell::new(crate::lib::kcore::PassiveHeld::new()),
             live_guards: crate::lib::kcore::OwnerCell::new(0),
@@ -4395,7 +4395,13 @@ pub(super) unsafe fn apply_priority(thread: *mut Thread, old: u8, new: u8) {
                     .set_release(&mut ready, pack_running_state(false, new));
                 drop(ready);
                 reconsider(pcr::current_processor() as usize);
-            } else if thread_ref.state_word.run_state() == RunState::Running {
+            } else if matches!(
+                thread_ref.state_word.run_state(),
+                RunState::Running | RunState::Ready | RunState::Standby
+            ) {
+                // Treat an unqueued `Ready`/`Standby` thread like `Running`:
+                // `dispatch` clears `queued_on` and publishes `running_state`
+                // before `switch_to` marks `RunState::Running`.
                 // SAFETY: `thread` is live per contract.
                 reconsider(unsafe { next_processor(thread) }.load(Ordering::Acquire) as usize);
             }

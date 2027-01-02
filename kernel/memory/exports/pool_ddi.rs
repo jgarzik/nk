@@ -53,6 +53,7 @@ pub(crate) extern "C" fn ExAllocatePool2(
     number_of_bytes: usize,
     tag: u32,
 ) -> *mut core::ffi::c_void {
+    const REQUIRED_MASK: u64 = 0x0000_0000_FFFF_FFFF;
     const USE_QUOTA: u64 = 0x1;
     const UNINITIALIZED: u64 = 0x2;
     const SESSION: u64 = 0x4;
@@ -61,7 +62,7 @@ pub(crate) extern "C" fn ExAllocatePool2(
     const NON_PAGED: u64 = 0x40;
     const NON_PAGED_EXECUTE: u64 = 0x80;
     const PAGED: u64 = 0x100;
-    const KNOWN: u64 = USE_QUOTA
+    const KNOWN_REQUIRED: u64 = USE_QUOTA
         | UNINITIALIZED
         | SESSION
         | CACHE_ALIGNED
@@ -69,11 +70,15 @@ pub(crate) extern "C" fn ExAllocatePool2(
         | NON_PAGED
         | NON_PAGED_EXECUTE
         | PAGED;
+    // Per WDK `POOL_FLAGS`, bits 0..31 are required flags (unrecognized bits
+    // fail the allocation) and bits 32..63 are optional flags (unrecognized
+    // bits such as `POOL_FLAG_SPECIAL_POOL` are ignored).
     let types = flags & (NON_PAGED | NON_PAGED_EXECUTE | PAGED);
-    if (flags & !KNOWN) != 0 || types.count_ones() != 1 {
-        crate::debug::bugcheck(format_args!(
-            "ExAllocatePool2: unsupported or invalid pool flags {flags:#x}"
-        ));
+    if (flags & REQUIRED_MASK & !KNOWN_REQUIRED) != 0 || types.count_ones() != 1 {
+        if flags & RAISE_ON_FAILURE != 0 {
+            raise_no_memory();
+        }
+        return core::ptr::null_mut();
     }
     let exec = flags & NON_PAGED_EXECUTE != 0;
     let block = if flags & CACHE_ALIGNED != 0 {
@@ -117,7 +122,10 @@ pub(crate) extern "C" fn ExAllocatePoolWithQuotaTag(
     number_of_bytes: usize,
     tag: u32,
 ) -> *mut core::ffi::c_void {
-    let block = if is_exec_pool_type(pool_type) {
+    let exec = is_exec_pool_type(pool_type);
+    let block = if is_cache_aligned_pool_type(pool_type) {
+        alloc_cache_aligned(number_of_bytes.max(1), tag, exec)
+    } else if exec {
         alloc_exec(number_of_bytes.max(1), tag)
     } else {
         alloc(number_of_bytes.max(1), tag)

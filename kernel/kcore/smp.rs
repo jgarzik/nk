@@ -251,8 +251,6 @@ pub(crate) fn highest_node_number() -> u16 {
     active_group_count().saturating_sub(1)
 }
 
-/// The name of the callback object processor changes are notified
-/// through, which Windows and NK make at start.
 /// Boot-time callbacks registered by `executive::callback` so `kcore::smp`
 /// handles `KeRegisterProcessorChangeCallback` without importing `executive`.
 pub(crate) struct ProcessorAddHooks {

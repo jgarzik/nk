@@ -761,7 +761,7 @@ pub(super) fn query_information_thread_core(
             Ok(inline(&[g[0], g[1], num, 0]))
         }
         crate::lib::process::info::ThreadQuery::NameInformation => {
-            Ok(ThreadQueryOutput::Name(target.name()))
+            Ok(ThreadQueryOutput::Name(target.name()?))
         }
     }
 }

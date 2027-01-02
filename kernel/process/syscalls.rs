@@ -1180,13 +1180,16 @@ pub(crate) fn set_timer_resolution(
             desired_time,
             enabling,
         ) {
-            Ok((prev, active)) => Ok(Ok((prev, active, old_token, cfg.timer_resolution))),
+            Ok((prev, active)) => {
+                cfg.timer_resolution_gen = cfg.timer_resolution_gen.wrapping_add(1);
+                Ok(Ok((prev, active, old_token, cfg.timer_resolution_gen)))
+            }
             Err(crate::lib::kcore::clock::ResolutionNotSet { active }) => Ok(Err(active)),
         }
     })
     .unwrap_or(Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER)))?;
 
-    let (prev, active, old_token, new_token) = match res {
+    let (prev, active, old_token, gen_after) = match res {
         Ok(tuple) => tuple,
         Err(active) => {
             // Windows 10 19045.2006 (`oracle/user/timer.txt`) still writes
@@ -1198,26 +1201,25 @@ pub(crate) fn set_timer_resolution(
     };
     if let Err(err) = current_time.write(active) {
         // Restore the process's prior timer-resolution ownership on write fault
-        // if no concurrent call has already superseded `new_token`, so a bad
-        // user pointer cannot leak or silently drop a request
-        // (`oracle/user/timer.txt`).
-        if new_token != old_token {
-            super::process::with_active_address_space(|proc| {
-                let mut cfg = proc.config.lock();
-                if cfg.timer_resolution != new_token {
-                    return;
-                }
-                if let Some(prev_res) = old_token.requested_resolution() {
-                    let _restored = crate::kcore::time::update_process_timer_resolution(
-                        &mut cfg.timer_resolution,
-                        prev_res,
-                        true,
-                    );
-                } else {
-                    crate::kcore::time::release_process_timer_resolution(&mut cfg.timer_resolution);
-                }
-            });
-        }
+        // only if no concurrent `NtSetTimerResolution` or exit has advanced
+        // `timer_resolution_gen`, preventing ABA clobber of another thread's
+        // identical request (`oracle/user/timer.txt`).
+        super::process::with_active_address_space(|proc| {
+            let mut cfg = proc.config.lock();
+            if cfg.timer_resolution_gen != gen_after {
+                return;
+            }
+            if let Some(prev_res) = old_token.requested_resolution() {
+                let _restored = crate::kcore::time::update_process_timer_resolution(
+                    &mut cfg.timer_resolution,
+                    prev_res,
+                    true,
+                );
+            } else {
+                crate::kcore::time::release_process_timer_resolution(&mut cfg.timer_resolution);
+            }
+            cfg.timer_resolution_gen = cfg.timer_resolution_gen.wrapping_add(1);
+        });
         return Err(err);
     }
     if enabling {
