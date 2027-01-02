@@ -345,7 +345,7 @@ impl ObjectLock {
                 || entry.addr() < 0xffff_8000_0000_0000
                 || !entry.addr().is_multiple_of(8)
             {
-                let pid = crate::process::process::current_pid();
+                let pid = thread::current_pid();
                 // SAFETY: `self` holds `OBJECT_LOCK` on the live `DISPATCHER_HEADER`.
                 let LIST_ENTRY { Flink, Blink } = unsafe { head.read() };
                 crate::debug::bugcheck(format_args!(

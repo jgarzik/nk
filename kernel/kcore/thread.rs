@@ -120,8 +120,8 @@ pub(crate) const NORMAL_PRIORITY: u8 = 8;
 unsafe impl crate::lib::kcore::OwnerWitness<CurrentThread> for arch::InterruptsOff {}
 
 /// Boot-time lifecycle callbacks registered by higher subsystems so `kcore`
-/// never imports `power`, `io`, `security`, `syscall::shadow`, or
-/// `process::silo` directly.
+/// never imports `power`, `io`, `security`, `syscall`, `executive`, or
+/// `process` directly.
 pub(crate) struct ThreadHooks {
     /// Assign a default security descriptor to a freshly allocated `Thread`.
     pub on_create_sd: unsafe fn(*mut u8, bool) -> bool,
@@ -135,6 +135,24 @@ pub(crate) struct ThreadHooks {
     pub on_delete_security: unsafe extern "C" fn(*mut core::ffi::c_void),
     /// Clear per-thread silo properties when a `Thread` body is deleted.
     pub on_delete_silo: fn(usize),
+    /// Return an opaque pointer to the permanent System `EPROCESS`.
+    pub system_process: fn() -> *mut core::ffi::c_void,
+    /// Default `CrossThreadFlags` priorities from the System `EPROCESS`.
+    pub system_thread_priorities: fn() -> u32,
+    /// Allocate the next unique thread ID (`Cid.UniqueThread`).
+    pub new_thread_id: fn() -> u64,
+    /// Active session ID of the calling thread (`0` if none).
+    pub current_session_id: fn() -> u32,
+    /// Publish `(tid, pid, thread)` into `PspCidTable`.
+    pub on_publish_cid: fn(u64, u64, &object::object::ObRef<Thread>),
+    /// Remove `tid` from `PspCidTable`.
+    pub on_remove_cid: fn(u64),
+    /// Read `Process::base_priority()` through an opaque `EPROCESS` pointer.
+    pub process_base_priority: unsafe fn(*mut core::ffi::c_void) -> u8,
+    /// Account CPU cycles to an opaque `EPROCESS` pointer.
+    pub process_add_cpu_cycles: unsafe fn(*mut core::ffi::c_void, u64, bool),
+    /// Read `Process::page_table_root()` through an opaque `EPROCESS` pointer.
+    pub process_page_table_root: unsafe fn(*mut core::ffi::c_void) -> arch::PageTableRoot,
 }
 
 static THREAD_HOOKS: crate::lib::kcore::BootOnce<ThreadHooks> = crate::lib::kcore::BootOnce::new();
@@ -143,6 +161,22 @@ static THREAD_HOOKS: crate::lib::kcore::BootOnce<ThreadHooks> = crate::lib::kcor
 /// boot, before [`init_cpu`].
 pub(crate) fn register_hooks(hooks: ThreadHooks) {
     THREAD_HOOKS.init(hooks);
+}
+
+/// Owning process ID (`Cid.UniqueProcess`) of the running thread, or `0`
+/// before the idle thread is initialized.
+#[inline]
+pub(crate) fn current_pid() -> u64 {
+    CurrentThread::get().map_or(0, |me| me.thread().cid()[0])
+}
+
+/// Active session ID of the running thread via [`THREAD_HOOKS`], or `0`
+/// before hooks are registered.
+#[inline]
+pub(crate) fn current_session_id() -> u32 {
+    THREAD_HOOKS
+        .try_get()
+        .map_or(0, |hooks| (hooks.current_session_id)())
 }
 
 /// Per-thread lifecycle fields guarded exclusively by this thread's own
@@ -980,7 +1014,9 @@ impl Thread {
             return;
         }
         let [pid, tid] = this.cid();
-        crate::process::cid::insert_thread(tid, pid, this);
+        if let Some(hooks) = THREAD_HOOKS.try_get() {
+            (hooks.on_publish_cid)(tid, pid, this);
+        }
     }
 
     /// Ready an unstarted thread whose CID has already been published (used by
@@ -1020,8 +1056,10 @@ impl Thread {
             .store(layout::state::TERMINATED, Ordering::Release);
         let tid = was_published.then(|| self.cid()[1]);
         let counted = self.counted;
-        if let Some(tid) = tid {
-            crate::process::cid::remove(tid);
+        if let Some(tid) = tid
+            && let Some(hooks) = THREAD_HOOKS.try_get()
+        {
+            (hooks.on_remove_cid)(tid);
         }
         // SAFETY: `claim_discard()` won the unique `0 -> 2` transition before
         // this thread ever ran, so its stack is unused and exclusively owned here.
@@ -1204,11 +1242,16 @@ impl Thread {
         let lock = self.lock_object();
         let process = self
             .atomic_ptr(layout::field::PROCESS)
-            .load(Ordering::Acquire)
-            .cast::<crate::process::process::Process>();
+            .load(Ordering::Acquire);
         let old = self.priority();
-        // SAFETY: a live thread's owning `Process` outlives it.
-        let proc_base = unsafe { (&*process).base_priority() };
+        let proc_base = if !process.is_null()
+            && let Some(hooks) = THREAD_HOOKS.try_get()
+        {
+            // SAFETY: a live thread's owning `Process` outlives it.
+            unsafe { (hooks.process_base_priority)(process) }
+        } else {
+            NORMAL_PRIORITY
+        };
         // SAFETY: `ObjectLock` serializes `SATURATION` reads and writes.
         let sat = unsafe { self.field_ptr(layout::field::SATURATION).read() };
         let change = crate::lib::process::info::set_base_priority(
@@ -2056,17 +2099,13 @@ unsafe fn charge_thread_cycles(thread: *mut Thread, delta: u64, in_user: bool) {
         th.kernel_cycles.fetch_add(delta, Ordering::Relaxed);
     }
     // SAFETY: a live thread's owning `Process` outlives it.
-    let proc = unsafe {
-        object_field!(
-            thread,
-            layout::APC_STATE_PROCESS,
-            *mut crate::process::process::Process
-        )
-        .read()
-    };
-    if !proc.is_null() {
+    let proc =
+        unsafe { object_field!(thread, layout::APC_STATE_PROCESS, *mut core::ffi::c_void).read() };
+    if !proc.is_null()
+        && let Some(hooks) = THREAD_HOOKS.try_get()
+    {
         // SAFETY: `proc` is `thread`'s live owning `Process`.
-        unsafe { (&*proc).add_cpu_cycles(delta, in_user) };
+        unsafe { (hooks.process_add_cpu_cycles)(proc, delta, in_user) };
     }
 }
 
@@ -2908,7 +2947,8 @@ fn allocate(
             placed.init_event(|t| &t.irp_drain_event, 0, 0);
             let th = placed.get();
             let thread = core::ptr::from_ref(th).cast_mut();
-            let process = crate::process::process::system();
+            let hooks = THREAD_HOOKS.try_get();
+            let process = hooks.map_or(core::ptr::null_mut(), |h| (h.system_process)());
             let process_field = th.field_ptr(layout::field::PROCESS);
             let irp_head = th.irp_list.data_ptr().cast::<nk_ntabi::ke::LIST_ENTRY>();
             // `placed` is exclusively owned at its final pinned OB address prior
@@ -2975,17 +3015,16 @@ fn allocate(
                     .write(nk_ntabi::silo::THREAD_NOT_ATTACHED);
             }
             // SAFETY: `process_field` lies within unpublished `Thread` storage.
-            unsafe { process_field.write(AtomicPtr::new(process.cast())) };
-            // SAFETY: `process` is the permanent System `Process` object.
-            let sys_prios = unsafe { (&*process).thread_priorities() };
+            unsafe { process_field.write(AtomicPtr::new(process)) };
+            let sys_prios = hooks.map_or(0, |h| (h.system_thread_priorities)());
             th.atomic_u32(layout::field::CROSS_THREAD_FLAGS)
                 .store(sys_prios, Ordering::Relaxed);
             // SAFETY: `th` is exclusively owned unpublished `Thread` storage.
             unsafe {
                 th.field_ptr(layout::field::APC_STATE_PROCESS)
-                    .write(AtomicPtr::new(process.cast()));
+                    .write(AtomicPtr::new(process));
             }
-            let tid = crate::process::process::new_thread_id();
+            let tid = hooks.map_or(0, |h| (h.new_thread_id)());
             // SAFETY: `thread` is exclusively owned unpublished `Thread` storage.
             unsafe {
                 object_field!(thread, layout::CID, [u64; 2])
@@ -3145,35 +3184,39 @@ pub(crate) fn create_unstarted_unpublished_in_group(
     Ok(caller_ref)
 }
 
-/// Assign an unstarted thread to non-System `process`, taking an object
-/// reference on `process` (released in [`deleted`]) and clearing
-/// `MISC_FLAG_SYSTEM_THREAD`.
+/// Assign an unstarted thread to opaque OB `Process` body `process_ptr` with
+/// process ID `pid`, taking an object reference on non-System processes
+/// (released in [`deleted`]) and updating `MISC_FLAG_SYSTEM_THREAD`.
 ///
 /// # Safety
-/// `thread` came from [`create_unstarted`] and has not yet started.
-pub(crate) unsafe fn assign_process(thread: &Thread, process: &crate::process::process::Process) {
-    let process_ptr = core::ptr::from_ref(process).cast_mut();
+/// `thread` came from [`create_unstarted`] and has not yet started;
+/// `process_ptr` is a live OB `Process` body pointer whose PID is `pid`.
+pub(crate) unsafe fn assign_process_raw(
+    thread: &Thread,
+    process_ptr: *mut core::ffi::c_void,
+    pid: u64,
+) {
     let old = thread
         .atomic_ptr(layout::field::PROCESS)
-        .load(Ordering::Acquire)
-        .cast::<crate::process::process::Process>();
+        .load(Ordering::Acquire);
     if old != process_ptr {
-        let sys = crate::process::process::system();
+        let sys = THREAD_HOOKS
+            .try_get()
+            .map_or(core::ptr::null_mut(), |h| (h.system_process)());
         if process_ptr != sys {
             // SAFETY: `process_ptr` is a live OB `Process` body; transfer +1 ref to `thread`.
-            let _ = unsafe { object::object::ObRef::new_typed(process_ptr) }.into_typed_raw();
+            let _ = unsafe { object::object::ObRef::new(process_ptr.cast()) }.into_raw();
         }
         if !old.is_null() && old != sys {
             // SAFETY: adopts and drops the referenced non-System OB `Process` body owned by `thread`.
-            drop(unsafe { object::object::ObRef::adopt_typed(old) });
+            drop(unsafe { object::object::ObRef::adopt(old.cast()) });
         }
         thread
             .atomic_ptr(layout::field::PROCESS)
-            .store(process_ptr.cast(), Ordering::Release);
+            .store(process_ptr, Ordering::Release);
         thread
             .atomic_ptr(layout::field::APC_STATE_PROCESS)
-            .store(process_ptr.cast(), Ordering::Release);
-        let pid = process.pid();
+            .store(process_ptr, Ordering::Release);
         // SAFETY: `thread` is unstarted and exclusive to the caller.
         unsafe {
             thread
@@ -4687,26 +4730,16 @@ unsafe fn switch_to(me: *mut Thread, next: *mut Thread) {
     // SAFETY: `next_stack` is `next`'s live kernel stack.
     unsafe { arch::set_kernel_stack(next_stack) };
     // SAFETY: `me` is the live departing thread.
-    let old_proc = unsafe {
-        object_field!(
-            me,
-            layout::APC_STATE_PROCESS,
-            *mut crate::process::process::Process
-        )
-        .read()
-    };
+    let old_proc =
+        unsafe { object_field!(me, layout::APC_STATE_PROCESS, *mut core::ffi::c_void).read() };
     // SAFETY: `next` is the live incoming thread.
-    let new_proc = unsafe {
-        object_field!(
-            next,
-            layout::APC_STATE_PROCESS,
-            *mut crate::process::process::Process
-        )
-        .read()
-    };
-    if old_proc != new_proc {
+    let new_proc =
+        unsafe { object_field!(next, layout::APC_STATE_PROCESS, *mut core::ffi::c_void).read() };
+    if old_proc != new_proc
+        && let Some(hooks) = THREAD_HOOKS.try_get()
+    {
         // SAFETY: `new_proc` is `next`'s live owning `Process`.
-        let root = unsafe { (&*new_proc).page_table_root() };
+        let root = unsafe { (hooks.process_page_table_root)(new_proc) };
         // SAFETY: `root` is `new_proc`'s valid page-table root physical address.
         unsafe { arch::switch_address_space(root) };
     }
@@ -4860,11 +4893,7 @@ pub(crate) unsafe extern "C" fn deleted(body: *mut core::ffi::c_void) {
         }
         // SAFETY: `thread` is exclusively owned during teardown.
         let tid = unsafe { object_field!(thread, layout::CID, [u64; 2]).read() }[1];
-        let proc_slot = object_field!(
-            thread,
-            layout::PROCESS,
-            *mut crate::process::process::Process
-        );
+        let proc_slot = object_field!(thread, layout::PROCESS, *mut core::ffi::c_void);
         // SAFETY: `thread` is exclusively owned during teardown.
         let proc_ptr = unsafe { proc_slot.read() };
         // SAFETY: `thread` is exclusively owned during teardown.
@@ -4875,10 +4904,12 @@ pub(crate) unsafe extern "C" fn deleted(body: *mut core::ffi::c_void) {
     // SAFETY: all shared borrows of `thread` have ended and refcount is zero.
     unsafe { core::ptr::drop_in_place(thread) };
     drop(leftover_wf);
-    crate::process::cid::remove(tid);
-    if !proc_ptr.is_null() && proc_ptr != crate::process::process::system() {
-        // SAFETY: adopts and drops the live `Process` reference owned by this thread.
-        drop(unsafe { object::object::ObRef::adopt_typed(proc_ptr) });
+    if let Some(hooks) = THREAD_HOOKS.try_get() {
+        (hooks.on_remove_cid)(tid);
+        if !proc_ptr.is_null() && proc_ptr != (hooks.system_process)() {
+            // SAFETY: adopts and drops the live `Process` reference owned by this thread.
+            drop(unsafe { object::object::ObRef::adopt(proc_ptr.cast()) });
+        }
     }
     if uncounted {
         crate::testhooks::note_uncounted_thread_deleted();

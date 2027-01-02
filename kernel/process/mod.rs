@@ -264,7 +264,7 @@ pub(crate) unsafe fn create_system_thread_raw(
     let setup = |th: &object::ObRef<thread::Thread>| {
         let proc_pid = if let Some(ref p) = target_proc {
             // SAFETY: `th` is an unstarted thread; assign it to `p` before scheduling.
-            unsafe { thread::assign_process(th, p) };
+            unsafe { process::assign_thread(th, p) };
             // System threads inside a user process (e.g. `win32k` RIT/MIT
             // in `csrss.exe`) still carry `MISC_FLAG_SYSTEM_THREAD`.
             th.atomic_u32(nk_ntabi::thread::field::MISC_FLAGS).fetch_or(

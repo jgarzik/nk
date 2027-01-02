@@ -1082,6 +1082,61 @@ pub(crate) fn system() -> *mut Process {
     PsInitialSystemProcess.0.load(Ordering::Acquire)
 }
 
+/// Opaque pointer to the System process for `kcore::thread::ThreadHooks`.
+#[inline]
+pub(crate) fn system_opaque() -> *mut c_void {
+    system().cast()
+}
+
+/// Default `CrossThreadFlags` priorities from the System process for
+/// `kcore::thread::ThreadHooks`.
+#[inline]
+pub(crate) fn system_thread_priorities() -> u32 {
+    system_opt().map_or(0, Process::thread_priorities)
+}
+
+/// Read `Process::base_priority()` through an opaque `kcore` process pointer.
+///
+/// # Safety
+/// `process` is a live `Process` object pointer.
+#[inline]
+pub(crate) unsafe fn base_priority_opaque(process: *mut c_void) -> u8 {
+    // SAFETY: per the contract.
+    unsafe { &*process.cast::<Process>() }.base_priority()
+}
+
+/// Account `delta` CPU cycles to `process` through an opaque `kcore` pointer.
+///
+/// # Safety
+/// `process` is a live `Process` object pointer.
+#[inline]
+pub(crate) unsafe fn add_cpu_cycles_opaque(process: *mut c_void, delta: u64, in_user: bool) {
+    // SAFETY: per the contract.
+    unsafe { &*process.cast::<Process>() }.add_cpu_cycles(delta, in_user);
+}
+
+/// Read `Process::page_table_root()` through an opaque `kcore` process pointer.
+///
+/// # Safety
+/// `process` is a live `Process` object pointer.
+#[inline]
+pub(crate) unsafe fn page_table_root_opaque(process: *mut c_void) -> crate::arch::PageTableRoot {
+    // SAFETY: per the contract.
+    unsafe { &*process.cast::<Process>() }.page_table_root()
+}
+
+/// Assign an unstarted `thread` to `process`, transferring a process OB
+/// reference (for non-System processes) and updating `Cid.UniqueProcess` and
+/// `MISC_FLAG_SYSTEM_THREAD`.
+///
+/// # Safety
+/// `thread` came from `kcore::thread::create_unstarted` and has not yet started.
+pub(crate) unsafe fn assign_thread(thread: &thread::Thread, process: &Process) {
+    let ptr = core::ptr::from_ref(process).cast_mut().cast::<c_void>();
+    // SAFETY: per the contract; `ptr` points to a live OB `Process` body.
+    unsafe { thread::assign_process_raw(thread, ptr, process.pid()) };
+}
+
 /// Shared reference to the System process, or `None` during early boot before
 /// [`init`] publishes `PsInitialSystemProcess`.
 #[inline]

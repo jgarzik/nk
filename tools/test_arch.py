@@ -405,8 +405,7 @@ class ArchitectureFitnessTests(unittest.TestCase):
         # references from `kernel/kcore/`. Any new subsystem or count growth fails.
         max_by_subsystem: dict[str, int] = {
             "memory": 27,
-            "object": 26,
-            "process": 17,
+            "object": 24,
         }
         pat = re.compile(r"crate::([a-z_][a-z0-9_]*)")
         counts: dict[str, int] = {}
