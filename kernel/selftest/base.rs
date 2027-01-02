@@ -62,9 +62,26 @@ fn run(r: &mut Report, info: &BootInfo) {
     r.check("mm.user.copy", memory::user::copy_test);
     r.check("mm.pool", memory::pool::self_test);
     r.check("mm.stack", memory::stack::self_test);
-    match hal::platform::self_test(info) {
+    match hal_cpus_test(info) {
         Ok(n) => r.ok_with("hal.cpus", format_args!("{n} processors")),
         Err(why) => r.fail("hal.cpus", format_args!("{why}")),
+    }
+}
+
+/// Verify the CPU census agrees with the boot processor and any `cpus=<n>` option.
+fn hal_cpus_test(info: &BootInfo) -> Result<usize, &'static str> {
+    let cpus = hal::platform::get().cpus();
+    if cpus.first().map(|c| c.hw_id) != Some(arch::hardware_processor()) {
+        return Err("processor 0 is not the boot processor");
+    }
+    if (1..cpus.len()).any(|i| cpus[..i].iter().any(|c| c.hw_id == cpus[i].hw_id)) {
+        return Err("two processors share a hardware id");
+    }
+    match info.option("cpus").map(str::parse::<usize>) {
+        Some(Ok(expected)) if expected == cpus.len() => Ok(cpus.len()),
+        Some(Ok(_)) => Err("processor count differs from cpus= on the command line"),
+        Some(Err(_)) => Err("cpus= on the command line is not a number"),
+        None => Ok(cpus.len()),
     }
 }
 

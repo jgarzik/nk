@@ -10,7 +10,7 @@ use core::ffi::c_void;
 /// [`MmAllocateContiguousNodeMemory`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-mmallocatecontiguousnodememory).
 /// `protect` is `PAGE_READWRITE`, alone or with a caching modifier; an
 /// executable protection, or one that is not a protection, gets null.
-/// NK has one node: the preferred node is not looked at.
+/// NK has one node: `_preferred_node` is ignored.
 pub(crate) extern "C" fn MmAllocateContiguousNodeMemory(
     number_of_bytes: usize,
     lowest_acceptable_address: i64,
@@ -69,7 +69,8 @@ pub(crate) unsafe extern "C" fn MmFreeContiguousMemory(base_address: *mut c_void
 }
 
 /// [`MmFreeContiguousMemorySpecifyCache`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-mmfreecontiguousmemoryspecifycache).
-/// The block knows its own size.
+/// The block knows its own size and cache attributes (`_number_of_bytes` and
+/// `_cache_type` are ignored).
 ///
 /// # Safety
 /// `base_address` was returned by `MmAllocateContiguousMemory*` and is no

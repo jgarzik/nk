@@ -38,7 +38,8 @@ pub(crate) unsafe extern "C" fn KeExpandKernelStackAndCallout(
 }
 
 /// [`KeSetKernelStackSwapEnable`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-kesetkernelstackswapenable):
-/// NK never pages out kernel stacks; always reports previous state `1` (`TRUE`).
+/// NK never pages out kernel stacks (`_enable` is ignored); always reports
+/// previous state `1` (`TRUE`).
 #[allow(non_snake_case)]
 pub(crate) extern "C" fn KeSetKernelStackSwapEnable(_enable: u8) -> u8 {
     1

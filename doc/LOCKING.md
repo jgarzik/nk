@@ -4,7 +4,9 @@ How NK coordinates IRQLs, spin locks, passive locks, dispatcher waits, and
 cross-CPU state on x86-64 and arm64.
 
 The exact numeric rank of every `kcore::SpinLock` lives in
-`kernel/kcore/spinlock.rs` (`pub enum Rank`). This document defines the
+`kernel/kcore/spinlock.rs` (`pub enum Rank`), and the exact numeric rank of
+every kernel passive lock lives in `lib/kcore/mod.rs` (`pub enum PassiveRank`,
+re-exported by `kernel/executive/pushlock.rs`). This document defines the
 **rank bands**, **cross-subsystem ordering invariants**, and **lock-free /
 SMP protocols**.
 

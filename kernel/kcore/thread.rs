@@ -4407,18 +4407,6 @@ pub(super) unsafe fn apply_priority(thread: *mut Thread, old: u8, new: u8) {
 
 // ---- selftest helpers ---------------------------------------------------
 
-#[cfg(feature = "selftest")]
-/// Create a thread and keep a reference to it, to wait for its end. The
-/// caller drops the reference with `ob::object::dereference`.
-pub(crate) fn create_referenced(
-    entry: Entry,
-    argument: usize,
-    thread_priority: u8,
-    affinity: u64,
-) -> Result<*mut Thread, &'static str> {
-    ops::create_thread(entry, argument, thread_priority, affinity, true)
-}
-
 /// Create a thread pinned to flat processor index `cpu` (in any active group).
 #[allow(dead_code)]
 pub(crate) fn create_on_cpu(
@@ -4441,83 +4429,98 @@ pub(crate) fn create_on_cpu(
 }
 
 #[cfg(feature = "selftest")]
-/// Wait, yielding, until only `threads` threads exist.
-pub(crate) fn settle(threads: u32) {
-    while count() != threads {
-        yield_now();
-        core::hint::spin_loop();
-    }
-}
+pub(crate) use selftest_helpers::{
+    create_referenced, current_quantum, queued_on_processor, raise_ready_selftest,
+    reconsider_selftest, settle, settle_within, switches_here,
+};
 
 #[cfg(feature = "selftest")]
-/// [`settle`], for at most `ticks` of interrupt time (100 ns each).
-pub(crate) fn settle_within(threads: u32, ticks: u64) -> bool {
-    let until = super::time::interrupt_time() + ticks;
-    while count() != threads {
-        if super::time::interrupt_time() > until {
-            return false;
+mod selftest_helpers {
+    use super::*;
+
+    /// Create a thread and keep a reference to it, to wait for its end. The
+    /// caller drops the reference with `ob::object::dereference`.
+    pub(crate) fn create_referenced(
+        entry: Entry,
+        argument: usize,
+        thread_priority: u8,
+        affinity: u64,
+    ) -> Result<*mut Thread, &'static str> {
+        ops::create_thread(entry, argument, thread_priority, affinity, true)
+    }
+
+    /// Wait, yielding, until only `threads` threads exist.
+    pub(crate) fn settle(threads: u32) {
+        while count() != threads {
+            yield_now();
+            core::hint::spin_loop();
         }
-        yield_now();
-        core::hint::spin_loop();
     }
-    true
-}
 
-#[cfg(feature = "selftest")]
-/// Processor whose ready queue `thread` is currently on, if any (for `selftest::thread`).
-pub(crate) fn queued_on_processor(thread: &Thread) -> Option<usize> {
-    let on = thread.queued_on.load(Ordering::SeqCst);
-    on.checked_sub(1).map(|n| n as usize)
-}
+    /// [`settle`], for at most `ticks` of interrupt time (100 ns each).
+    pub(crate) fn settle_within(threads: u32, ticks: u64) -> bool {
+        let until = super::super::time::interrupt_time() + ticks;
+        while count() != threads {
+            if super::super::time::interrupt_time() > until {
+                return false;
+            }
+            yield_now();
+            core::hint::spin_loop();
+        }
+        true
+    }
 
-#[cfg(feature = "selftest")]
-/// Move the first ready thread of this processor at priority `from` to
-/// priority `to` (for `selftest::thread`).
-///
-/// # Safety
-/// The caller is a thread on this processor.
-pub(crate) unsafe fn raise_ready_selftest(from: u8, to: u8) -> bool {
-    let mut ready = arch::percpu().dispatcher().ready.lock();
-    let here = pcr::current_processor() as usize;
-    // SAFETY: `ready` is locked and every queued thread is live.
-    let Some(thread) = (unsafe { dequeue(&mut ready.queues, from) }) else {
-        return false;
-    };
-    // SAFETY: `thread` was just popped from `ready` and is live.
-    if unsafe { priority(thread) } == from {
+    /// Processor whose ready queue `thread` is currently on, if any (for `selftest::thread`).
+    pub(crate) fn queued_on_processor(thread: &Thread) -> Option<usize> {
+        let on = thread.queued_on.load(Ordering::SeqCst);
+        on.checked_sub(1).map(|n| n as usize)
+    }
+
+    /// Move the first ready thread of this processor at priority `from` to
+    /// priority `to` (for `selftest::thread`).
+    ///
+    /// # Safety
+    /// The caller is a thread on this processor.
+    pub(crate) unsafe fn raise_ready_selftest(from: u8, to: u8) -> bool {
+        let mut ready = arch::percpu().dispatcher().ready.lock();
+        let here = pcr::current_processor() as usize;
+        // SAFETY: `ready` is locked and every queued thread is live.
+        let Some(thread) = (unsafe { dequeue(&mut ready.queues, from) }) else {
+            return false;
+        };
+        // SAFETY: `thread` was just popped from `ready` and is live.
+        if unsafe { priority(thread) } == from {
+            // SAFETY: `thread` is live under `ready`.
+            let prio_slot = unsafe { priority_of(thread) };
+            // SeqCst: pairs with `enqueue`'s store(queued_on)/load(priority) Dekker.
+            prio_slot.store(to, Ordering::SeqCst);
+        }
         // SAFETY: `thread` is live under `ready`.
-        let prio_slot = unsafe { priority_of(thread) };
-        // SeqCst: pairs with `enqueue`'s store(queued_on)/load(priority) Dekker.
-        prio_slot.store(to, Ordering::SeqCst);
+        let moved = unsafe { priority(thread) } == to;
+        // SAFETY: `ready` is `here`'s locked ready queue; `thread` is live and unlinked.
+        unsafe { enqueue(&mut ready, here, thread, !moved) };
+        moved
     }
-    // SAFETY: `thread` is live under `ready`.
-    let moved = unsafe { priority(thread) } == to;
-    // SAFETY: `ready` is `here`'s locked ready queue; `thread` is live and unlinked.
-    unsafe { enqueue(&mut ready, here, thread, !moved) };
-    moved
-}
 
-#[cfg(feature = "selftest")]
-/// Ask processor `number` to reconsider what it runs (for `selftest::thread`).
-pub(crate) fn reconsider_selftest(number: usize) {
-    reconsider(number);
-}
+    /// Ask processor `number` to reconsider what it runs (for `selftest::thread`).
+    pub(crate) fn reconsider_selftest(number: usize) {
+        reconsider(number);
+    }
 
-#[cfg(feature = "selftest")]
-/// Read this processor's context-switch counter (for `selftest::thread`).
-pub(crate) fn switches_here() -> u64 {
-    arch::percpu()
-        .dispatcher()
-        .local
-        .switches
-        .load(Ordering::Relaxed)
-}
+    /// Read this processor's context-switch counter (for `selftest::thread`).
+    pub(crate) fn switches_here() -> u64 {
+        arch::percpu()
+            .dispatcher()
+            .local
+            .switches
+            .load(Ordering::Relaxed)
+    }
 
-#[cfg(feature = "selftest")]
-/// Read the running thread's remaining quantum in default-tick units (`0..=2`,
-/// for `selftest::thread`).
-pub(crate) fn current_quantum() -> u8 {
-    let irq = arch::InterruptsOff::new();
-    let rem = CurrentThread::current().quantum.get(&irq);
-    u8::try_from(rem.div_ceil(crate::lib::kcore::TIME_INCREMENT)).unwrap_or(u8::MAX)
+    /// Read the running thread's remaining quantum in default-tick units (`0..=2`,
+    /// for `selftest::thread`).
+    pub(crate) fn current_quantum() -> u8 {
+        let irq = arch::InterruptsOff::new();
+        let rem = CurrentThread::current().quantum.get(&irq);
+        u8::try_from(rem.div_ceil(crate::lib::kcore::TIME_INCREMENT)).unwrap_or(u8::MAX)
+    }
 }

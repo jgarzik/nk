@@ -35,9 +35,9 @@ ADDR_TABLE_ALLOWLIST: dict[tuple[str, str], tuple[str, str, str]] = {
 # Shrinking ceilings for §9.5 (Implemented exports with `_`-prefixed parameters
 # lacking an explicit ignored/unused doc rationale) and §9.6 (`cfg(feature = "selftest")`
 # occurrences outside `kernel/selftest/`, `kernel/testhooks/`, `kernel/main.rs`, `kernel/rt.rs`).
-MAX_UNDOCUMENTED_IMPL_IGNORED_PARAMS = 260
-MAX_SELFTEST_CFG_OCCURRENCES = 335
-MAX_SELFTEST_CFG_FILES = 123
+MAX_UNDOCUMENTED_IMPL_IGNORED_PARAMS = 232
+MAX_SELFTEST_CFG_OCCURRENCES = 327
+MAX_SELFTEST_CFG_FILES = 120
 VALID_TARGET_PHASES = {"Phase 12", "Phase 13", "Phase 14", "Phase 15", "permanent"}
 
 # Canonical `OBJ_*` attribute constants live in `lib/ntabi/ob.rs` alone.

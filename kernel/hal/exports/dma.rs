@@ -68,7 +68,8 @@ pub(crate) unsafe extern "C" fn IoGetDmaAdapter(
 
 /// [`HalTranslateBusAddress`](https://learn.microsoft.com/en-us/previous-versions/windows/hardware/drivers/ff546644(v=vs.85)):
 /// the system's address for a bus's. Memory addresses are the same on
-/// every bus of these machines. An I/O port address is the same too
+/// every bus of these machines (`_interface_type` and `_bus_number` are
+/// ignored). An I/O port address is the same too
 /// where the processor has I/O ports; where it has none (arm64) NK has
 /// no translation to give, and says so.
 ///

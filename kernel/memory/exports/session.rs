@@ -11,7 +11,8 @@ use core::sync::atomic::Ordering;
 use nk_ntabi::status::*;
 
 /// [`MmMapViewInSessionSpaceEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-mmmapviewinsessionspaceex):
-/// map a section object into the calling process's session address space.
+/// map a section object into the calling process's session address space
+/// (`_flags` is reserved and ignored).
 ///
 /// # Safety
 /// `section` must be a live `SECTION_TYPE` object; `mapped_base` and `view_size`

@@ -128,7 +128,7 @@ pub(crate) extern "C" fn ExAllocatePoolWithQuotaTag(
 
 /// [`ExFreePoolWithTag`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exfreepoolwithtag).
 /// Freeing what was not allocated, or a block written past its end, stops
-/// the system, as on Windows.
+/// the system, as on Windows (`_tag` is ignored: tags are advisory).
 ///
 /// # Safety
 /// `p` came from a pool allocation routine and is not used afterwards.
@@ -153,7 +153,7 @@ pub(crate) unsafe extern "C" fn ExFreePool(p: *mut core::ffi::c_void) {
 
 /// [`ExAllocatePoolWithTagPriority`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exallocatepoolwithtagpriority).
 /// The priority says how readily Windows may refuse when memory runs
-/// low. NK refuses only when it has none, which every priority allows.
+/// low. NK refuses only when it has none, so `_priority` is ignored.
 #[allow(non_snake_case)]
 pub(crate) extern "C" fn ExAllocatePoolWithTagPriority(
     pool_type: u32,

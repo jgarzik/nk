@@ -364,7 +364,8 @@ pub(crate) extern "C" fn KeGetRecommendedSharedDataAlignment() -> u32 {
 /// make the caches and memory agree about the buffer an MDL describes,
 /// before or after a device reads or writes it. Nothing on x86-64,
 /// whose caches a device's access goes through; on arm64 the buffer's
-/// lines are written back and dropped.
+/// lines are always cleaned and invalidated (`_read_operation` and
+/// `_dma_operation` are ignored).
 ///
 /// # Safety
 /// `mdl` describes a buffer mapped in the address space.
@@ -403,8 +404,8 @@ pub(crate) extern "C" fn KeFlushWriteBuffer() {
 }
 
 /// `KeStartDynamicProcessor`: dynamic CPU hot-add (`acpi.sys`). NK uses a
-/// static SMP processor topology discovered at boot, so hot-adding processors
-/// at runtime honestly reports `STATUS_NOT_SUPPORTED`.
+/// static SMP processor topology discovered at boot, so all parameters are
+/// ignored and hot-adding processors at runtime reports `STATUS_NOT_SUPPORTED`.
 #[allow(non_snake_case)]
 pub(crate) extern "C" fn KeStartDynamicProcessor(
     _context: *mut core::ffi::c_void,
