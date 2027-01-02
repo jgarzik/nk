@@ -40,14 +40,11 @@ pub(crate) extern "C" fn ExAllocatePoolWithTag(
 }
 
 /// [`ExAllocatePool2`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exallocatepool2):
-/// a block of `number_of_bytes`, zeroed unless `POOL_FLAG_UNINITIALIZED`
-/// is given. Each of the three pool types is given non-paged memory, as
-/// `ExAllocatePoolWithTag` gives it. When memory is exhausted: null, or
-/// with `POOL_FLAG_RAISE_ON_FAILURE` the exception
-/// `STATUS_INSUFFICIENT_RESOURCES`.
-///
-/// Partial: quota charging, session pool and cache alignment, which no
-/// binary NK runs asks for, stop the system by name.
+/// allocate `number_of_bytes` of kernel pool memory, zeroed unless
+/// `POOL_FLAG_UNINITIALIZED` is set. Supports `POOL_FLAG_NON_PAGED`,
+/// `POOL_FLAG_NON_PAGED_EXECUTE` (`Prot::RWX`), `POOL_FLAG_PAGED`,
+/// `POOL_FLAG_USE_QUOTA`, `POOL_FLAG_SESSION`, `POOL_FLAG_CACHE_ALIGNED`
+/// (page/cache-line aligned), and `POOL_FLAG_RAISE_ON_FAILURE`.
 #[allow(non_snake_case)]
 pub(crate) extern "C" fn ExAllocatePool2(
     flags: u64,
@@ -62,14 +59,24 @@ pub(crate) extern "C" fn ExAllocatePool2(
     const NON_PAGED: u64 = 0x40;
     const NON_PAGED_EXECUTE: u64 = 0x80;
     const PAGED: u64 = 0x100;
-    let unsupported = flags & (USE_QUOTA | SESSION | CACHE_ALIGNED);
+    const KNOWN: u64 = USE_QUOTA
+        | UNINITIALIZED
+        | SESSION
+        | CACHE_ALIGNED
+        | RAISE_ON_FAILURE
+        | NON_PAGED
+        | NON_PAGED_EXECUTE
+        | PAGED;
     let types = flags & (NON_PAGED | NON_PAGED_EXECUTE | PAGED);
-    if unsupported != 0 || types.count_ones() != 1 {
+    if (flags & !KNOWN) != 0 || types.count_ones() != 1 {
         crate::debug::bugcheck(format_args!(
-            "ExAllocatePool2: NK does not implement the pool flags {flags:#x}"
+            "ExAllocatePool2: unsupported or invalid pool flags {flags:#x}"
         ));
     }
-    let block = if flags & NON_PAGED_EXECUTE != 0 {
+    let exec = flags & NON_PAGED_EXECUTE != 0;
+    let block = if flags & CACHE_ALIGNED != 0 {
+        alloc_cache_aligned(number_of_bytes.max(1), tag, exec)
+    } else if exec {
         alloc_exec(number_of_bytes.max(1), tag)
     } else {
         alloc(number_of_bytes.max(1), tag)

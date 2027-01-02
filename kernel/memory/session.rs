@@ -485,10 +485,12 @@ pub(super) fn map_view_in_session_space(
     Ok((base, pages * PAGE_SIZE))
 }
 
-/// Active global system-space views (`MmMapViewInSystemSpace`).
+/// Active global system-space views (`MmMapViewInSystemSpace` /
+/// `MmMapViewInSystemSpaceEx`).
 pub(super) struct SystemView {
     pub(super) base: u64,
     pub(super) pages: usize,
+    pub(super) first_page: u64,
     pub(super) section: ObRef<super::section::Section>,
 }
 
@@ -524,7 +526,9 @@ pub(crate) fn fault_system_view(va: u64, user_mode: bool) -> Option<Result<(), N
             arch::flush_tlb_page(page_va);
             return Some(Ok(()));
         }
-        let page_idx = (page_va - entry.base) / PAGE_SIZE as u64;
+        let page_idx = entry
+            .first_page
+            .saturating_add((page_va - entry.base) / PAGE_SIZE as u64);
         let sec = entry.section.clone_ref();
         (entry.base, sec, page_idx)
     };
@@ -570,27 +574,36 @@ pub(crate) fn system_views_storage() -> (usize, usize) {
     }
 }
 
-/// [`MmMapViewInSystemSpace`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-mmmapviewinsystemspace):
-/// Map `section` into global kernel system space.
+/// [`MmMapViewInSystemSpace`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-mmmapviewinsystemspace)
+/// and `MmMapViewInSystemSpaceEx`: map `section` starting at page-aligned
+/// `section_offset` into global kernel system space, returning
+/// `(mapped_base, mapped_bytes, aligned_offset)`.
 pub(super) fn map_view_in_system_space(
     section: &super::section::Section,
     req_size: usize,
-) -> Result<(u64, usize), NTSTATUS> {
+    section_offset: u64,
+) -> Result<(u64, usize, u64), NTSTATUS> {
     let req_size = req_size as u64;
     let Some((max_size, initial_commit)) = view::section_info(section) else {
         return Err(STATUS_INVALID_PARAMETER);
     };
+    let aligned_offset = section_offset & !(PAGE_SIZE as u64 - 1);
+    if aligned_offset >= max_size {
+        return Err(STATUS_INVALID_VIEW_SIZE);
+    }
+    let remaining = max_size - aligned_offset;
     let map_bytes = if req_size == 0 {
-        max_size
+        remaining
     } else {
         let Some(aligned) = req_size.checked_next_multiple_of(PAGE_SIZE as u64) else {
             return Err(STATUS_INVALID_VIEW_SIZE);
         };
-        if aligned > max_size {
+        if aligned > remaining {
             return Err(STATUS_INVALID_VIEW_SIZE);
         }
         aligned
     };
+    let first_page = aligned_offset / PAGE_SIZE as u64;
     let pages = crate::rt::usize_from_u64(map_bytes / PAGE_SIZE as u64);
     if pages == 0 {
         return Err(STATUS_INVALID_VIEW_SIZE);
@@ -601,14 +614,21 @@ pub(super) fn map_view_in_system_space(
         return Err(STATUS_INSUFFICIENT_RESOURCES);
     };
     for i in 0..pages {
+        let sec_page = first_page + i as u64;
         let pa_opt = if initial_commit {
             // SAFETY: `held_section` pins the section object.
-            match unsafe { view::section_share_frame(held_section.as_ptr(), i as u64) } {
+            match unsafe { view::section_share_frame(held_section.as_ptr(), sec_page) } {
                 Ok(pa) => Some(pa),
                 Err(st) => {
                     // SAFETY: unpublished VA range with first `i` pages potentially mapped.
                     unsafe {
-                        unmap_and_unshare_system_range(base, i, pages, held_section.as_ptr());
+                        unmap_and_unshare_system_range(
+                            base,
+                            i,
+                            pages,
+                            first_page,
+                            held_section.as_ptr(),
+                        );
                     }
                     return Err(st.as_raw());
                 }
@@ -616,15 +636,17 @@ pub(super) fn map_view_in_system_space(
         } else {
             // `SEC_RESERVE`: map only pages already committed; leave the rest
             // unmapped for demand resolution (`fault_system_view`).
-            view::section_share_if_committed(&held_section, i as u64)
+            view::section_share_if_committed(&held_section, sec_page)
         };
         if let Some(pa) = pa_opt
             && map::map(base + (i * PAGE_SIZE) as u64, pa, 1, Prot::RW).is_err()
         {
             // SAFETY: `pa` was just shared above and never mapped.
-            unsafe { view::section_unshare_frame(held_section.as_ptr(), i as u64, pa) };
+            unsafe { view::section_unshare_frame(held_section.as_ptr(), sec_page, pa) };
             // SAFETY: unpublished VA range with `i` pages mapped so far.
-            unsafe { unmap_and_unshare_system_range(base, i, pages, held_section.as_ptr()) };
+            unsafe {
+                unmap_and_unshare_system_range(base, i, pages, first_page, held_section.as_ptr());
+            }
             return Err(STATUS_INSUFFICIENT_RESOURCES);
         }
     }
@@ -634,23 +656,31 @@ pub(super) fn map_view_in_system_space(
             drop(views);
             // SAFETY: unpublished VA range with `pages` pages potentially mapped.
             unsafe {
-                unmap_and_unshare_system_range(base, pages, pages, held_section.as_ptr());
+                unmap_and_unshare_system_range(
+                    base,
+                    pages,
+                    pages,
+                    first_page,
+                    held_section.as_ptr(),
+                );
             }
             return Err(STATUS_INSUFFICIENT_RESOURCES);
         }
         views.push(SystemView {
             base,
             pages,
+            first_page,
             section: held_section,
         });
         SYSTEM_VIEW_COUNT.store(views.len(), Ordering::Release);
     }
-    Ok((base, pages * PAGE_SIZE))
+    Ok((base, pages * PAGE_SIZE, aligned_offset))
 }
 
 /// Unmap `mapped_pages` pages starting at `base` in bounded 64-page chunks,
-/// releasing each shared frame's PFN share count only after its chunk's TLB
-/// shootdown completes, then release the `total_pages` VA reservation.
+/// releasing each shared frame's PFN share count at `first_page + i` only
+/// after its chunk's TLB shootdown completes, then release the `total_pages`
+/// VA reservation.
 ///
 /// # Safety
 /// The caller exclusively owns the `total_pages`-page system-space VA
@@ -659,6 +689,7 @@ pub(crate) unsafe fn unmap_and_unshare_system_range(
     base: u64,
     mapped_pages: usize,
     total_pages: usize,
+    first_page: u64,
     section: *const super::section::Section,
 ) {
     let mut i = 0usize;
@@ -669,7 +700,7 @@ pub(crate) unsafe fn unmap_and_unshare_system_range(
         while i < mapped_pages && len < batch.len() {
             let va = base + (i * PAGE_SIZE) as u64;
             if let Some(pa) = map::translate(va) {
-                batch[len] = (i as u64, pa);
+                batch[len] = (first_page + i as u64, pa);
                 len += 1;
             }
             i += 1;

@@ -217,6 +217,21 @@ fn dynamic_resolution_test() -> Result<u64, &'static str> {
     if elapsed_us < 1_500 {
         return Err("2 ms sub-tick delay returned too early");
     }
+
+    // 4. `KeQueryRuntimeThread` reports real kernel-mode ticks from thread
+    //    cycle accounting (not a hardcoded constant) and 0 user ticks for a
+    //    kernel thread.
+    let me = crate::kcore::thread::CurrentThread::current().ptr();
+    let mut ut0 = u32::MAX;
+    // SAFETY: `me` is the live current thread and `ut0` is writable.
+    let kt0 = unsafe { crate::kcore::exports::KeQueryRuntimeThread(me, &raw mut ut0) };
+    time::stall(20_000); // burn >= 20 ms (> 1 tick = 15.625 ms) of kernel time
+    let mut ut1 = u32::MAX;
+    // SAFETY: `me` is the live current thread and `ut1` is writable.
+    let kt1 = unsafe { crate::kcore::exports::KeQueryRuntimeThread(me, &raw mut ut1) };
+    if ut0 != 0 || ut1 != 0 || kt1 <= kt0 {
+        return Err("KeQueryRuntimeThread did not advance kernel ticks across 20ms spin");
+    }
     Ok(elapsed_us)
 }
 

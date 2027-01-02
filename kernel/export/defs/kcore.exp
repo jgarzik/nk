@@ -150,7 +150,7 @@ impl unsafe KeUserModeCallback(u32, *const core::ffi::c_void, u32, *mut *mut cor
 impl svc ZwYieldExecution => syscall::zw_export::ZwYieldExecution
 impl unsafe ExEnterCriticalRegionAndAcquireFastMutexUnsafe(*mut nk_ntabi::ke::FAST_MUTEX) => kcore::exports::ExEnterCriticalRegionAndAcquireFastMutexUnsafe
 impl unsafe ExReleaseFastMutexUnsafeAndLeaveCriticalRegion(*mut nk_ntabi::ke::FAST_MUTEX) => kcore::exports::ExReleaseFastMutexUnsafeAndLeaveCriticalRegion
-partial unsafe KeQueryRuntimeThread(*mut crate::kcore::thread::Thread, *mut u32) -> u32 => kcore::exports::KeQueryRuntimeThread
+impl unsafe KeQueryRuntimeThread(*mut crate::kcore::thread::Thread, *mut u32) -> u32 => kcore::exports::KeQueryRuntimeThread
 impl unsafe KeExpandKernelStackAndCallout(Option<unsafe extern "C" fn(*mut core::ffi::c_void)>, *mut core::ffi::c_void, usize) -> nk_ntabi::status::NTSTATUS => kcore::exports::KeExpandKernelStackAndCallout
 impl safe KeSetKernelStackSwapEnable(u8) -> u8 => kcore::exports::KeSetKernelStackSwapEnable
 impl unsafe KeInvalidateRangeAllCaches(*const core::ffi::c_void, u32) => kcore::exports::KeInvalidateRangeAllCaches

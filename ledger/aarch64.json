@@ -109,7 +109,7 @@
     {
      "module": "ntoskrnl.exe",
      "name": "ExAllocatePool2",
-     "state": "partial"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",

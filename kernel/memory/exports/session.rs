@@ -226,8 +226,8 @@ pub(crate) unsafe extern "C" fn MmMapViewInSystemSpace(
     let sec = unsafe { &*section };
     // SAFETY: `view_size` is a non-null readable kernel pointer per caller contract.
     let req_size = unsafe { view_size.read_unaligned() };
-    match map_view_in_system_space(sec, req_size) {
-        Ok((base, size)) => {
+    match map_view_in_system_space(sec, req_size, 0) {
+        Ok((base, size, _)) => {
             // SAFETY: `mapped_base` is a non-null writable kernel pointer per caller contract.
             unsafe { mapped_base.write_unaligned(crate::rt::usize_from_u64(base) as *mut c_void) };
             // SAFETY: `view_size` is a non-null writable kernel pointer per caller contract.
@@ -239,10 +239,12 @@ pub(crate) unsafe extern "C" fn MmMapViewInSystemSpace(
 }
 
 /// `MmMapViewInSystemSpaceEx`: extended `MmMapViewInSystemSpace` accepting an
-/// optional section offset and flags.
+/// optional page-aligned `section_offset` (rounded down and written back) and
+/// flags (`_flags` is ignored because NK maps system views read/write without
+/// separate system-view caching/commit attributes).
 ///
 /// # Safety
-/// Same as [`MmMapViewInSystemSpace`]; `section_offset` is null or readable.
+/// Same as [`MmMapViewInSystemSpace`]; `section_offset` is null or writable.
 pub(crate) unsafe extern "C" fn MmMapViewInSystemSpaceEx(
     section: *mut super::super::section::Section,
     mapped_base: *mut *mut c_void,
@@ -253,26 +255,30 @@ pub(crate) unsafe extern "C" fn MmMapViewInSystemSpaceEx(
     if section.is_null() || mapped_base.is_null() || view_size.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    if !section_offset.is_null() {
+    let raw_offset = if section_offset.is_null() {
+        0u64
+    } else {
         // SAFETY: per the contract.
-        let off = unsafe { section_offset.read() };
-        if off != 0 {
-            if crate::debug::trace_miss() {
-                kprintln!("mm-miss: MmMapViewInSystemSpaceEx nonzero offset={off:#x}");
-            }
-            return STATUS_NOT_SUPPORTED;
+        let off = unsafe { section_offset.read_unaligned() };
+        if off < 0 {
+            return STATUS_INVALID_PARAMETER;
         }
-    }
+        off.cast_unsigned()
+    };
     // SAFETY: `section` is a live `SECTION_TYPE` body per caller contract.
     let sec = unsafe { &*section };
     // SAFETY: `view_size` is a non-null readable kernel pointer per caller contract.
     let req_size = unsafe { view_size.read_unaligned() };
-    match map_view_in_system_space(sec, req_size) {
-        Ok((base, size)) => {
+    match map_view_in_system_space(sec, req_size, raw_offset) {
+        Ok((base, size, aligned_offset)) => {
             // SAFETY: `mapped_base` is a non-null writable kernel pointer per caller contract.
             unsafe { mapped_base.write_unaligned(crate::rt::usize_from_u64(base) as *mut c_void) };
             // SAFETY: `view_size` is a non-null writable kernel pointer per caller contract.
             unsafe { view_size.write_unaligned(size) };
+            if !section_offset.is_null() {
+                // SAFETY: per the contract, `section_offset` is writable when non-null.
+                unsafe { section_offset.write_unaligned(aligned_offset.cast_signed()) };
+            }
             STATUS_SUCCESS
         }
         Err(st) => {
@@ -303,6 +309,7 @@ pub(crate) extern "C" fn MmUnmapViewInSystemSpace(mapped_base: *mut c_void) -> N
             removed.base,
             removed.pages,
             removed.pages,
+            removed.first_page,
             removed.section.as_ptr(),
         );
     }

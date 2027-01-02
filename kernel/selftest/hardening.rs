@@ -11125,6 +11125,7 @@ nk_harden_ss_end:
                 base,
                 ROLLBACK_PAGES,
                 ROLLBACK_PAGES,
+                0,
                 big_obj.as_ptr(),
             );
         }

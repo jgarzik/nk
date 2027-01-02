@@ -5,8 +5,8 @@
  "summary": {
   "note": "distinct imports of the fixtures loaded at boot",
   "total": 2407,
-  "implemented": 1456,
-  "partial": 110,
+  "implemented": 1459,
+  "partial": 107,
   "traps": 1,
   "missing": 64,
   "library": 776
@@ -1748,7 +1748,7 @@
     {
      "module": "ntoskrnl.exe",
      "name": "ExAllocatePool2",
-     "state": "partial"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
@@ -8909,7 +8909,7 @@
     {
      "module": "ntoskrnl.exe",
      "name": "ExAllocatePool2",
-     "state": "partial"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
@@ -29929,7 +29929,7 @@
     {
      "module": "ntoskrnl.exe",
      "name": "ExAllocatePool2",
-     "state": "partial"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
@@ -39581,7 +39581,7 @@
     {
      "module": "ntoskrnl.exe",
      "name": "KeQueryRuntimeThread",
-     "state": "partial"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
@@ -40105,7 +40105,7 @@
     {
      "module": "ntoskrnl.exe",
      "name": "MmMapViewInSystemSpaceEx",
-     "state": "partial"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
@@ -40710,7 +40710,7 @@
     {
      "module": "ntoskrnl.exe",
      "name": "ExAllocatePool2",
-     "state": "partial"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
@@ -40775,7 +40775,7 @@
     {
      "module": "ntoskrnl.exe",
      "name": "KeQueryRuntimeThread",
-     "state": "partial"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
@@ -59012,7 +59012,7 @@
     {
      "module": "ntoskrnl.exe",
      "name": "MmMapViewInSystemSpaceEx",
-     "state": "partial"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
@@ -60076,7 +60076,7 @@
     {
      "module": "ntoskrnl.exe",
      "name": "MmMapViewInSystemSpaceEx",
-     "state": "partial"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
@@ -64007,8 +64007,8 @@
   "binaries": 136,
   "kernel_names": {
    "total": 2006,
-   "implemented": 1759,
-   "partial": 134,
+   "implemented": 1762,
+   "partial": 131,
    "traps": 2,
    "missing": 111
   },
@@ -64023,8 +64023,8 @@
    ],
    "kernel_names": {
     "total": 1021,
-    "implemented": 974,
-    "partial": 47,
+    "implemented": 975,
+    "partial": 46,
     "traps": 0,
     "missing": 0
    },
@@ -64117,8 +64117,8 @@
      "version": "10.0.19041.1387",
      "kernel": {
       "total": 359,
-      "implemented": 333,
-      "partial": 26,
+      "implemented": 334,
+      "partial": 25,
       "traps": 0,
       "missing": 0
      },
@@ -64131,7 +64131,6 @@
       "missing": [],
       "traps": [],
       "partial": [
-       "ExAllocatePool2",
        "ExAllocateTimer",
        "ExCreateCallback",
        "ExQueryWnfStateData",
@@ -64509,8 +64508,8 @@
     ],
     "kernel_names": {
      "total": 1197,
-     "implemented": 1140,
-     "partial": 57,
+     "implemented": 1141,
+     "partial": 56,
      "traps": 0,
      "missing": 0
     }
@@ -64713,8 +64712,8 @@
     "version": "10.0.19041.1865",
     "kernel": {
      "total": 240,
-     "implemented": 202,
-     "partial": 24,
+     "implemented": 203,
+     "partial": 23,
      "traps": 0,
      "missing": 14
     },
@@ -64875,8 +64874,8 @@
     "version": "10.0.19041.1865",
     "kernel": {
      "total": 486,
-     "implemented": 441,
-     "partial": 45,
+     "implemented": 444,
+     "partial": 42,
      "traps": 0,
      "missing": 0
     },
@@ -65546,8 +65545,8 @@
     "version": "10.0.19041.1387",
     "kernel": {
      "total": 359,
-     "implemented": 333,
-     "partial": 26,
+     "implemented": 334,
+     "partial": 25,
      "traps": 0,
      "missing": 0
     },
@@ -65854,8 +65853,8 @@
     "version": "10.0.19041.1806",
     "kernel": {
      "total": 318,
-     "implemented": 308,
-     "partial": 10,
+     "implemented": 309,
+     "partial": 9,
      "traps": 0,
      "missing": 0
     },
@@ -66260,8 +66259,8 @@
     "version": "10.0.19041.1466",
     "kernel": {
      "total": 248,
-     "implemented": 201,
-     "partial": 29,
+     "implemented": 202,
+     "partial": 28,
      "traps": 0,
      "missing": 18
     },
@@ -66278,8 +66277,8 @@
     "version": "10.0.19041.1806",
     "kernel": {
      "total": 109,
-     "implemented": 101,
-     "partial": 8,
+     "implemented": 102,
+     "partial": 7,
      "traps": 0,
      "missing": 0
     },
@@ -66347,8 +66346,8 @@
     "version": "10.0.19041.868",
     "kernel": {
      "total": 89,
-     "implemented": 83,
-     "partial": 6,
+     "implemented": 84,
+     "partial": 5,
      "traps": 0,
      "missing": 0
     },

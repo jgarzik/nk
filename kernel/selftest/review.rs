@@ -8474,9 +8474,143 @@ fn mm_audit() -> Result<(), &'static str> {
             ExFreePoolWithTag(large_x, ETAG);
             ExFreePoolWithTag(small_nx, ETAG);
         }
+        // `ExAllocatePool2`: cache-aligned, quota, and session flags.
+        const POOL_FLAG_USE_QUOTA: u64 = 0x1;
+        const POOL_FLAG_SESSION: u64 = 0x4;
+        const POOL_FLAG_CACHE_ALIGNED: u64 = 0x8;
+        const POOL_FLAG_PAGED: u64 = 0x100;
+        let aligned_nx = ExAllocatePool2(POOL_FLAG_NON_PAGED | POOL_FLAG_CACHE_ALIGNED, 40, ETAG);
+        let aligned_x = ExAllocatePool2(
+            POOL_FLAG_NON_PAGED_EXECUTE | POOL_FLAG_CACHE_ALIGNED,
+            40,
+            ETAG,
+        );
+        let sess_q = ExAllocatePool2(
+            POOL_FLAG_PAGED | POOL_FLAG_USE_QUOTA | POOL_FLAG_SESSION,
+            48,
+            ETAG,
+        );
+        if aligned_nx.is_null() || aligned_x.is_null() || sess_q.is_null() {
+            // SAFETY: free any non-null allocations before failing.
+            unsafe {
+                if !aligned_nx.is_null() {
+                    ExFreePoolWithTag(aligned_nx, ETAG);
+                }
+                if !aligned_x.is_null() {
+                    ExFreePoolWithTag(aligned_x, ETAG);
+                }
+                if !sess_q.is_null() {
+                    ExFreePoolWithTag(sess_q, ETAG);
+                }
+            }
+            return Err("mm-audit: ExAllocatePool2 cache-aligned/session/quota alloc failed");
+        }
+        let mut qch = 1u8;
+        // SAFETY: `aligned_nx` is a live pool block and `qch` is writable.
+        let bsz = unsafe { crate::memory::exports::ExQueryPoolBlockSize(aligned_nx, &raw mut qch) };
+        let aligned_ok = aligned_nx.addr().is_multiple_of(64)
+            && aligned_x.addr().is_multiple_of(64)
+            && bsz == 40
+            && qch == 0
+            && map::lookup_prot(aligned_x.addr() as u64).is_some_and(|(_, p)| p.write && p.exec);
+        // SAFETY: uniquely owned allocations freed unconditionally.
+        unsafe {
+            ExFreePoolWithTag(aligned_nx, ETAG);
+            ExFreePoolWithTag(aligned_x, ETAG);
+            ExFreePoolWithTag(sess_q, ETAG);
+        }
+        if !aligned_ok {
+            return Err("mm-audit: ExAllocatePool2 cache-aligned/exec invariants failed");
+        }
         pool::check().map_err(|_| "mm-audit: pool::check failed after exec pool test")?;
         if pool::usage_excluding_workers() != usage_before {
             return Err("mm-audit: executable pool leaked usage");
+        }
+
+        // `MmMapViewInSystemSpaceEx`: non-zero `section_offset` maps the
+        // requested page offset and writes the page-aligned offset back.
+        use nk_ntabi::status::STATUS_SUCCESS;
+        let mut sec_typed: *mut crate::memory::section::Section = core::ptr::null_mut();
+        let mut max_sz: i64 = (2 * PAGE_SIZE) as i64;
+        // SAFETY: valid kernel pointers for a 2-page committed pagefile section.
+        let st_sec = unsafe {
+            crate::memory::exports::MmCreateSection(
+                &raw mut sec_typed,
+                0x000F_001F,
+                core::ptr::null_mut(),
+                &raw mut max_sz,
+                0x04,        // PAGE_READWRITE
+                0x0800_0000, // SEC_COMMIT
+                nk_ntabi::ob::Handle::NULL,
+                core::ptr::null_mut(),
+            )
+        };
+        if st_sec != STATUS_SUCCESS || sec_typed.is_null() {
+            return Err("mm-audit: MmCreateSection failed for MmMapViewInSystemSpaceEx");
+        }
+        let mut base0: *mut c_void = core::ptr::null_mut();
+        let mut sz0: usize = 2 * PAGE_SIZE;
+        // SAFETY: `sec_typed` is a live section object.
+        let st_m0 = unsafe {
+            crate::memory::exports::MmMapViewInSystemSpace(sec_typed, &raw mut base0, &raw mut sz0)
+        };
+        if st_m0 != STATUS_SUCCESS || base0.is_null() {
+            // SAFETY: release section reference on failure.
+            unsafe { ObfDereferenceObject(sec_typed.cast()) };
+            return Err("mm-audit: MmMapViewInSystemSpace failed");
+        }
+        const PAGE1_MAGIC: u64 = 0x5150_5359_5345_5831;
+        // SAFETY: `base0` maps 2 RW pages exclusively owned by this test.
+        unsafe {
+            base0
+                .cast::<u8>()
+                .wrapping_add(PAGE_SIZE)
+                .cast::<u64>()
+                .write_unaligned(PAGE1_MAGIC);
+            let _ = crate::memory::exports::MmUnmapViewInSystemSpace(base0);
+        }
+        let mut base1: *mut c_void = core::ptr::null_mut();
+        let mut sz1: usize = PAGE_SIZE;
+        let mut off1: i64 = (PAGE_SIZE + 0x123) as i64;
+        // SAFETY: `sec_typed` is a live section; `off1` rounds down to PAGE_SIZE.
+        let st_m1 = unsafe {
+            crate::memory::exports::MmMapViewInSystemSpaceEx(
+                sec_typed,
+                &raw mut base1,
+                &raw mut sz1,
+                &raw mut off1,
+                0,
+            )
+        };
+        let mut bad_off: i64 = -4096;
+        let mut bad_base: *mut c_void = core::ptr::null_mut();
+        let mut bad_sz: usize = PAGE_SIZE;
+        // SAFETY: negative offset must fail with STATUS_INVALID_PARAMETER.
+        let st_bad = unsafe {
+            crate::memory::exports::MmMapViewInSystemSpaceEx(
+                sec_typed,
+                &raw mut bad_base,
+                &raw mut bad_sz,
+                &raw mut bad_off,
+                0,
+            )
+        };
+        let ex_ok = if st_m1 == STATUS_SUCCESS && !base1.is_null() {
+            // SAFETY: `base1` maps 1 RW page starting at section page 1.
+            let got = unsafe { base1.cast::<u64>().read_unaligned() };
+            let st_u1 = crate::memory::exports::MmUnmapViewInSystemSpace(base1);
+            st_u1 == STATUS_SUCCESS
+                && sz1 == PAGE_SIZE
+                && off1 == PAGE_SIZE as i64
+                && got == PAGE1_MAGIC
+                && st_bad == nk_ntabi::status::STATUS_INVALID_PARAMETER
+        } else {
+            false
+        };
+        // SAFETY: release section object owned by this test.
+        unsafe { ObfDereferenceObject(sec_typed.cast()) };
+        if !ex_ok {
+            return Err("mm-audit: MmMapViewInSystemSpaceEx non-zero offset check failed");
         }
     }
     Ok(())
